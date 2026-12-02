@@ -1,9 +1,11 @@
+mod app_start;
 mod backend_proxy;
 mod boot_config;
 mod clock;
 mod container_supervisor;
 mod db_engine;
 mod db_reach;
+mod db_ready;
 mod dmverity;
 mod function_egress;
 mod function_runtime;
@@ -18,7 +20,9 @@ mod sites;
 mod static_server;
 
 use anyhow::{Context, Result};
+use app_start::{AppDb, HealthLoop, start_app_servers};
 use container_supervisor::ContainerSupervisor;
+use db_ready::{DbGate, DbStartGate};
 use function_runtime::FunctionRuntime;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -66,6 +70,10 @@ struct AgentState {
     /// (`/admin/backup/stream` for a backup pull, `/admin/rewrite-covers` for the owner's
     /// rewrite pass) and the restore respawn — never served, never handed to a tenant process.
     db_admin_token: Option<String>,
+    /// The cold-boot managed-DB start gate (apps held until the DB serves), reported in
+    /// `/_jkbase/health` (proxied by the project status API, `GET /projects/{id}/status`) so a
+    /// DB that never came up is visible there.
+    db_gate: Arc<DbGate>,
 }
 
 #[tokio::main]
@@ -221,10 +229,6 @@ async fn main() -> Result<()> {
         layer_map,
         log_sink.clone(),
     ));
-    if let Err(e) = containers.start_all().await {
-        error!(error = %e, "failed to start server containers");
-    }
-
     // Managed database (RhypeDB): a dedicated, loopback-only supervised server composed
     // from the rhypedb runtime layer (overlay rhypedb:base) — NOT a tenant `_servers`
     // entry and never routed, reachable only at 127.0.0.1:4200 by the project's own app.
@@ -261,16 +265,23 @@ async fn main() -> Result<()> {
     }
     let start_db_leg = db_reach.dedicated && db_lowerdirs.is_none();
 
+    // What the apps' start gate (below) waits on: the co-located DB process, the dedicated
+    // tier's loopback leg to the sibling DB VM, or nothing.
+    let mut app_db = if start_db_leg {
+        AppDb::Started
+    } else {
+        AppDb::NotConfigured
+    };
     if let Some(lowerdirs) = db_lowerdirs {
         let schema_path = serve_dir.join("_database/schema.rhype");
-        match std::fs::read(&schema_path) {
+        app_db = match std::fs::read(&schema_path) {
             Ok(schema) => {
                 let rules = std::fs::read(serve_dir.join("_database/rules.rhype")).ok();
                 // P4: the per-project PUBLIC JWKS rides the reserved channel (`_db_reach.json`),
                 // host-authored like the admin token — never a tenant source file. Baked only when
                 // the project opts into `[database].rules`; absent ⇒ rules-off.
                 let jwks = db_reach.jwks.as_deref().map(str::as_bytes);
-                if let Err(e) = containers
+                match containers
                     .start_database(
                         db_admin_token.as_deref(),
                         &schema,
@@ -280,15 +291,15 @@ async fn main() -> Result<()> {
                     )
                     .await
                 {
-                    error!(error = %e, "failed to start managed database");
+                    Ok(()) => AppDb::Started,
+                    Err(e) => AppDb::Failed(format!("{e:#}")),
                 }
             }
-            Err(e) => error!(
-                error = %e,
-                path = %schema_path.display(),
-                "managed DB declared but schema missing from metadata image"
-            ),
-        }
+            Err(e) => AppDb::Failed(format!(
+                "schema missing from the metadata image ({}): {e}",
+                schema_path.display()
+            )),
+        };
     }
 
     // P2 §7.6 — start the app→DB loopback proxy on a dedicated app VM (see `start_db_leg` above).
@@ -329,14 +340,28 @@ async fn main() -> Result<()> {
         }
     }
 
-    if containers.is_supervising().await {
-        let containers_for_health = containers.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                containers_for_health.run_health_checks().await;
-            }
-        });
+    // Start-order guarantee: with a managed DB, the apps start only once it serves `/health`
+    // (bounded wait; a miss is surfaced, never silently ignored — see `db_ready`). That wait
+    // runs in the background so :80 binds now: the host waits on :80 before it boots a
+    // dedicated project's DB VM. The supervisor's health loop starts with the first process
+    // (the co-located DB now, else the apps).
+    let health_loop = Arc::new(HealthLoop::new(containers.clone()));
+    health_loop.ensure_running().await;
+    let db_gate = Arc::new(DbGate::new(match app_db {
+        AppDb::NotConfigured => DbStartGate::NotConfigured,
+        AppDb::Started | AppDb::Failed(_) => DbStartGate::Waiting,
+    }));
+    let start_apps = start_app_servers(
+        containers.clone(),
+        health_loop,
+        db_gate.clone(),
+        log_sink.clone(),
+        app_db.clone(),
+    );
+    if app_db == AppDb::NotConfigured {
+        start_apps.await; // no DB: unchanged order — apps are up before :80 binds
+    } else {
+        tokio::spawn(start_apps);
     }
 
     // L4 (UDP) scale-to-zero ingress land-forward. The host relay dials `vm_ip:agent_udp_port` with
@@ -372,6 +397,7 @@ async fn main() -> Result<()> {
         sites,
         db_splice_secret,
         db_admin_token,
+        db_gate,
     });
 
     info!("jkbase-agent starting (pid {})", std::process::id());

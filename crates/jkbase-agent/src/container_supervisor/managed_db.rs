@@ -12,7 +12,7 @@ use super::{ContainerSupervisor, ManagedServer, ServerManifest, VolumeMount};
 /// Reserved supervised-server name of the managed database. It is loopback-only and must
 /// NEVER be reachable via a tenant route: `get_server_for_route` excludes it, and the host
 /// fences the name from `[routes.*]`/server/site names at deploy (validate_manifest).
-pub(super) const DB_SERVER_NAME: &str = "rhypedb";
+pub(crate) const DB_SERVER_NAME: &str = "rhypedb";
 
 /// Agent-visible source of the DB's meta volume, bind-mounted to `/etc/rhypedb` inside the DB
 /// server's namespace. `start_database` seeds the host-baked `schema.rhype` (+ optional

@@ -395,9 +395,28 @@ credentials needed:
 - HTTP query plane: `http://127.0.0.1:4200`
 - Native wire (what RhypeDB's client uses, including subscriptions): `127.0.0.1:4201`
 
-Point RhypeDB's client — the `@rhypedb/client` package — at `127.0.0.1:4201` (or hit
-`POST http://127.0.0.1:4200/query` directly). The database is **loopback-only and never routable**
-from the internet.
+Your app's environment carries both, so you don't have to hardcode them:
+
+| Variable | Value |
+|---|---|
+| `JKBASE_DB_HTTP_URL` | `http://127.0.0.1:4200` |
+| `JKBASE_DB_TCP_ADDR` | `127.0.0.1:4201` |
+
+Point RhypeDB's client — the `@rhypedb/client` package — at `JKBASE_DB_TCP_ADDR` (or hit
+`POST $JKBASE_DB_HTTP_URL/query` directly). The database is **loopback-only and never routable**
+from the internet. The variables are set only on projects with a `[database]` section and win over
+a secret of the same name there; on a project without one you may set them yourself (for example to
+point at a database elsewhere). They carry no credential.
+
+**Start order.** When the VM boots, your app servers start only once the database answers its
+`/health` check, so your app's first query finds it up. If the database isn't ready within 120
+seconds, `jkbase logs` says so (under `rhypedb`), the project status reports it, and your app stays
+stopped until the database comes up — it is never started against a database that isn't there.
+Waking from hibernation resumes both together, with no wait.
+
+**Handle reconnects.** The database can still restart while your app runs (a crash restart, a
+`jkbase db restore`), so treat a dropped connection or a refused query as transient: retry with
+backoff and re-open subscriptions rather than exiting.
 
 ### Search
 
