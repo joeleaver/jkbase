@@ -1,0 +1,27 @@
+{
+  "_comment": "Pinned inputs for the managed-DB engine's server-side embeddings (rhypedb-server built with `onnx-dynamic`). Fetched at ASSET-INSTALL time on the build host by tools/fetch-rhypedb-embed-assets.py, verified against these hashes, and baked into the rhypedb runtime layer (dm-verity covered) by tools/build-base-layer.sh; nothing is ever downloaded inside a tenant VM. Bump a pin only together with its hashes. See docs/managed-rhypedb-design.md section 2.8.",
+  "onnxruntime": {
+    "version": "1.24.4",
+    "source": "NuGet package Microsoft.ML.OnnxRuntime (published by Microsoft); its linux-x64 native library",
+    "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.24.4/microsoft.ml.onnxruntime.1.24.4.nupkg",
+    "sha256": "4b978d5065b85e7004b6c6f60ca494bd978fbe6836cbf0a0b52d82b61ab99638",
+    "nuget_sha512_base64": "9d1BXfyvyzp0YfEKCPAzfqIsG6j4r4Exbaq/dJYHWt0YGuyw3jyr6+vbn12jr75QdICq80t24RiUCQiMzFwurA==",
+    "member": "runtimes/linux-x64/native/libonnxruntime.so",
+    "member_sha256": "d132535d051344ff5c64c9c200004150559049a81ed330eb4422c1962fb6b7e4"
+  },
+  "models": [
+    {
+      "name": "all-MiniLM-L6-v2",
+      "_note": "rhypedb's default (quantized) mapping of `all-MiniLM-L6-v2`: fastembed AllMiniLML6V2Q = HF repo Xenova/all-MiniLM-L6-v2.",
+      "repo": "Xenova/all-MiniLM-L6-v2",
+      "revision": "751bff37182d3f1213fa05d7196b954e230abad9",
+      "files": {
+        "onnx/model_quantized.onnx": "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1",
+        "tokenizer.json": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+        "config.json": "7135149f7cffa1a573466c6e4d8423ed73b62fd2332c575bf738a0d033f70df7",
+        "special_tokens_map.json": "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3",
+        "tokenizer_config.json": "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3"
+      }
+    }
+  ]
+}
