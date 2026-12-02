@@ -53,6 +53,19 @@ pub(super) fn extract_tarball(tarball: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Merge platform-owned app env (the managed DB's connection info — see
+/// `db_reach::app_db_env`) into a tenant server's manifest. Platform values win over a
+/// same-named tenant/secret value: on a project with a managed DB, these names describe THAT
+/// database. Merged into the manifest (not applied at spawn) so every respawn keeps them.
+pub(super) fn inject_platform_env(
+    manifest: &mut ServerManifest,
+    platform_env: &[(&'static str, String)],
+) {
+    for (key, value) in platform_env {
+        manifest.env.insert((*key).to_string(), value.clone());
+    }
+}
+
 const BASE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Apply the per-server env every server process gets, plus its manifest env.
@@ -73,7 +86,8 @@ fn apply_server_env(
 ) {
     std_cmd.env_clear();
     // Tenant/build-supplied env FIRST (build-time `NODE_ENV` + host-injected project
-    // secrets), so the platform-reserved vars below win where they apply. The host
+    // secrets, plus any `inject_platform_env` values already merged into the manifest), so
+    // the platform-reserved vars below win where they apply. The host
     // already filters reserved keys (PORT/HOME/HOSTNAME/PATH) out of secret injection,
     // so a secret can never reach the reserved set — only the BUILD (e.g. an image's
     // OCI Env) populates PATH/HOME here, which is exactly what image_self honours.
@@ -557,111 +571,5 @@ pub(super) fn bind_mount(src: &Path, dst: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    #[test]
-    fn apply_server_env_reserved_vars_win_over_manifest_env() {
-        let mut env = HashMap::new();
-        env.insert("DOMAIN".to_string(), "forumall.jkbase.app".to_string());
-        env.insert("NODE_ENV".to_string(), "production".to_string());
-        // A hostile/buggy manifest (or a project secret) tries to clobber reserved vars.
-        env.insert("PORT".to_string(), "9999".to_string());
-        env.insert("PATH".to_string(), "/evil".to_string());
-        let manifest = ServerManifest {
-            port: 3000,
-            cmd: vec!["/opt/bun/bin/bun".into(), "run".into(), "start".into()],
-            env,
-            working_dir: Some("/app".into()),
-            health_check: None,
-            volumes: vec![],
-        };
-        let mut cmd = std::process::Command::new("true");
-        apply_server_env(&mut cmd, &manifest, "/opt/bun/bin", false);
-        let envs: HashMap<String, String> = cmd
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
-            .collect();
-        // Injected env/secret reaches the container...
-        assert_eq!(
-            envs.get("DOMAIN").map(String::as_str),
-            Some("forumall.jkbase.app")
-        );
-        assert_eq!(envs.get("NODE_ENV").map(String::as_str), Some("production"));
-        // ...but the platform sets the reserved vars authoritatively (manifest loses).
-        assert_eq!(
-            envs.get("PORT").map(String::as_str),
-            Some("3000"),
-            "platform PORT wins"
-        );
-        assert_ne!(
-            envs.get("PATH").map(String::as_str),
-            Some("/evil"),
-            "platform PATH wins"
-        );
-        assert!(envs.get("PATH").is_some_and(|p| p.contains("/opt/bun/bin")));
-        assert_eq!(envs.get("HOME").map(String::as_str), Some("/root"));
-    }
-
-    #[test]
-    fn apply_server_env_image_self_honours_image_path_home_but_forces_port() {
-        // An image/self server's OCI Env (in manifest.env) owns PATH/HOME; PORT is
-        // still platform-authoritative. (Secrets can't reach PATH/HOME — the host
-        // filters reserved keys at injection — so manifest.env here is the image's.)
-        let mut env = HashMap::new();
-        env.insert("PATH".to_string(), "/usr/local/bin:/sbin:/bin".to_string());
-        env.insert("HOME".to_string(), "/home/node".to_string());
-        env.insert("NODE_ENV".to_string(), "production".to_string());
-        env.insert("PORT".to_string(), "9999".to_string()); // image's EXPOSE/Env loses to platform
-        let manifest = ServerManifest {
-            port: 3000,
-            cmd: vec!["/usr/local/bin/node".into(), "server.js".into()],
-            env,
-            working_dir: Some("/app".into()),
-            health_check: None,
-            volumes: vec![],
-        };
-        let mut cmd = std::process::Command::new("true");
-        apply_server_env(&mut cmd, &manifest, "", true);
-        let envs: HashMap<String, String> = cmd
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
-            .collect();
-        // The image's own PATH/HOME win (NOT clobbered, no /opt/bun appended).
-        assert_eq!(
-            envs.get("PATH").map(String::as_str),
-            Some("/usr/local/bin:/sbin:/bin")
-        );
-        assert_eq!(envs.get("HOME").map(String::as_str), Some("/home/node"));
-        assert!(
-            !envs["PATH"].contains("/opt/bun"),
-            "no bun PATH for an image server"
-        );
-        // PORT remains the routing contract regardless of mode.
-        assert_eq!(
-            envs.get("PORT").map(String::as_str),
-            Some("3000"),
-            "platform PORT wins"
-        );
-        assert_eq!(envs.get("NODE_ENV").map(String::as_str), Some("production"));
-
-        // And when the image sets NO PATH/HOME, the platform defaults fill in.
-        let manifest2 = ServerManifest {
-            port: 3000,
-            cmd: vec!["/server".into()],
-            env: HashMap::new(),
-            working_dir: None,
-            health_check: None,
-            volumes: vec![],
-        };
-        let mut cmd2 = std::process::Command::new("true");
-        apply_server_env(&mut cmd2, &manifest2, "", true);
-        let envs2: HashMap<String, String> = cmd2
-            .get_envs()
-            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
-            .collect();
-        assert_eq!(envs2.get("HOME").map(String::as_str), Some("/root"));
-        assert_eq!(envs2.get("PATH").map(String::as_str), Some(BASE_PATH));
-    }
-}
+#[path = "spawn_tests.rs"]
+mod tests;

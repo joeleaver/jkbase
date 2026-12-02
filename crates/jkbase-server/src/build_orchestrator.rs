@@ -4912,21 +4912,40 @@ name = "api"
             // so no build network is needed). On each request it reads all `User` rows;
             // when none exist it seeds one ("alpha") and re-reads, echoing the round-trip
             // in the body. A 200 proves the DB booted in-VM, is reachable on loopback, and
-            // create+read work. Until the DB has opened + bound (cold open) the `fetch`
+            // create+read work. Should the DB be briefly unready (a restart) the `fetch`
             // throws and the handler returns 503 (caught) so the poll keeps retrying.
             // Seeding only-when-empty makes it idempotent against poll retries AND lets a
             // post-reboot request read "alpha" back WITHOUT re-seeding — proving persistence.
+            // It also pins the platform contract on BOTH tiers (every test using this rung): the
+            // DB address comes from the agent-injected `JKBASE_DB_*` env (nothing hardcoded),
+            // and the agent's start gate means the DB already serves `/health` when the app
+            // starts — a probe at startup records any violation and every request then fails
+            // 500 with the reason, so the 200 poll fails loud.
             Workload::OfflineDatabase => {
                 write(
                     src.join("server/server.ts"),
                     r#"const port = Number(process.env.PORT) || 3000;
-const DB = "http://127.0.0.1:4200/query";
+const BASE = process.env.JKBASE_DB_HTTP_URL;
+let contract = null;
+if (BASE !== "http://127.0.0.1:4200" || process.env.JKBASE_DB_TCP_ADDR !== "127.0.0.1:4201") {
+  contract = "bad JKBASE_DB_* env: " + BASE + " " + process.env.JKBASE_DB_TCP_ADDR;
+} else {
+  try {
+    const h = await fetch(BASE + "/health");
+    if (!h.ok) contract = "app started before its DB was ready (/health " + h.status + ")";
+  } catch (e) {
+    contract = "app started before its DB was ready (" + e + ")";
+  }
+}
+if (contract) console.error("contract violation: " + contract);
+const DB = BASE + "/query";
 async function q(query) {
   const r = await fetch(DB, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query }) });
   if (!r.ok) throw new Error("db status " + r.status);
   return await r.json();
 }
 Bun.serve({ port, async fetch() {
+  if (contract) return new Response("contract violation: " + contract + "\n", { status: 500 });
   try {
     let res = await q("User");
     let objs = res.objects || [];
@@ -7204,8 +7223,8 @@ console.log("listening on " + port);
         let mut vm = VmInstance::start(tag, &config, &runtime_dir)
             .await
             .expect("runtime VM with a managed DB should start");
-        // First request seeds "alpha" + reads it back; 503 (caught) until the DB has opened
-        // + bound (cold open), so poll generously.
+        // First request seeds "alpha" + reads it back. The agent holds the app until the DB
+        // serves `/health` (cold open), so the app is 502 until then; poll generously.
         let cold = poll_http_200(guest_ip, 80, Duration::from_secs(75)).await;
         eprintln!("[db-e2e] cold-boot body = {cold:?}");
 

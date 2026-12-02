@@ -223,6 +223,31 @@ pub(crate) async fn handle_db_splice(
 /// rhypedb's loopback HTTP admin port inside the guest (see `db_manifest`).
 pub(crate) const RHYPEDB_HTTP_PORT: u16 = 4200;
 
+/// The managed DB's HTTP plane as the agent (and the app) reach it: guest loopback, on both
+/// tiers (co-located rhypedb, or the dedicated tier's loopback leg).
+pub(crate) fn db_loopback_http_addr() -> std::net::SocketAddr {
+    (std::net::Ipv4Addr::LOCALHOST, RHYPEDB_HTTP_PORT).into()
+}
+
+/// App env var carrying the managed DB's HTTP plane (`POST /query`, …) as a base URL.
+pub(crate) const APP_DB_HTTP_URL_ENV: &str = "JKBASE_DB_HTTP_URL";
+/// App env var carrying the managed DB's native TCP wire (`@rhypedb/client`, subscriptions) as
+/// `host:port`.
+pub(crate) const APP_DB_TCP_ADDR_ENV: &str = "JKBASE_DB_TCP_ADDR";
+
+/// The connection info a project's app servers get when the project has a managed DB, so apps
+/// need not hardcode the ports. Loopback addresses only — identical on both tiers — and never a
+/// credential: the admin token stays in the DB's own env and in the agent.
+pub(crate) fn app_db_env() -> [(&'static str, String); 2] {
+    [
+        (
+            APP_DB_HTTP_URL_ENV,
+            format!("http://127.0.0.1:{RHYPEDB_HTTP_PORT}"),
+        ),
+        (APP_DB_TCP_ADDR_ENV, format!("127.0.0.1:{RHYPEDB_TCP_PORT}")),
+    ]
+}
+
 pub(crate) fn too_many_db_connections() -> Response<Full<Bytes>> {
     Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -502,44 +527,16 @@ where
 
     // Respawn the DB to restore-on-boot, then wait for it to serve again.
     containers.restore_database(admin_token).await?;
-    if !wait_db_healthy(std::time::Duration::from_secs(300)).await {
+    if !crate::db_ready::wait_db_healthy(
+        db_loopback_http_addr(),
+        std::time::Duration::from_secs(300),
+    )
+    .await
+    {
         anyhow::bail!("managed DB did not become healthy after restore");
     }
     containers.finalize_restore(admin_token).await;
     Ok(())
-}
-
-/// Poll the loopback DB `/health` until it serves 200 (⟹ rhypedb finished restore-on-boot and
-/// opened the database) or the deadline passes.
-async fn wait_db_healthy(timeout: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        if db_health_probe().await {
-            return true;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-    false
-}
-
-async fn db_health_probe() -> bool {
-    let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", RHYPEDB_HTTP_PORT)).await else {
-        return false;
-    };
-    let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
-    else {
-        return false;
-    };
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let req = Request::builder()
-        .method("GET")
-        .uri("/health")
-        .header("host", "127.0.0.1")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    matches!(sender.send_request(req).await, Ok(r) if r.status() == StatusCode::OK)
 }
 
 pub(crate) fn bad_gateway(msg: &'static str) -> Response<Full<Bytes>> {
@@ -552,6 +549,22 @@ pub(crate) fn bad_gateway(msg: &'static str) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_db_env_is_the_loopback_planes_and_no_credential() {
+        let env: std::collections::HashMap<_, _> = app_db_env().into_iter().collect();
+        assert_eq!(env["JKBASE_DB_HTTP_URL"], "http://127.0.0.1:4200");
+        assert_eq!(env["JKBASE_DB_TCP_ADDR"], "127.0.0.1:4201");
+        assert_eq!(
+            env.len(),
+            2,
+            "only the two addresses — never the admin token"
+        );
+        assert_eq!(
+            format!("http://{}", db_loopback_http_addr()),
+            env["JKBASE_DB_HTTP_URL"]
+        );
+    }
 
     #[test]
     fn db_splice_target_port_is_host_set_and_fail_closed() {

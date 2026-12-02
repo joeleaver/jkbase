@@ -186,6 +186,9 @@ pub(crate) async fn health_response(state: &AgentState) -> Response<Full<Bytes>>
         "functions_dir_exists": state.functions_dir.exists(),
         "functions_dir": state.functions_dir.display().to_string(),
         "servers": servers,
+        // The cold-boot managed-DB start gate: `waiting` / `unavailable` / `failed` mean the
+        // app servers are being held because the database is not (yet) serving.
+        "db_start_gate": state.db_gate.get(),
         // Echoed so the host's VM re-adoption path can detect agent-protocol skew at adopt
         // time and force-recycle instead of re-adopting an incompatible old agent (§9).
         "agent_protocol": jkbase_common::AGENT_PROTOCOL_VERSION,
@@ -333,6 +336,9 @@ mod tests {
             sites: load_sites_config(serve_dir),
             db_splice_secret: db_splice_secret.map(str::to_string),
             db_admin_token: db_admin_token.map(str::to_string),
+            db_gate: Arc::new(crate::db_ready::DbGate::new(
+                crate::db_ready::DbStartGate::NotConfigured,
+            )),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -391,6 +397,23 @@ mod tests {
             .await
             .unwrap();
         resp.status().as_u16()
+    }
+
+    /// `/_jkbase/health` carries the managed-DB start gate, so a DB that never came up (apps
+    /// held) shows in the project status API rather than only as missing app servers.
+    #[tokio::test]
+    async fn health_reports_the_db_start_gate() {
+        let dir = std::env::temp_dir().join(format!("jkagent-health-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = serve_agent_with(&dir, None, None, false).await;
+        let (status, body) = get(host, None, "/_jkbase/health").await;
+        assert_eq!(status, 200);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json["db_start_gate"],
+            serde_json::json!({"state": "not_configured"})
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The rewrite-covers seam fails closed before it ever dials the engine: a tenant on guest

@@ -12,9 +12,12 @@ use tracing::{error, info, warn};
 mod managed_db;
 mod spawn;
 
-use managed_db::DB_SERVER_NAME;
+pub(crate) use managed_db::DB_SERVER_NAME;
 pub(crate) use managed_db::snapshot_is_complete;
-use spawn::{bind_mount, extract_tarball, remount_rw, spawn_server_chroot, spawn_server_layered};
+use spawn::{
+    bind_mount, extract_tarball, inject_platform_env, remount_rw, spawn_server_chroot,
+    spawn_server_layered,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeMount {
@@ -96,7 +99,10 @@ impl ContainerSupervisor {
         }
     }
 
-    pub async fn start_all(&self) -> Result<()> {
+    /// Start every tenant `_servers/*.json` server. `platform_env` is env the platform owns for
+    /// these apps (the managed DB's connection info, when the project has one): it is merged
+    /// into each manifest so respawns keep it, overriding a same-named tenant/secret value.
+    pub async fn start_all(&self, platform_env: &[(&'static str, String)]) -> Result<()> {
         if !self.servers_dir.exists() {
             return Ok(());
         }
@@ -126,8 +132,9 @@ impl ContainerSupervisor {
         for (name, manifest_path) in entries {
             let manifest_content = std::fs::read_to_string(&manifest_path)
                 .with_context(|| format!("failed to read manifest for server '{name}'"))?;
-            let manifest: ServerManifest = serde_json::from_str(&manifest_content)
+            let mut manifest: ServerManifest = serde_json::from_str(&manifest_content)
                 .with_context(|| format!("failed to parse manifest for server '{name}'"))?;
+            inject_platform_env(&mut manifest, platform_env);
 
             let layers = self.layer_map.get(&name).cloned();
 
@@ -298,7 +305,8 @@ impl ContainerSupervisor {
 
     /// True when the supervisor manages at least one process — tenant servers AND/OR the
     /// managed DB. (Counts the DB, which is not a `_servers/` entry, so a DB-only project
-    /// still gets the health/respawn loop.) Call after `start_all` + `start_database`.
+    /// still gets the health/respawn loop.) Call after `start_database` and again after
+    /// `start_all` (which the DB start gate may run later).
     pub async fn is_supervising(&self) -> bool {
         !self.servers.read().await.is_empty()
     }
