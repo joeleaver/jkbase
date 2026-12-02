@@ -7,7 +7,10 @@ fn platform_env_reaches_the_app_and_beats_a_tenant_value() {
         port: 3000,
         cmd: vec!["/bin/app".into()],
         env: HashMap::from([
-            ("JKBASE_DB_HTTP_URL".to_string(), "http://evil:1".to_string()),
+            (
+                "JKBASE_DB_HTTP_URL".to_string(),
+                "http://evil:1".to_string(),
+            ),
             ("NODE_ENV".to_string(), "production".to_string()),
         ]),
         working_dir: None,
@@ -29,7 +32,8 @@ fn platform_env_reaches_the_app_and_beats_a_tenant_value() {
     // No managed DB ⇒ nothing injected: a tenant may point these names elsewhere itself.
     let mut bare = manifest.clone();
     bare.env.remove("JKBASE_DB_TCP_ADDR");
-    bare.env.insert("JKBASE_DB_HTTP_URL".into(), "https://db.example".into());
+    bare.env
+        .insert("JKBASE_DB_HTTP_URL".into(), "https://db.example".into());
     inject_platform_env(&mut bare, &[]);
     assert_eq!(bare.env["JKBASE_DB_HTTP_URL"], "https://db.example");
     assert!(!bare.env.contains_key("JKBASE_DB_TCP_ADDR"));

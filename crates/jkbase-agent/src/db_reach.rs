@@ -527,8 +527,11 @@ where
 
     // Respawn the DB to restore-on-boot, then wait for it to serve again.
     containers.restore_database(admin_token).await?;
-    if !crate::db_ready::wait_db_healthy(db_loopback_http_addr(), std::time::Duration::from_secs(300))
-        .await
+    if !crate::db_ready::wait_db_healthy(
+        db_loopback_http_addr(),
+        std::time::Duration::from_secs(300),
+    )
+    .await
     {
         anyhow::bail!("managed DB did not become healthy after restore");
     }
@@ -552,7 +555,11 @@ mod tests {
         let env: std::collections::HashMap<_, _> = app_db_env().into_iter().collect();
         assert_eq!(env["JKBASE_DB_HTTP_URL"], "http://127.0.0.1:4200");
         assert_eq!(env["JKBASE_DB_TCP_ADDR"], "127.0.0.1:4201");
-        assert_eq!(env.len(), 2, "only the two addresses — never the admin token");
+        assert_eq!(
+            env.len(),
+            2,
+            "only the two addresses — never the admin token"
+        );
         assert_eq!(
             format!("http://{}", db_loopback_http_addr()),
             env["JKBASE_DB_HTTP_URL"]

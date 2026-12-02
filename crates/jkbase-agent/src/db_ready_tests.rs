@@ -137,7 +137,10 @@ async fn gate_opens_once_the_db_turns_healthy_within_the_bound() {
         .expect("gate opens")
         .unwrap();
     assert_eq!(gate.get(), DbStartGate::Ready);
-    assert!(db.probes.load(Ordering::SeqCst) >= 2, "polled until healthy");
+    assert!(
+        db.probes.load(Ordering::SeqCst) >= 2,
+        "polled until healthy"
+    );
     // A boot within the bound is not an incident: nothing in the tenant's log stream.
     assert!(gate_lines(&logs.get_logs(100).await).is_empty());
 }
@@ -156,7 +159,11 @@ async fn gate_surfaces_an_overrun_then_still_opens_when_the_db_recovers() {
     assert!(!wait.is_finished(), "apps stay held past the bound");
     let lines = logs.get_logs(100).await;
     let surfaced = gate_lines(&lines);
-    assert_eq!(surfaced.len(), 1, "one failure line, not one per probe: {surfaced:?}");
+    assert_eq!(
+        surfaced.len(),
+        1,
+        "one failure line, not one per probe: {surfaced:?}"
+    );
     assert!(surfaced[0].contains("did not become ready"));
 
     // The DB comes up late on the same address: the gate opens and says so.
@@ -197,7 +204,10 @@ fn gate_state_serializes_for_the_health_endpoint() {
         json(DbStartGate::NotConfigured),
         serde_json::json!({"state": "not_configured"})
     );
-    assert_eq!(json(DbStartGate::Ready), serde_json::json!({"state": "ready"}));
+    assert_eq!(
+        json(DbStartGate::Ready),
+        serde_json::json!({"state": "ready"})
+    );
     assert_eq!(
         json(DbStartGate::Unavailable { waited_secs: 120 }),
         serde_json::json!({"state": "unavailable", "waited_secs": 120})
