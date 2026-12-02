@@ -436,8 +436,23 @@ Post.matches(.title, "+invoice \"due date\"", k: 20)   # objects in rank order, 
 ```
 
 Vector search (`Vector<N>` fields with `@index`, queried by `.similar`) works with vectors your app
-supplies. The managed engine ships without an embedding model, so `@vectorize` (server-side
-text-to-vector) isn't available.
+supplies, or with vectors the engine computes for you: `@vectorize` embeds a text field server-side,
+and `.similar` then takes plain text.
+
+```
+type Post {
+    body: String
+    embedding: Vector<384> @vectorize(source: "body", model: "all-MiniLM-L6-v2")
+}
+```
+```
+Post.similar(.embedding, "kitten on a rug", k: 5)
+```
+
+The engine runs fully offline: the one model it ships is **`all-MiniLM-L6-v2`** (384 dimensions,
+the quantized ONNX build). A schema naming any other model deploys, but every embed against it
+fails with "embedding model unavailable"; nothing is ever downloaded from inside your VM. The model
+loads on the first embed and then holds roughly 90–170 MB of the DB's memory.
 
 ### Reach it from your laptop or CI
 

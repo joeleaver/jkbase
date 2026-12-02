@@ -94,6 +94,44 @@ RhypeDB restore reads **local paths only** (`std::fs::copy`, `restore.rs:288-303
 - **Restore:** platform pulls the blob → local disk → sets `RHYPEDB_RESTORE_FROM` on next boot (`lib.rs:67-80`; idempotent across restarts).
 - **P0-DB-7 (backup poisoning).** A guest that compromised its VM could write a malformed/oversized backup. Mitigations: size-cap the staged blob against the data-disk quota; restore only into the **same project bucket** (own-bucket binding) so it can never poison another tenant; treat the tar as untrusted input — **no host-side extraction/parse**, hand the blob straight to RhypeDB.
 
+### 2.8 Server-side embeddings (the engine layer)
+
+`@vectorize` text fields and text `.similar` need an embedding model in the engine. The shared
+`rhypedb` runtime layer (`tools/build-base-layer.sh` `bake_rhypedb_layer`) carries:
+
+| Path in the layer | What | Located by |
+|---|---|---|
+| `/opt/rhypedb/bin/rhypedb-server` | glibc build with rhypedb's `onnx-dynamic` feature only (`tools/install-image-tools.sh` RHYPEDB=1) | the agent's DB manifest |
+| `/opt/rhypedb/lib/libonnxruntime.so` | ONNX Runtime (Microsoft's NuGet `Microsoft.ML.OnnxRuntime`, linux-x64), dlopened on the first embed | `ORT_DYLIB_PATH` |
+| `/opt/rhypedb/models/` | the embedding model(s) as a hugging-face hub cache (`models--<org>--<name>/refs/main` + `snapshots/<rev>/…`), read-only | `FASTEMBED_CACHE_DIR` |
+| `/usr/lib/{libstdc++,libssl,libcrypto}.so.*` | the binary's + ORT's closure that base lacks (`images/apko/run-rhypedb.apko.yaml`, delta'd against base like every runtime) | the loader's default path |
+
+- **Pinned, fetched at build time, never at run time.** Every input is hash-pinned in
+  `tools/rhypedb-embed-assets.json` (ORT: the `.nupkg` sha256 + NuGet's published sha512 + the
+  member's sha256; the model: an exact HF revision + each file's sha256), fetched over https by
+  `tools/fetch-rhypedb-embed-assets.py` on the build host, re-verified by the bake, and then under
+  the layer's **dm-verity** root like every other shared layer — a tenant can neither swap the
+  model nor the library. Shipped model: `all-MiniLM-L6-v2` (rhypedb's default mapping, fastembed
+  `AllMiniLML6V2Q` = `Xenova/all-MiniLM-L6-v2`, quantized). The cross-encoder reranker stays off.
+- **Offline by construction.** hf-hub returns a cached file without any network call when the
+  pinned revision is present. For a model the layer does NOT carry, the agent sets `HF_ENDPOINT`
+  to `http://127.0.0.1:0` — a port nothing can listen on — so the fetch fails at once with the
+  engine's "embedding model unavailable", rather than reaching out of the VM or to a loopback
+  listener a tenant process could stand up to serve the engine a model of its choosing.
+- **Loads on base, proven before packing.** `tools/check-elf-closure.py` walks the binary's and
+  ORT's full DT_NEEDED closure (incl. symbol versions such as `GLIBC_2.38`) inside the composed
+  layer + base, and the bake refuses on any gap; the lockfile check keeps `run-rhypedb`'s glibc
+  equal to base's. `ONLY=rhypedb` deltas + checks against the base blob the store's
+  `platform.json` already names, and `tools/ship-rhypedb-layer.sh` refuses a host whose base
+  differs.
+- **Size.** The layer blob grows from ~5 MB (musl, ONNX-free) to ~51 MB (erofs lz4hc + verity
+  tree; ~77 MB unpacked: engine 20 MB, ORT 22 MB, model 23 MB, C++/TLS libs 11 MB) — once per
+  host, shared by every DB. RAM: ORT + the model load lazily on the first embed (~90–170 MB);
+  a schema without `@vectorize` never loads them.
+- Upstream notes for rhypedb: an explicit "offline" switch would be cleaner than a dead
+  `HF_ENDPOINT`; and `rhypedb-embed`'s docs name `FASTEMBED_CACHE_PATH`, while fastembed reads
+  `FASTEMBED_CACHE_DIR`.
+
 ---
 
 ## 3. Identity & security rules — the hard part
@@ -220,6 +258,8 @@ Each phase is a small shippable increment with a crisp done-state. Small atomic 
 
 ---
 
+---
+
 ## 8. Adversarial threat checklist
 
 | # | Attack on the new seam | Defense |
@@ -235,6 +275,7 @@ Each phase is a small shippable increment with a crisp done-state. Small atomic 
 | 9 | **Sub-VM hibernated mid-stream** (long-lived WS = one activity timestamp at open) | Idle reaper treats an active spliced upgrade relay as liveness. (P0-DB-6) |
 | 10 | **Code rollback corrupts a forward-migrated disk** | RhypeDB fail-closed schema-shrink refusal (`allow_schema_shrink` off); DB stays at the newer schema rather than corrupting. Surface clearly. (P0-DB-8) |
 | 11 | **Pause-without-flush data loss** | Crash-recovery from WAL on resume (RhypeDB claims this; `ARCHITECTURE.md:175`). **On-box snapshot/restore fuzz at every boundary is the gate** — do not ship the dedicated tier until green. |
+| 12 | **Poisoned or swapped embedding model / ONNX Runtime**, or the engine fetching one at run time | Hash-pinned at build time (`tools/rhypedb-embed-assets.json`), baked into the shared rhypedb layer under dm-verity; `HF_ENDPOINT` points at the unlistenable `127.0.0.1:0`, so a model the layer lacks fails closed instead of being downloaded or served by a tenant listener (§2.8). |
 
 ---
 
