@@ -79,7 +79,8 @@ host-mediated seams*. This is materially lower cross-tenant risk than the parent
   mirror `DatabaseEngine`). **Opt-in** — co-located stays the default so the entire GA fleet is
   untouched; a project opts into a sibling VM.
 - DB VM compute floor (host-default, not necessarily tenant-set): ~512–1024 MiB / 1 vCPU
-  (RhypeDB runs lean with ONNX dropped; +~80 MB only when a `@vectorize` field exists). Surfaced in
+  (RhypeDB runs lean: ONNX Runtime + the embedding model load lazily, +~90–170 MB only once a
+  `@vectorize` field embeds — see managed-rhypedb-design.md §2.8). Surfaced in
   `_database.json` so the host sizes the DB VM.
 
 ### P2a — Per-role VM sizing  *(LOW risk, self-contained)*

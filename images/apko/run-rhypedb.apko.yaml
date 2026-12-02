@@ -1,0 +1,32 @@
+# The managed-DB engine's shared-library closure for the `rhypedb` runtime layer. rhypedb-server
+# is built glibc-dynamic with `onnx-dynamic` (server-side @vectorize embeddings), and the ONNX
+# Runtime it dlopens is a C++ library, so the layer must carry what the platform base lacks:
+#   - libstdc++   (ONNX Runtime)
+#   - libssl3 + libcrypto3 (rhypedb-server's HTTP-client dependencies link OpenSSL; the engine
+#     makes no outbound call offline, but the loader still needs the sonames present)
+# tools/build-base-layer.sh DELTAs this rootfs against the base stage (glibc &c. come from base)
+# and adds the engine binary, libonnxruntime.so and the embedding model on top; its ELF closure
+# check then proves every needed library + symbol version resolves inside rhypedb:base.
+#
+# Versions are PINNED to the ones the committed run-base/run-node locks carry, so the closure is
+# built against the exact glibc/libgcc the base ships (the lib-check in build-base-layer.sh
+# asserts it): rolling Wolfi has moved on to a newer glibc, and an unpinned lock would link
+# libraries base cannot satisfy. Bump these together with the other run-* locks. Lock with:
+#   apko lock images/apko/run-rhypedb.apko.yaml --arch x86_64 --output images/apko/run-rhypedb.apko.lock.json
+contents:
+  repositories:
+    - https://packages.wolfi.dev/os
+  keyring:
+    - https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  packages:
+    - wolfi-baselayout=20230201-r29
+    - ca-certificates-bundle=20260413-r0
+    - glibc=2.43-r8
+    - ld-linux=2.43-r8
+    - libgcc=16.1.0-r2
+    - libstdc++=16.1.0-r2
+    - libssl3=3.6.3-r0
+    - libcrypto3=3.6.3-r0
+
+archs:
+  - x86_64

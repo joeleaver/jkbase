@@ -105,3 +105,12 @@ jobs:
           node-version: "22"
       - name: SDK SigV4 cross-validation
         run: node --test sdk/js/objectstore.test.mjs
+
+  # Build-host tooling in Python (tools/*.py): the managed-DB embedding-asset fetcher and the
+  # bake's ELF-closure check. Pure stdlib, offline.
+  tools-py:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: tools/ unit tests
+        run: python3 -m unittest discover -s tools/tests -v

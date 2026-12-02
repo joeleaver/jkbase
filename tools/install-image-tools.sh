@@ -87,10 +87,16 @@ fi
 # Baked rhypedb-server (the managed-DB engine), for the `rhypedb` runtime base layer.
 # Gated behind RHYPEDB=1 so the default install doesn't require the rhypedb checkout.
 # Unlike bun/trunk (release tarballs), rhypedb-server is built locally from the sibling
-# rhypedb repo (RHYPEDB_SRC) as a MUSL-STATIC binary with --no-default-features — that
-# drops the entire ONNX/fastembed stack, yielding a lean single binary that runs on the
-# platform base alone. The bake (build-base-layer.sh) stages it into the rhypedb layer.
-# See docs/managed-rhypedb-design.md.
+# rhypedb repo (RHYPEDB_SRC) for x86_64-unknown-linux-gnu with ONLY the `onnx-dynamic`
+# feature: server-side `@vectorize` embeddings, with ONNX Runtime dlopened at first use
+# (ORT_DYLIB_PATH) rather than linked or downloaded at build time. ORT and the embedding
+# model come from tools/fetch-rhypedb-embed-assets.py (hash-pinned in
+# tools/rhypedb-embed-assets.json) into $ASSET_DIR/rhypedb-embed. glibc-dynamic, because ORT
+# is a glibc C++ library: the binary's closure (libssl/libcrypto/libstdc++ over base's glibc)
+# ships in the layer via images/apko/run-rhypedb.apko.yaml, and the bake's ELF-closure check
+# refuses a binary that links a newer glibc than base provides. Needs the OpenSSL headers
+# (libssl-dev) on the build host. The bake (build-base-layer.sh) stages all of it into the
+# rhypedb layer. See docs/managed-rhypedb-design.md §2.8.
 if [ "${RHYPEDB:-0}" = "1" ]; then
     RHYPEDB_SRC="${RHYPEDB_SRC:-$REPO_ROOT/../rhypedb}"
     [ -d "$RHYPEDB_SRC" ] || {
@@ -101,22 +107,24 @@ if [ "${RHYPEDB:-0}" = "1" ]; then
         exit 1
     }
     command -v cargo >/dev/null || { echo "[install] cargo required to build rhypedb-server" >&2; exit 1; }
-    echo "[install] building rhypedb-server (musl-static, --no-default-features) from $RHYPEDB_SRC"
+    echo "[install] building rhypedb-server (glibc, --features onnx-dynamic) from $RHYPEDB_SRC"
     (
         cd "$RHYPEDB_SRC"
-        # Add the musl target for the toolchain that will ACTUALLY do this build. rhypedb pins its
+        # Add the gnu target for the toolchain that will ACTUALLY do this build. rhypedb pins its
         # own toolchain (or none, falling back to the default) — NOT jkbase's rust-toolchain.toml,
         # which stops applying the moment we leave the jkbase tree. Running `rustup target add`
         # before the `cd` added it to jkbase's pinned toolchain, where it was already present, so
         # the build then failed with "can't find crate for `std`" while `tools/dev preflight`
-        # cheerfully reported the musl target ✓ (it checks the pinned one too).
-        rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true
-        cargo build -p rhypedb-server --release --no-default-features \
-            --target x86_64-unknown-linux-musl
+        # cheerfully reported the musl target ✓ (it checks the pinned one too). The explicit
+        # --target keeps the output path fixed whatever the toolchain's host triple says.
+        rustup target add x86_64-unknown-linux-gnu >/dev/null 2>&1 || true
+        cargo build -p rhypedb-server --release --no-default-features --features onnx-dynamic \
+            --target x86_64-unknown-linux-gnu
     )
-    install -m755 "$RHYPEDB_SRC/target/x86_64-unknown-linux-musl/release/rhypedb-server" \
+    install -m755 "$RHYPEDB_SRC/target/x86_64-unknown-linux-gnu/release/rhypedb-server" \
         "$ASSET_DIR/rhypedb-server"
     echo "[install] rhypedb-server staged: $("$ASSET_DIR/rhypedb-server" --version 2>/dev/null | head -1 || echo '(staged)')"
+    python3 "$REPO_ROOT/tools/fetch-rhypedb-embed-assets.py" fetch "$ASSET_DIR/rhypedb-embed"
 fi
 
 # Host layer tooling for tools/build-base-layer.sh (WS4): mkfs.erofs packs the
