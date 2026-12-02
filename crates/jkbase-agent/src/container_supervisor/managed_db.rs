@@ -27,6 +27,32 @@ const RHYPEDB_META_DIR: &str = "/mnt/data/volumes/rhypedb-meta";
 /// untar renames into place atomically, so a partial/interrupted restore is never visible.
 const RHYPEDB_RESTORE_STAGING: &str = "/mnt/data/volumes/rhypedb-restore/snapshot";
 
+/// Server-side embeddings (`@vectorize` text, text `.similar`): the engine is built with
+/// rhypedb's `onnx-dynamic` feature and finds everything it needs in the shared rhypedb layer
+/// (tools/build-base-layer.sh `bake_rhypedb_layer`; pins in tools/rhypedb-embed-assets.json —
+/// keep these paths in step with both). Inert on an older ONNX-free engine, which reads none
+/// of them.
+///
+/// The ONNX Runtime shared library the `ort` crate dlopens on the first embed.
+const ORT_DYLIB_PATH: &str = "/opt/rhypedb/lib/libonnxruntime.so";
+/// fastembed's model cache: a hugging-face hub cache layout baked read-only into the layer,
+/// which hf-hub serves from WITHOUT any network call when the pinned revision is present.
+const EMBED_MODEL_CACHE_DIR: &str = "/opt/rhypedb/models";
+/// Where hf-hub would fetch a model the layer does NOT carry. Port 0 can never be listened on,
+/// so such a fetch fails at once (a clear "embedding model unavailable" from the engine) rather
+/// than reaching the internet from a tenant VM — or a listener a tenant process could put on
+/// any real loopback port to serve the engine a model of its choosing.
+const EMBED_MODEL_DOWNLOAD_ENDPOINT: &str = "http://127.0.0.1:0";
+
+/// The engine's embedding env (see [`ORT_DYLIB_PATH`]).
+fn embedding_env() -> [(&'static str, &'static str); 3] {
+    [
+        ("ORT_DYLIB_PATH", ORT_DYLIB_PATH),
+        ("FASTEMBED_CACHE_DIR", EMBED_MODEL_CACHE_DIR),
+        ("HF_ENDPOINT", EMBED_MODEL_DOWNLOAD_ENDPOINT),
+    ]
+}
+
 /// True if `dir` holds a COMPLETE rhypedb snapshot: a parseable `MANIFEST.json` plus every
 /// load-bearing file it vouches for (each listed SST under `sst/`, `wal.log`, `schema.rhype`).
 /// Used to gate restore-on-boot ([RB5]/[RB8]): a truncated/incomplete staged snapshot (missing
@@ -70,8 +96,13 @@ pub(crate) fn snapshot_is_complete(dir: &Path) -> bool {
 /// `/admin/*` gated by the admin token, and the engine byte-for-byte unchanged. Setting
 /// `RHYPEDB_RULES` WITHOUT a JWKS makes the engine refuse to start (fail-CLOSED): the correct
 /// posture if the host couldn't provision keys — a rules-on DB must never serve open.
+///
+/// Always carries the offline embedding env ([`embedding_env`]).
 fn db_manifest(admin_token: Option<&str>, meta_dir: &Path) -> ServerManifest {
-    let mut env = HashMap::new();
+    let mut env: HashMap<String, String> = embedding_env()
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
     if let Some(token) = admin_token {
         env.insert("RHYPEDB_ADMIN_TOKEN".to_string(), token.to_string());
     }
@@ -298,6 +329,24 @@ mod tests {
         assert!(m.env.contains_key("RHYPEDB_RULES"));
         assert!(!m.env.contains_key("RHYPEDB_AUTH_JWKS"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn db_manifest_carries_offline_embedding_env_only() {
+        let base = std::env::temp_dir().join(format!("jkdb-embed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let m = db_manifest(None, &base);
+        for (k, v) in [
+            ("ORT_DYLIB_PATH", "/opt/rhypedb/lib/libonnxruntime.so"),
+            ("FASTEMBED_CACHE_DIR", "/opt/rhypedb/models"),
+            ("HF_ENDPOINT", "http://127.0.0.1:0"),
+        ] {
+            assert_eq!(m.env.get(k).map(String::as_str), Some(v), "{k}");
+        }
+        // The app-facing connection vars are the APP's, never the engine's.
+        assert!(!m.env.keys().any(|k| k.starts_with("JKBASE_")));
         let _ = std::fs::remove_dir_all(&base);
     }
 }
