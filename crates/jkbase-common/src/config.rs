@@ -563,6 +563,14 @@ impl ServerConfig {
                 "[servers.{server_name}]: `language` is not valid with `builder = \"dockerfile\"` (the image carries its own runtime)"
             );
         }
+        for v in &self.volumes {
+            v.size_mib().with_context(|| {
+                format!(
+                    "[servers.{server_name}] volume {:?}: `size` is not a valid data-disk size (e.g. \"4GiB\")",
+                    v.name
+                )
+            })?;
+        }
         Ok(())
     }
 }
@@ -578,6 +586,21 @@ pub struct HealthCheckConfig {
 pub struct VolumeConfig {
     pub name: String,
     pub mount: String,
+    /// Data-disk room this volume needs, e.g. `"8GiB"`. Every volume lives on the app VM's one
+    /// data disk, so the host sizes that disk to the SUM of its volumes' sizes (plus a co-located
+    /// `[database].size`), floored at the platform default and clamped to the storage quota at
+    /// boot. Omitted → the volume shares the default disk. Grown on the next boot, never shrunk
+    /// (the guest grows its fs at mount).
+    #[serde(default)]
+    pub size: Option<String>,
+}
+
+impl VolumeConfig {
+    /// Resolve `size` to whole MiB (rounded up), or `None` when unset. Errors on a malformed
+    /// value (surfaced at preflight by [`ServerConfig::validate`]).
+    pub fn size_mib(&self) -> Result<Option<u64>> {
+        size_mib_of(self.size.as_deref())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -766,6 +789,22 @@ fn parse_size_bytes(s: &str) -> Result<u64> {
     Ok((num * mult).ceil() as u64)
 }
 
+/// A data-disk `size` (`[database].size`, a volume's `size`) in whole MiB, rounded up; `None` when
+/// unset or blank. The host sizes disks in MiB (`DATA_DISK_MIB`). A value that rounds to 0 fails.
+fn size_mib_of(size: Option<&str>) -> Result<Option<u64>> {
+    match size.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => {
+            const MIB: u64 = 1024 * 1024;
+            let mib = parse_size_bytes(s)?.div_ceil(MIB);
+            if mib == 0 {
+                anyhow::bail!("`size` {s:?} rounds to 0 MiB (too small)");
+            }
+            Ok(Some(mib))
+        }
+    }
+}
+
 impl DatabaseConfig {
     /// Resolve the `engine` field. Omitted/empty → RhypeDB (the only engine);
     /// errors on an unrecognised value so `engine = "rhypdb"` fails the deploy
@@ -819,17 +858,7 @@ impl DatabaseConfig {
     /// is sized in MiB host-side (`DATA_DISK_MIB`), so this is the unit the host wants.
     /// Errors on a malformed value (surfaced at preflight by [`Self::validate`]).
     pub fn size_mib(&self) -> Result<Option<u64>> {
-        match self.size.as_deref().map(str::trim) {
-            None | Some("") => Ok(None),
-            Some(s) => {
-                const MIB: u64 = 1024 * 1024;
-                let mib = parse_size_bytes(s)?.div_ceil(MIB);
-                if mib == 0 {
-                    anyhow::bail!("[database]: `size` {s:?} rounds to 0 MiB (too small)");
-                }
-                Ok(Some(mib))
-            }
-        }
+        size_mib_of(self.size.as_deref())
     }
 }
 
@@ -1157,7 +1186,14 @@ impl ServerConfig {
         let volumes: Vec<serde_json::Value> = self
             .volumes
             .iter()
-            .map(|v| serde_json::json!({ "name": v.name, "mount": v.mount }))
+            // `size_mib` is host-read (data-disk sizing, `data_disk_mib_for`); the agent ignores it.
+            .map(|v| {
+                serde_json::json!({
+                    "name": v.name,
+                    "mount": v.mount,
+                    "size_mib": v.size_mib().ok().flatten(),
+                })
+            })
             .collect();
         serde_json::json!({
             "port": self.port,
@@ -1441,12 +1477,52 @@ mod tests {
         assert_eq!(m["health_check"]["interval_secs"], 120); // 2m
         assert_eq!(m["health_check"]["timeout_secs"], 5);
         assert_eq!(m["volumes"][0]["mount"], "/data");
+        assert!(m["volumes"][0]["size_mib"].is_null()); // unsized → the default disk
 
         // Legacy dockerfile manifests still parse and resolve a source dir.
         let legacy: ProjectConfig =
             toml::from_str("[servers.api]\ndockerfile = \"./api/Dockerfile\"\nport = 3000\n")
                 .unwrap();
         assert_eq!(legacy.servers["api"].source_dir(), "./api");
+    }
+
+    /// A volume's `size` parses like `[database].size`, rides the host-built manifest as
+    /// `size_mib` (what the host sizes the data disk from), and a malformed one fails preflight.
+    #[test]
+    fn volume_size_resolves_to_mib_in_the_manifest_and_bad_sizes_fail_preflight() {
+        let cfg: ProjectConfig = toml::from_str(
+            r#"
+            [servers.app]
+            port = 3000
+            [[servers.app.volumes]]
+            name = "data"
+            mount = "/data"
+            size = "8GiB"
+            [[servers.app.volumes]]
+            name = "cache"
+            mount = "/cache"
+            "#,
+        )
+        .unwrap();
+        let app = &cfg.servers["app"];
+        app.validate("app").unwrap();
+        assert_eq!(app.volumes[0].size_mib().unwrap(), Some(8192));
+        assert_eq!(app.volumes[1].size_mib().unwrap(), None);
+        let m = app.manifest_value(vec![], HashMap::new(), "/srv");
+        assert_eq!(m["volumes"][0]["size_mib"], 8192);
+        assert!(m["volumes"][1]["size_mib"].is_null());
+
+        for bad in ["8 gigs", "-1GiB", "0", "0B"] {
+            let cfg: ProjectConfig = toml::from_str(&format!(
+                "[servers.app]\nport = 3000\n[[servers.app.volumes]]\nname = \"data\"\nmount = \"/data\"\nsize = {bad:?}\n"
+            ))
+            .unwrap();
+            let err = cfg.servers["app"].validate("app").unwrap_err();
+            assert!(
+                format!("{err:#}").contains("volume \"data\""),
+                "size {bad:?}: {err:#}"
+            );
+        }
     }
 
     #[test]
