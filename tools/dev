@@ -303,7 +303,8 @@ cmd_assets() {
     local fc_bin="$RELEASE_DIR/firecracker-v${FC_VERSION}-${FC_ARCH}"
     local need_fc=1 need_tools=1
     [ -x "$fc_bin" ] && need_fc=0
-    { command -v apko >/dev/null && [ -f "$ASSET_DIR/bun" ] && [ -f "$ASSET_DIR/trunk" ] && [ -f "$ASSET_DIR/rhypedb-server" ]; } && need_tools=0
+    { command -v apko >/dev/null && [ -f "$ASSET_DIR/bun" ] && [ -f "$ASSET_DIR/trunk" ] && [ -f "$ASSET_DIR/rhypedb-server" ] \
+        && python3 "$REPO_ROOT/tools/fetch-rhypedb-embed-assets.py" verify "$ASSET_DIR/rhypedb-embed" 2>/dev/null; } && need_tools=0
     if [ "$need_fc" = 0 ] && [ "$need_tools" = 0 ] && [ "$FORCE" != 1 ]; then
         verdict "Firecracker v$FC_VERSION + apko + bun present — SKIP"; RAN[assets]=SKIP; return 0
     fi
@@ -317,7 +318,9 @@ cmd_assets() {
         # TRUNK=1 also stages the trunk CLI (for the trunk static toolchain).
         # RHYPEDB=1 builds + stages the rhypedb-server binary (for the rhypedb base
         # runtime layer) from the sibling rhypedb checkout (RHYPEDB_SRC default
-        # ../rhypedb). The managed-DB offering needs it baked into baselayers.
+        # ../rhypedb) and fetches its hash-pinned embedding assets (ONNX Runtime + model,
+        # tools/rhypedb-embed-assets.json) into $ASSET_DIR/rhypedb-embed. The managed-DB
+        # offering needs both baked into baselayers.
         run_or_capture env APKO_VER="$APKO_VER" BUN_VER="$BUN_VER" BUN_SHA256="$BUN_SHA256" \
             TRUNK=1 TRUNK_VER="$TRUNK_VER" TRUNK_SHA256="$TRUNK_SHA256" RHYPEDB="${RHYPEDB:-1}" \
             "$REPO_ROOT/tools/install-image-tools.sh" || die "install-image-tools failed"
@@ -484,7 +487,14 @@ cmd_baselayers() {
     banner "baselayers"
     local bun_sha; bun_sha="$(sha_file "$ASSET_DIR/bun")"
     local rhypedb_sha; rhypedb_sha="$(sha_file "$ASSET_DIR/rhypedb-server")"
-    local desired; desired="$(sha_str "cfg:$(sha_file "$REPO_ROOT/images/apko/run-base.apko.yaml"):lk:$(sha_file "$REPO_ROOT/images/apko/run-base.apko.lock.json"):node:$(sha_file "$REPO_ROOT/images/apko/run-node.apko.yaml"):nodelk:$(sha_file "$REPO_ROOT/images/apko/run-node.apko.lock.json"):rust:$(sha_file "$REPO_ROOT/images/apko/run-rust.apko.yaml"):rustlk:$(sha_file "$REPO_ROOT/images/apko/run-rust.apko.lock.json"):bun:$bun_sha:bunver:$BUN_VER:rhypedb:$rhypedb_sha")"
+    # Every input of the bake: each apko config + lock (base and all runtimes), bun, the
+    # rhypedb engine binary, and its embedding-asset pins (the staged tree is verified
+    # against them, so the pins stand for its content).
+    local apko_inputs="" cfg
+    for cfg in base node rust python go rhypedb; do
+        apko_inputs+="$cfg:$(sha_file "$REPO_ROOT/images/apko/run-$cfg.apko.yaml"):$(sha_file "$REPO_ROOT/images/apko/run-$cfg.apko.lock.json"):"
+    done
+    local desired; desired="$(sha_str "${apko_inputs}bun:$bun_sha:bunver:$BUN_VER:rhypedb:$rhypedb_sha:embed:$(sha_file "$REPO_ROOT/tools/rhypedb-embed-assets.json")")"
     if [ -f "$BASELAYERS_DIR/platform.json" ] && fresh baselayers "$desired" && ! baselayers_orphans_present; then
         verdict "baselayers present + stamp matches + no orphans — SKIP"; RAN[baselayers]=SKIP; return 0
     fi

@@ -4,6 +4,9 @@
 #                  shared by every app/language (Bun's binary is NOT here).
 #   - bun runtime: just /opt/bun/bin/bun, shared across all apps on a given Bun
 #                  version (so a Bun bump never re-ships per deploy — dedup holds).
+#   - node/rust/python/go runtimes: each language's apko closure, delta'd against base.
+#   - rhypedb    : the managed-DB engine + ONNX Runtime + its embedding model, over the
+#                  run-rhypedb closure delta (see bake_rhypedb_layer).
 #
 # Each layer becomes a content-addressed erofs blob `sha256-<hex>.erofs` in the
 # host layer store, matching the in-VM app-layer exporter (mkfs.erofs -zlz4hc).
@@ -20,17 +23,22 @@
 # layered server starts. tools/deploy-server.sh rebuilds the rootfs every deploy, so the
 # standard path stays coupled; don't bake verity here without also refreshing the rootfs.
 #
-# Host tooling (NOT in the VM): apko + erofs-utils (mkfs.erofs) + fsverity-utils.
+# Host tooling (NOT in the VM): apko + erofs-utils (mkfs.erofs, fsck.erofs) + fsverity-utils +
+# rsync + python3.
 #   tools/install-image-tools.sh installs them.
 #
 # Usage: tools/build-base-layer.sh   (override via env: STORE, BASE_CONFIG, BUN_BIN, BUN_VER)
 #
 # ONLY=rhypedb tools/build-base-layer.sh — re-bake JUST the managed-DB engine layer from
-# $RHYPEDB_BIN and swap ONLY `runtimes.rhypedb` in the EXISTING platform.json. A rhypedb
-# upgrade must not re-run apko: a full bake drifts every base/runtime digest, and a store
-# carrying that drift re-plans every tenant onto new blobs. The old engine blob is left in
-# the store (deployed metadata images pin it by name until they redeploy; the host's boot
-# GC reaps it once nothing does). tools/ship-rhypedb-layer.sh ships the result to a host.
+# $RHYPEDB_BIN (+ $RHYPEDB_EMBED_DIR) and swap ONLY `runtimes.rhypedb` in the EXISTING
+# platform.json. A rhypedb upgrade must not re-bake the other layers: a full bake drifts every
+# base/runtime digest, and a store carrying that drift re-plans every tenant onto new blobs.
+# The engine layer is a delta over base, so this mode extracts the base blob platform.json
+# ALREADY names (hash-checked first) and deltas + closure-checks against that — the base the
+# engine will actually run on, not whatever the committed lock would stage today. The old
+# engine blob is left in the store (deployed metadata images pin it by name until they
+# redeploy; the host's boot GC reaps it once nothing does). tools/ship-rhypedb-layer.sh ships
+# the result to a host.
 set -euo pipefail
 ONLY="${ONLY:-}"
 case "$ONLY" in ""|rhypedb) ;; *) echo "ONLY must be empty or 'rhypedb' (got '$ONLY')" >&2; exit 1 ;; esac
@@ -41,32 +49,39 @@ NODE_CONFIG="${NODE_CONFIG:-$REPO_ROOT/images/apko/run-node.apko.yaml}"
 RUST_CONFIG="${RUST_CONFIG:-$REPO_ROOT/images/apko/run-rust.apko.yaml}"
 PYTHON_CONFIG="${PYTHON_CONFIG:-$REPO_ROOT/images/apko/run-python.apko.yaml}"
 GO_CONFIG="${GO_CONFIG:-$REPO_ROOT/images/apko/run-go.apko.yaml}"
+RHYPEDB_CONFIG="${RHYPEDB_CONFIG:-$REPO_ROOT/images/apko/run-rhypedb.apko.yaml}"
 STORE="${STORE:-$REPO_ROOT/.firecracker/baselayers}"
 BUN_BIN="${BUN_BIN:-$REPO_ROOT/.firecracker/assets/bun}"
 BUN_VER="${BUN_VER:-1.3.14}"
-# The managed-DB (RhypeDB) server binary: a musl-static, ONNX-off build of
-# rhypedb-server staged by tools/install-image-tools.sh (RHYPEDB=1). See
-# docs/managed-rhypedb-design.md.
+# The managed-DB (RhypeDB) server binary — a glibc-dynamic `onnx-dynamic` build of
+# rhypedb-server — and its embedding assets (ONNX Runtime + the pinned embedding model, see
+# tools/rhypedb-embed-assets.json), both staged by tools/install-image-tools.sh (RHYPEDB=1).
+# See docs/managed-rhypedb-design.md §2.8.
 RHYPEDB_BIN="${RHYPEDB_BIN:-$REPO_ROOT/.firecracker/assets/rhypedb-server}"
+RHYPEDB_EMBED_DIR="${RHYPEDB_EMBED_DIR:-$REPO_ROOT/.firecracker/assets/rhypedb-embed}"
 WORK="${WORK:-$REPO_ROOT/.firecracker/work/base-layer}"
 export PATH="$HOME/.local/bin:$PATH"
 
 command -v mkfs.erofs >/dev/null || { echo "mkfs.erofs not found — apt-get install erofs-utils" >&2; exit 1; }
 command -v veritysetup >/dev/null || { echo "veritysetup not found — apt-get install cryptsetup-bin (dm-verity hash tree)" >&2; exit 1; }
 [ -f "$RHYPEDB_BIN" ] || { echo "rhypedb-server binary missing at $RHYPEDB_BIN — run RHYPEDB=1 tools/install-image-tools.sh" >&2; exit 1; }
-if [ "$ONLY" = rhypedb ]; then
-    [ -f "$STORE/platform.json" ] || { echo "ONLY=rhypedb swaps one entry of an existing $STORE/platform.json — none found (run a full bake first)" >&2; exit 1; }
-else
+python3 "$REPO_ROOT/tools/fetch-rhypedb-embed-assets.py" verify "$RHYPEDB_EMBED_DIR" \
+    || { echo "rhypedb embedding assets missing/drifted at $RHYPEDB_EMBED_DIR — run RHYPEDB=1 tools/install-image-tools.sh" >&2; exit 1; }
 command -v apko >/dev/null || { echo "apko not found — run tools/install-image-tools.sh" >&2; exit 1; }
 command -v rsync >/dev/null || { echo "rsync not found — apt-get install rsync (runtime-layer delta)" >&2; exit 1; }
-[ -f "$BUN_BIN" ] || { echo "bun binary missing at $BUN_BIN — run tools/install-image-tools.sh" >&2; exit 1; }
+if [ "$ONLY" = rhypedb ]; then
+    [ -f "$STORE/platform.json" ] || { echo "ONLY=rhypedb swaps one entry of an existing $STORE/platform.json — none found (run a full bake first)" >&2; exit 1; }
+    command -v fsck.erofs >/dev/null || { echo "fsck.erofs not found — apt-get install erofs-utils (extracts the deployed base)" >&2; exit 1; }
+else
+    [ -f "$BUN_BIN" ] || { echo "bun binary missing at $BUN_BIN — run tools/install-image-tools.sh" >&2; exit 1; }
+fi
 
 # The delta + overlay scheme's load-bearing assumption: base and every per-language
 # runtime closure must link the SAME glibc/ld-linux/libgcc. Base's libs are what is
 # actually present at runtime (the runtimes' identical copies are delta'd out), so a
 # runtime lockfile that drifted to a newer ABI would link symbols base can't satisfy.
-# The four lockfiles are regenerated independently, so assert they agree before baking.
-python3 - "${BASE_CONFIG%.yaml}.lock.json" "${NODE_CONFIG%.yaml}.lock.json" "${RUST_CONFIG%.yaml}.lock.json" "${PYTHON_CONFIG%.yaml}.lock.json" "${GO_CONFIG%.yaml}.lock.json" <<'PY' || { echo "[lib-check] runtime lockfiles disagree with base on glibc/ld-linux/libgcc — regenerate all run-*.apko.lock.json together" >&2; exit 1; }
+# The lockfiles are regenerated independently, so assert they agree before baking.
+python3 - "${BASE_CONFIG%.yaml}.lock.json" "${NODE_CONFIG%.yaml}.lock.json" "${RUST_CONFIG%.yaml}.lock.json" "${PYTHON_CONFIG%.yaml}.lock.json" "${GO_CONFIG%.yaml}.lock.json" "${RHYPEDB_CONFIG%.yaml}.lock.json" <<'PY' || { echo "[lib-check] runtime lockfiles disagree with base on glibc/ld-linux/libgcc — regenerate all run-*.apko.lock.json together" >&2; exit 1; }
 import json, sys
 LIBS = ("glibc", "ld-linux", "libgcc")
 def vers(path):
@@ -78,7 +93,7 @@ base = vers(sys.argv[1])
 if not base:
     sys.exit(0)  # unlocked base build: nothing pinned to compare
 bad = False
-for name, path in (("node", sys.argv[2]), ("rust", sys.argv[3]), ("python", sys.argv[4]), ("go", sys.argv[5])):
+for name, path in zip(("node", "rust", "python", "go", "rhypedb"), sys.argv[2:]):
     rv = vers(path) or {}
     for lib, v in rv.items():
         if lib in base and base[lib] != v:
@@ -86,7 +101,6 @@ for name, path in (("node", sys.argv[2]), ("rust", sys.argv[3]), ("python", sys.
             bad = True
 sys.exit(1 if bad else 0)
 PY
-fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK" "$STORE"
@@ -158,34 +172,52 @@ pack_layer() {
     echo "[layer] $name -> $PACK_FILE ($PACK_SIZE bytes, fs-verity=$PACK_VERITY, dm-verity root=${PACK_ROOT_HASH:0:16}… data_size=$PACK_DATA_SIZE)"
 }
 
-# build_runtime_layer <apko_config> <layer_name> -> sets globals PACK_* via pack_layer.
-# Builds the apko rootfs for a per-language runtime, DELTAs it against the shared
-# base stage ($BASE_STAGE, set during the base build below) so only files NOT
-# byte-identical to base survive (glibc &c. come from the base layer at overlay
-# time, not re-shipped), and packs the delta as a content-addressed erofs blob.
-build_runtime_layer() {
-    local config="$1" name="$2"
+# stage_oci <apko_config> <name> <dest_dir> — apko-build the config (with its committed
+# lockfile when present: the rolling Wolfi repo would otherwise drift the digests run to run)
+# and apply its ordered layer tarballs into <dest_dir> (device nodes skipped — non-root).
+stage_oci() {
+    local config="$1" name="$2" dest="$3"
     echo "[$name] apko build $config"
     local lock="${config%.yaml}.lock.json"
     local lock_arg=()
     [ -f "$lock" ] && lock_arg=(--lockfile "$lock")
     local oci="$WORK/$name-oci.tar"
     apko build "$config" "jkbase-$name:latest" "$oci" --arch x86_64 "${lock_arg[@]}" >/dev/null
-    local full="$WORK/$name-full"
-    rm -rf "$full"; mkdir -p "$full"
+    rm -rf "$dest"; mkdir -p "$dest"
     local oci_layers
     oci_layers="$(tar xf "$oci" -O manifest.json |
         python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)[0]["Layers"]))')"
     for layer in $oci_layers; do
         tar xf "$oci" -O "$layer" |
-            tar xz -C "$full" --no-same-owner --exclude='dev/*' --exclude='./dev/*'
+            tar xz -C "$dest" --no-same-owner --exclude='dev/*' --exclude='./dev/*'
     done
+}
+
+# stage_base — the shared Wolfi base rootfs into $BASE_STAGE (apko run-base + the FHS
+# skeleton). Regenerate its lock with:
+#   apko lock "$BASE_CONFIG" --arch x86_64 --output "${BASE_CONFIG%.yaml}.lock.json"
+stage_base() {
+    BASE_STAGE="$WORK/base-stage"
+    stage_oci "$BASE_CONFIG" "base" "$BASE_STAGE"
+    # Mountpoints the layered runtime composes/pivots into (overlay needs the dirs to
+    # exist in some layer; the base is the right home for the FHS skeleton + /app + /opt).
+    mkdir -p "$BASE_STAGE"/{proc,sys,dev,tmp,run,var,etc,app,opt}
+}
+
+# stage_runtime_delta <apko_config> <layer_name> -> sets DELTA. Builds the apko rootfs for a
+# per-language runtime and DELTAs it against the shared base stage ($BASE_STAGE) so only
+# files NOT byte-identical to base survive (glibc &c. come from the base layer at overlay
+# time, not re-shipped).
+stage_runtime_delta() {
+    local config="$1" name="$2"
+    local full="$WORK/$name-full"
+    stage_oci "$config" "$name" "$full"
     # Delta against the shared base: rsync skips any file byte-identical to the one
     # under $BASE_STAGE, leaving only this runtime's additions (node + its libs; or
     # just libgcc_s.so.1 for rust). Keeps the base's glibc unduplicated.
-    local delta="$WORK/$name-delta"
-    rm -rf "$delta"; mkdir -p "$delta"
-    rsync -a --compare-dest="$BASE_STAGE/" "$full/" "$delta/"
+    DELTA="$WORK/$name-delta"
+    rm -rf "$DELTA"; mkdir -p "$DELTA"
+    rsync -a --compare-dest="$BASE_STAGE/" "$full/" "$DELTA/"
     # The delta is this language's ADDITIONS over base. Strip files that base owns or
     # that are build-only metadata, so the runtime layer never SHADOWS base with a
     # stale/regressed copy and never ships dead weight:
@@ -195,15 +227,20 @@ build_runtime_layer() {
     #     finds THIS layer's own libs, so a smaller per-runtime cache only regresses.
     #   - apk db / sbom / apko metadata: build provenance, useless at runtime.
     #   - C/C++ dev headers: build-time only (nodejs-minimal still bundles them).
-    rm -rf "$delta"/etc/passwd "$delta"/etc/group "$delta"/etc/shadow \
-           "$delta"/etc/ld.so.cache "$delta"/etc/apko.json "$delta"/etc/apk \
-           "$delta"/lib/apk "$delta"/usr/lib/apk "$delta"/var/lib/db/sbom \
-           "$delta"/usr/include 2>/dev/null || true
+    rm -rf "$DELTA"/etc/passwd "$DELTA"/etc/group "$DELTA"/etc/shadow \
+           "$DELTA"/etc/ld.so.cache "$DELTA"/etc/apko.json "$DELTA"/etc/apk \
+           "$DELTA"/lib/apk "$DELTA"/usr/lib/apk "$DELTA"/var/lib/db/sbom \
+           "$DELTA"/usr/include 2>/dev/null || true
     # Prune the empty directory skeleton rsync/strip leave behind (the overlay gets
     # dirs from the base layer); language files keep their parent dirs (non-empty).
-    find "$delta" -type d -empty -delete 2>/dev/null || true
-    mkdir -p "$delta" # find may have removed the now-empty root on a no-op delta
-    pack_layer "$delta" "$name"
+    find "$DELTA" -type d -empty -delete 2>/dev/null || true
+    mkdir -p "$DELTA" # find may have removed the now-empty root on a no-op delta
+}
+
+# build_runtime_layer <apko_config> <layer_name> -> sets globals PACK_* via pack_layer.
+build_runtime_layer() {
+    stage_runtime_delta "$1" "$2"
+    pack_layer "$DELTA" "$2"
 }
 
 # pin_stage_mtimes <stage_dir> — a layer staged with `install` (bun, rhypedb) carries the
@@ -215,16 +252,30 @@ pin_stage_mtimes() {
     find "$1" -exec touch -h -d @0 {} +
 }
 
-# --- rhypedb runtime layer (the managed-DB server binary) ---
-# A single musl-static rhypedb-server staged at /opt/rhypedb/bin/rhypedb-server, shared
-# across every project that declares [database]. Like the rust/go layers it carries no
-# libc closure (statically linked → runs on base alone); the layer exists to satisfy
-# compute_layer_plan's per-language runtime lookup (key "rhypedb"). The DB overlay is
-# rhypedb:base with no per-tenant app layer. See docs/managed-rhypedb-design.md.
+# --- rhypedb runtime layer (the managed-DB engine) ---
+# Shared across every project that declares [database]; the DB overlay is rhypedb:base with no
+# per-tenant app layer. Contents (paths the agent's DB env points at — keep in step with
+# crates/jkbase-agent/src/container_supervisor/managed_db.rs):
+#   /opt/rhypedb/bin/rhypedb-server     glibc-dynamic, `onnx-dynamic` (server-side @vectorize)
+#   /opt/rhypedb/lib/libonnxruntime.so  ORT_DYLIB_PATH — dlopened on first embed
+#   /opt/rhypedb/models/                FASTEMBED_CACHE_DIR — a pinned, offline hf-hub cache
+#   /usr/lib/{libstdc++,libssl,libcrypto}.so.*  the closure base lacks (run-rhypedb delta)
+# Every byte is under the layer's dm-verity root like any other shared layer, and the ELF
+# closure check proves the binary + ORT load on THIS base before anything is packed.
+# See docs/managed-rhypedb-design.md §2.8.
 bake_rhypedb_layer() {
-    echo "[rhypedb] staging /opt/rhypedb/bin/rhypedb-server"
-    local stage="$WORK/rhypedb-stage"
+    stage_runtime_delta "$RHYPEDB_CONFIG" "rhypedb"
+    local stage="$DELTA"
+    # libstdc++'s gdb pretty-printer script: debugger-only dead weight.
+    rm -f "$stage"/usr/lib/libstdc++.so.*-gdb.py
+    echo "[rhypedb] staging engine + ONNX Runtime + embedding models under /opt/rhypedb"
     install -Dm0755 "$RHYPEDB_BIN" "$stage/opt/rhypedb/bin/rhypedb-server"
+    install -Dm0644 "$RHYPEDB_EMBED_DIR/lib/libonnxruntime.so" "$stage/opt/rhypedb/lib/libonnxruntime.so"
+    cp -R "$RHYPEDB_EMBED_DIR/models" "$stage/opt/rhypedb/models"
+    find "$stage/opt/rhypedb/models" -type d -exec chmod 0755 {} + -o -type f -exec chmod 0644 {} +
+    python3 "$REPO_ROOT/tools/check-elf-closure.py" --root "$stage" --root "$BASE_STAGE" \
+        /opt/rhypedb/bin/rhypedb-server /opt/rhypedb/lib/libonnxruntime.so \
+        || { echo "[rhypedb] the engine or ONNX Runtime would not load on rhypedb:base — refusing to bake" >&2; exit 1; }
     pin_stage_mtimes "$stage"
     pack_layer "$stage" "rhypedb"
     RHYPEDB_DIGEST="$PACK_DIGEST"; RHYPEDB_FILE="$PACK_FILE"; RHYPEDB_SIZE="$PACK_SIZE"; RHYPEDB_VERITY="$PACK_VERITY"
@@ -242,7 +293,22 @@ rhypedb_entry_json() {
 JSON
 }
 
+# stage_deployed_base — ONLY=rhypedb: extract the base blob the existing platform.json names
+# into $BASE_STAGE (unprivileged `fsck.erofs --extract`; the trailing dm-verity tree is ignored
+# by erofs), after checking the blob still hashes to its recorded digest.
+stage_deployed_base() {
+    local base_file base_digest
+    read -r base_file base_digest < <(python3 -c 'import json,sys; b=json.load(open(sys.argv[1]))["base"]; print(b["file"], b["digest"])' "$STORE/platform.json")
+    [ "sha256:$(sha256sum "$STORE/$base_file" | cut -d' ' -f1)" = "$base_digest" ] \
+        || { echo "ONLY=rhypedb: $STORE/$base_file does not hash to platform.json's base digest $base_digest" >&2; exit 1; }
+    echo "[base] extracting the deployed base $base_digest"
+    BASE_STAGE="$WORK/base-stage"
+    rm -rf "$BASE_STAGE"
+    fsck.erofs --extract="$BASE_STAGE" --no-preserve "$STORE/$base_file" >/dev/null
+}
+
 if [ "$ONLY" = rhypedb ]; then
+    stage_deployed_base
     bake_rhypedb_layer
     rhypedb_entry_json > "$WORK/rhypedb-entry.json"
     python3 "$REPO_ROOT/tools/platform-json-swap.py" "$STORE/platform.json" rhypedb "$WORK/rhypedb-entry.json"
@@ -251,26 +317,7 @@ if [ "$ONLY" = rhypedb ]; then
 fi
 
 # --- base layer (apko run-base → Wolfi rootfs) ---
-echo "[base] apko build $BASE_CONFIG"
-# Reproducible package set via the committed lockfile when present (rolling Wolfi
-# repo otherwise drifts the base-layer digest run to run). Regenerate with:
-#   apko lock "$BASE_CONFIG" --arch x86_64 --output "${BASE_CONFIG%.yaml}.lock.json"
-BASE_LOCK="${BASE_CONFIG%.yaml}.lock.json"
-base_lock_arg=()
-[ -f "$BASE_LOCK" ] && base_lock_arg=(--lockfile "$BASE_LOCK")
-apko build "$BASE_CONFIG" jkbase-run-base:latest "$WORK/base-oci.tar" --arch x86_64 "${base_lock_arg[@]}" >/dev/null
-BASE_STAGE="$WORK/base-stage"
-mkdir -p "$BASE_STAGE"
-# docker-archive: apply the ordered layer tarballs (skip device nodes — non-root).
-base_layers="$(tar xf "$WORK/base-oci.tar" -O manifest.json |
-    python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)[0]["Layers"]))')"
-for layer in $base_layers; do
-    tar xf "$WORK/base-oci.tar" -O "$layer" |
-        tar xz -C "$BASE_STAGE" --no-same-owner --exclude='dev/*' --exclude='./dev/*'
-done
-# Mountpoints the layered runtime composes/pivots into (overlay needs the dirs to
-# exist in some layer; the base is the right home for the FHS skeleton + /app + /opt).
-mkdir -p "$BASE_STAGE"/{proc,sys,dev,tmp,run,var,etc,app,opt}
+stage_base
 pack_layer "$BASE_STAGE" "wolfi-base"
 BASE_DIGEST="$PACK_DIGEST"; BASE_FILE="$PACK_FILE"; BASE_SIZE="$PACK_SIZE"; BASE_VERITY="$PACK_VERITY"
 BASE_RH="$PACK_ROOT_HASH"; BASE_SALT="$PACK_SALT"; BASE_DS="$PACK_DATA_SIZE"

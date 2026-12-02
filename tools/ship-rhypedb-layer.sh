@@ -10,9 +10,12 @@
 #   1. locally re-verifies the blob `runtimes.rhypedb` names: sha256 == its content address
 #      AND the appended dm-verity tree verifies against the recorded root hash (the guest
 #      pins that root, so a mismatch would fail every DB VM closed at boot);
-#   2. copies blob + entry to the host and installs the blob root:root 0444 into
+#   2. refuses unless the host's platform.json names the SAME base layer as the local store:
+#      the engine layer is a delta over base (its libstdc++/libssl/libcrypto closure sits on
+#      base's glibc) and the bake proved it loads on the LOCAL base only;
+#   3. copies blob + entry to the host and installs the blob root:root 0444 into
 #      {data-dir}/baselayers, re-hashing it there;
-#   3. swaps ONLY `runtimes.rhypedb` in the host's platform.json (tools/platform-json-swap.py:
+#   4. swaps ONLY `runtimes.rhypedb` in the host's platform.json (tools/platform-json-swap.py:
 #      backup, blob-present + hash check, every other entry asserted unchanged, atomic).
 # Nothing restarts. Running projects keep the engine their metadata image pins (the old blob
 # stays; the boot GC keeps it while any app or `.db` image references it); each managed-DB
@@ -28,7 +31,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run)  DRY_RUN=1; shift ;;
         --data-dir) DATA_DIR="$2"; shift 2 ;;
-        -h|--help)  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  awk 'NR > 1 && !/^#/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*)         echo "unknown flag: $1" >&2; exit 1 ;;
         *)          TARGET="$1"; shift ;;
     esac
@@ -38,11 +41,12 @@ command -v veritysetup >/dev/null || { echo "veritysetup not found — apt-get i
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-read -r FILE HEX ROOT DSIZE < <(python3 - "$STORE/platform.json" "$WORK/rhypedb-entry.json" <<'PY'
+read -r FILE HEX ROOT DSIZE BASE_DIGEST < <(python3 - "$STORE/platform.json" "$WORK/rhypedb-entry.json" <<'PY'
 import json, sys
-e = json.load(open(sys.argv[1]))["runtimes"]["rhypedb"]
+p = json.load(open(sys.argv[1]))
+e = p["runtimes"]["rhypedb"]
 json.dump(e, open(sys.argv[2], "w"), indent=2)
-print(e["file"], e["digest"].removeprefix("sha256:"), e["verity"]["root_hash"], e["verity"]["data_size"])
+print(e["file"], e["digest"].removeprefix("sha256:"), e["verity"]["root_hash"], e["verity"]["data_size"], p["base"]["digest"])
 PY
 )
 BLOB="$STORE/$FILE"
@@ -62,11 +66,17 @@ else
     scp -q "$BLOB" "$WORK/rhypedb-entry.json" "$REPO_ROOT/tools/platform-json-swap.py" "$TARGET:$REMOTE_TMP/"
 fi
 
-ssh "$TARGET" "bash -s" -- "$REMOTE_TMP" "$DATA_DIR" "$FILE" "$HEX" "$DRY_RUN" <<'REMOTE'
+ssh "$TARGET" "bash -s" -- "$REMOTE_TMP" "$DATA_DIR" "$FILE" "$HEX" "$DRY_RUN" "$BASE_DIGEST" <<'REMOTE'
 set -euo pipefail
-TMP="$1" DATA_DIR="$2" FILE="$3" HEX="$4" DRY_RUN="$5"
+TMP="$1" DATA_DIR="$2" FILE="$3" HEX="$4" DRY_RUN="$5" BASE_DIGEST="$6"
 STORE="$DATA_DIR/baselayers"
 sudo test -f "$STORE/platform.json" || { echo "[ship] no $STORE/platform.json on this host" >&2; exit 1; }
+HOST_BASE="$(sudo python3 -c "import json; print(json.load(open('$STORE/platform.json'))['base']['digest'])")"
+[ "$HOST_BASE" = "$BASE_DIGEST" ] || {
+    echo "[ship] host base $HOST_BASE != the base this engine layer was baked against ($BASE_DIGEST)." >&2
+    echo "[ship]   Bake against the host's store (copy its platform.json + base blob locally), or ship a full baselayers set." >&2
+    exit 1
+}
 CUR="$(sudo python3 -c "import json; print(json.load(open('$STORE/platform.json'))['runtimes'].get('rhypedb', {}).get('digest', '(absent)'))")"
 echo "[ship] host runtimes.rhypedb: $CUR → sha256:$HEX"
 
@@ -85,7 +95,9 @@ else
 fi
 
 # Which projects run a managed DB (they move to the new engine on their next deploy), and a
-# heads-up for schemas with vector fields: an ONNX-free engine can't embed @vectorize text.
+# heads-up for schemas with vector fields: the engine embeds @vectorize text server-side ONLY
+# with the model(s) baked into the layer (tools/rhypedb-embed-assets.json: all-MiniLM-L6-v2);
+# a schema naming any other model fails its embeds (no downloads from inside a VM).
 echo "[ship] managed-DB projects (id · tier · vector fields):"
 found=0
 for db in $(sudo sh -c "ls -1 '$DATA_DIR'/hosting/*/live/_database.json 2>/dev/null" || true); do
