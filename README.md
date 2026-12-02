@@ -183,11 +183,16 @@ source = "./server"           # build subdir (default ".")
 port = 8080                   # REQUIRED — authoritative for routing (no default; omitting it fails the deploy)
 # command = ["/opt/bun/bin/bun", "run", "start"]   # optional: override the launch argv (argv[0] absolute)
 health_check = { path = "/health", interval = "10s", timeout = "5s" }
-volumes = [{ name = "data", mount = "/app/data" }]
+volumes = [{ name = "data", mount = "/app/data" }]   # add size = "8GiB" for more than the 1 GiB default
 
 [routes]
 "/api/*" = { service = "server", name = "api" }
 ```
+
+Every volume lives on the project's one persistent data disk, 1 GiB by default. Give a volume a
+`size` (`{ name = "data", mount = "/app/data", size = "8GiB" }`, the units `[database].size`
+takes) and the disk is sized to the sum of its volumes' sizes, plus a co-located database's
+`size`, clamped to the storage quota. It grows on the next boot and never shrinks.
 
 Then send it some traffic with a `[routes]` entry (see [Routing](#routing--custom-domains)). A
 server named `api` is reached by whatever paths/hosts you route to it.
@@ -828,7 +833,7 @@ context      = "."               # monorepo: mount a wider tree; source must be 
 port         = 8080              # REQUIRED — authoritative for routing (no default)
 # command    = ["/opt/bun/bin/bun", "run", "start"]   # optional argv override; argv[0] absolute
 health_check = { path = "/health", interval = "10s", timeout = "5s" }
-volumes      = [{ name = "data", mount = "/app/data" }]
+volumes      = [{ name = "data", mount = "/app/data" }]   # size = "8GiB" grows the data disk (default 1 GiB)
 
 # --- A Dockerfile server (escape hatch) -----------------------------------
 [servers.legacy]

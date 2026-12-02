@@ -6191,52 +6191,65 @@ mod l4_port_decl_tests {
 }
 
 /// Desired size (MiB) of data disk `disk_id` (a rendered vm id: `{id}` for the app VM, `{id}.db`
-/// for a dedicated DB VM): the managed-DB `[database].size` (parsed host-side at deploy into the
-/// BASE project's `_database.json` `size_mib`) when present, else the platform default
-/// [`DATA_DISK_MIB`]. Read at deploy AND every wake so a re-sized DB grows on the next boot
-/// (`ensure` never shrinks). Floored at the default — a disk is never smaller than the platform
-/// minimum, so a too-small `size` is harmless. A non-DB project gets the default unchanged.
+/// for a dedicated DB VM): the SUM of what lives on it — the volumes' `size`s on the app disk
+/// ([`volumes_size_mib`], from the host-built `_servers/*.json`) plus the managed-DB
+/// `[database].size` (parsed host-side at deploy into the BASE project's `_database.json`
+/// `size_mib`) on the disk that holds the DB — else the platform default [`DATA_DISK_MIB`]. Read at
+/// deploy AND every wake so a raised `size` grows the disk on the next boot (`ensure` never
+/// shrinks). Floored at the default — a disk is never smaller than the platform minimum, so a
+/// too-small `size` is harmless, and an unsized volume shares that floor. A project that sizes
+/// nothing gets the default unchanged.
 ///
 /// Capped PROJECT-WIDE at the storage quota (`cap_bytes`): `size` is tenant input and a disk is
 /// real host capacity the guest can fill between checks, while the quota is otherwise only checked
-/// at deploy / object-write time. The DB-holding disk gets the quota MINUS everything else the
-/// project reserves ([`jkbase_common::storage::project_reserved_bytes`]: its other disks at their
-/// full size — what their guests can fill, not what they've filled — plus content, the live
-/// deployment, build caches and the object store), so the next quota check still fits and a
-/// dedicated project can't spend its budget once per disk. An app disk a dedicated project will
-/// create for its volumes but hasn't yet is reserved at its fixed default, so boot order can't
-/// decide the total. A larger `size` is clamped, not refused, so the project still boots.
-/// Residuals: the per-disk floor wins over the budget, and a dedicated project that adds volumes
-/// AFTER its DB disk took the budget gets a default app disk on top (each ≤ one [`DATA_DISK_MIB`]);
-/// a disk grown before its quota was lowered keeps its size (`ensure` never shrinks). The deploy
-/// cap then refuses any deploy that grows such a project further.
+/// at deploy / object-write time. A growing disk gets the quota MINUS everything else the project
+/// reserves ([`jkbase_common::storage::project_reserved_bytes`]: its other disks at their full size
+/// — what their guests can fill, not what they've filled — plus content, the live deployment,
+/// build caches and the object store), so the next quota check still fits and a dedicated project
+/// can't spend its budget once per disk. An app disk a dedicated project will create for its
+/// volumes but hasn't yet is reserved at its wanted size, so boot order can't decide the total. A
+/// larger `size` is clamped, not refused, so the project still boots. Residuals: the per-disk
+/// floor wins over the budget, and a dedicated project that adds volumes AFTER its DB disk took
+/// the budget gets a default app disk on top (≤ one [`DATA_DISK_MIB`]); a disk grown before its
+/// quota was lowered keeps its size (`ensure` never shrinks). The deploy cap then refuses any
+/// deploy that grows such a project further.
 ///
 /// The budget walk (object store included) runs only when the disk would actually GROW — never
 /// on the steady-state wake, whose latency it would otherwise tax. Blocking fs: callers go through
 /// [`data_disk_mib`].
 ///
 /// `holds_db`: whether this disk holds the managed DB (the DB VM's, or a co-located app VM's).
-/// A dedicated project's app-VM disk only carries its own volumes, so it stays at the default.
+/// A dedicated DB VM's disk carries no volumes; a dedicated project's app-VM disk no DB.
 fn data_disk_mib_for(data_dir: &Path, disk_id: &str, holds_db: bool, cap_bytes: u64) -> u64 {
-    if !holds_db {
-        return DATA_DISK_MIB;
-    }
     const MIB: u64 = 1024 * 1024;
     let (base, role) = vm_identity::split_vm_id(disk_id);
-    let path = data_dir
-        .join("hosting")
-        .join(base)
-        .join("live")
-        .join("_database.json");
-    let configured = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-        .and_then(|v| v.get("size_mib").and_then(serde_json::Value::as_u64));
-    let wanted = configured.unwrap_or(0).max(DATA_DISK_MIB);
+    let is_db_disk = role == vm_identity::VmRole::Db;
+    let db_mib = if holds_db {
+        let path = data_dir
+            .join("hosting")
+            .join(base)
+            .join("live")
+            .join("_database.json");
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+            .and_then(|v| v.get("size_mib").and_then(serde_json::Value::as_u64))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let volumes_mib = if is_db_disk {
+        0
+    } else {
+        volumes_size_mib(data_dir, base)
+    };
+    let wanted = db_mib.saturating_add(volumes_mib).max(DATA_DISK_MIB);
+    if wanted == DATA_DISK_MIB {
+        return DATA_DISK_MIB; // nothing sized: the floor, no disk or budget walk
+    }
     // This disk's slot among `data_disk_images` (the app slot — `{base}.img` or legacy `.ext4` —
     // or `{base}.db.img`), and its current logical size.
     let db_img = data_dir.join("data-disks").join(format!("{base}.db.img"));
-    let is_db_disk = role == vm_identity::VmRole::Db;
     let disks = jkbase_common::storage::data_disk_images(data_dir, base);
     let own_bytes = disks
         .iter()
@@ -6250,10 +6263,54 @@ fn data_disk_mib_for(data_dir: &Path, disk_id: &str, holds_db: bool, cap_bytes: 
         jkbase_common::storage::project_reserved_bytes(data_dir, base).saturating_sub(own_bytes);
     let app_disk_exists = disks.iter().any(|p| *p != db_img);
     if is_db_disk && !app_disk_exists && check_project_has_volumes(data_dir, base) {
-        other_bytes = other_bytes.saturating_add(DATA_DISK_MIB * MIB);
+        let app_mib = volumes_size_mib(data_dir, base).max(DATA_DISK_MIB);
+        other_bytes = other_bytes.saturating_add(app_mib.saturating_mul(MIB));
     }
     let budget_mib = cap_bytes.saturating_sub(other_bytes) / MIB;
     wanted.min(budget_mib).max(DATA_DISK_MIB)
+}
+
+/// The data-disk room the live deployment's volumes ask for: each volume's `size_mib` from the
+/// host-built `_servers/*.json` manifests, summed over DISTINCT volume names (servers naming the
+/// same volume share one `/mnt/data/volumes/<name>` dir, so it counts once, at its largest
+/// `size`). Unsized volumes add nothing (they share the default floor). Blocking fs.
+fn volumes_size_mib(data_dir: &Path, project_id: &str) -> u64 {
+    let servers_dir = data_dir
+        .join("hosting")
+        .join(project_id)
+        .join("live")
+        .join("_servers");
+    let mut by_name: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&servers_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Some(manifest) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        else {
+            continue;
+        };
+        let volumes = manifest
+            .get("volumes")
+            .and_then(serde_json::Value::as_array);
+        for v in volumes.into_iter().flatten() {
+            let (Some(name), Some(mib)) = (
+                v.get("name").and_then(serde_json::Value::as_str),
+                v.get("size_mib").and_then(serde_json::Value::as_u64),
+            ) else {
+                continue;
+            };
+            let slot = by_name.entry(name.to_string()).or_insert(0);
+            *slot = (*slot).max(mib);
+        }
+    }
+    by_name.values().fold(0u64, |acc, m| acc.saturating_add(*m))
 }
 
 /// [`data_disk_mib_for`] off the async runtime (its budget walk can cover a large object store).
@@ -7834,6 +7891,70 @@ mod tests {
         // A dedicated project's app-VM disk doesn't hold the DB → default, whatever `size` says.
         set(8192);
         assert_eq!(data_disk_mib_for(&root, "p", false, 16 * gib), DATA_DISK_MIB);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A server volume's `size` sizes the app disk: summed over distinct volume names (plus a
+    /// co-located DB's `size`), floored at the default, clamped to the quota; a dedicated DB VM's
+    /// disk carries no volumes, and reserves the not-yet-created app disk at its wanted size.
+    #[test]
+    fn data_disk_size_follows_volume_sizes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("jkbase-volsize-{nanos}"));
+        let live = root.join("hosting").join("p").join("live");
+        let servers = live.join("_servers");
+        std::fs::create_dir_all(&servers).unwrap();
+        let gib = 1024 * 1024 * 1024u64;
+        let server = |name: &str, json: &str| std::fs::write(servers.join(name), json).unwrap();
+
+        // Unsized volumes → the default, as before.
+        server(
+            "api.json",
+            r#"{"volumes": [{"name": "data", "mount": "/data", "size_mib": null}]}"#,
+        );
+        assert_eq!(
+            data_disk_mib_for(&root, "p", false, 16 * gib),
+            DATA_DISK_MIB
+        );
+        // A sized volume grows the app disk, DB or not.
+        server(
+            "api.json",
+            r#"{"volumes": [{"name": "data", "mount": "/data", "size_mib": 8192}]}"#,
+        );
+        assert_eq!(data_disk_mib_for(&root, "p", false, 16 * gib), 8192);
+        assert_eq!(data_disk_mib_for(&root, "p", true, 16 * gib), 8192);
+        // Distinct volumes add up; a volume another server also names counts once, at its largest.
+        server(
+            "worker.json",
+            r#"{"volumes": [{"name": "data", "mount": "/d", "size_mib": 4096}, {"name": "cache", "mount": "/c", "size_mib": 2048}]}"#,
+        );
+        assert_eq!(data_disk_mib_for(&root, "p", false, 16 * gib), 8192 + 2048);
+        // A co-located DB's `size` shares the same disk: on top.
+        std::fs::write(live.join("_database.json"), r#"{"size_mib": 3072}"#).unwrap();
+        assert_eq!(
+            data_disk_mib_for(&root, "p", true, 16 * gib),
+            8192 + 2048 + 3072
+        );
+        // A dedicated project's app disk doesn't hold the DB: volumes only.
+        assert_eq!(data_disk_mib_for(&root, "p", false, 16 * gib), 8192 + 2048);
+        // Past the quota → clamped, never refused.
+        assert_eq!(
+            data_disk_mib_for(&root, "p", false, 4 * gib),
+            4 * 1024 - LIVE_MIB
+        );
+        // A dedicated DB VM's disk: the DB alone, with the app disk it hasn't made yet reserved at
+        // the volumes' wanted size, not the bare default.
+        std::fs::write(live.join("_database.json"), r#"{"size_mib": 1048576}"#).unwrap();
+        assert_eq!(
+            data_disk_mib_for(&root, "p.db", true, 16 * gib),
+            16 * 1024 - (8192 + 2048) - LIVE_MIB
+        );
+        // An unparseable manifest is skipped, not fatal.
+        server("broken.json", "{not json");
+        assert_eq!(data_disk_mib_for(&root, "p", false, 16 * gib), 8192 + 2048);
         let _ = std::fs::remove_dir_all(&root);
     }
 
