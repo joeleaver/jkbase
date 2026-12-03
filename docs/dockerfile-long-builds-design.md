@@ -1,6 +1,6 @@
 # Dockerfile long builds + layer cache — Design
 
-> Status: **design, awaiting decisions D1–D8 (§10).** Card `cmx846r7f001rkaf0nk567exg` (Overboard
+> Status: **design, awaiting decisions D1–D9 (§10).** Card `cmx846r7f001rkaf0nk567exg` (Overboard
 > "jkbase"). Nothing here is built. Threat model: `docs/build-subsystem-design.md` §9 — every
 > tenant is hostile, the host never parses a guest filesystem, network-up time is bounded.
 
@@ -23,7 +23,8 @@ it. Concretely:
    (PR #117). The network window stays a single host-wide constant.
 3. **A persistent per-(project, target) buildah layer cache**, captured **at the seal** like the
    Rust cache (P2-7, PR #97): raw sparse image, host never mounts it, billed against storage quota,
-   aged out. Pulled base images and online-stage layers survive between deploys, so the online
+   aged out by lineage, tied to the project's generation, and admitted against a host-wide
+   build-disk budget so no tenant can fill the host disk. Pulled base images and online-stage layers survive between deploys, so the online
    phase of a rebuild is usually seconds.
 4. **Checkpoint at the window** (single-phase builds): just before the deadline the guest stops
    buildah cleanly so the finished steps are captured, and the build fails with "redeploy to
@@ -69,7 +70,8 @@ The invariants this design must keep (numbering local to this doc):
 - **N4 — the host never parses a guest filesystem (P0-3).** Caches and artifacts cross the
   boundary as raw bytes; the host copies, hashes and moves images, never mounts them.
 - **N5 — per-project isolation.** No build state crosses projects; a recreated slug inherits
-  nothing (`buildcache/{id}` purge + boot reap already do this).
+  nothing. The `buildcache/{id}` purge + boot reap do this at rest, but not against a build still
+  running when its project is deleted (§6.2 fixes that, for every build cache).
 - **N6 — shared host capacity is admitted, not assumed.** RAM through `BuildMemBudget` (fair per
   tenant); wall-clock billed as build minutes against a monthly quota.
 
@@ -194,7 +196,8 @@ the per-project timeout/vCPU (§5), and failure messages that name the phase.
 | Phase-1 image ID ≠ phase-2 reuse ID | Fails at step 6, names the first rebuilt step. |
 | A later stage needs the network (`RUN curl`, `ADD https://…`, an unpulled image) | Offline failure naming the step; docs say "move it into the fetch stage". |
 | Phase 2 exceeds the total timeout | VM killed, `TimedOut` (as today), message gives the project's timeout. |
-| Guest never signals fetch-complete | Deadline seal; nothing captured (§6); as today. |
+| Guest never signals fetch-complete | Deadline seal; captured only if `CACHE-SYNCED` was printed earlier (`build_vm.rs` ~673), which is harmless: everything in the image was written online. Otherwise nothing persists. As today. |
+| Remote `ADD <url>` / `ADD <git>` in the fetch stage | If buildah re-fetches remote sources to compute the cache key (S1), the reuse guard can never pass offline. The guest then rejects remote `ADD` in the fetch stage before building: "use `RUN curl …` in the fetch stage instead". |
 
 ### 4.5 joeleaver, restructured (illustrative)
 
@@ -245,6 +248,14 @@ Knock-on changes:
 - **Fairness of long builds.** A 60-min build holds its RAM reservation and one of the job's
   `max_concurrent` slots for 60 min. The per-tenant fair admission already keeps one tenant's
   backlog from starving others; no change.
+- **Build-network slots.** The `NetLease` (one of 64 slots, plus a dockerfile lease's `:3129`
+  grant) is released only when the VM exits (`build_orchestrator.rs` ~1741). A build sealed for
+  50 min would hold a slot it can't use. Release the lease right after a successful seal; the TAP
+  is already gone, and the grant revoke is idempotent.
+- **CLI deadline.** `jkbase deploy` stops polling after a fixed 720 s
+  (`jkbase-cli/src/commands/deploy.rs` ~131) and reports failure while the build runs on. The
+  build-status response carries the build's deadline, and the CLI polls until it plus a margin.
+  (Coordinate with the build-log card, which owns that response.)
 
 Tenant-settable timeouts (within build-minute quota) were considered and rejected: the cost a
 long build imposes is on shared admission capacity, not only on the tenant's minutes.
@@ -260,8 +271,15 @@ One image per **(project, target)**, Dockerfile builds only:
 ```
 
 - Created by the host with `build_empty_ext4` (as the language caches are): logical size
-  `DOCKERFILE_CACHE_BYTES` = 24 GiB, sparse. The guest mounts it at `/cache` and points buildah's
-  `--root` at `/cache/containers/storage` (runroot stays on scratch; it's runtime state).
+  `DOCKERFILE_CACHE_BYTES` = 16 GiB, sparse. That size must feed **both** `build_empty_ext4` and
+  the VM's `fsize_limit_bytes` (today computed from `deps.cache_size_bytes`, 4 GiB,
+  `build_orchestrator.rs` ~1694): a cache larger than the `RLIMIT_FSIZE` SIGXFSZ-kills Firecracker.
+- The guest mounts it at `/cache` and points buildah's `--root` at `/cache/containers/storage`
+  (runroot stays on scratch; it's runtime state) — **only if `/dev/vde` really mounted** (the same
+  `/proc/self/mounts` check as `sync_cache_drive`). Otherwise storage goes on scratch, as today:
+  the tmpfs fallback for `/cache` would put multi-GiB container storage in guest RAM.
+- Beside it, a host-written, host-read `df-{target}.meta` (JSON): project generation, lineage
+  start (`cold_since`), toolchain digest, and the extent hash of the promoted image (§6.3).
 - Per target, not per project: two Dockerfile targets in one project neither serialize on the
   cache lock nor evict each other. The cost (a shared base image stored twice) is acceptable.
 - **Persisted only as captured at the seal**: `persist_cache_from_seal = true`, the existing
@@ -287,7 +305,20 @@ v1; D7.
   deletes the file. It never mounts or reads it as a filesystem. Unchanged code paths from the
   Rust cache: promotion only of a regular file (no symlinks), stale captures swept.
 - Per project: lives under `buildcache/{id}/`, so project delete purges it and the boot reap
-  covers a crash-interrupted delete (main.rs ~2944, ~3061). A recreated slug starts cold.
+  covers a crash-interrupted delete (main.rs ~2944, ~3061).
+- **Slug reuse while a build is in flight.** Delete doesn't stop build VMs today (the pkill
+  pattern matches runtime VMs, not `b{build_id}-…`), and cache locks are keyed by slug. So tenant
+  A's long build of `foo` can outlive `foo`'s deletion and promote its capture into
+  `buildcache/foo/` after tenant B has re-registered `foo`; B then builds on A's layers. This
+  race exists today for the Rust caches; a 3600 s Dockerfile build widens it. Two fixes, both
+  part of this work and applied to **every** build cache, not only Dockerfile:
+  1. **Project generation.** The control store gives each project a random generation on
+     creation. The orchestrator records it in `.meta` at promotion and checks it at attach; the
+     promotion itself (moved from `build_vm` teardown into the orchestrator, which already decides
+     quota) re-reads the project and drops the capture if the generation changed or the project
+     is gone. A missing or mismatched `.meta` → delete the image, build cold.
+  2. **Delete cancels builds.** Project delete cancels the project's in-flight build jobs and
+     waits for their VMs to exit before purging, so nothing writes into the purged tree.
 - Never shared across tenants. Cross-tenant base-image dedup would need a host-side pull-through
   registry (verifying layer digests) — a separate design; the public-any proxy must stay
   non-MITM (I-4), so it can't be bolted onto the egress path.
@@ -298,8 +329,8 @@ v1; D7.
 |---|---|
 | Tenant poisons its own cache. | Out of model: it only affects that tenant's own builds, which run its own code anyway. |
 | Third-party code **offline** plants state that runs **online** next build (N3). | Two-phase: capture at the seal drops every offline write. Single-phase: nothing runs offline before the seal. `compile()` (offline in both) is discarded too. |
-| Third-party code **online** tampers with an earlier cached layer in place (overlay dirs are root-writable; `chroot` isolation isn't a boundary), so a one-off compromise outlives the bad dependency version. | Same posture as today's live-persisted node/bun caches, bounded: **max age** — the host deletes an image created more than 7 days ago (matches `MAX_ENTRY_AGE`), so every project gets a cold rebuild at least weekly; a **tenant reset** (`jkbase deploy --no-cache`, D8) drops the image before the build; **toolchain change** (the `dockerfile.ext4` digest differs from the one recorded with the image) drops it, since buildah's storage format is tied to its version. Guest-side re-verification of layer digests is possible but costly and only defends a tenant against code it chose to run; not in v1. |
-| Host-side corruption or tampering at rest (bit rot, a botched restore). | At promotion the host records `sha256` + size of the captured image in `df-{target}.meta` (host-written, host-read JSON); before attach it re-hashes and drops the image on mismatch. A few seconds per GiB of allocated data. |
+| Third-party code **online** tampers with an earlier cached layer in place (overlay dirs are root-writable; `chroot` isolation isn't a boundary), so a one-off compromise outlives the bad dependency version. | Same posture as today's live-persisted node/bun caches, bounded: **max age** — `.meta` carries `cold_since`, set only when an image is created empty and copied forward unchanged on every promotion (a file's mtime resets on each promote, so it can't be used); the host deletes the image once `cold_since` is over 7 days old (matches `MAX_ENTRY_AGE`), so a project that deploys daily still gets a cold rebuild at least weekly; a **tenant reset** (`jkbase deploy --no-cache`, D8) drops the image before the build; **toolchain change** (the `dockerfile.ext4` digest differs from the one recorded with the image) drops it, since buildah's storage format is tied to its version. Guest-side re-verification of layer digests is possible but costly and only defends a tenant against code it chose to run; not in v1. |
+| Host-side corruption or tampering at rest (bit rot, a botched restore). | At promotion the host records an **extent hash** of the capture in `.meta`: sha256 over the allocated extents (`SEEK_DATA`/`SEEK_HOLE`) and their offsets, so holes cost nothing. Before attach it re-hashes and drops the image on mismatch. Raw bytes only (N4). Seconds per GiB of allocated data; a modest defence, kept because it is cheap. |
 | A corrupt image (torn write, ENOSPC mid-capture). | The guest's mount fails → tmpfs fallback → no `CACHE-SYNCED` → nothing captured → the live image goes with the jail (`CacheDisposition::Drop`). Self-heals to cold. buildah storage that mounts but is inconsistent: the guest runs `buildah` with `--root` and on a storage error wipes `/cache/containers` and builds cold, which is then captured. |
 
 ### 6.4 Size, quota, eviction
@@ -308,13 +339,30 @@ v1; D7.
   `buildcache/{id}/` by allocated blocks. Phase-2 writes allocate blocks only in the live image,
   which is discarded; the captured copy carries phase-1 blocks only.
 - **Quota at persist time:** if promoting the capture would push the project over
-  `storage_bytes_max`, don't promote; the build record says "layer cache not kept: storage quota".
-  The build itself still succeeds.
+  `storage_bytes_max`, the orchestrator doesn't promote; the build record says "layer cache not
+  kept: storage quota". The build itself still succeeds. This bounds what a project *keeps*, not
+  what a running build can write — see host disk admission below.
+- **Host disk admission (the disk-fill bound).** A build VM's RW drives are guest-fillable to
+  their logical size, and the seal capture writes up to another cache's worth: for a Dockerfile
+  build ~16 + 6 + 16 GiB live plus 16 GiB of capture. Build-cache images are a known gap in the
+  storage quota (`storage.rs` module docs: counted by allocated blocks in both views), and quota is
+  checked only at intake, so one tenant with several projects could fill the host disk and
+  ENOSPC every tenant's data disks. Two host checks close it:
+  1. **Admission:** a host-wide build-disk budget, the disk twin of `BuildMemBudget` (same fair
+     per-tenant admission). Each build VM reserves the logical size of its scratch + output +
+     cache drives + one cache-capture allowance before boot, and releases it at teardown. The
+     budget is the data-dir filesystem's free space minus a fixed reserve for runtime data,
+     sampled at startup and re-checked at each admission. This also bounds today's language builds.
+  2. **Capture:** before the seal-time copy, skip the capture (nothing persists) if the live
+     image's allocated size exceeds the VM's capture allowance or free space minus the reserve.
+  Counting Dockerfile caches at logical size in the quota's Reserved view was considered: it
+  would charge every Dockerfile project 16 GiB per target up front, more than most quotas.
+  Admission bounds the host; the quota bounds what is kept. D9.
 - **Guest GC (before phase 1):** keep images and layers referenced by the last two builds' tags,
   `buildah rmi --prune` the rest. Above 75 % of the filesystem, wipe and start cold.
-- **Host eviction:** (a) max age 7 days (above); (b) not attached for 30 days → delete (a sweep
-  in the existing reap path); (c) allocated size above 75 % of logical → delete at the next
-  build. (c) exists because Firecracker's virtio-block doesn't pass guest discards through to
+- **Host eviction:** (a) lineage max age 7 days (above), checked at attach and by a daily sweep in
+  the existing reap path, so an idle project's cache is deleted too; (b) allocated size above
+  75 % of logical → delete at the next build. (b) exists because Firecracker's virtio-block doesn't pass guest discards through to
   the backing file (verify for v1.15.1, S4), so blocks the guest frees stay allocated on the host
   and billed; rotating is the honest way to give them back.
 - **Capture cost:** the VM is paused while the allocated blocks are copied, under
@@ -371,7 +419,7 @@ layers, the message says so ("step N alone exceeds the window").
 
 | # | Question | Pass condition | If it fails |
 |---|---|---|---|
-| S1 | Does a `--layers` cache hit survive dropping the proxy env between invocations? | Step 6 ID equals step 4 ID with and without proxy env. | Keep identical (dead) proxy env in phase 2. |
+| S1 | Does a `--layers` cache hit survive dropping the proxy env between invocations? Does a fetch stage with remote `ADD` hit offline? | Step 6 ID equals step 4 ID with and without proxy env, and with an `ADD <url>` step. | Keep identical (dead) proxy env in phase 2; reject remote `ADD` in the fetch stage (§4.4). |
 | S2 | Does `buildah build --layers` look up cached layers in an `additionalimagestores` RO store? | Phase 2 hits layers from a second store. | D7's compile cache needs another design; v1 unaffected. |
 | S3 | Is storage usable after `SIGTERM`/`SIGKILL` of buildah mid-`RUN`? | Next `buildah build --layers` reuses steps 1..N−1. | Checkpoint keeps only fully-completed builds' layers; §7 shrinks to "cache what completed". |
 | S4 | Does FC v1.15.1 virtio-block pass `discard`? Capture time for a 6 GiB store on prod disk? | Measured. | Eviction (c) stays; adjust timeout if needed. |
@@ -385,30 +433,35 @@ layers, the message says so ("step N alone exceeds the window").
 | **D2** | Per-project **total build timeout**, admin-only, 900..=3600 s; memory-budget wait bound moves to `2 × 3600 s`. | **Yes.** Offline time costs only admitted, billed resources. |
 | **D3** | Per-project **build vCPUs**, admin-only, 1..=16, with **no** CPU admission budget (RAM stays the admitted resource). | **Yes, no CPU budget for now.** Revisit if a big grant visibly slows others. |
 | **D4** | A per-project **network window** override. | **No.** If you want an emergency lever anyway: admin-only, ≤ 1800 s, logged per build. |
-| **D5** | Persistent **layer cache** per (project, target), captured at the seal, 24 GiB sparse, billed by blocks, 7-day max age, 30-day idle delete, rotate at 75 %. | **Yes.** |
+| **D5** | Persistent **layer cache** per (project, target), captured at the seal, 16 GiB sparse, billed by blocks, 7-day lineage max age, rotate at 75 %. | **Yes.** |
 | **D6** | **Checkpoint at the window** (§7). | **Yes, shipped after D1/D5**, pending S3. |
 | **D7** | **Compile-layer cache** for two-phase builds (a second store, mounted only after the seal). | **Not in v1.** Revisit after S2; it trades N3 complexity for faster offline phases. |
 | **D8** | Tenant-facing cache reset: `jkbase deploy --no-cache` (drops the image before the build). | **Yes.** Cheap, and the tenant's answer to "my cache is weird". |
+| **D9** | Bound host disk with a **build-disk admission budget** (logical drive sizes reserved per build VM, fair per tenant) plus a free-space check before capture, rather than counting caches at logical size in the storage quota. | **Yes.** It also closes today's gap for language-build caches. |
 
 ## 11. Implementation plan (after decisions)
 
 1. **Spikes S1, S3, S5** on the dev box (`tools/dev test` harness, a real buildah in a build VM).
 2. **Refactor:** split the Dockerfile path out of `build_orchestrator.rs` (no behaviour change).
-3. **Quota fields** (`build_timeout_secs`, `build_vcpus`): control store, admin API + CLI,
+3. **Isolation and disk fixes that apply to all build caches:** project generation + `.meta`,
+   promotion moved into the orchestrator, delete cancels in-flight builds, build-disk admission
+   budget, capture free-space check. These fix today's Rust-cache race too, so they can ship
+   first, on their own.
+4. **Quota fields** (`build_timeout_secs`, `build_vcpus`): control store, admin API + CLI,
    orchestrator wiring, budget wait bound. Unit tests for bounds and tenant refusal.
-4. **Layer cache:** host image lifecycle (create/attach/meta hash/evict/quota-gated promotion),
+5. **Layer cache:** host image lifecycle (create/attach/meta hash/evict/quota-gated promotion),
    `persist_cache_from_seal` for Dockerfile; guest `--root` on `/cache`, GC, cold-wipe on storage
    error. Tests: `cache_disposition` table already covers persistence; new tests for meta-hash
    mismatch → drop, age/idle/size eviction, quota refusal.
-5. **Two-phase mode:** config + validation + build key, cmdline, guest FROM scan (unit-tested on
+6. **Two-phase mode:** config + validation + build key, cmdline, guest FROM scan (unit-tested on
    ARG/stage/`--from` cases), phase split, reuse guard, phase-named errors.
-6. **On-box e2e:** a two-phase Rust Dockerfile whose phase 2 exceeds 600 s builds and serves 200;
+7. **On-box e2e:** a two-phase Rust Dockerfile whose phase 2 exceeds 600 s builds and serves 200;
    a source-only change rebuilds with phase 1 all cache hits; an offline `RUN curl` in phase 2
    fails with the named step; a deadline-crossing phase 1 fails with the window message.
-7. **Checkpoint** (D6) after S3, with its own e2e (two deploys converge).
-8. Rebake `dockerfile.ext4`, deploy host, set joeleaver's timeout/vCPU, prove the card's done-when
+8. **Checkpoint** (D6) after S3, with its own e2e (two deploys converge).
+9. Rebake `dockerfile.ext4`, deploy host, set joeleaver's timeout/vCPU, prove the card's done-when
    on prod: a ~10-min Rust Dockerfile build succeeds; a rebuild reuses layers.
 
 Security review: adversarial, multi-agent, before merge (CLAUDE.md: anything on the host/guest
-seam). Focus: the capture boundary in two-phase mode, the cache attach/promote path, admin-only
-enforcement of the new quota fields.
+seam). Focus: the capture boundary in two-phase mode, the cache attach/promote path (generation,
+lineage), build-disk admission, admin-only enforcement of the new quota fields.
