@@ -1,0 +1,306 @@
+//! Quotas: per-project limits (incl. build limits), per-project L4 egress limits,
+//! per-tenant limits, and the enforcement status.
+
+use super::*;
+
+/// A per-project override of the L4 egress ceilings, for a workload the platform defaults were not
+/// sized for.
+///
+/// **Which field can actually help, and which cannot.** Effective egress toward one destination is
+/// `min(per_source_bps, per_victim_bps)`, and `per_victim_bps` is the platform-wide third-party
+/// bound (1 MiB/s). So `per_source_bps` is **restriction-only**: setting it ABOVE the platform
+/// victim bound changes nothing observable, because the backstop binds first. That is not a defect
+/// — it is exactly why a grant cannot widen third-party exposure — but an operator who expects it
+/// to raise per-client throughput will grant it, see no change, and reach for `per_victim_bps`,
+/// which is the one number that widens exposure for every victim on the platform. Don't.
+///
+/// The field a grant can meaningfully raise is `per_project_bps`: the project's TOTAL egress
+/// across all destinations. That is breadth, not concentration — how many clients a tenant can
+/// serve at the per-victim ceiling, never how hard any one of them can be hit.
+///
+/// Every field is optional and layered over the platform default individually: a partial override
+/// must not silently zero a field it didn't mention, because a zero-rate bucket admits nothing and
+/// the failure would look like total packet loss rather than a config error.
+///
+/// **This cannot widen what a THIRD PARTY receives.** Every reply still passes the platform victim
+/// backstop (`L4PlaneLimits::per_victim_bps`) after these, so raising a project's numbers alone
+/// changes only how that project's own budget is divided. Moving the third-party bound is a
+/// separate, deliberate platform-operator action.
+///
+/// Platform-admin-set only (`X-Admin-Token`), for the obvious reason: a tenant able to write its
+/// own limits would write infinity.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct L4EgressLimits {
+    /// Egress toward any ONE destination IP, per port (bytes/sec).
+    #[serde(default)]
+    pub per_source_bps: Option<u64>,
+    /// Burst for the above (bytes).
+    #[serde(default)]
+    pub per_source_burst: Option<u64>,
+    /// The project's total L4 egress across all its ports (bytes/sec).
+    #[serde(default)]
+    pub per_project_bps: Option<u64>,
+}
+
+/// Per-project resource limits. Absent override -> [`DEFAULT_QUOTA`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct QuotaLimits {
+    pub storage_bytes_max: u64,
+    pub bandwidth_bytes_per_month: u64,
+    /// Server-side build-VM seconds per UTC month. `#[serde(default)]` so quota
+    /// overrides stored before build metering existed still deserialize.
+    #[serde(default = "default_build_seconds_per_month")]
+    pub build_seconds_per_month: u64,
+    /// Maximum number of objects (files) across all buckets for this project.
+    /// `#[serde(default)]` so overrides stored before this field existed still
+    /// deserialize with the platform default.
+    #[serde(default = "default_max_objects")]
+    pub max_objects: u64,
+    /// Maximum number of buckets for this project.
+    #[serde(default = "default_max_buckets")]
+    pub max_buckets: u64,
+    /// Guest RAM (MiB) for this project's build VMs. `None` = the host's default
+    /// (`BuildDeps::mem_size_mib`, box-tunable), which is why this is an `Option` and not a
+    /// value clamped to a default here: the control plane doesn't know the host's size.
+    /// Platform-admin-only to raise or set (a tenant write carrying it is refused), because
+    /// it spends shared host RAM; bounded by [`BUILD_MEM_MIB_MIN`]..=[`BUILD_MEM_MIB_MAX`]
+    /// at the API and by the host's build-memory budget at build time. `#[serde(default)]`
+    /// so overrides stored before this field existed deserialize as "host default".
+    #[serde(default)]
+    pub build_mem_mib: Option<u32>,
+}
+
+/// Smallest build-VM RAM an override may set: below this the build kernel + jkbuild +
+/// any real toolchain can't run, so a lower value is a typo, not a choice.
+pub const BUILD_MEM_MIB_MIN: u32 = 1024;
+/// Largest build-VM RAM an override may set — a sanity ceiling against a typo'd extra
+/// digit. The host additionally refuses a size above its own build-memory budget.
+pub const BUILD_MEM_MIB_MAX: u32 = 32768;
+
+const DEFAULT_BUILD_SECONDS_PER_MONTH: u64 = 200 * 60; // 200 build-minutes/month
+fn default_build_seconds_per_month() -> u64 {
+    DEFAULT_BUILD_SECONDS_PER_MONTH
+}
+
+pub(super) const DEFAULT_MAX_OBJECTS: u64 = 1_000_000;
+fn default_max_objects() -> u64 {
+    DEFAULT_MAX_OBJECTS
+}
+
+pub(super) const DEFAULT_MAX_BUCKETS: u64 = 100;
+fn default_max_buckets() -> u64 {
+    DEFAULT_MAX_BUCKETS
+}
+
+pub const DEFAULT_QUOTA: QuotaLimits = QuotaLimits {
+    storage_bytes_max: 16 * 1024 * 1024 * 1024, // 16 GiB
+    bandwidth_bytes_per_month: 100 * 1024 * 1024 * 1024, // 100 GiB/month
+    build_seconds_per_month: DEFAULT_BUILD_SECONDS_PER_MONTH,
+    max_objects: DEFAULT_MAX_OBJECTS,
+    max_buckets: DEFAULT_MAX_BUCKETS,
+    build_mem_mib: None,
+};
+
+/// Enforcement state for a project. Source of truth for the wake gate, so a
+/// racing wake is refused even mid-hibernate. Written before hibernation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QuotaStatus {
+    pub project_id: String,
+    pub bandwidth_blocked: bool,
+    pub blocked_reason: Option<String>,
+    /// Epoch secs the block was set.
+    pub blocked_at: u64,
+    /// `month_start_epoch` that triggered the block; used to clear on rollover.
+    pub blocked_month: u64,
+}
+
+/// Per-tenant resource limits. Absent override -> [`DEFAULT_TENANT_QUOTA`]. The
+/// platform's first tenant-scoped quota (every other quota is per-project).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TenantQuotaLimits {
+    /// Max number of the tenant's projects that may be held warm SIMULTANEOUSLY by
+    /// managed-DB reach-plane relays (external DB connections). Bounds a tenant's
+    /// host footprint so one idle DB connection per project can't pin every VM
+    /// warm. The in-VM app->DB loopback path is unaffected (it never registers a
+    /// relay). `#[serde(default)]` so overrides stored before this field existed
+    /// still deserialize with the platform default.
+    #[serde(default = "default_warm_vm_max")]
+    pub warm_vm_max: u32,
+    /// Max TOTAL live managed-DB relays the tenant may hold across ALL its projects.
+    /// `warm_vm_max` bounds distinct warm *projects*, but each may hold up to the
+    /// per-project relay cap, so `warm_vm_max * per_project` relays could fill the
+    /// global pool and starve other tenants; this bounds the tenant's total slice of
+    /// it directly. `#[serde(default)]` for pre-existing overrides. Raise this together
+    /// with `warm_vm_max` when granting a bigger tenant more warm projects.
+    #[serde(default = "default_warm_relay_max")]
+    pub warm_relay_max: u32,
+}
+
+const DEFAULT_WARM_VM_MAX: u32 = 16;
+fn default_warm_vm_max() -> u32 {
+    DEFAULT_WARM_VM_MAX
+}
+
+/// Default per-tenant relay cap: a quarter of the edge's 1024-relay global pool, so at
+/// least four tenants can be maxed at once, with ample headroom over `warm_vm_max` (16)
+/// warm projects (~16 relays/project). Conceptually paired with the edge caps in
+/// `jkbase-server`'s `ProxyConfig` (`db_max_concurrent` / `db_max_per_project`).
+const DEFAULT_WARM_RELAY_MAX: u32 = 256;
+fn default_warm_relay_max() -> u32 {
+    DEFAULT_WARM_RELAY_MAX
+}
+
+pub const DEFAULT_TENANT_QUOTA: TenantQuotaLimits = TenantQuotaLimits {
+    warm_vm_max: DEFAULT_WARM_VM_MAX,
+    warm_relay_max: DEFAULT_WARM_RELAY_MAX,
+};
+
+impl Store {
+    // -- Quotas --
+
+    pub fn set_quota(&self, project_id: &str, limits: &QuotaLimits) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(QUOTAS)?;
+            let data = serde_json::to_vec(limits)?;
+            table.insert(project_id, data.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_quota_override(&self, project_id: &str) -> Result<Option<QuotaLimits>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(QUOTAS)?;
+        match table.get(project_id)? {
+            Some(data) => Ok(Some(serde_json::from_slice(data.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The project's effective limits: its override, else [`DEFAULT_QUOTA`].
+    pub fn get_quota(&self, project_id: &str) -> Result<QuotaLimits> {
+        Ok(self
+            .get_quota_override(project_id)?
+            .unwrap_or(DEFAULT_QUOTA))
+    }
+
+    pub fn remove_quota(&self, project_id: &str) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        let existed = {
+            let mut table = txn.open_table(QUOTAS)?;
+            table.remove(project_id)?.is_some()
+        };
+        txn.commit()?;
+        Ok(existed)
+    }
+
+    // -- Per-project L4 egress limits --
+
+    pub fn set_l4_egress_limits(&self, project_id: &str, limits: &L4EgressLimits) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(L4_EGRESS_LIMITS)?;
+            let bytes = serde_json::to_vec(limits)?;
+            table.insert(project_id, bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// The project's override, or `None` when it has never been given one. Callers layer this over
+    /// the platform defaults field-by-field rather than substituting wholesale — see
+    /// [`L4EgressLimits`].
+    pub fn get_l4_egress_limits(&self, project_id: &str) -> Result<Option<L4EgressLimits>> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(L4_EGRESS_LIMITS) {
+            Ok(t) => t,
+            Err(_) => return Ok(None),
+        };
+        match table.get(project_id)? {
+            Some(v) => Ok(serde_json::from_slice(v.value()).ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn remove_l4_egress_limits(&self, project_id: &str) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        let existed = {
+            let mut table = txn.open_table(L4_EGRESS_LIMITS)?;
+            table.remove(project_id)?.is_some()
+        };
+        txn.commit()?;
+        Ok(existed)
+    }
+
+    // -- Per-tenant quotas (warm-VM cap) --
+
+    pub fn set_tenant_quota(&self, tenant_id: &str, limits: &TenantQuotaLimits) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(TENANT_QUOTAS)?;
+            let data = serde_json::to_vec(limits)?;
+            table.insert(tenant_id, data.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_tenant_quota_override(&self, tenant_id: &str) -> Result<Option<TenantQuotaLimits>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(TENANT_QUOTAS)?;
+        match table.get(tenant_id)? {
+            Some(data) => Ok(Some(serde_json::from_slice(data.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The tenant's effective limits: its override, else [`DEFAULT_TENANT_QUOTA`].
+    pub fn get_tenant_quota(&self, tenant_id: &str) -> Result<TenantQuotaLimits> {
+        Ok(self
+            .get_tenant_quota_override(tenant_id)?
+            .unwrap_or(DEFAULT_TENANT_QUOTA))
+    }
+
+    pub fn remove_tenant_quota(&self, tenant_id: &str) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        let existed = {
+            let mut table = txn.open_table(TENANT_QUOTAS)?;
+            table.remove(tenant_id)?.is_some()
+        };
+        txn.commit()?;
+        Ok(existed)
+    }
+
+    // -- Quota status (enforcement state) --
+
+    pub fn save_quota_status(&self, status: &QuotaStatus) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(QUOTA_STATUS)?;
+            let data = serde_json::to_vec(status)?;
+            table.insert(status.project_id.as_str(), data.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_quota_status(&self, project_id: &str) -> Result<Option<QuotaStatus>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(QUOTA_STATUS)?;
+        match table.get(project_id)? {
+            Some(data) => Ok(Some(serde_json::from_slice(data.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn remove_quota_status(&self, project_id: &str) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        let existed = {
+            let mut table = txn.open_table(QUOTA_STATUS)?;
+            table.remove(project_id)?.is_some()
+        };
+        txn.commit()?;
+        Ok(existed)
+    }
+}

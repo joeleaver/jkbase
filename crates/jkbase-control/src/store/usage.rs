@@ -1,0 +1,287 @@
+//! Usage metering: hourly rollups and month-to-date sums.
+
+use super::*;
+
+/// One hour's metered usage for a project. Counters accumulate across samples
+/// within the hour; storage is a gauge so we keep both its time-integral
+/// (`storage_byte_seconds`, for GB-hour billing) and the latest reading.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageBucket {
+    pub project_id: String,
+    /// Epoch seconds floored to the hour: `(now / 3600) * 3600`.
+    pub hour_epoch: u64,
+    /// CPU jiffies (USER_HZ=100); convert to seconds (/100.0) only at display.
+    pub cpu_jiffies: u64,
+    /// TAP rx bytes = guest egress.
+    pub rx_bytes: u64,
+    /// TAP tx bytes = guest ingress.
+    pub tx_bytes: u64,
+    /// Time-integral of the storage gauge (bytes * seconds) for the hour.
+    pub storage_byte_seconds: u64,
+    /// Latest sampled storage gauge (bytes).
+    pub storage_bytes_last: u64,
+    pub sample_count: u32,
+    /// Build-VM WALL seconds billed this hour, metered on build exit (not the 60 s
+    /// sampler tick). Distinct from `cpu_jiffies` (runtime-VM CPU) — and deliberately
+    /// not the build VM's CPU time either, so a build that uses the 4 vCPUs it was
+    /// given costs the same as one that leaves them idle. One VM per build target, so
+    /// a fan-out build sums its targets.
+    #[serde(default)]
+    pub build_seconds: u64,
+    /// Seconds this hour the runtime VM was held warm by a managed-DB reach-plane
+    /// relay (`Running` while `conn_count > 0`) — DB-attributable warm-time, so an
+    /// idle external DB connection that pins a VM warm is billed, not free.
+    /// `#[serde(default)]` for back-compat with pre-warm-metering buckets.
+    #[serde(default)]
+    pub warm_seconds: u64,
+}
+
+/// Summed month-to-date usage. Storage is the latest gauge, not summed.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct MonthToDate {
+    pub cpu_jiffies: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub storage_bytes: u64,
+    pub build_seconds: u64,
+    #[serde(default)]
+    pub warm_seconds: u64,
+}
+
+/// Epoch seconds of the start (00:00:00) of the UTC calendar month containing
+/// `now`. The single month-boundary convention used by metering, enforcement,
+/// and the usage API — all UTC, so rollover is deterministic and host-TZ-free.
+pub fn month_start_epoch(now: u64) -> u64 {
+    use chrono::{Datelike, TimeZone, Utc};
+    let dt = match Utc.timestamp_opt(now as i64, 0).single() {
+        Some(dt) => dt,
+        None => return 0,
+    };
+    Utc.with_ymd_and_hms(dt.year(), dt.month(), 1, 0, 0, 0)
+        .single()
+        .map(|d| d.timestamp() as u64)
+        .unwrap_or(0)
+}
+
+impl Store {
+    // -- Usage (metering rollups) --
+
+    fn usage_key(project_id: &str, hour_epoch: u64) -> String {
+        format!("{project_id}:{hour_epoch:020}")
+    }
+
+    /// Accumulate one sample's deltas into the project's current hour bucket.
+    #[allow(clippy::too_many_arguments)] // one flat sample row; a struct adds no clarity here
+    pub fn add_usage(
+        &self,
+        project_id: &str,
+        hour_epoch: u64,
+        cpu_jiffies: u64,
+        rx_bytes: u64,
+        tx_bytes: u64,
+        storage_bytes_sample: u64,
+        elapsed_secs: u64,
+    ) -> Result<()> {
+        let key = Self::usage_key(project_id, hour_epoch);
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(USAGE)?;
+            let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
+            let mut bucket: UsageBucket = match existing {
+                Some(bytes) => serde_json::from_slice(&bytes)?,
+                None => UsageBucket {
+                    project_id: project_id.to_string(),
+                    hour_epoch,
+                    ..Default::default()
+                },
+            };
+            bucket.cpu_jiffies = bucket.cpu_jiffies.saturating_add(cpu_jiffies);
+            bucket.rx_bytes = bucket.rx_bytes.saturating_add(rx_bytes);
+            bucket.tx_bytes = bucket.tx_bytes.saturating_add(tx_bytes);
+            bucket.storage_byte_seconds = bucket
+                .storage_byte_seconds
+                .saturating_add(storage_bytes_sample.saturating_mul(elapsed_secs));
+            bucket.storage_bytes_last = storage_bytes_sample;
+            bucket.sample_count += 1;
+            let out = serde_json::to_vec(&bucket)?;
+            table.insert(key.as_str(), out.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Add `build_seconds` (build-VM WALL seconds) to a project's hourly bucket.
+    /// Metered on build-VM exit (we own the lifecycle), so a build killed between
+    /// 60 s sampler ticks is still billed — closing the free-compute window
+    /// (threat-model P1-4).
+    pub fn add_build_usage(
+        &self,
+        project_id: &str,
+        hour_epoch: u64,
+        build_seconds: u64,
+    ) -> Result<()> {
+        let key = Self::usage_key(project_id, hour_epoch);
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(USAGE)?;
+            let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
+            let mut bucket: UsageBucket = match existing {
+                Some(bytes) => serde_json::from_slice(&bytes)?,
+                None => UsageBucket {
+                    project_id: project_id.to_string(),
+                    hour_epoch,
+                    ..Default::default()
+                },
+            };
+            bucket.build_seconds = bucket.build_seconds.saturating_add(build_seconds);
+            let out = serde_json::to_vec(&bucket)?;
+            table.insert(key.as_str(), out.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Add `warm_seconds` (DB-attributable warm-time) to a project's hourly bucket.
+    /// Accrued by the metering loop for a `Running` VM held warm by a managed-DB
+    /// relay (`conn_count > 0`), so an idle external DB connection is billed.
+    pub fn add_warm_usage(
+        &self,
+        project_id: &str,
+        hour_epoch: u64,
+        warm_seconds: u64,
+    ) -> Result<()> {
+        let key = Self::usage_key(project_id, hour_epoch);
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(USAGE)?;
+            let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
+            let mut bucket: UsageBucket = match existing {
+                Some(bytes) => serde_json::from_slice(&bytes)?,
+                None => UsageBucket {
+                    project_id: project_id.to_string(),
+                    hour_epoch,
+                    ..Default::default()
+                },
+            };
+            bucket.warm_seconds = bucket.warm_seconds.saturating_add(warm_seconds);
+            let out = serde_json::to_vec(&bucket)?;
+            table.insert(key.as_str(), out.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// All buckets for a project with `hour_epoch` in `[from_hour, to_hour]`, oldest first.
+    pub fn list_usage_for_project(
+        &self,
+        project_id: &str,
+        from_hour: u64,
+        to_hour: u64,
+    ) -> Result<Vec<UsageBucket>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(USAGE)?;
+        let prefix = format!("{project_id}:");
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            if k.value().starts_with(&prefix) {
+                let b: UsageBucket = serde_json::from_slice(v.value())?;
+                if b.hour_epoch >= from_hour && b.hour_epoch <= to_hour {
+                    out.push(b);
+                }
+            }
+        }
+        out.sort_by_key(|b| b.hour_epoch);
+        Ok(out)
+    }
+
+    /// Sum of all buckets at/after `month_start_epoch`. Storage is the latest
+    /// gauge (newest bucket), not summed.
+    pub fn sum_month_to_date(
+        &self,
+        project_id: &str,
+        month_start_epoch: u64,
+    ) -> Result<MonthToDate> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(USAGE)?;
+        let prefix = format!("{project_id}:");
+        let mut mtd = MonthToDate::default();
+        let mut newest_hour = 0u64;
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            if k.value().starts_with(&prefix) {
+                let b: UsageBucket = serde_json::from_slice(v.value())?;
+                if b.hour_epoch >= month_start_epoch {
+                    mtd.cpu_jiffies = mtd.cpu_jiffies.saturating_add(b.cpu_jiffies);
+                    mtd.rx_bytes = mtd.rx_bytes.saturating_add(b.rx_bytes);
+                    mtd.tx_bytes = mtd.tx_bytes.saturating_add(b.tx_bytes);
+                    mtd.build_seconds = mtd.build_seconds.saturating_add(b.build_seconds);
+                    mtd.warm_seconds = mtd.warm_seconds.saturating_add(b.warm_seconds);
+                }
+                if b.hour_epoch >= newest_hour {
+                    newest_hour = b.hour_epoch;
+                    mtd.storage_bytes = b.storage_bytes_last;
+                }
+            }
+        }
+        Ok(mtd)
+    }
+
+    /// Remove buckets whose `hour_epoch` is strictly older than `cutoff_hour`.
+    pub fn prune_usage(&self, cutoff_hour: u64) -> Result<usize> {
+        let stale: Vec<String> = {
+            let txn = self.db.begin_read()?;
+            let table = txn.open_table(USAGE)?;
+            let mut keys = Vec::new();
+            for entry in table.iter()? {
+                let (k, v) = entry?;
+                let b: UsageBucket = serde_json::from_slice(v.value())?;
+                if b.hour_epoch < cutoff_hour {
+                    keys.push(k.value().to_string());
+                }
+            }
+            keys
+        };
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(USAGE)?;
+            for k in &stale {
+                table.remove(k.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(stale.len())
+    }
+
+    /// Drop all usage buckets for a project (called on project delete).
+    pub fn purge_usage(&self, project_id: &str) -> Result<usize> {
+        let prefix = format!("{project_id}:");
+        let keys: Vec<String> = {
+            let txn = self.db.begin_read()?;
+            let table = txn.open_table(USAGE)?;
+            let mut keys = Vec::new();
+            for entry in table.iter()? {
+                let (k, _) = entry?;
+                if k.value().starts_with(&prefix) {
+                    keys.push(k.value().to_string());
+                }
+            }
+            keys
+        };
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(USAGE)?;
+            for k in &keys {
+                table.remove(k.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(keys.len())
+    }
+}

@@ -1,0 +1,81 @@
+use super::*;
+
+#[test]
+fn build_usage_accumulates_and_sums_month_to_date() {
+    let (store, _p) = tmp_db();
+    let month_start = month_start_epoch(1_700_000_000);
+    let h0 = month_start; // first hour of the month
+    let h1 = month_start + 3600;
+    // Two builds in different hours of the same month.
+    store.add_build_usage("p", h0, 30).unwrap();
+    store.add_build_usage("p", h0, 12).unwrap(); // same hour accumulates
+    store.add_build_usage("p", h1, 8).unwrap();
+    // A different project must not leak in.
+    store.add_build_usage("other", h0, 999).unwrap();
+
+    let mtd = store.sum_month_to_date("p", month_start).unwrap();
+    assert_eq!(mtd.build_seconds, 50);
+    // build_seconds is independent of runtime CPU jiffies.
+    assert_eq!(mtd.cpu_jiffies, 0);
+
+    // A build before the month boundary is excluded.
+    store.add_build_usage("p", month_start - 3600, 100).unwrap();
+    assert_eq!(
+        store
+            .sum_month_to_date("p", month_start)
+            .unwrap()
+            .build_seconds,
+        50
+    );
+}
+
+#[test]
+fn usage_accumulates_and_sums_month_to_date() {
+    let (store, path) = tmp_db();
+    let h0: u64 = 1_700_000_000 / 3600 * 3600; // some hour
+    let h1 = h0 + 3600;
+    // two samples in h0, one in h1
+    store.add_usage("a", h0, 10, 100, 200, 1000, 60).unwrap();
+    store.add_usage("a", h0, 5, 50, 60, 1000, 60).unwrap();
+    store.add_usage("a", h1, 7, 70, 80, 2000, 60).unwrap();
+    store.add_usage("b", h0, 99, 9, 9, 9, 60).unwrap();
+
+    let buckets = store.list_usage_for_project("a", 0, u64::MAX).unwrap();
+    assert_eq!(buckets.len(), 2, "two hour buckets for a");
+    assert_eq!(buckets[0].cpu_jiffies, 15, "h0 accumulated 10+5");
+    assert_eq!(buckets[0].sample_count, 2);
+    assert_eq!(buckets[0].storage_bytes_last, 1000);
+
+    // month-to-date from h0 sums both hours; storage = latest gauge (h1)
+    let mtd = store.sum_month_to_date("a", h0).unwrap();
+    assert_eq!(mtd.cpu_jiffies, 22);
+    assert_eq!(mtd.rx_bytes, 220);
+    assert_eq!(mtd.tx_bytes, 340);
+    assert_eq!(mtd.storage_bytes, 2000, "latest gauge, not summed");
+
+    // window starting after h0 excludes it
+    let mtd_h1 = store.sum_month_to_date("a", h1).unwrap();
+    assert_eq!(mtd_h1.cpu_jiffies, 7);
+
+    // prune older than h1 drops h0 only (for all projects)
+    let pruned = store.prune_usage(h1).unwrap();
+    assert_eq!(pruned, 2, "a@h0 and b@h0");
+    assert_eq!(
+        store
+            .list_usage_for_project("a", 0, u64::MAX)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // purge drops the rest for a, leaves nothing
+    store.purge_usage("a").unwrap();
+    assert!(
+        store
+            .list_usage_for_project("a", 0, u64::MAX)
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = std::fs::remove_file(&path);
+}

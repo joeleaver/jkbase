@@ -1,0 +1,144 @@
+//! The redb table definitions — the on-disk schema. Names and key/value types are the
+//! persistence format: never rename or retype one.
+
+use super::*;
+
+pub(super) const PROJECTS: TableDefinition<&str, &[u8]> = TableDefinition::new("projects");
+pub(super) const VM_ALLOCATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("vm_allocations");
+pub(super) const TENANTS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenants");
+pub(super) const API_TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("api_tokens");
+pub(super) const SECRETS: TableDefinition<&str, &[u8]> = TableDefinition::new("secrets");
+pub(super) const SNAPSHOTS: TableDefinition<&str, &[u8]> = TableDefinition::new("snapshots");
+pub(super) const DEPLOYMENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("deployments");
+pub(super) const BUILDS: TableDefinition<&str, &[u8]> = TableDefinition::new("builds");
+pub(super) const DOMAINS: TableDefinition<&str, &[u8]> = TableDefinition::new("domains");
+/// Wildcard registrations (`*.<base>` → [`DomainRecord`] of kind
+/// [`DomainKind::Wildcard`]). A SEPARATE table on purpose: a binary from before wildcards
+/// never opens it, so a rollback can't choke on the new kind (its `DomainKind` has no
+/// catch-all, and one undecodable DOMAINS row empties its whole domain map) — only the
+/// wildcard hosts stop routing. The key spaces are disjoint (exact keys never contain
+/// `*`), so global uniqueness needs no cross-table check.
+pub(super) const WILDCARD_DOMAINS: TableDefinition<&str, &[u8]> = TableDefinition::new("wildcard_domains");
+/// Platform-wide secrets minted once and kept (name → raw bytes). `domain_claims`: the
+/// HMAC key deriving each tenant's wildcard verification token + ACME delegation label
+/// (see `auth::wildcard_claim_proof`).
+pub(super) const PLATFORM_SECRETS: TableDefinition<&str, &[u8]> = TableDefinition::new("platform_secrets");
+/// Tenant-initiated ACME orders (custom + wildcard certs): `tenant_id` → JSON list of
+/// order timestamps inside the budget window. Keyed by TENANT, so removing / re-adding
+/// domains or restarting the server never refunds spent orders.
+pub(super) const TENANT_ACME_ORDERS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenant_acme_orders");
+/// Generation of each tenant's wildcard claim proof for a host (`"{tenant}\0{host}"` →
+/// counter; absent = 0), mixed into `auth::wildcard_claim_proof`. Bumped whenever a
+/// VERIFIED wildcard is released (removed, project deleted, purged), so TXT/CNAME
+/// records a former owner left in DNS stop being valid proof for them. Never bumped
+/// for pending claims: re-claims and takeovers of an unverified name keep the records.
+pub(super) const CLAIM_GENERATIONS: TableDefinition<&str, u64> = TableDefinition::new("claim_generations");
+pub(super) const SCHEDULES: TableDefinition<&str, &[u8]> = TableDefinition::new("schedules");
+pub(super) const USAGE: TableDefinition<&str, &[u8]> = TableDefinition::new("usage");
+pub(super) const QUOTAS: TableDefinition<&str, &[u8]> = TableDefinition::new("quotas");
+pub(super) const QUOTA_STATUS: TableDefinition<&str, &[u8]> = TableDefinition::new("quota_status");
+/// Per-TENANT resource limits, keyed by `tenant_id`. The platform's first
+/// tenant-scoped quota (all others are per-project); today it holds only the
+/// warm-VM cap. Absent override -> [`DEFAULT_TENANT_QUOTA`].
+pub(super) const TENANT_QUOTAS: TableDefinition<&str, &[u8]> = TableDefinition::new("tenant_quotas");
+/// Per-project L4 EGRESS limits, keyed by `project_id`. Absent override -> the platform defaults
+/// resolved from `L4PlaneLimits`. Platform-admin-set only: these numbers govern how much a project
+/// may reply, so a tenant that could set its own would simply set them to infinity.
+pub(super) const L4_EGRESS_LIMITS: TableDefinition<&str, &[u8]> = TableDefinition::new("l4_egress_limits");
+/// Per-project connected-repo trigger credentials (build · D): the git-push
+/// token fingerprint, bound to the owning tenant. Kept out of the app-`SECRETS`
+/// table (those are tenant env vars) so the two never leak into each other.
+pub(super) const REPO_TRIGGERS: TableDefinition<&str, &[u8]> = TableDefinition::new("repo_triggers");
+/// Tenant S3 access keys for the object store, keyed by the (globally unique)
+/// access-key id → the full [`AccessKey`] record (incl. the secret, which must be
+/// recoverable to verify SigV4 signatures). This is the O(1) lookup the object-store
+/// auth path hits on every request, given only the access-key id from a signature.
+pub(super) const ACCESS_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("access_keys");
+/// Secondary index for per-project list/revoke, keyed `{project_id}:{access_key_id}`
+/// (the `:` makes the prefix exact, like `SECRETS`). Value is the access-key id, so a
+/// project scan yields its ids without a full `ACCESS_KEYS` walk. Both tables are
+/// written in one txn so they never diverge.
+pub(super) const ACCESS_KEYS_BY_PROJECT: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("access_keys_by_project");
+
+/// Managed-DB reach-plane access keys — a credential keyspace ENTIRELY SEPARATE from the
+/// S3 `ACCESS_KEYS` above ([R2]). A distinct table + a distinct `JKBD` akid prefix means an
+/// object-store key can never resolve on the DB reach path and a DB key can never sign
+/// SigV4 — a partition, not a shared `scope` flag one default-value bug from cross-streaming.
+/// Records store ONLY a sha256 fingerprint of the secret ([R4]), never the secret. Mirrors
+/// the primary + per-project-index split so listing/teardown stay O(keys-for-this-project).
+pub(super) const DB_ACCESS_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("db_access_keys");
+pub(super) const DB_ACCESS_KEYS_BY_PROJECT: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("db_access_keys_by_project");
+/// Per-project managed-DB reach-plane **splice secret** ([R3]): the host→agent shared
+/// secret the edge presents on the `/_jkbase/db` upgrade and the in-VM agent verifies
+/// before splicing to the loopback DB. Generated host-side at deploy and written into
+/// the per-VM metadata image (which the host never reads back — it never mounts the
+/// guest fs), so the edge needs an independent copy here to present it. `project_id` →
+/// secret; overwritten each deploy (like the own-bucket binding), purged on teardown.
+pub(super) const DB_SPLICE: TableDefinition<&str, &[u8]> = TableDefinition::new("db_splice_secret");
+/// Per-project **L4 transit secret** (`jkbl_…`): the host↔guest shared key authenticating
+/// every L4 UDP transit datagram. Minted sticky (once per project, reused across redeploys)
+/// so the host relay's copy and the agent's baked `_l4.json` copy always agree. Distinct
+/// from `DB_SPLICE` — L4 is not DB-coupled. See docs/managed-l4-udp-ingress-design.md §3(a-auth).
+pub(super) const L4_TRANSIT: TableDefinition<&str, &[u8]> = TableDefinition::new("l4_transit_secret");
+/// Per-project rhypedb **admin token** ([RB1]): the per-deploy `RHYPEDB_ADMIN_TOKEN` the
+/// agent injects into the DB env to authorize `/admin/backup/stream`. Like [`DB_SPLICE`],
+/// it is generated host-side at deploy, baked into the per-VM image (which the host never
+/// reads back), so the backup executor needs an independent copy here. `project_id` →
+/// token; overwritten each deploy, purged on teardown.
+pub(super) const DB_ADMIN_TOKEN: TableDefinition<&str, &[u8]> = TableDefinition::new("db_admin_token");
+/// Per-project managed-DB **deployed tier** (`"colocated"` | `"dedicated"`), stamped when a
+/// deploy commits a VM running a managed DB, and kept across deploys that drop `[database]` (the
+/// data stays on its tier's disk). The deploy path reads it BEFORE swapping `live` to refuse an
+/// in-place tier FLIP (which would strand the old-tier DB data on its disk — colocated data on
+/// `{id}.img`, dedicated data on `{id}.db.img` — and silently start an empty DB or orphan the
+/// sibling VM). Absent ⇒ first deploy / pre-P2 project ⇒ no flip to detect. Purged on teardown so
+/// a recreated same-slug project starts fresh.
+pub(super) const DB_DEPLOYED_TIER: TableDefinition<&str, &[u8]> = TableDefinition::new("db_deployed_tier");
+/// Per-project highest deployment version ever ALLOCATED (`project_id` → version). Allocation
+/// goes past it, so a version undone after a refusal (its history row + dir dropped) is never
+/// handed out again — a snapshot or wake stamped with it can't be mistaken for a later deploy's.
+/// Purged on teardown.
+pub(super) const DEPLOY_VERSION_HWM: TableDefinition<&str, u64> = TableDefinition::new("deploy_version_hwm");
+/// Per-project managed-DB **backup catalog** (primary, key = `backup_id`) + its
+/// per-project index (`"{project_id}:{backup_id}"` → `backup_id`), mirroring the
+/// [`DB_ACCESS_KEYS`] primary+index split so list/teardown stay O(backups-for-this-project)
+/// and a tenant can't resolve another project's backup by guessing an id. Rows hold only
+/// metadata (the tar lives in the platform object store); purged on teardown.
+pub(super) const DB_BACKUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("db_backups");
+pub(super) const DB_BACKUPS_BY_PROJECT: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("db_backups_by_project");
+/// jkbase-Auth (P3) per-project **signing-key state**, keyed by `project_id` → [`SigningKeyState`]:
+/// the CURRENT Ed25519 keypair (32-byte private seed recoverable at rest, host-only — P0-AUTH-2)
+/// plus the set of rotated-out *public* keys still inside their overlap windows so tokens minted
+/// under them still verify (P0-AUTH-4). Purged on teardown so a recreated same-slug project starts
+/// with a fresh key.
+pub(super) const AUTH_SIGNING_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("auth_signing_keys");
+/// jkbase-Auth **issuer keys** — the `jkbk_` bearer a tenant's own backend presents to the `auth.`
+/// mint endpoint to have a per-end-user JWT signed. A keyspace ENTIRELY SEPARATE from the S3
+/// (`JKBA`) and DB (`JKBD`) keys: distinct `jkbk_` prefix + distinct table. Keyed by the secret's
+/// sha256 fingerprint for an O(1) auth lookup (the secret itself is never stored — [R4] discipline);
+/// the record carries `project_id`+`tenant_id` for owner-rebind (P0-AUTH-3).
+pub(super) const AUTH_ISSUER_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("auth_issuer_keys");
+/// Secondary index for per-project list/revoke/teardown, keyed `{project_id}:{key_id}` → the
+/// primary's fingerprint. Mirrors the [`DB_ACCESS_KEYS_BY_PROJECT`] split so list/teardown stay
+/// O(keys-for-this-project) and one project can't address another's key by guessing an id.
+pub(super) const AUTH_ISSUER_KEYS_BY_PROJECT: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("auth_issuer_keys_by_project");
+/// Cluster fleet membership (HA), one row per `jkbase-server` host instance, keyed
+/// by `host_id`. The leader's placement + dead-host detection (P3) read this; at HA
+/// P0 it is schema only — CRUD + tests, no loop touches it yet.
+pub(super) const HOSTS: TableDefinition<&str, &[u8]> = TableDefinition::new("hosts");
+
+/// L4 (UDP/TCP) public-port allocations, keyed by the composite `{project_id}:{name}`
+/// so one project can hold several named ports (many-per-project like `SECRETS`, unlike
+/// the one-per-project `VM_ALLOCATIONS`). Each row reserves one always-on host edge
+/// port. See docs/managed-l4-udp-ingress-design.md §3(b).
+pub(super) const PORT_ALLOCATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("port_allocations");
+
+/// Recently-freed L4 external ports in a reuse-cooldown, keyed by the port (decimal
+/// string) → freed-at unix seconds. `allocate_port` skips a port still within the
+/// cooldown so a torn-down tenant's stale clients can't have their datagrams admitted
+/// into a different tenant that reused the port [threat M1]. Pruned on expiry.
+pub(super) const PORT_QUARANTINE: TableDefinition<&str, &[u8]> = TableDefinition::new("port_quarantine");
