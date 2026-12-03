@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseConfig {
     /// Database engine. Only `rhypedb` is supported today; an unknown value is
-    /// rejected at preflight (mirrors [`SiteConfig::build_strategy`](super::SiteConfig::build_strategy)). Omitted →
+    /// rejected at preflight (mirrors [`SiteConfig::build_strategy`]). Omitted →
     /// the default (and only) engine.
+    ///
+    /// [`SiteConfig::build_strategy`]: super::SiteConfig::build_strategy
     #[serde(default)]
     pub engine: Option<String>,
     /// Schema file (RhypeDB SDL) in the uploaded source tree, e.g. `"schema.rhype"`.
