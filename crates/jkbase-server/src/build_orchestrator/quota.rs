@@ -34,7 +34,13 @@ const BUILD_QUOTA_WARN_FRACTION: u64 = 80;
 /// they pay for a deploy they never received. The overdraft lets the in-flight deploy
 /// land and leaves the *next* one to the intake 402. It is bounded so it can't be
 /// farmed: `MAX_TARGETS` is 64, so without a ceiling one crafted manifest could ride a
-/// single overrun into 64 x 900 s of compute.
+/// single overrun into 64 x the build timeout of compute (900 s by default, up to 3600 s
+/// where an admin raised it).
+///
+/// The breaker is checked only before a target starts, so the true overrun is this
+/// overdraft plus whatever the targets already running then go on to use — each up to its
+/// timeout. For a project an admin granted a longer timeout, that tail is up to 3600 s per
+/// in-flight target, not 900 s: the grant is the operator accepting that.
 pub(super) const BUILD_QUOTA_OVERDRAFT_SECS: u64 = 1800;
 
 /// Whether an in-flight fan-out must stop: month-to-date use has exhausted the cap

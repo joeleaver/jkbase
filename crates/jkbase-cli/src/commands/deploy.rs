@@ -228,14 +228,24 @@ const LEGACY_POLL_WINDOW: Duration = Duration::from_secs(720);
 /// Slack past a build VM's timeout: boot, artifact collection and activation run outside it.
 const POLL_MARGIN: Duration = Duration::from_secs(300);
 
+/// The longest build-VM timeout a server can set (its `BUILD_TIMEOUT_SECS_MAX`). A reported
+/// value above it is clamped: the server's response is not trusted to keep the CLI polling
+/// (or overflow an `Instant`) for longer than any build can run.
+const MAX_BUILD_TIMEOUT: Duration = Duration::from_secs(3600);
+
 /// When to stop polling. A server that reports the build-VM timeout is polled until that
-/// timeout (plus [`POLL_MARGIN`]) after the build last progressed — a target that starts late,
-/// queued for memory or behind another wave, pushes it out. The deadline never moves earlier,
-/// and an old server (no timeout reported) keeps the fixed [`LEGACY_POLL_WINDOW`].
+/// timeout (clamped to [`MAX_BUILD_TIMEOUT`], plus [`POLL_MARGIN`]) after the build last
+/// progressed — a target that starts late, queued for memory or behind another wave, pushes it
+/// out. The deadline never moves earlier, and an old server (no timeout reported) keeps the
+/// fixed [`LEGACY_POLL_WINDOW`], as does an `Instant` that can't be advanced that far.
 fn poll_deadline(current: Instant, progressed_at: Instant, vm_timeout_secs: Option<u64>) -> Instant {
-    match vm_timeout_secs {
+    let Some(secs) = vm_timeout_secs else {
+        return current;
+    };
+    let vm_timeout = Duration::from_secs(secs).min(MAX_BUILD_TIMEOUT);
+    match progressed_at.checked_add(vm_timeout + POLL_MARGIN) {
+        Some(deadline) => current.max(deadline),
         None => current,
-        Some(secs) => current.max(progressed_at + Duration::from_secs(secs) + POLL_MARGIN),
     }
 }
 
@@ -322,6 +332,21 @@ mod tests {
         let later = t0 + Duration::from_secs(1000);
         assert_eq!(poll_deadline(long, later, Some(3600)), later + Duration::from_secs(3900));
         assert_eq!(poll_deadline(long, t0, Some(900)), long);
+        // A hostile or broken server can't keep the CLI polling past the longest build: a
+        // reported timeout above the cap is the cap, and u64::MAX neither panics nor wraps.
+        let capped = t0 + Duration::from_secs(3900);
+        assert_eq!(poll_deadline(legacy, t0, Some(86_400)), capped);
+        assert_eq!(poll_deadline(legacy, t0, Some(u64::MAX)), capped);
+        // An `Instant` that can't be advanced that far keeps the deadline it had.
+        let mut edge = t0;
+        let mut step = Duration::from_secs(u64::MAX / 2);
+        while step >= Duration::from_secs(1) {
+            match edge.checked_add(step) {
+                Some(next) => edge = next,
+                None => step /= 2,
+            }
+        }
+        assert_eq!(poll_deadline(legacy, edge, Some(900)), legacy);
     }
 
     #[test]
