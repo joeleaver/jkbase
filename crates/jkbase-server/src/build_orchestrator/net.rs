@@ -4,6 +4,7 @@
 //! a lease may carry lives in [`super::dockerfile`].
 
 use super::net_host::{NetHost, SystemNetHost};
+use crate::egress_peers::PeerRegistry;
 use anyhow::{Context, Result, bail};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -36,6 +37,10 @@ pub struct BuildNet {
     pub(super) fw_lock: Mutex<()>,
     /// Runs the lease lifecycle's host commands (TAP setup/teardown, the public-any grant).
     pub(super) host: Arc<dyn NetHost>,
+    /// The peers the egress proxies serve — the SAME registry their `EgressConfig` carries. A
+    /// lease grants its guest IP here and revokes it (resetting the IP's proxy connections)
+    /// before the slot can be reused; the pool skips an IP with a connection still open.
+    pub(super) peers: Arc<PeerRegistry>,
 }
 
 impl BuildNet {
@@ -47,6 +52,7 @@ impl BuildNet {
         proxy_any_port: Option<u16>,
         uid: u32,
         pool_size: u8,
+        peers: Arc<PeerRegistry>,
     ) -> Self {
         Self::with_host(
             bridge,
@@ -55,6 +61,7 @@ impl BuildNet {
             proxy_any_port,
             uid,
             pool_size,
+            peers,
             Arc::new(SystemNetHost),
         )
     }
@@ -67,6 +74,7 @@ impl BuildNet {
         proxy_any_port: Option<u16>,
         uid: u32,
         pool_size: u8,
+        peers: Arc<PeerRegistry>,
         host: Arc<dyn NetHost>,
     ) -> Self {
         let subnet_prefix = {
@@ -89,7 +97,19 @@ impl BuildNet {
             free_slots: std::sync::Mutex::new(free_slots),
             fw_lock: Mutex::new(()),
             host,
+            peers,
         }
+    }
+
+    /// The peer registry to hand the egress proxies this pool fronts
+    /// ([`crate::egress::EgressConfig::with_peers`]).
+    pub fn peers(&self) -> Arc<PeerRegistry> {
+        Arc::clone(&self.peers)
+    }
+
+    /// Slot N's guest IP (`<subnet>.N+1`).
+    pub(super) fn slot_ip(&self, slot: u8) -> String {
+        format!("{}.{}", self.subnet_prefix, slot as u16 + 1)
     }
 
     pub fn proxy_url(&self) -> String {
@@ -243,7 +263,7 @@ impl BuildNet {
             )?;
         for slot in 1..=self.pool_size {
             let tap = format!("jkbld{slot}");
-            let ip = format!("{}.{}", self.subnet_prefix, slot as u16 + 1);
+            let ip = self.slot_ip(slot);
             let mac = format!("AA:FC:00:1F:00:{slot:02X}");
             // DROP frames on this TAP not bearing slot N's source MAC / IPv4 src / ARP src.
             // First, DROP any 802.1Q VLAN-tagged frame outright: `-p IPv4`/`-p ARP` match

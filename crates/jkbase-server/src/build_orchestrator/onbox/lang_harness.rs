@@ -97,30 +97,36 @@ pub(crate) async fn networked_lang_build_opts(
         })
         .unwrap();
 
-    let net = match tokio::net::TcpListener::bind("172.31.0.1:3128").await {
-        Ok(listener) => {
-            tokio::spawn(crate::egress::serve(
-                listener,
-                Arc::new(crate::egress::EgressConfig::with_default_allowlist()),
-            ));
-            Some(Arc::new(BuildNet::new(
-                "jkbuild0".into(),
-                "172.31.0.1".into(),
-                3128,
-                None,
-                100_000,
-                8,
-            )))
-        }
-        // A multi-build test's earlier build already bound (and still serves) the proxy.
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Some(Arc::new(BuildNet::new(
+    // One registry per test process: the proxy is bound once and serves every build's pool,
+    // so each pool must grant into the registry that proxy checks, as in production.
+    static PEERS: std::sync::OnceLock<Arc<crate::egress_peers::PeerRegistry>> =
+        std::sync::OnceLock::new();
+    let peers = PEERS
+        .get_or_init(crate::egress_peers::PeerRegistry::new)
+        .clone();
+    let pool = |peers| {
+        Some(Arc::new(BuildNet::new(
             "jkbuild0".into(),
             "172.31.0.1".into(),
             3128,
             None,
             100_000,
             8,
-        ))),
+            peers,
+        )))
+    };
+    let net = match tokio::net::TcpListener::bind("172.31.0.1:3128").await {
+        Ok(listener) => {
+            tokio::spawn(crate::egress::serve(
+                listener,
+                Arc::new(
+                    crate::egress::EgressConfig::with_default_allowlist().with_peers(peers.clone()),
+                ),
+            ));
+            pool(peers)
+        }
+        // A multi-build test's earlier build already bound (and still serves) the proxy.
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => pool(peers),
         Err(e) => {
             eprintln!(
                 "skip: cannot bind egress proxy 172.31.0.1:3128 ({e}); run `sudo tools/setup-build-net.sh`"

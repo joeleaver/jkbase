@@ -341,9 +341,14 @@ console.log("listening on " + port);
     let net = if workload.networked() {
         match tokio::net::TcpListener::bind("172.31.0.1:3128").await {
             Ok(listener) => {
+                // The proxy serves only the pool's leased peers, as in production.
+                let peers = crate::egress_peers::PeerRegistry::new();
                 tokio::spawn(crate::egress::serve(
                     listener,
-                    Arc::new(crate::egress::EgressConfig::with_default_allowlist()),
+                    Arc::new(
+                        crate::egress::EgressConfig::with_default_allowlist()
+                            .with_peers(peers.clone()),
+                    ),
                 ));
                 Some(Arc::new(BuildNet::new(
                     "jkbuild0".into(),
@@ -352,6 +357,7 @@ console.log("listening on " + port);
                     None,
                     100_000,
                     8,
+                    peers,
                 )))
             }
             Err(e) => {

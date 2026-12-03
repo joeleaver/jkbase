@@ -82,6 +82,8 @@ pub(crate) async fn prepare_build_net(
             effective_any_port, // armed only if the :3129 listener actually bound
             build_uid,
             64, // concurrent build-network slots
+            // Shared with the egress proxies (main hands `BuildNet::peers` to them).
+            crate::egress_peers::PeerRegistry::new(),
         )))
     } else {
         None

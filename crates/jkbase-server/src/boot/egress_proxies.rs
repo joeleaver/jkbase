@@ -3,6 +3,7 @@
 
 use super::builds::PublicAnyProxy;
 use crate::cli::Args;
+use crate::egress_peers::PeerRegistry;
 use crate::{build_ca, egress, mirror};
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +13,14 @@ pub(crate) fn spawn_egress_proxies(
     args: &Args,
     data_dir: &Path,
     public_any_proxy: Option<PublicAnyProxy>,
+    build_peers: Option<Arc<PeerRegistry>>,
 ) {
+    // With --build-net both proxies serve only the build pool's leased peers, and reset a
+    // peer's connections when its lease ends (egress_peers). Without it there is no pool.
+    let gate = |cfg: egress::EgressConfig| match &build_peers {
+        Some(peers) => cfg.with_peers(Arc::clone(peers)),
+        None => cfg,
+    };
     // Spawn the build egress proxy (default-deny forward proxy + SSRF defense).
     // With --build-net it binds on the build gateway (where the firewall lets the
     // build VMs reach it); otherwise on an explicit --egress-addr.
@@ -68,7 +76,9 @@ pub(crate) fn spawn_egress_proxies(
         } else {
             None
         };
-        let cfg = Arc::new(egress::EgressConfig::with_default_allowlist().with_mirror(mirror));
+        let cfg = Arc::new(gate(
+            egress::EgressConfig::with_default_allowlist().with_mirror(mirror),
+        ));
         tokio::spawn(async move {
             match tokio::net::TcpListener::bind(&egress_addr).await {
                 Ok(listener) => {
@@ -83,7 +93,7 @@ pub(crate) fn spawn_egress_proxies(
         // The SECOND proxy — public-any (allowlist bypassed, SSRF pin retained) — for
         // dockerfile builds. Already bound above (bind-before-arm); just serve it.
         if let Some((_, any_addr, listener)) = public_any_proxy {
-            let any_cfg = Arc::new(egress::EgressConfig::allow_any_public());
+            let any_cfg = Arc::new(gate(egress::EgressConfig::allow_any_public()));
             tokio::spawn(async move {
                 info!(addr = %any_addr, "public-any egress proxy starting (dockerfile builds)");
                 egress::serve(listener, any_cfg).await;

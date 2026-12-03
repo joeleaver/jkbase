@@ -10,8 +10,9 @@ use super::net::BuildNet;
 use super::net_host::argv;
 use anyhow::{Result, bail};
 use jkbase_orch::build_vm::SealFn;
+use std::net::IpAddr;
 use std::sync::Arc;
-use tracing::error;
+use tracing::{debug, error};
 
 /// A leased build-network slot (its TAP + guest IP/MAC); returned via [`BuildNet::release`].
 pub struct NetLease {
@@ -20,6 +21,8 @@ pub struct NetLease {
     pub(super) slot: u8,
     pub(super) tap: String,
     pub(super) guest_ip: String,
+    /// `guest_ip` parsed: the key of this lease's grant in [`BuildNet::peers`].
+    pub(super) peer_ip: IpAddr,
     pub(super) mac: String,
     /// Whether this lease was granted a per-source ACCEPT to the public-any
     /// (dockerfile) egress proxy port, so [`BuildNet::release`] revokes exactly
@@ -38,8 +41,14 @@ impl Drop for NetLease {
         // Best-effort BLOCKING cleanup so a dropped build can't leak its slot
         // (pool-exhaustion DoS) or its :3129 grant. No fw_lock (can't .await in Drop);
         // each `iptables -w -D` is atomic under the xtables lock, enough for a
-        // single-rule revoke.
+        // single-rule revoke. The proxy revoke is synchronous; its cancelled connections
+        // may close a moment after the slot is pushed, which `acquire` covers by skipping
+        // an IP with a connection still live.
+        self.net.peers.revoke(self.peer_ip);
         let host = &self.net.host;
+        for args in conntrack_flush(&self.guest_ip) {
+            host.run_blocking("conntrack", args);
+        }
         if self.any_egress
             && let Some(any_port) = self.net.proxy_any_port
         {
@@ -72,14 +81,27 @@ impl BuildNet {
     /// egress directly: the in-guest `jkbase.proxy=` boot-arg is only a hint, and
     /// the guest is untrusted, so the network layer is the real boundary.
     pub async fn acquire(self: &Arc<Self>, allow_any_egress: bool) -> Result<NetLease> {
+        // Never hand out an IP that still has an egress-proxy connection open from its last
+        // holder (the `Drop` path returns the slot before its reset connections have closed):
+        // that connection's retransmits would reach this lease's VM.
         let slot = {
             let mut slots = self.free_slots.lock().unwrap();
-            slots
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("build network pool exhausted"))?
+            let reusable = slots.iter().rposition(|&s| {
+                self.slot_ip(s)
+                    .parse::<IpAddr>()
+                    .map_or(true, |ip| self.peers.live(ip) == 0)
+            });
+            match reusable {
+                Some(i) => slots.remove(i),
+                None => bail!("build network pool exhausted"),
+            }
         };
         let tap = format!("jkbld{slot}");
-        let guest_ip = format!("{}.{}", self.subnet_prefix, slot as u16 + 1);
+        let guest_ip = self.slot_ip(slot);
+        let Ok(peer_ip) = guest_ip.parse::<IpAddr>() else {
+            self.free_slots.lock().unwrap().push(slot);
+            bail!("build network: slot IP {guest_ip} is not an IP address");
+        };
         let mac = format!("AA:FC:00:1F:00:{slot:02X}");
         if let Err(e) = self.setup_tap(&tap).await {
             self.free_slots.lock().unwrap().push(slot);
@@ -106,11 +128,14 @@ impl BuildNet {
                 any_egress = true;
             }
         }
+        // Last, once nothing can fail: the egress proxies serve this IP from now until release.
+        self.peers.grant(peer_ip);
         Ok(NetLease {
             net: Arc::clone(self),
             slot,
             tap,
             guest_ip,
+            peer_ip,
             mac,
             any_egress,
             released: false,
@@ -120,7 +145,19 @@ impl BuildNet {
     /// Tear the leased TAP down (idempotent — the seal may already have deleted
     /// it), revoke any per-lease public-any egress grant, and return the slot. Marks
     /// the lease released so its `Drop` safety-net is a no-op.
+    ///
+    /// Before the slot goes back: the egress proxies stop serving the IP and reset its open
+    /// connections, and the host's conntrack entries for it are flushed, so the next holder
+    /// of this IP — possibly another tenant's build — inherits no flow of this one's.
     pub async fn release(&self, mut lease: NetLease) {
+        self.peers.revoke(lease.peer_ip);
+        for args in conntrack_flush(&lease.guest_ip) {
+            if !self.host.run("conntrack", args).await {
+                // Also exit 1 when there was simply nothing to delete, or no conntrack tool on
+                // a host that doesn't track the bridge; JKBUILD matches no conntrack state.
+                debug!(ip = %lease.guest_ip, "conntrack flush deleted nothing or failed");
+            }
+        }
         if lease.any_egress
             && let Some(any_port) = self.proxy_any_port
         {
@@ -158,6 +195,11 @@ impl BuildNet {
         }
         Ok(())
     }
+}
+
+/// The `conntrack -D` invocations that drop every tracked flow from or to `ip`.
+fn conntrack_flush(ip: &str) -> [Vec<String>; 2] {
+    [argv(&["-D", "-s", ip]), argv(&["-D", "-d", ip])]
 }
 
 /// A lease the seal and the run's exit path share: whichever comes first returns it, exactly

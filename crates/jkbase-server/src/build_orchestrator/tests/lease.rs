@@ -7,6 +7,8 @@
 use super::*;
 use crate::build_orchestrator::net_host::{CmdFuture, NetHost};
 use std::collections::HashSet;
+use crate::egress_peers::PeerRegistry;
+use std::net::IpAddr;
 use std::sync::Mutex;
 
 /// Emulates `ip` (links come and go), `iptables -I/-D/-C` on one chain's rule specs, and the
@@ -65,7 +67,7 @@ impl FakeHost {
                     _ => panic!("unexpected iptables verb {verb}"),
                 }
             }
-            "sysctl" => true,
+            "sysctl" | "conntrack" => true,
             other => panic!("unexpected host command {other}"),
         }
     }
@@ -107,6 +109,7 @@ fn net(host: &Arc<FakeHost>) -> Arc<BuildNet> {
         Some(3129),
         100_000,
         1,
+        PeerRegistry::new(),
         host.clone(),
     ))
 }
@@ -217,4 +220,56 @@ async fn a_stale_grant_on_a_reused_slot_is_cleared_before_a_narrow_lease() {
     let lease = SharedLease::new(net.acquire(false).await.unwrap());
     assert_eq!(host.grants_for(IP), 0);
     lease.release().await;
+}
+
+fn ip() -> IpAddr {
+    IP.parse().unwrap()
+}
+
+/// The proxy side of a lease: the egress proxies serve the guest IP only while it is leased,
+/// and every release path — seal, exit, `Drop` — ends that grant (aborting the IP's open
+/// proxy connections) and flushes its conntrack entries.
+#[tokio::test]
+async fn every_release_path_ends_the_proxy_grant_and_flushes_conntrack() {
+    for path in ["seal", "exit", "drop"] {
+        let host = Arc::new(FakeHost::default());
+        let net = net(&host);
+        assert!(net.peers.admit_ip(ip()).is_none(), "{path}: an unleased IP is refused");
+        let lease = SharedLease::new(net.acquire(true).await.unwrap());
+        let conn = net.peers.admit_ip(ip()).expect("a leased IP is served");
+        match path {
+            "seal" => (lease.seal())().await.unwrap(),
+            "exit" => lease.release().await,
+            _ => drop(lease),
+        }
+        assert!(conn.is_revoked(), "{path}: the open proxy connection is aborted");
+        assert!(net.peers.admit_ip(ip()).is_none(), "{path}: no new connection");
+        let log = host.log.lock().unwrap().join("\n");
+        assert!(log.contains("conntrack -D -s 172.31.0.2"), "{path}: {log}");
+        assert!(log.contains("conntrack -D -d 172.31.0.2"), "{path}: {log}");
+    }
+}
+
+/// A slot is not handed out while a proxy connection from its last holder is still open (the
+/// `Drop` path returns the slot before the reset connections have closed); once it has closed,
+/// the next lease gets the IP under a fresh grant the old connection was never part of.
+#[tokio::test]
+async fn a_slot_with_an_open_proxy_connection_is_not_reused() {
+    let host = Arc::new(FakeHost::default());
+    let net = net(&host);
+    let lease = net.acquire(false).await.unwrap();
+    let old = net.peers.admit_ip(ip()).unwrap();
+    drop(lease);
+    assert_eq!(free_slots(&net), 1);
+    let err = net.acquire(false).await.err().expect("its only slot has a live connection");
+    assert_eq!(err.to_string(), "build network pool exhausted");
+    assert_eq!(free_slots(&net), 1, "a refused acquire leaves the slot free");
+
+    drop(old);
+    let next = SharedLease::new(net.acquire(false).await.unwrap());
+    let new = net.peers.admit_ip(ip()).expect("the new holder is served");
+    assert!(!new.is_revoked());
+    assert_eq!(net.peers.live(ip()), 1, "only the new holder's connection");
+    drop(new);
+    next.release().await;
 }

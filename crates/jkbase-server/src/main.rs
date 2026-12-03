@@ -20,6 +20,7 @@ mod deploy;
 mod deploy_gate;
 mod dns_forwarder;
 mod egress;
+mod egress_peers;
 mod ha_lease;
 mod ha_placement;
 mod handoff;
@@ -234,6 +235,8 @@ async fn async_main() -> Result<()> {
     // before the firewall scoping is armed.
     let (build_prep, public_any_proxy) =
         boot::builds::prepare_build_net(&args, &data_dir, &guest_kernel).await?;
+    // The egress proxies serve only the peers this pool has leased (see egress_peers).
+    let build_peers = build_prep.build_net.as_ref().map(|n| n.peers());
     // Pre-create + hook the runtime VM L2 source-guard chain at startup (defense in depth:
     // it exists before the first project wakes; per-TAP rules are added lazily in setup_tap).
     // Fail-closed — ebtables is a provisioned dependency (provision.sh / deploy-server.sh).
@@ -303,7 +306,7 @@ async fn async_main() -> Result<()> {
         &l4_plane,
     );
 
-    boot::egress_proxies::spawn_egress_proxies(&args, &data_dir, public_any_proxy);
+    boot::egress_proxies::spawn_egress_proxies(&args, &data_dir, public_any_proxy, build_peers);
 
     // P0 (function-outbound-io, Phase 0): bind the control API to LOOPBACK, not 0.0.0.0.
     // The proxy reaches it at 127.0.0.1 (api_addr, above) and external clients reach it

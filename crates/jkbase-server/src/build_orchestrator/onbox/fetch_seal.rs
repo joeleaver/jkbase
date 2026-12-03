@@ -27,9 +27,12 @@ async fn networked_build_egress_allowlist_and_seal() {
     let listener = tokio::net::TcpListener::bind("172.31.0.1:3128")
         .await
         .unwrap();
+    // Serves only the pool's leased peers, as in production: the build VM's fetch
+    // proves the proxy sees the guest's slot IP.
+    let peers = crate::egress_peers::PeerRegistry::new();
     tokio::spawn(crate::egress::serve(
         listener,
-        Arc::new(crate::egress::EgressConfig::with_default_allowlist()),
+        Arc::new(crate::egress::EgressConfig::with_default_allowlist().with_peers(peers.clone())),
     ));
 
     // Fixture: build.sh probes the proxy (allow + block), direct egress
@@ -72,6 +75,7 @@ esac
         None,
         100_000,
         8,
+        peers,
     ));
     let lease = net.acquire(false).await.expect("acquire build net");
     let release = format!("/sys/class/net/{}", lease.tap); // for diagnostics only
@@ -197,9 +201,12 @@ async fn rust_build_cannot_plant_fetch_code_through_the_cache() {
     let listener = tokio::net::TcpListener::bind("172.31.0.1:3128")
         .await
         .unwrap();
+    // Serves only the pool's leased peers, as in production: the build VM's fetch
+    // proves the proxy sees the guest's slot IP.
+    let peers = crate::egress_peers::PeerRegistry::new();
     tokio::spawn(crate::egress::serve(
         listener,
-        Arc::new(crate::egress::EgressConfig::with_default_allowlist()),
+        Arc::new(crate::egress::EgressConfig::with_default_allowlist().with_peers(peers.clone())),
     ));
     let net = Arc::new(BuildNet::new(
         "jkbuild0".into(),
@@ -208,6 +215,7 @@ async fn rust_build_cannot_plant_fetch_code_through_the_cache() {
         None,
         100_000,
         8,
+        peers,
     ));
 
     // Fixture: one real crates.io dep (proves the fetch survives the capture) and a
