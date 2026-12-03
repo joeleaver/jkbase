@@ -264,3 +264,26 @@ async fn sweep_ages_out_idle_and_foreign_caches_and_skips_busy_ones() {
     assert!(busy.exists(), "a cache a build holds is left to that build");
     assert!(!orphan_meta.exists() && !torn_tmp.exists());
 }
+
+#[tokio::test]
+async fn sweep_reaps_per_target_entries_of_other_incarnations() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let g = create_project(&store, "live");
+    let layer = root.path().join("layer");
+    std::fs::write(&layer, b"erofs").unwrap();
+    let record = |project: &str, generation: &str, key: &str| {
+        crate::build_cache::TargetCache::new(root.path(), project, "server-api", generation)
+            .store(key, crate::build_cache::CachedArtifact::Static, &[("static.tar.gz", &layer)], 1, None)
+            .unwrap();
+    };
+    record("live", &g, "mine");
+    record("live", "previous-incarnation", "theirs");
+    record("gone", "old", "k"); // an unregistered slug whose purge failed
+
+    let reaped = super::sweep::sweep(root.path(), &store, &CacheLocks::default(), lineage::unix_now()).await;
+    assert_eq!(reaped, 2, "foreign entry + the unregistered project's");
+    let live = cache_dir(root.path(), "live").join("targets/server-api");
+    assert!(live.join("mine").exists() && !live.join("theirs").exists());
+    assert!(!cache_dir(root.path(), "gone").join("targets").exists());
+}

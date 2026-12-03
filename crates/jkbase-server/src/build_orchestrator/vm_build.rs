@@ -140,9 +140,12 @@ pub(super) async fn build_one_target_inner(
         toolchain_lang.as_deref(),
     )
     .await;
-    let cache = crate::build_cache::TargetCache::new(&deps.data_dir, project_id, &tag);
+    // Bound to the project's current generation (P0-BC-1): `None` (project gone, store error)
+    // means no reuse and no record — this build neither reads nor feeds the cache.
+    let cache = crate::build_cache::TargetCache::open(&deps.store, &deps.data_dir, project_id, &tag);
     if let Some(key) = build_key.as_deref()
         && !rebuild
+        && let Some(cache) = &cache
         && let Some((entry, entry_dir)) = cache.lookup(key)
     {
         match reuse_artifact(&entry, &entry_dir, staged, workspace, &tag, config, spec) {
@@ -201,7 +204,7 @@ pub(super) async fn build_one_target_inner(
     };
     let note = hint_free_tree
         .as_deref()
-        .filter(|hf| build_key.is_some() && cache.would_have_reused(hf))
+        .filter(|hf| build_key.is_some() && cache.as_ref().is_some_and(|c| c.would_have_reused(hf)))
         .map(|_| {
             format!(
                 "this rebuild came only from paths this target may not build from ({}) — add \
@@ -580,9 +583,12 @@ pub(super) async fn build_one_target_inner(
         }
     };
 
-    // Record the artifact under its build key for the next deploy. Best-effort: a cache
+    // Record the artifact under its build key for the next deploy — only while this is still
+    // the incarnation the cache was opened for, under the deploy lock. Best-effort: a cache
     // write failure never fails a build that succeeded.
-    if let (Some(key), Some((artifact, files))) = (build_key.as_deref(), cached) {
+    if let (Some(key), Some((artifact, files)), Some(cache)) = (build_key.as_deref(), cached, &cache)
+        && cache.may_record(&deps.store, project_id, lock)
+    {
         let files: Vec<(&str, &Path)> = files.iter().map(|(n, p)| (*n, p.as_path())).collect();
         if let Err(e) = cache.store(key, artifact, &files, build_id, hint_free_tree.clone()) {
             warn!(project = %project_id, target = %spec.name, error = %format!("{e:#}"),

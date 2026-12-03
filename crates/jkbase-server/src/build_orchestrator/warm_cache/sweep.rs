@@ -1,8 +1,8 @@
 //! The build-cache sweep, at boot and then every [`SWEEP_INTERVAL`]: applies the attach rule
 //! ([`lineage::validate`]) to every cache image at rest, so an IDLE project's cache still ages
 //! out at [`lineage::MAX_LINEAGE_AGE`] and a cache left by an interrupted delete is gone before
-//! anyone could attach it (design §6.2–6.3). Per-target artifact entries (`targets/`) are
-//! `build_cache`'s, not touched here.
+//! anyone could attach it (design §6.2–6.3). Per-target artifact entries (`targets/`) get the
+//! same treatment by their own rule (`build_cache::sweep_targets`).
 
 use super::{BuildDeps, CacheLocks, key_of, lineage, lock_for};
 use jkbase_control::store::Store;
@@ -43,6 +43,7 @@ pub(super) async fn sweep(data_dir: &Path, store: &Store, locks: &CacheLocks, no
             continue;
         }
         let project_id = project.file_name().to_string_lossy().into_owned();
+        reaped += sweep_project_targets(&project.path(), &project_id, store, now);
         for image in cache_images(&project.path()) {
             let Some(key) = image.file_name().and_then(|n| n.to_str()).and_then(key_of) else {
                 continue;
@@ -73,6 +74,23 @@ pub(super) async fn sweep(data_dir: &Path, store: &Store, locks: &CacheLocks, no
         }
     }
     reaped
+}
+
+/// Per-target entries of one project dir that no build of its current incarnation may reuse.
+/// No lock: a build only ever records or reuses entries of the current generation, which this
+/// keeps. A store error skips the project (its lookups fail closed meanwhile).
+fn sweep_project_targets(dir: &Path, project_id: &str, store: &Store, now: u64) -> usize {
+    let targets = dir.join("targets");
+    if !targets.exists() {
+        return 0;
+    }
+    match store.project_generation(project_id) {
+        Ok(generation) => crate::build_cache::sweep_targets(&targets, generation.as_deref(), now),
+        Err(e) => {
+            warn!(project = %project_id, error = %e, "cache sweep: could not read the project generation; targets skipped");
+            0
+        }
+    }
 }
 
 /// Every cache image named in `dir` (top level only), by its `.img` or its `.meta`.

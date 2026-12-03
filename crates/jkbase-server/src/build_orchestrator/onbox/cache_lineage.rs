@@ -2,6 +2,8 @@
 //! with a `.meta` naming the project's generation, a second build re-attaches that lineage, and a
 //! delete + re-register of the slug (new generation) never inherits it. A stray meta-less image
 //! (what a failed `buildcache/{id}` purge or a pre-`.meta` host leaves) is dropped, not used.
+//! The per-target artifact cache (`targets/`) follows the same rule: an unchanged rebuild of the
+//! same incarnation is a reuse, the re-registered slug's byte-identical deploy is NOT.
 //!
 //!   cargo test -p jkbase-server --no-run
 //!   sudo env JKB_DATA=… JKB_FC_RELEASE=… <test-bin> --ignored --nocapture \
@@ -15,10 +17,10 @@ const PROJECT: &str = "lfix";
 const REDB: &str = "onbox-lineage.redb";
 
 /// One networked Rust build of the tiny fixture; the fixture (and its store handle) is dropped
-/// before returning so the next build — or the test — can reopen the redb. Always `rebuild`:
-/// the source never changes, and per-target reuse would otherwise skip the build VM (and with
-/// it the warm cache) on every build after the first.
-async fn build(src: &Path, build_id: u64) -> Option<()> {
+/// before returning so the next build — or the test — can reopen the redb. The source never
+/// changes, so `rebuild` is what makes a build boot a VM (and attach the warm cache) rather than
+/// reuse the target's artifact. Returns whether the target was a per-target reuse.
+async fn build(src: &Path, build_id: u64, rebuild: bool) -> Option<bool> {
     let fx = networked_lang_build_opts(
         PROJECT,
         REDB,
@@ -35,12 +37,27 @@ async fn build(src: &Path, build_id: u64) -> Option<()> {
             fetch_deadline_secs: 240,
         },
         build_id,
-        true,
+        rebuild,
     )
     .await?
     .expect("rust build should succeed");
     let _ = std::fs::remove_dir_all(&fx.staged);
-    Some(())
+    let record = fx.store.get_build(PROJECT, build_id).unwrap().expect("build record");
+    assert_eq!(record.targets.len(), 1, "the fixture has one target");
+    Some(record.targets[0].cache_hit)
+}
+
+/// The generations recorded in this project's per-target entries.
+fn target_generations(cache_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for tag in std::fs::read_dir(cache_dir.join("targets")).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(tag.path()).into_iter().flatten().flatten() {
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(entry.path().join("entry.json")).unwrap()).unwrap();
+            out.push(json["generation"].as_str().expect("entry records a generation").to_string());
+        }
+    }
+    out
 }
 
 fn read_meta(image: &Path) -> CacheMeta {
@@ -81,7 +98,7 @@ async fn rust_cache_lineage_survives_rebuilds_not_slug_reuse() {
     std::fs::write(&image, b"not a cache this project's generation ever promoted").unwrap();
 
     // Build 1: cold; promotion records this project's generation.
-    if build(&src, 1).await.is_none() {
+    if build(&src, 1, true).await.is_none() {
         return;
     }
     let gen1 = generation(&data);
@@ -91,10 +108,15 @@ async fn rust_cache_lineage_survives_rebuilds_not_slug_reuse() {
     eprintln!("[lineage] build 1: generation={gen1} cold_since={}", m1.cold_since);
 
     // Build 2: warm; the lineage carries over (cold_since unchanged).
-    build(&src, 2).await.expect("rebuild");
+    assert!(!build(&src, 2, true).await.expect("rebuild"), "a forced rebuild boots a VM");
     let m2 = read_meta(&image);
     assert_eq!(m2, m1, "a rebuild re-attaches and re-promotes the same lineage");
     eprintln!("[lineage] build 2: lineage kept");
+
+    // Build 3: unchanged, not forced — the same incarnation reuses its own artifact.
+    assert!(build(&src, 3, false).await.expect("reuse"), "same generation, same inputs → reuse");
+    assert_eq!(target_generations(&cache_dir), vec![gen1.clone()]);
+    eprintln!("[lineage] build 3: per-target reuse within the incarnation");
 
     // Delete + re-register the slug (as DELETE + POST /projects would, with the purge failed:
     // the cache dir is left in place). The new project must not inherit it.
@@ -103,16 +125,20 @@ async fn rust_cache_lineage_survives_rebuilds_not_slug_reuse() {
         assert!(store.delete_project(PROJECT).unwrap());
     }
     std::thread::sleep(Duration::from_secs(1)); // a fresh lineage gets a later cold_since
-    build(&src, 3).await.expect("build after slug reuse");
-    let gen3 = generation(&data);
-    let m3 = read_meta(&image);
-    assert_ne!(gen3, gen1, "a re-registered slug gets a new generation");
-    assert_eq!(m3.generation, gen3);
-    assert!(m3.cold_since > m1.cold_since, "the old lineage was dropped, not inherited");
-    eprintln!("[lineage] build 3 after slug reuse: generation={gen3} cold_since={}", m3.cold_since);
+    // NOT forced: byte-identical inputs, so only the generation stops a reuse of the old
+    // tenant's artifact.
+    let reused = build(&src, 4, false).await.expect("build after slug reuse");
+    let gen4 = generation(&data);
+    assert_ne!(gen4, gen1, "a re-registered slug gets a new generation");
+    assert!(!reused, "the old incarnation's per-target artifact was not reused");
+    assert_eq!(target_generations(&cache_dir), vec![gen4.clone()], "and its entry is gone");
+    let m4 = read_meta(&image);
+    assert_eq!(m4.generation, gen4);
+    assert!(m4.cold_since > m1.cold_since, "the old lineage was dropped, not inherited");
+    eprintln!("[lineage] build 4 after slug reuse: generation={gen4} cold_since={}", m4.cold_since);
 
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&cache_dir);
     let _ = std::fs::remove_file(data.join(REDB));
-    println!("PASS: rust cache lineage kept across rebuilds, dropped on slug reuse and for a meta-less stray");
+    println!("PASS: rust cache lineage + per-target reuse kept across rebuilds, dropped on slug reuse and for a meta-less stray");
 }
