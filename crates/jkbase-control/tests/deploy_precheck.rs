@@ -74,6 +74,7 @@ async fn spawn(tag: &str) -> Harness {
             state: ProjectState::Stopped,
             vm_ip: None,
             domains: vec![],
+            generation: None,
         })
         .unwrap();
 

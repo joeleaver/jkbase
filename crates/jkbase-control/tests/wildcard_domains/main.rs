@@ -73,6 +73,7 @@ fn tenant_with_project(store: &Store, tenant: &str, project: &str) -> String {
             state: ProjectState::Stopped,
             vm_ip: None,
             domains: vec![],
+            generation: None,
         })
         .unwrap();
     raw

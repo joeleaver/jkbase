@@ -69,6 +69,7 @@ async fn spawn(tag: &str, outcome: DbDropOutcome) -> Harness {
             state: ProjectState::Active,
             vm_ip: None,
             domains: vec![],
+            generation: None,
         })
         .unwrap();
 

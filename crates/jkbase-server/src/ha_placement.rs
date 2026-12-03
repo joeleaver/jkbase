@@ -432,6 +432,7 @@ mod tests {
             state,
             vm_ip: None,
             domains: vec![],
+            generation: None,
         };
         let alloc = |pid: &str, host: &str| VmAllocation {
             project_id: pid.into(),

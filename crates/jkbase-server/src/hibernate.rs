@@ -351,6 +351,7 @@ mod tests {
                 state: ProjectState::Active,
                 vm_ip: None,
                 domains: Vec::new(),
+                generation: None,
             })
             .unwrap();
         // Boot from a CAS-shaped rootfs path so a hibernate's snapshot is restore-viable on wake.

@@ -54,6 +54,7 @@ async fn usage_reports_reserved_storage_with_disks_at_full_size() {
             state: ProjectState::Active,
             vm_ip: None,
             domains: vec![],
+            generation: None,
         })
         .unwrap();
 

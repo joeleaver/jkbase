@@ -77,6 +77,7 @@ async fn git_push_authenticates_lands_and_triggers_build() {
             state: ProjectState::Active,
             vm_ip: None,
             domains: vec![],
+            generation: None,
         })
         .unwrap();
 
@@ -206,6 +207,7 @@ async fn stale_token_after_delete_recreate_is_rejected() {
         state: ProjectState::Active,
         vm_ip: None,
         domains: vec![],
+        generation: None,
     };
     store.create_project(&mk("tenant-A")).unwrap();
     let token_a = auth::generate_git_token();

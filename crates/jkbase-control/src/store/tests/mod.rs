@@ -82,6 +82,7 @@ fn project(store: &Store, id: &str, tenant: &str) {
             state: ProjectState::Stopped,
             vm_ip: None,
             domains: vec![],
+            generation: None,
         })
         .unwrap();
 }

@@ -58,6 +58,16 @@ pub struct Project {
     pub vm_ip: Option<String>,
     #[serde(default)]
     pub domains: Vec<String>,
+    /// Random 128-bit identity of this INCARNATION of the slug (hex), store-owned: minted when
+    /// the row is first written (or lazily, for a row from before generations), and never taken
+    /// from the caller — every write keeps the stored value. A delete drops it with the row, so
+    /// a recreated slug always gets a fresh one. Build caches are stamped with it and dropped on
+    /// mismatch (P0-BC-1, design §6.2): a cache must never cross a delete/recreate of its slug.
+    /// Read it through [`Store::project_generation`], never from a cached copy of the row.
+    /// `#[serde(default)]` + skipped when absent: a legacy row reads back `None`, and an older
+    /// binary ignores the key (its rewrite drops it → re-minted here → caches go cold: safe).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,16 +94,60 @@ fn default_state() -> ProjectState {
     ProjectState::Stopped
 }
 
+/// A fresh project generation: 128 random bits, hex.
+fn mint_generation() -> String {
+    use argon2::password_hash::rand_core::{OsRng, RngCore};
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl Store {
+    /// Write `project`, keeping the STORED generation (or minting one if the row is new or
+    /// predates generations) — the caller's `generation` is ignored, so a stale or hand-built
+    /// copy can never roll it back or forge it. Read + write in one txn: no lost update.
     pub fn create_project(&self, project: &Project) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(PROJECTS)?;
-            let data = serde_json::to_vec(project)?;
+            let stored = match table.get(project.id.as_str())? {
+                Some(data) => serde_json::from_slice::<Project>(data.value())?.generation,
+                None => None,
+            };
+            let mut row = project.clone();
+            row.generation = Some(stored.unwrap_or_else(mint_generation));
+            let data = serde_json::to_vec(&row)?;
             table.insert(project.id.as_str(), data.as_slice())?;
         }
         txn.commit()?;
         Ok(())
+    }
+
+    /// The project's current generation (see [`Project::generation`]), or `None` if it doesn't
+    /// exist. A legacy row gets one minted and persisted here, in a write txn, so concurrent
+    /// first readers all see the same value. `None` must never be treated as a generation: a
+    /// missing project matches nothing.
+    pub fn project_generation(&self, id: &str) -> Result<Option<String>> {
+        let txn = self.db.begin_write()?;
+        let generation = {
+            let mut table = txn.open_table(PROJECTS)?;
+            let mut row = match table.get(id)? {
+                Some(data) => serde_json::from_slice::<Project>(data.value())?,
+                None => return Ok(None),
+            };
+            match row.generation.clone() {
+                Some(g) => g,
+                None => {
+                    let g = mint_generation();
+                    row.generation = Some(g.clone());
+                    let data = serde_json::to_vec(&row)?;
+                    table.insert(id, data.as_slice())?;
+                    g
+                }
+            }
+        };
+        txn.commit()?;
+        Ok(Some(generation))
     }
 
     pub fn get_project(&self, id: &str) -> Result<Option<Project>> {

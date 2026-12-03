@@ -126,6 +126,7 @@ pub(super) async fn create_project(
         vm_ip: None,
         state: crate::store::ProjectState::Stopped,
         domains: Vec::new(),
+        generation: None,
     };
 
     if let Err(e) = state.store.create_project(&project) {

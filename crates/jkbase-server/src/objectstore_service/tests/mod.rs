@@ -37,6 +37,7 @@ fn mk_project(store: &Store, id: &str, tenant: &str) {
             state: ProjectState::Stopped,
             vm_ip: None,
             domains: Vec::new(),
+            generation: None,
         })
         .unwrap();
 }
