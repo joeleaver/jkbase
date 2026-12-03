@@ -21,8 +21,12 @@ missing or unparseable version is UNKNOWN and treated as the unsafe side.
 
 Scanned: every deployment a tenant can be live on or roll back to —
 <data-dir>/hosting/*/live and <data-dir>/hosting/*/deployments/* (live is a symlink into it).
-In each, `_database.json` (if present) must parse and its `_database/<schema>` must be
-readable, and every `_database/*.rhype` is read. A hit is a parenthesised `@indexed(` in the
+In each, `_database.json` (if present) marks a managed DB: it must parse as a JSON object and
+the staged `_database/schema.rhype` must be readable. The build stages the tenant's schema and
+rules under those fixed names whatever their source paths (`stage_db_file` in
+build_orchestrator/run.rs; `jkbase db schema` writes the same name), so the manifest's `schema`
+/ `rules` fields — the tenant's jkbase.toml source paths — are never used here. Every
+`_database/*.rhype` (schema.rhype, rules.rhype if present) is read. A hit is a parenthesised `@indexed(` in the
 raw text OR in the text with `//` comments stripped: rhypedb's `@indexed` takes exactly one
 argument, `cover:`, so any parenthesised form uses it. That over-matches (a comment or string
 mentioning it counts), never under-matches: the guard fails closed.
@@ -37,6 +41,7 @@ import sys
 COVER_SINCE = (0, 3, 0)
 INDEXED_ARGS = re.compile(r"@indexed\s*\(")
 LINE_COMMENT = re.compile(r"//[^\n]*")
+STAGED_SCHEMA = "schema.rhype"  # the fixed name the build stages a [database] schema under
 
 
 def parse_version(v):
@@ -93,13 +98,14 @@ def scan(data_dir):
         manifest = os.path.join(d, "_database.json")
         files = set()
         if os.path.lexists(manifest):
+            # Only "does this deployment run a DB?" comes from the manifest: its `schema` field is
+            # the tenant's SOURCE path (e.g. "db/schema.rhype"), not the staged name.
             try:
                 with open(manifest) as f:
-                    schema = json.load(f).get("schema") or "schema.rhype"
-                if not isinstance(schema, str) or "/" in schema or schema in (".", ".."):
-                    raise ValueError(f"unexpected schema name {schema!r}")
-                files.add(os.path.join(db_dir, schema))
-            except (OSError, ValueError, AttributeError) as e:
+                    if not isinstance(json.load(f), dict):
+                        raise ValueError("not a JSON object")
+                files.add(os.path.join(db_dir, STAGED_SCHEMA))
+            except (OSError, ValueError) as e:
                 errors.append(f"{manifest}: {e}")
                 continue
         if os.path.lexists(db_dir):
