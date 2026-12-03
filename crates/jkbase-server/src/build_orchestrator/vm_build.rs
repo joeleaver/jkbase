@@ -277,20 +277,30 @@ pub(super) async fn build_one_target_inner(
     let (_cache_guard, cache_drive) =
         warm_cache::provision(deps, project_id, cache_target.as_deref(), seal_captured).await;
 
-    // Size the VM (host default, or the project's admin-granted build memory) and reserve its
-    // memory from the host-wide budget, admitted fairly per TENANT (so one tenant's backlog
-    // can't stall everyone's builds). Taken AFTER the per-language cache lock (a
-    // target queued on that lock holds nothing) and BEFORE the network lease (a target queued
-    // for memory holds no TAP); dropped as soon as the VM exits. A store read error falls back
-    // to the default size — never larger than intended.
-    let mem_override = match deps.store.get_quota(project_id) {
-        Ok(q) => q.build_mem_mib,
+    // Size the VM (host default, or the project's admin-granted build memory, timeout and
+    // vCPUs) and reserve its memory from the host-wide budget, admitted fairly per TENANT (so
+    // one tenant's backlog can't stall everyone's builds). Taken AFTER the per-language cache
+    // lock (a target queued on that lock holds nothing) and BEFORE the network lease (a target
+    // queued for memory holds no TAP); dropped as soon as the VM exits. A store read error
+    // falls back to the defaults — never larger or longer than intended.
+    let quota = match deps.store.get_quota(project_id) {
+        Ok(q) => Some(q),
         Err(e) => {
             warn!(project = %project_id, target = %spec.name, error = %e,
-                  "could not read build-memory quota; using the default build VM size");
+                  "could not read build quota; using the default build VM size");
             None
         }
     };
+    let vm = crate::build_sizing::for_project(
+        &crate::build_sizing::BuildVmDefaults {
+            mem_size_mib: deps.mem_size_mib,
+            cgroup_mem_max_bytes: deps.cgroup_mem_max_bytes,
+            timeout: deps.timeout,
+            vcpu_count: deps.vcpu_count,
+            cgroup_cpu_max: &deps.cgroup_cpu_max,
+        },
+        quota.as_ref(),
+    );
     // The fairness key: the owning tenant, so many projects of one tenant count as one. A
     // project with no owner is its own key (namespaced, so it can never alias a tenant id). An
     // unreadable project FAILS the target rather than falling back to a per-project key, which
@@ -303,8 +313,7 @@ pub(super) async fn build_one_target_inner(
         Some(tenant) => format!("tenant:{tenant}"),
         None => format!("project:{project_id}"),
     };
-    let size =
-        crate::build_sizing::size_for(deps.mem_size_mib, deps.cgroup_mem_max_bytes, mem_override);
+    let size = vm.size;
     let mem_reservation = deps
         .mem_budget
         .reserve(&tenant_key, size.reserve_mib())
@@ -347,10 +356,10 @@ pub(super) async fn build_one_target_inner(
         output_size_bytes,
         cache_drive: cache_drive.clone(),
         persist_cache_from_seal: seal_captured,
-        vcpu_count: deps.vcpu_count,
+        vcpu_count: vm.vcpu_count,
         mem_size_mib: size.mem_size_mib,
         vsock_cid: None,
-        timeout: deps.timeout,
+        timeout: vm.timeout,
         chroot_base: deps.chroot_base.clone(),
         cgroup_mount: deps.cgroup_mount.clone(),
         uid: deps.uid,
@@ -358,7 +367,7 @@ pub(super) async fn build_one_target_inner(
         parent_cgroup: deps.parent_cgroup.clone(),
         cgroup_pids_max: deps.cgroup_pids_max,
         cgroup_mem_max_bytes: size.cgroup_mem_max_bytes,
-        cgroup_cpu_max: deps.cgroup_cpu_max.clone(),
+        cgroup_cpu_max: vm.cgroup_cpu_max,
         // RLIMIT_FSIZE is process-wide on Firecracker, so it must cover the
         // LARGEST RW backing file it writes — the scratch drive, not just output
         // (a 64 MiB cap with a 256 MiB scratch SIGXFSZ-kills any real build that
@@ -424,9 +433,9 @@ pub(super) async fn build_one_target_inner(
     // quota API both call "build-MINUTES". The unit now means what it says.
     //
     // Anti-mining is unweakened: a miner has to HOLD the VM for the compute it
-    // steals, and wall-clock bills exactly that. The real containment is the 900 s
-    // per-build wall ceiling, `cpu.max` throttling, and `max_concurrent`. CPU-time
-    // billing never distinguished a miner from a legitimate `cargo build --release`
+    // steals, and wall-clock bills exactly that. The real containment is the per-build
+    // wall ceiling (900 s default, admin-set up to 3600 s), `cpu.max` throttling, and
+    // `max_concurrent`. CPU-time billing never distinguished a miner from a legitimate `cargo build --release`
     // (both saturate 4 vCPUs) — it only taxed tenants for using the cores we gave
     // them. `wall` starts before drive staging + boot, so idle/sub-tick builds still
     // bill ≥1 s and cannot escape the meter.

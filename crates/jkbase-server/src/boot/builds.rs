@@ -133,11 +133,10 @@ pub(crate) fn prepare_build_deps(
             default_build_vm.reserve_mib()
         );
     }
-    // The fairest waiter waits at most for the running VMs to exit (one build-VM timeout), so
-    // a wait of twice that only expires behind a real backlog.
+    // Bounded by the longest build any project may be granted, not the default (see there).
     let build_mem_budget = Arc::new(build_mem_budget::BuildMemBudget::new(
         args.build_mem_budget_mib,
-        2 * BUILD_VM_TIMEOUT,
+        build_sizing::budget_max_wait(),
     ));
     info!(
         budget_mib = build_mem_budget.total_mib(),
@@ -163,6 +162,8 @@ pub(crate) fn prepare_build_deps(
         // install + source + build output needs GiB of scratch, and the app erofs blob
         // needs room in the output drive even after the production prune. The cgroup
         // memory cap (> guest RAM) keeps a hostile build from host-OOM. Tunable per box.
+        // DEFAULT timeout + vCPUs; a project's admin-set `build_timeout_secs` / `build_vcpus`
+        // replace them (`build_sizing`). `fetch_deadline` below is host-wide, never per project.
         timeout: BUILD_VM_TIMEOUT,
         vcpu_count: 4,
         mem_size_mib: BUILD_VM_MEM_MIB,

@@ -91,6 +91,7 @@ pub(crate) async fn networked_lang_build_opts(
             deployed_version: None,
             error: None,
             source_commit: None,
+            build_timeout_secs: None,
             created_at: now(),
             updated_at: now(),
         })

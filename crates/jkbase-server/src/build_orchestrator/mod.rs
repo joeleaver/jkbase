@@ -97,7 +97,11 @@ pub struct BuildDeps {
     pub parent_cgroup: String,
     pub uid: u32,
     pub gid: u32,
+    /// DEFAULT build-VM wall-clock cap; a project's admin-set `QuotaLimits::build_timeout_secs`
+    /// replaces it (see [`crate::build_sizing`]).
     pub timeout: Duration,
+    /// DEFAULT build-VM vCPUs, set with `cgroup_cpu_max`; a project's admin-set
+    /// `QuotaLimits::build_vcpus` replaces both together.
     pub vcpu_count: u32,
     /// DEFAULT build-VM guest RAM; a project's admin-granted `QuotaLimits::build_mem_mib`
     /// replaces it (see [`crate::build_sizing`]).

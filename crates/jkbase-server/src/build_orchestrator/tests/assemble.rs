@@ -150,6 +150,7 @@ async fn intake_drops_ignored_paths_from_unfiltered_source() {
             deployed_version: None,
             error: None,
             source_commit: None,
+            build_timeout_secs: None,
             created_at: now(),
             updated_at: now(),
         })

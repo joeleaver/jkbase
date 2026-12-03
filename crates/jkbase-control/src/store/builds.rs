@@ -89,6 +89,12 @@ pub struct BuildRecord {
     /// Resolved source commit when the build came via git-push; else `None`.
     #[serde(default)]
     pub source_commit: Option<String>,
+    /// The wall-clock cap (seconds) each of this build's VMs runs under: the host default or
+    /// the project's admin-set `build_timeout_secs`. Set by the orchestrator once the build
+    /// starts, so `jkbase deploy` can poll for as long as the build may really run. `None`
+    /// before that, and from a server that predates the field.
+    #[serde(default)]
+    pub build_timeout_secs: Option<u32>,
     pub created_at: u64,
     pub updated_at: u64,
 }
