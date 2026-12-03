@@ -192,9 +192,17 @@ volumes = [{ name = "data", mount = "/app/data" }]
 Then send it some traffic with a `[routes]` entry (see [Routing](#routing--custom-domains)). A
 server named `api` is reached by whatever paths/hosts you route to it.
 
-> A project that has **only** `[servers.*]` (no `[hosting]`/`[sites.*]`) serves **nothing**
-> statically — every path routes to the server. Add `[hosting]` if you also want to serve static
-> assets.
+> A server receives **only** the paths a `[routes]` entry sends it — nothing is routed by default,
+> even in a project with no `[hosting]`/`[sites.*]`. Without a route every request falls through to
+> the (empty) static server and answers `404 Not Found`. To send every path to one server:
+>
+> ```toml
+> [routes]
+> "/" = { service = "server", name = "web" }
+> ```
+>
+> Longer route prefixes still win over `"/"`. Routes are checked before static sites, though, so a
+> `"/"` route takes every path a static site would otherwise serve.
 
 **Bring your own Dockerfile** (the escape hatch). The platform builds it *server-side* with
 [buildah](https://buildah.io/) — still no Docker on your machine — and runs the resulting image as
