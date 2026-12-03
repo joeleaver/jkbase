@@ -5,7 +5,8 @@
 //! it sizes a shared-host build VM — so a tenant attempt is refused by the server, and the
 //! server's reason is printed rather than a bare status.
 
-use super::{GIB, fmt_bytes, resolve_project_id};
+use super::resolve_project_id;
+use super::usage::{GIB, fmt_bytes};
 
 /// The caps a `jkbase quota` invocation asked to set. Only the passed ones are sent.
 pub(super) struct QuotaSet {
