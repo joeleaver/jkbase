@@ -1,0 +1,122 @@
+//! The `builder = "dockerfile"` path: its target shape, Dockerfile path, and the
+//! per-lease public-any egress grant.
+
+use super::*;
+
+#[test]
+fn enumerate_dockerfile_server_carries_relpath_and_builder() {
+    // builder = "dockerfile" with the Dockerfile under the source dir → the
+    // TargetSpec carries Builder::Dockerfile and the /src-relative path.
+    let cfg: ProjectConfig = toml::from_str(
+        "[servers.api]\nbuilder = \"dockerfile\"\ndockerfile = \"./api/Dockerfile\"\nport = 3000\n",
+    )
+    .unwrap();
+    let specs = enumerate_targets(&cfg);
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].builder, Builder::Dockerfile);
+    assert_eq!(specs[0].context_subdir, "./api"); // /src = ./api
+    assert_eq!(specs[0].build_subdir, "."); // build at the context root
+    assert_eq!(specs[0].dockerfile.as_deref(), Some("Dockerfile")); // relative to app_dir
+
+    // Explicit source + nested dockerfile → relpath strips the source prefix.
+    let cfg: ProjectConfig = toml::from_str(
+        "[servers.api]\nbuilder = \"dockerfile\"\nsource = \".\"\ndockerfile = \"docker/api.Dockerfile\"\nport = 3000\n",
+    )
+    .unwrap();
+    let specs = enumerate_targets(&cfg);
+    assert_eq!(
+        specs[0].dockerfile.as_deref(),
+        Some("docker/api.Dockerfile")
+    );
+}
+
+#[test]
+fn proxy_url_selects_public_any_only_for_dockerfile() {
+    // With a distinct any-port, dockerfile builds get it; others get the narrow proxy.
+    let net = BuildNet::new(
+        "jkbuild0".into(),
+        "172.31.0.1".into(),
+        3128,
+        Some(3129),
+        100_000,
+        8,
+    );
+    assert_eq!(net.proxy_url_for(false), "http://172.31.0.1:3128");
+    assert_eq!(net.proxy_url_for(true), "http://172.31.0.1:3129");
+    assert_eq!(net.proxy_any_port, Some(3129));
+
+    // any-port == proxy_port disables the second proxy (dockerfile shares narrow).
+    let net = BuildNet::new(
+        "jkbuild0".into(),
+        "172.31.0.1".into(),
+        3128,
+        Some(3128),
+        100_000,
+        8,
+    );
+    assert_eq!(net.proxy_any_port, None);
+    assert_eq!(net.proxy_url_for(true), "http://172.31.0.1:3128");
+
+    // No any-port → dockerfile falls back to the narrow proxy.
+    let net = BuildNet::new(
+        "jkbuild0".into(),
+        "172.31.0.1".into(),
+        3128,
+        None,
+        100_000,
+        8,
+    );
+    assert_eq!(net.proxy_url_for(true), "http://172.31.0.1:3128");
+}
+
+#[test]
+fn per_lease_any_egress_rule_is_source_scoped() {
+    // The per-lease grant pins BOTH the source guest IP and the gateway:port, so
+    // it admits exactly one VM to the public-any proxy — and `-C` without `-s`
+    // (verify_firewall's blanket-rule check) cannot match it.
+    let net = BuildNet::new(
+        "jkbuild0".into(),
+        "172.31.0.1".into(),
+        3128,
+        Some(3129),
+        100_000,
+        8,
+    );
+    assert_eq!(
+        net.any_egress_rule("172.31.0.5", 3129),
+        vec![
+            "-s",
+            "172.31.0.5",
+            "-p",
+            "tcp",
+            "-d",
+            "172.31.0.1",
+            "--dport",
+            "3129",
+            "-j",
+            "ACCEPT",
+        ]
+    );
+}
+
+#[test]
+fn dockerfile_relpath_strips_source_prefix() {
+    assert_eq!(
+        dockerfile_relpath("./api/Dockerfile", "./api"),
+        "Dockerfile"
+    );
+    assert_eq!(dockerfile_relpath("Dockerfile", "."), "Dockerfile");
+    assert_eq!(
+        dockerfile_relpath("docker/Dockerfile", "."),
+        "docker/Dockerfile"
+    );
+    assert_eq!(
+        dockerfile_relpath("svc/sub/Dockerfile", "svc"),
+        "sub/Dockerfile"
+    );
+    // Dockerfile not under the source dir (misconfig) → returned unchanged.
+    assert_eq!(
+        dockerfile_relpath("other/Dockerfile", "svc"),
+        "other/Dockerfile"
+    );
+}
