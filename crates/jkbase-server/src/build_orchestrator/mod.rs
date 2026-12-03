@@ -31,7 +31,8 @@
 //!   toolchain requirement, the warm-cache opt-out, the boot hint, and the per-lease
 //!   public-any egress grant.
 //! - [`net`] — the isolated build network: TAP slots, firewall checks, L2 source guard, seal.
-//! - [`warm_cache`] — the per-`(project,language)` persistent cache drive.
+//! - [`warm_cache`] — the per-`(project,language)` persistent cache drive: attach, lineage
+//!   (`.meta`: project generation + age), promotion, and the age sweep.
 //! - [`toolchain`] — toolchain-image selection, the host-side language sniff, its digest.
 //! - [`reuse`] — per-target build keys, build-cache reuse, and build provenance.
 //! - [`collect`] — reading a finished build's output drive into the staged deployment.
@@ -67,6 +68,7 @@ mod tests;
 pub use host_setup::{provision_cgroup, reconcile_on_boot, stage_kernel};
 pub use net::BuildNet;
 pub use run::run_project_build;
+pub use warm_cache::spawn_sweeper as spawn_cache_sweeper;
 
 use jkbase_control::store::Store;
 use std::collections::HashMap;
@@ -120,8 +122,9 @@ pub struct BuildDeps {
     /// Max time the FETCH phase may hold the network before the host force-seals.
     pub fetch_deadline: Duration,
     /// Per-`(project,language)` locks serializing the shared warm-cache image:
-    /// `build_vm` MOVES the single image into the jail + back, so two concurrent
-    /// same-key targets would race the path. Entries created lazily; bounded by
+    /// `build_vm` MOVES the single image into the jail and hands one back, which is then
+    /// promoted, so two concurrent same-key targets (or a target and the cache sweep)
+    /// would race the path and its `.meta`. Entries created lazily; bounded by
     /// project×language cardinality (never evicted). The `LogShipper::project_lock`
     /// pattern.
     pub cache_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -141,8 +144,15 @@ pub fn build_callback(deps: Arc<BuildDeps>) -> jkbase_control::api::BuildCallbac
     Arc::new(move |ctx: jkbase_control::api::BuildContext| {
         let deps = deps.clone();
         Box::pin(async move {
-            run_project_build(ctx.project_id, ctx.build_id, ctx.source_tar_gz, ctx.rebuild, deps)
-                .await
+            run_project_build(
+                ctx.project_id,
+                ctx.build_id,
+                ctx.source_tar_gz,
+                ctx.rebuild,
+                deps,
+                ctx.lock,
+            )
+            .await
         })
     })
 }

@@ -26,10 +26,13 @@ mod cache;
 mod config;
 mod console;
 
-pub use config::{BuildOutcome, BuildRun, BuildVmConfig, SealFn};
+pub use cache::sweep_cache_leftovers;
+pub use config::{
+    BuildOutcome, BuildRun, BuildVmConfig, BuildVmExit, ReturnedCache, SealFn,
+};
 pub use console::{CACHE_SYNCED_MARKER, FETCH_COMPLETE_MARKER};
 
-use cache::{CacheDisposition, SealCapture, cache_disposition, fsync_file, remove_stale_captures};
+use cache::SealCapture;
 use console::{BoundedLog, drain_into};
 
 use crate::firecracker::{
@@ -52,17 +55,42 @@ use tracing::{error, info, warn};
 pub struct BuildVm;
 
 impl BuildVm {
+    /// [`Self::run_returning_cache`] for a run WITHOUT a cache drive. One with a cache is
+    /// refused: its image would come back with nobody to promote or discard it.
+    pub async fn run(id: &str, config: &BuildVmConfig, runtime_dir: &Path) -> Result<BuildRun> {
+        if config.cache_drive.is_some() {
+            bail!("BuildVm::run takes no cache drive; use run_returning_cache");
+        }
+        Self::run_returning_cache(id, config, runtime_dir).await.result
+    }
+
     /// Stage drives into a fresh jail, boot the VM under the jailer, wait for it
     /// to finish (or hit the wall-clock timeout), then tear everything down. The
     /// jail (and its `mknod`'d device nodes) is removed on every exit path.
-    pub async fn run(id: &str, config: &BuildVmConfig, runtime_dir: &Path) -> Result<BuildRun> {
-        let id = jailer::sanitize_id(id)?;
+    ///
+    /// The cache image to keep (if any) comes back in [`BuildVmExit::cache`]; this never
+    /// promotes it. Whether it may persist depends on things only the caller knows (the
+    /// project still existing, its generation — design §6.2), so the caller decides.
+    pub async fn run_returning_cache(
+        id: &str,
+        config: &BuildVmConfig,
+        runtime_dir: &Path,
+    ) -> BuildVmExit {
+        let failed = |e| BuildVmExit {
+            result: Err(e),
+            cache: None,
+        };
+        let id = match jailer::sanitize_id(id) {
+            Ok(id) => id,
+            Err(e) => return failed(e),
+        };
         // jailer names the chroot dir after the exec-file basename, not "firecracker".
-        let exec_basename = config
-            .firecracker_bin
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("firecracker_bin has no valid UTF-8 file name")?;
+        let Some(exec_basename) = config.firecracker_bin.file_name().and_then(|s| s.to_str())
+        else {
+            return failed(anyhow::anyhow!(
+                "firecracker_bin has no valid UTF-8 file name"
+            ));
+        };
         let layout = JailerLayout::new(
             &config.chroot_base,
             &config.cgroup_mount,
@@ -80,12 +108,15 @@ impl BuildVm {
         // reads the cgroup's total CPU before reaping it, for build metering.
         // A poisoned lock means a capture was in flight: fail closed.
         let capture = capture.into_inner().unwrap_or(SealCapture::Started);
-        let cpu_usec = Self::teardown(config, &layout, capture).await;
-        result.map(|outcome| BuildRun {
-            outcome,
-            cpu_usec,
-            wall,
-        })
+        let (cpu_usec, cache) = Self::teardown(config, &layout, capture).await;
+        BuildVmExit {
+            result: result.map(|outcome| BuildRun {
+                outcome,
+                cpu_usec,
+                wall,
+            }),
+            cache,
+        }
     }
 
     async fn run_inner(
@@ -478,7 +509,7 @@ impl BuildVm {
         config: &BuildVmConfig,
         layout: &JailerLayout,
         capture: SealCapture,
-    ) -> Option<u64> {
+    ) -> (Option<u64>, Option<ReturnedCache>) {
         // Move the output image out as RAW BYTES before deleting the jail. It is
         // attacker-controlled ext4, so the extractor MUST NOT mount it or run
         // any ext4 userspace tool (mount/losetup/blkid/file/e2fsck) — threat
@@ -493,33 +524,12 @@ impl BuildVm {
                       "failed to move build output image out of the jail");
             }
         }
-        if let Some(cache) = &config.cache_drive {
-            let in_jail_cache = layout.drives_dir.join("cache.img");
-            let keep = match cache_disposition(config.persist_cache_from_seal, &capture) {
-                CacheDisposition::KeepLive => Some(in_jail_cache),
-                CacheDisposition::KeepSealed(copy) => Some(copy),
-                CacheDisposition::Drop => {
-                    info!(cache = %cache.display(), ?capture,
-                          "build cache not persisted (nothing captured at the seal); next build starts cold");
-                    None
-                }
-            };
-            if let Some(from) = keep {
-                // Only ever promote a regular file (never follow a planted symlink), and
-                // only once it's on disk: `cp` doesn't fsync, and an image torn by a host
-                // crash would be re-captured on every build.
-                let regular = std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file());
-                let durable = regular && fsync_file(&from).await;
-                if durable && let Err(e) = std::fs::rename(&from, cache) {
-                    warn!(error = %e, cache = %cache.display(), from = %from.display(),
-                          "failed to persist the build cache image");
-                }
-            }
-            // Never leave a capture behind — this run's (dropped or unpromoted) or one
-            // stranded by a crashed or cancelled earlier run. (A dropped live image goes
-            // with the jail below.)
-            remove_stale_captures(cache);
-        }
+        // Hand the cache to keep back to the caller, beside the persistent path — before
+        // the jail (and a dropped live image with it) is deleted below.
+        let returned = match &config.cache_drive {
+            Some(cache) => Self::return_cache(config, layout, cache, &capture).await,
+            None => None,
+        };
 
         // Read the build cgroup's cumulative CPU (cpu.stat `usage_usec`) before it
         // is reaped below — observability only; billing is on `wall` (see `BuildRun`).
@@ -556,7 +566,7 @@ impl BuildVm {
                    "build VM jail NOT fully removed — possible leaked device node (escape primitive)");
         }
 
-        cpu_usec
+        (cpu_usec, returned)
     }
 }
 

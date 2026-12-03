@@ -243,6 +243,9 @@ async fn async_main() -> Result<()> {
     }
     let build_deps =
         boot::builds::prepare_build_deps(&args, &data_dir, store_for_builds, build_prep)?;
+    // Build-cache lineage sweep (boot + periodic): ages out idle projects' caches and any a
+    // deleted project's interrupted purge left (design §6.2–6.3).
+    build_orchestrator::spawn_cache_sweeper(build_deps.clone());
     state.build_callback = Some(build_orchestrator::build_callback(build_deps));
 
     let (db_relay_registry, db_backup_ctx) =

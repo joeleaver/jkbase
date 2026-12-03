@@ -11,6 +11,7 @@ use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_ar
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
 use super::toolchain::{detect_language, toolchain_builder_digest};
 use super::warm_cache::is_seal_captured_toolchain;
+use jkbase_control::api::DeployLockWitness;
 use super::{BuildDeps, dockerfile, net::make_seal, now, warm_cache};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::{Builder, ProjectConfig};
@@ -39,6 +40,7 @@ pub(super) async fn build_one_target_inner(
     build_id: u64,
     rebuild: bool,
     digests: &Arc<crate::build_cache::DigestMemo>,
+    lock: &DeployLockWitness,
 ) -> Result<(Option<Vec<u8>>, BuildProvenance)> {
     // The CONTEXT dir is what becomes the RO image and is mounted at /src; the build
     // runs in `build_subdir` WITHIN it. With `context` unset, `context_subdir` is the
@@ -271,11 +273,12 @@ pub(super) async fn build_one_target_inner(
     }
 
     // Per-`(project,language)` persistent warm cache (the `vde` drive). Its guard is held
-    // across the whole target build (see `warm_cache::provision`).
+    // across the whole target build and the cache's promotion (see `warm_cache::provision`).
     let cache_target = dockerfile::warm_cache_language(is_dockerfile, toolchain_lang.as_deref());
     let seal_captured = is_seal_captured_toolchain(&toolchain);
-    let (_cache_guard, cache_drive) =
+    let (_cache_guard, attached_cache) =
         warm_cache::provision(deps, project_id, cache_target.as_deref(), seal_captured).await;
+    let cache_drive = attached_cache.as_ref().map(|c| c.image.clone());
 
     // Size the VM (host default, or the project's admin-granted build memory) and reserve its
     // memory from the host-wide budget, admitted fairly per TENANT (so one tenant's backlog
@@ -404,7 +407,7 @@ pub(super) async fn build_one_target_inner(
     };
 
     let runtime_dir = workspace.join("run");
-    let run_res = BuildVm::run(&vm_id, &cfg, &runtime_dir).await;
+    let exit = BuildVm::run_returning_cache(&vm_id, &cfg, &runtime_dir).await;
     // The VM has exited (or never booted): its memory is free for the next build now, not
     // after this target's post-run collection.
     drop(mem_reservation);
@@ -412,7 +415,15 @@ pub(super) async fn build_one_target_inner(
     if let (Some(net), Some(l)) = (&deps.net, lease) {
         net.release(l).await;
     }
-    let run = run_res.with_context(|| format!("run build VM for '{}'", spec.name))?;
+    // Promote (or drop) the cache the VM handed back — failed runs included, as before — still
+    // under the per-cache guard and, P0-BC-2, inside this deploy-lock-holding job (`lock`).
+    if let Some(attached) = &attached_cache {
+        warm_cache::promote(&deps.store, project_id, &attached.image, &attached.lineage, exit.cache, lock)
+            .await;
+    }
+    let run = exit
+        .result
+        .with_context(|| format!("run build VM for '{}'", spec.name))?;
 
     // Meter on exit BEFORE any outcome bail — even timed-out/crashed builds held
     // resources (anti-mining, threat-model P1-4).

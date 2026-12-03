@@ -164,9 +164,13 @@ pub(super) fn start_build_job(
     let id_bg = id.to_string();
     tokio::spawn(async move {
         {
-            // Released on completion OR panic-unwind of the build task.
+            // Released on completion OR panic-unwind of the build task. P0-BC-2: held across the
+            // WHOLE job, including the orchestrator's build-cache promotion, which is what makes
+            // `DELETE` (409 while held) unable to purge `buildcache/{id}` — and the slug unable
+            // to be re-registered — under a build that is still writing there.
             let _guard = guard;
-            run_build_job(state_bg.clone(), &id_bg, build_id, source_tar_gz, rebuild).await;
+            let lock = _guard.witness();
+            run_build_job(state_bg.clone(), &id_bg, build_id, source_tar_gz, rebuild, lock).await;
         }
         // Lock is free now: rebuild the latest tip if a git push was deferred
         // while this build held the lock (coalesced; no-op otherwise).
@@ -208,6 +212,7 @@ pub(super) async fn run_build_job(
     build_id: u64,
     source_tar_gz: Vec<u8>,
     rebuild: bool,
+    lock: DeployLockWitness,
 ) {
     update_build(&state, project_id, build_id, |r| {
         r.phase = BuildPhase::Building
@@ -227,6 +232,7 @@ pub(super) async fn run_build_job(
         build_id,
         source_tar_gz,
         rebuild,
+        lock,
     };
     let staged = match cb(ctx).await {
         Ok(p) => p,

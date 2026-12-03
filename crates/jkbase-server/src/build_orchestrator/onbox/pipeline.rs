@@ -400,7 +400,11 @@ console.log("listening on " + port);
     });
     std::fs::create_dir_all(&deps.chroot_base).unwrap();
 
-    let staged = run_project_build(project_id.into(), build_id, tarbuf, false, deps.clone())
+    // A test job: held for the call, as the control API's deploy lock would be.
+
+    let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
+
+    let staged = run_project_build(project_id.into(), build_id, tarbuf, false, deps.clone(), lock)
         .await
         .expect("bun server build should succeed");
 

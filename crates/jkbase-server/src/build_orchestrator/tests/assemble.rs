@@ -185,7 +185,11 @@ async fn intake_drops_ignored_paths_from_unfiltered_source() {
         agent_bin: None,
     });
 
-    let staged = run_project_build("ig".into(), 1, tarbuf, false, deps).await.unwrap();
+    // A test job: held for the call, as the control API's deploy lock would be.
+
+    let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
+
+    let staged = run_project_build("ig".into(), 1, tarbuf, false, deps, lock).await.unwrap();
     let site = staged.join("_site_docs");
     assert!(site.join("index.html").exists(), "kept content is served");
     assert!(!site.join(".env").exists(), "ignored file must not be served");

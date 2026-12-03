@@ -1,0 +1,114 @@
+//! The build-cache sweep, at boot and then every [`SWEEP_INTERVAL`]: applies the attach rule
+//! ([`lineage::validate`]) to every cache image at rest, so an IDLE project's cache still ages
+//! out at [`lineage::MAX_LINEAGE_AGE`] and a cache left by an interrupted delete is gone before
+//! anyone could attach it (design §6.2–6.3). Per-target artifact entries (`targets/`) are
+//! `build_cache`'s, not touched here.
+
+use super::{BuildDeps, CacheLocks, key_of, lineage, lock_for};
+use jkbase_control::store::Store;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{info, warn};
+
+/// How often the sweep runs after boot. Well under [`lineage::MAX_LINEAGE_AGE`], so an aged
+/// lineage outlives its limit by at most this.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
+/// Sweep now (boot) and then every [`SWEEP_INTERVAL`], for the life of the process.
+pub fn spawn_sweeper(deps: Arc<BuildDeps>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SWEEP_INTERVAL);
+        loop {
+            tick.tick().await; // fires immediately on the first iteration (boot)
+            let reaped = sweep(&deps.data_dir, &deps.store, &deps.cache_locks, lineage::unix_now()).await;
+            if reaped > 0 {
+                info!(reaped, "build caches swept (stale lineage, generation or age)");
+            }
+        }
+    });
+}
+
+/// One pass over `{data_dir}/buildcache/*/`. Each cache is checked under its per-cache lock,
+/// taken with `try_lock`: a cache a build holds is skipped (that build's attach and promotion
+/// apply the same rule). Returns how many images were deleted.
+pub(super) async fn sweep(data_dir: &Path, store: &Store, locks: &CacheLocks, now: u64) -> usize {
+    let Ok(projects) = std::fs::read_dir(data_dir.join("buildcache")) else {
+        return 0;
+    };
+    let mut reaped = 0;
+    for project in projects.flatten() {
+        if !project.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let project_id = project.file_name().to_string_lossy().into_owned();
+        for image in cache_images(&project.path()) {
+            let Some(key) = image.file_name().and_then(|n| n.to_str()).and_then(key_of) else {
+                continue;
+            };
+            let lock = lock_for(locks, &format!("{project_id}/{key}")).await;
+            let Ok(_held) = lock.try_lock_owned() else {
+                continue; // a build has it
+            };
+            // Leftovers of runs that were cancelled mid-build, and torn `.meta` temp files.
+            jkbase_orch::build_vm::sweep_cache_leftovers(&image);
+            remove_meta_temps(&image);
+            if !std::fs::symlink_metadata(&image).is_ok_and(|m| m.is_file()) {
+                lineage::remove_image(&image); // orphan `.meta` (its image is gone)
+                continue;
+            }
+            let generation = match store.project_generation(&project_id) {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!(project = %project_id, error = %e, "cache sweep: could not read the project generation; skipped");
+                    continue;
+                }
+            };
+            if let Err(why) = lineage::validate(&image, generation.as_deref(), now) {
+                info!(project = %project_id, image = %image.display(), ?why, "build cache swept");
+                lineage::remove_image(&image);
+                reaped += 1;
+            }
+        }
+    }
+    reaped
+}
+
+/// Every cache image named in `dir` (top level only), by its `.img` or its `.meta`.
+fn cache_images(dir: &Path) -> BTreeSet<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return BTreeSet::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if name.ends_with(".img") {
+                Some(dir.join(name))
+            } else {
+                let stem = name.strip_suffix(".meta")?;
+                Some(dir.join(format!("{stem}.img")))
+            }
+        })
+        .collect()
+}
+
+/// Remove `<image stem>.meta.tmp-*` files a crash mid-`write_meta` left.
+fn remove_meta_temps(image: &Path) {
+    let (Some(dir), Some(meta)) = (image.parent(), lineage::meta_path(image).file_name().map(|n| n.to_os_string())) else {
+        return;
+    };
+    let mut prefix = meta;
+    prefix.push(".tmp-");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if e.file_name().as_encoded_bytes().starts_with(prefix.as_encoded_bytes())
+            && e.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
