@@ -1,6 +1,6 @@
 # Dockerfile long builds + layer cache — Design
 
-> Status: **design, awaiting decisions D1–D9 (§10).** Card `cmx846r7f001rkaf0nk567exg` (Overboard
+> Status: **design, decided 2026-12-03 — D1–D9 accepted as recommended, D4 = no (§10).** Card `cmx846r7f001rkaf0nk567exg` (Overboard
 > "jkbase"). Nothing here is built. Threat model: `docs/build-subsystem-design.md` §9 — every
 > tenant is hostile, the host never parses a guest filesystem, network-up time is bounded.
 
@@ -91,7 +91,7 @@ Simplest: `jkbase quota --set-build-window <secs>`, the joeleaver build passes t
 - It doesn't scale: every Dockerfile that compiles needs a hand-set window, and the right
   number depends on vCPU, cache state and the host's load.
 
-**Verdict: no.** If wanted anyway as an emergency lever (D4), cap it at 1800 s, admin-only,
+**Verdict: no** (D4, decided: no emergency lever either). Had one been wanted: ≤ 1800 s, admin-only,
 logged per build, never a default.
 
 ### 3.2 Two-phase Dockerfile (split online and offline steps)
@@ -432,14 +432,16 @@ layers, the message says so ("step N alone exceeds the window").
 | S4 | Does FC v1.15.1 virtio-block pass `discard`? Capture time for a 6 GiB store on prod disk? | Measured. | Eviction (c) stays; adjust timeout if needed. |
 | S5 | Does the joeleaver `deps` stage (pulls + 2× `cargo install wasm-bindgen-cli`) fit 600 s on 4 vCPU? | < 500 s cold. | Checkpoint covers it in two deploys, or prebuilt wasm-bindgen. |
 
-## 10. Decisions for Joe
+## 10. Decisions
 
-| # | Decision | Recommendation |
+**Decided 2026-12-03 by Joe: all nine as recommended.** D4 is no, with no emergency lever.
+
+| # | Decision | Recommendation (accepted) |
 |---|---|---|
 | **D1** | Long Dockerfile builds go through an opt-in **two-phase mode** (`fetch_stage`), not a longer network window. | **Yes.** Keeps N1 at 600 s and gains N2 for builds that opt in. |
 | **D2** | Per-project **total build timeout**, admin-only, 900..=3600 s; memory-budget wait bound moves to `2 × 3600 s`. | **Yes.** Offline time costs only admitted, billed resources. |
 | **D3** | Per-project **build vCPUs**, admin-only, 1..=16, with **no** CPU admission budget (RAM stays the admitted resource). | **Yes, no CPU budget for now.** Revisit if a big grant visibly slows others. |
-| **D4** | A per-project **network window** override. | **No.** If you want an emergency lever anyway: admin-only, ≤ 1800 s, logged per build. |
+| **D4** | A per-project **network window** override. | **No.** No emergency lever either. |
 | **D5** | Persistent **layer cache** per (project, target), captured at the seal, 16 GiB sparse, billed by blocks, 7-day lineage max age, rotate at 75 %. | **Yes.** |
 | **D6** | **Checkpoint at the window** (§7). | **Yes, shipped after D1/D5**, pending S3. |
 | **D7** | **Compile-layer cache** for two-phase builds (a second store, mounted only after the seal). | **Not in v1.** Revisit after S2; it trades N3 complexity for faster offline phases. |
