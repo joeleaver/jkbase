@@ -909,12 +909,16 @@ after the subcommand; the token can also come from `$JKBASE_TOKEN`. (`jkbase aut
 `jkbase l4 pin <name> <port>` and raising quotas above defaults via `--admin-token`
 (`$JKBASE_ADMIN_TOKEN`) — both no-ops on a server started without an admin token. With the admin
 token, `jkbase quota --set-build-mem-mib N` sizes a project's build VMs (1024–32768 MiB; `0` returns
-it to the server default). Every build VM on the host reserves its memory (guest RAM plus VMM
-headroom) from one shared budget (`jkbase-server --build-mem-budget-mib`, default 18432 — four
-default VMs). Waiting builds are admitted fairly across tenants — the tenant holding the least goes
-first, so one account's backlog never stalls another's — and a build that can't get memory within
-30 minutes (twice the build-VM timeout) fails as "capacity busy", so a bigger VM queues instead of
-overcommitting the box.
+it to the server default). `--set-build-timeout SECS` gives its build VMs longer to run
+(900–3600 s; default 900) and `--set-build-vcpus N` more CPUs (1–16; default 4); `0` clears either.
+The timeout only lengthens the offline compile: the network window before the seal stays a fixed
+600 s for every project. Tenants can't set any of the three. Every build VM on the host reserves
+its memory (guest RAM plus VMM headroom) from one shared budget (`jkbase-server --build-mem-budget-mib`, default 18432 — four
+default VMs); vCPUs are not budgeted. Waiting builds are admitted fairly across tenants — the tenant
+holding the least goes first, so one account's backlog never stalls another's — and a build that
+can't get memory within 2 hours (twice the longest build-VM timeout) fails as "capacity busy", so a
+bigger VM queues instead of overcommitting the box. `jkbase deploy` polls for the project's build
+timeout plus 5 minutes.
 
 ---
 
