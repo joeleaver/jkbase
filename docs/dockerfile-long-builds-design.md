@@ -70,8 +70,8 @@ The invariants this design must keep (numbering local to this doc):
 - **N4 — the host never parses a guest filesystem (P0-3).** Caches and artifacts cross the
   boundary as raw bytes; the host copies, hashes and moves images, never mounts them.
 - **N5 — per-project isolation.** No build state crosses projects; a recreated slug inherits
-  nothing. The `buildcache/{id}` purge + boot reap do this at rest, but not against a build still
-  running when its project is deleted (§6.2 fixes that, for every build cache).
+  nothing. The `buildcache/{id}` purge + boot reap do this at rest; the deploy lock keeps a delete
+  out while a build runs; the project generation catches what a failed purge leaves (§6.2).
 - **N6 — shared host capacity is admitted, not assumed.** RAM through `BuildMemBudget` (fair per
   tenant); wall-clock billed as build minutes against a monthly quota.
 
@@ -278,8 +278,10 @@ One image per **(project, target)**, Dockerfile builds only:
   (runroot stays on scratch; it's runtime state) — **only if `/dev/vde` really mounted** (the same
   `/proc/self/mounts` check as `sync_cache_drive`). Otherwise storage goes on scratch, as today:
   the tmpfs fallback for `/cache` would put multi-GiB container storage in guest RAM.
-- Beside it, a host-written, host-read `df-{target}.meta` (JSON): project generation, lineage
-  start (`cold_since`), toolchain digest, and the extent hash of the promoted image (§6.3).
+- Beside it, a host-written, host-read `df-{target}.sealcap.meta` (JSON; the image path with
+  `.meta` for `.img`, as every build cache has since step 3): project generation, lineage start
+  (`cold_since`), toolchain digest, and the extent hash of the promoted image (§6.3). Its cache
+  key (lock + sweep) is `df-{target}`.
 - Per target, not per project: two Dockerfile targets in one project neither serialize on the
   cache lock nor evict each other. The cost (a shared base image stored twice) is acceptable.
 - **Persisted only as captured at the seal**: `persist_cache_from_seal = true`, the existing
@@ -306,21 +308,26 @@ v1; D7.
   Rust cache: promotion only of a regular file (no symlinks), stale captures swept.
 - Per project: lives under `buildcache/{id}/`, so project delete purges it and the boot reap
   covers a crash-interrupted delete (main.rs ~2944, ~3061).
-- **Slug reuse while a build is in flight.** Delete doesn't stop build VMs today (the pkill
-  pattern matches runtime VMs, not `b{build_id}-…`), and cache locks are keyed by slug. So tenant
-  A's long build of `foo` can outlive `foo`'s deletion and promote its capture into
-  `buildcache/foo/` after tenant B has re-registered `foo`; B then builds on A's layers. This
-  race exists today for the Rust caches; a 3600 s Dockerfile build widens it. Two fixes, both
-  part of this work and applied to **every** build cache, not only Dockerfile:
-  1. **Project generation.** The control store gives each project a random generation on
-     creation. The orchestrator records it in `.meta` at promotion and checks it at attach; the
-     promotion itself (moved from `build_vm` teardown into the orchestrator, which already decides
-     quota) re-reads the project and drops the capture if the generation changed or the project
-     is gone. It promotes under the per-slug cache lock, so two promotions can't interleave the
-     image and `.meta` renames. A missing or mismatched `.meta` → delete the image, build cold.
-  2. **Delete cancels builds.** Project delete cancels the project's queued and in-flight build
-     jobs and waits for each **job** to finish (VM exit and the orchestrator's promotion step),
-     not just the VM, before purging, so nothing writes into the purged tree.
+- **Slug reuse while a build is in flight.** Cache locks are keyed by slug, so tenant A's build
+  of `foo` must never promote into `buildcache/foo/` after `foo` was deleted and re-registered by
+  tenant B. Applied to **every** build cache, not only Dockerfile:
+  1. **The deploy lock already serializes delete against builds.** `DELETE /projects/{id}` takes
+     the per-project deploy lock (409 while a build runs), and the build job holds that lock from
+     intake through activation — including the orchestrator's cache promotion (P0-BC-2). So a
+     delete can't purge, and the slug can't be re-registered, under a live writer. (An earlier
+     draft proposed cancelling builds on delete; with the lock it would close no hole, only turn
+     the 409 into a cancel.) The promotion checks a witness of that lock and drops the capture if
+     it was ever reached without it, so a refactor that detaches promotion fails cold, not open.
+  2. **Project generation.** The control store gives each project a random 128-bit generation
+     (store-owned: minted on first write, lazily for older rows; delete drops it with the row).
+     The orchestrator reads it at attach, records it in `.meta` at promotion and checks it at
+     every attach; the promotion itself (moved from `build_vm` teardown into the orchestrator)
+     re-reads it and drops the capture if it changed or the project is gone. It promotes under
+     the per-slug cache lock, so two promotions can't interleave the image and `.meta` renames;
+     the old `.meta` is unlinked before the image rename and the new one written after, so a
+     crash in between leaves no `.meta`. A missing or mismatched `.meta` → delete the image,
+     build cold. This is what covers a delete whose best-effort `buildcache/{id}` purge failed:
+     the leftover would otherwise be inherited by a recreated slug until the next boot reap.
 - Never shared across tenants. Cross-tenant base-image dedup would need a host-side pull-through
   registry (verifying layer digests) — a separate design; the public-any proxy must stay
   non-MITM (I-4), so it can't be bolted onto the egress path.
@@ -367,8 +374,8 @@ v1; D7.
   Admission bounds the host; the quota bounds what is kept. D9.
 - **Guest GC (before phase 1):** keep images and layers referenced by the last two builds' tags,
   `buildah rmi --prune` the rest. Above 75 % of the filesystem, wipe and start cold.
-- **Host eviction:** (a) lineage max age 7 days (above), checked at attach and by a daily sweep in
-  the existing reap path, so an idle project's cache is deleted too; (b) allocated size above
+- **Host eviction:** (a) lineage max age 7 days (above), checked at attach and by the build-cache
+  sweep (boot, then every 6 h; step 3), so an idle project's cache is deleted too; (b) allocated size above
   75 % of logical → delete at the next build. (b) exists because Firecracker's virtio-block doesn't pass guest discards through to
   the backing file (verify for v1.15.1, S4), so blocks the guest frees stay allocated on the host
   and billed; rotating is the honest way to give them back.
@@ -452,10 +459,10 @@ layers, the message says so ("step N alone exceeds the window").
 
 1. **Spikes S1, S3, S5** on the dev box (`tools/dev test` harness, a real buildah in a build VM).
 2. **Refactor:** split the Dockerfile path out of `build_orchestrator.rs` (no behaviour change).
-3. **Isolation and disk fixes that apply to all build caches:** project generation + `.meta`,
-   promotion moved into the orchestrator, delete cancels in-flight builds, build-disk admission
-   budget, capture free-space check. These fix today's Rust-cache race too, so they can ship
-   first, on their own.
+3. **Isolation and disk fixes that apply to all build caches:** project generation + `.meta`
+   (lineage age, boot/periodic sweep), promotion moved into the orchestrator under a deploy-lock
+   witness, build-disk admission budget, capture free-space check. They apply to today's Rust and
+   language caches too, so they can ship first, on their own.
 4. **Quota fields** (`build_timeout_secs`, `build_vcpus`): control store, admin API + CLI,
    orchestrator wiring, budget wait bound. Unit tests for bounds and tenant refusal.
 5. **Layer cache:** host image lifecycle (create/attach/meta hash/evict/quota-gated promotion),
