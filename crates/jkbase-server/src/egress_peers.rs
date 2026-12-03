@@ -124,6 +124,7 @@ impl ConnGuard {
         self.cancel.cancelled().await
     }
 
+    #[cfg(test)]
     pub fn is_revoked(&self) -> bool {
         self.cancel.is_cancelled()
     }

@@ -54,29 +54,6 @@ impl BuildNet {
         pool_size: u8,
         peers: Arc<PeerRegistry>,
     ) -> Self {
-        Self::with_host(
-            bridge,
-            gateway,
-            proxy_port,
-            proxy_any_port,
-            uid,
-            pool_size,
-            peers,
-            Arc::new(SystemNetHost),
-        )
-    }
-
-    /// [`BuildNet::new`] over a given host — tests substitute a fake one.
-    pub(super) fn with_host(
-        bridge: String,
-        gateway: String,
-        proxy_port: u16,
-        proxy_any_port: Option<u16>,
-        uid: u32,
-        pool_size: u8,
-        peers: Arc<PeerRegistry>,
-        host: Arc<dyn NetHost>,
-    ) -> Self {
         let subnet_prefix = {
             let mut parts: Vec<&str> = gateway.split('.').collect();
             parts.truncate(3);
@@ -96,9 +73,16 @@ impl BuildNet {
             pool_size,
             free_slots: std::sync::Mutex::new(free_slots),
             fw_lock: Mutex::new(()),
-            host,
+            host: Arc::new(SystemNetHost),
             peers,
         }
+    }
+
+    /// This pool over a given host — tests substitute a fake one for the real tools.
+    #[cfg(test)]
+    pub(super) fn with_host(mut self, host: Arc<dyn NetHost>) -> Self {
+        self.host = host;
+        self
     }
 
     /// The peer registry to hand the egress proxies this pool fronts

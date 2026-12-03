@@ -102,16 +102,18 @@ impl NetHost for FakeHost {
 
 /// A one-slot pool with the public-any proxy armed, so slot reuse is forced.
 fn net(host: &Arc<FakeHost>) -> Arc<BuildNet> {
-    Arc::new(BuildNet::with_host(
-        "jkbuild0".into(),
-        "172.31.0.1".into(),
-        3128,
-        Some(3129),
-        100_000,
-        1,
-        PeerRegistry::new(),
-        host.clone(),
-    ))
+    Arc::new(
+        BuildNet::new(
+            "jkbuild0".into(),
+            "172.31.0.1".into(),
+            3128,
+            Some(3129),
+            100_000,
+            1,
+            PeerRegistry::new(),
+        )
+        .with_host(host.clone()),
+    )
 }
 
 fn free_slots(net: &BuildNet) -> usize {
