@@ -30,7 +30,9 @@
 //! - [`dockerfile`] — what is specific to `builder = "dockerfile"`: drive sizing, the
 //!   toolchain requirement, the warm-cache opt-out, the boot hint, and the per-lease
 //!   public-any egress grant.
-//! - [`net`] — the isolated build network: TAP slots, firewall checks, L2 source guard, seal.
+//! - [`net`] — the isolated build network: the TAP slot pool, firewall checks, L2 source guard.
+//! - [`lease`] — one VM's slot lease and the seal, which returns the lease as soon as the
+//!   network is gone. [`net_host`] is the seam its host commands run through.
 //! - [`warm_cache`] — the per-`(project,language)` persistent cache drive.
 //! - [`toolchain`] — toolchain-image selection, the host-side language sniff, its digest.
 //! - [`reuse`] — per-target build keys, build-cache reuse, and build provenance.
@@ -47,7 +49,9 @@ mod collect;
 mod dockerfile;
 mod host_setup;
 mod manifest;
+mod lease;
 mod net;
+mod net_host;
 mod progress;
 mod quota;
 mod reuse;

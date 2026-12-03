@@ -76,6 +76,8 @@ esac
     let lease = net.acquire(false).await.expect("acquire build net");
     let release = format!("/sys/class/net/{}", lease.tap); // for diagnostics only
     eprintln!("leased tap={} ip={} ({release})", lease.tap, lease.guest_ip);
+    let (l_tap, l_mac, l_ip) = (lease.tap.clone(), lease.mac.clone(), lease.guest_ip.clone());
+    let lease = SharedLease::new(lease);
 
     let cfg = BuildVmConfig {
         jailer_bin: fc_release.join("jailer-v1.15.1-x86_64"),
@@ -104,9 +106,9 @@ esac
         console_log_max_bytes: 1024 * 1024,
         seccomp_filter: None,
         netns: None,
-        tap_device: Some(lease.tap.clone()),
-        guest_mac: Some(lease.mac.clone()),
-        guest_ip: Some(lease.guest_ip.clone()),
+        tap_device: Some(l_tap.clone()),
+        guest_mac: Some(l_mac.clone()),
+        guest_ip: Some(l_ip.clone()),
         gateway_ip: Some(net.gateway.clone()),
         egress_proxy: Some(net.proxy_url()),
         lang_hint: None,
@@ -117,12 +119,14 @@ esac
         dockerfile: None,
         build_subdir: None,
         fetch_deadline: Duration::from_secs(20),
-        seal: Some(make_seal(lease.tap.clone())),
+        seal: Some(lease.seal()),
     };
     std::fs::create_dir_all(&cfg.chroot_base).unwrap();
 
     let run = BuildVm::run("netseal", &cfg, &data.join("run")).await;
-    net.release(lease).await;
+    // A sealed VM no longer holds its slot: the seal returned it, not the exit.
+    let released_at_seal = lease.is_released();
+    lease.release().await;
     let run = run.expect("build VM run");
     assert_eq!(
         run.outcome,
@@ -158,6 +162,7 @@ esac
         "direct egress must be blocked by the firewall"
     );
     assert_eq!(sealed, "down", "compile phase must be sealed (offline)");
+    assert!(released_at_seal, "the seal must return the network lease");
     println!("PASS: networked build — proxy allowlist + firewall + fetch-then-seal");
 }
 
@@ -411,6 +416,8 @@ async fn sealcap_build(
     use jkbase_orch::build_vm::{BuildOutcome, BuildVm, BuildVmConfig};
     let _ = std::fs::remove_file(output_img);
     let lease = net.acquire(false).await.expect("acquire build net");
+    let (l_tap, l_mac, l_ip) = (lease.tap.clone(), lease.mac.clone(), lease.guest_ip.clone());
+    let lease = SharedLease::new(lease);
     let (scratch, out, cache_size) = (2u64 << 30, 256u64 << 20, 1u64 << 30);
     let cfg = BuildVmConfig {
         jailer_bin: fc_release.join("jailer-v1.15.1-x86_64"),
@@ -439,9 +446,9 @@ async fn sealcap_build(
         console_log_max_bytes: 1024 * 1024,
         seccomp_filter: None,
         netns: None,
-        tap_device: Some(lease.tap.clone()),
-        guest_mac: Some(lease.mac.clone()),
-        guest_ip: Some(lease.guest_ip.clone()),
+        tap_device: Some(l_tap.clone()),
+        guest_mac: Some(l_mac.clone()),
+        guest_ip: Some(l_ip.clone()),
         gateway_ip: Some(net.gateway.clone()),
         egress_proxy: Some(net.proxy_url()),
         lang_hint: Some("rust".into()),
@@ -452,10 +459,13 @@ async fn sealcap_build(
         dockerfile: None,
         build_subdir: None,
         fetch_deadline,
-        seal: Some(make_seal(lease.tap.clone())),
+        seal: Some(lease.seal()),
     };
     let run = BuildVm::run(tag, &cfg, &data.join("run")).await;
-    net.release(lease).await;
+    // Every completed run here sealed — signalled, or forced at the deadline — and either
+    // way the seal returned the lease before the VM exited.
+    let released_at_seal = lease.is_released();
+    lease.release().await;
     let run = run.expect("build VM run");
     let log = jkbase_orch::build_output::read_capped(output_img, "/build.log", 8192)
         .ok()
@@ -464,6 +474,7 @@ async fn sealcap_build(
         .unwrap_or_default();
     println!("--- {tag}: {:?} wall={:?}\n{log}", run.outcome, run.wall);
     assert_eq!(run.outcome, BuildOutcome::Completed, "{tag}: VM must complete");
+    assert!(released_at_seal, "{tag}: the seal must return the network lease");
     jkbase_orch::build_output::read_status(output_img).ok().flatten()
 }
 

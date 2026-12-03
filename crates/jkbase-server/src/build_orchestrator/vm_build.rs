@@ -11,7 +11,7 @@ use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_ar
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
 use super::toolchain::{detect_language, toolchain_builder_digest};
 use super::warm_cache::is_seal_captured_toolchain;
-use super::{BuildDeps, dockerfile, net::make_seal, now, warm_cache};
+use super::{BuildDeps, dockerfile, lease::SharedLease, now, warm_cache};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::store::TargetKind;
@@ -321,7 +321,8 @@ pub(super) async fn build_one_target_inner(
         .with_context(|| format!("reserve build memory for '{}'", spec.name))?;
 
     // Lease an isolated TAP when a build network is configured, so this VM can
-    // fetch deps through the egress proxy during FETCH and is sealed for COMPILE.
+    // fetch deps through the egress proxy during FETCH and is sealed for COMPILE. The seal
+    // returns the lease once the TAP is gone; the exit path below returns it otherwise.
     let lease = match &deps.net {
         Some(net) => Some(
             net.acquire(is_dockerfile)
@@ -330,17 +331,22 @@ pub(super) async fn build_one_target_inner(
         ),
         None => None,
     };
-    let (tap_device, guest_mac, guest_ip, gateway_ip, egress_proxy, seal) =
-        match (&deps.net, &lease) {
-            (Some(net), Some(l)) => (
-                Some(l.tap.clone()),
-                Some(l.mac.clone()),
-                Some(l.guest_ip.clone()),
-                Some(net.gateway.clone()),
-                Some(net.proxy_url_for(is_dockerfile)),
-                Some(make_seal(l.tap.clone())),
-            ),
-            _ => (None, None, None, None, None, None),
+    let (tap_device, guest_mac, guest_ip, gateway_ip, egress_proxy, seal, lease) =
+        match (&deps.net, lease) {
+            (Some(net), Some(l)) => {
+                let (tap, mac, ip) = (l.tap.clone(), l.mac.clone(), l.guest_ip.clone());
+                let shared = SharedLease::new(l);
+                (
+                    Some(tap),
+                    Some(mac),
+                    Some(ip),
+                    Some(net.gateway.clone()),
+                    Some(net.proxy_url_for(is_dockerfile)),
+                    Some(shared.seal()),
+                    Some(shared),
+                )
+            }
+            _ => (None, None, None, None, None, None, None),
         };
 
     let cfg = BuildVmConfig {
@@ -417,9 +423,10 @@ pub(super) async fn build_one_target_inner(
     // The VM has exited (or never booted): its memory is free for the next build now, not
     // after this target's post-run collection.
     drop(mem_reservation);
-    // Always return the network lease (delete TAP + free slot), even on error.
-    if let (Some(net), Some(l)) = (&deps.net, lease) {
-        net.release(l).await;
+    // Always return the network lease (revoke its grant, delete TAP, free slot), even on
+    // error — unless the seal already did.
+    if let Some(l) = lease {
+        l.release().await;
     }
     let run = run_res.with_context(|| format!("run build VM for '{}'", spec.name))?;
 

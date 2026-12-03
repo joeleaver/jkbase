@@ -1,14 +1,13 @@
-//! The isolated per-build network: TAP slots on the build bridge, the firewall checks that
-//! must hold before attacker-controlled code runs networked, the L2 source guard, and the
-//! seal that takes a build VM offline for COMPILE. The public-any (dockerfile) egress grant
+//! The isolated per-build network: the TAP slot pool on the build bridge, the firewall checks
+//! that must hold before attacker-controlled code runs networked, and the L2 source guard. A
+//! slot's lease and the seal live in [`super::lease`]; the public-any (dockerfile) egress grant
 //! a lease may carry lives in [`super::dockerfile`].
 
+use super::net_host::{NetHost, SystemNetHost};
 use anyhow::{Context, Result, bail};
-use jkbase_orch::build_vm::SealFn;
-use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 /// Isolated per-build network: an IP/TAP slot pool on the build bridge. A build
 /// VM can reach ONLY the egress proxy on the gateway (enforced host-side by the
@@ -22,78 +21,21 @@ pub struct BuildNet {
     /// used only by `builder = "dockerfile"` builds. `None` (or equal to
     /// `proxy_port`) → dockerfile builds share the narrow allowlist proxy.
     pub proxy_any_port: Option<u16>,
-    subnet_prefix: String,
-    uid: u32,
+    pub(super) subnet_prefix: String,
+    pub(super) uid: u32,
     pool_size: u8,
     // std (not tokio) Mutex: the critical sections are tiny pop/push with no await,
     // and NetLease's Drop safety-net must return the slot synchronously.
-    free_slots: std::sync::Mutex<Vec<u8>>,
+    pub(super) free_slots: std::sync::Mutex<Vec<u8>>,
     /// Serializes ALL JKBUILD mutations (install/clear of per-lease rules) within
     /// this process. Builds fan out concurrently (semaphore-bounded) and each touches
     /// iptables, so without this two acquires/releases could interleave their rule
     /// edits. Paired with `iptables -w` (which serializes against OTHER processes —
     /// e.g. the ExecStartPre firewall script — via the xtables lock), this makes the
     /// revoke path reliable rather than silently fail-open on lock contention.
-    fw_lock: Mutex<()>,
-}
-
-/// A leased build-network slot (its TAP + guest IP/MAC); returned via [`BuildNet::release`].
-pub struct NetLease {
-    /// Back-reference for the `Drop` safety-net (return the slot, revoke the grant).
-    net: Arc<BuildNet>,
-    slot: u8,
-    pub(super) tap: String,
-    pub(super) guest_ip: String,
-    pub(super) mac: String,
-    /// Whether this lease was granted a per-source ACCEPT to the public-any
-    /// (dockerfile) egress proxy port, so [`BuildNet::release`] revokes exactly
-    /// what [`BuildNet::acquire`] installed.
-    any_egress: bool,
-    /// Set by the explicit async [`BuildNet::release`] so `Drop` doesn't double-clean.
-    released: bool,
-}
-
-impl Drop for NetLease {
-    fn drop(&mut self) {
-        if self.released {
-            return; // the explicit async release already cleaned up.
-        }
-        // Safety net: a panic or runtime cancellation skipped the explicit release.
-        // Best-effort BLOCKING cleanup so a dropped build can't leak its slot
-        // (pool-exhaustion DoS) or its :3129 grant. No fw_lock (can't .await in Drop);
-        // each `iptables -w -D` is atomic under the xtables lock, enough for a
-        // single-rule revoke.
-        if self.any_egress
-            && let Some(any_port) = self.net.proxy_any_port
-        {
-            let spec = self.net.any_egress_rule(&self.guest_ip, any_port);
-            for _ in 0..8 {
-                // Bounded `-w 5`: Drop is blocking + uncancellable, so a contended
-                // xtables lock must not pin this worker thread indefinitely.
-                let mut args = vec![
-                    "-w".to_string(),
-                    "5".to_string(),
-                    "-D".to_string(),
-                    "JKBUILD".to_string(),
-                ];
-                args.extend(spec.iter().cloned());
-                let removed = std::process::Command::new("iptables")
-                    .args(&args)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !removed {
-                    break;
-                }
-            }
-        }
-        let _ = std::process::Command::new("ip")
-            .args(["link", "delete", &self.tap])
-            .status();
-        if let Ok(mut slots) = self.net.free_slots.lock() {
-            slots.push(self.slot);
-        }
-    }
+    pub(super) fw_lock: Mutex<()>,
+    /// Runs the lease lifecycle's host commands (TAP setup/teardown, the public-any grant).
+    pub(super) host: Arc<dyn NetHost>,
 }
 
 impl BuildNet {
@@ -105,6 +47,27 @@ impl BuildNet {
         proxy_any_port: Option<u16>,
         uid: u32,
         pool_size: u8,
+    ) -> Self {
+        Self::with_host(
+            bridge,
+            gateway,
+            proxy_port,
+            proxy_any_port,
+            uid,
+            pool_size,
+            Arc::new(SystemNetHost),
+        )
+    }
+
+    /// [`BuildNet::new`] over a given host — tests substitute a fake one.
+    pub(super) fn with_host(
+        bridge: String,
+        gateway: String,
+        proxy_port: u16,
+        proxy_any_port: Option<u16>,
+        uid: u32,
+        pool_size: u8,
+        host: Arc<dyn NetHost>,
     ) -> Self {
         let subnet_prefix = {
             let mut parts: Vec<&str> = gateway.split('.').collect();
@@ -125,122 +88,12 @@ impl BuildNet {
             pool_size,
             free_slots: std::sync::Mutex::new(free_slots),
             fw_lock: Mutex::new(()),
+            host,
         }
     }
 
     pub fn proxy_url(&self) -> String {
         format!("http://{}:{}", self.gateway, self.proxy_port)
-    }
-
-    /// Lease a slot and bring up its TAP — owned by the build uid (so the jailed
-    /// firecracker can open it) and mastered to the build bridge.
-    ///
-    /// `allow_any_egress` (dockerfile builds) grants THIS lease's guest IP — and
-    /// only it — a per-source firewall rule to the public-any egress proxy. The
-    /// firewall opens the public-any port to no one by default, so a hostile
-    /// non-dockerfile build can't ignore its assigned narrow proxy and reach broad
-    /// egress directly: the in-guest `jkbase.proxy=` boot-arg is only a hint, and
-    /// the guest is untrusted, so the network layer is the real boundary.
-    pub async fn acquire(self: &Arc<Self>, allow_any_egress: bool) -> Result<NetLease> {
-        let slot = {
-            let mut slots = self.free_slots.lock().unwrap();
-            slots
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("build network pool exhausted"))?
-        };
-        let tap = format!("jkbld{slot}");
-        let guest_ip = format!("{}.{}", self.subnet_prefix, slot as u16 + 1);
-        let mac = format!("AA:FC:00:1F:00:{slot:02X}");
-        if let Err(e) = self.setup_tap(&tap).await {
-            self.free_slots.lock().unwrap().push(slot);
-            return Err(e);
-        }
-        // Per-VM public-any scoping. Slots (hence guest IPs) are reused, so a
-        // crashed dockerfile lease could leave a stale grant that a later
-        // non-dockerfile lease on the same IP would inherit — always clear first,
-        // then grant only for a dockerfile lease. A no-op when the public-any proxy
-        // is unconfigured (`proxy_any_port` None), so non-activated boxes are
-        // unchanged.
-        let mut any_egress = false;
-        if let Some(any_port) = self.proxy_any_port {
-            let _fw = self.fw_lock.lock().await;
-            self.clear_any_egress(&guest_ip, any_port).await;
-            if allow_any_egress {
-                if let Err(e) = self.install_any_egress(&guest_ip, any_port).await {
-                    // Fail closed: roll back the TAP + slot rather than boot a VM
-                    // that can't reach the proxy it was told to use.
-                    let _ = run_ip(&["link", "delete", &tap]).await;
-                    self.free_slots.lock().unwrap().push(slot);
-                    return Err(e);
-                }
-                any_egress = true;
-            }
-        }
-        Ok(NetLease {
-            net: Arc::clone(self),
-            slot,
-            tap,
-            guest_ip,
-            mac,
-            any_egress,
-            released: false,
-        })
-    }
-
-    /// Tear the leased TAP down (idempotent — the seal may already have deleted
-    /// it), revoke any per-lease public-any egress grant, and return the slot. Marks
-    /// the lease released so its `Drop` safety-net is a no-op.
-    pub async fn release(&self, mut lease: NetLease) {
-        if lease.any_egress
-            && let Some(any_port) = self.proxy_any_port
-        {
-            let _fw = self.fw_lock.lock().await;
-            self.clear_any_egress(&lease.guest_ip, any_port).await;
-        }
-        let _ = run_ip(&["link", "delete", &lease.tap]).await;
-        self.free_slots.lock().unwrap().push(lease.slot);
-        lease.released = true;
-    }
-
-    async fn setup_tap(&self, tap: &str) -> Result<()> {
-        let _ = run_ip(&["link", "delete", tap]).await; // clear any stale device
-        run_ip(&[
-            "tuntap",
-            "add",
-            "dev",
-            tap,
-            "mode",
-            "tap",
-            "user",
-            &self.uid.to_string(),
-        ])
-        .await?;
-        run_ip(&["link", "set", tap, "master", &self.bridge]).await?;
-        // Bridge port isolation: isolated ports cannot forward to each other at
-        // L2 (only to the bridge/gateway), so concurrent tenants' build VMs are
-        // mutually unreachable even though they share one bridge. This is what
-        // actually blocks VM-to-VM lateral movement (the L3 FORWARD DROP never
-        // sees intra-bridge frames).
-        run_ip(&[
-            "link",
-            "set",
-            "dev",
-            tap,
-            "type",
-            "bridge_slave",
-            "isolated",
-            "on",
-        ])
-        .await?;
-        // Belt-and-suspenders: drop IPv6 on the port (the guest also boots with
-        // ipv6.disable=1), so there's no fe80:: path around the IPv4 firewall.
-        let _ = tokio::process::Command::new("sysctl")
-            .arg("-w")
-            .arg(format!("net.ipv6.conf.{tap}.disable_ipv6=1"))
-            .status()
-            .await;
-        run_ip(&["link", "set", tap, "up"]).await?;
-        Ok(())
     }
 
     /// Verify the build bridge + firewall are provisioned (tools/setup-build-net.sh)
@@ -475,17 +328,6 @@ impl BuildNet {
     }
 }
 
-async fn run_ip(args: &[&str]) -> Result<()> {
-    let status = tokio::process::Command::new("ip")
-        .args(args)
-        .status()
-        .await?;
-    if !status.success() {
-        bail!("ip {args:?} failed: {status}");
-    }
-    Ok(())
-}
-
 /// The ebtables (L2/bridge filter) chain holding the per-VM source-guard rules.
 const SOURCE_GUARD_CHAIN: &str = "JKBUILD_SG";
 
@@ -512,27 +354,4 @@ async fn ebtables_ok(args: &[&str]) -> bool {
         .await
         .map(|s| s.success())
         .unwrap_or(false)
-}
-
-/// The host seal action: delete the build VM's TAP so its COMPILE phase is
-/// offline, then VERIFY it is gone. Host-enforced — the guest can't recreate a host
-/// TAP. A TAP that survives fails the seal, and with it the build (the VM is killed),
-/// rather than letting COMPILE run online.
-pub(super) fn make_seal(tap: String) -> SealFn {
-    Box::new(move || {
-        let tap = tap.clone();
-        Box::pin(async move {
-            let _ = tokio::process::Command::new("ip")
-                .args(["link", "delete", &tap])
-                .status()
-                .await;
-            if Path::new("/sys/class/net").join(&tap).exists() {
-                // The TAP name stays in the host log; the build error the tenant sees
-                // doesn't name host interfaces.
-                error!(tap = %tap, "build TAP still exists after `ip link delete`");
-                bail!("the build network could not be sealed");
-            }
-            Ok(())
-        })
-    })
 }
