@@ -225,7 +225,8 @@ async fn managed_db_loopback_roundtrip_survives_hibernate_and_reboot() {
 /// `/query`, so presenting / omitting a token minted by the jkbase issuer's `jose` (the exact
 /// format `auth.jkbase.app` emits and the engine's `rhypedb-authz` verifies) drives the engine:
 ///   - authenticated ⇒ create ALLOWED (200) + read returns the row (count=1)
-///   - anonymous     ⇒ read filtered to 0, create REFUSED (500)
+///   - anonymous     ⇒ read filtered to 0, create REFUSED (403: rhypedb ≥0.3.0 answers a rule
+///     denial 403; older engines said 500)
 /// This exercises the WHOLE jkbase-side chain under test: agent seeds `rules.rhype` + `jwks.json`
 /// into the meta volume + sets `RHYPEDB_RULES`/`RHYPEDB_AUTH_JWKS` → the engine verifies the
 /// EdDSA JWT offline against the baked JWKS → the rules gate the query. Rules-OFF is already the
@@ -393,7 +394,7 @@ async fn managed_db_rules_enforced_e2e() {
     eprintln!("[rules-e2e] seed WITH token = {seed_auth:?}");
     let read_auth = get(&client, guest_ip, "/", Some(&bearer)).await;
     eprintln!("[rules-e2e] read WITH token = {read_auth:?}");
-    // Anonymous: read filtered to zero, create REFUSED (500).
+    // Anonymous: read filtered to zero, create REFUSED (403: a rule denial).
     let read_anon = get(&client, guest_ip, "/", None).await;
     eprintln!("[rules-e2e] read WITHOUT token = {read_anon:?}");
     let seed_anon = get(&client, guest_ip, "/seed", None).await;
@@ -425,8 +426,8 @@ async fn managed_db_rules_enforced_e2e() {
     );
     assert_eq!(
         seed_anon.as_deref(),
-        Some("seed status=500\n"),
-        "anonymous create must be REFUSED (a denied write fails loud)"
+        Some("seed status=403\n"),
+        "anonymous create must be REFUSED (a denied write fails loud, as 403 Forbidden)"
     );
     println!(
         "PASS: P4 rules enforced in-VM — authenticated create/read ALLOWED, anonymous read \

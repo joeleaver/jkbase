@@ -6,19 +6,23 @@ use super::*;
 /// leaves tenant data disks written by the previous engine, and a tenant then redeploys with
 /// `@fulltext` added. Rules are ON, so ranked results must obey them like any other read.
 ///   1. (only with `JKB_BASELAYERS_PREV` — a store whose platform.json names the PREVIOUS
-///      rhypedb blob) boot the OLD engine with a `@fulltext`-free schema and seed rows as two
-///      users, then hard-kill it;
-///   2. boot the CURRENT engine (`JKB_BASELAYERS`) over the SAME data disk with `@fulltext`
-///      added: pre-existing rows backfill in the background (`.matches` refuses with progress
-///      until built), a new write indexes synchronously; `.matches` returns only the caller's
-///      rows (rules), rank-ordered with non-increasing BM25 `score`; stemming holds; anonymous
-///      gets a filtered empty 200; `.contains` + plain reads still serve the old rows;
+///      rhypedb blob) boot the OLD engine and seed rows as two users, then hard-kill it. The
+///      schema is `@fulltext`-free, or — with `JKB_PREV_FULLTEXT=1`, for a previous engine that
+///      has full-text (≥ cd7e198) — already `@fulltext`, and the old engine finishes building its
+///      own index before the kill. That is the 0.3.0 rollout's shape: 0.3.0 rebuilds every index
+///      an older release built into its new key layout, in the background, on first open;
+///   2. boot the CURRENT engine (`JKB_BASELAYERS`) over the SAME data disk with `@fulltext`:
+///      a write lands at once (writes never wait on the build); pre-existing rows (re)build in
+///      the background, and until then `.matches` refuses with 503 + progress — never a 500 or
+///      any other status — then serves; `.matches` returns only the caller's rows (rules),
+///      rank-ordered with non-increasing BM25 `score`; stemming holds; anonymous gets a filtered
+///      empty 200; `.contains` + plain reads still serve the old rows;
 ///   3. hard-kill + cold reboot: the persisted index serves the same ranking immediately.
 /// Without `JKB_BASELAYERS_PREV` step 1 is skipped and every row is written by the current
 /// engine (still proves fulltext + rules + persistence in a real DB VM).
 ///
 ///   same env as `managed_db_rules_enforced_e2e`, plus optionally
-///   JKB_BASELAYERS_PREV=/abs/.firecracker/baselayers-prev
+///   JKB_BASELAYERS_PREV=/abs/.firecracker/baselayers-prev [JKB_PREV_FULLTEXT=1]
 #[tokio::test]
 #[ignore = "engine-upgrade + fulltext e2e: needs KVM + root + bun.ext4 + baselayers + verity rootfs (JKB_ROOTFS)"]
 async fn managed_db_engine_upgrade_fulltext_e2e() {
@@ -40,6 +44,7 @@ async fn managed_db_engine_upgrade_fulltext_e2e() {
     };
     assert!(rootfs.exists(), "JKB_ROOTFS {} missing", rootfs.display());
     let prev_store = std::env::var("JKB_BASELAYERS_PREV").ok().map(PathBuf::from);
+    let prev_fulltext = std::env::var("JKB_PREV_FULLTEXT").is_ok_and(|v| v == "1");
     if let Some(p) = &prev_store {
         assert!(p.join("platform.json").exists(), "JKB_BASELAYERS_PREV {} has no platform.json", p.display());
     }
@@ -168,11 +173,29 @@ async fn managed_db_engine_upgrade_fulltext_e2e() {
     const FULLTEXT: &str =
         "type Post {\n    title: String @fulltext(analyzer: \"english\")\n    owner: String @indexed\n}\n";
     const MATCHES: &str = r#"Post.matches(.title, "invoices", k: 10)"#;
+    // Poll `.matches` until it serves (or 60s pass) → (last reply, every refusal seen meanwhile).
+    async fn wait_fulltext_built(
+        client: &reqwest::Client,
+        ip: &str,
+        bearer: &str,
+    ) -> (Option<(u16, serde_json::Value)>, Vec<Option<(u16, serde_json::Value)>>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut refusals = Vec::new();
+        loop {
+            let r = query(client, ip, MATCHES, Some(bearer)).await;
+            if r.as_ref().is_some_and(|r| r.0 == 200) || std::time::Instant::now() >= deadline {
+                return (r, refusals);
+            }
+            eprintln!("[ft-e2e] waiting for the fulltext build: {r:?}");
+            refusals.push(r);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
 
     // --- 1. previous engine writes the pre-upgrade rows.
     let mut seeded_by_prev = false;
     if let Some(prev) = &prev_store {
-        let (img, layers) = bake(prev, PLAIN, "prev");
+        let (img, layers) = bake(prev, if prev_fulltext { FULLTEXT } else { PLAIN }, "prev");
         let mut vm = VmInstance::start(tag, &config_for(img, layers), &fx.data.join("ftdb-run0"))
             .await
             .expect("previous-engine DB VM should start");
@@ -182,14 +205,22 @@ async fn managed_db_engine_upgrade_fulltext_e2e() {
             statuses.push(query(&client, guest_ip, &create(t, "user-1"), Some(who)).await.map(|r| r.0));
         }
         statuses.push(query(&client, guest_ip, &create("Invoice for someone else", "user-2"), Some(&u2)).await.map(|r| r.0));
+        // With @fulltext, let the old engine finish ITS index (old key layout) so the current
+        // engine has a built index of an older release to rebuild, not just rows to backfill.
+        let prev_built = if prev_fulltext {
+            wait_fulltext_built(&client, guest_ip, &u1).await.0.map(|r| r.0)
+        } else {
+            Some(200)
+        };
         let _ = vm.stop().await; // hard kill: the new engine must also replay the old WAL
-        eprintln!("[ft-e2e] prev engine ready={ready:?} seed statuses={statuses:?}");
+        eprintln!("[ft-e2e] prev engine ready={ready:?} seed statuses={statuses:?} built={prev_built:?}");
         assert!(ready.is_some(), "the previous engine must boot");
         assert!(statuses.iter().all(|s| *s == Some(200)), "previous-engine seeds must succeed: {statuses:?}");
+        assert_eq!(prev_built, Some(200), "the previous engine must build its own full-text index");
         seeded_by_prev = true;
     }
 
-    // --- 2. current engine over the same disk, @fulltext added.
+    // --- 2. current engine over the same disk, with @fulltext.
     let (img, layers) = bake(&store_dir, FULLTEXT, "cur");
     let config = config_for(img, layers);
     let mut vm = VmInstance::start(tag, &config, &fx.data.join("ftdb-run1"))
@@ -206,17 +237,13 @@ async fn managed_db_engine_upgrade_fulltext_e2e() {
             assert_eq!(s, Some(200), "seed {t:?} on the current engine");
         }
     }
-    // Background backfill of pre-existing rows: `.matches` errors with progress until built.
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    let mut first = query(&client, guest_ip, MATCHES, Some(&u1)).await;
-    while first.as_ref().is_none_or(|r| r.0 != 200) && std::time::Instant::now() < deadline {
-        eprintln!("[ft-e2e] waiting for the fulltext build: {first:?}");
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        first = query(&client, guest_ip, MATCHES, Some(&u1)).await;
-    }
+    // A write right after boot, while the (re)build is most likely still running: writes never
+    // wait on it, and the build must pick the row up.
     let new_write = query(&client, guest_ip, &create("Invoicing runbook", "user-1"), Some(&u1))
         .await
         .map(|r| r.0);
+    // Background (re)build of pre-existing rows: `.matches` refuses with 503 + progress until built.
+    let (built, refusals) = wait_fulltext_built(&client, guest_ip, &u1).await;
     let ranked = query(&client, guest_ip, MATCHES, Some(&u1)).await;
     let ranked_u2 = query(&client, guest_ip, MATCHES, Some(&u2)).await;
     let ranked_anon = query(&client, guest_ip, MATCHES, None).await;
@@ -238,6 +265,16 @@ async fn managed_db_engine_upgrade_fulltext_e2e() {
     eprintln!("[ft-e2e] ready={ready:?} new_write={new_write:?}\n  ranked={ranked:?}\n  u2={ranked_u2:?}\n  anon={ranked_anon:?}\n  contains={contains:?}\n  all_u1={all_u1:?}\n  rebooted={rebooted:?}");
     assert!(ready.is_some(), "the current engine must boot over the previous engine's data");
     assert_eq!(new_write, Some(200), "a post-upgrade write must succeed");
+    eprintln!("[ft-e2e] {} refusal(s) while building; built={:?}", refusals.len(), built.as_ref().map(|r| r.0));
+    assert_eq!(built.as_ref().map(|r| r.0), Some(200), "the full-text build must finish within 60s");
+    for r in &refusals {
+        let (status, body) = r.as_ref().expect("a refusal while building is still an engine reply");
+        assert_eq!(*status, 503, "a building index is 503 Service Unavailable, nothing else: {body}");
+        assert!(
+            body["error"].as_str().is_some_and(|e| e.contains("still building")),
+            "the 503 names the build and its progress: {body}"
+        );
+    }
     let (status, body) = ranked.expect("ranked query must return");
     assert_eq!(status, 200, "ranked query: {body}");
     let got = titles(&body);
