@@ -116,7 +116,12 @@ if [ "${RHYPEDB:-0}" = "1" ]; then
     )
     install -m755 "$RHYPEDB_SRC/target/x86_64-unknown-linux-musl/release/rhypedb-server" \
         "$ASSET_DIR/rhypedb-server"
-    echo "[install] rhypedb-server staged: $("$ASSET_DIR/rhypedb-server" --version 2>/dev/null | head -1 || echo '(staged)')"
+    # The binary has no --version: record the crate version + the binary's hash beside it, for
+    # build-base-layer.sh to stamp into platform.json (`engine_version`).
+    RHYPEDB_VER="$(cd "$RHYPEDB_SRC" && cargo metadata --no-deps --format-version 1 \
+        | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rhypedb-server"))')"
+    echo "$RHYPEDB_VER $(sha256sum "$ASSET_DIR/rhypedb-server" | cut -d' ' -f1)" > "$ASSET_DIR/rhypedb-server.version"
+    echo "[install] rhypedb-server $RHYPEDB_VER staged"
 fi
 
 # Host layer tooling for tools/build-base-layer.sh (WS4): mkfs.erofs packs the

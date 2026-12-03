@@ -48,6 +48,13 @@ BUN_VER="${BUN_VER:-1.3.14}"
 # rhypedb-server staged by tools/install-image-tools.sh (RHYPEDB=1). See
 # docs/managed-rhypedb-design.md.
 RHYPEDB_BIN="${RHYPEDB_BIN:-$REPO_ROOT/.firecracker/assets/rhypedb-server}"
+# The engine's release version, recorded as `runtimes.rhypedb.engine_version` so
+# ship-rhypedb-layer.sh can tell an engine downgrade from an upgrade (the binary has no
+# --version). RHYPEDB_VERSION wins; otherwise the `<version> <sha256>` sidecar
+# install-image-tools.sh writes at $RHYPEDB_BIN.version, used only while its hash still
+# matches the binary. Neither ⇒ the field is left out and the ship guard treats the engine as
+# unknown (fail closed).
+RHYPEDB_VERSION="${RHYPEDB_VERSION:-}"
 WORK="${WORK:-$REPO_ROOT/.firecracker/work/base-layer}"
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -229,15 +236,38 @@ bake_rhypedb_layer() {
     pack_layer "$stage" "rhypedb"
     RHYPEDB_DIGEST="$PACK_DIGEST"; RHYPEDB_FILE="$PACK_FILE"; RHYPEDB_SIZE="$PACK_SIZE"; RHYPEDB_VERITY="$PACK_VERITY"
     RHYPEDB_RH="$PACK_ROOT_HASH"; RHYPEDB_SALT="$PACK_SALT"; RHYPEDB_DS="$PACK_DATA_SIZE"
+    rhypedb_engine_version
+}
+
+# Sets RHYPEDB_VERSION (see its definition) or leaves it empty with a warning.
+rhypedb_engine_version() {
+    if [ -z "$RHYPEDB_VERSION" ] && [ -f "$RHYPEDB_BIN.version" ]; then
+        local ver sha
+        read -r ver sha < "$RHYPEDB_BIN.version"
+        if [ "$sha" = "$(sha256sum "$RHYPEDB_BIN" | cut -d' ' -f1)" ]; then
+            RHYPEDB_VERSION="$ver"
+        else
+            echo "[rhypedb] WARNING: $RHYPEDB_BIN.version describes another binary — ignoring it" >&2
+        fi
+    fi
+    if [ -n "$RHYPEDB_VERSION" ]; then
+        [[ "$RHYPEDB_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] \
+            || { echo "RHYPEDB_VERSION '$RHYPEDB_VERSION' is not a semver" >&2; exit 1; }
+        echo "[rhypedb] engine version $RHYPEDB_VERSION"
+    else
+        echo "[rhypedb] WARNING: engine version unknown (set RHYPEDB_VERSION); ship-rhypedb-layer.sh will treat it as a possible downgrade" >&2
+    fi
 }
 
 # The platform.json `runtimes.rhypedb` entry for the layer bake_rhypedb_layer just packed.
 rhypedb_entry_json() {
+    local ver=""
+    [ -n "$RHYPEDB_VERSION" ] && ver=", \"engine_version\": \"$RHYPEDB_VERSION\""
     cat <<JSON
 {
       "name": "rhypedb", "role": "runtime", "media": "erofs",
       "digest": "$RHYPEDB_DIGEST", "file": "$RHYPEDB_FILE", "size": $RHYPEDB_SIZE, "fs_verity": $RHYPEDB_VERITY,
-      "verity": { "root_hash": "$RHYPEDB_RH", "salt": "$RHYPEDB_SALT", "data_size": $RHYPEDB_DS }
+      "verity": { "root_hash": "$RHYPEDB_RH", "salt": "$RHYPEDB_SALT", "data_size": $RHYPEDB_DS }$ver
     }
 JSON
 }
