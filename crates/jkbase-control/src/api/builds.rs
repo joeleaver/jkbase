@@ -1,0 +1,353 @@
+//! Server-side builds: starting, running and reporting build jobs.
+
+use super::*;
+
+/// 202 response to `POST /build`: the build runs asynchronously; poll the
+/// build-job resource at `GET /projects/{id}/builds/{build_id}` for status.
+#[derive(Serialize)]
+pub struct BuildStartedResponse {
+    pub build_id: u64,
+    pub project_id: String,
+}
+
+/// `POST /projects/{id}/build` — the one build-pipeline intake funnel. Accepts a
+/// gzipped source tarball, registers a build job, and fans out per-target build
+/// VMs asynchronously (design §4/§12). Returns 202 immediately; the client polls
+/// the build-job resource. Reuses `deploy_locks` (serialize per project), the
+/// 2 GiB body limit, and the storage-quota 402 in the shared deploy tail.
+pub(super) async fn build(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Path(id): Path<String>,
+    Query(q): Query<BuildQuery>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if let Err(e) = require_project_owner(&state, &tenant, &id) {
+        return e.into_response();
+    }
+    match start_build_job(&state, &id, body.to_vec(), q.rebuild()) {
+        Ok(build_id) => (
+            StatusCode::ACCEPTED,
+            Json(BuildStartedResponse {
+                build_id,
+                project_id: id,
+            }),
+        )
+            .into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /projects/{id}/build?rebuild=true` — skip per-target build reuse for this build.
+/// Accepts the usual spellings (`true`/`1`/`yes`/`on`); anything else is false rather than a
+/// 400, so a rebuild request can never fail the deploy over its syntax.
+#[derive(Deserialize, Default)]
+pub(super) struct BuildQuery {
+    #[serde(default)]
+    rebuild: Option<String>,
+}
+
+impl BuildQuery {
+    fn rebuild(&self) -> bool {
+        matches!(
+            self.rebuild.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+            Some("true" | "1" | "yes" | "on" | "")
+        )
+    }
+}
+
+/// Why the shared build funnel refused to start a job.
+pub(super) enum StartBuildError {
+    /// The server-side build pipeline isn't enabled (`build_callback` is None).
+    NotEnabled,
+    /// The project is at its build-minute cap (pre-build 402 gate).
+    OverQuota(String),
+    /// A deploy/build/rollback is already running for this project.
+    Locked,
+    /// A store error allocating/persisting the build record.
+    Internal(String),
+}
+
+impl StartBuildError {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            StartBuildError::NotEnabled => (
+                StatusCode::NOT_IMPLEMENTED,
+                Json(ErrorResponse {
+                    error: "server-side build pipeline is not enabled".to_string(),
+                }),
+            )
+                .into_response(),
+            StartBuildError::OverQuota(msg) => (
+                StatusCode::PAYMENT_REQUIRED,
+                Json(ErrorResponse { error: msg }),
+            )
+                .into_response(),
+            StartBuildError::Locked => (
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: "a deploy or build is already in progress".to_string(),
+                }),
+            )
+                .into_response(),
+            StartBuildError::Internal(msg) => internal_error(msg),
+        }
+    }
+}
+
+/// The one build-pipeline funnel shared by every trigger (CLI `POST /build`,
+/// git-push): enforce the pre-build 402 gate, serialize per project,
+/// allocate a build id, persist a `Queued` record, and spawn the background job.
+/// Ownership/authentication is the caller's responsibility. Returns the new
+/// build id. The `DeployLockGuard` is moved into the spawned task and releases
+/// on drop — including on panic-unwind, so a wedged build can't lock the project
+/// forever.
+pub(super) fn start_build_job(
+    state: &Arc<AppState>,
+    id: &str,
+    source_tar_gz: Vec<u8>,
+    rebuild: bool,
+) -> Result<u64, StartBuildError> {
+    if state.build_callback.is_none() {
+        return Err(StartBuildError::NotEnabled);
+    }
+
+    // Pre-build 402 gate: a project already at its build-minute cap can't launch
+    // (prevents launch-storms — threat-model P1-4; the build VM is metered on
+    // exit, but the gate must debit before launch). deploy_locks already
+    // serializes builds per project, so this MTD check can't be raced past.
+    {
+        let month_start = crate::store::month_start_epoch(auth::timestamp());
+        let used = state
+            .store
+            .sum_month_to_date(id, month_start)
+            .map(|m| m.build_seconds)
+            .unwrap_or(0);
+        let cap = state
+            .store
+            .get_quota(id)
+            .map(|q| q.build_seconds_per_month)
+            .unwrap_or(crate::store::DEFAULT_QUOTA.build_seconds_per_month);
+        if used >= cap {
+            return Err(StartBuildError::OverQuota(format!(
+                "build-minute quota exceeded: {used} of {cap} build-seconds used this month"
+            )));
+        }
+    }
+
+    let guard = DeployLockGuard::try_acquire(state, id).ok_or(StartBuildError::Locked)?;
+
+    let build_id = state
+        .store
+        .next_build_id(id)
+        .map_err(|e| StartBuildError::Internal(e.to_string()))?;
+    let now = auth::timestamp();
+    let rec = BuildRecord {
+        project_id: id.to_string(),
+        build_id,
+        phase: BuildPhase::Queued,
+        targets: Vec::new(),
+        log_tail: String::new(),
+        phase_timings_ms: Default::default(),
+        deployed_version: None,
+        error: None,
+        source_commit: None,
+        created_at: now,
+        updated_at: now,
+    };
+    state
+        .store
+        .save_build(&rec)
+        .map_err(|e| StartBuildError::Internal(e.to_string()))?;
+
+    let state_bg = state.clone();
+    let id_bg = id.to_string();
+    tokio::spawn(async move {
+        {
+            // Released on completion OR panic-unwind of the build task.
+            let _guard = guard;
+            run_build_job(state_bg.clone(), &id_bg, build_id, source_tar_gz, rebuild).await;
+        }
+        // Lock is free now: rebuild the latest tip if a git push was deferred
+        // while this build held the lock (coalesced; no-op otherwise).
+        drain_pending_git_push(state_bg, id_bg).await;
+    });
+
+    Ok(build_id)
+}
+
+/// Re-read the latest build record, apply `f`, stamp `updated_at`, and persist.
+/// Re-reading each time preserves concurrent per-target writes from the server
+/// orchestrator — control only mutates at phase boundaries, so they don't overlap.
+fn update_build(
+    state: &AppState,
+    project_id: &str,
+    build_id: u64,
+    f: impl FnOnce(&mut BuildRecord),
+) {
+    match state.store.get_build(project_id, build_id) {
+        Ok(Some(mut r)) => {
+            f(&mut r);
+            r.updated_at = auth::timestamp();
+            if let Err(e) = state.store.save_build(&r) {
+                tracing::warn!(project_id, build_id, error = %e, "failed to persist build record");
+            }
+        }
+        Ok(None) => tracing::warn!(project_id, build_id, "build record vanished mid-update"),
+        Err(e) => tracing::warn!(project_id, build_id, error = %e, "failed to read build record"),
+    }
+}
+
+/// Drive one build job to a terminal state: fan out per-target build VMs (via the
+/// server-provided callback), then on success hand the assembled artifacts to the
+/// shared deploy tail. Atomic — any target failure fails the whole build and no
+/// `live` swap happens (design §12). Always leaves the record Succeeded or Failed.
+pub(super) async fn run_build_job(
+    state: Arc<AppState>,
+    project_id: &str,
+    build_id: u64,
+    source_tar_gz: Vec<u8>,
+    rebuild: bool,
+) {
+    update_build(&state, project_id, build_id, |r| {
+        r.phase = BuildPhase::Building
+    });
+
+    let Some(cb) = state.build_callback.clone() else {
+        update_build(&state, project_id, build_id, |r| {
+            r.phase = BuildPhase::Failed;
+            r.error = Some("build pipeline not enabled".to_string());
+        });
+        return;
+    };
+
+    let fanout_start = std::time::Instant::now();
+    let ctx = BuildContext {
+        project_id: project_id.to_string(),
+        build_id,
+        source_tar_gz,
+        rebuild,
+    };
+    let staged = match cb(ctx).await {
+        Ok(p) => p,
+        Err(e) => {
+            // The full error (with the build log tail) goes to the build record the CLI
+            // polls; the journal gets a short summary, so an operator reading the server log
+            // sees WHY a build failed instead of only "build VM exited cleanly". Parts of it
+            // are guest-written (artifact names, digests), so it is bounded and logged with
+            // `?` (quoted + escaped): a hostile build can't forge fields or lines.
+            let summary = format!("{e:#}");
+            tracing::warn!(
+                project_id,
+                build_id,
+                error = ?log_summary(&summary),
+                "build failed"
+            );
+            update_build(&state, project_id, build_id, |r| {
+                r.phase = BuildPhase::Failed;
+                r.error = Some(format!("build failed: {e:#}"));
+            });
+            return;
+        }
+    };
+    let fanout_ms = fanout_start.elapsed().as_millis() as u64;
+
+    let mut project = match state.store.get_project(project_id) {
+        Ok(Some(p)) => p,
+        _ => {
+            update_build(&state, project_id, build_id, |r| {
+                r.phase = BuildPhase::Failed;
+                r.error = Some("project not found at activation".to_string());
+            });
+            return;
+        }
+    };
+
+    let activate_start = std::time::Instant::now();
+    match activate_deployment(&state, &mut project, &staged).await {
+        Ok(version) => {
+            let activate_ms = activate_start.elapsed().as_millis() as u64;
+            update_build(&state, project_id, build_id, |r| {
+                r.phase = BuildPhase::Succeeded;
+                r.deployed_version = Some(version);
+                r.phase_timings_ms.insert("fanout".to_string(), fanout_ms);
+                r.phase_timings_ms
+                    .insert("activate".to_string(), activate_ms);
+            });
+            info!(
+                project_id,
+                build_id, version, "build succeeded; deployment activated"
+            );
+        }
+        Err(e) => {
+            update_build(&state, project_id, build_id, |r| {
+                r.phase = BuildPhase::Failed;
+                r.error = Some(format!("activation failed: {e:#}"));
+                r.phase_timings_ms.insert("fanout".to_string(), fanout_ms);
+            });
+        }
+    }
+
+    let _ = state.store.prune_builds(project_id, 20);
+}
+
+/// `GET /projects/{id}/builds/{build_id}` — one build job's terminal/in-flight
+/// status, per-target sub-status, captured log tail, and per-phase timings.
+pub(super) async fn get_build(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Path((id, build_id)): Path<(String, u64)>,
+) -> impl IntoResponse {
+    if let Err(e) = require_project_owner(&state, &tenant, &id) {
+        return e.into_response();
+    }
+    match state.store.get_build(&id, build_id) {
+        Ok(Some(rec)) => (StatusCode::OK, Json(rec)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("build {build_id} not found"),
+            }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /projects/{id}/builds` — build history, newest first.
+pub(super) async fn list_builds(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_project_owner(&state, &tenant, &id) {
+        return e.into_response();
+    }
+    match state.store.list_builds(&id) {
+        Ok(builds) => (StatusCode::OK, Json(builds)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// The first line of a build error, cut to [`LOG_SUMMARY_MAX`] chars, for the journal.
+pub(super) fn log_summary(error: &str) -> String {
+    let line = error.lines().next().unwrap_or_default();
+    let mut out: String = line.chars().take(LOG_SUMMARY_MAX).collect();
+    if line.chars().count() > LOG_SUMMARY_MAX {
+        out.push('…');
+    }
+    out
+}
+pub(super) const LOG_SUMMARY_MAX: usize = 256;
