@@ -24,7 +24,8 @@ Scanned: every deployment a tenant can be live on or roll back to —
 In each, `_database.json` (if present) marks a managed DB: it must parse as a JSON object and
 the staged `_database/schema.rhype` must be readable. The build stages the tenant's schema and
 rules under those fixed names whatever their source paths (`stage_db_file` in
-build_orchestrator/run.rs; `jkbase db schema` writes the same name), so the manifest's `schema`
+build_orchestrator/run.rs; the `POST /projects/{id}/db/schema` handler in
+jkbase-control/src/api/db.rs writes the same name), so the manifest's `schema`
 / `rules` fields — the tenant's jkbase.toml source paths — are never used here. Every
 `_database/*.rhype` (schema.rhype, rules.rhype if present) is read. A hit is a parenthesised `@indexed(` in the
 raw text OR in the text with `//` comments stripped: rhypedb's `@indexed` takes exactly one
