@@ -1,0 +1,350 @@
+//! Shared handler state: the server-provided callbacks, [`AppState`] and the per-project
+//! deploy lock.
+
+use super::*;
+
+pub type DeployCallback = Box<
+    dyn Fn(String, u64) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync,
+>;
+
+/// Server-side refusal checks for a deployment tree that is about to go live: called with
+/// `(project_id, deployment_dir)` BEFORE the `live` swap (deploy, build, schema push, rollback),
+/// so a refused version never becomes what the next wake/restart/resume boots. Pure policy only
+/// (e.g. the [R4] managed-DB tier-flip guard) — it must not touch the running VM. Any `Err` is a
+/// refusal ([`DeployRefused`], HTTP 409); the project stays on its previous version.
+pub type DeployPrecheckCallback = Box<
+    dyn Fn(String, PathBuf) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Fully reap a deleted project's runtime resources — stop its VM, free the
+/// IP/TAP allocation, and remove its on-disk artifacts. Mirrors `DeployCallback`
+/// (control owns no orch dependency); the server binary provides the impl.
+pub type TeardownCallback =
+    Box<dyn Fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
+
+/// What to tear down when a managed-DB credential is revoked ([R5]): a single revoked
+/// key, or every relay for a deleted/transferred project.
+pub enum DbRevokeScope {
+    Key(String),
+    Project(String),
+}
+
+/// Fire-and-forget: force-close LIVE managed-DB reach-plane relays on key revocation or
+/// project delete/transfer ([R5]) — blocking new connects isn't enough, the attacker must
+/// be out NOW. The server wires this to the relay registry's `cancel_key`/`cancel_project`;
+/// control owns no proxy dependency (mirrors `CertRequest`).
+pub type DbRevokeCallback = Arc<dyn Fn(DbRevokeScope) + Send + Sync>;
+
+/// Kick off a managed-DB backup for `(project_id, backup_id)`: resolve the running VM, pull
+/// the tar from the in-VM DB's `/admin/backup/stream`, stream it into the platform backup
+/// store, and flip the catalog row to Complete/Failed. Fire-and-forget (the server impl
+/// spawns the executor; the CLI polls the catalog). Control owns no orch/object-store
+/// dependency — the server binary provides the impl (mirrors [`DbRevokeCallback`]).
+pub type DbBackupCallback = Arc<dyn Fn(String, String) + Send + Sync>;
+
+/// Kick off a managed-DB restore of `backup_id` into `project_id`: read the tar from the
+/// platform store and push it to the agent, which untars it and respawns rhypedb with
+/// `RHYPEDB_RESTORE_FROM`. Fire-and-forget (the server impl spawns the executor).
+pub type DbRestoreCallback = Arc<dyn Fn(String, String) + Send + Sync>;
+
+/// Destroy a project's dedicated-tier DB VM (`{id}.db`) and its data disk `{id}.db.img` — the
+/// tenant's explicit, irreversible reclaim of a dedicated database (e.g. one stranded when the
+/// project left the dedicated tier, which no deploy will ever reap on its own). A co-located DB
+/// lives on the app VM's own disk and is never touched. The server binary provides the impl
+/// (mirrors [`TeardownCallback`]).
+pub type DbDropCallback = Box<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<DbDropOutcome>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What a [`DbDropCallback`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbDropOutcome {
+    /// The DB VM and its disk are gone.
+    Dropped,
+    /// There was no dedicated DB VM or disk.
+    NothingToDrop,
+    /// Something else still holds the DB VM — a wake / hibernate / boot still in flight after the
+    /// wait, or its disk lease (a fence in progress) — so nothing was touched (retry).
+    Busy,
+}
+
+/// An op the owner's DB tools forward to the project's managed DB. Each maps to exactly ONE
+/// hard-coded rhypedb route — the agent picks the path per variant, so there is no host- or
+/// console-controlled path passthrough. Three are on rhypedb's OPEN loopback plane (`/query`,
+/// `/schema`, `/status`); [`DbQueryOp::RewriteCovers`] is the single `/admin/*` route reachable
+/// here, and the agent authorizes it with the in-guest admin token (never seen by the host or the
+/// owner). See `docs/managed-rhypedb-*`.
+pub enum DbQueryOp {
+    /// `POST /query` — the path query language (filter/traverse/limit/create/update/…).
+    Query(String),
+    /// `GET /schema` — schema introspection (types, fields, the relationship graph, SDL).
+    Schema,
+    /// `GET /status` — metering counts (objects/edges/vectors/queries).
+    Status,
+    /// `POST /admin/rewrite-covers` — bring every stored cover up to the current engine's rules
+    /// (repairs an old-engine store whose `/status` reports `cover_peers_sound: false`). Mutating
+    /// and long-running but idempotent + interruptible: a rerun redoes only what is still stale.
+    /// The server single-flights it per project, holds the DB VM warm, and bounds it with a long
+    /// deadline of its own.
+    RewriteCovers,
+}
+
+/// The verbatim engine result of a [`DbQueryOp`]: rhypedb's own HTTP status + JSON body,
+/// passed back to the console UNCHANGED so query/parse/governor errors (400) surface as-is.
+pub struct DbQueryResult {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Proxy a console DB read/write to the project's managed DB: wake the VM, reach the agent
+/// over its eth0 splice seam (secret-gated), and forward to the in-VM DB's open loopback HTTP
+/// plane. Owner-scoped at the router. `Err(String)` is a transport/wake failure; the engine's
+/// own errors ride back inside `Ok(DbQueryResult { status: 4xx, .. })`. The server binary
+/// provides the impl (control owns no orch dependency; mirrors [`DbBackupCallback`]).
+pub type DbQueryCallback = Arc<
+    dyn Fn(String, DbQueryOp) -> Pin<Box<dyn Future<Output = Result<DbQueryResult, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Inputs handed to the server-provided build orchestrator for one build job.
+pub struct BuildContext {
+    pub project_id: String,
+    pub build_id: u64,
+    /// The uploaded source tree as a gzipped tar (jkbase.toml + per-target source
+    /// dirs + site content; `.git`/`node_modules`/`target` excluded by the CLI).
+    pub source_tar_gz: Vec<u8>,
+    /// Build every target in a VM even when an identical earlier build could be reused
+    /// (`jkbase deploy --rebuild`). Fresh artifacts still refresh the reuse cache.
+    pub rebuild: bool,
+}
+
+/// Drives the per-target build fan-out (design §12) and returns a fully-assembled
+/// artifact directory (the `_functions/*`, `_servers/*`, `*.json` layout) ready
+/// for [`activate_deployment`]. Provided by the server binary, which owns
+/// jkbase-orch and the jailer privilege — control has no orch dependency, exactly
+/// mirroring [`DeployCallback`]. The orchestrator reports per-target progress by
+/// writing the build record through its own `Store` handle (the same redb the API
+/// reads), so `GET /builds/{id}` reflects live sub-status.
+pub type BuildCallback = Arc<
+    dyn Fn(BuildContext) -> Pin<Box<dyn Future<Output = anyhow::Result<PathBuf>> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub type RoutingTable = Arc<tokio::sync::RwLock<std::collections::HashMap<String, String>>>;
+/// host-key → owner/site, mirror of all Active domains (see jkbase-proxy::DomainMap).
+pub type DomainMap = Arc<tokio::sync::RwLock<std::collections::HashMap<String, DomainTarget>>>;
+/// Fire-and-forget request to (proactively) issue a TLS cert for a verified
+/// custom domain. Wired by the server to the proxy's CertManager.
+pub type CertRequest = Arc<dyn Fn(String) + Send + Sync>;
+/// Issuance state of a custom/wildcard host's cert, as the cert manager sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertState {
+    /// Not issued yet (issuance pending / retrying).
+    Missing,
+    Issued,
+    /// No cert serving and the cert manager STOPPED ordering: repeated failures (or the
+    /// `_acme-challenge` CNAME is gone) → `retry_at: None`, re-verify to retry; or the
+    /// owner's ACME order budget is spent → `retry_at: Some(unix)`, retried then.
+    Failed {
+        retry_at: Option<u64>,
+    },
+    /// Like `Failed`, but an earlier cert is still loaded and serving until it expires.
+    RenewalFailed {
+        retry_at: Option<u64>,
+    },
+}
+/// Query a host's cert state (wired by the server to the proxy's CertManager).
+pub type CertStatusFn = Arc<dyn Fn(&str) -> CertState + Send + Sync>;
+/// Drop a released host's issued cert (resolver + on-disk cache) so a removed domain
+/// stops being served and renewed. Wired by the server to the proxy's CertManager.
+pub type CertRemove = Arc<dyn Fn(String) + Send + Sync>;
+/// DNS read used by domain verification: `(fqdn, "TXT" | "CNAME" | "CAA")` → the answers' data.
+/// `Ok` is an AUTHORITATIVE answer (NOERROR or NXDOMAIN; possibly empty); `Err` means the
+/// lookup itself failed (network, timeout, SERVFAIL) and says nothing about the tenant's
+/// DNS — callers must never read it as "record absent" (the cert manager would count a
+/// resolver outage against a tenant's give-up budget). Pluggable so the verification +
+/// conflict logic is testable offline; defaults to DoH ([`doh_lookup`]).
+pub type DnsLookup = Arc<
+    dyn Fn(String, &'static str) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<String>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Whether (and how) this server can serve `*.<base>` wildcard domains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WildcardSupport {
+    /// No TLS (local dev): wildcards route on the plain-HTTP proxy port; no cert.
+    PlainHttp,
+    /// TLS with a DNS-01 backend: a wildcard's cert is issued through CNAME delegation
+    /// of `_acme-challenge.<base>` to `<random-label>.<zone>` — a zone under the
+    /// platform domain the DNS-01 backend can already write.
+    Dns01 { zone: String },
+    /// TLS but no DNS-01 backend: wildcard registration is REFUSED rather than
+    /// half-working (a wildcard cert can't be obtained any other way).
+    Unsupported,
+}
+
+pub struct AppState {
+    pub store: Store,
+    pub log_store: LogStore,
+    pub deploy_dir: PathBuf,
+    pub deploy_callback: Option<DeployCallback>,
+    /// Refusal checks run against the NEW deployment dir before the `live` swap. `None` ⇒ no
+    /// server-side policy (tests without an orchestrator).
+    pub deploy_precheck_callback: Option<DeployPrecheckCallback>,
+    /// Tears down a deleted project's VM + IP/TAP + on-disk artifacts (mirrors
+    /// `deploy_callback`). `None` leaves cleanup to the boot-time orphan sweep.
+    pub teardown_callback: Option<TeardownCallback>,
+    /// Server-provided per-target build orchestrator (mirrors `deploy_callback`).
+    /// `None` disables the server-side build pipeline (`POST /build` → 501).
+    pub build_callback: Option<BuildCallback>,
+    pub routing_table: Option<RoutingTable>,
+    pub domain_map: Option<DomainMap>,
+    pub cert_request: Option<CertRequest>,
+    pub cert_status: Option<CertStatusFn>,
+    pub cert_remove: Option<CertRemove>,
+    /// DNS reads for TXT ownership + ACME-delegation checks (default: DoH).
+    pub dns_lookup: DnsLookup,
+    /// Fail-closed default [`WildcardSupport::Unsupported`]; the server sets it from
+    /// its TLS config.
+    pub wildcard_support: WildcardSupport,
+    /// Per-tenant anti-squat / ACME-budget caps on wildcard claims.
+    pub wildcard_limits: crate::store::WildcardLimits,
+    /// Per-tenant ACME order budget. The server's cert manager charges it on every
+    /// order; the API only reads it (re-verify refuses to re-arm past it).
+    pub acme_budget: crate::store::AcmeOrderBudget,
+    /// Per-tenant bound on domain verifies: each costs outbound DNS the tenant chooses
+    /// the timing of (and may target another tenant's pending wildcard).
+    pub verify_limiter: VerifyLimiter,
+    /// Tears down live managed-DB relays on key revocation / project delete ([R5]).
+    pub db_revoke_callback: Option<DbRevokeCallback>,
+    /// Runs a managed-DB backup (host-relay pull → platform store). `None` ⇒ backups disabled
+    /// on this server (`POST /db/backups` → 503).
+    pub db_backup_callback: Option<DbBackupCallback>,
+    /// Runs a managed-DB restore (host-push → in-guest untar). `None` ⇒ restore disabled.
+    pub db_restore_callback: Option<DbRestoreCallback>,
+    /// Proxies a console DB read/write to the in-VM DB's open loopback HTTP plane (query /
+    /// schema / status). `None` ⇒ the console DB tools are disabled (`… /db/query` → 503).
+    pub db_query_callback: Option<DbQueryCallback>,
+    /// Drops a project's dedicated DB VM + disk (`DELETE … /db/dedicated`). `None` ⇒ 503.
+    pub db_drop_callback: Option<DbDropCallback>,
+    /// Platform apex (e.g. `jkbase.app`), for classifying subdomains vs custom domains.
+    pub platform_domain: String,
+    /// Optional platform-operator admin token (jkbase-server `--admin-token`).
+    /// When `Some` and a request presents a matching `X-Admin-Token`, the quota
+    /// endpoint may raise limits above defaults. `None` = no admin path at all.
+    pub admin_token: Option<String>,
+    /// Per-project serialization for deploy/build/rollback. A plain
+    /// `std::sync::Mutex` (critical sections never await) so [`DeployLockGuard`]
+    /// can release on `Drop` — a panicking spawned build task can't leak the lock.
+    deploy_locks: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Bounds concurrent in-flight `git-receive-pack` bodies (each buffers up to
+    /// `PACK_MAX_BYTES`) so the unauthenticated-at-the-router git endpoint can't
+    /// be used to OOM the shared control plane.
+    pub(super) git_pack_permits: Arc<tokio::sync::Semaphore>,
+    /// Projects whose git-push build was deferred because a build was already
+    /// running; drained (rebuilding the latest tip) when the deploy lock frees.
+    pub(super) pending_git_pushes: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl AppState {
+    pub fn new(store: Store, log_store: LogStore, deploy_dir: PathBuf) -> Self {
+        Self {
+            store,
+            log_store,
+            deploy_dir,
+            deploy_callback: None,
+            deploy_precheck_callback: None,
+            teardown_callback: None,
+            build_callback: None,
+            routing_table: None,
+            domain_map: None,
+            cert_request: None,
+            cert_status: None,
+            cert_remove: None,
+            dns_lookup: Arc::new(|name, rtype| Box::pin(doh_lookup(name, rtype))),
+            wildcard_support: WildcardSupport::Unsupported,
+            wildcard_limits: crate::store::WildcardLimits::default(),
+            acme_budget: crate::store::AcmeOrderBudget::default(),
+            verify_limiter: VerifyLimiter::default(),
+            db_revoke_callback: None,
+            db_backup_callback: None,
+            db_restore_callback: None,
+            db_query_callback: None,
+            db_drop_callback: None,
+            platform_domain: "jkbase.app".to_string(),
+            admin_token: None,
+            deploy_locks: std::sync::Mutex::new(std::collections::HashSet::new()),
+            git_pack_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PACKS)),
+            pending_git_pushes: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// True if the request carries a valid platform-admin token. Always false
+    /// unless the server was started with `--admin-token`, so a tenant can never
+    /// self-elevate above the platform default quotas.
+    pub(super) fn is_admin_request(&self, headers: &axum::http::HeaderMap) -> bool {
+        let Some(configured) = self.admin_token.as_deref() else {
+            return false;
+        };
+        let Some(presented) = headers.get("x-admin-token").and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        ct_eq(configured.as_bytes(), presented.as_bytes())
+    }
+}
+
+/// Length-checked constant-time byte comparison, so a near-miss admin token isn't
+/// distinguishable by how long the comparison takes.
+pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// RAII guard for the per-project deploy/build/rollback lock. Acquiring fails if
+/// the project is already locked; the guard releases the lock on `Drop` —
+/// including when the holder unwinds. That matters most for the build path, which
+/// moves the guard into a detached task running a multi-minute, attacker-
+/// influenced fan-out: a panic there must not wedge the project forever.
+pub(super) struct DeployLockGuard {
+    state: Arc<AppState>,
+    id: String,
+}
+
+impl DeployLockGuard {
+    /// Lock `id`, or `None` if a deploy/build/rollback is already in progress.
+    pub(super) fn try_acquire(state: &Arc<AppState>, id: &str) -> Option<Self> {
+        let mut locks = state.deploy_locks.lock().unwrap_or_else(|p| p.into_inner());
+        if locks.insert(id.to_string()) {
+            Some(Self {
+                state: state.clone(),
+                id: id.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for DeployLockGuard {
+    fn drop(&mut self) {
+        let mut locks = self
+            .state
+            .deploy_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        locks.remove(&self.id);
+    }
+}

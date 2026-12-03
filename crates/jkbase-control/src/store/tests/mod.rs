@@ -1,0 +1,87 @@
+use super::*;
+use crate::jose::{self, Claims, VerifyOptions};
+
+mod access_keys;
+mod auth_keys;
+mod db_access;
+mod db_backups;
+mod deployments;
+mod domain_claims;
+mod domains;
+mod hosts;
+mod l4_ports;
+mod projects;
+mod quota;
+mod schedules;
+mod secrets;
+mod usage;
+
+fn tmp_db() -> (Store, std::path::PathBuf) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("jkbase-store-test-{nanos}.redb"));
+    (Store::open(&path).unwrap(), path)
+}
+
+fn meta(project: &str, version: u64) -> DeploymentMeta {
+    DeploymentMeta {
+        project_id: project.to_string(),
+        version,
+        created_at: version, // arbitrary but ordered
+        layer_digests: Vec::new(),
+    }
+}
+
+fn auth_claims(project: &str, now: u64) -> Claims {
+    Claims {
+        iss: format!("https://auth.jkbase.app/v1/projects/{project}"),
+        sub: "end-user-1".into(),
+        aud: project.into(),
+        iat: now,
+        exp: now + 3600,
+        jti: "jti".into(),
+        claims: None,
+    }
+}
+
+fn domain(host: &str, project: &str, tenant: &str, status: DomainStatus) -> DomainRecord {
+    DomainRecord {
+        host: host.to_string(),
+        project_id: project.to_string(),
+        tenant_id: tenant.to_string(),
+        site: None,
+        kind: if host.contains('.') {
+            DomainKind::Custom
+        } else {
+            DomainKind::Subdomain
+        },
+        status,
+        token: "tok".to_string(),
+        created_at: 0,
+        acme_delegation: None,
+    }
+}
+
+fn wildcard(host: &str, project: &str, tenant: &str, status: DomainStatus) -> DomainRecord {
+    DomainRecord {
+        kind: DomainKind::Wildcard,
+        acme_delegation: Some("0123456789abcdef0123456789abcdef".into()),
+        ..domain(host, project, tenant, status)
+    }
+}
+
+fn project(store: &Store, id: &str, tenant: &str) {
+    store
+        .create_project(&Project {
+            id: id.into(),
+            name: id.into(),
+            tenant_id: Some(tenant.into()),
+            current_version: None,
+            state: ProjectState::Stopped,
+            vm_ip: None,
+            domains: vec![],
+        })
+        .unwrap();
+}

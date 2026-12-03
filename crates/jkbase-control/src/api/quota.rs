@@ -1,0 +1,468 @@
+//! Usage and quotas: per-project limits (incl. the admin-only build limits) and
+//! per-tenant limits.
+
+use super::*;
+
+#[derive(Serialize)]
+pub struct UsageResponse {
+    /// Month-to-date CPU seconds (cpu_jiffies / USER_HZ).
+    pub cpu_seconds: f64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    /// Latest billed storage sample (data disks by blocks actually in use).
+    pub storage_bytes: u64,
+    /// What the storage quota CHECKS count right now: as `storage_bytes` but with each data disk
+    /// at its full size (`jkbase_common::storage::project_reserved_bytes`). This, not the billed
+    /// figure, is what a deploy / object write is refused against. `#[serde(default)]` on the
+    /// wire for older clients.
+    #[serde(default)]
+    pub storage_reserved_bytes: u64,
+    /// Month-to-date server-side build-VM seconds.
+    pub build_seconds: u64,
+    /// Month-to-date DB-attributable warm-VM seconds (time a VM was held warm by a
+    /// managed-DB reach-plane relay). `#[serde(default)]` on the wire for older clients.
+    #[serde(default)]
+    pub warm_seconds: u64,
+    pub month_start: u64,
+}
+
+#[derive(Serialize)]
+pub struct QuotaResponse {
+    pub storage_bytes_max: u64,
+    pub bandwidth_bytes_per_month: u64,
+    pub build_seconds_per_month: u64,
+    pub max_objects: u64,
+    pub max_buckets: u64,
+    /// Build-VM guest RAM override in MiB; `null` = the host's default build size.
+    pub build_mem_mib: Option<u32>,
+    /// True if this project has a per-project override (vs platform defaults).
+    pub overridden: bool,
+    pub bandwidth_blocked: bool,
+    pub blocked_reason: Option<String>,
+}
+
+/// A partial quota update. EVERY cap is optional: an omitted field (`None`) keeps the
+/// project's CURRENT effective value rather than resetting it. This makes a partial set
+/// safe from ANY client — load-bearing under `--admin-token`, where the clamp is skipped
+/// and a spurious `0` would silently zero an untouched cap (the prod footgun that zeroed
+/// `oxidegen`'s storage cap while only raising its bandwidth, 2026-07-02).
+///
+/// `deny_unknown_fields` rejects a misspelled cap (e.g. `storage_gib`) instead of
+/// silently dropping it — without required fields there is otherwise nothing to force a
+/// 422 on a typo'd body.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SetQuotaRequest {
+    #[serde(default)]
+    pub storage_bytes_max: Option<u64>,
+    #[serde(default)]
+    pub bandwidth_bytes_per_month: Option<u64>,
+    #[serde(default)]
+    pub build_seconds_per_month: Option<u64>,
+    #[serde(default)]
+    pub max_objects: Option<u64>,
+    #[serde(default)]
+    pub max_buckets: Option<u64>,
+    /// Build-VM guest RAM in MiB, platform-admin only (see [`check_build_mem`]). `0` clears
+    /// the override back to the host default; any other value must lie within
+    /// `BUILD_MEM_MIB_MIN..=BUILD_MEM_MIB_MAX`.
+    #[serde(default)]
+    pub build_mem_mib: Option<u32>,
+}
+
+impl SetQuotaRequest {
+    /// True if no cap was supplied at all. Such a body would merge to a pure no-op yet
+    /// still persist an override row (flipping `overridden` true) and return 200 — a
+    /// silent-success footgun, so callers reject it rather than write it.
+    pub(super) fn is_empty(&self) -> bool {
+        self.storage_bytes_max.is_none()
+            && self.bandwidth_bytes_per_month.is_none()
+            && self.build_seconds_per_month.is_none()
+            && self.max_objects.is_none()
+            && self.max_buckets.is_none()
+            && self.build_mem_mib.is_none()
+    }
+}
+
+/// Gate the build-memory field of a quota write. Unlike the other caps it is never
+/// "clamped to default" for a tenant: the default is the host's, and a bigger build VM
+/// spends RAM shared by every tenant, so only a platform admin may touch it at all (a
+/// tenant body carrying it is refused outright rather than silently dropped, so the CLI
+/// can't report a success that didn't happen). The range check is a typo guard; the host
+/// also refuses a size above its build-memory budget when the build runs.
+pub(super) fn check_build_mem(req: &SetQuotaRequest, is_admin: bool) -> Result<(), (StatusCode, String)> {
+    use crate::store::{BUILD_MEM_MIB_MAX, BUILD_MEM_MIB_MIN};
+    match req.build_mem_mib {
+        None => Ok(()),
+        Some(_) if !is_admin => Err((
+            StatusCode::FORBIDDEN,
+            "build_mem_mib can only be set by the platform operator".into(),
+        )),
+        Some(0) => Ok(()),
+        Some(v) if (BUILD_MEM_MIB_MIN..=BUILD_MEM_MIB_MAX).contains(&v) => Ok(()),
+        Some(v) => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "build_mem_mib {v} is out of range ({BUILD_MEM_MIB_MIN}..={BUILD_MEM_MIB_MAX}, or 0 to clear)"
+            ),
+        )),
+    }
+}
+
+/// Merge a partial [`SetQuotaRequest`] onto the project's CURRENT effective limits.
+/// An omitted cap keeps `current` (never resets to 0). A present cap is clamped to the
+/// platform default for tenants; a platform-admin write (`is_admin`) may raise it above
+/// the default. Pure so the merge/clamp is unit-testable without an `AppState`.
+pub(super) fn resolve_quota(
+    req: &SetQuotaRequest,
+    current: &crate::store::QuotaLimits,
+    is_admin: bool,
+) -> crate::store::QuotaLimits {
+    let field = |requested: Option<u64>, current: u64, default: u64| match requested {
+        None => current,
+        Some(v) if is_admin => v,
+        Some(v) => v.min(default),
+    };
+    let d = crate::store::DEFAULT_QUOTA;
+    crate::store::QuotaLimits {
+        storage_bytes_max: field(
+            req.storage_bytes_max,
+            current.storage_bytes_max,
+            d.storage_bytes_max,
+        ),
+        bandwidth_bytes_per_month: field(
+            req.bandwidth_bytes_per_month,
+            current.bandwidth_bytes_per_month,
+            d.bandwidth_bytes_per_month,
+        ),
+        build_seconds_per_month: field(
+            req.build_seconds_per_month,
+            current.build_seconds_per_month,
+            d.build_seconds_per_month,
+        ),
+        max_objects: field(req.max_objects, current.max_objects, d.max_objects),
+        max_buckets: field(req.max_buckets, current.max_buckets, d.max_buckets),
+        // Admin-gated by `check_build_mem` before this runs; `0` clears the override.
+        build_mem_mib: match req.build_mem_mib {
+            None => current.build_mem_mib,
+            Some(0) => None,
+            Some(v) => Some(v),
+        },
+    }
+}
+
+#[derive(Serialize)]
+pub struct TenantQuotaResponse {
+    /// Max projects the tenant may hold warm simultaneously via managed-DB relays.
+    pub warm_vm_max: u32,
+    /// Max TOTAL live managed-DB relays the tenant may hold across all its projects.
+    pub warm_relay_max: u32,
+    /// True if this tenant has an override (vs the platform default).
+    pub overridden: bool,
+}
+
+#[derive(Deserialize)]
+pub struct SetTenantQuotaRequest {
+    pub warm_vm_max: u32,
+    pub warm_relay_max: u32,
+}
+
+/// Month-to-date metered usage for a project. Works while hibernated (store-only).
+pub(super) async fn get_project_usage(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.store.get_project(&id) {
+        Ok(Some(p)) if p.tenant_id.as_deref() == Some(&tenant.id) => {}
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: format!("project '{id}' not found"),
+                }),
+            )
+                .into_response();
+        }
+    }
+    let month_start = crate::store::month_start_epoch(auth::timestamp());
+    let base = match state.store.sum_month_to_date(&id, month_start) {
+        Ok(mtd) => mtd,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+    // Roll up the project's dedicated DB VM usage, if any (P2, decision #3). A dedicated project's
+    // DB runs in a sibling VM metered under `{id}.db`; a co-located or DB-less project has no such
+    // rows so this adds zero. The `.db` suffix mirrors jkbase-server's `vm_identity::vm_id` and can
+    // never collide with a real project id (`is_valid_project_id` forbids `.`); the `sum_month_to_date`
+    // `"{id}:"` prefix excludes `"{id}.db:"`, so the two never double-count. Storage is NOT rolled
+    // up: the DB VM's disk is billed on the base row (`project_storage_bytes`, which the quota caps
+    // enforce), and a `.db` row's gauge may still hold a pre-move sample this month.
+    let db = state
+        .store
+        .sum_month_to_date(&format!("{id}.db"), month_start)
+        .unwrap_or_default();
+    let storage_reserved_bytes = {
+        let data_dir = state
+            .deploy_dir
+            .parent()
+            .unwrap_or(&state.deploy_dir)
+            .to_path_buf();
+        let pid = id.clone();
+        tokio::task::spawn_blocking(move || {
+            jkbase_common::storage::project_reserved_bytes(&data_dir, &pid)
+        })
+        .await
+        .unwrap_or(0)
+    };
+    Json(UsageResponse {
+        cpu_seconds: base.cpu_jiffies.saturating_add(db.cpu_jiffies) as f64 / 100.0,
+        rx_bytes: base.rx_bytes.saturating_add(db.rx_bytes),
+        tx_bytes: base.tx_bytes.saturating_add(db.tx_bytes),
+        storage_bytes: base.storage_bytes,
+        storage_reserved_bytes,
+        build_seconds: base.build_seconds.saturating_add(db.build_seconds),
+        warm_seconds: base.warm_seconds.saturating_add(db.warm_seconds),
+        month_start,
+    })
+    .into_response()
+}
+
+pub(super) async fn get_project_quota(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    // Owner-scoped for tenants; a platform admin may read any project's quota (so the
+    // CLI's post-`set` confirmation read shows the real values instead of a 404→default
+    // when an operator sets a quota on a tenant's project via `--admin-token`).
+    let is_admin = state.is_admin_request(&headers);
+    match state.store.get_project(&id) {
+        Ok(Some(p)) if is_admin || p.tenant_id.as_deref() == Some(&tenant.id) => {}
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: format!("project '{id}' not found"),
+                }),
+            )
+                .into_response();
+        }
+    }
+    let limits = state
+        .store
+        .get_quota(&id)
+        .unwrap_or(crate::store::DEFAULT_QUOTA);
+    let overridden = state.store.get_quota_override(&id).ok().flatten().is_some();
+    let status = state.store.get_quota_status(&id).ok().flatten();
+    Json(QuotaResponse {
+        storage_bytes_max: limits.storage_bytes_max,
+        bandwidth_bytes_per_month: limits.bandwidth_bytes_per_month,
+        build_seconds_per_month: limits.build_seconds_per_month,
+        max_objects: limits.max_objects,
+        max_buckets: limits.max_buckets,
+        build_mem_mib: limits.build_mem_mib,
+        overridden,
+        bandwidth_blocked: status
+            .as_ref()
+            .map(|s| s.bandwidth_blocked)
+            .unwrap_or(false),
+        blocked_reason: status.and_then(|s| s.blocked_reason),
+    })
+    .into_response()
+}
+
+/// Set a per-project quota override by merging a PARTIAL request onto the project's
+/// current effective limits. Owner-scoped. A cap the request actually carries is CLAMPED
+/// to [`DEFAULT_QUOTA`] for tenants — a tenant can only *restrict* the caps it sets, never
+/// raise one above the default (untrusted-tenant threat model); a cap it omits is left at
+/// its current value (so a tenant write can't disturb an admin-granted above-default cap
+/// it didn't touch). A platform operator presenting a valid `X-Admin-Token` (server
+/// `--admin-token`) bypasses both the owner-scoping and the clamp, so it can grant a
+/// higher limit. No admin token configured ⇒ no admin path: every set is clamped. A body
+/// carrying no cap at all is rejected (400) rather than written as a no-op override.
+pub(super) async fn set_project_quota(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<SetQuotaRequest>,
+) -> impl IntoResponse {
+    let is_admin = state.is_admin_request(&headers);
+    // Owner-scoped for tenants; a platform admin may target any project.
+    let permitted = match state.store.get_project(&id) {
+        Ok(Some(p)) => is_admin || p.tenant_id.as_deref() == Some(&tenant.id),
+        _ => false,
+    };
+    if !permitted {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("project '{id}' not found"),
+            }),
+        )
+            .into_response();
+    }
+    // A request that sets nothing is a no-op that would still write an override row and
+    // report success — reject it so a mistyped/empty body surfaces as an error.
+    if req.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "no quota fields provided".into(),
+            }),
+        )
+            .into_response();
+    }
+    // Merge the partial request onto the project's CURRENT effective limits: an omitted
+    // cap is preserved (NOT zeroed), a present cap is clamped to default for tenants and
+    // may be raised above it by an admin. Reading `current` here (not on the client) is
+    // what makes a partial admin set safe cross-tenant — the CLI's own GET is owner-scoped
+    // and would 404→0 for a project the admin doesn't own. FAIL CLOSED on a store read
+    // error: never merge onto DEFAULT_QUOTA, which would silently claw back an
+    // above-default admin grant on the caps this request leaves untouched.
+    let current = match state.store.get_quota(&id) {
+        Ok(limits) => limits,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("failed to read current quota: {e}"),
+                }),
+            )
+                .into_response();
+        }
+    };
+    if let Err((status, error)) = check_build_mem(&req, is_admin) {
+        return (status, Json(ErrorResponse { error })).into_response();
+    }
+    let limits = resolve_quota(&req, &current, is_admin);
+    match state.store.set_quota(&id, &limits) {
+        Ok(()) => Json(QuotaResponse {
+            storage_bytes_max: limits.storage_bytes_max,
+            bandwidth_bytes_per_month: limits.bandwidth_bytes_per_month,
+            build_seconds_per_month: limits.build_seconds_per_month,
+            max_objects: limits.max_objects,
+            max_buckets: limits.max_buckets,
+            build_mem_mib: limits.build_mem_mib,
+            overridden: true,
+            bandwidth_blocked: false,
+            blocked_reason: None,
+        })
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn get_tenant_quota(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Path(tenant_id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    // A tenant may read only its OWN quota; a platform admin may read any tenant's.
+    if !state.is_admin_request(&headers) && tenant_id != tenant.id {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("tenant '{tenant_id}' not found"),
+            }),
+        )
+            .into_response();
+    }
+    let limits = state
+        .store
+        .get_tenant_quota(&tenant_id)
+        .unwrap_or(crate::store::DEFAULT_TENANT_QUOTA);
+    let overridden = state
+        .store
+        .get_tenant_quota_override(&tenant_id)
+        .ok()
+        .flatten()
+        .is_some();
+    Json(TenantQuotaResponse {
+        warm_vm_max: limits.warm_vm_max,
+        warm_relay_max: limits.warm_relay_max,
+        overridden,
+    })
+    .into_response()
+}
+
+/// Set a per-tenant quota override. Owner-scoped and CLAMPED to the platform default
+/// for tenants: a tenant can only *lower* its own warm-VM cap, never raise it above
+/// [`DEFAULT_TENANT_QUOTA`] (untrusted-tenant threat model). A platform operator
+/// presenting a valid `X-Admin-Token` bypasses both the scoping and the clamp, so ops
+/// can grant a paying tenant a higher cap. No admin token configured ⇒ every set is
+/// clamped. Mirrors [`set_project_quota`].
+pub(super) async fn set_tenant_quota(
+    State(state): State<Arc<AppState>>,
+    Extension(tenant): Extension<Tenant>,
+    Path(tenant_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<SetTenantQuotaRequest>,
+) -> impl IntoResponse {
+    let is_admin = state.is_admin_request(&headers);
+    if !is_admin && tenant_id != tenant.id {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: format!("tenant '{tenant_id}' not found"),
+            }),
+        )
+            .into_response();
+    }
+    // Tenants may only self-restrict; an admin may set any value (incl. 0 to disable).
+    // For a non-admin we clamp EACH cap to the tenant's CURRENT effective value (default
+    // or an admin-granted override) rather than the platform default, so re-saving the
+    // current value doesn't silently claw back an admin grant; and we floor at 1 so a
+    // tenant can't accidentally set 0 and lock itself out of the DB reach plane. Both
+    // caps are required in the request (symmetric); one shared read of the current quota
+    // drives both clamps.
+    let current = state
+        .store
+        .get_tenant_quota(&tenant_id)
+        .unwrap_or(crate::store::DEFAULT_TENANT_QUOTA);
+    let warm_vm_max = if is_admin {
+        req.warm_vm_max
+    } else {
+        req.warm_vm_max.min(current.warm_vm_max).max(1)
+    };
+    let warm_relay_max = if is_admin {
+        req.warm_relay_max
+    } else {
+        req.warm_relay_max.min(current.warm_relay_max).max(1)
+    };
+    let limits = crate::store::TenantQuotaLimits {
+        warm_vm_max,
+        warm_relay_max,
+    };
+    match state.store.set_tenant_quota(&tenant_id, &limits) {
+        Ok(()) => Json(TenantQuotaResponse {
+            warm_vm_max: limits.warm_vm_max,
+            warm_relay_max: limits.warm_relay_max,
+            overridden: true,
+        })
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )
+            .into_response(),
+    }
+}

@@ -1,0 +1,206 @@
+//! The control-plane HTTP API: [`router`] wires every endpoint; handlers live in one
+//! submodule per responsibility, sharing [`AppState`] and the error helpers.
+
+use crate::auth::{self, ApiToken, Tenant};
+use crate::domain_name::derive_host_key;
+use crate::logstore::LogStore;
+use crate::store::{
+    BuildPhase, BuildRecord, DomainKind, DomainRecord, DomainStatus, PortAllocation, Project, Store,
+};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
+use http_body_util::BodyExt;
+use jkbase_common::routing::DomainTarget;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path as FsPath, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
+use tracing::info;
+
+mod db;
+use db::{
+    db_query, db_rewrite_covers, db_schema, db_schema_apply, db_status, drop_dedicated_db,
+    list_db_backups, restore_db_backup, trigger_db_backup,
+};
+
+mod accounts;
+mod access_keys;
+mod activation;
+mod auth_keys;
+mod builds;
+mod deploy;
+mod dns;
+mod domain_routing;
+mod domains;
+mod errors;
+mod git;
+mod l4;
+mod projects;
+mod quota;
+mod rollback;
+mod secrets;
+mod state;
+
+pub use accounts::*;
+pub use access_keys::*;
+pub use auth_keys::*;
+pub use builds::*;
+pub use deploy::*;
+pub use dns::*;
+pub use domains::*;
+pub use errors::*;
+pub use projects::*;
+pub use quota::*;
+pub use rollback::*;
+pub use secrets::*;
+pub use state::*;
+use activation::*;
+use domain_routing::*;
+use git::*;
+use l4::*;
+
+pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin([
+            format!("https://console.{platform_domain}")
+                .parse::<HeaderValue>()
+                .unwrap(),
+            format!("https://{platform_domain}")
+                .parse::<HeaderValue>()
+                .unwrap(),
+            format!("https://www.{platform_domain}")
+                .parse::<HeaderValue>()
+                .unwrap(),
+            "http://localhost:3000".parse::<HeaderValue>().unwrap(),
+        ])
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([hyper::header::AUTHORIZATION, hyper::header::CONTENT_TYPE])
+        .max_age(std::time::Duration::from_secs(86400));
+
+    let authenticated = Router::new()
+        .route("/projects", get(list_projects).post(create_project))
+        .route("/projects/{id}", get(get_project).delete(delete_project))
+        .route("/projects/{id}/deploy", post(deploy))
+        .route("/projects/{id}/build", post(build))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
+        .route("/projects/{id}/builds", get(list_builds))
+        .route("/projects/{id}/builds/{build_id}", get(get_build))
+        .route("/projects/{id}/secrets", get(list_secrets).post(set_secret))
+        .route(
+            "/projects/{id}/secrets/{key}",
+            axum::routing::delete(delete_secret),
+        )
+        .route(
+            "/projects/{id}/access-keys",
+            get(list_access_keys).post(issue_access_key),
+        )
+        .route(
+            "/projects/{id}/access-keys/{akid}",
+            axum::routing::delete(revoke_access_key),
+        )
+        .route(
+            "/projects/{id}/db-keys",
+            get(list_db_keys).post(issue_db_key),
+        )
+        .route(
+            "/projects/{id}/db-keys/{akid}",
+            axum::routing::delete(revoke_db_key),
+        )
+        .route(
+            "/projects/{id}/auth/keys",
+            get(list_auth_keys).post(issue_auth_key),
+        )
+        .route(
+            "/projects/{id}/auth/keys/{key_id}",
+            axum::routing::delete(revoke_auth_key),
+        )
+        .route("/projects/{id}/auth/rotate", post(rotate_auth_key))
+        .route("/projects/{id}/auth/signing-keys", get(list_signing_keys))
+        // L4 (UDP/TCP) ingress ports: owner lists allocations; a platform admin pins a
+        // fixed external port (`X-Admin-Token`). See docs/managed-l4-udp-ingress-design.md.
+        .route(
+            "/projects/{id}/l4",
+            get(list_l4_ports).post(pin_l4_port),
+        )
+        .route(
+            "/projects/{id}/db/backups",
+            get(list_db_backups).post(trigger_db_backup),
+        )
+        .route("/projects/{id}/db/restore", post(restore_db_backup))
+        .route("/projects/{id}/db/query", post(db_query))
+        .route("/projects/{id}/db/schema", get(db_schema).post(db_schema_apply))
+        .route("/projects/{id}/db/status", get(db_status))
+        .route("/projects/{id}/db/rewrite-covers", post(db_rewrite_covers))
+        .route("/projects/{id}/db/dedicated", delete(drop_dedicated_db))
+        .route("/projects/{id}/repo", get(get_repo_trigger_status))
+        .route(
+            "/projects/{id}/repo/git-token",
+            post(mint_git_token).delete(revoke_git_token),
+        )
+        .route("/projects/{id}/logs", get(get_project_logs))
+        .route("/projects/{id}/deployments", get(list_deployments))
+        .route("/projects/{id}/rollback", post(rollback))
+        .route("/projects/{id}/restart", post(restart))
+        .route("/projects/{id}/status", get(get_project_status))
+        .route("/projects/{id}/usage", get(get_project_usage))
+        .route(
+            "/projects/{id}/quota",
+            get(get_project_quota).post(set_project_quota),
+        )
+        .route(
+            "/projects/{id}/l4/limits",
+            get(get_project_l4_limits)
+                .post(set_project_l4_limits)
+                .delete(clear_project_l4_limits),
+        )
+        .route(
+            "/tenants/{tenant_id}/quota",
+            get(get_tenant_quota).post(set_tenant_quota),
+        )
+        .route("/projects/{id}/domains", get(list_domains).post(add_domain))
+        .route(
+            "/projects/{id}/domains/{domain}/verify",
+            post(verify_domain),
+        )
+        .route(
+            "/projects/{id}/domains/{domain}",
+            axum::routing::delete(remove_domain),
+        )
+        .route("/me", get(get_me))
+        .route("/me/token", post(generate_new_token))
+        .route("/me/password", post(change_password))
+        .layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    let public = Router::new()
+        .route("/init", post(init_platform))
+        .route("/register", post(register))
+        .route("/login", post(login))
+        .route("/health", get(api_health))
+        .route("/cli", get(cli_version));
+
+    // Connected-repo build trigger (build · D). Self-authenticates via an HTTP
+    // Basic per-project git-push token, so it must NOT sit behind the Bearer
+    // `require_auth` layer, and it carries no `DefaultBodyLimit` —
+    // `git-receive-pack` enforces its own streamed pack cap + concurrency bound.
+    let triggers = Router::new()
+        .route("/git/{id}/info/refs", get(git_info_refs))
+        .route("/git/{id}/git-receive-pack", post(git_receive_pack));
+
+    Router::new()
+        .merge(authenticated)
+        .merge(public)
+        .merge(triggers)
+        .layer(cors)
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests;

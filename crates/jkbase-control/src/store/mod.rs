@@ -1,0 +1,103 @@
+//! The control-plane store: one redb database holding every project, tenant, deployment,
+//! domain, key and quota record. [`Store`] is split by responsibility across the submodules
+//! below, each adding its own `impl Store` block; the on-disk schema lives in `tables`.
+
+use crate::auth::{self, ApiToken, Tenant};
+use crate::jose;
+use anyhow::{Context, Result};
+use base64::Engine;
+use jkbase_common::routing::is_wildcard_key;
+use redb::{Database, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
+
+mod access_keys;
+mod auth_keys;
+mod builds;
+mod db_access;
+mod db_backups;
+mod deployments;
+mod domain_claims;
+mod domains;
+mod hosts;
+mod l4_ports;
+mod projects;
+mod quota;
+mod repo_triggers;
+mod schedules;
+mod secrets;
+mod tables;
+mod tenants;
+mod usage;
+
+pub use access_keys::*;
+pub use auth_keys::*;
+pub use builds::*;
+pub use db_access::*;
+pub use db_backups::*;
+pub use deployments::*;
+pub use domain_claims::*;
+pub use domains::*;
+pub use hosts::*;
+pub use l4_ports::*;
+pub use projects::*;
+pub use quota::*;
+pub use repo_triggers::*;
+pub use schedules::*;
+pub use secrets::*;
+pub use usage::*;
+use tables::*;
+
+#[derive(Clone)]
+pub struct Store {
+    db: Arc<Database>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Database::create(path).context("failed to open database")?;
+
+        let txn = db.begin_write()?;
+        let _ = txn.open_table(PROJECTS)?;
+        let _ = txn.open_table(VM_ALLOCATIONS)?;
+        let _ = txn.open_table(TENANTS)?;
+        let _ = txn.open_table(API_TOKENS)?;
+        let _ = txn.open_table(SECRETS)?;
+        let _ = txn.open_table(SNAPSHOTS)?;
+        let _ = txn.open_table(DEPLOYMENTS)?;
+        let _ = txn.open_table(BUILDS)?;
+        let _ = txn.open_table(DOMAINS)?;
+        let _ = txn.open_table(WILDCARD_DOMAINS)?;
+        let _ = txn.open_table(PLATFORM_SECRETS)?;
+        let _ = txn.open_table(TENANT_ACME_ORDERS)?;
+        let _ = txn.open_table(CLAIM_GENERATIONS)?;
+        let _ = txn.open_table(SCHEDULES)?;
+        let _ = txn.open_table(USAGE)?;
+        let _ = txn.open_table(QUOTAS)?;
+        let _ = txn.open_table(QUOTA_STATUS)?;
+        let _ = txn.open_table(TENANT_QUOTAS)?;
+        let _ = txn.open_table(ACCESS_KEYS)?;
+        let _ = txn.open_table(ACCESS_KEYS_BY_PROJECT)?;
+        let _ = txn.open_table(DB_ACCESS_KEYS)?;
+        let _ = txn.open_table(DB_ACCESS_KEYS_BY_PROJECT)?;
+        let _ = txn.open_table(DB_SPLICE)?;
+        let _ = txn.open_table(DB_ADMIN_TOKEN)?;
+        let _ = txn.open_table(DEPLOY_VERSION_HWM)?;
+        let _ = txn.open_table(DB_BACKUPS)?;
+        let _ = txn.open_table(DB_BACKUPS_BY_PROJECT)?;
+        let _ = txn.open_table(AUTH_SIGNING_KEYS)?;
+        let _ = txn.open_table(AUTH_ISSUER_KEYS)?;
+        let _ = txn.open_table(AUTH_ISSUER_KEYS_BY_PROJECT)?;
+        let _ = txn.open_table(HOSTS)?;
+        let _ = txn.open_table(PORT_ALLOCATIONS)?;
+        let _ = txn.open_table(PORT_QUARANTINE)?;
+        let _ = txn.open_table(L4_TRANSIT)?;
+        txn.commit()?;
+
+        Ok(Store { db: Arc::new(db) })
+    }
+}
+
+#[cfg(test)]
+mod tests;
