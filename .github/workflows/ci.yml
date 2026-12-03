@@ -105,3 +105,12 @@ jobs:
           node-version: "22"
       - name: SDK SigV4 cross-validation
         run: node --test sdk/js/objectstore.test.mjs
+
+  # Ops tooling with its own tests: the rhypedb engine-downgrade guard that
+  # tools/ship-rhypedb-layer.sh runs on the host before it swaps the engine layer.
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: rhypedb cover guard
+        run: python3 tools/rhypedb-cover-guard.test.py

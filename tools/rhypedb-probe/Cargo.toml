@@ -3,12 +3,12 @@
 # `jkbase db proxy` -> edge -> agent splice -> rhypedb, rather than hand-rolling the wire.
 #
 # This is a STANDALONE workspace (note the empty `[workspace]` table) so it is NOT part of
-# the jkbase workspace and never resolves for `cargo build --workspace` / CI — its path
-# dependency on the sibling rhypedb checkout only needs to exist on the dev box where the
-# `#[ignore]`d reach-plane e2e is actually run. Build it with:
+# the jkbase workspace and never resolves for `cargo build --workspace` / CI — it is only
+# built on the dev box where the `#[ignore]`d reach-plane e2e is actually run. Build it with:
 #   cargo build --manifest-path tools/rhypedb-probe/Cargo.toml --release
-# then point RHYPEDB_PROBE at the resulting binary for the e2e test. Adjust the rhypedb
-# path below if your checkout lives elsewhere.
+# then point RHYPEDB_PROBE at the resulting binary for the e2e test. The client is pinned to
+# the engine release the managed-DB layer bakes (rhypedb ≥0.3.1: the first whose
+# rhypedb-client builds standalone as a git dependency); bump the tag with the engine.
 [package]
 name = "rhypedb-probe"
 version = "0.0.0"
@@ -20,7 +20,7 @@ name = "rhypedb-probe"
 path = "main.rs"
 
 [dependencies]
-rhypedb-client = { path = "/home/joe/dev/rhypedb/crates/rhypedb-client" }
+rhypedb-client = { git = "https://github.com/joeleaver/rhypedb", tag = "v0.3.1" }
 serde = { version = "1", features = ["derive"] }
 
 # Own workspace root → excluded from the jkbase workspace resolution.

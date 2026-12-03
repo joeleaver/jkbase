@@ -106,7 +106,8 @@ console.log("listening on " + port);
         // `User`s (echoing `count=<n> status=<s>`); `GET /seed` creates one. So the test
         // presents / omits an end-user JWT per request and observes the rules engine:
         // authenticated ⇒ create/read allowed (count>0), anonymous ⇒ read filtered to 0 /
-        // create refused (500). A failed fetch (DB cold-opening) ⇒ 503 so the poll retries.
+        // create refused (403; 500 before rhypedb 0.3.0). A failed fetch (DB cold-opening) ⇒
+        // 503 so the poll retries.
         Workload::AuthDatabase => {
             write(
                 src.join("server/server.ts"),
