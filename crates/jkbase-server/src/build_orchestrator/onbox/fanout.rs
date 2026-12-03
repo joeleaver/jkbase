@@ -52,6 +52,7 @@ public = "./public"
 
     let store = Store::open(&data.join("onbox-test.redb")).unwrap();
     let (project_id, build_id) = ("fixture", 1u64);
+    register_project(&store, project_id);
     store
         .save_build(&BuildRecord {
             project_id: project_id.into(),

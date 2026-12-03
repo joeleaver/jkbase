@@ -13,7 +13,7 @@
 //! types and runtime-boot helpers they share.
 
 use super::test_prelude::*;
-use jkbase_control::store::{BuildPhase, BuildRecord, Store};
+use jkbase_control::store::{BuildPhase, BuildRecord, Project, ProjectState, Store};
 
 mod bun;
 mod dockerfile;
@@ -44,6 +44,26 @@ const SERVER_BUILD: &str = "#!/bin/sh\nmkdir -p /tmp/rf/srv\necho hi > /tmp/rf/s
 pub(crate) fn write(p: std::path::PathBuf, c: &str) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, c).unwrap();
+}
+
+/// Register `project_id` in the harness store unless it already is, as `POST /projects` would
+/// before any build: a build only attaches a warm cache for a project the store knows (it
+/// reads the project's generation, P0-BC-1), so an unregistered fixture would always build cold.
+pub(crate) fn register_project(store: &Store, project_id: &str) {
+    if store.get_project(project_id).unwrap().is_none() {
+        store
+            .create_project(&Project {
+                id: project_id.into(),
+                name: project_id.into(),
+                tenant_id: None,
+                current_version: None,
+                state: ProjectState::Stopped,
+                vm_ip: None,
+                domains: vec![],
+                generation: None,
+            })
+            .unwrap();
+    }
 }
 
 /// Everything the on-box pipeline tests share after a successful build.

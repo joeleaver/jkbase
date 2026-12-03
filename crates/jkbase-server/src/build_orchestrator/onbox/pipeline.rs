@@ -318,6 +318,7 @@ console.log("listening on " + port);
     }
 
     let store = Store::open(&data.join("onbox-bun.redb")).unwrap();
+    register_project(&store, project_id);
     store
         .save_build(&BuildRecord {
             project_id: project_id.into(),

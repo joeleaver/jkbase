@@ -54,6 +54,7 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
     }
 
     let store = Store::open(&data.join("onbox-df.redb")).unwrap();
+    register_project(&store, project_id);
     store
         .save_build(&BuildRecord {
             project_id: project_id.into(),

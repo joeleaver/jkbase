@@ -80,6 +80,7 @@ pub(crate) async fn networked_lang_build_opts(
     }
 
     let store = Store::open(&data.join(redb)).unwrap();
+    register_project(&store, project_id);
     store
         .save_build(&BuildRecord {
             project_id: project_id.into(),
