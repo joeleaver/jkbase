@@ -10,13 +10,16 @@
 use super::*;
 use crate::build_orchestrator::warm_cache::lineage::{CacheMeta, meta_path};
 
-const PROJECT: &str = "lineagefix";
+// Short: it names the jail chroot (`bj-{id}`), and the VM socket path must stay under SUN_LEN.
+const PROJECT: &str = "lfix";
 const REDB: &str = "onbox-lineage.redb";
 
 /// One networked Rust build of the tiny fixture; the fixture (and its store handle) is dropped
-/// before returning so the next build — or the test — can reopen the redb.
+/// before returning so the next build — or the test — can reopen the redb. Always `rebuild`:
+/// the source never changes, and per-target reuse would otherwise skip the build VM (and with
+/// it the warm cache) on every build after the first.
 async fn build(src: &Path, build_id: u64) -> Option<()> {
-    let fx = networked_lang_build(
+    let fx = networked_lang_build_opts(
         PROJECT,
         REDB,
         "rust.ext4",
@@ -32,8 +35,10 @@ async fn build(src: &Path, build_id: u64) -> Option<()> {
             fetch_deadline_secs: 240,
         },
         build_id,
+        true,
     )
-    .await?;
+    .await?
+    .expect("rust build should succeed");
     let _ = std::fs::remove_dir_all(&fx.staged);
     Some(())
 }
@@ -64,7 +69,7 @@ async fn rust_cache_lineage_survives_rebuilds_not_slug_reuse() {
     write_lang_manifest(&src, PROJECT, "rust");
     write(
         src.join("server/Cargo.toml"),
-        "[package]\nname = \"lineagefix\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntiny_http = \"0.12\"\n",
+        "[package]\nname = \"lfix\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntiny_http = \"0.12\"\n",
     );
     write(
         src.join("server/src/main.rs"),
