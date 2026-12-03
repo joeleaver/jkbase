@@ -16,6 +16,7 @@ use super::test_prelude::*;
 use jkbase_control::store::{BuildPhase, BuildRecord, Project, ProjectState, Store};
 
 mod bun;
+mod cache_lineage;
 mod dockerfile;
 mod fanout;
 mod fetch_seal;
