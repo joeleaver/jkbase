@@ -316,9 +316,11 @@ v1; D7.
      creation. The orchestrator records it in `.meta` at promotion and checks it at attach; the
      promotion itself (moved from `build_vm` teardown into the orchestrator, which already decides
      quota) re-reads the project and drops the capture if the generation changed or the project
-     is gone. A missing or mismatched `.meta` → delete the image, build cold.
-  2. **Delete cancels builds.** Project delete cancels the project's in-flight build jobs and
-     waits for their VMs to exit before purging, so nothing writes into the purged tree.
+     is gone. It promotes under the per-slug cache lock, so two promotions can't interleave the
+     image and `.meta` renames. A missing or mismatched `.meta` → delete the image, build cold.
+  2. **Delete cancels builds.** Project delete cancels the project's queued and in-flight build
+     jobs and waits for each **job** to finish (VM exit and the orchestrator's promotion step),
+     not just the VM, before purging, so nothing writes into the purged tree.
 - Never shared across tenants. Cross-tenant base-image dedup would need a host-side pull-through
   registry (verifying layer digests) — a separate design; the public-any proxy must stay
   non-MITM (I-4), so it can't be bolted onto the egress path.
@@ -351,8 +353,13 @@ v1; D7.
   1. **Admission:** a host-wide build-disk budget, the disk twin of `BuildMemBudget` (same fair
      per-tenant admission). Each build VM reserves the logical size of its scratch + output +
      cache drives + one cache-capture allowance before boot, and releases it at teardown. The
-     budget is the data-dir filesystem's free space minus a fixed reserve for runtime data,
-     sampled at startup and re-checked at each admission. This also bounds today's language builds.
+     budget is the data-dir filesystem's free space minus a reserve, sampled at each admission
+     **minus the outstanding reservations** (this double-counts blocks running builds already
+     wrote, which errs safe; not subtracting would let builds admitted together overcommit). The
+     reserve is not a fixed number: it is the unallocated remainder of every tenant data disk
+     (logical minus allocated, the same quantity `storage.rs`'s Reserved view protects) plus a
+     fixed floor, so builds never eat space the data disks may still claim. This also bounds
+     today's language builds.
   2. **Capture:** before the seal-time copy, skip the capture (nothing persists) if the live
      image's allocated size exceeds the VM's capture allowance or free space minus the reserve.
   Counting Dockerfile caches at logical size in the quota's Reserved view was considered: it
