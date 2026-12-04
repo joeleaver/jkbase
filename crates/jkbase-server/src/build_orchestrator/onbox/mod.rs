@@ -40,8 +40,6 @@ use pipeline::bun_pipeline_build;
 const FN_BUILD: &str =
     "#!/bin/sh\nprintf '\\000asm\\001\\000\\000\\000' > \"$OUT/function.wasm\"\necho ok\n";
 
-const SERVER_BUILD: &str = "#!/bin/sh\nmkdir -p /tmp/rf/srv\necho hi > /tmp/rf/srv/index.html\ntar -czf \"$OUT/rootfs.tar.gz\" -C /tmp/rf .\nprintf '{\"cmd\":[\"/srv/app\"],\"working_dir\":\"/srv\",\"env\":{\"K\":\"V\"}}' > \"$OUT/manifest.json\"\n";
-
 pub(crate) fn write(p: std::path::PathBuf, c: &str) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, c).unwrap();
@@ -241,13 +239,24 @@ async fn boot_layered_and_curl(
     // dm-verity layers REQUIRE to activate in-guest (so the agent under test is the
     // one baked into that rootfs; JKB_AGENT is not injected in this mode). Otherwise
     // hand-roll a minimal static-agent rootfs with no userland — fine for plain
-    // (non-verity) layers, but it cannot activate verity, so a verity'd store would
-    // correctly fail closed under it.
+    // (non-verity) layers, but it cannot activate verity, so a verity'd store is refused
+    // up front below (the agent would fail closed under it).
     let rootfs_img = if let Ok(prebuilt) = std::env::var("JKB_ROOTFS") {
         let p = PathBuf::from(prebuilt);
         assert!(p.exists(), "JKB_ROOTFS {} missing", p.display());
         p
     } else {
+        // Without this check a verity'd store makes the agent (correctly) refuse the layers and
+        // the test times out 45s later at "should serve HTTP 200", which reads like a broken
+        // deploy rather than a missing test input.
+        assert!(
+            plan.runtime_layers.verity.is_empty(),
+            "the layer store at {} is dm-verity'd ({} layer(s)), and the hand-rolled agent rootfs \
+             has no `veritysetup`, so the agent would refuse to mount them: set JKB_ROOTFS to the \
+             runtime rootfs (`tools/dev rootfs`; `tools/dev test` sets it for you)",
+            store_dir.display(),
+            plan.runtime_layers.verity.len()
+        );
         let rootfs_stage = fx.data.join(format!("{tag}-vda-stage"));
         let _ = std::fs::remove_dir_all(&rootfs_stage);
         for d in ["sbin", "proc", "sys", "dev", "tmp", "srv/www", "mnt/data"] {
