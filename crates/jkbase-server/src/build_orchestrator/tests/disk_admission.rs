@@ -5,6 +5,7 @@
 use super::*;
 use crate::build_disk_budget::{BuildDiskBudget, DiskSample, FixedProbe};
 use crate::build_orchestrator::admission::{DiskNeed, Drives, admit, disk_need};
+use crate::fair_admission::Group;
 
 const GIB: u64 = 1 << 30;
 
@@ -142,7 +143,7 @@ async fn a_target_waiting_for_build_disk_has_written_no_source_image() {
     let other = disk
         .reserve(
             "tenant:other",
-            crate::build_disk_budget::DiskHolder::BuildVm,
+            crate::build_disk_budget::DiskHolder::BuildVm(None),
             95 * GIB,
         )
         .await
@@ -223,7 +224,9 @@ async fn admission_hands_a_seal_captured_cache_its_capture_room() {
         seal_captured,
     };
 
-    let a = admit(&deps, "c", "api", &drives(true)).await.unwrap();
+    let a = admit(&deps, "c", "api", Group::fresh(), &drives(true))
+        .await
+        .unwrap();
     let room = a
         .capture_room
         .as_ref()
@@ -238,7 +241,9 @@ async fn admission_hands_a_seal_captured_cache_its_capture_room() {
     assert_eq!(a.disk.units(), a.need.total);
     drop(a);
 
-    let live = admit(&deps, "c", "api", &drives(false)).await.unwrap();
+    let live = admit(&deps, "c", "api", Group::fresh(), &drives(false))
+        .await
+        .unwrap();
     assert!(
         live.capture_room.is_none(),
         "a live-persisted cache is never copied"

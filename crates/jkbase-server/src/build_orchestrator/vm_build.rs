@@ -366,6 +366,7 @@ async fn build_target(
         deps,
         project_id,
         &spec.name,
+        job.group(),
         &admission::Drives {
             scratch_bytes: scratch_size_bytes,
             output_bytes: output_size_bytes,

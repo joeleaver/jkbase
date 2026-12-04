@@ -20,6 +20,7 @@ use super::BuildDeps;
 use crate::build_disk_budget::{BuildDiskBudget, DiskHolder, DiskReservation};
 use crate::build_mem_budget::MemReservation;
 use crate::build_sizing::ProjectBuildVm;
+use crate::fair_admission::Group;
 use anyhow::{Context, Result};
 use jkbase_orch::build_vm::CaptureRoom;
 use std::path::Path;
@@ -130,11 +131,13 @@ pub(super) fn tenant_key(deps: &BuildDeps, project_id: &str) -> Result<String> {
     })
 }
 
-/// Size the build VM of `target` and reserve its disk and memory (see the module docs).
+/// Size the build VM of `target` and reserve its disk and memory (see the module docs). `job`
+/// is its job's files group: those stay held while it waits (`build_disk_budget`).
 pub(super) async fn admit(
     deps: &BuildDeps,
     project_id: &str,
     target: &str,
+    job: Group,
     drives: &Drives<'_>,
 ) -> Result<Admitted> {
     // A store read error falls back to the defaults — never larger or longer than intended.
@@ -169,7 +172,7 @@ pub(super) async fn admit(
     let need = disk_need(drives, cache_bytes)?;
     let disk = deps
         .disk_budget
-        .reserve(&tenant_key, DiskHolder::BuildVm, need.total)
+        .reserve(&tenant_key, DiskHolder::BuildVm(Some(job)), need.total)
         .await
         .with_context(|| format!("reserve build disk for '{target}'"))?;
     let mem = deps

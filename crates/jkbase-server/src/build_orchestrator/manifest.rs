@@ -65,10 +65,8 @@ pub(super) fn stage_db_file(
         src.is_file(),
         "[database] file {rel:?} is not a regular file"
     );
-    // Linked from the unpacked upload (held by the job), by its path under `src_dir` as given:
-    // the job knows its trees by that spelling, not the canonical one.
-    let inside = src_dir.join(src.strip_prefix(&base).context("DB file path")?);
-    super::workspace::ops::link_held(c, &inside, dest)
+    // Linked from the unpacked upload, held by the job (whose trees are known canonically).
+    super::workspace::ops::link_held(c, &src, dest)
         .with_context(|| format!("stage DB file {rel:?}"))
 }
 

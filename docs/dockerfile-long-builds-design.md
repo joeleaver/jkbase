@@ -396,8 +396,15 @@ v1; D7.
      can never fit, even once every running build releases, and stays that way across a
      re-sample (a momentary dip is not a refusal), that build is refused with the same message
      as one too big to ever fit, and the next one is considered. A new reservation that can
-     never fit is likewise refused only once a re-sample agrees. The memory budget is
-     fixed, so its head is never refused this way.
+     never fit is likewise refused only once a re-sample agrees. "Every running build
+     releases" leaves out the requesting job's own files: they are released only when the job
+     ends, so a VM that would fit only if they came back is refused, not pinned for the whole
+     wait. A job's own growth is served before every waiting VM (FIFO), so it never queues
+     behind its own, or anyone's, pinned VM while that job's VMs wait on it. The memory budget
+     is fixed, so its head is never refused this way. Archives are unpacked only if every entry
+     is plain: a relative path (no `/` root, no `..`) at most 128 deep, a file, directory or
+     link, and at most a million entries; tar-rs would otherwise create parents nobody charged
+     (it strips a leading `/`) or write a device entry as a file of any size.
   2. **Capture:** before the seal-time copy, skip the capture (nothing persists) if the live
      image's allocated size exceeds the VM's capture allowance or free space minus the reserve.
   Counting Dockerfile caches at logical size in the quota's Reserved view was considered: it

@@ -12,9 +12,9 @@ fn movable(start: u64) -> (Arc<AtomicU64>, CapacityFn) {
     (cap, f)
 }
 
-/// Disk's rule: never fits even with every holding returned.
-fn never_fits(units: u64, capacity: u64, held: u64) -> bool {
-    units > capacity.saturating_add(held)
+/// Disk's rule: never fits even with every returnable holding returned.
+fn never_fits(units: u64, capacity: u64, returnable: u64, stuck: u64) -> bool {
+    crate::build_disk_budget::never_fits(units, capacity, returnable, stuck)
 }
 
 /// A sampled capacity, re-read every `every`.

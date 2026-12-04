@@ -30,6 +30,13 @@
 //!   was handed back) and only then releases the reservations. If a delete fails, the bytes stay
 //!   and so do their reservations: they are leaked for the life of the process, never released.
 //!
+//! - **One group.** Everything the job holds is one [`Group`] in the budget: released only when
+//!   the job ends, so the job's own requests (its build VMs, its growth) never count on it
+//!   coming back, and its growth is served ahead of every waiting VM (`fair_admission`).
+//! - **Canonical roots.** The trees are known by their canonical paths (resolved once, at
+//!   open), so a write under a canonicalized path (`stage_db_file`, `resolve_in_source`) is
+//!   recognised as the job's however the data dir is spelled (a symlink, a relative path).
+//!
 //! Growth blocks on the async budget, so a charge runs on the blocking pool (every writer here
 //! is filesystem-bound and runs there anyway); a charge that fits what is held never waits.
 
@@ -37,6 +44,7 @@ pub(crate) mod ops;
 pub(crate) mod unpack;
 
 use crate::build_disk_budget::{BuildDiskBudget, DiskHolder, DiskReservation, gib};
+use crate::fair_admission::Group;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,9 +87,13 @@ pub(crate) type LinkFn = fn(&Path, &Path) -> std::io::Result<()>;
 /// One build job's trees and the reservations covering them (module docs). Shared by the job's
 /// target tasks behind an `Arc`; dropping the last handle tears it down.
 pub(crate) struct JobDisk {
+    /// Canonical (module docs).
     workspace: PathBuf,
+    /// Canonical (module docs).
     staged: PathBuf,
     tenant: String,
+    /// The budget group of everything the job holds (module docs).
+    group: Group,
     budget: Arc<BuildDiskBudget>,
     /// The most the job may grow to by admission (bytes absorbed from build VMs don't count).
     limit: u64,
@@ -112,9 +124,9 @@ impl std::fmt::Debug for JobDisk {
 }
 
 impl JobDisk {
-    /// Open a job over `workspace` and `staged`: clear what a crashed run left there, then
-    /// create both trees, charged. `tenant` is the fairness key (`admission::tenant_key`),
-    /// `limit` what the job may grow to.
+    /// Open a job over `workspace` and `staged`: resolve them to canonical paths, clear what
+    /// a crashed run left there, then create both trees, charged. `tenant` is the fairness key
+    /// (`admission::tenant_key`), `limit` what the job may grow to.
     pub(crate) async fn open(
         budget: Arc<BuildDiskBudget>,
         tenant: String,
@@ -122,12 +134,20 @@ impl JobDisk {
         workspace: PathBuf,
         staged: PathBuf,
     ) -> Result<Arc<Self>> {
-        let job = Arc::new(Self::new(budget, tenant, limit, workspace, staged, None));
-        let j = job.clone();
-        tokio::task::spawn_blocking(move || j.create_roots())
-            .await
-            .context("build workspace task")??;
-        Ok(job)
+        tokio::task::spawn_blocking(move || {
+            let job = Arc::new(Self::new(
+                budget,
+                tenant,
+                limit,
+                canonical_root(&workspace)?,
+                canonical_root(&staged)?,
+                None,
+            ));
+            job.create_roots()?;
+            Ok(job)
+        })
+        .await
+        .context("build workspace task")?
     }
 
     fn new(
@@ -142,6 +162,7 @@ impl JobDisk {
             workspace,
             staged,
             tenant,
+            group: Group::fresh(),
             budget,
             limit,
             ledger: Mutex::new(Ledger::default()),
@@ -152,13 +173,9 @@ impl JobDisk {
 
     fn create_roots(&self) -> Result<()> {
         for root in [&self.workspace, &self.staged] {
-            // A crashed run's leftovers: nothing covers them, so they go first.
+            // A crashed run's leftovers: nothing covers them, so they go first. (The parents
+            // are host-made, `builds/<project>` and `hosting/<project>`: `canonical_root`.)
             let _ = std::fs::remove_dir_all(root);
-            // The parents are host-made (`builds/<project>`, `hosting/<project>`), one each.
-            if let Some(parent) = root.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create {}", parent.display()))?;
-            }
             (&*self).charge(BLOCK, "the build's workspace")?;
             std::fs::create_dir(root).with_context(|| format!("create {}", root.display()))?;
         }
@@ -180,14 +197,15 @@ impl JobDisk {
             budget,
             "tenant:test".into(),
             limit,
-            root.join("ws"),
-            root.join("staged"),
+            canonical_root(&root.join("ws")).unwrap(),
+            canonical_root(&root.join("staged")).unwrap(),
             link,
         );
-        let r = job
+        let mut r = job
             .budget
             .reserve_now(&job.tenant, held)
             .expect("a test job's starting hold fits");
+        r.join(job.group);
         {
             let mut l = job.lock();
             l.held = held;
@@ -231,7 +249,13 @@ impl JobDisk {
         self.lock().held
     }
 
-    /// Refuse a write to `path` unless it lands strictly inside one of the job's trees.
+    /// The budget group of everything the job holds: its build VMs ask beside it.
+    pub(crate) fn group(&self) -> Group {
+        self.group
+    }
+
+    /// Refuse a write to `path` unless it lands strictly inside one of the job's trees. The
+    /// roots are canonical, so `path` must be spelled from them (or canonicalized).
     pub(crate) fn owns(&self, path: &Path) -> Result<()> {
         let inside = |root: &Path| path.starts_with(root) && path != root;
         let climbs = path
@@ -295,11 +319,12 @@ impl JobDisk {
 
     /// Take over `r`, every byte of it charged: what a target wrote under its own reservation
     /// now outlives the target, so the job holds it until teardown.
-    pub(crate) fn absorb(&self, r: DiskReservation) {
+    pub(crate) fn absorb(&self, mut r: DiskReservation) {
         let units = r.units();
         if units == 0 {
             return;
         }
+        r.join(self.group);
         let mut l = self.lock();
         l.held += units;
         l.charged += units;
@@ -336,7 +361,11 @@ impl Charge for &JobDisk {
             let granted = tokio::runtime::Handle::try_current()
                 .context("a build host write that needs more build disk ran outside the runtime")
                 .and_then(|rt| {
-                    rt.block_on(self.budget.reserve(&self.tenant, DiskHolder::JobFiles, ask))
+                    rt.block_on(self.budget.reserve(
+                        &self.tenant,
+                        DiskHolder::JobFiles(self.group),
+                        ask,
+                    ))
                 });
             match granted {
                 Ok(r) => self.grown(ask, Some(r)),
@@ -373,6 +402,19 @@ impl Drop for JobDisk {
             std::mem::forget(ledger.reservations);
         }
     }
+}
+
+/// `root` with its parent created (host-made: `builds/<project>`, `hosting/<project>`) and
+/// resolved to its canonical path, so the job's trees have one spelling (module docs).
+fn canonical_root(root: &Path) -> Result<PathBuf> {
+    let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+        bail!("a build tree needs a parent and a name: {}", root.display());
+    };
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let parent = parent
+        .canonicalize()
+        .with_context(|| format!("resolve {}", parent.display()))?;
+    Ok(parent.join(name))
 }
 
 /// Delete `root`; true if something is left.

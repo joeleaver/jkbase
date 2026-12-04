@@ -402,3 +402,31 @@ fn deep_paths_are_charged_per_directory_and_capped() {
     drop((w, job));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Minor (round 4): the job knows its trees canonically, so with the data dir behind a symlink
+/// a site linked from a canonicalized source dir and a staged DB file are still its own.
+#[test]
+fn a_symlinked_data_dir_still_owns_canonicalized_paths() {
+    let dir = root("symlinked");
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+    let job = JobDisk::for_test(&dir.join("link"));
+    let src = job.workspace().join("src");
+    let mut c = &*job;
+    ops::create_dir_all(&mut c, &src.join("public")).unwrap();
+    ops::write_file(&mut c, &src.join("public/index.html"), b"hi").unwrap();
+    ops::write_file(&mut c, &src.join("schema.rhype"), b"x").unwrap();
+    let site = crate::build_orchestrator::manifest::resolve_in_source(&src, "public", "site")
+        .unwrap()
+        .unwrap();
+    let staged_site = job.staged().join("_site_main");
+    ops::link_tree(&mut c, &site, &staged_site, false).unwrap();
+    assert!(staged_site.join("index.html").exists());
+    let db = job.staged().join("_database");
+    ops::create_dir_all(&mut c, &db).unwrap();
+    crate::build_orchestrator::manifest::stage_db_file(&mut c, &src, "schema.rhype", &db.join("s"))
+        .unwrap();
+    assert!(db.join("s").exists());
+    drop(job);
+    let _ = std::fs::remove_dir_all(&dir);
+}

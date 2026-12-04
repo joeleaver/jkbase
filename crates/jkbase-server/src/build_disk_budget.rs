@@ -19,7 +19,8 @@
 //!   fixed floor for host writes no reservation tracks (deploy staging, snapshots, logs, redb).
 //! - **Fail closed:** a statvfs or data-disk scan that errs refuses new builds and admits no
 //!   waiter until a sample succeeds.
-//! - A VM bigger than the capacity even with every reservation returned is refused, once a
+//! - A VM bigger than the capacity even with every returnable reservation returned is refused,
+//!   once a
 //!   second sample a re-sample interval later agrees (free space dips for a moment — a capture
 //!   copy, a snapshot — and one low sample must not fail a build that fits seconds later);
 //!   otherwise it waits (bounded like memory), re-sampling while it waits, since disk also
@@ -30,6 +31,12 @@
 //! - Two kinds of holder reserve here ([`DiskHolder`]): a build VM (everything it may make the
 //!   host write), and a build job's own files (`build_orchestrator::workspace::JobDisk`: the
 //!   unpacked upload and every host file the job stages), which grow by admission as written.
+//!   A job's files are a [`Group`]: they are released only when the job ends, so for the job's
+//!   own requests (its VMs, its growth) they count as staying, never as room that may come
+//!   back. Otherwise a job holding 20 GiB whose VM needs 60 GiB of a 70 GiB capacity would wait,
+//!   pinned as the head, for room its own job holds until `max_wait`, stalling every tenant. And
+//!   the job's growth goes before every other waiter (`fair_admission`'s module docs), so it
+//!   never queues behind its own (or anyone's) pinned VM.
 //! - Sampling (statvfs + a scan of the data disks) runs on the blocking pool, never on a
 //!   runtime thread, and a reservation's release never samples in its `Drop`.
 //!
@@ -42,7 +49,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use tracing::{error, warn};
 
-use crate::fair_admission::{Capacity, Denied, FairBudget};
+use crate::fair_admission::{Ask, Capacity, Denied, FairBudget, Group};
 
 /// One build VM's hold on the disk budget; dropping it returns the bytes and admits whoever is
 /// next. RAII, so a cancelled or panicking target releases it too.
@@ -114,11 +121,15 @@ fn blocks_to_bytes(blocks: u64, block_size: u64) -> std::io::Result<u64> {
     })
 }
 
-/// A VM that wouldn't fit even with every outstanding reservation returned can't be helped by
-/// waiting. (`held` overstates what returns: running builds' persisted caches stay. So this
-/// only refuses what certainly never fits; the rest waits, bounded.)
-pub fn never_fits(need: u64, capacity: u64, held: u64) -> bool {
-    need > capacity.saturating_add(held)
+/// A request that wouldn't fit even with every `returnable` reservation returned can't be
+/// helped by waiting. Returning a held byte gives back at most itself twice (its reservation,
+/// and the free space it was written into), so the most room it can ever see is
+/// `capacity + returnable` minus what stays held: the `stuck` holdings of its own job, which
+/// are released only after it is answered. (`returnable` overstates what returns: running
+/// builds' persisted caches stay. So this only refuses what certainly never fits; the rest
+/// waits, bounded.)
+pub fn never_fits(need: u64, capacity: u64, returnable: u64, stuck: u64) -> bool {
+    need > capacity.saturating_add(returnable).saturating_sub(stuck)
 }
 
 /// `bytes` as GiB with one decimal, for messages.
@@ -129,27 +140,37 @@ pub fn gib(bytes: u64) -> String {
 /// The tenant message when the host can't read its own disk.
 const UNREADABLE: &str = "the build host could not check its free disk space; retry the deploy";
 
-/// Who a reservation is for: it words the tenant's messages.
+/// Who a reservation is for: it words the tenant's messages, and says which job's holdings
+/// can't come back while it waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskHolder {
-    /// One build VM: its drives, source image, capture and collection allowances.
-    BuildVm,
+    /// One build VM (its drives, source image, capture and collection allowances), of a job's
+    /// files group when it has one.
+    BuildVm(Option<Group>),
     /// A build job's own host files: its unpacked upload and what it stages from it.
-    JobFiles,
+    JobFiles(Group),
 }
 
 impl DiskHolder {
     fn subject(self) -> &'static str {
         match self {
-            Self::BuildVm => "this build VM",
-            Self::JobFiles => "this deploy's unpacked source and staged files",
+            Self::BuildVm(_) => "this build VM",
+            Self::JobFiles(_) => "this deploy's unpacked source and staged files",
         }
     }
 
     fn contents(self) -> &'static str {
         match self {
-            Self::BuildVm => " (its drives, source image and collected artifacts)",
-            Self::JobFiles => "",
+            Self::BuildVm(_) => " (its drives, source image and collected artifacts)",
+            Self::JobFiles(_) => "",
+        }
+    }
+
+    fn ask(self) -> Ask {
+        match self {
+            Self::BuildVm(None) => Ask::Plain,
+            Self::BuildVm(Some(job)) => Ask::Beside(job),
+            Self::JobFiles(job) => Ask::Grow(job),
         }
     }
 }
@@ -262,7 +283,7 @@ impl BuildDiskBudget {
     }
 
     /// Reserve `bytes` of build disk for one `holder` of `tenant`, waiting (up to `max_wait`)
-    /// for its fair turn. Refused if the host can't be read, or if it can never fit on two
+    /// for its fair turn (a job's growth first). Refused if the host can't be read, or if it can never fit on two
     /// samples a re-sample interval apart.
     pub async fn reserve(
         &self,
@@ -279,8 +300,8 @@ impl BuildDiskBudget {
                     bail!(UNREADABLE);
                 }
             };
-            let held = self.budget.held_total();
-            if !never_fits(bytes, sample.capacity(), held) {
+            let (returnable, stuck) = self.budget.held_split(holder.ask());
+            if !never_fits(bytes, sample.capacity(), returnable, stuck) {
                 break;
             }
             if confirming {
@@ -289,7 +310,8 @@ impl BuildDiskBudget {
                     need = bytes,
                     free = sample.free_bytes,
                     reserve = sample.reserve_bytes,
-                    held,
+                    returnable,
+                    stuck,
                     ?holder,
                     "build-disk budget: a build can never fit this host's free disk; refusing it"
                 );
@@ -298,7 +320,7 @@ impl BuildDiskBudget {
             confirming = true;
             tokio::time::sleep(self.every).await;
         }
-        match self.budget.reserve(tenant, bytes).await {
+        match self.budget.reserve_as(tenant, bytes, holder.ask()).await {
             Ok(r) => Ok(r),
             Err(Denied::NeverFits) => {
                 warn!(
