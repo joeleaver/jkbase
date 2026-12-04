@@ -398,9 +398,11 @@ cmd_toolchains() {
     local init_sha; init_sha="$(sha_file "$INIT_BIN")"
     local bun_sha; bun_sha="$(sha_file "$ASSET_DIR/bun")"
     local busybox; busybox="$(command -v busybox || echo /usr/bin/busybox)"
-    # default.ext4 (busybox passthrough; init = build-runner.sh)
+    # default.ext4 (busybox passthrough; init = build-runner.sh). Stamp on the
+    # busybox's CONTENT too (not its path): its applets are what the runner can
+    # call (e.g. `timeout`, `nc -e`), so a host busybox upgrade must rebake.
     bake_image default "$TOOLCHAIN_DIR/default.ext4" \
-        "$(sha_str "rb:$(sha_file "$REPO_ROOT/tools/build-runner.sh"):bb:$busybox")" \
+        "$(sha_str "rb:$(sha_file "$REPO_ROOT/tools/build-runner.sh"):tc:$(sha_file "$REPO_ROOT/tools/build-toolchain.sh"):bb:$(sha_file "$busybox")")" \
         env BUSYBOX="$busybox" "$REPO_ROOT/tools/build-toolchain.sh" "$TOOLCHAIN_DIR/default.ext4"
     # bun.ext4 (apko bun image + baked bun + jkbuild-init). Stamp on the LOCKFILE
     # (the real pin) + config + init + bun, so a lock regen or any input rebakes.

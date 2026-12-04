@@ -28,6 +28,20 @@ if ! file "$BUSYBOX" | grep -q "statically linked"; then
 fi
 [ -f "$RUNNER" ] || { echo "missing $RUNNER" >&2; exit 1; }
 
+# The runner's seal probe (build-runner.sh `probe_proxy`) runs
+# `timeout 3 nc -w 1 HOST PORT -e /bin/true`. A busybox without the `timeout`
+# applet, or whose `nc` lacks `-e`, makes every probe fail, so the proxy reads as
+# "unreachable" and the seal is confirmed while the network is still up. Refuse
+# to bake such an image rather than ship a runner whose seal check is a no-op.
+if ! "$BUSYBOX" --list | grep -qx timeout; then
+    echo "$BUSYBOX has no 'timeout' applet; the build-runner seal probe needs it" >&2
+    exit 1
+fi
+if ! "$BUSYBOX" nc --help 2>&1 | grep -q -- '-e PROG'; then
+    echo "$BUSYBOX nc has no '-e PROG' option; the build-runner seal probe needs it" >&2
+    exit 1
+fi
+
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
@@ -43,7 +57,7 @@ chmod 0755 "$STAGE/bin/busybox"
 for app in sh ash mount umount mkdir rmdir chroot pivot_root switch_root sync \
            reboot poweroff halt echo cat sleep ls cp mv rm ln test true false \
            env dirname basename printf grep sed awk tar gzip gunzip find xargs \
-           chmod chown id head tail wc touch mktemp \
+           chmod chown id head tail wc touch mktemp timeout \
            nc wget ping ip route ifconfig; do
     ln -sf busybox "$STAGE/bin/$app"
 done
