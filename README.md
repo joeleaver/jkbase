@@ -229,9 +229,11 @@ fetch_stage = "deps"          # FROM rust:1.91 AS deps … RUN cargo fetch --loc
 port = 8080
 ```
 
-`ADD <url>` and `ADD <git remote>` are refused in every Dockerfile (buildah downloads them again
-to check its layer cache, so they can never be reused offline): download with `RUN curl …` instead
-(in the fetch stage for a two-phase build), and `COPY` your own files.
+With `fetch_stage` set, `ADD <url>` and `ADD <git remote>` are refused in every stage (buildah
+downloads them again to check its layer cache, so they can never be reused offline): download with
+`RUN curl …` in the fetch stage instead, and `COPY` your own files. A build without `fetch_stage`
+runs online and is unaffected. `ONBUILD` instructions inherited from a base image aren't checked,
+so a base's `ONBUILD ADD <url>` or `ONBUILD COPY --from=<image>` fails offline in the second phase.
 
 Volumes persist across deploys. Build output does not — that's the point.
 

@@ -234,13 +234,25 @@ Where §4.1–4.4 left a detail open, the safer option was taken:
 - **Cmdline.** `jkbase.fetch_stage=<name>`, and `jkbase.fetch_deadline=<secs>` whenever the build
   is networked and sealed. The guest times the window from its own boot (`CLOCK_BOOTTIME`); the
   host started its clock before the VM booted, so the guest's end falls just after the host's
-  seal and can never cut the window short.
-- **Scan (`jkbuild/src/buildpacks/dockerfile/{parse,expand,scan}.rs`).** Directives, comments,
-  continuations and heredocs are parsed; `$X`, `${X}` and the `:-`/`-`/`:+`/`+` forms are expanded
-  from `ARG` defaults, the Dockerfile's own `ENV`s (inherited through parent stages) and the
+  seal and can never cut the window short. Both sides bound the window to `1..=86400` s
+  (`MAX_FETCH_WINDOW_SECS`): the host refuses to boot outside it, rounding a fractional window up.
+- **Scan (`jkbuild/src/buildpacks/dockerfile/{parse,words,heredoc,expand,scan}.rs`), two-phase
+  only.** A single-phase build never reads its Dockerfile in the guest. The scan ports the parser
+  buildah 1.44 itself uses (imagebuilder v1.2.21, with BuildKit v0.30.0's lexer for heredocs) and
+  was checked against it: a leading BOM is skipped, only the `escape` directive is read (any other
+  line, `# syntax=` too, ends the directives), continuations skip comment lines, heredocs open as
+  `heredocsFromLine` opens them (`<< EOF` and `0<<EOF` do, a quoted `"<<EOF"` doesn't), and an
+  unterminated heredoc is refused. `ADD` sources are cut at whitespace and each word then goes
+  through `ProcessWord` (quotes and `\` removed whatever the escape directive), so `https\://…`
+  and `htt"ps"://…` are the URLs buildah sees; `ARG`/`ENV` words are cut with `parseWords`.
+  Variables (`$X`, `${X}`, `${X:-…}`, `${X:+…}`, `${X:?…}`) are expanded from `ARG` defaults, the
+  Dockerfile's own `ENV`s (inherited through parent stages) and the
   automatic platform `ARG`s. A bare reference with no value is an error even before the first
   `FROM` (Docker reads it as empty; `FROM $BASE` with no default is reported, not built as
-  `FROM ""`); other forms (`${X#…}`, `${X%…}`) are refused where the scan needs a value.
+  `FROM ""`); other forms (`${X#…}`, `${X%…}`) are refused where the scan needs a value. Where
+  buildah's reading turns on something the port can't reproduce exactly (a non-ASCII variable
+  name or flag, a BOM mid-file, a `\u` JSON escape serde rejects, a `*.in` Dockerfile buildah
+  runs through cpp), the Dockerfile is refused, not guessed at.
   `COPY --from=<n>` is a stage only if `n` is an earlier stage's index; any other name that isn't
   an earlier stage is an image, as in buildah. Images are collected from the stages the fetch
   stage and the final stage reach, not from unreachable stages.
@@ -260,10 +272,14 @@ Where §4.1–4.4 left a detail open, the safer option was taken:
   stage. A phase 2 that runs into the total timeout says so with the project's own timeout (the
   message used the default `timeout`, not the per-project one).
 - **Remote `ADD` (§4.4, last row).** S1 showed buildah re-downloads a remote `ADD` to compute the
-  step's cache key, so it can never replay offline. It is refused in **every** stage and **both**
-  modes, before anything is pulled or built: a source of the form `scheme://…` (any scheme) or
-  `git@…`. A source the scan can't expand (a variable only the base image's `ENV` could set, say)
-  is refused too, since it may be remote. Heredoc sources and `COPY` are never remote.
+  step's cache key, so it can never replay offline. In two-phase mode it is refused in **every**
+  stage, before anything is pulled or built: a source of the form `scheme://…` (any scheme) or
+  `git@…`, after quote and escape removal. A source the scan can't expand (a variable only the
+  base image's `ENV` could set, say) is refused too, since it may be remote. Heredoc sources and
+  `COPY` are never remote. Single-phase builds are unchanged: the whole build runs online, so a
+  remote `ADD` builds there as it always has. Inherited `ONBUILD` triggers come from the base
+  image, which the scan doesn't read: an `ONBUILD ADD <url>` or `ONBUILD COPY --from=<image>`
+  in a base fails offline in phase 2, naming the step.
 - **Process trees (S3).** Every `buildah` command runs in its own process group. When it exits,
   or at a deadline (`SIGTERM`, then `SIGKILL` 15 s later), the group is killed; as the VM's init,
   jkbuild also kills every other process (`kill(-1)`) and reaps them, so a `RUN` step's orphan or
@@ -620,7 +636,7 @@ layers, the message says so ("step N alone exceeds the window").
    mismatch → drop, age/idle/size eviction, quota refusal.
 6. **Two-phase mode:** config + validation + build key, cmdline, guest FROM scan (unit-tested on
    ARG/stage/`--from` cases), phase split, reuse guard, phase-named errors. *Built:* §4.6, with
-   remote `ADD` refused in every mode and buildah's process tree killed after every command.
+   remote `ADD` refused in two-phase mode and buildah's process tree killed after every command.
 7. **On-box e2e:** a two-phase Rust Dockerfile whose phase 2 exceeds 600 s builds and serves 200;
    a source-only change rebuilds with phase 1 all cache hits; an offline `RUN curl` in phase 2
    fails with the named step; a deadline-crossing phase 1 fails with the window message.
