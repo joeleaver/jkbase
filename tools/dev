@@ -16,8 +16,9 @@
 #   kernel       build (or adopt) the 6.12 guest kernel                          [long]
 #   toolchains   bake default/bun/dockerfile/node/rust/python/go/function/trunk .ext4 images
 #   baselayers   bake base + bun/node/rust runtime erofs layers + platform.json  [root]
+#   rootfs       bake the runtime VM rootfs (Wolfi + veritysetup + chrony, agent = /sbin/init)
 #   net          provision the build bridge + firewall (3128+3129) + cgroup      [root, per-boot]
-#   all          preflight→deps→assets→rust→kernel→toolchains→baselayers  (NOT net)
+#   all          preflight→deps→assets→rust→kernel→toolchains→baselayers→rootfs  (NOT net)
 #   doctor       assert the end-state; --deep also boots a micro-VM + checks links
 #   test         run the on-box acceptance gauntlet (sets the JKB_* env for you)
 #
@@ -60,6 +61,9 @@ KERNEL_OUT="$FC_DIR/vmlinux-${KVER}.bin"
 STAMP_DIR="$FC_DIR/.dev"
 AGENT_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/jkbase-agent"
 INIT_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/jkbuild-init"
+# The runtime VM rootfs (tools/build-runtime-rootfs.sh's default OUT). The on-box tests boot it
+# as JKB_ROOTFS: the baselayers are dm-verity'd, and only this image carries `veritysetup`.
+RUNTIME_ROOTFS="$FC_DIR/base-rootfs.ext4"
 
 MUSL_TARGET="x86_64-unknown-linux-musl"
 
@@ -163,7 +167,7 @@ fresh() { [ "$FORCE" != 1 ] && [ "$(stamp_get "$1")" = "$2" ]; }
 # ─────────────────────────────────────────────────────────────────────────────
 # Stage list helpers
 # ─────────────────────────────────────────────────────────────────────────────
-ALL_STAGES=(preflight deps assets rust kernel toolchains baselayers)
+ALL_STAGES=(preflight deps assets rust kernel toolchains baselayers rootfs)
 in_csv() { case ",$1," in *",$2,"*) return 0 ;; *) return 1 ;; esac; }
 # selected: should this stage actually ACT (vs only run as an upstream detect)?
 selected() {
@@ -488,6 +492,30 @@ cmd_baselayers() {
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
+# rootfs — the runtime VM rootfs, with THIS checkout's agent as /sbin/init
+# ─────────────────────────────────────────────────────────────────────────────
+# Every layered server boots on dm-verity'd shared layers, which the agent activates with
+# `veritysetup` — so a runtime VM needs this Wolfi userland, not a bare static agent. Keyed on
+# the agent binary too, so `tools/dev test` always boots the agent under test.
+rootfs_desired_stamp() {
+    sha_str "agent:$(sha_file "$AGENT_BIN"):cfg:$(sha_file "$REPO_ROOT/images/apko/run-agent.apko.yaml"):lk:$(sha_file "$REPO_ROOT/images/apko/run-agent.apko.lock.json"):chrony:$(sha_file "$REPO_ROOT/images/apko/chrony.conf"):script:$(sha_file "$REPO_ROOT/tools/build-runtime-rootfs.sh")"
+}
+cmd_rootfs() {
+    banner "rootfs"
+    [ -f "$AGENT_BIN" ] || die "agent binary missing at $AGENT_BIN — run \`tools/dev rust\` first"
+    local desired; desired="$(rootfs_desired_stamp)"
+    if [ -f "$RUNTIME_ROOTFS" ] && fresh rootfs "$desired"; then
+        verdict "runtime rootfs present + stamp matches (agent unchanged) — SKIP"; RAN[rootfs]=SKIP; return 0
+    fi
+    if [ "$CHECK" = 1 ]; then verdict "WOULD bake $RUNTIME_ROOTFS (apko Wolfi + veritysetup + chrony + agent)"; RAN[rootfs]=WOULD; return 0; fi
+    run_or_capture env AGENT_BIN="$AGENT_BIN" OUT="$RUNTIME_ROOTFS" "$REPO_ROOT/tools/build-runtime-rootfs.sh" \
+        || die "runtime rootfs bake failed"
+    stamp_set rootfs "$desired"
+    ok "runtime rootfs baked: $RUNTIME_ROOTFS"
+    RAN[rootfs]=OK
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
 # net — build bridge + firewall (3128 allowlist + 3129 public-any) + cgroup (root, per-boot)
 # ─────────────────────────────────────────────────────────────────────────────
 cmd_net() {
@@ -521,6 +549,8 @@ cmd_doctor() {
     chk_art "toolchain trunk.ext4" "test -f '$TOOLCHAIN_DIR/trunk.ext4'"
     chk_art "baselayers platform.json" "test -f '$BASELAYERS_DIR/platform.json'"
     chk_art "baselayers node+rust+rhypedb runtimes" "python3 -c 'import json,sys; d=json.load(open(\"$BASELAYERS_DIR/platform.json\")); sys.exit(0 if {\"node\",\"rust\",\"rhypedb\"} <= set(d.get(\"runtimes\",{})) else 1)'"
+    chk_art "runtime rootfs (verity-capable)" "test -f '$RUNTIME_ROOTFS'"
+    if [ "$(stamp_get rootfs)" != "$(rootfs_desired_stamp)" ]; then warn "runtime rootfs is stale vs the agent/apko inputs — run \`tools/dev rootfs\`"; fi
     if baselayers_orphans_present; then err "✗ baselayers has orphan blobs (run \`tools/dev baselayers\`)"; fails=$((fails+1)); else ok "baselayers no orphans"; fi
     # Net (per-boot) — report, don't hard-fail the whole doctor. The 3128 allowlist
     # ACCEPT is the always-present static rule; the public-any (3129) port is granted
@@ -557,6 +587,8 @@ for l in sys.stdin:
         print(m["executable"])' | tail -1)"
     [ -n "$testbin" ] && [ -x "$testbin" ] || die "could not locate the jkbase-server test binary"
     local filter="${1:-}"
+    # The layered-boot tests need the verity-capable rootfs carrying the agent under test.
+    cmd_rootfs
     say "Running on-box acceptance tests under sudo (needs \`tools/dev net\` for networked variants)…"
     sudo_warmup
     sudo env \
@@ -564,6 +596,7 @@ for l in sys.stdin:
         JKB_FC_RELEASE="$RELEASE_DIR" \
         JKB_BASELAYERS="$BASELAYERS_DIR" \
         JKB_AGENT="$AGENT_BIN" \
+        JKB_ROOTFS="$RUNTIME_ROOTFS" \
         "$testbin" --ignored --nocapture --test-threads=1 $filter
     RAN[test]=OK
 }
@@ -574,7 +607,7 @@ for l in sys.stdin:
 cmd_all() {
     cmd_preflight || die "preflight failed — fix the above (likely \`tools/dev deps\`) then re-run"
     local s
-    for s in deps assets rust kernel toolchains baselayers; do
+    for s in deps assets rust kernel toolchains baselayers rootfs; do
         if selected "$s"; then "cmd_$s"; else verdict "(skipped: $s)"; fi
     done
     print_summary
@@ -599,6 +632,7 @@ main() {
         kernel)     cmd_kernel ;;
         toolchains) cmd_toolchains ;;
         baselayers) cmd_baselayers ;;
+        rootfs)     cmd_rootfs ;;
         net)        cmd_net ;;
         all)        cmd_all ;;
         doctor)     cmd_doctor ;;
