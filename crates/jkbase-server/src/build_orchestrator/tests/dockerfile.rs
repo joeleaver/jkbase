@@ -34,7 +34,8 @@ fn enumerate_dockerfile_server_carries_relpath_and_builder() {
 fn the_fetch_stage_reaches_the_target_only_for_a_dockerfile_server() {
     let cfg: ProjectConfig = toml::from_str(
         "[servers.api]\nbuilder = \"dockerfile\"\nfetch_stage = \"deps\"\nport = 3000\n\
-         [servers.plain]\nbuilder = \"dockerfile\"\nsource = \"plain\"\nport = 3001\n",
+         [servers.plain]\nbuilder = \"dockerfile\"\nsource = \"plain\"\nport = 3001\n\
+         [servers.node]\nsource = \"node\"\nfetch_stage = \"deps\"\nport = 3002\n",
     )
     .unwrap();
     let specs = enumerate_targets(&cfg);
@@ -48,6 +49,21 @@ fn the_fetch_stage_reaches_the_target_only_for_a_dockerfile_server() {
     };
     assert_eq!(stage("api").as_deref(), Some("deps"));
     assert_eq!(stage("plain"), None, "absent: single-phase");
+    // A non-Dockerfile server's fetch_stage never reaches the build VM, and deploy refuses
+    // it: there is no Dockerfile stage for it to name.
+    assert_eq!(
+        stage("node"),
+        None,
+        "ignored without builder = \"dockerfile\""
+    );
+    let err = cfg.servers["node"]
+        .validate("node")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("only valid with `builder = \"dockerfile\"`"),
+        "{err}"
+    );
 }
 
 #[test]
