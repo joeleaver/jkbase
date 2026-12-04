@@ -50,6 +50,23 @@ public = "./public"
         tb.into_inner().unwrap().finish().unwrap();
     }
 
+    // This test is about the control plane (fan-out, assembly, per-target records), so every
+    // target runs the busybox passthrough `default.ext4`, which just executes the fixture's
+    // `build.sh`. Pointing at the box's real toolchain dir would select `jkbuild-function.ext4`
+    // for the functions once it is baked, and the real function builder (correctly) rejects a
+    // source with no Cargo.toml / package.json: "no function builder matched the source".
+    let toolchains = data.join("fanout-toolchains");
+    let _ = std::fs::remove_dir_all(&toolchains);
+    std::fs::create_dir_all(&toolchains).unwrap();
+    let passthrough = data.join("toolchains").join("default.ext4");
+    if !passthrough.exists() {
+        eprintln!("skip: no passthrough toolchain at {}", passthrough.display());
+        return;
+    }
+    std::fs::hard_link(&passthrough, toolchains.join("default.ext4"))
+        .or_else(|_| std::fs::copy(&passthrough, toolchains.join("default.ext4")).map(drop))
+        .unwrap();
+
     let store = Store::open(&data.join("onbox-test.redb")).unwrap();
     let (project_id, build_id) = ("fixture", 1u64);
     store
@@ -74,7 +91,7 @@ public = "./public"
         kernel_path: data.join("vmlinux.bin"),
         data_dir: data.clone(),
         deploy_dir: data.join("hosting"),
-        toolchain_dir: data.join("toolchains"),
+        toolchain_dir: toolchains.clone(),
         store: store.clone(),
         chroot_base: data.join("bj"),
         cgroup_mount: PathBuf::from("/sys/fs/cgroup"),
