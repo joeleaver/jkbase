@@ -87,13 +87,23 @@ async fn room_gained_on_its_own_is_noticed_while_waiting() {
         Duration::from_secs(5),
         sampled(f, Duration::from_millis(10)),
     ));
+    // Held for the whole test, so the waiter can fit once this returns (never refused as
+    // never-fitting) but is only admitted by room that frees on its own.
+    let _held = b.reserve("t0", 10).await.unwrap();
     let w = {
         let b = b.clone();
-        tokio::spawn(async move { b.reserve("t1", 20).await })
+        tokio::spawn(async move { b.reserve("t1", 10).await })
     };
-    while b.queued() < 1 {
-        tokio::task::yield_now().await;
-    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), async {
+            while b.queued() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok(),
+        "the waiter never queued"
+    );
     cap.store(20, Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(1), w)
         .await
