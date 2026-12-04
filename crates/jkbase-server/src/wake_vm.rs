@@ -444,7 +444,14 @@ pub(crate) async fn wake_project_inner(
 
     if let Ok(Some(mut proj)) = plat.store.get_project(project_id) {
         proj.state = ProjectState::Active;
-        plat.store.update_project(&proj)?;
+        // A refusal means the project was deleted (or deleted and re-registered) since the read
+        // above: drop the write — recreating the row would resurrect it or hand the slug back.
+        match plat.store.update_project(&proj) {
+            Err(e) if jkbase_control::store::is_project_write_conflict(&e) => {
+                tracing::warn!(project = %project_id, error = %e, "not persisting Active");
+            }
+            r => r?,
+        }
     }
     drop(plat);
     waking_guard.commit();

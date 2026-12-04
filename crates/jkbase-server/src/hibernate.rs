@@ -221,6 +221,7 @@ pub(crate) async fn hibernate_project(
 
     if let Ok(Some(mut proj)) = plat.store.get_project(project_id) {
         proj.state = ProjectState::Hibernated;
+        // A conflict (deleted / re-registered since the read) is dropped: never recreate the row.
         if let Err(e) = plat.store.update_project(&proj) {
             tracing::warn!(project = %project_id, error = %e, "persisting Hibernated project state failed");
         }

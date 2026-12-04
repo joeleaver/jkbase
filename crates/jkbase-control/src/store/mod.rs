@@ -93,7 +93,11 @@ impl Store {
         let _ = txn.open_table(PORT_ALLOCATIONS)?;
         let _ = txn.open_table(PORT_QUARANTINE)?;
         let _ = txn.open_table(L4_TRANSIT)?;
+        let backfilled = projects::backfill_generations(&txn)?;
         txn.commit()?;
+        if backfilled > 0 {
+            tracing::info!(count = backfilled, "minted generations for legacy project rows");
+        }
 
         Ok(Store { db: Arc::new(db) })
     }

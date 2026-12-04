@@ -35,17 +35,15 @@ fn generation_is_minted_on_create_and_fresh_after_delete_recreate() {
 }
 
 #[test]
-fn writes_never_change_or_take_the_generation_from_the_caller() {
+fn create_never_takes_the_generation_from_the_caller() {
     let (store, _p) = tmp_db();
     project(&store, "foo", "t");
     let g = store.project_generation("foo").unwrap().unwrap();
-    // A stale copy (no generation) and a forged one both keep the stored value.
+    // Re-registering over an existing row keeps the stored generation, forged or not.
     let mut p = store.get_project("foo").unwrap().unwrap();
-    p.generation = None;
-    p.current_version = Some(3);
-    store.update_project(&p).unwrap();
     p.generation = Some("forged".into());
-    store.update_project(&p).unwrap();
+    p.current_version = Some(3);
+    store.create_project(&p).unwrap();
     let back = store.get_project("foo").unwrap().unwrap();
     assert_eq!(back.generation.as_deref(), Some(g.as_str()));
     assert_eq!(back.current_version, Some(3), "the rest of the write lands");
@@ -57,9 +55,104 @@ fn writes_never_change_or_take_the_generation_from_the_caller() {
 }
 
 #[test]
-fn legacy_project_gets_a_stable_generation() {
+fn update_of_the_same_incarnation_lands() {
     let (store, _p) = tmp_db();
+    project(&store, "foo", "t");
+    let g = store.project_generation("foo").unwrap().unwrap();
+    let mut p = store.get_project("foo").unwrap().unwrap();
+    p.current_version = Some(3);
+    p.state = ProjectState::Active;
+    store.update_project(&p).unwrap();
+    // The same copy can be written again (no hidden version bump).
+    p.state = ProjectState::Hibernated;
+    store.update_project(&p).unwrap();
+    let back = store.get_project("foo").unwrap().unwrap();
+    assert_eq!(back.current_version, Some(3));
+    assert_eq!(back.state, ProjectState::Hibernated);
+    assert_eq!(back.generation.as_deref(), Some(g.as_str()), "unchanged by updates");
+}
+
+#[test]
+fn stale_update_after_delete_is_refused_and_does_not_resurrect() {
+    let (store, _p) = tmp_db();
+    project(&store, "foo", "tenant-a");
+    let mut stale = store.get_project("foo").unwrap().unwrap();
+    store.delete_project("foo").unwrap();
+    stale.state = ProjectState::Hibernated;
+    let err = store.update_project(&stale).unwrap_err();
+    assert!(is_project_write_conflict(&err));
+    assert_eq!(
+        err.downcast_ref::<ProjectWriteConflict>(),
+        Some(&ProjectWriteConflict::Deleted { id: "foo".into() })
+    );
+    assert!(store.get_project("foo").unwrap().is_none(), "the row stays gone");
+}
+
+#[test]
+fn stale_update_after_delete_and_recreate_is_refused() {
+    let (store, _p) = tmp_db();
+    project(&store, "foo", "tenant-a");
+    let mut stale = store.get_project("foo").unwrap().unwrap();
+    store.delete_project("foo").unwrap();
+    project(&store, "foo", "tenant-b");
+    let g_b = store.project_generation("foo").unwrap().unwrap();
+    // A whole-row write of A's copy would restore A's tenant onto B's slug.
+    stale.state = ProjectState::Hibernated;
+    let err = store.update_project(&stale).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<ProjectWriteConflict>(),
+        Some(&ProjectWriteConflict::Superseded { id: "foo".into() })
+    );
+    let back = store.get_project("foo").unwrap().unwrap();
+    assert_eq!(back.tenant_id.as_deref(), Some("tenant-b"), "B keeps its slug");
+    assert_eq!(back.state, ProjectState::Stopped, "nothing of A's write landed");
+    assert_eq!(back.generation.as_deref(), Some(g_b.as_str()));
+}
+
+#[test]
+fn update_with_a_missing_or_forged_generation_is_refused() {
+    let (store, _p) = tmp_db();
+    project(&store, "foo", "t");
+    let mut p = store.get_project("foo").unwrap().unwrap();
+    p.current_version = Some(9);
+    for forged in [None, Some("forged".to_string())] {
+        p.generation = forged;
+        let err = store.update_project(&p).unwrap_err();
+        assert!(is_project_write_conflict(&err));
+    }
+    assert_eq!(store.get_project("foo").unwrap().unwrap().current_version, None);
+    // A plain store failure is not a conflict.
+    assert!(!is_project_write_conflict(&anyhow::anyhow!("io")));
+}
+
+#[test]
+fn open_backfills_legacy_generations_so_copies_can_update() {
+    let (store, path) = tmp_db();
     // A row written before generations existed.
+    let legacy = r#"{"id":"old","name":"old","tenant_id":"t","current_version":4,"state":"active","vm_ip":null,"domains":[]}"#;
+    {
+        let txn = store.db.begin_write().unwrap();
+        txn.open_table(PROJECTS).unwrap().insert("old", legacy.as_bytes()).unwrap();
+        txn.commit().unwrap();
+    }
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let mut p = store.get_project("old").unwrap().unwrap();
+    let g = p.generation.clone().expect("backfilled at open");
+    assert_eq!(store.project_generation("old").unwrap().as_deref(), Some(g.as_str()));
+    assert_eq!(p.current_version, Some(4), "rest of the row untouched");
+    p.state = ProjectState::Hibernated;
+    store.update_project(&p).unwrap();
+    // Re-opening doesn't re-mint.
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.project_generation("old").unwrap().as_deref(), Some(g.as_str()));
+}
+
+#[test]
+fn legacy_project_written_after_open_gets_a_stable_generation() {
+    let (store, _p) = tmp_db();
+    // A legacy row that `open`'s backfill never saw (the lazy path in project_generation).
     let legacy = r#"{"id":"old","name":"old","tenant_id":"t","current_version":4,"state":"active","vm_ip":null,"domains":[]}"#;
     {
         let txn = store.db.begin_write().unwrap();
