@@ -2,15 +2,17 @@
 //! mounting (debugfs; threat-model P0-3) and verified, since the build output is
 //! tenant-controlled — plus the server manifest a fresh build and a reuse both write.
 //!
-//! Every host write out of the output drive is bounded by the target's [`WriteLimit`] (its
-//! reserved collection allowance) BEFORE it is written: a dump is refused past what is left,
-//! an untar is charged entry by entry, the AOT precompile runs under `RLIMIT_FSIZE`. Small
-//! structured files (the layer index, the manifest, provenance) are read into memory under a
-//! fixed cap and never touch the disk.
+//! Every host write out of the output drive is charged to the target's [`TargetWrites`] (its
+//! build VM's collection allowance, capped at the output drive's size) BEFORE it is written: a
+//! dump by its inode's size, an untar entry by entry, the AOT precompile by its whole cap (run
+//! under `RLIMIT_FSIZE`, the unused part refunded). What collection writes stays charged to the
+//! job until its trees are gone, so a collection that fails half-way leaves nothing unreserved.
+//! Small structured files (the layer index, the manifest, provenance) are read into memory under
+//! a fixed cap and never touch the disk. Runs on the blocking pool.
 
-use super::assemble::{move_filtered, unpack_tar_gz_limited};
-use super::host_writes::{WriteLimit, file_cost};
 use super::targets::TargetSpec;
+use super::workspace::unpack::unpack_tar_gz;
+use super::workspace::{Charge, TargetWrites, file_cost, ops};
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::store::TargetKind;
@@ -26,64 +28,45 @@ pub(super) const SMALL_JSON_MAX: usize = 1 << 20;
 pub(super) struct Collected {
     /// The artifact to record in the build cache, and its files.
     pub(super) cached: (crate::build_cache::CachedArtifact, Vec<(&'static str, PathBuf)>),
-    /// Host bytes the staged artifacts take: they outlive the target, so the job keeps them
-    /// reserved.
-    pub(super) kept_bytes: u64,
 }
 
-/// Read a successful build's artifact out of `output_img` into `staged`, every write bounded by
-/// `limit` (see the module docs).
-#[allow(clippy::too_many_arguments)] // one target's collection context
-pub(super) async fn collect_artifact(
+/// Read a successful build's artifact out of `output_img` into the staged deployment, every
+/// write charged to `w` first (see the module docs).
+pub(super) fn collect_artifact(
     output_img: &Path,
-    staged: &Path,
-    workspace: &Path,
     tag: &str,
     config: &ProjectConfig,
     spec: &TargetSpec,
     toolchain_lang: Option<&str>,
-    agent_bin: Option<PathBuf>,
-    limit: &mut WriteLimit,
+    agent_bin: Option<&Path>,
+    w: &mut TargetWrites,
 ) -> Result<Collected> {
     use crate::build_cache::CachedArtifact;
+    let staged = w.job().staged().to_path_buf();
     match spec.kind {
         TargetKind::Function => {
             let dest = staged.join("_functions").join(format!("{}.wasm", spec.name));
-            if !build_output::dump_file(output_img, "/function.wasm", &dest, limit.file_cap())? {
+            if !ops::dump(w, output_img, "/function.wasm", &dest, "the function's .wasm")? {
                 bail!("function build produced no /function.wasm artifact");
             }
-            limit.charge(file_cost(std::fs::metadata(&dest)?.len()), "the function's .wasm")?;
             // Best-effort AOT precompile to a sibling `.cwasm`, moving the (multi-second, for
             // the big JS engine) component compile off the runtime VM's boot/wake path to here.
             // Non-fatal: the agent falls back to compiling the `.wasm` if the `.cwasm` is absent
             // or CPU/version-incompatible.
             let cwasm = dest.with_extension("cwasm");
             if let Some(agent_bin) = agent_bin {
-                let (wasm, out, cap) = (dest.clone(), cwasm.clone(), limit.file_cap());
-                let _ = tokio::task::spawn_blocking(move || {
-                    precompile_function(&agent_bin, &wasm, &out, cap)
-                })
-                .await;
+                precompile_charged(w, agent_bin, &dest, &cwasm);
             }
             let mut files = vec![("function.wasm", dest)];
             if cwasm.is_file() {
-                let len = std::fs::metadata(&cwasm)?.len();
-                match limit.charge(file_cost(len), "the precompiled function") {
-                    Ok(()) => files.push(("function.cwasm", cwasm)),
-                    Err(e) => {
-                        warn!(error = %e, "dropping the precompiled function (non-fatal; compiles at boot)");
-                        let _ = std::fs::remove_file(&cwasm);
-                    }
-                }
+                files.push(("function.cwasm", cwasm));
             }
             Ok(Collected {
                 cached: (CachedArtifact::Function, files),
-                kept_bytes: limit.charged(),
             })
         }
         TargetKind::Server => {
-            let built =
-                collect_layered_server(output_img, staged, config, spec, toolchain_lang, limit)?;
+            let built = collect_layered_server(output_img, config, spec, toolchain_lang, w)?;
             let blob = staged.join("_layers").join(&built.app_file);
             Ok(Collected {
                 cached: (
@@ -97,17 +80,12 @@ pub(super) async fn collect_artifact(
                     },
                     vec![("app.erofs", blob)],
                 ),
-                kept_bytes: limit.charged(),
             })
         }
         TargetKind::Static => {
-            let (tarball, tar_bytes) =
-                collect_static_site(output_img, staged, workspace, tag, config, spec, limit)?;
+            let tarball = collect_static_site(output_img, tag, config, spec, w)?;
             Ok(Collected {
                 cached: (CachedArtifact::Static, vec![("static.tar.gz", tarball)]),
-                // The tarball is a workspace temporary (recorded in the build cache by hard
-                // link, then deleted with the target's scratch); the untarred tree is kept.
-                kept_bytes: limit.charged() - tar_bytes,
             })
         }
     }
@@ -138,6 +116,20 @@ impl Default for BuiltServerManifest {
             working_dir: "/".to_string(),
         }
     }
+}
+
+/// [`precompile_function`] with the whole cap left charged up front (the module can be no
+/// larger), the unused part refunded after. Non-fatal: with no room left there is no `.cwasm`.
+fn precompile_charged(w: &mut TargetWrites, agent_bin: &Path, wasm: &Path, cwasm: &Path) {
+    let cap = w.left() / super::workspace::BLOCK * super::workspace::BLOCK;
+    if let Err(e) = w.job().owns(cwasm).and_then(|()| w.charge(cap, "the precompiled function"))
+    {
+        warn!(error = %e, "skipping the function precompile (non-fatal; compiles at boot)");
+        return;
+    }
+    precompile_function(agent_bin, wasm, cwasm, cap);
+    let used = std::fs::metadata(cwasm).map_or(0, |m| file_cost(m.len()).min(cap));
+    w.refund(cap - used);
 }
 
 /// Run `jkbase-agent --precompile <wasm> <cwasm>` (host-side; the agent is a musl static
@@ -192,14 +184,14 @@ pub(super) fn precompile_function(agent_bin: &Path, wasm: &Path, cwasm: &Path, m
 /// injected host-side by digest, not carried in the tenant's build output.
 pub(super) fn collect_layered_server(
     output_img: &Path,
-    staged: &Path,
     config: &ProjectConfig,
     spec: &TargetSpec,
     // The language the host resolved for this target (explicit jkbase.toml hint or
     // the cheap source sniff) — keys the shared runtime layer the app stacks on.
     resolved_language: Option<&str>,
-    limit: &mut WriteLimit,
+    w: &mut TargetWrites,
 ) -> Result<CollectedServer> {
+    let staged = w.job().staged().to_path_buf();
     // Read the layered index the in-VM exporter wrote (in memory, capped).
     let Some(index) = build_output::read_whole(output_img, jkbuild_types::out::INDEX, SMALL_JSON_MAX)?
     else {
@@ -231,14 +223,11 @@ pub(super) fn collect_layered_server(
         "unsafe app layer filename {file:?}"
     );
 
-    let layers_dir = staged.join("_layers");
-    std::fs::create_dir_all(&layers_dir)?;
-    let blob_dest = layers_dir.join(&file);
+    let blob_dest = staged.join("_layers").join(&file);
     let blob_path = format!("/layers/{file}");
-    if !build_output::dump_file(output_img, &blob_path, &blob_dest, limit.file_cap())? {
+    if !ops::dump(w, output_img, &blob_path, &blob_dest, "the app layer")? {
         bail!("layered build missing blob {file} referenced by index.json");
     }
-    limit.charge(file_cost(std::fs::metadata(&blob_dest)?.len()), "the app layer")?;
 
     // sha256-verify the dumped blob against the index digest (all tenants untrusted).
     let want = app.digest.strip_prefix("sha256:").unwrap_or(&app.digest);
@@ -249,10 +238,7 @@ pub(super) fn collect_layered_server(
     );
 
     let built = read_built_manifest(output_img)?;
-    write_server_manifest(staged, config, spec, &file, &app.digest, &built, resolved_language)?;
-    // Host-written, from a manifest capped at SMALL_JSON_MAX: bounded, charged as written.
-    let written = staged.join("_servers").join(format!("{}.json", spec.name));
-    limit.charge(file_cost(std::fs::metadata(&written)?.len()), "the server manifest")?;
+    write_server_manifest(w, config, spec, &file, &app.digest, &built, resolved_language)?;
     Ok(CollectedServer {
         app_file: file,
         app_digest: app.digest.clone(),
@@ -272,7 +258,7 @@ pub(super) struct CollectedServer {
 /// and the runtime. Shared by a fresh build's collection and a build-cache reuse, so a reused
 /// server gets exactly the manifest its build would have produced under today's config.
 pub(super) fn write_server_manifest(
-    staged: &Path,
+    c: &mut impl Charge,
     config: &ProjectConfig,
     spec: &TargetSpec,
     file: &str,
@@ -337,11 +323,8 @@ pub(super) fn write_server_manifest(
         obj.insert("runtime".to_string(), serde_json::Value::String(runtime));
     }
     let json = serde_json::to_string_pretty(&manifest)?;
-    std::fs::write(
-        staged.join("_servers").join(format!("{}.json", spec.name)),
-        json,
-    )?;
-    Ok(())
+    let dest = c.job().staged().join("_servers").join(format!("{}.json", spec.name));
+    ops::write_file(c, &dest, json.as_bytes())
 }
 
 /// Collect a static build target: dump the build VM's plain `/static.tar.gz`
@@ -354,51 +337,51 @@ pub(super) fn write_server_manifest(
 /// site (guarded against `_`-prefixed clobbers, review B-1), or `_site_<name>/` for
 /// a named site in a multi-site deploy. The copy reuses the SAME guard as committed
 /// content, so a built tree gets no extra trust.
-/// Returns the dumped tarball (a workspace temporary) and the bytes it was charged.
+/// Returns the dumped tarball (a workspace temporary, charged until the job's teardown).
 pub(super) fn collect_static_site(
     output_img: &Path,
-    staged: &Path,
-    workspace: &Path,
     tag: &str,
     config: &ProjectConfig,
     spec: &TargetSpec,
-    limit: &mut WriteLimit,
-) -> Result<(PathBuf, u64)> {
+    w: &mut TargetWrites,
+) -> Result<PathBuf> {
     // 1. Dump the plain tarball the lifecycle's static path wrote. It stays in the (throwaway)
     //    workspace so the build cache can record it.
-    let tar_tmp = workspace.join(format!("{tag}.static.tar.gz"));
+    let tar_tmp = w.job().workspace().join(format!("{tag}.static.tar.gz"));
     let tarball = jkbuild_types::out::STATIC_TARBALL;
-    if !build_output::dump_file(output_img, tarball, &tar_tmp, limit.file_cap())? {
+    if !ops::dump(w, output_img, tarball, &tar_tmp, "the built site's tarball")? {
         bail!("static build produced no {tarball} (expected a flat static export)");
     }
-    let tar_bytes = file_cost(std::fs::metadata(&tar_tmp)?.len());
-    limit.charge(tar_bytes, "the built site's tarball")?;
-    install_static_tarball(&tar_tmp, staged, workspace, tag, config, spec, limit)?;
-    Ok((tar_tmp, tar_bytes))
+    install_static_tarball(&tar_tmp, tag, config, spec, w)?;
+    Ok(tar_tmp)
 }
 
 /// Unpack a built site's flat tarball into its staged site slot (a fresh build's dump, or a
-/// build-cache reuse), every entry charged to `limit` before it is written (a gzip expands
+/// build-cache reuse), every entry charged to `w` before it is written (a gzip expands
 /// without bound otherwise). The tree is untarred once and MOVED into place, never copied.
 pub(super) fn install_static_tarball(
     tar_tmp: &Path,
-    staged: &Path,
-    workspace: &Path,
     tag: &str,
     config: &ProjectConfig,
     spec: &TargetSpec,
-    limit: &mut WriteLimit,
+    w: &mut TargetWrites,
 ) -> Result<()> {
+    let (staged, workspace) = (w.job().staged().to_path_buf(), w.job().workspace().to_path_buf());
     // 2. Untar into a scratch dir (tar-rs refuses `..`/absolute escapes; the
     //    hostile-code boundary remains the build VM, this is defense-in-depth). Streamed: the
     //    tarball is never read into memory whole.
     let extract = workspace.join(format!("{tag}.static-tree"));
     let _ = std::fs::remove_dir_all(&extract);
-    std::fs::create_dir_all(&extract)?;
+    ops::create_dir_all(w, &extract)?;
     let tar = std::fs::File::open(tar_tmp)
         .with_context(|| format!("open dumped static tarball {}", tar_tmp.display()))?;
-    let unpacked = unpack_tar_gz_limited(std::io::BufReader::new(tar), &extract, limit)
-        .context("unpack built static tarball");
+    let unpacked = unpack_tar_gz(
+        w,
+        std::io::BufReader::new(tar),
+        &extract,
+        "the built site's unpacked files",
+    )
+    .context("unpack built static tarball");
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&extract);
         return Err(e);
@@ -412,11 +395,11 @@ pub(super) fn install_static_tarball(
         // the whole subtree is namespaced and the agent serves it under the prefix).
         let dest = staged.join(format!("_site_{}", spec.name));
         let _ = std::fs::remove_dir_all(&dest);
-        move_filtered(&extract, &dest, false)
+        ops::move_tree(w, &extract, &dest, false)
     } else {
         // Single default site → the staged ROOT alongside the host's `_`-prefixed
         // control artifacts; guard against a built tree clobbering them (review B-1).
-        move_filtered(&extract, staged, true)
+        ops::move_tree(w, &extract, &staged, true)
     };
     let _ = std::fs::remove_dir_all(&extract);
     placed

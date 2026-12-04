@@ -26,8 +26,11 @@
 //! unknown right now: nobody is admitted (fail closed) until a later sample succeeds. Sampling
 //! touches the filesystem, so it runs on the blocking pool, never under the lock, on a runtime
 //! thread, or inside a `Drop`. And because a sampled capacity can SHRINK, a waiter that no
-//! longer fits even with every reservation returned is refused at the next sample
-//! ([`Denied::NeverFits`]) rather than left pinned as the head, stalling everyone behind it.
+//! longer fits even with every reservation returned is refused ([`Denied::NeverFits`]) rather
+//! than left pinned as the head, stalling everyone behind it — but only once the misfit has
+//! PERSISTED for a whole re-sample interval (`every`): free space also dips for a moment (a
+//! capture copy, a snapshot being written), and refusing on one low sample would fail a build
+//! that a few seconds later fits.
 //!
 //! Work under the lock is O(tenants waiting) per admission (plus a leaving waiter's own tenant
 //! queue), never O(all waiters): a tenant queueing many targets only lengthens its own queue.
@@ -107,6 +110,9 @@ struct Waiter {
     id: u64,
     units: u64,
     grant: oneshot::Sender<Grant>,
+    /// When dispatch first found this waiter unable to EVER fit, while it still can't; cleared
+    /// by any dispatch that finds it might fit again.
+    misfit_since: Option<Instant>,
 }
 
 /// What dispatch tells a waiter.
@@ -134,7 +140,6 @@ impl std::fmt::Debug for Reservation {
 
 impl Reservation {
     /// Units this reservation holds.
-    #[cfg(test)]
     pub fn units(&self) -> u64 {
         self.units
     }
@@ -247,8 +252,10 @@ fn redispatch_now(budget: &Arc<Inner>) {
     let (capacity, never_fits) = match &budget.capacity {
         Capacity::Fixed(total) => (Some(*total), None),
         Capacity::Sampled {
-            sample, never_fits, ..
-        } => (sample(), Some(*never_fits)),
+            sample,
+            never_fits,
+            every,
+        } => (sample(), Some((*never_fits, *every))),
     };
     let undelivered = {
         let mut st = budget.lock();
@@ -258,27 +265,38 @@ fn redispatch_now(budget: &Arc<Inner>) {
 }
 
 /// Admit waiters while the next one fits in `capacity - held`; pin it as the head when it
-/// doesn't. With `never_fits`, a next waiter that can no longer fit at all is refused and
-/// unpinned instead, and dispatch goes on to the one after it. An unknown capacity admits
-/// nobody and leaves the pin as it is.
+/// doesn't. With `never_fits`, a next waiter that has been unable to fit at all for at least the
+/// re-sample interval is refused and unpinned instead, and dispatch goes on to the one after
+/// it. An unknown capacity admits nobody and leaves the pin as it is.
 fn dispatch(
     budget: &Arc<Inner>,
     st: &mut State,
     capacity: Option<u64>,
-    never_fits: Option<NeverFitsFn>,
+    never_fits: Option<(NeverFitsFn, Duration)>,
 ) -> Vec<Reservation> {
     let mut undelivered = Vec::new();
     let Some(capacity) = capacity else {
         return undelivered;
     };
+    let now = Instant::now();
     while let Some(tenant) = next_tenant(st) {
         let room = capacity.saturating_sub(st.held_total);
         let held_total = st.held_total;
         let queue = st.queues.get_mut(&tenant).expect("next_tenant has a queue");
-        let units = queue.front().expect("queues are never left empty").units;
-        if units > room && never_fits.is_some_and(|f| f(units, capacity, held_total)) {
-            // The capacity moved since it queued: pinned or not, it would only hold everyone
-            // else up until `max_wait`, then fail anyway.
+        let front = queue.front_mut().expect("queues are never left empty");
+        let units = front.units;
+        let misfit =
+            units > room && never_fits.is_some_and(|(f, _)| f(units, capacity, held_total));
+        let since = if misfit {
+            *front.misfit_since.get_or_insert(now)
+        } else {
+            front.misfit_since = None;
+            now
+        };
+        if misfit && never_fits.is_some_and(|(_, every)| now.duration_since(since) >= every) {
+            // The capacity moved since it queued, and has stayed too small for a whole
+            // re-sample interval: pinned or not, it would only hold everyone else up until
+            // `max_wait`, then fail anyway.
             let w = queue.pop_front().expect("checked above");
             if queue.is_empty() {
                 st.queues.remove(&tenant);
@@ -399,6 +417,7 @@ impl FairBudget {
                     id,
                     units,
                     grant: tx,
+                    misfit_since: None,
                 });
             QueueSlot {
                 budget: &self.inner,
@@ -439,6 +458,27 @@ impl FairBudget {
             waited: wait,
             own_held,
         }))
+    }
+
+    /// Grant `units` at once if they fit right now with nobody waiting, without waiting or
+    /// sampling on a runtime (tests set up holdings with it).
+    #[cfg(test)]
+    pub fn reserve_now(&self, tenant: &str, units: u64) -> Option<Reservation> {
+        let capacity = match &self.inner.capacity {
+            Capacity::Fixed(total) => *total,
+            Capacity::Sampled { sample, .. } => sample()?,
+        };
+        let mut st = self.inner.lock();
+        if !st.queues.is_empty() || units > capacity.saturating_sub(st.held_total) {
+            return None;
+        }
+        st.held_total += units;
+        *st.held.entry(tenant.to_string()).or_default() += units;
+        Some(Reservation {
+            budget: self.inner.clone(),
+            tenant: tenant.to_string(),
+            units,
+        })
     }
 
     /// Waiters queued right now, all tenants.

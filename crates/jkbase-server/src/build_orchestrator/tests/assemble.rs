@@ -1,27 +1,25 @@
-//! Non-build artifacts: sidecars, site content copies, and `[project] ignore` on intake.
+//! Non-build artifacts: sidecars, site content links, and `[project] ignore` on intake.
 
 use super::*;
+use crate::build_orchestrator::workspace::{JobDisk, ops};
 
 #[test]
 fn sidecars_written_only_when_present() {
-    let dir = std::env::temp_dir().join(format!("jkb-asm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let job = JobDisk::for_test(&scratch_dir("jkb-asm"));
+    let dir = job.staged();
     let cfg: ProjectConfig =
         toml::from_str("[routes.\"a.example.com\"]\nservice = \"function\"\nname = \"api\"\n")
             .unwrap();
-    assemble_sidecars(&cfg, &dir).unwrap();
+    assemble_sidecars(&mut &*job, &cfg, dir).unwrap();
     assert!(dir.join("_routes.json").exists());
     assert!(!dir.join("_sites.json").exists());
     assert!(!dir.join("_schedules.json").exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn assemble_sidecars_stamps_resolved_function_egress() {
-    let dir = std::env::temp_dir().join(format!("jkb-fnegress-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let job = JobDisk::for_test(&scratch_dir("jkb-fnegress"));
+    let dir = job.staged();
     // Project ceiling = allowlist; one fn narrows (intersect), one omits (=ceiling),
     // one sandboxes. Verifies the host collapses precedence into the sidecar.
     let cfg: ProjectConfig = toml::from_str(
@@ -39,7 +37,7 @@ fn assemble_sidecars_stamps_resolved_function_egress() {
             "#,
     )
     .unwrap();
-    assemble_sidecars(&cfg, &dir).unwrap();
+    assemble_sidecars(&mut &*job, &cfg, dir).unwrap();
 
     let read = |n: &str| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(dir.join("_functions").join(n)).unwrap()).unwrap()
@@ -64,19 +62,17 @@ fn assemble_sidecars_stamps_resolved_function_egress() {
     );
     // `false` → sandbox (snake_case unit variant).
     assert_eq!(read("boxed.json")["egress"], serde_json::json!("sandbox"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn copy_filtered_guarded_refuses_underscore_toplevel() {
+fn a_guarded_site_link_refuses_underscore_toplevel() {
     // B-1: a tenant whose single-site root (`public = "."`) carries a planted
-    // `_functions/<fn>.json` must NOT clobber the host-authored sidecar. The guarded copy
+    // `_functions/<fn>.json` must NOT clobber the host-authored sidecar. The guarded link
     // refuses `_`-prefixed TOP-LEVEL entries but keeps ordinary content and nested
     // `_`-prefixed framework dirs.
-    let base = std::env::temp_dir().join(format!("jkb-guard-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    let src = base.join("src");
-    let dst = base.join("dst");
+    let job = JobDisk::for_test(&scratch_dir("jkb-guard"));
+    let src = job.workspace().join("src");
+    let dst = job.staged().join("site");
     std::fs::create_dir_all(src.join("_functions")).unwrap();
     std::fs::create_dir_all(src.join("sub/_next")).unwrap();
     std::fs::write(src.join("_functions/api.json"), "{\"egress\":\"default\"}").unwrap();
@@ -84,7 +80,7 @@ fn copy_filtered_guarded_refuses_underscore_toplevel() {
     std::fs::write(src.join("index.html"), "hi").unwrap();
     std::fs::write(src.join("sub/_next/app.js"), "ok").unwrap();
 
-    copy_filtered_guarded(&src, &dst).unwrap();
+    ops::link_tree(&mut &*job, &src, &dst, true).unwrap();
 
     // Top-level `_`-prefixed tenant entries refused…
     assert!(
@@ -101,7 +97,6 @@ fn copy_filtered_guarded_refuses_underscore_toplevel() {
         dst.join("sub/_next/app.js").exists(),
         "nested _next is fine (guard is top-level only)"
     );
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// The host re-applies `[project] ignore` on intake: a source tree that arrives

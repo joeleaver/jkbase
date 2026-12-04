@@ -15,11 +15,14 @@ fn a_vm_reserves_every_drive_its_source_image_and_both_allowances() {
         scratch_bytes: 16 * GIB,
         output_bytes: 6 * GIB,
         source_bytes: GIB,
+        console_log_bytes: 2 << 20,
         cache,
         seal_captured,
     };
-    let need = |total, capture_allowance| DiskNeed {
-        total,
+    // Plus the console log (2 MiB, guest-filled) and two blocks of its rounding.
+    let log = (2 << 20) + 2 * crate::build_orchestrator::workspace::BLOCK;
+    let need = |total: u64, capture_allowance| DiskNeed {
+        total: total + log,
         capture_allowance,
         // Collection may copy up to a whole output drive out of the output image.
         collect_allowance: 6 * GIB,
@@ -55,12 +58,14 @@ async fn a_build_that_can_never_fit_the_host_disk_is_refused_before_boot_and_mem
     deps.scratch_size_bytes = 4 * GIB;
     deps.output_size_bytes = GIB;
     // 3 GiB of room (8 free, 5 reserved): a 6 GiB VM never fits.
-    let disk = Arc::new(BuildDiskBudget::new(
+    let disk = Arc::new(BuildDiskBudget::with_resample(
         Arc::new(FixedProbe(Ok(DiskSample {
             free_bytes: 8 * GIB,
             reserve_bytes: 5 * GIB,
         }))),
         Duration::from_secs(5),
+        // A misfit is refused once it persists a re-sample.
+        Duration::from_millis(10),
     ));
     deps.disk_budget = disk.clone();
     let deps = Arc::new(deps);
@@ -134,7 +139,14 @@ async fn a_target_waiting_for_build_disk_has_written_no_source_image() {
         }))),
         Duration::from_secs(3600),
     ));
-    let other = disk.reserve("tenant:other", 95 * GIB).await.unwrap();
+    let other = disk
+        .reserve(
+            "tenant:other",
+            crate::build_disk_budget::DiskHolder::BuildVm,
+            95 * GIB,
+        )
+        .await
+        .unwrap();
     deps.disk_budget = disk.clone();
     let deps = Arc::new(deps);
 
@@ -148,7 +160,17 @@ async fn a_target_waiting_for_build_disk_has_written_no_source_image() {
         lock,
     ));
     let workspace = data.join("builds/w/1");
-    while disk.queued() < 1 {
+    // Queued for its VM: the job's own small growths are admitted at once, so a waiter that
+    // stays queued (once its build input exists) is the target's VM.
+    let input_made = || {
+        std::fs::read_dir(&workspace)
+            .map(|d| {
+                d.flatten()
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".input"))
+            })
+            .unwrap_or(false)
+    };
+    while !(disk.queued() >= 1 && input_made()) {
         assert!(!build.is_finished(), "{:?}", build.await);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -196,6 +218,7 @@ async fn admission_hands_a_seal_captured_cache_its_capture_room() {
         scratch_bytes: GIB,
         output_bytes: GIB,
         source_bytes: GIB,
+        console_log_bytes: 0,
         cache: Some(&cache),
         seal_captured,
     };

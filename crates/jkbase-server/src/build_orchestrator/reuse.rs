@@ -7,7 +7,8 @@ use super::collect::{
 };
 use super::targets::{TargetSpec, kind_name};
 use super::toolchain::toolchain_builder_digest;
-use anyhow::{Context, Result, bail, ensure};
+use super::workspace::{Charge, TargetWrites, ops};
+use anyhow::{Result, bail, ensure};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::store::TargetKind;
 use jkbase_orch::build_output;
@@ -69,29 +70,22 @@ pub(super) async fn compute_build_key(
 /// Recreate a target's staged output from a verified build-cache entry, exactly as its build's
 /// collection did — under the CURRENT jkbase.toml (a server's port/health/volumes/command, a
 /// site's placement). The entry's files were sha256-verified by `TargetCache::lookup`.
-#[allow(clippy::too_many_arguments)] // one target's staging context
+///
+/// Every write is charged to `w` (no funding of its own: it grows the job's reservation, capped
+/// at the output drive's size, as the build's collection was). Cached files are hard-linked and
+/// charged in full (the cache may prune them while the deployment's link lives); a file that
+/// can't be linked fails the reuse, and the target builds, rather than being copied. Runs on the
+/// blocking pool.
 pub(super) fn reuse_artifact(
     entry: &crate::build_cache::CacheEntry,
     entry_dir: &Path,
-    staged: &Path,
-    workspace: &Path,
     tag: &str,
     config: &ProjectConfig,
     spec: &TargetSpec,
-    // What a built site may unpack to: its build's collection allowance (the output drive).
-    collect_limit: u64,
+    w: &mut TargetWrites,
 ) -> Result<()> {
     use crate::build_cache::CachedArtifact;
-    let link = |src: &Path, dst: &Path| -> Result<()> {
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let _ = std::fs::remove_file(dst);
-        if std::fs::hard_link(src, dst).is_err() {
-            std::fs::copy(src, dst).with_context(|| format!("copy cached {}", src.display()))?;
-        }
-        Ok(())
-    };
+    let staged = w.job().staged().to_path_buf();
     match (&entry.artifact, spec.kind) {
         (
             CachedArtifact::Server { app_file, app_digest, cmd, env, working_dir, resolved_language },
@@ -104,20 +98,18 @@ pub(super) fn reuse_artifact(
                 app_file == &format!("sha256-{want}.erofs") && entry.files.get("app.erofs").map(String::as_str) == Some(want),
                 "cached app layer {app_file:?} does not match its digest"
             );
-            link(&entry_dir.join("app.erofs"), &staged.join("_layers").join(app_file))?;
+            ops::link_foreign(w, &entry_dir.join("app.erofs"), &staged.join("_layers").join(app_file))?;
             let built = BuiltServerManifest { cmd: cmd.clone(), env: env.clone(), working_dir: working_dir.clone() };
-            write_server_manifest(staged, config, spec, app_file, app_digest, &built, resolved_language.as_deref())
+            write_server_manifest(w, config, spec, app_file, app_digest, &built, resolved_language.as_deref())
         }
         (CachedArtifact::Static, TargetKind::Static) => {
-            let tarball = entry_dir.join("static.tar.gz");
-            let mut limit = super::host_writes::WriteLimit::new(collect_limit);
-            install_static_tarball(&tarball, staged, workspace, tag, config, spec, &mut limit)
+            install_static_tarball(&entry_dir.join("static.tar.gz"), tag, config, spec, w)
         }
         (CachedArtifact::Function, TargetKind::Function) => {
             let dest = staged.join("_functions").join(format!("{}.wasm", spec.name));
-            link(&entry_dir.join("function.wasm"), &dest)?;
+            ops::link_foreign(w, &entry_dir.join("function.wasm"), &dest)?;
             if entry.files.contains_key("function.cwasm") {
-                link(&entry_dir.join("function.cwasm"), &dest.with_extension("cwasm"))?;
+                ops::link_foreign(w, &entry_dir.join("function.cwasm"), &dest.with_extension("cwasm"))?;
             }
             Ok(())
         }

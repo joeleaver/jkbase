@@ -48,7 +48,8 @@ fn tenant_dirs_that_symlink_out_of_the_source_tree_are_refused() {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!("jkb-symlink-{nanos}"));
-    let src = root.join("src");
+    let job = crate::build_orchestrator::workspace::JobDisk::for_test(&root.join("job"));
+    let src = job.workspace().join("src");
     let outside = root.join("outside");
     std::fs::create_dir_all(src.join("app")).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
@@ -63,14 +64,13 @@ fn tenant_dirs_that_symlink_out_of_the_source_tree_are_refused() {
     assert!(err.contains("outside the project tree"), "{err}");
 
     // A committed site whose `public` escapes must fail the deploy, not publish /etc.
-    let staged = root.join("staged");
-    std::fs::create_dir_all(&staged).unwrap();
+    let staged = job.staged();
     for toml in [
         "[project]\nname = \"x\"\n[hosting]\npublic = \"escape\"\n",
         "[project]\nname = \"x\"\n[sites.a]\npublic = \"escape\"\n[sites.b]\npublic = \"app\"\n",
     ] {
         let cfg: ProjectConfig = toml::from_str(toml).unwrap();
-        let err = format!("{:#}", assemble_sites(&cfg, &src, &staged).unwrap_err());
+        let err = format!("{:#}", assemble_sites(&mut &*job, &cfg, &src, staged).unwrap_err());
         assert!(err.contains("outside the project tree"), "{toml}: {err}");
     }
     assert!(!staged.join("secret").exists());
@@ -236,11 +236,11 @@ fn stage_db_file_refuses_symlink_escape() {
     // schema/rules pointing at a host path must NOT be copied into the staged artifact
     // (which is baked into the guest-readable metadata image).
     let tmp = std::env::temp_dir().join(format!("jkb-stagedb-{}", std::process::id()));
-    let src = tmp.join("src");
-    let out = tmp.join("out");
     let _ = std::fs::remove_dir_all(&tmp);
+    let job = crate::build_orchestrator::workspace::JobDisk::for_test(&tmp.join("job"));
+    let src = job.workspace().join("src");
+    let out = job.staged().to_path_buf();
     std::fs::create_dir_all(&src).unwrap();
-    std::fs::create_dir_all(&out).unwrap();
     // A host secret OUTSIDE the project tree.
     let secret = tmp.join("host-secret");
     std::fs::write(&secret, b"TOPSECRET").unwrap();
@@ -248,13 +248,13 @@ fn stage_db_file_refuses_symlink_escape() {
     // schema.rhype is a symlink escaping the project tree → refused, nothing staged.
     std::os::unix::fs::symlink(&secret, src.join("schema.rhype")).unwrap();
     let dest = out.join("schema.rhype");
-    assert!(stage_db_file(&src, "schema.rhype", &dest).is_err());
+    assert!(stage_db_file(&mut &*job, &src, "schema.rhype", &dest).is_err());
     assert!(!dest.exists(), "host secret must not be staged");
 
-    // A regular in-tree file → copied fine.
+    // A regular in-tree file → linked fine.
     std::fs::write(src.join("ok.rhype"), b"type User { name: String }").unwrap();
     let dest_ok = out.join("ok.rhype");
-    stage_db_file(&src, "ok.rhype", &dest_ok).unwrap();
+    stage_db_file(&mut &*job, &src, "ok.rhype", &dest_ok).unwrap();
     assert_eq!(
         std::fs::read(&dest_ok).unwrap(),
         b"type User { name: String }"

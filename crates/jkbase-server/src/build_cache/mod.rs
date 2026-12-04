@@ -30,10 +30,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+
+use crate::build_orchestrator::workspace::{Charge, ops};
 use globset::GlobSet;
 use jkbase_common::config::ProjectConfig;
 use jkbase_common::source_globs::{compile_globs, validate_globs};
@@ -127,17 +129,22 @@ impl Exclusions {
 }
 
 /// Materialize a target's build input at `dest`: `context` minus `ex`, hard-linked so it costs
-/// no data. A file that can't be linked (its link count is full, say — a tarball can hard-link
-/// one file thousands of times) fails the build rather than being copied: a copy is a host
-/// write no build-disk reservation covers, and the tenant would choose its size. Symlinks are recreated verbatim, never followed; an
-/// excluded directory drops its whole subtree. Returns how many entries were excluded.
-pub(crate) fn materialize_input(context: &Path, ex: &Exclusions, dest: &Path) -> Result<usize> {
+/// no data, every directory, link and symlink charged to `c` first (the job's ledger). A file
+/// that can't be linked (its link count is full, say — a tarball can hard-link one file
+/// thousands of times) fails the build rather than being copied: a copy would be a tenant-sized
+/// host write. Symlinks are recreated verbatim, never followed; an excluded directory drops its
+/// whole subtree. Returns how many entries were excluded. Runs on the blocking pool.
+pub(crate) fn materialize_input(
+    c: &mut impl Charge,
+    context: &Path,
+    ex: &Exclusions,
+    dest: &Path,
+) -> Result<usize> {
     let _ = std::fs::remove_dir_all(dest);
-    std::fs::create_dir_all(dest).with_context(|| format!("create build input {}", dest.display()))?;
     let root_mode = std::fs::metadata(context)?.mode() & 0o7777;
-    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(root_mode))?;
+    ops::create_dir(c, dest, root_mode).with_context(|| format!("create build input {}", dest.display()))?;
     let mut dropped = 0usize;
-    fn walk(src: &Path, dst: &Path, rel: &str, ex: &Exclusions, dropped: &mut usize) -> Result<()> {
+    fn walk(c: &mut impl Charge, src: &Path, dst: &Path, rel: &str, ex: &Exclusions, dropped: &mut usize) -> Result<()> {
         for entry in sorted_entries(src)? {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
@@ -151,20 +158,18 @@ pub(crate) fn materialize_input(context: &Path, ex: &Exclusions, dest: &Path) ->
             let md = std::fs::symlink_metadata(&from)?;
             let ft = md.file_type();
             if ft.is_symlink() {
-                std::os::unix::fs::symlink(std::fs::read_link(&from)?, &to)?;
+                ops::symlink(c, &std::fs::read_link(&from)?, &to)?;
             } else if ft.is_dir() {
-                std::fs::create_dir(&to)?;
-                std::fs::set_permissions(&to, std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
-                walk(&from, &to, &child_rel, ex, dropped)?;
+                ops::create_dir(c, &to, md.mode() & 0o7777)?;
+                walk(c, &from, &to, &child_rel, ex, dropped)?;
             } else if ft.is_file() {
-                std::fs::hard_link(&from, &to)
-                    .with_context(|| format!("link build input {child_rel}"))?;
+                ops::link_held(c, &from, &to).with_context(|| format!("link build input {child_rel}"))?;
             }
             // Anything else (fifo, device) is neither mounted nor hashed.
         }
         Ok(())
     }
-    walk(context, dest, "", ex, &mut dropped)?;
+    walk(c, context, dest, "", ex, &mut dropped)?;
     Ok(dropped)
 }
 
@@ -386,30 +391,28 @@ port = 8080
     }
 
     /// A file that can't be hard-linked fails the build instead of being copied: the copy would
-    /// be a tenant-sized host write no build-disk reservation covers. Linking across
-    /// filesystems (source on /dev/shm, input under the temp dir) stands in for a full link
-    /// count, which takes 65,000 links to reach on ext4.
+    /// be a tenant-sized host write no build-disk reservation covers. The job's link seam fails
+    /// every link (as a full link count would; that takes 65,000 links to reach on ext4).
     #[test]
     fn a_file_that_cannot_be_linked_fails_rather_than_being_copied() {
-        let shm = Path::new("/dev/shm");
-        let out = tmp("unlinkable");
-        if !shm.is_dir() || std::fs::metadata(shm).unwrap().dev() == std::fs::metadata(&out).unwrap().dev() {
-            eprintln!("skipped: needs /dev/shm on another filesystem than the temp dir");
-            return;
+        use crate::build_disk_budget::BuildDiskBudget;
+        use crate::build_orchestrator::workspace::JobDisk;
+        fn emlink(_: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EMLINK))
         }
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let src = shm.join(format!("jkb-bc-unlinkable-{nanos}"));
+        let job = JobDisk::for_test_with(&tmp("unlinkable"), std::sync::Arc::new(BuildDiskBudget::unlimited()), 1 << 30, 0, Some(emlink));
+        let src = job.workspace().join("src");
         write(&src.join("big.bin"), "tenant-sized");
-        let dest = out.join("input");
-        let err = materialize_input(&src, &Exclusions::new(&[]).unwrap(), &dest).unwrap_err();
-        let _ = std::fs::remove_dir_all(&src);
+        let dest = job.workspace().join("input");
+        let err = materialize_input(&mut &*job, &src, &Exclusions::new(&[]).unwrap(), &dest).unwrap_err();
         assert!(format!("{err:#}").contains("link build input big.bin"), "{err:#}");
         assert!(!dest.join("big.bin").exists(), "the file was copied");
     }
 
     #[test]
     fn materialized_input_and_its_digest_see_exactly_the_same_tree() {
-        let src = tmp("src");
+        let job = crate::build_orchestrator::workspace::JobDisk::for_test(&tmp("materialize"));
+        let src = job.workspace().join("src");
         write(&src.join("Cargo.toml"), "[workspace]");
         write(&src.join("crates/app/src/main.rs"), "fn main() {}");
         write(&src.join("site/index.html"), "<h1>hi</h1>");
@@ -418,9 +421,9 @@ port = 8080
         write(&src.join("jkbase.toml"), "[project]");
         std::os::unix::fs::symlink("crates/app", src.join("app-link")).unwrap();
         let ex = Exclusions::new(&["jkbase.toml".into(), "site".into(), "docs".into(), "*.pimble".into()]).unwrap();
-        let out = tmp("out");
+        let out = job.workspace().to_path_buf();
         let dest = out.join("input");
-        assert_eq!(materialize_input(&src, &ex, &dest).unwrap(), 4);
+        assert_eq!(materialize_input(&mut &*job, &src, &ex, &dest).unwrap(), 4);
         assert!(dest.join("crates/app/src/main.rs").is_file());
         for gone in ["site", "docs", "store.pimble", "jkbase.toml"] {
             assert!(!dest.join(gone).exists(), "{gone}");
@@ -433,20 +436,20 @@ port = 8080
         write(&src.join("site/index.html"), "<h1>changed</h1>");
         write(&src.join("docs/notes.md"), "changed");
         let dest2 = out.join("input2");
-        materialize_input(&src, &ex, &dest2).unwrap();
+        materialize_input(&mut &*job, &src, &ex, &dest2).unwrap();
         assert_eq!(tree_digest(&dest2, &DigestMemo::default()).unwrap(), d0);
         // Any included change moves it: content, a new file, a mode bit, a symlink target.
         let fresh = |f: &dyn Fn()| {
             f();
             let d = out.join(format!("in-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-            materialize_input(&src, &ex, &d).unwrap();
+            materialize_input(&mut &*job, &src, &ex, &d).unwrap();
             tree_digest(&d, &DigestMemo::default()).unwrap()
         };
         let d1 = fresh(&|| write(&src.join("crates/app/src/main.rs"), "fn main() { 1; }"));
         assert_ne!(d1, d0);
         let d2 = fresh(&|| write(&src.join("crates/app/src/lib.rs"), ""));
         assert_ne!(d2, d1);
-        let d3 = fresh(&|| std::fs::set_permissions(src.join("Cargo.toml"), std::fs::Permissions::from_mode(0o755)).unwrap());
+        let d3 = fresh(&|| std::fs::set_permissions(src.join("Cargo.toml"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap());
         assert_ne!(d3, d2);
         let d4 = fresh(&|| {
             std::fs::remove_file(src.join("app-link")).unwrap();

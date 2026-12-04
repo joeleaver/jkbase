@@ -197,7 +197,7 @@ fn cat_tail(image: &Path, guest_path: &str, max_bytes: usize) -> Result<Vec<u8>>
 
 /// The size the image's inode for `guest_path` claims, via `debugfs -R "stat …"` (no mount,
 /// nothing dumped). `None` if the file is absent. `guest_path` must be whitespace-free.
-fn inode_size(image: &Path, guest_path: &str) -> Result<Option<u64>> {
+pub fn inode_size(image: &Path, guest_path: &str) -> Result<Option<u64>> {
     if guest_path.contains(char::is_whitespace) {
         bail!("debugfs stat path must be whitespace-free: {guest_path:?}");
     }

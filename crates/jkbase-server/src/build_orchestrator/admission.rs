@@ -11,13 +11,13 @@
 //! never sits in the memory queue first.
 //!
 //! The disk reservation covers every host write the VM's target can make: its drives, its
-//! source image, the capture allowance, and a collection allowance (artifacts copied out of
-//! the output image, bounded by `host_writes::WriteLimit`). It is held until those files are
-//! deleted (`host_writes::TargetScratch`); the part the staged artifacts keep is held by the
-//! job until it hands the deployment back.
+//! source image, its console log, the capture allowance, and a collection allowance (artifacts
+//! copied out of the output image, charged by `workspace::TargetWrites`). It is held until those
+//! files are deleted (`host_writes::TargetScratch`); the collection allowance is split off when
+//! collection starts, and what collection writes is held by the job until its trees are gone.
 
 use super::BuildDeps;
-use crate::build_disk_budget::{BuildDiskBudget, DiskReservation};
+use crate::build_disk_budget::{BuildDiskBudget, DiskHolder, DiskReservation};
 use crate::build_mem_budget::MemReservation;
 use crate::build_sizing::ProjectBuildVm;
 use anyhow::{Context, Result};
@@ -37,6 +37,8 @@ pub(super) struct Drives<'a> {
     pub cache: Option<&'a Path>,
     /// The cache persists by a seal-time copy, which needs its own allowance.
     pub seal_captured: bool,
+    /// The console log's ceiling: the guest fills it, in the job's workspace.
+    pub console_log_bytes: u64,
 }
 
 /// What one build VM reserves, and the allowances inside it.
@@ -65,7 +67,8 @@ pub(super) struct Admitted {
 
 /// The disk one build VM reserves (module docs): every drive at logical size (scratch, output,
 /// source, cache), the cache's logical size again when it is captured at the seal (the copy
-/// writes up to its allocated size), and the output drive's size again for collection.
+/// writes up to its allocated size), the output drive's size again for collection, and the
+/// console log's ceiling.
 /// Overflow refuses the build.
 pub(super) fn disk_need(drives: &Drives<'_>, cache_bytes: u64) -> Result<DiskNeed> {
     let capture_allowance = if drives.seal_captured && drives.cache.is_some() {
@@ -81,6 +84,9 @@ pub(super) fn disk_need(drives: &Drives<'_>, cache_bytes: u64) -> Result<DiskNee
         cache_bytes,
         capture_allowance,
         collect_allowance,
+        // The log, and a block each of rounding for its tail and its truncation marker.
+        drives.console_log_bytes,
+        2 * super::workspace::BLOCK,
     ]
     .into_iter()
     .try_fold(0u64, u64::checked_add)
@@ -105,6 +111,22 @@ pub(super) fn capture_room(
             allowance_bytes: need.capture_allowance,
             headroom: Arc::new(move || budget.capture_headroom().map_err(anyhow::Error::from)),
         }
+    })
+}
+
+/// The fairness key of `project_id`'s builds: the owning tenant, so many projects of one tenant
+/// count as one. A project with no owner is its own key (namespaced, so it can never alias a
+/// tenant id). An unreadable project FAILS the build rather than falling back to a per-project
+/// key, which would hand a many-project tenant one fair slot per project for as long as the
+/// store errs.
+pub(super) fn tenant_key(deps: &BuildDeps, project_id: &str) -> Result<String> {
+    let project = deps
+        .store
+        .get_project(project_id)
+        .with_context(|| format!("read project '{project_id}' for its build turn"))?;
+    Ok(match project.and_then(|p| p.tenant_id) {
+        Some(tenant) => format!("tenant:{tenant}"),
+        None => format!("project:{project_id}"),
     })
 }
 
@@ -134,18 +156,7 @@ pub(super) async fn admit(
         },
         quota.as_ref(),
     );
-    // The fairness key: the owning tenant, so many projects of one tenant count as one. A
-    // project with no owner is its own key (namespaced, so it can never alias a tenant id). An
-    // unreadable project FAILS the target rather than falling back to a per-project key, which
-    // would hand a many-project tenant one fair slot per project for as long as the store errs.
-    let project = deps
-        .store
-        .get_project(project_id)
-        .with_context(|| format!("read project '{project_id}' for its build turn"))?;
-    let tenant_key = match project.and_then(|p| p.tenant_id) {
-        Some(tenant) => format!("tenant:{tenant}"),
-        None => format!("project:{project_id}"),
-    };
+    let tenant_key = tenant_key(deps, project_id)?;
 
     // The cache image's own length, not the configured size: that is what its guest can fill.
     // Unreadable fails the target (fail closed) rather than reserving nothing for it.
@@ -158,7 +169,7 @@ pub(super) async fn admit(
     let need = disk_need(drives, cache_bytes)?;
     let disk = deps
         .disk_budget
-        .reserve(&tenant_key, need.total)
+        .reserve(&tenant_key, DiskHolder::BuildVm, need.total)
         .await
         .with_context(|| format!("reserve build disk for '{target}'"))?;
     let mem = deps

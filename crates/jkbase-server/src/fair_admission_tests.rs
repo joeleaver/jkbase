@@ -163,7 +163,11 @@ async fn a_pinned_head_holds_its_room_against_a_smaller_later_request() {
 #[tokio::test]
 async fn a_pinned_head_the_capacity_shrank_under_is_refused_and_unpins() {
     let (cap, f) = movable(100);
-    let b = Arc::new(FairBudget::new(Duration::from_secs(5), sampled_rarely(f)));
+    // Re-sampled often: a head is refused only once its misfit outlasts a re-sample.
+    let b = Arc::new(FairBudget::new(
+        Duration::from_secs(5),
+        sampled(f, Duration::from_millis(30)),
+    ));
     let held = b.reserve("busy", 10).await.unwrap();
     let big = {
         let b = b.clone();
@@ -181,7 +185,7 @@ async fn a_pinned_head_the_capacity_shrank_under_is_refused_and_unpins() {
     let small = b.reserve("small", 5);
     let small = tokio::time::timeout(Duration::from_secs(1), small)
         .await
-        .expect("the next sample refuses the head, and `small` fits in the 40 left")
+        .expect("a persisting misfit refuses the head, and `small` fits in the 40 left")
         .unwrap();
     let refused = tokio::time::timeout(Duration::from_secs(1), big)
         .await

@@ -28,8 +28,10 @@
 //! - [`run`] — the `build_callback` body: unpack, validate, assemble, fan out, collect.
 //! - [`vm_build`] — one target in its own jailed build VM, metered, and its artifact collected.
 //! - [`admission`] — sizing a build VM and reserving its disk and memory from the host budgets.
-//! - [`host_writes`] — bounding what a target writes to the host by that disk reservation, and
-//!   deleting its throwaway files before the reservation is released.
+//! - [`workspace`] — the job's host trees (workspace + staged deployment): every write into
+//!   them charged to a build-disk reservation first, held until the trees are gone.
+//! - [`host_writes`] — a target's throwaway files, deleted before its build VM's disk
+//!   reservation is released.
 //! - [`dockerfile`] — what is specific to `builder = "dockerfile"`: drive sizing, the
 //!   toolchain requirement, the warm-cache opt-out, the boot hint, and the per-lease
 //!   public-any egress grant.
@@ -66,6 +68,7 @@ mod targets;
 mod toolchain;
 mod vm_build;
 mod warm_cache;
+pub(crate) mod workspace;
 
 #[cfg(test)]
 pub(crate) mod onbox;

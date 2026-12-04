@@ -3,9 +3,9 @@
 use super::test_prelude::*;
 
 mod assemble;
+mod collect;
 mod disk_admission;
 mod dockerfile;
-mod host_writes;
 mod lease;
 mod manifest;
 mod progress;

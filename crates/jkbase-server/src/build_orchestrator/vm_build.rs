@@ -3,7 +3,7 @@
 //! network-leased and sealed), then read its artifact back into the staged deployment.
 
 use super::collect::collect_artifact;
-use super::host_writes::{TargetScratch, WriteLimit};
+use super::host_writes::TargetScratch;
 use super::manifest::resolve_in_source;
 use super::net::refused_build_vm;
 use super::quota::{
@@ -14,12 +14,12 @@ use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_ar
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
 use super::toolchain::{detect_language, toolchain_builder_digest};
 use super::warm_cache::is_seal_captured_toolchain;
+use super::workspace::{JobDisk, TargetWrites};
 use super::{BuildDeps, BuildNetwork, admission, dockerfile, lease::SharedLease, now, warm_cache};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::api::DeployLockWitness;
 use jkbase_control::store::TargetKind;
-use crate::build_disk_budget::DiskReservation;
 use jkbase_orch::build_image::{build_ro_ext4_sized, ro_ext4_size_bytes};
 use jkbase_orch::build_output;
 use jkbase_orch::build_vm::{BuildOutcome, BuildVm, BuildVmConfig};
@@ -35,21 +35,18 @@ pub(super) struct BuiltTarget {
     /// The captured build-log tail, for the build record.
     pub log: Option<Vec<u8>>,
     pub provenance: BuildProvenance,
-    /// The build disk the target's artifacts in the staged deployment still take: the job
-    /// holds it until it hands the deployment back. `None` for a reuse (no VM reserved).
-    pub kept: Option<DiskReservation>,
 }
 
-/// Build one target in its own jailed VM and place its artifact into `staged`. Its throwaway
-/// host files are deleted before its build-disk reservation is released, on every path.
+/// Build one target in its own jailed VM and place its artifact into the job's staged
+/// deployment. Its throwaway host files are deleted before its build-disk reservation is
+/// released, on every path; what it placed in the staged deployment stays charged to the job.
 #[allow(clippy::too_many_arguments)] // shared build context threaded into one VM
 pub(super) async fn build_one_target_inner(
     spec: &TargetSpec,
-    config: &ProjectConfig,
+    config: &Arc<ProjectConfig>,
     deps: &BuildDeps,
     src_dir: &Path,
-    workspace: &Path,
-    staged: &Path,
+    job: &Arc<JobDisk>,
     project_id: &str,
     build_id: u64,
     rebuild: bool,
@@ -57,7 +54,9 @@ pub(super) async fn build_one_target_inner(
     lock: &DeployLockWitness,
 ) -> Result<BuiltTarget> {
     let tag = target_tag(spec);
+    let workspace = job.workspace();
     let mut scratch = TargetScratch::new(
+        job.clone(),
         [
             "input",
             "source.img",
@@ -74,8 +73,7 @@ pub(super) async fn build_one_target_inner(
         config,
         deps,
         src_dir,
-        workspace,
-        staged,
+        job,
         project_id,
         build_id,
         rebuild,
@@ -91,11 +89,10 @@ pub(super) async fn build_one_target_inner(
 #[allow(clippy::too_many_arguments)] // shared build context threaded into one VM
 async fn build_target(
     spec: &TargetSpec,
-    config: &ProjectConfig,
+    config: &Arc<ProjectConfig>,
     deps: &BuildDeps,
     src_dir: &Path,
-    workspace: &Path,
-    staged: &Path,
+    job: &Arc<JobDisk>,
     project_id: &str,
     build_id: u64,
     rebuild: bool,
@@ -103,6 +100,7 @@ async fn build_target(
     lock: &DeployLockWitness,
     scratch: &mut TargetScratch,
 ) -> Result<BuiltTarget> {
+    let workspace = job.workspace();
     // The CONTEXT dir is what becomes the RO image and is mounted at /src; the build
     // runs in `build_subdir` WITHIN it. With `context` unset, `context_subdir` is the
     // source and `build_subdir` is "." — identical to the historical single-subdir mount.
@@ -139,9 +137,9 @@ async fn build_target(
     );
     {
         let ex = crate::build_cache::Exclusions::new(&spec.exclude)?;
-        let (ctx, dst) = (context_path.clone(), input_dir.clone());
+        let (ctx, dst, job) = (context_path.clone(), input_dir.clone(), job.clone());
         let dropped = tokio::task::spawn_blocking(move || {
-            crate::build_cache::materialize_input(&ctx, &ex, &dst)
+            crate::build_cache::materialize_input(&mut &*job, &ctx, &ex, &dst)
         })
         .await
         .context("build input task")?
@@ -210,7 +208,19 @@ async fn build_target(
         && let Some(cache) = &cache
         && let Some((entry, entry_dir)) = cache.lookup(key)
     {
-        match reuse_artifact(&entry, &entry_dir, staged, workspace, &tag, config, spec, output_size_bytes) {
+        // Charged as it is written, up to the output drive's size (what the build's collection
+        // would have been allowed); every byte stays charged to the job, even when the reuse
+        // fails partway and the target builds instead.
+        let reused = {
+            let (job, tag, config, spec) = (job.clone(), tag.clone(), config.clone(), spec.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut w = TargetWrites::growing(job, output_size_bytes);
+                reuse_artifact(&entry, &entry_dir, &tag, &config, &spec, &mut w)
+            })
+            .await
+            .context("build reuse task")?
+        };
+        match reused {
             Ok(()) => {
                 // Bill the host work a reuse still costs (unpack + materialize + hash + verify),
                 // at least a second: a deploy loop that hits the cache every time must still
@@ -229,7 +239,6 @@ async fn build_target(
                 );
                 return Ok(BuiltTarget {
                     log: Some(note.into_bytes()),
-                    kept: None,
                     provenance: BuildProvenance {
                         cache_hit: true,
                         note: None,
@@ -331,6 +340,10 @@ async fn build_target(
     };
     let short_name: String = sanitize(&spec.name).chars().take(16).collect();
     let vm_id = format!("b{build_id}-{kind_char}-{short_name}");
+    let runtime_dir = workspace.join("run");
+    // The VM's console log: guest-filled (up to `console_log_max_bytes`, reserved with the VM)
+    // and throwaway like the drives.
+    scratch.add(runtime_dir.join(format!("{vm_id}.console.log")));
 
     // Per-`(project,language)` persistent warm cache (the `vde` drive). Its guard is held
     // across the whole target build and the cache's promotion (see `warm_cache::provision`).
@@ -357,6 +370,7 @@ async fn build_target(
             scratch_bytes: scratch_size_bytes,
             output_bytes: output_size_bytes,
             source_bytes: source_size_bytes,
+            console_log_bytes: deps.console_log_max_bytes,
             cache: cache_drive.as_deref(),
             seal_captured,
         },
@@ -480,7 +494,6 @@ async fn build_target(
         seal,
     };
 
-    let runtime_dir = workspace.join("run");
     let exit = BuildVm::run_returning_cache(&vm_id, &cfg, &runtime_dir).await;
     // The VM has exited (or never booted): its memory is free for the next build now, not
     // after this target's post-run collection.
@@ -599,21 +612,24 @@ async fn build_target(
         bail!("build script exited with status {status:?}\n{}", log_str());
     }
 
-    // Read the artifact back, every host write bounded by the collection allowance.
-    let mut limit = WriteLimit::new(need.collect_allowance);
-    let collected = collect_artifact(
-        &output_img,
-        staged,
-        workspace,
-        &tag,
-        config,
-        spec,
-        toolchain_lang.as_deref(),
-        deps.agent_bin.clone(),
-        &mut limit,
-    )
-    .await?;
-    let kept = scratch.keep(collected.kept_bytes);
+    // Read the artifact back, every host write charged to the VM's collection allowance (split
+    // off its reservation) BEFORE it is made. What collection wrote — the artifact, or the part
+    // of one a failed collection left — stays charged to the job until its trees are gone.
+    let collected = {
+        let mut w = TargetWrites::funded(
+            job.clone(),
+            scratch
+                .split_off(need.collect_allowance)
+                .context("the build VM's disk reservation is not held")?,
+        );
+        let (img, tag, config, spec) = (output_img.clone(), tag.clone(), config.clone(), spec.clone());
+        let (lang, agent_bin) = (toolchain_lang.clone(), deps.agent_bin.clone());
+        tokio::task::spawn_blocking(move || {
+            collect_artifact(&img, &tag, &config, &spec, lang.as_deref(), agent_bin.as_deref(), &mut w)
+        })
+        .await
+        .context("artifact collection task")??
+    };
     let cached = Some(collected.cached);
 
     // Record the artifact under its build key for the next deploy — only while this is still
@@ -646,7 +662,6 @@ async fn build_target(
     Ok(BuiltTarget {
         log: log_tail,
         provenance,
-        kept,
     })
 }
 

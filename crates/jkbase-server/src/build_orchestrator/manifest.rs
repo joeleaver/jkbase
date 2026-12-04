@@ -35,16 +35,21 @@ pub(super) fn resolve_in_source(src_dir: &Path, rel: &str, what: &str) -> Result
     Ok(Some(dir))
 }
 
-/// Copy a tenant-named `[database]` file (`schema`/`rules`) from the uploaded source tree
+/// Stage (hard-link) a tenant-named `[database]` file (`schema`/`rules`) from the uploaded source tree
 /// into the host-controlled `_database/` staging dir — **symlink-safe**. The source tar is
-/// tenant-controlled and `unpack_tar_gz` preserves symlinks, while `std::fs::copy` follows
+/// tenant-controlled and `unpack_tar_gz` preserves symlinks, while staging by path follows
 /// them, so a `schema.rhype` (or a symlinked parent component) pointing at a host path would
 /// otherwise exfiltrate an arbitrary HOST file (e.g. /etc/passwd, another tenant's tree)
 /// into the guest-readable metadata image. `path_ok` already rejected `..`/absolute STRINGS;
 /// this closes the symlink hole by canonicalizing the resolved source and requiring it to
 /// stay inside the project tree (and be a regular file). Mirrors the symlink-skipping
-/// discipline `assemble_sites`/`copy_filtered_inner` already use for committed site content.
-pub(super) fn stage_db_file(src_dir: &Path, rel: &str, dest: &Path) -> Result<()> {
+/// discipline `assemble_sites`/`ops::link_tree` already use for committed site content.
+pub(super) fn stage_db_file(
+    c: &mut impl super::workspace::Charge,
+    src_dir: &Path,
+    rel: &str,
+    dest: &Path,
+) -> Result<()> {
     let base = src_dir
         .canonicalize()
         .context("canonicalize project source dir")?;
@@ -60,8 +65,11 @@ pub(super) fn stage_db_file(src_dir: &Path, rel: &str, dest: &Path) -> Result<()
         src.is_file(),
         "[database] file {rel:?} is not a regular file"
     );
-    std::fs::copy(&src, dest).with_context(|| format!("stage DB file {rel:?}"))?;
-    Ok(())
+    // Linked from the unpacked upload (held by the job), by its path under `src_dir` as given:
+    // the job knows its trees by that spelling, not the canonical one.
+    let inside = src_dir.join(src.strip_prefix(&base).context("DB file path")?);
+    super::workspace::ops::link_held(c, &inside, dest)
+        .with_context(|| format!("stage DB file {rel:?}"))
 }
 
 /// Reject manifest-supplied names and paths that could escape the build/deploy

@@ -19,12 +19,17 @@
 //!   fixed floor for host writes no reservation tracks (deploy staging, snapshots, logs, redb).
 //! - **Fail closed:** a statvfs or data-disk scan that errs refuses new builds and admits no
 //!   waiter until a sample succeeds.
-//! - A VM bigger than the capacity even with every reservation returned is refused at once;
+//! - A VM bigger than the capacity even with every reservation returned is refused, once a
+//!   second sample a re-sample interval later agrees (free space dips for a moment — a capture
+//!   copy, a snapshot — and one low sample must not fail a build that fits seconds later);
 //!   otherwise it waits (bounded like memory), re-sampling while it waits, since disk also
 //!   frees on its own (a deleted project, a pruned deployment). Disk also FILLS on its own,
-//!   so a waiter is refused the same way at any later sample that says it can no longer fit,
+//!   so a waiter is refused the same way once its misfit has lasted a re-sample interval,
 //!   pinned head included: a head pinned for room that will never come would otherwise hold
 //!   every other build until `max_wait` and fail it.
+//! - Two kinds of holder reserve here ([`DiskHolder`]): a build VM (everything it may make the
+//!   host write), and a build job's own files (`build_orchestrator::workspace::JobDisk`: the
+//!   unpacked upload and every host file the job stages), which grow by admission as written.
 //! - Sampling (statvfs + a scan of the data disks) runs on the blocking pool, never on a
 //!   runtime thread, and a reservation's release never samples in its `Drop`.
 //!
@@ -124,14 +129,40 @@ pub fn gib(bytes: u64) -> String {
 /// The tenant message when the host can't read its own disk.
 const UNREADABLE: &str = "the build host could not check its free disk space; retry the deploy";
 
-/// The tenant message for a VM that can never fit, at queueing or at a later sample. Neutral:
-/// it names this VM's own need, never the host's free space.
-fn never_fits_error(bytes: u64) -> anyhow::Error {
+/// Who a reservation is for: it words the tenant's messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskHolder {
+    /// One build VM: its drives, source image, capture and collection allowances.
+    BuildVm,
+    /// A build job's own host files: its unpacked upload and what it stages from it.
+    JobFiles,
+}
+
+impl DiskHolder {
+    fn subject(self) -> &'static str {
+        match self {
+            Self::BuildVm => "this build VM",
+            Self::JobFiles => "this deploy's unpacked source and staged files",
+        }
+    }
+
+    fn contents(self) -> &'static str {
+        match self {
+            Self::BuildVm => " (its drives, source image and collected artifacts)",
+            Self::JobFiles => "",
+        }
+    }
+}
+
+/// The tenant message for a holder that can never fit, at queueing or at a later sample.
+/// Neutral: it names this holder's own need, never the host's free space.
+fn never_fits_error(holder: DiskHolder, bytes: u64) -> anyhow::Error {
     anyhow::anyhow!(
-        "this build VM needs {} of build disk (its drives, source image and collected \
-         artifacts), more than this host can make room for; the platform operator must free \
-         disk space on the build host",
-        gib(bytes)
+        "{} needs {} of build disk{}, more than this host can make room for; the platform \
+         operator must free disk space on the build host",
+        holder.subject(),
+        gib(bytes),
+        holder.contents(),
     )
 }
 
@@ -139,6 +170,8 @@ fn never_fits_error(bytes: u64) -> anyhow::Error {
 pub struct BuildDiskBudget {
     budget: FairBudget,
     probe: Arc<dyn DiskProbe>,
+    /// How long a misfit must last (and how often waiters re-sample).
+    every: Duration,
 }
 
 impl std::fmt::Debug for BuildDiskBudget {
@@ -151,6 +184,11 @@ impl std::fmt::Debug for BuildDiskBudget {
 
 impl BuildDiskBudget {
     pub fn new(probe: Arc<dyn DiskProbe>, max_wait: Duration) -> Self {
+        Self::with_resample(probe, max_wait, RESAMPLE_EVERY)
+    }
+
+    /// [`Self::new`] re-sampling every `every`: also how long a misfit must last to be refused.
+    pub fn with_resample(probe: Arc<dyn DiskProbe>, max_wait: Duration, every: Duration) -> Self {
         let p = probe.clone();
         let capacity = Box::new(move || match p.sample() {
             Ok(s) => Some(s.capacity()),
@@ -164,11 +202,12 @@ impl BuildDiskBudget {
                 max_wait,
                 Capacity::Sampled {
                     sample: capacity,
-                    every: RESAMPLE_EVERY,
+                    every,
                     never_fits,
                 },
             ),
             probe,
+            every,
         }
     }
 
@@ -187,6 +226,12 @@ impl BuildDiskBudget {
     /// Read the filesystem once, blocking this thread (the boot log).
     pub fn sample(&self) -> std::io::Result<DiskSample> {
         self.probe.sample()
+    }
+
+    /// [`FairBudget::reserve_now`]: a test's holding, granted at once or not at all.
+    #[cfg(test)]
+    pub fn reserve_now(&self, tenant: &str, bytes: u64) -> Option<DiskReservation> {
+        self.budget.reserve_now(tenant, bytes)
     }
 
     /// Build VMs waiting for disk right now.
@@ -216,27 +261,42 @@ impl BuildDiskBudget {
             .unwrap_or_else(|e| Err(std::io::Error::other(e)))
     }
 
-    /// Reserve `bytes` of build disk for one build VM of `tenant`, waiting (up to `max_wait`)
-    /// for its fair turn. Refused at once if the host can't be read or the VM can never fit.
-    pub async fn reserve(&self, tenant: &str, bytes: u64) -> Result<DiskReservation> {
-        let sample = match self.sample_off_runtime().await {
-            Ok(s) => s,
-            Err(e) => {
-                error!(tenant, error = %e, "build-disk budget: could not sample the data-dir filesystem; refusing the build");
-                bail!(UNREADABLE);
+    /// Reserve `bytes` of build disk for one `holder` of `tenant`, waiting (up to `max_wait`)
+    /// for its fair turn. Refused if the host can't be read, or if it can never fit on two
+    /// samples a re-sample interval apart.
+    pub async fn reserve(
+        &self,
+        tenant: &str,
+        holder: DiskHolder,
+        bytes: u64,
+    ) -> Result<DiskReservation> {
+        let mut confirming = false;
+        loop {
+            let sample = match self.sample_off_runtime().await {
+                Ok(s) => s,
+                Err(e) => {
+                    error!(tenant, error = %e, "build-disk budget: could not sample the data-dir filesystem; refusing the build");
+                    bail!(UNREADABLE);
+                }
+            };
+            let held = self.budget.held_total();
+            if !never_fits(bytes, sample.capacity(), held) {
+                break;
             }
-        };
-        let held = self.budget.held_total();
-        if never_fits(bytes, sample.capacity(), held) {
-            warn!(
-                tenant,
-                need = bytes,
-                free = sample.free_bytes,
-                reserve = sample.reserve_bytes,
-                held,
-                "build-disk budget: a build VM can never fit this host's free disk; refusing it"
-            );
-            return Err(never_fits_error(bytes));
+            if confirming {
+                warn!(
+                    tenant,
+                    need = bytes,
+                    free = sample.free_bytes,
+                    reserve = sample.reserve_bytes,
+                    held,
+                    ?holder,
+                    "build-disk budget: a build can never fit this host's free disk; refusing it"
+                );
+                return Err(never_fits_error(holder, bytes));
+            }
+            confirming = true;
+            tokio::time::sleep(self.every).await;
         }
         match self.budget.reserve(tenant, bytes).await {
             Ok(r) => Ok(r),
@@ -244,23 +304,25 @@ impl BuildDiskBudget {
                 warn!(
                     tenant,
                     need = bytes,
+                    ?holder,
                     "build-disk budget: the host's free disk shrank below what a waiting build \
-                     VM can ever get; refusing it"
+                     can ever get; refusing it"
                 );
-                Err(never_fits_error(bytes))
+                Err(never_fits_error(holder, bytes))
             }
             Err(Denied::WaitedOut(out)) => {
                 let secs = out.waited.as_secs();
+                let subject = holder.subject();
                 if out.own_held > 0 {
                     bail!(
-                        "this build VM ({}) waited {secs}s for build disk behind this account's \
+                        "{subject} ({}) waited {secs}s for build disk behind this account's \
                          other running builds ({}); deploy fewer projects at once, or retry",
                         gib(bytes),
                         gib(out.own_held)
                     )
                 }
                 bail!(
-                    "the host's build disk stayed busy for {secs}s (this build VM needs {}); \
+                    "the host's build disk stayed busy for {secs}s ({subject} needs {}); \
                      retry the deploy",
                     gib(bytes)
                 )
