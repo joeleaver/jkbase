@@ -273,6 +273,12 @@ async fn async_main() -> Result<()> {
     // Build-cache lineage sweep (boot + periodic): ages out idle projects' caches and any a
     // deleted project's interrupted purge left (design §6.2–6.3).
     build_orchestrator::spawn_cache_sweeper(build_deps.clone());
+    // Activation drops a project's layer caches when a deploy fits its storage quota only
+    // without them (design §6.4); it takes their per-cache locks, shared with the builds.
+    state.layer_caches = Some(Arc::new(build_orchestrator::ProjectLayerCaches::new(
+        build_deps.data_dir.clone(),
+        build_deps.cache_locks.clone(),
+    )));
     state.build_callback = Some(build_orchestrator::build_callback(build_deps));
 
     let (db_relay_registry, db_backup_ctx) =

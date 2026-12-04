@@ -33,11 +33,38 @@ pub struct DeployArgs {
     /// earlier build (by default those reuse that build's artifact)
     #[arg(long)]
     rebuild: bool,
+
+    /// Build cold: everything --rebuild does, and each target's persistent build cache
+    /// (dependency caches, a Dockerfile's layer cache) is deleted before it builds
+    #[arg(long)]
+    no_cache: bool,
+}
+
+/// The build endpoint's query string for the cache flags (`--no-cache` implies a rebuild
+/// server-side, so it is sent on its own).
+fn build_query(rebuild: bool, no_cache: bool) -> &'static str {
+    match (rebuild, no_cache) {
+        (_, true) => "?no_cache=true",
+        (true, false) => "?rebuild=true",
+        (false, false) => "",
+    }
 }
 
 #[derive(Deserialize)]
 struct BuildStarted {
     build_id: u64,
+    /// Whether the server runs this build cold. Absent from a server that predates
+    /// `--no-cache`, which ignores the flag.
+    #[serde(default)]
+    no_cache: Option<bool>,
+}
+
+/// The warning for a `--no-cache` the server didn't take (it predates the flag), if any.
+fn no_cache_ignored(asked: bool, started: &BuildStarted) -> Option<&'static str> {
+    (asked && started.no_cache != Some(true)).then_some(
+        "warning: this server predates --no-cache and ignored it; the build reuses earlier \
+         artifacts and caches as usual",
+    )
 }
 
 #[derive(Deserialize)]
@@ -55,6 +82,10 @@ struct BuildStatus {
     /// project's admin-set timeout). Absent from servers that predate it.
     #[serde(default)]
     build_timeout_secs: Option<u64>,
+    /// What to know about a build that succeeded anyway (e.g. its layer caches were dropped to
+    /// fit the storage quota). Absent from servers that predate it.
+    #[serde(default)]
+    notes: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -105,7 +136,7 @@ pub async fn run(args: DeployArgs) -> Result<()> {
         "{}/projects/{}/build{}",
         args.api,
         project_id,
-        if args.rebuild { "?rebuild=true" } else { "" }
+        build_query(args.rebuild, args.no_cache)
     );
     println!("Building '{project_name}' on the platform...");
     let resp = client
@@ -124,6 +155,9 @@ pub async fn run(args: DeployArgs) -> Result<()> {
         anyhow::bail!("build request failed ({status}): {}", err.error);
     }
     let started: BuildStarted = resp.json().await.context("parse build response")?;
+    if let Some(warning) = no_cache_ignored(args.no_cache, &started) {
+        eprintln!("{warning}");
+    }
 
     // Stream the build job to completion.
     let status_url = format!(
@@ -191,6 +225,9 @@ pub async fn run(args: DeployArgs) -> Result<()> {
                         serde_json::json!({ "project_id": project_id, "version": version })
                     );
                 } else {
+                    for note in &status.notes {
+                        println!("  note: {note}");
+                    }
                     println!("Deployed {project_id} v{version} successfully");
                 }
                 return Ok(());
@@ -317,6 +354,30 @@ fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_flags_map_to_the_build_query() {
+        assert_eq!(build_query(false, false), "");
+        assert_eq!(build_query(true, false), "?rebuild=true");
+        assert_eq!(build_query(false, true), "?no_cache=true");
+        assert_eq!(
+            build_query(true, true),
+            "?no_cache=true",
+            "no_cache implies a rebuild"
+        );
+    }
+
+    #[test]
+    fn a_no_cache_the_server_ignored_is_warned_about() {
+        let started = |body: &str| serde_json::from_str::<BuildStarted>(body).unwrap();
+        let old = started(r#"{"build_id":1,"project_id":"p"}"#);
+        assert!(no_cache_ignored(true, &old).is_some(), "an old server drops the flag");
+        assert_eq!(no_cache_ignored(false, &old), None);
+        let new = started(r#"{"build_id":1,"project_id":"p","no_cache":true}"#);
+        assert_eq!(no_cache_ignored(true, &new), None);
+        let dropped = started(r#"{"build_id":1,"project_id":"p","no_cache":false}"#);
+        assert!(no_cache_ignored(true, &dropped).is_some());
+    }
 
     #[test]
     fn poll_deadline_follows_the_reported_build_timeout() {

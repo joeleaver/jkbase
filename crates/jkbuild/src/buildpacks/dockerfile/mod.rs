@@ -21,6 +21,9 @@
 //!   image config, which [`oci_config_to_launch`] translates into the launch
 //!   command/env/working_dir.
 //!
+//! The container store is the target's persistent layer cache when the cache drive is
+//! mounted (design §6), kept and garbage-collected by [`storage`]; else it is on scratch.
+//!
 //! `buildah`/`crun` are baked into the dockerfile toolchain image and run as root
 //! inside the build VM (the VM is the security boundary — CNB's untrusted-builder
 //! mode is not our boundary). The orchestration shells out and is exercised
@@ -33,8 +36,11 @@ use anyhow::{Context, Result};
 use jkbuild_types::LayerRole;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
+
+mod buildah;
+mod storage;
 
 /// Image tag built into the in-VM container store, then mounted/inspected.
 const IMAGE_TAG: &str = "jkbuild-app:latest";
@@ -63,12 +69,8 @@ impl Buildpack for DockerfileBuildpack {
     }
 
     fn fetch(&self, ctx: &mut BuildContext) -> Result<()> {
-        // Whole build runs network-up: FROM pull + every RUN. Storage lives on
-        // the scratch drive (the big RW drive), alongside the layers/workspace.
-        let (root, runroot) = storage_dirs(ctx);
-        std::fs::create_dir_all(&root).ok();
-        std::fs::create_dir_all(&runroot).ok();
-
+        // Whole build runs network-up: FROM pull + every RUN. The container store is the
+        // persistent layer cache when the cache drive is mounted, else scratch (`storage`).
         let dockerfile = ctx.dockerfile.as_deref().unwrap_or("Dockerfile");
         let dockerfile_abs = ctx.app_dir.join(dockerfile);
         if !dockerfile_abs.exists() {
@@ -77,45 +79,44 @@ impl Buildpack for DockerfileBuildpack {
                 dockerfile_abs.display()
             );
         }
-
-        let mut cmd = buildah(&root, &runroot);
-        cmd.arg("build")
-            // chroot isolation: no nested pid/user-ns gymnastics for RUN steps in
-            // the constrained guest; we are already root inside the sealed VM.
-            .arg("--isolation")
-            .arg("chroot")
-            // host networking: RUN steps share the VM's net namespace and reach the
-            // egress proxy via HTTP_PROXY — no netavark/CNI bridge (which needs the
-            // read-only /run/lock + a netavark binary we don't ship).
-            .arg("--network")
-            .arg("host")
-            // native overlay (the guest kernel has OVERLAY_FS); buildah falls back
-            // to fuse-overlayfs (also baked in) if the driver rejects it.
-            .arg("--storage-driver")
-            .arg("overlay")
-            .arg("-f")
-            .arg(&dockerfile_abs)
-            .arg("-t")
-            .arg(IMAGE_TAG)
-            .arg(ctx.app_dir);
-        apply_proxy(&mut cmd, ctx);
-        run("buildah build", cmd)
+        let mut store = storage::open_for_fetch(ctx);
+        let built = storage::build_with_recovery(&mut store, ctx, |buildah| {
+            let mut cmd = buildah.cmd();
+            cmd.arg("build")
+                // Cache every step as an image, so the next build of this target reuses the
+                // unchanged prefix (buildah's default for `build` is no step cache).
+                .arg("--layers")
+                // chroot isolation: no nested pid/user-ns gymnastics for RUN steps in
+                // the constrained guest; we are already root inside the sealed VM.
+                .arg("--isolation")
+                .arg("chroot")
+                // host networking: RUN steps share the VM's net namespace and reach the
+                // egress proxy via HTTP_PROXY — no netavark/CNI bridge (which needs the
+                // read-only /run/lock + a netavark binary we don't ship).
+                .arg("--network")
+                .arg("host")
+                .arg("-f")
+                .arg(&dockerfile_abs)
+                .arg("-t")
+                .arg(IMAGE_TAG)
+                .arg(ctx.app_dir);
+            apply_proxy(&mut cmd, ctx);
+            cmd
+        });
+        // A wipe that failed left a half-wiped store on the cache drive: keep none of it.
+        ctx.cache_forfeited |= store.forfeited;
+        built
     }
 
     fn compile(&self, ctx: &mut BuildContext) -> Result<BuildOutput> {
         // Offline: flatten + read config from the image built during fetch.
-        let (root, runroot) = storage_dirs(ctx);
+        let buildah = storage::open_for_compile(ctx)?;
 
         // Working container from the built image, then mount its merged rootfs.
         // `buildah mount` applies every layer's whiteouts/opaque-dirs for us, so
         // we ingest one already-merged tree — no hand-rolled OCI layer assembly.
-        let mut from = buildah(&root, &runroot);
-        from.arg("from").arg("--name").arg(WORK_CTR).arg(IMAGE_TAG);
-        run("buildah from", from)?;
-
-        let mut mount = buildah(&root, &runroot);
-        mount.arg("mount").arg(WORK_CTR);
-        let mountpoint = capture("buildah mount", mount)?;
+        buildah.run("buildah from", ["from", "--name", WORK_CTR, IMAGE_TAG])?;
+        let mountpoint = buildah.capture("buildah mount", ["mount", WORK_CTR])?;
         let mountpoint = PathBuf::from(mountpoint.trim());
         if !mountpoint.is_dir() {
             anyhow::bail!(
@@ -125,15 +126,17 @@ impl Buildpack for DockerfileBuildpack {
         }
 
         // OCI image config → launch command/env/working_dir.
-        let mut inspect = buildah(&root, &runroot);
-        inspect
-            .arg("inspect")
-            .arg("--type")
-            .arg("image")
-            .arg("--format")
-            .arg("{{json .OCIv1.Config}}")
-            .arg(IMAGE_TAG);
-        let config_json = capture("buildah inspect", inspect)?;
+        let config_json = buildah.capture(
+            "buildah inspect",
+            [
+                "inspect",
+                "--type",
+                "image",
+                "--format",
+                "{{json .OCIv1.Config}}",
+                IMAGE_TAG,
+            ],
+        )?;
         let launch = oci_config_to_launch(&config_json)
             .context("translating OCI image config into a launch spec")?;
 
@@ -227,33 +230,6 @@ pub fn oci_config_to_launch(config_json: &str) -> Result<Launch> {
     })
 }
 
-/// Container storage on the scratch drive (sibling of the layers dir), so it
-/// draws from the build's scratch budget rather than the small output drive.
-fn storage_dirs(ctx: &BuildContext) -> (PathBuf, PathBuf) {
-    let scratch = ctx.layers_dir.parent().unwrap_or(ctx.layers_dir);
-    (
-        scratch.join("containers/storage"),
-        scratch.join("containers/run"),
-    )
-}
-
-/// A `buildah` command pinned to the in-VM scratch storage root/runroot, with
-/// TMPDIR/HOME redirected onto the scratch drive: the toolchain rootfs is mounted
-/// READ-ONLY, so buildah's default `/var/tmp` build-context overlay (and any
-/// $HOME state) must live on the writable scratch fs instead.
-fn buildah(root: &Path, runroot: &Path) -> Command {
-    // root = <scratch>/containers/storage → scratch is two parents up.
-    let scratch = root.parent().and_then(|p| p.parent()).unwrap_or(root);
-    let tmp = scratch.join("tmp");
-    let home = scratch.join("home");
-    let _ = std::fs::create_dir_all(&tmp);
-    let _ = std::fs::create_dir_all(&home);
-    let mut cmd = Command::new("buildah");
-    cmd.arg("--root").arg(root).arg("--runroot").arg(runroot);
-    cmd.env("TMPDIR", &tmp).env("HOME", &home);
-    cmd
-}
-
 /// Apply the egress-proxy env so `FROM`/`RUN` reach the network through the proxy
 /// (fetch phase only). `BUILDAH_*`/standard proxy vars are honoured by buildah and
 /// inherited by `RUN` steps under chroot isolation.
@@ -264,48 +240,6 @@ fn apply_proxy(cmd: &mut Command, ctx: &BuildContext) {
             .env("http_proxy", proxy)
             .env("https_proxy", proxy);
     }
-}
-
-/// Run a command to completion, capturing combined output so a failure surfaces
-/// the tool's actual error (buildah's stderr otherwise vanishes to the VM console).
-fn run(what: &str, mut cmd: Command) -> Result<()> {
-    use std::io::Write;
-    let out = cmd.output().with_context(|| format!("spawning `{what}`"))?;
-    // Stream output to the console too (so a successful build still logs progress).
-    let _ = std::io::stderr().write_all(&out.stderr);
-    if !out.status.success() {
-        let tail: String = {
-            let combined = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            combined
-                .lines()
-                .rev()
-                .take(40)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        anyhow::bail!("{what} failed: {}\n{}", out.status, tail);
-    }
-    Ok(())
-}
-
-/// Run a command, returning its stdout (trimmed by the caller). Fails on non-zero.
-fn capture(what: &str, mut cmd: Command) -> Result<String> {
-    let out = cmd.output().with_context(|| format!("spawning `{what}`"))?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "{what} failed: {}\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]

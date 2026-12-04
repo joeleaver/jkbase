@@ -225,7 +225,9 @@ pub(super) async fn do_deploy(state: &AppState, project: &mut Project, tarball: 
     let mut archive = tar::Archive::new(tar);
     archive.unpack(&staged)?;
 
-    activate_deployment(state, project, &staged).await
+    activate_deployment(state, project, &staged)
+        .await
+        .map(|a| a.version)
 }
 
 /// Recursively copy `src` into `dst` (used only when a staged dir lands on a

@@ -95,6 +95,10 @@ pub struct BuildRecord {
     /// before that, and from a server that predates the field.
     #[serde(default)]
     pub build_timeout_secs: Option<u32>,
+    /// What the tenant should know about a build that succeeded anyway: e.g. its layer caches
+    /// were dropped to fit the storage quota. Empty from a server that predates the field.
+    #[serde(default)]
+    pub notes: Vec<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }

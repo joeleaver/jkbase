@@ -331,6 +331,7 @@ console.log("listening on " + port);
             error: None,
             source_commit: None,
             build_timeout_secs: None,
+            notes: Vec::new(),
             created_at: now(),
             updated_at: now(),
         })
@@ -413,7 +414,7 @@ console.log("listening on " + port);
 
     let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
 
-    let staged = run_project_build(project_id.into(), build_id, tarbuf, false, deps.clone(), lock)
+    let staged = run_project_build(project_id.into(), build_id, tarbuf, BuildOptions::default(), deps.clone(), lock)
         .await
         .expect("bun server build should succeed");
 

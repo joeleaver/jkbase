@@ -462,7 +462,7 @@ fn spawn_git_push_build(
                 return;
             }
         };
-        match start_build_job(&state, &id, &owner, targz, false) {
+        match start_build_job(&state, &id, &owner, targz, BuildOptions::default()) {
             Ok(build_id) => {
                 tracing::info!(project = %id, build_id, commit = %commit, "git-push triggered build")
             }

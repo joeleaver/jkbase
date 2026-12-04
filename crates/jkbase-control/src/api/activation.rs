@@ -7,7 +7,7 @@ pub(super) async fn activate_deployment(
     state: &AppState,
     project: &mut Project,
     staged: &std::path::Path,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<Activated> {
     // Next version = one past the HIGHEST ever allocated, not `current_version + 1`: after a
     // rollback (v7 → v5) the latter is v6 — a retained version whose dir this deploy would
     // overwrite, or (refused) delete while its history row stayed, 404ing a later rollback to it.
@@ -62,20 +62,16 @@ pub(super) async fn activate_deployment(
     // rollback history (bounded by a deployment count, not the cap). Measured before the `live`
     // symlink is repointed, so a deploy whose live footprint fits is never refused by old versions
     // still on disk; a non-growing deploy of an already-over-cap project still ships. Reject +
-    // remove the just-unpacked artifacts so a rejected deploy leaves no orphan bytes.
-    let cap = state.store.get_quota(&project.id)?.storage_bytes_max;
-    let data_dir = state.deploy_dir.parent().unwrap_or(&state.deploy_dir);
-    if let Some(footprint) =
-        jkbase_common::storage::deploy_exceeds_cap(data_dir, &project.id, &deploy_path, cap)
-    {
-        let _ = tokio::fs::remove_dir_all(&deploy_path).await;
-        let disks = jkbase_common::storage::data_disks_reserved_bytes(data_dir, &project.id);
-        return Err(QuotaExceeded(format!(
-            "storage quota exceeded: deploy would use {footprint} bytes (of which data disks \
-             reserve {disks} at their full size), cap is {cap}"
-        ))
-        .into());
-    }
+    // remove the just-unpacked artifacts so a rejected deploy leaves no orphan bytes. A deploy that
+    // fits only without the project's layer caches drops them, but only once the precheck below
+    // has passed, so a deploy refused for another reason keeps them.
+    let shed_layer_caches = match storage_cap(state, &project.id, &deploy_path) {
+        Ok(verdict) => verdict == CapVerdict::FitsWithoutLayerCaches,
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&deploy_path).await;
+            return Err(e);
+        }
+    };
 
     // Server-side refusals run HERE — against the new tree, before `live` moves and before any
     // domain/schedule/history side effect — so a refused deploy leaves the project wholly on its
@@ -87,6 +83,17 @@ pub(super) async fn activate_deployment(
         let _ = tokio::fs::remove_dir_all(&deploy_path).await;
         return Err(e);
     }
+    let layer_cache_note = if shed_layer_caches {
+        match shed_layer_caches_to_fit(state, &project.id, &deploy_path).await {
+            Ok(note) => Some(note),
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(&deploy_path).await;
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
 
     // Atomically repoint `live`: symlink to a temp name then rename over it (rename is
     // atomic on the same dir). A plain remove+symlink leaves a window where `live` is
@@ -154,7 +161,97 @@ pub(super) async fn activate_deployment(
     // Pruned only once the version is committed, so a refusal undone above pruned nothing.
     prune_deployments(state, &project.id, version);
 
-    Ok(version)
+    Ok(Activated {
+        version,
+        layer_cache_note,
+    })
+}
+
+/// A deployment that went live.
+#[derive(Debug)]
+pub(super) struct Activated {
+    pub(super) version: u64,
+    /// Set when the project's layer caches were dropped so the deploy fits its storage quota:
+    /// the note for the build record.
+    pub(super) layer_cache_note: Option<String>,
+}
+
+/// The storage cap's verdict on a deploy that may go ahead.
+#[derive(Debug, PartialEq, Eq)]
+enum CapVerdict {
+    Fits,
+    /// Over the cap only because of the project's layer caches: they must go first.
+    FitsWithoutLayerCaches,
+}
+
+/// Check `deploy_path` against the project's storage cap: `Err` ([`QuotaExceeded`]) when it is
+/// refused even without the project's layer caches.
+fn storage_cap(
+    state: &AppState,
+    project_id: &str,
+    deploy_path: &std::path::Path,
+) -> anyhow::Result<CapVerdict> {
+    let (data_dir, cap) = cap_inputs(state, project_id)?;
+    let Some(footprint) =
+        jkbase_common::storage::deploy_exceeds_cap(data_dir, project_id, deploy_path, cap)
+    else {
+        return Ok(CapVerdict::Fits);
+    };
+    // Dropping the caches lowers the footprint and the live one alike, so the deploy fits once
+    // they are gone iff what is left is within the cap (`deploy_exceeds_cap`'s rule).
+    if let Some(caches) = &state.layer_caches {
+        let held = caches.footprint_bytes(project_id);
+        if held > 0 && footprint.saturating_sub(held) <= cap {
+            return Ok(CapVerdict::FitsWithoutLayerCaches);
+        }
+    }
+    Err(over_cap(data_dir, project_id, footprint, cap))
+}
+
+/// Drop the project's layer caches so `deploy_path` fits its storage cap, and check again (the
+/// authoritative check; the caches may have changed since [`storage_cap`]). Returns the note for
+/// the build record.
+async fn shed_layer_caches_to_fit(
+    state: &AppState,
+    project_id: &str,
+    deploy_path: &std::path::Path,
+) -> anyhow::Result<String> {
+    let (data_dir, cap) = cap_inputs(state, project_id)?;
+    let dropped = match &state.layer_caches {
+        Some(caches) => caches.drop_all(project_id).await,
+        None => 0,
+    };
+    info!(project_id, dropped, cap,
+          "layer caches dropped: the deploy fits its storage quota only without them");
+    if let Some(footprint) =
+        jkbase_common::storage::deploy_exceeds_cap(data_dir, project_id, deploy_path, cap)
+    {
+        return Err(over_cap(data_dir, project_id, footprint, cap));
+    }
+    Ok(format!(
+        "layer cache not kept: storage quota (the deploy fits the project's {} only without it; \
+         the next build of each Dockerfile target starts cold)",
+        gib(cap)
+    ))
+}
+
+fn cap_inputs<'a>(state: &'a AppState, project_id: &str) -> anyhow::Result<(&'a std::path::Path, u64)> {
+    let cap = state.store.get_quota(project_id)?.storage_bytes_max;
+    let data_dir = state.deploy_dir.parent().unwrap_or(&state.deploy_dir);
+    Ok((data_dir, cap))
+}
+
+fn over_cap(data_dir: &std::path::Path, project_id: &str, footprint: u64, cap: u64) -> anyhow::Error {
+    let disks = jkbase_common::storage::data_disks_reserved_bytes(data_dir, project_id);
+    QuotaExceeded(format!(
+        "storage quota exceeded: deploy would use {footprint} bytes (of which data disks \
+         reserve {disks} at their full size), cap is {cap}"
+    ))
+    .into()
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
 /// Atomically repoint `{proj_dir}/live` at `target`: symlink to a temp name then rename over it

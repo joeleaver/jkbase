@@ -2,7 +2,8 @@
 //! ([`lineage::validate`]) to every cache image at rest, so an IDLE project's cache still ages
 //! out at [`lineage::MAX_LINEAGE_AGE`] and a cache left by an interrupted delete is gone before
 //! anyone could attach it (design §6.2–6.3). Per-target artifact entries (`targets/`) get the
-//! same treatment by their own rule (`build_cache::sweep_targets`).
+//! same treatment by their own rule (`build_cache::sweep_targets`). Deleting a project's layer
+//! caches on purpose (a target gone, or the storage quota) is [`super::shed`].
 
 use super::{BuildDeps, CacheLocks, key_of, lineage, lock_for};
 use jkbase_control::store::Store;
@@ -94,7 +95,7 @@ fn sweep_project_targets(dir: &Path, project_id: &str, store: &Store, now: u64) 
 }
 
 /// Every cache image named in `dir` (top level only), by its `.img` or its `.meta`.
-fn cache_images(dir: &Path) -> BTreeSet<PathBuf> {
+pub(super) fn cache_images(dir: &Path) -> BTreeSet<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return BTreeSet::new();
     };
@@ -113,7 +114,7 @@ fn cache_images(dir: &Path) -> BTreeSet<PathBuf> {
 }
 
 /// Remove `<image stem>.meta.tmp-*` files a crash mid-`write_meta` left.
-fn remove_meta_temps(image: &Path) {
+pub(super) fn remove_meta_temps(image: &Path) {
     let (Some(dir), Some(meta)) = (image.parent(), lineage::meta_path(image).file_name().map(|n| n.to_os_string())) else {
         return;
     };

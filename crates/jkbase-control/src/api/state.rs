@@ -123,12 +123,31 @@ pub struct BuildContext {
     /// The uploaded source tree as a gzipped tar (jkbase.toml + per-target source
     /// dirs + site content; `.git`/`node_modules`/`target` excluded by the CLI).
     pub source_tar_gz: Vec<u8>,
-    /// Build every target in a VM even when an identical earlier build could be reused
-    /// (`jkbase deploy --rebuild`). Fresh artifacts still refresh the reuse cache.
-    pub rebuild: bool,
+    /// How the tenant asked this build to treat earlier builds' state.
+    pub options: BuildOptions,
     /// The job's per-project deploy lock, as a witness the orchestrator checks before it
     /// promotes a build cache (P0-BC-2, see [`DeployLockWitness`]).
     pub lock: DeployLockWitness,
+}
+
+/// A tenant's per-build cache controls (`POST /projects/{id}/build?rebuild=…&no_cache=…`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildOptions {
+    /// Build every target in a VM even when an identical earlier build could be reused
+    /// (`jkbase deploy --rebuild`). Fresh artifacts still refresh the reuse cache.
+    pub rebuild: bool,
+    /// Build cold (`jkbase deploy --no-cache`, design D8): everything `rebuild` does, and each
+    /// target's persistent build cache (a language warm cache or a Dockerfile layer cache) is
+    /// deleted before its build VM attaches it. What this build captures is kept as usual.
+    pub no_cache: bool,
+}
+
+impl BuildOptions {
+    /// Whether per-target build reuse is skipped: asked for, or implied by `no_cache` (a reused
+    /// artifact would skip the cold build the tenant asked for).
+    pub fn skip_reuse(&self) -> bool {
+        self.rebuild || self.no_cache
+    }
 }
 
 /// Runtime proof that a build job's per-project deploy lock is still held.
@@ -173,6 +192,21 @@ pub type BuildCallback = Arc<
         + Send
         + Sync,
 >;
+
+/// A project's Dockerfile layer caches (`buildcache/{id}/df-*`, design §6.4), as activation
+/// sees them. They are a cache, so a kept one must never cost the tenant a deploy: when the
+/// storage cap would refuse a deploy that fits without them, activation drops them all and the
+/// deploy goes ahead. Provided by the server, which owns their per-cache locks.
+pub trait LayerCaches: Send + Sync {
+    /// What they count toward the project's storage footprint: the allocated bytes of each
+    /// image and its record, as `jkbase_common::storage` counts every build-cache file.
+    fn footprint_bytes(&self, project_id: &str) -> u64;
+    /// Delete them all, each under its per-cache lock. Returns how many were deleted.
+    fn drop_all<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = usize> + Send + 'a>>;
+}
 
 pub type RoutingTable = Arc<tokio::sync::RwLock<std::collections::HashMap<String, String>>>;
 /// host-key → owner/site, mirror of all Active domains (see jkbase-proxy::DomainMap).
@@ -243,6 +277,9 @@ pub struct AppState {
     /// Server-provided per-target build orchestrator (mirrors `deploy_callback`).
     /// `None` disables the server-side build pipeline (`POST /build` → 501).
     pub build_callback: Option<BuildCallback>,
+    /// The project's Dockerfile layer caches, which activation drops when they alone would make
+    /// the storage cap refuse a deploy. `None` ⇒ no build pipeline, so no layer caches.
+    pub layer_caches: Option<Arc<dyn LayerCaches>>,
     pub routing_table: Option<RoutingTable>,
     pub domain_map: Option<DomainMap>,
     pub cert_request: Option<CertRequest>,
@@ -311,6 +348,7 @@ impl AppState {
             deploy_precheck_callback: None,
             teardown_callback: None,
             build_callback: None,
+            layer_caches: None,
             routing_table: None,
             domain_map: None,
             cert_request: None,

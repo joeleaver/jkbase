@@ -8,6 +8,9 @@ use super::*;
 pub struct BuildStartedResponse {
     pub build_id: u64,
     pub project_id: String,
+    /// Whether this build runs cold (`?no_cache=true`, honoured). Echoed so the CLI can tell a
+    /// server that ignored the flag (one that predates it) from one that took it.
+    pub no_cache: bool,
 }
 
 /// `POST /projects/{id}/build` — the one build-pipeline intake funnel. Accepts a
@@ -25,12 +28,14 @@ pub(super) async fn build(
     if let Err(e) = require_project_owner(&state, &tenant, &id) {
         return e.into_response();
     }
-    match start_build_job(&state, &id, &tenant.id, body.to_vec(), q.rebuild()) {
+    let options = q.options();
+    match start_build_job(&state, &id, &tenant.id, body.to_vec(), options) {
         Ok(build_id) => (
             StatusCode::ACCEPTED,
             Json(BuildStartedResponse {
                 build_id,
                 project_id: id,
+                no_cache: options.no_cache,
             }),
         )
             .into_response(),
@@ -38,22 +43,32 @@ pub(super) async fn build(
     }
 }
 
-/// `POST /projects/{id}/build?rebuild=true` — skip per-target build reuse for this build.
-/// Accepts the usual spellings (`true`/`1`/`yes`/`on`); anything else is false rather than a
-/// 400, so a rebuild request can never fail the deploy over its syntax.
+/// `POST /projects/{id}/build?rebuild=true&no_cache=true` — skip per-target build reuse
+/// (`rebuild`), or build cold (`no_cache`: no reuse, and each target's persistent build cache
+/// deleted first). Accepts the usual spellings (`true`/`1`/`yes`/`on`); anything else is false
+/// rather than a 400, so a flag can never fail the deploy over its syntax.
 #[derive(Deserialize, Default)]
 pub(super) struct BuildQuery {
     #[serde(default)]
     rebuild: Option<String>,
+    #[serde(default)]
+    no_cache: Option<String>,
 }
 
 impl BuildQuery {
-    fn rebuild(&self) -> bool {
-        matches!(
-            self.rebuild.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-            Some("true" | "1" | "yes" | "on" | "")
-        )
+    fn options(&self) -> BuildOptions {
+        BuildOptions {
+            rebuild: query_flag(self.rebuild.as_deref()),
+            no_cache: query_flag(self.no_cache.as_deref()),
+        }
     }
+}
+
+fn query_flag(v: Option<&str>) -> bool {
+    matches!(
+        v.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("true" | "1" | "yes" | "on" | "")
+    )
 }
 
 /// Why the shared build funnel refused to start a job.
@@ -117,7 +132,7 @@ pub(super) fn start_build_job(
     id: &str,
     owner: &str,
     source_tar_gz: Vec<u8>,
-    rebuild: bool,
+    options: BuildOptions,
 ) -> Result<u64, StartBuildError> {
     if state.build_callback.is_none() {
         return Err(StartBuildError::NotEnabled);
@@ -170,6 +185,7 @@ pub(super) fn start_build_job(
         error: None,
         source_commit: None,
         build_timeout_secs: None,
+        notes: Vec::new(),
         created_at: now,
         updated_at: now,
     };
@@ -188,7 +204,7 @@ pub(super) fn start_build_job(
             // to be re-registered — under a build that is still writing there.
             let _guard = guard;
             let lock = _guard.witness();
-            run_build_job(state_bg.clone(), &id_bg, build_id, source_tar_gz, rebuild, lock).await;
+            run_build_job(state_bg.clone(), &id_bg, build_id, source_tar_gz, options, lock).await;
         }
         // Lock is free now: rebuild the latest tip if a git push was deferred
         // while this build held the lock (coalesced; no-op otherwise).
@@ -229,7 +245,7 @@ pub(super) async fn run_build_job(
     project_id: &str,
     build_id: u64,
     source_tar_gz: Vec<u8>,
-    rebuild: bool,
+    options: BuildOptions,
     lock: DeployLockWitness,
 ) {
     update_build(&state, project_id, build_id, |r| {
@@ -249,7 +265,7 @@ pub(super) async fn run_build_job(
         project_id: project_id.to_string(),
         build_id,
         source_tar_gz,
-        rebuild,
+        options,
         lock,
     };
     let staged = match cb(ctx).await {
@@ -289,11 +305,15 @@ pub(super) async fn run_build_job(
 
     let activate_start = std::time::Instant::now();
     match activate_deployment(&state, &mut project, &staged).await {
-        Ok(version) => {
+        Ok(Activated {
+            version,
+            layer_cache_note,
+        }) => {
             let activate_ms = activate_start.elapsed().as_millis() as u64;
             update_build(&state, project_id, build_id, |r| {
                 r.phase = BuildPhase::Succeeded;
                 r.deployed_version = Some(version);
+                r.notes.extend(layer_cache_note.clone());
                 r.phase_timings_ms.insert("fanout".to_string(), fanout_ms);
                 r.phase_timings_ms
                     .insert("activate".to_string(), activate_ms);

@@ -154,7 +154,7 @@ async fn an_upload_that_unpacks_past_the_storage_quota_is_refused() {
     };
     assert!(upload.len() < 4 * MIB as usize, "a small upload");
     let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
-    let err = run_project_build("bomb".into(), 1, upload, false, deps.clone(), lock)
+    let err = run_project_build("bomb".into(), 1, upload, BuildOptions::default(), deps.clone(), lock)
         .await
         .expect_err("the bomb must be refused");
     assert!(format!("{err:#}").contains("storage quota"), "{err:#}");

@@ -19,7 +19,7 @@ use super::workspace::{JobDisk, TargetWrites};
 use super::{BuildDeps, BuildNetwork, admission, dockerfile, lease::SharedLease, now, warm_cache};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::{Builder, ProjectConfig};
-use jkbase_control::api::DeployLockWitness;
+use jkbase_control::api::{BuildOptions, DeployLockWitness};
 use jkbase_control::store::TargetKind;
 use jkbase_orch::build_image::{build_ro_ext4_sized, ro_ext4_size_bytes};
 use jkbase_orch::build_output;
@@ -50,7 +50,7 @@ pub(super) async fn build_one_target_inner(
     job: &Arc<JobDisk>,
     project_id: &str,
     build_id: u64,
-    rebuild: bool,
+    options: BuildOptions,
     digests: &Arc<crate::build_cache::DigestMemo>,
     lock: &DeployLockWitness,
     slot: VmSlot,
@@ -82,7 +82,7 @@ pub(super) async fn build_one_target_inner(
         job,
         project_id,
         build_id,
-        rebuild,
+        options,
         digests,
         lock,
         &mut scratch,
@@ -106,7 +106,7 @@ async fn build_target(
     job: &Arc<JobDisk>,
     project_id: &str,
     build_id: u64,
-    rebuild: bool,
+    options: BuildOptions,
     digests: &Arc<crate::build_cache::DigestMemo>,
     lock: &DeployLockWitness,
     scratch: &mut TargetScratch,
@@ -227,7 +227,7 @@ async fn build_target(
     // means no reuse and no record — this build neither reads nor feeds the cache.
     let cache = crate::build_cache::TargetCache::open(&deps.store, &deps.data_dir, project_id, &tag);
     if let Some(key) = build_key.as_deref()
-        && !rebuild
+        && !options.skip_reuse()
         && let Some(cache) = &cache
         && let Some((entry, entry_dir)) = cache.lookup(key)
     {
@@ -371,12 +371,21 @@ async fn build_target(
     // and throwaway like the drives.
     scratch.add(runtime_dir.join(format!("{vm_id}.console.log")));
 
-    // Per-`(project,language)` persistent warm cache (the `vde` drive). Its guard is held
-    // across the whole target build and the cache's promotion (see `warm_cache::provision`).
-    let cache_target = dockerfile::warm_cache_language(is_dockerfile, toolchain_lang.as_deref());
+    // The persistent cache (the `vde` drive): the language's warm cache, or a Dockerfile
+    // target's layer cache. Its guard is held across the whole target build and the cache's
+    // promotion (see `warm_cache::provision`).
     let seal_captured = is_seal_captured_toolchain(&toolchain);
+    let cache_request = dockerfile::cache_request(
+        deps.cache_size_bytes,
+        is_dockerfile,
+        &tag,
+        toolchain_lang.as_deref(),
+        seal_captured,
+        toolchain_digest.as_deref(),
+        options.no_cache,
+    );
     let (_cache_guard, attached_cache) =
-        warm_cache::provision(deps, project_id, cache_target.as_deref(), seal_captured).await;
+        warm_cache::provision(deps, project_id, cache_request).await;
     let cache_drive = attached_cache.as_ref().map(|c| c.image.clone());
 
     // Size the VM, check its build disk against the slot it runs in, and reserve its memory
@@ -478,15 +487,13 @@ async fn build_target(
         // LARGEST RW backing file it writes — the scratch drive, not just output
         // (a 64 MiB cap with a 256 MiB scratch SIGXFSZ-kills any real build that
         // writes past 64 MiB of scratch). The artifact size is already bounded by
-        // the fixed output-drive size; the cache image's logical size must be
-        // covered too when one is attached.
-        fsize_limit_bytes: Some(scratch_size_bytes.max(output_size_bytes).max(
-            if cache_drive.is_some() {
-                deps.cache_size_bytes
-            } else {
-                0
-            },
-        )),
+        // the fixed output-drive size; the attached cache image's own length must be
+        // covered too (16 GiB for a Dockerfile layer cache).
+        fsize_limit_bytes: Some(
+            scratch_size_bytes
+                .max(output_size_bytes)
+                .max(attached_cache.as_ref().map_or(0, |c| c.logical_bytes)),
+        ),
         console_log_max_bytes: deps.console_log_max_bytes,
         seccomp_filter: None,
         netns: None,
@@ -529,10 +536,13 @@ async fn build_target(
     }
     // Promote (or drop) the cache the VM handed back — failed runs included, as before — still
     // under the per-cache guard and, P0-BC-2, inside this deploy-lock-holding job (`lock`).
-    if let Some(attached) = &attached_cache {
-        warm_cache::promote(&deps.store, project_id, &attached.image, &attached.lineage, exit.cache, lock)
-            .await;
-    }
+    // A layer cache the storage quota kept from persisting says so in the build record.
+    let cache_note = match &attached_cache {
+        Some(attached) => {
+            warm_cache::finish(deps, project_id, attached, exit.cache, lock, job.staged()).await
+        }
+        None => None,
+    };
     let run = exit
         .result
         .with_context(|| format!("run build VM for '{}'", spec.name))?;
@@ -672,7 +682,10 @@ async fn build_target(
     let provenance = BuildProvenance {
         // A VM build is never a reuse; the key is the host's (what the next deploy matches).
         cache_hit: false,
-        note,
+        note: [note, cache_note]
+            .into_iter()
+            .flatten()
+            .reduce(|a, b| format!("{a}; {b}")),
         cache_key: build_key.or(meta.cache_key),
         duration_breakdown_ms: meta.phases_ms,
         builder_digest: toolchain_digest,

@@ -2,7 +2,7 @@
   "version": "v1",
   "config": {
     "name": "images/apko/build-dockerfile.apko.yaml",
-    "checksum": "sha256-75eXMrVTIO47sXvQNIkamCDjzQ+9Xj187fBjp4vGJlI="
+    "checksum": "sha256-Ht1uTB4tlDKX9ZcOvo9QkqpB78Z7K4Q4RDlbCV1WnTQ="
   },
   "contents": {
     "keyring": [

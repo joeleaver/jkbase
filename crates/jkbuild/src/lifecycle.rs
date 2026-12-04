@@ -25,7 +25,7 @@ use std::time::Duration;
 
 const SRC: &str = "/src";
 const OUT: &str = "/out";
-const CACHE: &str = "/cache";
+const CACHE: &str = crate::cache_drive::CACHE_MOUNTPOINT;
 const WORKSPACE: &str = "/scratch/workspace";
 const LAYERS: &str = "/scratch/layers";
 
@@ -262,6 +262,7 @@ fn run_buildpack_pipeline(
         env: BuildEnv::new(),
         proxy: proxy.clone(),
         dockerfile,
+        cache_forfeited: false,
     };
     std::fs::create_dir_all(LAYERS).ok();
 
@@ -271,7 +272,7 @@ fn run_buildpack_pipeline(
         // seal, and a failed fetch (a stale lockfile, a flaky download) ran no dependency
         // code — without the seal the whole warm cache would be dropped.
         let fetched = chosen.fetch(&mut ctx).context("fetch phase");
-        seal_network(proxy.as_deref())?;
+        seal_network(proxy.as_deref(), !ctx.cache_forfeited)?;
         fetched?;
         ctx.proxy = None; // network is gone; compile must be offline
     } else {
@@ -305,7 +306,7 @@ fn drive_function(proxy: Option<String>, lang: Option<&str>, subdir: &str) -> Re
     if proxy.is_some() {
         // Seal even when fetch failed (see `run_buildpack_pipeline`), then compile offline.
         let fetched = chosen.fetch(&mut ctx).context("function fetch phase");
-        seal_network(proxy.as_deref())?;
+        seal_network(proxy.as_deref(), true)?;
         fetched?;
         ctx.proxy = None;
     } else {
@@ -432,7 +433,7 @@ fn mount_early() {
     // cache dir; bun silently falls back). Fall back to a tmpfs so /cache is always
     // writable (ephemeral, per-build; a persistent vde cache drive is the wired
     // follow-up). When vde IS attached the ext4 mount wins and the cache persists.
-    if mount("/dev/vde", CACHE, "ext4", 0).is_err() {
+    if mount(crate::cache_drive::CACHE_DEVICE, CACHE, "ext4", 0).is_err() {
         mount_log("tmpfs", CACHE, "tmpfs", 0);
     }
 }
@@ -478,8 +479,10 @@ fn reboot() -> ! {
 
 /// Report fetch-complete and block until the host has sealed the network. `Err` — the
 /// build fails WITHOUT compiling — if the seal isn't confirmed within [`SEAL_WAIT_MAX`].
-fn seal_network(proxy: Option<&str>) -> Result<()> {
-    signal_fetch_complete();
+/// `keep_cache` false (the buildpack forfeited the cache drive) reports it unsynced, so the
+/// host keeps none of it.
+fn seal_network(proxy: Option<&str>, keep_cache: bool) -> Result<()> {
+    signal_fetch_complete(keep_cache);
     wait_for_seal(proxy)
 }
 
@@ -488,9 +491,9 @@ fn seal_network(proxy: Option<&str>) -> Result<()> {
 /// copy, and the cache ext4 has no journal, so the copy must not catch it mid-writeback:
 /// flush first, and only then print the synced marker the host requires before it
 /// copies. The order of the lines matters. No synced marker (a failed flush, no cache
-/// drive) → nothing persists.
-fn signal_fetch_complete() {
-    if sync_cache_drive() {
+/// drive, a forfeited cache) → nothing persists.
+fn signal_fetch_complete(keep_cache: bool) {
+    if keep_cache && sync_cache_drive() {
         println!("{CACHE_SYNCED_MARKER}");
     }
     println!("{FETCH_COMPLETE_MARKER}");
@@ -503,9 +506,7 @@ fn signal_fetch_complete() {
 /// every build instead of dropping it.
 fn sync_cache_drive() -> bool {
     use std::os::fd::AsRawFd;
-    let mounted = std::fs::read_to_string("/proc/self/mounts")
-        .is_ok_and(|m| m.lines().any(|l| l.starts_with("/dev/vde /cache ext4 ")));
-    if !mounted {
+    if !crate::cache_drive::cache_drive_mounted() {
         return false;
     }
     let Ok(dir) = std::fs::File::open(CACHE) else {

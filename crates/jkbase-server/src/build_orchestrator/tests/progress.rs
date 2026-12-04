@@ -35,6 +35,7 @@ fn seeded_record_carries_the_vm_timeout() {
             error: None,
             source_commit: None,
             build_timeout_secs: None,
+            notes: Vec::new(),
             created_at: 0,
             updated_at: 0,
         })
