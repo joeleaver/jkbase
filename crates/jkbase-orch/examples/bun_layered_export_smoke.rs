@@ -151,7 +151,7 @@ async fn main() -> anyhow::Result<()> {
     println!("[3/4] reading /out/layers/index.json via debugfs ...");
     let index_out = workspace.join("index.json");
     anyhow::ensure!(
-        build_output::dump_file(&output_img, "/layers/index.json", &index_out)?,
+        build_output::dump_file(&output_img, "/layers/index.json", &index_out, u64::MAX)?,
         "no /layers/index.json on the output drive"
     );
     let index: serde_json::Value = serde_json::from_slice(&std::fs::read(&index_out)?)?;
@@ -180,7 +180,7 @@ async fn main() -> anyhow::Result<()> {
     println!("[4/4] extracting + mount-checking the app erofs layer ...");
     let blob = workspace.join("app.erofs");
     anyhow::ensure!(
-        build_output::dump_file(&output_img, &format!("/layers/{file}"), &blob)?,
+        build_output::dump_file(&output_img, &format!("/layers/{file}"), &blob, u64::MAX)?,
         "app layer blob {file} missing on the output drive"
     );
     // Host-side sha256 must match the claimed digest (the integrity guarantee).

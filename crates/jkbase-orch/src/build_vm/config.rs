@@ -22,9 +22,9 @@ pub type SealFn = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send
 pub struct CaptureRoom {
     /// The capture allowance the host reserved for this VM before booting it.
     pub allowance_bytes: u64,
-    /// Free space on the cache's filesystem minus the host's reserve, read at the seal. `Err`
-    /// skips the capture (fail closed).
-    pub headroom: Box<dyn Fn() -> Result<u64> + Send + Sync>,
+    /// Free space on the cache's filesystem minus the host's reserve, read at the seal (on the
+    /// blocking pool: it may stat the filesystem). `Err` skips the capture (fail closed).
+    pub headroom: std::sync::Arc<dyn Fn() -> Result<u64> + Send + Sync>,
 }
 
 /// Inputs for one ephemeral build VM. Read-only images (`toolchain_rootfs`,

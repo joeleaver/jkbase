@@ -19,13 +19,15 @@
 //!   moves on its own, behind whatever else is using it), and the caller's error says which.
 //! - Work-conserving: with no contention, one tenant may use the whole budget.
 //!
-//! **Capacity** is sampled, not stored: the caller's `capacity` closure says how many units the
-//! budget spans right now, held reservations included, and the room is that minus everything
-//! held. Memory's is a constant; disk's is re-read from the filesystem at every admission, so
-//! reservations admitted together are subtracted from one sample and can't overcommit it.
-//! `None` means the capacity is unknown right now: nobody is admitted (fail closed) until a
-//! later sample succeeds. Sampling runs outside the lock, at every enqueue, release and leave,
-//! and every `resample_every` while anyone waits (room a capacity gains on its own is noticed).
+//! **Capacity** ([`Capacity`]) is either fixed (memory) or sampled (disk). A sampled capacity
+//! is re-read at every enqueue, release and leave, and every `every` while anyone waits (room
+//! it gains on its own is noticed); the room is the sample minus everything held, so
+//! reservations admitted together can't overcommit one sample. `None` means the capacity is
+//! unknown right now: nobody is admitted (fail closed) until a later sample succeeds. Sampling
+//! touches the filesystem, so it runs on the blocking pool, never under the lock, on a runtime
+//! thread, or inside a `Drop`. And because a sampled capacity can SHRINK, a waiter that no
+//! longer fits even with every reservation returned is refused at the next sample
+//! ([`Denied::NeverFits`]) rather than left pinned as the head, stalling everyone behind it.
 //!
 //! Work under the lock is O(tenants waiting) per admission (plus a leaving waiter's own tenant
 //! queue), never O(all waiters): a tenant queueing many targets only lengthens its own queue.
@@ -40,8 +42,28 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-/// Units the budget spans right now (held included); `None` = unknown, admit nobody.
+/// Units the budget spans right now; `None` = unknown, admit nobody.
 pub type CapacityFn = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// Whether `units` can never be admitted under a sampled `capacity` with `held` units out:
+/// `(units, capacity, held) -> bool`.
+pub type NeverFitsFn = fn(u64, u64, u64) -> bool;
+
+/// How many units a budget spans.
+pub enum Capacity {
+    /// A constant total, freed only by releases (memory). Dispatch runs inline; nothing is
+    /// re-sampled, and a request bigger than the total is the caller's to refuse up front.
+    Fixed(u64),
+    /// A capacity that moves on its own (disk free space).
+    Sampled {
+        /// Reads the capacity; may block on the filesystem.
+        sample: CapacityFn,
+        /// How often a waiter re-samples.
+        every: Duration,
+        /// Refuses a waiter at dispatch once it can no longer fit.
+        never_fits: NeverFitsFn,
+    },
+}
 
 /// A fair host-wide budget of abstract units. Cheap to share behind an `Arc`.
 pub struct FairBudget {
@@ -58,8 +80,7 @@ impl std::fmt::Debug for FairBudget {
 
 struct Inner {
     max_wait: Duration,
-    resample_every: Option<Duration>,
-    capacity: CapacityFn,
+    capacity: Capacity,
     state: Mutex<State>,
 }
 
@@ -85,7 +106,14 @@ struct State {
 struct Waiter {
     id: u64,
     units: u64,
-    grant: oneshot::Sender<Reservation>,
+    grant: oneshot::Sender<Grant>,
+}
+
+/// What dispatch tells a waiter.
+enum Grant {
+    Admitted(Reservation),
+    /// The (sampled) capacity shrank below anything this waiter could ever get.
+    NeverFits,
 }
 
 /// One build VM's hold on a budget; dropping it returns the units and admits whoever is next.
@@ -104,8 +132,32 @@ impl std::fmt::Debug for Reservation {
     }
 }
 
+impl Reservation {
+    /// Units this reservation holds.
+    #[cfg(test)]
+    pub fn units(&self) -> u64 {
+        self.units
+    }
+
+    /// Split `units` (at most all of them) off into a reservation of its own, for the same
+    /// tenant, that is released on its own: the totals held don't change, so nobody is
+    /// admitted by a split. For a hold whose parts end at different times.
+    pub fn split_off(&mut self, units: u64) -> Reservation {
+        let units = units.min(self.units);
+        self.units -= units;
+        Reservation {
+            budget: self.budget.clone(),
+            tenant: self.tenant.clone(),
+            units,
+        }
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
+        if self.units == 0 {
+            return;
+        }
         {
             let mut st = self.budget.lock();
             st.held_total -= self.units;
@@ -116,11 +168,22 @@ impl Drop for Reservation {
                 }
             }
         }
+        // Never samples here: a sampled capacity is read on the blocking pool.
         redispatch(&self.budget);
     }
 }
 
-/// Why a reservation attempt gave up: it waited `max_wait` without being admitted.
+/// Why a reservation attempt was not admitted.
+#[derive(Debug)]
+pub enum Denied {
+    /// It waited `max_wait` without being admitted.
+    WaitedOut(WaitedOut),
+    /// The sampled capacity shrank until this request could never fit, even with every
+    /// reservation returned.
+    NeverFits,
+}
+
+/// A wait that ran out.
 #[derive(Debug)]
 pub struct WaitedOut {
     pub waited: Duration,
@@ -152,29 +215,80 @@ fn next_tenant(st: &State) -> Option<String> {
         .map(|(t, _)| t.clone())
 }
 
-/// Sample the capacity (outside the lock: it may touch the filesystem), then admit whoever now
-/// fits. Grants whose waiter is already gone are dropped here, after unlocking (their own drop
-/// re-locks and dispatches again).
+/// Re-dispatch without blocking the caller's thread: a fixed capacity dispatches inline (no
+/// I/O); a sampled one is sampled and dispatched on the blocking pool when a runtime is
+/// running (a `Drop` or a waiter's tick never stats the filesystem on a runtime thread), and
+/// inline otherwise (no runtime: this thread may block).
 fn redispatch(budget: &Arc<Inner>) {
-    let capacity = (budget.capacity)();
+    if matches!(budget.capacity, Capacity::Sampled { .. })
+        && let Ok(rt) = tokio::runtime::Handle::try_current()
+    {
+        let b = budget.clone();
+        drop(rt.spawn_blocking(move || redispatch_now(&b)));
+        return;
+    }
+    redispatch_now(budget);
+}
+
+/// [`redispatch`], waiting for it (a sampled capacity still samples on the blocking pool).
+async fn redispatch_settled(budget: &Arc<Inner>) {
+    if matches!(budget.capacity, Capacity::Sampled { .. }) {
+        let b = budget.clone();
+        // A panicking sampler fails only this pass; the next sample retries.
+        let _ = tokio::task::spawn_blocking(move || redispatch_now(&b)).await;
+    } else {
+        redispatch_now(budget);
+    }
+}
+
+/// Sample the capacity (outside the lock), then admit whoever now fits. Grants whose waiter is
+/// already gone are dropped here, after unlocking (their own drop re-locks and dispatches).
+fn redispatch_now(budget: &Arc<Inner>) {
+    let (capacity, never_fits) = match &budget.capacity {
+        Capacity::Fixed(total) => (Some(*total), None),
+        Capacity::Sampled {
+            sample, never_fits, ..
+        } => (sample(), Some(*never_fits)),
+    };
     let undelivered = {
         let mut st = budget.lock();
-        dispatch(budget, &mut st, capacity)
+        dispatch(budget, &mut st, capacity, never_fits)
     };
     drop(undelivered);
 }
 
 /// Admit waiters while the next one fits in `capacity - held`; pin it as the head when it
-/// doesn't. An unknown capacity admits nobody and leaves the pin as it is.
-fn dispatch(budget: &Arc<Inner>, st: &mut State, capacity: Option<u64>) -> Vec<Reservation> {
+/// doesn't. With `never_fits`, a next waiter that can no longer fit at all is refused and
+/// unpinned instead, and dispatch goes on to the one after it. An unknown capacity admits
+/// nobody and leaves the pin as it is.
+fn dispatch(
+    budget: &Arc<Inner>,
+    st: &mut State,
+    capacity: Option<u64>,
+    never_fits: Option<NeverFitsFn>,
+) -> Vec<Reservation> {
     let mut undelivered = Vec::new();
     let Some(capacity) = capacity else {
         return undelivered;
     };
     while let Some(tenant) = next_tenant(st) {
         let room = capacity.saturating_sub(st.held_total);
+        let held_total = st.held_total;
         let queue = st.queues.get_mut(&tenant).expect("next_tenant has a queue");
         let units = queue.front().expect("queues are never left empty").units;
+        if units > room && never_fits.is_some_and(|f| f(units, capacity, held_total)) {
+            // The capacity moved since it queued: pinned or not, it would only hold everyone
+            // else up until `max_wait`, then fail anyway.
+            let w = queue.pop_front().expect("checked above");
+            if queue.is_empty() {
+                st.queues.remove(&tenant);
+            }
+            if st.pinned.as_deref() == Some(tenant.as_str()) {
+                st.pinned = None;
+            }
+            let _ = w.grant.send(Grant::NeverFits);
+            continue;
+        }
         if units > room {
             // Room is now accumulating for this waiter: pin it, so nobody takes that room past
             // it until it fits or leaves. With NO room there is nothing to protect, and pinning
@@ -199,7 +313,7 @@ fn dispatch(budget: &Arc<Inner>, st: &mut State, capacity: Option<u64>) -> Vec<R
             tenant,
             units,
         };
-        if let Err(r) = w.grant.send(r) {
+        if let Err(Grant::Admitted(r)) = w.grant.send(Grant::Admitted(r)) {
             undelivered.push(r);
         }
     }
@@ -254,11 +368,10 @@ impl Drop for QueueSlot<'_> {
 }
 
 impl FairBudget {
-    pub fn new(max_wait: Duration, resample_every: Option<Duration>, capacity: CapacityFn) -> Self {
+    pub fn new(max_wait: Duration, capacity: Capacity) -> Self {
         Self {
             inner: Arc::new(Inner {
                 max_wait,
-                resample_every,
                 capacity,
                 state: Mutex::new(State::default()),
             }),
@@ -273,7 +386,7 @@ impl FairBudget {
     /// Reserve `units` for one build VM of `tenant`, waiting (up to `max_wait`) for its fair
     /// turn. The caller refuses a request that could never fit BEFORE calling this: here it
     /// would only wait out `max_wait`.
-    pub async fn reserve(&self, tenant: &str, units: u64) -> Result<Reservation, WaitedOut> {
+    pub async fn reserve(&self, tenant: &str, units: u64) -> Result<Reservation, Denied> {
         let (tx, mut rx) = oneshot::channel();
         let slot = {
             let mut st = self.inner.lock();
@@ -293,32 +406,39 @@ impl FairBudget {
                 id,
             }
         };
-        redispatch(&self.inner);
         // Cancel-safe: if this future is dropped mid-wait, `slot` leaves the queue, and a grant
         // already sitting in the channel is dropped with `rx`, returning its units.
+        redispatch_settled(&self.inner).await;
         let wait = self.inner.max_wait;
         let deadline = Instant::now() + wait;
+        let every = match &self.inner.capacity {
+            Capacity::Fixed(_) => None,
+            Capacity::Sampled { every, .. } => Some(*every),
+        };
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let step = self.inner.resample_every.map_or(left, |t| t.min(left));
+            let step = every.map_or(left, |t| t.min(left));
             match tokio::time::timeout(step, &mut rx).await {
-                Ok(Ok(r)) => return Ok(r),
+                Ok(Ok(Grant::Admitted(r))) => return Ok(r),
+                Ok(Ok(Grant::NeverFits)) => return Err(Denied::NeverFits),
                 Ok(Err(_)) => unreachable!("the sender lives in the queue until it is sent"),
-                Err(_) if Instant::now() < deadline => redispatch(&self.inner),
+                Err(_) if Instant::now() < deadline => redispatch_settled(&self.inner).await,
                 Err(_) => break,
             }
         }
         if !slot.leave() {
-            // Granted between the deadline and leaving the queue: take it.
-            if let Ok(r) = rx.try_recv() {
-                return Ok(r);
+            // Answered between the deadline and leaving the queue: take the answer.
+            match rx.try_recv() {
+                Ok(Grant::Admitted(r)) => return Ok(r),
+                Ok(Grant::NeverFits) => return Err(Denied::NeverFits),
+                Err(_) => {}
             }
         }
         let own_held = self.inner.lock().held.get(tenant).copied().unwrap_or(0);
-        Err(WaitedOut {
+        Err(Denied::WaitedOut(WaitedOut {
             waited: wait,
             own_held,
-        })
+        }))
     }
 
     /// Waiters queued right now, all tenants.
@@ -335,136 +455,5 @@ impl FairBudget {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    /// A capacity the test moves by hand; `u64::MAX` stands for "unknown" (`None`).
-    fn movable(start: u64) -> (Arc<AtomicU64>, CapacityFn) {
-        let cap = Arc::new(AtomicU64::new(start));
-        let c = cap.clone();
-        let f: CapacityFn = Box::new(move || match c.load(Ordering::SeqCst) {
-            u64::MAX => None,
-            n => Some(n),
-        });
-        (cap, f)
-    }
-
-    async fn not_admitted(b: &FairBudget, tenant: &str, units: u64) -> bool {
-        tokio::time::timeout(Duration::from_millis(50), b.reserve(tenant, units))
-            .await
-            .is_err()
-    }
-
-    #[tokio::test]
-    async fn holdings_are_subtracted_from_each_fresh_sample() {
-        let (cap, f) = movable(100);
-        let b = FairBudget::new(Duration::from_secs(5), None, f);
-        let a = b.reserve("t1", 60).await.unwrap();
-        assert!(not_admitted(&b, "t2", 60).await, "100 - 60 held leaves 40");
-        let c = b.reserve("t2", 40).await.unwrap();
-        assert_eq!(b.held_total(), 100);
-        // The capacity shrinks under the holders (something else filled the disk): nothing new
-        // fits, and the arithmetic saturates rather than wrapping.
-        cap.store(50, Ordering::SeqCst);
-        assert!(not_admitted(&b, "t3", 1).await);
-        drop((a, c));
-        assert_eq!((b.held_total(), b.holders(), b.queued()), (0, 0, 0));
-        b.reserve("t3", 50)
-            .await
-            .expect("released units are reusable");
-    }
-
-    #[tokio::test]
-    async fn an_unknown_capacity_admits_nobody_until_a_sample_succeeds() {
-        let (cap, f) = movable(u64::MAX);
-        let b = Arc::new(FairBudget::new(
-            Duration::from_secs(5),
-            Some(Duration::from_millis(10)),
-            f,
-        ));
-        assert!(not_admitted(&b, "t1", 1).await, "fail closed");
-        let w = {
-            let b = b.clone();
-            tokio::spawn(async move { b.reserve("t1", 10).await })
-        };
-        while b.queued() < 1 {
-            tokio::task::yield_now().await;
-        }
-        cap.store(10, Ordering::SeqCst);
-        let r = tokio::time::timeout(Duration::from_secs(1), w)
-            .await
-            .expect("the periodic resample admits it once the capacity is known")
-            .unwrap()
-            .unwrap();
-        drop(r);
-    }
-
-    #[tokio::test]
-    async fn room_gained_on_its_own_is_noticed_while_waiting() {
-        let (cap, f) = movable(10);
-        let b = Arc::new(FairBudget::new(
-            Duration::from_secs(5),
-            Some(Duration::from_millis(10)),
-            f,
-        ));
-        let w = {
-            let b = b.clone();
-            tokio::spawn(async move { b.reserve("t1", 20).await })
-        };
-        while b.queued() < 1 {
-            tokio::task::yield_now().await;
-        }
-        cap.store(20, Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(1), w)
-            .await
-            .expect("admitted without any release")
-            .unwrap()
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn timing_out_reports_the_tenants_own_holdings_and_leaves_the_queue() {
-        let (_cap, f) = movable(10);
-        let b = FairBudget::new(
-            Duration::from_millis(30),
-            Some(Duration::from_millis(10)),
-            f,
-        );
-        let held = b.reserve("t1", 10).await.unwrap();
-        let e = b.reserve("t1", 5).await.unwrap_err();
-        assert_eq!(e.own_held, 10);
-        let e = b.reserve("t2", 5).await.unwrap_err();
-        assert_eq!(e.own_held, 0);
-        assert_eq!(b.queued(), 0);
-        drop(held);
-        b.reserve("t2", 10)
-            .await
-            .expect("budget intact after timeouts");
-    }
-
-    #[tokio::test]
-    async fn a_pinned_head_holds_its_room_against_a_smaller_later_request() {
-        let (_cap, f) = movable(100);
-        let b = Arc::new(FairBudget::new(Duration::from_secs(5), None, f));
-        let held = b.reserve("busy", 60).await.unwrap();
-        let big = {
-            let b = b.clone();
-            tokio::spawn(async move { b.reserve("big", 80).await })
-        };
-        while b.queued() < 1 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            not_admitted(&b, "small", 10).await,
-            "40 free, but pinned for `big`"
-        );
-        drop(held);
-        let r = tokio::time::timeout(Duration::from_secs(1), big)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        drop(r);
-    }
-}
+#[path = "fair_admission_tests.rs"]
+mod tests;

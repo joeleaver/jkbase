@@ -8,7 +8,7 @@ use super::manifest::{stage_db_file, validate_manifest};
 use super::now;
 use super::progress::{seed_targets, update_target};
 use super::targets::{TargetSpec, enumerate_targets, target_tag};
-use super::vm_build::build_one_target_inner;
+use super::vm_build::{BuiltTarget, build_one_target_inner};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::ProjectConfig;
 use jkbase_common::source_globs::DeployIgnore;
@@ -91,6 +91,9 @@ async fn run_inner(
     let _ = std::fs::remove_dir_all(&staged);
     std::fs::create_dir_all(&staged)?;
 
+    // The build disk each built target's artifacts take in `staged`: held until the staged
+    // deployment is handed back (or deleted, on failure), so it is never unreserved on disk.
+    let mut kept: Vec<crate::build_disk_budget::DiskReservation> = Vec::new();
     let assemble_and_build = async {
         // 4. Non-build artifacts: static site content FIRST, then the host-authored
         //    `_`-prefixed sidecars — so a host artifact is always written LAST and a tenant
@@ -178,7 +181,10 @@ async fn run_inner(
         let mut failures: Vec<String> = Vec::new();
         while let Some(joined) = set.join_next().await {
             match joined {
-                Ok((name, Ok(()))) => info!(project_id, build_id, target = %name, "target built"),
+                Ok((name, Ok(held))) => {
+                    kept.extend(held);
+                    info!(project_id, build_id, target = %name, "target built")
+                }
                 Ok((name, Err(e))) => failures.push(format!("{name}: {e:#}")),
                 Err(join_err) => failures.push(format!("build task panicked: {join_err}")),
             }
@@ -196,13 +202,16 @@ async fn run_inner(
         Ok(())
     };
 
-    match assemble_and_build.await {
+    let result = match assemble_and_build.await {
         Ok(()) => Ok(staged),
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&staged);
+            let staged = staged.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&staged)).await;
             Err(e)
         }
-    }
+    };
+    drop(kept);
+    result
 }
 
 #[allow(clippy::too_many_arguments)] // shared build context threaded into one VM
@@ -219,7 +228,7 @@ async fn build_one_target(
     rebuild: bool,
     digests: &Arc<crate::build_cache::DigestMemo>,
     lock: &DeployLockWitness,
-) -> Result<()> {
+) -> Result<Option<crate::build_disk_budget::DiskReservation>> {
     update_target(
         deps,
         record_lock,
@@ -239,7 +248,7 @@ async fn build_one_target(
     .await;
 
     match &outcome {
-        Ok((log, provenance)) => {
+        Ok(BuiltTarget { log, provenance, .. }) => {
             update_target(
                 deps,
                 record_lock,
@@ -277,5 +286,5 @@ async fn build_one_target(
             .await;
         }
     }
-    outcome.map(|_| ())
+    outcome.map(|b| b.kept)
 }

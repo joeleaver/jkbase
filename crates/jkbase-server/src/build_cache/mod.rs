@@ -126,8 +126,10 @@ impl Exclusions {
     }
 }
 
-/// Materialize a target's build input at `dest`: `context` minus `ex`, hard-linked (falling
-/// back to a copy) so it costs no data. Symlinks are recreated verbatim, never followed; an
+/// Materialize a target's build input at `dest`: `context` minus `ex`, hard-linked so it costs
+/// no data. A file that can't be linked (its link count is full, say — a tarball can hard-link
+/// one file thousands of times) fails the build rather than being copied: a copy is a host
+/// write no build-disk reservation covers, and the tenant would choose its size. Symlinks are recreated verbatim, never followed; an
 /// excluded directory drops its whole subtree. Returns how many entries were excluded.
 pub(crate) fn materialize_input(context: &Path, ex: &Exclusions, dest: &Path) -> Result<usize> {
     let _ = std::fs::remove_dir_all(dest);
@@ -154,8 +156,9 @@ pub(crate) fn materialize_input(context: &Path, ex: &Exclusions, dest: &Path) ->
                 std::fs::create_dir(&to)?;
                 std::fs::set_permissions(&to, std::fs::Permissions::from_mode(md.mode() & 0o7777))?;
                 walk(&from, &to, &child_rel, ex, dropped)?;
-            } else if ft.is_file() && std::fs::hard_link(&from, &to).is_err() {
-                std::fs::copy(&from, &to)?;
+            } else if ft.is_file() {
+                std::fs::hard_link(&from, &to)
+                    .with_context(|| format!("link build input {child_rel}"))?;
             }
             // Anything else (fifo, device) is neither mounted nor hashed.
         }
@@ -380,6 +383,28 @@ port = 8080
             assert!(ok(&[bad], "crates/app").is_err(), "{bad:?}");
         }
         assert!(ok(&["crates/other", "crates/app/tests"], "crates/app").is_ok());
+    }
+
+    /// A file that can't be hard-linked fails the build instead of being copied: the copy would
+    /// be a tenant-sized host write no build-disk reservation covers. Linking across
+    /// filesystems (source on /dev/shm, input under the temp dir) stands in for a full link
+    /// count, which takes 65,000 links to reach on ext4.
+    #[test]
+    fn a_file_that_cannot_be_linked_fails_rather_than_being_copied() {
+        let shm = Path::new("/dev/shm");
+        let out = tmp("unlinkable");
+        if !shm.is_dir() || std::fs::metadata(shm).unwrap().dev() == std::fs::metadata(&out).unwrap().dev() {
+            eprintln!("skipped: needs /dev/shm on another filesystem than the temp dir");
+            return;
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let src = shm.join(format!("jkb-bc-unlinkable-{nanos}"));
+        write(&src.join("big.bin"), "tenant-sized");
+        let dest = out.join("input");
+        let err = materialize_input(&src, &Exclusions::new(&[]).unwrap(), &dest).unwrap_err();
+        let _ = std::fs::remove_dir_all(&src);
+        assert!(format!("{err:#}").contains("link build input big.bin"), "{err:#}");
+        assert!(!dest.join("big.bin").exists(), "the file was copied");
     }
 
     #[test]

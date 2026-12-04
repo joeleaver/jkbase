@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use crate::fair_admission::FairBudget;
+use crate::fair_admission::{Capacity, Denied, FairBudget};
 
 /// One build VM's hold on the memory budget; dropping it returns the memory and admits whoever
 /// is next.
@@ -31,7 +31,7 @@ impl BuildMemBudget {
         Self {
             total_mib,
             // Memory is only ever freed by a release, so there is nothing to resample.
-            budget: FairBudget::new(max_wait, None, Box::new(move || Some(total))),
+            budget: FairBudget::new(max_wait, Capacity::Fixed(total)),
         }
     }
 
@@ -58,7 +58,12 @@ impl BuildMemBudget {
         }
         match self.budget.reserve(tenant, u64::from(mib)).await {
             Ok(r) => Ok(r),
-            Err(out) => {
+            // A fixed capacity refuses nothing at dispatch; kept total for the type.
+            Err(Denied::NeverFits) => bail!(
+                "build VM needs {mib} MiB, more than the host's whole build-memory budget \
+                 ({total} MiB); the platform operator must lower this project's build memory"
+            ),
+            Err(Denied::WaitedOut(out)) => {
                 let secs = out.waited.as_secs();
                 let own = out.own_held;
                 if own > 0 {

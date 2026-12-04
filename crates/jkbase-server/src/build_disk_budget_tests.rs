@@ -53,22 +53,6 @@ fn capacity_is_free_minus_reserve_and_saturates() {
 }
 
 #[test]
-fn vm_need_sums_every_drive_and_refuses_overflow() {
-    // A Dockerfile build today: 16 GiB scratch + 6 GiB output + 4 GiB cache + 4 GiB capture.
-    assert_eq!(
-        vm_disk_need(16 * GIB, 6 * GIB, 4 * GIB, 4 * GIB),
-        Some(30 * GIB)
-    );
-    assert_eq!(
-        vm_disk_need(4 * GIB, GIB, 0, 0),
-        Some(5 * GIB),
-        "no cache drive"
-    );
-    assert_eq!(vm_disk_need(u64::MAX, 1, 0, 0), None);
-    assert_eq!(vm_disk_need(1, 1, 1, u64::MAX - 2), None);
-}
-
-#[test]
 fn never_fits_counts_what_running_builds_would_return() {
     assert!(!never_fits(10, 10, 0));
     assert!(never_fits(11, 10, 0));
@@ -146,6 +130,49 @@ async fn a_vm_that_can_never_fit_is_refused_at_once_without_host_detail() {
         "host free leaked: {err}"
     );
     assert_eq!(b.budget.queued(), 0);
+}
+
+#[tokio::test]
+async fn a_pinned_head_the_disk_filled_under_is_refused_and_the_rest_proceed() {
+    // 100 GiB free, no reserve. `busy` holds 10; a 54 GiB head pins behind it (90 free).
+    let probe = Movable::new(100 * GIB, 0);
+    let b = budget(probe.clone(), Duration::from_secs(3600));
+    let busy = b.reserve("busy", 10 * GIB).await.unwrap();
+    let filler = b.reserve("filler", 40 * GIB).await.unwrap();
+    let head = {
+        let b = b.clone();
+        tokio::spawn(async move { b.reserve("head", 54 * GIB).await })
+    };
+    while b.budget.queued() < 1 {
+        tokio::task::yield_now().await;
+    }
+    assert!(not_admitted(&b, "other", GIB).await, "pinned for the head");
+    // Something else fills the disk: 30 GiB free. 54 > 30 + the 50 held is false: the head
+    // might still fit once the holders exit, so it keeps waiting.
+    probe.set(Ok(sample(30 * GIB, 0)));
+    assert!(not_admitted(&b, "other", GIB).await, "it might still fit");
+    // `busy` exits: the release re-samples. 54 > 2 + the 40 still held: it can never fit.
+    probe.set(Ok(sample(2 * GIB, 0)));
+    drop(busy);
+    let err = tokio::time::timeout(Duration::from_secs(1), head)
+        .await
+        .expect("refused at the next sample, not after max_wait")
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("needs 54.0 GiB of build disk"), "{err}");
+    assert!(
+        !err.contains("2.0 GiB") && !err.contains("40.0"),
+        "host detail leaked: {err}"
+    );
+    // Unpinned: a build that fits proceeds at once instead of waiting out max_wait.
+    probe.set(Ok(sample(60 * GIB, 0)));
+    let other = tokio::time::timeout(Duration::from_secs(1), b.reserve("other", GIB))
+        .await
+        .expect("nobody is pinned any more")
+        .unwrap();
+    assert_eq!(b.budget.queued(), 0);
+    drop((other, filler));
 }
 
 #[tokio::test]

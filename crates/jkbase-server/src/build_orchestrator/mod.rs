@@ -28,6 +28,8 @@
 //! - [`run`] — the `build_callback` body: unpack, validate, assemble, fan out, collect.
 //! - [`vm_build`] — one target in its own jailed build VM, metered, and its artifact collected.
 //! - [`admission`] — sizing a build VM and reserving its disk and memory from the host budgets.
+//! - [`host_writes`] — bounding what a target writes to the host by that disk reservation, and
+//!   deleting its throwaway files before the reservation is released.
 //! - [`dockerfile`] — what is specific to `builder = "dockerfile"`: drive sizing, the
 //!   toolchain requirement, the warm-cache opt-out, the boot hint, and the per-lease
 //!   public-any egress grant.
@@ -51,6 +53,7 @@ mod assemble;
 mod collect;
 mod dockerfile;
 mod host_setup;
+mod host_writes;
 mod manifest;
 mod lease;
 mod net;

@@ -469,6 +469,7 @@ pub(crate) fn try_read_layer_paths(metadata_image: &Path) -> Result<Vec<PathBuf>
         metadata_image,
         &format!("/{LAYER_PATHS_FILE}"),
         &dest,
+        LAYER_PATHS_MAX,
     )
     .with_context(|| {
         format!(
@@ -485,6 +486,10 @@ pub(crate) fn try_read_layer_paths(metadata_image: &Path) -> Result<Vec<PathBuf>
         .with_context(|| format!("parse {LAYER_PATHS_FILE} from {}", metadata_image.display()))?;
     Ok(v.into_iter().map(PathBuf::from).collect())
 }
+
+/// The most the host-written layer-path list may hold; more is a corrupt image (an error, so
+/// the GC fails safe).
+const LAYER_PATHS_MAX: u64 = 16 << 20;
 
 /// Monotonic suffix so concurrent / orphaned builds use distinct temp paths.
 static BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

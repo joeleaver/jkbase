@@ -69,6 +69,7 @@ pub(super) async fn compute_build_key(
 /// Recreate a target's staged output from a verified build-cache entry, exactly as its build's
 /// collection did — under the CURRENT jkbase.toml (a server's port/health/volumes/command, a
 /// site's placement). The entry's files were sha256-verified by `TargetCache::lookup`.
+#[allow(clippy::too_many_arguments)] // one target's staging context
 pub(super) fn reuse_artifact(
     entry: &crate::build_cache::CacheEntry,
     entry_dir: &Path,
@@ -77,6 +78,8 @@ pub(super) fn reuse_artifact(
     tag: &str,
     config: &ProjectConfig,
     spec: &TargetSpec,
+    // What a built site may unpack to: its build's collection allowance (the output drive).
+    collect_limit: u64,
 ) -> Result<()> {
     use crate::build_cache::CachedArtifact;
     let link = |src: &Path, dst: &Path| -> Result<()> {
@@ -106,7 +109,9 @@ pub(super) fn reuse_artifact(
             write_server_manifest(staged, config, spec, app_file, app_digest, &built, resolved_language.as_deref())
         }
         (CachedArtifact::Static, TargetKind::Static) => {
-            install_static_tarball(&entry_dir.join("static.tar.gz"), staged, workspace, tag, config, spec)
+            let tarball = entry_dir.join("static.tar.gz");
+            let mut limit = super::host_writes::WriteLimit::new(collect_limit);
+            install_static_tarball(&tarball, staged, workspace, tag, config, spec, &mut limit)
         }
         (CachedArtifact::Function, TargetKind::Function) => {
             let dest = staged.join("_functions").join(format!("{}.wasm", spec.name));
@@ -137,16 +142,11 @@ pub(super) struct BuildProvenance {
 /// key/hit + per-phase timings), degrading to defaults when it is absent or
 /// unparseable. A build without it is valid — the in-VM cache keying may not be
 /// populated yet — so this never fails the build over provenance.
-pub(super) fn read_cache_meta(output_img: &Path, workspace: &Path, tag: &str) -> jkbuild_types::CacheMeta {
-    let tmp = workspace.join(format!("{tag}.cache.json"));
-    let present =
-        build_output::dump_file(output_img, jkbuild_types::out::CACHE, &tmp).unwrap_or(false);
-    if !present {
-        return jkbuild_types::CacheMeta::default();
-    }
-    let parsed = std::fs::read(&tmp)
+/// Read in memory, capped, never dumped to the host disk.
+pub(super) fn read_cache_meta(output_img: &Path) -> jkbuild_types::CacheMeta {
+    build_output::read_whole(output_img, jkbuild_types::out::CACHE, super::collect::SMALL_JSON_MAX)
         .ok()
-        .and_then(|b| serde_json::from_slice::<jkbuild_types::CacheMeta>(&b).ok());
-    let _ = std::fs::remove_file(&tmp);
-    parsed.unwrap_or_default()
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<jkbuild_types::CacheMeta>(&b).ok())
+        .unwrap_or_default()
 }

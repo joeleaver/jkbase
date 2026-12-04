@@ -1,6 +1,7 @@
 //! The non-build artifacts of a deployment: the host-authored `_`-prefixed config sidecars
 //! and committed static site content, plus the guarded copies and the source untar.
 
+use super::host_writes::{BLOCK, WriteLimit, file_cost};
 use super::manifest::resolve_in_source;
 use anyhow::{Context, Result};
 use jkbase_common::config::{ProjectConfig, resolve_egress};
@@ -150,6 +151,71 @@ fn copy_filtered_inner(src: &Path, dst: &Path, guard_top_underscore: bool) -> Re
             }
             std::fs::copy(entry.path(), dst.join(&name))?;
         }
+    }
+    Ok(())
+}
+
+/// Move the files of `src` into `dst` with [`copy_filtered`]'s filter (and, with `guard`,
+/// [`copy_filtered_guarded`]'s top-level `_` guard): each file is renamed, so the tree is
+/// never on disk twice. `src` must be on `dst`'s filesystem (a build's workspace and its
+/// staged deployment both live under the data dir); what is filtered out stays in `src` for
+/// the caller to delete.
+pub(super) fn move_filtered(src: &Path, dst: &Path, guard: bool) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if guard && name_str.starts_with('_') {
+            warn!(entry = %name_str, "refusing to move a tenant `_`-prefixed top-level entry into the deployment root");
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            if !EXCLUDED_DIRS.contains(&name_str.as_ref()) {
+                move_filtered(&entry.path(), &dst.join(&name), false)?;
+            }
+        } else if ft.is_file() && !EXCLUDED_FILES.contains(&name_str.as_ref()) {
+            let to = dst.join(&name);
+            std::fs::rename(entry.path(), &to).with_context(|| {
+                format!("move {} into {}", entry.path().display(), to.display())
+            })?;
+        }
+        // Symlinks and anything else are skipped, as in `copy_filtered`.
+    }
+    Ok(())
+}
+
+/// Unpack a TENANT-BUILT `.tar.gz` (a build's output, never the upload) into `dest`, charging
+/// each entry's host cost to `limit` BEFORE it is written: a file its data in whole blocks, any
+/// other entry one block. A gzip expands without bound, so the archive's own size bounds
+/// nothing; this does. Directories are created last, deepest first, as `tar::Archive::unpack`
+/// does, so a read-only directory can't block its own contents.
+pub(super) fn unpack_tar_gz_limited(
+    reader: impl std::io::Read,
+    dest: &Path,
+    limit: &mut WriteLimit,
+) -> Result<()> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(reader));
+    let mut dirs = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let ty = entry.header().entry_type();
+        let cost = if ty.is_file() || ty.is_contiguous() || ty.is_gnu_sparse() {
+            file_cost(entry.size())
+        } else {
+            BLOCK
+        };
+        limit.charge(cost, "the built site's unpacked files")?;
+        if ty.is_dir() {
+            dirs.push(entry);
+        } else {
+            entry.unpack_in(dest)?;
+        }
+    }
+    dirs.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut dir in dirs {
+        dir.unpack_in(dest)?;
     }
     Ok(())
 }

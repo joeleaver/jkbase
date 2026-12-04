@@ -5,9 +5,10 @@
 //! without this one tenant with several projects could fill the data-dir filesystem and ENOSPC
 //! every tenant's data disks.
 //!
-//! Every build VM, of every tenant, reserves before it boots the logical size of its scratch,
-//! output and cache drives plus one capture allowance (`vm_disk_need`), admitted by the same
-//! fair per-tenant policy as memory (`fair_admission`), and releases it when the target is done.
+//! Every build VM, of every tenant, reserves before it boots everything it may make the host
+//! write (`build_orchestrator::admission::disk_need`: its drives at logical size, its source
+//! image, a capture allowance and a collection allowance), admitted by the same fair
+//! per-tenant policy as memory (`fair_admission`), and releases it once those files are gone.
 //! - **Capacity** = the filesystem's free space (statvfs, re-sampled at every admission) minus
 //!   the **reserve**; the room is that minus every outstanding reservation. Subtracting the
 //!   reservations double-counts the blocks running builds already wrote (their drives are
@@ -20,7 +21,12 @@
 //!   waiter until a sample succeeds.
 //! - A VM bigger than the capacity even with every reservation returned is refused at once;
 //!   otherwise it waits (bounded like memory), re-sampling while it waits, since disk also
-//!   frees on its own (a deleted project, a pruned deployment).
+//!   frees on its own (a deleted project, a pruned deployment). Disk also FILLS on its own,
+//!   so a waiter is refused the same way at any later sample that says it can no longer fit,
+//!   pinned head included: a head pinned for room that will never come would otherwise hold
+//!   every other build until `max_wait` and fail it.
+//! - Sampling (statvfs + a scan of the data disks) runs on the blocking pool, never on a
+//!   runtime thread, and a reservation's release never samples in its `Drop`.
 //!
 //! Tenant-facing errors are neutral: they name this VM's own need, never the host's free space.
 
@@ -31,7 +37,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use tracing::{error, warn};
 
-use crate::fair_admission::FairBudget;
+use crate::fair_admission::{Capacity, Denied, FairBudget};
 
 /// One build VM's hold on the disk budget; dropping it returns the bytes and admits whoever is
 /// next. RAII, so a cancelled or panicking target releases it too.
@@ -103,21 +109,6 @@ fn blocks_to_bytes(blocks: u64, block_size: u64) -> std::io::Result<u64> {
     })
 }
 
-/// What one build VM reserves: its scratch, output and cache drives at logical size, plus the
-/// capture allowance (the cache's logical size again when the cache is captured at the seal).
-/// `None` on overflow, which the caller refuses.
-pub fn vm_disk_need(
-    scratch_bytes: u64,
-    output_bytes: u64,
-    cache_bytes: u64,
-    capture_allowance: u64,
-) -> Option<u64> {
-    scratch_bytes
-        .checked_add(output_bytes)?
-        .checked_add(cache_bytes)?
-        .checked_add(capture_allowance)
-}
-
 /// A VM that wouldn't fit even with every outstanding reservation returned can't be helped by
 /// waiting. (`held` overstates what returns: running builds' persisted caches stay. So this
 /// only refuses what certainly never fits; the rest waits, bounded.)
@@ -132,6 +123,17 @@ pub fn gib(bytes: u64) -> String {
 
 /// The tenant message when the host can't read its own disk.
 const UNREADABLE: &str = "the build host could not check its free disk space; retry the deploy";
+
+/// The tenant message for a VM that can never fit, at queueing or at a later sample. Neutral:
+/// it names this VM's own need, never the host's free space.
+fn never_fits_error(bytes: u64) -> anyhow::Error {
+    anyhow::anyhow!(
+        "this build VM needs {} of build disk (its drives, source image and collected \
+         artifacts), more than this host can make room for; the platform operator must free \
+         disk space on the build host",
+        gib(bytes)
+    )
+}
 
 /// Host-wide build-disk budget (bytes). Cheap to share behind an `Arc`.
 pub struct BuildDiskBudget {
@@ -158,7 +160,14 @@ impl BuildDiskBudget {
             }
         });
         Self {
-            budget: FairBudget::new(max_wait, Some(RESAMPLE_EVERY), capacity),
+            budget: FairBudget::new(
+                max_wait,
+                Capacity::Sampled {
+                    sample: capacity,
+                    every: RESAMPLE_EVERY,
+                    never_fits,
+                },
+            ),
             probe,
         }
     }
@@ -175,21 +184,42 @@ impl BuildDiskBudget {
         )
     }
 
-    /// Read the filesystem once (for the boot log and the capture check).
+    /// Read the filesystem once, blocking this thread (the boot log).
     pub fn sample(&self) -> std::io::Result<DiskSample> {
         self.probe.sample()
     }
 
+    /// Build VMs waiting for disk right now.
+    #[cfg(test)]
+    pub fn queued(&self) -> usize {
+        self.budget.queued()
+    }
+
+    /// Bytes held by every reservation right now.
+    #[cfg(test)]
+    pub fn held(&self) -> u64 {
+        self.budget.held_total()
+    }
+
     /// Room a seal-time capture may write right now: free space minus the reserve (NOT minus
-    /// the reservations: the capturing VM's own allowance is one of them).
+    /// the reservations: the capturing VM's own allowance is one of them). Blocks: the capture
+    /// check calls it on the blocking pool.
     pub fn capture_headroom(&self) -> std::io::Result<u64> {
         self.probe.sample().map(|s| s.capacity())
+    }
+
+    /// [`Self::sample`] on the blocking pool.
+    async fn sample_off_runtime(&self) -> std::io::Result<DiskSample> {
+        let probe = self.probe.clone();
+        tokio::task::spawn_blocking(move || probe.sample())
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
     }
 
     /// Reserve `bytes` of build disk for one build VM of `tenant`, waiting (up to `max_wait`)
     /// for its fair turn. Refused at once if the host can't be read or the VM can never fit.
     pub async fn reserve(&self, tenant: &str, bytes: u64) -> Result<DiskReservation> {
-        let sample = match self.probe.sample() {
+        let sample = match self.sample_off_runtime().await {
             Ok(s) => s,
             Err(e) => {
                 error!(tenant, error = %e, "build-disk budget: could not sample the data-dir filesystem; refusing the build");
@@ -206,16 +236,20 @@ impl BuildDiskBudget {
                 held,
                 "build-disk budget: a build VM can never fit this host's free disk; refusing it"
             );
-            bail!(
-                "this build VM needs {} of build disk (its scratch, output and cache drives), \
-                 more than this host can make room for; the platform operator must free disk \
-                 space on the build host",
-                gib(bytes)
-            );
+            return Err(never_fits_error(bytes));
         }
         match self.budget.reserve(tenant, bytes).await {
             Ok(r) => Ok(r),
-            Err(out) => {
+            Err(Denied::NeverFits) => {
+                warn!(
+                    tenant,
+                    need = bytes,
+                    "build-disk budget: the host's free disk shrank below what a waiting build \
+                     VM can ever get; refusing it"
+                );
+                Err(never_fits_error(bytes))
+            }
+            Err(Denied::WaitedOut(out)) => {
                 let secs = out.waited.as_secs();
                 if out.own_held > 0 {
                     bail!(

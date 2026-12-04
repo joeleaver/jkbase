@@ -5,27 +5,49 @@
 //! (language, Rust, Dockerfile, function, static) passes through here.
 //!
 //! Called AFTER the per-language cache lock (a target queued on that lock holds nothing, and
-//! the attached cache's real size is known) and BEFORE the network lease (a target queued here
-//! holds no TAP). Disk is reserved first: its can-never-fit refusal is immediate, so a doomed
-//! build never sits in the memory queue first.
+//! the attached cache's real size is known) and BEFORE the source image is written and the
+//! network lease taken (a target queued here has written nothing guest-sized and holds no
+//! TAP). Disk is reserved first: its can-never-fit refusal is immediate, so a doomed build
+//! never sits in the memory queue first.
+//!
+//! The disk reservation covers every host write the VM's target can make: its drives, its
+//! source image, the capture allowance, and a collection allowance (artifacts copied out of
+//! the output image, bounded by `host_writes::WriteLimit`). It is held until those files are
+//! deleted (`host_writes::TargetScratch`); the part the staged artifacts keep is held by the
+//! job until it hands the deployment back.
 
 use super::BuildDeps;
-use crate::build_disk_budget::{DiskReservation, vm_disk_need};
+use crate::build_disk_budget::{BuildDiskBudget, DiskReservation};
 use crate::build_mem_budget::MemReservation;
 use crate::build_sizing::ProjectBuildVm;
 use anyhow::{Context, Result};
 use jkbase_orch::build_vm::CaptureRoom;
 use std::path::Path;
+use std::sync::Arc;
 use tracing::warn;
 
-/// The RW drives a build VM will be given.
+/// The drives a build VM will be given.
 pub(super) struct Drives<'a> {
     pub scratch_bytes: u64,
     pub output_bytes: u64,
+    /// The RO source image's logical size: written by the host from the build input just
+    /// after admission, kept until the target is done.
+    pub source_bytes: u64,
     /// The attached warm-cache image, if any: guest-fillable to its logical size.
     pub cache: Option<&'a Path>,
     /// The cache persists by a seal-time copy, which needs its own allowance.
     pub seal_captured: bool,
+}
+
+/// What one build VM reserves, and the allowances inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DiskNeed {
+    pub total: u64,
+    /// For the seal-time cache capture (the cache's logical size, when captured).
+    pub capture_allowance: u64,
+    /// For collection: every host write out of the output image together (the output drive's
+    /// logical size, all an artifact can be).
+    pub collect_allowance: u64,
 }
 
 /// What an admitted build VM holds. Both reservations release on drop (RAII: an error, a
@@ -34,30 +56,56 @@ pub(super) struct Admitted {
     pub vm: ProjectBuildVm,
     /// Free once the VM exits.
     pub mem: MemReservation,
-    /// Held until the target is done: after the VM exits its output image is still read
-    /// (and copied out of) during collection.
+    /// Held by the target's `TargetScratch` until its files are deleted.
     pub disk: DiskReservation,
+    pub need: DiskNeed,
     /// The capture's bound, for a cache captured at the seal.
     pub capture_room: Option<CaptureRoom>,
 }
 
-/// The disk one build VM reserves, and its capture allowance: every RW drive at logical size,
-/// plus the cache's logical size again when it is captured at the seal (the copy writes up to
-/// its allocated size). Overflow refuses the build.
-pub(super) fn disk_need(drives: &Drives<'_>, cache_bytes: u64) -> Result<(u64, u64)> {
-    let allowance = if drives.seal_captured && drives.cache.is_some() {
+/// The disk one build VM reserves (module docs): every drive at logical size (scratch, output,
+/// source, cache), the cache's logical size again when it is captured at the seal (the copy
+/// writes up to its allocated size), and the output drive's size again for collection.
+/// Overflow refuses the build.
+pub(super) fn disk_need(drives: &Drives<'_>, cache_bytes: u64) -> Result<DiskNeed> {
+    let capture_allowance = if drives.seal_captured && drives.cache.is_some() {
         cache_bytes
     } else {
         0
     };
-    let need = vm_disk_need(
+    let collect_allowance = drives.output_bytes;
+    let total = [
         drives.scratch_bytes,
         drives.output_bytes,
+        drives.source_bytes,
         cache_bytes,
-        allowance,
-    )
+        capture_allowance,
+        collect_allowance,
+    ]
+    .into_iter()
+    .try_fold(0u64, u64::checked_add)
     .context("this build VM's drives are too large to account for")?;
-    Ok((need, allowance))
+    Ok(DiskNeed {
+        total,
+        capture_allowance,
+        collect_allowance,
+    })
+}
+
+/// The seal-time capture's bound: its reserved allowance, and the host's headroom read from
+/// the disk budget at the seal. `None` when the cache isn't captured.
+pub(super) fn capture_room(
+    budget: &Arc<BuildDiskBudget>,
+    drives: &Drives<'_>,
+    need: &DiskNeed,
+) -> Option<CaptureRoom> {
+    (drives.seal_captured && drives.cache.is_some()).then(|| {
+        let budget = budget.clone();
+        CaptureRoom {
+            allowance_bytes: need.capture_allowance,
+            headroom: Arc::new(move || budget.capture_headroom().map_err(anyhow::Error::from)),
+        }
+    })
 }
 
 /// Size the build VM of `target` and reserve its disk and memory (see the module docs).
@@ -107,10 +155,10 @@ pub(super) async fn admit(
             .len(),
         None => 0,
     };
-    let (need, allowance) = disk_need(drives, cache_bytes)?;
+    let need = disk_need(drives, cache_bytes)?;
     let disk = deps
         .disk_budget
-        .reserve(&tenant_key, need)
+        .reserve(&tenant_key, need.total)
         .await
         .with_context(|| format!("reserve build disk for '{target}'"))?;
     let mem = deps
@@ -119,17 +167,11 @@ pub(super) async fn admit(
         .await
         .with_context(|| format!("reserve build memory for '{target}'"))?;
 
-    let capture_room = (drives.seal_captured && drives.cache.is_some()).then(|| {
-        let budget = deps.disk_budget.clone();
-        CaptureRoom {
-            allowance_bytes: allowance,
-            headroom: Box::new(move || budget.capture_headroom().map_err(anyhow::Error::from)),
-        }
-    });
     Ok(Admitted {
         vm,
         mem,
         disk,
-        capture_room,
+        need,
+        capture_room: capture_room(&deps.disk_budget, drives, &need),
     })
 }

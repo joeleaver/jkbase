@@ -57,7 +57,9 @@ impl BuildVm {
             } else if let Some(why) = capture_room_refusal(
                 config.cache_capture_room.as_ref(),
                 &layout.drives_dir.join("cache.img"),
-            ) {
+            )
+            .await
+            {
                 warn!(id, reason = %why, "skipping the build cache capture at the seal; it will not persist");
             } else {
                 let (from, to) = (layout.drives_dir.join("cache.img"), capture_path(cache));
@@ -199,12 +201,22 @@ pub(super) fn cache_disposition(persist_from_seal: bool, capture: &SealCapture) 
 /// Why the capture of the live image at `image` must be skipped under `room`, if it must. The
 /// copy writes at most the image's allocated blocks (`cp --sparse=always` keeps holes), which
 /// a guest controls up to the image's logical size.
-fn capture_room_refusal(room: Option<&CaptureRoom>, image: &Path) -> Option<String> {
+/// Both reads touch the filesystem, so they run on the blocking pool, never on a runtime
+/// thread.
+async fn capture_room_refusal(room: Option<&CaptureRoom>, image: &Path) -> Option<String> {
     let room = room?;
-    let allocated = std::fs::symlink_metadata(image)
-        .map(|m| std::os::unix::fs::MetadataExt::blocks(&m).saturating_mul(512))
-        .map_err(anyhow::Error::from);
-    capture_skip_reason(allocated, room.allowance_bytes, (room.headroom)())
+    let (allowance, headroom, image) = (room.allowance_bytes, room.headroom.clone(), image.to_path_buf());
+    let decided = tokio::task::spawn_blocking(move || {
+        let allocated = std::fs::symlink_metadata(&image)
+            .map(|m| std::os::unix::fs::MetadataExt::blocks(&m).saturating_mul(512))
+            .map_err(anyhow::Error::from);
+        capture_skip_reason(allocated, allowance, headroom())
+    })
+    .await;
+    match decided {
+        Ok(why) => why,
+        Err(e) => Some(format!("could not check the capture's room: {e}")),
+    }
 }
 
 /// The capture-room rule, as a pure function so it is testable: copy only when the image's
@@ -385,8 +397,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn capture_room_reads_the_live_images_allocated_blocks() {
+    #[tokio::test]
+    async fn capture_room_reads_the_live_images_allocated_blocks() {
         let dir = std::env::temp_dir().join(format!("jkb-cache-room-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -398,18 +410,28 @@ mod tests {
             .unwrap();
         let room = |allowance, headroom: u64| CaptureRoom {
             allowance_bytes: allowance,
-            headroom: Box::new(move || Ok(headroom)),
+            headroom: std::sync::Arc::new(move || Ok(headroom)),
         };
-        assert_eq!(capture_room_refusal(None, &image), None, "unbounded");
+        assert_eq!(capture_room_refusal(None, &image).await, None, "unbounded");
         assert_eq!(
-            capture_room_refusal(Some(&room(1 << 20, 1 << 20)), &image),
+            capture_room_refusal(Some(&room(1 << 20, 1 << 20)), &image).await,
             None
         );
         std::fs::write(&image, vec![1u8; 2 << 20]).unwrap();
-        assert!(capture_room_refusal(Some(&room(1 << 20, u64::MAX)), &image).is_some());
-        assert!(capture_room_refusal(Some(&room(4 << 20, 1 << 20)), &image).is_some());
         assert!(
-            capture_room_refusal(Some(&room(4 << 20, 4 << 20)), &dir.join("missing")).is_some()
+            capture_room_refusal(Some(&room(1 << 20, u64::MAX)), &image)
+                .await
+                .is_some()
+        );
+        assert!(
+            capture_room_refusal(Some(&room(4 << 20, 1 << 20)), &image)
+                .await
+                .is_some()
+        );
+        assert!(
+            capture_room_refusal(Some(&room(4 << 20, 4 << 20)), &dir.join("missing"))
+                .await
+                .is_some()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

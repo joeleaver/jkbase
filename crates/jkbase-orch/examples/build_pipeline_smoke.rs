@@ -116,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let wasm_out = workspace.join("function.wasm");
-    let present = build_output::dump_file(&output_img, "/function.wasm", &wasm_out)?;
+    let present = build_output::dump_file(&output_img, "/function.wasm", &wasm_out, u64::MAX)?;
     if !present {
         anyhow::bail!("no /function.wasm artifact on the output drive");
     }
