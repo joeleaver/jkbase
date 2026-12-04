@@ -404,9 +404,11 @@ v1; D7.
        collects (or replays from the build cache: the two share that cap).
      - `per_vm`, the most over the job's targets of scratch + output + source image + cache +
        one cache-capture allowance + the console log (`console_log_max_bytes`, guest-filled).
-       A Dockerfile build: 16 + 6 GiB of drives plus its source (it has no warm cache). The
-       source image is bounded from the survey's content bound; a cache image longer than the
-       configured cache size is dropped at attach, so the cache's real size is within it.
+       The cache is the one the target attaches: a Dockerfile build's 16 GiB layer cache
+       (always captured at the seal, so counted twice), so 16 + 6 GiB of drives plus 2 × 16 GiB
+       plus its source; any other build's configured warm-cache size. The source image is
+       bounded from the survey's content bound; a cache image longer than its request's size
+       is dropped at attach, so the cache's real size is within it.
      **Scale-down:** when its turn comes, the job is granted the most VM steps that fit now (at
      least one, else it waits) and runs at most that many VMs at once. Its VMs draw on slots of
      that grant (`host_writes::VmPool`), never on the host-wide budget: a VM whose actual need

@@ -335,3 +335,76 @@ async fn admission_hands_a_seal_captured_cache_its_capture_room() {
     drop(live);
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// A Dockerfile target's slot covers the 16 GiB layer cache it attaches, captured at the seal:
+/// exactly what `admit` will check that VM's need against — never the (smaller) configured
+/// warm-cache size, or every Dockerfile build with a cache would fail against its own slot.
+#[test]
+fn a_dockerfile_targets_slot_covers_its_layer_cache_and_capture() {
+    use crate::build_orchestrator::warm_cache::layer::DOCKERFILE_CACHE_BYTES;
+    let data = scratch_dir("jkb-job-need-df");
+    let src = data.join("src");
+    for (rel, body) in [
+        (
+            "jkbase.toml",
+            "[project]\nname = \"n\"\n[servers.api]\nbuilder = \"dockerfile\"\n\
+             dockerfile = \"./api/Dockerfile\"\nport = 3000\n",
+        ),
+        ("api/Dockerfile", "FROM scratch\n"),
+    ] {
+        std::fs::create_dir_all(src.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(src.join(rel), body).unwrap();
+    }
+    let store = jkbase_control::store::Store::open(&data.join("t.redb")).unwrap();
+    let mut deps = host_only_build_deps(
+        &data,
+        store,
+        BuildNetwork::Offline,
+        crate::build_mem_budget::BuildMemBudget::unlimited(),
+    );
+    (deps.cache_size_bytes, deps.console_log_max_bytes) = (2 * GIB, 1 << 20);
+    let survey = unpack::survey(&tar_gz(&src)[..], u64::MAX, "t").unwrap();
+    let config = ProjectConfig::load(&src.join("jkbase.toml")).unwrap();
+    let specs = enumerate_targets(&config);
+    let sidecars = crate::build_orchestrator::assemble::render_sidecars(&config).unwrap();
+    let need = job_need(
+        &deps,
+        &Planned {
+            survey: &survey,
+            config: &config,
+            specs: &specs,
+            sidecars: &sidecars,
+        },
+    )
+    .unwrap();
+
+    let (scratch, output) = crate::build_orchestrator::dockerfile::drive_sizes(&deps, true);
+    let source = jkbase_orch::build_image::ro_ext4_size_for_kib(
+        survey.content.div_ceil(1024),
+        SOURCE_IMAGE_HEADROOM_MIB,
+    )
+    .unwrap();
+    // What `admit` computes for this VM once its layer cache (seal-captured: the dockerfile
+    // toolchain always is) is attached at its full logical size.
+    let attached = disk_need(
+        &Drives {
+            scratch_bytes: scratch,
+            output_bytes: output,
+            source_bytes: source,
+            cache: Some(Path::new("df-api.sealcap.img")),
+            seal_captured: true,
+            console_log_bytes: deps.console_log_max_bytes,
+        },
+        DOCKERFILE_CACHE_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        need.per_vm, attached.total,
+        "the slot is the VM's need with its layer cache"
+    );
+    assert_eq!(
+        need.per_vm,
+        scratch + output + source + 2 * DOCKERFILE_CACHE_BYTES + (1 << 20) + 2 * BLOCK
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}

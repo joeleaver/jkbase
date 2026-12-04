@@ -32,10 +32,13 @@
 //! per_vm = scratch + output + source + cache + capture + console log + 2·BLOCK
 //! ```
 //!
-//! drives at logical size (Dockerfile targets at their larger sizes, and no warm cache), the
-//! cache counted twice for a capture allowance whenever one may attach (the toolchain decides
-//! at build time), the source image bounded from the survey's content bound, and the console
-//! log's ceiling plus a block each for its tail and truncation marker. A target checks its
+//! drives at logical size (Dockerfile targets at their larger sizes), the cache at the size of
+//! the one the target attaches (`dockerfile::cache_bytes`: a Dockerfile target's 16 GiB layer
+//! cache, any other target the configured warm-cache size; `warm_cache::attach` drops a longer
+//! image) and counted twice for a capture allowance whenever one may attach (the toolchain
+//! decides at build time; a layer cache always is), the source image bounded from the survey's
+//! content bound, and the console log's ceiling plus a block each for its tail and truncation
+//! marker. A target checks its
 //! actual need against the slot before writing its source image (`admission::admit`).
 //!
 //! **VMs at once**: `n = min(targets, max_concurrent)`. The admission asks for `files + per_vm`
@@ -147,11 +150,8 @@ pub(super) fn job_need(deps: &BuildDeps, p: &Planned<'_>) -> Result<JobNeed> {
     let mut per_vm = 0;
     for spec in p.specs {
         let (scratch, output) = drives(deps, spec);
-        let cache = if spec.builder == Builder::Dockerfile {
-            0
-        } else {
-            deps.cache_size_bytes
-        };
+        let cache =
+            dockerfile::cache_bytes(deps.cache_size_bytes, spec.builder == Builder::Dockerfile);
         let vm = sum([
             scratch,
             output,

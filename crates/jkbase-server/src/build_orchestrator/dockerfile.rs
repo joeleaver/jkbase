@@ -65,7 +65,10 @@ pub(super) fn ensure_toolchain(toolchain: &Path, toolchain_dir: &Path) -> Result
 /// language resolves pre-boot (can't pick the per-language image — the guest's tmpfs `/cache`
 /// fallback covers that case). A language that would read as a layer-cache key (`df-…`, the
 /// tenant's own `language` string) gets none, so the two kinds never share a lock or a name.
-pub(super) fn warm_cache_language(is_dockerfile: bool, toolchain_lang: Option<&str>) -> Option<String> {
+pub(super) fn warm_cache_language(
+    is_dockerfile: bool,
+    toolchain_lang: Option<&str>,
+) -> Option<String> {
     (!is_dockerfile)
         .then_some(toolchain_lang)
         .flatten()
@@ -77,6 +80,19 @@ pub(super) fn warm_cache_language(is_dockerfile: bool, toolchain_lang: Option<&s
 /// so two Dockerfile targets neither serialize on the cache lock nor evict each other (§6.1).
 pub(super) fn layer_cache_key(tag: &str) -> String {
     format!("{}{tag}", warm_cache::layer::LAYER_KEY_PREFIX)
+}
+
+/// The logical size of the cache image a target's build may attach: a Dockerfile target's layer
+/// cache, any other target its language's warm cache (`language_cache_bytes`, the configured
+/// size). [`cache_request`] creates images at this size and `warm_cache::attach` drops any
+/// longer one, so it bounds every attached cache — what `job_need` sets aside for it (twice:
+/// the image and its seal-time capture).
+pub(super) fn cache_bytes(language_cache_bytes: u64, is_dockerfile: bool) -> u64 {
+    if is_dockerfile {
+        warm_cache::layer::DOCKERFILE_CACHE_BYTES
+    } else {
+        language_cache_bytes
+    }
 }
 
 /// What a target build asks of the cache drive: a Dockerfile target its layer cache (16 GiB,
@@ -97,13 +113,16 @@ pub(super) fn cache_request(
 ) -> Option<CacheRequest> {
     if is_dockerfile {
         if !seal_captured {
-            error!(target_tag = tag, "a Dockerfile toolchain that isn't seal-captured; no layer cache");
+            error!(
+                target_tag = tag,
+                "a Dockerfile toolchain that isn't seal-captured; no layer cache"
+            );
             return None;
         }
         return Some(CacheRequest {
             key: layer_cache_key(tag),
             seal_captured,
-            size_bytes: warm_cache::layer::DOCKERFILE_CACHE_BYTES,
+            size_bytes: cache_bytes(language_cache_bytes, true),
             layer: Some(warm_cache::layer::LayerPolicy {
                 toolchain_digest: toolchain_digest.map(str::to_string),
             }),
@@ -113,7 +132,7 @@ pub(super) fn cache_request(
     warm_cache_language(false, toolchain_lang).map(|key| CacheRequest {
         key,
         seal_captured,
-        size_bytes: language_cache_bytes,
+        size_bytes: cache_bytes(language_cache_bytes, false),
         layer: None,
         reset,
     })
