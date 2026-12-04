@@ -1,0 +1,268 @@
+use super::*;
+use std::sync::Mutex;
+
+const GIB: u64 = 1 << 30;
+
+/// A probe the test moves by hand.
+struct Movable(Mutex<std::io::Result<DiskSample>>);
+
+impl Movable {
+    fn new(free: u64, reserve: u64) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Ok(sample(free, reserve)))))
+    }
+    fn set(&self, to: std::io::Result<DiskSample>) {
+        *self.0.lock().unwrap() = to;
+    }
+}
+
+impl DiskProbe for Movable {
+    fn sample(&self) -> std::io::Result<DiskSample> {
+        match &*self.0.lock().unwrap() {
+            Ok(s) => Ok(*s),
+            Err(e) => Err(std::io::Error::from(e.kind())),
+        }
+    }
+}
+
+fn sample(free: u64, reserve: u64) -> DiskSample {
+    DiskSample {
+        free_bytes: free,
+        reserve_bytes: reserve,
+    }
+}
+
+fn budget(probe: Arc<dyn DiskProbe>, wait: Duration) -> Arc<BuildDiskBudget> {
+    Arc::new(BuildDiskBudget::new(probe, wait))
+}
+
+async fn not_admitted(b: &BuildDiskBudget, tenant: &str, bytes: u64) -> bool {
+    tokio::time::timeout(Duration::from_millis(50), b.reserve(tenant, bytes))
+        .await
+        .is_err()
+}
+
+#[test]
+fn capacity_is_free_minus_reserve_and_saturates() {
+    assert_eq!(sample(100 * GIB, 30 * GIB).capacity(), 70 * GIB);
+    assert_eq!(
+        sample(10 * GIB, 30 * GIB).capacity(),
+        0,
+        "reserve above free: no room"
+    );
+    assert_eq!(sample(u64::MAX, 0).capacity(), u64::MAX);
+}
+
+#[test]
+fn vm_need_sums_every_drive_and_refuses_overflow() {
+    // A Dockerfile build today: 16 GiB scratch + 6 GiB output + 4 GiB cache + 4 GiB capture.
+    assert_eq!(
+        vm_disk_need(16 * GIB, 6 * GIB, 4 * GIB, 4 * GIB),
+        Some(30 * GIB)
+    );
+    assert_eq!(
+        vm_disk_need(4 * GIB, GIB, 0, 0),
+        Some(5 * GIB),
+        "no cache drive"
+    );
+    assert_eq!(vm_disk_need(u64::MAX, 1, 0, 0), None);
+    assert_eq!(vm_disk_need(1, 1, 1, u64::MAX - 2), None);
+}
+
+#[test]
+fn never_fits_counts_what_running_builds_would_return() {
+    assert!(!never_fits(10, 10, 0));
+    assert!(never_fits(11, 10, 0));
+    assert!(!never_fits(30, 10, 20), "fits once the holders return");
+    assert!(!never_fits(u64::MAX, u64::MAX, 5), "saturates, never wraps");
+}
+
+#[test]
+fn statvfs_overflow_and_failure_are_errors() {
+    assert_eq!(blocks_to_bytes(10, 4096).unwrap(), 40960);
+    assert!(blocks_to_bytes(u64::MAX, 2).is_err());
+    let probe = HostDiskProbe {
+        data_dir: PathBuf::from("/nonexistent/jkbase-disk-probe"),
+        floor_bytes: 0,
+    };
+    assert!(
+        probe.sample().is_err(),
+        "statvfs of a missing dir fails, never 0 or guessed"
+    );
+}
+
+#[test]
+fn host_reserve_is_the_floor_plus_every_data_disks_unallocated_remainder() {
+    let dir = std::env::temp_dir().join(format!("jkb-disk-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("data-disks")).unwrap();
+    let disk = dir.join("data-disks/p.img");
+    std::fs::File::create(&disk).unwrap().set_len(GIB).unwrap();
+    let probe = HostDiskProbe {
+        data_dir: dir.clone(),
+        floor_bytes: 7 * GIB,
+    };
+    let s = probe.sample().unwrap();
+    let allocated = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&disk).unwrap().blocks() * 512
+    };
+    assert_eq!(s.reserve_bytes, 7 * GIB + GIB - allocated);
+    assert!(s.free_bytes > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_unreadable_disk_refuses_builds_and_admits_no_waiter() {
+    let probe = Movable::new(100 * GIB, 0);
+    let b = budget(probe.clone(), Duration::from_secs(5));
+    let held = b.reserve("t1", 100 * GIB).await.unwrap();
+    let waiter = {
+        let b = b.clone();
+        tokio::spawn(async move { b.reserve("t2", 50 * GIB).await })
+    };
+    while b.budget.queued() < 1 {
+        tokio::task::yield_now().await;
+    }
+    probe.set(Err(std::io::ErrorKind::Other.into()));
+    // A new build is refused at once, with a neutral message.
+    let err = b.reserve("t3", GIB).await.unwrap_err().to_string();
+    assert_eq!(err, UNREADABLE);
+    // The release can't be measured against anything: the waiter stays queued.
+    drop(held);
+    assert!(!waiter.is_finished());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiter.is_finished(), "fail closed: nobody admitted blind");
+    assert_eq!(b.budget.held_total(), 0);
+    waiter.abort();
+}
+
+#[tokio::test]
+async fn a_vm_that_can_never_fit_is_refused_at_once_without_host_detail() {
+    let b = budget(Movable::new(40 * GIB, 16 * GIB), Duration::from_secs(5));
+    let err = b.reserve("t1", 30 * GIB).await.unwrap_err().to_string();
+    assert!(err.contains("needs 30.0 GiB of build disk"), "{err}");
+    assert!(
+        !err.contains("24.0") && !err.contains("40.0") && !err.contains("16.0"),
+        "host free leaked: {err}"
+    );
+    assert_eq!(b.budget.queued(), 0);
+}
+
+#[tokio::test]
+async fn reservations_admitted_together_cannot_overcommit_one_sample() {
+    // 100 GiB free, 20 reserve: 80 GiB of room, sampled the same for both.
+    let b = budget(
+        Movable::new(100 * GIB, 20 * GIB),
+        Duration::from_millis(100),
+    );
+    let (x, y) = tokio::join!(b.reserve("t1", 50 * GIB), b.reserve("t2", 50 * GIB));
+    assert_eq!(
+        [x.is_ok(), y.is_ok()].iter().filter(|ok| **ok).count(),
+        1,
+        "the second is measured against the first's reservation, not the bare sample"
+    );
+    assert_eq!(b.budget.held_total(), 50 * GIB);
+    drop((x, y));
+    assert_eq!(b.budget.held_total(), 0);
+}
+
+#[tokio::test]
+async fn a_reservation_is_released_on_drop_cancel_and_panic() {
+    let b = budget(Movable::new(10 * GIB, 0), Duration::from_secs(5));
+    drop(b.reserve("t1", 10 * GIB).await.unwrap());
+    assert_eq!(b.budget.held_total(), 0, "drop");
+    // A target that panics while holding its reservation.
+    let r = {
+        let b = b.clone();
+        tokio::spawn(async move {
+            let _r = b.reserve("t1", 10 * GIB).await.unwrap();
+            panic!("target panicked mid-build");
+        })
+    };
+    assert!(r.await.is_err());
+    assert_eq!(b.budget.held_total(), 0, "panic");
+    // A target cancelled while holding it (the deploy aborted).
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let t = {
+        let b = b.clone();
+        tokio::spawn(async move {
+            let _r = b.reserve("t1", 10 * GIB).await.unwrap();
+            let _ = tx.send(());
+            std::future::pending::<()>().await;
+        })
+    };
+    rx.await.unwrap();
+    assert_eq!(b.budget.held_total(), 10 * GIB);
+    t.abort();
+    let _ = t.await;
+    assert_eq!(
+        (b.budget.held_total(), b.budget.holders()),
+        (0, 0),
+        "cancel"
+    );
+}
+
+#[tokio::test]
+async fn a_tenant_with_nothing_running_goes_before_anothers_backlog() {
+    let b = budget(Movable::new(20 * GIB, 0), Duration::from_secs(5));
+    let first = b.reserve("greedy", 10 * GIB).await.unwrap();
+    let _second = b.reserve("greedy", 10 * GIB).await.unwrap();
+    let mut backlog = Vec::new();
+    for _ in 0..3 {
+        let b = b.clone();
+        backlog.push(tokio::spawn(
+            async move { b.reserve("greedy", 10 * GIB).await },
+        ));
+    }
+    while b.budget.queued() < 3 {
+        tokio::task::yield_now().await;
+    }
+    let victim = {
+        let b = b.clone();
+        tokio::spawn(async move { b.reserve("victim", 10 * GIB).await })
+    };
+    while b.budget.queued() < 4 {
+        tokio::task::yield_now().await;
+    }
+    drop(first);
+    let v = tokio::time::timeout(Duration::from_secs(1), victim)
+        .await
+        .expect("the victim gets the first freed room")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.budget.queued(), 3, "no greedy waiter went first");
+    drop(v);
+    for h in backlog {
+        h.abort();
+    }
+}
+
+#[tokio::test]
+async fn waiting_is_bounded_and_says_whose_builds_were_in_the_way() {
+    let b = budget(Movable::new(10 * GIB, 0), Duration::from_millis(50));
+    let held = b.reserve("t1", 10 * GIB).await.unwrap();
+    let err = b.reserve("t2", 5 * GIB).await.unwrap_err().to_string();
+    assert!(err.contains("build disk stayed busy"), "{err}");
+    let err = b.reserve("t1", 5 * GIB).await.unwrap_err().to_string();
+    assert!(
+        err.contains("this account's other running builds (10.0 GiB)"),
+        "{err}"
+    );
+    assert_eq!(b.budget.queued(), 0);
+    drop(held);
+    assert!(
+        !not_admitted(&b, "t2", 10 * GIB).await,
+        "budget intact after timeouts"
+    );
+}
+
+#[test]
+fn capture_headroom_ignores_reservations_but_not_the_reserve() {
+    let b = BuildDiskBudget::new(Movable::new(50 * GIB, 20 * GIB), Duration::from_secs(5));
+    assert_eq!(b.capture_headroom().unwrap(), 30 * GIB);
+    let b = BuildDiskBudget::new(
+        Arc::new(FixedProbe(Err(std::io::ErrorKind::PermissionDenied))),
+        Duration::from_secs(5),
+    );
+    assert!(b.capture_headroom().is_err());
+}

@@ -101,6 +101,34 @@ pub fn data_disks_reserved_bytes(data_dir: &Path, project_id: &str) -> u64 {
         .fold(0, |acc, md| acc.saturating_add(disk_bytes(&md, DiskView::Reserved)))
 }
 
+/// Host-wide: what every tenant data disk under `data-disks/` may still claim from the data-dir
+/// filesystem — each image's logical size minus its allocated blocks (the gap between the
+/// Reserved and Billed views), summed over every regular file there, whatever project it is
+/// (a disk outliving its project still grows). The host-side reserve that build-disk admission
+/// keeps free. No `data-disks/` dir is 0; any other error is returned, never guessed at: the
+/// caller fails closed.
+pub fn data_disks_unallocated_bytes(data_dir: &Path) -> std::io::Result<u64> {
+    let entries = match std::fs::read_dir(data_dir.join("data-disks")) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let md = match entry.and_then(|e| std::fs::symlink_metadata(e.path())) {
+            Ok(md) => md,
+            // Deleted between the listing and the stat: it claims nothing any more.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if md.is_file() {
+            let allocated = md.blocks().saturating_mul(512);
+            total = total.saturating_add(md.len().saturating_sub(allocated));
+        }
+    }
+    Ok(total)
+}
+
 fn disk_bytes(md: &std::fs::Metadata, view: DiskView) -> u64 {
     let allocated = md.blocks().saturating_mul(512);
     match view {
@@ -268,6 +296,34 @@ mod tests {
     fn write(path: &Path, bytes: &[u8]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn unallocated_data_disk_bytes_sum_every_disks_unclaimed_remainder() {
+        let dd = tmp("unallocated");
+        assert_eq!(data_disks_unallocated_bytes(&dd).unwrap(), 0, "no data-disks dir");
+        let disks = dd.join("data-disks");
+        fs::create_dir_all(&disks).unwrap();
+        // Two sparse disks (any project, an orphan included) and one fully written one.
+        for (name, len) in [("a.img", 64u64 << 20), ("gone.db.img", 32 << 20)] {
+            fs::File::create(disks.join(name)).unwrap().set_len(len).unwrap();
+        }
+        write(&disks.join("full.img"), &[1u8; 8192]);
+        // Not disks: a directory and a symlink claim nothing.
+        fs::create_dir_all(disks.join("sub")).unwrap();
+        std::os::unix::fs::symlink(disks.join("a.img"), disks.join("link.img")).unwrap();
+        let got = data_disks_unallocated_bytes(&dd).unwrap();
+        let allocated: u64 = ["a.img", "gone.db.img"]
+            .iter()
+            .map(|n| fs::metadata(disks.join(n)).unwrap().blocks() * 512)
+            .sum();
+        assert_eq!(got, (96u64 << 20) - allocated);
+        // An unreadable listing is an error, not zero (a file where the dir should be).
+        let bad = tmp("unallocated-bad");
+        write(&bad.join("data-disks"), b"not a dir");
+        assert!(data_disks_unallocated_bytes(&bad).is_err());
+        let _ = fs::remove_dir_all(&dd);
+        let _ = fs::remove_dir_all(&bad);
     }
 
     #[test]

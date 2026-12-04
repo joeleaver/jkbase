@@ -5,6 +5,7 @@ mod boot;
 mod boot_reconcile;
 mod build_ca;
 mod build_cache;
+mod build_disk_budget;
 mod build_mem_budget;
 mod build_orchestrator;
 mod build_reaper;

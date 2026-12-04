@@ -1,0 +1,251 @@
+//! The host-wide build-DISK budget, the disk twin of `build_mem_budget` (design
+//! `dockerfile-long-builds-design.md` §6.4, D9). A build VM's RW drives are guest-fillable to
+//! their logical size, and the seal-time cache capture writes up to another cache's worth; the
+//! storage quota is only checked at intake and counts build caches by allocated blocks, so
+//! without this one tenant with several projects could fill the data-dir filesystem and ENOSPC
+//! every tenant's data disks.
+//!
+//! Every build VM, of every tenant, reserves before it boots the logical size of its scratch,
+//! output and cache drives plus one capture allowance (`vm_disk_need`), admitted by the same
+//! fair per-tenant policy as memory (`fair_admission`), and releases it when the target is done.
+//! - **Capacity** = the filesystem's free space (statvfs, re-sampled at every admission) minus
+//!   the **reserve**; the room is that minus every outstanding reservation. Subtracting the
+//!   reservations double-counts the blocks running builds already wrote (their drives are
+//!   preallocated), which errs safe; not subtracting would let builds admitted together
+//!   overcommit one sample.
+//! - **Reserve** = the unallocated remainder of every tenant data disk (logical minus allocated:
+//!   what `storage.rs`'s Reserved view protects, and what those guests may still claim) plus a
+//!   fixed floor for host writes no reservation tracks (deploy staging, snapshots, logs, redb).
+//! - **Fail closed:** a statvfs or data-disk scan that errs refuses new builds and admits no
+//!   waiter until a sample succeeds.
+//! - A VM bigger than the capacity even with every reservation returned is refused at once;
+//!   otherwise it waits (bounded like memory), re-sampling while it waits, since disk also
+//!   frees on its own (a deleted project, a pruned deployment).
+//!
+//! Tenant-facing errors are neutral: they name this VM's own need, never the host's free space.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use tracing::{error, warn};
+
+use crate::fair_admission::FairBudget;
+
+/// One build VM's hold on the disk budget; dropping it returns the bytes and admits whoever is
+/// next. RAII, so a cancelled or panicking target releases it too.
+pub type DiskReservation = crate::fair_admission::Reservation;
+
+/// How often a waiter re-reads the filesystem for room freed by anything but a build release.
+const RESAMPLE_EVERY: Duration = Duration::from_secs(10);
+
+/// One reading of the data-dir filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSample {
+    /// Bytes an unprivileged writer may still allocate (`f_bavail`).
+    pub free_bytes: u64,
+    /// Bytes builds must leave free: unallocated data-disk remainder + floor.
+    pub reserve_bytes: u64,
+}
+
+impl DiskSample {
+    /// Bytes every build VM together may hold right now: free minus the reserve.
+    pub fn capacity(&self) -> u64 {
+        self.free_bytes.saturating_sub(self.reserve_bytes)
+    }
+}
+
+/// Where samples come from: the real filesystem, or a test's fake.
+pub trait DiskProbe: Send + Sync + 'static {
+    fn sample(&self) -> std::io::Result<DiskSample>;
+}
+
+/// The data-dir filesystem: build drives (`bj/`), caches (`buildcache/`) and data disks
+/// (`data-disks/`) all live on it.
+#[derive(Debug)]
+pub struct HostDiskProbe {
+    pub data_dir: PathBuf,
+    pub floor_bytes: u64,
+}
+
+impl DiskProbe for HostDiskProbe {
+    fn sample(&self) -> std::io::Result<DiskSample> {
+        let free_bytes = statvfs_free_bytes(&self.data_dir)?;
+        let unallocated = jkbase_common::storage::data_disks_unallocated_bytes(&self.data_dir)?;
+        Ok(DiskSample {
+            free_bytes,
+            reserve_bytes: self.floor_bytes.saturating_add(unallocated),
+        })
+    }
+}
+
+/// `f_bavail * f_frsize` for the filesystem holding `path`. A product that doesn't fit a u64
+/// is an error, not a clamp: no real filesystem reports one, so it means a bad reading.
+fn statvfs_free_bytes(path: &Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `st` a writable statvfs.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    blocks_to_bytes(st.f_bavail, st.f_frsize)
+}
+
+fn blocks_to_bytes(blocks: u64, block_size: u64) -> std::io::Result<u64> {
+    blocks.checked_mul(block_size).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("statvfs reports {blocks} free blocks of {block_size} bytes: overflows"),
+        )
+    })
+}
+
+/// What one build VM reserves: its scratch, output and cache drives at logical size, plus the
+/// capture allowance (the cache's logical size again when the cache is captured at the seal).
+/// `None` on overflow, which the caller refuses.
+pub fn vm_disk_need(
+    scratch_bytes: u64,
+    output_bytes: u64,
+    cache_bytes: u64,
+    capture_allowance: u64,
+) -> Option<u64> {
+    scratch_bytes
+        .checked_add(output_bytes)?
+        .checked_add(cache_bytes)?
+        .checked_add(capture_allowance)
+}
+
+/// A VM that wouldn't fit even with every outstanding reservation returned can't be helped by
+/// waiting. (`held` overstates what returns: running builds' persisted caches stay. So this
+/// only refuses what certainly never fits; the rest waits, bounded.)
+pub fn never_fits(need: u64, capacity: u64, held: u64) -> bool {
+    need > capacity.saturating_add(held)
+}
+
+/// `bytes` as GiB with one decimal, for messages.
+pub fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// The tenant message when the host can't read its own disk.
+const UNREADABLE: &str = "the build host could not check its free disk space; retry the deploy";
+
+/// Host-wide build-disk budget (bytes). Cheap to share behind an `Arc`.
+pub struct BuildDiskBudget {
+    budget: FairBudget,
+    probe: Arc<dyn DiskProbe>,
+}
+
+impl std::fmt::Debug for BuildDiskBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuildDiskBudget")
+            .field("budget", &self.budget)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BuildDiskBudget {
+    pub fn new(probe: Arc<dyn DiskProbe>, max_wait: Duration) -> Self {
+        let p = probe.clone();
+        let capacity = Box::new(move || match p.sample() {
+            Ok(s) => Some(s.capacity()),
+            Err(e) => {
+                error!(error = %e, "build-disk budget: could not sample the data-dir filesystem; admitting no build");
+                None
+            }
+        });
+        Self {
+            budget: FairBudget::new(max_wait, Some(RESAMPLE_EVERY), capacity),
+            probe,
+        }
+    }
+
+    /// A budget no test build can exhaust (an EiB free, no reserve).
+    #[cfg(test)]
+    pub fn unlimited() -> Self {
+        Self::new(
+            Arc::new(FixedProbe(Ok(DiskSample {
+                free_bytes: 1 << 60,
+                reserve_bytes: 0,
+            }))),
+            Duration::from_secs(3600),
+        )
+    }
+
+    /// Read the filesystem once (for the boot log and the capture check).
+    pub fn sample(&self) -> std::io::Result<DiskSample> {
+        self.probe.sample()
+    }
+
+    /// Room a seal-time capture may write right now: free space minus the reserve (NOT minus
+    /// the reservations: the capturing VM's own allowance is one of them).
+    pub fn capture_headroom(&self) -> std::io::Result<u64> {
+        self.probe.sample().map(|s| s.capacity())
+    }
+
+    /// Reserve `bytes` of build disk for one build VM of `tenant`, waiting (up to `max_wait`)
+    /// for its fair turn. Refused at once if the host can't be read or the VM can never fit.
+    pub async fn reserve(&self, tenant: &str, bytes: u64) -> Result<DiskReservation> {
+        let sample = match self.probe.sample() {
+            Ok(s) => s,
+            Err(e) => {
+                error!(tenant, error = %e, "build-disk budget: could not sample the data-dir filesystem; refusing the build");
+                bail!(UNREADABLE);
+            }
+        };
+        let held = self.budget.held_total();
+        if never_fits(bytes, sample.capacity(), held) {
+            warn!(
+                tenant,
+                need = bytes,
+                free = sample.free_bytes,
+                reserve = sample.reserve_bytes,
+                held,
+                "build-disk budget: a build VM can never fit this host's free disk; refusing it"
+            );
+            bail!(
+                "this build VM needs {} of build disk (its scratch, output and cache drives), \
+                 more than this host can make room for; the platform operator must free disk \
+                 space on the build host",
+                gib(bytes)
+            );
+        }
+        match self.budget.reserve(tenant, bytes).await {
+            Ok(r) => Ok(r),
+            Err(out) => {
+                let secs = out.waited.as_secs();
+                if out.own_held > 0 {
+                    bail!(
+                        "this build VM ({}) waited {secs}s for build disk behind this account's \
+                         other running builds ({}); deploy fewer projects at once, or retry",
+                        gib(bytes),
+                        gib(out.own_held)
+                    )
+                }
+                bail!(
+                    "the host's build disk stayed busy for {secs}s (this build VM needs {}); \
+                     retry the deploy",
+                    gib(bytes)
+                )
+            }
+        }
+    }
+}
+
+/// A probe that always answers the same.
+#[cfg(test)]
+pub struct FixedProbe(pub std::result::Result<DiskSample, std::io::ErrorKind>);
+
+#[cfg(test)]
+impl DiskProbe for FixedProbe {
+    fn sample(&self) -> std::io::Result<DiskSample> {
+        self.0.map_err(std::io::Error::from)
+    }
+}
+
+#[cfg(test)]
+#[path = "build_disk_budget_tests.rs"]
+mod tests;
