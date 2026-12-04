@@ -27,11 +27,13 @@
 //! `-->` line; that only pins (or fails to pin) images in its own store, so tagging is
 //! best-effort.
 
-use super::buildah::{Buildah, combined, failure, output};
+use super::buildah::{Buildah, combined, failure};
+use super::supervise::{self, Run};
 use crate::buildpack::BuildContext;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
+use std::time::Instant;
 
 /// The container store, under the cache drive's mountpoint.
 const CACHE_STORE: &str = "containers/storage";
@@ -73,7 +75,7 @@ impl Store {
 }
 
 /// The scratch drive's build dir: the parent of the layers dir.
-fn scratch_of<'a>(ctx: &'a BuildContext) -> &'a Path {
+pub(super) fn scratch_of<'a>(ctx: &'a BuildContext) -> &'a Path {
     ctx.layers_dir.parent().unwrap_or(ctx.layers_dir)
 }
 
@@ -192,40 +194,79 @@ fn wipe(buildah: Buildah, cache_dir: &Path, scratch: &Path) -> Store {
     }
 }
 
+/// How one attempt at an online build ended.
+pub(super) enum Attempt {
+    Built,
+    /// The command `what` failed with `out`: maybe a broken store, which a cold retry fixes.
+    Failed {
+        what: String,
+        out: Output,
+    },
+}
+
 /// Run a build (`build` makes the command for a store), keep its step images, and when a
 /// persistent store fails with a storage error, wipe it and run the build once more cold.
 /// `store` is left as the store the build last ran in.
 pub(super) fn build_with_recovery(
     store: &mut Store,
     ctx: &BuildContext,
-    build: impl Fn(&Buildah) -> std::process::Command,
+    build: impl Fn(&Buildah) -> Command,
 ) -> Result<()> {
-    let out = run_build(store, &build)?;
-    if out.status.success() {
-        return Ok(());
-    }
+    with_recovery(store, ctx, |store| {
+        let run = run_kept(store, "buildah build", build(&store.buildah), None)?;
+        Ok(if run.output.status.success() {
+            Attempt::Built
+        } else {
+            Attempt::Failed {
+                what: "buildah build".into(),
+                out: run.output,
+            }
+        })
+    })
+}
+
+/// Run `attempt` (an online build of one or more commands); when it fails in a persistent
+/// store with a storage error, wipe the store and run it once more cold. An `Err` from
+/// `attempt` (a deadline, say) is final. `store` is left as the store it last ran in.
+pub(super) fn with_recovery(
+    store: &mut Store,
+    ctx: &BuildContext,
+    mut attempt: impl FnMut(&Store) -> Result<Attempt>,
+) -> Result<()> {
+    let (what, out) = match attempt(store)? {
+        Attempt::Built => return Ok(()),
+        Attempt::Failed { what, out } => (what, out),
+    };
     if !(store.cached && is_storage_error(&combined(&out), &store.buildah.root)) {
-        return Err(failure("buildah build", &out));
+        return Err(failure(&what, &out));
     }
     eprintln!(
         "jkbuild: buildah reported a storage error; wiping the cached store and building cold"
     );
     let scratch = scratch_of(ctx);
     *store = wipe(store.buildah.clone(), ctx.cache_dir, scratch);
-    let out = run_build(store, &build)?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(failure("buildah build (cold, after a storage error)", &out))
+    match attempt(store)? {
+        Attempt::Built => Ok(()),
+        Attempt::Failed { what, out } => Err(failure(
+            &format!("{what} (cold, after a storage error)"),
+            &out,
+        )),
     }
 }
 
-fn run_build(store: &Store, build: &impl Fn(&Buildah) -> std::process::Command) -> Result<Output> {
-    let out = output("buildah build", build(&store.buildah))?;
+/// Run a `buildah build` supervised (stopped at `until`, its process tree killed), and keep
+/// the step images it reported when the store persists.
+pub(super) fn run_kept(
+    store: &Store,
+    what: &str,
+    cmd: Command,
+    until: Option<Instant>,
+) -> Result<Run> {
+    let run = supervise::run(what, cmd, until)?;
     if store.cached {
-        keep(store, &combined(&out));
+        keep(store, &combined(&run.output));
     }
-    Ok(out)
+    Ok(run)
 }
 
 /// Tag each step image a build reported so the next [`KEEP_BUILDS`] builds' GC keeps it.

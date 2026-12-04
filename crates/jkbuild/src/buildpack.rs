@@ -100,10 +100,25 @@ pub struct BuildContext<'a> {
     /// Dockerfile path relative to `app_dir` for `builder = "dockerfile"`
     /// (`jkbase.dockerfile=`). `None` → the buildpack defaults to `Dockerfile`.
     pub dockerfile: Option<String>,
+    /// Two-phase Dockerfile mode (`jkbase.fetch_stage=`): the stage built online in fetch,
+    /// everything else built offline in compile. `None` → one online `buildah build`.
+    pub fetch_stage: Option<String>,
+    /// When the host seals the network, if it said (`jkbase.fetch_deadline=`). Only a
+    /// two-phase Dockerfile build stops its online phase at it.
+    pub fetch_window: Option<FetchWindow>,
     /// Set by a buildpack that left the cache drive unfit to keep (a wipe of its contents that
     /// failed half-way): the seal then doesn't report the drive synced, so the host keeps none
     /// of this build's capture and the next build starts from an empty cache.
     pub cache_forfeited: bool,
+}
+
+/// The fetch phase's network window as the guest can time it: when it ends and its length.
+/// The host's seal at the end is authoritative; this only lets the guest stop work the seal
+/// is about to (or did) make futile, and say why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchWindow {
+    pub ends: std::time::Instant,
+    pub secs: u64,
 }
 
 impl BuildContext<'_> {
@@ -197,6 +212,8 @@ mod tests {
             env: BuildEnv::new(),
             proxy: None,
             dockerfile: None,
+            fetch_stage: None,
+            fetch_window: None,
             cache_forfeited: false,
         }
     }

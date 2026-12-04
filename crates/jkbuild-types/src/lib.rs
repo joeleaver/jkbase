@@ -11,6 +11,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod dockerfile;
+
 /// Console marker the in-VM runner prints once dependency fetching is done,
 /// signalling the host it may seal the network (tear the TAP) early. The host's
 /// `jkbase-orch::build_vm` matches these exact bytes — do not change without

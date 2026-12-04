@@ -69,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
         builder_hint: None,
         dockerfile: None,
         build_subdir: None,
+        fetch_stage: None,
         fetch_deadline: Duration::from_secs(120),
         seal: None,
     };

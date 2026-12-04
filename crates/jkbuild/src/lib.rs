@@ -24,5 +24,6 @@ pub mod env;
 pub mod export;
 pub mod function_build;
 pub mod lifecycle;
+mod seal;
 
 pub use jkbuild_types as types;

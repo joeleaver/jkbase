@@ -18,3 +18,4 @@ sha2 = { workspace = true }
 hmac = { workspace = true }
 # The shared source-filter glob dialect (`source_globs`): deploy `ignore` + build `exclude`.
 globset = "0.4"
+jkbuild-types = { workspace = true }

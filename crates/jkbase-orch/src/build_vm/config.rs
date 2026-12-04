@@ -150,6 +150,12 @@ pub struct BuildVmConfig {
     /// (today's behaviour). A non-`.` value is set when a monorepo `context` is mounted
     /// wider than the target's `source`, so `../sibling` path-deps resolve inside `/src`.
     pub build_subdir: Option<String>,
+    /// Two-phase Dockerfile mode: the stage the guest builds ONLINE before it signals
+    /// fetch-complete, passed as `jkbase.fetch_stage=`; the rest builds after the seal,
+    /// offline. `None` → single-phase. Must satisfy
+    /// [`jkbuild_types::dockerfile::is_valid_stage_name`]: the VM refuses to boot otherwise,
+    /// rather than silently building single-phase.
+    pub fetch_stage: Option<String>,
     /// Max wall-time the FETCH phase may hold the network before the host
     /// force-seals — even if the guest never signals fetch-complete (so a hostile
     /// build gets the network for at most this long).
@@ -175,11 +181,23 @@ pub enum BuildOutcome {
     TimedOut,
 }
 
+/// What sealed a build's network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealCause {
+    /// The guest printed the fetch-complete marker.
+    Signalled,
+    /// `fetch_deadline` passed first: the fetch phase was cut off.
+    Deadline,
+}
+
 /// One build VM run: its [`BuildOutcome`] plus resource usage captured at
 /// teardown, for build-minute metering (design §8).
 #[derive(Debug, Clone, Copy)]
 pub struct BuildRun {
     pub outcome: BuildOutcome,
+    /// What sealed the network, if it was sealed (`None`: no build network, or the VM ended
+    /// before either happened). Lets the caller name the phase a build failed in.
+    pub seal: Option<SealCause>,
     /// Total CPU the build cgroup consumed (microseconds), from `cpu.stat` read
     /// just before the cgroup is reaped; `None` if unreadable.
     ///

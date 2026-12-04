@@ -23,16 +23,20 @@
 //!     powered off within the timeout" as completion.
 
 mod cache;
+mod cmdline;
 mod config;
 mod console;
 
 pub use cache::sweep_cache_leftovers;
+pub use cmdline::is_safe_cmdline_path;
 pub use config::{
-    BuildOutcome, BuildRun, BuildVmConfig, BuildVmExit, CaptureRoom, ReturnedCache, SealFn,
+    BuildOutcome, BuildRun, BuildVmConfig, BuildVmExit, CaptureRoom, ReturnedCache, SealCause,
+    SealFn,
 };
 pub use console::{CACHE_SYNCED_MARKER, FETCH_COMPLETE_MARKER};
 
 use cache::SealCapture;
+use cmdline::phase_args;
 use console::{BoundedLog, drain_into};
 
 use crate::firecracker::{
@@ -50,6 +54,13 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify};
 
 use tracing::{error, info, warn};
+
+/// What a run records about its seal: how far the cache capture got (for teardown) and what
+/// sealed the network (for the caller, [`BuildRun::seal`]).
+struct SealRecord {
+    capture: std::sync::Mutex<SealCapture>,
+    cause: std::sync::OnceLock<SealCause>,
+}
 
 /// Host-side orchestrator for a single ephemeral, jailed build microVM.
 pub struct BuildVm;
@@ -100,18 +111,23 @@ impl BuildVm {
         );
 
         let started = std::time::Instant::now();
-        let capture = std::sync::Mutex::new(SealCapture::NotReached);
-        let result = Self::run_inner(&id, config, runtime_dir, &layout, &capture).await;
+        let record = SealRecord {
+            capture: std::sync::Mutex::new(SealCapture::NotReached),
+            cause: std::sync::OnceLock::new(),
+        };
+        let result = Self::run_inner(&id, config, runtime_dir, &layout, &record).await;
         let wall = started.elapsed();
         // Teardown runs whether the build succeeded, errored, or timed out — and
         // is the real containment guarantee (see [`Self::teardown`]). It also
         // reads the cgroup's total CPU before reaping it, for build metering.
         // A poisoned lock means a capture was in flight: fail closed.
-        let capture = capture.into_inner().unwrap_or(SealCapture::Started);
+        let seal = record.cause.get().copied();
+        let capture = record.capture.into_inner().unwrap_or(SealCapture::Started);
         let (cpu_usec, cache) = Self::teardown(config, &layout, capture).await;
         BuildVmExit {
             result: result.map(|outcome| BuildRun {
                 outcome,
+                seal,
                 cpu_usec,
                 wall,
             }),
@@ -124,7 +140,7 @@ impl BuildVm {
         config: &BuildVmConfig,
         runtime_dir: &Path,
         layout: &JailerLayout,
-        capture: &std::sync::Mutex<SealCapture>,
+        record: &SealRecord,
     ) -> Result<BuildOutcome> {
         // Hard-linking RO images into the jail requires same-fs.
         jailer::assert_same_fs(&config.chroot_base, &config.toolchain_rootfs)?;
@@ -237,7 +253,7 @@ impl BuildVm {
             &mut process,
             seal_notify,
             &synced,
-            capture,
+            record,
         )
         .await;
 
@@ -288,7 +304,7 @@ impl BuildVm {
         process: &mut Child,
         seal_notify: Arc<Notify>,
         synced: &AtomicBool,
-        capture: &std::sync::Mutex<SealCapture>,
+        record: &SealRecord,
     ) -> Result<BuildOutcome> {
         wait_for_socket(&layout.host_socket, process).await?;
         // Host connects at the absolute socket path; firecracker's --api-sock
@@ -356,6 +372,10 @@ impl BuildVm {
             // build. Same single-token / no-traversal guarantee as `dockerfile`.
             boot_args.push_str(&format!(" jkbase.build_subdir={sub}"));
         }
+        // The network window rides along only when the host will seal (a networked build).
+        let window =
+            (config.tap_device.is_some() && config.seal.is_some()).then_some(config.fetch_deadline);
+        boot_args.push_str(&phase_args(config.fetch_stage.as_deref(), window)?);
         client
             .set_boot_source(&BootSource {
                 kernel_image_path: "kernel".to_string(),
@@ -443,16 +463,24 @@ impl BuildVm {
                 tokio::select! {
                     _ = seal_notify.notified() => {
                         info!(id, "guest signalled fetch-complete; sealing network");
+                        let _ = record.cause.set(SealCause::Signalled);
                     }
                     _ = tokio::time::sleep(config.fetch_deadline) => {
                         warn!(id, deadline_secs = config.fetch_deadline.as_secs(),
                               "fetch deadline reached; force-sealing network");
+                        let _ = record.cause.set(SealCause::Deadline);
                     }
                 }
                 if let Some(seal) = &config.seal {
                     if config.persist_cache_from_seal && config.cache_drive.is_some() {
                         Self::seal_capturing_cache(
-                            id, config, layout, &client, seal, synced, capture,
+                            id,
+                            config,
+                            layout,
+                            &client,
+                            seal,
+                            synced,
+                            &record.capture,
                         )
                         .await?;
                     } else {
@@ -604,37 +632,3 @@ async fn wait_for_socket(socket_path: &Path, process: &mut Child) -> Result<()> 
     )
 }
 
-
-/// A path is safe to land verbatim on the kernel cmdline (as `jkbase.dockerfile=`
-/// or `jkbase.build_subdir=`) iff it is a single token of path-y characters only:
-/// alphanumerics plus `._-/`, non-empty, no leading `/` or `-`, and no `..`
-/// traversal. Anything else (spaces, quotes, shell metacharacters) is rejected so it
-/// cannot inject extra cmdline tokens. Shared so the orchestrator can reject such a
-/// path at deploy time (`validate_manifest`) rather than silently dropping the token
-/// here and building at the wrong dir — the two checks must use the same predicate.
-pub fn is_safe_cmdline_path(p: &str) -> bool {
-    !p.is_empty()
-        && !p.starts_with('/')
-        && !p.starts_with('-')
-        && !p.contains("..")
-        && p.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn safe_cmdline_path_accepts_paths_rejects_injection() {
-        assert!(is_safe_cmdline_path("Dockerfile"));
-        assert!(is_safe_cmdline_path("docker/Dockerfile"));
-        assert!(is_safe_cmdline_path("svc/api.Dockerfile"));
-        assert!(!is_safe_cmdline_path("")); // empty
-        assert!(!is_safe_cmdline_path("/etc/passwd")); // absolute
-        assert!(!is_safe_cmdline_path("../escape/Dockerfile")); // traversal
-        assert!(!is_safe_cmdline_path("a b/Dockerfile")); // space => extra token
-        assert!(!is_safe_cmdline_path("Dockerfile;rm -rf")); // shell meta
-        assert!(!is_safe_cmdline_path("-rf")); // leading dash => flag
-    }
-}

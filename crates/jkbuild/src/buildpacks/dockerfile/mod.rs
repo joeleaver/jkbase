@@ -33,14 +33,24 @@ use crate::buildpack::{
     BuildContext, BuildOutput, Buildpack, Decision, DetectContext, Layer, LayerTypes, Process,
 };
 use anyhow::{Context, Result};
+use buildah::Buildah;
 use jkbuild_types::LayerRole;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod buildah;
+mod expand;
+mod heredoc;
+mod parse;
+mod scan;
+mod steps;
 mod storage;
+mod supervise;
+mod two_phase;
+mod words;
 
 /// Image tag built into the in-VM container store, then mounted/inspected.
 const IMAGE_TAG: &str = "jkbuild-app:latest";
@@ -69,48 +79,45 @@ impl Buildpack for DockerfileBuildpack {
     }
 
     fn fetch(&self, ctx: &mut BuildContext) -> Result<()> {
-        // Whole build runs network-up: FROM pull + every RUN. The container store is the
-        // persistent layer cache when the cache drive is mounted, else scratch (`storage`).
-        let dockerfile = ctx.dockerfile.as_deref().unwrap_or("Dockerfile");
-        let dockerfile_abs = ctx.app_dir.join(dockerfile);
-        if !dockerfile_abs.exists() {
-            anyhow::bail!(
-                "Dockerfile not found at {} (set `dockerfile = \"<path>\"` in jkbase.toml)",
-                dockerfile_abs.display()
-            );
-        }
+        // Single-phase: the whole build runs network-up (FROM pull + every RUN). Two-phase:
+        // only the fetch stage does (`two_phase`). The container store is the persistent
+        // layer cache when the cache drive is mounted, else scratch (`storage`).
+        let dockerfile_abs = dockerfile_path(ctx)?;
+        let two_phase = two_phase_dockerfile(ctx.fetch_stage.as_deref(), &dockerfile_abs)?;
+        let file = match &two_phase {
+            Some((stage, parsed)) => Some((
+                stage.as_str(),
+                scan::Dockerfile::new(&parsed.instructions, parsed.escape)?,
+            )),
+            None => None,
+        };
         let mut store = storage::open_for_fetch(ctx);
-        let built = storage::build_with_recovery(&mut store, ctx, |buildah| {
-            let mut cmd = buildah.cmd();
-            cmd.arg("build")
-                // Cache every step as an image, so the next build of this target reuses the
-                // unchanged prefix (buildah's default for `build` is no step cache).
-                .arg("--layers")
-                // chroot isolation: no nested pid/user-ns gymnastics for RUN steps in
-                // the constrained guest; we are already root inside the sealed VM.
-                .arg("--isolation")
-                .arg("chroot")
-                // host networking: RUN steps share the VM's net namespace and reach the
-                // egress proxy via HTTP_PROXY — no netavark/CNI bridge (which needs the
-                // read-only /run/lock + a netavark binary we don't ship).
-                .arg("--network")
-                .arg("host")
-                .arg("-f")
-                .arg(&dockerfile_abs)
-                .arg("-t")
-                .arg(IMAGE_TAG)
-                .arg(ctx.app_dir);
-            apply_proxy(&mut cmd, ctx);
-            cmd
-        });
-        // A wipe that failed left a half-wiped store on the cache drive: keep none of it.
-        ctx.cache_forfeited |= store.forfeited;
+        let built = match &file {
+            Some((stage, file)) => two_phase::fetch(&mut store, ctx, file, stage, &dockerfile_abs),
+            None => storage::build_with_recovery(&mut store, ctx, |buildah| {
+                let mut cmd = build_command(
+                    buildah,
+                    &dockerfile_abs,
+                    ctx.app_dir,
+                    ["-t".into(), IMAGE_TAG.into()],
+                );
+                apply_proxy(&mut cmd, ctx);
+                cmd
+            }),
+        };
+        // A wipe that failed left a half-wiped store on the cache drive, and a process the
+        // sweep couldn't kill may still be writing to it: keep none of it.
+        ctx.cache_forfeited |= store.forfeited || supervise::left_survivors();
         built
     }
 
     fn compile(&self, ctx: &mut BuildContext) -> Result<BuildOutput> {
-        // Offline: flatten + read config from the image built during fetch.
+        // Offline: flatten + read config from the image built during fetch (or, two-phase,
+        // built now on top of the fetch stage).
         let buildah = storage::open_for_compile(ctx)?;
+        if let Some(stage) = ctx.fetch_stage.as_deref() {
+            two_phase::offline(&buildah, ctx, stage, &dockerfile_path(ctx)?)?;
+        }
 
         // Working container from the built image, then mount its merged rootfs.
         // `buildah mount` applies every layer's whiteouts/opaque-dirs for us, so
@@ -230,6 +237,63 @@ pub fn oci_config_to_launch(config_json: &str) -> Result<Launch> {
     })
 }
 
+/// For a two-phase build, its fetch stage and the Dockerfile, read and checked as two-phase
+/// mode requires ([`two_phase::read`]: no remote `ADD`, nothing the scan can't read as buildah
+/// does). `None` for a single-phase build, which never reads, parses or scans its Dockerfile
+/// here: nothing two-phase mode refuses can refuse it, and it builds as it always has.
+fn two_phase_dockerfile(
+    fetch_stage: Option<&str>,
+    dockerfile: &Path,
+) -> Result<Option<(String, parse::Parsed)>> {
+    let Some(stage) = fetch_stage else {
+        return Ok(None);
+    };
+    Ok(Some((stage.to_string(), two_phase::read(dockerfile)?)))
+}
+
+/// The Dockerfile's path under the app dir; `Err` if it isn't there.
+fn dockerfile_path(ctx: &BuildContext) -> Result<PathBuf> {
+    let dockerfile = ctx.dockerfile.as_deref().unwrap_or("Dockerfile");
+    let path = ctx.app_dir.join(dockerfile);
+    if !path.exists() {
+        anyhow::bail!(
+            "Dockerfile not found at {} (set `dockerfile = \"<path>\"` in jkbase.toml)",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+/// `buildah build` of `dockerfile` in `context`, with `flags` (`--target`, `-t`, …). Every
+/// build of a target uses these same base arguments, so a step cached by one invocation is a
+/// cache hit for the next (the two-phase reuse guard depends on it).
+fn build_command(
+    buildah: &Buildah,
+    dockerfile: &Path,
+    context: &Path,
+    flags: impl IntoIterator<Item = OsString>,
+) -> Command {
+    let mut cmd = buildah.cmd();
+    cmd.arg("build")
+        // Cache every step as an image, so the next build of this target reuses the
+        // unchanged prefix (buildah's default for `build` is no step cache).
+        .arg("--layers")
+        // chroot isolation: no nested pid/user-ns gymnastics for RUN steps in
+        // the constrained guest; we are already root inside the sealed VM.
+        .arg("--isolation")
+        .arg("chroot")
+        // host networking: RUN steps share the VM's net namespace and reach the
+        // egress proxy via HTTP_PROXY — no netavark/CNI bridge (which needs the
+        // read-only /run/lock + a netavark binary we don't ship).
+        .arg("--network")
+        .arg("host")
+        .args(flags)
+        .arg("-f")
+        .arg(dockerfile)
+        .arg(context);
+    cmd
+}
+
 /// Apply the egress-proxy env so `FROM`/`RUN` reach the network through the proxy
 /// (fetch phase only). `BUILDAH_*`/standard proxy vars are honoured by buildah and
 /// inherited by `RUN` steps under chroot isolation.
@@ -297,5 +361,48 @@ mod tests {
         assert_eq!(l.env.len(), 2);
         assert_eq!(l.env.get("GOOD").map(String::as_str), Some("1"));
         assert_eq!(l.env.get("ALSO").map(String::as_str), Some("2"));
+    }
+
+    fn dockerfile_in(dir: &tempfile::TempDir, name: &str, text: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn remote_add_is_refused_only_in_two_phase_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "FROM alpine AS deps\nRUN true\nFROM deps\nADD https://e/x.tgz /x\n";
+        let path = dockerfile_in(&dir, "Dockerfile", text);
+        // Single-phase: the Dockerfile isn't read here at all, so it builds as it always has.
+        assert!(two_phase_dockerfile(None, &path).unwrap().is_none());
+        let err = two_phase_dockerfile(Some("deps"), &path).unwrap_err();
+        assert!(format!("{err:#}").contains("remote source"), "{err:#}");
+    }
+
+    #[test]
+    fn a_dockerfile_the_scan_cant_read_refuses_only_two_phase_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dockerfile_in(&dir, "Dockerfile", "FROM a\nRUN cat <<EOF\nnever\n");
+        assert!(two_phase_dockerfile(None, &path).unwrap().is_none());
+        assert!(two_phase_dockerfile(Some("a"), &path).is_err());
+        let missing = dir.path().join("absent");
+        assert!(two_phase_dockerfile(None, &missing).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_preprocessed_dockerfile_is_refused_in_two_phase_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dockerfile_in(&dir, "Dockerfile.in", "FROM a AS deps\n");
+        let err = two_phase_dockerfile(Some("deps"), &path).unwrap_err();
+        assert!(format!("{err:#}").contains("cpp"), "{err:#}");
+        let (stage, parsed) = two_phase_dockerfile(
+            Some("deps"),
+            &dockerfile_in(&dir, "Dockerfile", "FROM a AS deps\n"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stage, "deps");
+        assert_eq!(parsed.instructions.len(), 1);
     }
 }

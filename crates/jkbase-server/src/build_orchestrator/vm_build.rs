@@ -7,6 +7,7 @@ use super::host_writes::{TargetScratch, VmSlot};
 use super::job_need::SOURCE_IMAGE_HEADROOM_MIB;
 use super::manifest::resolve_in_source;
 use super::net::refused_build_vm;
+use super::outcome;
 use super::quota::{
     BUILD_QUOTA_OVERDRAFT_SECS, billable_build_secs, build_quota_state, build_quota_tripped,
     warn_if_build_quota_low,
@@ -23,7 +24,7 @@ use jkbase_control::api::{BuildOptions, DeployLockWitness};
 use jkbase_control::store::TargetKind;
 use jkbase_orch::build_image::{build_ro_ext4_sized, ro_ext4_size_bytes};
 use jkbase_orch::build_output;
-use jkbase_orch::build_vm::{BuildOutcome, BuildVm, BuildVmConfig};
+use jkbase_orch::build_vm::{BuildVm, BuildVmConfig};
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
@@ -517,6 +518,8 @@ async fn build_target(
         build_static: matches!(spec.kind, TargetKind::Static),
         builder_hint: dockerfile::builder_hint(is_dockerfile),
         dockerfile: spec.dockerfile.clone(),
+        // Two-phase mode: the guest builds this stage online, the rest after the seal.
+        fetch_stage: spec.fetch_stage.clone(),
         // The subdir WITHIN the mounted context where detect/build run. `"."` (context
         // unset) keeps the buildpack's app_dir at the context root — today's behaviour.
         // The `dockerfile` path above stays relative to THIS subdir (= app_dir).
@@ -593,37 +596,18 @@ async fn build_target(
             .unwrap_or_default()
     };
 
-    match outcome {
-        BuildOutcome::Completed => {}
-        BuildOutcome::TimedOut => {
-            bail!(
-                "build timed out after {}s\n{}",
-                deps.timeout.as_secs(),
-                log_str()
-            )
-        }
-        BuildOutcome::Crashed { code, signal } => {
-            // Firecracker's RLIMIT_FSIZE is process-wide: a guest write past the
-            // scratch/output budget SIGXFSZ-kills the VM (signal 25 on Linux). Give
-            // the tenant an actionable "ran out of build space" instead of an opaque
-            // crash that reads like an OOM/panic.
-            const SIGXFSZ: i32 = 25;
-            if signal == Some(SIGXFSZ) {
-                let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
-                let hint = dockerfile::disk_budget_hint(is_dockerfile);
-                bail!(
-                    "build exceeded its disk budget (scratch {} / output {}){}\n{}",
-                    gib(scratch_size_bytes),
-                    gib(output_size_bytes),
-                    hint,
-                    log_str()
-                );
-            }
-            bail!(
-                "build VM crashed (code={code:?}, signal={signal:?}) — likely cgroup OOM-kill or panic\n{}",
-                log_str()
-            )
-        }
+    // A crash, a timeout, or a two-phase fetch stage the window cut off (phase-named).
+    if let Some(failure) = outcome::failure(&outcome::VmEnd {
+        outcome,
+        seal: run.seal,
+        fetch_stage: spec.fetch_stage.as_deref(),
+        fetch_deadline: deps.fetch_deadline,
+        timeout: vm.timeout,
+        is_dockerfile,
+        scratch_bytes: scratch_size_bytes,
+        output_bytes: output_size_bytes,
+    }) {
+        bail!("{failure}\n{}", log_str());
     }
 
     let status = build_output::read_status(&output_img)?;

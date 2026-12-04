@@ -2,7 +2,8 @@
 //! state beside it on scratch (`--runroot`), and the helpers that run a command and surface its
 //! output when it fails.
 
-use anyhow::{Context, Result};
+use super::supervise;
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -85,23 +86,24 @@ pub(super) fn combined(out: &Output) -> String {
 }
 
 /// Run a command to completion, capturing combined output so a failure surfaces the tool's
-/// actual error (buildah's stderr otherwise vanishes to the VM console). Returns the output
-/// whatever the outcome; the caller decides what a failure means.
-pub(super) fn output(what: &str, mut cmd: Command) -> Result<Output> {
-    use std::io::Write;
-    let out = cmd.output().with_context(|| format!("spawning `{what}`"))?;
-    // Stream output to the console too (so a successful build still logs progress).
-    let _ = std::io::stderr().write_all(&out.stderr);
-    Ok(out)
+/// actual error (buildah's stderr otherwise vanishes to the VM console; it is copied there
+/// too). Every process the command started is killed once it exits ([`supervise`]). Returns
+/// the output whatever the outcome; the caller decides what a failure means.
+pub(super) fn output(what: &str, cmd: Command) -> Result<Output> {
+    Ok(supervise::run(what, cmd, None)?.output)
 }
 
 /// The error for a command that exited unsuccessfully: its status and the last 40 lines of
 /// what it printed.
 pub(super) fn failure(what: &str, out: &Output) -> anyhow::Error {
+    anyhow::anyhow!("{what} failed: {}\n{}", out.status, tail(out))
+}
+
+/// The last 40 lines a command printed.
+pub(super) fn tail(out: &Output) -> String {
     let all = combined(out);
     let lines: Vec<&str> = all.lines().collect();
-    let tail = lines[lines.len().saturating_sub(40)..].join("\n");
-    anyhow::anyhow!("{what} failed: {}\n{}", out.status, tail)
+    lines[lines.len().saturating_sub(40)..].join("\n")
 }
 
 /// Run a command to completion; `Err` (with its output's tail) unless it succeeds.
@@ -114,8 +116,8 @@ pub(super) fn run(what: &str, cmd: Command) -> Result<()> {
 }
 
 /// Run a command, returning its stdout (trimmed by the caller). Fails on non-zero.
-pub(super) fn capture(what: &str, mut cmd: Command) -> Result<String> {
-    let out = cmd.output().with_context(|| format!("spawning `{what}`"))?;
+pub(super) fn capture(what: &str, cmd: Command) -> Result<String> {
+    let out = output(what, cmd)?;
     if !out.status.success() {
         anyhow::bail!(
             "{what} failed: {}\n{}",

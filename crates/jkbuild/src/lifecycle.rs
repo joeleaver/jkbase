@@ -12,14 +12,15 @@
 //! helpers ([`parse_cmdline_value`]) and the detect/build/export logic are
 //! unit-tested.
 
-use crate::buildpack::{BuildContext, BuildOutput, DetectContext};
+use crate::buildpack::{BuildContext, BuildOutput, DetectContext, FetchWindow};
 use crate::env::BuildEnv;
+use crate::seal::seal_network;
 use crate::{buildpacks, export, function_build};
 use anyhow::{Context, Result};
-use jkbuild_types::{CACHE_SYNCED_MARKER, CacheMeta, FETCH_COMPLETE_MARKER, Index};
+use jkbuild_types::dockerfile::{FETCH_STAGE_CMDLINE_KEY, is_valid_stage_name};
+use jkbuild_types::{CacheMeta, Index};
 use std::ffi::CString;
 use std::io::Write;
-use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 
@@ -91,6 +92,35 @@ fn is_safe_subdir(p: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
 }
 
+/// What the host passed for a `builder = "dockerfile"` target (ignored by every other
+/// buildpack).
+#[derive(Debug, Default)]
+struct DockerfileArgs {
+    /// `jkbase.dockerfile=`: the Dockerfile's path under the app dir.
+    path: Option<String>,
+    /// `jkbase.fetch_stage=`: two-phase mode's online stage.
+    fetch_stage: Option<String>,
+    /// `jkbase.fetch_deadline=`: the network window.
+    fetch_window: Option<FetchWindow>,
+}
+
+/// Read [`DockerfileArgs`] from the cmdline. A fetch stage that isn't a stage name fails the
+/// build (the host validated it; a bad one here is a garbled cmdline, not a single-phase
+/// build to fall back to).
+fn dockerfile_args(cmdline: &str) -> Result<DockerfileArgs> {
+    let fetch_stage = parse_cmdline_value(cmdline, FETCH_STAGE_CMDLINE_KEY);
+    if let Some(stage) = &fetch_stage
+        && !is_valid_stage_name(stage)
+    {
+        anyhow::bail!("{FETCH_STAGE_CMDLINE_KEY}={stage:?} is not a Dockerfile stage name");
+    }
+    Ok(DockerfileArgs {
+        path: parse_cmdline_value(cmdline, "jkbase.dockerfile"),
+        fetch_stage,
+        fetch_window: crate::seal::fetch_window(cmdline)?,
+    })
+}
+
 fn is_pid1() -> bool {
     std::process::id() == 1
 }
@@ -110,7 +140,7 @@ pub fn run() -> Result<i32> {
     let proxy = parse_cmdline_value(&cmdline, "jkbase.proxy");
     let lang = parse_cmdline_value(&cmdline, "jkbase.lang");
     let builder = parse_cmdline_value(&cmdline, "jkbase.builder");
-    let dockerfile = parse_cmdline_value(&cmdline, "jkbase.dockerfile");
+    let docker = dockerfile_args(&cmdline);
     let mode = ExportMode::from_cmdline(&cmdline);
     let kind = parse_cmdline_value(&cmdline, "jkbase.kind");
     // The build subdir WITHIN the mounted context (`/src`). Absent → `"."` (build at
@@ -128,22 +158,20 @@ pub fn run() -> Result<i32> {
             // Static target: run the normal buildpack pipeline (e.g. trunk), but export
             // the produced static tree as a plain `/out/static.tar.gz` the host untars
             // into the served site location — no erofs layer, no server manifest.
-            drive_static(
+            docker.and_then(|docker| {
+                drive_static(proxy, lang.as_deref(), builder.as_deref(), docker, &subdir)
+            })
+        }
+        _ => docker.and_then(|docker| {
+            drive(
                 proxy,
                 lang.as_deref(),
                 builder.as_deref(),
-                dockerfile,
+                docker,
+                mode,
                 &subdir,
             )
-        }
-        _ => drive(
-            proxy,
-            lang.as_deref(),
-            builder.as_deref(),
-            dockerfile,
-            mode,
-            &subdir,
-        ),
+        }),
     };
     let code = match &result {
         Ok(()) => 0,
@@ -181,11 +209,11 @@ fn drive(
     proxy: Option<String>,
     lang: Option<&str>,
     builder: Option<&str>,
-    dockerfile: Option<String>,
+    docker: DockerfileArgs,
     mode: ExportMode,
     subdir: &str,
 ) -> Result<()> {
-    let output = run_buildpack_pipeline(proxy, lang, builder, dockerfile, subdir)?;
+    let output = run_buildpack_pipeline(proxy, lang, builder, docker, subdir)?;
     export_artifact(&output, mode)
 }
 
@@ -198,10 +226,10 @@ fn drive_static(
     proxy: Option<String>,
     lang: Option<&str>,
     builder: Option<&str>,
-    dockerfile: Option<String>,
+    docker: DockerfileArgs,
     subdir: &str,
 ) -> Result<()> {
-    let output = run_buildpack_pipeline(proxy, lang, builder, dockerfile, subdir)?;
+    let output = run_buildpack_pipeline(proxy, lang, builder, docker, subdir)?;
     let dest = Path::new(OUT).join("static.tar.gz");
     export::pack_flat_tarball(&output, &dest).context("pack static tarball")?;
     let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
@@ -215,7 +243,7 @@ fn run_buildpack_pipeline(
     proxy: Option<String>,
     lang: Option<&str>,
     builder: Option<&str>,
-    dockerfile: Option<String>,
+    docker: DockerfileArgs,
     subdir: &str,
 ) -> Result<BuildOutput> {
     // The build root WITHIN the mounted context: `/src/<subdir>` (subdir `"."` →
@@ -261,7 +289,9 @@ fn run_buildpack_pipeline(
         cache_dir: Path::new(CACHE),
         env: BuildEnv::new(),
         proxy: proxy.clone(),
-        dockerfile,
+        dockerfile: docker.path,
+        fetch_stage: docker.fetch_stage,
+        fetch_window: docker.fetch_window,
         cache_forfeited: false,
     };
     std::fs::create_dir_all(LAYERS).ok();
@@ -477,92 +507,6 @@ fn reboot() -> ! {
     }
 }
 
-/// Report fetch-complete and block until the host has sealed the network. `Err` — the
-/// build fails WITHOUT compiling — if the seal isn't confirmed within [`SEAL_WAIT_MAX`].
-/// `keep_cache` false (the buildpack forfeited the cache drive) reports it unsynced, so the
-/// host keeps none of it.
-fn seal_network(proxy: Option<&str>, keep_cache: bool) -> Result<()> {
-    signal_fetch_complete(keep_cache);
-    wait_for_seal(proxy)
-}
-
-/// Flush fetch's writes to the cache drive, report it, then report fetch-complete. The
-/// host may copy the cache drive at the seal (with this VM paused) and keep only that
-/// copy, and the cache ext4 has no journal, so the copy must not catch it mid-writeback:
-/// flush first, and only then print the synced marker the host requires before it
-/// copies. The order of the lines matters. No synced marker (a failed flush, no cache
-/// drive, a forfeited cache) → nothing persists.
-fn signal_fetch_complete(keep_cache: bool) {
-    if keep_cache && sync_cache_drive() {
-        println!("{CACHE_SYNCED_MARKER}");
-    }
-    println!("{FETCH_COMPLETE_MARKER}");
-    let _ = std::io::stdout().flush();
-}
-
-/// `syncfs(2)` the cache drive — the host's copy needs nothing else flushed. `false`
-/// unless `/cache` really is that drive: if it failed to mount (a corrupt image), the
-/// tmpfs fallback would "sync" fine and the host would re-capture the broken image on
-/// every build instead of dropping it.
-fn sync_cache_drive() -> bool {
-    use std::os::fd::AsRawFd;
-    if !crate::cache_drive::cache_drive_mounted() {
-        return false;
-    }
-    let Ok(dir) = std::fs::File::open(CACHE) else {
-        return false;
-    };
-    unsafe { libc::syncfs(dir.as_raw_fd()) == 0 }
-}
-
-/// Consecutive unreachable probes that confirm the seal. One is not enough: a single
-/// dropped connect to a live proxy would start COMPILE online.
-const SEAL_CONFIRM_PROBES: u32 = 3;
-
-/// Longest the guest waits for the seal. A healthy host seals within seconds of
-/// fetch-complete (plus a bounded cache copy while this VM is paused); past this the
-/// host is gone — e.g. restarted mid-build, orphaning this VM — so fail the build and
-/// power off rather than wait forever or compile with the network possibly up.
-const SEAL_WAIT_MAX: Duration = Duration::from_secs(300);
-
-/// Block until the host has sealed the network (the proxy unreachable on
-/// [`SEAL_CONFIRM_PROBES`] consecutive TCP probes). Fails CLOSED: COMPILE runs dependency
-/// code that must never have the network (design §9 P2-7), so a seal that isn't
-/// confirmed within [`SEAL_WAIT_MAX`] is an error, never "compile anyway". The host owns
-/// the TAP; we cannot bring it back.
-fn wait_for_seal(proxy: Option<&str>) -> Result<()> {
-    let Some(proxy) = proxy else { return Ok(()) };
-    let (host, port) = split_proxy(proxy);
-    let authority = format!("{host}:{port}");
-    let started = std::time::Instant::now();
-    let mut unreachable = 0;
-    while unreachable < SEAL_CONFIRM_PROBES {
-        if started.elapsed() > SEAL_WAIT_MAX {
-            anyhow::bail!(
-                "the build network was not sealed within {}s; refusing to compile",
-                SEAL_WAIT_MAX.as_secs()
-            );
-        }
-        let reachable = std::net::ToSocketAddrs::to_socket_addrs(&authority)
-            .ok()
-            .and_then(|mut addrs| addrs.next())
-            .map(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(500)).is_ok())
-            .unwrap_or(false);
-        unreachable = if reachable { 0 } else { unreachable + 1 };
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    Ok(())
-}
-
-fn split_proxy(proxy: &str) -> (String, String) {
-    let no_scheme = proxy.split("://").last().unwrap_or(proxy);
-    let authority = no_scheme.split('/').next().unwrap_or(no_scheme);
-    match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.to_string()),
-        None => (authority.to_string(), "80".to_string()),
-    }
-}
-
 fn append_log(msg: &str) -> Result<()> {
     eprint!("{msg}");
     let mut f = std::fs::OpenOptions::new()
@@ -614,15 +558,21 @@ mod tests {
     }
 
     #[test]
-    fn split_proxy_handles_scheme_and_default_port() {
-        assert_eq!(
-            split_proxy("http://10.0.0.1:3128"),
-            ("10.0.0.1".to_string(), "3128".to_string())
-        );
-        assert_eq!(
-            split_proxy("10.0.0.1"),
-            ("10.0.0.1".to_string(), "80".to_string())
-        );
+    fn dockerfile_args_read_the_stage_and_refuse_a_bad_one() {
+        let d =
+            dockerfile_args("jkbase.dockerfile=ops/Dockerfile jkbase.fetch_stage=deps").unwrap();
+        assert_eq!(d.path.as_deref(), Some("ops/Dockerfile"));
+        assert_eq!(d.fetch_stage.as_deref(), Some("deps"));
+        assert!(d.fetch_window.is_none());
+        let d = dockerfile_args("jkbase.proxy=x").unwrap();
+        assert!(d.path.is_none() && d.fetch_stage.is_none());
+        for bad in [
+            "jkbase.fetch_stage=Deps",
+            "jkbase.fetch_stage=-x",
+            "jkbase.fetch_deadline=x",
+        ] {
+            assert!(dockerfile_args(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

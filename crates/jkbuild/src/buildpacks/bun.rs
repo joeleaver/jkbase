@@ -424,6 +424,8 @@ mod tests {
             env: crate::env::BuildEnv::new(),
             proxy: None,
             dockerfile: None,
+            fetch_stage: None,
+            fetch_window: None,
             cache_forfeited: false,
         }
     }

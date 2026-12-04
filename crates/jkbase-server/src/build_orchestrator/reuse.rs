@@ -60,6 +60,7 @@ pub(super) async fn compute_build_key(
             Builder::Dockerfile => "dockerfile",
         },
         dockerfile: spec.dockerfile.as_deref(),
+        fetch_stage: spec.fetch_stage.as_deref(),
         exclude: &spec.exclude,
         toolchain: (toolchain_file, toolchain_digest),
         agent: agent_digest.as_deref(),
