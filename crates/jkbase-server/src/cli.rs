@@ -6,6 +6,11 @@ use clap::Parser;
 use std::path::PathBuf;
 use tracing::warn;
 
+/// The smallest `--build-disk-floor-gib` accepted: room for one deploy's unreserved staging
+/// (a 2 GiB upload, its unpacked tree) plus the control store and logs, so no setting can
+/// hand build VMs the disk those writes need.
+pub(crate) const MIN_BUILD_DISK_FLOOR_GIB: u64 = 4;
+
 #[derive(Parser)]
 #[command(name = "jkbase-server", about = "jkbase platform server")]
 pub(crate) struct Args {
@@ -192,8 +197,11 @@ pub(crate) struct Args {
     /// remainder; builds that don't fit queue, fairly per tenant, like build memory. The floor
     /// covers host writes no reservation tracks: package-mirror growth up to its 10 GiB cap,
     /// deploy staging (a 2 GiB upload unpacked, its source image and collected artifacts),
-    /// hibernation snapshots, the control store and logs.
-    #[arg(long, default_value = "16")]
+    /// hibernation snapshots, the control store and logs. At least
+    /// [`MIN_BUILD_DISK_FLOOR_GIB`]: a smaller floor lets one unreserved deploy staging fill
+    /// the disk that redb and every tenant's data disk share.
+    #[arg(long, default_value = "16",
+          value_parser = clap::value_parser!(u64).range(MIN_BUILD_DISK_FLOOR_GIB..))]
     pub(crate) build_disk_floor_gib: u64,
 
     /// Ceiling (bytes) on the package mirror's content store. Once the cached blobs
@@ -331,5 +339,39 @@ pub(crate) fn resolve_guest_kernel(fc_dir: &std::path::Path) -> std::path::PathB
         lts
     } else {
         fc_dir.join("vmlinux.bin")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_floor(gib: &str) -> Result<u64, clap::Error> {
+        Args::try_parse_from([
+            "jkbase-server",
+            "--fc-dir",
+            "/fc",
+            "--agent-bin",
+            "/agent",
+            "--build-disk-floor-gib",
+            gib,
+        ])
+        .map(|a| a.build_disk_floor_gib)
+    }
+
+    #[test]
+    fn a_build_disk_floor_below_the_minimum_is_refused() {
+        for low in [0, MIN_BUILD_DISK_FLOOR_GIB - 1] {
+            let err = parse_floor(&low.to_string()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{low}: {err}"
+            );
+        }
+        assert_eq!(
+            parse_floor(&MIN_BUILD_DISK_FLOOR_GIB.to_string()).unwrap(),
+            MIN_BUILD_DISK_FLOOR_GIB
+        );
     }
 }

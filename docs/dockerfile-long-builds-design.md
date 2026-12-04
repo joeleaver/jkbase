@@ -361,15 +361,27 @@ v1; D7.
   checked only at intake, so one tenant with several projects could fill the host disk and
   ENOSPC every tenant's data disks. Two host checks close it:
   1. **Admission:** a host-wide build-disk budget, the disk twin of `BuildMemBudget` (same fair
-     per-tenant admission). Each build VM reserves the logical size of its scratch + output +
-     cache drives + one cache-capture allowance before boot, and releases it at teardown. The
+     per-tenant admission). Each build VM reserves, before anything of it is written: the
+     logical size of its scratch + output + cache drives, one cache-capture allowance, its
+     source image (sized from the build input, then written to exactly that size), and one
+     collection allowance equal to the output drive's logical size. Every host copy out of the
+     output image (the dumped artifact, the untarred static tree, a precompiled module) is
+     charged against the collection allowance before it is written and refused past it; the part
+     kept in staging stays reserved until the staged deployment is handed back or deleted, the
+     rest is released at teardown. A Dockerfile build reserves 16 + 6 + 16 GiB of drives,
+     16 GiB of capture and 6 GiB of collection, plus its source. The build input is hard-linked from the unpacked upload, never copied, so
+     it takes no data (a file that can't be linked fails the build). The
      budget is the data-dir filesystem's free space minus a reserve, sampled at each admission
      **minus the outstanding reservations** (this double-counts blocks running builds already
      wrote, which errs safe; not subtracting would let builds admitted together overcommit). The
      reserve is not a fixed number: it is the unallocated remainder of every tenant data disk
      (logical minus allocated, the same quantity `storage.rs`'s Reserved view protects) plus a
-     fixed floor, so builds never eat space the data disks may still claim. This also bounds
-     today's language builds.
+     fixed floor (`--build-disk-floor-gib`, default 16, at least 4), so builds never eat space
+     the data disks may still claim. This also bounds today's language builds. Free space is
+     re-sampled while builds wait; if it shrinks so far that the build at the head of the queue
+     can never fit, even once every running build releases, that build is refused with the same
+     message as one too big to ever fit, and the next one is considered. The memory budget is
+     fixed, so its head is never refused this way.
   2. **Capture:** before the seal-time copy, skip the capture (nothing persists) if the live
      image's allocated size exceeds the VM's capture allowance or free space minus the reserve.
   Counting Dockerfile caches at logical size in the quota's Reserved view was considered: it
