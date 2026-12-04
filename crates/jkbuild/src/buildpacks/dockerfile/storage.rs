@@ -1,0 +1,338 @@
+//! Where a Dockerfile build's container store lives, and how the persistent one is kept
+//! (design §6.1, §6.4).
+//!
+//! When the cache drive is really mounted, the store is `/cache/containers/storage`: the host
+//! captures the drive at the seal, so the next build of the target starts with this one's pulled
+//! base images and `--layers` step cache. Otherwise (no drive, or the tmpfs fallback, which
+//! would put multi-GiB storage in guest RAM) it is on scratch and dies with the VM.
+//!
+//! The persistent store is only ever the tenant's own (one image per project and target), so
+//! everything here defends the tenant against a store that went bad, never another tenant: the
+//! host never reads it. Before the build it is probed, its leftover working containers dropped,
+//! and garbage-collected; past [`WIPE_AT`] full, or on any storage error, it is wiped and the
+//! build runs cold. A wipe that fails moves the store to scratch for this build.
+//!
+//! **Garbage collection keeps the last [`KEEP_BUILDS`] builds.** A plain `buildah rmi --prune`
+//! deletes every untagged image, which with `--layers` is every intermediate step, and in a
+//! multi-stage build the whole non-final stage chain (the deps stage the cache exists for).
+//! `--save-stages` doesn't tag them either. So after every build, success or failure, each
+//! step image buildah reported (`--> <id>`) is tagged `localhost/jkbuild-keep:<seq>-<i>`; GC
+//! removes the tags of all but the newest [`KEEP_BUILDS`] seqs, then prunes. Pulled base images
+//! keep their own tags and are bounded by the wipe threshold. A `RUN` step can print a forged
+//! `-->` line; that only pins (or fails to pin) images in its own store, so tagging is
+//! best-effort.
+
+use super::buildah::{Buildah, combined, failure, output};
+use crate::buildpack::BuildContext;
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+/// The container store, under the cache drive's mountpoint.
+const CACHE_STORE: &str = "containers/storage";
+/// What a wipe deletes, under the cache drive's mountpoint: the store and anything buildah
+/// left beside it.
+const CACHE_CONTAINERS: &str = "containers";
+/// The file (under scratch) where fetch records the store it used, so compile opens the same.
+const ROOT_RECORD: &str = "containers/storage-root";
+/// The repository the per-build keep tags are made in.
+const KEEP_REPO: &str = "localhost/jkbuild-keep";
+/// How many builds' step images GC keeps.
+pub(super) const KEEP_BUILDS: usize = 2;
+/// Fraction of the cache filesystem in use, after GC, past which the store is wiped.
+pub(super) const WIPE_AT: (u64, u64) = (3, 4);
+/// Most step images one build tags (a forged flood of `-->` lines stops here).
+const MAX_KEEP_TAGS: usize = 1024;
+
+/// The container store a build uses.
+pub(super) struct Store {
+    pub buildah: Buildah,
+    /// On the cache drive (persists) rather than scratch.
+    pub cached: bool,
+    /// The seq this build's keep tags take.
+    next_seq: u64,
+}
+
+/// The scratch drive's build dir: the parent of the layers dir.
+fn scratch_of<'a>(ctx: &'a BuildContext) -> &'a Path {
+    ctx.layers_dir.parent().unwrap_or(ctx.layers_dir)
+}
+
+/// Where the store goes: on the cache drive only when it is really mounted. Pure.
+pub(super) fn store_root(cache_dir: &Path, scratch: &Path, cache_mounted: bool) -> PathBuf {
+    if cache_mounted {
+        cache_dir.join(CACHE_STORE)
+    } else {
+        scratch.join(CACHE_STORE)
+    }
+}
+
+/// Open the store for the fetch phase: pick it, and when it persists, make it fit to build in.
+pub(super) fn open_for_fetch(ctx: &BuildContext) -> Store {
+    let scratch = scratch_of(ctx);
+    let mounted = crate::cache_drive::cache_drive_mounted();
+    let buildah = Buildah::new(store_root(ctx.cache_dir, scratch, mounted), scratch);
+    let store = if mounted {
+        prepare(buildah, ctx.cache_dir, scratch)
+    } else {
+        Store {
+            buildah,
+            cached: false,
+            next_seq: 1,
+        }
+    };
+    record_root(scratch, &store.buildah.root);
+    store
+}
+
+/// The store fetch used, for the compile phase (offline: nothing here may need a rebuild).
+pub(super) fn open_for_compile(ctx: &BuildContext) -> Result<Buildah> {
+    let scratch = scratch_of(ctx);
+    let root = std::fs::read_to_string(scratch.join(ROOT_RECORD))
+        .context("reading the container store the fetch phase used")?;
+    Ok(Buildah::new(PathBuf::from(root), scratch))
+}
+
+fn record_root(scratch: &Path, root: &Path) {
+    let path = scratch.join(ROOT_RECORD);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, root.as_os_str().as_encoded_bytes()) {
+        eprintln!("jkbuild: recording the container store failed: {e}");
+    }
+}
+
+/// Probe the persistent store, drop leftover working containers, GC it, and wipe it when any
+/// of that fails or it is still past [`WIPE_AT`].
+fn prepare(buildah: Buildah, cache_dir: &Path, scratch: &Path) -> Store {
+    let healthy = buildah.capture("buildah images", ["images", "-a", "--quiet"]).is_ok()
+        // A build interrupted mid-step leaves its working container (S3); committed layers stay.
+        && buildah.run("buildah rm --all", ["rm", "--all"]).is_ok();
+    if !healthy {
+        eprintln!("jkbuild: the cached container store is unusable; building cold");
+        return wipe(buildah, cache_dir, scratch);
+    }
+    let next_seq = match gc(&buildah) {
+        Ok(next_seq) => next_seq,
+        Err(e) => {
+            eprintln!("jkbuild: container store GC failed ({e:#}); building cold");
+            return wipe(buildah, cache_dir, scratch);
+        }
+    };
+    if fill(cache_dir).is_some_and(|(blocks, free)| over_wipe_threshold(blocks, free)) {
+        eprintln!(
+            "jkbuild: the cached container store is over 75% of its drive after GC; building cold"
+        );
+        return wipe(buildah, cache_dir, scratch);
+    }
+    Store {
+        buildah,
+        cached: true,
+        next_seq,
+    }
+}
+
+/// Remove keep tags older than the last [`KEEP_BUILDS`] builds, then every image nothing
+/// references. Returns the seq the coming build tags with.
+fn gc(buildah: &Buildah) -> Result<u64> {
+    let listing = buildah.capture(
+        "buildah images",
+        ["images", "-a", "--format", "{{.Name}}:{{.Tag}}"],
+    )?;
+    let plan = plan_gc(&listing);
+    for tag in &plan.stale {
+        buildah.run("buildah rmi", ["rmi", tag.as_str()])?;
+    }
+    buildah.run("buildah rmi --prune", ["rmi", "--prune"])?;
+    Ok(plan.next_seq)
+}
+
+/// Delete the persistent store and start a cold one in its place; if it can't be deleted
+/// (a `RUN` step can leave files no one may unlink), use scratch for this build.
+fn wipe(buildah: Buildah, cache_dir: &Path, scratch: &Path) -> Store {
+    let containers = cache_dir.join(CACHE_CONTAINERS);
+    match std::fs::remove_dir_all(&containers) {
+        Ok(()) => Store {
+            buildah,
+            cached: true,
+            next_seq: 1,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store {
+            buildah,
+            cached: true,
+            next_seq: 1,
+        },
+        Err(e) => {
+            eprintln!(
+                "jkbuild: wiping {} failed ({e}); container store on scratch",
+                containers.display()
+            );
+            let root = store_root(cache_dir, scratch, false);
+            record_root(scratch, &root);
+            Store {
+                buildah: Buildah::new(root, scratch),
+                cached: false,
+                next_seq: 1,
+            }
+        }
+    }
+}
+
+/// Run a build (`build` makes the command for a store), keep its step images, and when a
+/// persistent store fails with a storage error, wipe it and run the build once more cold.
+pub(super) fn build_with_recovery(
+    mut store: Store,
+    ctx: &BuildContext,
+    build: impl Fn(&Buildah) -> std::process::Command,
+) -> Result<()> {
+    let out = run_build(&store, &build)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    if !(store.cached && is_storage_error(&combined(&out), &store.buildah.root)) {
+        return Err(failure("buildah build", &out));
+    }
+    eprintln!(
+        "jkbuild: buildah reported a storage error; wiping the cached store and building cold"
+    );
+    let scratch = scratch_of(ctx);
+    store = wipe(store.buildah, ctx.cache_dir, scratch);
+    let out = run_build(&store, &build)?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(failure("buildah build (cold, after a storage error)", &out))
+    }
+}
+
+fn run_build(store: &Store, build: &impl Fn(&Buildah) -> std::process::Command) -> Result<Output> {
+    let out = output("buildah build", build(&store.buildah))?;
+    if store.cached {
+        keep(store, &combined(&out));
+    }
+    Ok(out)
+}
+
+/// Tag each step image a build reported so the next [`KEEP_BUILDS`] builds' GC keeps it.
+/// Best-effort: a tag that fails (an id that was forged, or is gone) is skipped.
+fn keep(store: &Store, build_output: &str) {
+    for (i, id) in step_image_ids(build_output).iter().enumerate() {
+        let tag = keep_tag(store.next_seq, i + 1);
+        if store
+            .buildah
+            .run("buildah tag", ["tag", id.as_str(), tag.as_str()])
+            .is_err()
+        {
+            eprintln!("jkbuild: could not keep step image {id}");
+        }
+    }
+}
+
+/// The cache filesystem's (total, free) blocks, or `None` if it can't be read.
+fn fill(cache_dir: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(cache_dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_blocks as u64, st.f_bfree as u64))
+}
+
+/// Whether a filesystem of `blocks` with `free` unused is past [`WIPE_AT`] in use. Pure.
+pub(super) fn over_wipe_threshold(blocks: u64, free: u64) -> bool {
+    let used = blocks.saturating_sub(free) as u128;
+    used * WIPE_AT.1 as u128 > blocks as u128 * WIPE_AT.0 as u128
+}
+
+/// The keep tag of a build's `i`th step image.
+pub(super) fn keep_tag(seq: u64, i: usize) -> String {
+    format!("{KEEP_REPO}:{seq}-{i}")
+}
+
+/// What GC removes, and the seq the next build tags with.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct GcPlan {
+    /// Keep tags of builds older than the last [`KEEP_BUILDS`].
+    pub stale: Vec<String>,
+    pub next_seq: u64,
+}
+
+/// Plan GC from a `buildah images -a --format '{{.Name}}:{{.Tag}}'` listing. Pure.
+pub(super) fn plan_gc(listing: &str) -> GcPlan {
+    let tags: Vec<(u64, &str)> = listing
+        .lines()
+        .map(str::trim)
+        .filter_map(|name| Some((keep_seq(name)?, name)))
+        .collect();
+    let mut seqs: Vec<u64> = tags.iter().map(|(s, _)| *s).collect();
+    seqs.sort_unstable_by(|a, b| b.cmp(a));
+    seqs.dedup();
+    let kept = &seqs[..seqs.len().min(KEEP_BUILDS)];
+    let mut stale: Vec<String> = tags
+        .iter()
+        .filter(|(s, _)| !kept.contains(s))
+        .map(|(_, name)| name.to_string())
+        .collect();
+    stale.sort();
+    stale.dedup();
+    GcPlan {
+        stale,
+        next_seq: seqs.first().map_or(1, |s| s.saturating_add(1)),
+    }
+}
+
+/// The build seq of a keep tag (`localhost/jkbuild-keep:<seq>-<i>`), or `None` for any other
+/// name.
+fn keep_seq(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix(KEEP_REPO)?.strip_prefix(':')?;
+    let (seq, i) = rest.split_once('-')?;
+    i.parse::<u64>().ok()?;
+    seq.parse().ok()
+}
+
+/// The step image ids a `buildah build --layers` reported (`--> <id>` and
+/// `--> Using cache <id>` lines), in order, once each (by their 12-hex short form). Pure.
+pub(super) fn step_image_ids(build_output: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    build_output
+        .lines()
+        .filter_map(|l| l.strip_prefix("--> "))
+        .filter_map(|rest| rest.split_whitespace().last())
+        .filter(|id| {
+            (12..=64).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        .filter(|id| seen.insert(id[..12].to_string()))
+        .take(MAX_KEEP_TAGS)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a failed build's output says the container store is broken, rather than the
+/// Dockerfile or a `RUN` step failed. Only buildah's own `Error:` lines count, and only when
+/// they name a lookup the store should have answered or a path inside the store. A tenant's
+/// `RUN` can forge such a line; that only wipes and rebuilds its own cache. Pure.
+pub(super) fn is_storage_error(build_output: &str, root: &Path) -> bool {
+    const MARKERS: [&str; 5] = [
+        "layer not known",
+        "image not known",
+        "locating item named",
+        "identifier is not a",
+        "does not exist in the store",
+    ];
+    let root = root.to_string_lossy();
+    build_output
+        .lines()
+        .filter(|l| l.starts_with("Error: ") && !l.contains("while running runtime"))
+        .any(|l| {
+            MARKERS.iter().any(|m| l.contains(m)) || (!root.is_empty() && l.contains(root.as_ref()))
+        })
+}
+
+#[cfg(test)]
+#[path = "storage_tests.rs"]
+mod tests;

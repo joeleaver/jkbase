@@ -25,7 +25,7 @@ use std::time::Duration;
 
 const SRC: &str = "/src";
 const OUT: &str = "/out";
-const CACHE: &str = "/cache";
+const CACHE: &str = crate::cache_drive::CACHE_MOUNTPOINT;
 const WORKSPACE: &str = "/scratch/workspace";
 const LAYERS: &str = "/scratch/layers";
 
@@ -432,7 +432,7 @@ fn mount_early() {
     // cache dir; bun silently falls back). Fall back to a tmpfs so /cache is always
     // writable (ephemeral, per-build; a persistent vde cache drive is the wired
     // follow-up). When vde IS attached the ext4 mount wins and the cache persists.
-    if mount("/dev/vde", CACHE, "ext4", 0).is_err() {
+    if mount(crate::cache_drive::CACHE_DEVICE, CACHE, "ext4", 0).is_err() {
         mount_log("tmpfs", CACHE, "tmpfs", 0);
     }
 }
@@ -503,9 +503,7 @@ fn signal_fetch_complete() {
 /// every build instead of dropping it.
 fn sync_cache_drive() -> bool {
     use std::os::fd::AsRawFd;
-    let mounted = std::fs::read_to_string("/proc/self/mounts")
-        .is_ok_and(|m| m.lines().any(|l| l.starts_with("/dev/vde /cache ext4 ")));
-    if !mounted {
+    if !crate::cache_drive::cache_drive_mounted() {
         return false;
     }
     let Ok(dir) = std::fs::File::open(CACHE) else {

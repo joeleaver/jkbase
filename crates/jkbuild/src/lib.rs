@@ -11,6 +11,7 @@
 //! - [`buildpacks`] — the per-language modules: Bun, Node, Rust, Python, Go.
 //! - [`function_build`] — the function-builder matrix (NOT CNB): source → ONE
 //!   `wasi:http` component (`/out/function.wasm`), language-dispatched.
+//! - [`cache_drive`] — whether `/cache` really is the persistent cache drive.
 //! - [`env`] — layer env accumulation.
 //! - [`export`] — translate a build into the `/out` artifact (index + manifest
 //!   + cache metadata; layer packing).
@@ -18,6 +19,7 @@
 
 pub mod buildpack;
 pub mod buildpacks;
+pub mod cache_drive;
 pub mod env;
 pub mod export;
 pub mod function_build;
