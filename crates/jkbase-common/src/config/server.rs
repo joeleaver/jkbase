@@ -65,6 +65,14 @@ pub struct ServerConfig {
     /// path and for backward-compatible parsing of older manifests.
     #[serde(default)]
     pub dockerfile: Option<String>,
+    /// Two-phase Dockerfile mode (`builder = "dockerfile"` only): the `FROM … AS <name>`
+    /// stage built ONLINE, inside the network window; the host then seals and the rest of
+    /// the Dockerfile builds OFFLINE, for as long as the project's build timeout allows.
+    /// Absent → single-phase (the whole build inside the window). The host checks only the
+    /// grammar ([`jkbuild_types::dockerfile::is_valid_stage_name`]); the build VM checks the
+    /// stage exists. See `docs/dockerfile-long-builds-design.md` §4.
+    #[serde(default)]
+    pub fetch_stage: Option<String>,
     pub port: u16,
     pub health_check: Option<HealthCheckConfig>,
     #[serde(default)]
@@ -167,6 +175,19 @@ impl ServerConfig {
             anyhow::bail!(
                 "[servers.{server_name}]: `language` is not valid with `builder = \"dockerfile\"` (the image carries its own runtime)"
             );
+        }
+        if let Some(stage) = self.fetch_stage.as_deref() {
+            if builder != Builder::Dockerfile {
+                anyhow::bail!(
+                    "[servers.{server_name}]: `fetch_stage` is only valid with `builder = \"dockerfile\"` (it names the Dockerfile stage built online)"
+                );
+            }
+            if !jkbuild_types::dockerfile::is_valid_stage_name(stage) {
+                anyhow::bail!(
+                    "[servers.{server_name}]: fetch_stage {stage:?} is not a Dockerfile stage name: use 1 to {} characters, a lower-case letter first, then lower-case letters, digits, `_`, `.` or `-` (the stage's `FROM … AS <name>`)",
+                    jkbuild_types::dockerfile::MAX_STAGE_NAME_LEN
+                );
+            }
         }
         Ok(())
     }
@@ -381,5 +402,60 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.servers["api"].validate("api").is_err());
+    }
+
+    fn server(toml: &str) -> ServerConfig {
+        let mut cfg: ProjectConfig = toml::from_str(toml).unwrap();
+        cfg.servers.remove("api").unwrap()
+    }
+
+    #[test]
+    fn fetch_stage_needs_the_dockerfile_builder_and_a_stage_name() {
+        let df = "[servers.api]\nbuilder = \"dockerfile\"\nport = 3000\n";
+        assert_eq!(server(df).fetch_stage, None, "absent: single-phase");
+
+        let api = server(&format!("{df}fetch_stage = \"deps\"\n"));
+        assert_eq!(api.fetch_stage.as_deref(), Some("deps"));
+        api.validate("api").unwrap();
+        server(&format!("{df}fetch_stage = \"fetch.v2-x_1\"\n"))
+            .validate("api")
+            .unwrap();
+
+        // Only a Dockerfile build has stages.
+        for other in ["", "builder = \"auto\"\n"] {
+            let api = server(&format!(
+                "[servers.api]\n{other}fetch_stage = \"deps\"\nport = 3000\n"
+            ));
+            let err = api.validate("api").unwrap_err().to_string();
+            assert!(
+                err.contains("only valid with `builder = \"dockerfile\"`"),
+                "{err}"
+            );
+        }
+
+        // The grammar: what a stage name can be, and a single safe cmdline token.
+        for bad in [
+            "",
+            "Deps",
+            "1deps",
+            "-x",
+            "deps stage",
+            "deps;reboot",
+            "a/b",
+            "x=y",
+        ] {
+            let api = server(&format!("{df}fetch_stage = {bad:?}\n"));
+            let err = api.validate("api").unwrap_err().to_string();
+            assert!(
+                err.contains("is not a Dockerfile stage name"),
+                "{bad:?}: {err}"
+            );
+        }
+        let long = "a".repeat(65);
+        assert!(
+            server(&format!("{df}fetch_stage = \"{long}\"\n"))
+                .validate("api")
+                .is_err()
+        );
     }
 }
