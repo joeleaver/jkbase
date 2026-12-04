@@ -43,12 +43,14 @@ use std::process::Command;
 
 mod buildah;
 mod expand;
+mod heredoc;
 mod parse;
 mod scan;
 mod steps;
 mod storage;
 mod supervise;
 mod two_phase;
+mod words;
 
 /// Image tag built into the in-VM container store, then mounted/inspected.
 const IMAGE_TAG: &str = "jkbuild-app:latest";
@@ -81,15 +83,17 @@ impl Buildpack for DockerfileBuildpack {
         // only the fetch stage does (`two_phase`). The container store is the persistent
         // layer cache when the cache drive is mounted, else scratch (`storage`).
         let dockerfile_abs = dockerfile_path(ctx)?;
-        let text = std::fs::read_to_string(&dockerfile_abs)
-            .with_context(|| format!("reading {}", dockerfile_abs.display()))?;
-        let instructions = parse::parse(&text);
-        let file = scan::Dockerfile::new(&instructions, parse::escape_char(&text))?;
-        // In every mode: a remote ADD can never be reused offline (spike S1).
-        file.reject_remote_add()?;
+        let two_phase = two_phase_dockerfile(ctx.fetch_stage.as_deref(), &dockerfile_abs)?;
+        let file = match &two_phase {
+            Some((stage, parsed)) => Some((
+                stage.as_str(),
+                scan::Dockerfile::new(&parsed.instructions, parsed.escape)?,
+            )),
+            None => None,
+        };
         let mut store = storage::open_for_fetch(ctx);
-        let built = match ctx.fetch_stage.as_deref() {
-            Some(stage) => two_phase::fetch(&mut store, ctx, &file, stage, &dockerfile_abs),
+        let built = match &file {
+            Some((stage, file)) => two_phase::fetch(&mut store, ctx, file, stage, &dockerfile_abs),
             None => storage::build_with_recovery(&mut store, ctx, |buildah| {
                 let mut cmd = build_command(
                     buildah,
@@ -233,6 +237,20 @@ pub fn oci_config_to_launch(config_json: &str) -> Result<Launch> {
     })
 }
 
+/// For a two-phase build, its fetch stage and the Dockerfile, read and checked as two-phase
+/// mode requires ([`two_phase::read`]: no remote `ADD`, nothing the scan can't read as buildah
+/// does). `None` for a single-phase build, which never reads, parses or scans its Dockerfile
+/// here: nothing two-phase mode refuses can refuse it, and it builds as it always has.
+fn two_phase_dockerfile(
+    fetch_stage: Option<&str>,
+    dockerfile: &Path,
+) -> Result<Option<(String, parse::Parsed)>> {
+    let Some(stage) = fetch_stage else {
+        return Ok(None);
+    };
+    Ok(Some((stage.to_string(), two_phase::read(dockerfile)?)))
+}
+
 /// The Dockerfile's path under the app dir; `Err` if it isn't there.
 fn dockerfile_path(ctx: &BuildContext) -> Result<PathBuf> {
     let dockerfile = ctx.dockerfile.as_deref().unwrap_or("Dockerfile");
@@ -343,5 +361,48 @@ mod tests {
         assert_eq!(l.env.len(), 2);
         assert_eq!(l.env.get("GOOD").map(String::as_str), Some("1"));
         assert_eq!(l.env.get("ALSO").map(String::as_str), Some("2"));
+    }
+
+    fn dockerfile_in(dir: &tempfile::TempDir, name: &str, text: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn remote_add_is_refused_only_in_two_phase_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "FROM alpine AS deps\nRUN true\nFROM deps\nADD https://e/x.tgz /x\n";
+        let path = dockerfile_in(&dir, "Dockerfile", text);
+        // Single-phase: the Dockerfile isn't read here at all, so it builds as it always has.
+        assert!(two_phase_dockerfile(None, &path).unwrap().is_none());
+        let err = two_phase_dockerfile(Some("deps"), &path).unwrap_err();
+        assert!(format!("{err:#}").contains("remote source"), "{err:#}");
+    }
+
+    #[test]
+    fn a_dockerfile_the_scan_cant_read_refuses_only_two_phase_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dockerfile_in(&dir, "Dockerfile", "FROM a\nRUN cat <<EOF\nnever\n");
+        assert!(two_phase_dockerfile(None, &path).unwrap().is_none());
+        assert!(two_phase_dockerfile(Some("a"), &path).is_err());
+        let missing = dir.path().join("absent");
+        assert!(two_phase_dockerfile(None, &missing).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_preprocessed_dockerfile_is_refused_in_two_phase_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dockerfile_in(&dir, "Dockerfile.in", "FROM a AS deps\n");
+        let err = two_phase_dockerfile(Some("deps"), &path).unwrap_err();
+        assert!(format!("{err:#}").contains("cpp"), "{err:#}");
+        let (stage, parsed) = two_phase_dockerfile(
+            Some("deps"),
+            &dockerfile_in(&dir, "Dockerfile", "FROM a AS deps\n"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stage, "deps");
+        assert_eq!(parsed.instructions.len(), 1);
     }
 }

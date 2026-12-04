@@ -1,11 +1,19 @@
-//! A Dockerfile, split into its instructions — just enough of the grammar for the two-phase
-//! scan ([`super::scan`]): parser directives (`# escape=`), comments, line continuations and
-//! heredocs (`RUN <<EOF … EOF`), so that a heredoc body or a continued line is never read as
-//! an instruction of its own.
+//! A Dockerfile, split into its instructions exactly as buildah splits it, for the two-phase
+//! scan ([`super::scan`]). buildah 1.44 parses with its vendored imagebuilder v1.2.21
+//! (`dockerfile/parser/parser.go`, `Parse`), not with BuildKit's frontend; this follows that
+//! code: the byte-order mark, the escape directive, comments, line continuations, the
+//! keyword/flags split ([`super::words`]) and heredoc bodies ([`super::heredoc`]), so that a
+//! heredoc body or a continued line is never read as an instruction of its own, and no
+//! instruction buildah runs is hidden from the scan.
 //!
-//! This parses the tenant's own file inside the tenant's own build VM (design §4.2: not
-//! P0-3): a parser gap hurts only that build, and buildah, not this, is what builds. It never
-//! fails; text it can't make sense of becomes an instruction the scan ignores.
+//! The scan runs inside the tenant's own build VM (design §4.2: not P0-3), but it decides
+//! what two-phase mode allows, so where buildah's reading can't be reproduced with
+//! certainty the Dockerfile is refused, never guessed at. Text buildah itself rejects (an
+//! unterminated heredoc, a bad escape directive) is refused too: it could not build anyway.
+
+use super::heredoc::{Heredoc, heredocs_from_line};
+use super::words::{extract_flags, json_array, split_ws_once};
+use anyhow::{Result, anyhow, bail};
 
 /// One instruction, its continuation lines joined.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,159 +22,211 @@ pub(super) struct Instruction {
     pub line: usize,
     /// The instruction word, upper-cased (`FROM`, `RUN`, …).
     pub keyword: String,
-    /// Everything after the keyword, trimmed (heredoc bodies not included).
+    /// Everything after the keyword, trimmed (heredoc bodies not included); for messages.
     pub args: String,
+    /// The leading `--flag[=value]` words, quotes removed.
+    pub flags: Vec<String>,
+    /// The arguments after the flags, trimmed.
+    pub rest: String,
+    /// The heredocs it opens, in order.
+    pub heredocs: Vec<Heredoc>,
 }
 
-/// The Dockerfile escape character: `\` unless an `# escape=` directive says `` ` ``.
-pub(super) fn escape_char(text: &str) -> char {
-    for line in text.lines() {
-        let Some(rest) = line.trim().strip_prefix('#') else {
-            // Directives are only read before the first instruction, comment or blank line.
-            break;
-        };
-        let Some((key, value)) = rest.split_once('=') else {
-            break;
-        };
-        let key = key.trim().to_ascii_lowercase();
-        if !key.chars().all(|c| c.is_ascii_alphabetic()) || key.is_empty() {
-            break;
-        }
-        if key == "escape" {
-            return match value.trim() {
-                "`" => '`',
-                _ => '\\',
-            };
-        }
-    }
-    '\\'
+/// A Dockerfile's instructions and its escape character.
+#[derive(Debug)]
+pub(super) struct Parsed {
+    pub instructions: Vec<Instruction>,
+    /// `\` unless an `# escape=` directive says `` ` ``.
+    pub escape: char,
 }
+
+const BOM: char = '\u{feff}';
 
 /// Split a Dockerfile into its instructions. Pure.
-pub(super) fn parse(text: &str) -> Vec<Instruction> {
-    let escape = escape_char(text);
+pub(super) fn parse(text: &str) -> Result<Parsed> {
+    // `Parse` strips a byte-order mark from the first line only. Go's lexer skips one at the
+    // start of a word and nowhere else: refuse any other rather than guess.
+    let text = text.strip_prefix(BOM).unwrap_or(text);
+    if let Some(at) = text.find(BOM) {
+        let line = text[..at].matches('\n').count() + 1;
+        bail!(
+            "line {line}: a byte-order mark (U+FEFF) inside the Dockerfile can't be read as buildah does"
+        );
+    }
     let lines: Vec<&str> = text.lines().collect();
+    let mut directives = Directives::default();
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let start = i;
-        let first = lines[i];
+        let first = lines[i].trim_start();
         i += 1;
-        if is_blank_or_comment(first) {
+        directives
+            .read(first)
+            .map_err(|e| anyhow!("line {}: {e}", start + 1))?;
+        let escape = directives.escape;
+        let (head, mut ended) = trim_continuation(strip_comment(first), escape);
+        if ended && head.is_empty() {
             continue;
         }
-        // Join continuation lines: a line ending in the escape character continues onto the
-        // next; comment and blank lines inside a continuation are skipped (as Docker does).
-        let mut logical = String::new();
-        let mut current = first;
-        loop {
-            let trimmed = current.trim_end();
-            match trimmed.strip_suffix(escape) {
-                Some(head) if i < lines.len() => {
-                    logical.push_str(head);
-                    while i < lines.len() && is_blank_or_comment(lines[i]) {
-                        i += 1;
-                    }
-                    if i >= lines.len() {
-                        break;
-                    }
-                    current = lines[i];
-                    i += 1;
-                }
-                Some(head) => {
-                    logical.push_str(head);
-                    break;
-                }
-                None => {
-                    logical.push_str(trimmed);
-                    break;
-                }
+        let mut logical = head.to_string();
+        // A continuation skips comment and blank lines (as buildah does).
+        while !ended && i < lines.len() {
+            let next = lines[i];
+            i += 1;
+            let t = next.trim_start();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let (part, end) = trim_continuation(next, escape);
+            logical.push_str(part);
+            ended = end;
+        }
+        let mut ins = instruction(start + 1, &logical)?;
+        if can_contain_heredoc(&ins)? && logical.contains("<<") {
+            ins.heredocs = heredocs_from_line(&logical).map_err(|e| {
+                anyhow!("line {}: `{} {}`: {}", ins.line, ins.keyword, ins.args, e.0)
+            })?;
+            for doc in &ins.heredocs {
+                i = skip_body(&lines, i, doc).ok_or_else(|| {
+                    anyhow!(
+                        "line {}: heredoc `{}` is never terminated",
+                        ins.line,
+                        doc.name
+                    )
+                })?;
             }
         }
-        let logical = logical.trim();
-        let (keyword, args) = match logical.split_once(char::is_whitespace) {
-            Some((k, a)) => (k, a.trim()),
-            None => (logical, ""),
+        out.push(ins);
+    }
+    Ok(Parsed {
+        instructions: out,
+        escape: directives.escape,
+    })
+}
+
+/// The parser directives buildah reads (imagebuilder's `possibleParserDirective`): only
+/// `escape`, only on the leading lines, and the first line that isn't one ends them — a
+/// `# syntax=` line included, unlike BuildKit.
+struct Directives {
+    escape: char,
+    done: bool,
+    escape_seen: bool,
+}
+
+impl Default for Directives {
+    fn default() -> Self {
+        Directives {
+            escape: '\\',
+            done: false,
+            escape_seen: false,
+        }
+    }
+}
+
+impl Directives {
+    /// Read one (left-trimmed) leading line.
+    fn read(&mut self, line: &str) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        let Some(c) = escape_directive(&line.to_lowercase()) else {
+            self.done = true;
+            return Ok(());
         };
-        let keyword = keyword.to_ascii_uppercase();
-        // Heredoc bodies follow the instruction's line(s): skip each to its terminator.
-        if matches!(keyword.as_str(), "RUN" | "COPY" | "ADD") {
-            for (word, strip_tabs) in heredoc_words(args) {
-                while i < lines.len() {
-                    let body = lines[i];
-                    i += 1;
-                    let body = if strip_tabs {
-                        body.trim_start_matches('\t')
-                    } else {
-                        body
-                    };
-                    if body == word {
-                        break;
-                    }
-                }
-            }
+        if self.escape_seen {
+            bail!("only one escape parser directive can be used");
         }
-        out.push(Instruction {
-            line: start + 1,
-            keyword,
-            args: args.to_string(),
-        });
+        self.escape_seen = true;
+        match c {
+            '\\' | '`' => self.escape = c,
+            _ => bail!("invalid escape directive {c:?}: it must be ` or \\"),
+        }
+        Ok(())
     }
-    out
 }
 
-fn is_blank_or_comment(line: &str) -> bool {
-    let t = line.trim_start();
-    t.is_empty() || t.starts_with('#')
+/// `^#[ \t]*escape[ \t]*=[ \t]*(.).*$` on the lower-cased line: the character it names.
+fn escape_directive(line: &str) -> Option<char> {
+    let blank = [' ', '\t'];
+    let r = line.strip_prefix('#')?.trim_start_matches(blank);
+    let r = r.strip_prefix("escape")?.trim_start_matches(blank);
+    let r = r.strip_prefix('=')?;
+    // `[ \t]*` is greedy but gives back one character if nothing else follows.
+    r.trim_start_matches(blank)
+        .chars()
+        .next()
+        .or_else(|| r.chars().last())
 }
 
-/// The heredoc delimiters an instruction opens (`<<EOF`, `<<-EOF`, `<<"EOF"`, `<<'EOF'`), in
-/// order, each with whether its body's leading tabs are stripped (`<<-`). Only a whole
-/// whitespace-separated word counts, so `$((1<<2))` or `"a<<b"` opens nothing.
-pub(super) fn heredoc_words(args: &str) -> Vec<(String, bool)> {
-    args.split_whitespace()
-        .filter_map(|word| {
-            let rest = word.strip_prefix("<<")?;
-            if rest.starts_with('<') {
-                return None; // a here-string, `<<<`
-            }
-            let (rest, strip_tabs) = match rest.strip_prefix('-') {
-                Some(r) => (r, true),
-                None => (rest, false),
-            };
-            let name = match rest.chars().next() {
-                Some(q @ ('"' | '\'')) => rest.strip_prefix(q)?.strip_suffix(q)?,
-                _ => rest,
-            };
-            let mut chars = name.chars();
-            let valid = chars
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-            valid.then(|| (name.to_string(), strip_tabs))
-        })
-        .collect()
+/// `trimComments` (`^#.*$`): a line starting with `#` is empty.
+fn strip_comment(line: &str) -> &str {
+    if line.starts_with('#') { "" } else { line }
 }
 
-/// An instruction's leading `--flag[=value]` words and the rest of its arguments. Pure.
-pub(super) fn split_flags(args: &str) -> (Vec<&str>, &str) {
-    let mut flags = Vec::new();
-    let mut rest = args.trim_start();
-    while rest.starts_with("--") {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        flags.push(&rest[..end]);
-        rest = rest[end..].trim_start();
+/// `trimContinuationCharacter` (`\<escape>[ \t]*$`): the line without a trailing escape
+/// character, and whether the instruction ends here. An escaped escape character at the end
+/// still continues, as in buildah.
+fn trim_continuation(line: &str, escape: char) -> (&str, bool) {
+    match line.trim_end_matches([' ', '\t']).strip_suffix(escape) {
+        Some(head) => (head, false),
+        None => (line, true),
     }
-    (flags, rest)
 }
 
-/// The value of `--name=value` among `flags`, the last one winning (as in Docker).
-pub(super) fn flag_value<'a>(flags: &[&'a str], name: &str) -> Option<&'a str> {
-    let prefix = format!("--{name}=");
-    flags
-        .iter()
-        .rev()
-        .find_map(|f| f.strip_prefix(prefix.as_str()))
+/// `newNodeFromLine`/`splitCommand`: the keyword (lower-cased by buildah, upper-cased here),
+/// the flags and the arguments.
+fn instruction(line: usize, logical: &str) -> Result<Instruction> {
+    let (keyword, after) = split_ws_once(logical.trim());
+    let keyword = keyword.to_lowercase().to_ascii_uppercase();
+    let after = after.unwrap_or("");
+    let (flags, rest) =
+        extract_flags(after).map_err(|e| anyhow!("line {line}: `{keyword} {after}`: {e}"))?;
+    Ok(Instruction {
+        line,
+        keyword,
+        args: after.trim().to_string(),
+        flags,
+        rest: rest.trim().to_string(),
+        heredocs: Vec::new(),
+    })
+}
+
+/// `canContainHeredoc`: a shell-form `RUN`, `COPY` or `ADD`, or an `ONBUILD` of one.
+fn can_contain_heredoc(ins: &Instruction) -> Result<bool> {
+    let inner;
+    let ins = if ins.keyword == "ONBUILD" {
+        if ins.rest.is_empty() {
+            return Ok(false);
+        }
+        inner = instruction(ins.line, &ins.rest)?;
+        &inner
+    } else {
+        ins
+    };
+    let json = |what: &str| {
+        json_array(&ins.rest).map_err(|e| anyhow!("line {}: `{what} {}`: {e}", ins.line, ins.args))
+    };
+    Ok(match ins.keyword.as_str() {
+        "RUN" | "COPY" | "ADD" => json(&ins.keyword)?.is_none(),
+        _ => false,
+    })
+}
+
+/// The index after `doc`'s terminator, reading from `lines[from]`; `None` if it never comes.
+fn skip_body(lines: &[&str], from: usize, doc: &Heredoc) -> Option<usize> {
+    let mut i = from;
+    while i < lines.len() {
+        let mut body = lines[i].trim_end_matches(['\r', '\n']);
+        i += 1;
+        if doc.chomp {
+            body = body.trim_start_matches('\t');
+        }
+        if body == doc.name {
+            return Some(i);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

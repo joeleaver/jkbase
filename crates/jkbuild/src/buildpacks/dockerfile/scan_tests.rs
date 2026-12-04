@@ -1,10 +1,10 @@
-use super::super::parse::{escape_char, parse};
+use super::super::parse::parse;
 use super::*;
 
 /// Parse `text` and run `f` on the scanned Dockerfile.
 fn with<T>(text: &str, f: impl FnOnce(Result<Dockerfile<'_>>) -> T) -> T {
-    let instructions = parse(text);
-    f(Dockerfile::new(&instructions, escape_char(text)))
+    let parsed = parse(text).unwrap_or_else(|e| panic!("{text:?}: {e:#}"));
+    f(Dockerfile::new(&parsed.instructions, parsed.escape))
 }
 
 fn images(text: &str, target: &str) -> Vec<(String, Option<String>)> {
@@ -99,7 +99,7 @@ FROM --platform=${P} alpine AS run
 COPY --from=build /out /out
 ";
     let got = images(text, "run");
-    let build = Scope::global().expand("$BUILDPLATFORM", '\\').unwrap();
+    let build = Scope::global().expand("$BUILDPLATFORM").unwrap();
     assert_eq!(
         got,
         vec![
@@ -212,6 +212,18 @@ fn remote_add_is_refused_in_every_stage_and_form() {
         "FROM a\nARG U=https://e/x\nADD ${U} /x\n",
         "FROM a AS base\nENV U=https://e/x\nFROM base\nADD $U /x\n",
         "FROM a\nadd \"https://e/x\" /x\n",
+        // Quotes and escapes are removed before the source is classified, as buildah does.
+        "FROM a\nADD https\\://e/x /x\n",
+        "FROM a\nADD htt\"ps\"://e/x /x\n",
+        "FROM a\nADD 'https://e/x' /x\n",
+        "# escape=`\nFROM a\nADD https\\://e/x /x\n",
+        "FROM a\nENV U=https\\://e/x\nADD $U /x\n",
+        "FROM a\nENV U=\"https://e/x\" V=1\nADD $U /x\n",
+        "FROM a\nENV U https://e/x\nADD $U /x\n",
+        "FROM a\nARG \"U=https://e/x\"\nADD $U /x\n",
+        // A quoted `<<EOF` opens no heredoc, so the next line is an instruction.
+        "FROM a\nRUN echo \"a <<EOF b\"\nADD https://e/x /x\nEOF\n",
+        "\u{feff}FROM a\nADD https://e/x /x\n",
     ];
     for text in cases {
         let err = add_error(text).unwrap_or_else(|| panic!("must refuse: {text}"));
@@ -226,6 +238,7 @@ fn an_add_source_the_build_cant_know_is_refused() {
         "FROM a\nADD $URL /x\n",
         "FROM a\nARG URL\nADD ${URL} /x\n",
         "FROM a\nADD ${U#x} /x\n",
+        "FROM a\nADD \"https://e/x /x\n",
     ] {
         let err = add_error(text).unwrap_or_else(|| panic!("must refuse: {text}"));
         assert!(err.contains("can't be checked"), "{text}: {err}");
@@ -266,9 +279,28 @@ fn remote_sources_are_urls_and_git_remotes() {
 }
 
 #[test]
+fn an_arg_or_env_name_the_build_cant_know_is_refused() {
+    for text in [
+        "FROM a\nARG $N=https://e/x\nADD local /x\n",
+        "FROM a\nENV $N=https://e/x\nADD local /x\n",
+        "FROM a\nENV NOVALUE\nADD local /x\n",
+        "FROM a\nENV A=1 B\nADD local /x\n",
+    ] {
+        assert!(add_error(text).is_some(), "must refuse: {text}");
+    }
+}
+
+fn sources(args: &str) -> Vec<String> {
+    let parsed = parse(&format!("ADD {args}")).unwrap();
+    add_sources(&parsed.instructions[0]).unwrap()
+}
+
+#[test]
 fn add_sources_drop_the_destination_and_heredocs() {
-    assert_eq!(add_sources("--chown=1 a b /d/"), ["a", "b"]);
-    assert_eq!(add_sources("[\"x y\", \"/d\"]"), ["x y"]);
-    assert_eq!(add_sources("<<EOF /etc/f"), Vec::<String>::new());
-    assert_eq!(add_sources("\"q u\" /d"), ["q u"]);
+    assert_eq!(sources("--chown=1 a b /d/"), ["a", "b"]);
+    assert_eq!(sources("[\"x y\", \"/d\"]"), ["x y"]);
+    assert_eq!(sources("<<EOF /etc/f\nbody\nEOF"), Vec::<String>::new());
+    // Quotes don't group words: buildah splits at whitespace, then removes them per word.
+    assert_eq!(sources("\"q u\" /d"), ["\"q", "u\""]);
+    assert_eq!(sources("htt\"ps\"://e/x /d"), ["htt\"ps\"://e/x"]);
 }

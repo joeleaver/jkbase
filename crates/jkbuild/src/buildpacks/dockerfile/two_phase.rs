@@ -13,6 +13,7 @@
 //! writes persists: the host captured the cache drive at the seal (N3).
 
 use super::buildah::{self, Buildah, combined, tail};
+use super::parse::{self, Parsed};
 use super::scan::{Dockerfile, ExternalImage};
 use super::storage::{self, Attempt, Store};
 use super::{IMAGE_TAG, apply_proxy, build_command, steps, supervise};
@@ -27,6 +28,29 @@ const FETCH_TAG: &str = "jkbuild-fetch:latest";
 const FETCH_IID: &str = "fetch-image-id";
 /// Under scratch: the fetch stage's image id, as the reuse guard rebuilt it offline.
 const GUARD_IID: &str = "guard-image-id";
+
+/// Read the Dockerfile at `path` for two-phase mode and check what the mode requires before
+/// anything is built (design §4.2 step 1, §4.6): every stage parses as buildah parses it, and
+/// no `ADD` fetches a remote source (buildah re-downloads one to compute the step's cache key,
+/// so phase 2 could never replay it offline — spike S1). A Dockerfile named `*.in` is refused:
+/// buildah runs it through the C preprocessor first, so the scan would read different text.
+pub(super) fn read(path: &Path) -> Result<Parsed> {
+    if path
+        .file_name()
+        .is_some_and(|n| n.as_encoded_bytes().ends_with(b".in"))
+    {
+        anyhow::bail!(
+            "{}: buildah preprocesses a Dockerfile named `*.in` with cpp, which a two-phase \
+             build can't check; rename it, or build without `fetch_stage`",
+            path.display()
+        );
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let parsed = parse::parse(&text)?;
+    Dockerfile::new(&parsed.instructions, parsed.escape)?.reject_remote_add()?;
+    Ok(parsed)
+}
 
 /// Phase 1: pull, then build the fetch stage, all through the egress proxy and inside the
 /// network window. Fails before any network use if `stage` names no stage.

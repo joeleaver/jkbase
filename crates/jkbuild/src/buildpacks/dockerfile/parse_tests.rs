@@ -1,10 +1,38 @@
+//! Each expectation here is what buildah 1.44's parser (imagebuilder v1.2.21, BuildKit
+//! v0.30.0's lexer) gives for the same text, checked against it.
+
 use super::*;
 
+fn parsed(text: &str) -> Parsed {
+    parse(text).unwrap_or_else(|e| panic!("{text:?}: {e:#}"))
+}
+
 fn kw(text: &str) -> Vec<(usize, String, String)> {
-    parse(text)
+    parsed(text)
+        .instructions
         .into_iter()
         .map(|i| (i.line, i.keyword, i.args))
         .collect()
+}
+
+fn keywords(text: &str) -> Vec<String> {
+    parsed(text)
+        .instructions
+        .into_iter()
+        .map(|i| i.keyword)
+        .collect()
+}
+
+fn heredoc_names(text: &str) -> Vec<Vec<String>> {
+    parsed(text)
+        .instructions
+        .into_iter()
+        .map(|i| i.heredocs.into_iter().map(|h| h.name).collect())
+        .collect()
+}
+
+fn escape_of(text: &str) -> char {
+    parsed(text).escape
 }
 
 #[test]
@@ -41,7 +69,7 @@ fn a_trailing_continuation_at_end_of_file_ends_the_instruction() {
 #[test]
 fn the_escape_directive_changes_the_continuation_character() {
     let text = "# escape=`\nFROM mcr/windows\nRUN dir `\n  C:\\\nADD https://x/y z\n";
-    assert_eq!(escape_char(text), '`');
+    assert_eq!(escape_of(text), '`');
     let got = kw(text);
     assert_eq!(got[1].2, "dir   C:\\");
     // The backslash ending `C:\` is not a continuation under `` ` ``.
@@ -49,14 +77,35 @@ fn the_escape_directive_changes_the_continuation_character() {
 }
 
 #[test]
-fn directives_are_read_only_at_the_top() {
-    assert_eq!(escape_char("FROM a\n# escape=`\n"), '\\');
+fn directives_are_read_only_on_the_leading_lines() {
+    assert_eq!(escape_of("FROM a\n# escape=`\n"), '\\');
+    assert_eq!(escape_of("# just a comment\n# escape=`\nFROM a"), '\\');
+    assert_eq!(escape_of("#ESCAPE = `\nFROM a"), '`');
+    // Unlike BuildKit, buildah's parser ends the directives at a `# syntax=` line.
     assert_eq!(
-        escape_char("# syntax=docker/dockerfile:1\n# escape=`\nFROM a"),
-        '`'
+        escape_of("# syntax=docker/dockerfile:1\n# escape=`\nFROM a"),
+        '\\'
     );
-    assert_eq!(escape_char("# just a comment\n# escape=`\nFROM a"), '\\');
-    assert_eq!(escape_char("# escape=x\nFROM a"), '\\');
+}
+
+#[test]
+fn a_bad_or_repeated_escape_directive_is_refused_as_buildah_refuses_it() {
+    assert!(parse("# escape=x\nFROM a").is_err());
+    assert!(parse("# escape=`\n# escape=`\nFROM a").is_err());
+}
+
+#[test]
+fn a_leading_byte_order_mark_is_skipped() {
+    let text = "\u{feff}# escape=`\nFROM a\nRUN x `\n y\n";
+    assert_eq!(escape_of(text), '`');
+    assert_eq!(kw(text)[1], (3, "RUN".into(), "x  y".into()));
+    assert_eq!(keywords("\u{feff}FROM a\n"), ["FROM"]);
+}
+
+#[test]
+fn a_byte_order_mark_anywhere_else_is_refused() {
+    let err = parse("FROM a\n\u{feff}RUN x\n").unwrap_err();
+    assert!(format!("{err}").contains("line 2"), "{err}");
 }
 
 #[test]
@@ -77,33 +126,63 @@ ADD http://two /2
 B
 RUN echo done
 ";
-    let got: Vec<String> = parse(text).into_iter().map(|i| i.keyword).collect();
-    assert_eq!(got, ["FROM", "RUN", "COPY", "RUN", "RUN"]);
+    assert_eq!(keywords(text), ["FROM", "RUN", "COPY", "RUN", "RUN"]);
 }
 
 #[test]
-fn heredoc_words_need_a_whole_word_and_a_valid_name() {
-    assert_eq!(heredoc_words("<<EOF"), vec![("EOF".to_string(), false)]);
-    assert_eq!(heredoc_words("<<-EOF"), vec![("EOF".to_string(), true)]);
+fn a_quoted_heredoc_marker_opens_nothing() {
+    let text = "FROM a\nRUN echo \"a <<EOF b\"\nADD https://e/x /x\n";
+    assert_eq!(keywords(text), ["FROM", "RUN", "ADD"]);
+}
+
+#[test]
+fn the_heredoc_forms_buildah_opens() {
+    let body = "\nADD https://e/x /x\nEOF\n";
+    // An fd prefix, a space after `<<`, and an ONBUILD of a RUN.
+    for line in ["RUN 0<<EOF cat", "RUN cat << EOF", "ONBUILD RUN <<EOF"] {
+        let text = format!("FROM a\n{line}{body}");
+        assert_eq!(keywords(&text).len(), 2, "{line}");
+        assert_eq!(heredoc_names(&text)[1], ["EOF"], "{line}");
+    }
+    // The name is the rest of the word, quotes removed.
+    let text = "FROM a\nRUN cat <<EOF;echo\nx\nEOF;echo\nRUN cat <<\"A B\"\nx\nA B\n";
     assert_eq!(
-        heredoc_words("cat <<'X' <<\"Y\""),
-        vec![("X".to_string(), false), ("Y".to_string(), false)]
+        heredoc_names(text),
+        [
+            vec![],
+            vec!["EOF;echo".to_string()],
+            vec!["A B".to_string()]
+        ]
     );
-    assert!(heredoc_words("echo $((1<<2))").is_empty());
-    assert!(heredoc_words("cat <<<word").is_empty());
-    assert!(heredoc_words("<<1x").is_empty());
-    assert!(heredoc_words("<<'unterminated").is_empty());
 }
 
 #[test]
-fn flags_are_split_from_the_arguments_and_the_last_one_wins() {
-    let (flags, rest) = split_flags("--from=build --chown=1:1  src dst");
-    assert_eq!(flags, ["--from=build", "--chown=1:1"]);
-    assert_eq!(rest, "src dst");
-    assert_eq!(flag_value(&flags, "from"), Some("build"));
-    assert_eq!(flag_value(&["--from=a", "--from=b"], "from"), Some("b"));
-    assert_eq!(flag_value(&flags, "platform"), None);
-    let (flags, rest) = split_flags("alpine");
-    assert!(flags.is_empty());
-    assert_eq!(rest, "alpine");
+fn the_heredoc_forms_buildah_does_not_open() {
+    for line in [
+        "RUN cat <<-  EOF",
+        "RUN cat <<${X:-EOF}",
+        "RUN echo ${} <<EOF",
+        "RUN [\"sh\", \"<<EOF\"]",
+        "RUN echo $((1<<2))",
+        "RUN cat <<<word",
+    ] {
+        let text = format!("FROM a\n{line}\nADD https://e/x /x\nEOF\n");
+        assert_eq!(keywords(&text), ["FROM", "RUN", "ADD", "EOF"], "{line}");
+    }
+}
+
+#[test]
+fn an_unterminated_heredoc_is_refused() {
+    let err = parse("FROM a\nRUN cat <<EOF\nnever").unwrap_err();
+    assert!(format!("{err}").contains("never terminated"), "{err}");
+}
+
+#[test]
+fn flags_are_split_from_the_arguments_with_quotes_removed() {
+    let ins = &parsed("COPY --from=\"b c\" --chown=1:1  src dst").instructions[0];
+    assert_eq!(ins.flags, ["--from=b c", "--chown=1:1"]);
+    assert_eq!(ins.rest, "src dst");
+    let ins = &parsed("FROM alpine").instructions[0];
+    assert!(ins.flags.is_empty());
+    assert_eq!(ins.rest, "alpine");
 }
