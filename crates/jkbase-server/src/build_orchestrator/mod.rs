@@ -61,6 +61,7 @@ mod manifest;
 mod lease;
 mod net;
 mod net_host;
+mod outcome;
 mod progress;
 mod quota;
 mod reuse;
