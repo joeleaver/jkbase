@@ -1,7 +1,8 @@
 //! The job's ledger and its write ops: every write charged before it is made and refused past
 //! what the job's admission reserved, the survey that sizes that admission equal to what the
 //! unpack charges, a gzip bomb refused before it is written, a target's writes capped and
-//! charged to the job, and teardown deleting before it releases.
+//! charged to the job, teardown deleting before it releases, and progressive release never
+//! going below what exists.
 
 use super::*;
 use crate::build_disk_budget::BuildDiskBudget;
@@ -392,5 +393,74 @@ fn a_symlinked_data_dir_still_owns_canonicalized_paths() {
         .unwrap();
     assert!(db.join("s").exists());
     drop(job);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When a target's writes end, its cap is trimmed to what it wrote, rounded up to whole
+/// blocks: the rest goes back to the budget at once, the written bytes stay held.
+#[test]
+fn a_finished_targets_cap_is_trimmed_to_what_it_staged() {
+    let dir = root("trim");
+    let budget = BuildDiskBudget::unlimited();
+    let job = job_holding(&dir, &budget, 100 * BLOCK);
+    let base = job.charged();
+    let mut w = TargetWrites::new(job.clone(), 50 * BLOCK);
+    // Three blocks of artifact and a directory entry.
+    w.charge(3 * BLOCK + 20, "an artifact").unwrap();
+    let staged = w.charged();
+    drop(w);
+    let kept = 4 * BLOCK;
+    assert_eq!(
+        job.held(),
+        100 * BLOCK - (50 * BLOCK - kept),
+        "trimmed at once"
+    );
+    assert_eq!(budget.held(), job.held(), "and given back to the budget");
+    assert_eq!(job.charged(), base + staged, "what it staged stays charged");
+    // A reuse that replays nothing releases its whole cap.
+    drop(TargetWrites::new(job.clone(), 10 * BLOCK));
+    assert_eq!(job.held(), 100 * BLOCK - (50 * BLOCK - kept) - 10 * BLOCK);
+    drop(job);
+    assert_eq!(budget.held(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// No release goes below what exists: `settle` keeps what is charged plus what the targets may
+/// still write; a target still writing keeps its whole cap while another part gives its room
+/// back; and a build input is uncharged only once the caller saw it deleted.
+#[test]
+fn nothing_is_released_below_the_bytes_that_exist_or_may_still_be_written() {
+    let dir = root("floor");
+    let budget = BuildDiskBudget::unlimited();
+    let job = job_holding(&dir, &budget, 200 * BLOCK);
+    // Intake wrote a file; the two target parts below may write 40 + 30 blocks.
+    ops::write_file(&mut &*job, &job.workspace().join("a"), &[0u8; 5]).unwrap();
+    let intake = job.charged();
+    job.settle(70 * BLOCK);
+    assert_eq!(
+        job.held(),
+        intake + 70 * BLOCK,
+        "intake's unused room released"
+    );
+    assert_eq!(budget.held(), job.held());
+
+    let mut writing = TargetWrites::new(job.clone(), 40 * BLOCK);
+    writing.charge(10 * BLOCK, "half an artifact").unwrap();
+    let mut input = TargetWrites::new(job.clone(), 30 * BLOCK);
+    input.charge(4 * BLOCK, "a build input").unwrap();
+    input.deleted();
+    assert_eq!(
+        job.held(),
+        intake + 40 * BLOCK,
+        "the deleted input, all of it"
+    );
+    writing
+        .charge(30 * BLOCK, "the rest of the artifact")
+        .expect("a target still writing has its whole cap");
+    assert_eq!(job.held(), job.charged(), "every held byte now exists");
+    drop(writing);
+    assert_eq!(job.held(), intake + 40 * BLOCK, "a full cap trims nothing");
+    drop(job);
+    assert_eq!(budget.held(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

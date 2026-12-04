@@ -24,8 +24,16 @@
 //! - **Costs.** A file costs its data in whole blocks ([`file_cost`]); a directory, symlink or
 //!   other entry one [`BLOCK`]; a hard link to a file the job already holds one directory entry
 //!   ([`dirent_cost`]); a hard link to a file the job does NOT hold (a build-cache entry, which
-//!   may be pruned while the link lives) the file's whole cost. Charges are never returned when
-//!   a file is deleted before teardown: the ledger only over-holds.
+//!   may be pruned while the link lives) the file's whole cost. A charge is returned before
+//!   teardown only when its files are known deleted (a target's build input, deleted with its
+//!   scratch: [`TargetWrites::deleted`]); otherwise the ledger only over-holds.
+//! - **Progressive release.** The admission is worst-case; what a finished part of the job did
+//!   not use goes back to the budget at once, never later than it is known: after intake,
+//!   everything beyond what was written and what the targets may still write ([`settle`]);
+//!   when a target's [`TargetWrites`] is done, the rest of its cap beyond what it wrote (in
+//!   whole blocks); when its build input is deleted, all of it. A release only gives bytes
+//!   back, never waits, and never goes below what is charged: **held ≥ charged ≥ the bytes
+//!   that exist**, and every write is charged before it is made and refused past held.
 //! - **Teardown.** Dropping the last handle deletes the workspace (and the staged tree, unless it
 //!   was handed back) and only then releases the reservations. If a delete fails, the bytes stay
 //!   and so do their reservations: they are leaked for the life of the process, never released.
@@ -34,6 +42,7 @@
 //!   recognised as the job's however the data dir is spelled (a symlink, a relative path).
 //!
 //! [`absorb`]: JobDisk::absorb
+//! [`settle`]: JobDisk::settle
 
 pub(crate) mod ops;
 pub(crate) mod unpack;
@@ -274,6 +283,35 @@ impl JobDisk {
         l.charged = l.charged.saturating_sub(bytes);
     }
 
+    /// Intake is done: keep what is charged plus `outstanding` (all the job's targets may still
+    /// write, `job_need`) and release the rest — the unused part of the link passes, sidecars
+    /// and directories bounds.
+    pub(crate) fn settle(&self, outstanding: u64) {
+        self.release_with(|l| l.held - l.charged.saturating_add(outstanding).min(l.held));
+    }
+
+    /// Uncharge `uncharge` (bytes known deleted) and release `release` bytes of room a finished
+    /// part of the job can no longer use, in one step. Never releases below what stays charged.
+    fn release(&self, uncharge: u64, release: u64) {
+        self.release_with(|l| {
+            l.charged = l.charged.saturating_sub(uncharge);
+            release
+        });
+    }
+
+    /// Release what `f` returns (after it updates the ledger), capped at what is held and not
+    /// charged. The split-off reservations are dropped outside the ledger lock: each drop
+    /// admits the budget's next waiter.
+    fn release_with(&self, f: impl FnOnce(&mut Ledger) -> u64) {
+        let freed = {
+            let mut l = self.lock();
+            let n = f(&mut l).min(l.held - l.charged);
+            l.held -= n;
+            split_from(&mut l.reservations, n)
+        };
+        drop(freed);
+    }
+
     /// Hand the staged tree back (`keep_staged`) or not, then tear the job down on the blocking
     /// pool (module docs). A handle still alive elsewhere (a blocking write a cancelled task
     /// left running) defers the teardown to the last of them.
@@ -320,6 +358,21 @@ impl Drop for JobDisk {
     }
 }
 
+/// Split `n` units (at most all of them) off `rs`, newest first, dropping emptied entries.
+fn split_from(rs: &mut Vec<DiskReservation>, mut n: u64) -> Vec<DiskReservation> {
+    let mut out = Vec::new();
+    for r in rs.iter_mut().rev() {
+        if n == 0 {
+            break;
+        }
+        let part = r.split_off(n);
+        n -= part.units();
+        out.push(part);
+    }
+    rs.retain(|r| r.units() > 0);
+    out
+}
+
 /// `root` with its parent created (host-made: `builds/<project>`, `hosting/<project>`) and
 /// resolved to its canonical path, so the job's trees have one spelling (module docs).
 fn canonical_root(root: &Path) -> Result<PathBuf> {
@@ -345,10 +398,15 @@ fn remove_tree(root: &Path) -> bool {
     }
 }
 
-/// One target's host writes — its collected artifact, or the one a build-cache reuse replays —
-/// bounded by `cap` (its output drive's size: all an artifact can be) and charged to the job's
-/// ledger, whose admission set aside one `cap` per target (`job_need`). A reuse that fails
-/// partway and the collection after it share the one cap.
+/// One part of a target's host writes, bounded by `cap` and charged to the job's ledger, whose
+/// admission set that cap aside (`job_need`): its collected artifact, or the one a build-cache
+/// reuse replays (`cap` = its output drive's size, all an artifact can be; a reuse that fails
+/// partway and the collection after it share the one cap), or its build input's link pass
+/// (`cap` = one link pass over the upload).
+///
+/// Dropping it ends its writes: the rest of its cap beyond what it charged, rounded up to whole
+/// blocks, is released (what it charged stays held while its files exist). [`Self::deleted`]
+/// also returns what it charged, once its files are known gone.
 pub(crate) struct TargetWrites {
     job: Arc<JobDisk>,
     cap: u64,
@@ -374,6 +432,22 @@ impl TargetWrites {
     #[cfg(test)]
     pub(crate) fn charged(&self) -> u64 {
         self.charged
+    }
+
+    /// Its files are deleted (the caller saw every one go): give back its charges and its
+    /// whole cap.
+    pub(crate) fn deleted(mut self) {
+        let charged = std::mem::take(&mut self.charged);
+        self.job.release(charged, self.cap);
+        self.cap = 0;
+    }
+}
+
+impl Drop for TargetWrites {
+    /// No more writes: release the cap beyond what was charged, in whole blocks.
+    fn drop(&mut self) {
+        let kept = self.charged.next_multiple_of(BLOCK).min(self.cap);
+        self.job.release(0, self.cap - kept);
     }
 }
 
