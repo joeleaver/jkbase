@@ -242,9 +242,10 @@ pub(super) async fn build_one_target_inner(
     build_ro_ext4_from_dir(&input_dir, &source_img, 16)
         .with_context(|| format!("build source image for '{}'", spec.name))?;
 
-    // Keep the VM id short: it becomes the jailer chroot path, and the Firecracker
-    // API Unix socket under it must stay within SUN_LEN (~108 bytes). Checked
-    // BEFORE leasing a TAP, so a too-long path bails without leaking a net slot.
+    // The VM id names the jailer chroot (`<chroot_base>/<exec>/<vm_id>/root`) and the cgroup
+    // leaf. Its length no longer has to fit the API socket path into sun_path — the host
+    // reaches that socket through `jkbase_orch::uds::UdsAddr`, which works at any depth — but
+    // it stays short and sanitized: it lands in paths and the jailer caps `--id` at 64 chars.
     let kind_char = match spec.kind {
         TargetKind::Function => 'f',
         TargetKind::Server => 's',
@@ -252,23 +253,6 @@ pub(super) async fn build_one_target_inner(
     };
     let short_name: String = sanitize(&spec.name).chars().take(16).collect();
     let vm_id = format!("b{build_id}-{kind_char}-{short_name}");
-    let exec_basename = deps
-        .firecracker_bin
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("firecracker");
-    let socket_len = deps.chroot_base.as_os_str().len()
-        + 1
-        + exec_basename.len()
-        + 1
-        + vm_id.len()
-        + "/root/run/firecracker.socket".len();
-    if socket_len >= 108 {
-        bail!(
-            "build VM socket path would be {socket_len} bytes (>= SUN_LEN 108); \
-             shorten the data dir or the target name"
-        );
-    }
 
     // Per-`(project,language)` persistent warm cache (the `vde` drive). Its guard is held
     // across the whole target build (see `warm_cache::provision`).

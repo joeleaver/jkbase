@@ -111,9 +111,7 @@ async fn main() -> anyhow::Result<()> {
         mem_size_mib: 1024,
         vsock_cid: None,
         timeout: Duration::from_secs(120),
-        // Short subdir: the jailer nests the chroot under the (long) firecracker
-        // exec basename, so a deep `chroot_base` blows the 108-byte SUN_LEN socket
-        // path. Keep `DATA` shallow too.
+        // Any depth works: the API socket is reached via `jkbase_orch::uds::UdsAddr`.
         chroot_base: data.join("bj"),
         cgroup_mount: PathBuf::from("/sys/fs/cgroup"),
         uid: 100_000,

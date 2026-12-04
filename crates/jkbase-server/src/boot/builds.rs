@@ -151,8 +151,8 @@ pub(crate) fn prepare_build_deps(
         deploy_dir: data_dir.join("hosting"),
         toolchain_dir: data_dir.join("toolchains"),
         store: store_for_builds,
-        // Short base: it prefixes the jailer chroot, and the Firecracker API
-        // socket path under it must stay within SUN_LEN (~108 bytes).
+        // Prefixes every jailer chroot. Its depth is not bounded by sun_path: the host
+        // reaches the API socket through `jkbase_orch::uds::UdsAddr`.
         chroot_base: data_dir.join("bj"),
         cgroup_mount: PathBuf::from("/sys/fs/cgroup"),
         parent_cgroup: "jkbase-build".to_string(),

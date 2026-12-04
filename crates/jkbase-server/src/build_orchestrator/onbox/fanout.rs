@@ -429,8 +429,6 @@ async fn monorepo_context_resolves_sibling_path_dep() {
     };
     let src = data.join("monorepo-fixture-src");
     write_rust_monorepo(&src, /* with_context */ true);
-    // Keep project_id SHORT: it feeds the jailer chroot + Firecracker UNIX socket
-    // path, which must stay under SUN_LEN (108 bytes).
     let Some(fx) = networked_lang_build(
         "mono",
         "onbox-mono.redb",
@@ -522,8 +520,8 @@ async fn monorepo_without_context_fails() {
         Err(e) => format!("{e:#}"),
     };
     // Must fail INSIDE the build (the buildpack/cargo can't load the path-dep), not
-    // earlier on some unrelated host-side precheck (e.g. the SUN_LEN socket-path
-    // guard) — otherwise this control proves nothing about the `context` feature.
+    // earlier on some unrelated host-side failure (e.g. reaching the Firecracker API
+    // socket) — otherwise this control proves nothing about the `context` feature.
     let lc = err.to_lowercase();
     assert!(
         err.contains("api:") && !lc.contains("socket") && !lc.contains("sun_len"),
