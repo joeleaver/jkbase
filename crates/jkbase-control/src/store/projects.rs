@@ -386,6 +386,45 @@ impl Store {
         Ok(metas)
     }
 
+    /// The ids of every snapshot record, WITHOUT parsing the records — so one unparseable record
+    /// can't hide the rest from a caller that has to visit them all (the boot migration that
+    /// retires legacy-layout snapshots).
+    pub fn list_snapshot_ids(&self) -> Result<Vec<String>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(SNAPSHOTS)?;
+        let mut ids = Vec::new();
+        for entry in table.iter()? {
+            let (key, _value) = entry?;
+            ids.push(key.value().to_string());
+        }
+        Ok(ids)
+    }
+
+    /// Remove the project's snapshot record and return it, in ONE write transaction: the record
+    /// is gone the moment this returns `Ok`, so whatever the caller does next with it can happen
+    /// at most once. This is how a wake makes a snapshot single-use — the guest it resumes (or
+    /// the cold boot over the same data disk) runs only after its record no longer exists.
+    ///
+    /// A record that can't be parsed could never be restored; it is removed all the same and
+    /// reported as absent (a cold boot), rather than wedging every wake on the parse error.
+    pub fn take_snapshot_meta(&self, project_id: &str) -> Result<Option<SnapshotMeta>> {
+        let txn = self.db.begin_write()?;
+        let taken = {
+            let mut table = txn.open_table(SNAPSHOTS)?;
+            let removed = table.remove(project_id)?;
+            removed.map(|data| serde_json::from_slice::<SnapshotMeta>(data.value()))
+        };
+        txn.commit()?;
+        match taken {
+            None => Ok(None),
+            Some(Ok(meta)) => Ok(Some(meta)),
+            Some(Err(e)) => {
+                tracing::warn!(project = %project_id, error = %e, "unparseable snapshot record removed");
+                Ok(None)
+            }
+        }
+    }
+
     pub fn remove_snapshot_meta(&self, project_id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let existed = {

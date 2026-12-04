@@ -153,6 +153,40 @@ pub(crate) struct PlatformState {
 /// (an `ExecStartPre`), mirroring `jkbase-build`. See `docs/vm-readoption-design.md` §1.
 pub(crate) const RUNTIME_CGROUP_PARENT: &str = "/sys/fs/cgroup/jkbase-runtime";
 
+#[cfg(test)]
+impl PlatformState {
+    /// A platform over `data_dir` with no VMs, real local data-disk/lease substrates, and
+    /// Firecracker/kernel/rootfs paths that don't exist (nothing in a unit test boots a VM).
+    pub(crate) fn for_test(data_dir: &std::path::Path, store: Store) -> Self {
+        let host_id = "test-host".to_string();
+        PlatformState {
+            vms: HashMap::new(),
+            vm_states: HashMap::new(),
+            vm_incarnations: Incarnations::default(),
+            db_boots: HashMap::new(),
+            vm_rootfs_hashes: HashMap::new(),
+            wake_failures: HashMap::new(),
+            store,
+            firecracker_bin: PathBuf::from("/nonexistent/firecracker"),
+            kernel_path: PathBuf::from("/nonexistent/vmlinux"),
+            base_rootfs_path: PathBuf::from("/nonexistent/rootfs"),
+            base_rootfs_hash: "c".repeat(64),
+            data_dir: data_dir.to_path_buf(),
+            data_disk: Arc::new(
+                jkbase_substrate::LocalLoop::open(data_dir.join("data-disks")).unwrap(),
+            ),
+            lease: Arc::new(
+                jkbase_substrate::FlockLease::open(data_dir.join("leases"), host_id.clone())
+                    .unwrap(),
+            ),
+            disk_tokens: HashMap::new(),
+            host_id,
+            is_leader: Arc::new(AtomicBool::new(true)),
+            platform_egress: PlatformEgress::default(),
+        }
+    }
+}
+
 impl PlatformState {
     /// HA P2: whether this host currently holds cluster leadership. Advisory until P3
     /// (placement) gates on it.

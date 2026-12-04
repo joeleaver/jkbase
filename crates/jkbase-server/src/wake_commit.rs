@@ -4,7 +4,6 @@
 use crate::data_disk::DiskLeaseGuard;
 use crate::handoff;
 use crate::platform::PlatformState;
-use crate::snapshot_invalidate::drop_snapshot_record;
 use anyhow::Result;
 use jkbase_control::store::{ProjectState, Store};
 use jkbase_orch::vm::VmInstance;
@@ -54,32 +53,26 @@ pub(crate) fn persist_active(
 /// stale one from a prior incarnation must not survive a delete-during-wake, so it is removed
 /// defensively.
 ///
-/// The hibernation snapshot is INVALIDATED (record, then files — see
-/// [`crate::snapshot_invalidate`]), whatever the boot's outcome: the guest being thrown away has
-/// run on the data disk, so the snapshot's RAM no longer matches it. Left in place, the next
-/// wake would pass the restore decision again and resume that RAM onto the changed disk —
-/// filesystem/DB corruption. That holds for a cold boot after a FAILED restore too (the snapshot
-/// still looks viable), so it is not limited to a `restored` outcome; costing one cold boot when
-/// it wasn't needed is the safe side.
+/// The hibernation snapshot needs nothing here: the wake consumed its record before booting
+/// (see [`crate::snapshot_single_use`]), so the guest being thrown away — which has run on the
+/// data disk — leaves no snapshot a later wake could resume onto it. That holds equally for the
+/// exits that never reach this function (the wake future dropped, a panic).
 pub(crate) async fn abort_wake(
     mut plat: tokio::sync::MutexGuard<'_, PlatformState>,
     project_id: &str,
     mut vm: VmInstance,
     disk_guard: Option<DiskLeaseGuard>,
     runtime_dir: &Path,
-    snapshot_dir: &Path,
 ) {
     plat.vm_states.remove(project_id);
     plat.vm_rootfs_hashes.remove(project_id);
     plat.wake_failures
         .insert(project_id.to_string(), std::time::Instant::now());
-    let stale = drop_snapshot_record(&plat.store, project_id, snapshot_dir);
     drop(plat);
     let _ = vm.stop().await; // synchronous-to-death before detaching the disk it maps
     if let Some(g) = disk_guard {
         g.release().await; // detach + lease release inline; disarms so Drop no-ops
     }
-    stale.remove_files().await;
     handoff::remove(runtime_dir, project_id);
 }
 
@@ -87,16 +80,10 @@ pub(crate) async fn abort_wake(
 mod tests {
     use super::*;
     use crate::adoption::{proc_alive_at, proc_starttime};
-    use crate::platform::{Incarnations, VmLifecycle};
+    use crate::platform::VmLifecycle;
     use crate::rootfs_cas;
-    use crate::wake::snapshot_restore_decision;
-    use jkbase_common::config::PlatformEgress;
+    use crate::snapshot_single_use::{snapshots_root, take_restore_plan};
     use jkbase_control::store::{Project, SnapshotMeta, is_project_write_conflict};
-    use jkbase_substrate::{FlockLease, LocalLoop};
-    use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
     use tokio::sync::Mutex;
 
     fn project(id: &str) -> Project {
@@ -112,45 +99,22 @@ mod tests {
         }
     }
 
-    fn platform(data_dir: &Path, store: Store) -> PlatformState {
-        let host_id = "abort-host".to_string();
-        PlatformState {
-            vms: HashMap::new(),
-            vm_states: HashMap::new(),
-            vm_incarnations: Incarnations::default(),
-            db_boots: HashMap::new(),
-            vm_rootfs_hashes: HashMap::new(),
-            wake_failures: HashMap::new(),
-            store,
-            firecracker_bin: PathBuf::from("/nonexistent/firecracker"),
-            kernel_path: PathBuf::from("/nonexistent/vmlinux"),
-            base_rootfs_path: PathBuf::from("/nonexistent/rootfs"),
-            base_rootfs_hash: "c".repeat(64),
-            data_dir: data_dir.to_path_buf(),
-            data_disk: Arc::new(LocalLoop::open(data_dir.join("data-disks")).unwrap()),
-            lease: Arc::new(FlockLease::open(data_dir.join("leases"), host_id.clone()).unwrap()),
-            disk_tokens: HashMap::new(),
-            host_id,
-            is_leader: Arc::new(AtomicBool::new(true)),
-            platform_egress: PlatformEgress::default(),
-        }
-    }
-
     /// A wake that RESTORED the guest and then failed to commit (the Active write or
-    /// `set_writer_pid` failed, or the project was deleted) is thrown away by `abort_wake`. The
-    /// restored guest may have written its data disk, so the snapshot must be gone: the next
-    /// wake's decision is a cold boot, never a resume of the old RAM onto the newer disk.
+    /// `set_writer_pid` failed, or the project was deleted) is thrown away by `abort_wake`: the
+    /// VM is stopped, the wake's state cleared and throttled. The restored guest may have written
+    /// its data disk, and no snapshot survives to resume onto it — the wake consumed it.
     #[tokio::test]
-    async fn abort_after_restore_invalidates_the_snapshot() {
+    async fn abort_after_restore_stops_the_vm_and_leaves_no_snapshot() {
         let root = tempfile::tempdir().unwrap();
         let data = root.path();
         let cas = data.join("base-rootfs");
         std::fs::create_dir_all(&cas).unwrap();
         let hash = "b".repeat(64);
         std::fs::write(rootfs_cas::blob_path(&cas, &hash), b"rootfs").unwrap();
-        let snapshot_dir = data.join("snapshots").join("p");
-        std::fs::create_dir_all(&snapshot_dir).unwrap();
-        let (snap, mem) = (snapshot_dir.join("snapshot"), snapshot_dir.join("mem"));
+        let snapshot_root = snapshots_root(data, "p");
+        let dir = snapshot_root.join("h-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (snap, mem) = (dir.join("snapshot"), dir.join("mem"));
         std::fs::write(&snap, b"s").unwrap();
         std::fs::write(&mem, b"m").unwrap();
         let store = Store::open(&data.join("db.redb")).unwrap();
@@ -167,13 +131,9 @@ mod tests {
                 deployment_version: Some(3),
             })
             .unwrap();
-        let (restore_hash, outcome) = snapshot_restore_decision(
-            store.get_snapshot_meta("p").unwrap().as_ref(),
-            Some(3),
-            &cas,
-        );
+        let plan = take_restore_plan(&store, "p", &snapshot_root, Some(3), &cas, false).unwrap();
         assert_eq!(
-            (restore_hash.as_deref(), outcome),
+            (plan.restore_hash.as_deref(), plan.outcome),
             (Some(hash.as_str()), "restored")
         );
 
@@ -190,19 +150,18 @@ mod tests {
         let runtime_dir = data.join("run");
         let vm = VmInstance::adopt("p", &runtime_dir, pid, starttime, None);
 
-        let platform = Mutex::new(platform(data, store));
+        let platform = Mutex::new(PlatformState::for_test(data, store));
         let mut plat = platform.lock().await;
         plat.vm_states.insert("p".into(), VmLifecycle::Waking);
-        abort_wake(plat, "p", vm, None, &runtime_dir, &snapshot_dir).await;
+        abort_wake(plat, "p", vm, None, &runtime_dir).await;
 
         reaper.join().unwrap().unwrap();
         assert!(!proc_alive_at(pid, starttime), "the VM must be stopped");
         let plat = platform.lock().await;
-        let meta = plat.store.get_snapshot_meta("p").unwrap();
-        assert!(meta.is_none(), "the snapshot record must be removed");
-        assert!(!snapshot_dir.exists(), "the snapshot files must be removed");
+        let next =
+            take_restore_plan(&plat.store, "p", &snapshot_root, Some(3), &cas, false).unwrap();
         assert_eq!(
-            snapshot_restore_decision(meta.as_ref(), Some(3), &cas),
+            (next.restore_hash, next.outcome),
             (None, "coldboot_fresh"),
             "the next wake must cold-boot"
         );

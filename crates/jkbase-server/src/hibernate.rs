@@ -6,6 +6,7 @@ use crate::agent_client::agent_alive;
 use crate::data_disk::release_data_disk;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate};
+use crate::snapshot_single_use::{new_snapshot_dir, publish_snapshot, snapshots_root};
 use crate::teardown::force_stop_and_cleanup;
 use crate::{handoff, vm_identity};
 use anyhow::Result;
@@ -90,7 +91,10 @@ pub(crate) async fn hibernate_project(
     // (force-stop / self-fence / teardown) remove it beside their disk_tokens clear instead.
     handoff::remove(&plat.data_dir.join("run"), project_id);
 
-    let snapshot_dir = plat.data_dir.join("snapshots").join(project_id);
+    // A fresh directory per hibernation, never a previous snapshot's (see
+    // [`crate::snapshot_single_use`]): a restored guest may still map the last one's mem file.
+    let snapshot_root = snapshots_root(&plat.data_dir, project_id);
+    let snapshot_dir = new_snapshot_dir(&snapshot_root);
     let agent_ip = plat
         .store
         .get_vm_allocation(project_id)
@@ -158,7 +162,7 @@ pub(crate) async fn hibernate_project(
     // ours. Our FC is already dead (hibernate kills it), so touch nothing else — releasing the token
     // would detach a newer live FC's disk, and `Hibernated` + this snapshot would clobber its
     // `Running` and later restore stale RAM against its disk. The snapshot files we just wrote
-    // are inert without meta (a wake only restores via meta).
+    // are inert without meta (a wake only restores via meta); the next hibernate collects them.
     if !plat.vm_incarnations.is_current(project_id, incarnation) {
         tracing::warn!(project = %project_id,
             "VM superseded mid-hibernate; leaving the newer incarnation's state untouched");
@@ -212,12 +216,9 @@ pub(crate) async fn hibernate_project(
     };
     // Past this point the FC is dead and its disk released, so a store error must not strand the
     // id in `Hibernating` (wakes would time out on it; deploys + boot_db_vm would wait it out and
-    // fail): fail OPEN — no snapshot meta ⇒ the next wake cold-boots — and still settle below.
-    if let Err(e) = plat.store.save_snapshot_meta(&meta) {
-        tracing::error!(project = %project_id, error = %e,
-            "persisting snapshot meta failed; settling Hibernated without a snapshot (cold boot next)");
-        let _ = plat.store.remove_snapshot_meta(project_id);
-    }
+    // fail): `publish_snapshot` fails OPEN — no snapshot meta ⇒ the next wake cold-boots — and we
+    // still settle below. It also collects every older snapshot directory of this VM.
+    publish_snapshot(&plat.store, &snapshot_root, &meta).await;
 
     if let Ok(Some(mut proj)) = plat.store.get_project(project_id) {
         proj.state = ProjectState::Hibernated;

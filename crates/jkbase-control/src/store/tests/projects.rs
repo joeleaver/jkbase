@@ -189,3 +189,40 @@ fn legacy_project_written_after_open_gets_a_stable_generation() {
     assert_eq!(p.generation.as_deref(), Some(g.as_str()), "persisted");
     assert_eq!(p.current_version, Some(4), "rest of the row untouched");
 }
+
+/// `take_snapshot_meta` hands the record back exactly once: the second take (and any read) finds
+/// nothing, so a wake that consumed it can never restore the same snapshot twice.
+#[test]
+fn take_snapshot_meta_returns_the_record_once() {
+    let (store, _p) = tmp_db();
+    let snap = SnapshotMeta {
+        project_id: "p".into(),
+        snapshot_path: "/s".into(),
+        mem_file_path: "/m".into(),
+        created_at: 1,
+        vcpu_count: 1,
+        mem_size_mib: 1024,
+        base_rootfs_hash: None,
+        deployment_version: Some(2),
+    };
+    store.save_snapshot_meta(&snap).unwrap();
+    let taken = store.take_snapshot_meta("p").unwrap().expect("first take");
+    assert_eq!(taken.snapshot_path, "/s");
+    assert!(store.take_snapshot_meta("p").unwrap().is_none());
+    assert!(store.get_snapshot_meta("p").unwrap().is_none());
+}
+
+/// An unparseable record is removed and reported absent (a cold boot), never left in place to
+/// fail every later wake.
+#[test]
+fn take_snapshot_meta_removes_an_unparseable_record() {
+    let (store, _p) = tmp_db();
+    {
+        let txn = store.db.begin_write().unwrap();
+        txn.open_table(SNAPSHOTS).unwrap().insert("p", b"not json".as_slice()).unwrap();
+        txn.commit().unwrap();
+    }
+    assert!(store.take_snapshot_meta("p").unwrap().is_none());
+    let txn = store.db.begin_read().unwrap();
+    assert!(txn.open_table(SNAPSHOTS).unwrap().get("p").unwrap().is_none(), "row removed");
+}

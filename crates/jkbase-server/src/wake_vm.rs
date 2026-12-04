@@ -11,10 +11,10 @@ use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, project_is_dedicated,
 };
-use crate::snapshot_invalidate::drop_snapshot_record;
+use crate::snapshot_single_use::{snapshots_root, take_restore_plan};
 use crate::tap::setup_tap;
 use crate::vm_runtime::{register_active_routes, write_handoff_record};
-use crate::wake::{WAKE_BACKOFF, WakingGuard, snapshot_restore_decision, wait_for_route};
+use crate::wake::{WAKE_BACKOFF, WakingGuard, wait_for_route};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
 use crate::{layer_plan, vm_identity};
 use anyhow::Result;
@@ -107,9 +107,6 @@ pub(crate) async fn wake_project_inner(
     // (the nlnwt brick). The success path `commit()`s it.
     let waking_guard = WakingGuard::new(platform.clone(), project_id.to_string());
 
-    // Try snapshot restore first, fall back to cold boot
-    let snap_meta = plat.store.get_snapshot_meta(project_id)?;
-
     let alloc = match plat.store.get_vm_allocation(project_id)? {
         Some(a) => a,
         None => {
@@ -136,13 +133,6 @@ pub(crate) async fn wake_project_inner(
         .join("content-images")
         .join(format!("{project_id}.ext4"));
 
-    // Decide restore-vs-cold-boot while we still hold the lock (needs the store + data_dir). A
-    // restore is byte-correct ONLY if the snapshot stamps the rootfs it ACTUALLY ran (valid hex,
-    // its immutable CAS blob still present) AND its deployment version still matches the project's
-    // current version (so the metadata image + erofs layers it bakes by fixed path are the
-    // current, coherent set). Anything else fails OPEN to a clean cold boot from the current
-    // rootfs — never a brick. The reason becomes the `wake_outcome` so a post-deploy spike in
-    // cold-boot fallbacks (e.g. a bad staged rootfs) is visible instead of silent.
     // Per-role/-tier identity: a dedicated DB VM (`{id}.db`) reuses its BASE project's deployment
     // for every store/content read (it has no `hosting/<id>.db/`), so the snapshot version gate
     // (and thus fast-restore) works. A co-located app VM is unchanged (base == project_id).
@@ -160,9 +150,7 @@ pub(crate) async fn wake_project_inner(
     let wake_generation = plat.store.project_generation(base_pid)?;
     let current_rootfs_hash = plat.base_rootfs_hash.clone();
     let cas_dir = plat.data_dir.join("base-rootfs");
-    let snapshot_dir = plat.data_dir.join("snapshots").join(project_id);
-    let (mut restore_hash, mut nonviable_outcome) =
-        snapshot_restore_decision(snap_meta.as_ref(), current_version, &cas_dir);
+    let snapshot_root = snapshots_root(&plat.data_dir, project_id);
 
     // Whether this VM has a data disk, plus clones of the RWO substrate so the fence (below) can
     // run AFTER dropping the platform lock. The DB VM ALWAYS has one; a dedicated project's app VM
@@ -230,18 +218,50 @@ pub(crate) async fn wake_project_inner(
         let disk_mib = data_disk_mib(&data_dir, project_id, holds_db, disk_cap).await;
         let g = fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?;
         config.data_disk_path = Some(g.device());
-        // A grown disk can't be restored onto: the snapshot's guest believes the old size and
-        // would never grow its fs. Drop the snapshot and cold-boot (the agent grows at mount).
-        if g.grown && restore_hash.is_some() {
-            restore_hash = None;
-            nonviable_outcome = "skipped_disk_grown";
-            let stale =
-                drop_snapshot_record(&platform.lock().await.store, project_id, &snapshot_dir);
-            stale.remove_files().await;
-        }
         Some(g)
     } else {
         None
+    };
+    // A grown disk can't be restored onto: the snapshot's guest believes the old size and would
+    // never grow its fs, so it cold-boots (the agent grows at mount).
+    let disk_grown = disk_guard.as_ref().is_some_and(|g| g.grown);
+
+    // CONSUME the snapshot record — the last step before anything boots over the data disk,
+    // restore and cold boot alike (see [`crate::snapshot_single_use`]). From here on no record
+    // exists, so no later exit of this wake — an abort, a panic, this future being dropped by a
+    // client disconnect or the L4 wake timeout, a host crash — can leave a snapshot that a later
+    // wake would resume onto the disk this guest is about to write. Consuming it this late (after
+    // the TAP and fence, which can fail before any guest runs) keeps it for the retry on those.
+    //
+    // The decision is made on what was consumed. A restore is byte-correct ONLY if the snapshot
+    // stamps the rootfs it ACTUALLY ran (valid hex, its immutable CAS blob still present) AND its
+    // deployment version still matches the project's current version (so the metadata image +
+    // erofs layers it bakes by fixed path are the current, coherent set). Anything else fails
+    // OPEN to a clean cold boot from the current rootfs — never a brick. The reason becomes the
+    // `wake_outcome` so a post-deploy spike in cold-boot fallbacks (e.g. a bad staged rootfs) is
+    // visible instead of silent. A store failure consumes nothing, so nothing may boot: the wake
+    // fails like any other before the guest runs.
+    let plan = take_restore_plan(
+        &platform.lock().await.store,
+        project_id,
+        &snapshot_root,
+        current_version,
+        &cas_dir,
+        disk_grown,
+    );
+    let plan = match plan {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(g) = disk_guard {
+                g.release().await;
+            }
+            platform
+                .lock()
+                .await
+                .wake_failures
+                .insert(project_id.to_string(), std::time::Instant::now());
+            return Err(e.context(format!("consume snapshot record of {project_id}")));
+        }
     };
 
     // Boot (restore-or-cold) + agent readiness, fenced by `disk_guard`. Returns the VM, the
@@ -273,21 +293,24 @@ pub(crate) async fn wake_project_inner(
             Ok((vm, current_hash.to_string(), outcome))
         }
 
-        let (vm, ran_hash, outcome) = if let (Some(meta), Some(hash)) =
-            (snap_meta.as_ref(), restore_hash.as_ref())
+        let (vm, ran_hash, outcome) = if let (Some(consumed), Some(hash)) =
+            (plan.consumed.as_ref(), plan.restore_hash.as_ref())
         {
-            let snap_path = PathBuf::from(&meta.snapshot_path);
-            let mem_path = PathBuf::from(&meta.mem_file_path);
+            let snap_path = PathBuf::from(&consumed.meta().snapshot_path);
+            let mem_path = PathBuf::from(&consumed.meta().mem_file_path);
             info!(project = %project_id, "restoring from snapshot");
-            match VmInstance::restore_from_snapshot(
+            let restored = VmInstance::restore_from_snapshot(
                 project_id,
                 &config,
                 &runtime_dir,
                 &snap_path,
                 &mem_path,
             )
-            .await
-            {
+            .await;
+            // Loaded (Firecracker maps the mem file; unlinking it under the mapping is safe) or
+            // failed: either way the consumed files are inert now.
+            consumed.remove_files().await;
+            match restored {
                 Ok(mut restored) => match wait_for_agent(&alloc.ip).await {
                     Ok(()) => (restored, hash.clone(), "restored"),
                     Err(e) => {
@@ -295,18 +318,15 @@ pub(crate) async fn wake_project_inner(
                         // snapshot, or a tenant pinned hostile RAM before hibernate). Synchronously
                         // REAP the restored FC (stop = SIGKILL + waitpid, so it releases the fenced
                         // data loop BEFORE the cold boot reopens it — never two Firecrackers on one
-                        // RWO disk), POISON the snapshot (so subsequent wakes cold-boot directly
-                        // rather than repeating this ~10s+ cycle every wake), then cold-boot the
-                        // current rootfs reusing the held fence.
-                        tracing::warn!(project = %project_id, error = %e, "restored VM agent not ready; reaping + poisoning snapshot + cold booting");
+                        // RWO disk), then cold-boot the current rootfs reusing the held fence. The
+                        // snapshot was consumed before the restore, so later wakes cold-boot
+                        // directly rather than repeating this ~10s+ cycle.
+                        tracing::warn!(project = %project_id, error = %e, "restored VM agent not ready; reaping + cold booting");
                         // The whole no-double-writer guarantee rests on FC1 being dead before the
                         // cold boot reopens the fenced loop — surface (don't swallow) a reap error.
                         if let Err(re) = restored.stop().await {
                             tracing::warn!(project = %project_id, error = %re, "reap of restored FC before cold boot reported an error");
                         }
-                        let stale =
-                            drop_snapshot_record(&platform.lock().await.store, project_id, &snapshot_dir);
-                        stale.remove_files().await;
                         cold_boot(
                             project_id,
                             &config,
@@ -320,14 +340,15 @@ pub(crate) async fn wake_project_inner(
                 },
                 Err(e) => {
                     tracing::warn!(project = %project_id, error = %e, "snapshot restore failed, cold booting");
-                    // Defensive cleanup of a half-spawned restore FC, by EXACT socket path —
-                    // never a `pkill -f firecracker.*{id}` substring (which could reap a project
-                    // whose id contains this one).
+                    // `restore_from_snapshot` reaped its Firecracker (SIGKILL + waitpid) before
+                    // returning Err, even if it had resumed the guest, so the cold boot can't
+                    // overlap it on the fenced disk. Clean up its socket by EXACT path — never a
+                    // `pkill -f firecracker.*{id}` substring (which could reap a project whose id
+                    // contains this one).
                     let failed_sock = runtime_dir.join(project_id).join("firecracker.sock");
                     if failed_sock.exists() {
                         let _ = tokio::fs::remove_file(&failed_sock).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
                     cold_boot(
                         project_id,
                         &config,
@@ -340,14 +361,17 @@ pub(crate) async fn wake_project_inner(
                 }
             }
         } else {
-            info!(project = %project_id, reason = nonviable_outcome, "cold booting (no viable snapshot)");
+            info!(project = %project_id, reason = plan.outcome, "cold booting (no viable snapshot)");
+            if let Some(consumed) = &plan.consumed {
+                consumed.remove_files().await;
+            }
             cold_boot(
                 project_id,
                 &config,
                 &runtime_dir,
                 &alloc.ip,
                 &current_rootfs_hash,
-                nonviable_outcome,
+                plan.outcome,
             )
             .await?
         };
@@ -390,15 +414,7 @@ pub(crate) async fn wake_project_inner(
     // checking the rendered id aborted EVERY DB-VM wake as "deleted" — a hibernated DB VM could
     // never come back short of a redeploy, and each attempt was a full unthrottled FC boot.
     if !still_this_incarnation(&plat.store, base_pid, wake_generation.as_deref()) {
-        abort_wake(
-            plat,
-            project_id,
-            vm,
-            disk_guard,
-            &runtime_dir,
-            &snapshot_dir,
-        )
-        .await;
+        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir).await;
         anyhow::bail!("project {project_id} was deleted or replaced during wake; aborting");
     }
 
@@ -420,15 +436,7 @@ pub(crate) async fn wake_project_inner(
         (None, None)
     };
     if let Some(e) = writer_pid_err {
-        abort_wake(
-            plat,
-            project_id,
-            vm,
-            disk_guard,
-            &runtime_dir,
-            &snapshot_dir,
-        )
-        .await;
+        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir).await;
         return Err(anyhow::anyhow!("commit set_writer_pid {project_id}: {e}"));
     }
 
@@ -437,15 +445,7 @@ pub(crate) async fn wake_project_inner(
     // during the wake, so the VM must not run; a store failure aborts too, rather than leaving a
     // VM marked Running whose wake reported an error.
     if let Err(e) = persist_active(&plat.store, project_id, wake_generation) {
-        abort_wake(
-            plat,
-            project_id,
-            vm,
-            disk_guard,
-            &runtime_dir,
-            &snapshot_dir,
-        )
-        .await;
+        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir).await;
         if jkbase_control::store::is_project_write_conflict(&e) {
             anyhow::bail!("{e} during wake; aborting");
         }
