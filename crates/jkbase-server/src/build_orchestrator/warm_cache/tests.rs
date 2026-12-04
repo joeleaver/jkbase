@@ -72,10 +72,21 @@ fn attach_keeps_a_valid_image_and_its_lineage() {
     let image = cache_dir(root.path(), "p").join("rust.sealcap.img");
     std::fs::write(&image, b"warm").unwrap();
     lineage::write_meta(&image, &CacheMeta::fresh("g", NOW - 3 * DAY)).unwrap();
-    let a = attach(&image, "g", NOW, |_| panic!("a valid image is not recreated")).unwrap();
+    let a = attach(&image, "g", u64::MAX, NOW, |_| panic!("a valid image is not recreated")).unwrap();
     assert_eq!(std::fs::read(&image).unwrap(), b"warm");
     assert_eq!(a.lineage.cold_since, NOW - 3 * DAY, "cold_since is copied forward, not reset");
     assert_eq!(a.lineage.generation, "g");
+}
+
+#[test]
+fn attach_drops_an_image_longer_than_the_cache_size() {
+    let root = tempfile::tempdir().unwrap();
+    let image = cache_dir(root.path(), "p").join("rust.img");
+    std::fs::write(&image, b"grown past it").unwrap();
+    lineage::write_meta(&image, &CacheMeta::fresh("g", NOW - DAY)).unwrap();
+    let a = attach(&image, "g", 5, NOW, create_empty).unwrap();
+    assert_eq!(std::fs::read(&image).unwrap(), b"empty", "its build's slot holds only the cache size");
+    assert_eq!(a.lineage, CacheMeta::fresh("g", NOW), "a new lineage starts now");
 }
 
 #[test]
@@ -98,7 +109,7 @@ fn attach_drops_on_missing_mismatched_or_aged_meta() {
         if what == "unparseable" {
             std::fs::write(lineage::meta_path(&image), b"\x00torn").unwrap();
         }
-        let a = attach(&image, "g", NOW, create_empty).unwrap();
+        let a = attach(&image, "g", u64::MAX, NOW, create_empty).unwrap();
         assert_eq!(std::fs::read(&image).unwrap(), b"empty", "{what}: image replaced by an empty one");
         assert!(!lineage::meta_path(&image).exists(), "{what}: stale meta gone");
         assert_eq!(a.lineage, CacheMeta::fresh("g", NOW), "{what}: a new lineage starts now");
@@ -106,7 +117,7 @@ fn attach_drops_on_missing_mismatched_or_aged_meta() {
     // A capture stranded by a cancelled run is swept at attach.
     let stranded = dir.join("node.img.sealed-1-2");
     std::fs::write(&stranded, b"x").unwrap();
-    attach(&image, "g", NOW, create_empty).unwrap();
+    attach(&image, "g", u64::MAX, NOW, create_empty).unwrap();
     assert!(!stranded.exists());
 }
 
@@ -119,7 +130,7 @@ fn attach_never_uses_a_symlinked_image() {
     let image = dir.join("go.img");
     std::os::unix::fs::symlink(&target, &image).unwrap();
     lineage::write_meta(&image, &CacheMeta::fresh("g", NOW)).unwrap();
-    attach(&image, "g", NOW, create_empty).unwrap();
+    attach(&image, "g", u64::MAX, NOW, create_empty).unwrap();
     assert!(std::fs::symlink_metadata(&image).unwrap().is_file());
     assert_eq!(std::fs::read(&target).unwrap(), b"other", "the link target is untouched");
 }

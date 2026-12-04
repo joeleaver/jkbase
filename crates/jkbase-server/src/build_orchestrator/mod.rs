@@ -27,6 +27,11 @@
 //! ## Module map
 //! - [`run`] — the `build_callback` body: unpack, validate, assemble, fan out, collect.
 //! - [`vm_build`] — one target in its own jailed build VM, metered, and its artifact collected.
+//! - [`admission`] — sizing a build VM and reserving its disk and memory from the host budgets.
+//! - [`workspace`] — the job's host trees (workspace + staged deployment): every write into
+//!   them charged to a build-disk reservation first, held until the trees are gone.
+//! - [`host_writes`] — a target's throwaway files, deleted before its build VM's disk
+//!   reservation is released.
 //! - [`dockerfile`] — what is specific to `builder = "dockerfile"`: drive sizing, the
 //!   toolchain requirement, the warm-cache opt-out, the boot hint, and the per-lease
 //!   public-any egress grant.
@@ -45,10 +50,13 @@
 //! - [`quota`] — the mid-fan-out build-minute breaker.
 //! - [`host_setup`] — boot-time staging, cgroup provisioning, and reconciliation.
 
+mod admission;
 mod assemble;
 mod collect;
 mod dockerfile;
 mod host_setup;
+mod host_writes;
+mod job_need;
 mod manifest;
 mod lease;
 mod net;
@@ -61,6 +69,7 @@ mod targets;
 mod toolchain;
 mod vm_build;
 mod warm_cache;
+pub(crate) mod workspace;
 
 #[cfg(test)]
 pub(crate) mod onbox;
@@ -120,11 +129,16 @@ pub struct BuildDeps {
     pub scratch_size_bytes: u64,
     pub output_size_bytes: u64,
     pub console_log_max_bytes: u64,
-    /// Max build VMs one build job runs at once (its targets fan out under this). Per JOB,
-    /// not per host — the host-wide bound is `mem_budget`.
+    /// Max build VMs one build job runs at once (its targets fan out under this; fewer when
+    /// its disk admission is scaled down to what fits: `job_need`). Per JOB, not per host —
+    /// the host-wide bounds are `mem_budget` and `disk_budget`.
     pub max_concurrent: usize,
     /// Host-wide guest-RAM budget every build VM of every job reserves from before booting.
     pub mem_budget: Arc<crate::build_mem_budget::BuildMemBudget>,
+    /// Host-wide build-disk budget every build JOB takes its whole worst case from, once, before
+    /// its first write (`job_need`: its files and its build VMs' slots); also bounds the
+    /// seal-time cache capture.
+    pub disk_budget: Arc<crate::build_disk_budget::BuildDiskBudget>,
     /// Isolated build network for dependency fetches, offline, or refused (every build VM fails).
     pub net: BuildNetwork,
     /// Max time the FETCH phase may hold the network before the host force-seals.
@@ -137,7 +151,8 @@ pub struct BuildDeps {
     /// pattern.
     pub cache_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Sparse logical size of a per-`(project,language)` build cache image (`vde`);
-    /// grows on demand, billed by ACTUAL blocks against the project storage quota.
+    /// grows on demand, billed by ACTUAL blocks against the project storage quota. A build's
+    /// admission counts its cache at this size, so a longer image is dropped at attach.
     pub cache_size_bytes: u64,
     /// The in-VM agent binary (musl, runs on the host too). Used to AOT-precompile a
     /// built function `.wasm` → sibling `.cwasm` (`--precompile`) so the runtime VM

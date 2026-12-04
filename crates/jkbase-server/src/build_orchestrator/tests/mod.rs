@@ -3,12 +3,15 @@
 use super::test_prelude::*;
 
 mod assemble;
+mod collect;
+mod disk_admission;
 mod dockerfile;
 mod lease;
 mod manifest;
 mod progress;
 mod quota;
 mod refusal;
+mod release;
 mod targets;
 mod toolchain;
 
@@ -22,14 +25,24 @@ fn scratch_dir(prefix: &str) -> PathBuf {
 }
 
 /// Host-only `BuildDeps` over `data` (no jailer, kernel or cgroup: nothing here boots a VM),
-/// with the given build network and memory budget.
+/// with the given build network and memory budget, and an unlimited disk budget.
 fn host_only_deps(
     data: &Path,
     store: jkbase_control::store::Store,
     net: BuildNetwork,
     mem_budget: crate::build_mem_budget::BuildMemBudget,
 ) -> Arc<BuildDeps> {
-    Arc::new(BuildDeps {
+    Arc::new(host_only_build_deps(data, store, net, mem_budget))
+}
+
+/// [`host_only_deps`], unshared, for a test to adjust before sharing it.
+fn host_only_build_deps(
+    data: &Path,
+    store: jkbase_control::store::Store,
+    net: BuildNetwork,
+    mem_budget: crate::build_mem_budget::BuildMemBudget,
+) -> BuildDeps {
+    BuildDeps {
         jailer_bin: PathBuf::new(),
         firecracker_bin: PathBuf::new(),
         kernel_path: PathBuf::new(),
@@ -53,12 +66,13 @@ fn host_only_deps(
         console_log_max_bytes: 0,
         max_concurrent: 1,
         mem_budget: Arc::new(mem_budget),
+        disk_budget: Arc::new(crate::build_disk_budget::BuildDiskBudget::unlimited()),
         net,
         fetch_deadline: Duration::from_secs(1),
         cache_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         cache_size_bytes: 0,
         agent_bin: None,
-    })
+    }
 }
 
 /// A gzipped tar of `src`, as a deploy uploads it.

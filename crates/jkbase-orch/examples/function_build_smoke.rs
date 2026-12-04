@@ -85,6 +85,7 @@ async fn main() -> anyhow::Result<()> {
         output_size_bytes: 32 * 1024 * 1024,
         cache_drive: None,
         persist_cache_from_seal: false,
+        cache_capture_room: None,
         vcpu_count: 4,
         mem_size_mib: 2048,
         vsock_cid: None,
@@ -151,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
 
     println!("[4/4] reading /function.wasm and checking it is a component ...");
     let wasm_out = workspace.join("function.wasm");
-    if !build_output::dump_file(&output_img, "/function.wasm", &wasm_out)? {
+    if !build_output::dump_file(&output_img, "/function.wasm", &wasm_out, u64::MAX)? {
         anyhow::bail!("no /function.wasm on the output drive");
     }
     let bytes = std::fs::read(&wasm_out)?;

@@ -192,7 +192,7 @@ impl TargetCache {
         })
     }
 
-    /// Record `artifact` under `key`, linking (or copying) `files` (`name → source path`) into
+    /// Record `artifact` under `key`, hard-linking `files` (`name → source path`) into
     /// the entry. Written to a temp dir and renamed into place, then older entries are pruned.
     pub(crate) fn store(
         &self,
@@ -210,9 +210,9 @@ impl TargetCache {
         for (name, src) in files {
             debug_assert!(safe_entry_file(name));
             let dst = tmp.join(name);
-            if std::fs::hard_link(src, &dst).is_err() {
-                std::fs::copy(src, &dst).with_context(|| format!("copy {} into build cache", src.display()))?;
-            }
+            // Linked, never copied: a copy would be a tenant-sized host write past the build's
+            // disk reservation. A file that can't be linked leaves this build unrecorded.
+            std::fs::hard_link(src, &dst).with_context(|| format!("link {} into build cache", src.display()))?;
             let md = std::fs::metadata(&dst)?;
             hashes.insert(name.to_string(), hex(&file_sha256(&dst, &md, &DigestMemo::default())?));
         }

@@ -107,6 +107,7 @@ async fn main() -> anyhow::Result<()> {
         output_size_bytes: 64 * 1024 * 1024,
         cache_drive: None,
         persist_cache_from_seal: false,
+        cache_capture_room: None,
         vcpu_count: 2,
         mem_size_mib: 1024,
         vsock_cid: None,
@@ -178,7 +179,7 @@ async fn main() -> anyhow::Result<()> {
 
     // /rootfs.tar.gz — present, gzip-framed, and contains the app source.
     let rootfs_out = workspace.join("rootfs.tar.gz");
-    if !build_output::dump_file(&output_img, "/rootfs.tar.gz", &rootfs_out)? {
+    if !build_output::dump_file(&output_img, "/rootfs.tar.gz", &rootfs_out, u64::MAX)? {
         anyhow::bail!("no /rootfs.tar.gz on the output drive");
     }
     let tar_gz = std::fs::read(&rootfs_out)?;
@@ -197,7 +198,7 @@ async fn main() -> anyhow::Result<()> {
 
     println!("[4/4] checking the launch manifest ...");
     let mani_out = workspace.join("manifest.json");
-    if !build_output::dump_file(&output_img, "/manifest.json", &mani_out)? {
+    if !build_output::dump_file(&output_img, "/manifest.json", &mani_out, u64::MAX)? {
         anyhow::bail!("no /manifest.json on the output drive");
     }
     let mani: serde_json::Value = serde_json::from_slice(&std::fs::read(&mani_out)?)?;

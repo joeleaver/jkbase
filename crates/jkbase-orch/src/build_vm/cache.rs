@@ -3,7 +3,7 @@
 //! (if any) is handed back to the caller to persist. Gated on the guest's
 //! [`CACHE_SYNCED_MARKER`].
 
-use super::{BuildVm, BuildVmConfig, ReturnedCache, SealFn};
+use super::{BuildVm, BuildVmConfig, CaptureRoom, ReturnedCache, SealFn};
 use crate::firecracker::FirecrackerClient;
 use crate::jailer::JailerLayout;
 use anyhow::{Context, Result, bail};
@@ -54,6 +54,13 @@ impl BuildVm {
                     id,
                     "guest never reported a synced cache before the seal; it will not persist"
                 );
+            } else if let Some(why) = capture_room_refusal(
+                config.cache_capture_room.as_ref(),
+                &layout.drives_dir.join("cache.img"),
+            )
+            .await
+            {
+                warn!(id, reason = %why, "skipping the build cache capture at the seal; it will not persist");
             } else {
                 let (from, to) = (layout.drives_dir.join("cache.img"), capture_path(cache));
                 let copy = copy_image_sparse(&from, &to);
@@ -191,6 +198,53 @@ pub(super) fn cache_disposition(persist_from_seal: bool, capture: &SealCapture) 
     }
 }
 
+/// Why the capture of the live image at `image` must be skipped under `room`, if it must. The
+/// copy writes at most the image's allocated blocks (`cp --sparse=always` keeps holes), which
+/// a guest controls up to the image's logical size.
+/// Both reads touch the filesystem, so they run on the blocking pool, never on a runtime
+/// thread.
+async fn capture_room_refusal(room: Option<&CaptureRoom>, image: &Path) -> Option<String> {
+    let room = room?;
+    let (allowance, headroom, image) = (room.allowance_bytes, room.headroom.clone(), image.to_path_buf());
+    let decided = tokio::task::spawn_blocking(move || {
+        let allocated = std::fs::symlink_metadata(&image)
+            .map(|m| std::os::unix::fs::MetadataExt::blocks(&m).saturating_mul(512))
+            .map_err(anyhow::Error::from);
+        capture_skip_reason(allocated, allowance, headroom())
+    })
+    .await;
+    match decided {
+        Ok(why) => why,
+        Err(e) => Some(format!("could not check the capture's room: {e}")),
+    }
+}
+
+/// The capture-room rule, as a pure function so it is testable: copy only when the image's
+/// allocated size is known and fits both the VM's reserved allowance and the host's headroom
+/// (free minus reserve). Anything unknown skips (fail closed).
+pub(super) fn capture_skip_reason(
+    allocated: Result<u64>,
+    allowance: u64,
+    headroom: Result<u64>,
+) -> Option<String> {
+    let allocated = match allocated {
+        Ok(a) => a,
+        Err(e) => return Some(format!("could not read the live image's size: {e:#}")),
+    };
+    if allocated > allowance {
+        return Some(format!(
+            "the live image holds {allocated} bytes, more than its {allowance}-byte capture allowance"
+        ));
+    }
+    match headroom {
+        Ok(h) if allocated > h => Some(format!(
+            "the live image holds {allocated} bytes, more than the {h} bytes the host can spare"
+        )),
+        Ok(_) => None,
+        Err(e) => Some(format!("could not read the host's free disk space: {e:#}")),
+    }
+}
+
 pub(super) fn set_capture(capture: &std::sync::Mutex<SealCapture>, to: SealCapture) {
     if let Ok(mut c) = capture.lock() {
         *c = to;
@@ -316,6 +370,70 @@ mod tests {
         );
         assert_eq!(cache_disposition(true, &SealCapture::Started), Drop);
         assert_eq!(cache_disposition(true, &SealCapture::NotReached), Drop);
+    }
+
+    #[test]
+    fn capture_copies_only_what_fits_the_allowance_and_the_host() {
+        let err = || Err(anyhow::anyhow!("statvfs failed"));
+        // Fits both bounds (equality fits).
+        assert_eq!(capture_skip_reason(Ok(4), 4, Ok(4)), None);
+        assert_eq!(capture_skip_reason(Ok(0), 0, Ok(0)), None);
+        // Over the VM's own allowance, however much the host has.
+        let why = capture_skip_reason(Ok(5), 4, Ok(u64::MAX)).unwrap();
+        assert!(why.contains("capture allowance"), "{why}");
+        // Over what the host can spare beyond its reserve.
+        let why = capture_skip_reason(Ok(3), 4, Ok(2)).unwrap();
+        assert!(why.contains("host can spare"), "{why}");
+        // Anything unknown skips: never copy blind.
+        assert!(
+            capture_skip_reason(Ok(1), 4, err())
+                .unwrap()
+                .contains("free disk")
+        );
+        assert!(
+            capture_skip_reason(err(), 4, Ok(4))
+                .unwrap()
+                .contains("size")
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_room_reads_the_live_images_allocated_blocks() {
+        let dir = std::env::temp_dir().join(format!("jkb-cache-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("cache.img");
+        // 1 GiB logical, nearly nothing allocated: a sparse image's holes cost nothing.
+        std::fs::File::create(&image)
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        let room = |allowance, headroom: u64| CaptureRoom {
+            allowance_bytes: allowance,
+            headroom: std::sync::Arc::new(move || Ok(headroom)),
+        };
+        assert_eq!(capture_room_refusal(None, &image).await, None, "unbounded");
+        assert_eq!(
+            capture_room_refusal(Some(&room(1 << 20, 1 << 20)), &image).await,
+            None
+        );
+        std::fs::write(&image, vec![1u8; 2 << 20]).unwrap();
+        assert!(
+            capture_room_refusal(Some(&room(1 << 20, u64::MAX)), &image)
+                .await
+                .is_some()
+        );
+        assert!(
+            capture_room_refusal(Some(&room(4 << 20, 1 << 20)), &image)
+                .await
+                .is_some()
+        );
+        assert!(
+            capture_room_refusal(Some(&room(4 << 20, 4 << 20)), &dir.join("missing"))
+                .await
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::*;
 /// Managed-DB acceptance (P0.5) — the full managed-RhypeDB SERVE path end to end. A
 /// real Bun server is built through `run_project_build`; the host then stages the
 /// managed-DB sidecars (`_database.json` + a host-baked `_database/schema.rhype`)
-/// exactly as the deploy path (`run_inner` + `assemble_sidecars`) does, resolves the
+/// exactly as the deploy path (`run_inner` + `render_sidecars`) does, resolves the
 /// layer plan WITH a forced data disk, and bakes the metadata image. A **real
 /// `jkbase-agent` runtime VM** boots: the agent composes the `rhypedb:base` overlay,
 /// seeds the schema, starts `rhypedb-server` bound to 127.0.0.1:4200, and the app

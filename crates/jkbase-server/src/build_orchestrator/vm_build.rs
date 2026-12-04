@@ -2,7 +2,9 @@
 //! an identical earlier build when the key matches, otherwise boot the VM (sized, metered,
 //! network-leased and sealed), then read its artifact back into the staged deployment.
 
-use super::collect::{collect_layered_server, collect_static_site, precompile_function};
+use super::collect::collect_artifact;
+use super::host_writes::{TargetScratch, VmSlot};
+use super::job_need::SOURCE_IMAGE_HEADROOM_MIB;
 use super::manifest::resolve_in_source;
 use super::net::refused_build_vm;
 use super::quota::{
@@ -13,37 +15,104 @@ use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_ar
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
 use super::toolchain::{detect_language, toolchain_builder_digest};
 use super::warm_cache::is_seal_captured_toolchain;
-use super::{BuildDeps, BuildNetwork, dockerfile, lease::SharedLease, now, warm_cache};
+use super::workspace::{JobDisk, TargetWrites};
+use super::{BuildDeps, BuildNetwork, admission, dockerfile, lease::SharedLease, now, warm_cache};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::api::DeployLockWitness;
 use jkbase_control::store::TargetKind;
-use jkbase_orch::build_image::build_ro_ext4_from_dir;
+use jkbase_orch::build_image::{build_ro_ext4_sized, ro_ext4_size_bytes};
 use jkbase_orch::build_output;
 use jkbase_orch::build_vm::{BuildOutcome, BuildVm, BuildVmConfig};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 /// Per-target log slice pulled from the output drive into the record.
 const TARGET_LOG_CAP: usize = 16 * 1024;
 
-/// Build one target in its own jailed VM and place its artifact into `staged`.
-/// Returns the captured build-log tail on success (for the build record).
+/// A target that built (or was reused).
+pub(super) struct BuiltTarget {
+    /// The captured build-log tail, for the build record.
+    pub log: Option<Vec<u8>>,
+    pub provenance: BuildProvenance,
+}
+
+/// Build one target in its own jailed VM and place its artifact into the job's staged
+/// deployment. Its throwaway host files are deleted before its build-disk reservation is
+/// released, on every path; what it placed in the staged deployment stays charged to the job.
 #[allow(clippy::too_many_arguments)] // shared build context threaded into one VM
 pub(super) async fn build_one_target_inner(
     spec: &TargetSpec,
-    config: &ProjectConfig,
+    config: &Arc<ProjectConfig>,
     deps: &BuildDeps,
     src_dir: &Path,
-    workspace: &Path,
-    staged: &Path,
+    job: &Arc<JobDisk>,
     project_id: &str,
     build_id: u64,
     rebuild: bool,
     digests: &Arc<crate::build_cache::DigestMemo>,
     lock: &DeployLockWitness,
-) -> Result<(Option<Vec<u8>>, BuildProvenance)> {
+    slot: VmSlot,
+    pass: u64,
+) -> Result<BuiltTarget> {
+    let tag = target_tag(spec);
+    let workspace = job.workspace();
+    // The build input (`{tag}.input`, in the scratch): one link pass over the upload, set aside
+    // by the job's admission; given back whole once the scratch delete has removed it.
+    let mut input = Some(TargetWrites::new(job.clone(), pass));
+    let mut scratch = TargetScratch::new(
+        slot,
+        [
+            "input",
+            "source.img",
+            "output.img",
+            "static.tar.gz",
+            "static-tree",
+        ]
+        .iter()
+        .map(|f| workspace.join(format!("{tag}.{f}")))
+        .collect(),
+    );
+    let built = build_target(
+        spec,
+        config,
+        deps,
+        src_dir,
+        job,
+        project_id,
+        build_id,
+        rebuild,
+        digests,
+        lock,
+        &mut scratch,
+        &mut input,
+    )
+    .await;
+    if scratch.finish().await
+        && let Some(input) = input
+    {
+        input.deleted();
+    }
+    built
+}
+
+#[allow(clippy::too_many_arguments)] // shared build context threaded into one VM
+async fn build_target(
+    spec: &TargetSpec,
+    config: &Arc<ProjectConfig>,
+    deps: &BuildDeps,
+    src_dir: &Path,
+    job: &Arc<JobDisk>,
+    project_id: &str,
+    build_id: u64,
+    rebuild: bool,
+    digests: &Arc<crate::build_cache::DigestMemo>,
+    lock: &DeployLockWitness,
+    scratch: &mut TargetScratch,
+    input: &mut Option<TargetWrites>,
+) -> Result<BuiltTarget> {
+    let workspace = job.workspace();
     // The CONTEXT dir is what becomes the RO image and is mounted at /src; the build
     // runs in `build_subdir` WITHIN it. With `context` unset, `context_subdir` is the
     // source and `build_subdir` is "." — identical to the historical single-subdir mount.
@@ -59,6 +128,15 @@ pub(super) async fn build_one_target_inner(
             )
         })?;
     let tag = target_tag(spec);
+    // Dockerfile builds pick the dedicated `dockerfile` toolchain image (buildah &c.)
+    // and do NOT language-detect (a Dockerfile carries its own runtime). The in-VM
+    // lifecycle is steered by `jkbase.builder`, not `jkbase.lang`.
+    let is_dockerfile = spec.builder == Builder::Dockerfile;
+    let (scratch_size_bytes, output_size_bytes) = dockerfile::drive_sizes(deps, is_dockerfile);
+    // What this target leaves in the staged deployment — a reuse's replay, then (should the
+    // reuse fail partway) its build's collection — together at most its output drive's size,
+    // which the job's admission set aside for it (`job_need`).
+    let mut writes = TargetWrites::new(job.clone(), output_size_bytes);
     // The build INPUT: the context minus this target's exclusions (other sites' committed
     // content, jkbase.toml, its `exclude` globs), hard-linked. It is BOTH what the RO source
     // image is built from AND what the build key hashes — so an excluded change can neither
@@ -76,12 +154,19 @@ pub(super) async fn build_one_target_inner(
     {
         let ex = crate::build_cache::Exclusions::new(&spec.exclude)?;
         let (ctx, dst) = (context_path.clone(), input_dir.clone());
-        let dropped = tokio::task::spawn_blocking(move || {
-            crate::build_cache::materialize_input(&ctx, &ex, &dst)
+        let mut w = input
+            .take()
+            .context("a target's build input is made once")?;
+        let (w, dropped) = tokio::task::spawn_blocking(move || {
+            let r = crate::build_cache::materialize_input(&mut w, &ctx, &ex, &dst);
+            (w, r)
         })
         .await
-        .context("build input task")?
-        .with_context(|| format!("materialize build input for '{}'", spec.name))?;
+        .context("build input task")?;
+        // Back in the caller's hands, so it is given back once the scratch is deleted.
+        *input = Some(w);
+        let dropped =
+            dropped.with_context(|| format!("materialize build input for '{}'", spec.name))?;
         debug!(project = %project_id, target = %spec.name, dropped, "build input materialized");
     }
     // Where the build actually runs inside the context (detect + buildpack app_dir). The
@@ -97,10 +182,6 @@ pub(super) async fn build_one_target_inner(
             spec.name
         );
     }
-    // Dockerfile builds pick the dedicated `dockerfile` toolchain image (buildah &c.)
-    // and do NOT language-detect (a Dockerfile carries its own runtime). The in-VM
-    // lifecycle is steered by `jkbase.builder`, not `jkbase.lang`.
-    let is_dockerfile = spec.builder == Builder::Dockerfile;
     let (toolchain_lang, lang_hint): (Option<String>, Option<String>) = if is_dockerfile {
         (Some("dockerfile".to_string()), None)
     } else {
@@ -150,7 +231,22 @@ pub(super) async fn build_one_target_inner(
         && let Some(cache) = &cache
         && let Some((entry, entry_dir)) = cache.lookup(key)
     {
-        match reuse_artifact(&entry, &entry_dir, staged, workspace, &tag, config, spec) {
+        // Charged to `writes` as it is written; every byte stays charged to the job, even when
+        // the reuse fails partway and the target builds instead (its collection then has what
+        // is left under the cap).
+        let reused = {
+            let (tag, config, spec) = (tag.clone(), config.clone(), spec.clone());
+            let (w, reused) = tokio::task::spawn_blocking(move || {
+                let mut w = writes;
+                let r = reuse_artifact(&entry, &entry_dir, &tag, &config, &spec, &mut w);
+                (w, r)
+            })
+            .await
+            .context("build reuse task")?;
+            writes = w;
+            reused
+        };
+        match reused {
             Ok(()) => {
                 // Bill the host work a reuse still costs (unpack + materialize + hash + verify),
                 // at least a second: a deploy loop that hits the cache every time must still
@@ -167,9 +263,9 @@ pub(super) async fn build_one_target_inner(
                     spec.name,
                     &key[..12]
                 );
-                return Ok((
-                    Some(note.into_bytes()),
-                    BuildProvenance {
+                return Ok(BuiltTarget {
+                    log: Some(note.into_bytes()),
+                    provenance: BuildProvenance {
                         cache_hit: true,
                         note: None,
                         cache_key: Some(key.to_string()),
@@ -178,7 +274,7 @@ pub(super) async fn build_one_target_inner(
                             .collect(),
                         builder_digest: toolchain_digest.clone(),
                     },
-                ));
+                });
             }
             // A reuse that can't be applied (e.g. an artifact kind that no longer matches)
             // falls through to a normal build.
@@ -249,13 +345,15 @@ pub(super) async fn build_one_target_inner(
     let source_img = workspace.join(format!("{tag}.source.img"));
     let output_img = workspace.join(format!("{tag}.output.img"));
 
-    let (scratch_size_bytes, output_size_bytes) = dockerfile::drive_sizes(deps, is_dockerfile);
-
-    // RO source drive built from the CONTEXT subdir in userspace — no mount (P0-3).
-    // With a wider context this mounts the whole context (e.g. a workspace root) so
-    // sibling path-deps are present; the build still runs in `build_subdir` within it.
-    build_ro_ext4_from_dir(&input_dir, &source_img, 16)
-        .with_context(|| format!("build source image for '{}'", spec.name))?;
+    // The RO source image's size, so its disk is reserved BEFORE it is written (it is only
+    // written once this target is admitted, below).
+    let source_size_bytes = {
+        let dir = input_dir.clone();
+        tokio::task::spawn_blocking(move || ro_ext4_size_bytes(&dir, SOURCE_IMAGE_HEADROOM_MIB))
+            .await
+            .context("source image sizing task")?
+            .with_context(|| format!("size the source image for '{}'", spec.name))?
+    };
 
     // The VM id names the jailer chroot (`<chroot_base>/<exec>/<vm_id>/root`) and the cgroup
     // leaf. Its length no longer has to fit the API socket path into sun_path — the host
@@ -268,6 +366,10 @@ pub(super) async fn build_one_target_inner(
     };
     let short_name: String = sanitize(&spec.name).chars().take(16).collect();
     let vm_id = format!("b{build_id}-{kind_char}-{short_name}");
+    let runtime_dir = workspace.join("run");
+    // The VM's console log: guest-filled (up to `console_log_max_bytes`, reserved with the VM)
+    // and throwaway like the drives.
+    scratch.add(runtime_dir.join(format!("{vm_id}.console.log")));
 
     // Per-`(project,language)` persistent warm cache (the `vde` drive). Its guard is held
     // across the whole target build and the cache's promotion (see `warm_cache::provision`).
@@ -277,48 +379,41 @@ pub(super) async fn build_one_target_inner(
         warm_cache::provision(deps, project_id, cache_target.as_deref(), seal_captured).await;
     let cache_drive = attached_cache.as_ref().map(|c| c.image.clone());
 
-    // Size the VM (host default, or the project's admin-granted build memory, timeout and
-    // vCPUs) and reserve its memory from the host-wide budget, admitted fairly per TENANT (so
-    // one tenant's backlog can't stall everyone's builds). Taken AFTER the per-language cache
-    // lock (a target queued on that lock holds nothing) and BEFORE the network lease (a target
-    // queued for memory holds no TAP); dropped as soon as the VM exits. A store read error
-    // falls back to the defaults — never larger or longer than intended.
-    let quota = match deps.store.get_quota(project_id) {
-        Ok(q) => Some(q),
-        Err(e) => {
-            warn!(project = %project_id, target = %spec.name, error = %e,
-                  "could not read build quota; using the default build VM size");
-            None
-        }
-    };
-    let vm = crate::build_sizing::for_project(
-        &crate::build_sizing::BuildVmDefaults {
-            mem_size_mib: deps.mem_size_mib,
-            cgroup_mem_max_bytes: deps.cgroup_mem_max_bytes,
-            timeout: deps.timeout,
-            vcpu_count: deps.vcpu_count,
-            cgroup_cpu_max: &deps.cgroup_cpu_max,
+    // Size the VM, check its build disk against the slot it runs in, and reserve its memory
+    // from the host-wide budget, fairly per tenant (`admission`). The memory is returned as
+    // soon as the VM exits, on every path.
+    let admission::Admitted {
+        vm,
+        mem: mem_reservation,
+        capture_room,
+    } = admission::admit(
+        deps,
+        project_id,
+        &spec.name,
+        scratch.slot_bytes(),
+        &admission::Drives {
+            scratch_bytes: scratch_size_bytes,
+            output_bytes: output_size_bytes,
+            source_bytes: source_size_bytes,
+            console_log_bytes: deps.console_log_max_bytes,
+            cache: cache_drive.as_deref(),
+            seal_captured,
         },
-        quota.as_ref(),
-    );
-    // The fairness key: the owning tenant, so many projects of one tenant count as one. A
-    // project with no owner is its own key (namespaced, so it can never alias a tenant id). An
-    // unreadable project FAILS the target rather than falling back to a per-project key, which
-    // would hand a many-project tenant one fair slot per project for as long as the store errs.
-    let project = deps
-        .store
-        .get_project(project_id)
-        .with_context(|| format!("read project '{project_id}' for its build-memory turn"))?;
-    let tenant_key = match project.and_then(|p| p.tenant_id) {
-        Some(tenant) => format!("tenant:{tenant}"),
-        None => format!("project:{project_id}"),
-    };
+    )
+    .await?;
     let size = vm.size;
-    let mem_reservation = deps
-        .mem_budget
-        .reserve(&tenant_key, size.reserve_mib())
-        .await
-        .with_context(|| format!("reserve build memory for '{}'", spec.name))?;
+
+    // RO source drive built from the CONTEXT subdir in userspace — no mount (P0-3), at the
+    // size just reserved. With a wider context this mounts the whole context (e.g. a
+    // workspace root) so sibling path-deps are present; the build still runs in
+    // `build_subdir` within it.
+    {
+        let (dir, img) = (input_dir.clone(), source_img.clone());
+        tokio::task::spawn_blocking(move || build_ro_ext4_sized(&dir, &img, source_size_bytes))
+            .await
+            .context("source image task")?
+            .with_context(|| format!("build source image for '{}'", spec.name))?;
+    }
 
     // Lease an isolated TAP when a build network is configured, so this VM can
     // fetch deps through the egress proxy during FETCH and is sealed for COMPILE. The seal
@@ -366,6 +461,7 @@ pub(super) async fn build_one_target_inner(
         output_size_bytes,
         cache_drive: cache_drive.clone(),
         persist_cache_from_seal: seal_captured,
+        cache_capture_room: capture_room,
         vcpu_count: vm.vcpu_count,
         mem_size_mib: size.mem_size_mib,
         vsock_cid: None,
@@ -422,7 +518,6 @@ pub(super) async fn build_one_target_inner(
         seal,
     };
 
-    let runtime_dir = workspace.join("run");
     let exit = BuildVm::run_returning_cache(&vm_id, &cfg, &runtime_dir).await;
     // The VM has exited (or never booted): its memory is free for the next build now, not
     // after this target's post-run collection.
@@ -541,61 +636,20 @@ pub(super) async fn build_one_target_inner(
         bail!("build script exited with status {status:?}\n{}", log_str());
     }
 
-    let cached: Option<(crate::build_cache::CachedArtifact, Vec<(&str, PathBuf)>)> = match spec.kind {
-        TargetKind::Function => {
-            let dest = staged
-                .join("_functions")
-                .join(format!("{}.wasm", spec.name));
-            if !build_output::dump_file(&output_img, "/function.wasm", &dest)? {
-                bail!("function build produced no /function.wasm artifact");
-            }
-            // Best-effort AOT precompile to a sibling `.cwasm`, moving the (multi-second,
-            // for the big JS engine) component compile off the runtime VM's boot/wake path
-            // to here. Non-fatal: the agent falls back to compiling the `.wasm` if the
-            // `.cwasm` is absent or CPU/version-incompatible.
-            if let Some(agent_bin) = deps.agent_bin.clone() {
-                let wasm = dest.clone();
-                let cwasm = dest.with_extension("cwasm");
-                let _ = tokio::task::spawn_blocking(move || {
-                    precompile_function(&agent_bin, &wasm, &cwasm)
-                })
-                .await;
-            }
-            let mut files = vec![("function.wasm", dest.clone())];
-            let cwasm = dest.with_extension("cwasm");
-            if cwasm.is_file() {
-                files.push(("function.cwasm", cwasm));
-            }
-            Some((crate::build_cache::CachedArtifact::Function, files))
-        }
-        TargetKind::Server => {
-            let built = collect_layered_server(
-                &output_img,
-                staged,
-                workspace,
-                &tag,
-                config,
-                spec,
-                toolchain_lang.as_deref(),
-            )?;
-            let blob = staged.join("_layers").join(&built.app_file);
-            Some((
-                crate::build_cache::CachedArtifact::Server {
-                    app_file: built.app_file,
-                    app_digest: built.app_digest,
-                    cmd: built.manifest.cmd,
-                    env: built.manifest.env,
-                    working_dir: built.manifest.working_dir,
-                    resolved_language: toolchain_lang.clone(),
-                },
-                vec![("app.erofs", blob)],
-            ))
-        }
-        TargetKind::Static => {
-            let tarball = collect_static_site(&output_img, staged, workspace, &tag, config, spec)?;
-            Some((crate::build_cache::CachedArtifact::Static, vec![("static.tar.gz", tarball)]))
-        }
+    // Read the artifact back, every host write charged to `writes` BEFORE it is made. What
+    // collection wrote — the artifact, or the part of one a failed collection left — stays
+    // charged to the job until its trees are gone.
+    let collected = {
+        let mut w = writes;
+        let (img, tag, config, spec) = (output_img.clone(), tag.clone(), config.clone(), spec.clone());
+        let (lang, agent_bin) = (toolchain_lang.clone(), deps.agent_bin.clone());
+        tokio::task::spawn_blocking(move || {
+            collect_artifact(&img, &tag, &config, &spec, lang.as_deref(), agent_bin.as_deref(), &mut w)
+        })
+        .await
+        .context("artifact collection task")??
     };
+    let cached = Some(collected.cached);
 
     // Record the artifact under its build key for the next deploy — only while this is still
     // the incarnation the cache was opened for, under the deploy lock. Best-effort: a cache
@@ -614,7 +668,7 @@ pub(super) async fn build_one_target_inner(
     // (best-effort — defaults until the in-VM cache keying lands) and the sha256 of
     // the toolchain image this target built with. Provenance must never fail a build
     // that otherwise succeeded, so a digest error degrades to None.
-    let meta = read_cache_meta(&output_img, workspace, &tag);
+    let meta = read_cache_meta(&output_img);
     let provenance = BuildProvenance {
         // A VM build is never a reuse; the key is the host's (what the next deploy matches).
         cache_hit: false,
@@ -624,5 +678,9 @@ pub(super) async fn build_one_target_inner(
         builder_digest: toolchain_digest,
     };
 
-    Ok((log_tail, provenance))
+    Ok(BuiltTarget {
+        log: log_tail,
+        provenance,
+    })
 }
+

@@ -125,6 +125,7 @@ public = "./public"
         console_log_max_bytes: 1024 * 1024,
         max_concurrent: 2,
         mem_budget: Arc::new(crate::build_mem_budget::BuildMemBudget::unlimited()),
+        disk_budget: Arc::new(crate::build_disk_budget::BuildDiskBudget::unlimited()),
         net: crate::build_orchestrator::BuildNetwork::Offline,
         fetch_deadline: Duration::from_secs(60),
         cache_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),

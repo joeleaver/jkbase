@@ -15,6 +15,18 @@ use std::time::Duration;
 /// than left to compile online.
 pub type SealFn = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
 
+/// The host disk a seal-time cache capture may use ([`BuildVmConfig::cache_capture_room`]). The
+/// copy writes up to the live image's allocated size; it is skipped (nothing persists, the
+/// build still succeeds) when that exceeds either bound, so a guest that filled its cache can't
+/// make the capture eat disk the host never set aside for it.
+pub struct CaptureRoom {
+    /// The capture allowance the host reserved for this VM before booting it.
+    pub allowance_bytes: u64,
+    /// Free space on the cache's filesystem minus the host's reserve, read at the seal (on the
+    /// blocking pool: it may stat the filesystem). `Err` skips the capture (fail closed).
+    pub headroom: std::sync::Arc<dyn Fn() -> Result<u64> + Send + Sync>,
+}
+
 /// Inputs for one ephemeral build VM. Read-only images (`toolchain_rootfs`,
 /// `source_drive`, `kernel_path`) must already exist, be world-readable
 /// (`0o444`), and live on the same filesystem as `chroot_base` (they are
@@ -52,6 +64,9 @@ pub struct BuildVmConfig {
     /// pause/seal/copy, a guest that never reported `CACHE_SYNCED_MARKER`. `false` →
     /// the live image always persists. Ignored without `cache_drive`.
     pub persist_cache_from_seal: bool,
+    /// Bounds the seal-time capture's copy (see [`CaptureRoom`]). `None` = unbounded, for
+    /// callers that keep no host disk budget (smoke harnesses). Ignored unless capturing.
+    pub cache_capture_room: Option<CaptureRoom>,
 
     pub vcpu_count: u32,
     pub mem_size_mib: u32,

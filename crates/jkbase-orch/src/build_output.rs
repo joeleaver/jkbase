@@ -38,12 +38,25 @@ use std::path::Path;
 /// `guest_path` and `dest` must be whitespace-free: `debugfs -R` splits its
 /// request string on whitespace. Callers control both (fixed output-contract
 /// names; host paths under the data dir), so this is an invariant, not a guess.
-pub fn dump_file(image: &Path, guest_path: &str, dest: &Path) -> Result<bool> {
+///
+/// `max_bytes` caps what the dump may write to the host: a file whose inode claims more is
+/// an error, refused before anything is written (the guest sizes its files, and an ext4
+/// inode can claim terabytes of holes). The dump writes at most the inode's size, so the
+/// host write is bounded by whatever the caller reserved for it.
+pub fn dump_file(image: &Path, guest_path: &str, dest: &Path, max_bytes: u64) -> Result<bool> {
     let dest_str = dest
         .to_str()
         .with_context(|| format!("non-UTF-8 dest path {}", dest.display()))?;
     if guest_path.contains(char::is_whitespace) || dest_str.contains(char::is_whitespace) {
         bail!("debugfs dump paths must be whitespace-free: {guest_path:?} -> {dest_str:?}");
+    }
+    match inode_size(image, guest_path)? {
+        None => return Ok(false),
+        Some(n) if n > max_bytes => bail!(
+            "{guest_path} in the build output is {n} bytes, over the {max_bytes}-byte limit \
+             for collecting it"
+        ),
+        Some(_) => {}
     }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -101,43 +114,90 @@ pub fn dump_file(image: &Path, guest_path: &str, dest: &Path) -> Result<bool> {
 
 /// Read a known file out of the untrusted `image`, capped at `max_bytes` (keeping
 /// the *tail* when larger, since logs are most useful at the end). Returns `None`
-/// if the file is absent. Uses a temp file alongside `image` (same dir, so same
-/// filesystem) for the debugfs dump, then reads ONLY the tail + removes it: the guest
-/// sizes the file (up to the whole output drive), so it is never read into host memory
-/// whole. The transient dump is bounded by the output drive the host already holds. For
-/// a file that should only ever be tiny, use [`read_small`], which never dumps an
-/// oversized one at all.
+/// if the file is absent. The file is streamed through `debugfs cat` and only its tail is
+/// kept: the guest sizes the file (up to the whole output drive, or terabytes of holes), so
+/// it is never read into host memory whole, and nothing is written to the host disk. For a
+/// file that should only ever be tiny, use [`read_small`], which never streams an oversized
+/// one at all.
+///
+/// A file whose inode claims more than the image's own length is mostly holes no real log
+/// has; streaming it would only burn host time, so it is an error.
 pub fn read_capped(image: &Path, guest_path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
-    let stem = guest_path.trim_matches('/').replace('/', "_");
-    let tmp = image.with_file_name(format!(
-        ".dbgread-{}-{stem}",
-        image.file_name().and_then(|s| s.to_str()).unwrap_or("img")
-    ));
-    let present = dump_file(image, guest_path, &tmp)?;
-    if !present {
+    let Some(size) = inode_size(image, guest_path)? else {
         return Ok(None);
+    };
+    let image_len = std::fs::metadata(image)
+        .with_context(|| format!("stat {}", image.display()))?
+        .len();
+    if size > image_len {
+        bail!(
+            "{guest_path} claims {size} bytes, more than its {image_len}-byte image holds; \
+             not reading it"
+        );
     }
-    let tail = read_tail(&tmp, max_bytes);
-    let _ = std::fs::remove_file(&tmp);
-    Ok(Some(tail.with_context(|| {
-        format!("read dumped {}", tmp.display())
-    })?))
+    cat_tail(image, guest_path, max_bytes).map(Some)
 }
 
-/// The last `max_bytes` of `path`, reading nothing before them.
-fn read_tail(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path)?;
-    let len = f.metadata()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(max_bytes as u64)))?;
-    let mut buf = Vec::with_capacity(len.min(max_bytes as u64) as usize);
-    f.take(max_bytes as u64).read_to_end(&mut buf)?;
-    Ok(buf)
+/// Read a known file out of the untrusted `image` WHOLE, into memory, refusing (an error,
+/// nothing read) one whose inode claims more than `max_bytes`. Returns `None` if the file is
+/// absent. For small structured files (JSON indexes and manifests) the host must parse in
+/// full: nothing touches the host disk.
+pub fn read_whole(image: &Path, guest_path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    match inode_size(image, guest_path)? {
+        None => Ok(None),
+        Some(n) if n > max_bytes as u64 => {
+            bail!("{guest_path} in the build output is {n} bytes, over the {max_bytes}-byte limit")
+        }
+        Some(_) => cat_tail(image, guest_path, max_bytes).map(Some),
+    }
+}
+
+/// Stream `guest_path` out of `image` with `debugfs -R "cat …"` (no mount, no host file) and
+/// keep its last `max_bytes`. The caller has already checked the file exists.
+fn cat_tail(image: &Path, guest_path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    use std::io::Read;
+    if guest_path.contains(char::is_whitespace) {
+        bail!("debugfs cat path must be whitespace-free: {guest_path:?}");
+    }
+    let mut child = std::process::Command::new("debugfs")
+        .arg("-R")
+        .arg(format!("cat {guest_path}"))
+        .arg(image)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("run debugfs cat {guest_path} on {}", image.display()))?;
+    let mut stdout = child.stdout.take().context("debugfs stdout")?;
+    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let read = loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                tail.extend(&chunk[..n]);
+                let over = tail.len().saturating_sub(max_bytes);
+                tail.drain(..over);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    drop(stdout);
+    let status = child.wait().context("wait for debugfs cat")?;
+    read.with_context(|| format!("read {guest_path} from {}", image.display()))?;
+    if !status.success() {
+        bail!(
+            "debugfs cat {guest_path} on {} failed ({status})",
+            image.display()
+        );
+    }
+    Ok(tail.into())
 }
 
 /// The size the image's inode for `guest_path` claims, via `debugfs -R "stat …"` (no mount,
 /// nothing dumped). `None` if the file is absent. `guest_path` must be whitespace-free.
-fn inode_size(image: &Path, guest_path: &str) -> Result<Option<u64>> {
+pub fn inode_size(image: &Path, guest_path: &str) -> Result<Option<u64>> {
     if guest_path.contains(char::is_whitespace) {
         bail!("debugfs stat path must be whitespace-free: {guest_path:?}");
     }
@@ -168,11 +228,11 @@ fn inode_size(image: &Path, guest_path: &str) -> Result<Option<u64>> {
 
 /// Read a file that the output contract says is tiny (`/status`, `/oom_kills`). One whose
 /// inode claims more than `max_bytes` is treated as absent WITHOUT being dumped, so a
-/// hostile guest can't make the host copy a drive-sized file to read 32 bytes of it; the
-/// guest only loses its own status. Never mounts (`stat` + `dump`, both debugfs).
+/// hostile guest can't make the host stream a drive-sized file to read 32 bytes of it; the
+/// guest only loses its own status. Never mounts (`stat` + `cat`, both debugfs).
 pub fn read_small(image: &Path, guest_path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
     match inode_size(image, guest_path)? {
-        Some(n) if n <= max_bytes as u64 => read_capped(image, guest_path, max_bytes),
+        Some(n) if n <= max_bytes as u64 => cat_tail(image, guest_path, max_bytes).map(Some),
         _ => Ok(None),
     }
 }
@@ -243,15 +303,47 @@ mod tests {
         assert_eq!(read_status(&img).unwrap(), Some(0));
         // binary artifact round-trips byte-for-byte
         let got = dir.join("got.wasm");
-        assert!(dump_file(&img, "/artifact.wasm", &got).unwrap());
+        assert!(dump_file(&img, "/artifact.wasm", &got, 4096).unwrap());
         assert_eq!(std::fs::read(&got).unwrap(), wasm);
+        // a file over the caller's cap is refused BEFORE anything is written to the host
+        let capped = dir.join("capped.wasm");
+        let e = dump_file(&img, "/artifact.wasm", &capped, 4095).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("over the 4095-byte limit"),
+            "{e:#}"
+        );
+        assert!(!capped.exists());
+        assert!(
+            std::fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".dump-")),
+            "no partial dump left behind"
+        );
         // absent file → false, no dest created
         let absent = dir.join("nope");
-        assert!(!dump_file(&img, "/does-not-exist", &absent).unwrap());
+        assert!(!dump_file(&img, "/does-not-exist", &absent, u64::MAX).unwrap());
         assert!(!absent.exists());
+        // whole reads: in memory, refused over the cap, None when absent
+        assert_eq!(
+            read_whole(&img, "/artifact.wasm", 4096).unwrap(),
+            Some(wasm.clone())
+        );
+        assert!(read_whole(&img, "/artifact.wasm", 4095).is_err());
+        assert_eq!(read_whole(&img, "/does-not-exist", 4096).unwrap(), None);
         // oversized log is tail-capped
         let log = read_capped(&img, "/build.log", 16 * 1024).unwrap().unwrap();
         assert_eq!(log.len(), 16 * 1024);
+        // ...and streamed, never dumped beside the image
+        assert!(
+            std::fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".dbgread-")),
+            "read_capped must not write a host temp file"
+        );
         // a should-be-tiny file that isn't is refused without being dumped; absent is None
         assert_eq!(
             read_small(&img, "/status", 32).unwrap(),
@@ -266,7 +358,7 @@ mod tests {
         let corrupt = dir.join("corrupt.img");
         std::fs::write(&corrupt, vec![0u8; 4096]).unwrap();
         assert!(
-            dump_file(&corrupt, "/status", &dir.join("x")).is_err(),
+            dump_file(&corrupt, "/status", &dir.join("x"), u64::MAX).is_err(),
             "an unreadable image must Err, not Ok(false)"
         );
 

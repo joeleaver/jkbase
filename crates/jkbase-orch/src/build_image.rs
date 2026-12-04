@@ -17,17 +17,40 @@ use std::path::Path;
 /// Used for the build VM's source-snapshot drive and (platform-built) toolchain
 /// images. Returns an error if `e2fsprogs` (`mkfs.ext4`) is unavailable.
 pub fn build_ro_ext4_from_dir(src_dir: &Path, out_path: &Path, headroom_mib: u64) -> Result<()> {
+    let size_bytes = ro_ext4_size_bytes(src_dir, headroom_mib)?;
+    build_ro_ext4_sized(src_dir, out_path, size_bytes)
+}
+
+/// The logical size [`build_ro_ext4_from_dir`] gives the image of `src_dir`: content + 50%
+/// ext4 metadata slack + `headroom_mib`, floored at 1 MiB. Exposed so a caller can reserve
+/// host disk for the image BEFORE writing it (the image never allocates more than this).
+pub fn ro_ext4_size_bytes(src_dir: &Path, headroom_mib: u64) -> Result<u64> {
     if !src_dir.is_dir() {
         bail!("source directory {} does not exist", src_dir.display());
     }
-
-    // Size = content + 50% ext4 metadata slack + headroom, floored at 1 MiB.
     let content_kib = dir_size_kib(src_dir)?;
-    let size_kib = (content_kib + content_kib / 2 + headroom_mib * 1024).max(1024);
+    ro_ext4_size_for_kib(content_kib, headroom_mib)
+        .with_context(|| format!("the image of {} is too large to size", src_dir.display()))
+}
 
+/// [`ro_ext4_size_bytes`] of a directory whose content takes `content_kib` (as `du -sk` counts
+/// it), so a caller can bound the image before the directory exists. `None` on overflow.
+pub fn ro_ext4_size_for_kib(content_kib: u64, headroom_mib: u64) -> Option<u64> {
+    content_kib
+        .checked_add(content_kib / 2)
+        .and_then(|k| k.checked_add(headroom_mib.checked_mul(1024)?))
+        .and_then(|k| k.max(1024).checked_mul(1024))
+}
+
+/// [`build_ro_ext4_from_dir`] at a size the caller already computed with
+/// [`ro_ext4_size_bytes`] (and reserved disk for).
+pub fn build_ro_ext4_sized(src_dir: &Path, out_path: &Path, size_bytes: u64) -> Result<()> {
+    if !src_dir.is_dir() {
+        bail!("source directory {} does not exist", src_dir.display());
+    }
     let status = std::process::Command::new("truncate")
         .arg("-s")
-        .arg(format!("{size_kib}K"))
+        .arg(size_bytes.to_string())
         .arg(out_path)
         .status()
         .with_context(|| format!("run truncate for {}", out_path.display()))?;

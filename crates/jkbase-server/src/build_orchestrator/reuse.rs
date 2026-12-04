@@ -7,7 +7,8 @@ use super::collect::{
 };
 use super::targets::{TargetSpec, kind_name};
 use super::toolchain::toolchain_builder_digest;
-use anyhow::{Context, Result, bail, ensure};
+use super::workspace::{Charge, TargetWrites, ops};
+use anyhow::{Result, bail, ensure};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::store::TargetKind;
 use jkbase_orch::build_output;
@@ -69,26 +70,21 @@ pub(super) async fn compute_build_key(
 /// Recreate a target's staged output from a verified build-cache entry, exactly as its build's
 /// collection did — under the CURRENT jkbase.toml (a server's port/health/volumes/command, a
 /// site's placement). The entry's files were sha256-verified by `TargetCache::lookup`.
+///
+/// Every write is charged to `w` (the job's ledger, capped at the output drive's size: the cap
+/// the build's collection would share). Cached files are hard-linked and charged in full (the
+/// cache may prune them while the deployment's link lives); a file that can't be linked fails
+/// the reuse, and the target builds, rather than being copied. Runs on the blocking pool.
 pub(super) fn reuse_artifact(
     entry: &crate::build_cache::CacheEntry,
     entry_dir: &Path,
-    staged: &Path,
-    workspace: &Path,
     tag: &str,
     config: &ProjectConfig,
     spec: &TargetSpec,
+    w: &mut TargetWrites,
 ) -> Result<()> {
     use crate::build_cache::CachedArtifact;
-    let link = |src: &Path, dst: &Path| -> Result<()> {
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let _ = std::fs::remove_file(dst);
-        if std::fs::hard_link(src, dst).is_err() {
-            std::fs::copy(src, dst).with_context(|| format!("copy cached {}", src.display()))?;
-        }
-        Ok(())
-    };
+    let staged = w.job().staged().to_path_buf();
     match (&entry.artifact, spec.kind) {
         (
             CachedArtifact::Server { app_file, app_digest, cmd, env, working_dir, resolved_language },
@@ -101,18 +97,18 @@ pub(super) fn reuse_artifact(
                 app_file == &format!("sha256-{want}.erofs") && entry.files.get("app.erofs").map(String::as_str) == Some(want),
                 "cached app layer {app_file:?} does not match its digest"
             );
-            link(&entry_dir.join("app.erofs"), &staged.join("_layers").join(app_file))?;
+            ops::link_foreign(w, &entry_dir.join("app.erofs"), &staged.join("_layers").join(app_file))?;
             let built = BuiltServerManifest { cmd: cmd.clone(), env: env.clone(), working_dir: working_dir.clone() };
-            write_server_manifest(staged, config, spec, app_file, app_digest, &built, resolved_language.as_deref())
+            write_server_manifest(w, config, spec, app_file, app_digest, &built, resolved_language.as_deref())
         }
         (CachedArtifact::Static, TargetKind::Static) => {
-            install_static_tarball(&entry_dir.join("static.tar.gz"), staged, workspace, tag, config, spec)
+            install_static_tarball(&entry_dir.join("static.tar.gz"), tag, config, spec, w)
         }
         (CachedArtifact::Function, TargetKind::Function) => {
             let dest = staged.join("_functions").join(format!("{}.wasm", spec.name));
-            link(&entry_dir.join("function.wasm"), &dest)?;
+            ops::link_foreign(w, &entry_dir.join("function.wasm"), &dest)?;
             if entry.files.contains_key("function.cwasm") {
-                link(&entry_dir.join("function.cwasm"), &dest.with_extension("cwasm"))?;
+                ops::link_foreign(w, &entry_dir.join("function.cwasm"), &dest.with_extension("cwasm"))?;
             }
             Ok(())
         }
@@ -137,16 +133,11 @@ pub(super) struct BuildProvenance {
 /// key/hit + per-phase timings), degrading to defaults when it is absent or
 /// unparseable. A build without it is valid — the in-VM cache keying may not be
 /// populated yet — so this never fails the build over provenance.
-pub(super) fn read_cache_meta(output_img: &Path, workspace: &Path, tag: &str) -> jkbuild_types::CacheMeta {
-    let tmp = workspace.join(format!("{tag}.cache.json"));
-    let present =
-        build_output::dump_file(output_img, jkbuild_types::out::CACHE, &tmp).unwrap_or(false);
-    if !present {
-        return jkbuild_types::CacheMeta::default();
-    }
-    let parsed = std::fs::read(&tmp)
+/// Read in memory, capped, never dumped to the host disk.
+pub(super) fn read_cache_meta(output_img: &Path) -> jkbuild_types::CacheMeta {
+    build_output::read_whole(output_img, jkbuild_types::out::CACHE, super::collect::SMALL_JSON_MAX)
         .ok()
-        .and_then(|b| serde_json::from_slice::<jkbuild_types::CacheMeta>(&b).ok());
-    let _ = std::fs::remove_file(&tmp);
-    parsed.unwrap_or_default()
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<jkbuild_types::CacheMeta>(&b).ok())
+        .unwrap_or_default()
 }
