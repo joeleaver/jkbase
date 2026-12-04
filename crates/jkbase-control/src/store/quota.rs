@@ -68,6 +68,18 @@ pub struct QuotaLimits {
     /// so overrides stored before this field existed deserialize as "host default".
     #[serde(default)]
     pub build_mem_mib: Option<u32>,
+    /// Wall-clock cap (seconds) on each of this project's build VMs. `None` = the host's
+    /// default (`BuildDeps::timeout`). Same rules as `build_mem_mib`: admin-only, bounded by
+    /// [`BUILD_TIMEOUT_SECS_MIN`]..=[`BUILD_TIMEOUT_SECS_MAX`] at the API. Only the offline
+    /// time grows: the network window (`fetch_deadline`) is host-wide and never per project.
+    #[serde(default)]
+    pub build_timeout_secs: Option<u32>,
+    /// vCPUs (and the matching `cpu.max` share) for this project's build VMs. `None` = the
+    /// host's default. Admin-only, bounded by [`BUILD_VCPUS_MIN`]..=[`BUILD_VCPUS_MAX`]. Not
+    /// admitted against a host CPU budget (RAM is the admitted resource): an oversubscribed
+    /// CPU slows builds but can't take the host down, and the grant is the operator's call.
+    #[serde(default)]
+    pub build_vcpus: Option<u32>,
 }
 
 /// Smallest build-VM RAM an override may set: below this the build kernel + jkbuild +
@@ -76,6 +88,18 @@ pub const BUILD_MEM_MIB_MIN: u32 = 1024;
 /// Largest build-VM RAM an override may set — a sanity ceiling against a typo'd extra
 /// digit. The host additionally refuses a size above its own build-memory budget.
 pub const BUILD_MEM_MIB_MAX: u32 = 32768;
+
+/// Shortest build-VM timeout an override may set: the host default. An override exists to
+/// give a long (offline) build more time, never less than every other project gets.
+pub const BUILD_TIMEOUT_SECS_MIN: u32 = 900;
+/// Longest build-VM timeout an override may set. A long build holds its RAM reservation and a
+/// job slot the whole time, so this also bounds how long the host's build-memory budget makes
+/// a waiter wait (the host sizes that wait from this constant).
+pub const BUILD_TIMEOUT_SECS_MAX: u32 = 3600;
+/// Fewest build-VM vCPUs an override may set.
+pub const BUILD_VCPUS_MIN: u32 = 1;
+/// Most build-VM vCPUs an override may set — a sanity ceiling against a typo.
+pub const BUILD_VCPUS_MAX: u32 = 16;
 
 const DEFAULT_BUILD_SECONDS_PER_MONTH: u64 = 200 * 60; // 200 build-minutes/month
 fn default_build_seconds_per_month() -> u64 {
@@ -99,6 +123,8 @@ pub const DEFAULT_QUOTA: QuotaLimits = QuotaLimits {
     max_objects: DEFAULT_MAX_OBJECTS,
     max_buckets: DEFAULT_MAX_BUCKETS,
     build_mem_mib: None,
+    build_timeout_secs: None,
+    build_vcpus: None,
 };
 
 /// Enforcement state for a project. Source of truth for the wake gate, so a

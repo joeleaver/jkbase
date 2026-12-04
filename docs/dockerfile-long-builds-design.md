@@ -255,7 +255,10 @@ Knock-on changes:
 - **CLI deadline.** `jkbase deploy` stops polling after a fixed 720 s
   (`jkbase-cli/src/commands/deploy.rs` ~131) and reports failure while the build runs on. The
   build-status response carries the build's deadline, and the CLI polls until it plus a margin.
-  (Coordinate with the build-log card, which owns that response.)
+  (Coordinate with the build-log card, which owns that response.) *As built:* the record
+  carries `build_timeout_secs` (the VM timeout, not an absolute deadline, so client clock skew
+  doesn't matter); the CLI polls until that timeout plus 300 s after the build last made
+  progress, and keeps 720 s against a server without the field.
 
 Tenant-settable timeouts (within build-minute quota) were considered and rejected: the cost a
 long build imposes is on shared admission capacity, not only on the tenant's minutes.

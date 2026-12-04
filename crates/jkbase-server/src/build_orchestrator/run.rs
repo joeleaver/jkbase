@@ -123,7 +123,16 @@ async fn run_inner(
             );
             return Ok(());
         }
-        seed_targets(&deps.store, project_id, build_id, &specs);
+        // The VM timeout goes on the record so `jkbase deploy` polls as long as a VM may run.
+        // A store error reads as the default, as in `build_one_target_inner`.
+        let vm_timeout = crate::build_sizing::timeout_for(
+            deps.timeout,
+            deps.store
+                .get_quota(project_id)
+                .ok()
+                .and_then(|q| q.build_timeout_secs),
+        );
+        seed_targets(&deps.store, project_id, build_id, &specs, vm_timeout);
         let live_tags: Vec<String> = specs.iter().map(target_tag).collect();
 
         // 6. Fan out one build VM per target, bounded by a semaphore. Collect

@@ -179,8 +179,8 @@ pub(crate) struct Args {
     /// reserves its cgroup cap (guest RAM + VMM headroom; 4608 MiB for a default 4096 MiB VM)
     /// before booting; builds that don't fit queue, admitted fairly across tenants (the tenant
     /// holding least goes first, so one tenant's backlog can't stall others), for at most twice
-    /// the build-VM timeout before failing "capacity busy". This is what makes an admin-granted bigger build
-    /// VM (`jkbase quota --set-build-mem-mib`) safe on a shared host. The default admits four
+    /// the longest build-VM timeout (2 h) before failing "capacity busy". This is what makes an
+    /// admin-granted bigger build VM (`jkbase quota --set-build-mem-mib`) safe on a shared host. The default admits four
     /// default-size VMs at once; size it to the RAM the box can give builds alongside its
     /// tenant VMs. The server refuses to start with a budget too small for one default VM.
     #[arg(long, default_value = "18432")]

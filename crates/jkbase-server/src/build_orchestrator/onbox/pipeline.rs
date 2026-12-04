@@ -330,6 +330,7 @@ console.log("listening on " + port);
             deployed_version: None,
             error: None,
             source_commit: None,
+            build_timeout_secs: None,
             created_at: now(),
             updated_at: now(),
         })
@@ -342,9 +343,14 @@ console.log("listening on " + port);
     let net = if workload.networked() {
         match tokio::net::TcpListener::bind("172.31.0.1:3128").await {
             Ok(listener) => {
+                // The proxy serves only the pool's leased peers, as in production.
+                let peers = crate::egress_peers::PeerRegistry::new();
                 tokio::spawn(crate::egress::serve(
                     listener,
-                    Arc::new(crate::egress::EgressConfig::with_default_allowlist()),
+                    Arc::new(
+                        crate::egress::EgressConfig::with_default_allowlist()
+                            .with_peers(peers.clone()),
+                    ),
                 ));
                 Some(Arc::new(BuildNet::new(
                     "jkbuild0".into(),
@@ -353,6 +359,7 @@ console.log("listening on " + port);
                     None,
                     100_000,
                     8,
+                    peers,
                 )))
             }
             Err(e) => {
@@ -391,7 +398,7 @@ console.log("listening on " + port);
         console_log_max_bytes: 1024 * 1024,
         max_concurrent: 1,
         mem_budget: Arc::new(crate::build_mem_budget::BuildMemBudget::unlimited()),
-        net,
+        net: net.map_or(BuildNetwork::Offline, BuildNetwork::On),
         // Real `bun install` over the network needs more headroom than the
         // offline rung's compile; the seal fires on FETCH-COMPLETE before this.
         fetch_deadline: Duration::from_secs(if workload.networked() { 180 } else { 120 }),

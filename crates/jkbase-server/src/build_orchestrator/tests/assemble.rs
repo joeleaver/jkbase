@@ -109,12 +109,8 @@ fn copy_filtered_guarded_refuses_underscore_toplevel() {
 /// served by a committed site. Static-only, so no build VM is involved.
 #[tokio::test]
 async fn intake_drops_ignored_paths_from_unfiltered_source() {
-    use jkbase_control::store::{BuildPhase, BuildRecord, Store};
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let data = std::env::temp_dir().join(format!("jkb-intake-ignore-{nanos}"));
+    use jkbase_control::store::Store;
+    let data = scratch_dir("jkb-intake-ignore");
     let src = data.join("src");
     let put = |rel: &str, c: &str| {
         let p = src.join(rel);
@@ -129,72 +125,37 @@ async fn intake_drops_ignored_paths_from_unfiltered_source() {
     put("public/.env", "SECRET=1");
     put("public/js/app.js.map", "{}");
     put("public/drafts/wip.html", "wip");
-
-    let mut tarbuf = Vec::new();
-    {
-        let enc = flate2::write::GzEncoder::new(&mut tarbuf, flate2::Compression::fast());
-        let mut tb = tar::Builder::new(enc);
-        tb.append_dir_all(".", &src).unwrap();
-        tb.into_inner().unwrap().finish().unwrap();
-    }
+    let tarbuf = tar_gz(&src);
 
     let store = Store::open(&data.join("t.redb")).unwrap();
-    store
-        .save_build(&BuildRecord {
-            project_id: "ig".into(),
-            build_id: 1,
-            phase: BuildPhase::Building,
-            targets: vec![],
-            log_tail: String::new(),
-            phase_timings_ms: Default::default(),
-            deployed_version: None,
-            error: None,
-            source_commit: None,
-            created_at: now(),
-            updated_at: now(),
-        })
-        .unwrap();
-    let deps = Arc::new(BuildDeps {
-        jailer_bin: PathBuf::new(),
-        firecracker_bin: PathBuf::new(),
-        kernel_path: PathBuf::new(),
-        data_dir: data.clone(),
-        deploy_dir: data.join("hosting"),
-        toolchain_dir: data.join("toolchains"),
+    save_building_record(&store, "ig", 1);
+    let deps = host_only_deps(
+        &data,
         store,
-        chroot_base: data.join("bj"),
-        cgroup_mount: PathBuf::new(),
-        parent_cgroup: String::new(),
-        uid: 0,
-        gid: 0,
-        timeout: Duration::from_secs(1),
-        vcpu_count: 1,
-        mem_size_mib: 128,
-        cgroup_pids_max: 1,
-        cgroup_mem_max_bytes: 1,
-        cgroup_cpu_max: String::new(),
-        scratch_size_bytes: 0,
-        output_size_bytes: 0,
-        console_log_max_bytes: 0,
-        max_concurrent: 1,
-        mem_budget: Arc::new(crate::build_mem_budget::BuildMemBudget::unlimited()),
-        net: None,
-        fetch_deadline: Duration::from_secs(1),
-        cache_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
-        cache_size_bytes: 0,
-        agent_bin: None,
-    });
+        BuildNetwork::Offline,
+        crate::build_mem_budget::BuildMemBudget::unlimited(),
+    );
 
     // A test job: held for the call, as the control API's deploy lock would be.
-
     let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
 
-    let staged = run_project_build("ig".into(), 1, tarbuf, false, deps, lock).await.unwrap();
+    let staged = run_project_build("ig".into(), 1, tarbuf, false, deps, lock)
+        .await
+        .unwrap();
     let site = staged.join("_site_docs");
     assert!(site.join("index.html").exists(), "kept content is served");
-    assert!(!site.join(".env").exists(), "ignored file must not be served");
-    assert!(!site.join("js/app.js.map").exists(), "ignored glob must not be served");
-    assert!(!site.join("drafts").exists(), "ignored dir must not be served");
+    assert!(
+        !site.join(".env").exists(),
+        "ignored file must not be served"
+    );
+    assert!(
+        !site.join("js/app.js.map").exists(),
+        "ignored glob must not be served"
+    );
+    assert!(
+        !site.join("drafts").exists(),
+        "ignored dir must not be served"
+    );
 
     let _ = std::fs::remove_dir_all(&data);
 }

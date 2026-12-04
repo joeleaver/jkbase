@@ -4,8 +4,8 @@
 
 pub(super) use super::*;
 pub(super) use super::{
-    assemble::*, dockerfile::*, manifest::*, net::*, progress::*, quota::*, run::*, targets::*,
-    toolchain::*, warm_cache::*,
+    assemble::*, dockerfile::*, lease::*, manifest::*, net::*, progress::*, quota::*, run::*,
+    targets::*, toolchain::*, warm_cache::*,
 };
 pub(super) use anyhow::Result;
 pub(super) use jkbase_common::config::{Builder, ProjectConfig};

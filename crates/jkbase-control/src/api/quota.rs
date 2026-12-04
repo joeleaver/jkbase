@@ -35,6 +35,10 @@ pub struct QuotaResponse {
     pub max_buckets: u64,
     /// Build-VM guest RAM override in MiB; `null` = the host's default build size.
     pub build_mem_mib: Option<u32>,
+    /// Build-VM wall-clock cap override in seconds; `null` = the host's default.
+    pub build_timeout_secs: Option<u32>,
+    /// Build-VM vCPU override; `null` = the host's default.
+    pub build_vcpus: Option<u32>,
     /// True if this project has a per-project override (vs platform defaults).
     pub overridden: bool,
     pub bandwidth_blocked: bool,
@@ -63,11 +67,18 @@ pub struct SetQuotaRequest {
     pub max_objects: Option<u64>,
     #[serde(default)]
     pub max_buckets: Option<u64>,
-    /// Build-VM guest RAM in MiB, platform-admin only (see [`check_build_mem`]). `0` clears
-    /// the override back to the host default; any other value must lie within
+    /// Build-VM guest RAM in MiB, platform-admin only (see [`check_build_limits`]). `0`
+    /// clears the override back to the host default; any other value must lie within
     /// `BUILD_MEM_MIB_MIN..=BUILD_MEM_MIB_MAX`.
     #[serde(default)]
     pub build_mem_mib: Option<u32>,
+    /// Build-VM wall-clock cap in seconds; admin-only, `0` clears, else
+    /// `BUILD_TIMEOUT_SECS_MIN..=BUILD_TIMEOUT_SECS_MAX`.
+    #[serde(default)]
+    pub build_timeout_secs: Option<u32>,
+    /// Build-VM vCPUs; admin-only, `0` clears, else `BUILD_VCPUS_MIN..=BUILD_VCPUS_MAX`.
+    #[serde(default)]
+    pub build_vcpus: Option<u32>,
 }
 
 impl SetQuotaRequest {
@@ -81,32 +92,56 @@ impl SetQuotaRequest {
             && self.max_objects.is_none()
             && self.max_buckets.is_none()
             && self.build_mem_mib.is_none()
+            && self.build_timeout_secs.is_none()
+            && self.build_vcpus.is_none()
     }
 }
 
-/// Gate the build-memory field of a quota write. Unlike the other caps it is never
-/// "clamped to default" for a tenant: the default is the host's, and a bigger build VM
-/// spends RAM shared by every tenant, so only a platform admin may touch it at all (a
-/// tenant body carrying it is refused outright rather than silently dropped, so the CLI
-/// can't report a success that didn't happen). The range check is a typo guard; the host
-/// also refuses a size above its build-memory budget when the build runs.
-pub(super) fn check_build_mem(req: &SetQuotaRequest, is_admin: bool) -> Result<(), (StatusCode, String)> {
-    use crate::store::{BUILD_MEM_MIB_MAX, BUILD_MEM_MIB_MIN};
-    match req.build_mem_mib {
-        None => Ok(()),
-        Some(_) if !is_admin => Err((
-            StatusCode::FORBIDDEN,
-            "build_mem_mib can only be set by the platform operator".into(),
-        )),
-        Some(0) => Ok(()),
-        Some(v) if (BUILD_MEM_MIB_MIN..=BUILD_MEM_MIB_MAX).contains(&v) => Ok(()),
-        Some(v) => Err((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!(
-                "build_mem_mib {v} is out of range ({BUILD_MEM_MIB_MIN}..={BUILD_MEM_MIB_MAX}, or 0 to clear)"
-            ),
-        )),
+/// Gate the admin-only build-VM fields of a quota write (memory, timeout, vCPUs). Unlike the
+/// other caps they are never "clamped to default" for a tenant: the default is the host's,
+/// and a bigger or longer build VM spends RAM, CPU and admission time shared by every
+/// tenant, so only a platform admin may touch them at all (a tenant body carrying any of
+/// them is refused outright rather than silently dropped, so the CLI can't report a success
+/// that didn't happen). The range checks are typo guards; the host also refuses a memory
+/// size above its build-memory budget when the build runs.
+pub(super) fn check_build_limits(
+    req: &SetQuotaRequest,
+    is_admin: bool,
+) -> Result<(), (StatusCode, String)> {
+    use crate::store::{
+        BUILD_MEM_MIB_MAX, BUILD_MEM_MIB_MIN, BUILD_TIMEOUT_SECS_MAX, BUILD_TIMEOUT_SECS_MIN,
+        BUILD_VCPUS_MAX, BUILD_VCPUS_MIN,
+    };
+    let fields = [
+        ("build_mem_mib", req.build_mem_mib, BUILD_MEM_MIB_MIN, BUILD_MEM_MIB_MAX),
+        (
+            "build_timeout_secs",
+            req.build_timeout_secs,
+            BUILD_TIMEOUT_SECS_MIN,
+            BUILD_TIMEOUT_SECS_MAX,
+        ),
+        ("build_vcpus", req.build_vcpus, BUILD_VCPUS_MIN, BUILD_VCPUS_MAX),
+    ];
+    for (name, value, min, max) in fields {
+        match value {
+            None => {}
+            Some(_) if !is_admin => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("{name} can only be set by the platform operator"),
+                ));
+            }
+            Some(0) => {}
+            Some(v) if (min..=max).contains(&v) => {}
+            Some(v) => {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("{name} {v} is out of range ({min}..={max}, or 0 to clear)"),
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 /// Merge a partial [`SetQuotaRequest`] onto the project's CURRENT effective limits.
@@ -142,12 +177,20 @@ pub(super) fn resolve_quota(
         ),
         max_objects: field(req.max_objects, current.max_objects, d.max_objects),
         max_buckets: field(req.max_buckets, current.max_buckets, d.max_buckets),
-        // Admin-gated by `check_build_mem` before this runs; `0` clears the override.
-        build_mem_mib: match req.build_mem_mib {
-            None => current.build_mem_mib,
-            Some(0) => None,
-            Some(v) => Some(v),
-        },
+        // Admin-gated by `check_build_limits` before this runs; `0` clears an override.
+        build_mem_mib: build_override(req.build_mem_mib, current.build_mem_mib),
+        build_timeout_secs: build_override(req.build_timeout_secs, current.build_timeout_secs),
+        build_vcpus: build_override(req.build_vcpus, current.build_vcpus),
+    }
+}
+
+/// Merge one admin-only build-VM override: omitted keeps `current`, `0` clears to the host
+/// default, anything else (already range-checked) replaces it.
+fn build_override(requested: Option<u32>, current: Option<u32>) -> Option<u32> {
+    match requested {
+        None => current,
+        Some(0) => None,
+        Some(v) => Some(v),
     }
 }
 
@@ -270,6 +313,8 @@ pub(super) async fn get_project_quota(
         max_objects: limits.max_objects,
         max_buckets: limits.max_buckets,
         build_mem_mib: limits.build_mem_mib,
+        build_timeout_secs: limits.build_timeout_secs,
+        build_vcpus: limits.build_vcpus,
         overridden,
         bandwidth_blocked: status
             .as_ref()
@@ -341,7 +386,7 @@ pub(super) async fn set_project_quota(
                 .into_response();
         }
     };
-    if let Err((status, error)) = check_build_mem(&req, is_admin) {
+    if let Err((status, error)) = check_build_limits(&req, is_admin) {
         return (status, Json(ErrorResponse { error })).into_response();
     }
     let limits = resolve_quota(&req, &current, is_admin);
@@ -353,6 +398,8 @@ pub(super) async fn set_project_quota(
             max_objects: limits.max_objects,
             max_buckets: limits.max_buckets,
             build_mem_mib: limits.build_mem_mib,
+            build_timeout_secs: limits.build_timeout_secs,
+            build_vcpus: limits.build_vcpus,
             overridden: true,
             bandwidth_blocked: false,
             blocked_reason: None,

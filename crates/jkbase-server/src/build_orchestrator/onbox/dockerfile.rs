@@ -66,6 +66,7 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
             deployed_version: None,
             error: None,
             source_commit: None,
+            build_timeout_secs: None,
             created_at: now(),
             updated_at: now(),
         })
@@ -89,13 +90,17 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
                 return None;
             }
         };
+        // Both proxies serve only the pool's leased peers, as in production.
+        let peers = crate::egress_peers::PeerRegistry::new();
         tokio::spawn(crate::egress::serve(
             allow,
-            Arc::new(crate::egress::EgressConfig::with_default_allowlist()),
+            Arc::new(
+                crate::egress::EgressConfig::with_default_allowlist().with_peers(peers.clone()),
+            ),
         ));
         tokio::spawn(crate::egress::serve(
             any,
-            Arc::new(crate::egress::EgressConfig::allow_any_public()),
+            Arc::new(crate::egress::EgressConfig::allow_any_public().with_peers(peers.clone())),
         ));
         Some(Arc::new(BuildNet::new(
             "jkbuild0".into(),
@@ -104,6 +109,7 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
             Some(3129),
             100_000,
             8,
+            peers,
         )))
     };
 
@@ -132,7 +138,7 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
         console_log_max_bytes: 1024 * 1024,
         max_concurrent: 1,
         mem_budget: Arc::new(crate::build_mem_budget::BuildMemBudget::unlimited()),
-        net,
+        net: net.map_or(BuildNetwork::Offline, BuildNetwork::On),
         fetch_deadline: Duration::from_secs(300),
         cache_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         cache_size_bytes: 512 * 1024 * 1024,

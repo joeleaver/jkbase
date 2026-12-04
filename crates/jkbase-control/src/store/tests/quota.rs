@@ -81,11 +81,15 @@ fn quota_default_override_and_status() {
                 max_objects: DEFAULT_MAX_OBJECTS,
                 max_buckets: DEFAULT_MAX_BUCKETS,
                 build_mem_mib: Some(8192),
+                build_timeout_secs: Some(3600),
+                build_vcpus: Some(8),
             },
         )
         .unwrap();
     assert_eq!(store.get_quota("p").unwrap().storage_bytes_max, 123);
     assert_eq!(store.get_quota("p").unwrap().build_mem_mib, Some(8192));
+    assert_eq!(store.get_quota("p").unwrap().build_timeout_secs, Some(3600));
+    assert_eq!(store.get_quota("p").unwrap().build_vcpus, Some(8));
     assert_eq!(store.get_quota("p").unwrap().build_seconds_per_month, 789);
     assert!(store.get_quota_override("p").unwrap().is_some());
     assert!(store.remove_quota("p").unwrap());

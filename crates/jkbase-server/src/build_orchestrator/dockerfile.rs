@@ -9,7 +9,7 @@
 use super::BuildDeps;
 use super::net::BuildNet;
 use super::targets::sanitize;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use std::path::Path;
 
 /// Minimum scratch/output drive sizes for a `builder = "dockerfile"` build. A
@@ -87,7 +87,8 @@ pub(super) fn disk_budget_hint(is_dockerfile: bool) -> &'static str {
 /// The per-lease public-any egress grant. Dockerfile builds fetch base images and arbitrary
 /// `RUN` downloads, so they get the public-any proxy (allowlist bypassed, SSRF pin retained) —
 /// reachable only by the one guest IP a dockerfile lease was granted (see
-/// [`BuildNet::acquire`]), never by every build VM on the bridge.
+/// [`BuildNet::acquire`]), never by every build VM on the bridge, and only until the lease
+/// ends — at the seal, or the VM's exit if it never seals ([`super::lease::SharedLease`]).
 impl BuildNet {
     /// The egress proxy URL to hand a build VM. Dockerfile builds get the public-any
     /// proxy (when configured); everything else gets the narrow allowlist proxy.
@@ -128,13 +129,7 @@ impl BuildNet {
         for _ in 0..64 {
             let mut args = vec!["-w".to_string(), "-D".to_string(), "JKBUILD".to_string()];
             args.extend(spec.iter().cloned());
-            let removed = tokio::process::Command::new("iptables")
-                .args(&args)
-                .status()
-                .await
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !removed {
+            if !self.host.run("iptables", args).await {
                 break;
             }
         }
@@ -152,12 +147,7 @@ impl BuildNet {
             "1".to_string(),
         ];
         args.extend(self.any_egress_rule(guest_ip, any_port));
-        let status = tokio::process::Command::new("iptables")
-            .args(&args)
-            .status()
-            .await
-            .context("install per-lease public-any egress rule")?;
-        if !status.success() {
+        if !self.host.run("iptables", args).await {
             bail!("iptables -I JKBUILD (per-lease public-any egress) failed for {guest_ip}");
         }
         Ok(())

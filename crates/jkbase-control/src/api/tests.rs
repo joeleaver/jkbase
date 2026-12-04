@@ -1,5 +1,5 @@
 use super::db::hardlink_clone_dir;
-use super::{check_build_mem, ct_eq, resolve_quota, SetQuotaRequest};
+use super::{check_build_limits, ct_eq, resolve_quota, SetQuotaRequest};
 use axum::http::StatusCode;
 use crate::store::{QuotaLimits, DEFAULT_QUOTA};
 
@@ -18,6 +18,8 @@ fn partial_quota_set_preserves_unspecified_caps() {
         max_objects: 5000,
         max_buckets: 9,
         build_mem_mib: Some(8192),
+        build_timeout_secs: Some(2700),
+        build_vcpus: Some(8),
     };
 
     // Admin raises ONLY bandwidth (above default); every other cap omitted.
@@ -33,6 +35,8 @@ fn partial_quota_set_preserves_unspecified_caps() {
     assert_eq!(out.max_objects, current.max_objects);
     assert_eq!(out.max_buckets, current.max_buckets);
     assert_eq!(out.build_mem_mib, current.build_mem_mib);
+    assert_eq!(out.build_timeout_secs, current.build_timeout_secs);
+    assert_eq!(out.build_vcpus, current.build_vcpus);
 
     // A non-admin tenant partial set: the omitted (admin-granted, above-default)
     // storage cap is preserved, NOT clawed back to the default; the passed cap clamps.
@@ -93,25 +97,25 @@ fn build_mem_is_admin_only_range_checked_and_clearable() {
     };
     assert!(!req(8192).is_empty(), "a build-mem-only body is not a no-op");
     assert_eq!(
-        check_build_mem(&req(8192), false).unwrap_err().0,
+        check_build_limits(&req(8192), false).unwrap_err().0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        check_build_mem(&req(0), false).unwrap_err().0,
+        check_build_limits(&req(0), false).unwrap_err().0,
         StatusCode::FORBIDDEN,
         "a tenant can't clear an admin grant either"
     );
     for ok in [0, BUILD_MEM_MIB_MIN, 8192, BUILD_MEM_MIB_MAX] {
-        assert!(check_build_mem(&req(ok), true).is_ok(), "{ok}");
+        assert!(check_build_limits(&req(ok), true).is_ok(), "{ok}");
     }
     for bad in [1, BUILD_MEM_MIB_MIN - 1, BUILD_MEM_MIB_MAX + 1] {
         assert_eq!(
-            check_build_mem(&req(bad), true).unwrap_err().0,
+            check_build_limits(&req(bad), true).unwrap_err().0,
             StatusCode::UNPROCESSABLE_ENTITY,
             "{bad}"
         );
     }
-    assert!(check_build_mem(&SetQuotaRequest::default(), false).is_ok());
+    assert!(check_build_limits(&SetQuotaRequest::default(), false).is_ok());
 
     let granted = QuotaLimits {
         build_mem_mib: Some(8192),
@@ -131,6 +135,86 @@ fn build_mem_is_admin_only_range_checked_and_clearable() {
     )
     .unwrap();
     assert_eq!(old.build_mem_mib, None);
+}
+
+// Build timeout and vCPUs follow build memory's rules: admin-only (a tenant body carrying
+// either is refused, even a clear), range-checked, `0` clears, and a write of any other
+// field (tenant or admin) leaves them alone.
+#[test]
+fn build_timeout_and_vcpus_are_admin_only_range_checked_and_clearable() {
+    use crate::store::{
+        BUILD_TIMEOUT_SECS_MAX, BUILD_TIMEOUT_SECS_MIN, BUILD_VCPUS_MAX, BUILD_VCPUS_MIN,
+    };
+    let timeout = |v| SetQuotaRequest {
+        build_timeout_secs: Some(v),
+        ..Default::default()
+    };
+    let vcpus = |v| SetQuotaRequest {
+        build_vcpus: Some(v),
+        ..Default::default()
+    };
+    assert!(!timeout(3600).is_empty() && !vcpus(8).is_empty(), "not no-ops");
+    for r in [timeout(3600), timeout(0), vcpus(8), vcpus(0)] {
+        let (status, msg) = check_build_limits(&r, false).unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(msg.contains("platform operator"), "{msg}");
+    }
+    // A tenant body mixing an allowed cap with an admin-only field is refused whole.
+    let mixed = SetQuotaRequest {
+        max_buckets: Some(5),
+        build_vcpus: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(check_build_limits(&mixed, false).unwrap_err().0, StatusCode::FORBIDDEN);
+
+    for ok in [0, BUILD_TIMEOUT_SECS_MIN, 2700, BUILD_TIMEOUT_SECS_MAX] {
+        assert!(check_build_limits(&timeout(ok), true).is_ok(), "{ok}");
+    }
+    for bad in [1, 600, BUILD_TIMEOUT_SECS_MIN - 1, BUILD_TIMEOUT_SECS_MAX + 1] {
+        let (status, msg) = check_build_limits(&timeout(bad), true).unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert!(msg.starts_with("build_timeout_secs "), "{msg}");
+    }
+    for ok in [0, BUILD_VCPUS_MIN, 8, BUILD_VCPUS_MAX] {
+        assert!(check_build_limits(&vcpus(ok), true).is_ok(), "{ok}");
+    }
+    for bad in [BUILD_VCPUS_MAX + 1, 64, u32::MAX] {
+        let (status, msg) = check_build_limits(&vcpus(bad), true).unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert!(msg.starts_with("build_vcpus "), "{msg}");
+    }
+
+    let granted = QuotaLimits {
+        build_mem_mib: Some(8192),
+        build_timeout_secs: Some(2700),
+        build_vcpus: Some(8),
+        ..DEFAULT_QUOTA
+    };
+    let out = resolve_quota(&timeout(3600), &granted, true);
+    assert_eq!(out.build_timeout_secs, Some(3600));
+    assert_eq!((out.build_mem_mib, out.build_vcpus), (Some(8192), Some(8)), "others kept");
+    let out = resolve_quota(&vcpus(16), &granted, true);
+    assert_eq!(out.build_vcpus, Some(16));
+    assert_eq!((out.build_mem_mib, out.build_timeout_secs), (Some(8192), Some(2700)));
+    assert_eq!(resolve_quota(&timeout(0), &granted, true).build_timeout_secs, None, "0 clears");
+    assert_eq!(resolve_quota(&vcpus(0), &granted, true).build_vcpus, None, "0 clears");
+    let other = SetQuotaRequest {
+        max_buckets: Some(5),
+        ..Default::default()
+    };
+    let out = resolve_quota(&other, &granted, false);
+    assert_eq!((out.build_timeout_secs, out.build_vcpus), (Some(2700), Some(8)));
+    // Overrides stored before the fields existed read back as "host default".
+    let old: QuotaLimits = serde_json::from_str(
+        r#"{"storage_bytes_max":1,"bandwidth_bytes_per_month":2,"build_mem_mib":8192}"#,
+    )
+    .unwrap();
+    assert_eq!((old.build_timeout_secs, old.build_vcpus), (None, None));
+    assert_eq!(old.build_mem_mib, Some(8192));
+    // The wire names the CLI sends.
+    let req: SetQuotaRequest =
+        serde_json::from_str(r#"{"build_timeout_secs":3600,"build_vcpus":8}"#).unwrap();
+    assert_eq!((req.build_timeout_secs, req.build_vcpus), (Some(3600), Some(8)));
 }
 
 // A restart relaunches the CURRENT live version (to re-inject secrets) and

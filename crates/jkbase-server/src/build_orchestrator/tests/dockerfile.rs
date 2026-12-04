@@ -40,6 +40,7 @@ fn proxy_url_selects_public_any_only_for_dockerfile() {
         Some(3129),
         100_000,
         8,
+        crate::egress_peers::PeerRegistry::new(),
     );
     assert_eq!(net.proxy_url_for(false), "http://172.31.0.1:3128");
     assert_eq!(net.proxy_url_for(true), "http://172.31.0.1:3129");
@@ -53,6 +54,7 @@ fn proxy_url_selects_public_any_only_for_dockerfile() {
         Some(3128),
         100_000,
         8,
+        crate::egress_peers::PeerRegistry::new(),
     );
     assert_eq!(net.proxy_any_port, None);
     assert_eq!(net.proxy_url_for(true), "http://172.31.0.1:3128");
@@ -65,6 +67,7 @@ fn proxy_url_selects_public_any_only_for_dockerfile() {
         None,
         100_000,
         8,
+        crate::egress_peers::PeerRegistry::new(),
     );
     assert_eq!(net.proxy_url_for(true), "http://172.31.0.1:3128");
 }
@@ -81,6 +84,7 @@ fn per_lease_any_egress_rule_is_source_scoped() {
         Some(3129),
         100_000,
         8,
+        crate::egress_peers::PeerRegistry::new(),
     );
     assert_eq!(
         net.any_egress_rule("172.31.0.5", 3129),
