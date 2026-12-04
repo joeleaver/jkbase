@@ -52,6 +52,13 @@ use tokio::sync::{Mutex, Notify};
 
 use tracing::{error, info, warn};
 
+/// What a run records about its seal: how far the cache capture got (for teardown) and what
+/// sealed the network (for the caller, [`BuildRun::seal`]).
+struct SealRecord {
+    capture: std::sync::Mutex<SealCapture>,
+    cause: std::sync::OnceLock<SealCause>,
+}
+
 /// Host-side orchestrator for a single ephemeral, jailed build microVM.
 pub struct BuildVm;
 
@@ -101,20 +108,23 @@ impl BuildVm {
         );
 
         let started = std::time::Instant::now();
-        let capture = std::sync::Mutex::new(SealCapture::NotReached);
-        let seal = std::sync::OnceLock::new();
-        let result = Self::run_inner(&id, config, runtime_dir, &layout, &capture, &seal).await;
+        let record = SealRecord {
+            capture: std::sync::Mutex::new(SealCapture::NotReached),
+            cause: std::sync::OnceLock::new(),
+        };
+        let result = Self::run_inner(&id, config, runtime_dir, &layout, &record).await;
         let wall = started.elapsed();
         // Teardown runs whether the build succeeded, errored, or timed out — and
         // is the real containment guarantee (see [`Self::teardown`]). It also
         // reads the cgroup's total CPU before reaping it, for build metering.
         // A poisoned lock means a capture was in flight: fail closed.
-        let capture = capture.into_inner().unwrap_or(SealCapture::Started);
+        let seal = record.cause.get().copied();
+        let capture = record.capture.into_inner().unwrap_or(SealCapture::Started);
         let (cpu_usec, cache) = Self::teardown(config, &layout, capture).await;
         BuildVmExit {
             result: result.map(|outcome| BuildRun {
                 outcome,
-                seal: seal.get().copied(),
+                seal,
                 cpu_usec,
                 wall,
             }),
@@ -127,8 +137,7 @@ impl BuildVm {
         config: &BuildVmConfig,
         runtime_dir: &Path,
         layout: &JailerLayout,
-        capture: &std::sync::Mutex<SealCapture>,
-        seal: &std::sync::OnceLock<SealCause>,
+        record: &SealRecord,
     ) -> Result<BuildOutcome> {
         // Hard-linking RO images into the jail requires same-fs.
         jailer::assert_same_fs(&config.chroot_base, &config.toolchain_rootfs)?;
@@ -241,8 +250,7 @@ impl BuildVm {
             &mut process,
             seal_notify,
             &synced,
-            capture,
-            seal,
+            record,
         )
         .await;
 
@@ -293,8 +301,7 @@ impl BuildVm {
         process: &mut Child,
         seal_notify: Arc<Notify>,
         synced: &AtomicBool,
-        capture: &std::sync::Mutex<SealCapture>,
-        seal_cause: &std::sync::OnceLock<SealCause>,
+        record: &SealRecord,
     ) -> Result<BuildOutcome> {
         wait_for_socket(&layout.host_socket, process).await?;
         // Host connects at the absolute socket path; firecracker's --api-sock
@@ -453,18 +460,18 @@ impl BuildVm {
                 tokio::select! {
                     _ = seal_notify.notified() => {
                         info!(id, "guest signalled fetch-complete; sealing network");
-                        let _ = seal_cause.set(SealCause::Signalled);
+                        let _ = record.cause.set(SealCause::Signalled);
                     }
                     _ = tokio::time::sleep(config.fetch_deadline) => {
                         warn!(id, deadline_secs = config.fetch_deadline.as_secs(),
                               "fetch deadline reached; force-sealing network");
-                        let _ = seal_cause.set(SealCause::Deadline);
+                        let _ = record.cause.set(SealCause::Deadline);
                     }
                 }
                 if let Some(seal) = &config.seal {
                     if config.persist_cache_from_seal && config.cache_drive.is_some() {
                         Self::seal_capturing_cache(
-                            id, config, layout, &client, seal, synced, capture,
+                            id, config, layout, &client, seal, synced, &record.capture,
                         )
                         .await?;
                     } else {
