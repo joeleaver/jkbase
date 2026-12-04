@@ -305,3 +305,100 @@ async fn teardown_deletes_the_trees_before_it_releases() {
     assert_eq!(budget.held(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A `.tar.gz` of one entry written with a raw header: `name` as given (tar-rs's builder
+/// refuses absolute names, a hostile archive need not), of type `ty`, holding `size` zeros.
+fn raw_tar_gz(name: &[u8], ty: tar::EntryType, size: u64) -> Vec<u8> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    let mut tar = tar::Builder::new(gz);
+    let mut h = tar::Header::new_gnu();
+    h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
+    h.set_entry_type(ty);
+    h.set_size(size);
+    h.set_mode(0o644);
+    h.set_cksum();
+    tar.append(&h, std::io::repeat(0).take(size)).unwrap();
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+/// Blocker 1 (round 4): tar-rs strips a leading `/` and creates every parent, while the parent
+/// count stopped at the root, so `/x1/a/…/f` was charged one block for any number of
+/// directories. It is refused now, with nothing written.
+#[test]
+fn an_absolute_entry_is_refused_before_it_writes() {
+    let dir = root("absolute");
+    let job = JobDisk::for_test(&dir);
+    let dest = job.workspace().join("x");
+    std::fs::create_dir(&dest).unwrap();
+    let mut w = TargetWrites::growing(job.clone(), 1 << 30);
+    let tgz = raw_tar_gz(b"/x1/a/a/a/f", tar::EntryType::Regular, 1);
+    let err = unpack::unpack_tar_gz(&mut w, &tgz[..], &dest, "the upload").unwrap_err();
+    assert!(
+        format!("{err:#}").contains("not a relative path"),
+        "{err:#}"
+    );
+    assert_eq!(w.charged(), 0);
+    assert_eq!(
+        std::fs::read_dir(&dest).unwrap().count(),
+        0,
+        "nothing created"
+    );
+    for name in [&b"a/../../escape"[..], b"./a/../b"] {
+        let tgz = raw_tar_gz(name, tar::EntryType::Regular, 1);
+        assert!(unpack::unpack_tar_gz(&mut w, &tgz[..], &dest, "t").is_err());
+    }
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+    drop((w, job));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A deep path charges every directory it creates, up to the depth cap; past it, it is refused
+/// with nothing written. A device or FIFO entry, which tar-rs would write as a regular file of
+/// the header's size, is refused too.
+#[test]
+fn deep_paths_are_charged_per_directory_and_capped() {
+    let dir = root("deep");
+    let job = JobDisk::for_test(&dir);
+    let dest = job.workspace().join("x");
+    std::fs::create_dir(&dest).unwrap();
+    let deep = |n: usize| "a/".repeat(n - 1) + "f";
+    let mut w = TargetWrites::growing(job.clone(), 1 << 30);
+    let ok = deep(unpack::MAX_DEPTH);
+    unpack::unpack_tar_gz(&mut w, &tar_gz_of(&[(ok.as_str(), 1)])[..], &dest, "t").unwrap();
+    assert_eq!(
+        w.charged(),
+        unpack::MAX_DEPTH as u64 * BLOCK,
+        "one block of data and one per created parent"
+    );
+    let too_deep = deep(unpack::MAX_DEPTH + 1);
+    let fresh = job.workspace().join("y");
+    std::fs::create_dir(&fresh).unwrap();
+    let before = w.charged();
+    let err = unpack::unpack_tar_gz(
+        &mut w,
+        &tar_gz_of(&[(too_deep.as_str(), 1)])[..],
+        &fresh,
+        "t",
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("deep"), "{err:#}");
+    assert_eq!(w.charged(), before);
+    assert_eq!(
+        std::fs::read_dir(&fresh).unwrap().count(),
+        0,
+        "nothing created"
+    );
+    for ty in [
+        tar::EntryType::Char,
+        tar::EntryType::Fifo,
+        tar::EntryType::new(b'Z'),
+    ] {
+        let tgz = raw_tar_gz(b"dev", ty, 1 << 20);
+        let err = unpack::unpack_tar_gz(&mut w, &tgz[..], &fresh, "t").unwrap_err();
+        assert!(format!("{err:#}").contains("only files"), "{err:#}");
+    }
+    assert_eq!(w.charged(), before);
+    assert_eq!(std::fs::read_dir(&fresh).unwrap().count(), 0);
+    drop((w, job));
+    let _ = std::fs::remove_dir_all(&dir);
+}
