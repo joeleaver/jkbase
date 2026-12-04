@@ -89,10 +89,12 @@ impl ObjectStoreService {
         // key orphaned by a crash-interrupted teardown must not be honored once a
         // DIFFERENT tenant recreates the same-slug project. Fails closed if the project
         // is gone or the owner changed.
-        match self.control.get_project(&project_id) {
-            Ok(Some(p)) if p.tenant_id.as_deref() == Some(key.tenant_id.as_str()) => {}
-            _ => return s3_access_denied("access key not valid for the current project owner"),
-        }
+        // Checked UNDER the project's write gate, which is held to the end of this request
+        // (P0-DEL-1): a delete can't remove the root while we're inside, and a request that
+        // enters after it fails here.
+        let Some(gate) = self.enter_owned(&project_id, &key.tenant_id).await else {
+            return s3_access_denied("access key not valid for the current project owner");
+        };
 
         let entry = match self.project_entry(&project_id).await {
             Ok(e) => e,
@@ -223,9 +225,18 @@ impl ObjectStoreService {
             None => req,
         };
         let app = jkbase_objectstore::router(entry.store.clone());
-        let resp = match app.oneshot(req).await {
-            Ok(resp) => resp,
-            Err(e) => match e {}, // Router error is Infallible
+        // A delete draining the project aborts the request exactly as a client disconnect
+        // would (the engine is cancel-safe: an unfinished write never commits).
+        let resp = tokio::select! {
+            r = app.oneshot(req) => match r {
+                Ok(resp) => resp,
+                Err(e) => match e {}, // Router error is Infallible
+            },
+            () = gate.draining() => s3_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailable",
+                "the project is being deleted",
+            ),
         };
 
         // --- 5. Reconcile the reservation against the outcome. ---

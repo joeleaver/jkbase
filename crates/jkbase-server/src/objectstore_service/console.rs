@@ -20,6 +20,7 @@ use tracing::warn;
 
 use super::request::{limit_body, parse_query, write_len};
 use super::{ObjectStoreService, ProjectEntry};
+use jkbase_control::project_gate::ProjectWriteGuard;
 
 impl ObjectStoreService {
     /// CORS for the Bearer console API: allow the platform's console origins (mirrors
@@ -55,7 +56,8 @@ impl ObjectStoreService {
     /// Mirrors the SigV4 path's owner re-check and fails closed: a bad/absent token is
     /// 401; a project that is absent OR owned by a different tenant is 404 (never 403),
     /// so the API can't be used to probe another tenant's project ids. Returns the
-    /// project's store entry, or a JSON error `Response` to return verbatim.
+    /// project's write gate (hold it until the last write) and store entry, or a JSON error
+    /// `Response` to return verbatim.
     // The Err is a ready-to-return `Response` (the file's pattern for fail-closed
     // handler helpers); boxing it would only churn the 7 call sites.
     #[allow(clippy::result_large_err)]
@@ -63,7 +65,7 @@ impl ObjectStoreService {
         &self,
         headers: &HeaderMap,
         project_id: &str,
-    ) -> std::result::Result<Arc<ProjectEntry>, Response> {
+    ) -> std::result::Result<(ProjectWriteGuard, Arc<ProjectEntry>), Response> {
         let token = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -82,24 +84,19 @@ impl ObjectStoreService {
                 ));
             }
         };
-        match self.control.get_project(project_id) {
-            Ok(Some(p)) if p.tenant_id.as_deref() == Some(tenant.id.as_str()) => {}
-            Ok(_) => return Err(json_error(StatusCode::NOT_FOUND, "project not found")),
-            Err(e) => {
-                warn!(error = %e, "console: get_project failed");
-                return Err(json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "lookup failed",
-                ));
-            }
-        }
-        self.project_entry(project_id).await.map_err(|e| {
+        // Under the project's write gate, held by the caller to the end of the request
+        // (P0-DEL-1; see the module docs).
+        let Some(gate) = self.enter_owned(project_id, &tenant.id).await else {
+            return Err(json_error(StatusCode::NOT_FOUND, "project not found"));
+        };
+        let entry = self.project_entry(project_id).await.map_err(|e| {
             warn!(project = %project_id, error = %e, "console: object store open failed");
             json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "object store unavailable",
             )
-        })
+        })?;
+        Ok((gate, entry))
     }
 }
 
@@ -167,7 +164,7 @@ pub(super) async fn console_list_buckets(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let entry = match svc.console_auth(&headers, &id).await {
+    let (_gate, entry) = match svc.console_auth(&headers, &id).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -188,7 +185,7 @@ pub(super) async fn console_create_bucket(
     headers: HeaderMap,
     Json(req): Json<CreateBucketReq>,
 ) -> Response {
-    let entry = match svc.console_auth(&headers, &id).await {
+    let (_gate, entry) = match svc.console_auth(&headers, &id).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -231,7 +228,7 @@ pub(super) async fn console_delete_bucket(
     Path((id, bucket)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let entry = match svc.console_auth(&headers, &id).await {
+    let (_gate, entry) = match svc.console_auth(&headers, &id).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -255,7 +252,7 @@ pub(super) async fn console_list_objects(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let entry = match svc.console_auth(&headers, &id).await {
+    let (_gate, entry) = match svc.console_auth(&headers, &id).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -300,7 +297,7 @@ pub(super) async fn console_get_object(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let entry = match svc.console_auth(&headers, &id).await {
+    let (_gate, entry) = match svc.console_auth(&headers, &id).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -342,7 +339,7 @@ pub(super) async fn console_put_object(
     Path((id, bucket)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    let entry = match svc.console_auth(req.headers(), &id).await {
+    let (gate, entry) = match svc.console_auth(req.headers(), &id).await {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -393,11 +390,18 @@ pub(super) async fn console_put_object(
             .into_data_stream()
             .map_err(std::io::Error::other),
     );
-    match entry
+    // A delete draining the project aborts the upload as a client disconnect would.
+    let put = entry
         .store
-        .put_object_capped(&bucket, &key, reader, &content_type, None, None, Some(len))
-        .await
-    {
+        .put_object_capped(&bucket, &key, reader, &content_type, None, None, Some(len));
+    let put = tokio::select! {
+        r = put => r,
+        () = gate.draining() => {
+            svc.release_reservation(&entry, net_bytes, adds_object);
+            return json_error(StatusCode::SERVICE_UNAVAILABLE, "the project is being deleted");
+        }
+    };
+    match put {
         Ok(meta) => (
             StatusCode::OK,
             Json(serde_json::json!({ "key": meta.key, "size": meta.size, "etag": meta.etag })),
@@ -425,7 +429,7 @@ pub(super) async fn console_delete_object(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let entry = match svc.console_auth(&headers, &id).await {
+    let (_gate, entry) = match svc.console_auth(&headers, &id).await {
         Ok(e) => e,
         Err(r) => return r,
     };

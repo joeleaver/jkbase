@@ -286,6 +286,7 @@ pub(super) fn claim_wildcard(state: &AppState, record: &DomainRecord) -> Option<
             "at most {} unverified wildcard domains per account; verify or remove one first",
             limits.max_pending_per_tenant
         ))),
+        Ok(WildcardClaim::ProjectGone) => Some(project_not_found(&record.project_id)),
         Ok(WildcardClaim::TotalCapReached) => Some(too_many(format!(
             "at most {} wildcard domains per account",
             limits.max_per_tenant
@@ -385,9 +386,15 @@ pub(super) async fn add_domain(
             return resp;
         }
     } else {
-        match state.store.claim_domain(&record) {
-            Ok(true) => {}
-            Ok(false) => return conflict(format!("'{host}' was just claimed by someone else")),
+        // Conditional on the project still being the caller's, in the claim's own txn: the
+        // ownership check above is a separate read a concurrent delete can outrun.
+        use crate::store::ProjectDomainClaim;
+        match state.store.claim_project_domain(&record) {
+            Ok(ProjectDomainClaim::Claimed) => {}
+            Ok(ProjectDomainClaim::Taken) => {
+                return conflict(format!("'{host}' was just claimed by someone else"));
+            }
+            Ok(ProjectDomainClaim::ProjectGone) => return project_not_found(&id),
             Err(e) => return internal_error(e),
         }
     }

@@ -8,9 +8,13 @@ fn wildcard_claims_are_capped_and_stale_foreign_pending_is_replaceable() {
         max_per_tenant: 3,
         pending_takeover_secs: 600,
     };
+    // Each tenant claims for its own live project (a claim needs one; see the ProjectGone test).
+    for t in ["t1", "t2", "t3", "t4"] {
+        project(&store, &format!("p-{t}"), t);
+    }
     let at = |host: &str, tenant: &str, created_at: u64| DomainRecord {
         created_at,
-        ..wildcard(host, "p", tenant, DomainStatus::Pending)
+        ..wildcard(host, &format!("p-{tenant}"), tenant, DomainStatus::Pending)
     };
     let claim = |r: &DomainRecord, now| store.claim_wildcard(r, &limits, now).unwrap();
 
@@ -46,7 +50,7 @@ fn wildcard_claims_are_capped_and_stale_foreign_pending_is_replaceable() {
     store
         .save_domain(&wildcard(
             "*.play.victim.com",
-            "p",
+            "p-t1",
             "t1",
             DomainStatus::Active,
         ))
@@ -70,14 +74,14 @@ fn wildcard_claims_are_capped_and_stale_foreign_pending_is_replaceable() {
         WildcardClaim::PendingCapReached
     ));
     store
-        .save_domain(&wildcard("*.a.t3.com", "p", "t3", DomainStatus::Active))
+        .save_domain(&wildcard("*.a.t3.com", "p-t3", "t3", DomainStatus::Active))
         .unwrap();
     assert!(matches!(
         claim(&at("*.c.t3.com", "t3", 0), 0),
         WildcardClaim::Claimed
     ));
     store
-        .save_domain(&wildcard("*.b.t3.com", "p", "t3", DomainStatus::Active))
+        .save_domain(&wildcard("*.b.t3.com", "p-t3", "t3", DomainStatus::Active))
         .unwrap();
     assert!(matches!(
         claim(&at("*.d.t3.com", "t3", 0), 0),
@@ -92,6 +96,55 @@ fn wildcard_claims_are_capped_and_stale_foreign_pending_is_replaceable() {
         claim(&at("*.x.t4.com", "t3", 5000), 5000),
         WildcardClaim::TotalCapReached
     ));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// An add-domain whose ownership check ran before the project was deleted (and the slug
+/// re-registered by another tenant) must not land its claim: the claim re-checks the project
+/// and its owner inside its own write txn.
+#[test]
+fn a_domain_claim_racing_the_projects_delete_never_lands() {
+    let (store, path) = tmp_db();
+    let limits = WildcardLimits::default();
+    // t1 owned `app` when its add-domain handler checked; since then the project was deleted
+    // and `app` re-registered by t2.
+    project(&store, "app", "t1");
+    store.tombstone_project("app").unwrap().unwrap();
+    let exact = domain("docs.example.com", "app", "t1", DomainStatus::Pending);
+    let wild = wildcard("*.play.example.com", "app", "t1", DomainStatus::Pending);
+    // Tombstoned (cleanup pending): no row to claim for.
+    assert_eq!(
+        store.claim_project_domain(&exact).unwrap(),
+        ProjectDomainClaim::ProjectGone
+    );
+    assert!(matches!(
+        store.claim_wildcard(&wild, &limits, 0).unwrap(),
+        WildcardClaim::ProjectGone
+    ));
+    // Re-registered by another tenant: still not t1's.
+    store.clear_project_tombstone("app").unwrap();
+    project(&store, "app", "t2");
+    assert_eq!(
+        store.claim_project_domain(&exact).unwrap(),
+        ProjectDomainClaim::ProjectGone
+    );
+    assert!(matches!(
+        store.claim_wildcard(&wild, &limits, 0).unwrap(),
+        WildcardClaim::ProjectGone
+    ));
+    assert!(store.get_domain("docs.example.com").unwrap().is_none());
+    assert!(store.get_domain("*.play.example.com").unwrap().is_none());
+    assert!(store.list_domains_for_project("app").unwrap().is_empty());
+    // The live owner's claims land.
+    let mine = domain("docs.example.com", "app", "t2", DomainStatus::Pending);
+    assert_eq!(
+        store.claim_project_domain(&mine).unwrap(),
+        ProjectDomainClaim::Claimed
+    );
+    assert_eq!(
+        store.claim_project_domain(&mine).unwrap(),
+        ProjectDomainClaim::Taken
+    );
     let _ = std::fs::remove_file(&path);
 }
 

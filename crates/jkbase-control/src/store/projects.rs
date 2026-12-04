@@ -96,6 +96,52 @@ impl Store {
         Ok(())
     }
 
+    /// Register a NEW project: insert iff no project row AND no delete tombstone exists for
+    /// its id, checked in the same write transaction as the insert (so a concurrent delete or
+    /// registration can't slip between check and write). `false` = the id is taken — by a live
+    /// project, or by a deleted one whose cleanup hasn't finished (see `tombstones`).
+    pub fn register_project(&self, project: &Project) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        {
+            let tombs = txn.open_table(PROJECT_TOMBSTONES)?;
+            if tombs.get(project.id.as_str())?.is_some() {
+                return Ok(false);
+            }
+            let mut table = txn.open_table(PROJECTS)?;
+            if table.get(project.id.as_str())?.is_some() {
+                return Ok(false);
+            }
+            let data = serde_json::to_vec(project)?;
+            table.insert(project.id.as_str(), data.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(true)
+    }
+
+    /// True if `id` is a live project owned by `tenant_id`, read inside `txn` — for writes that
+    /// must not outlive the project (a domain claim racing a delete): decided in the same
+    /// transaction as the write, so no delete can commit in between. A tombstoned id has no row,
+    /// and a re-registered one has its new owner, so either reads `false`.
+    pub(super) fn project_owned_in(
+        txn: &redb::WriteTransaction,
+        id: &str,
+        tenant_id: &str,
+    ) -> Result<bool> {
+        let table = txn.open_table(PROJECTS)?;
+        let Some(data) = table.get(id)? else {
+            return Ok(false);
+        };
+        let p: Project = serde_json::from_slice(data.value())?;
+        Ok(p.tenant_id.as_deref() == Some(tenant_id))
+    }
+
+    /// True if `id` can't be registered: a live project or a pending-delete tombstone holds it.
+    pub fn project_id_taken(&self, id: &str) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        Ok(txn.open_table(PROJECTS)?.get(id)?.is_some()
+            || txn.open_table(PROJECT_TOMBSTONES)?.get(id)?.is_some())
+    }
+
     pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(PROJECTS)?;
@@ -124,6 +170,9 @@ impl Store {
         Ok(projects)
     }
 
+    /// Remove the row only, leaving no tombstone. The tenant-facing delete must use
+    /// [`Store::tombstone_project`] instead, so the id stays unregistrable until its cleanup
+    /// has succeeded.
     pub fn delete_project(&self, id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let existed = {

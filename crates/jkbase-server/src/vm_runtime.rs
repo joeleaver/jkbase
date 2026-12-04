@@ -79,18 +79,41 @@ pub(crate) async fn register_active_routes(
     }
 }
 
-/// Reap any Firecracker process still running for `project_id` (best-effort).
-pub(crate) async fn reap_firecracker(project_id: &str) {
-    let _ = tokio::process::Command::new("pkill")
-        // Anchor to the EXACT api-sock path segment (/<id>/firecracker.sock), not an unanchored
-        // `firecracker.*<id>` substring of the whole cmdline: project ids are user-chosen slugs
-        // ([a-z0-9-]), and every FC cmdline carries `--api-sock .../run/<id>/firecracker.sock`, so
-        // a short id like `a` matched as a substring would SIGKILL every tenant's FC host-wide
-        // (cross-tenant kill). `<id>` is a single path segment bounded by `/`, so `/a/` never
-        // matches `/ab/`. A rendered DB VM id (`{id}.db`) carries a `.` — itself an ERE
-        // metacharacter — so `fc_sock_pkill_pattern` escapes every `.` in the id (else `foo.db`
-        // would match `/fooadb/…` and cross-tenant-kill project `fooadb`).
-        .args(["-f", &vm_identity::fc_sock_pkill_pattern(project_id)])
+/// Kill any Firecracker process still running for `project_id` and confirm it is gone. `Err`
+/// if `pkill` itself failed (bad pattern, no permission) or a matching process survived the
+/// wait — a caller about to free the VM's disk or IP must not treat the VM as dead then.
+pub(crate) async fn reap_firecracker(project_id: &str) -> Result<(), String> {
+    // Anchor to the EXACT api-sock path segment (/<id>/firecracker.sock), not an unanchored
+    // `firecracker.*<id>` substring of the whole cmdline: project ids are user-chosen slugs
+    // ([a-z0-9-]), and every FC cmdline carries `--api-sock .../run/<id>/firecracker.sock`, so
+    // a short id like `a` matched as a substring would SIGKILL every tenant's FC host-wide
+    // (cross-tenant kill). `<id>` is a single path segment bounded by `/`, so `/a/` never
+    // matches `/ab/`. A rendered DB VM id (`{id}.db`) carries a `.` — itself an ERE
+    // metacharacter — so `fc_sock_pkill_pattern` escapes every `.` in the id (else `foo.db`
+    // would match `/fooadb/…` and cross-tenant-kill project `fooadb`).
+    let pattern = vm_identity::fc_sock_pkill_pattern(project_id);
+    let status = tokio::process::Command::new("pkill")
+        .args(["-KILL", "-f", &pattern])
         .status()
-        .await;
+        .await
+        .map_err(|e| format!("pkill: {e}"))?;
+    // 0 = signalled, 1 = nothing matched; anything else is pkill's own failure.
+    if !matches!(status.code(), Some(0) | Some(1)) {
+        return Err(format!("pkill exited with {status}"));
+    }
+    // SIGKILL is asynchronous: wait (bounded) until no matching process remains.
+    for _ in 0..50 {
+        let alive = tokio::process::Command::new("pgrep")
+            .args(["-f", &pattern])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .await
+            .map_err(|e| format!("pgrep: {e}"))?;
+        match alive.code() {
+            Some(1) => return Ok(()),
+            Some(0) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            _ => return Err(format!("pgrep exited with {alive}")),
+        }
+    }
+    Err(format!("a Firecracker for {project_id} survived SIGKILL"))
 }

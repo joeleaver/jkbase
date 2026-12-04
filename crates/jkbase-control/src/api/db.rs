@@ -76,12 +76,16 @@ pub(super) async fn drop_dedicated_db(
         )
         .into_response();
     };
-    let Some(_lock) = DeployLockGuard::try_acquire(&state, &id) else {
-        return err(
-            StatusCode::CONFLICT,
-            format!("a deploy, build or rollback of '{id}' is in progress; retry when it finishes"),
-        )
-        .into_response();
+    let _lock = match DeployLockGuard::try_acquire(&state, &id, &tenant.id) {
+        Ok(g) => g,
+        Err(r) => {
+            return r.into_response(
+                &id,
+                &format!(
+                    "a deploy, build or rollback of '{id}' is in progress; retry when it finishes"
+                ),
+            );
+        }
     };
     match cb(id.clone()).await {
         Ok(DbDropOutcome::Busy) => err(
@@ -511,16 +515,13 @@ pub(super) async fn db_schema_apply(
     // so a concurrent deploy that advanced the version can't be clobbered by a stale snapshot
     // (activate_deployment derives v{N} from current_version + history). Mirrors run_build_job's re-read.
     // [adversarial-review: schema-redeploy TOCTOU]
-    let _guard = match DeployLockGuard::try_acquire(&state, &id) {
-        Some(g) => g,
-        None => {
-            return (
-                StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    error: "a deploy or rollback is already in progress for this project".to_string(),
-                }),
-            )
-                .into_response();
+    let _guard = match DeployLockGuard::try_acquire(&state, &id, &tenant.id) {
+        Ok(g) => g,
+        Err(r) => {
+            return r.into_response(
+                &id,
+                "a deploy or rollback is already in progress for this project",
+            );
         }
     };
     let mut project = match state.store.get_project(&id) {

@@ -138,7 +138,10 @@ pub(super) async fn reconcile_deploy_domains(
         let claimed = if kind == DomainKind::Wildcard {
             Ok(claim_wildcard(state, &record).is_none())
         } else {
-            state.store.claim_domain(&record)
+            state
+                .store
+                .claim_project_domain(&record)
+                .map(|c| c == crate::store::ProjectDomainClaim::Claimed)
         };
         match claimed {
             Ok(true) => {
