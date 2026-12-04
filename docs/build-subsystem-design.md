@@ -196,7 +196,9 @@ neither be missed by the key nor seen by the build. Nothing is excluded implicit
 context the app layer often IS the context root, so silently dropping a sibling site's `public/`
 would remove files the server serves at runtime; the orchestrator only *hints* which paths a target
 could exclude. Inputs that aren't in the tree (an unpinned Dockerfile `FROM`, a floating dependency
-range) are covered by a max entry age (one week) plus `jkbase deploy --rebuild`. A reuse bills the
+range) are covered by a max entry age (one week) plus `jkbase deploy --rebuild`; `--no-cache`
+also implies it, and first deletes the persistent build cache (a language warm cache or a
+Dockerfile target's layer cache) of every target it builds. A reuse bills the
 host work it still costs (unpack + materialize + hash + verify, ≥1 build-second) so the
 build-minute gate still bounds a deploy loop, and cache files no deployment shares count against
 the project's storage quota.

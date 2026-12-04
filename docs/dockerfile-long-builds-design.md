@@ -281,10 +281,19 @@ One image per **(project, target)**, Dockerfile builds only:
   (runroot stays on scratch; it's runtime state) — **only if `/dev/vde` really mounted** (the same
   `/proc/self/mounts` check as `sync_cache_drive`). Otherwise storage goes on scratch, as today:
   the tmpfs fallback for `/cache` would put multi-GiB container storage in guest RAM.
+  As built (`jkbuild::cache_drive`): the mount visible at `/cache` (the last entry for it) must be
+  `/dev/vde`, ext4, read-write; a drive remounted read-only after an error counts as not mounted,
+  for both the storage choice and the `CACHE-SYNCED` flush. `buildah build` gains `--layers`
+  (buildah caches no steps without it). Fetch records the store it used on scratch, so compile
+  opens the same one even when fetch fell back to scratch.
 - Beside it, a host-written, host-read `df-{target}.sealcap.meta` (JSON; the image path with
   `.meta` for `.img`, as every build cache has since step 3): project generation, lineage start
   (`cold_since`), toolchain digest, and the extent hash of the promoted image (§6.3). Its cache
-  key (lock + sweep) is `df-{target}`.
+  key (lock + sweep) is `df-{target}`. A language warm cache never takes a `df-` key (a tenant's
+  `language` string that starts with it gets no warm cache), so the two kinds never share a name
+  or a lock. After a build in which every target built or was reused, the layer caches of
+  Dockerfile targets the project no longer declares are deleted (`prune_orphan_layer_caches`), so
+  they stop being billed then rather than when they age out.
 - Per target, not per project: two Dockerfile targets in one project neither serialize on the
   cache lock nor evict each other. The cost (a shared base image stored twice) is acceptable.
 - **Persisted only as captured at the seal**: `persist_cache_from_seal = true`, the existing
@@ -341,9 +350,9 @@ v1; D7.
 |---|---|
 | Tenant poisons its own cache. | Out of model: it only affects that tenant's own builds, which run its own code anyway. |
 | Third-party code **offline** plants state that runs **online** next build (N3). | Two-phase: capture at the seal drops every offline write. Single-phase: nothing runs offline before the seal. `compile()` (offline in both) is discarded too. |
-| Third-party code **online** tampers with an earlier cached layer in place (overlay dirs are root-writable; `chroot` isolation isn't a boundary), so a one-off compromise outlives the bad dependency version. | Same posture as today's live-persisted node/bun caches, bounded: **max age** — `.meta` carries `cold_since`, set only when an image is created empty and copied forward unchanged on every promotion (a file's mtime resets on each promote, so it can't be used); the host deletes the image once `cold_since` is over 7 days old (matches `MAX_ENTRY_AGE`), so a project that deploys daily still gets a cold rebuild at least weekly; a **tenant reset** (`jkbase deploy --no-cache`, D8) drops the image before the build; **toolchain change** (the `dockerfile.ext4` digest differs from the one recorded with the image) drops it, since buildah's storage format is tied to its version. Guest-side re-verification of layer digests is possible but costly and only defends a tenant against code it chose to run; not in v1. |
+| Third-party code **online** tampers with an earlier cached layer in place (overlay dirs are root-writable; `chroot` isolation isn't a boundary), so a one-off compromise outlives the bad dependency version. | Same posture as today's live-persisted node/bun caches, bounded: **max age** — `.meta` carries `cold_since`, set only when an image is created empty and copied forward unchanged on every promotion (a file's mtime resets on each promote, so it can't be used); the host deletes the image once `cold_since` is over 7 days old (matches `MAX_ENTRY_AGE`), so a project that deploys daily still gets a cold rebuild at least weekly; a **tenant reset** (`jkbase deploy --no-cache`, D8) deletes the image before the build (as built: every build cache the build's targets attach, language caches too, and it implies `--rebuild`); **toolchain change** (the `dockerfile.ext4` digest differs from the one recorded with the image) drops it, since buildah's storage format is tied to its version. Guest-side re-verification of layer digests is possible but costly and only defends a tenant against code it chose to run; not in v1. |
 | Host-side corruption or tampering at rest (bit rot, a botched restore). | At promotion the host records an **extent hash** of the capture in `.meta`: sha256 over the allocated extents (`SEEK_DATA`/`SEEK_HOLE`) and their offsets, so holes cost nothing. Before attach it re-hashes and drops the image on mismatch. Raw bytes only (N4). Seconds per GiB of allocated data; a modest defence, kept because it is cheap. |
-| A corrupt image (torn write, ENOSPC mid-capture). | The guest's mount fails → tmpfs fallback → no `CACHE-SYNCED` → nothing captured → the live image goes with the jail (`CacheDisposition::Drop`). Self-heals to cold. buildah storage that mounts but is inconsistent: the guest runs `buildah` with `--root` and on a storage error wipes `/cache/containers` and builds cold, which is then captured. |
+| A corrupt image (torn write, ENOSPC mid-capture). | The guest's mount fails → tmpfs fallback → no `CACHE-SYNCED` → nothing captured → the live image goes with the jail (`CacheDisposition::Drop`). Self-heals to cold. buildah storage that mounts but is inconsistent: the guest probes the store before the build (`buildah images`, then `buildah rm --all`) and wipes `/cache/containers` if either fails; a build that fails with a storage error (a buildah `Error:` line naming an unknown layer or image, or a path inside the store, but not a failed `RUN`) wipes it and runs once more cold, which is then captured. A wipe that fails (a `RUN` step can leave files root can't unlink) puts the store on scratch for that build. |
 
 ### 6.4 Size, quota, eviction
 
@@ -353,7 +362,11 @@ v1; D7.
 - **Quota at persist time:** if promoting the capture would push the project over
   `storage_bytes_max`, the orchestrator doesn't promote; the build record says "layer cache not
   kept: storage quota". The build itself still succeeds. This bounds what a project *keeps*, not
-  what a running build can write — see host disk admission below.
+  what a running build can write — see host disk admission below. As built: layer caches only
+  (language caches keep today's behaviour); the footprint compared with the cap is the larger of
+  the live deployment's and the build's staged deployment's reserved bytes, with the capture
+  already in `buildcache/{id}/` (so counted by its allocated blocks). A staged deployment other
+  targets are still writing counts as far as it is written.
 - **Host disk admission (the disk-fill bound).** A build VM's RW drives are guest-fillable to
   their logical size, and the seal capture writes up to another cache's worth: for a Dockerfile
   build ~16 + 6 + 16 GiB live plus 16 GiB of capture. Build-cache images are a known gap in the
@@ -435,10 +448,20 @@ v1; D7.
   Admission bounds the host; the quota bounds what is kept. D9.
 - **Guest GC (before phase 1):** keep images and layers referenced by the last two builds' tags,
   `buildah rmi --prune` the rest. Above 75 % of the filesystem, wipe and start cold.
+  **As built, with keep tags.** On the dev box (buildah 1.44), a plain `rmi --prune` deletes every
+  untagged image, which with `--layers` is every intermediate step and, in a multi-stage build,
+  the whole non-final stage chain: the deps stage the cache exists for. `--save-stages` doesn't
+  tag stages either. So after every build, success or failure, jkbuild tags each step image
+  buildah reported (`--> <id>`, `--> Using cache <id>`) `localhost/jkbuild-keep:<seq>-<i>`; GC
+  untags every seq but the newest two, then prunes. In the spike (three builds of a two-stage
+  Dockerfile, GC, rebuilds) the last two builds stayed fully cached and the oldest one's deps
+  stage was removed. Pulled base images keep their own tags and are bounded by the 75 % wipe. A
+  `RUN` step can print a forged `-->` line; it only pins (or fails to pin) images in its own
+  store, so tagging is best-effort and capped at 1024 tags per build.
 - **Host eviction:** (a) lineage max age 7 days (above), checked at attach and by the build-cache
   sweep (boot, then every 6 h; step 3), so an idle project's cache is deleted too; (b) allocated size above
   75 % of logical → delete at the next build. (b) exists because Firecracker's virtio-block doesn't pass guest discards through to
-  the backing file (verify for v1.15.1, S4), so blocks the guest frees stay allocated on the host
+  the backing file (S4: confirmed statically for v1.15.1), so blocks the guest frees stay allocated on the host
   and billed; rotating is the honest way to give them back.
 - **Capture cost:** the VM is paused while the allocated blocks are copied, under
   `CACHE_CAPTURE_TIMEOUT` (120 s). A Rust base + deps stage is ~3–6 GiB → seconds to tens of
@@ -497,7 +520,7 @@ layers, the message says so ("step N alone exceeds the window").
 | S1 | Does a `--layers` cache hit survive dropping the proxy env between invocations? Does a fetch stage with remote `ADD` hit offline? | Step 6 ID equals step 4 ID with and without proxy env, and with an `ADD <url>` step. | Keep identical (dead) proxy env in phase 2; reject remote `ADD` in the fetch stage (§4.4). |
 | S2 | Does `buildah build --layers` look up cached layers in an `additionalimagestores` RO store? | Phase 2 hits layers from a second store. | D7's compile cache needs another design; v1 unaffected. |
 | S3 | Is storage usable after `SIGTERM`/`SIGKILL` of buildah mid-`RUN`? | Next `buildah build --layers` reuses steps 1..N−1. | Checkpoint keeps only fully-completed builds' layers; §7 shrinks to "cache what completed". |
-| S4 | Does FC v1.15.1 virtio-block pass `discard`? Capture time for a 6 GiB store on prod disk? | Measured. | Eviction (c) stays; adjust timeout if needed. |
+| S4 | Does FC v1.15.1 virtio-block pass `discard`? Capture time for a 6 GiB store on prod disk? | Measured. | Eviction (c) stays; adjust timeout if needed. **Result (discard, static):** the v1.15.1 binary has no block discard / write-zeroes / `PUNCH_HOLE` / `fallocate` support (its only discard strings are memory, virtio-mem); so freed guest blocks stay allocated and the 75 % rotation stays. Capture time on prod not yet measured. |
 | S5 | Does the joeleaver `deps` stage (pulls + 2× `cargo install wasm-bindgen-cli`) fit 600 s on 4 vCPU? | < 500 s cold. | Checkpoint covers it in two deploys, or prebuilt wasm-bindgen. |
 
 ## 10. Decisions
@@ -513,7 +536,7 @@ layers, the message says so ("step N alone exceeds the window").
 | **D5** | Persistent **layer cache** per (project, target), captured at the seal, 16 GiB sparse, billed by blocks, 7-day lineage max age, rotate at 75 %. | **Yes.** |
 | **D6** | **Checkpoint at the window** (§7). | **Yes, shipped after D1/D5**, pending S3. |
 | **D7** | **Compile-layer cache** for two-phase builds (a second store, mounted only after the seal). | **Not in v1.** Revisit after S2; it trades N3 complexity for faster offline phases. |
-| **D8** | Tenant-facing cache reset: `jkbase deploy --no-cache` (drops the image before the build). | **Yes.** Cheap, and the tenant's answer to "my cache is weird". |
+| **D8** | Tenant-facing cache reset: `jkbase deploy --no-cache` (drops the image before the build). | **Yes.** Cheap, and the tenant's answer to "my cache is weird". As built it resets every build cache the targets attach (language caches too) and implies `--rebuild`: a reused artifact would otherwise skip the VM and the reset with it. |
 | **D9** | Bound host disk with a **build-disk admission budget** (logical drive sizes reserved per build VM, fair per tenant) plus a free-space check before capture, rather than counting caches at logical size in the storage quota. | **Yes.** It also closes today's gap for language-build caches. |
 
 ## 11. Implementation plan (after decisions)
