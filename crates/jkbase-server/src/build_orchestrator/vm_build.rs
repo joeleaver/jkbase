@@ -376,7 +376,7 @@ async fn build_target(
     // promotion (see `warm_cache::provision`).
     let seal_captured = is_seal_captured_toolchain(&toolchain);
     let cache_request = dockerfile::cache_request(
-        deps,
+        deps.cache_size_bytes,
         is_dockerfile,
         &tag,
         toolchain_lang.as_deref(),

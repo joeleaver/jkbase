@@ -124,3 +124,35 @@ fn dockerfile_relpath_strips_source_prefix() {
         "other/Dockerfile"
     );
 }
+
+#[test]
+fn a_layer_cache_is_only_ever_seal_captured() {
+    let digest = Some("sha256:tc");
+    let req = dockerfile::cache_request(5, true, "server-api-1", None, true, digest, false)
+        .expect("a seal-captured Dockerfile target gets its layer cache");
+    assert!(req.seal_captured && req.layer.is_some());
+    assert_eq!(req.key, "df-server-api-1");
+    assert_eq!(req.size_bytes, warm_cache::layer::DOCKERFILE_CACHE_BYTES);
+    assert!(
+        dockerfile::cache_request(5, true, "server-api-1", None, false, digest, false).is_none(),
+        "a live-persisted layer cache would keep what offline RUN steps wrote"
+    );
+    // A language warm cache follows the toolchain's capture mode either way.
+    for seal_captured in [true, false] {
+        let req = dockerfile::cache_request(
+            5,
+            false,
+            "server-api-1",
+            Some("node"),
+            seal_captured,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (req.seal_captured, req.size_bytes, req.reset),
+            (seal_captured, 5, true)
+        );
+        assert!(req.layer.is_none());
+    }
+}

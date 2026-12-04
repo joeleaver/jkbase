@@ -13,6 +13,7 @@ use super::targets::sanitize;
 use super::warm_cache::{self, CacheRequest};
 use anyhow::{Result, bail};
 use std::path::Path;
+use tracing::error;
 
 /// Minimum scratch/output drive sizes for a `builder = "dockerfile"` build. A
 /// Dockerfile build stores, on the scratch drive, the pulled base-image layers +
@@ -80,9 +81,13 @@ pub(super) fn layer_cache_key(tag: &str) -> String {
 
 /// What a target build asks of the cache drive: a Dockerfile target its layer cache (16 GiB,
 /// captured at the seal, held to the layer rules against `toolchain_digest`), any other target
-/// its language's warm cache, or nothing. `reset` is `--no-cache`.
+/// its language's warm cache (`language_cache_bytes`), or nothing. `reset` is `--no-cache`.
+///
+/// A layer cache requires `seal_captured` (the toolchain's capture mode): kept live, it would
+/// keep what the build's offline `RUN` steps wrote, for the next build's network-up fetch to run
+/// (§6.1, N3). A Dockerfile target whose toolchain isn't seal-captured gets no cache at all.
 pub(super) fn cache_request(
-    deps: &BuildDeps,
+    language_cache_bytes: u64,
     is_dockerfile: bool,
     tag: &str,
     toolchain_lang: Option<&str>,
@@ -91,6 +96,10 @@ pub(super) fn cache_request(
     reset: bool,
 ) -> Option<CacheRequest> {
     if is_dockerfile {
+        if !seal_captured {
+            error!(target_tag = tag, "a Dockerfile toolchain that isn't seal-captured; no layer cache");
+            return None;
+        }
         return Some(CacheRequest {
             key: layer_cache_key(tag),
             seal_captured,
@@ -104,7 +113,7 @@ pub(super) fn cache_request(
     warm_cache_language(false, toolchain_lang).map(|key| CacheRequest {
         key,
         seal_captured,
-        size_bytes: deps.cache_size_bytes,
+        size_bytes: language_cache_bytes,
         layer: None,
         reset,
     })
