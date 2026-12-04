@@ -249,6 +249,8 @@ fn ctx<'a>(cache: &'a Path, layers: &'a Path) -> BuildContext<'a> {
         env: BuildEnv::new(),
         proxy: None,
         dockerfile: None,
+        fetch_stage: None,
+        fetch_window: None,
         cache_forfeited: false,
     }
 }
