@@ -130,7 +130,9 @@ pub(super) async fn create_project(
     };
 
     if let Err(e) = state.store.create_project(&project) {
-        let _ = state.store.remove_domain(&id); // roll back the claim
+        // Roll back the claim — only while it is still ours (a racing remove + re-claim may
+        // already have handed the name to someone else).
+        let _ = state.store.remove_domain_if_owned(&id, &primary.tenant_id, &id);
         // A row for the slug appeared after the existence check above (or outlived its primary
         // domain claim): the same conflict as that check. The store refused without touching
         // the row, so it keeps its own incarnation; only our claim is rolled back.
