@@ -14,13 +14,14 @@
 //!   As init, jkbuild also reaps what it killed, so it can tell when the VM is clean.
 //!
 //! A tree that doesn't die within [`SWEEP_GRACE`] (a process stuck in uninterruptible sleep)
-//! leaves [`left_survivors`] true for the rest of the build:
+//! leaves [`left_survivors`] true for the rest of the build, and so does a command that hasn't
+//! exited [`SWEEP_GRACE`] after its own `SIGKILL` (the wait for it is bounded too):
 //! the survivor may still write to the container store, so the fetch phase must not report
 //! the cache drive synced.
 
 use anyhow::{Context, Result};
 use std::io::Read;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -67,7 +68,7 @@ pub(super) fn run(what: &str, mut cmd: Command, until: Option<Instant>) -> Resul
     ];
     drop(tx);
 
-    let (status, timed_out) = wait_until(&mut child, pgid, until)?;
+    let waited = wait_until(&mut child, pgid, until, GRACES)?;
     let swept = sweep(pgid);
     // The pipes close once every process holding them is gone; a survivor keeps one open, so
     // the wait for them is bounded too.
@@ -89,17 +90,17 @@ pub(super) fn run(what: &str, mut cmd: Command, until: Option<Instant>) -> Resul
         use std::io::Write;
         let _ = std::io::stderr().write_all(&stderr);
     }
-    if !(swept && open == 0) {
+    if !(waited.exited && swept && open == 0) {
         SURVIVORS.store(true, Ordering::SeqCst);
         eprintln!("jkbuild: `{what}` left processes that could not be killed");
     }
     Ok(Run {
         output: Output {
-            status,
+            status: waited.status,
             stdout,
             stderr,
         },
-        timed_out,
+        timed_out: waited.timed_out,
     })
 }
 
@@ -115,35 +116,71 @@ fn spawn_reader(
     })
 }
 
+/// How long a stopped command gets after each signal.
+#[derive(Clone, Copy)]
+struct Graces {
+    /// After `SIGTERM`, before `SIGKILL`.
+    term: Duration,
+    /// After `SIGKILL`, before it counts as a survivor.
+    kill: Duration,
+}
+
+const GRACES: Graces = Graces {
+    term: TERM_GRACE,
+    kill: SWEEP_GRACE,
+};
+
+/// How [`wait_until`] left a command.
+#[derive(Debug)]
+struct Waited {
+    /// Its exit status; a command that never exited is given `SIGKILL`'s.
+    status: ExitStatus,
+    /// The deadline passed and the command was stopped.
+    timed_out: bool,
+    /// It exited (and was reaped). `false` only for one `SIGKILL` didn't end in time.
+    exited: bool,
+}
+
 /// Wait for `child`; at `until`, stop its process group (`SIGTERM`, then `SIGKILL` after
-/// [`TERM_GRACE`]). Returns its status and whether it was stopped.
+/// `graces.term`). A command still there `graces.kill` after `SIGKILL` (stuck in
+/// uninterruptible sleep) is not waited for any longer: it is reported as not exited.
 fn wait_until(
     child: &mut Child,
     pgid: libc::pid_t,
     until: Option<Instant>,
-) -> Result<(ExitStatus, bool)> {
-    loop {
-        if let Some(status) = child.try_wait().context("waiting for a build command")? {
-            return Ok((status, false));
-        }
-        if until.is_some_and(|u| Instant::now() >= u) {
-            break;
-        }
-        std::thread::sleep(POLL);
+    graces: Graces,
+) -> Result<Waited> {
+    let ended = |status, timed_out| Waited {
+        status,
+        timed_out,
+        exited: true,
+    };
+    if let Some(status) = wait_by(child, until)? {
+        return Ok(ended(status, false));
     }
     signal_group(pgid, libc::SIGTERM);
-    let killed_at = Instant::now() + TERM_GRACE;
+    if let Some(status) = wait_by(child, Some(Instant::now() + graces.term))? {
+        return Ok(ended(status, true));
+    }
+    signal_group(pgid, libc::SIGKILL);
+    Ok(match wait_by(child, Some(Instant::now() + graces.kill))? {
+        Some(status) => ended(status, true),
+        None => Waited {
+            status: ExitStatus::from_raw(libc::SIGKILL),
+            timed_out: true,
+            exited: false,
+        },
+    })
+}
+
+/// `child`'s status once it exits, or `None` if it hasn't by `ends` (never, for `None`).
+fn wait_by(child: &mut Child, ends: Option<Instant>) -> Result<Option<ExitStatus>> {
     loop {
-        if let Some(status) = child
-            .try_wait()
-            .context("waiting for a stopped build command")?
-        {
-            return Ok((status, true));
+        if let Some(status) = child.try_wait().context("waiting for a build command")? {
+            return Ok(Some(status));
         }
-        if Instant::now() >= killed_at {
-            signal_group(pgid, libc::SIGKILL);
-            let status = child.wait().context("waiting for a killed build command")?;
-            return Ok((status, true));
+        if ends.is_some_and(|e| Instant::now() >= e) {
+            return Ok(None);
         }
         std::thread::sleep(POLL);
     }
@@ -259,6 +296,41 @@ mod tests {
             .parse()
             .unwrap();
         assert!(gone(pid));
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_sigkill_is_not_waited_for() {
+        // The signals go to a decoy group, so the command itself never gets them: it stands
+        // in for one stuck in uninterruptible sleep, which SIGKILL can't end.
+        let spawn = || {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("300").process_group(0);
+            cmd.spawn().unwrap()
+        };
+        let mut child = spawn();
+        let mut decoy = spawn();
+        let graces = Graces {
+            term: Duration::from_millis(100),
+            kill: Duration::from_millis(100),
+        };
+        let started = Instant::now();
+        let waited =
+            wait_until(&mut child, decoy.id() as libc::pid_t, Some(started), graces).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(waited.timed_out && !waited.exited);
+        assert_eq!(waited.status.signal(), Some(libc::SIGKILL));
+        let _ = decoy.wait();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn wait_by_gives_up_at_its_deadline() {
+        let mut child = Command::new("sleep").arg("300").spawn().unwrap();
+        let soon = Instant::now() + Duration::from_millis(100);
+        assert!(wait_by(&mut child, Some(soon)).unwrap().is_none());
+        child.kill().unwrap();
+        assert!(wait_by(&mut child, None).unwrap().is_some());
     }
 
     /// Whether `pid` has exited (a zombie not yet reaped by its new parent counts as gone).
