@@ -20,6 +20,11 @@
 //! - `Σ out_t`: each target's artifact (collected, or replayed by a reuse), capped at its output
 //!   drive's logical size (`workspace::TargetWrites`).
 //!
+//! These are worst cases, released as each part proves smaller (`workspace` module docs,
+//! "Progressive release"): intake's unused room once intake is done (the job then keeps what it
+//! wrote plus `targets_files`), each target's `out_t` down to what it staged, and its link pass
+//! once its build input is deleted.
+//!
 //! **One build VM** (`per_vm`, a slot of the job's `host_writes::VmPool`), the most over the
 //! job's targets of:
 //!
@@ -65,6 +70,11 @@ pub(super) struct JobNeed {
     pub per_vm: u64,
     /// The most VMs it may run at once (0: no targets).
     pub max_vms: u64,
+    /// One link pass (`K + 2·BLOCK`): the cap of each target's build input.
+    pub pass: u64,
+    /// The part of `files` the targets write: `targets·pass + Σ out_t`. After intake, the job
+    /// keeps only what it wrote plus this (`JobDisk::settle`).
+    pub targets_files: u64,
 }
 
 impl JobNeed {
@@ -112,6 +122,11 @@ pub(super) fn job_need(deps: &BuildDeps, p: &Planned<'_>) -> Result<JobNeed> {
     let pass = p.survey.link.checked_add(2 * BLOCK).ok_or_else(too_large)?;
     let sidecars = sum(p.sidecars.iter().map(|(_, b)| file_cost(b.len() as u64)));
     let artifacts = sum(p.specs.iter().map(|s| drives(deps, s).1));
+    let targets_files = (p.specs.len() as u64)
+        .checked_mul(pass)
+        .zip(artifacts)
+        .and_then(|(a, b)| a.checked_add(b))
+        .ok_or_else(too_large)?;
     let files = [
         Some(p.survey.unpack),
         passes.checked_mul(pass),
@@ -154,6 +169,8 @@ pub(super) fn job_need(deps: &BuildDeps, p: &Planned<'_>) -> Result<JobNeed> {
         files,
         per_vm,
         max_vms,
+        pass,
+        targets_files,
     };
     // Every grant must be representable.
     per_vm

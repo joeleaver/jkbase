@@ -11,6 +11,7 @@ mod manifest;
 mod progress;
 mod quota;
 mod refusal;
+mod release;
 mod targets;
 mod toolchain;
 

@@ -54,9 +54,13 @@ pub(super) async fn build_one_target_inner(
     digests: &Arc<crate::build_cache::DigestMemo>,
     lock: &DeployLockWitness,
     slot: VmSlot,
+    pass: u64,
 ) -> Result<BuiltTarget> {
     let tag = target_tag(spec);
     let workspace = job.workspace();
+    // The build input (`{tag}.input`, in the scratch): one link pass over the upload, set aside
+    // by the job's admission; given back whole once the scratch delete has removed it.
+    let mut input = Some(TargetWrites::new(job.clone(), pass));
     let mut scratch = TargetScratch::new(
         slot,
         [
@@ -82,9 +86,14 @@ pub(super) async fn build_one_target_inner(
         digests,
         lock,
         &mut scratch,
+        &mut input,
     )
     .await;
-    scratch.finish().await;
+    if scratch.finish().await
+        && let Some(input) = input
+    {
+        input.deleted();
+    }
     built
 }
 
@@ -101,6 +110,7 @@ async fn build_target(
     digests: &Arc<crate::build_cache::DigestMemo>,
     lock: &DeployLockWitness,
     scratch: &mut TargetScratch,
+    input: &mut Option<TargetWrites>,
 ) -> Result<BuiltTarget> {
     let workspace = job.workspace();
     // The CONTEXT dir is what becomes the RO image and is mounted at /src; the build
@@ -143,13 +153,20 @@ async fn build_target(
     );
     {
         let ex = crate::build_cache::Exclusions::new(&spec.exclude)?;
-        let (ctx, dst, job) = (context_path.clone(), input_dir.clone(), job.clone());
-        let dropped = tokio::task::spawn_blocking(move || {
-            crate::build_cache::materialize_input(&mut &*job, &ctx, &ex, &dst)
+        let (ctx, dst) = (context_path.clone(), input_dir.clone());
+        let mut w = input
+            .take()
+            .context("a target's build input is made once")?;
+        let (w, dropped) = tokio::task::spawn_blocking(move || {
+            let r = crate::build_cache::materialize_input(&mut w, &ctx, &ex, &dst);
+            (w, r)
         })
         .await
-        .context("build input task")?
-        .with_context(|| format!("materialize build input for '{}'", spec.name))?;
+        .context("build input task")?;
+        // Back in the caller's hands, so it is given back once the scratch is deleted.
+        *input = Some(w);
+        let dropped =
+            dropped.with_context(|| format!("materialize build input for '{}'", spec.name))?;
         debug!(project = %project_id, target = %spec.name, dropped, "build input materialized");
     }
     // Where the build actually runs inside the context (detect + buildpack app_dir). The

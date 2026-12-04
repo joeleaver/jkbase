@@ -393,12 +393,21 @@ v1; D7.
      Every write into the job's two trees, its workspace (the unpacked upload, each target's
      build input, images and temporaries) and its staged deployment, is charged before it is
      made, by the only code that writes there (`build_orchestrator::workspace`), and refused
-     past what the admission reserved. **Every part is released only after its bytes are
-     deleted:** a VM slot once its target's files are (or, if the delete fails, it is retired
-     and passes to the job), the job's unused slots once its last VM is done, and the job's
-     files once its trees are (the workspace always, the staged deployment on failure; on
-     success it is handed to activation, where the storage quota governs what is kept). If a
-     delete fails, the reservation is never released. Nothing is copied: the build input,
+     past what the admission reserved. **Progressive release:** the admission is worst-case,
+     and each part goes back as soon as it is known unused, never while its bytes may still
+     exist or be written. After intake, the job keeps what it wrote plus what its targets may
+     still write (`targets·pass + Σ out_t`) and releases the rest. When a target's collection
+     (or reuse) ends, its `out_t` is trimmed to what it staged, in whole blocks; its build
+     input's link pass is released whole once its scratch delete is seen to remove it. A VM
+     slot whose target's files are deleted is kept only while the job has a target still to
+     start that its free slots can't cover, else released at once (if the delete fails, it is
+     retired and passes to the job); the pool never asks the budget again, so released slots
+     are never re-taken. The job's remaining files go once its trees are gone (the workspace
+     always, the staged deployment on failure; on success it is handed to activation, where
+     the storage quota governs what is kept). If a delete fails, the reservation is never
+     released. A release only gives bytes back and never waits, so the no-hold-and-wait
+     argument is unchanged; and it never goes below what is charged (held ≥ charged ≥ the
+     bytes that exist), while every write is charged first and refused past held. Nothing is copied: the build input,
      committed site content and staged DB files are hard-linked from the unpacked upload (one
      directory entry each), and a reused build-cache file is hard-linked and charged its full
      size (the cache may prune it while the link lives). A file that can't be linked fails the

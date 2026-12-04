@@ -34,8 +34,11 @@ const UPLOAD: &str = "the uploaded source";
 /// down to the build VMs that fit; it never asks the disk budget again. Every host file the
 /// build writes is charged to that admission before it is written: its own files to its
 /// [`JobDisk`] (workspace + staged deployment), each target's throwaway files to a slot of its
-/// [`VmPool`]. A slot is released once its files are deleted, the pool's last bytes once the
-/// fan-out is over, and the job's once its workspace (and, on failure, staged deployment) is.
+/// [`VmPool`]. Each part goes back as soon as it is known unused (`workspace` module docs,
+/// "Progressive release"): intake's unused room after intake, a slot once its files are
+/// deleted and no unstarted target can use it, a target's output cap down to what it staged,
+/// its build input once deleted; the rest once the job's workspace (and, on failure, staged
+/// deployment) is.
 ///
 /// `rebuild` bypasses per-target build reuse (every target builds in a VM; the fresh
 /// artifacts still refresh the cache) — see `build_cache`. `lock` witnesses the job's deploy
@@ -89,7 +92,13 @@ pub async fn run_project_build(
             .join(format!(".staging-build-{build_id}")),
     )
     .await?;
-    let pool = VmPool::new(job.clone(), vm_disk, need.per_vm, vms as usize);
+    let pool = VmPool::new(
+        job.clone(),
+        vm_disk,
+        need.per_vm,
+        vms as usize,
+        plan.specs.len(),
+    );
     let result = run_inner(
         &project_id,
         build_id,
@@ -98,7 +107,7 @@ pub async fn run_project_build(
         rebuild,
         &deps,
         &job,
-        pool,
+        (pool, need.pass, need.targets_files),
         &lock,
     )
     .await;
@@ -195,8 +204,10 @@ fn intake(
     Ok(())
 }
 
-/// The job, inside its admission: intake, then the fan-out over `pool`'s slots. `pool` is
-/// dropped (its unused slots released) as soon as the last target is done.
+/// The job, inside its admission: intake (then release what it didn't use, keeping what the
+/// targets may write, `targets_files`), then the fan-out over `pool`'s slots, each target's
+/// build input capped at one link pass (`pass`). `pool` is dropped (anything it still holds
+/// released) as soon as the last target is done.
 #[allow(clippy::too_many_arguments)] // one build's whole context
 async fn run_inner(
     project_id: &str,
@@ -206,7 +217,7 @@ async fn run_inner(
     rebuild: bool,
     deps: &Arc<BuildDeps>,
     job: &Arc<JobDisk>,
-    pool: Arc<VmPool>,
+    (pool, pass, targets_files): (Arc<VmPool>, u64, u64),
     lock: &DeployLockWitness,
 ) -> Result<()> {
     let plan = {
@@ -217,6 +228,7 @@ async fn run_inner(
         .await
         .context("build intake task")??
     };
+    job.settle(targets_files);
     let Plan { config, specs, .. } = plan;
     let config = Arc::new(config);
     let src_dir = job.workspace().join("src");
@@ -272,6 +284,7 @@ async fn run_inner(
                 &digests,
                 &lock,
                 &pool,
+                pass,
             )
             .await;
             (spec.name.clone(), r)
@@ -286,8 +299,8 @@ async fn run_inner(
             Err(join_err) => failures.push(format!("build task panicked: {join_err}")),
         }
     }
-    // Every target is done and its slot's files deleted: the job's VM disk goes back now, not
-    // at teardown.
+    // Every target is done and its slot's files deleted: whatever VM disk the pool still holds
+    // goes back now, not at teardown.
     drop(pool);
     if !failures.is_empty() {
         bail!(
@@ -316,6 +329,7 @@ async fn build_one_target(
     digests: &Arc<crate::build_cache::DigestMemo>,
     lock: &DeployLockWitness,
     pool: &Arc<VmPool>,
+    pass: u64,
 ) -> Result<()> {
     // Queued behind the job's own targets only (`host_writes`).
     let slot = pool.acquire().await;
@@ -335,7 +349,7 @@ async fn build_one_target(
         Ok(slot) => {
             build_one_target_inner(
                 spec, config, deps, src_dir, job, project_id, build_id, rebuild, digests, lock,
-                slot,
+                slot, pass,
             )
             .await
         }

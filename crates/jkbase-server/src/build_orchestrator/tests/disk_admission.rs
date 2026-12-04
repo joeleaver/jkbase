@@ -248,9 +248,11 @@ fn a_jobs_need_is_its_files_and_a_slot_per_vm_it_may_run() {
         JobNeed {
             files,
             per_vm,
-            max_vms: 2
+            max_vms: 2,
+            pass: survey.link + 2 * BLOCK,
+            targets_files: 3 * (survey.link + 2 * BLOCK) + 3 * GIB,
         },
-        "three targets, two at once"
+        "three targets, two at once; all of the files but intake's are the targets'"
     );
     let want = need.want();
     assert_eq!(

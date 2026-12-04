@@ -72,7 +72,14 @@ fn a_failed_collections_bytes_stay_reserved_until_the_job_is_gone() {
         "so it is still charged to the job ({} bytes)",
         job.charged()
     );
-    assert_eq!(vm.held(), 32 * MIB, "whose reservation is held");
+    assert!(
+        job.held() >= job.charged() && vm.held() == job.held(),
+        "whose reservation is held"
+    );
+    assert!(
+        vm.held() < 32 * MIB,
+        "only the cap it didn't use is given back"
+    );
     drop(job);
     assert!(!dumped.exists());
     assert_eq!(vm.held(), 0, "released once the staged tree is gone");
