@@ -6,7 +6,8 @@ use super::collect::{collect_layered_server, collect_static_site, precompile_fun
 use super::manifest::resolve_in_source;
 use super::net::refused_build_vm;
 use super::quota::{
-    BUILD_QUOTA_OVERDRAFT_SECS, build_quota_state, build_quota_tripped, warn_if_build_quota_low,
+    BUILD_QUOTA_OVERDRAFT_SECS, billable_build_secs, build_quota_state, build_quota_tripped,
+    warn_if_build_quota_low,
 };
 use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_artifact};
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
@@ -251,9 +252,10 @@ pub(super) async fn build_one_target_inner(
     build_ro_ext4_from_dir(&input_dir, &source_img, 16)
         .with_context(|| format!("build source image for '{}'", spec.name))?;
 
-    // Keep the VM id short: it becomes the jailer chroot path, and the Firecracker
-    // API Unix socket under it must stay within SUN_LEN (~108 bytes). Checked
-    // BEFORE leasing a TAP, so a too-long path bails without leaking a net slot.
+    // The VM id names the jailer chroot (`<chroot_base>/<exec>/<vm_id>/root`) and the cgroup
+    // leaf. Its length no longer has to fit the API socket path into sun_path — the host
+    // reaches that socket through `jkbase_orch::uds::UdsAddr`, which works at any depth — but
+    // it stays short and sanitized: it lands in paths and the jailer caps `--id` at 64 chars.
     let kind_char = match spec.kind {
         TargetKind::Function => 'f',
         TargetKind::Server => 's',
@@ -261,23 +263,6 @@ pub(super) async fn build_one_target_inner(
     };
     let short_name: String = sanitize(&spec.name).chars().take(16).collect();
     let vm_id = format!("b{build_id}-{kind_char}-{short_name}");
-    let exec_basename = deps
-        .firecracker_bin
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("firecracker");
-    let socket_len = deps.chroot_base.as_os_str().len()
-        + 1
-        + exec_basename.len()
-        + 1
-        + vm_id.len()
-        + "/root/run/firecracker.socket".len();
-    if socket_len >= 108 {
-        bail!(
-            "build VM socket path would be {socket_len} bytes (>= SUN_LEN 108); \
-             shorten the data dir or the target name"
-        );
-    }
 
     // Per-`(project,language)` persistent warm cache (the `vde` drive). Its guard is held
     // across the whole target build (see `warm_cache::provision`).
@@ -459,7 +444,7 @@ pub(super) async fn build_one_target_inner(
     // (both saturate 4 vCPUs) — it only taxed tenants for using the cores we gave
     // them. `wall` starts before drive staging + boot, so idle/sub-tick builds still
     // bill ≥1 s and cannot escape the meter.
-    let build_secs = run.wall.as_secs();
+    let build_secs = billable_build_secs(run.wall);
     if build_secs > 0 {
         let hour = (now() / 3600) * 3600;
         if let Err(e) = deps.store.add_build_usage(project_id, hour, build_secs) {

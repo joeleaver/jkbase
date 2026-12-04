@@ -479,8 +479,6 @@ async fn trunk_static_build(build_id: u64) -> Option<BuildFixture> {
         "use wasm_bindgen::prelude::*;\n\nfn main() {\n    // Touch wasm-bindgen so the dep is real and trunk runs wasm-bindgen on the output.\n    let _ = JsValue::from_str(\"trunk-onbox\");\n}\n",
     );
     networked_lang_build(
-        // Short project id: the jailer socket path (chroot_base = `bj-<id>`) must stay
-        // under SUN_LEN (108); a long repo data-dir leaves little budget.
         "trk",
         "onbox-trunk.redb",
         "trunk.ext4",

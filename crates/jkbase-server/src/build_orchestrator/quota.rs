@@ -21,6 +21,13 @@ pub(super) fn build_quota_state(deps: &BuildDeps, project_id: &str) -> Option<(u
     Some((used, cap))
 }
 
+/// Build-seconds billed for one build VM that ran for `wall`: every STARTED second, so a
+/// sub-second build bills 1 s and none can escape the meter. Truncating (`as_secs`) billed a
+/// fast build 0 s and shaved up to a second off every other one.
+pub(super) fn billable_build_secs(wall: std::time::Duration) -> u64 {
+    wall.as_nanos().div_ceil(1_000_000_000) as u64
+}
+
 /// Fraction of the monthly cap at which a project is warned it is approaching the
 /// build-minute wall. A tenant blocked mid-sprint with no prior signal has no way to
 /// ask for a raise in time; this puts the approach in the operator's log.

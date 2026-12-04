@@ -161,6 +161,6 @@ and defaults to a no-op. **This is the field we'd like signed off.**
 - **Gotcha for re-running on-box:** the in-VM build driver (`jkbuild-init`) is baked into
   each toolchain image, so a guest-side change here only takes effect after the toolchain
   is **rebaked** (`tools/dev toolchains`, or `build-image.sh` for one image). The runtime
-  boot also needs the verity-capable agent rootfs (`JKB_ROOTFS=…/base-rootfs-verity.ext4`);
+  boot also needs the verity-capable agent rootfs (`JKB_ROOTFS`, baked by `tools/dev rootfs`; `tools/dev test` sets it);
   the minimal hand-rolled rootfs can't activate the dm-verity shared layers and the server
   correctly fails closed.

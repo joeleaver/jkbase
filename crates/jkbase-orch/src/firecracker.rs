@@ -62,7 +62,15 @@ impl FirecrackerClient {
     }
 
     async fn request(&self, method: &str, path: &str, body: Option<String>) -> Result<String> {
-        let stream = UnixStream::connect(&self.socket_path)
+        // The jailer's socket can sit deeper than sun_path allows; `UdsAddr` reaches the same
+        // inode through a short name (see `crate::uds`). Held until the connect returns.
+        let addr = crate::uds::UdsAddr::resolve(&self.socket_path).with_context(|| {
+            format!(
+                "failed to address Firecracker socket at {}",
+                self.socket_path.display()
+            )
+        })?;
+        let stream = UnixStream::connect(addr.path())
             .await
             .with_context(|| {
                 format!(

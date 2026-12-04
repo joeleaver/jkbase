@@ -39,7 +39,17 @@ public = "./public"
     );
     write(src.join("functions/api/build.sh"), FN_BUILD);
     write(src.join("functions/cron/build.sh"), FN_BUILD);
-    write(src.join("server/build.sh"), SERVER_BUILD);
+    // A real (offline, no-dep) Bun server: a server build must produce a LAYERED export
+    // (`/layers/index.json` + app erofs), which only a real buildpack toolchain makes — the
+    // old flat-tarball `build.sh` contract is gone.
+    write(
+        src.join("server/server.ts"),
+        "Bun.serve({ port: Number(process.env.PORT) || 8080, fetch() { return new Response(\"ok\\n\"); } });\n",
+    );
+    write(
+        src.join("server/package.json"),
+        "{\n  \"name\": \"fanweb\",\n  \"module\": \"server.ts\",\n  \"packageManager\": \"bun@1.3.14\",\n  \"scripts\": { \"start\": \"bun run server.ts\" }\n}\n",
+    );
     write(src.join("public/index.html"), "<h1>docs</h1>");
 
     let mut tarbuf = Vec::new();
@@ -48,6 +58,27 @@ public = "./public"
         let mut tb = tar::Builder::new(enc);
         tb.append_dir_all(".", &src).unwrap();
         tb.into_inner().unwrap().finish().unwrap();
+    }
+
+    // This test is about the control plane (fan-out, assembly, per-target records), so it
+    // pins the toolchain set: the busybox passthrough `default.ext4` (runs the functions'
+    // `build.sh`) and `bun.ext4` (the server). Pointing at the box's real toolchain dir would
+    // select `jkbuild-function.ext4` for the functions once it is baked, and the real function
+    // builder (correctly) rejects a source with no Cargo.toml / package.json: "no function
+    // builder matched the source".
+    let toolchains = data.join("fanout-toolchains");
+    let _ = std::fs::remove_dir_all(&toolchains);
+    std::fs::create_dir_all(&toolchains).unwrap();
+    for image in ["default.ext4", "bun.ext4"] {
+        let from = data.join("toolchains").join(image);
+        if !from.exists() {
+            eprintln!("skip: no {image} toolchain at {}", from.display());
+            return;
+        }
+        let to = toolchains.join(image);
+        std::fs::hard_link(&from, &to)
+            .or_else(|_| std::fs::copy(&from, &to).map(drop))
+            .unwrap();
     }
 
     let store = Store::open(&data.join("onbox-test.redb")).unwrap();
@@ -75,18 +106,18 @@ public = "./public"
         kernel_path: data.join("vmlinux.bin"),
         data_dir: data.clone(),
         deploy_dir: data.join("hosting"),
-        toolchain_dir: data.join("toolchains"),
+        toolchain_dir: toolchains.clone(),
         store: store.clone(),
         chroot_base: data.join("bj"),
         cgroup_mount: PathBuf::from("/sys/fs/cgroup"),
         parent_cgroup: "jkbase-build".into(),
         uid: 100_000,
         gid: 100_000,
-        timeout: Duration::from_secs(60),
+        timeout: Duration::from_secs(120),
         vcpu_count: 1,
-        mem_size_mib: 512,
+        mem_size_mib: 1024,
         cgroup_pids_max: 512,
-        cgroup_mem_max_bytes: 512 * 1024 * 1024,
+        cgroup_mem_max_bytes: 1536 * 1024 * 1024,
         cgroup_cpu_max: "100000 100000".into(),
         scratch_size_bytes: 256 * 1024 * 1024,
         output_size_bytes: 64 * 1024 * 1024,
@@ -108,17 +139,22 @@ public = "./public"
     // Per-target artifacts assembled into the deploy shape.
     assert!(staged.join("_functions/api.wasm").exists(), "api.wasm");
     assert!(staged.join("_functions/cron.wasm").exists(), "cron.wasm");
-    assert!(staged.join("_servers/web.tar.gz").exists(), "web rootfs");
 
-    // Server manifest = build-derived cmd/env/working_dir + jkbase.toml port/health.
+    // Server manifest = build-derived cmd/env/working_dir + jkbase.toml port/health, plus the
+    // app layer it stacks on the shared runtime.
     let mani: serde_json::Value =
         serde_json::from_slice(&std::fs::read(staged.join("_servers/web.json")).unwrap())
             .unwrap();
     assert_eq!(mani["port"], 8080);
-    assert_eq!(mani["cmd"][0], "/srv/app");
-    assert_eq!(mani["working_dir"], "/srv");
-    assert_eq!(mani["env"]["K"], "V");
+    assert_eq!(mani["cmd"][0], "/opt/bun/bin/bun");
+    assert_eq!(mani["working_dir"], "/app");
+    assert_eq!(mani["runtime"], "bun");
     assert_eq!(mani["health_check"]["path"], "/healthz");
+    let app_layer = mani["app_layer"].as_str().expect("app_layer recorded");
+    assert!(
+        staged.join("_layers").join(app_layer).is_file(),
+        "web app layer staged"
+    );
 
     // Sidecars + site content.
     assert!(staged.join("_sites.json").exists(), "_sites.json");
@@ -430,8 +466,6 @@ async fn monorepo_context_resolves_sibling_path_dep() {
     };
     let src = data.join("monorepo-fixture-src");
     write_rust_monorepo(&src, /* with_context */ true);
-    // Keep project_id SHORT: it feeds the jailer chroot + Firecracker UNIX socket
-    // path, which must stay under SUN_LEN (108 bytes).
     let Some(fx) = networked_lang_build(
         "mono",
         "onbox-mono.redb",
@@ -523,8 +557,8 @@ async fn monorepo_without_context_fails() {
         Err(e) => format!("{e:#}"),
     };
     // Must fail INSIDE the build (the buildpack/cargo can't load the path-dep), not
-    // earlier on some unrelated host-side precheck (e.g. the SUN_LEN socket-path
-    // guard) — otherwise this control proves nothing about the `context` feature.
+    // earlier on some unrelated host-side failure (e.g. reaching the Firecracker API
+    // socket) — otherwise this control proves nothing about the `context` feature.
     let lc = err.to_lowercase();
     assert!(
         err.contains("api:") && !lc.contains("socket") && !lc.contains("sun_len"),
