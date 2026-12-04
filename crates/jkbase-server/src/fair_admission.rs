@@ -32,15 +32,13 @@
 //! capture copy, a snapshot being written), and refusing on one low sample would fail a build
 //! that a few seconds later fits.
 //!
-//! **Groups and growth** ([`Ask`]). A build job's own files grow by admission while the job
-//! runs, and are released only when it ends. So for a request from inside a job (its build VM,
-//! or the job's own growth), the job's holdings are STUCK: they can't come back while that
-//! request waits, and the "can it ever fit" test leaves them out of what could be freed. And a
-//! job's growth ([`Ask::Grow`]) is served before every tenant queue, pinned head included, in
-//! FIFO order: the job's other holders (its build VMs mid-collection) may be waiting on that
-//! growth to finish, so queueing it behind a head that waits for THEIR release would stall both
-//! until `max_wait`. What growth can take ahead of the head is bounded by the growing jobs'
-//! limits; a job's VMs still queue fairly.
+//! **Scalable requests** ([`Want`]). A request may ask for `min` units plus up to `extra`
+//! more steps of `step` units, and is granted as many steps as fit when it is admitted: a build
+//! job's disk is one admission for its own files and one build VM's worth per VM it may run at
+//! once, scaled down to the VMs that fit now (`build_disk_budget`). Only `min` decides whether a
+//! waiter fits, is pinned, or can never fit. A holder never asks again: a reservation is taken
+//! once, then only split and released, so nothing that holds units ever waits here (that is
+//! what makes the budgets free of hold-and-wait; `build_disk_budget`'s module docs).
 //!
 //! Work under the lock is O(tenants waiting) per admission (plus a leaving waiter's own tenant
 //! queue), never O(all waiters): a tenant queueing many targets only lengthens its own queue.
@@ -55,17 +53,40 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-#[path = "fair_admission_ask.rs"]
-mod ask;
-pub use ask::{Ask, Group};
-
 /// Units the budget spans right now; `None` = unknown, admit nobody.
 pub type CapacityFn = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
-/// Whether `units` can never be admitted under a sampled `capacity`, with `returnable` units
-/// out that may come back while it waits and `stuck` units out that can't (its own group's):
-/// `(units, capacity, returnable, stuck) -> bool`.
-pub type NeverFitsFn = fn(u64, u64, u64, u64) -> bool;
+/// Whether `units` can never be admitted under a sampled `capacity`, with `held` units out
+/// (every one of which comes back: no holder waits here): `(units, capacity, held) -> bool`.
+pub type NeverFitsFn = fn(u64, u64, u64) -> bool;
+
+/// What one request asks for (module docs): `min` units, plus up to `extra` steps of `step`
+/// units each, as many as fit when it is admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Want {
+    pub min: u64,
+    pub step: u64,
+    pub extra: u64,
+}
+
+impl Want {
+    /// Exactly `units`, no more.
+    pub fn exact(units: u64) -> Self {
+        Self {
+            min: units,
+            step: 0,
+            extra: 0,
+        }
+    }
+
+    /// The units granted with `room` free: `min` plus as many steps as fit, or `None` if `min`
+    /// doesn't. Never above `room`, so it can't overflow.
+    pub fn grant(self, room: u64) -> Option<u64> {
+        let spare = room.checked_sub(self.min)?;
+        let steps = spare.checked_div(self.step).unwrap_or(0).min(self.extra);
+        Some(self.min + steps * self.step)
+    }
+}
 
 /// How many units a budget spans.
 pub enum Capacity {
@@ -111,10 +132,6 @@ struct State {
     held: HashMap<String, u64>,
     /// Each waiting tenant's FIFO queue. A tenant with no waiters has no entry.
     queues: HashMap<String, VecDeque<Waiter>>,
-    /// Growth waiters ([`Ask::Grow`]), FIFO, served before every tenant queue.
-    growth: VecDeque<Waiter>,
-    /// Units held per group, for groups holding anything.
-    group_held: HashMap<Group, u64>,
     /// The tenant whose FRONT waiter is the pinned head: chosen as fairest when room freed, but
     /// too big for what was free. Only it may be admitted until it fits or leaves.
     pinned: Option<String>,
@@ -128,8 +145,7 @@ struct State {
 struct Waiter {
     id: u64,
     tenant: String,
-    units: u64,
-    ask: Ask,
+    want: Want,
     grant: oneshot::Sender<Grant>,
     /// When dispatch first found this waiter unable to EVER fit, while it still can't; cleared
     /// by any dispatch that finds it might fit again.
@@ -143,13 +159,11 @@ enum Grant {
     NeverFits,
 }
 
-/// One build VM's hold on a budget; dropping it returns the units and admits whoever is next.
+/// A hold on a budget; dropping it returns the units and admits whoever is next.
 pub struct Reservation {
     budget: Arc<Inner>,
     tenant: String,
     units: u64,
-    /// The group these units count toward, if any.
-    group: Option<Group>,
 }
 
 impl std::fmt::Debug for Reservation {
@@ -177,24 +191,7 @@ impl Reservation {
             budget: self.budget.clone(),
             tenant: self.tenant.clone(),
             units,
-            group: self.group,
         }
-    }
-
-    /// Count these units toward `group` from now on (a job taking over what its build VM
-    /// wrote). Admits nobody: a waiter can only fit less.
-    pub fn join(&mut self, group: Group) {
-        if self.group == Some(group) {
-            return;
-        }
-        let mut st = self.budget.lock();
-        if let Some(old) = self.group {
-            st.release_group(old, self.units);
-        }
-        if self.units > 0 {
-            *st.group_held.entry(group).or_default() += self.units;
-        }
-        self.group = Some(group);
     }
 }
 
@@ -212,9 +209,6 @@ impl Drop for Reservation {
                     st.held.remove(&self.tenant);
                 }
             }
-            if let Some(g) = self.group {
-                st.release_group(g, self.units);
-            }
         }
         // Never samples here: a sampled capacity is read on the blocking pool.
         redispatch(&self.budget);
@@ -226,7 +220,7 @@ impl Drop for Reservation {
 pub enum Denied {
     /// It waited `max_wait` without being admitted.
     WaitedOut(WaitedOut),
-    /// The sampled capacity shrank until this request could never fit, even with every
+    /// The sampled capacity shrank until this request's `min` could never fit, even with every
     /// reservation returned.
     NeverFits,
 }
@@ -247,43 +241,15 @@ impl Inner {
 }
 
 impl State {
-    fn release_group(&mut self, group: Group, units: u64) {
-        if let Some(h) = self.group_held.get_mut(&group) {
-            *h -= units;
-            if *h == 0 {
-                self.group_held.remove(&group);
-            }
-        }
-    }
-
-    /// What is held, split into `(returnable, stuck)` for a request asking as `ask`.
-    fn held_split(&self, ask: Ask) -> (u64, u64) {
-        let stuck = ask
-            .group()
-            .and_then(|g| self.group_held.get(&g))
-            .copied()
-            .unwrap_or(0);
-        (self.held_total - stuck, stuck)
-    }
-
-    /// The queue dispatch serves next: the growth queue (`None`) or a tenant's.
-    fn queue_mut(&mut self, from: Option<&str>) -> &mut VecDeque<Waiter> {
-        match from {
-            None => &mut self.growth,
-            Some(t) => self.queues.get_mut(t).expect("next_tenant has a queue"),
-        }
-    }
-
-    /// Take the front waiter of `from`'s queue, dropping a tenant queue it empties.
-    fn pop_front(&mut self, from: Option<&str>) -> Waiter {
-        let w = self
-            .queue_mut(from)
-            .pop_front()
-            .expect("queues are never left empty");
-        if let Some(t) = from
-            && self.queues.get(t).is_some_and(VecDeque::is_empty)
-        {
-            self.queues.remove(t);
+    /// Take the front waiter of `tenant`'s queue, dropping the queue if it empties.
+    fn pop_front(&mut self, tenant: &str) -> Waiter {
+        let queue = self
+            .queues
+            .get_mut(tenant)
+            .expect("next_tenant has a queue");
+        let w = queue.pop_front().expect("queues are never left empty");
+        if queue.is_empty() {
+            self.queues.remove(tenant);
         }
         w
     }
@@ -350,12 +316,11 @@ fn redispatch_now(budget: &Arc<Inner>) {
     drop(undelivered);
 }
 
-/// Admit waiters while the next one fits in `capacity - held`: growth first (FIFO), then the
-/// tenant queues. A tenant's waiter that doesn't fit is pinned as the head; a growth waiter
-/// that doesn't fit holds everyone back the same way. With `never_fits`, a next waiter that
-/// has been unable to fit at all for at least the re-sample interval (its own group's holdings
-/// counted as staying) is refused and unpinned instead, and dispatch goes on to the one after
-/// it. An unknown capacity admits nobody and leaves the pin as it is.
+/// Admit waiters while the next one's `min` fits in `capacity - held`, each granted as much of
+/// its [`Want`] as fits. A waiter that doesn't fit is pinned as the head. With `never_fits`, a
+/// next waiter that has been unable to fit at all for at least the re-sample interval is
+/// refused and unpinned instead, and dispatch goes on to the one after it. An unknown capacity
+/// admits nobody and leaves the pin as it is.
 fn dispatch(
     budget: &Arc<Inner>,
     st: &mut State,
@@ -367,29 +332,18 @@ fn dispatch(
         return undelivered;
     };
     let now = Instant::now();
-    loop {
-        // `None` = the growth queue.
-        let from = if st.growth.is_empty() {
-            match next_tenant(st) {
-                Some(t) => Some(t),
-                None => break,
-            }
-        } else {
-            None
-        };
-        let from = from.as_deref();
+    while let Some(tenant) = next_tenant(st) {
         let room = capacity.saturating_sub(st.held_total);
-        let (units, ask) = {
-            let w = st
-                .queue_mut(from)
-                .front()
-                .expect("queues are never left empty");
-            (w.units, w.ask)
-        };
-        let (returnable, stuck) = st.held_split(ask);
+        let held_total = st.held_total;
+        let front = st
+            .queues
+            .get_mut(&tenant)
+            .and_then(VecDeque::front_mut)
+            .expect("queues are never left empty");
+        let want = front.want;
+        let granted = want.grant(room);
         let misfit =
-            units > room && never_fits.is_some_and(|(f, _)| f(units, capacity, returnable, stuck));
-        let front = st.queue_mut(from).front_mut().expect("checked above");
+            granted.is_none() && never_fits.is_some_and(|(f, _)| f(want.min, capacity, held_total));
         let since = if misfit {
             *front.misfit_since.get_or_insert(now)
         } else {
@@ -400,37 +354,27 @@ fn dispatch(
             // The capacity moved since it queued, and has stayed too small for a whole
             // re-sample interval: pinned or not, it would only hold everyone else up until
             // `max_wait`, then fail anyway.
-            let w = st.pop_front(from);
-            if from.is_some() && st.pinned.as_deref() == from {
+            let w = st.pop_front(&tenant);
+            if st.pinned.as_deref() == Some(tenant.as_str()) {
                 st.pinned = None;
             }
             let _ = w.grant.send(Grant::NeverFits);
             continue;
         }
-        if units > room {
+        let Some(units) = granted else {
             // Room is now accumulating for this waiter: pin it, so nobody takes that room past
             // it until it fits or leaves. With NO room there is nothing to protect, and pinning
-            // would keep a tenant arriving fairer (nothing running) behind it. (Growth needs no
-            // pin: it is always served first.)
-            if let Some(t) = from
-                && room > 0
-            {
-                st.pinned = Some(t.to_string());
+            // would keep a tenant arriving fairer (nothing running) behind it.
+            if room > 0 {
+                st.pinned = Some(tenant);
             }
             break;
-        }
-        let w = st.pop_front(from);
-        if from.is_some() {
-            // A tenant's grant was the pinned head, or there was none. (Growth served ahead of
-            // a pinned head leaves it pinned.)
-            st.pinned = None;
-        }
-        let group = w.ask.joins();
+        };
+        let w = st.pop_front(&tenant);
+        // This grant was the pinned head, or there was none.
+        st.pinned = None;
         st.held_total += units;
         *st.held.entry(w.tenant.clone()).or_default() += units;
-        if let Some(g) = group {
-            *st.group_held.entry(g).or_default() += units;
-        }
         st.grant_seq += 1;
         let seq = st.grant_seq;
         st.last_grant.insert(w.tenant.clone(), seq);
@@ -438,7 +382,6 @@ fn dispatch(
             budget: budget.clone(),
             tenant: w.tenant,
             units,
-            group,
         };
         if let Err(Grant::Admitted(r)) = w.grant.send(Grant::Admitted(r)) {
             undelivered.push(r);
@@ -460,8 +403,6 @@ struct QueueSlot<'a> {
     budget: &'a Arc<Inner>,
     tenant: String,
     id: u64,
-    /// Queued as growth (`Ask::Grow`) rather than in its tenant's queue.
-    growth: bool,
 }
 
 impl QueueSlot<'_> {
@@ -469,26 +410,19 @@ impl QueueSlot<'_> {
     fn leave(&self) -> bool {
         {
             let mut st = self.budget.lock();
-            if self.growth {
-                let Some(pos) = st.growth.iter().position(|w| w.id == self.id) else {
-                    return false;
-                };
-                st.growth.remove(pos);
-            } else {
-                let Some(queue) = st.queues.get_mut(&self.tenant) else {
-                    return false;
-                };
-                let Some(pos) = queue.iter().position(|w| w.id == self.id) else {
-                    return false;
-                };
-                queue.remove(pos);
-                if queue.is_empty() {
-                    st.queues.remove(&self.tenant);
-                }
-                // The pinned head is its tenant's FRONT waiter; if that was us, unpin.
-                if pos == 0 && st.pinned.as_deref() == Some(self.tenant.as_str()) {
-                    st.pinned = None;
-                }
+            let Some(queue) = st.queues.get_mut(&self.tenant) else {
+                return false;
+            };
+            let Some(pos) = queue.iter().position(|w| w.id == self.id) else {
+                return false;
+            };
+            queue.remove(pos);
+            if queue.is_empty() {
+                st.queues.remove(&self.tenant);
+            }
+            // The pinned head is its tenant's FRONT waiter; if that was us, unpin.
+            if pos == 0 && st.pinned.as_deref() == Some(self.tenant.as_str()) {
+                st.pinned = None;
             }
         }
         // Removing the head may let the next waiter in.
@@ -515,57 +449,39 @@ impl FairBudget {
     }
 
     /// Units held by every reservation right now.
-    #[cfg(test)]
-    pub fn held_total(&self) -> u64 {
+    pub fn held(&self) -> u64 {
         self.inner.lock().held_total
     }
 
-    /// What is held right now, split into `(returnable, stuck)` for a request asking as `ask`.
-    pub fn held_split(&self, ask: Ask) -> (u64, u64) {
-        self.inner.lock().held_split(ask)
-    }
-
-    /// Reserve `units` for one build VM of `tenant`, waiting (up to `max_wait`) for its fair
-    /// turn. The caller refuses a request that could never fit BEFORE calling this: here it
-    /// would only wait out `max_wait`.
+    /// Reserve exactly `units` for `tenant`, waiting (up to `max_wait`) for its fair turn. The
+    /// caller refuses a request that could never fit BEFORE calling this: here it would only
+    /// wait out `max_wait`.
     pub async fn reserve(&self, tenant: &str, units: u64) -> Result<Reservation, Denied> {
-        self.reserve_as(tenant, units, Ask::Plain).await
+        self.reserve_scaled(tenant, Want::exact(units)).await
     }
 
-    /// [`Self::reserve`], for a request related to a group as `ask` says (module docs).
-    pub async fn reserve_as(
-        &self,
-        tenant: &str,
-        units: u64,
-        ask: Ask,
-    ) -> Result<Reservation, Denied> {
+    /// [`Self::reserve`] for a scalable request: granted `want.min` plus as many of its steps
+    /// as fit when its turn comes (module docs).
+    pub async fn reserve_scaled(&self, tenant: &str, want: Want) -> Result<Reservation, Denied> {
         let (tx, mut rx) = oneshot::channel();
-        let growth = matches!(ask, Ask::Grow(_));
         let slot = {
             let mut st = self.inner.lock();
             let id = st.next_id;
             st.next_id += 1;
-            let w = Waiter {
-                id,
-                tenant: tenant.to_string(),
-                units,
-                ask,
-                grant: tx,
-                misfit_since: None,
-            };
-            if growth {
-                st.growth.push_back(w);
-            } else {
-                st.queues
-                    .entry(tenant.to_string())
-                    .or_default()
-                    .push_back(w);
-            }
+            st.queues
+                .entry(tenant.to_string())
+                .or_default()
+                .push_back(Waiter {
+                    id,
+                    tenant: tenant.to_string(),
+                    want,
+                    grant: tx,
+                    misfit_since: None,
+                });
             QueueSlot {
                 budget: &self.inner,
                 tenant: tenant.to_string(),
                 id,
-                growth,
             }
         };
         // Cancel-safe: if this future is dropped mid-wait, `slot` leaves the queue, and a grant
@@ -612,10 +528,7 @@ impl FairBudget {
             Capacity::Sampled { sample, .. } => sample()?,
         };
         let mut st = self.inner.lock();
-        if !st.queues.is_empty()
-            || !st.growth.is_empty()
-            || units > capacity.saturating_sub(st.held_total)
-        {
+        if !st.queues.is_empty() || units > capacity.saturating_sub(st.held_total) {
             return None;
         }
         st.held_total += units;
@@ -624,15 +537,18 @@ impl FairBudget {
             budget: self.inner.clone(),
             tenant: tenant.to_string(),
             units,
-            group: None,
         })
     }
 
     /// Waiters queued right now, all tenants.
     #[cfg(test)]
     pub fn queued(&self) -> usize {
-        let st = self.inner.lock();
-        st.growth.len() + st.queues.values().map(VecDeque::len).sum::<usize>()
+        self.inner
+            .lock()
+            .queues
+            .values()
+            .map(VecDeque::len)
+            .sum::<usize>()
     }
 
     /// Tenants holding anything right now.

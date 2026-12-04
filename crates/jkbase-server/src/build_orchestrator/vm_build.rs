@@ -3,7 +3,8 @@
 //! network-leased and sealed), then read its artifact back into the staged deployment.
 
 use super::collect::collect_artifact;
-use super::host_writes::TargetScratch;
+use super::host_writes::{TargetScratch, VmSlot};
+use super::job_need::SOURCE_IMAGE_HEADROOM_MIB;
 use super::manifest::resolve_in_source;
 use super::net::refused_build_vm;
 use super::quota::{
@@ -52,11 +53,12 @@ pub(super) async fn build_one_target_inner(
     rebuild: bool,
     digests: &Arc<crate::build_cache::DigestMemo>,
     lock: &DeployLockWitness,
+    slot: VmSlot,
 ) -> Result<BuiltTarget> {
     let tag = target_tag(spec);
     let workspace = job.workspace();
     let mut scratch = TargetScratch::new(
-        job.clone(),
+        slot,
         [
             "input",
             "source.img",
@@ -121,6 +123,10 @@ async fn build_target(
     // lifecycle is steered by `jkbase.builder`, not `jkbase.lang`.
     let is_dockerfile = spec.builder == Builder::Dockerfile;
     let (scratch_size_bytes, output_size_bytes) = dockerfile::drive_sizes(deps, is_dockerfile);
+    // What this target leaves in the staged deployment — a reuse's replay, then (should the
+    // reuse fail partway) its build's collection — together at most its output drive's size,
+    // which the job's admission set aside for it (`job_need`).
+    let mut writes = TargetWrites::new(job.clone(), output_size_bytes);
     // The build INPUT: the context minus this target's exclusions (other sites' committed
     // content, jkbase.toml, its `exclude` globs), hard-linked. It is BOTH what the RO source
     // image is built from AND what the build key hashes — so an excluded change can neither
@@ -208,17 +214,20 @@ async fn build_target(
         && let Some(cache) = &cache
         && let Some((entry, entry_dir)) = cache.lookup(key)
     {
-        // Charged as it is written, up to the output drive's size (what the build's collection
-        // would have been allowed); every byte stays charged to the job, even when the reuse
-        // fails partway and the target builds instead.
+        // Charged to `writes` as it is written; every byte stays charged to the job, even when
+        // the reuse fails partway and the target builds instead (its collection then has what
+        // is left under the cap).
         let reused = {
-            let (job, tag, config, spec) = (job.clone(), tag.clone(), config.clone(), spec.clone());
-            tokio::task::spawn_blocking(move || {
-                let mut w = TargetWrites::growing(job, output_size_bytes);
-                reuse_artifact(&entry, &entry_dir, &tag, &config, &spec, &mut w)
+            let (tag, config, spec) = (tag.clone(), config.clone(), spec.clone());
+            let (w, reused) = tokio::task::spawn_blocking(move || {
+                let mut w = writes;
+                let r = reuse_artifact(&entry, &entry_dir, &tag, &config, &spec, &mut w);
+                (w, r)
             })
             .await
-            .context("build reuse task")?
+            .context("build reuse task")?;
+            writes = w;
+            reused
         };
         match reused {
             Ok(()) => {
@@ -353,20 +362,18 @@ async fn build_target(
         warm_cache::provision(deps, project_id, cache_target.as_deref(), seal_captured).await;
     let cache_drive = attached_cache.as_ref().map(|c| c.image.clone());
 
-    // Size the VM and reserve its build disk and memory from the host-wide budgets, fairly per
-    // tenant (`admission`). The memory is returned as soon as the VM exits; the disk when this
-    // target is done (its output image is read until then). Both release on every path.
+    // Size the VM, check its build disk against the slot it runs in, and reserve its memory
+    // from the host-wide budget, fairly per tenant (`admission`). The memory is returned as
+    // soon as the VM exits, on every path.
     let admission::Admitted {
         vm,
         mem: mem_reservation,
-        disk,
-        need,
         capture_room,
     } = admission::admit(
         deps,
         project_id,
         &spec.name,
-        job.group(),
+        scratch.slot_bytes(),
         &admission::Drives {
             scratch_bytes: scratch_size_bytes,
             output_bytes: output_size_bytes,
@@ -377,7 +384,6 @@ async fn build_target(
         },
     )
     .await?;
-    scratch.hold(disk);
     let size = vm.size;
 
     // RO source drive built from the CONTEXT subdir in userspace — no mount (P0-3), at the
@@ -613,16 +619,11 @@ async fn build_target(
         bail!("build script exited with status {status:?}\n{}", log_str());
     }
 
-    // Read the artifact back, every host write charged to the VM's collection allowance (split
-    // off its reservation) BEFORE it is made. What collection wrote — the artifact, or the part
-    // of one a failed collection left — stays charged to the job until its trees are gone.
+    // Read the artifact back, every host write charged to `writes` BEFORE it is made. What
+    // collection wrote — the artifact, or the part of one a failed collection left — stays
+    // charged to the job until its trees are gone.
     let collected = {
-        let mut w = TargetWrites::funded(
-            job.clone(),
-            scratch
-                .split_off(need.collect_allowance)
-                .context("the build VM's disk reservation is not held")?,
-        );
+        let mut w = writes;
         let (img, tag, config, spec) = (output_img.clone(), tag.clone(), config.clone(), spec.clone());
         let (lang, agent_bin) = (toolchain_lang.clone(), deps.agent_bin.clone());
         tokio::task::spawn_blocking(move || {
@@ -666,5 +667,3 @@ async fn build_target(
     })
 }
 
-/// Headroom (MiB) over its content the RO source image gets.
-const SOURCE_IMAGE_HEADROOM_MIB: u64 = 16;

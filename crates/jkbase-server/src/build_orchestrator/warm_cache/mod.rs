@@ -128,7 +128,7 @@ pub(super) async fn provision(
             return (Some(guard), None);
         }
     };
-    let attached = attach(&image, &generation, lineage::unix_now(), |path| {
+    let attached = attach(&image, &generation, deps.cache_size_bytes, lineage::unix_now(), |path| {
         jkbase_orch::build_image::build_empty_ext4(path, deps.cache_size_bytes, deps.uid, deps.gid)
     });
     match attached {
@@ -142,18 +142,27 @@ pub(super) async fn provision(
 }
 
 /// Validate `image` for `generation` and attach it, or delete it and create a fresh empty one
-/// (a new lineage) with `create`. Caller holds the per-cache lock.
+/// (a new lineage) with `create`. An image longer than `max_len` (the configured cache size,
+/// all a build's admission set aside for it: `job_need`) is dropped too, so an attached cache
+/// never needs more disk than its build VM's slot holds. Caller holds the per-cache lock.
 fn attach(
     image: &Path,
     generation: &str,
+    max_len: u64,
     now: u64,
     create: impl FnOnce(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<AttachedCache> {
     // Leftovers of a cancelled earlier run of this cache (captures, returned images).
     jkbase_orch::build_vm::sweep_cache_leftovers(image);
-    let present = std::fs::symlink_metadata(image).ok().map(|m| m.is_file());
-    if present == Some(true) {
+    let present = std::fs::symlink_metadata(image).ok();
+    if let Some(m) = present.filter(|m| m.is_file()) {
         match lineage::validate(image, Some(generation), now) {
+            Ok(_) if m.len() > max_len => info!(
+                image = %image.display(),
+                len = m.len(),
+                max_len,
+                "build cache larger than the configured cache size dropped; building cold"
+            ),
             Ok(meta) => {
                 return Ok(AttachedCache {
                     image: image.to_path_buf(),
@@ -163,7 +172,7 @@ fn attach(
             Err(why) => info!(image = %image.display(), ?why, "build cache dropped; building cold"),
         }
     }
-    // Absent, not a regular file, or stale: start a new lineage from an empty image.
+    // Absent, not a regular file, too large, or stale: start a new lineage from an empty image.
     lineage::remove_image(image);
     if std::fs::symlink_metadata(image).is_ok() {
         anyhow::bail!("{} is not a regular file and can't be removed", image.display());

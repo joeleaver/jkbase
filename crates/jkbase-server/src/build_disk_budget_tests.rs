@@ -41,7 +41,7 @@ fn budget(probe: Arc<dyn DiskProbe>, wait: Duration) -> Arc<BuildDiskBudget> {
 async fn not_admitted(b: &BuildDiskBudget, tenant: &str, bytes: u64) -> bool {
     tokio::time::timeout(
         Duration::from_millis(50),
-        b.reserve(tenant, DiskHolder::BuildVm(None), bytes),
+        b.reserve(tenant, Want::exact(bytes)),
     )
     .await
     .is_err()
@@ -60,17 +60,10 @@ fn capacity_is_free_minus_reserve_and_saturates() {
 
 #[test]
 fn never_fits_counts_what_running_builds_would_return() {
-    assert!(!never_fits(10, 10, 0, 0));
-    assert!(never_fits(11, 10, 0, 0));
-    assert!(!never_fits(30, 10, 20, 0), "fits once the holders return");
-    assert!(
-        !never_fits(u64::MAX, u64::MAX, 5, 0),
-        "saturates, never wraps"
-    );
-    // Its own job's 20 stay held: 70 - 20 is all it can ever get.
-    assert!(never_fits(60, 70, 0, 20));
-    assert!(!never_fits(50, 70, 0, 20));
-    assert!(never_fits(1, 0, 0, 5), "saturates at zero, never wraps");
+    assert!(!never_fits(10, 10, 0));
+    assert!(never_fits(11, 10, 0));
+    assert!(!never_fits(30, 10, 20), "fits once the holders return");
+    assert!(!never_fits(u64::MAX, u64::MAX, 5), "saturates, never wraps");
 }
 
 #[test]
@@ -112,13 +105,10 @@ fn host_reserve_is_the_floor_plus_every_data_disks_unallocated_remainder() {
 async fn an_unreadable_disk_refuses_builds_and_admits_no_waiter() {
     let probe = Movable::new(100 * GIB, 0);
     let b = budget(probe.clone(), Duration::from_secs(5));
-    let held = b
-        .reserve("t1", DiskHolder::BuildVm(None), 100 * GIB)
-        .await
-        .unwrap();
+    let held = b.reserve("t1", Want::exact(100 * GIB)).await.unwrap();
     let waiter = {
         let b = b.clone();
-        tokio::spawn(async move { b.reserve("t2", DiskHolder::BuildVm(None), 50 * GIB).await })
+        tokio::spawn(async move { b.reserve("t2", Want::exact(50 * GIB)).await })
     };
     while b.budget.queued() < 1 {
         tokio::task::yield_now().await;
@@ -126,7 +116,7 @@ async fn an_unreadable_disk_refuses_builds_and_admits_no_waiter() {
     probe.set(Err(std::io::ErrorKind::Other.into()));
     // A new build is refused at once, with a neutral message.
     let err = b
-        .reserve("t3", DiskHolder::BuildVm(None), GIB)
+        .reserve("t3", Want::exact(GIB))
         .await
         .unwrap_err()
         .to_string();
@@ -136,7 +126,7 @@ async fn an_unreadable_disk_refuses_builds_and_admits_no_waiter() {
     assert!(!waiter.is_finished());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!waiter.is_finished(), "fail closed: nobody admitted blind");
-    assert_eq!(b.budget.held_total(), 0);
+    assert_eq!(b.budget.held(), 0);
     waiter.abort();
 }
 
@@ -144,7 +134,7 @@ async fn an_unreadable_disk_refuses_builds_and_admits_no_waiter() {
 async fn a_vm_that_can_never_fit_is_refused_at_the_next_sample_without_host_detail() {
     let b = budget(Movable::new(40 * GIB, 16 * GIB), Duration::from_secs(5));
     let err = b
-        .reserve("t1", DiskHolder::BuildVm(None), 30 * GIB)
+        .reserve("t1", Want::exact(30 * GIB))
         .await
         .unwrap_err()
         .to_string();
@@ -161,17 +151,11 @@ async fn a_pinned_head_the_disk_filled_under_is_refused_and_the_rest_proceed() {
     // 100 GiB free, no reserve. `busy` holds 10; a 54 GiB head pins behind it (90 free).
     let probe = Movable::new(100 * GIB, 0);
     let b = budget(probe.clone(), Duration::from_secs(3600));
-    let busy = b
-        .reserve("busy", DiskHolder::BuildVm(None), 10 * GIB)
-        .await
-        .unwrap();
-    let filler = b
-        .reserve("filler", DiskHolder::BuildVm(None), 40 * GIB)
-        .await
-        .unwrap();
+    let busy = b.reserve("busy", Want::exact(10 * GIB)).await.unwrap();
+    let filler = b.reserve("filler", Want::exact(40 * GIB)).await.unwrap();
     let head = {
         let b = b.clone();
-        tokio::spawn(async move { b.reserve("head", DiskHolder::BuildVm(None), 54 * GIB).await })
+        tokio::spawn(async move { b.reserve("head", Want::exact(54 * GIB)).await })
     };
     while b.budget.queued() < 1 {
         tokio::task::yield_now().await;
@@ -197,13 +181,10 @@ async fn a_pinned_head_the_disk_filled_under_is_refused_and_the_rest_proceed() {
     );
     // Unpinned: a build that fits proceeds at once instead of waiting out max_wait.
     probe.set(Ok(sample(60 * GIB, 0)));
-    let other = tokio::time::timeout(
-        Duration::from_secs(1),
-        b.reserve("other", DiskHolder::BuildVm(None), GIB),
-    )
-    .await
-    .expect("nobody is pinned any more")
-    .unwrap();
+    let other = tokio::time::timeout(Duration::from_secs(1), b.reserve("other", Want::exact(GIB)))
+        .await
+        .expect("nobody is pinned any more")
+        .unwrap();
     assert_eq!(b.budget.queued(), 0);
     drop((other, filler));
 }
@@ -216,82 +197,61 @@ async fn reservations_admitted_together_cannot_overcommit_one_sample() {
         Duration::from_millis(100),
     );
     let (x, y) = tokio::join!(
-        b.reserve("t1", DiskHolder::BuildVm(None), 50 * GIB),
-        b.reserve("t2", DiskHolder::BuildVm(None), 50 * GIB)
+        b.reserve("t1", Want::exact(50 * GIB)),
+        b.reserve("t2", Want::exact(50 * GIB))
     );
     assert_eq!(
         [x.is_ok(), y.is_ok()].iter().filter(|ok| **ok).count(),
         1,
         "the second is measured against the first's reservation, not the bare sample"
     );
-    assert_eq!(b.budget.held_total(), 50 * GIB);
+    assert_eq!(b.budget.held(), 50 * GIB);
     drop((x, y));
-    assert_eq!(b.budget.held_total(), 0);
+    assert_eq!(b.budget.held(), 0);
 }
 
 #[tokio::test]
 async fn a_reservation_is_released_on_drop_cancel_and_panic() {
     let b = budget(Movable::new(10 * GIB, 0), Duration::from_secs(5));
-    drop(
-        b.reserve("t1", DiskHolder::BuildVm(None), 10 * GIB)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(b.budget.held_total(), 0, "drop");
+    drop(b.reserve("t1", Want::exact(10 * GIB)).await.unwrap());
+    assert_eq!(b.budget.held(), 0, "drop");
     // A target that panics while holding its reservation.
     let r = {
         let b = b.clone();
         tokio::spawn(async move {
-            let _r = b
-                .reserve("t1", DiskHolder::BuildVm(None), 10 * GIB)
-                .await
-                .unwrap();
+            let _r = b.reserve("t1", Want::exact(10 * GIB)).await.unwrap();
             panic!("target panicked mid-build");
         })
     };
     assert!(r.await.is_err());
-    assert_eq!(b.budget.held_total(), 0, "panic");
+    assert_eq!(b.budget.held(), 0, "panic");
     // A target cancelled while holding it (the deploy aborted).
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let t = {
         let b = b.clone();
         tokio::spawn(async move {
-            let _r = b
-                .reserve("t1", DiskHolder::BuildVm(None), 10 * GIB)
-                .await
-                .unwrap();
+            let _r = b.reserve("t1", Want::exact(10 * GIB)).await.unwrap();
             let _ = tx.send(());
             std::future::pending::<()>().await;
         })
     };
     rx.await.unwrap();
-    assert_eq!(b.budget.held_total(), 10 * GIB);
+    assert_eq!(b.budget.held(), 10 * GIB);
     t.abort();
     let _ = t.await;
-    assert_eq!(
-        (b.budget.held_total(), b.budget.holders()),
-        (0, 0),
-        "cancel"
-    );
+    assert_eq!((b.budget.held(), b.budget.holders()), (0, 0), "cancel");
 }
 
 #[tokio::test]
 async fn a_tenant_with_nothing_running_goes_before_anothers_backlog() {
     let b = budget(Movable::new(20 * GIB, 0), Duration::from_secs(5));
-    let first = b
-        .reserve("greedy", DiskHolder::BuildVm(None), 10 * GIB)
-        .await
-        .unwrap();
-    let _second = b
-        .reserve("greedy", DiskHolder::BuildVm(None), 10 * GIB)
-        .await
-        .unwrap();
+    let first = b.reserve("greedy", Want::exact(10 * GIB)).await.unwrap();
+    let _second = b.reserve("greedy", Want::exact(10 * GIB)).await.unwrap();
     let mut backlog = Vec::new();
     for _ in 0..3 {
         let b = b.clone();
         backlog.push(tokio::spawn(async move {
-            b.reserve("greedy", DiskHolder::BuildVm(None), 10 * GIB)
-                .await
+            b.reserve("greedy", Want::exact(10 * GIB)).await
         }));
     }
     while b.budget.queued() < 3 {
@@ -299,10 +259,7 @@ async fn a_tenant_with_nothing_running_goes_before_anothers_backlog() {
     }
     let victim = {
         let b = b.clone();
-        tokio::spawn(async move {
-            b.reserve("victim", DiskHolder::BuildVm(None), 10 * GIB)
-                .await
-        })
+        tokio::spawn(async move { b.reserve("victim", Want::exact(10 * GIB)).await })
     };
     while b.budget.queued() < 4 {
         tokio::task::yield_now().await;
@@ -323,18 +280,15 @@ async fn a_tenant_with_nothing_running_goes_before_anothers_backlog() {
 #[tokio::test]
 async fn waiting_is_bounded_and_says_whose_builds_were_in_the_way() {
     let b = budget(Movable::new(10 * GIB, 0), Duration::from_millis(50));
-    let held = b
-        .reserve("t1", DiskHolder::BuildVm(None), 10 * GIB)
-        .await
-        .unwrap();
+    let held = b.reserve("t1", Want::exact(10 * GIB)).await.unwrap();
     let err = b
-        .reserve("t2", DiskHolder::BuildVm(None), 5 * GIB)
+        .reserve("t2", Want::exact(5 * GIB))
         .await
         .unwrap_err()
         .to_string();
     assert!(err.contains("build disk stayed busy"), "{err}");
     let err = b
-        .reserve("t1", DiskHolder::BuildVm(None), 5 * GIB)
+        .reserve("t1", Want::exact(5 * GIB))
         .await
         .unwrap_err()
         .to_string();
@@ -373,7 +327,7 @@ async fn a_momentary_dip_does_not_refuse_a_new_build() {
     ));
     let r = {
         let b = b.clone();
-        tokio::spawn(async move { b.reserve("t1", DiskHolder::BuildVm(None), 10 * GIB).await })
+        tokio::spawn(async move { b.reserve("t1", Want::exact(10 * GIB)).await })
     };
     // The first sample can never fit it; the disk recovers before the re-sample.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -395,13 +349,10 @@ async fn a_momentary_dip_does_not_refuse_a_queued_build() {
         Duration::from_secs(5),
         Duration::from_millis(300),
     ));
-    let holder = b
-        .reserve("busy", DiskHolder::BuildVm(None), 50 * GIB)
-        .await
-        .unwrap();
+    let holder = b.reserve("busy", Want::exact(50 * GIB)).await.unwrap();
     let waiter = {
         let b = b.clone();
-        tokio::spawn(async move { b.reserve("big", DiskHolder::BuildVm(None), 60 * GIB).await })
+        tokio::spawn(async move { b.reserve("big", Want::exact(60 * GIB)).await })
     };
     while b.budget.queued() < 1 {
         tokio::task::yield_now().await;
@@ -421,90 +372,142 @@ async fn a_momentary_dip_does_not_refuse_a_queued_build() {
     assert_eq!(r.units(), 60 * GIB);
 }
 
-#[tokio::test]
-async fn job_files_are_named_as_such_when_refused() {
-    let b = budget(Movable::new(40 * GIB, 16 * GIB), Duration::from_secs(5));
-    let err = b
-        .reserve("t1", DiskHolder::JobFiles(Group::fresh()), 30 * GIB)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("30.0 GiB of build disk"), "{err}");
-    assert!(!err.contains("build VM"), "{err}");
+/// A job's minimum and one more VM per extra VM it could run at once.
+fn job(files: u64, vm: u64, vms: u64) -> Want {
+    Want {
+        min: files + vm,
+        step: vm,
+        extra: vms - 1,
+    }
 }
 
-/// The job's own files are released only when the job ends, so a VM that fits only if they
-/// came back is refused, not pinned as the head for `max_wait` with every tenant behind it.
+/// Another tenant's job never waits behind a job that holds disk: it is admitted at once if it
+/// fits beside it, refused promptly (one re-sample) if it can never fit, and otherwise waits
+/// holding nothing until the holder's release, which comes without the holder waiting on
+/// anything (it never asks the budget again).
 #[tokio::test]
-async fn a_vm_that_fits_only_if_its_own_jobs_files_return_is_refused() {
-    let b = budget(Movable::new(70 * GIB, 0), Duration::from_secs(3600));
-    let job = Group::fresh();
-    let _files = b
-        .reserve("t1", DiskHolder::JobFiles(job), 20 * GIB)
-        .await
-        .unwrap();
-    let err = tokio::time::timeout(
-        Duration::from_secs(2),
-        b.reserve("t1", DiskHolder::BuildVm(Some(job)), 60 * GIB),
+async fn another_tenants_job_is_admitted_or_refused_promptly_beside_a_holder() {
+    let b = budget(Movable::new(100 * GIB, 0), Duration::from_secs(3600));
+    let a = b.reserve("a", job(20 * GIB, 30 * GIB, 1)).await.unwrap();
+    // Fits beside A: admitted at once.
+    let fits = tokio::time::timeout(
+        Duration::from_secs(1),
+        b.reserve("b", job(10 * GIB, 20 * GIB, 1)),
     )
     .await
-    .expect("refused at once, not left waiting")
+    .expect("admitted at once")
+    .unwrap();
+    drop(fits);
+    // Can never fit, even with A's 50 back (100 free + 50 held < 160): refused at the next sample.
+    let err = tokio::time::timeout(
+        Duration::from_secs(1),
+        b.reserve("b", job(60 * GIB, 100 * GIB, 1)),
+    )
+    .await
+    .expect("refused promptly, not pinned for max_wait")
     .unwrap_err()
     .to_string();
-    assert!(err.contains("60.0 GiB of build disk"), "{err}");
-    assert!(!err.contains("70.0") && !err.contains("50.0"), "names no host figure: {err}");
-    // Nobody is held up behind it.
-    assert_eq!(b.queued(), 0);
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        b.reserve("t2", DiskHolder::BuildVm(None), 40 * GIB),
-    )
-    .await
-    .expect("another tenant is admitted")
-    .unwrap();
-}
-
-/// A job's growth never queues behind its own pinned VM (the VM's sibling targets may be waiting
-/// on that growth to release what the VM needs); and growth that leaves the pinned VM unable to
-/// ever fit gets it refused at dispatch.
-#[tokio::test]
-async fn a_jobs_growth_goes_ahead_of_its_own_pinned_vm() {
-    let b = budget(Movable::new(100 * GIB, 0), Duration::from_secs(3600));
-    let job = Group::fresh();
-    let other = b
-        .reserve("t2", DiskHolder::BuildVm(None), 30 * GIB)
-        .await
-        .unwrap();
-    let _files = b
-        .reserve("t1", DiskHolder::JobFiles(job), 10 * GIB)
-        .await
-        .unwrap();
-    // 85 > 60 of room, but fits once t2's VM returns (100 + 30 - 10): pinned, waiting.
-    let vm = {
+    assert!(err.contains("needs 160.0 GiB of build disk"), "{err}");
+    assert_eq!(b.queued(), 0, "nothing left pinned");
+    // Fits only once A releases: waits, holding nothing, and is admitted at A's release.
+    let waiter = {
         let b = b.clone();
-        tokio::spawn(async move {
-            b.reserve("t1", DiskHolder::BuildVm(Some(job)), 85 * GIB)
-                .await
-        })
+        tokio::spawn(async move { b.reserve("b", job(10 * GIB, 60 * GIB, 1)).await })
     };
     while b.queued() < 1 {
         tokio::task::yield_now().await;
     }
-    let grown = tokio::time::timeout(
-        Duration::from_secs(2),
-        b.reserve("t1", DiskHolder::JobFiles(job), 50 * GIB),
-    )
-    .await
-    .expect("growth is not queued behind the job's own VM")
-    .unwrap();
-    assert_eq!(grown.units(), 50 * GIB);
-    // Now 60 of the job's stay held: 100 + 30 - 60 < 85, so the VM can never fit.
-    let err = tokio::time::timeout(Duration::from_secs(2), vm)
+    assert_eq!(b.held(), 50 * GIB, "the waiter holds nothing");
+    drop(a);
+    let r = tokio::time::timeout(Duration::from_secs(1), waiter)
         .await
-        .expect("refused, not left pinned")
+        .expect("admitted at A's release")
         .unwrap()
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("85.0 GiB of build disk"), "{err}");
-    drop(other);
+        .unwrap();
+    assert_eq!(r.units(), 70 * GIB);
+}
+
+/// Two jobs of one tenant: the second waits for the first's release holding nothing, so the
+/// first (which never waits on the budget) always finishes and lets it in; the tenant's own
+/// holdings never make the second refuse as "never fits".
+#[tokio::test]
+async fn a_tenants_second_job_waits_for_its_first_holding_nothing() {
+    let b = budget(Movable::new(100 * GIB, 0), Duration::from_secs(3600));
+    let first = b.reserve("t", job(30 * GIB, 40 * GIB, 1)).await.unwrap();
+    let second = {
+        let b = b.clone();
+        tokio::spawn(async move { b.reserve("t", job(30 * GIB, 40 * GIB, 1)).await })
+    };
+    while b.queued() < 1 {
+        tokio::task::yield_now().await;
+    }
+    // Several re-samples pass: it fits once `first` returns, so it is never refused.
+    tokio::time::sleep(EVERY * 5).await;
+    assert!(!second.is_finished());
+    assert_eq!(b.held(), 70 * GIB, "only the first job holds anything");
+    drop(first);
+    let r = tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .expect("admitted at the first job's release")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.units(), 70 * GIB);
+}
+
+/// Many queued deploys of one tenant can't starve another tenant's: when room frees, the tenant
+/// holding least goes first, whatever the backlog.
+#[tokio::test]
+async fn one_tenants_queued_deploys_cannot_starve_another_tenants() {
+    let b = budget(Movable::new(60 * GIB, 0), Duration::from_secs(3600));
+    let running = b
+        .reserve("flood", job(10 * GIB, 20 * GIB, 1))
+        .await
+        .unwrap();
+    let held = b
+        .reserve("flood", job(10 * GIB, 20 * GIB, 1))
+        .await
+        .unwrap();
+    let mut flood = Vec::new();
+    for _ in 0..10 {
+        let b = b.clone();
+        flood.push(tokio::spawn(async move {
+            b.reserve("flood", job(10 * GIB, 20 * GIB, 1)).await
+        }));
+    }
+    while b.queued() < 10 {
+        tokio::task::yield_now().await;
+    }
+    let other = {
+        let b = b.clone();
+        tokio::spawn(async move { b.reserve("other", job(10 * GIB, 20 * GIB, 1)).await })
+    };
+    while b.queued() < 11 {
+        tokio::task::yield_now().await;
+    }
+    drop(running);
+    let r = tokio::time::timeout(Duration::from_secs(1), other)
+        .await
+        .expect("the other tenant gets the first freed room")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.queued(), 10, "no flood deploy went first");
+    drop((r, held));
+    for h in flood {
+        h.abort();
+    }
+}
+
+/// A job that can't get all its VMs takes the most that fit now (at least one) rather than
+/// waiting or being refused; one that can't get even one waits.
+#[tokio::test]
+async fn a_job_is_scaled_down_to_the_vms_that_fit() {
+    let b = budget(Movable::new(100 * GIB, 0), Duration::from_secs(3600));
+    let busy = b.reserve("busy", Want::exact(25 * GIB)).await.unwrap();
+    // 75 free: files 10 + three 20 GiB VMs of the four it could run.
+    let r = b.reserve("t", job(10 * GIB, 20 * GIB, 4)).await.unwrap();
+    assert_eq!(r.units(), 70 * GIB);
+    // 5 free: not even one VM fits, so it waits rather than run with none.
+    assert!(not_admitted(&b, "u", 10 * GIB + 20 * GIB).await);
+    drop((busy, r));
+    assert_eq!(b.held(), 0);
 }

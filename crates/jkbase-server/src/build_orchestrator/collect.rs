@@ -2,8 +2,8 @@
 //! mounting (debugfs; threat-model P0-3) and verified, since the build output is
 //! tenant-controlled — plus the server manifest a fresh build and a reuse both write.
 //!
-//! Every host write out of the output drive is charged to the target's [`TargetWrites`] (its
-//! build VM's collection allowance, capped at the output drive's size) BEFORE it is written: a
+//! Every host write out of the output drive is charged to the target's [`TargetWrites`] (the job's
+//! ledger, capped at the output drive's size, which the job's admission set aside per target) BEFORE it is written: a
 //! dump by its inode's size, an untar entry by entry, the AOT precompile by its whole cap (run
 //! under `RLIMIT_FSIZE`, the unused part refunded). What collection writes stays charged to the
 //! job until its trees are gone, so a collection that fails half-way leaves nothing unreserved.

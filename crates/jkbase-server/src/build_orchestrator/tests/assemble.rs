@@ -10,14 +10,14 @@ fn sidecars_written_only_when_present() {
     let cfg: ProjectConfig =
         toml::from_str("[routes.\"a.example.com\"]\nservice = \"function\"\nname = \"api\"\n")
             .unwrap();
-    assemble_sidecars(&mut &*job, &cfg, dir).unwrap();
+    write_sidecars(&mut &*job, dir, &render_sidecars(&cfg).unwrap()).unwrap();
     assert!(dir.join("_routes.json").exists());
     assert!(!dir.join("_sites.json").exists());
     assert!(!dir.join("_schedules.json").exists());
 }
 
 #[test]
-fn assemble_sidecars_stamps_resolved_function_egress() {
+fn sidecars_stamp_resolved_function_egress() {
     let job = JobDisk::for_test(&scratch_dir("jkb-fnegress"));
     let dir = job.staged();
     // Project ceiling = allowlist; one fn narrows (intersect), one omits (=ceiling),
@@ -37,7 +37,7 @@ fn assemble_sidecars_stamps_resolved_function_egress() {
             "#,
     )
     .unwrap();
-    assemble_sidecars(&mut &*job, &cfg, dir).unwrap();
+    write_sidecars(&mut &*job, dir, &render_sidecars(&cfg).unwrap()).unwrap();
 
     let read = |n: &str| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(dir.join("_functions").join(n)).unwrap()).unwrap()

@@ -400,7 +400,7 @@ port = 8080
         fn emlink(_: &Path, _: &Path) -> std::io::Result<()> {
             Err(std::io::Error::from_raw_os_error(libc::EMLINK))
         }
-        let job = JobDisk::for_test_with(&tmp("unlinkable"), std::sync::Arc::new(BuildDiskBudget::unlimited()), 1 << 30, 0, Some(emlink));
+        let job = JobDisk::for_test_with(&tmp("unlinkable"), &BuildDiskBudget::unlimited(), 1 << 30, Some(emlink));
         let src = job.workspace().join("src");
         write(&src.join("big.bin"), "tenant-sized");
         let dest = job.workspace().join("input");

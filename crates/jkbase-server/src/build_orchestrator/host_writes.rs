@@ -1,30 +1,123 @@
-//! A target's throwaway host files and the build VM's disk reservation that covers them
-//! (`admission`): its build input, source and output images, console log and collection
-//! temporaries, all in the job's workspace. Finishing (or dropping) a [`TargetScratch`] deletes
-//! them FIRST and only then releases the reservation. If the delete doesn't complete (an error,
-//! a panic on the blocking pool), the reservation passes to the job, which holds it until its
-//! workspace — where every one of these files lives — is gone.
+//! A job's build-VM slots, and a target's throwaway host files.
 //!
-//! The VM's collection allowance is not held here: collection splits it off into the target's
-//! `workspace::TargetWrites`, and what it writes outlives the target in the job's ledger.
+//! **Slots.** A job's one disk admission (`job_need`) covers `n` build VMs at once, each up to
+//! `per_vm` bytes (its drives, source image, capture allowance and console log). [`VmPool`]
+//! holds that part of the reservation and hands it out as `n` uniform slots: a target takes one
+//! for its whole run (it also bounds how many targets of the job run at once), so its VM never
+//! asks the host-wide budget for anything and never queues behind another tenant: a slot wait
+//! is local to the job, behind the job's own targets, each of which finishes without waiting on
+//! the disk budget. The pool's bytes are released when the last slot is returned and the pool
+//! dropped (after the fan-out: no VM can use them any more).
+//!
+//! **Scratch.** A target's build input, source and output images, console log and collection
+//! temporaries, all in the job's workspace. Finishing (or dropping) a [`TargetScratch`] deletes
+//! them FIRST and only then returns its slot. If the delete doesn't complete (an error, a panic
+//! on the blocking pool), the slot's bytes pass to the job, which holds them until its workspace
+//! — where every one of these files lives — is gone, and the slot is retired: a later target
+//! can't be handed room whose files are still there. With every slot retired, the job's
+//! remaining targets fail rather than wait for one.
+//!
+//! What a target collects is charged to the job's own ledger (`workspace::TargetWrites`), not
+//! to its slot: it outlives the target.
 
 use super::workspace::JobDisk;
 use crate::build_disk_budget::DiskReservation;
+use anyhow::Result;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(super) struct TargetScratch {
+/// A job's build-VM slots (module docs).
+pub(super) struct VmPool {
     job: Arc<JobDisk>,
+    per_vm: u64,
+    slots: Arc<Semaphore>,
+    /// Slots not retired.
+    live: AtomicUsize,
+    /// `live * per_vm` bytes.
+    disk: Mutex<DiskReservation>,
+}
+
+impl VmPool {
+    /// `n` slots of `per_vm` bytes each, covered by `disk` (`n * per_vm` bytes).
+    pub(super) fn new(
+        job: Arc<JobDisk>,
+        disk: DiskReservation,
+        per_vm: u64,
+        n: usize,
+    ) -> Arc<Self> {
+        debug_assert_eq!(disk.units(), per_vm * n as u64);
+        Arc::new(Self {
+            job,
+            per_vm,
+            slots: Arc::new(Semaphore::new(n)),
+            live: AtomicUsize::new(n),
+            disk: Mutex::new(disk),
+        })
+    }
+
+    /// Wait for a free slot (behind the job's own targets only). Refused once every slot is
+    /// retired.
+    pub(super) async fn acquire(self: &Arc<Self>) -> Result<VmSlot> {
+        let permit = self.slots.clone().acquire_owned().await.map_err(|_| {
+            anyhow::anyhow!(
+                "no build slot is left for this target: an earlier target's build files could \
+                 not be deleted"
+            )
+        })?;
+        Ok(VmSlot {
+            pool: self.clone(),
+            permit: Some(permit),
+        })
+    }
+
+    /// Retire one slot whose files may still be there: its bytes pass to the job.
+    fn retire(&self, permit: OwnedSemaphorePermit) {
+        let part = self
+            .disk
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .split_off(self.per_vm);
+        self.job.absorb(part);
+        permit.forget();
+        if self.live.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.slots.close();
+        }
+    }
+}
+
+/// One target's hold on a slot of its job's [`VmPool`]; dropping it returns the slot.
+pub(super) struct VmSlot {
+    pool: Arc<VmPool>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl VmSlot {
+    /// Bytes this slot covers.
+    pub(super) fn bytes(&self) -> u64 {
+        self.pool.per_vm
+    }
+
+    /// Retire the slot instead of returning it (module docs).
+    fn retire(mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.pool.retire(permit);
+        }
+    }
+}
+
+/// A target's throwaway files, and the slot that covers them (module docs).
+pub(super) struct TargetScratch {
     paths: Vec<PathBuf>,
-    disk: Option<DiskReservation>,
+    slot: Option<VmSlot>,
 }
 
 impl TargetScratch {
-    pub(super) fn new(job: Arc<JobDisk>, paths: Vec<PathBuf>) -> Self {
+    pub(super) fn new(slot: VmSlot, paths: Vec<PathBuf>) -> Self {
         Self {
-            job,
             paths,
-            disk: None,
+            slot: Some(slot),
         }
     }
 
@@ -33,18 +126,13 @@ impl TargetScratch {
         self.paths.push(path);
     }
 
-    /// Hold the build VM's disk reservation until its files are gone.
-    pub(super) fn hold(&mut self, disk: DiskReservation) {
-        self.disk = Some(disk);
+    /// Bytes the target's slot covers: all its build VM may make the host write.
+    pub(super) fn slot_bytes(&self) -> u64 {
+        self.slot.as_ref().map_or(0, VmSlot::bytes)
     }
 
-    /// Split `bytes` (the collection allowance) off the held reservation.
-    pub(super) fn split_off(&mut self, bytes: u64) -> Option<DiskReservation> {
-        self.disk.as_mut().map(|d| d.split_off(bytes))
-    }
-
-    /// Delete the files on the blocking pool, then release the reservation — or hand it to the
-    /// job if anything may be left.
+    /// Delete the files on the blocking pool, then return the slot — or retire it if anything
+    /// may be left.
     pub(super) async fn finish(mut self) {
         let paths = std::mem::take(&mut self.paths);
         // A panicking delete counts as an incomplete one.
@@ -54,18 +142,17 @@ impl TargetScratch {
         self.settle(deleted);
     }
 
-    /// After the delete: release the reservation (on drop) if it completed, else pass it to the
-    /// job.
+    /// After the delete: return the slot (on drop) if it completed, else retire it.
     fn settle(&mut self, deleted: bool) {
-        if !deleted && let Some(disk) = self.disk.take() {
-            self.job.absorb(disk);
+        if !deleted && let Some(slot) = self.slot.take() {
+            slot.retire();
         }
     }
 }
 
 impl Drop for TargetScratch {
     /// Also the path of a cancelled or panicking target: delete inline (rare; correctness over
-    /// latency). `disk`, unless handed to the job, is released after this body by field drop.
+    /// latency). The slot, unless retired, is returned after this body by field drop.
     fn drop(&mut self) {
         let deleted = remove_all(&self.paths);
         self.settle(deleted);
@@ -103,50 +190,72 @@ mod tests {
         std::env::temp_dir().join(format!("jkb-scratch-{name}-{n}"))
     }
 
+    /// A pool of `n` slots of 10 blocks over `budget`, for a job holding 4 blocks.
+    fn pool(
+        dir: &std::path::Path,
+        budget: &BuildDiskBudget,
+        n: usize,
+    ) -> (Arc<JobDisk>, Arc<VmPool>) {
+        let job = JobDisk::for_test_with(dir, budget, 4 * BLOCK, None);
+        let disk = budget.reserve_now("t", n as u64 * 10 * BLOCK).unwrap();
+        let pool = VmPool::new(job.clone(), disk, 10 * BLOCK, n);
+        (job, pool)
+    }
+
+    /// The slot's bytes stay reserved until its files are deleted, and the pool's until its
+    /// last slot is back and the pool is dropped.
     #[tokio::test]
-    async fn files_are_deleted_before_the_reservation_is_released() {
+    async fn files_are_deleted_before_their_slot_is_returned_and_released() {
         let dir = root("ok");
-        let job = JobDisk::for_test(&dir);
+        let budget = BuildDiskBudget::unlimited();
+        let (job, pool) = pool(&dir, &budget, 1);
         let ws = job.workspace().to_path_buf();
         std::fs::create_dir_all(ws.join("input/sub")).unwrap();
         std::fs::write(ws.join("out.img"), b"x").unwrap();
-        let budget = BuildDiskBudget::unlimited();
-        let mut s = TargetScratch::new(
-            job.clone(),
+        let s = TargetScratch::new(
+            pool.acquire().await.unwrap(),
             vec![ws.join("input"), ws.join("out.img"), ws.join("absent")],
         );
-        s.hold(budget.reserve_now("t", 10 * BLOCK).unwrap());
-        let allowance = s.split_off(3 * BLOCK).unwrap();
-        let before = job.held();
+        assert_eq!(s.slot_bytes(), 10 * BLOCK);
         s.finish().await;
         assert!(!ws.join("input").exists() && !ws.join("out.img").exists());
+        let again = pool.acquire().await.expect("the slot came back");
         assert_eq!(
-            allowance.units(),
-            3 * BLOCK,
-            "the split part outlives the target"
+            budget.held(),
+            14 * BLOCK,
+            "the pool is held while anyone may use it"
         );
-        assert_eq!(budget.held(), 3 * BLOCK, "the rest was released");
-        assert_eq!(job.held(), before, "nothing passed to the job");
-        drop(allowance);
+        drop((again, pool));
+        assert_eq!(budget.held(), 4 * BLOCK, "released once no VM can use it");
         drop(job);
+        assert_eq!(budget.held(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A delete that doesn't complete (an error, or a panic on the blocking pool) leaves files
-    /// behind: the reservation must not be released, so the job takes it until its workspace is
-    /// gone.
+    /// behind: the slot's bytes pass to the job, held until its workspace is gone, and the slot
+    /// is never handed out again; with none left, a waiting target is refused, not stalled.
     #[tokio::test]
-    async fn a_delete_that_does_not_complete_hands_the_reservation_to_the_job() {
+    async fn a_delete_that_does_not_complete_retires_the_slot_into_the_job() {
         let dir = root("stuck");
-        let job = JobDisk::for_test(&dir);
         let budget = BuildDiskBudget::unlimited();
-        let mut s = TargetScratch::new(job.clone(), vec![]);
-        s.hold(budget.reserve_now("t", 10 * BLOCK).unwrap());
-        let before = job.held();
+        let (job, pool) = pool(&dir, &budget, 1);
+        let mut s = TargetScratch::new(pool.acquire().await.unwrap(), vec![]);
+        let waiter = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire().await.map(|_| ()) })
+        };
         s.settle(false);
         drop(s);
-        assert_eq!(budget.held(), 10 * BLOCK, "still held");
-        assert_eq!(job.held(), before + 10 * BLOCK, "by the job");
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("refused, not left waiting")
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{err}").contains("could not be deleted"), "{err}");
+        drop(pool);
+        assert_eq!(job.held(), 14 * BLOCK, "the job holds the slot's bytes");
+        assert_eq!(budget.held(), 14 * BLOCK);
         drop(job);
         assert_eq!(budget.held(), 0, "released once the job's trees are gone");
         let _ = std::fs::remove_dir_all(&dir);

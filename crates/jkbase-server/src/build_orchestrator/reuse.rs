@@ -71,11 +71,10 @@ pub(super) async fn compute_build_key(
 /// collection did — under the CURRENT jkbase.toml (a server's port/health/volumes/command, a
 /// site's placement). The entry's files were sha256-verified by `TargetCache::lookup`.
 ///
-/// Every write is charged to `w` (no funding of its own: it grows the job's reservation, capped
-/// at the output drive's size, as the build's collection was). Cached files are hard-linked and
-/// charged in full (the cache may prune them while the deployment's link lives); a file that
-/// can't be linked fails the reuse, and the target builds, rather than being copied. Runs on the
-/// blocking pool.
+/// Every write is charged to `w` (the job's ledger, capped at the output drive's size: the cap
+/// the build's collection would share). Cached files are hard-linked and charged in full (the
+/// cache may prune them while the deployment's link lives); a file that can't be linked fails
+/// the reuse, and the target builds, rather than being copied. Runs on the blocking pool.
 pub(super) fn reuse_artifact(
     entry: &crate::build_cache::CacheEntry,
     entry_dir: &Path,

@@ -12,15 +12,15 @@
 //! ledger, whose reservations are released only once both trees are gone (or the staged one is
 //! handed back to the deploy path, where the storage quota takes over what is kept).
 //!
-//! - **Growth by admission.** The job reserves nothing up front: a charge past what it holds
-//!   asks the host-wide [`BuildDiskBudget`] for more (at least [`GROW_STEP`]), through the same
-//!   fair per-tenant admission as build VMs, so it waits its turn and is refused like one. What
-//!   it may grow to is the project's storage quota (`storage_bytes_max`): a deployment over it
-//!   is refused at activation anyway, so an upload that unpacks past it can only be a bomb.
-//! - **Build VMs** keep their own reservations (`admission`), held by the target's
-//!   `TargetScratch` until its images are deleted. Collection is funded by the VM's collection
-//!   allowance, split off into the target's [`TargetWrites`]; what collection writes passes into
-//!   the job's ledger and stays held until the job's trees are gone — a failed collection's too.
+//! - **Fixed at intake.** The ledger holds the part of the job's one admission that covers its
+//!   own files (`job_need`: the unpacked upload, its link passes, sidecars and every target's
+//!   collection), granted before the first write. It never grows: a charge past it is
+//!   REFUSED, never queued, so a job's writes never wait on the budget (`build_disk_budget`'s
+//!   module docs: no hold-and-wait). The bound is worst-case, so only a write past what the
+//!   upload and the target sizes allow (a hostile one) is ever refused.
+//! - **Build VMs** draw their drives from the job's VM slots (`host_writes::VmPool`), not from
+//!   here. A slot whose files couldn't be deleted passes its bytes to this ledger ([`absorb`]),
+//!   held until the trees are gone.
 //! - **Costs.** A file costs its data in whole blocks ([`file_cost`]); a directory, symlink or
 //!   other entry one [`BLOCK`]; a hard link to a file the job already holds one directory entry
 //!   ([`dirent_cost`]); a hard link to a file the job does NOT hold (a build-cache entry, which
@@ -29,22 +29,16 @@
 //! - **Teardown.** Dropping the last handle deletes the workspace (and the staged tree, unless it
 //!   was handed back) and only then releases the reservations. If a delete fails, the bytes stay
 //!   and so do their reservations: they are leaked for the life of the process, never released.
-//!
-//! - **One group.** Everything the job holds is one [`Group`] in the budget: released only when
-//!   the job ends, so the job's own requests (its build VMs, its growth) never count on it
-//!   coming back, and its growth is served ahead of every waiting VM (`fair_admission`).
 //! - **Canonical roots.** The trees are known by their canonical paths (resolved once, at
 //!   open), so a write under a canonicalized path (`stage_db_file`, `resolve_in_source`) is
 //!   recognised as the job's however the data dir is spelled (a symlink, a relative path).
 //!
-//! Growth blocks on the async budget, so a charge runs on the blocking pool (every writer here
-//! is filesystem-bound and runs there anyway); a charge that fits what is held never waits.
+//! [`absorb`]: JobDisk::absorb
 
 pub(crate) mod ops;
 pub(crate) mod unpack;
 
-use crate::build_disk_budget::{BuildDiskBudget, DiskHolder, DiskReservation, gib};
-use crate::fair_admission::Group;
+use crate::build_disk_budget::{DiskReservation, gib};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,10 +46,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The allocation unit: a file costs whole blocks, an empty one (a directory, a symlink) one.
 pub(crate) const BLOCK: u64 = 4096;
-
-/// The least a job grows its reservation by, so a tree of many small files doesn't take one
-/// admission per file.
-pub(crate) const GROW_STEP: u64 = 64 << 20;
 
 /// What a file of `len` bytes may allocate on the host: whole blocks, at least one.
 pub(crate) fn file_cost(len: u64) -> u64 {
@@ -69,12 +59,12 @@ pub(crate) fn dirent_cost(name: &std::ffi::OsStr) -> u64 {
 }
 
 /// Something host writes are charged to before they are made: the job's own ledger
-/// (`&JobDisk`, which grows by admission) or one target's [`TargetWrites`].
+/// (`&JobDisk`) or one target's [`TargetWrites`].
 pub(crate) trait Charge {
     /// The job whose trees the writes land in.
     fn job(&self) -> &JobDisk;
     /// Charge `bytes` for `what` BEFORE writing them; refused (nothing charged) past the
-    /// charger's limit, or if the host can't make room. Runs on the blocking pool.
+    /// charger's limit. Never waits.
     fn charge(&mut self, bytes: u64, what: &str) -> Result<()>;
     /// Give back `bytes` charged for a write that turned out smaller, or never happened.
     fn refund(&mut self, bytes: u64);
@@ -91,27 +81,18 @@ pub(crate) struct JobDisk {
     workspace: PathBuf,
     /// Canonical (module docs).
     staged: PathBuf,
-    tenant: String,
-    /// The budget group of everything the job holds (module docs).
-    group: Group,
-    budget: Arc<BuildDiskBudget>,
-    /// The most the job may grow to by admission (bytes absorbed from build VMs don't count).
-    limit: u64,
     ledger: Mutex<Ledger>,
     /// Set when the staged tree is handed back: teardown then leaves it.
     keep_staged: AtomicBool,
     link: LinkFn,
 }
 
-#[derive(Default)]
 struct Ledger {
     reservations: Vec<DiskReservation>,
     /// Sum of `reservations`.
     held: u64,
     /// Bytes written (or about to be) under them. Never above `held`.
     charged: u64,
-    /// Bytes the job reserved by growing (granted or being asked for), against `limit`.
-    grown: u64,
 }
 
 impl std::fmt::Debug for JobDisk {
@@ -124,21 +105,17 @@ impl std::fmt::Debug for JobDisk {
 }
 
 impl JobDisk {
-    /// Open a job over `workspace` and `staged`: resolve them to canonical paths, clear what
-    /// a crashed run left there, then create both trees, charged. `tenant` is the fairness key
-    /// (`admission::tenant_key`), `limit` what the job may grow to.
+    /// Open a job over `workspace` and `staged`, its files covered by `files` (the part of its
+    /// admission for them): resolve the trees to canonical paths, clear what a crashed run left
+    /// there, then create both, charged.
     pub(crate) async fn open(
-        budget: Arc<BuildDiskBudget>,
-        tenant: String,
-        limit: u64,
+        files: DiskReservation,
         workspace: PathBuf,
         staged: PathBuf,
     ) -> Result<Arc<Self>> {
         tokio::task::spawn_blocking(move || {
             let job = Arc::new(Self::new(
-                budget,
-                tenant,
-                limit,
+                files,
                 canonical_root(&workspace)?,
                 canonical_root(&staged)?,
                 None,
@@ -151,9 +128,7 @@ impl JobDisk {
     }
 
     fn new(
-        budget: Arc<BuildDiskBudget>,
-        tenant: String,
-        limit: u64,
+        files: DiskReservation,
         workspace: PathBuf,
         staged: PathBuf,
         link: Option<LinkFn>,
@@ -161,11 +136,11 @@ impl JobDisk {
         Self {
             workspace,
             staged,
-            tenant,
-            group: Group::fresh(),
-            budget,
-            limit,
-            ledger: Mutex::new(Ledger::default()),
+            ledger: Mutex::new(Ledger {
+                held: files.units(),
+                charged: 0,
+                reservations: vec![files],
+            }),
             keep_staged: AtomicBool::new(false),
             link: link.unwrap_or(|a, b| std::fs::hard_link(a, b)),
         }
@@ -182,47 +157,35 @@ impl JobDisk {
         Ok(())
     }
 
-    /// A job over `root/ws` and `root/staged` for tests, holding `held` bytes up front (taken
-    /// without a runtime) and growing by admission on `budget` up to `limit`. `link` stands in
-    /// for `hard_link`.
+    /// A job over `root/ws` and `root/staged` for tests, holding `held` bytes of `budget`
+    /// (taken without a runtime). `link` stands in for `hard_link`.
     #[cfg(test)]
     pub(crate) fn for_test_with(
         root: &Path,
-        budget: Arc<BuildDiskBudget>,
+        budget: &crate::build_disk_budget::BuildDiskBudget,
         held: u64,
-        limit: u64,
         link: Option<LinkFn>,
     ) -> Arc<Self> {
+        let files = budget
+            .reserve_now("tenant:test", held)
+            .expect("a test job's hold fits");
         let job = Self::new(
-            budget,
-            "tenant:test".into(),
-            limit,
+            files,
             canonical_root(&root.join("ws")).unwrap(),
             canonical_root(&root.join("staged")).unwrap(),
             link,
         );
-        let mut r = job
-            .budget
-            .reserve_now(&job.tenant, held)
-            .expect("a test job's starting hold fits");
-        r.join(job.group);
-        {
-            let mut l = job.lock();
-            l.held = held;
-            l.reservations.push(r);
-        }
         job.create_roots().unwrap();
         Arc::new(job)
     }
 
-    /// A test job that never needs to grow.
+    /// A test job holding more than any test writes.
     #[cfg(test)]
     pub(crate) fn for_test(root: &Path) -> Arc<Self> {
         Self::for_test_with(
             root,
-            Arc::new(BuildDiskBudget::unlimited()),
+            &crate::build_disk_budget::BuildDiskBudget::unlimited(),
             1 << 40,
-            u64::MAX,
             None,
         )
     }
@@ -247,11 +210,6 @@ impl JobDisk {
     #[cfg(test)]
     pub(crate) fn held(&self) -> u64 {
         self.lock().held
-    }
-
-    /// The budget group of everything the job holds: its build VMs ask beside it.
-    pub(crate) fn group(&self) -> Group {
-        self.group
     }
 
     /// Refuse a write to `path` unless it lands strictly inside one of the job's trees. The
@@ -280,51 +238,31 @@ impl JobDisk {
         self.ledger.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Take `bytes` from what is held, or book (against `limit`) how much to grow by.
-    fn take_or_ask(&self, bytes: u64) -> Result<Option<u64>> {
+    /// Take `bytes` from what is held, or refuse (nothing taken) past it.
+    fn take(&self, bytes: u64, what: &str) -> Result<()> {
         let mut l = self.lock();
         let want = l
             .charged
             .checked_add(bytes)
-            .context("a build host write too large to account for")?;
-        if want <= l.held {
-            l.charged = want;
-            return Ok(None);
-        }
-        let short = want - l.held;
-        let room = self.limit.saturating_sub(l.grown);
-        if short > room {
-            bail!(
-                "this deploy's unpacked source and staged files would pass {} (the project's \
-                 storage quota)",
-                gib(self.limit)
-            );
-        }
-        let ask = short.max(GROW_STEP).min(room);
-        l.grown += ask;
-        Ok(Some(ask))
+            .filter(|&w| w <= l.held)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{what} would take this deploy's unpacked source and staged files past the \
+                     {} reserved for them when it started",
+                    gib(l.held)
+                )
+            })?;
+        l.charged = want;
+        Ok(())
     }
 
-    /// Book a growth the budget granted, or (`None`) undo one it refused.
-    fn grown(&self, ask: u64, granted: Option<DiskReservation>) {
-        let mut l = self.lock();
-        match granted {
-            Some(r) => {
-                l.held += ask;
-                l.reservations.push(r);
-            }
-            None => l.grown -= ask,
-        }
-    }
-
-    /// Take over `r`, every byte of it charged: what a target wrote under its own reservation
-    /// now outlives the target, so the job holds it until teardown.
-    pub(crate) fn absorb(&self, mut r: DiskReservation) {
+    /// Take over `r`, every byte of it charged: a build VM slot whose files couldn't be deleted
+    /// covers bytes that outlive the target, so the job holds it until teardown.
+    pub(crate) fn absorb(&self, r: DiskReservation) {
         let units = r.units();
         if units == 0 {
             return;
         }
-        r.join(self.group);
         let mut l = self.lock();
         l.held += units;
         l.charged += units;
@@ -351,30 +289,7 @@ impl Charge for &JobDisk {
     }
 
     fn charge(&mut self, bytes: u64, what: &str) -> Result<()> {
-        loop {
-            let Some(ask) = self
-                .take_or_ask(bytes)
-                .with_context(|| format!("charge {what}"))?
-            else {
-                return Ok(());
-            };
-            let granted = tokio::runtime::Handle::try_current()
-                .context("a build host write that needs more build disk ran outside the runtime")
-                .and_then(|rt| {
-                    rt.block_on(self.budget.reserve(
-                        &self.tenant,
-                        DiskHolder::JobFiles(self.group),
-                        ask,
-                    ))
-                });
-            match granted {
-                Ok(r) => self.grown(ask, Some(r)),
-                Err(e) => {
-                    self.grown(ask, None);
-                    return Err(e).with_context(|| format!("reserve build disk for {what}"));
-                }
-            }
-        }
+        self.take(bytes, what)
     }
 
     fn refund(&mut self, bytes: u64) {
@@ -390,7 +305,8 @@ impl Drop for JobDisk {
         if !self.keep_staged.load(Ordering::SeqCst) {
             stuck |= remove_tree(&self.staged);
         }
-        let ledger = std::mem::take(self.ledger.get_mut().unwrap_or_else(|p| p.into_inner()));
+        let ledger = self.ledger.get_mut().unwrap_or_else(|p| p.into_inner());
+        let reservations = std::mem::take(&mut ledger.reservations);
         if stuck {
             tracing::error!(
                 workspace = %self.workspace.display(),
@@ -399,7 +315,7 @@ impl Drop for JobDisk {
                 "a build's files could not all be deleted; keeping their build-disk reservation \
                  until restart"
             );
-            std::mem::forget(ledger.reservations);
+            std::mem::forget(reservations);
         }
     }
 }
@@ -429,43 +345,23 @@ fn remove_tree(root: &Path) -> bool {
     }
 }
 
-/// One target's host writes: bounded by `cap` (its output drive's size: all an artifact can
-/// be), drawn first from its funding — the collection allowance split off its build VM's
-/// reservation — and past that (a build-cache reuse has none) grown on the job's ledger. On
-/// drop, what it drew from its funding passes to the job (held until teardown) and the rest of
-/// the funding is released.
+/// One target's host writes — its collected artifact, or the one a build-cache reuse replays —
+/// bounded by `cap` (its output drive's size: all an artifact can be) and charged to the job's
+/// ledger, whose admission set aside one `cap` per target (`job_need`). A reuse that fails
+/// partway and the collection after it share the one cap.
 pub(crate) struct TargetWrites {
     job: Arc<JobDisk>,
     cap: u64,
     charged: u64,
-    funding: Option<DiskReservation>,
-    funding_used: u64,
-    /// The part of `charged` that went to the job's ledger directly.
-    on_job: u64,
 }
 
 impl TargetWrites {
-    /// Writes funded by `allowance` (the build VM's collection allowance), capped at its size.
-    pub(crate) fn funded(job: Arc<JobDisk>, allowance: DiskReservation) -> Self {
-        Self {
-            job,
-            cap: allowance.units(),
-            charged: 0,
-            funding: Some(allowance),
-            funding_used: 0,
-            on_job: 0,
-        }
-    }
-
-    /// Writes with no funding of their own (a build-cache reuse), capped at `cap`.
-    pub(crate) fn growing(job: Arc<JobDisk>, cap: u64) -> Self {
+    /// A target's writes, capped at `cap`.
+    pub(crate) fn new(job: Arc<JobDisk>, cap: u64) -> Self {
         Self {
             job,
             cap,
             charged: 0,
-            funding: None,
-            funding_used: 0,
-            on_job: 0,
         }
     }
 
@@ -494,35 +390,15 @@ impl Charge for TargetWrites {
                 gib(self.cap)
             );
         }
-        let funded_left = self
-            .funding
-            .as_ref()
-            .map_or(0, |f| f.units() - self.funding_used);
-        if bytes <= funded_left {
-            self.funding_used += bytes;
-        } else {
-            (&*self.job).charge(bytes, what)?;
-            self.on_job += bytes;
-        }
+        (&*self.job).charge(bytes, what)?;
         self.charged += bytes;
         Ok(())
     }
 
     fn refund(&mut self, bytes: u64) {
         let bytes = bytes.min(self.charged);
-        let from_job = bytes.min(self.on_job);
-        self.job.uncharge(from_job);
-        self.on_job -= from_job;
-        self.funding_used -= bytes - from_job;
+        self.job.uncharge(bytes);
         self.charged -= bytes;
-    }
-}
-
-impl Drop for TargetWrites {
-    fn drop(&mut self) {
-        if let Some(mut funding) = self.funding.take() {
-            self.job.absorb(funding.split_off(self.funding_used));
-        }
     }
 }
 

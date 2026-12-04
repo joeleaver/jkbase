@@ -1,11 +1,11 @@
-//! The job's ledger and its write ops: every write charged before it is made, growth by
-//! admission up to the job's limit, a gzip bomb stopped at the limit with nothing more written,
-//! a target's writes passing to the job, and teardown deleting before it releases.
+//! The job's ledger and its write ops: every write charged before it is made and refused past
+//! what the job's admission reserved, the survey that sizes that admission equal to what the
+//! unpack charges, a gzip bomb refused before it is written, a target's writes capped and
+//! charged to the job, and teardown deleting before it releases.
 
 use super::*;
-use crate::build_disk_budget::{DiskSample, FixedProbe};
+use crate::build_disk_budget::BuildDiskBudget;
 use std::io::Read as _;
-use std::time::Duration;
 
 fn root(name: &str) -> PathBuf {
     let n = std::time::SystemTime::now()
@@ -15,9 +15,9 @@ fn root(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("jkb-ws-{name}-{n}"))
 }
 
-/// A job over `root` holding only its two roots, growing by admission on `budget` up to `limit`.
-fn growing_job(root: &Path, budget: &Arc<BuildDiskBudget>, limit: u64) -> Arc<JobDisk> {
-    JobDisk::for_test_with(root, budget.clone(), 2 * BLOCK, limit, None)
+/// A job over `root` holding `held` bytes of `budget` (its two roots take two blocks of it).
+fn job_holding(root: &Path, budget: &BuildDiskBudget, held: u64) -> Arc<JobDisk> {
+    JobDisk::for_test_with(root, budget, held, None)
 }
 
 /// A `.tar.gz` of `files` (path, size in zero bytes): a few KiB however large they are.
@@ -49,16 +49,20 @@ fn allocated(dir: &Path) -> u64 {
     n
 }
 
-/// Blocker 1: a gzip bomb in an upload stops at the job's limit (the project's storage quota),
-/// refused before the entry that would pass it writes a byte — not unpacked whole first.
+/// Blocker 1: a gzip bomb in an upload is refused by the survey, in memory, as soon as its
+/// unpack would pass the project's storage quota; and an unpack into a job stops at what the
+/// job's admission reserved, refused before the entry that would pass it writes a byte.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_gzip_bomb_stops_at_the_jobs_limit_before_it_is_written() {
-    let dir = root("bomb");
-    let budget = Arc::new(BuildDiskBudget::unlimited());
-    let job = growing_job(&dir, &budget, 1 << 20);
+async fn a_gzip_bomb_is_refused_before_it_is_written() {
     // 256 MiB of zeros in a few KiB of gzip.
     let bomb = tar_gz_of(&[("small.txt", 10), ("big.bin", 256 << 20)]);
     assert!(bomb.len() < 1 << 20);
+    let err = unpack::survey(&bomb[..], 1 << 20, "the uploaded source").unwrap_err();
+    assert!(format!("{err:#}").contains("storage quota"), "{err:#}");
+
+    let dir = root("bomb");
+    let budget = BuildDiskBudget::unlimited();
+    let job = job_holding(&dir, &budget, 2 * BLOCK + (1 << 20));
     let j = job.clone();
     let err = tokio::task::spawn_blocking(move || {
         let src = j.workspace().join("src");
@@ -68,7 +72,7 @@ async fn a_gzip_bomb_stops_at_the_jobs_limit_before_it_is_written() {
     .await
     .unwrap()
     .unwrap_err();
-    assert!(format!("{err:#}").contains("storage quota"), "{err:#}");
+    assert!(format!("{err:#}").contains("reserved"), "{err:#}");
     let src = job.workspace().join("src");
     assert!(src.join("small.txt").exists());
     assert!(
@@ -76,9 +80,10 @@ async fn a_gzip_bomb_stops_at_the_jobs_limit_before_it_is_written() {
         "refused before a byte of it was written"
     );
     assert!(allocated(job.workspace()) <= 1 << 20);
-    assert!(
-        budget.held() <= 2 * BLOCK + (1 << 20),
-        "grown no further than the limit"
+    assert_eq!(
+        budget.held(),
+        2 * BLOCK + (1 << 20),
+        "never more than the admission"
     );
     drop(job);
     assert_eq!(budget.held(), 0);
@@ -93,15 +98,15 @@ fn every_entry_and_every_implicit_parent_costs_a_block() {
     std::fs::create_dir(&dest).unwrap();
     let names: Vec<String> = (0..64).map(|i| format!("f{i}")).collect();
     let files: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 0)).collect();
-    let mut w = TargetWrites::growing(job.clone(), 32 * BLOCK);
+    let mut w = TargetWrites::new(job.clone(), 32 * BLOCK);
     assert!(unpack::unpack_tar_gz(&mut w, &tar_gz_of(&files)[..], &dest, "t").is_err());
-    let mut w = TargetWrites::growing(job.clone(), 64 * BLOCK);
+    let mut w = TargetWrites::new(job.clone(), 64 * BLOCK);
     let fresh = job.workspace().join("y");
     std::fs::create_dir(&fresh).unwrap();
     unpack::unpack_tar_gz(&mut w, &tar_gz_of(&files)[..], &fresh, "t").unwrap();
     assert_eq!(w.charged(), 64 * BLOCK);
     // No directory entries in the archive: `a` and `a/b` are made implicitly, and charged.
-    let mut w = TargetWrites::growing(job.clone(), 1 << 20);
+    let mut w = TargetWrites::new(job.clone(), 1 << 20);
     let nested = job.workspace().join("z");
     std::fs::create_dir(&nested).unwrap();
     unpack::unpack_tar_gz(&mut w, &tar_gz_of(&[("a/b/c.txt", 5000)])[..], &nested, "t").unwrap();
@@ -114,68 +119,29 @@ fn every_entry_and_every_implicit_parent_costs_a_block() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn growth_is_admitted_in_steps_and_stops_at_the_limit() {
-    let dir = root("grow");
-    let budget = Arc::new(BuildDiskBudget::unlimited());
-    let job = growing_job(&dir, &budget, 2 * GROW_STEP);
-    let j = job.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut c = &*j;
-        c.charge(BLOCK, "a")?;
-        assert_eq!(j.held(), 2 * BLOCK + GROW_STEP, "one step, not one block");
-        c.charge(GROW_STEP, "b")?;
-        assert_eq!(
-            j.held(),
-            2 * BLOCK + 2 * GROW_STEP,
-            "the last step is what's left"
-        );
-        let err = c.charge(GROW_STEP, "c").unwrap_err();
-        assert!(format!("{err:#}").contains("storage quota"), "{err:#}");
-        assert_eq!(
-            j.charged(),
-            3 * BLOCK + GROW_STEP,
-            "a refused charge takes nothing"
-        );
-        anyhow::Ok(())
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(budget.held(), 2 * BLOCK + 2 * GROW_STEP);
+#[test]
+fn a_charge_past_the_jobs_reservation_is_refused_and_takes_nothing() {
+    let dir = root("held");
+    let budget = BuildDiskBudget::unlimited();
+    let job = job_holding(&dir, &budget, 4 * BLOCK);
+    let mut c = &*job;
+    c.charge(BLOCK, "a").unwrap();
+    let err = c.charge(2 * BLOCK, "b").unwrap_err();
+    assert!(format!("{err:#}").contains("reserved"), "{err:#}");
+    assert_eq!(
+        (job.charged(), job.held()),
+        (3 * BLOCK, 4 * BLOCK),
+        "a refused charge takes nothing"
+    );
+    c.refund(BLOCK);
+    c.charge(2 * BLOCK, "b").unwrap();
+    assert_eq!(
+        budget.held(),
+        4 * BLOCK,
+        "the job never asks the budget for more"
+    );
     drop(job);
     assert_eq!(budget.held(), 0, "released once the trees are gone");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_growth_the_host_cannot_make_room_for_is_refused_and_charges_nothing() {
-    let dir = root("full");
-    // 1 MiB of room: a 64 MiB step never fits.
-    let budget = Arc::new(BuildDiskBudget::with_resample(
-        Arc::new(FixedProbe(Ok(DiskSample {
-            free_bytes: 1 << 20,
-            reserve_bytes: 0,
-        }))),
-        Duration::from_secs(5),
-        Duration::from_millis(10),
-    ));
-    let job = growing_job(&dir, &budget, u64::MAX);
-    let j = job.clone();
-    let err = tokio::task::spawn_blocking(move || {
-        let r = (&*j).charge(BLOCK, "a file");
-        assert_eq!((j.held(), j.charged()), (2 * BLOCK, 2 * BLOCK));
-        r
-    })
-    .await
-    .unwrap()
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("unpacked source and staged files"),
-        "{err:#}"
-    );
-    assert_eq!(budget.held(), 2 * BLOCK);
-    drop(job);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -242,7 +208,7 @@ fn a_foreign_link_is_charged_the_whole_file() {
     std::fs::create_dir_all(dir.join("cache")).unwrap();
     let cached = dir.join("cache/app.erofs");
     std::fs::write(&cached, vec![7u8; 10_000]).unwrap();
-    let mut w = TargetWrites::growing(job.clone(), 1 << 20);
+    let mut w = TargetWrites::new(job.clone(), 1 << 20);
     let to = job.staged().join("_layers/app.erofs");
     ops::link_foreign(&mut w, &cached, &to).unwrap();
     assert_eq!(
@@ -252,43 +218,41 @@ fn a_foreign_link_is_charged_the_whole_file() {
     );
     let ino = |p: &Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
     assert_eq!(ino(&to), ino(&cached), "linked, not copied");
-    let mut small = TargetWrites::growing(job.clone(), BLOCK);
+    let mut small = TargetWrites::new(job.clone(), BLOCK);
     assert!(ops::link_foreign(&mut small, &cached, &job.staged().join("b")).is_err());
     assert!(!job.staged().join("b").exists());
     drop((w, small, job));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What a target writes from its build VM's collection allowance passes to the job, which
-/// holds it until teardown; the rest of the allowance is released with the target.
+/// A target's writes are capped at its output drive's size and charged to the job, which holds
+/// them until teardown.
 #[test]
-fn a_targets_writes_pass_to_the_job_and_the_rest_is_released() {
-    let dir = root("funded");
+fn a_targets_writes_are_capped_and_charged_to_the_job() {
+    let dir = root("target");
     let job = JobDisk::for_test(&dir);
-    let vm_budget = BuildDiskBudget::unlimited();
-    let mut w = TargetWrites::funded(job.clone(), vm_budget.reserve_now("t", 10 * BLOCK).unwrap());
-    let before = job.held();
+    let before = job.charged();
+    let mut w = TargetWrites::new(job.clone(), 10 * BLOCK);
     w.charge(3 * BLOCK, "x").unwrap();
     w.refund(BLOCK);
     let err = w.charge(9 * BLOCK, "the app layer").unwrap_err();
     assert!(format!("{err:#}").contains("output drive"), "{err:#}");
+    assert_eq!(w.left(), 8 * BLOCK);
     drop(w);
     assert_eq!(
-        vm_budget.held(),
-        2 * BLOCK,
-        "what was written stays reserved"
+        job.charged(),
+        before + 2 * BLOCK,
+        "what was written stays charged to the job"
     );
-    assert_eq!(job.held(), before + 2 * BLOCK, "held by the job");
     drop(job);
-    assert_eq!(vm_budget.held(), 0, "until the job's trees are gone");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn teardown_deletes_the_trees_before_it_releases() {
     let dir = root("teardown");
-    let budget = Arc::new(BuildDiskBudget::unlimited());
-    let job = JobDisk::for_test_with(&dir, budget.clone(), 1 << 20, 0, None);
+    let budget = BuildDiskBudget::unlimited();
+    let job = JobDisk::for_test_with(&dir, &budget, 1 << 20, None);
     std::fs::write(job.workspace().join("f"), b"x").unwrap();
     std::fs::write(job.staged().join("g"), b"y").unwrap();
     let (ws, staged) = (job.workspace().to_path_buf(), job.staged().to_path_buf());
@@ -297,7 +261,7 @@ async fn teardown_deletes_the_trees_before_it_releases() {
     assert_eq!(budget.held(), 0);
 
     // Handed back: the staged tree stays (the deploy path's storage quota takes it over).
-    let job = JobDisk::for_test_with(&dir, budget.clone(), 1 << 20, 0, None);
+    let job = JobDisk::for_test_with(&dir, &budget, 1 << 20, None);
     std::fs::write(job.staged().join("g"), b"y").unwrap();
     let (ws, staged) = (job.workspace().to_path_buf(), job.staged().to_path_buf());
     job.close(true).await;
@@ -330,7 +294,7 @@ fn an_absolute_entry_is_refused_before_it_writes() {
     let job = JobDisk::for_test(&dir);
     let dest = job.workspace().join("x");
     std::fs::create_dir(&dest).unwrap();
-    let mut w = TargetWrites::growing(job.clone(), 1 << 30);
+    let mut w = TargetWrites::new(job.clone(), 1 << 30);
     let tgz = raw_tar_gz(b"/x1/a/a/a/f", tar::EntryType::Regular, 1);
     let err = unpack::unpack_tar_gz(&mut w, &tgz[..], &dest, "the upload").unwrap_err();
     assert!(
@@ -362,7 +326,7 @@ fn deep_paths_are_charged_per_directory_and_capped() {
     let dest = job.workspace().join("x");
     std::fs::create_dir(&dest).unwrap();
     let deep = |n: usize| "a/".repeat(n - 1) + "f";
-    let mut w = TargetWrites::growing(job.clone(), 1 << 30);
+    let mut w = TargetWrites::new(job.clone(), 1 << 30);
     let ok = deep(unpack::MAX_DEPTH);
     unpack::unpack_tar_gz(&mut w, &tar_gz_of(&[(ok.as_str(), 1)])[..], &dest, "t").unwrap();
     assert_eq!(

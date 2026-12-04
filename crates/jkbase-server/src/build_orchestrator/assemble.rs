@@ -5,67 +5,62 @@ use super::manifest::resolve_in_source;
 use super::workspace::{Charge, ops};
 use anyhow::{Context, Result};
 use jkbase_common::config::{ProjectConfig, resolve_egress};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-pub(super) fn assemble_sidecars(
-    c: &mut impl Charge,
-    config: &ProjectConfig,
-    staged: &Path,
-) -> Result<()> {
-    if let Some(j) = config.routes_json() {
-        ops::write_file(c, &staged.join("_routes.json"), j.as_bytes())?;
-    }
-    if let Some(j) = config.sites_json() {
-        ops::write_file(c, &staged.join("_sites.json"), j.as_bytes())?;
-    }
-    if let Some(j) = config.domains_json() {
-        ops::write_file(c, &staged.join("_domains.json"), j.as_bytes())?;
-    }
-    if let Some(j) = config.schedules_json() {
-        ops::write_file(c, &staged.join("_schedules.json"), j.as_bytes())?;
-    }
+/// The host-authored `_`-prefixed config sidecars of `config`, rendered in memory: paths
+/// relative to the staged root, and their bytes. Rendered before the job's disk admission,
+/// which reserves exactly their size (`job_need`), then written by [`write_sidecars`].
+pub(super) fn render_sidecars(config: &ProjectConfig) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let mut out = Vec::new();
+    let mut put = |name: &str, json: Option<String>| {
+        if let Some(j) = json {
+            out.push((PathBuf::from(name), j.into_bytes()));
+        }
+    };
+    put("_routes.json", config.routes_json());
+    put("_sites.json", config.sites_json());
+    put("_domains.json", config.domains_json());
+    put("_schedules.json", config.schedules_json());
     // Managed DB marker (engine/schema/rules; NEVER the admin token — that rides the
     // reserved channel, injected host-side at build_metadata_image). Its presence drives
     // both compute_layer_plan (attach the rhypedb runtime) and the agent's DB supervisor.
-    if let Some(j) = config.database_json() {
-        ops::write_file(c, &staged.join("_database.json"), j.as_bytes())?;
-    }
+    put("_database.json", config.database_json());
     // Raw L4 ports marker (name/proto/guest_port; NEVER a host-asserted external_port or
     // agent_udp_port — those the host allocates at deploy and delivers over the reserved
     // `_l4.json` channel). Its presence drives the host's port allocation + firewall open.
-    if let Some(j) = config.l4_json() {
-        ops::write_file(c, &staged.join("_l4_ports.json"), j.as_bytes())?;
-    }
+    put("_l4_ports.json", config.l4_json());
 
     // Stamp each function's RESOLVED public-egress policy into its `_functions/{name}.json`
     // sidecar. Precedence (project ceiling × per-function) is collapsed HERE, host-side,
     // into one concrete `ResolvedEgress` so the agent receives exactly one immutable state
     // and never parses `jkbase.toml` nor re-derives precedence (P0-EGRESS-POLICY-HOST-
     // RESOLVED). Written before the `.wasm` is staged and before deploy-time secret
-    // injection, both of which merge into (never clobber) this sidecar.
-    if !config.functions.is_empty() {
-        let functions_dir = staged.join("_functions");
-        ops::create_dir_all(c, &functions_dir)?;
-        let project_ceiling = config
-            .hosting
-            .as_ref()
-            .and_then(|h| h.function_egress.as_ref());
-        for (name, f) in &config.functions {
-            let resolved = resolve_egress(project_ceiling, f.egress.as_ref());
-            let sidecar = functions_dir.join(format!("{name}.json"));
-            // Merge into any existing sidecar (preserve a future `runtime`/`env`); create
-            // it otherwise. Only the `egress` key is host-authored here.
-            let mut obj: serde_json::Value = match std::fs::read(&sidecar) {
-                Ok(bytes) => serde_json::from_slice(&bytes)
-                    .with_context(|| format!("parse function sidecar {}", sidecar.display()))?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-                Err(e) => return Err(e).with_context(|| format!("read {}", sidecar.display())),
-            };
-            if let Some(map) = obj.as_object_mut() {
-                map.insert("egress".to_string(), serde_json::to_value(&resolved)?);
-                ops::write_file(c, &sidecar, &serde_json::to_vec_pretty(&obj)?)?;
-            }
-        }
+    // injection, both of which merge into (never clobber) this sidecar. It is the first
+    // writer: the staged tree is fresh, and tenant content never lands in `_functions/`
+    // (`ops::link_tree` refuses `_`-prefixed entries in the staged root).
+    let project_ceiling = config
+        .hosting
+        .as_ref()
+        .and_then(|h| h.function_egress.as_ref());
+    for (name, f) in &config.functions {
+        let resolved = resolve_egress(project_ceiling, f.egress.as_ref());
+        let obj = serde_json::json!({ "egress": serde_json::to_value(&resolved)? });
+        out.push((
+            Path::new("_functions").join(format!("{name}.json")),
+            serde_json::to_vec_pretty(&obj).context("render a function sidecar")?,
+        ));
+    }
+    Ok(out)
+}
+
+/// Write the rendered sidecars into the staged root, each charged first.
+pub(super) fn write_sidecars(
+    c: &mut impl Charge,
+    staged: &Path,
+    sidecars: &[(PathBuf, Vec<u8>)],
+) -> Result<()> {
+    for (rel, bytes) in sidecars {
+        ops::write_file(c, &staged.join(rel), bytes)?;
     }
     Ok(())
 }

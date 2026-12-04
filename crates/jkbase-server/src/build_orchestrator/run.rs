@@ -1,17 +1,21 @@
-//! One project build, end to end: unpack and validate the upload, assemble the non-build
-//! artifacts, fan out one build VM per target, and hand back the staged deployment — or fail
-//! atomically, leaving nothing behind. Every host write lands in the job's `JobDisk`.
+//! One project build, end to end: survey the upload in memory and take the job's whole worst
+//! case in one disk admission (`job_need`), then unpack and assemble the non-build artifacts,
+//! fan out one build VM per target within the VM slots it was granted, and hand back the
+//! staged deployment — or fail atomically, leaving nothing behind. Every host write lands in
+//! the job's `JobDisk` or one of its VM slots.
 
 use super::BuildDeps;
 use super::admission::tenant_key;
-use super::assemble::{assemble_sidecars, assemble_sites};
-use super::workspace::unpack::unpack_tar_gz;
-use super::workspace::{JobDisk, ops};
+use super::assemble::{assemble_sites, render_sidecars, write_sidecars};
+use super::host_writes::VmPool;
+use super::job_need::{Planned, job_need};
 use super::manifest::{stage_db_file, validate_manifest};
 use super::now;
 use super::progress::{seed_targets, update_target};
 use super::targets::{TargetSpec, enumerate_targets, target_tag};
 use super::vm_build::{BuiltTarget, build_one_target_inner};
+use super::workspace::unpack::{Survey, survey, unpack_tar_gz};
+use super::workspace::{JobDisk, ops};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::ProjectConfig;
 use jkbase_common::source_globs::DeployIgnore;
@@ -19,14 +23,19 @@ use jkbase_control::api::DeployLockWitness;
 use jkbase_control::store::BuildPhase;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 use tracing::info;
 
+const UPLOAD: &str = "the uploaded source";
+
 /// The `build_callback` body: run one project build to a fully-assembled artifact
-/// directory (or fail atomically). Every host file the build writes lives in its [`JobDisk`]
-/// (workspace + staged deployment), charged to a build-disk reservation before it is written;
-/// the workspace is always reclaimed, the staged deployment too on failure, and only then are
-/// the reservations released.
+/// directory (or fail atomically). Before its first write the job takes its whole worst case
+/// of build disk in ONE admission, fairly per tenant (`job_need`, `build_disk_budget`), scaled
+/// down to the build VMs that fit; it never asks the disk budget again. Every host file the
+/// build writes is charged to that admission before it is written: its own files to its
+/// [`JobDisk`] (workspace + staged deployment), each target's throwaway files to a slot of its
+/// [`VmPool`]. A slot is released once its files are deleted, the pool's last bytes once the
+/// fan-out is over, and the job's once its workspace (and, on failure, staged deployment) is.
 ///
 /// `rebuild` bypasses per-target build reuse (every target builds in a VM; the fresh
 /// artifacts still refresh the cache) — see `build_cache`. `lock` witnesses the job's deploy
@@ -39,12 +48,38 @@ pub async fn run_project_build(
     deps: Arc<BuildDeps>,
     lock: DeployLockWitness,
 ) -> Result<PathBuf> {
+    let tenant = tenant_key(&deps, &project_id)?;
+    // The most the upload may unpack to: a deployment past the project's storage quota is
+    // refused at activation anyway.
+    let limit = crate::data_disk::disk_cap_bytes(&deps.store, &project_id);
+    let (source_tar_gz, plan) = tokio::task::spawn_blocking(move || {
+        plan(&source_tar_gz, limit).map(|plan| (source_tar_gz, plan))
+    })
+    .await
+    .context("build survey task")??;
+    let need = job_need(
+        &deps,
+        &Planned {
+            survey: &plan.survey,
+            config: &plan.config,
+            specs: &plan.specs,
+            sidecars: &plan.sidecars,
+        },
+    )?;
+
+    let mut files = deps.disk_budget.reserve(&tenant, need.want()).await?;
+    let vms = need.vms_in(files.units());
+    let vm_disk = files.split_off(vms * need.per_vm);
+    info!(
+        project_id,
+        build_id,
+        files = files.units(),
+        per_vm = need.per_vm,
+        vms,
+        "build disk admitted"
+    );
     let job = JobDisk::open(
-        deps.disk_budget.clone(),
-        tenant_key(&deps, &project_id)?,
-        // What the job may grow to: a deployment past the project's storage quota is refused at
-        // activation anyway.
-        crate::data_disk::disk_cap_bytes(&deps.store, &project_id),
+        files,
         deps.data_dir
             .join("builds")
             .join(&project_id)
@@ -54,33 +89,78 @@ pub async fn run_project_build(
             .join(format!(".staging-build-{build_id}")),
     )
     .await?;
-    let result = run_inner(&project_id, build_id, source_tar_gz, rebuild, &deps, &job, &lock).await;
+    let pool = VmPool::new(job.clone(), vm_disk, need.per_vm, vms as usize);
+    let result = run_inner(
+        &project_id,
+        build_id,
+        source_tar_gz,
+        plan,
+        rebuild,
+        &deps,
+        &job,
+        pool,
+        &lock,
+    )
+    .await;
     let staged = job.staged().to_path_buf();
     job.close(result.is_ok()).await;
     result.map(|()| staged)
 }
 
-/// Unpack, validate and assemble the upload into the job's trees, every write charged: the
-/// non-build half of a deploy. Blocking (filesystem-bound, and a charge may wait for room).
-fn intake(job: &JobDisk, source_tar_gz: &[u8], project_id: &str, build_id: u64) -> Result<ProjectConfig> {
+/// What a job knows before it writes anything: the upload's survey, its manifest (read from
+/// the upload in memory and validated), its build targets and the sidecars to stage.
+struct Plan {
+    survey: Survey,
+    config: ProjectConfig,
+    specs: Vec<TargetSpec>,
+    sidecars: Vec<(PathBuf, Vec<u8>)>,
+}
+
+/// Survey the upload and read its plan, writing nothing (blocking: it decompresses it).
+fn plan(source_tar_gz: &[u8], limit: u64) -> Result<Plan> {
+    let survey = survey(source_tar_gz, limit, UPLOAD).context("survey uploaded source tarball")?;
+    let manifest = survey
+        .manifest
+        .as_deref()
+        .context("the uploaded source has no jkbase.toml")?;
+    let config: ProjectConfig = std::str::from_utf8(manifest)
+        .context("jkbase.toml is not UTF-8")
+        .and_then(ProjectConfig::parse)
+        .context("load jkbase.toml from uploaded source")?;
+    validate_manifest(&config).context("reject unsafe names/paths in jkbase.toml")?;
+    let specs = enumerate_targets(&config);
+    let sidecars = render_sidecars(&config).context("render config sidecars")?;
+    Ok(Plan {
+        survey,
+        config,
+        specs,
+        sidecars,
+    })
+}
+
+/// Unpack and assemble the upload into the job's trees, every write charged: the non-build
+/// half of a deploy. Blocking (filesystem-bound).
+fn intake(
+    job: &JobDisk,
+    source_tar_gz: &[u8],
+    plan: &Plan,
+    project_id: &str,
+    build_id: u64,
+) -> Result<()> {
     let mut c = job;
-    // 1. Unpack the source tree, each entry charged before it is written: a gzip bomb stops at
-    //    the project's storage quota, never past what is reserved.
+    let config = &plan.config;
+    // 1. Unpack the source tree, each entry charged before it is written: exactly what the
+    //    survey counted, inside the job's admission.
     let src_dir = job.workspace().join("src");
     ops::create_dir_all(&mut c, &src_dir)?;
     // Where the build VMs' runtime files (their console logs) go.
     ops::create_dir_all(&mut c, &job.workspace().join("run"))?;
-    unpack_tar_gz(&mut c, source_tar_gz, &src_dir, "the uploaded source")
+    unpack_tar_gz(&mut c, source_tar_gz, &src_dir, UPLOAD)
         .context("unpack uploaded source tarball")?;
 
-    // 2. Parse the manifest from the uploaded source, then reject any
-    //    attacker-controlled name/path that could escape the build/deploy tree.
-    let config = ProjectConfig::load(&src_dir.join("jkbase.toml"))
-        .context("load jkbase.toml from uploaded source")?;
-    validate_manifest(&config).context("reject unsafe names/paths in jkbase.toml")?;
-    // 2b. Drop `[project] ignore` paths before anything else reads the tree. The CLI already
-    //     left them out, but a git-push archive (or an older CLI) didn't — so the host is what
-    //     guarantees an ignored path is never served, mounted in a build, or keyed.
+    // 2. Drop `[project] ignore` paths before anything else reads the tree. The CLI already
+    //    left them out, but a git-push archive (or an older CLI) didn't — so the host is what
+    //    guarantees an ignored path is never served, mounted in a build, or keyed.
     let ignore = config.project.as_ref().map_or(&[][..], |p| p.ignore.as_slice());
     let pruned = DeployIgnore::new(ignore)
         .and_then(|ig| ig.prune(&src_dir))
@@ -95,8 +175,8 @@ fn intake(job: &JobDisk, source_tar_gz: &[u8], project_id: &str, build_id: u64) 
     //    tenant cannot clobber it via site content (defense-in-depth for B-1; the site link
     //    already refuses `_`-prefixed top-level tenant entries into the root).
     let staged = job.staged();
-    assemble_sites(&mut c, &config, &src_dir, staged).context("assemble site content")?;
-    assemble_sidecars(&mut c, &config, staged).context("assemble config sidecars")?;
+    assemble_sites(&mut c, config, &src_dir, staged).context("assemble site content")?;
+    write_sidecars(&mut c, staged, &plan.sidecars).context("assemble config sidecars")?;
     ops::create_dir_all(&mut c, &staged.join("_functions"))?;
     ops::create_dir_all(&mut c, &staged.join("_servers"))?;
     // Managed DB: stage the schema (+ optional rules) from the source tree into a
@@ -112,29 +192,36 @@ fn intake(job: &JobDisk, source_tar_gz: &[u8], project_id: &str, build_id: u64) 
             stage_db_file(&mut c, &src_dir, rules, &dbdir.join("rules.rhype"))?;
         }
     }
-    Ok(config)
+    Ok(())
 }
 
+/// The job, inside its admission: intake, then the fan-out over `pool`'s slots. `pool` is
+/// dropped (its unused slots released) as soon as the last target is done.
+#[allow(clippy::too_many_arguments)] // one build's whole context
 async fn run_inner(
     project_id: &str,
     build_id: u64,
     source_tar_gz: Vec<u8>,
+    plan: Plan,
     rebuild: bool,
     deps: &Arc<BuildDeps>,
     job: &Arc<JobDisk>,
+    pool: Arc<VmPool>,
     lock: &DeployLockWitness,
 ) -> Result<()> {
-    let config = {
+    let plan = {
         let (job, project_id) = (job.clone(), project_id.to_string());
-        tokio::task::spawn_blocking(move || intake(&job, &source_tar_gz, &project_id, build_id))
-            .await
-            .context("build intake task")??
+        tokio::task::spawn_blocking(move || {
+            intake(&job, &source_tar_gz, &plan, &project_id, build_id).map(|()| plan)
+        })
+        .await
+        .context("build intake task")??
     };
+    let Plan { config, specs, .. } = plan;
     let config = Arc::new(config);
     let src_dir = job.workspace().join("src");
 
-    // 5. Enumerate per-target build work.
-    let specs = enumerate_targets(&config);
+    // 5. The per-target build work.
     if specs.is_empty() {
         info!(
             project_id,
@@ -154,9 +241,8 @@ async fn run_inner(
     seed_targets(&deps.store, project_id, build_id, &specs, vm_timeout);
     let live_tags: Vec<String> = specs.iter().map(target_tag).collect();
 
-    // 6. Fan out one build VM per target, bounded by a semaphore. Collect
-    //    every result; any failure fails the whole build (atomic).
-    let sem = Arc::new(Semaphore::new(deps.max_concurrent.max(1)));
+    // 6. Fan out one build VM per target, each in a slot of the job's pool (which bounds how
+    //    many run at once). Collect every result; any failure fails the whole build (atomic).
     let record_lock = Arc::new(Mutex::new(()));
     // Every target's build input hard-links the same unpacked source, so a file shared
     // by several targets is hashed once for the build keys.
@@ -165,7 +251,7 @@ async fn run_inner(
     for spec in specs {
         let deps = deps.clone();
         let config = config.clone();
-        let sem = sem.clone();
+        let pool = pool.clone();
         let record_lock = record_lock.clone();
         let digests = digests.clone();
         let job = job.clone();
@@ -173,7 +259,6 @@ async fn run_inner(
         let project_id = project_id.to_string();
         let lock = lock.clone();
         set.spawn(async move {
-            let _permit = sem.acquire_owned().await.expect("build semaphore closed");
             let r = build_one_target(
                 &spec,
                 &config,
@@ -186,6 +271,7 @@ async fn run_inner(
                 rebuild,
                 &digests,
                 &lock,
+                &pool,
             )
             .await;
             (spec.name.clone(), r)
@@ -200,6 +286,9 @@ async fn run_inner(
             Err(join_err) => failures.push(format!("build task panicked: {join_err}")),
         }
     }
+    // Every target is done and its slot's files deleted: the job's VM disk goes back now, not
+    // at teardown.
+    drop(pool);
     if !failures.is_empty() {
         bail!(
             "{} build target(s) failed: {}",
@@ -226,7 +315,10 @@ async fn build_one_target(
     rebuild: bool,
     digests: &Arc<crate::build_cache::DigestMemo>,
     lock: &DeployLockWitness,
+    pool: &Arc<VmPool>,
 ) -> Result<()> {
+    // Queued behind the job's own targets only (`host_writes`).
+    let slot = pool.acquire().await;
     update_target(
         deps,
         record_lock,
@@ -239,10 +331,16 @@ async fn build_one_target(
     )
     .await;
 
-    let outcome = build_one_target_inner(
-        spec, config, deps, src_dir, job, project_id, build_id, rebuild, digests, lock,
-    )
-    .await;
+    let outcome = match slot {
+        Ok(slot) => {
+            build_one_target_inner(
+                spec, config, deps, src_dir, job, project_id, build_id, rebuild, digests, lock,
+                slot,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
 
     match &outcome {
         Ok(BuiltTarget { log, provenance, .. }) => {

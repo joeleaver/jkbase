@@ -1,16 +1,20 @@
-//! Build-disk admission: what a build VM reserves, a build that can never fit refused before it
-//! boots (or takes memory), nothing guest-sized written before admission, and the capture
-//! bound handed to the VM.
+//! Build-disk admission: what a build VM needs, a job's one admission sized from its upload
+//! (and refused before it writes anything when it can never fit, or waiting holding nothing),
+//! a VM checked against its slot, and the capture bound handed to the VM.
 
 use super::*;
 use crate::build_disk_budget::{BuildDiskBudget, DiskSample, FixedProbe};
 use crate::build_orchestrator::admission::{DiskNeed, Drives, admit, disk_need};
-use crate::fair_admission::Group;
+use crate::build_orchestrator::job_need::{
+    JobNeed, Planned, SOURCE_IMAGE_HEADROOM_MIB, fixed, job_need,
+};
+use crate::build_orchestrator::workspace::{BLOCK, file_cost, unpack};
+use crate::fair_admission::Want;
 
 const GIB: u64 = 1 << 30;
 
 #[test]
-fn a_vm_reserves_every_drive_its_source_image_and_both_allowances() {
+fn a_vm_needs_every_drive_its_source_image_and_its_capture_allowance() {
     let cache = Path::new("/c/rust.img");
     let drives = |cache, seal_captured| Drives {
         scratch_bytes: 16 * GIB,
@@ -25,31 +29,31 @@ fn a_vm_reserves_every_drive_its_source_image_and_both_allowances() {
     let need = |total: u64, capture_allowance| DiskNeed {
         total: total + log,
         capture_allowance,
-        // Collection may copy up to a whole output drive out of the output image.
-        collect_allowance: 6 * GIB,
     };
     // Captured at the seal: the cache counts twice (live image + its copy). 16 scratch + 6
-    // output + 1 source + 4 cache + 4 capture + 6 collection.
+    // output + 1 source + 4 cache + 4 capture. (Collection is the job's: `job_need`.)
     assert_eq!(
         disk_need(&drives(Some(cache), true), 4 * GIB).unwrap(),
-        need(37 * GIB, 4 * GIB)
+        need(31 * GIB, 4 * GIB)
     );
     // Live-persisted cache: renamed, never copied.
     assert_eq!(
         disk_need(&drives(Some(cache), false), 4 * GIB).unwrap(),
-        need(33 * GIB, 0)
+        need(27 * GIB, 0)
     );
     // No cache attached: nothing to capture.
     assert_eq!(
         disk_need(&drives(None, true), 0).unwrap(),
-        need(29 * GIB, 0)
+        need(23 * GIB, 0)
     );
     // Overflow refuses rather than wrapping to a small reservation.
     assert!(disk_need(&drives(Some(cache), true), u64::MAX / 2).is_err());
 }
 
+/// A deploy whose files and one build VM can never fit is refused at once, before it writes
+/// anything (or takes memory), with a message that leaks no host detail.
 #[tokio::test]
-async fn a_build_that_can_never_fit_the_host_disk_is_refused_before_boot_and_memory() {
+async fn a_deploy_that_can_never_fit_is_refused_before_it_writes_anything() {
     let data = scratch_dir("jkb-disk-refused");
     let store = one_server_project(&data, "df");
     // A memory budget nothing fits: reaching it would fail with ITS error, so the disk message
@@ -58,7 +62,7 @@ async fn a_build_that_can_never_fit_the_host_disk_is_refused_before_boot_and_mem
     let mut deps = host_only_build_deps(&data, store, BuildNetwork::Offline, mem);
     deps.scratch_size_bytes = 4 * GIB;
     deps.output_size_bytes = GIB;
-    // 3 GiB of room (8 free, 5 reserved): a 6 GiB VM never fits.
+    // 3 GiB of room (8 free, 5 reserved): a deploy with a 5 GiB VM never fits.
     let disk = Arc::new(BuildDiskBudget::with_resample(
         Arc::new(FixedProbe(Ok(DiskSample {
             free_bytes: 8 * GIB,
@@ -81,10 +85,14 @@ async fn a_build_that_can_never_fit_the_host_disk_is_refused_before_boot_and_mem
         lock,
     )
     .await
-    .expect_err("a build VM bigger than the host disk must be refused");
+    .expect_err("a deploy bigger than the host disk must be refused");
     let err = format!("{err:#}");
-    // 4 scratch + 1 output + 1 collection + the ~17 MiB source image.
-    assert!(err.contains("needs 6.0 GiB of build disk"), "{err}");
+    // 4 scratch + 1 output + the 17 MiB source image, and 1 collected output.
+    assert!(
+        err.contains("this deploy needs 6.0 GiB of build disk"),
+        "{err}"
+    );
+    assert!(!data.join("builds/df").exists(), "nothing was written");
     assert!(
         !err.contains("build-memory"),
         "memory was reserved before disk: {err}"
@@ -120,8 +128,10 @@ fn one_server_project(data: &Path, project: &str) -> jkbase_control::store::Stor
     store
 }
 
+/// A deploy that must wait for build disk waits at intake, before its first write, holding
+/// nothing: cancelled there, it leaves the queue and the budget as they were.
 #[tokio::test]
-async fn a_target_waiting_for_build_disk_has_written_no_source_image() {
+async fn a_deploy_waiting_for_build_disk_has_written_nothing() {
     let data = scratch_dir("jkb-disk-wait");
     let store = one_server_project(&data, "w");
     let mut deps = host_only_build_deps(
@@ -132,7 +142,7 @@ async fn a_target_waiting_for_build_disk_has_written_no_source_image() {
     );
     deps.scratch_size_bytes = 4 * GIB;
     deps.output_size_bytes = GIB;
-    // 100 GiB of room, 95 of it held by another tenant: this target's ~6 GiB waits.
+    // 100 GiB of room, 95 of it held by another tenant: this deploy's ~6 GiB waits.
     let disk = Arc::new(BuildDiskBudget::new(
         Arc::new(FixedProbe(Ok(DiskSample {
             free_bytes: 100 * GIB,
@@ -141,11 +151,7 @@ async fn a_target_waiting_for_build_disk_has_written_no_source_image() {
         Duration::from_secs(3600),
     ));
     let other = disk
-        .reserve(
-            "tenant:other",
-            crate::build_disk_budget::DiskHolder::BuildVm(None),
-            95 * GIB,
-        )
+        .reserve("tenant:other", Want::exact(95 * GIB))
         .await
         .unwrap();
     deps.disk_budget = disk.clone();
@@ -160,35 +166,101 @@ async fn a_target_waiting_for_build_disk_has_written_no_source_image() {
         deps,
         lock,
     ));
-    let workspace = data.join("builds/w/1");
-    // Queued for its VM: the job's own small growths are admitted at once, so a waiter that
-    // stays queued (once its build input exists) is the target's VM.
-    let input_made = || {
-        std::fs::read_dir(&workspace)
-            .map(|d| {
-                d.flatten()
-                    .any(|e| e.file_name().to_string_lossy().ends_with(".input"))
-            })
-            .unwrap_or(false)
-    };
-    while !(disk.queued() >= 1 && input_made()) {
+    while disk.queued() == 0 {
         assert!(!build.is_finished(), "{:?}", build.await);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let images: Vec<_> = std::fs::read_dir(&workspace)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".img"))
-        .collect();
     assert!(
-        images.is_empty(),
-        "a queued target wrote {images:?} before it was admitted"
+        !data.join("builds/w").exists(),
+        "a queued deploy wrote nothing"
     );
-    // Cancelled while queued: it leaves the queue and holds nothing.
+    assert_eq!(disk.held(), 95 * GIB, "and holds nothing");
+    // Cancelled while queued: it leaves the queue.
     build.abort();
     let _ = build.await;
     assert_eq!((disk.queued(), disk.held()), (0, 95 * GIB));
     drop(other);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// The job's worst case from its upload: its files (the exact unpack, a link pass per target
+/// and committed site, sidecars, its own directories, an output drive per target) and one
+/// VM's slot (drives, source image, cache twice, console log); at most `max_concurrent` VMs,
+/// scaled down to what a grant covers.
+#[test]
+fn a_jobs_need_is_its_files_and_a_slot_per_vm_it_may_run() {
+    let data = scratch_dir("jkb-job-need");
+    let src = data.join("src");
+    for (rel, body) in [
+        (
+            "jkbase.toml",
+            "[project]\nname = \"n\"\n[servers.a]\nsource = \"a\"\nport = 1\n\
+                         [servers.b]\nsource = \"b\"\nport = 2\n[servers.c]\nsource = \"c\"\nport = 3\n",
+        ),
+        ("a/x.js", "a"),
+        ("b/x.js", "b"),
+        ("c/x.js", "c"),
+    ] {
+        std::fs::create_dir_all(src.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(src.join(rel), body).unwrap();
+    }
+    let store = jkbase_control::store::Store::open(&data.join("t.redb")).unwrap();
+    let mut deps = host_only_build_deps(
+        &data,
+        store,
+        BuildNetwork::Offline,
+        crate::build_mem_budget::BuildMemBudget::unlimited(),
+    );
+    (deps.scratch_size_bytes, deps.output_size_bytes) = (4 * GIB, GIB);
+    (
+        deps.cache_size_bytes,
+        deps.console_log_max_bytes,
+        deps.max_concurrent,
+    ) = (2 * GIB, 1 << 20, 2);
+    let survey = unpack::survey(&tar_gz(&src)[..], u64::MAX, "t").unwrap();
+    let config = ProjectConfig::load(&src.join("jkbase.toml")).unwrap();
+    let specs = enumerate_targets(&config);
+    let sidecars = crate::build_orchestrator::assemble::render_sidecars(&config).unwrap();
+    let need = job_need(
+        &deps,
+        &Planned {
+            survey: &survey,
+            config: &config,
+            specs: &specs,
+            sidecars: &sidecars,
+        },
+    )
+    .unwrap();
+
+    let sidecar_bytes: u64 = sidecars
+        .iter()
+        .map(|(_, b)| file_cost(b.len() as u64))
+        .sum();
+    let files = survey.unpack + 3 * (survey.link + 2 * BLOCK) + sidecar_bytes + fixed() + 3 * GIB;
+    let source = jkbase_orch::build_image::ro_ext4_size_for_kib(
+        survey.content.div_ceil(1024),
+        SOURCE_IMAGE_HEADROOM_MIB,
+    )
+    .unwrap();
+    let per_vm = 4 * GIB + GIB + source + 2 * (2 * GIB) + (1 << 20) + 2 * BLOCK;
+    assert_eq!(
+        need,
+        JobNeed {
+            files,
+            per_vm,
+            max_vms: 2
+        },
+        "three targets, two at once"
+    );
+    let want = need.want();
+    assert_eq!(
+        (want.min, want.step, want.extra),
+        (files + per_vm, per_vm, 1)
+    );
+    assert_eq!(need.vms_in(files + per_vm), 1, "scaled down to one VM");
+    assert_eq!(need.vms_in(files + 2 * per_vm), 2);
+    let none = JobNeed { max_vms: 0, ..need };
+    assert_eq!(none.want().min, files, "no targets: its files alone");
     let _ = std::fs::remove_dir_all(&data);
 }
 
@@ -224,7 +296,7 @@ async fn admission_hands_a_seal_captured_cache_its_capture_room() {
         seal_captured,
     };
 
-    let a = admit(&deps, "c", "api", Group::fresh(), &drives(true))
+    let a = admit(&deps, "c", "api", u64::MAX, &drives(true))
         .await
         .unwrap();
     let room = a
@@ -232,16 +304,26 @@ async fn admission_hands_a_seal_captured_cache_its_capture_room() {
         .as_ref()
         .expect("a seal-captured cache gets a capture room");
     assert_eq!(room.allowance_bytes, 3 * GIB, "the image's own length");
-    assert_eq!(room.allowance_bytes, a.need.capture_allowance);
+    assert_eq!(
+        room.allowance_bytes,
+        disk_need(&drives(true), 3 * GIB).unwrap().capture_allowance
+    );
     assert_eq!(
         (room.headroom)().unwrap(),
         30 * GIB,
         "read from the disk budget"
     );
-    assert_eq!(a.disk.units(), a.need.total);
     drop(a);
 
-    let live = admit(&deps, "c", "api", Group::fresh(), &drives(false))
+    // A VM past its job's slot fails at once; it never waits for more.
+    let need = disk_need(&drives(true), 3 * GIB).unwrap().total;
+    let err = admit(&deps, "c", "api", need - 1, &drives(true))
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("more than the"), "{err:#}");
+
+    let live = admit(&deps, "c", "api", u64::MAX, &drives(false))
         .await
         .unwrap();
     assert!(

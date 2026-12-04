@@ -113,7 +113,7 @@ mod tests {
             .expect("released memory is reusable");
         drop((c, d));
         assert_eq!(
-            (b.budget.held_total(), b.budget.holders()),
+            (b.budget.held(), b.budget.holders()),
             (0, 0),
             "all returned"
         );

@@ -12,9 +12,9 @@ fn movable(start: u64) -> (Arc<AtomicU64>, CapacityFn) {
     (cap, f)
 }
 
-/// Disk's rule: never fits even with every returnable holding returned.
-fn never_fits(units: u64, capacity: u64, returnable: u64, stuck: u64) -> bool {
-    crate::build_disk_budget::never_fits(units, capacity, returnable, stuck)
+/// Disk's rule: never fits even with every holding returned.
+fn never_fits(units: u64, capacity: u64, held: u64) -> bool {
+    crate::build_disk_budget::never_fits(units, capacity, held)
 }
 
 /// A sampled capacity, re-read every `every`.
@@ -44,13 +44,13 @@ async fn holdings_are_subtracted_from_each_fresh_sample() {
     let a = b.reserve("t1", 60).await.unwrap();
     assert!(not_admitted(&b, "t2", 60).await, "100 - 60 held leaves 40");
     let c = b.reserve("t2", 40).await.unwrap();
-    assert_eq!(b.held_total(), 100);
+    assert_eq!(b.held(), 100);
     // The capacity shrinks under the holders (something else filled the disk): nothing new
     // fits, and the arithmetic saturates rather than wrapping.
     cap.store(50, Ordering::SeqCst);
     assert!(not_admitted(&b, "t3", 1).await);
     drop((a, c));
-    assert_eq!((b.held_total(), b.holders(), b.queued()), (0, 0, 0));
+    assert_eq!((b.held(), b.holders(), b.queued()), (0, 0, 0));
     b.reserve("t3", 50)
         .await
         .expect("released units are reusable");
@@ -194,7 +194,7 @@ async fn a_pinned_head_the_capacity_shrank_under_is_refused_and_unpins() {
     assert!(matches!(refused, Err(Denied::NeverFits)), "{refused:?}");
     assert_eq!(b.queued(), 0);
     drop((held, small));
-    assert_eq!(b.held_total(), 0);
+    assert_eq!(b.held(), 0);
 }
 
 #[tokio::test]
@@ -226,16 +226,59 @@ async fn a_split_off_part_is_held_and_released_on_its_own() {
     let b = FairBudget::new(Duration::from_secs(5), Capacity::Fixed(100));
     let mut whole = b.reserve("t1", 60).await.unwrap();
     let part = whole.split_off(25);
-    assert_eq!((whole.units(), part.units(), b.held_total()), (35, 25, 60));
+    assert_eq!((whole.units(), part.units(), b.held()), (35, 25, 60));
     drop(whole);
-    assert_eq!(b.held_total(), 25, "the split-off part is still held");
+    assert_eq!(b.held(), 25, "the split-off part is still held");
     assert!(not_admitted(&b, "t2", 80).await);
     drop(part);
-    assert_eq!((b.held_total(), b.holders()), (0, 0));
+    assert_eq!((b.held(), b.holders()), (0, 0));
     let mut r = b.reserve("t2", 10).await.unwrap();
     assert_eq!(
         r.split_off(u64::MAX).units(),
         10,
         "a split takes at most what is held"
     );
+}
+
+/// A scalable request takes the most steps that fit when its turn comes, at least `min`, and
+/// waits (holding nothing) while even `min` doesn't fit.
+#[tokio::test]
+async fn a_scalable_request_takes_the_steps_that_fit_now() {
+    let b = Arc::new(FairBudget::new(
+        Duration::from_secs(5),
+        Capacity::Fixed(100),
+    ));
+    let want = Want {
+        min: 30,
+        step: 20,
+        extra: 3,
+    };
+    assert_eq!(want.grant(29), None);
+    assert_eq!(want.grant(49), Some(30));
+    assert_eq!(want.grant(70), Some(70));
+    assert_eq!(want.grant(u64::MAX), Some(90), "never past `extra` steps");
+    let held = b.reserve("busy", 45).await.unwrap();
+    let r = b.reserve_scaled("t1", want).await.unwrap();
+    assert_eq!(r.units(), 50, "55 free: `min` and one step");
+    let waiting = {
+        let b = b.clone();
+        tokio::spawn(async move { b.reserve_scaled("t2", want).await })
+    };
+    while b.queued() < 1 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(b.held(), 95, "the waiter holds nothing");
+    drop(held);
+    let r2 = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r2.units(),
+        50,
+        "50 free once `busy` left: `min` and one step"
+    );
+    drop((r, r2));
+    assert_eq!(b.held(), 0);
 }

@@ -57,9 +57,9 @@ fn a_failed_collections_bytes_stay_reserved_until_the_job_is_gone() {
 
     let (config, spec) =
         only_target("[project]\nname = \"x\"\n[servers.api]\nsource = \"api\"\nport = 3000\n");
-    let job = JobDisk::for_test(&dir.join("job"));
     let vm = BuildDiskBudget::unlimited();
-    let mut w = TargetWrites::funded(job.clone(), vm.reserve_now("t", 16 * MIB).unwrap());
+    let job = JobDisk::for_test_with(&dir.join("job"), &vm, 32 * MIB, None);
+    let mut w = TargetWrites::new(job.clone(), 16 * MIB);
     let Err(err) = collect_artifact(&img, "tag", &config, &spec, None, None, &mut w) else {
         panic!("a layer that fails its digest check must fail collection");
     };
@@ -68,10 +68,11 @@ fn a_failed_collections_bytes_stay_reserved_until_the_job_is_gone() {
     let dumped = job.staged().join("_layers").join(&blob);
     assert!(dumped.exists(), "the dumped layer is still on disk");
     assert!(
-        vm.held() >= 3 * MIB,
-        "so its reservation is still held ({} bytes)",
-        vm.held()
+        job.charged() >= 3 * MIB,
+        "so it is still charged to the job ({} bytes)",
+        job.charged()
     );
+    assert_eq!(vm.held(), 32 * MIB, "whose reservation is held");
     drop(job);
     assert!(!dumped.exists());
     assert_eq!(vm.held(), 0, "released once the staged tree is gone");
@@ -99,7 +100,7 @@ fn a_reused_sites_tarball_cannot_expand_past_the_targets_cap() {
         only_target("[project]\nname = \"x\"\n[sites.web]\nbuild = \"trunk\"\nsource = \"web\"\n");
     assert_eq!(spec.kind, TargetKind::Static);
     let job = JobDisk::for_test(&dir.join("job"));
-    let mut w = TargetWrites::growing(job.clone(), MIB);
+    let mut w = TargetWrites::new(job.clone(), MIB);
     let err = reuse_artifact(&entry, &entry_dir, "tag", &config, &spec, &mut w).unwrap_err();
     assert!(format!("{err:#}").contains("output drive"), "{err:#}");
     assert!(w.charged() <= MIB);
@@ -150,10 +151,10 @@ async fn an_upload_that_unpacks_past_the_storage_quota_is_refused() {
         .await
         .expect_err("the bomb must be refused");
     assert!(format!("{err:#}").contains("storage quota"), "{err:#}");
-    assert_eq!(deps.disk_budget.held(), 0, "every reservation returned");
+    assert_eq!(deps.disk_budget.held(), 0, "nothing was reserved");
     assert!(
         !data.join("builds/bomb/1").exists(),
-        "the workspace is gone"
+        "refused by the survey, before the workspace was made"
     );
     assert!(!data.join("hosting/bomb/.staging-build-1").exists());
     let _ = std::fs::remove_dir_all(&data);
