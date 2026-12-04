@@ -134,7 +134,7 @@ async fn intake_drops_ignored_paths_from_unfiltered_source() {
     // A test job: held for the call, as the control API's deploy lock would be.
     let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
 
-    let staged = run_project_build("ig".into(), 1, tarbuf, false, deps, lock)
+    let staged = run_project_build("ig".into(), 1, tarbuf, BuildOptions::default(), deps, lock)
         .await
         .unwrap();
     let site = staged.join("_site_docs");

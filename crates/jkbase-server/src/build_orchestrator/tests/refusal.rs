@@ -45,7 +45,7 @@ async fn refused_build_network_fails_a_vm_target_before_cache_and_memory() {
 
     // A test job: held for the call, as the control API's deploy lock would be.
     let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
-    let err = run_project_build("rf".into(), 1, tar_gz(&src), false, Arc::clone(&deps), lock)
+    let err = run_project_build("rf".into(), 1, tar_gz(&src), BuildOptions::default(), Arc::clone(&deps), lock)
         .await
         .expect_err("a build VM on a refused build network must fail");
     let err = format!("{err:#}");

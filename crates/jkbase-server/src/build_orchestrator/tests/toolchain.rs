@@ -3,11 +3,12 @@
 use super::*;
 
 #[test]
-fn seal_capture_follows_the_cargo_toolchain_image_not_the_language() {
-    for stem in ["rust", "trunk", "jkbuild-function"] {
+fn seal_capture_follows_the_toolchain_image_not_the_language() {
+    // The cargo images, and the Dockerfile layer cache (§6.1).
+    for stem in ["rust", "trunk", "jkbuild-function", "dockerfile"] {
         assert!(is_seal_captured_toolchain(Path::new(&format!("/tc/{stem}.ext4"))));
     }
-    for stem in ["go", "node", "bun", "python", "dockerfile", "default"] {
+    for stem in ["go", "node", "bun", "python", "default"] {
         assert!(!is_seal_captured_toolchain(Path::new(&format!("/tc/{stem}.ext4"))));
     }
     // A function boots jkbuild-function whatever `language` it declares, so an odd

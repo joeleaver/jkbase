@@ -171,7 +171,7 @@ pub fn build_callback(deps: Arc<BuildDeps>) -> jkbase_control::api::BuildCallbac
                 ctx.project_id,
                 ctx.build_id,
                 ctx.source_tar_gz,
-                ctx.rebuild,
+                ctx.options,
                 deps,
                 ctx.lock,
             )

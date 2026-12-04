@@ -1,7 +1,10 @@
 //! Promotion: deciding whether the cache image a build VM handed back becomes the project's
-//! persistent cache (design §6.2). Lives here, not in `build_vm` teardown, because only the
-//! orchestrator knows whether the project the build started for still exists.
+//! persistent cache (design §6.2, and §6.3–6.4 for a layer cache). Lives here, not in
+//! `build_vm` teardown, because only the orchestrator knows whether the project the build
+//! started for still exists.
 
+use super::AttachedCache;
+use super::layer::{self, QuotaGate};
 use super::lineage::{self, CacheMeta};
 use jkbase_control::api::DeployLockWitness;
 use jkbase_control::store::Store;
@@ -17,15 +20,20 @@ pub(crate) enum Promotion {
     /// The image is the persistent cache now, with its `.meta`.
     Promoted,
     /// Discarded: the project is gone or is another incarnation (P0-BC-1), the store couldn't
-    /// say, the deploy lock was no longer held (P0-BC-2), or the promotion itself failed.
+    /// say, the deploy lock was no longer held (P0-BC-2), a layer cache's toolchain is unknown,
+    /// or the promotion itself failed.
     Dropped,
+    /// A layer cache not kept: with it, the project's storage footprint would be over its quota
+    /// (§6.4). The build itself still succeeds.
+    OverQuota { footprint: u64 },
 }
 
-/// Promote `returned` (from a build that attached `image` with `lineage`) or drop it.
+/// Promote `returned` (from a build that attached `attached`) or drop it.
 ///
 /// MUST run with the per-cache lock (`warm_cache::provision`'s guard) held, so no other
-/// promotion or attach of `image` interleaves with the renames below, and from inside the build
-/// job that holds the project's deploy lock — `lock` checks the latter (P0-BC-2).
+/// promotion or attach of the image interleaves with the renames below, and from inside the
+/// build job that holds the project's deploy lock — `lock` checks the latter (P0-BC-2). A layer
+/// cache is also held to `gate` and recorded with its toolchain digest and extent hash.
 ///
 /// Crash safety: the old `.meta` is unlinked (durably) BEFORE the new image is renamed in, and
 /// the new `.meta` is written (temp + fsync + rename + dir fsync) only AFTER. A crash anywhere in
@@ -34,34 +42,36 @@ pub(crate) enum Promotion {
 pub(crate) async fn promote(
     store: &Store,
     project_id: &str,
-    image: &Path,
-    lineage: &CacheMeta,
+    attached: &AttachedCache,
     returned: Option<ReturnedCache>,
     lock: &DeployLockWitness,
+    gate: &QuotaGate,
 ) -> Promotion {
+    let image = attached.image.as_path();
     let outcome = match returned {
         None => Promotion::NothingReturned,
         Some(r) => {
-            if may_promote(store, project_id, lineage, lock) {
-                let (from, to, meta) = (r.path.clone(), image.to_path_buf(), lineage.clone());
-                let done = tokio::task::spawn_blocking(move || install(&from, &to, &meta))
-                    .await
-                    .map_err(std::io::Error::other)
-                    .and_then(|r| r);
-                match done {
-                    Ok(()) => Promotion::Promoted,
-                    Err(e) => {
-                        warn!(project = %project_id, image = %image.display(), error = %e,
-                              "failed to persist the build cache image; next build starts cold");
-                        lineage::remove_image(image);
-                        let _ = std::fs::remove_file(&r.path);
-                        Promotion::Dropped
-                    }
-                }
+            let outcome = if may_promote(store, project_id, &attached.lineage, lock) {
+                let (from, attached, gate) = (r.path.clone(), attached.clone(), gate.clone());
+                let project = project_id.to_string();
+                let done =
+                    tokio::task::spawn_blocking(move || keep(&project, &from, &attached, &gate))
+                        .await
+                        .map_err(std::io::Error::other)
+                        .and_then(|r| r);
+                done.unwrap_or_else(|e| {
+                    warn!(project = %project_id, image = %image.display(), error = %e,
+                          "failed to persist the build cache image; next build starts cold");
+                    lineage::remove_image(image);
+                    Promotion::Dropped
+                })
             } else {
-                let _ = std::fs::remove_file(&r.path);
                 Promotion::Dropped
+            };
+            if outcome != Promotion::Promoted {
+                let _ = std::fs::remove_file(&r.path);
             }
+            outcome
         }
     };
     sweep_cache_leftovers(image);
@@ -69,7 +79,12 @@ pub(crate) async fn promote(
 }
 
 /// Whether a capture from a build that started under `lineage.generation` may persist now.
-fn may_promote(store: &Store, project_id: &str, lineage: &CacheMeta, lock: &DeployLockWitness) -> bool {
+fn may_promote(
+    store: &Store,
+    project_id: &str,
+    lineage: &CacheMeta,
+    lock: &DeployLockWitness,
+) -> bool {
     if !lock.is_held() {
         // Unreachable while promotion runs inside the build job; if a refactor ever moves it
         // out, fail closed rather than write into a tree a delete may be purging.
@@ -91,11 +106,42 @@ fn may_promote(store: &Store, project_id: &str, lineage: &CacheMeta, lock: &Depl
     }
 }
 
+/// The blocking half of a promotion that may proceed: for a layer cache, the quota check and
+/// its record (toolchain digest + extent hash of `from`); then the install.
+fn keep(
+    project_id: &str,
+    from: &Path,
+    attached: &AttachedCache,
+    gate: &QuotaGate,
+) -> std::io::Result<Promotion> {
+    let meta = match &attached.layer {
+        None => attached.lineage.clone(),
+        Some(policy) => {
+            if let Some(footprint) = gate.over(project_id) {
+                info!(project = %project_id, footprint, cap = gate.cap_bytes,
+                      "layer cache not kept: the project would be over its storage quota");
+                return Ok(Promotion::OverQuota { footprint });
+            }
+            match layer::promoted_meta(&attached.lineage, policy, from)? {
+                Some(meta) => meta,
+                None => {
+                    warn!(project = %project_id, "toolchain digest unknown; layer cache not kept");
+                    return Ok(Promotion::Dropped);
+                }
+            }
+        }
+    };
+    install(from, &attached.image, &meta)?;
+    Ok(Promotion::Promoted)
+}
+
 /// Install `from` as `image` with `meta`, in the crash-safe order documented on [`promote`].
 fn install(from: &Path, image: &Path, meta: &CacheMeta) -> std::io::Result<()> {
     // Only ever a regular file — `build_vm` checked, but the rename is what makes it ours.
     if !std::fs::symlink_metadata(from)?.is_file() {
-        return Err(std::io::Error::other("returned cache is not a regular file"));
+        return Err(std::io::Error::other(
+            "returned cache is not a regular file",
+        ));
     }
     lineage::remove_meta(image)?;
     std::fs::rename(from, image)?;

@@ -9,6 +9,7 @@ pub(super) use super::{
 };
 pub(super) use anyhow::Result;
 pub(super) use jkbase_common::config::{Builder, ProjectConfig};
+pub(super) use jkbase_control::api::BuildOptions;
 pub(super) use jkbase_control::store::TargetKind;
 pub(super) use jkbase_orch::build_image::build_ro_ext4_from_dir;
 pub(super) use std::path::{Path, PathBuf};

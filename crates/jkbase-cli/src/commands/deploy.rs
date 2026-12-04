@@ -33,6 +33,21 @@ pub struct DeployArgs {
     /// earlier build (by default those reuse that build's artifact)
     #[arg(long)]
     rebuild: bool,
+
+    /// Build cold: everything --rebuild does, and each target's persistent build cache
+    /// (dependency caches, a Dockerfile's layer cache) is deleted before it builds
+    #[arg(long)]
+    no_cache: bool,
+}
+
+/// The build endpoint's query string for the cache flags (`--no-cache` implies a rebuild
+/// server-side, so it is sent on its own).
+fn build_query(rebuild: bool, no_cache: bool) -> &'static str {
+    match (rebuild, no_cache) {
+        (_, true) => "?no_cache=true",
+        (true, false) => "?rebuild=true",
+        (false, false) => "",
+    }
 }
 
 #[derive(Deserialize)]
@@ -105,7 +120,7 @@ pub async fn run(args: DeployArgs) -> Result<()> {
         "{}/projects/{}/build{}",
         args.api,
         project_id,
-        if args.rebuild { "?rebuild=true" } else { "" }
+        build_query(args.rebuild, args.no_cache)
     );
     println!("Building '{project_name}' on the platform...");
     let resp = client
@@ -317,6 +332,18 @@ fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_flags_map_to_the_build_query() {
+        assert_eq!(build_query(false, false), "");
+        assert_eq!(build_query(true, false), "?rebuild=true");
+        assert_eq!(build_query(false, true), "?no_cache=true");
+        assert_eq!(
+            build_query(true, true),
+            "?no_cache=true",
+            "no_cache implies a rebuild"
+        );
+    }
 
     #[test]
     fn poll_deadline_follows_the_reported_build_timeout() {

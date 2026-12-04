@@ -1,5 +1,6 @@
 //! What is specific to a `builder = "dockerfile"` build: its larger drive budget, the
-//! toolchain it requires, its opt-out of the per-language warm cache, the boot hint that
+//! toolchain it requires, its per-target layer cache in place of the per-language warm
+//! cache (design §6), the boot hint that
 //! steers the in-VM lifecycle, the Dockerfile path it is handed, and the per-lease
 //! public-any egress grant its fetch runs under.
 //!
@@ -9,6 +10,7 @@
 use super::BuildDeps;
 use super::net::BuildNet;
 use super::targets::sanitize;
+use super::warm_cache::{self, CacheRequest};
 use anyhow::{Result, bail};
 use std::path::Path;
 
@@ -58,14 +60,54 @@ pub(super) fn ensure_toolchain(toolchain: &Path, toolchain_dir: &Path) -> Result
 }
 
 /// The key of the per-`(project,language)` warm cache this build attaches, if any. Skipped for
-/// dockerfile builds (the image carries its own cache) and when no language resolves pre-boot
-/// (can't pick the per-language image — the guest's tmpfs `/cache` fallback covers that case).
+/// dockerfile builds (they take a per-target layer cache instead, [`cache_request`]) and when no
+/// language resolves pre-boot (can't pick the per-language image — the guest's tmpfs `/cache`
+/// fallback covers that case). A language that would read as a layer-cache key (`df-…`, the
+/// tenant's own `language` string) gets none, so the two kinds never share a lock or a name.
 pub(super) fn warm_cache_language(is_dockerfile: bool, toolchain_lang: Option<&str>) -> Option<String> {
     (!is_dockerfile)
         .then_some(toolchain_lang)
         .flatten()
         .map(sanitize)
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.starts_with(warm_cache::layer::LAYER_KEY_PREFIX))
+}
+
+/// The layer-cache key of the Dockerfile target tagged `tag`: one image per (project, target),
+/// so two Dockerfile targets neither serialize on the cache lock nor evict each other (§6.1).
+pub(super) fn layer_cache_key(tag: &str) -> String {
+    format!("{}{tag}", warm_cache::layer::LAYER_KEY_PREFIX)
+}
+
+/// What a target build asks of the cache drive: a Dockerfile target its layer cache (16 GiB,
+/// captured at the seal, held to the layer rules against `toolchain_digest`), any other target
+/// its language's warm cache, or nothing. `reset` is `--no-cache`.
+pub(super) fn cache_request(
+    deps: &BuildDeps,
+    is_dockerfile: bool,
+    tag: &str,
+    toolchain_lang: Option<&str>,
+    seal_captured: bool,
+    toolchain_digest: Option<&str>,
+    reset: bool,
+) -> Option<CacheRequest> {
+    if is_dockerfile {
+        return Some(CacheRequest {
+            key: layer_cache_key(tag),
+            seal_captured,
+            size_bytes: warm_cache::layer::DOCKERFILE_CACHE_BYTES,
+            layer: Some(warm_cache::layer::LayerPolicy {
+                toolchain_digest: toolchain_digest.map(str::to_string),
+            }),
+            reset,
+        });
+    }
+    warm_cache_language(false, toolchain_lang).map(|key| CacheRequest {
+        key,
+        seal_captured,
+        size_bytes: deps.cache_size_bytes,
+        layer: None,
+        reset,
+    })
 }
 
 /// The `builder` hint handed to the in-VM lifecycle: a dockerfile build is steered by

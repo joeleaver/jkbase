@@ -30,10 +30,10 @@ pub(crate) struct CacheMeta {
     /// Unix seconds when this lineage's image was created EMPTY. Copied forward unchanged by
     /// every promotion — an image's mtime resets on each, so it can't stand in for this.
     pub cold_since: u64,
-    /// Digest of the toolchain image the cache was built with (layer cache; unused yet).
+    /// Digest of the toolchain image the cache was built with (layer cache only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolchain_digest: Option<String>,
-    /// sha256 over the image's allocated extents (layer cache; unused yet).
+    /// sha256 over the image's allocated extents, as promoted (layer cache only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extent_hash: Option<String>,
 }
@@ -61,6 +61,16 @@ pub(crate) enum Stale {
     OtherGeneration,
     /// The lineage is older than [`MAX_LINEAGE_AGE`].
     Aged,
+    /// Layer cache: not the size layer caches are made at (the constant changed).
+    Resized,
+    /// Layer cache: built under another toolchain image (buildah's storage format is tied to
+    /// its version), or with no toolchain recorded.
+    ToolchainChanged,
+    /// Layer cache: allocated past `layer::ROTATE_AT` of its logical size (guest frees never
+    /// reach the host), so it is rotated.
+    Rotate,
+    /// Layer cache: its allocated extents no longer hash to what promotion recorded.
+    ExtentMismatch,
 }
 
 /// The `.meta` path of `image`: `rust.sealcap.img` → `rust.sealcap.meta`.

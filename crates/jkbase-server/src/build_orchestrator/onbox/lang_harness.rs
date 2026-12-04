@@ -173,7 +173,7 @@ pub(crate) async fn networked_lang_build_opts(
 
     let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
 
-    let staged = run_project_build(project_id.into(), build_id, tarbuf, rebuild, deps.clone(), lock).await;
+    let staged = run_project_build(project_id.into(), build_id, tarbuf, BuildOptions { rebuild, no_cache: false }, deps.clone(), lock).await;
     Some(staged.map(|staged| BuildFixture {
         data,
         fc_release,

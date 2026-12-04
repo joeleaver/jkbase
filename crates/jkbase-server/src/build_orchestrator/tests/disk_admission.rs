@@ -80,7 +80,7 @@ async fn a_deploy_that_can_never_fit_is_refused_before_it_writes_anything() {
         "df".into(),
         1,
         tar_gz(&data.join("src")),
-        false,
+        BuildOptions::default(),
         Arc::clone(&deps),
         lock,
     )
@@ -162,7 +162,7 @@ async fn a_deploy_waiting_for_build_disk_has_written_nothing() {
         "w".into(),
         1,
         tar_gz(&data.join("src")),
-        false,
+        BuildOptions::default(),
         deps,
         lock,
     ));

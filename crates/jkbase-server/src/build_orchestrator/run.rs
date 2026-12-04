@@ -17,9 +17,9 @@ use super::vm_build::{BuiltTarget, build_one_target_inner};
 use super::workspace::unpack::{Survey, survey, unpack_tar_gz};
 use super::workspace::{JobDisk, ops};
 use anyhow::{Context, Result, bail};
-use jkbase_common::config::ProjectConfig;
+use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_common::source_globs::DeployIgnore;
-use jkbase_control::api::DeployLockWitness;
+use jkbase_control::api::{BuildOptions, DeployLockWitness};
 use jkbase_control::store::BuildPhase;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,14 +40,15 @@ const UPLOAD: &str = "the uploaded source";
 /// its build input once deleted; the rest once the job's workspace (and, on failure, staged
 /// deployment) is.
 ///
-/// `rebuild` bypasses per-target build reuse (every target builds in a VM; the fresh
-/// artifacts still refresh the cache) — see `build_cache`. `lock` witnesses the job's deploy
+/// `options.rebuild` bypasses per-target build reuse (every target builds in a VM; the fresh
+/// artifacts still refresh the cache) — see `build_cache`; `options.no_cache` also deletes each
+/// target's persistent build cache before it attaches. `lock` witnesses the job's deploy
 /// lock, which every build-cache promotion requires (P0-BC-2).
 pub async fn run_project_build(
     project_id: String,
     build_id: u64,
     source_tar_gz: Vec<u8>,
-    rebuild: bool,
+    options: BuildOptions,
     deps: Arc<BuildDeps>,
     lock: DeployLockWitness,
 ) -> Result<PathBuf> {
@@ -104,7 +105,7 @@ pub async fn run_project_build(
         build_id,
         source_tar_gz,
         plan,
-        rebuild,
+        options,
         &deps,
         &job,
         (pool, need.pass, need.targets_files),
@@ -170,12 +171,18 @@ fn intake(
     // 2. Drop `[project] ignore` paths before anything else reads the tree. The CLI already
     //    left them out, but a git-push archive (or an older CLI) didn't — so the host is what
     //    guarantees an ignored path is never served, mounted in a build, or keyed.
-    let ignore = config.project.as_ref().map_or(&[][..], |p| p.ignore.as_slice());
+    let ignore = config
+        .project
+        .as_ref()
+        .map_or(&[][..], |p| p.ignore.as_slice());
     let pruned = DeployIgnore::new(ignore)
         .and_then(|ig| ig.prune(&src_dir))
         .context("apply [project] ignore")?;
     if pruned > 0 {
-        info!(project_id, build_id, pruned, "dropped ignored paths from the source");
+        info!(
+            project_id,
+            build_id, pruned, "dropped ignored paths from the source"
+        );
     }
 
     // 3. Non-build artifacts into the staged deployment (on the same filesystem as deploy_dir,
@@ -214,7 +221,7 @@ async fn run_inner(
     build_id: u64,
     source_tar_gz: Vec<u8>,
     plan: Plan,
-    rebuild: bool,
+    options: BuildOptions,
     deps: &Arc<BuildDeps>,
     job: &Arc<JobDisk>,
     (pool, pass, targets_files): (Arc<VmPool>, u64, u64),
@@ -252,6 +259,11 @@ async fn run_inner(
     );
     seed_targets(&deps.store, project_id, build_id, &specs, vm_timeout);
     let live_tags: Vec<String> = specs.iter().map(target_tag).collect();
+    let live_layer_keys: Vec<String> = specs
+        .iter()
+        .filter(|s| s.builder == Builder::Dockerfile)
+        .map(|s| super::dockerfile::layer_cache_key(&target_tag(s)))
+        .collect();
 
     // 6. Fan out one build VM per target, each in a slot of the job's pool (which bounds how
     //    many run at once). Collect every result; any failure fails the whole build (atomic).
@@ -280,7 +292,7 @@ async fn run_inner(
                 &project_id,
                 build_id,
                 &record_lock,
-                rebuild,
+                options,
                 &digests,
                 &lock,
                 &pool,
@@ -312,6 +324,14 @@ async fn run_inner(
     // Every target built or was reused: reclaim the build cache of targets this project
     // no longer declares (renamed or removed).
     crate::build_cache::prune_orphan_targets(&deps.data_dir, project_id, &live_tags);
+    let cache_dir = deps.data_dir.join("buildcache").join(project_id);
+    super::warm_cache::prune_orphan_layer_caches(
+        &cache_dir,
+        project_id,
+        &deps.cache_locks,
+        &live_layer_keys,
+    )
+    .await;
     Ok(())
 }
 
@@ -325,7 +345,7 @@ async fn build_one_target(
     project_id: &str,
     build_id: u64,
     record_lock: &Mutex<()>,
-    rebuild: bool,
+    options: BuildOptions,
     digests: &Arc<crate::build_cache::DigestMemo>,
     lock: &DeployLockWitness,
     pool: &Arc<VmPool>,
@@ -348,7 +368,7 @@ async fn build_one_target(
     let outcome = match slot {
         Ok(slot) => {
             build_one_target_inner(
-                spec, config, deps, src_dir, job, project_id, build_id, rebuild, digests, lock,
+                spec, config, deps, src_dir, job, project_id, build_id, options, digests, lock,
                 slot, pass,
             )
             .await
@@ -357,7 +377,9 @@ async fn build_one_target(
     };
 
     match &outcome {
-        Ok(BuiltTarget { log, provenance, .. }) => {
+        Ok(BuiltTarget {
+            log, provenance, ..
+        }) => {
             update_target(
                 deps,
                 record_lock,

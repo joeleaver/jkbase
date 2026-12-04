@@ -4,7 +4,7 @@
 //! the project was deleted and its slug re-registered by another tenant.
 
 use super::builds::{StartBuildError, start_build_job};
-use super::{AppState, DeployLockGuard, LockRefused};
+use super::{AppState, BuildOptions, DeployLockGuard, LockRefused};
 use crate::logstore::LogStore;
 use crate::store::{Project, ProjectState, Store};
 use std::sync::Arc;
@@ -60,7 +60,13 @@ fn the_lock_refuses_a_stale_owner_and_stays_free() {
 async fn a_stale_git_push_rebuild_never_builds_the_next_owners_project() {
     let (state, builds) = reregistered_by_another_tenant("build");
     // The drained git-push rebuild carries the tenant that pushed (tenant-1).
-    let r = start_build_job(&state, "app", "tenant-1", Vec::new(), false);
+    let r = start_build_job(
+        &state,
+        "app",
+        "tenant-1",
+        Vec::new(),
+        BuildOptions::default(),
+    );
     assert!(matches!(r, Err(StartBuildError::Gone)));
     tokio::task::yield_now().await;
     assert_eq!(builds.load(Ordering::SeqCst), 0);

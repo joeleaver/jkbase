@@ -123,12 +123,31 @@ pub struct BuildContext {
     /// The uploaded source tree as a gzipped tar (jkbase.toml + per-target source
     /// dirs + site content; `.git`/`node_modules`/`target` excluded by the CLI).
     pub source_tar_gz: Vec<u8>,
-    /// Build every target in a VM even when an identical earlier build could be reused
-    /// (`jkbase deploy --rebuild`). Fresh artifacts still refresh the reuse cache.
-    pub rebuild: bool,
+    /// How the tenant asked this build to treat earlier builds' state.
+    pub options: BuildOptions,
     /// The job's per-project deploy lock, as a witness the orchestrator checks before it
     /// promotes a build cache (P0-BC-2, see [`DeployLockWitness`]).
     pub lock: DeployLockWitness,
+}
+
+/// A tenant's per-build cache controls (`POST /projects/{id}/build?rebuild=…&no_cache=…`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildOptions {
+    /// Build every target in a VM even when an identical earlier build could be reused
+    /// (`jkbase deploy --rebuild`). Fresh artifacts still refresh the reuse cache.
+    pub rebuild: bool,
+    /// Build cold (`jkbase deploy --no-cache`, design D8): everything `rebuild` does, and each
+    /// target's persistent build cache (a language warm cache or a Dockerfile layer cache) is
+    /// deleted before its build VM attaches it. What this build captures is kept as usual.
+    pub no_cache: bool,
+}
+
+impl BuildOptions {
+    /// Whether per-target build reuse is skipped: asked for, or implied by `no_cache` (a reused
+    /// artifact would skip the cold build the tenant asked for).
+    pub fn skip_reuse(&self) -> bool {
+        self.rebuild || self.no_cache
+    }
 }
 
 /// Runtime proof that a build job's per-project deploy lock is still held.

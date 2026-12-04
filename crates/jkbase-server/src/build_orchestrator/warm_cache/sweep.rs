@@ -76,6 +76,39 @@ pub(super) async fn sweep(data_dir: &Path, store: &Store, locks: &CacheLocks, no
     reaped
 }
 
+/// After a build of `project_id` in which every target built or was reused: delete the layer
+/// caches (`df-*`) of Dockerfile targets the project no longer declares (renamed, removed, or
+/// no longer `builder = "dockerfile"`), so they stop being billed now rather than when their
+/// lineage ages out. `live_keys` are the cache keys of this build's Dockerfile targets. Runs
+/// inside the build job (deploy lock held), so no other build of the project holds a cache
+/// lock; one that is held anyway (the sweep) is skipped. Returns how many were deleted.
+pub(crate) async fn prune_orphan_layer_caches(
+    dir: &Path,
+    project_id: &str,
+    locks: &CacheLocks,
+    live_keys: &[String],
+) -> usize {
+    let mut pruned = 0;
+    for image in cache_images(dir) {
+        let Some(key) = image.file_name().and_then(|n| n.to_str()).and_then(key_of) else {
+            continue;
+        };
+        if !key.starts_with(super::layer::LAYER_KEY_PREFIX) || live_keys.iter().any(|k| k == key) {
+            continue;
+        }
+        let lock = lock_for(locks, &format!("{project_id}/{key}")).await;
+        let Ok(_held) = lock.try_lock_owned() else {
+            continue;
+        };
+        jkbase_orch::build_vm::sweep_cache_leftovers(&image);
+        remove_meta_temps(&image);
+        lineage::remove_image(&image);
+        info!(project = %project_id, image = %image.display(), "layer cache of a target no longer declared deleted");
+        pruned += 1;
+    }
+    pruned
+}
+
 /// Per-target entries of one project dir that no build of its current incarnation may reuse.
 /// No lock: a build only ever records or reuses entries of the current generation, which this
 /// keeps. A store error skips the project (its lookups fail closed meanwhile).
