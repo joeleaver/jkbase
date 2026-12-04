@@ -11,9 +11,9 @@ use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, project_is_dedicated,
 };
+use crate::snapshot_invalidate::drop_snapshot_record;
 use crate::tap::setup_tap;
 use crate::vm_runtime::{register_active_routes, write_handoff_record};
-use crate::snapshot_invalidate::drop_snapshot_record;
 use crate::wake::{WAKE_BACKOFF, WakingGuard, snapshot_restore_decision, wait_for_route};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
 use crate::{layer_plan, vm_identity};
@@ -235,7 +235,8 @@ pub(crate) async fn wake_project_inner(
         if g.grown && restore_hash.is_some() {
             restore_hash = None;
             nonviable_outcome = "skipped_disk_grown";
-            let stale = drop_snapshot_record(&platform.lock().await.store, project_id, &snapshot_dir);
+            let stale =
+                drop_snapshot_record(&platform.lock().await.store, project_id, &snapshot_dir);
             stale.remove_files().await;
         }
         Some(g)
@@ -389,7 +390,15 @@ pub(crate) async fn wake_project_inner(
     // checking the rendered id aborted EVERY DB-VM wake as "deleted" — a hibernated DB VM could
     // never come back short of a redeploy, and each attempt was a full unthrottled FC boot.
     if !still_this_incarnation(&plat.store, base_pid, wake_generation.as_deref()) {
-        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir, &snapshot_dir).await;
+        abort_wake(
+            plat,
+            project_id,
+            vm,
+            disk_guard,
+            &runtime_dir,
+            &snapshot_dir,
+        )
+        .await;
         anyhow::bail!("project {project_id} was deleted or replaced during wake; aborting");
     }
 
@@ -411,7 +420,15 @@ pub(crate) async fn wake_project_inner(
         (None, None)
     };
     if let Some(e) = writer_pid_err {
-        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir, &snapshot_dir).await;
+        abort_wake(
+            plat,
+            project_id,
+            vm,
+            disk_guard,
+            &runtime_dir,
+            &snapshot_dir,
+        )
+        .await;
         return Err(anyhow::anyhow!("commit set_writer_pid {project_id}: {e}"));
     }
 
@@ -420,7 +437,15 @@ pub(crate) async fn wake_project_inner(
     // during the wake, so the VM must not run; a store failure aborts too, rather than leaving a
     // VM marked Running whose wake reported an error.
     if let Err(e) = persist_active(&plat.store, project_id, wake_generation) {
-        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir, &snapshot_dir).await;
+        abort_wake(
+            plat,
+            project_id,
+            vm,
+            disk_guard,
+            &runtime_dir,
+            &snapshot_dir,
+        )
+        .await;
         if jkbase_control::store::is_project_write_conflict(&e) {
             anyhow::bail!("{e} during wake; aborting");
         }

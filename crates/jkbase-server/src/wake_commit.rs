@@ -167,14 +167,23 @@ mod tests {
                 deployment_version: Some(3),
             })
             .unwrap();
-        let (restore_hash, outcome) =
-            snapshot_restore_decision(store.get_snapshot_meta("p").unwrap().as_ref(), Some(3), &cas);
-        assert_eq!((restore_hash.as_deref(), outcome), (Some(hash.as_str()), "restored"));
+        let (restore_hash, outcome) = snapshot_restore_decision(
+            store.get_snapshot_meta("p").unwrap().as_ref(),
+            Some(3),
+            &cas,
+        );
+        assert_eq!(
+            (restore_hash.as_deref(), outcome),
+            (Some(hash.as_str()), "restored")
+        );
 
         // The "restored VM": a real process standing in for its Firecracker, adopted by pid so
         // `stop()` SIGKILLs it and confirms its death. A waiter thread reaps it, so the pid
         // doesn't linger as a zombie that `proc_alive_at` would still count as alive.
-        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
         let pid = child.id();
         let starttime = proc_starttime(pid).unwrap();
         let reaper = std::thread::spawn(move || child.wait());
@@ -198,7 +207,10 @@ mod tests {
             "the next wake must cold-boot"
         );
         assert!(!plat.vm_states.contains_key("p"));
-        assert!(plat.wake_failures.contains_key("p"), "an aborted wake is throttled");
+        assert!(
+            plat.wake_failures.contains_key("p"),
+            "an aborted wake is throttled"
+        );
     }
 
     /// The commit CAS is on the generation captured when the wake STARTED: a delete +
@@ -215,11 +227,19 @@ mod tests {
         store.delete_project("p").unwrap();
         store.create_project(&project("p")).unwrap();
 
-        assert!(!still_this_incarnation(&store, "p", wake_generation.as_deref()));
+        assert!(!still_this_incarnation(
+            &store,
+            "p",
+            wake_generation.as_deref()
+        ));
         let e = persist_active(&store, "p", wake_generation).unwrap_err();
         assert!(is_project_write_conflict(&e), "{e}");
         let row = store.get_project("p").unwrap().unwrap();
-        assert_eq!(row.state, ProjectState::Hibernated, "the new incarnation is untouched");
+        assert_eq!(
+            row.state,
+            ProjectState::Hibernated,
+            "the new incarnation is untouched"
+        );
     }
 
     /// The same incarnation commits: the check passes and the row becomes Active.
@@ -230,7 +250,11 @@ mod tests {
         store.create_project(&project("p")).unwrap();
         let wake_generation = store.project_generation("p").unwrap();
 
-        assert!(still_this_incarnation(&store, "p", wake_generation.as_deref()));
+        assert!(still_this_incarnation(
+            &store,
+            "p",
+            wake_generation.as_deref()
+        ));
         persist_active(&store, "p", wake_generation).unwrap();
         let row = store.get_project("p").unwrap().unwrap();
         assert_eq!(row.state, ProjectState::Active);
@@ -244,7 +268,11 @@ mod tests {
         store.create_project(&project("p")).unwrap();
         let wake_generation = store.project_generation("p").unwrap();
         store.delete_project("p").unwrap();
-        assert!(!still_this_incarnation(&store, "p", wake_generation.as_deref()));
+        assert!(!still_this_incarnation(
+            &store,
+            "p",
+            wake_generation.as_deref()
+        ));
         assert!(!still_this_incarnation(&store, "p", None));
     }
 }

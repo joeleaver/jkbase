@@ -30,7 +30,10 @@ pub(crate) struct StaleSnapshot {
 /// first so its file paths are known to step two.
 pub(crate) fn drop_snapshot_record(store: &Store, project_id: &str, dir: &Path) -> StaleSnapshot {
     let files = match store.get_snapshot_meta(project_id) {
-        Ok(Some(m)) => vec![PathBuf::from(m.snapshot_path), PathBuf::from(m.mem_file_path)],
+        Ok(Some(m)) => vec![
+            PathBuf::from(m.snapshot_path),
+            PathBuf::from(m.mem_file_path),
+        ],
         Ok(None) => Vec::new(),
         Err(e) => {
             tracing::warn!(project = %project_id, error = %e, "reading snapshot record to invalidate it failed");
