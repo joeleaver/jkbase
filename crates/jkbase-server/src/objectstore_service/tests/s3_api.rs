@@ -13,6 +13,7 @@ async fn range_and_conditional_get_over_sigv4() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
 
@@ -72,6 +73,7 @@ async fn signed_put_get_round_trip_and_tenant_isolation() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
 
@@ -169,6 +171,7 @@ async fn orphaned_key_rejected_after_owner_change() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     let r = app
@@ -204,6 +207,7 @@ async fn empty_project_id_key_cannot_reach_the_shared_root() {
         data,
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
 
@@ -235,6 +239,7 @@ async fn body_exceeding_declared_length_is_capped_and_rejected() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     assert_eq!(
@@ -296,6 +301,7 @@ async fn signed_zero_length_declared_then_streamed_is_capped() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     assert_eq!(
@@ -353,6 +359,7 @@ async fn write_without_content_length_is_rejected() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     // Sign a PUT but strip content-length -> 411 (can't dodge the quota gate).
@@ -398,6 +405,7 @@ async fn write_with_decoded_content_length_is_accepted() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
 
@@ -471,6 +479,7 @@ async fn signed_host_port_variant_is_accepted() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     let (auth, amzd) = sigv4::sign_header(

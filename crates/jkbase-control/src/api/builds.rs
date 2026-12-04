@@ -25,7 +25,7 @@ pub(super) async fn build(
     if let Err(e) = require_project_owner(&state, &tenant, &id) {
         return e.into_response();
     }
-    match start_build_job(&state, &id, body.to_vec(), q.rebuild()) {
+    match start_build_job(&state, &id, &tenant.id, body.to_vec(), q.rebuild()) {
         Ok(build_id) => (
             StatusCode::ACCEPTED,
             Json(BuildStartedResponse {
@@ -64,6 +64,9 @@ pub(super) enum StartBuildError {
     OverQuota(String),
     /// A deploy/build/rollback is already running for this project.
     Locked,
+    /// Under the lock the project is gone or no longer the trigger's owner's (deleted, or
+    /// deleted and re-registered by another tenant): nothing may be built for it.
+    Gone,
     /// A store error allocating/persisting the build record.
     Internal(String),
 }
@@ -90,6 +93,13 @@ impl StartBuildError {
                 }),
             )
                 .into_response(),
+            StartBuildError::Gone => (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: "project not found".to_string(),
+                }),
+            )
+                .into_response(),
             StartBuildError::Internal(msg) => internal_error(msg),
         }
     }
@@ -105,6 +115,7 @@ impl StartBuildError {
 pub(super) fn start_build_job(
     state: &Arc<AppState>,
     id: &str,
+    owner: &str,
     source_tar_gz: Vec<u8>,
     rebuild: bool,
 ) -> Result<u64, StartBuildError> {
@@ -135,7 +146,13 @@ pub(super) fn start_build_job(
         }
     }
 
-    let guard = DeployLockGuard::try_acquire(state, id).ok_or(StartBuildError::Locked)?;
+    // The owner is re-checked UNDER the lock (see `DeployLockGuard::try_acquire`): a git-push
+    // rebuild drained after a delete must never build — and so recreate state — for the id.
+    let guard = DeployLockGuard::try_acquire(state, id, owner).map_err(|r| match r {
+        LockRefused::Busy => StartBuildError::Locked,
+        LockRefused::Gone => StartBuildError::Gone,
+        LockRefused::Store(e) => StartBuildError::Internal(e),
+    })?;
 
     let build_id = state
         .store

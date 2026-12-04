@@ -1,5 +1,5 @@
 //! The background loops: log shipping, nightly DB backups, idle hibernation, scheduled
-//! functions and metering.
+//! functions, metering and project-delete cleanup retries.
 
 use super::Planes;
 use crate::cli::Args;
@@ -8,6 +8,7 @@ use crate::idle::idle_detection_loop;
 use crate::log_shipper::log_shipper_loop;
 use crate::metering_loop::metering_loop;
 use crate::scheduler::scheduler_loop;
+use jkbase_control::api::{AppState, retry_pending_project_deletes};
 use jkbase_proxy::ActivityTracker;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::l4_plane::L4Plane;
@@ -70,4 +71,26 @@ pub(crate) fn spawn_loops(
         Some(db_relay_registry.clone()),
         Some(l4_plane.clone()),
     ));
+}
+
+/// How often a tombstoned project's failed cleanup is retried.
+const PROJECT_DELETE_RETRY_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// Retry every unfinished project delete now (boot), then on a timer. A tombstoned id can't be
+/// re-registered until its cleanup succeeds, so a failure is never silently forgotten: each
+/// round logs what is still pending (the per-step errors are logged by the cleanup itself).
+pub(crate) fn spawn_project_delete_retry_loop(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(PROJECT_DELETE_RETRY_EVERY);
+        loop {
+            tick.tick().await; // the first tick is immediate
+            let remaining = retry_pending_project_deletes(&state).await;
+            if remaining > 0 {
+                tracing::error!(
+                    remaining,
+                    "project deletes still pending cleanup; their ids stay reserved"
+                );
+            }
+        }
+    });
 }

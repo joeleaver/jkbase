@@ -1,0 +1,254 @@
+//! Project delete: the tombstoned, retried reap of everything a project id keys.
+//!
+//! Project ids are a GLOBAL first-come slug namespace and nearly every per-project resource is
+//! keyed by the bare id, so state that survives a delete is inherited by the next tenant to
+//! register the slug (a fresh deploy reopens `{id}.img`, the deploy path injects `{id}`'s
+//! secrets, …). Delete therefore swaps the project row for a tombstone in one transaction
+//! ([`Store::tombstone_project`]) BEFORE any cleanup; registration refuses a tombstoned id; and
+//! the tombstone is cleared only when [`run_cleanup`] reports every step succeeded. A failed
+//! cleanup is logged loudly and retried by [`retry_pending_project_deletes`] (at boot and on a
+//! timer, driven by the server).
+
+use super::*;
+use crate::project_gate::ProjectDrainGuard;
+
+/// How long delete waits for in-flight git pushes / object-store writes to leave the project's
+/// write gate. A writer still reading its request aborts as soon as the drain starts; this
+/// bounds one already writing (a `git receive-pack` of up to `PACK_MAX_BYTES`). On timeout the
+/// cleanup fails — the tombstone stays and the retry drains again.
+const WRITER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Collects the failures of a cleanup pass; every step runs even after one fails, so a retry
+/// has as little left to do as possible.
+#[derive(Default)]
+struct Failures(Vec<String>);
+
+impl Failures {
+    fn note<T, E: std::fmt::Display>(&mut self, step: &str, r: std::result::Result<T, E>) {
+        if let Err(e) = r {
+            self.0.push(format!("{step}: {e}"));
+        }
+    }
+
+    /// `remove_dir_all`, where an already-absent tree counts as removed.
+    async fn remove_tree(&mut self, step: &str, path: &FsPath) {
+        match tokio::fs::remove_dir_all(path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => self.0.push(format!("{step} ({}): {e}", path.display())),
+        }
+    }
+
+    fn into_result(self) -> std::result::Result<(), String> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(self.0.join("; "))
+        }
+    }
+}
+
+/// Drain `id`'s write gate (P0-DEL-1) and evict its cached object store. Held across the whole
+/// cleanup, so no git push or object-store write can land in a tree after it was removed (nor
+/// recreate it). A drain that times out is a failed step; the other steps still run (a writer
+/// that lands meanwhile only re-dirties what the retry, holding the drain, removes again).
+async fn drain_writers(state: &AppState, id: &str, f: &mut Failures) -> Option<ProjectDrainGuard> {
+    match state.project_gates.drain(id, WRITER_DRAIN_TIMEOUT).await {
+        Ok(g) => {
+            if let Some(evict) = &state.objectstore_evict {
+                evict(id);
+            }
+            Some(g)
+        }
+        Err(e) => {
+            f.note::<(), _>("write gate", Err(e));
+            None
+        }
+    }
+}
+
+/// Every credential keyed by the id: env secrets, S3 + managed-DB access keys, the DB splice
+/// secret and admin token, the jkbase-Auth signing + issuer keys, the git-push credential.
+/// Run first, so the deleted project's credentials stop working before anything else.
+fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
+    let s = &state.store;
+    f.note("secrets", s.delete_all_secrets(id));
+    f.note("object-store access keys", s.delete_all_access_keys(id));
+    f.note("db access keys", s.delete_all_db_access_keys(id));
+    f.note("db splice secret", s.delete_db_splice_secret(id));
+    f.note("db admin token", s.delete_db_admin_token(id));
+    // jkbase-Auth (P3): a recreated same-slug project must start with a fresh keypair and can't
+    // inherit a prior tenant's issuer credential (P0-AUTH-3); old kids then fail closed.
+    f.note("auth signing key", s.delete_signing_key(id));
+    f.note("auth issuer keys", s.delete_all_issuer_keys(id));
+    f.note("git-push credential", s.delete_repo_trigger(id));
+}
+
+/// Everything else the control plane keeps per id: stored data (object-store root, managed-DB
+/// backups, git bare repo, logs, build + deployment records) and bookkeeping (schedules,
+/// metering, quota override + enforcement, admin-granted L4 egress override, DB tier, deploy
+/// version high-water mark, L4 port rows + transit secret).
+async fn purge_data(state: &AppState, id: &str, f: &mut Failures) {
+    let s = &state.store;
+    let dd = data_dir(state);
+    f.remove_tree("object-store root", &dd.join("objectstore").join(id))
+        .await;
+    // Managed-DB backups ([RB11]): catalog rows + blobs.
+    f.note("db backup catalog", s.delete_all_db_backups(id));
+    f.remove_tree("db backups", &dd.join("db-backups").join(id))
+        .await;
+    f.remove_tree("git bare repo", &crate::git_http::bare_repo_path(dd, id))
+        .await;
+    f.note("logs", state.log_store.clear(id));
+    match s.list_builds(id) {
+        Ok(builds) => {
+            for b in builds {
+                f.note("build record", s.remove_build(id, b.build_id));
+            }
+        }
+        Err(e) => f.note::<(), _>("build records", Err(e)),
+    }
+    match s.list_deployments(id) {
+        Ok(deps) => {
+            for d in deps {
+                f.note("deployment record", s.remove_deployment(id, d.version));
+            }
+        }
+        Err(e) => f.note::<(), _>("deployment records", Err(e)),
+    }
+    // Cron schedules, so the host scheduler stops firing.
+    match s.list_schedules_for_project(id) {
+        Ok(schedules) => {
+            for sch in schedules {
+                f.note("schedule", s.remove_schedule(id, &sch.function));
+            }
+        }
+        Err(e) => f.note::<(), _>("schedules", Err(e)),
+    }
+    f.note("usage", s.purge_usage(id));
+    f.note("quota override", s.remove_quota(id));
+    f.note("quota status", s.remove_quota_status(id));
+    // An admin-granted L4 egress override would otherwise hand a raised aggregate to the next
+    // tenant to claim the slug — one they were never vetted for.
+    f.note("l4 egress override", s.remove_l4_egress_limits(id));
+    f.note("db deployed tier", s.delete_deployed_tier(id));
+    f.note("deploy version hwm", s.delete_deploy_version_hwm(id));
+    // The server teardown quarantines + frees the ports first (threat M1); these are the
+    // backstop when it didn't run (no orchestrator) and are no-ops after it.
+    f.note("l4 port allocations", s.remove_all_port_allocations(id));
+    f.note("l4 transit secret", s.delete_l4_transit_secret(id));
+}
+
+/// The control-owned per-id state with no live VM involved: credentials + data. Create runs it
+/// as defense-in-depth before claiming an id (state left by a delete from before tombstones).
+pub(super) async fn purge_control_state(
+    state: &AppState,
+    id: &str,
+) -> std::result::Result<(), String> {
+    let mut f = Failures::default();
+    revoke_credentials(state, id, &mut f);
+    let _drained = drain_writers(state, id, &mut f).await;
+    purge_data(state, id, &mut f).await;
+    f.into_result()
+}
+
+/// One full cleanup pass for a tombstoned id. Idempotent: every step treats "already gone" as
+/// success, so a retry re-runs the whole list.
+async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<(), String> {
+    let mut f = Failures::default();
+    revoke_credentials(state, id, &mut f);
+    // [R5] Drop any LIVE managed-DB relay now that its credentials are gone.
+    if let Some(cb) = &state.db_revoke_callback {
+        cb(DbRevokeScope::Project(id.to_string()));
+    }
+    // The row is already tombstoned, so a writer entering from here on fails its ownership
+    // re-check; this waits out (or aborts) the ones already inside.
+    let _drained = drain_writers(state, id, &mut f).await;
+    // Release every hostname (the primary included) so none routes to — or wakes — the dead
+    // id. Conditional: a row another tenant has taken over since the listing is theirs.
+    match state.store.list_domains_for_project(id) {
+        Ok(domains) => {
+            for d in domains {
+                match state
+                    .store
+                    .remove_domain_if_owned(&d.host, &d.tenant_id, id)
+                {
+                    Ok(true) => deactivate_host(state, &d.host).await,
+                    Ok(false) => {}
+                    Err(e) => f.note::<(), _>(&format!("domain {}", d.host), Err(e)),
+                }
+            }
+        }
+        Err(e) => f.note::<(), _>("domains", Err(e)),
+    }
+    // Stop the VM(s), free IP/TAP + L4 ports, destroy the data disk(s), drop snapshots, and
+    // remove the on-disk artifacts (content image, hosting tree, build dirs, caches).
+    if let Some(cb) = &state.teardown_callback {
+        f.note("vm teardown", cb(id.to_string()).await);
+    }
+    purge_data(state, id, &mut f).await;
+    // A git push deferred behind a build must not rebuild the deleted id.
+    state
+        .pending_git_pushes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(id);
+    f.into_result()
+}
+
+/// Run cleanup for a tombstoned id (caller holds its deploy lock) and clear the tombstone iff
+/// every step succeeded. `true` = fully reaped; the id is free again.
+pub(super) async fn finish_project_delete(state: &AppState, id: &str) -> bool {
+    match run_cleanup(state, id).await {
+        Ok(()) => match state.store.clear_project_tombstone(id) {
+            Ok(_) => {
+                info!(project_id = %id, "project deleted; all per-project state reaped");
+                true
+            }
+            Err(e) => {
+                tracing::error!(project_id = %id, error = %e,
+                    "project cleanup succeeded but its tombstone could not be cleared; the id stays reserved until a retry clears it");
+                false
+            }
+        },
+        Err(errors) => {
+            let attempts = state
+                .store
+                .get_project_tombstone(id)
+                .ok()
+                .flatten()
+                .map(|t| t.failed_attempts + 1)
+                .unwrap_or(1);
+            tracing::error!(project_id = %id, attempts, errors = %errors,
+                "PROJECT DELETE CLEANUP FAILED: the id stays tombstoned (unregistrable) and cleanup will be retried");
+            if let Err(e) = state.store.record_tombstone_failure(id, &errors) {
+                tracing::error!(project_id = %id, error = %e, "failed to record the cleanup failure");
+            }
+            false
+        }
+    }
+}
+
+/// Retry cleanup for every tombstoned id (a delete whose cleanup failed, or one interrupted by
+/// a crash). The server runs this at boot and on a timer. Ids whose deploy lock is held (their
+/// delete is still running) are skipped this round. Returns how many ids remain tombstoned.
+pub async fn retry_pending_project_deletes(state: &Arc<AppState>) -> usize {
+    let tombs = match state.store.list_project_tombstones() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot list project tombstones; delete cleanup retries skipped");
+            return 0;
+        }
+    };
+    let mut remaining = 0;
+    for t in tombs {
+        let Some(_guard) = DeployLockGuard::try_acquire_for_cleanup(state, &t.project_id) else {
+            remaining += 1;
+            continue;
+        };
+        info!(project_id = %t.project_id, failed_attempts = t.failed_attempts, "retrying project delete cleanup");
+        if !finish_project_delete(state, &t.project_id).await {
+            remaining += 1;
+        }
+    }
+    remaining
+}

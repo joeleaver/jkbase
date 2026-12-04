@@ -13,6 +13,7 @@ async fn cors_crud_preflight_and_actual_stamping() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
 
@@ -160,6 +161,7 @@ async fn cors_config_is_tenant_isolated() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
 

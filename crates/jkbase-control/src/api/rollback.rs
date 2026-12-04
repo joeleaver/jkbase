@@ -62,14 +62,9 @@ pub(super) async fn rollback(
 
     // Reuse the deploy lock so a rollback can't race a concurrent deploy/build/
     // rollback; the guard releases on drop, even if `do_rollback` unwinds.
-    let Some(_guard) = DeployLockGuard::try_acquire(&state, &id) else {
-        return (
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: "a deploy or rollback is already in progress".to_string(),
-            }),
-        )
-            .into_response();
+    let _guard = match DeployLockGuard::try_acquire(&state, &id, &tenant.id) {
+        Ok(g) => g,
+        Err(r) => return r.into_response(&id, "a deploy or rollback is already in progress"),
     };
 
     let result = do_rollback(&state, &mut project, &deploy_path, target).await;
@@ -236,14 +231,9 @@ pub(super) async fn restart(
 
     // Reuse the deploy lock so a restart can't race a concurrent deploy/build/
     // rollback; the guard releases on drop, even if the callback unwinds.
-    let Some(_guard) = DeployLockGuard::try_acquire(&state, &id) else {
-        return (
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: "a deploy or rollback is already in progress".to_string(),
-            }),
-        )
-            .into_response();
+    let _guard = match DeployLockGuard::try_acquire(&state, &id, &tenant.id) {
+        Ok(g) => g,
+        Err(r) => return r.into_response(&id, "a deploy or rollback is already in progress"),
     };
 
     // Re-run the deploy callback against the unchanged `live` version: it rebuilds

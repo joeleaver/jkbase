@@ -226,3 +226,106 @@ fn take_snapshot_meta_removes_an_unparseable_record() {
     let txn = store.db.begin_read().unwrap();
     assert!(txn.open_table(SNAPSHOTS).unwrap().get("p").unwrap().is_none(), "row removed");
 }
+
+fn new_project(id: &str, tenant: &str) -> Project {
+    Project {
+        id: id.to_string(),
+        name: id.to_string(),
+        tenant_id: Some(tenant.to_string()),
+        current_version: None,
+        state: ProjectState::Stopped,
+        vm_ip: None,
+        domains: Vec::new(),
+        generation: None,
+    }
+}
+
+fn refused_as_taken(store: &Store, id: &str, tenant: &str) -> bool {
+    match store.create_project(&new_project(id, tenant)) {
+        Ok(()) => false,
+        Err(e) => is_project_exists(&e),
+    }
+}
+
+#[test]
+fn create_refuses_a_live_or_tombstoned_id_until_the_tombstone_clears() {
+    let (store, _p) = tmp_db();
+    store.create_project(&new_project("app", "t1")).unwrap();
+    assert!(refused_as_taken(&store, "app", "t2"), "live id is taken");
+
+    // Delete swaps the row for a tombstone in one step.
+    let gone = store.tombstone_project("app").unwrap().expect("existed");
+    assert_eq!(gone.tenant_id.as_deref(), Some("t1"));
+    assert!(store.get_project("app").unwrap().is_none());
+    assert!(store.project_id_taken("app").unwrap());
+    assert!(
+        refused_as_taken(&store, "app", "t2"),
+        "a tombstoned id must not be re-registrable"
+    );
+    assert!(store.get_project("app").unwrap().is_none(), "the refusal wrote no row");
+
+    // A failed attempt keeps it and records why.
+    store.record_tombstone_failure("app", "disk busy").unwrap();
+    let t = store.get_project_tombstone("app").unwrap().unwrap();
+    assert_eq!(
+        (t.failed_attempts, t.last_error.as_deref()),
+        (1, Some("disk busy"))
+    );
+    assert_eq!(store.list_project_tombstones().unwrap(), vec![t]);
+
+    assert!(store.clear_project_tombstone("app").unwrap());
+    assert!(!store.project_id_taken("app").unwrap());
+    store.create_project(&new_project("app", "t2")).unwrap();
+}
+
+#[test]
+fn tombstoning_a_missing_project_writes_nothing() {
+    let (store, _p) = tmp_db();
+    assert!(store.tombstone_project("ghost").unwrap().is_none());
+    assert!(store.get_project_tombstone("ghost").unwrap().is_none());
+    // Recording a failure for an absent tombstone doesn't create one.
+    store.record_tombstone_failure("ghost", "x").unwrap();
+    assert!(!store.project_id_taken("ghost").unwrap());
+}
+
+/// A copy read before a tombstoning delete can't write back: the row is gone (`Deleted`), the
+/// write doesn't resurrect it, and the tombstone keeps reserving the id. Once cleanup clears
+/// the tombstone and another tenant registers the slug, the same copy is `Superseded` (the new
+/// incarnation's fresh generation never matches the old one) and B's row is untouched.
+#[test]
+fn stale_update_across_a_tombstoned_delete_is_refused() {
+    let (store, path) = tmp_db();
+    store.create_project(&new_project("app", "t1")).unwrap();
+    let mut stale = store.get_project("app").unwrap().unwrap();
+    let g1 = stale.generation.clone().expect("minted at create");
+    store.tombstone_project("app").unwrap().unwrap();
+
+    stale.state = ProjectState::Hibernated;
+    let err = store.update_project(&stale).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<ProjectWriteConflict>(),
+        Some(&ProjectWriteConflict::Deleted { id: "app".into() })
+    );
+    assert!(store.get_project("app").unwrap().is_none(), "not resurrected");
+    assert_eq!(store.project_generation("app").unwrap(), None);
+    assert!(store.get_project_tombstone("app").unwrap().is_some(), "still reserved");
+
+    // Re-opening (the generation backfill) neither sees the tombstone as a project nor mints one.
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert!(store.get_project("app").unwrap().is_none());
+    assert!(store.project_id_taken("app").unwrap());
+
+    store.clear_project_tombstone("app").unwrap();
+    store.create_project(&new_project("app", "t2")).unwrap();
+    let g2 = store.project_generation("app").unwrap().unwrap();
+    assert_ne!(g1, g2, "a re-registered slug gets a fresh generation");
+    let err = store.update_project(&stale).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<ProjectWriteConflict>(),
+        Some(&ProjectWriteConflict::Superseded { id: "app".into() })
+    );
+    let back = store.get_project("app").unwrap().unwrap();
+    assert_eq!(back.tenant_id.as_deref(), Some("t2"));
+    assert_eq!(back.state, ProjectState::Stopped);
+}

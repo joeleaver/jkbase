@@ -136,8 +136,9 @@ pub fn is_project_write_conflict(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ProjectWriteConflict>().is_some()
 }
 
-/// Why [`Store::create_project`] refused: a row for the slug already exists. Carried inside the
-/// `anyhow::Error` (test with [`is_project_exists`]); the existing row is left untouched.
+/// Why [`Store::create_project`] refused: the slug is taken — a row for it already exists, or a
+/// delete tombstone still reserves it. Carried inside the `anyhow::Error` (test with
+/// [`is_project_exists`]); the existing row or tombstone is left untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectExists {
     pub id: String,
@@ -183,15 +184,19 @@ pub(super) fn backfill_generations(txn: &redb::WriteTransaction) -> Result<usize
 impl Store {
     /// Register `project` as a NEW incarnation of its slug: insert-only, with a freshly minted
     /// generation (the caller's `generation` is ignored, so a hand-built copy can never forge
-    /// it). Refuses ([`ProjectExists`]) when the row already exists — an upsert would keep the
-    /// old incarnation's generation and hand its build caches to whoever re-registered the slug.
-    /// A read-modify-write of an existing row goes through [`Self::update_project`] instead.
-    /// Check + insert in one write txn: two racing creates can't both land.
+    /// it). Refuses ([`ProjectExists`]) when the id is taken: by a live row — an upsert would
+    /// keep the old incarnation's generation and hand its build caches to whoever re-registered
+    /// the slug — or by a delete tombstone whose cleanup hasn't finished (see `tombstones`), so
+    /// the next owner can't inherit the leftovers. A read-modify-write of an existing row goes
+    /// through [`Self::update_project`] instead. Both checks + the insert in one write txn: a
+    /// concurrent delete or registration can't slip between check and write.
     pub fn create_project(&self, project: &Project) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
+            let id = project.id.as_str();
+            let tombstoned = txn.open_table(PROJECT_TOMBSTONES)?.get(id)?.is_some();
             let mut table = txn.open_table(PROJECTS)?;
-            if table.get(project.id.as_str())?.is_some() {
+            if tombstoned || table.get(id)?.is_some() {
                 let id = project.id.clone();
                 return Err(ProjectExists { id }.into());
             }
@@ -273,6 +278,30 @@ impl Store {
         Ok(Some(generation))
     }
 
+    /// True if `id` is a live project owned by `tenant_id`, read inside `txn` — for writes that
+    /// must not outlive the project (a domain claim racing a delete): decided in the same
+    /// transaction as the write, so no delete can commit in between. A tombstoned id has no row,
+    /// and a re-registered one has its new owner, so either reads `false`.
+    pub(super) fn project_owned_in(
+        txn: &redb::WriteTransaction,
+        id: &str,
+        tenant_id: &str,
+    ) -> Result<bool> {
+        let table = txn.open_table(PROJECTS)?;
+        let Some(data) = table.get(id)? else {
+            return Ok(false);
+        };
+        let p: Project = serde_json::from_slice(data.value())?;
+        Ok(p.tenant_id.as_deref() == Some(tenant_id))
+    }
+
+    /// True if `id` can't be registered: a live project or a pending-delete tombstone holds it.
+    pub fn project_id_taken(&self, id: &str) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        Ok(txn.open_table(PROJECTS)?.get(id)?.is_some()
+            || txn.open_table(PROJECT_TOMBSTONES)?.get(id)?.is_some())
+    }
+
     pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(PROJECTS)?;
@@ -297,6 +326,9 @@ impl Store {
         Ok(projects)
     }
 
+    /// Remove the row only, leaving no tombstone. The tenant-facing delete must use
+    /// [`Store::tombstone_project`] instead, so the id stays unregistrable until its cleanup
+    /// has succeeded.
     pub fn delete_project(&self, id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let existed = {

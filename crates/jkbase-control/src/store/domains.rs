@@ -7,6 +7,16 @@ use super::*;
 /// hostnames (existing projects with these ids are grandfathered at backfill).
 pub const RESERVED_LABELS: &[&str] = &["api", "www", "console", "storage", "auth"];
 
+/// Outcome of [`Store::claim_project_domain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectDomainClaim {
+    Claimed,
+    /// The host is already claimed.
+    Taken,
+    /// The project no longer exists, or is no longer the claimant's.
+    ProjectGone,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DomainKind {
@@ -150,6 +160,32 @@ impl Store {
         };
         txn.commit()?;
         Ok(claimed)
+    }
+
+    /// [`Self::claim_domain`] for a tenant attaching a host to an EXISTING project: the claim
+    /// lands only if `record.project_id` is still a live project owned by `record.tenant_id`,
+    /// checked in the same write txn. The caller's ownership check is otherwise a separate txn,
+    /// and a delete (plus a re-registration of the slug by another tenant) committing between
+    /// the two would leave the claim on a dead id — or on the next owner's project.
+    pub fn claim_project_domain(&self, record: &DomainRecord) -> Result<ProjectDomainClaim> {
+        check_domain_table(record)?;
+        let txn = self.db.begin_write()?;
+        let outcome = if !Self::project_owned_in(&txn, &record.project_id, &record.tenant_id)? {
+            ProjectDomainClaim::ProjectGone
+        } else {
+            let mut table = txn.open_table(domain_table(&record.host))?;
+            if table.get(record.host.as_str())?.is_some() {
+                ProjectDomainClaim::Taken
+            } else {
+                let data = serde_json::to_vec(record)?;
+                table.insert(record.host.as_str(), data.as_slice())?;
+                ProjectDomainClaim::Claimed
+            }
+        };
+        if outcome == ProjectDomainClaim::Claimed {
+            txn.commit()?;
+        }
+        Ok(outcome)
     }
 
     /// Overwrite an existing record (e.g. flipping Pending → Active on verify).

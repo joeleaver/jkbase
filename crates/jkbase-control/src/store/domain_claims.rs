@@ -60,6 +60,8 @@ pub enum WildcardClaim {
     Taken(Box<DomainRecord>),
     PendingCapReached,
     TotalCapReached,
+    /// `record.project_id` no longer exists, or is no longer the claimant's: nothing written.
+    ProjectGone,
 }
 
 fn claim_generation_key(tenant_id: &str, host: &str) -> String {
@@ -128,7 +130,10 @@ impl Store {
     ///   replaced (a claim proves nothing, so an idle one can't lock the real owner out;
     ///   the grace keeps a claimant who is mid-DNS-setup from being bumped by a bot).
     ///   Whoever proves DNS first then wins — verify re-checks the row in its txn;
-    /// - an Active claim, the tenant's own claim, or a fresh pending one is `Taken`.
+    /// - an Active claim, the tenant's own claim, or a fresh pending one is `Taken`;
+    /// - and nothing lands unless `record.project_id` is still a live project owned by
+    ///   `record.tenant_id` (`ProjectGone`), so a claim racing the project's delete can't end
+    ///   up on a dead id or on the next owner's same-slug project.
     pub fn claim_wildcard(
         &self,
         record: &DomainRecord,
@@ -138,6 +143,9 @@ impl Store {
         check_domain_table(record)?;
         anyhow::ensure!(record.kind == DomainKind::Wildcard, "not a wildcard record");
         let txn = self.db.begin_write()?;
+        if !Self::project_owned_in(&txn, &record.project_id, &record.tenant_id)? {
+            return Ok(WildcardClaim::ProjectGone); // txn dropped ⇒ aborted
+        }
         let outcome = {
             let mut table = txn.open_table(WILDCARD_DOMAINS)?;
             let (mut pending, mut total) = (0usize, 0usize);

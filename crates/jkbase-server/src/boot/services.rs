@@ -3,6 +3,7 @@
 
 use crate::cli::Args;
 use crate::{auth_service, objectstore_service};
+use jkbase_control::project_gate::ProjectWriteGates;
 use jkbase_control::store::Store;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,17 +16,23 @@ use tracing::info;
 /// `storage.{domain}` to it via a reserved-host branch). Separate from the control
 /// app: SigV4 auth (not Bearer), no global body cap (uploads stream to disk), and
 /// it must never co-mingle with control-plane state.
+///
+/// `gates` MUST be the same instance the control plane's delete drains (P0-DEL-1). The service
+/// is returned too, for the control plane's `objectstore_evict` hook.
 pub(crate) fn spawn_storage(
     args: &Args,
     data_dir: PathBuf,
     store: &Store,
+    gates: Arc<ProjectWriteGates>,
     storage_tok: CancellationToken,
-) -> JoinHandle<()> {
+) -> (JoinHandle<()>, Arc<objectstore_service::ObjectStoreService>) {
     let svc = Arc::new(objectstore_service::ObjectStoreService::new(
         data_dir,
         store.clone(),
         format!("storage.{}", args.domain),
+        gates,
     ));
+    let handle = svc.clone();
     // Object-store sweeper, on boot then on a timer: aborts multipart uploads older
     // than MULTIPART_MAX_AGE (S3's abort-incomplete-multipart lifecycle) and deletes
     // segments that became unreachable (overwrite/delete/abort) once their grace has
@@ -51,7 +58,7 @@ pub(crate) fn spawn_storage(
     // stays a structural guarantee in the binary, not a unit-file line. with_graceful_shutdown
     // drains in-flight S3 transfers on an upgrade instead of cutting them mid-stream.
     let bind = format!("127.0.0.1:{}", args.storage_port);
-    tokio::spawn(async move {
+    let join = tokio::spawn(async move {
         match tokio::net::TcpListener::bind(&bind).await {
             Ok(listener) => {
                 info!(storage = %bind, "object-store service listening");
@@ -64,7 +71,8 @@ pub(crate) fn spawn_storage(
             }
             Err(e) => tracing::error!(error = %e, addr = %bind, "object-store bind failed"),
         }
-    })
+    });
+    (join, handle)
 }
 
 /// jkbase-Auth issuer service (P3): same in-process loopback model as the object store — the

@@ -43,6 +43,7 @@ mod domains;
 mod errors;
 mod git;
 mod l4;
+mod project_delete;
 mod projects;
 mod quota;
 mod rollback;
@@ -57,6 +58,7 @@ pub use deploy::*;
 pub use dns::*;
 pub use domains::*;
 pub use errors::*;
+pub use project_delete::retry_pending_project_deletes;
 pub use projects::*;
 pub use quota::*;
 pub use rollback::*;
@@ -66,6 +68,7 @@ use activation::*;
 use domain_routing::*;
 use git::*;
 use l4::*;
+use project_delete::*;
 
 pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
     let cors = CorsLayer::new()
@@ -204,3 +207,5 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod delete_race_tests;

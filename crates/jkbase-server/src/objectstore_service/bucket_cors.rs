@@ -14,6 +14,7 @@ use std::sync::Arc;
 use super::request::is_valid_project_id;
 use super::s3::{s3_access_denied, s3_error, xml_ok};
 use super::{ObjectStoreService, ProjectEntry};
+use jkbase_control::project_gate::ProjectWriteGuard;
 
 impl ObjectStoreService {
     /// Answer a browser CORS preflight. Anonymous by design: we resolve WHICH bucket's
@@ -35,7 +36,7 @@ impl ObjectStoreService {
         ) else {
             return s3_access_denied("anonymous requests are not allowed");
         };
-        let Some(store) = self.resolve_store_for_preflight(query).await else {
+        let Some((_gate, store)) = self.resolve_store_for_preflight(query).await else {
             return preflight_denied();
         };
         let cfg = match store.get_bucket_cors(bucket).await {
@@ -60,18 +61,18 @@ impl ObjectStoreService {
     /// Resolve the project store a preflight targets from the presigned
     /// `X-Amz-Credential` (`<AKID>/<date>/<region>/<service>/aws4_request`). Applies the
     /// SAME owner re-bind as the authed path so an orphaned key can't resolve to a
-    /// project a different tenant now owns. `None` (⇒ deny) when unresolvable.
+    /// project a different tenant now owns. `None` (⇒ deny) when unresolvable. The caller
+    /// holds the returned gate while it uses the store.
     async fn resolve_store_for_preflight(
         &self,
         query: &[(String, String)],
-    ) -> Option<Arc<ObjectStore>> {
+    ) -> Option<(ProjectWriteGuard, Arc<ObjectStore>)> {
         let cred = query.iter().find(|(k, _)| k == "X-Amz-Credential")?;
         let akid = cred.1.split('/').next()?;
         let key = self.control.lookup_access_key(akid).ok().flatten()?;
-        match self.control.get_project(&key.project_id) {
-            Ok(Some(p)) if p.tenant_id.as_deref() == Some(key.tenant_id.as_str()) => {}
-            _ => return None,
-        }
+        // Opening a store can create its root: under the write gate, like any request
+        // (P0-DEL-1), so a preflight can't recreate a root a delete just removed.
+        let gate = self.enter_owned(&key.project_id, &key.tenant_id).await?;
         // An anonymous preflight must not create a store for a project that never used
         // storage (it has no bucket, so no CORS config, to grant anything from).
         let root = self.data_dir.join("objectstore").join(&key.project_id);
@@ -81,7 +82,7 @@ impl ObjectStoreService {
         self.project_entry(&key.project_id)
             .await
             .ok()
-            .map(|e| e.store.clone())
+            .map(|e| (gate, e.store.clone()))
     }
 
     /// CRUD the bucket's CORS config via the S3 `?cors` subresource. Owner-authenticated

@@ -9,6 +9,7 @@ use tower::ServiceExt; // oneshot
 
 mod bucket_cors;
 mod console_api;
+mod delete_race;
 mod e2e;
 mod quota;
 mod s3_api;

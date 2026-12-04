@@ -14,6 +14,7 @@ async fn console_browser_round_trip_pagination_and_isolation() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     let go = |req: Request| {
@@ -207,6 +208,7 @@ async fn console_zero_length_declared_then_streamed_is_capped() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     assert_eq!(
@@ -282,6 +284,7 @@ async fn console_put_without_content_length_is_rejected() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     // Pre-create the bucket so we reach the length check, not a 404.

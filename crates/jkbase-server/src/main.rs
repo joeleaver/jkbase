@@ -149,8 +149,16 @@ async fn async_main() -> Result<()> {
     let proxy_shutdown = tokio_util::sync::CancellationToken::new();
     let storage_shutdown = tokio_util::sync::CancellationToken::new();
     let auth_shutdown = tokio_util::sync::CancellationToken::new();
-    let storage_join =
-        boot::services::spawn_storage(&args, data_dir.clone(), &store, storage_shutdown.clone());
+    // One write-gate set per process, shared by the object-store service and the control
+    // plane's delete (P0-DEL-1).
+    let project_gates = Arc::new(jkbase_control::project_gate::ProjectWriteGates::default());
+    let (storage_join, objectstore_svc) = boot::services::spawn_storage(
+        &args,
+        data_dir.clone(),
+        &store,
+        project_gates.clone(),
+        storage_shutdown.clone(),
+    );
     let auth_join = boot::services::spawn_auth(&args, &store, auth_shutdown.clone());
     let routing_table = new_routing_table();
     let domain_map: DomainMap = new_domain_map();
@@ -241,6 +249,8 @@ async fn async_main() -> Result<()> {
         shipper: log_shipper.clone(),
     };
     boot::control::wire_lifecycle_callbacks(&mut state, &planes);
+    state.project_gates = project_gates;
+    state.objectstore_evict = Some(Arc::new(move |id: &str| objectstore_svc.invalidate(id)));
 
     // Build pipeline. ORDER IS LOAD-BEARING: prepare_build_net reaps orphan build VMs BEFORE any
     // egress proxy binds or the memory budget admits a build, and binds the public-any listener
@@ -267,7 +277,7 @@ async fn async_main() -> Result<()> {
         boot::db_wiring::wire_db_callbacks(&mut state, &planes, &data_dir);
 
     let state = Arc::new(state);
-    let router = api::router(state, args.domain.clone());
+    let router = api::router(state.clone(), args.domain.clone());
 
     let proxy_config = boot::proxy::proxy_config(
         &args,
@@ -311,6 +321,11 @@ async fn async_main() -> Result<()> {
 
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;
+
+    // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
+    // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
+    // so the teardown sees the settled platform state.
+    boot::loops::spawn_project_delete_retry_loop(state);
 
     boot::loops::spawn_loops(
         &args,

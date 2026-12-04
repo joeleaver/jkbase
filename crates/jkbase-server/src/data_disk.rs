@@ -185,7 +185,9 @@ pub(crate) async fn fence_attach(
         Ok(d) => d,
         Err(SubstrateError::RwoUnsafe { .. }) => {
             warn!(project = %project_id, "data disk held by a live prior writer; reaping stale Firecracker and retrying attach");
-            reap_firecracker(project_id).await;
+            if let Err(e) = reap_firecracker(project_id).await {
+                warn!(project = %project_id, error = %e, "reaping the stale Firecracker failed; the retried attach refuses if it still holds the disk");
+            }
             tokio::time::sleep(Duration::from_millis(300)).await;
             data_disk
                 .attach_rwo(project_id, token)

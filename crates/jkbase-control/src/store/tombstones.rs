@@ -1,0 +1,108 @@
+//! Project-delete tombstones: the durable "deleting" state that keeps a deleted project's id
+//! unregistrable until every piece of its per-id state is gone.
+//!
+//! Project ids are a GLOBAL first-come slug namespace and nearly every per-project resource is
+//! keyed by the bare id (data disk `{id}.img`, secrets, object-store root, git repo, issuer
+//! keys, …). If delete removed the row and then a cleanup step failed, the next tenant to
+//! register the slug would inherit whatever survived. So delete swaps the `PROJECTS` row for a
+//! tombstone in ONE transaction, [`Store::create_project`] refuses a tombstoned id in the
+//! same transaction that inserts, and the tombstone is cleared only after cleanup succeeds.
+
+use super::*;
+
+/// A deleted project whose cleanup has not (yet) fully succeeded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectTombstone {
+    pub project_id: String,
+    /// The tenant that owned the project when it was deleted (for the operator log only —
+    /// nothing is ever authorized against it).
+    pub tenant_id: Option<String>,
+    pub deleted_at: u64,
+    /// Cleanup attempts that have failed so far.
+    pub failed_attempts: u32,
+    /// What the last failed attempt reported.
+    pub last_error: Option<String>,
+}
+
+impl Store {
+    /// Atomically remove `id`'s project row and leave a tombstone in its place. `None` (and
+    /// nothing written) if the project doesn't exist. A tombstone already present (an earlier
+    /// delete's cleanup still pending) is kept as is.
+    pub fn tombstone_project(&self, id: &str) -> Result<Option<Project>> {
+        let txn = self.db.begin_write()?;
+        let project = {
+            let mut projects = txn.open_table(PROJECTS)?;
+            let removed = projects.remove(id)?;
+            match removed {
+                Some(data) => serde_json::from_slice::<Project>(data.value())?,
+                None => return Ok(None), // txn dropped ⇒ aborted, nothing written
+            }
+        };
+        {
+            let mut tombs = txn.open_table(PROJECT_TOMBSTONES)?;
+            if tombs.get(id)?.is_none() {
+                let tomb = ProjectTombstone {
+                    project_id: id.to_string(),
+                    tenant_id: project.tenant_id.clone(),
+                    deleted_at: auth::timestamp(),
+                    failed_attempts: 0,
+                    last_error: None,
+                };
+                tombs.insert(id, serde_json::to_vec(&tomb)?.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        Ok(Some(project))
+    }
+
+    pub fn get_project_tombstone(&self, id: &str) -> Result<Option<ProjectTombstone>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(PROJECT_TOMBSTONES)?;
+        match table.get(id)? {
+            Some(data) => Ok(Some(serde_json::from_slice(data.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_project_tombstones(&self) -> Result<Vec<ProjectTombstone>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(PROJECT_TOMBSTONES)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            let (_key, value) = entry?;
+            out.push(serde_json::from_slice(value.value())?);
+        }
+        Ok(out)
+    }
+
+    /// Record a failed cleanup attempt (the tombstone stays). No-op if it was cleared meanwhile.
+    pub fn record_tombstone_failure(&self, id: &str, error: &str) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(PROJECT_TOMBSTONES)?;
+            let current: Option<ProjectTombstone> = match table.get(id)? {
+                Some(data) => Some(serde_json::from_slice(data.value())?),
+                None => None,
+            };
+            if let Some(mut tomb) = current {
+                tomb.failed_attempts = tomb.failed_attempts.saturating_add(1);
+                tomb.last_error = Some(error.to_string());
+                table.insert(id, serde_json::to_vec(&tomb)?.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Clear `id`'s tombstone, freeing the id for registration. Call ONLY once every cleanup
+    /// step has succeeded.
+    pub fn clear_project_tombstone(&self, id: &str) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        let existed = {
+            let mut table = txn.open_table(PROJECT_TOMBSTONES)?;
+            table.remove(id)?.is_some()
+        };
+        txn.commit()?;
+        Ok(existed)
+    }
+}
