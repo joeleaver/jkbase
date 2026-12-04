@@ -8,6 +8,9 @@ use super::*;
 pub struct BuildStartedResponse {
     pub build_id: u64,
     pub project_id: String,
+    /// Whether this build runs cold (`?no_cache=true`, honoured). Echoed so the CLI can tell a
+    /// server that ignored the flag (one that predates it) from one that took it.
+    pub no_cache: bool,
 }
 
 /// `POST /projects/{id}/build` — the one build-pipeline intake funnel. Accepts a
@@ -25,12 +28,14 @@ pub(super) async fn build(
     if let Err(e) = require_project_owner(&state, &tenant, &id) {
         return e.into_response();
     }
-    match start_build_job(&state, &id, &tenant.id, body.to_vec(), q.options()) {
+    let options = q.options();
+    match start_build_job(&state, &id, &tenant.id, body.to_vec(), options) {
         Ok(build_id) => (
             StatusCode::ACCEPTED,
             Json(BuildStartedResponse {
                 build_id,
                 project_id: id,
+                no_cache: options.no_cache,
             }),
         )
             .into_response(),
