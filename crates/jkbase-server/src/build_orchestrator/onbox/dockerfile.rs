@@ -67,6 +67,7 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
             error: None,
             source_commit: None,
             build_timeout_secs: None,
+            notes: Vec::new(),
             created_at: now(),
             updated_at: now(),
         })

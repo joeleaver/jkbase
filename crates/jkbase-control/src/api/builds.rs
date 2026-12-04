@@ -180,6 +180,7 @@ pub(super) fn start_build_job(
         error: None,
         source_commit: None,
         build_timeout_secs: None,
+        notes: Vec::new(),
         created_at: now,
         updated_at: now,
     };
@@ -299,11 +300,15 @@ pub(super) async fn run_build_job(
 
     let activate_start = std::time::Instant::now();
     match activate_deployment(&state, &mut project, &staged).await {
-        Ok(version) => {
+        Ok(Activated {
+            version,
+            layer_cache_note,
+        }) => {
             let activate_ms = activate_start.elapsed().as_millis() as u64;
             update_build(&state, project_id, build_id, |r| {
                 r.phase = BuildPhase::Succeeded;
                 r.deployed_version = Some(version);
+                r.notes.extend(layer_cache_note.clone());
                 r.phase_timings_ms.insert("fanout".to_string(), fanout_ms);
                 r.phase_timings_ms
                     .insert("activate".to_string(), activate_ms);

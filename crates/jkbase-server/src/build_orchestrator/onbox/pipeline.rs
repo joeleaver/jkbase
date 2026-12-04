@@ -331,6 +331,7 @@ console.log("listening on " + port);
             error: None,
             source_commit: None,
             build_timeout_secs: None,
+            notes: Vec::new(),
             created_at: now(),
             updated_at: now(),
         })

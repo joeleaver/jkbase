@@ -193,6 +193,21 @@ pub type BuildCallback = Arc<
         + Sync,
 >;
 
+/// A project's Dockerfile layer caches (`buildcache/{id}/df-*`, design §6.4), as activation
+/// sees them. They are a cache, so a kept one must never cost the tenant a deploy: when the
+/// storage cap would refuse a deploy that fits without them, activation drops them all and the
+/// deploy goes ahead. Provided by the server, which owns their per-cache locks.
+pub trait LayerCaches: Send + Sync {
+    /// What they count toward the project's storage footprint: the allocated bytes of each
+    /// image and its record, as `jkbase_common::storage` counts every build-cache file.
+    fn footprint_bytes(&self, project_id: &str) -> u64;
+    /// Delete them all, each under its per-cache lock. Returns how many were deleted.
+    fn drop_all<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = usize> + Send + 'a>>;
+}
+
 pub type RoutingTable = Arc<tokio::sync::RwLock<std::collections::HashMap<String, String>>>;
 /// host-key → owner/site, mirror of all Active domains (see jkbase-proxy::DomainMap).
 pub type DomainMap = Arc<tokio::sync::RwLock<std::collections::HashMap<String, DomainTarget>>>;
@@ -262,6 +277,9 @@ pub struct AppState {
     /// Server-provided per-target build orchestrator (mirrors `deploy_callback`).
     /// `None` disables the server-side build pipeline (`POST /build` → 501).
     pub build_callback: Option<BuildCallback>,
+    /// The project's Dockerfile layer caches, which activation drops when they alone would make
+    /// the storage cap refuse a deploy. `None` ⇒ no build pipeline, so no layer caches.
+    pub layer_caches: Option<Arc<dyn LayerCaches>>,
     pub routing_table: Option<RoutingTable>,
     pub domain_map: Option<DomainMap>,
     pub cert_request: Option<CertRequest>,
@@ -330,6 +348,7 @@ impl AppState {
             deploy_precheck_callback: None,
             teardown_callback: None,
             build_callback: None,
+            layer_caches: None,
             routing_table: None,
             domain_map: None,
             cert_request: None,

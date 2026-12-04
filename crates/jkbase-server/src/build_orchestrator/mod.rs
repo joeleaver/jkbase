@@ -82,6 +82,7 @@ pub use host_setup::{provision_cgroup, reconcile_on_boot, stage_kernel};
 pub use net::{BuildNet, BuildNetwork, gate_on_socket_destroy};
 pub use run::run_project_build;
 pub use warm_cache::spawn_sweeper as spawn_cache_sweeper;
+pub use warm_cache::ProjectLayerCaches;
 
 use jkbase_control::store::Store;
 use std::collections::HashMap;

@@ -102,6 +102,7 @@ fn save_building_record(store: &jkbase_control::store::Store, project_id: &str, 
             error: None,
             source_commit: None,
             build_timeout_secs: None,
+            notes: Vec::new(),
             created_at: now(),
             updated_at: now(),
         })

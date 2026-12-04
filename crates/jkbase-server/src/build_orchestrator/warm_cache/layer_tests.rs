@@ -367,22 +367,32 @@ async fn layer_promotion_refused_past_the_storage_quota() {
 #[tokio::test]
 async fn quota_gate_counts_the_larger_of_live_and_staged() {
     let root = tempfile::tempdir().unwrap();
+    // A live 3 MiB deployment (`hosting/p/live` → `deployments/v1`).
+    let project = root.path().join("hosting/p");
+    std::fs::create_dir_all(project.join("deployments/v1")).unwrap();
+    std::fs::write(
+        project.join("deployments/v1/layer.erofs"),
+        vec![1u8; 3 * MIB as usize],
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("deployments/v1", project.join("live")).unwrap();
+    // This build stages a 1 MiB one so far: the live one is the larger, and counts.
     let staged = root.path().join("staged");
     std::fs::create_dir_all(&staged).unwrap();
-    std::fs::write(staged.join("layer.erofs"), vec![3u8; 2 * MIB as usize]).unwrap();
-    let gate = QuotaGate {
-        cap_bytes: MIB,
+    std::fs::write(staged.join("layer.erofs"), vec![3u8; MIB as usize]).unwrap();
+    let gate = |cap_bytes| QuotaGate {
+        cap_bytes,
         ..no_quota(root.path())
     };
-    assert!(
-        gate.over("p").is_some(),
-        "the deployment being staged counts"
-    );
-    let gate = QuotaGate {
-        cap_bytes: 4 * MIB,
-        ..no_quota(root.path())
-    };
-    assert_eq!(gate.over("p"), None);
+    let footprint = gate(2 * MIB).over("p").expect("the live deployment counts");
+    assert!(footprint >= 3 * MIB, "{footprint}");
+    assert_eq!(gate(4 * MIB).over("p"), None);
+    // The staged one grows past the live one: now it counts.
+    std::fs::write(staged.join("big.erofs"), vec![3u8; 4 * MIB as usize]).unwrap();
+    let footprint = gate(4 * MIB)
+        .over("p")
+        .expect("the staged deployment counts");
+    assert!(footprint >= 5 * MIB, "{footprint}");
 }
 
 #[tokio::test]
@@ -432,4 +442,46 @@ async fn the_sweep_ages_out_an_idle_layer_cache() {
     let reaped = super::super::sweep::sweep(root.path(), &store, &CacheLocks::default(), NOW).await;
     assert_eq!(reaped, 1);
     assert!(young.exists() && !old.exists());
+}
+
+#[tokio::test]
+async fn activation_drops_every_layer_cache_and_counts_what_they_hold() {
+    use jkbase_control::api::LayerCaches;
+    let root = tempfile::tempdir().unwrap();
+    let dir = cache_dir(root.path(), "p");
+    let put = |name: &str, bytes: usize| {
+        let image = dir.join(name);
+        std::fs::write(&image, vec![7u8; bytes]).unwrap();
+        lineage::write_meta(&image, &CacheMeta::fresh("g", NOW)).unwrap();
+        image
+    };
+    let a = put("df-server-a-1.sealcap.img", 2 * MIB as usize);
+    let b = put("df-server-b-2.sealcap.img", MIB as usize);
+    let lang = put("node.img", MIB as usize);
+    let locks = std::sync::Arc::new(CacheLocks::default());
+    let caches = super::super::ProjectLayerCaches::new(root.path().to_path_buf(), locks.clone());
+    let held = caches.footprint_bytes("p");
+    assert!(
+        (3 * MIB..4 * MIB).contains(&held),
+        "both images and their records: {held}"
+    );
+    assert_eq!(caches.footprint_bytes("other"), 0);
+
+    // A cache whose lock a sweep holds is waited for, not skipped.
+    let b_lock = super::super::lock_for(&locks, "p/df-server-b-2").await;
+    let held_b = b_lock.lock_owned().await;
+    let drop_all = tokio::spawn({
+        let caches =
+            super::super::ProjectLayerCaches::new(root.path().to_path_buf(), locks.clone());
+        async move { caches.drop_all("p").await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!drop_all.is_finished(), "waits for the held cache");
+    drop(held_b);
+    assert_eq!(drop_all.await.unwrap(), 2);
+    for image in [&a, &b] {
+        assert!(!image.exists() && !lineage::meta_path(image).exists());
+    }
+    assert!(lang.exists(), "language warm caches stay");
+    assert_eq!(caches.footprint_bytes("p"), 0);
 }

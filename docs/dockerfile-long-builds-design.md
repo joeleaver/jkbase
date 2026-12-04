@@ -371,6 +371,17 @@ v1; D7.
   the live deployment's and the build's staged deployment's reserved bytes, with the capture
   already in `buildcache/{id}/` (so counted by its allocated blocks). A staged deployment other
   targets are still writing counts as far as it is written.
+- **Quota at activation (the exact check).** The promotion gate runs before the deployment is
+  fully staged (and before activation extracts server rootfs tarballs), so it can keep a capture
+  that activation's storage cap then counts on top of the whole deployment: cap 10 GiB, capture
+  6 GiB, artifact 5 GiB passes the gate and is refused at activation, on every rebuild. So a kept
+  layer cache must never cost a deploy: when activation's cap would refuse a deploy that fits
+  without the project's layer caches, it drops them all (each under its per-cache lock, after the
+  pre-activation refusal checks pass, so a deploy refused for another reason keeps them), checks
+  again, and deploys; the build record's `notes` says "layer cache not kept: storage quota". This
+  covers every activation (a build, an artifact deploy, a schema push), and reused targets' caches
+  too, which the promotion gate never saw. Moving the gate after staging instead was rejected: it
+  would still run before rootfs extraction, so it could still undercount.
 - **Host disk admission (the disk-fill bound).** A build VM's RW drives are guest-fillable to
   their logical size, and the seal capture writes up to another cache's worth: for a Dockerfile
   build ~16 + 6 + 16 GiB live plus 16 GiB of capture. Build-cache images are a known gap in the

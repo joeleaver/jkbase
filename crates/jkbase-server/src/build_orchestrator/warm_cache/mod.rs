@@ -10,16 +10,19 @@
 //! - [`lineage`] — the `.meta` record: project generation + lineage age (P0-BC-1).
 //! - [`layer`] — the layer cache's toolchain, extent-hash, rotation and quota rules (§6.3–6.4).
 //! - [`promote`] — the post-build promotion decision and its crash-safe install.
-//! - [`sweep`] — the boot + periodic sweep that ages out idle projects' caches, and the
-//!   per-build reclaim of layer caches whose target is gone.
+//! - [`sweep`] — the boot + periodic sweep that ages out idle projects' caches.
+//! - [`shed`] — deleting layer caches on purpose: those of targets that are gone (after each
+//!   build), and all of a project's when a deploy fits its storage quota only without them.
 
 pub(crate) mod layer;
 pub(crate) mod lineage;
 mod promote;
+mod shed;
 mod sweep;
 
 pub(crate) use promote::{Promotion, promote};
-pub(super) use sweep::prune_orphan_layer_caches;
+pub use shed::ProjectLayerCaches;
+pub(super) use shed::prune_orphan_layer_caches;
 pub use sweep::spawn_sweeper;
 
 use super::BuildDeps;

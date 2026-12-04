@@ -2,7 +2,8 @@
 //! ([`lineage::validate`]) to every cache image at rest, so an IDLE project's cache still ages
 //! out at [`lineage::MAX_LINEAGE_AGE`] and a cache left by an interrupted delete is gone before
 //! anyone could attach it (design §6.2–6.3). Per-target artifact entries (`targets/`) get the
-//! same treatment by their own rule (`build_cache::sweep_targets`).
+//! same treatment by their own rule (`build_cache::sweep_targets`). Deleting a project's layer
+//! caches on purpose (a target gone, or the storage quota) is [`super::shed`].
 
 use super::{BuildDeps, CacheLocks, key_of, lineage, lock_for};
 use jkbase_control::store::Store;
@@ -76,39 +77,6 @@ pub(super) async fn sweep(data_dir: &Path, store: &Store, locks: &CacheLocks, no
     reaped
 }
 
-/// After a build of `project_id` in which every target built or was reused: delete the layer
-/// caches (`df-*`) of Dockerfile targets the project no longer declares (renamed, removed, or
-/// no longer `builder = "dockerfile"`), so they stop being billed now rather than when their
-/// lineage ages out. `live_keys` are the cache keys of this build's Dockerfile targets. Runs
-/// inside the build job (deploy lock held), so no other build of the project holds a cache
-/// lock; one that is held anyway (the sweep) is skipped. Returns how many were deleted.
-pub(crate) async fn prune_orphan_layer_caches(
-    dir: &Path,
-    project_id: &str,
-    locks: &CacheLocks,
-    live_keys: &[String],
-) -> usize {
-    let mut pruned = 0;
-    for image in cache_images(dir) {
-        let Some(key) = image.file_name().and_then(|n| n.to_str()).and_then(key_of) else {
-            continue;
-        };
-        if !key.starts_with(super::layer::LAYER_KEY_PREFIX) || live_keys.iter().any(|k| k == key) {
-            continue;
-        }
-        let lock = lock_for(locks, &format!("{project_id}/{key}")).await;
-        let Ok(_held) = lock.try_lock_owned() else {
-            continue;
-        };
-        jkbase_orch::build_vm::sweep_cache_leftovers(&image);
-        remove_meta_temps(&image);
-        lineage::remove_image(&image);
-        info!(project = %project_id, image = %image.display(), "layer cache of a target no longer declared deleted");
-        pruned += 1;
-    }
-    pruned
-}
-
 /// Per-target entries of one project dir that no build of its current incarnation may reuse.
 /// No lock: a build only ever records or reuses entries of the current generation, which this
 /// keeps. A store error skips the project (its lookups fail closed meanwhile).
@@ -127,7 +95,7 @@ fn sweep_project_targets(dir: &Path, project_id: &str, store: &Store, now: u64) 
 }
 
 /// Every cache image named in `dir` (top level only), by its `.img` or its `.meta`.
-fn cache_images(dir: &Path) -> BTreeSet<PathBuf> {
+pub(super) fn cache_images(dir: &Path) -> BTreeSet<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return BTreeSet::new();
     };
@@ -146,7 +114,7 @@ fn cache_images(dir: &Path) -> BTreeSet<PathBuf> {
 }
 
 /// Remove `<image stem>.meta.tmp-*` files a crash mid-`write_meta` left.
-fn remove_meta_temps(image: &Path) {
+pub(super) fn remove_meta_temps(image: &Path) {
     let (Some(dir), Some(meta)) = (image.parent(), lineage::meta_path(image).file_name().map(|n| n.to_os_string())) else {
         return;
     };
