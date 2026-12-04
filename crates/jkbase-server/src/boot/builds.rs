@@ -18,7 +18,7 @@ pub(crate) struct BuildNetPrep {
     pub(crate) fc_release: PathBuf,
     pub(crate) build_kernel: PathBuf,
     pub(crate) build_uid: u32,
-    pub(crate) build_net: Option<Arc<build_orchestrator::BuildNet>>,
+    pub(crate) build_net: build_orchestrator::BuildNetwork,
 }
 
 pub(crate) async fn prepare_build_net(
@@ -93,13 +93,26 @@ pub(crate) async fn prepare_build_net(
     // public-any (:3129) proxy is active, also install the L2 source-guard that pins
     // each build VM to its own source IP/MAC — without it the per-lease :3129 grant
     // is spoofable (a hostile non-dockerfile VM could forge a dockerfile VM's IP).
-    if let Some(net) = &build_net {
-        net.verify_firewall().await?;
-        net.ensure_source_guard().await?;
-        // Not fail-closed: the release-time socket purge is a backstop behind the proxies'
-        // own revoke, so a kernel without it only gets a warning.
-        net.probe_socket_destroy().await;
-    }
+    // Fail closed on socket destroy too: without it a released slot can carry its last
+    // holder's queued proxy connection to the next (see `gate_on_socket_destroy`). That is a
+    // missing kernel capability rather than a provisioning step, so it switches build
+    // networking off — no pool, no proxies, every build VM refused with the reason — instead
+    // of keeping the whole server (and its hosted projects) down.
+    let mut public_any_proxy = public_any_proxy;
+    let build_net = match build_net {
+        Some(net) => {
+            net.verify_firewall().await?;
+            net.ensure_source_guard().await?;
+            let socket_destroy = net.probe_socket_destroy().await;
+            let network = build_orchestrator::gate_on_socket_destroy(net, socket_destroy);
+            if let build_orchestrator::BuildNetwork::Refused(reason) = &network {
+                tracing::error!("{reason}");
+                public_any_proxy = None; // drop the bound :3129 listener: nothing may use it
+            }
+            network
+        }
+        None => build_orchestrator::BuildNetwork::Offline,
+    };
     Ok((
         BuildNetPrep {
             fc_release,

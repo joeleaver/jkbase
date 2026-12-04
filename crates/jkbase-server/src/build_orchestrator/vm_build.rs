@@ -11,7 +11,7 @@ use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_ar
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
 use super::toolchain::{detect_language, toolchain_builder_digest};
 use super::warm_cache::is_seal_captured_toolchain;
-use super::{BuildDeps, dockerfile, lease::SharedLease, now, warm_cache};
+use super::{BuildDeps, BuildNetwork, dockerfile, lease::SharedLease, now, warm_cache};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::store::TargetKind;
@@ -180,6 +180,13 @@ pub(super) async fn build_one_target_inner(
         }
     }
 
+    // This target needs a build VM. Every build VM on a `--build-net` host runs networked, so
+    // one whose build network was refused at boot (see `BuildNetwork::Refused`) fails here,
+    // before it takes a cache lock or memory, with the reason the operator must fix.
+    if let BuildNetwork::Refused(reason) = &deps.net {
+        bail!("{reason}");
+    }
+
     // This target is going to build. If the ONLY difference from an earlier build is in the
     // hinted paths, say so — with the exact `exclude` line that would have made it a reuse.
     // (Computed only when there is something to hint; the digest memo means no file is re-read.)
@@ -324,15 +331,17 @@ pub(super) async fn build_one_target_inner(
     // fetch deps through the egress proxy during FETCH and is sealed for COMPILE. The seal
     // returns the lease once the TAP is gone; the exit path below returns it otherwise.
     let lease = match &deps.net {
-        Some(net) => Some(
+        BuildNetwork::On(net) => Some(
             net.acquire(is_dockerfile)
                 .await
                 .context("acquire build network")?,
         ),
-        None => None,
+        BuildNetwork::Offline => None,
+        // Already refused above, before the cache lock and memory; kept fail-closed.
+        BuildNetwork::Refused(reason) => bail!("{reason}"),
     };
     let (tap_device, guest_mac, guest_ip, gateway_ip, egress_proxy, seal, lease) =
-        match (&deps.net, lease) {
+        match (deps.net.pool(), lease) {
             (Some(net), Some(l)) => {
                 let (tap, mac, ip) = (l.tap.clone(), l.mac.clone(), l.guest_ip.clone());
                 let shared = SharedLease::new(l);

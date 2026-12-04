@@ -137,7 +137,7 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
         console_log_max_bytes: 1024 * 1024,
         max_concurrent: 1,
         mem_budget: Arc::new(crate::build_mem_budget::BuildMemBudget::unlimited()),
-        net,
+        net: net.map_or(BuildNetwork::Offline, BuildNetwork::On),
         fetch_deadline: Duration::from_secs(300),
         cache_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         cache_size_bytes: 512 * 1024 * 1024,

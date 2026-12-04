@@ -69,7 +69,7 @@ mod test_prelude;
 mod tests;
 
 pub use host_setup::{provision_cgroup, reconcile_on_boot, stage_kernel};
-pub use net::BuildNet;
+pub use net::{BuildNet, BuildNetwork, gate_on_socket_destroy};
 pub use run::run_project_build;
 
 use jkbase_control::store::Store;
@@ -123,8 +123,8 @@ pub struct BuildDeps {
     pub max_concurrent: usize,
     /// Host-wide guest-RAM budget every build VM of every job reserves from before booting.
     pub mem_budget: Arc<crate::build_mem_budget::BuildMemBudget>,
-    /// Isolated build network for dependency fetches; `None` → offline builds.
-    pub net: Option<Arc<BuildNet>>,
+    /// Isolated build network for dependency fetches, offline, or refused (every build VM fails).
+    pub net: BuildNetwork,
     /// Max time the FETCH phase may hold the network before the host force-seals.
     pub fetch_deadline: Duration,
     /// Per-`(project,language)` locks serializing the shared warm-cache image:

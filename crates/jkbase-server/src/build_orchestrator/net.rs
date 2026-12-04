@@ -10,10 +10,50 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+/// The build network a server runs its build VMs with, decided once at boot.
+pub enum BuildNetwork {
+    /// No `--build-net`: builds run network-free.
+    Offline,
+    /// The isolated build network, its firewall, source guard and socket purge verified.
+    On(Arc<BuildNet>),
+    /// `--build-net` was asked for but this host can't isolate it, so build networking is off
+    /// and every build VM is refused with this reason — never run offline instead, which would
+    /// only fail later and more obscurely.
+    Refused(String),
+}
+
+impl BuildNetwork {
+    /// The pool, when build networking is on.
+    pub fn pool(&self) -> Option<&Arc<BuildNet>> {
+        match self {
+            Self::On(net) => Some(net),
+            Self::Offline | Self::Refused(_) => None,
+        }
+    }
+}
+
+/// Why build networking is refused on a host whose kernel can't destroy sockets by peer.
+pub const NO_SOCKET_DESTROY: &str = "build networking is disabled: this host can't destroy \
+     sockets by peer (`ss -K` needs a kernel with CONFIG_INET_DIAG_DESTROY, and CAP_NET_ADMIN), \
+     so a released build IP's queued or orphaned proxy connections could reach the next build \
+     that leases it; rebuild the kernel with CONFIG_INET_DIAG_DESTROY=y and restart jkbase-server";
+
+/// Gate a verified pool on the boot socket-destroy probe ([`BuildNet::probe_socket_destroy`]).
+/// FAIL-CLOSED, like the firewall and source-guard checks: without socket destroy the release
+/// purge ([`super::lease`]) can't stop a released IP's not-yet-accepted or orphaned proxy
+/// connection from carrying over to the slot's next holder — another, hostile tenant.
+pub fn gate_on_socket_destroy(net: Arc<BuildNet>, socket_destroy: bool) -> BuildNetwork {
+    if socket_destroy {
+        BuildNetwork::On(net)
+    } else {
+        BuildNetwork::Refused(NO_SOCKET_DESTROY.to_string())
+    }
+}
+
 /// Isolated per-build network: an IP/TAP slot pool on the build bridge. A build
 /// VM can reach ONLY the egress proxy on the gateway (enforced host-side by the
 /// firewall from `tools/setup-build-net.sh`); the proxy does the allowlist +
-/// public-IP pinning. `None` in [`super::BuildDeps`] → offline (network-free) builds.
+/// public-IP pinning. See [`BuildNetwork`] for how [`super::BuildDeps`] holds it.
 pub struct BuildNet {
     pub bridge: String,
     pub gateway: String,

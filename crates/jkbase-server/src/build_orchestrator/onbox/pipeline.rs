@@ -396,7 +396,7 @@ console.log("listening on " + port);
         console_log_max_bytes: 1024 * 1024,
         max_concurrent: 1,
         mem_budget: Arc::new(crate::build_mem_budget::BuildMemBudget::unlimited()),
-        net,
+        net: net.map_or(BuildNetwork::Offline, BuildNetwork::On),
         // Real `bun install` over the network needs more headroom than the
         // offline rung's compile; the seal fires on FETCH-COMPLETE before this.
         fetch_deadline: Duration::from_secs(if workload.networked() { 180 } else { 120 }),

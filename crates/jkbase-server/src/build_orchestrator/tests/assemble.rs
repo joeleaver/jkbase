@@ -179,7 +179,7 @@ async fn intake_drops_ignored_paths_from_unfiltered_source() {
         console_log_max_bytes: 0,
         max_concurrent: 1,
         mem_budget: Arc::new(crate::build_mem_budget::BuildMemBudget::unlimited()),
-        net: None,
+        net: crate::build_orchestrator::BuildNetwork::Offline,
         fetch_deadline: Duration::from_secs(1),
         cache_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         cache_size_bytes: 0,

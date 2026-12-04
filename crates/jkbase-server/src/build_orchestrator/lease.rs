@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use jkbase_orch::build_vm::SealFn;
 use std::net::IpAddr;
 use std::sync::Arc;
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 /// A leased build-network slot (its TAP + guest IP/MAC); returned via [`BuildNet::release`].
 pub struct NetLease {
@@ -173,12 +173,12 @@ impl BuildNet {
     }
 
     /// Check, once at boot, that this host can destroy sockets by peer (`ss -K`, which needs
-    /// a kernel with CONFIG_INET_DIAG_DESTROY and CAP_NET_ADMIN), and warn if it can't: the
-    /// release-time purge then can't close the windows only it covers (see [`purge_ip`]).
-    /// `ss -K` exits 0 either way, so the probe proves it on a real loopback connection: it
-    /// kills the accepted end, matched on both ports so no other socket is touched, and looks
-    /// for the abort (ECONNABORTED) on it.
-    pub async fn probe_socket_destroy(&self) {
+    /// a kernel with CONFIG_INET_DIAG_DESTROY and CAP_NET_ADMIN). Without it the release-time
+    /// purge can't close the windows only it covers (see [`purge_ip`]), so boot refuses build
+    /// networking ([`super::net::gate_on_socket_destroy`]). `ss -K` exits 0 either way, so the
+    /// probe proves it on a real loopback connection: it kills the accepted end, matched on both
+    /// ports so no other socket is touched, and looks for the abort (ECONNABORTED) on it.
+    pub async fn probe_socket_destroy(&self) -> bool {
         let destroyed = async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
             let lport = listener.local_addr().ok()?.port();
@@ -191,13 +191,7 @@ impl BuildNet {
             self.host.run("ss", args).await;
             Some(server.take_error().ok().flatten().is_some())
         };
-        if destroyed.await != Some(true) {
-            warn!(
-                "build network: this host can't destroy sockets by peer (`ss -K` needs \
-                 CONFIG_INET_DIAG_DESTROY + CAP_NET_ADMIN); a released build IP's not-yet-\
-                 accepted or orphaned proxy sockets can outlive its lease"
-            );
-        }
+        destroyed.await == Some(true)
     }
 
     async fn setup_tap(&self, tap: &str) -> Result<()> {
@@ -238,7 +232,13 @@ impl BuildNet {
 ///   grant: `accept` can't say when the handshake happened, so no grant epoch checked after it
 ///   could tell the two holders apart), and a proxy socket closed normally just before the
 ///   release, orphaned in the kernel with unacked data it would retransmit to the next holder.
-///   Destroying one sends at most an RST, which goes nowhere: the TAP is already gone.
+///   A destroyed backlog connection is aborted in place; when the proxy later accepts it,
+///   [`crate::egress_peers::PeerRegistry::admit`]'s `peer_addr()` fails (ENOTCONN) and the
+///   connection is refused. An orphan is SOCK_DEAD, which `tcp_abort` handles by kernel: before
+///   ~6.12 it skips the destroy but still purges the socket's write queue, so the unacked data
+///   can no longer be retransmitted to the next holder; from ~6.12 the orphan is destroyed
+///   outright. Destroying a socket sends at most an RST, which goes nowhere: the TAP is
+///   already gone.
 /// - `conntrack -D -s/-d <ip>` drops every tracked flow from or to `ip`.
 fn purge_ip(ip: &str) -> [(&'static str, Vec<String>); 3] {
     [

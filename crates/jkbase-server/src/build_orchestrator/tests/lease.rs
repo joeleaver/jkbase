@@ -298,3 +298,24 @@ async fn a_slot_with_an_open_proxy_connection_is_not_reused() {
     drop(new);
     next.release().await;
 }
+
+/// Socket destroy gates the whole build network, fail-closed: a host that has it keeps the
+/// pool; one that lacks it gets no pool and a refusal naming the missing kernel option.
+#[test]
+fn build_networking_is_refused_without_socket_destroy() {
+    let host = Arc::new(FakeHost::default());
+    let pool = net(&host);
+    match gate_on_socket_destroy(Arc::clone(&pool), true) {
+        BuildNetwork::On(on) => assert!(Arc::ptr_eq(&on, &pool), "supported: the pool runs"),
+        _ => panic!("a host that can destroy sockets keeps its build network"),
+    }
+    let refused = gate_on_socket_destroy(pool, false);
+    assert!(refused.pool().is_none(), "unsupported: no pool, so no proxies and no leases");
+    match refused {
+        BuildNetwork::Refused(reason) => {
+            assert_eq!(reason, NO_SOCKET_DESTROY);
+            assert!(reason.contains("CONFIG_INET_DIAG_DESTROY"), "{reason}");
+        }
+        _ => panic!("a host that can't destroy sockets must refuse build networking"),
+    }
+}

@@ -23,9 +23,12 @@ pub(crate) fn spawn_egress_proxies(
     };
     // Spawn the build egress proxy (default-deny forward proxy + SSRF defense).
     // With --build-net it binds on the build gateway (where the firewall lets the
-    // build VMs reach it); otherwise on an explicit --egress-addr.
+    // build VMs reach it); otherwise on an explicit --egress-addr. With --build-net but no
+    // pool, build networking was refused at boot (`BuildNetwork::Refused`): no proxy at all.
     let egress_addr = if args.build_net {
-        Some(format!("{}:{}", args.build_gateway, args.build_proxy_port))
+        build_peers
+            .as_ref()
+            .map(|_| format!("{}:{}", args.build_gateway, args.build_proxy_port))
     } else {
         args.egress_addr.clone()
     };
