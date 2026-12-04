@@ -364,13 +364,27 @@ v1; D7.
      per-tenant admission). Each build VM reserves, before anything of it is written: the
      logical size of its scratch + output + cache drives, one cache-capture allowance, its
      source image (sized from the build input, then written to exactly that size), and one
-     collection allowance equal to the output drive's logical size. Every host copy out of the
-     output image (the dumped artifact, the untarred static tree, a precompiled module) is
-     charged against the collection allowance before it is written and refused past it; the part
-     kept in staging stays reserved until the staged deployment is handed back or deleted, the
-     rest is released at teardown. A Dockerfile build reserves 16 + 6 + 16 GiB of drives,
-     16 GiB of capture and 6 GiB of collection, plus its source. The build input is hard-linked from the unpacked upload, never copied, so
-     it takes no data (a file that can't be linked fails the build). The
+     collection allowance equal to the output drive's logical size, plus its console log
+     (`console_log_max_bytes`, guest-filled). Every host copy out of the output image (the
+     dumped artifact, the untarred static tree, a precompiled module) is charged against the
+     collection allowance before it is written and refused past it. A Dockerfile build reserves
+     16 + 6 + 16 GiB of drives, 16 GiB of capture and 6 GiB of collection, plus its source.
+     **The build job's own files** reserve too. Every job owns two trees, its workspace (the
+     unpacked upload, each target's build input, images and temporaries) and its staged
+     deployment, and every write into either is charged to a reservation BEFORE it is made, by
+     the only code that writes there (`build_orchestrator::workspace`). The job reserves nothing
+     up front: it grows through the same fair admission (64 MiB steps), up to the project's
+     storage quota (a deployment past it is refused at activation anyway). So a gzip bomb in an
+     upload, or in a cached site tarball, stops at that limit with nothing past it written.
+     What a target collects, out of its VM's allowance, passes to the job. **Every job
+     reservation is held until the trees are deleted** (the workspace always, the staged
+     deployment on failure; on success it is handed to activation, where the storage quota
+     governs what is kept), so a failed collection's partial artifact stays reserved as long as
+     it exists. If a delete fails, the reservation is never released. Nothing is copied: the
+     build input, committed site content and staged DB files are hard-linked from the unpacked
+     upload (one directory entry each), and a reused build-cache file is hard-linked and charged
+     its full size (the cache may prune it while the link lives). A file that can't be linked
+     fails the write; no copy fallback. The
      budget is the data-dir filesystem's free space minus a reserve, sampled at each admission
      **minus the outstanding reservations** (this double-counts blocks running builds already
      wrote, which errs safe; not subtracting would let builds admitted together overcommit). The
@@ -379,8 +393,10 @@ v1; D7.
      fixed floor (`--build-disk-floor-gib`, default 16, at least 4), so builds never eat space
      the data disks may still claim. This also bounds today's language builds. Free space is
      re-sampled while builds wait; if it shrinks so far that the build at the head of the queue
-     can never fit, even once every running build releases, that build is refused with the same
-     message as one too big to ever fit, and the next one is considered. The memory budget is
+     can never fit, even once every running build releases, and stays that way across a
+     re-sample (a momentary dip is not a refusal), that build is refused with the same message
+     as one too big to ever fit, and the next one is considered. A new reservation that can
+     never fit is likewise refused only once a re-sample agrees. The memory budget is
      fixed, so its head is never refused this way.
   2. **Capture:** before the seal-time copy, skip the capture (nothing persists) if the live
      image's allocated size exceeds the VM's capture allowance or free space minus the reserve.
