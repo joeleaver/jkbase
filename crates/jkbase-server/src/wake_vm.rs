@@ -3,7 +3,7 @@
 //! Running.
 
 use crate::agent_client::{resync_clock_agent, wait_for_agent};
-use crate::data_disk::{data_disk_mib, disk_cap_bytes, fence_data_disk};
+use crate::data_disk::{DiskLeaseGuard, data_disk_mib, disk_cap_bytes, fence_data_disk};
 use crate::db_vm::wait_for_db_vm_running;
 use crate::deploy::handle_deploy;
 use crate::log_shipper::LogShipper;
@@ -380,43 +380,30 @@ pub(crate) async fn wake_project_inner(
     // Re-validate the project still exists before committing the VM. handle_teardown
     // waits out our `Waking` state, so a delete can't race the body above — but a
     // delete that landed BEFORE we set Waking would leave us booting a ghost. If so,
-    // abort: SIGKILL the FC (drop `vm`) FIRST, then release the guard AWAITED — not via
-    // the fire-and-forget Drop backstop, whose deferred detach could later `losetup -d`
-    // a recreated same-slug VM's live device. Drop the platform lock first so the
-    // release's losetup I/O isn't held under the mutex.
+    // abort (see [`abort_wake`]).
     //
     // Look up the BASE project: a dedicated DB VM (`{id}.db`) has no project row of its own, so
     // checking the rendered id aborted EVERY DB-VM wake as "deleted" — a hibernated DB VM could
     // never come back short of a redeploy, and each attempt was a full unthrottled FC boot.
     if plat.store.get_project(base_pid).ok().flatten().is_none() {
-        plat.vm_states.remove(project_id);
-        plat.vm_rootfs_hashes.remove(project_id);
-        // Throttle like any failed wake, so traffic at a deleted project can't drive serial boots.
-        plat.wake_failures
-            .insert(project_id.to_string(), std::time::Instant::now());
-        drop(plat);
-        let _ = vm.stop().await; // synchronous-to-death before detaching the disk it maps
-        if let Some(g) = disk_guard {
-            g.release().await; // detach + lease release inline; disarms so Drop no-ops
-        }
-        // No handoff was written this wake (that happens at commit, below), but a stale one
-        // from a prior incarnation must not survive a delete-during-wake — remove defensively.
-        handoff::remove(&runtime_dir, project_id);
+        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir).await;
         anyhow::bail!("project {project_id} was deleted during wake; aborting");
     }
 
-    // Record Firecracker's PID as the data-disk writer (FATAL — see the deploy commit), capture
-    // the fence facts for the handoff, then DISARM the guard and hold the token for the VM's
-    // lifetime (released on hibernate/stop/teardown).
+    // Record Firecracker's PID as the data-disk writer (FATAL — see the deploy commit) and
+    // capture the fence facts for the handoff. The guard stays ARMED until the VM is committed
+    // below, so every abort before then releases the disk awaited.
     let fc_pid = vm.pid();
-    let (loop_dev, lease_epoch) = if let Some(guard) = disk_guard {
+    let (loop_dev, lease_epoch) = if let Some(guard) = &disk_guard {
         if let Some(pid) = fc_pid {
             let dd2 = plat.data_disk.clone();
             if let Err(e) = dd2.set_writer_pid(project_id, guard.token(), pid).await {
                 drop(plat);
                 // Kill the FC synchronously-to-death BEFORE releasing (detaching) the disk it maps.
                 let _ = vm.stop().await;
-                guard.release().await;
+                if let Some(g) = disk_guard {
+                    g.release().await;
+                }
                 let mut p = platform.lock().await;
                 p.wake_failures
                     .insert(project_id.to_string(), std::time::Instant::now());
@@ -425,13 +412,39 @@ pub(crate) async fn wake_project_inner(
             }
         }
         let dev = guard.device().to_string_lossy().into_owned();
-        let epoch = guard.token().epoch;
-        plat.disk_tokens
-            .insert(project_id.to_string(), guard.disarm());
-        (Some(dev), Some(epoch))
+        (Some(dev), Some(guard.token().epoch))
     } else {
         (None, None)
     };
+
+    // Persist Active BEFORE committing the VM. `update_project` is a CAS on the generation: a
+    // refusal means the project was deleted (or deleted and re-registered, possibly by another
+    // tenant) since the read just above, so the VM must not run — abort exactly like a ghost
+    // wake, never recreate the row. A store failure aborts too, rather than leaving a VM marked
+    // Running whose wake reported an error. A DB VM has no row of its own (the read is `None`);
+    // its base row was checked above.
+    let persisted = match plat.store.get_project(project_id) {
+        Ok(Some(mut proj)) => {
+            proj.state = ProjectState::Active;
+            plat.store.update_project(&proj)
+        }
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = persisted {
+        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir).await;
+        if jkbase_control::store::is_project_write_conflict(&e) {
+            anyhow::bail!("{e} during wake; aborting");
+        }
+        return Err(e.context(format!("persist Active for {project_id}")));
+    }
+
+    // Commit: DISARM the guard and hold the token for the VM's lifetime (released on
+    // hibernate/stop/teardown).
+    if let Some(guard) = disk_guard {
+        plat.disk_tokens
+            .insert(project_id.to_string(), guard.disarm());
+    }
     plat.vms.insert(project_id.to_string(), vm);
     plat.vm_states
         .insert(project_id.to_string(), VmLifecycle::Running);
@@ -441,18 +454,6 @@ pub(crate) async fn wake_project_inner(
     plat.vm_rootfs_hashes
         .insert(project_id.to_string(), ran_hash.clone());
     plat.wake_failures.remove(project_id);
-
-    if let Ok(Some(mut proj)) = plat.store.get_project(project_id) {
-        proj.state = ProjectState::Active;
-        // A refusal means the project was deleted (or deleted and re-registered) since the read
-        // above: drop the write — recreating the row would resurrect it or hand the slug back.
-        match plat.store.update_project(&proj) {
-            Err(e) if jkbase_control::store::is_project_write_conflict(&e) => {
-                tracing::warn!(project = %project_id, error = %e, "not persisting Active");
-            }
-            r => r?,
-        }
-    }
     drop(plat);
     waking_guard.commit();
 
@@ -484,4 +485,31 @@ pub(crate) async fn wake_project_inner(
 
     info!(project = %project_id, ip = %alloc.ip, wake_outcome = outcome, "VM awake");
     Ok(alloc.ip)
+}
+
+/// Abandon a booted-but-uncommitted wake: the project was deleted (or replaced) under it, or its
+/// state couldn't be persisted. Clear the wake's lifecycle state and throttle like any failed
+/// wake (so traffic at a deleted project can't drive serial boots), then SIGKILL the FC FIRST and
+/// release the guard AWAITED — not via the fire-and-forget Drop backstop, whose deferred detach
+/// could later `losetup -d` a recreated same-slug VM's live device. The platform lock is dropped
+/// first so the release's losetup I/O isn't held under the mutex. No handoff was written this
+/// wake (that happens at commit), but a stale one from a prior incarnation must not survive a
+/// delete-during-wake, so it is removed defensively.
+async fn abort_wake(
+    mut plat: tokio::sync::MutexGuard<'_, PlatformState>,
+    project_id: &str,
+    mut vm: VmInstance,
+    disk_guard: Option<DiskLeaseGuard>,
+    runtime_dir: &Path,
+) {
+    plat.vm_states.remove(project_id);
+    plat.vm_rootfs_hashes.remove(project_id);
+    plat.wake_failures
+        .insert(project_id.to_string(), std::time::Instant::now());
+    drop(plat);
+    let _ = vm.stop().await; // synchronous-to-death before detaching the disk it maps
+    if let Some(g) = disk_guard {
+        g.release().await; // detach + lease release inline; disarms so Drop no-ops
+    }
+    handoff::remove(runtime_dir, project_id);
 }
