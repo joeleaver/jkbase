@@ -39,7 +39,17 @@ public = "./public"
     );
     write(src.join("functions/api/build.sh"), FN_BUILD);
     write(src.join("functions/cron/build.sh"), FN_BUILD);
-    write(src.join("server/build.sh"), SERVER_BUILD);
+    // A real (offline, no-dep) Bun server: a server build must produce a LAYERED export
+    // (`/layers/index.json` + app erofs), which only a real buildpack toolchain makes — the
+    // old flat-tarball `build.sh` contract is gone.
+    write(
+        src.join("server/server.ts"),
+        "Bun.serve({ port: Number(process.env.PORT) || 8080, fetch() { return new Response(\"ok\\n\"); } });\n",
+    );
+    write(
+        src.join("server/package.json"),
+        "{\n  \"name\": \"fanweb\",\n  \"module\": \"server.ts\",\n  \"packageManager\": \"bun@1.3.14\",\n  \"scripts\": { \"start\": \"bun run server.ts\" }\n}\n",
+    );
     write(src.join("public/index.html"), "<h1>docs</h1>");
 
     let mut tarbuf = Vec::new();
@@ -50,22 +60,26 @@ public = "./public"
         tb.into_inner().unwrap().finish().unwrap();
     }
 
-    // This test is about the control plane (fan-out, assembly, per-target records), so every
-    // target runs the busybox passthrough `default.ext4`, which just executes the fixture's
-    // `build.sh`. Pointing at the box's real toolchain dir would select `jkbuild-function.ext4`
-    // for the functions once it is baked, and the real function builder (correctly) rejects a
-    // source with no Cargo.toml / package.json: "no function builder matched the source".
+    // This test is about the control plane (fan-out, assembly, per-target records), so it
+    // pins the toolchain set: the busybox passthrough `default.ext4` (runs the functions'
+    // `build.sh`) and `bun.ext4` (the server). Pointing at the box's real toolchain dir would
+    // select `jkbuild-function.ext4` for the functions once it is baked, and the real function
+    // builder (correctly) rejects a source with no Cargo.toml / package.json: "no function
+    // builder matched the source".
     let toolchains = data.join("fanout-toolchains");
     let _ = std::fs::remove_dir_all(&toolchains);
     std::fs::create_dir_all(&toolchains).unwrap();
-    let passthrough = data.join("toolchains").join("default.ext4");
-    if !passthrough.exists() {
-        eprintln!("skip: no passthrough toolchain at {}", passthrough.display());
-        return;
+    for image in ["default.ext4", "bun.ext4"] {
+        let from = data.join("toolchains").join(image);
+        if !from.exists() {
+            eprintln!("skip: no {image} toolchain at {}", from.display());
+            return;
+        }
+        let to = toolchains.join(image);
+        std::fs::hard_link(&from, &to)
+            .or_else(|_| std::fs::copy(&from, &to).map(drop))
+            .unwrap();
     }
-    std::fs::hard_link(&passthrough, toolchains.join("default.ext4"))
-        .or_else(|_| std::fs::copy(&passthrough, toolchains.join("default.ext4")).map(drop))
-        .unwrap();
 
     let store = Store::open(&data.join("onbox-test.redb")).unwrap();
     let (project_id, build_id) = ("fixture", 1u64);
@@ -98,11 +112,11 @@ public = "./public"
         parent_cgroup: "jkbase-build".into(),
         uid: 100_000,
         gid: 100_000,
-        timeout: Duration::from_secs(60),
+        timeout: Duration::from_secs(120),
         vcpu_count: 1,
-        mem_size_mib: 512,
+        mem_size_mib: 1024,
         cgroup_pids_max: 512,
-        cgroup_mem_max_bytes: 512 * 1024 * 1024,
+        cgroup_mem_max_bytes: 1536 * 1024 * 1024,
         cgroup_cpu_max: "100000 100000".into(),
         scratch_size_bytes: 256 * 1024 * 1024,
         output_size_bytes: 64 * 1024 * 1024,
@@ -124,17 +138,22 @@ public = "./public"
     // Per-target artifacts assembled into the deploy shape.
     assert!(staged.join("_functions/api.wasm").exists(), "api.wasm");
     assert!(staged.join("_functions/cron.wasm").exists(), "cron.wasm");
-    assert!(staged.join("_servers/web.tar.gz").exists(), "web rootfs");
 
-    // Server manifest = build-derived cmd/env/working_dir + jkbase.toml port/health.
+    // Server manifest = build-derived cmd/env/working_dir + jkbase.toml port/health, plus the
+    // app layer it stacks on the shared runtime.
     let mani: serde_json::Value =
         serde_json::from_slice(&std::fs::read(staged.join("_servers/web.json")).unwrap())
             .unwrap();
     assert_eq!(mani["port"], 8080);
-    assert_eq!(mani["cmd"][0], "/srv/app");
-    assert_eq!(mani["working_dir"], "/srv");
-    assert_eq!(mani["env"]["K"], "V");
+    assert_eq!(mani["cmd"][0], "/opt/bun/bin/bun");
+    assert_eq!(mani["working_dir"], "/app");
+    assert_eq!(mani["runtime"], "bun");
     assert_eq!(mani["health_check"]["path"], "/healthz");
+    let app_layer = mani["app_layer"].as_str().expect("app_layer recorded");
+    assert!(
+        staged.join("_layers").join(app_layer).is_file(),
+        "web app layer staged"
+    );
 
     // Sidecars + site content.
     assert!(staged.join("_sites.json").exists(), "_sites.json");
