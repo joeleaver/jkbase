@@ -5,7 +5,8 @@
 use super::collect::{collect_layered_server, collect_static_site, precompile_function};
 use super::manifest::resolve_in_source;
 use super::quota::{
-    BUILD_QUOTA_OVERDRAFT_SECS, build_quota_state, build_quota_tripped, warn_if_build_quota_low,
+    BUILD_QUOTA_OVERDRAFT_SECS, billable_build_secs, build_quota_state, build_quota_tripped,
+    warn_if_build_quota_low,
 };
 use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_artifact};
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
@@ -414,7 +415,7 @@ pub(super) async fn build_one_target_inner(
     // (both saturate 4 vCPUs) — it only taxed tenants for using the cores we gave
     // them. `wall` starts before drive staging + boot, so idle/sub-tick builds still
     // bill ≥1 s and cannot escape the meter.
-    let build_secs = run.wall.as_secs();
+    let build_secs = billable_build_secs(run.wall);
     if build_secs > 0 {
         let hour = (now() / 3600) * 3600;
         if let Err(e) = deps.store.add_build_usage(project_id, hour, build_secs) {

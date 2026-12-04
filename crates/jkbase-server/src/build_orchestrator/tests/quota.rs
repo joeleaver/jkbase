@@ -28,3 +28,16 @@ fn quota_warning_fires_at_the_warn_fraction() {
     // Near-u64 usage saturates rather than wrapping into a false negative.
     assert!(build_quota_low(u64::MAX, cap));
 }
+
+#[test]
+fn build_billing_rounds_every_started_second_up() {
+    use std::time::Duration;
+    // A sub-second build VM (a fast passthrough, a build that dies at boot) still bills.
+    assert_eq!(billable_build_secs(Duration::from_millis(1)), 1);
+    assert_eq!(billable_build_secs(Duration::from_millis(999)), 1);
+    assert_eq!(billable_build_secs(Duration::from_secs(1)), 1);
+    assert_eq!(billable_build_secs(Duration::from_millis(1001)), 2);
+    assert_eq!(billable_build_secs(Duration::from_secs(900)), 900);
+    // Only a VM that never ran at all bills nothing.
+    assert_eq!(billable_build_secs(Duration::ZERO), 0);
+}
