@@ -471,7 +471,13 @@ impl BuildVm {
                 if let Some(seal) = &config.seal {
                     if config.persist_cache_from_seal && config.cache_drive.is_some() {
                         Self::seal_capturing_cache(
-                            id, config, layout, &client, seal, synced, &record.capture,
+                            id,
+                            config,
+                            layout,
+                            &client,
+                            seal,
+                            synced,
+                            &record.capture,
                         )
                         .await?;
                     } else {
