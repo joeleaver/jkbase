@@ -65,9 +65,16 @@ run_phase() {
 }
 
 # Uptime in whole seconds (no `date` applet in the image; /proc is mounted above).
+# Prints nothing if /proc/uptime is unreadable or not a number: callers must not
+# treat an empty result as a time (wait_for_seal falls back to a loop bound).
 uptime_s() {
-    read -r up _ </proc/uptime
-    echo "${up%%.*}"
+    up=
+    read -r up _ 2>/dev/null </proc/uptime
+    up="${up%%.*}"
+    case "$up" in
+        ''|*[!0-9]*) ;;
+        *) echo "$up" ;;
+    esac
 }
 
 # One seal probe: exit 0 if a TCP connect to $1:$2 succeeds (proxy reachable),
@@ -99,14 +106,26 @@ probe_proxy() {
 # Returns 1 if the seal isn't confirmed within 300s of wall time (the host is gone,
 # e.g. restarted mid-build): the build then fails without compiling and the VM powers
 # off. The host owns the TAP; we cannot bring the network back.
+# The bound holds without a clock too: every round sleeps >= 1s, so a cap of 300
+# rounds is never shorter than the 300s deadline, and it still fires if uptime_s
+# can't read /proc/uptime (an empty deadline would otherwise never expire).
 wait_for_seal() {
     seal_host=$(echo "$PROXY" | sed 's|^[a-z]*://||; s|/.*||; s|:.*||')
     seal_port=$(echo "$PROXY" | sed 's|^[a-z]*://[^:/]*:||; s|/.*||')
     [ -z "$seal_port" ] && seal_port=80
     down=0
-    deadline=$(( $(uptime_s) + 300 ))
+    rounds=0
+    deadline=
+    now=$(uptime_s)
+    if [ -n "$now" ]; then
+        deadline=$((now + 300))
+    else
+        echo "[seal] WARNING: /proc/uptime unreadable; bounding the wait at 300 probe rounds"
+    fi
     while [ "$down" -lt 3 ]; do
-        if [ "$(uptime_s)" -ge "$deadline" ]; then
+        rounds=$((rounds + 1))
+        now=$(uptime_s)
+        if [ "$rounds" -gt 300 ] || { [ -n "$deadline" ] && [ -n "$now" ] && [ "$now" -ge "$deadline" ]; }; then
             echo "[seal] ERROR: network not sealed within 300s; refusing to compile"
             return 1
         fi
