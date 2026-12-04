@@ -17,8 +17,9 @@ pub enum BuildNetwork {
     /// The isolated build network, its firewall, source guard and socket purge verified.
     On(Arc<BuildNet>),
     /// `--build-net` was asked for but this host can't isolate it, so build networking is off
-    /// and every build VM is refused with this reason — never run offline instead, which would
-    /// only fail later and more obscurely.
+    /// and every build VM is refused — never run offline instead, which would only fail later
+    /// and more obscurely. The reason is the OPERATOR's (host kernel config, what to fix): it
+    /// goes to the server log, never to the tenant (see [`refused_build_vm`]).
     Refused(String),
 }
 
@@ -37,6 +38,20 @@ pub const NO_SOCKET_DESTROY: &str = "build networking is disabled: this host can
      sockets by peer (`ss -K` needs a kernel with CONFIG_INET_DIAG_DESTROY, and CAP_NET_ADMIN), \
      so a released build IP's queued or orphaned proxy connections could reach the next build \
      that leases it; rebuild the kernel with CONFIG_INET_DIAG_DESTROY=y and restart jkbase-server";
+
+/// What a tenant sees when its build VM is refused because this host's build network was
+/// refused at boot. Deliberately neutral: the cause is host kernel config and the fix is the
+/// operator's, neither of which is the tenant's business (nor a host fingerprint to hand out).
+pub const BUILDS_UNAVAILABLE: &str =
+    "builds are temporarily unavailable on this host; contact the platform operator";
+
+/// Refuse one build VM on a host whose build network was refused at boot: the operator's
+/// `reason` goes to the server log, the tenant-visible error is [`BUILDS_UNAVAILABLE`].
+pub(super) fn refused_build_vm(project_id: &str, target: &str, reason: &str) -> anyhow::Error {
+    tracing::error!(project = %project_id, target = %target, reason = %reason,
+                    "build VM refused: build networking is disabled on this host");
+    anyhow::anyhow!(BUILDS_UNAVAILABLE)
+}
 
 /// Gate a verified pool on the boot socket-destroy probe ([`BuildNet::probe_socket_destroy`]).
 /// FAIL-CLOSED, like the firewall and source-guard checks: without socket destroy the release

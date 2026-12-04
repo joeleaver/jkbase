@@ -9,6 +9,41 @@ use std::path::Path;
 use std::sync::Arc;
 use tracing::info;
 
+/// Which build egress proxies this server runs, decided from its flags and build pool alone.
+#[derive(Debug, PartialEq)]
+struct EgressPlan<L> {
+    /// Where the narrow (default-deny + SSRF-pinned) proxy binds, if it runs at all.
+    narrow_addr: Option<String>,
+    /// The bound public-any (:3129) listener to serve, if any.
+    public_any: Option<L>,
+}
+
+/// With --build-net the narrow proxy binds on the build gateway (where the firewall lets the
+/// build VMs reach it); otherwise on an explicit --egress-addr. With --build-net but NO pool,
+/// build networking was refused at boot (`BuildNetwork::Refused`): no proxy at all — neither
+/// on the gateway nor falling back to --egress-addr, since an ungated proxy would serve any
+/// peer. The public-any proxy runs only beside a narrow one and only for a pool's leased peers.
+/// Generic over the listener so the decision is testable without binding.
+fn plan_egress<L>(
+    build_net: bool,
+    has_pool: bool,
+    build_gateway: &str,
+    build_proxy_port: u16,
+    egress_addr: Option<&str>,
+    public_any: Option<L>,
+) -> EgressPlan<L> {
+    let narrow_addr = if build_net {
+        has_pool.then(|| format!("{build_gateway}:{build_proxy_port}"))
+    } else {
+        egress_addr.map(str::to_string)
+    };
+    let public_any = public_any.filter(|_| has_pool && narrow_addr.is_some());
+    EgressPlan {
+        narrow_addr,
+        public_any,
+    }
+}
+
 pub(crate) fn spawn_egress_proxies(
     args: &Args,
     data_dir: &Path,
@@ -21,18 +56,15 @@ pub(crate) fn spawn_egress_proxies(
         Some(peers) => cfg.with_peers(Arc::clone(peers)),
         None => cfg,
     };
-    // Spawn the build egress proxy (default-deny forward proxy + SSRF defense).
-    // With --build-net it binds on the build gateway (where the firewall lets the
-    // build VMs reach it); otherwise on an explicit --egress-addr. With --build-net but no
-    // pool, build networking was refused at boot (`BuildNetwork::Refused`): no proxy at all.
-    let egress_addr = if args.build_net {
-        build_peers
-            .as_ref()
-            .map(|_| format!("{}:{}", args.build_gateway, args.build_proxy_port))
-    } else {
-        args.egress_addr.clone()
-    };
-    if let Some(egress_addr) = egress_addr {
+    let plan = plan_egress(
+        args.build_net,
+        build_peers.is_some(),
+        &args.build_gateway,
+        args.build_proxy_port,
+        args.egress_addr.as_deref(),
+        public_any_proxy,
+    );
+    if let Some(egress_addr) = plan.narrow_addr {
         // Optionally attach the cross-tenant package mirror to the NARROW proxy only.
         // Dormant unless --build-mirror; the public-any proxy below always stays
         // mirror-less (I-4). On any init failure we log and fall back to blind tunnels
@@ -95,12 +127,51 @@ pub(crate) fn spawn_egress_proxies(
         });
         // The SECOND proxy — public-any (allowlist bypassed, SSRF pin retained) — for
         // dockerfile builds. Already bound above (bind-before-arm); just serve it.
-        if let Some((_, any_addr, listener)) = public_any_proxy {
+        if let Some((_, any_addr, listener)) = plan.public_any {
             let any_cfg = Arc::new(gate(egress::EgressConfig::allow_any_public()));
             tokio::spawn(async move {
                 info!(addr = %any_addr, "public-any egress proxy starting (dockerfile builds)");
                 egress::serve(listener, any_cfg).await;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GW: &str = "172.31.0.1";
+
+    #[test]
+    fn build_net_with_a_pool_runs_both_proxies_on_the_gateway() {
+        let plan = plan_egress(true, true, GW, 3128, Some("0.0.0.0:3128"), Some("any"));
+        assert_eq!(plan.narrow_addr.as_deref(), Some("172.31.0.1:3128"));
+        assert_eq!(plan.public_any, Some("any"));
+    }
+
+    /// Build networking refused at boot: no proxy at all, and no fallback to --egress-addr.
+    #[test]
+    fn build_net_without_a_pool_runs_no_proxy() {
+        let plan = plan_egress(true, false, GW, 3128, Some("0.0.0.0:3128"), Some("any"));
+        assert_eq!(
+            plan,
+            EgressPlan {
+                narrow_addr: None,
+                public_any: None
+            }
+        );
+    }
+
+    #[test]
+    fn without_build_net_only_an_explicit_egress_addr_runs_the_narrow_proxy() {
+        let plan = plan_egress(false, false, GW, 3128, Some("127.0.0.1:3128"), Some("any"));
+        assert_eq!(plan.narrow_addr.as_deref(), Some("127.0.0.1:3128"));
+        assert_eq!(
+            plan.public_any, None,
+            "public-any serves only a pool's leased peers"
+        );
+        let plan = plan_egress::<&str>(false, false, GW, 3128, None, None);
+        assert_eq!(plan.narrow_addr, None);
     }
 }

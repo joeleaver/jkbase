@@ -4,6 +4,7 @@
 
 use super::collect::{collect_layered_server, collect_static_site, precompile_function};
 use super::manifest::resolve_in_source;
+use super::net::refused_build_vm;
 use super::quota::{
     BUILD_QUOTA_OVERDRAFT_SECS, build_quota_state, build_quota_tripped, warn_if_build_quota_low,
 };
@@ -182,9 +183,10 @@ pub(super) async fn build_one_target_inner(
 
     // This target needs a build VM. Every build VM on a `--build-net` host runs networked, so
     // one whose build network was refused at boot (see `BuildNetwork::Refused`) fails here,
-    // before it takes a cache lock or memory, with the reason the operator must fix.
+    // before it takes a cache lock or memory: the operator's reason to the log, a neutral
+    // message to the tenant.
     if let BuildNetwork::Refused(reason) = &deps.net {
-        bail!("{reason}");
+        return Err(refused_build_vm(project_id, &spec.name, reason));
     }
 
     // This target is going to build. If the ONLY difference from an earlier build is in the
@@ -338,7 +340,9 @@ pub(super) async fn build_one_target_inner(
         ),
         BuildNetwork::Offline => None,
         // Already refused above, before the cache lock and memory; kept fail-closed.
-        BuildNetwork::Refused(reason) => bail!("{reason}"),
+        BuildNetwork::Refused(reason) => {
+            return Err(refused_build_vm(project_id, &spec.name, reason));
+        }
     };
     let (tap_device, guest_mac, guest_ip, gateway_ip, egress_proxy, seal, lease) =
         match (deps.net.pool(), lease) {
