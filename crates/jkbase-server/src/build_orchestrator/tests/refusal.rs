@@ -28,6 +28,10 @@ async fn refused_build_network_fails_a_vm_target_before_cache_and_memory() {
 
     let store = Store::open(&data.join("t.redb")).unwrap();
     save_building_record(&store, "rf", 1);
+    // Registered, so the project has a generation and `warm_cache::provision` WOULD attach a
+    // cache here: the "nothing provisioned" assertion below only means something if a
+    // provision that ran would have left an image behind.
+    crate::build_orchestrator::onbox::register_project(&store, "rf");
     // An empty budget no build VM fits: reaching the reservation fails at once with its own
     // error, so a refusal that came AFTER the reservation (or none at all) can't produce the
     // neutral message asserted below.
@@ -39,7 +43,9 @@ async fn refused_build_network_fails_a_vm_target_before_cache_and_memory() {
         budget,
     );
 
-    let err = run_project_build("rf".into(), 1, tar_gz(&src), false, Arc::clone(&deps))
+    // A test job: held for the call, as the control API's deploy lock would be.
+    let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
+    let err = run_project_build("rf".into(), 1, tar_gz(&src), false, Arc::clone(&deps), lock)
         .await
         .expect_err("a build VM on a refused build network must fail");
     let err = format!("{err:#}");

@@ -54,6 +54,7 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
     }
 
     let store = Store::open(&data.join("onbox-df.redb")).unwrap();
+    register_project(&store, project_id);
     store
         .save_build(&BuildRecord {
             project_id: project_id.into(),
@@ -145,7 +146,11 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
     });
     std::fs::create_dir_all(&deps.chroot_base).unwrap();
 
-    let staged = run_project_build(project_id.into(), build_id, tarbuf, false, deps.clone())
+    // A test job: held for the call, as the control API's deploy lock would be.
+
+    let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
+
+    let staged = run_project_build(project_id.into(), build_id, tarbuf, false, deps.clone(), lock)
         .await
         .expect("dockerfile server build should succeed");
     Some(BuildFixture {

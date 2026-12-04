@@ -19,6 +19,7 @@ fn project(id: &str, tenant: &str) -> Project {
         state: ProjectState::Stopped,
         vm_ip: None,
         domains: vec![],
+        generation: None,
     }
 }
 
@@ -29,10 +30,10 @@ fn reregistered_by_another_tenant(tag: &str) -> (Arc<AppState>, Arc<AtomicUsize>
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("data/hosting")).unwrap();
     let store = Store::open(&base.join("db.redb")).unwrap();
-    assert!(store.register_project(&project("app", "tenant-1")).unwrap());
+    store.create_project(&project("app", "tenant-1")).unwrap();
     store.tombstone_project("app").unwrap().unwrap();
     store.clear_project_tombstone("app").unwrap();
-    assert!(store.register_project(&project("app", "tenant-2")).unwrap());
+    store.create_project(&project("app", "tenant-2")).unwrap();
 
     let builds = Arc::new(AtomicUsize::new(0));
     let mut state = AppState::new(store, LogStore::new(base.join("logs")), base.join("data/hosting"));

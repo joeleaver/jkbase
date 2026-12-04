@@ -39,12 +39,14 @@ mod project_facts;
 mod rootfs_cas;
 mod scheduler;
 mod shutdown;
+mod snapshot_single_use;
 mod socket_activation;
 mod tap;
 mod teardown;
 mod vm_identity;
 mod vm_runtime;
 mod wake;
+mod wake_commit;
 mod wake_vm;
 
 use crate::adoption::adopt_or_reap_runtime_vms;
@@ -58,7 +60,7 @@ use crate::platform::{Incarnations, PlatformState};
 use crate::shutdown::{DRAIN_GRACE, shutdown_signal, upgrade_flag_path};
 use crate::tap::{ensure_runtime_source_guard_chain, runtime_ebtables_lock};
 use crate::teardown::cleanup_orphans;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use jkbase_control::api;
 use jkbase_control::logstore::LogStore;
@@ -162,6 +164,16 @@ async fn async_main() -> Result<()> {
     let domain_map: DomainMap = new_domain_map();
     let activity_tracker: ActivityTracker = Arc::new(RwLock::new(HashMap::new()));
 
+    // Before anything can restore a VM: retire snapshots an older binary wrote in the legacy
+    // in-place layout, which it kept while the guest restored from them ran — they can't be told
+    // from stale ones (see `snapshot_single_use`). Before place_and_gc, so their rootfs blobs
+    // aren't kept alive by records that will never restore.
+    let retired = snapshot_single_use::drop_legacy_snapshot_records(&store)
+        .context("retiring legacy-layout snapshot records")?;
+    if retired > 0 {
+        info!(retired, "retired legacy-layout snapshot records (those VMs cold-boot once)");
+    }
+
     // ORDER IS LOAD-BEARING: the base rootfs is CAS-ized and GC'd synchronously here, before any
     // loop that can boot/restore a VM is spawned and before the proxy binds (see place_and_gc).
     let (base_rootfs_path, base_rootfs_hash) =
@@ -256,6 +268,9 @@ async fn async_main() -> Result<()> {
     }
     let build_deps =
         boot::builds::prepare_build_deps(&args, &data_dir, store_for_builds, build_prep)?;
+    // Build-cache lineage sweep (boot + periodic): ages out idle projects' caches and any a
+    // deleted project's interrupted purge left (design §6.2–6.3).
+    build_orchestrator::spawn_cache_sweeper(build_deps.clone());
     state.build_callback = Some(build_orchestrator::build_callback(build_deps));
 
     let (db_relay_registry, db_backup_ctx) =

@@ -232,6 +232,7 @@ fn plan_restart_targets_current_version_or_fails_closed() {
         state: ProjectState::Active,
         vm_ip: None,
         domains: vec![],
+        generation: None,
     };
 
     // A deployed project restarts its current live version — never a rebuild

@@ -12,6 +12,7 @@ use super::vm_build::build_one_target_inner;
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::ProjectConfig;
 use jkbase_common::source_globs::DeployIgnore;
+use jkbase_control::api::DeployLockWitness;
 use jkbase_control::store::BuildPhase;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,13 +24,15 @@ use tracing::info;
 /// failure also cleans the staged artifact dir so a failed build leaves no orphan.
 ///
 /// `rebuild` bypasses per-target build reuse (every target builds in a VM; the fresh
-/// artifacts still refresh the cache) — see `build_cache`.
+/// artifacts still refresh the cache) — see `build_cache`. `lock` witnesses the job's deploy
+/// lock, which every build-cache promotion requires (P0-BC-2).
 pub async fn run_project_build(
     project_id: String,
     build_id: u64,
     source_tar_gz: Vec<u8>,
     rebuild: bool,
     deps: Arc<BuildDeps>,
+    lock: DeployLockWitness,
 ) -> Result<PathBuf> {
     let workspace = deps
         .data_dir
@@ -40,7 +43,8 @@ pub async fn run_project_build(
     std::fs::create_dir_all(&workspace)
         .with_context(|| format!("create build workspace {}", workspace.display()))?;
 
-    let result = run_inner(&project_id, build_id, &source_tar_gz, rebuild, &deps, &workspace).await;
+    let result =
+        run_inner(&project_id, build_id, &source_tar_gz, rebuild, &deps, &workspace, &lock).await;
 
     // The workspace only holds throwaway source/output images — always reclaim it.
     let _ = std::fs::remove_dir_all(&workspace);
@@ -54,6 +58,7 @@ async fn run_inner(
     rebuild: bool,
     deps: &Arc<BuildDeps>,
     workspace: &Path,
+    lock: &DeployLockWitness,
 ) -> Result<PathBuf> {
     // 1. Unpack the source tree.
     let src_dir = workspace.join("src");
@@ -148,6 +153,7 @@ async fn run_inner(
             let src_dir = src_dir.clone();
             let workspace = workspace.to_path_buf();
             let project_id = project_id.to_string();
+            let lock = lock.clone();
             set.spawn(async move {
                 let _permit = sem.acquire_owned().await.expect("build semaphore closed");
                 let r = build_one_target(
@@ -162,6 +168,7 @@ async fn run_inner(
                     &record_lock,
                     rebuild,
                     &digests,
+                    &lock,
                 )
                 .await;
                 (spec.name.clone(), r)
@@ -211,6 +218,7 @@ async fn build_one_target(
     record_lock: &Mutex<()>,
     rebuild: bool,
     digests: &Arc<crate::build_cache::DigestMemo>,
+    lock: &DeployLockWitness,
 ) -> Result<()> {
     update_target(
         deps,
@@ -226,6 +234,7 @@ async fn build_one_target(
 
     let outcome = build_one_target_inner(
         spec, config, deps, src_dir, workspace, staged, project_id, build_id, rebuild, digests,
+        lock,
     )
     .await;
 

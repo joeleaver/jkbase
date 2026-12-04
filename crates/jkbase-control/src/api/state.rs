@@ -126,6 +126,39 @@ pub struct BuildContext {
     /// Build every target in a VM even when an identical earlier build could be reused
     /// (`jkbase deploy --rebuild`). Fresh artifacts still refresh the reuse cache.
     pub rebuild: bool,
+    /// The job's per-project deploy lock, as a witness the orchestrator checks before it
+    /// promotes a build cache (P0-BC-2, see [`DeployLockWitness`]).
+    pub lock: DeployLockWitness,
+}
+
+/// Runtime proof that a build job's per-project deploy lock is still held.
+///
+/// P0-BC-2: the deploy lock is what serializes `DELETE /projects/{id}` (409 while it is held)
+/// against a build, so a build cache can only be promoted into `buildcache/{id}/` while the lock
+/// is held — never after the project could have been deleted and its slug re-registered. The
+/// orchestrator promotes from inside the lock-holding task; it checks [`Self::is_held`] at the
+/// promotion and drops the cache if not, so a future refactor that detaches promotion from the
+/// job fails closed (cold build) instead of crossing a slug reuse. The project generation
+/// (`Store::project_generation`) is the second, independent check.
+#[derive(Clone, Debug)]
+pub struct DeployLockWitness(std::sync::Weak<()>);
+
+impl DeployLockWitness {
+    /// Whether the lock this witness came from is still held.
+    pub fn is_held(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// A witness held for as long as the returned `Arc` lives. ONLY for harnesses that drive the
+    /// orchestrator without the control API (on-box tests); a real build job's witness comes
+    /// from its [`DeployLockGuard`]. Compiled only for tests (the `test-support` feature, which
+    /// dependents enable from their dev-dependencies), so production code cannot forge one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn standalone() -> (Arc<()>, Self) {
+        let held = Arc::new(());
+        let w = Self(Arc::downgrade(&held));
+        (held, w)
+    }
 }
 
 /// Drives the per-target build fan-out (design §12) and returns a fully-assembled
@@ -338,6 +371,8 @@ pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 pub(super) struct DeployLockGuard {
     state: Arc<AppState>,
     id: String,
+    /// Dropped with the guard: every [`DeployLockWitness`] it handed out then reads unheld.
+    held: Arc<()>,
 }
 
 /// Why [`DeployLockGuard::try_acquire`] refused.
@@ -382,10 +417,16 @@ impl DeployLockGuard {
             Some(Self {
                 state: state.clone(),
                 id: id.to_string(),
+                held: Arc::new(()),
             })
         } else {
             None
         }
+    }
+
+    /// A witness that reads held exactly as long as this guard lives (P0-BC-2).
+    pub(super) fn witness(&self) -> DeployLockWitness {
+        DeployLockWitness(Arc::downgrade(&self.held))
     }
 }
 

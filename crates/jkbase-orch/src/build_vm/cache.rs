@@ -1,8 +1,9 @@
 //! Seal-time build-cache capture ([`BuildVmConfig::persist_cache_from_seal`]): pause the
 //! VM at the seal, copy its cache image as raw bytes, and decide at teardown which image
-//! (if any) persists. Gated on the guest's [`CACHE_SYNCED_MARKER`].
+//! (if any) is handed back to the caller to persist. Gated on the guest's
+//! [`CACHE_SYNCED_MARKER`].
 
-use super::{BuildVm, BuildVmConfig, SealFn};
+use super::{BuildVm, BuildVmConfig, ReturnedCache, SealFn};
 use crate::firecracker::FirecrackerClient;
 use crate::jailer::JailerLayout;
 use anyhow::{Context, Result, bail};
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
-use tracing::warn;
+use tracing::{info, warn};
 
 impl BuildVm {
     /// Seal, capturing the cache (see [`BuildVmConfig::persist_cache_from_seal`]):
@@ -91,6 +92,61 @@ impl BuildVm {
     }
 }
 
+impl BuildVm {
+    /// Teardown's cache step: apply [`cache_disposition`] and hand the image to keep back
+    /// as a [`ReturnedCache`] beside `cache` — moved OUT of the jail first (the live image)
+    /// or already there (the capture). Only a regular file that fsyncs is returned: never
+    /// a planted symlink, and never an image a host crash could leave torn. Everything
+    /// else of this cache's (this run's unkept copy, a cancelled run's leftovers) is swept.
+    pub(super) async fn return_cache(
+        config: &BuildVmConfig,
+        layout: &JailerLayout,
+        cache: &Path,
+        capture: &SealCapture,
+    ) -> Option<ReturnedCache> {
+        let keep = match cache_disposition(config.persist_cache_from_seal, capture) {
+            CacheDisposition::KeepLive => {
+                let out = unique_sibling(cache, RETURNED_INFIX);
+                // The VMM is dead; the rename takes the in-jail entry as-is (a symlink stays
+                // a symlink), so the regular-file check runs on the moved entry, outside the
+                // jail, where nothing jailed can swap it.
+                match std::fs::rename(layout.drives_dir.join("cache.img"), &out) {
+                    Ok(()) => Some((out, false)),
+                    Err(e) => {
+                        warn!(error = %e, cache = %cache.display(),
+                              "could not move the build cache image out of the jail; it will not persist");
+                        None
+                    }
+                }
+            }
+            CacheDisposition::KeepSealed(copy) => Some((copy, true)),
+            CacheDisposition::Drop => {
+                info!(cache = %cache.display(), ?capture,
+                      "build cache not persisted (nothing captured at the seal); next build starts cold");
+                None
+            }
+        };
+        let returned = match keep {
+            Some((path, sealed)) => {
+                // `cp` doesn't fsync, and an image torn by a host crash would be re-captured
+                // on every build.
+                let regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+                if regular && fsync_file(&path).await {
+                    Some(ReturnedCache { path, sealed })
+                } else {
+                    warn!(cache = %cache.display(), from = %path.display(),
+                          "build cache image is not a durable regular file; it will not persist");
+                    let _ = std::fs::remove_file(&path);
+                    None
+                }
+            }
+            None => None,
+        };
+        sweep_leftovers_except(cache, returned.as_ref().map(|r| r.path.as_path()));
+        returned
+    }
+}
+
 /// Max wait for Firecracker to pause a build VM at the seal. Past it the seal goes
 /// ahead without a capture.
 const SEAL_PAUSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -116,9 +172,9 @@ pub(super) enum SealCapture {
 /// What teardown does with the cache image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CacheDisposition {
-    /// Move the live (in-jail) image back.
+    /// Return the live (in-jail) image.
     KeepLive,
-    /// Promote this copy taken at the seal; the live image goes with the jail.
+    /// Return this copy taken at the seal; the live image goes with the jail.
     KeepSealed(PathBuf),
     /// Persist nothing; the next build starts from an empty cache.
     Drop,
@@ -141,23 +197,33 @@ pub(super) fn set_capture(capture: &std::sync::Mutex<SealCapture>, to: SealCaptu
     }
 }
 
+/// Infix of a seal-time copy of a cache image.
+const SEALED_INFIX: &str = ".sealed-";
+/// Infix of a live cache image moved out of a finished run's jail.
+const RETURNED_INFIX: &str = ".returned-";
+
 /// A fresh path for this run's seal-time copy of `cache`: beside it (same fs as the
 /// jail, outside it, so the jailed VMM can't reach it) and unique per run, so a
 /// cancelled earlier run's `cp` can never write into this run's capture.
 fn capture_path(cache: &Path) -> PathBuf {
+    unique_sibling(cache, SEALED_INFIX)
+}
+
+/// `<cache file name><infix><pid>-<nanos>`, beside `cache`.
+fn unique_sibling(cache: &Path, infix: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
-    let mut name = capture_prefix(cache);
+    let mut name = prefixed(cache, infix);
     name.push(format!("{}-{nanos}", std::process::id()));
     cache.with_file_name(name)
 }
 
-/// `<cache file name>.sealed-` — every capture of `cache` starts with this.
-fn capture_prefix(cache: &Path) -> std::ffi::OsString {
+/// `<cache file name><infix>` — every sibling of that kind starts with this.
+fn prefixed(cache: &Path, infix: &str) -> std::ffi::OsString {
     let mut name = cache.file_name().unwrap_or_default().to_os_string();
-    name.push(".sealed-");
+    name.push(infix);
     name
 }
 
@@ -169,19 +235,29 @@ pub(super) async fn fsync_file(path: &Path) -> bool {
         .is_ok_and(|r| r.is_ok())
 }
 
-/// Remove every capture file of `cache` (regular files only; never recurses).
-pub(super) fn remove_stale_captures(cache: &Path) {
-    let (Some(dir), prefix) = (cache.parent(), capture_prefix(cache)) else {
+/// Remove every capture or returned image of `cache` a run left beside it (regular files
+/// only; never recurses). The caller of [`BuildVm::run_returning_cache`] runs this once it
+/// has promoted or discarded the image it got back — and before a build attaches the
+/// cache, under the same per-cache lock, so a cancelled run's leftovers never pile up.
+pub fn sweep_cache_leftovers(cache: &Path) {
+    sweep_leftovers_except(cache, None);
+}
+
+fn sweep_leftovers_except(cache: &Path, keep: Option<&Path>) {
+    let Some(dir) = cache.parent() else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let prefixes = [prefixed(cache, SEALED_INFIX), prefixed(cache, RETURNED_INFIX)];
     for e in entries.flatten() {
-        if e.file_name()
-            .as_encoded_bytes()
-            .starts_with(prefix.as_encoded_bytes())
+        let name = e.file_name();
+        if prefixes
+            .iter()
+            .any(|p| name.as_encoded_bytes().starts_with(p.as_encoded_bytes()))
             && e.file_type().is_ok_and(|t| t.is_file())
+            && keep != Some(e.path().as_path())
         {
             let _ = std::fs::remove_file(e.path());
         }
@@ -260,10 +336,17 @@ mod tests {
 
         std::fs::write(&cache, b"live").unwrap();
         std::fs::write(&a, b"stale").unwrap();
+        std::fs::write(&b, b"kept").unwrap();
+        let returned = unique_sibling(&cache, RETURNED_INFIX);
+        std::fs::write(&returned, b"stale live").unwrap();
         std::fs::write(dir.join("trunk.img.sealed-9-9"), b"other cache").unwrap();
         std::fs::create_dir_all(dir.join("rust.img.sealed-dir")).unwrap();
-        remove_stale_captures(&cache);
+        sweep_leftovers_except(&cache, Some(&b));
+        assert!(b.exists(), "the image being returned is kept");
+        sweep_cache_leftovers(&cache);
+        assert!(!b.exists(), "then swept like any other");
         assert!(!a.exists(), "stale capture swept");
+        assert!(!returned.exists(), "stale returned live image swept");
         assert!(cache.exists(), "the cache itself untouched");
         assert!(
             dir.join("trunk.img.sealed-9-9").exists(),

@@ -5,7 +5,7 @@
 //! keyed by the bare id (data disk `{id}.img`, secrets, object-store root, git repo, issuer
 //! keys, …). If delete removed the row and then a cleanup step failed, the next tenant to
 //! register the slug would inherit whatever survived. So delete swaps the `PROJECTS` row for a
-//! tombstone in ONE transaction, [`Store::register_project`] refuses a tombstoned id in the
+//! tombstone in ONE transaction, [`Store::create_project`] refuses a tombstoned id in the
 //! same transaction that inserts, and the tombstone is cleared only after cleanup succeeds.
 
 use super::*;

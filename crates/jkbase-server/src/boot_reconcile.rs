@@ -374,14 +374,11 @@ pub(crate) async fn backfill_domains(platform: &Arc<Mutex<PlatformState>>, domai
                             p.state = ProjectState::Hibernated;
                             let _ = plat.store.update_project(&p);
                         }
-                        // Clear a stale snapshot pointer (snapshot file gone but content
-                        // present) so wake cold-boots cleanly from content instead of
-                        // attempting a doomed restore.
-                        if let Ok(Some(meta)) = plat.store.get_snapshot_meta(&project.id)
-                            && !Path::new(&meta.snapshot_path).exists()
-                        {
-                            let _ = plat.store.remove_snapshot_meta(&project.id);
-                        }
+                        // Any snapshot record left is safe to keep: records are single-use (a
+                        // wake consumes it before booting — `snapshot_single_use`), so one that
+                        // survived a restart was written by a hibernate no guest ran past. An
+                        // Active project's VM that died unadopted left none. A record whose files
+                        // are gone is refused by the restore decision (and consumed by the wake).
                     }
 
                     let tenant_id = project.tenant_id.clone().unwrap_or_default();

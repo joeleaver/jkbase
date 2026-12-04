@@ -79,6 +79,7 @@ async fn a_claim_outliving_its_project_cannot_activate_on_a_recreated_slug() {
             state: ProjectState::Stopped,
             vm_ip: None,
             domains: vec![],
+            generation: None,
         })
         .unwrap();
     let (st, v) = h.verify(&h.t1, "app", "*.orphan.example.com").await;

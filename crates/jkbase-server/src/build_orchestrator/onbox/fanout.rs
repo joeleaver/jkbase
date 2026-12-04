@@ -83,6 +83,7 @@ public = "./public"
 
     let store = Store::open(&data.join("onbox-test.redb")).unwrap();
     let (project_id, build_id) = ("fixture", 1u64);
+    register_project(&store, project_id);
     store
         .save_build(&BuildRecord {
             project_id: project_id.into(),
@@ -132,7 +133,11 @@ public = "./public"
     });
     std::fs::create_dir_all(&deps.chroot_base).unwrap();
 
-    let staged = run_project_build(project_id.into(), build_id, tarbuf, false, deps.clone())
+    // A test job: held for the call, as the control API's deploy lock would be.
+
+    let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
+
+    let staged = run_project_build(project_id.into(), build_id, tarbuf, false, deps.clone(), lock)
         .await
         .expect("fan-out build should succeed");
 

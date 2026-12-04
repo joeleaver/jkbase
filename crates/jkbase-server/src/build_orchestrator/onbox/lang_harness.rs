@@ -80,6 +80,7 @@ pub(crate) async fn networked_lang_build_opts(
     }
 
     let store = Store::open(&data.join(redb)).unwrap();
+    register_project(&store, project_id);
     store
         .save_build(&BuildRecord {
             project_id: project_id.into(),
@@ -167,7 +168,11 @@ pub(crate) async fn networked_lang_build_opts(
     });
     std::fs::create_dir_all(&deps.chroot_base).unwrap();
 
-    let staged = run_project_build(project_id.into(), build_id, tarbuf, rebuild, deps.clone()).await;
+    // A test job: held for the call, as the control API's deploy lock would be.
+
+    let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
+
+    let staged = run_project_build(project_id.into(), build_id, tarbuf, rebuild, deps.clone(), lock).await;
     Some(staged.map(|staged| BuildFixture {
         data,
         fc_release,

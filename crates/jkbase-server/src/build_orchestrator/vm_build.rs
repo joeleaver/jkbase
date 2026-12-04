@@ -16,6 +16,7 @@ use super::warm_cache::is_seal_captured_toolchain;
 use super::{BuildDeps, BuildNetwork, dockerfile, lease::SharedLease, now, warm_cache};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::{Builder, ProjectConfig};
+use jkbase_control::api::DeployLockWitness;
 use jkbase_control::store::TargetKind;
 use jkbase_orch::build_image::build_ro_ext4_from_dir;
 use jkbase_orch::build_output;
@@ -41,6 +42,7 @@ pub(super) async fn build_one_target_inner(
     build_id: u64,
     rebuild: bool,
     digests: &Arc<crate::build_cache::DigestMemo>,
+    lock: &DeployLockWitness,
 ) -> Result<(Option<Vec<u8>>, BuildProvenance)> {
     // The CONTEXT dir is what becomes the RO image and is mounted at /src; the build
     // runs in `build_subdir` WITHIN it. With `context` unset, `context_subdir` is the
@@ -140,9 +142,12 @@ pub(super) async fn build_one_target_inner(
         toolchain_lang.as_deref(),
     )
     .await;
-    let cache = crate::build_cache::TargetCache::new(&deps.data_dir, project_id, &tag);
+    // Bound to the project's current generation (P0-BC-1): `None` (project gone, store error)
+    // means no reuse and no record — this build neither reads nor feeds the cache.
+    let cache = crate::build_cache::TargetCache::open(&deps.store, &deps.data_dir, project_id, &tag);
     if let Some(key) = build_key.as_deref()
         && !rebuild
+        && let Some(cache) = &cache
         && let Some((entry, entry_dir)) = cache.lookup(key)
     {
         match reuse_artifact(&entry, &entry_dir, staged, workspace, &tag, config, spec) {
@@ -209,7 +214,7 @@ pub(super) async fn build_one_target_inner(
     };
     let note = hint_free_tree
         .as_deref()
-        .filter(|hf| build_key.is_some() && cache.would_have_reused(hf))
+        .filter(|hf| build_key.is_some() && cache.as_ref().is_some_and(|c| c.would_have_reused(hf)))
         .map(|_| {
             format!(
                 "this rebuild came only from paths this target may not build from ({}) — add \
@@ -265,11 +270,12 @@ pub(super) async fn build_one_target_inner(
     let vm_id = format!("b{build_id}-{kind_char}-{short_name}");
 
     // Per-`(project,language)` persistent warm cache (the `vde` drive). Its guard is held
-    // across the whole target build (see `warm_cache::provision`).
+    // across the whole target build and the cache's promotion (see `warm_cache::provision`).
     let cache_target = dockerfile::warm_cache_language(is_dockerfile, toolchain_lang.as_deref());
     let seal_captured = is_seal_captured_toolchain(&toolchain);
-    let (_cache_guard, cache_drive) =
+    let (_cache_guard, attached_cache) =
         warm_cache::provision(deps, project_id, cache_target.as_deref(), seal_captured).await;
+    let cache_drive = attached_cache.as_ref().map(|c| c.image.clone());
 
     // Size the VM (host default, or the project's admin-granted build memory, timeout and
     // vCPUs) and reserve its memory from the host-wide budget, admitted fairly per TENANT (so
@@ -417,7 +423,7 @@ pub(super) async fn build_one_target_inner(
     };
 
     let runtime_dir = workspace.join("run");
-    let run_res = BuildVm::run(&vm_id, &cfg, &runtime_dir).await;
+    let exit = BuildVm::run_returning_cache(&vm_id, &cfg, &runtime_dir).await;
     // The VM has exited (or never booted): its memory is free for the next build now, not
     // after this target's post-run collection.
     drop(mem_reservation);
@@ -426,7 +432,15 @@ pub(super) async fn build_one_target_inner(
     if let Some(l) = lease {
         l.release().await;
     }
-    let run = run_res.with_context(|| format!("run build VM for '{}'", spec.name))?;
+    // Promote (or drop) the cache the VM handed back — failed runs included, as before — still
+    // under the per-cache guard and, P0-BC-2, inside this deploy-lock-holding job (`lock`).
+    if let Some(attached) = &attached_cache {
+        warm_cache::promote(&deps.store, project_id, &attached.image, &attached.lineage, exit.cache, lock)
+            .await;
+    }
+    let run = exit
+        .result
+        .with_context(|| format!("run build VM for '{}'", spec.name))?;
 
     // Meter on exit BEFORE any outcome bail — even timed-out/crashed builds held
     // resources (anti-mining, threat-model P1-4).
@@ -583,9 +597,12 @@ pub(super) async fn build_one_target_inner(
         }
     };
 
-    // Record the artifact under its build key for the next deploy. Best-effort: a cache
+    // Record the artifact under its build key for the next deploy — only while this is still
+    // the incarnation the cache was opened for, under the deploy lock. Best-effort: a cache
     // write failure never fails a build that succeeded.
-    if let (Some(key), Some((artifact, files))) = (build_key.as_deref(), cached) {
+    if let (Some(key), Some((artifact, files)), Some(cache)) = (build_key.as_deref(), cached, &cache)
+        && cache.may_record(&deps.store, project_id, lock)
+    {
         let files: Vec<(&str, &Path)> = files.iter().map(|(n, p)| (*n, p.as_path())).collect();
         if let Err(e) = cache.store(key, artifact, &files, build_id, hint_free_tree.clone()) {
             warn!(project = %project_id, target = %spec.name, error = %format!("{e:#}"),

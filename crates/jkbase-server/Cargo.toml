@@ -50,6 +50,8 @@ futures-util = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+# Unlocks jkbase-control's test-only helpers for this crate's tests (never for its binary).
+jkbase-control = { workspace = true, features = ["test-support"] }
 toml = { workspace = true }
 rustls-pemfile = { workspace = true }
 tempfile = "3"

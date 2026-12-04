@@ -64,7 +64,7 @@ async fn delete_drains_an_in_flight_upload_before_the_root_is_reaped() {
     store.clear_project_tombstone("proj").unwrap();
     drop(drained);
     store
-        .register_project(&Project {
+        .create_project(&Project {
             id: "proj".into(),
             name: "proj".into(),
             tenant_id: Some("tenant-y".into()),
@@ -72,6 +72,7 @@ async fn delete_drains_an_in_flight_upload_before_the_root_is_reaped() {
             state: ProjectState::Stopped,
             vm_ip: None,
             domains: Vec::new(),
+            generation: None,
         })
         .unwrap();
 

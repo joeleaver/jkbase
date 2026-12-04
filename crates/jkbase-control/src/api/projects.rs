@@ -92,7 +92,10 @@ pub(super) async fn create_project(
     // handed out unless the purge succeeded. (Per-VM artifacts — data disk, snapshots, hosting —
     // are reaped by the boot orphan sweep, which runs before the API serves.)
     if let Err(errors) = purge_control_state(&state, &id).await {
-        let _ = state.store.remove_domain(&id); // roll back the claim
+        // Roll back the claim, only while it is still ours.
+        let _ = state
+            .store
+            .remove_domain_if_owned(&id, &primary.tenant_id, &id);
         tracing::error!(project_id = %id, errors = %errors, "pre-registration purge failed; refusing the id");
         return internal_error("could not prepare the project; try again");
     }
@@ -109,19 +112,24 @@ pub(super) async fn create_project(
         vm_ip: None,
         state: crate::store::ProjectState::Stopped,
         domains: Vec::new(),
+        generation: None,
     };
 
-    // Insert-if-free, re-checking the tombstone in the same transaction as the insert.
-    match state.store.register_project(&project) {
-        Ok(true) => {}
-        Ok(false) => {
-            let _ = state.store.remove_domain(&id); // roll back the claim
+    // Insert-only with a fresh generation, re-checking the tombstone in the same transaction
+    // as the insert.
+    if let Err(e) = state.store.create_project(&project) {
+        // Roll back the claim — only while it is still ours (a racing remove + re-claim may
+        // already have handed the name to someone else).
+        let _ = state
+            .store
+            .remove_domain_if_owned(&id, &primary.tenant_id, &id);
+        // A row (or a delete tombstone) for the slug appeared after the existence check above:
+        // the same conflict as that check. The store refused without touching it, so a live
+        // row keeps its own incarnation; only our claim is rolled back.
+        if crate::store::is_project_exists(&e) {
             return project_exists(&id);
         }
-        Err(e) => {
-            let _ = state.store.remove_domain(&id); // roll back the claim
-            return internal_error(e);
-        }
+        return internal_error(e);
     }
 
     // Register the primary in the live map so the subdomain resolves (waking the

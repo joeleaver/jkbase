@@ -46,6 +46,7 @@ async fn serve(base: &std::path::Path, admin_token: Option<&str>) -> (std::net::
             state: ProjectState::Active,
             vm_ip: None,
             domains: vec![],
+            generation: None,
         })
         .unwrap();
 

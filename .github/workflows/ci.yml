@@ -34,6 +34,13 @@ jobs:
       - name: Clippy (workspace, warnings = errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # `--all-targets` unifies dev-dependency features into the library build, which
+      # turns on jkbase-control's `test-support` (test-only helpers such as
+      # `DeployLockWitness::standalone()`). Check the server WITHOUT test targets so
+      # production code that calls a test-only helper fails here, not at release build.
+      - name: Check jkbase-server without test-support
+        run: cargo check -p jkbase-server
+
       # Build-mirror CA isolation (invariant I-3): the build-mirror CA is baked ONLY
       # into BUILD toolchains (tools/build-image.sh). It must NEVER reach a runtime
       # image — neither the runtime apko configs nor the runtime-layer builder may

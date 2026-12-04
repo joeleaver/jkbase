@@ -1,5 +1,5 @@
 //! A build VM's inputs ([`BuildVmConfig`], including the host [`SealFn`]) and what a run
-//! reports back ([`BuildOutcome`], [`BuildRun`]).
+//! reports back ([`BuildOutcome`], [`BuildRun`], [`BuildVmExit`]).
 
 use anyhow::Result;
 use std::future::Future;
@@ -37,7 +37,9 @@ pub struct BuildVmConfig {
     /// Size of the (preallocated) read-write output drive.
     pub output_size_bytes: u64,
     /// Optional persistent per-project cache image. Moved into the jail for the
-    /// build and moved back out afterwards (see `persist_cache_from_seal`).
+    /// build; afterwards the image to keep (see `persist_cache_from_seal`) is handed
+    /// back as a [`ReturnedCache`] beside this path — never renamed onto it. Promoting
+    /// it is the caller's decision ([`super::BuildVm::run_returning_cache`]).
     pub cache_drive: Option<PathBuf>,
     /// Persist the cache only as it stood AT THE SEAL (design §9 P2-7). The host
     /// pauses the VM at the seal, seals, copies the cache image (raw sparse bytes,
@@ -174,4 +176,24 @@ pub struct BuildRun {
     /// Wall-clock from stage→exit (or timeout-kill), excluding teardown. THE BILLING
     /// BASIS: it starts before drive staging and boot, so every VM bills ≥1 s.
     pub wall: Duration,
+}
+
+/// A cache image a run hands back for the caller to promote or discard: a regular file
+/// (never a symlink), fsynced, beside `cache_drive` (same fs, outside the jail), at a
+/// path unique to this run. Until the caller acts, the persistent cache path is EMPTY
+/// (its image was moved into the jail). The caller must rename or delete it; any it
+/// leaves is swept by [`super::sweep_cache_leftovers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnedCache {
+    pub path: PathBuf,
+    /// `true` = the seal-time capture; `false` = the live image (legacy mode).
+    pub sealed: bool,
+}
+
+/// Everything one build VM run reports: its result, plus the cache image to keep —
+/// returned on failure too (a compile that fails after a clean seal keeps its fetch).
+#[derive(Debug)]
+pub struct BuildVmExit {
+    pub result: Result<BuildRun>,
+    pub cache: Option<ReturnedCache>,
 }

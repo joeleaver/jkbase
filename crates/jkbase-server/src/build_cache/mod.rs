@@ -21,34 +21,32 @@
 //!
 //! **Trust.** The cache lives on the host (`buildcache/<project>/targets/`), is written only
 //! by the host after the artifact passed the same collection checks as a fresh build, is
-//! per-project (never shared across tenants), and is re-verified (sha256 of every cached
-//! file against its entry) before reuse. A tenant's build VM never sees it. Reuse only ever
-//! hands a project back an artifact its own earlier build produced from identical inputs.
+//! per-project INCARNATION (never shared across tenants, nor with a re-registered slug — see
+//! [`targets`]), and is re-verified (sha256 of every cached file against its entry) before
+//! reuse. A tenant's build VM never sees it. Reuse only ever hands a project back an artifact
+//! its own earlier build produced from identical inputs.
+//!
+//! - [`targets`] — the entry store: lookup, record, prune, sweep.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use globset::GlobSet;
 use jkbase_common::config::ProjectConfig;
 use jkbase_common::source_globs::{compile_globs, validate_globs};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+mod targets;
+pub(crate) use targets::{CacheEntry, CachedArtifact, TargetCache, prune_orphan_targets, sweep_targets};
 
 /// Bump whenever the key's inputs, the cache entry format, or host-side artifact
 /// collection change what a reused artifact would mean — every existing entry then misses.
-pub(crate) const BUILD_KEY_VERSION: u32 = 1;
-
-/// Cache entries kept per target (the live build plus the one before it).
-const KEEP_ENTRIES_PER_TARGET: usize = 2;
-
-/// How long an entry may be reused. Some inputs aren't in the key because they aren't in the
-/// tree: an unpinned Dockerfile `FROM`, a floating dependency range resolved at fetch time. A
-/// max age means a project that keeps deploying still re-resolves them regularly, instead of
-/// riding one artifact indefinitely.
-const MAX_ENTRY_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+/// 2: entries are bound to the project generation (P0-BC-1); v1 records carry none.
+pub(crate) const BUILD_KEY_VERSION: u32 = 2;
 
 /// `./a/b/` → `a/b`; empty → `.`.
 fn norm(p: &str) -> String {
@@ -303,191 +301,10 @@ pub(crate) fn build_key(inputs: &KeyInputs<'_>) -> String {
     hex(&Sha256::digest(json))
 }
 
-/// A cached artifact's metadata; the files sit beside it in the entry dir.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub(crate) struct CacheEntry {
-    pub version: u32,
-    pub key: String,
-    pub artifact: CachedArtifact,
-    /// `file name in the entry dir → sha256 hex`, verified before reuse.
-    pub files: BTreeMap<String, String>,
-    /// Tree digest with the hinted paths (a sibling site's committed content, jkbase.toml)
-    /// ignored. Never part of the key — it exists so a MISS can tell the tenant whether
-    /// excluding those paths would have made this deploy a reuse. See `would_have_reused`.
-    #[serde(default)]
-    pub hint_free_tree: Option<String>,
-}
-
-/// What a reuse needs to re-create the target's staged output exactly as its build did,
-/// with the CURRENT jkbase.toml applied on top (port, health check, volumes, command).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum CachedArtifact {
-    /// A layered server: its app erofs layer (`app.erofs`) + the build-derived launch fields.
-    Server {
-        app_file: String,
-        app_digest: String,
-        cmd: Vec<String>,
-        env: HashMap<String, String>,
-        working_dir: String,
-        resolved_language: Option<String>,
-    },
-    /// A built static site: the flat tarball its build exported (`static.tar.gz`).
-    Static,
-    /// A function: `function.wasm` (+ `function.cwasm` when precompiled).
-    Function,
-}
-
-/// The cache of one target of one project.
-pub(crate) struct TargetCache {
-    dir: PathBuf,
-}
-
-impl TargetCache {
-    /// `tag` is the orchestrator's `<kind>-<sanitized name>`.
-    pub(crate) fn new(data_dir: &Path, project_id: &str, tag: &str) -> Self {
-        Self {
-            dir: data_dir.join("buildcache").join(project_id).join("targets").join(tag),
-        }
-    }
-
-    /// The verified entry for `key`, or `None` (absent, unreadable, a different format or key,
-    /// or any file failing its recorded sha256 — a miss, never an error).
-    pub(crate) fn lookup(&self, key: &str) -> Option<(CacheEntry, PathBuf)> {
-        let dir = self.dir.join(key);
-        let meta = std::fs::metadata(dir.join("entry.json")).ok()?;
-        if meta.modified().ok()?.elapsed().is_ok_and(|age| age > MAX_ENTRY_AGE) {
-            return None; // too old to still stand in for a build
-        }
-        let entry: CacheEntry = serde_json::from_slice(&std::fs::read(dir.join("entry.json")).ok()?).ok()?;
-        if entry.version != BUILD_KEY_VERSION || entry.key != key {
-            return None;
-        }
-        for (file, want) in &entry.files {
-            if !safe_entry_file(file) {
-                return None;
-            }
-            let md = std::fs::symlink_metadata(dir.join(file)).ok()?;
-            if !md.is_file() {
-                return None;
-            }
-            let got = hex(&file_sha256(&dir.join(file), &md, &DigestMemo::default()).ok()?);
-            if &got != want {
-                tracing::warn!(dir = %dir.display(), file, "build cache entry failed verification; rebuilding");
-                return None;
-            }
-        }
-        // Mark it used: prune keeps the most recently written entries, and an entry that is
-        // still being reused must not be evicted by two newer keys.
-        let _ = std::fs::File::open(dir.join("entry.json")).and_then(|f| f.set_times(
-            std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()),
-        ));
-        Some((entry, dir))
-    }
-
-    /// Record `artifact` under `key`, linking (or copying) `files` (`name → source path`) into
-    /// the entry. Written to a temp dir and renamed into place, then older entries are pruned.
-    /// Whether some entry of this target was built from the same input EXCEPT for the hinted
-    /// paths — i.e. those paths are the only reason this build isn't a reuse.
-    pub(crate) fn would_have_reused(&self, hint_free_tree: &str) -> bool {
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return false;
-        };
-        entries.flatten().any(|e| {
-            std::fs::read(e.path().join("entry.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<CacheEntry>(&b).ok())
-                .is_some_and(|entry| entry.hint_free_tree.as_deref() == Some(hint_free_tree))
-        })
-    }
-
-    pub(crate) fn store(
-        &self,
-        key: &str,
-        artifact: CachedArtifact,
-        files: &[(&str, &Path)],
-        build_id: u64,
-        hint_free_tree: Option<String>,
-    ) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let tmp = self.dir.join(format!(".tmp-{key}-{build_id}"));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp)?;
-        let mut hashes = BTreeMap::new();
-        for (name, src) in files {
-            debug_assert!(safe_entry_file(name));
-            let dst = tmp.join(name);
-            if std::fs::hard_link(src, &dst).is_err() {
-                std::fs::copy(src, &dst).with_context(|| format!("copy {} into build cache", src.display()))?;
-            }
-            let md = std::fs::metadata(&dst)?;
-            hashes.insert(name.to_string(), hex(&file_sha256(&dst, &md, &DigestMemo::default())?));
-        }
-        let entry = CacheEntry {
-            version: BUILD_KEY_VERSION,
-            key: key.to_string(),
-            artifact,
-            files: hashes,
-            hint_free_tree,
-        };
-        std::fs::write(tmp.join("entry.json"), serde_json::to_vec_pretty(&entry)?)?;
-        let final_dir = self.dir.join(key);
-        let _ = std::fs::remove_dir_all(&final_dir);
-        std::fs::rename(&tmp, &final_dir)?;
-        self.prune(key);
-        Ok(())
-    }
-
-    /// Keep the `KEEP_ENTRIES_PER_TARGET` most recently written entries (always `current`), and
-    /// reap abandoned temp dirs.
-    fn prune(&self, current: &str) {
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
-        let mut entries: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-        for e in rd.flatten() {
-            let path = e.path();
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with(".tmp-") {
-                let _ = std::fs::remove_dir_all(&path);
-                continue;
-            }
-            if name == current {
-                continue;
-            }
-            let mtime = std::fs::metadata(path.join("entry.json"))
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            entries.push((mtime, path));
-        }
-        entries.sort_by_key(|e| std::cmp::Reverse(e.0));
-        for (_, path) in entries.into_iter().skip(KEEP_ENTRIES_PER_TARGET.saturating_sub(1)) {
-            let _ = std::fs::remove_dir_all(path);
-        }
-    }
-}
-
-/// Drop cache dirs for targets this project no longer has (renamed or removed): nothing will
-/// ever look them up again, and once their deployments are pruned they are pure storage.
-pub(crate) fn prune_orphan_targets(data_dir: &Path, project_id: &str, live_tags: &[String]) {
-    let root = data_dir.join("buildcache").join(project_id).join("targets");
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !live_tags.contains(&name) {
-            let _ = std::fs::remove_dir_all(e.path());
-        }
-    }
-}
-
-/// Entry file names are fixed by the host; refuse anything else a corrupted entry might name.
-fn safe_entry_file(name: &str) -> bool {
-    matches!(name, "app.erofs" | "static.tar.gz" | "function.wasm" | "function.cwasm")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use jkbase_common::source_globs::{MAX_PATTERN_LEN as MAX_EXCLUDE_PATTERN_LEN, MAX_PATTERNS as MAX_EXCLUDE_PATTERNS};
 
     fn tmp(tag: &str) -> PathBuf {
@@ -653,48 +470,5 @@ port = 8080
         for v in &variants {
             assert_ne!(build_key(v), k);
         }
-    }
-
-    #[test]
-    fn cache_entries_verify_prune_and_miss_on_tamper() {
-        let data = tmp("data");
-        let cache = TargetCache::new(&data, "proj", "server-cloud");
-        let art = tmp("art");
-        write(&art.join("layer"), "erofs bytes");
-        let artifact = CachedArtifact::Server {
-            app_file: format!("sha256-{}.erofs", "a".repeat(64)),
-            app_digest: "sha256:x".into(),
-            cmd: vec!["/app/cloud".into()],
-            env: HashMap::new(),
-            working_dir: "/app".into(),
-            resolved_language: Some("rust".into()),
-        };
-        assert!(cache.lookup("k1").is_none());
-        cache.store("k1", artifact.clone(), &[("app.erofs", &art.join("layer"))], 1, None).unwrap();
-        let (entry, dir) = cache.lookup("k1").unwrap();
-        assert_eq!(entry.artifact, artifact);
-        assert_eq!(std::fs::read_to_string(dir.join("app.erofs")).unwrap(), "erofs bytes");
-        // A different key misses.
-        assert!(cache.lookup("k2").is_none());
-
-        // Tampered bytes (a new inode, as a rewrite would be) fail verification → miss.
-        std::fs::remove_file(dir.join("app.erofs")).unwrap();
-        std::fs::write(dir.join("app.erofs"), "evil").unwrap();
-        assert!(cache.lookup("k1").is_none());
-        // A forged file name in the entry → miss.
-        cache.store("k1", artifact.clone(), &[("app.erofs", &art.join("layer"))], 2, Some("hf".into())).unwrap();
-        let mut forged = cache.lookup("k1").unwrap().0;
-        forged.files.insert("../../escape".into(), "00".into());
-        std::fs::write(cache.dir.join("k1/entry.json"), serde_json::to_vec(&forged).unwrap()).unwrap();
-        assert!(cache.lookup("k1").is_none());
-
-        // Pruning keeps the newest two entries.
-        for (i, k) in ["k3", "k4", "k5"].iter().enumerate() {
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            cache.store(k, artifact.clone(), &[("app.erofs", &art.join("layer"))], 10 + i as u64, None).unwrap();
-        }
-        let mut left: Vec<String> = std::fs::read_dir(&cache.dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-        left.sort();
-        assert_eq!(left, vec!["k4", "k5"]);
     }
 }

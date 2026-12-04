@@ -469,12 +469,18 @@ async fn sealcap_build(
         fetch_deadline,
         seal: Some(lease.seal()),
     };
-    let run = BuildVm::run(tag, &cfg, &data.join("run")).await;
+    let exit = BuildVm::run_returning_cache(tag, &cfg, &data.join("run")).await;
     // Every completed run here sealed — signalled, or forced at the deadline — and either
     // way the seal returned the lease before the VM exited.
     let released_at_seal = lease.is_released();
     lease.release().await;
-    let run = run.expect("build VM run");
+    // Persist what the VM handed back, as-is: this test is about WHAT `build_vm` keeps.
+    // Production promotion (`warm_cache::promote`) adds the generation and lock gates on top.
+    if let Some(kept) = exit.cache {
+        std::fs::rename(&kept.path, cache).expect("promote the returned cache");
+    }
+    jkbase_orch::build_vm::sweep_cache_leftovers(cache);
+    let run = exit.result.expect("build VM run");
     let log = jkbase_orch::build_output::read_capped(output_img, "/build.log", 8192)
         .ok()
         .flatten()

@@ -334,7 +334,11 @@ impl Store {
         for mut p in self.list_projects()? {
             if p.domains.iter().any(|h| h.contains('*')) {
                 p.domains.retain(|h| !h.contains('*'));
-                self.update_project(&p)?;
+                match self.update_project(&p) {
+                    // Deleted / re-registered since the list: nothing of this copy to fix.
+                    Err(e) if is_project_write_conflict(&e) => {}
+                    r => r?,
+                }
             }
         }
         Ok(removed)
