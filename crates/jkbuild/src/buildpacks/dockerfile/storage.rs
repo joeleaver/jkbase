@@ -10,7 +10,12 @@
 //! everything here defends the tenant against a store that went bad, never another tenant: the
 //! host never reads it. Before the build it is probed, its leftover working containers dropped,
 //! and garbage-collected; past [`WIPE_AT`] full, or on any storage error, it is wiped and the
-//! build runs cold. A wipe that fails moves the store to scratch for this build.
+//! build runs cold. A wipe that fails moves the store to scratch for this build and forfeits the
+//! cache drive ([`Store::forfeited`]): the half-wiped store on it must not be captured.
+//!
+//! **Only the store persists.** `RUN --mount=type=cache` targets live in buildah's cache dir
+//! under `TMPDIR`, which is on scratch ([`Buildah`]), so they start empty in every build: what a
+//! later build reuses is the step images, not a package manager's cache mount.
 //!
 //! **Garbage collection keeps the last [`KEEP_BUILDS`] builds.** A plain `buildah rmi --prune`
 //! deletes every untagged image, which with `--layers` is every intermediate step, and in a
@@ -51,6 +56,20 @@ pub(super) struct Store {
     pub cached: bool,
     /// The seq this build's keep tags take.
     next_seq: u64,
+    /// A wipe of the persistent store failed, so the cache drive holds a half-wiped store: the
+    /// seal must not report the drive synced, and the host then keeps none of it.
+    pub forfeited: bool,
+}
+
+impl Store {
+    fn new(buildah: Buildah, cached: bool, next_seq: u64) -> Self {
+        Store {
+            buildah,
+            cached,
+            next_seq,
+            forfeited: false,
+        }
+    }
 }
 
 /// The scratch drive's build dir: the parent of the layers dir.
@@ -69,17 +88,22 @@ pub(super) fn store_root(cache_dir: &Path, scratch: &Path, cache_mounted: bool) 
 
 /// Open the store for the fetch phase: pick it, and when it persists, make it fit to build in.
 pub(super) fn open_for_fetch(ctx: &BuildContext) -> Store {
+    open(ctx, crate::cache_drive::cache_drive_mounted(), prepare)
+}
+
+/// [`open_for_fetch`] with the mount check's answer and the persistent store's preparation
+/// passed in, for tests.
+pub(super) fn open(
+    ctx: &BuildContext,
+    cache_mounted: bool,
+    prepare: impl FnOnce(Buildah, &Path, &Path) -> Store,
+) -> Store {
     let scratch = scratch_of(ctx);
-    let mounted = crate::cache_drive::cache_drive_mounted();
-    let buildah = Buildah::new(store_root(ctx.cache_dir, scratch, mounted), scratch);
-    let store = if mounted {
+    let buildah = Buildah::new(store_root(ctx.cache_dir, scratch, cache_mounted), scratch);
+    let store = if cache_mounted {
         prepare(buildah, ctx.cache_dir, scratch)
     } else {
-        Store {
-            buildah,
-            cached: false,
-            next_seq: 1,
-        }
+        Store::new(buildah, false, 1)
     };
     record_root(scratch, &store.buildah.root);
     store
@@ -126,11 +150,7 @@ fn prepare(buildah: Buildah, cache_dir: &Path, scratch: &Path) -> Store {
         );
         return wipe(buildah, cache_dir, scratch);
     }
-    Store {
-        buildah,
-        cached: true,
-        next_seq,
-    }
+    Store::new(buildah, true, next_seq)
 }
 
 /// Remove keep tags older than the last [`KEEP_BUILDS`] builds, then every image nothing
@@ -149,31 +169,24 @@ fn gc(buildah: &Buildah) -> Result<u64> {
 }
 
 /// Delete the persistent store and start a cold one in its place; if it can't be deleted
-/// (a `RUN` step can leave files no one may unlink), use scratch for this build.
+/// (a `RUN` step can leave files no one may unlink), use scratch for this build and forfeit the
+/// cache drive, which still holds what the wipe left.
 fn wipe(buildah: Buildah, cache_dir: &Path, scratch: &Path) -> Store {
     let containers = cache_dir.join(CACHE_CONTAINERS);
     match std::fs::remove_dir_all(&containers) {
-        Ok(()) => Store {
-            buildah,
-            cached: true,
-            next_seq: 1,
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store {
-            buildah,
-            cached: true,
-            next_seq: 1,
-        },
+        Ok(()) => Store::new(buildah, true, 1),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store::new(buildah, true, 1),
         Err(e) => {
             eprintln!(
-                "jkbuild: wiping {} failed ({e}); container store on scratch",
+                "jkbuild: wiping {} failed ({e}); container store on scratch, and the cache \
+                 drive is not kept",
                 containers.display()
             );
             let root = store_root(cache_dir, scratch, false);
             record_root(scratch, &root);
             Store {
-                buildah: Buildah::new(root, scratch),
-                cached: false,
-                next_seq: 1,
+                forfeited: true,
+                ..Store::new(Buildah::new(root, scratch), false, 1)
             }
         }
     }
@@ -181,12 +194,13 @@ fn wipe(buildah: Buildah, cache_dir: &Path, scratch: &Path) -> Store {
 
 /// Run a build (`build` makes the command for a store), keep its step images, and when a
 /// persistent store fails with a storage error, wipe it and run the build once more cold.
+/// `store` is left as the store the build last ran in.
 pub(super) fn build_with_recovery(
-    mut store: Store,
+    store: &mut Store,
     ctx: &BuildContext,
     build: impl Fn(&Buildah) -> std::process::Command,
 ) -> Result<()> {
-    let out = run_build(&store, &build)?;
+    let out = run_build(store, &build)?;
     if out.status.success() {
         return Ok(());
     }
@@ -197,8 +211,8 @@ pub(super) fn build_with_recovery(
         "jkbuild: buildah reported a storage error; wiping the cached store and building cold"
     );
     let scratch = scratch_of(ctx);
-    store = wipe(store.buildah, ctx.cache_dir, scratch);
-    let out = run_build(&store, &build)?;
+    *store = wipe(store.buildah.clone(), ctx.cache_dir, scratch);
+    let out = run_build(store, &build)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -293,23 +307,32 @@ fn keep_seq(name: &str) -> Option<u64> {
 }
 
 /// The step image ids a `buildah build --layers` reported (`--> <id>` and
-/// `--> Using cache <id>` lines), in order, once each (by their 12-hex short form). Pure.
+/// `--> Using cache <id>` lines), in order, once each (by their 12-hex short form). buildah
+/// prints its line wherever the output stands, so after a `RUN` step whose output didn't end
+/// in a newline the arrow is glued to that output (`done--> <id>`): the line's LAST arrow
+/// counts, and what follows it must be exactly an id or `Using cache <id>`. Pure.
 pub(super) fn step_image_ids(build_output: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     build_output
         .lines()
-        .filter_map(|l| l.strip_prefix("--> "))
-        .filter_map(|rest| rest.split_whitespace().last())
-        .filter(|id| {
-            (12..=64).contains(&id.len())
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        .filter_map(|l| l.rfind("--> ").map(|at| &l[at + 4..]))
+        .filter_map(|rest| {
+            let rest = rest.trim_end();
+            let id = rest.strip_prefix("Using cache ").unwrap_or(rest);
+            is_image_id(id).then_some(id)
         })
         .filter(|id| seen.insert(id[..12].to_string()))
         .take(MAX_KEEP_TAGS)
         .map(str::to_string)
         .collect()
+}
+
+/// A full or short image id: 12 to 64 lowercase hex digits.
+fn is_image_id(id: &str) -> bool {
+    (12..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Whether a failed build's output says the container store is broken, rather than the

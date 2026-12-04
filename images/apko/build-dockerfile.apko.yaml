@@ -34,7 +34,7 @@ contents:
     # --- container build toolchain (all REQUIRED; see note above) ---
     - buildah # builds the user Dockerfile, flattens + inspects the image
     - crun # OCI runtime for RUN steps — NOT a buildah apk dep, list it
-    - fuse-overlayfs # overlay storage fallback when native overlay is refused
+    - fuse-overlayfs # unused today: storage.conf sets no mount_program, so buildah uses native overlay only
     - containers-common # /etc/containers/{policy.json,storage.conf,registries.conf}
 
 archs:

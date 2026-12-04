@@ -1,10 +1,16 @@
-//! The pure decisions behind the Dockerfile container store: where it goes, what GC keeps,
-//! which step images a build pins, when it is too full, and which failures are the store's.
+//! The decisions behind the Dockerfile container store: where it goes, what GC keeps, which
+//! step images a build pins, when it is too full, which failures are the store's, and the
+//! wipe-and-retry a storage failure takes.
 
 use super::{
-    GcPlan, is_storage_error, keep_tag, over_wipe_threshold, plan_gc, step_image_ids, store_root,
+    GcPlan, Store, build_with_recovery, is_storage_error, keep_tag, open, over_wipe_threshold,
+    plan_gc, step_image_ids, store_root,
 };
+use crate::buildpack::BuildContext;
+use crate::env::BuildEnv;
+use std::cell::Cell;
 use std::path::Path;
+use std::process::Command;
 
 #[test]
 fn the_store_persists_only_on_a_mounted_cache_drive() {
@@ -122,13 +128,35 @@ fn step_image_lines_that_are_not_ids_are_skipped() {
 --> 3F2A1B4C5D6E
 --> 3f2a1b4c5d
 --> 3f2a1b4c5d6g
-  --> 3f2a1b4c5d6e
 -->3f2a1b4c5d6e
 --> ; rm -rf /
 --> --format=x
+--> 3f2a1b4c5d6e trailing
+--> Using cache
+--> Using cache 3f2a1b4c5d6e 0123456789ab
 --> 3f2a1b4c5d6e3f2a1b4c5d6e3f2a1b4c5d6e3f2a1b4c5d6e3f2a1b4c5d6e3f2a1b4c5d6e
 ";
     assert!(step_image_ids(out).is_empty());
+}
+
+#[test]
+fn a_step_line_glued_to_run_output_is_read() {
+    // `RUN printf done` prints no newline, so buildah's arrow lands on the same line; the last
+    // step's output has no trailing newline either.
+    let out = "\
+STEP 2/3: RUN printf done
+done--> 3f2a1b4c5d6e
+STEP 3/3: RUN printf 'a --> b'
+a --> b--> Using cache 0123456789ab
+  --> 456789abcdef";
+    assert_eq!(
+        step_image_ids(out),
+        vec![
+            "3f2a1b4c5d6e".to_string(),
+            "0123456789ab".to_string(),
+            "456789abcdef".to_string(),
+        ]
+    );
 }
 
 #[test]
@@ -210,4 +238,142 @@ fn a_missing_source_in_a_dockerfile_is_not_a_storage_error() {
     ] {
         assert!(!is_storage_error(&format!("{line}\n"), root), "{line}");
     }
+}
+
+fn ctx<'a>(cache: &'a Path, layers: &'a Path) -> BuildContext<'a> {
+    BuildContext {
+        app_dir: Path::new("/workspace"),
+        workspace_root: Path::new("/workspace"),
+        layers_dir: layers,
+        cache_dir: cache,
+        env: BuildEnv::new(),
+        proxy: None,
+        dockerfile: None,
+        cache_forfeited: false,
+    }
+}
+
+/// A command printing `stderr` and exiting `code`, standing in for `buildah build`.
+fn sh(stderr: &str, code: i32) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.args([
+        "-c",
+        &format!("printf '%s\\n' \"$0\" >&2; exit {code}"),
+        stderr,
+    ]);
+    cmd
+}
+
+#[test]
+fn the_store_opens_on_the_cache_drive_only_when_it_is_mounted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, layers) = (dir.path().join("cache"), dir.path().join("scratch/layers"));
+    let ctx = ctx(&cache, &layers);
+    let recorded = || std::fs::read_to_string(dir.path().join("scratch/containers/storage-root"));
+
+    let prepared = Cell::new(false);
+    let store = open(&ctx, false, |_, _, _| {
+        prepared.set(true);
+        unreachable!("an unmounted cache drive is never prepared")
+    });
+    assert!(!prepared.get() && !store.cached && !store.forfeited);
+    assert_eq!(
+        store.buildah.root,
+        dir.path().join("scratch/containers/storage")
+    );
+    assert_eq!(recorded().unwrap(), store.buildah.root.to_string_lossy());
+
+    let store = open(&ctx, true, |buildah, cache_dir, scratch| {
+        assert_eq!(cache_dir, cache);
+        assert_eq!(scratch, dir.path().join("scratch"));
+        Store::new(buildah, true, 7)
+    });
+    assert!(store.cached);
+    assert_eq!(store.buildah.root, cache.join("containers/storage"));
+    assert_eq!(recorded().unwrap(), store.buildah.root.to_string_lossy());
+}
+
+#[test]
+fn a_storage_error_wipes_the_cached_store_and_builds_once_more_cold() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, layers) = (dir.path().join("cache"), dir.path().join("scratch/layers"));
+    let ctx = ctx(&cache, &layers);
+    let root = cache.join("containers/storage");
+    std::fs::create_dir_all(root.join("overlay")).unwrap();
+    std::fs::write(root.join("overlay/stale"), b"x").unwrap();
+    let mut store = Store::new(super::Buildah::new(root.clone(), dir.path()), true, 3);
+
+    let runs = Cell::new(0);
+    build_with_recovery(&mut store, &ctx, |b| {
+        runs.set(runs.get() + 1);
+        assert_eq!(b.root, root, "every run uses the cache drive's store");
+        if runs.get() == 1 {
+            assert!(root.join("overlay/stale").exists());
+            sh("Error: creating build container: layer not known", 1)
+        } else {
+            assert!(!cache.join("containers").exists(), "wiped before the retry");
+            sh("ok", 0)
+        }
+    })
+    .unwrap();
+    assert_eq!(runs.get(), 2);
+    assert!(store.cached && !store.forfeited);
+}
+
+#[test]
+fn a_build_error_is_not_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let layers = dir.path().join("scratch/layers");
+    let ctx = ctx(&cache, &layers);
+    let root = cache.join("containers/storage");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut store = Store::new(super::Buildah::new(root.clone(), dir.path()), true, 1);
+    let runs = Cell::new(0);
+    let err = build_with_recovery(&mut store, &ctx, |_| {
+        runs.set(runs.get() + 1);
+        sh(
+            "Error: building at STEP \"RUN make\": while running runtime: exit status 2",
+            1,
+        )
+    })
+    .unwrap_err();
+    assert_eq!(runs.get(), 1);
+    assert!(format!("{err:#}").contains("exit status 2"));
+    assert!(root.exists(), "the store is kept");
+}
+
+#[test]
+fn a_failed_wipe_moves_the_store_to_scratch_and_forfeits_the_drive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, layers) = (dir.path().join("cache"), dir.path().join("scratch/layers"));
+    let ctx = ctx(&cache, &layers);
+    // `containers` as a file: `remove_dir_all` fails on it, whoever runs the test.
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("containers"), b"not a dir").unwrap();
+    let root = cache.join("containers/storage");
+    let mut store = Store::new(super::Buildah::new(root.clone(), dir.path()), true, 1);
+    let scratch_root = dir.path().join("scratch/containers/storage");
+
+    let runs = Cell::new(0);
+    build_with_recovery(&mut store, &ctx, |b| {
+        runs.set(runs.get() + 1);
+        if runs.get() == 1 {
+            sh("Error: identifier is not a container", 1)
+        } else {
+            assert_eq!(b.root, scratch_root, "the cold retry runs on scratch");
+            sh("ok", 0)
+        }
+    })
+    .unwrap();
+    assert_eq!(runs.get(), 2);
+    assert!(
+        !store.cached && store.forfeited,
+        "nothing of the drive may be kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("scratch/containers/storage-root")).unwrap(),
+        scratch_root.to_string_lossy(),
+        "compile opens the store the retry used"
+    );
 }

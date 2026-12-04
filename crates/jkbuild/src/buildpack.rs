@@ -100,6 +100,10 @@ pub struct BuildContext<'a> {
     /// Dockerfile path relative to `app_dir` for `builder = "dockerfile"`
     /// (`jkbase.dockerfile=`). `None` → the buildpack defaults to `Dockerfile`.
     pub dockerfile: Option<String>,
+    /// Set by a buildpack that left the cache drive unfit to keep (a wipe of its contents that
+    /// failed half-way): the seal then doesn't report the drive synced, so the host keeps none
+    /// of this build's capture and the next build starts from an empty cache.
+    pub cache_forfeited: bool,
 }
 
 impl BuildContext<'_> {
@@ -193,6 +197,7 @@ mod tests {
             env: BuildEnv::new(),
             proxy: None,
             dockerfile: None,
+            cache_forfeited: false,
         }
     }
 

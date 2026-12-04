@@ -79,9 +79,8 @@ impl Buildpack for DockerfileBuildpack {
                 dockerfile_abs.display()
             );
         }
-        let store = storage::open_for_fetch(ctx);
-        let ctx = &*ctx;
-        storage::build_with_recovery(store, ctx, |buildah| {
+        let mut store = storage::open_for_fetch(ctx);
+        let built = storage::build_with_recovery(&mut store, ctx, |buildah| {
             let mut cmd = buildah.cmd();
             cmd.arg("build")
                 // Cache every step as an image, so the next build of this target reuses the
@@ -103,7 +102,10 @@ impl Buildpack for DockerfileBuildpack {
                 .arg(ctx.app_dir);
             apply_proxy(&mut cmd, ctx);
             cmd
-        })
+        });
+        // A wipe that failed left a half-wiped store on the cache drive: keep none of it.
+        ctx.cache_forfeited |= store.forfeited;
+        built
     }
 
     fn compile(&self, ctx: &mut BuildContext) -> Result<BuildOutput> {

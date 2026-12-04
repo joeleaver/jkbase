@@ -42,9 +42,10 @@ impl Buildah {
             .arg("--runroot")
             .arg(&self.runroot)
             // Every command names the driver, so the first one to touch a new store (the GC
-            // probe, now) creates it as the build expects. Native overlay: the guest kernel
-            // has OVERLAY_FS; buildah falls back to fuse-overlayfs (also baked in) if the
-            // driver rejects it.
+            // probe, now) creates it as the build expects. Native overlay only: the guest
+            // kernel has OVERLAY_FS, and the toolchain's storage.conf (containers-common) sets
+            // no `mount_program`, so a store the kernel's overlay rejects fails the command —
+            // buildah never falls back to the fuse-overlayfs the image also carries.
             .arg("--storage-driver")
             .arg("overlay");
         cmd.env("TMPDIR", &self.tmp).env("HOME", &self.home);
