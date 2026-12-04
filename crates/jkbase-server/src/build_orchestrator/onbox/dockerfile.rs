@@ -1,5 +1,9 @@
-//! `builder = "dockerfile"` built and served as a self-contained image layer.
+//! `builder = "dockerfile"` built and served as a self-contained image layer, single-phase.
 
+use super::df_harness::{
+    DfOptions, REMOTE_ADD_URL, dockerfile_build, fresh_project, py_server, remote_add_dockerfile,
+    write_df_project,
+};
 use super::*;
 
 /// Build a user Dockerfile SERVER-SIDE through `run_project_build` with the
@@ -12,20 +16,6 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
         eprintln!("skip: set JKB_DATA");
         return None;
     };
-    let Ok(fc_release) = std::env::var("JKB_FC_RELEASE").map(PathBuf::from) else {
-        eprintln!("skip: set JKB_FC_RELEASE");
-        return None;
-    };
-    let toolchain_dir = data.join("toolchains");
-    if !toolchain_dir.join("dockerfile.ext4").exists() {
-        eprintln!(
-            "skip: {}/dockerfile.ext4 not baked (run `tools/dev toolchains`)",
-            toolchain_dir.display()
-        );
-        return None;
-    }
-    let kernel = fixture_kernel(&data);
-
     // Fixture: ONE server built from a user Dockerfile. The image serves "ok" on
     // $PORT (the platform routing contract). builder="dockerfile" → image/self.
     let src = data.join(format!("df-fixture-src-{project_id}"));
@@ -40,128 +30,16 @@ async fn dockerfile_pipeline_build(project_id: &str, build_id: u64) -> Option<Bu
         src.join("svc/Dockerfile"),
         "FROM python:3.12-alpine\nRUN echo built-in-vm > /built.txt\nCOPY server.py /server.py\nCMD [\"python3\", \"/server.py\"]\n",
     );
-    write(
-        src.join("svc/server.py"),
-        "import os, http.server, socketserver\nport = int(os.environ.get('PORT', '8080'))\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'ok')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer(('0.0.0.0', port), H).serve_forever()\n",
-    );
-
-    let mut tarbuf = Vec::new();
-    {
-        let enc = flate2::write::GzEncoder::new(&mut tarbuf, flate2::Compression::fast());
-        let mut tb = tar::Builder::new(enc);
-        tb.append_dir_all(".", &src).unwrap();
-        tb.into_inner().unwrap().finish().unwrap();
-    }
-
-    let store = Store::open(&data.join("onbox-df.redb")).unwrap();
-    register_project(&store, project_id);
-    store
-        .save_build(&BuildRecord {
-            project_id: project_id.into(),
-            build_id,
-            phase: BuildPhase::Building,
-            targets: vec![],
-            log_tail: String::new(),
-            phase_timings_ms: Default::default(),
-            deployed_version: None,
-            error: None,
-            source_commit: None,
-            build_timeout_secs: None,
-            notes: Vec::new(),
-            created_at: now(),
-            updated_at: now(),
-        })
-        .unwrap();
-
-    // Dockerfile FROM/RUN need broad egress → the 3129 PUBLIC-ANY proxy. Bind
-    // BOTH 3128 (allowlist) + 3129 (allow_any); BuildNet with the any-port routes
-    // the dockerfile target to 3129 (proxy_url_for). Requires `sudo tools/dev net`.
-    let net = {
-        let allow = match tokio::net::TcpListener::bind("172.31.0.1:3128").await {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("skip: cannot bind 172.31.0.1:3128 ({e}); run `sudo tools/dev net`");
-                return None;
-            }
-        };
-        let any = match tokio::net::TcpListener::bind("172.31.0.1:3129").await {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("skip: cannot bind 172.31.0.1:3129 ({e}); run `sudo tools/dev net`");
-                return None;
-            }
-        };
-        // Both proxies serve only the pool's leased peers, as in production.
-        let peers = crate::egress_peers::PeerRegistry::new();
-        tokio::spawn(crate::egress::serve(
-            allow,
-            Arc::new(
-                crate::egress::EgressConfig::with_default_allowlist().with_peers(peers.clone()),
-            ),
-        ));
-        tokio::spawn(crate::egress::serve(
-            any,
-            Arc::new(crate::egress::EgressConfig::allow_any_public().with_peers(peers.clone())),
-        ));
-        Some(Arc::new(BuildNet::new(
-            "jkbuild0".into(),
-            "172.31.0.1".into(),
-            3128,
-            Some(3129),
-            100_000,
-            8,
-            peers,
-        )))
-    };
-
-    let deps = Arc::new(BuildDeps {
-        jailer_bin: fc_release.join("jailer-v1.15.1-x86_64"),
-        firecracker_bin: fc_release.join("firecracker-v1.15.1-x86_64"),
-        kernel_path: kernel.clone(),
-        data_dir: data.clone(),
-        deploy_dir: data.join("hosting"),
-        toolchain_dir,
-        store: store.clone(),
-        chroot_base: data.join("bj-df"),
-        cgroup_mount: PathBuf::from("/sys/fs/cgroup"),
-        parent_cgroup: "jkbase-build".into(),
-        uid: 100_000,
-        gid: 100_000,
-        timeout: Duration::from_secs(600),
-        vcpu_count: 2,
-        mem_size_mib: 2048, // buildah pull+flatten needs more than a thin bun build
-        cgroup_pids_max: 1024,
-        cgroup_mem_max_bytes: 2560 * 1024 * 1024,
-        cgroup_cpu_max: "200000 100000".into(),
-        // The orchestrator bumps these to the dockerfile floor (16 GiB / 6 GiB).
-        scratch_size_bytes: 256 * 1024 * 1024,
-        output_size_bytes: 64 * 1024 * 1024,
-        console_log_max_bytes: 1024 * 1024,
-        max_concurrent: 1,
-        mem_budget: Arc::new(crate::build_mem_budget::BuildMemBudget::unlimited()),
-        disk_budget: Arc::new(crate::build_disk_budget::BuildDiskBudget::unlimited()),
-        net: net.map_or(BuildNetwork::Offline, BuildNetwork::On),
-        fetch_deadline: Duration::from_secs(300),
-        cache_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
-        cache_size_bytes: 512 * 1024 * 1024,
-        agent_bin: None,
-    });
-    std::fs::create_dir_all(&deps.chroot_base).unwrap();
-
-    // A test job: held for the call, as the control API's deploy lock would be.
-
-    let (_lock_held, lock) = jkbase_control::api::DeployLockWitness::standalone();
-
-    let staged = run_project_build(project_id.into(), build_id, tarbuf, BuildOptions::default(), deps.clone(), lock)
-        .await
-        .expect("dockerfile server build should succeed");
-    Some(BuildFixture {
-        data,
-        fc_release,
-        kernel,
-        store,
-        staged,
-    })
+    write(src.join("svc/server.py"), &py_server("ok"));
+    let build = dockerfile_build(
+        project_id,
+        "onbox-df.redb",
+        &src,
+        build_id,
+        DfOptions::default(),
+    )
+    .await?;
+    Some(build.ok("dockerfile server build"))
 }
 
 /// Assert the dockerfile build produced exactly ONE app erofs layer and the
@@ -179,8 +57,7 @@ async fn assert_image_self_single_layer(staged: &Path) {
         "a dockerfile build is ONE self-contained app layer"
     );
     let mani: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(staged.join("_servers/api.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(staged.join("_servers/api.json")).unwrap()).unwrap();
     assert_eq!(
         mani["runtime"], "image/self",
         "dockerfile server runtime must be image/self"
@@ -228,5 +105,52 @@ async fn dockerfile_pipeline_to_http_200() {
     let _ = std::fs::remove_dir_all(&fx.staged);
     println!(
         "PASS: builder=dockerfile (buildah FROM via 3129 public-any + RUN via crun) -> single image/self erofs layer -> runtime -> HTTP 200 ({body:?})"
+    );
+}
+
+/// Design §4.6: a remote `ADD` is refused only in two-phase mode. A single-phase build (no
+/// `fetch_stage`) runs wholly online, so `ADD https://…` downloads through the 3129 public-any
+/// proxy, as it always has, and the image serves the downloaded file. The same Dockerfile with
+/// `fetch_stage` set is refused (`two_phase::remote_add_is_refused_in_two_phase_mode`).
+#[tokio::test]
+#[ignore = "dockerfile pipeline: KVM + root + dockerfile.ext4 + baselayers + agent + internet + `sudo tools/dev net`"]
+async fn dockerfile_single_phase_remote_add_builds() {
+    let Ok(data) = std::env::var("JKB_DATA").map(PathBuf::from) else {
+        eprintln!("skip: set JKB_DATA");
+        return;
+    };
+    fresh_project(&data, "dfadd", "onbox-dfadd.redb");
+    let src = data.join("dfadd-src");
+    write_df_project(&src, None, 8080, &remote_add_dockerfile(), &[]);
+    let Some(build) =
+        dockerfile_build("dfadd", "onbox-dfadd.redb", &src, 1, DfOptions::default()).await
+    else {
+        return;
+    };
+    let fx = build.ok("single-phase remote ADD");
+    assert_image_self_single_layer(&fx.staged).await;
+    let Some((store_dir, agent_bin)) = resolve_runtime_env(&fx) else {
+        return;
+    };
+    let body = boot_layered_and_curl(
+        &fx,
+        &store_dir,
+        &agent_bin,
+        "dfadd",
+        "172.27.1.1",
+        "172.27.1.2",
+        "AA:FC:00:00:27:12",
+    )
+    .await
+    .expect("the image should serve the file its remote ADD downloaded");
+    // Rust.gitignore has ignored cargo's `target` dir since it was written.
+    assert!(
+        body.contains("target"),
+        "the served file is {REMOTE_ADD_URL}: {body:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fx.staged);
+    println!(
+        "PASS: single-phase `ADD {REMOTE_ADD_URL}` built online and served ({} bytes)",
+        body.len()
     );
 }
