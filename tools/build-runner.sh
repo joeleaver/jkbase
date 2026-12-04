@@ -64,30 +64,57 @@ run_phase() {
     return 127
 }
 
+# Uptime in whole seconds (no `date` applet in the image; /proc is mounted above).
+uptime_s() {
+    read -r up _ </proc/uptime
+    echo "${up%%.*}"
+}
+
+# One seal probe: exit 0 if a TCP connect to $1:$2 succeeds (proxy reachable),
+# non-zero if it fails. Same semantics as jkbuild's `wait_for_seal` (connect, then
+# drop): only the connect is observed, never the session.
+#
+# Regression note: this used to be `nc -w 1 host port </dev/null`. busybox `-w`
+# bounds only the CONNECT; once connected, nc waits for the peer to close (stdin
+# EOF does not end it). A probe that connected just before the host deleted the
+# TAP then hung forever: the proxy's idle close (egress.rs, 20s) was sent into a
+# TAP that no longer existed, so no FIN/RST ever reached the guest, and the build
+# timed out after `[seal] FETCH-COMPLETE` (flaky onbox::fetch_seal under load).
+# Now `-e /bin/true` replaces nc with `true` the moment the connect succeeds, so a
+# connected probe exits 0 at once and closes the socket, and `timeout` is a hard
+# backstop on the whole probe. A probe `timeout` had to kill (exit >= 128) counts
+# as REACHABLE: the connect phase is bounded by `-w 1`, so a kill means it got
+# past the connect, and "reachable" is the fail-closed answer either way (it only
+# delays the seal; the 300s cap still holds).
+probe_proxy() {
+    timeout 3 nc -w 1 "$1" "$2" -e /bin/true </dev/null >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -ge 128 ]
+}
+
 # Block until the host has sealed the network (deleted the TAP): the proxy must be
 # unreachable on 3 CONSECUTIVE probes. Fails closed — never "compiling anyway": the
 # compile phase runs dependency code that must not have the network (design §9 P2-7).
-# Returns 1 if the seal isn't confirmed within 300s (the host is gone, e.g. restarted
-# mid-build): the build then fails without compiling and the VM powers off. The host
-# owns the TAP; we cannot bring the network back.
+# Returns 1 if the seal isn't confirmed within 300s of wall time (the host is gone,
+# e.g. restarted mid-build): the build then fails without compiling and the VM powers
+# off. The host owns the TAP; we cannot bring the network back.
 wait_for_seal() {
     seal_host=$(echo "$PROXY" | sed 's|^[a-z]*://||; s|/.*||; s|:.*||')
     seal_port=$(echo "$PROXY" | sed 's|^[a-z]*://[^:/]*:||; s|/.*||')
     [ -z "$seal_port" ] && seal_port=80
     down=0
-    waited=0
+    deadline=$(( $(uptime_s) + 300 ))
     while [ "$down" -lt 3 ]; do
-        if [ "$waited" -ge 300 ]; then
+        if [ "$(uptime_s)" -ge "$deadline" ]; then
             echo "[seal] ERROR: network not sealed within 300s; refusing to compile"
             return 1
         fi
-        if nc -w 1 "$seal_host" "$seal_port" </dev/null >/dev/null 2>&1; then
+        if probe_proxy "$seal_host" "$seal_port"; then
             down=0
         else
             down=$((down + 1))
         fi
         sleep 1
-        waited=$((waited + 2))
     done
     echo "[seal] network sealed (proxy $seal_host:$seal_port unreachable); compiling offline"
 }
