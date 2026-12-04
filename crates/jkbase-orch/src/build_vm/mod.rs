@@ -28,7 +28,7 @@ mod console;
 
 pub use cache::sweep_cache_leftovers;
 pub use config::{
-    BuildOutcome, BuildRun, BuildVmConfig, BuildVmExit, ReturnedCache, SealFn,
+    BuildOutcome, BuildRun, BuildVmConfig, BuildVmExit, CaptureRoom, ReturnedCache, SealFn,
 };
 pub use console::{CACHE_SYNCED_MARKER, FETCH_COMPLETE_MARKER};
 

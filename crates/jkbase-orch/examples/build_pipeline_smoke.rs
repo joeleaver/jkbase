@@ -53,6 +53,7 @@ async fn main() -> anyhow::Result<()> {
         output_size_bytes: 64 * 1024 * 1024,
         cache_drive: None,
         persist_cache_from_seal: false,
+        cache_capture_room: None,
         vcpu_count: 1,
         mem_size_mib: 512,
         vsock_cid: None,
