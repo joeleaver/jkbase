@@ -48,7 +48,8 @@ pub(crate) use targets::{CacheEntry, CachedArtifact, TargetCache, prune_orphan_t
 /// Bump whenever the key's inputs, the cache entry format, or host-side artifact
 /// collection change what a reused artifact would mean — every existing entry then misses.
 /// 2: entries are bound to the project generation (P0-BC-1); v1 records carry none.
-pub(crate) const BUILD_KEY_VERSION: u32 = 2;
+/// 3: a Dockerfile server's `fetch_stage` (two-phase mode) is a key input.
+pub(crate) const BUILD_KEY_VERSION: u32 = 3;
 
 /// `./a/b/` → `a/b`; empty → `.`.
 fn norm(p: &str) -> String {
@@ -295,6 +296,9 @@ pub(crate) struct KeyInputs<'a> {
     pub language: Option<&'a str>,
     pub builder: &'a str,
     pub dockerfile: Option<&'a str>,
+    /// Two-phase mode's online stage (Dockerfile servers only): which steps ran with the
+    /// network changes what the build can do, so it changes the artifact.
+    pub fetch_stage: Option<&'a str>,
     pub exclude: &'a [String],
     /// The resolved toolchain image's file name and `sha256:` digest.
     pub toolchain: (&'a str, &'a str),
@@ -473,6 +477,7 @@ port = 8080
             language: Some("rust"),
             builder: "auto",
             dockerfile: None,
+            fetch_stage: None,
             exclude: &globs,
             toolchain: ("rust.ext4", "sha256:aa"),
             agent: None,
@@ -490,6 +495,7 @@ port = 8080
             KeyInputs { language: None, ..base },
             KeyInputs { builder: "dockerfile", ..base },
             KeyInputs { dockerfile: Some("Dockerfile"), ..base },
+            KeyInputs { fetch_stage: Some("deps"), ..base },
             KeyInputs { exclude: &other, ..base },
             KeyInputs { toolchain: ("rust.ext4", "sha256:bb"), ..base },
             KeyInputs { agent: Some("sha256:cc"), ..base },

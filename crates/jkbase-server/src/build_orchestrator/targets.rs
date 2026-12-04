@@ -28,6 +28,9 @@ pub(super) struct TargetSpec {
     /// app_dir, `<context>/<build_subdir>` in the VM), for `builder = "dockerfile"`.
     /// `None` otherwise.
     pub(super) dockerfile: Option<String>,
+    /// Two-phase mode's online stage (`fetch_stage`), for `builder = "dockerfile"` only (the
+    /// config refuses it otherwise). `None` → single-phase.
+    pub(super) fetch_stage: Option<String>,
     /// The target's `exclude` globs (relative to the context): what its build input leaves out.
     pub(super) exclude: Vec<String>,
 }
@@ -57,6 +60,7 @@ pub(super) fn enumerate_targets(config: &ProjectConfig) -> Vec<TargetSpec> {
             language: f.language.clone(),
             builder: Builder::Auto, // functions take the wasm path, never a Dockerfile
             dockerfile: None,
+            fetch_stage: None,
             exclude: f.exclude.clone(),
         });
     }
@@ -76,6 +80,9 @@ pub(super) fn enumerate_targets(config: &ProjectConfig) -> Vec<TargetSpec> {
             language: s.language.clone(),
             builder,
             dockerfile,
+            fetch_stage: (builder == Builder::Dockerfile)
+                .then(|| s.fetch_stage.clone())
+                .flatten(),
             exclude: s.exclude.clone(),
         });
     }
@@ -100,6 +107,7 @@ pub(super) fn enumerate_targets(config: &ProjectConfig) -> Vec<TargetSpec> {
             language,
             builder: Builder::Auto, // built sites take the buildpack path, never a Dockerfile
             dockerfile: None,
+            fetch_stage: None,
             exclude: site.exclude.clone(),
         });
     }

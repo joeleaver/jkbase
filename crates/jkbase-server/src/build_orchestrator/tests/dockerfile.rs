@@ -31,6 +31,26 @@ fn enumerate_dockerfile_server_carries_relpath_and_builder() {
 }
 
 #[test]
+fn the_fetch_stage_reaches_the_target_only_for_a_dockerfile_server() {
+    let cfg: ProjectConfig = toml::from_str(
+        "[servers.api]\nbuilder = \"dockerfile\"\nfetch_stage = \"deps\"\nport = 3000\n\
+         [servers.plain]\nbuilder = \"dockerfile\"\nsource = \"plain\"\nport = 3001\n",
+    )
+    .unwrap();
+    let specs = enumerate_targets(&cfg);
+    let stage = |name: &str| {
+        specs
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap()
+            .fetch_stage
+            .clone()
+    };
+    assert_eq!(stage("api").as_deref(), Some("deps"));
+    assert_eq!(stage("plain"), None, "absent: single-phase");
+}
+
+#[test]
 fn proxy_url_selects_public_any_only_for_dockerfile() {
     // With a distinct any-port, dockerfile builds get it; others get the narrow proxy.
     let net = BuildNet::new(
