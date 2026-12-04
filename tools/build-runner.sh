@@ -88,8 +88,9 @@ uptime_s() {
 # delays the seal; the 300s cap still holds).
 probe_proxy() {
     timeout 3 nc -w 1 "$1" "$2" -e /bin/true </dev/null >/dev/null 2>&1
-    rc=$?
-    [ "$rc" -eq 0 ] || [ "$rc" -ge 128 ]
+    # sh has no locals: never name this `rc`, which do_build holds fetch's exit in.
+    probe_rc=$?
+    [ "$probe_rc" -eq 0 ] || [ "$probe_rc" -ge 128 ]
 }
 
 # Block until the host has sealed the network (deleted the TAP): the proxy must be
