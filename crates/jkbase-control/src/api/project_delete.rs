@@ -10,7 +10,13 @@
 //! timer, driven by the server).
 
 use super::*;
+use crate::project_gate::ProjectDrainGuard;
 
+/// How long delete waits for in-flight git pushes / object-store writes to leave the project's
+/// write gate. A writer still reading its request aborts as soon as the drain starts; this
+/// bounds one already writing (a `git receive-pack` of up to `PACK_MAX_BYTES`). On timeout the
+/// cleanup fails — the tombstone stays and the retry drains again.
+const WRITER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Collects the failures of a cleanup pass; every step runs even after one fails, so a retry
 /// has as little left to do as possible.
 #[derive(Default)]
@@ -37,6 +43,25 @@ impl Failures {
             Ok(())
         } else {
             Err(self.0.join("; "))
+        }
+    }
+}
+
+/// Drain `id`'s write gate (P0-DEL-1) and evict its cached object store. Held across the whole
+/// cleanup, so no git push or object-store write can land in a tree after it was removed (nor
+/// recreate it). A drain that times out is a failed step; the other steps still run (a writer
+/// that lands meanwhile only re-dirties what the retry, holding the drain, removes again).
+async fn drain_writers(state: &AppState, id: &str, f: &mut Failures) -> Option<ProjectDrainGuard> {
+    match state.project_gates.drain(id, WRITER_DRAIN_TIMEOUT).await {
+        Ok(g) => {
+            if let Some(evict) = &state.objectstore_evict {
+                evict(id);
+            }
+            Some(g)
+        }
+        Err(e) => {
+            f.note::<(), _>("write gate", Err(e));
+            None
         }
     }
 }
@@ -121,6 +146,7 @@ pub(super) async fn purge_control_state(
 ) -> std::result::Result<(), String> {
     let mut f = Failures::default();
     revoke_credentials(state, id, &mut f);
+    let _drained = drain_writers(state, id, &mut f).await;
     purge_data(state, id, &mut f).await;
     f.into_result()
 }
@@ -134,6 +160,9 @@ async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<(), Stri
     if let Some(cb) = &state.db_revoke_callback {
         cb(DbRevokeScope::Project(id.to_string()));
     }
+    // The row is already tombstoned, so a writer entering from here on fails its ownership
+    // re-check; this waits out (or aborts) the ones already inside.
+    let _drained = drain_writers(state, id, &mut f).await;
     // Release every hostname (the primary included) so none routes to — or wakes — the dead
     // id. Conditional: a row another tenant has taken over since the listing is theirs.
     match state.store.list_domains_for_project(id) {

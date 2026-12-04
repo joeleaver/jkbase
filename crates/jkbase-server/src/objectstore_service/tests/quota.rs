@@ -15,6 +15,7 @@ async fn bucket_count_quota_enforced() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     assert_eq!(
@@ -53,6 +54,7 @@ async fn idempotent_recreate_at_cap_is_bucket_exists_not_quota() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     assert_eq!(
@@ -94,6 +96,7 @@ async fn bucket_delete_credits_count_promptly() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     // At the cap with one bucket; a second create is refused.
@@ -153,6 +156,7 @@ async fn object_count_quota_enforced() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     assert_eq!(
@@ -214,6 +218,7 @@ async fn byte_cap_reserves_disks_at_full_size_but_lets_non_growing_writes_throug
         dir.join("data"),
         store.clone(),
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     assert_eq!(put(&app, "/bkt", "").await.0, StatusCode::OK);
@@ -234,6 +239,7 @@ async fn byte_cap_reserves_disks_at_full_size_but_lets_non_growing_writes_throug
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     let (st, body) = put(&app, "/bkt/o2", "y").await;
@@ -266,6 +272,7 @@ async fn overwrite_churn_stays_within_the_byte_cap() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     let body = "x".repeat(1 << 20);
@@ -307,6 +314,7 @@ async fn object_overwrite_does_not_trip_count_cap() {
         dir.join("data"),
         store,
         "storage.test".to_string(),
+        Default::default(),
     ));
     let app = svc.into_router();
     assert_eq!(

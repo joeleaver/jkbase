@@ -209,6 +209,21 @@ fn git_internal_error(e: impl std::fmt::Display) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
 }
 
+/// Wall-clock bound on reading a push body. Without it an authenticated client could trickle a
+/// pack forever, pinning a pack permit (memory) and the project's write gate.
+const PACK_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The project was deleted (or changed hands) while the push was in flight.
+fn git_project_gone() -> Response {
+    (StatusCode::NOT_FOUND, "project not found").into_response()
+}
+
+/// True if `id` still exists and is owned by `owner`. Under the project's write gate this
+/// names the registration the push authenticated against (see [`crate::project_gate`]).
+fn still_owned_by(state: &AppState, id: &str, owner: &str) -> bool {
+    matches!(state.store.get_project(id), Ok(Some(p)) if p.tenant_id.as_deref() == Some(owner))
+}
+
 enum BodyReadError {
     TooLarge,
     Io,
@@ -265,8 +280,12 @@ pub(super) async fn git_info_refs(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    // Auth first, so every unauthorized request gets a uniform 401 (and git's
-    // initial unauthenticated probe is challenged into retrying with creds).
+    // Inside the project's write gate (P0-DEL-1): `ensure_bare_repo` below may create the repo,
+    // and must not recreate it for a project a delete is reaping. Auth runs UNDER the gate, so
+    // it is the ownership check the gate protocol requires. Auth first, so every unauthorized
+    // request gets a uniform 401 (and git's initial unauthenticated probe is challenged into
+    // retrying with creds).
+    let gate = state.project_gates.enter(&id).await;
     if git_authenticated(&state, &id, &headers).is_none() {
         return git_unauthorized();
     }
@@ -278,10 +297,13 @@ pub(super) async fn git_info_refs(
             .into_response();
     }
     let repo = crate::git_http::bare_repo_path(data_dir(&state), &id);
-    if let Err(e) = crate::git_http::ensure_bare_repo(&repo).await {
-        return git_internal_error(e);
-    }
-    match crate::git_http::advertise_refs(&repo).await {
+    // A dropped request (client gone) must not leave `git init` running outside the gate.
+    let advertised = in_gate(gate, async move {
+        crate::git_http::ensure_bare_repo(&repo).await?;
+        crate::git_http::advertise_refs(&repo).await
+    })
+    .await;
+    match advertised {
         Ok(body) => (
             StatusCode::OK,
             [
@@ -294,12 +316,35 @@ pub(super) async fn git_info_refs(
             body,
         )
             .into_response(),
-        Err(e) => internal_error(e),
+        Err(e) => git_internal_error(e),
     }
+}
+
+/// Run a repo write to completion on its own task, holding the project's write gate until it
+/// is done. `git` runs as a child process that outlives a dropped future, so if the handler
+/// were cancelled (client disconnect) mid-write, the gate would be released while git still
+/// writes — and delete could reap the repo under it. The spawned task keeps the gate instead.
+async fn in_gate<T: Send + 'static>(
+    gate: crate::project_gate::ProjectWriteGuard,
+    work: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::spawn(async move {
+        let r = work.await;
+        drop(gate);
+        r
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("git task failed: {e}"))?
 }
 
 /// `POST /git/{id}/git-receive-pack` — receive the push, then (if the trigger
 /// branch advanced) snapshot its tip and funnel it into a build.
+///
+/// The whole request runs inside the project's write gate (P0-DEL-1): a push that is still
+/// streaming its body when the project is deleted aborts, and one past that point holds the
+/// delete's cleanup off until its write is done. Nothing touches the repo until ownership has
+/// been re-checked under the gate AFTER the (slow, attacker-paced) body read — otherwise a
+/// push authenticated before a delete could write into the next owner's same-slug repo.
 pub(super) async fn git_receive_pack(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -319,39 +364,62 @@ pub(super) async fn git_receive_pack(
         )
             .into_response();
     };
-    let repo = crate::git_http::bare_repo_path(data_dir(&state), &id);
-    if let Err(e) = crate::git_http::ensure_bare_repo(&repo).await {
-        return git_internal_error(e);
-    }
+    let gate = state.project_gates.enter(&id).await;
 
-    let input = match read_body_capped(&headers, body, crate::git_http::PACK_MAX_BYTES).await {
-        Ok(b) => b,
-        Err(BodyReadError::TooLarge) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!(
-                    "pack exceeds the {} byte limit",
-                    crate::git_http::PACK_MAX_BYTES
-                ),
-            )
-                .into_response();
-        }
-        Err(BodyReadError::Io) => {
-            return (StatusCode::BAD_REQUEST, "failed to read request body").into_response();
-        }
+    let read = tokio::time::timeout(
+        PACK_READ_DEADLINE,
+        read_body_capped(&headers, body, crate::git_http::PACK_MAX_BYTES),
+    );
+    let input = tokio::select! {
+        r = read => match r {
+            Ok(Ok(b)) => b,
+            Ok(Err(BodyReadError::TooLarge)) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "pack exceeds the {} byte limit",
+                        crate::git_http::PACK_MAX_BYTES
+                    ),
+                )
+                    .into_response();
+            }
+            Ok(Err(BodyReadError::Io)) => {
+                return (StatusCode::BAD_REQUEST, "failed to read request body").into_response();
+            }
+            Err(_) => {
+                return (StatusCode::REQUEST_TIMEOUT, "push body not received in time")
+                    .into_response();
+            }
+        },
+        // The project is being deleted: stop reading and let the cleanup proceed.
+        () = gate.draining() => return git_project_gone(),
     };
     if let Err(e) = crate::git_http::check_pack_object_count(&input) {
         return (StatusCode::PAYLOAD_TOO_LARGE, e.to_string()).into_response();
     }
-
+    // The ownership re-check the gate protocol requires, right before the first write.
+    if !still_owned_by(&state, &id, &owner) {
+        return git_project_gone();
+    }
+    let repo = crate::git_http::bare_repo_path(data_dir(&state), &id);
     // Trigger a build only if this push advances the configured branch. The pack
     // bytes are moved into `receive_pack` (no extra copy) and dropped after.
-    let before = crate::git_http::branch_tip(&repo, GIT_PUSH_TRIGGER_BRANCH).await;
-    let result = match crate::git_http::receive_pack(&repo, input).await {
-        Ok(r) => r,
+    let repo_w = repo.clone();
+    let landed = in_gate(gate, async move {
+        crate::git_http::ensure_bare_repo(&repo_w).await?;
+        let before = crate::git_http::branch_tip(&repo_w, GIT_PUSH_TRIGGER_BRANCH).await;
+        let result = crate::git_http::receive_pack(&repo_w, input).await?;
+        let after = crate::git_http::branch_tip(&repo_w, GIT_PUSH_TRIGGER_BRANCH).await;
+        Ok((before, result, after))
+    })
+    .await;
+    let (before, result, after) = match landed {
+        Ok(v) => v,
         Err(e) => return git_internal_error(e),
     };
-    if let Some(commit) = crate::git_http::branch_tip(&repo, GIT_PUSH_TRIGGER_BRANCH).await
+    // The push has landed and the gate is released; the build re-checks ownership under the
+    // deploy lock.
+    if let Some(commit) = after
         && before.as_deref() != Some(commit.as_str())
     {
         spawn_git_push_build(state.clone(), id.clone(), owner, repo.clone(), commit);

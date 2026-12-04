@@ -10,6 +10,12 @@
 //! - **Host binding**: SigV4 signs the `Host` header, but the edge proxy rewrites
 //!   Host to the local backend address when forwarding. We therefore verify against
 //!   a CONFIGURED public host (`storage.{domain}`), never the received one.
+//! - **Delete safety (P0-DEL-1)**: every request that resolves a project holds that project's
+//!   write gate ([`jkbase_control::project_gate`]) from its owner check to its last write, and
+//!   aborts when a delete starts draining it. Delete drains the gate, evicts the cached entry
+//!   and only then removes the root, so a request authenticated before the delete can't write
+//!   (or lazily recreate the root) after it — into what is, once the slug is re-registered,
+//!   another tenant's store.
 //! - **Quota**: object writes are gated against the project's storage cap with an
 //!   authoritative base (re-walked on a TTL) plus an in-flight reservation that
 //!   fails CLOSED — it over-counts rather than under, so the cap can't be raced.
@@ -23,6 +29,7 @@ use axum::{
     response::Response,
     routing::{delete, get},
 };
+use jkbase_control::project_gate::{ProjectWriteGates, ProjectWriteGuard};
 use jkbase_control::store::Store;
 use jkbase_objectstore::ObjectStore;
 use std::collections::HashMap;
@@ -85,6 +92,8 @@ struct ProjectEntry {
 pub struct ObjectStoreService {
     data_dir: PathBuf,
     control: Store,
+    /// Shared with the control plane's delete (the SAME instance), see the module docs.
+    gates: Arc<ProjectWriteGates>,
     public_host: String,
     projects: Mutex<HashMap<String, Arc<ProjectEntry>>>,
     /// One opener per project at a time. Requests for a project whose store is still
@@ -95,10 +104,16 @@ pub struct ObjectStoreService {
 }
 
 impl ObjectStoreService {
-    pub fn new(data_dir: PathBuf, control: Store, public_host: String) -> Self {
+    pub fn new(
+        data_dir: PathBuf,
+        control: Store,
+        public_host: String,
+        gates: Arc<ProjectWriteGates>,
+    ) -> Self {
         Self {
             data_dir,
             control,
+            gates,
             public_host,
             projects: Mutex::new(HashMap::new()),
             opening: Mutex::new(HashMap::new()),
@@ -228,12 +243,23 @@ impl ObjectStoreService {
         Ok(entry)
     }
 
-    /// Drop a project's cached entry (e.g. after the project is deleted/recreated).
-    /// Self-healing today via the per-request owner re-check + stateless store, so
-    /// this is an opportunistic eviction the cache bound also covers.
-    #[allow(dead_code)]
+    /// Enter `project_id`'s write gate and confirm, while holding it, that the project still
+    /// exists and is `tenant_id`'s. `None` = gone or not theirs. The caller keeps the guard
+    /// until its last write (see the module docs).
+    async fn enter_owned(&self, project_id: &str, tenant_id: &str) -> Option<ProjectWriteGuard> {
+        let gate = self.gates.enter(project_id).await;
+        match self.control.get_project(project_id) {
+            Ok(Some(p)) if p.tenant_id.as_deref() == Some(tenant_id) => Some(gate),
+            _ => None,
+        }
+    }
+
+    /// Drop a project's cached entry. Delete calls this (through the control plane's
+    /// `objectstore_evict` hook) while holding the project's drained write gate, before the
+    /// root is removed, so nothing can reuse the deleted incarnation's open index.
     pub fn invalidate(&self, project_id: &str) {
-        self.projects.lock().unwrap().remove(project_id);
+        let stale = self.projects.lock().unwrap().remove(project_id);
+        close_off_runtime(stale);
     }
 
     /// Sweep every registered project's store: abort abandoned multipart uploads and
@@ -247,6 +273,12 @@ impl ObjectStoreService {
         let mut total = 0usize;
         for p in projects {
             if !is_valid_project_id(&p.id) {
+                continue;
+            }
+            // Opening can recreate parts of the root: under the write gate, and only while the
+            // project still exists (P0-DEL-1) — the listing above may predate a delete.
+            let _gate = self.gates.enter(&p.id).await;
+            if !matches!(self.control.get_project(&p.id), Ok(Some(_))) {
                 continue;
             }
             let root = self.data_dir.join("objectstore").join(&p.id);

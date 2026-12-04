@@ -545,7 +545,7 @@ mod tests {
             if let Some(mut vm) = plat.vms.remove(&db_id) {
                 let _ = vm.stop().await;
             }
-            reap_firecracker(&db_id).await;
+            reap_firecracker(&db_id).await.expect("reap the test DB VM");
             if let Some(t) = plat.disk_tokens.remove(&db_id) {
                 let (dd, ls) = (plat.data_disk.clone(), plat.lease.clone());
                 release_data_disk(&dd, &ls, &db_id, t).await;

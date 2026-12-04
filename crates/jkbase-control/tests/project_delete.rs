@@ -194,6 +194,11 @@ async fn successful_delete_frees_the_id_with_nothing_inherited() {
     assert_eq!(delete(&h, &h.owner, "app").await, 204);
     assert!(h.store.get_project_tombstone("app").unwrap().is_none());
     assert_eq!(h.teardown_calls.load(Ordering::SeqCst), 1);
+    // The DELETE itself reaped it — checked before the next create, whose own pre-registration
+    // purge would otherwise mask a delete that left state behind.
+    assert!(h.store.list_secrets("app").unwrap().is_empty());
+    assert!(!obj.exists());
+    assert!(!h.data_dir.join("objectstore").join("app").exists());
 
     assert_eq!(create(&h, &h.other, "app").await, 201);
     assert!(h.store.list_secrets("app").unwrap().is_empty());

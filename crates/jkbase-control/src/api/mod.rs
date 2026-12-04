@@ -207,3 +207,5 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod delete_race_tests;

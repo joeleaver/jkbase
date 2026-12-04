@@ -24,6 +24,11 @@ pub type DeployPrecheckCallback = Box<
 pub type TeardownCallback =
     Box<dyn Fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
 
+/// Drop the object-store service's cached store for a project (its open index) — called by
+/// delete's cleanup while it holds the project's drained write gate, before the root is removed,
+/// so no later request can reuse the deleted incarnation's handle. Wired by the server.
+pub type ObjectStoreEvictCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// What to tear down when a managed-DB credential is revoked ([R5]): a single revoked
 /// key, or every relay for a deleted/transferred project.
 pub enum DbRevokeScope {
@@ -223,6 +228,13 @@ pub struct AppState {
     /// Per-tenant bound on domain verifies: each costs outbound DNS the tenant chooses
     /// the timing of (and may target another tenant's pending wildcard).
     pub verify_limiter: VerifyLimiter,
+    /// Per-project write gates shared with the object-store service (P0-DEL-1, see
+    /// [`crate::project_gate`]): git receive-pack enters it; delete drains it before removing
+    /// per-id trees. The server MUST set this to the same `Arc` it hands the object-store
+    /// service, or the drain can't see that service's writers.
+    pub project_gates: Arc<crate::project_gate::ProjectWriteGates>,
+    /// Evicts a deleted project's cached object store. `None` ⇒ no object-store service.
+    pub objectstore_evict: Option<ObjectStoreEvictCallback>,
     /// Tears down live managed-DB relays on key revocation / project delete ([R5]).
     pub db_revoke_callback: Option<DbRevokeCallback>,
     /// Runs a managed-DB backup (host-relay pull → platform store). `None` ⇒ backups disabled
@@ -276,6 +288,8 @@ impl AppState {
             wildcard_limits: crate::store::WildcardLimits::default(),
             acme_budget: crate::store::AcmeOrderBudget::default(),
             verify_limiter: VerifyLimiter::default(),
+            project_gates: Arc::new(crate::project_gate::ProjectWriteGates::default()),
+            objectstore_evict: None,
             db_revoke_callback: None,
             db_backup_callback: None,
             db_restore_callback: None,

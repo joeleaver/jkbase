@@ -73,43 +73,45 @@ pub(crate) async fn handle_teardown(
     // under a live restoring VM would free a loop device another project could reuse
     // (silent corruption). Wait it out (bounded ~30s), then do stop + release + destroy
     // in ONE locked section so a new wake can't interleave (it needs the lock to set
-    // Waking).
+    // Waking). Still in flight after the wait ⇒ touch nothing and fail: the id stays
+    // tombstoned and the retry tries again.
     let mut errors: Vec<String> = Vec::new();
     let (alloc, data_dir) = {
         let mut attempt = 0;
         loop {
             let mut plat = platform.lock().await;
-            if attempt < 150
-                && matches!(
-                    plat.vm_states.get(project_id),
-                    Some(VmLifecycle::Waking) | Some(VmLifecycle::Hibernating)
-                )
-            {
+            if matches!(
+                plat.vm_states.get(project_id),
+                Some(VmLifecycle::Waking) | Some(VmLifecycle::Hibernating)
+            ) {
                 drop(plat);
+                if attempt >= 150 {
+                    anyhow::bail!("a wake/hibernate of {project_id} is still in flight; nothing torn down");
+                }
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             }
             if let Some(mut vm) = plat.vms.remove(project_id) {
-                let _ = vm.stop().await;
+                note(&mut errors, "vm stop", vm.stop().await);
             }
             plat.vm_incarnations.retire(project_id);
             // Force-kill ANY Firecracker for this project — including one a wake that
             // outlasted our wait-loop hasn't yet recorded in `vms` — BEFORE we destroy
             // the disk, so `destroy()` can never detach a loop device a live VM still
             // maps (which another project could then be handed = corruption). The wake,
-            // finding its FC dead, fails and its guard releases.
-            reap_firecracker(project_id).await;
+            // finding its FC dead, fails and its guard releases. If one survives, the disk
+            // must NOT be destroyed under it: stop here and let the retry try again.
+            if let Err(e) = reap_firecracker(project_id).await {
+                anyhow::bail!("firecracker: {e}; disk and allocation left for the retry");
+            }
             // The project is being deleted: drop its re-adoption record so a surviving FC
             // can't be re-adopted on a later start (remove_project_artifacts also nukes
             // run/{id} below; this is the explicit, lock-held removal beside disk_tokens).
             handoff::remove(&plat.data_dir.join("run"), project_id);
             // Release the data-disk lease + destroy the disk (detach loop device,
             // remove the image + holder record) as part of reaping the project.
-            if let Some(token) = plat.disk_tokens.remove(project_id) {
-                let ls = plat.lease.clone();
-                let _ = ls.release(&token).await;
-            }
+            release_lease_or_keep(&mut plat, project_id, &mut errors, "data disk lease").await;
             let dd = plat.data_disk.clone();
             note(&mut errors, "data disk", dd.destroy(project_id).await);
             plat.vm_states.remove(project_id);
@@ -149,19 +151,7 @@ pub(crate) async fn handle_teardown(
         }
     };
 
-    // Kill any leaked Firecracker that outlived the handle, then drop its TAP.
-    let _ = tokio::process::Command::new("pkill")
-        // Anchor to the EXACT api-sock path segment (/<id>/firecracker.sock), not an unanchored
-        // `firecracker.*<id>` substring of the whole cmdline: project ids are user-chosen slugs
-        // ([a-z0-9-]), and every FC cmdline carries `--api-sock .../run/<id>/firecracker.sock`, so
-        // a short id like `a` matched as a substring would SIGKILL every tenant's FC host-wide
-        // (cross-tenant kill). `<id>` is a single path segment bounded by `/`, so `/a/` never
-        // matches `/ab/`. A rendered DB VM id (`{id}.db`) carries a `.` — itself an ERE
-        // metacharacter — so `fc_sock_pkill_pattern` escapes every `.` in the id (else `foo.db`
-        // would match `/fooadb/…` and cross-tenant-kill project `fooadb`).
-        .args(["-f", &vm_identity::fc_sock_pkill_pattern(project_id)])
-        .status()
-        .await;
+    // (The Firecracker was reaped and confirmed dead under the lock above.) Drop its TAP.
     if let Some(a) = alloc {
         note(&mut errors, "tap", teardown_tap(&a.tap_device).await);
     }
@@ -185,6 +175,24 @@ pub(crate) async fn handle_teardown(
     }
     info!(project = %project_id, "project torn down");
     Ok(())
+}
+
+/// Release `id`'s data-disk lease, if this host holds one. On failure the token is put back,
+/// so the retry releases it again — dropping it would leave the lease held with nothing left
+/// to release it, and the next owner of the slug could never fence its disk.
+async fn release_lease_or_keep(
+    plat: &mut PlatformState,
+    id: &str,
+    errors: &mut Vec<String>,
+    step: &str,
+) {
+    if let Some(token) = plat.disk_tokens.remove(id) {
+        let ls = plat.lease.clone();
+        if let Err(e) = ls.release(&token).await {
+            errors.push(format!("{step}: {e}"));
+            plat.disk_tokens.insert(id.to_string(), token);
+        }
+    }
 }
 
 /// Record a failed teardown step (`step: error`) and carry on: every step runs regardless.
@@ -222,22 +230,10 @@ pub(crate) async fn drop_dedicated_db(
 ) -> Result<jkbase_control::api::DbDropOutcome> {
     use jkbase_control::api::DbDropOutcome;
     let db_id = vm_identity::vm_id(project_id, vm_identity::VmRole::Db);
-    let mut attempt = 0;
-    let (alloc, data_dir, mut errors) = loop {
-        let mut plat = platform.lock().await;
-        let in_flight = matches!(
-            plat.vm_states.get(&db_id),
-            Some(VmLifecycle::Waking) | Some(VmLifecycle::Hibernating)
-        ) || plat.db_boots.get(&db_id).is_some_and(|n| *n > 0);
-        if in_flight {
-            drop(plat);
-            if attempt >= 150 {
-                return Ok(DbDropOutcome::Busy);
-            }
-            attempt += 1;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            continue;
-        }
+    let (alloc, data_dir, mut errors) = {
+        let Some(mut plat) = lock_when_db_vm_idle(platform, &db_id).await else {
+            return Ok(DbDropOutcome::Busy);
+        };
         let present = plat.vms.contains_key(&db_id)
             || plat.store.get_vm_allocation(&db_id)?.is_some()
             || plat.data_disk.exists(&db_id).await.unwrap_or(false);
@@ -259,10 +255,20 @@ pub(crate) async fn drop_dedicated_db(
         };
         info!(project = %project_id, db_vm = %db_id, "dropping dedicated DB VM + disk (tenant request)");
         let reaped = reap_db_vm_locked(&mut plat, &db_id).await;
-        if let Some(t) = own_token {
-            let _ = plat.lease.release(&t).await;
+        let released = match own_token {
+            Some(t) => plat.lease.release(&t).await.map_err(|e| format!("db data disk lease: {e}")),
+            None => Ok(()),
+        };
+        match reaped {
+            Ok((alloc, dir, mut errors)) => {
+                errors.extend(released.err());
+                (alloc, dir, errors)
+            }
+            Err(mut errors) => {
+                errors.extend(released.err());
+                anyhow::bail!("dropping {db_id}: {}", errors.join("; "));
+            }
         }
-        break reaped;
     };
     errors.extend(finish_db_vm_teardown(&db_id, alloc, &data_dir).await);
     if !errors.is_empty() {
@@ -285,8 +291,14 @@ pub(crate) async fn teardown_db_vm_sibling(
 ) -> std::result::Result<(), String> {
     let db_id = vm_identity::vm_id(project_id, vm_identity::VmRole::Db);
     let (alloc, data_dir, mut errors) = {
-        let mut plat = platform.lock().await;
-        reap_db_vm_locked(&mut plat, &db_id).await
+        let Some(mut plat) = lock_when_db_vm_idle(platform, &db_id).await else {
+            return Err(format!(
+                "a wake/hibernate/boot of {db_id} is still in flight; nothing torn down"
+            ));
+        };
+        reap_db_vm_locked(&mut plat, &db_id)
+            .await
+            .map_err(|errors| errors.join("; "))?
     };
     errors.extend(finish_db_vm_teardown(&db_id, alloc, &data_dir).await);
     if errors.is_empty() {
@@ -296,26 +308,52 @@ pub(crate) async fn teardown_db_vm_sibling(
     }
 }
 
+/// Take the platform lock once no wake/hibernate of the DB VM `db_id` and no `boot_db_vm` for it
+/// is in flight (those drop the lock during the slow VM op; reaping under one would free a disk
+/// or allocation a booting VM is about to use). Waits up to ~30s; `None` if still busy then.
+async fn lock_when_db_vm_idle<'a>(
+    platform: &'a Arc<Mutex<PlatformState>>,
+    db_id: &str,
+) -> Option<tokio::sync::MutexGuard<'a, PlatformState>> {
+    for _ in 0..=150 {
+        let plat = platform.lock().await;
+        let in_flight = matches!(
+            plat.vm_states.get(db_id),
+            Some(VmLifecycle::Waking) | Some(VmLifecycle::Hibernating)
+        ) || plat.db_boots.get(db_id).is_some_and(|n| *n > 0);
+        if !in_flight {
+            return Some(plat);
+        }
+        drop(plat);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    None
+}
+
 /// The locked half of [`teardown_db_vm_sibling`]: stop + hard-kill the DB VM, release its lease,
 /// destroy its disk, drop its lifecycle/snapshot/allocation rows. Runs in ONE locked section so no
 /// wake can interleave (a wake needs the lock to set `Waking`). Returns what the unlocked
-/// [`finish_db_vm_teardown`] needs, plus the steps that failed.
+/// [`finish_db_vm_teardown`] needs, plus the steps that failed. `Err` = its Firecracker survived:
+/// nothing past the kill was touched, and [`finish_db_vm_teardown`] must not run either.
 pub(crate) async fn reap_db_vm_locked(
     plat: &mut PlatformState,
     db_id: &str,
-) -> (Option<VmAllocation>, PathBuf, Vec<String>) {
+) -> std::result::Result<(Option<VmAllocation>, PathBuf, Vec<String>), Vec<String>> {
     let mut errors = Vec::new();
-    if let Some(mut vm) = plat.vms.remove(db_id) {
-        let _ = vm.stop().await;
+    if let Some(mut vm) = plat.vms.remove(db_id)
+        && let Err(e) = vm.stop().await
+    {
+        errors.push(format!("db vm stop: {e}"));
     }
     plat.vm_incarnations.retire(db_id);
-    // Kill any DB Firecracker not tracked in `vms` BEFORE destroying its disk.
-    reap_firecracker(db_id).await;
-    handoff::remove(&plat.data_dir.join("run"), db_id);
-    if let Some(token) = plat.disk_tokens.remove(db_id) {
-        let ls = plat.lease.clone();
-        let _ = ls.release(&token).await;
+    // Kill any DB Firecracker not tracked in `vms` BEFORE destroying its disk. One that
+    // survives must not have its disk or allocation freed under it: leave both for a retry.
+    if let Err(e) = reap_firecracker(db_id).await {
+        errors.push(format!("db firecracker: {e}; disk and allocation left for the retry"));
+        return Err(errors);
     }
+    handoff::remove(&plat.data_dir.join("run"), db_id);
+    release_lease_or_keep(plat, db_id, &mut errors, "db data disk lease").await;
     let dd = plat.data_disk.clone();
     if let Err(e) = dd.destroy(db_id).await {
         errors.push(format!("db data disk: {e}"));
@@ -336,7 +374,7 @@ pub(crate) async fn reap_db_vm_locked(
     if let Err(e) = plat.store.remove_vm_allocation(db_id) {
         errors.push(format!("db vm allocation: {e}"));
     }
-    (alloc, plat.data_dir.clone(), errors)
+    Ok((alloc, plat.data_dir.clone(), errors))
 }
 
 /// The unlocked half of [`teardown_db_vm_sibling`]: free the TAP + remove on-disk artifacts.

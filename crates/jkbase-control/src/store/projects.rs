@@ -118,6 +118,23 @@ impl Store {
         Ok(true)
     }
 
+    /// True if `id` is a live project owned by `tenant_id`, read inside `txn` — for writes that
+    /// must not outlive the project (a domain claim racing a delete): decided in the same
+    /// transaction as the write, so no delete can commit in between. A tombstoned id has no row,
+    /// and a re-registered one has its new owner, so either reads `false`.
+    pub(super) fn project_owned_in(
+        txn: &redb::WriteTransaction,
+        id: &str,
+        tenant_id: &str,
+    ) -> Result<bool> {
+        let table = txn.open_table(PROJECTS)?;
+        let Some(data) = table.get(id)? else {
+            return Ok(false);
+        };
+        let p: Project = serde_json::from_slice(data.value())?;
+        Ok(p.tenant_id.as_deref() == Some(tenant_id))
+    }
+
     /// True if `id` can't be registered: a live project or a pending-delete tombstone holds it.
     pub fn project_id_taken(&self, id: &str) -> Result<bool> {
         let txn = self.db.begin_read()?;
