@@ -1,0 +1,290 @@
+//! The tenant-facing S3 object-store HTTP service (host `storage.{domain}`).
+//!
+//! This is the multi-tenant front for the `jkbase-objectstore` engine. The engine
+//! is a single-store library; here we add what makes it a platform product:
+//!
+//! - **SigV4 → project**: every request is authenticated with the control plane's
+//!   access-key store. The key resolves to exactly one project, and the request is
+//!   served from THAT project's object-store root (`{data_dir}/objectstore/{id}`) —
+//!   filesystem-level tenant isolation, not a shared namespace + ACL.
+//! - **Host binding**: SigV4 signs the `Host` header, but the edge proxy rewrites
+//!   Host to the local backend address when forwarding. We therefore verify against
+//!   a CONFIGURED public host (`storage.{domain}`), never the received one.
+//! - **Quota**: object writes are gated against the project's storage cap with an
+//!   authoritative base (re-walked on a TTL) plus an in-flight reservation that
+//!   fails CLOSED — it over-counts rather than under, so the cap can't be raced.
+//!
+//! Per the no-S3-for-control-plane rule this never touches the control app's state;
+//! it runs as its own local listener that the proxy forwards `storage.{domain}` to.
+
+use axum::{
+    Router,
+    extract::{Request, State},
+    response::Response,
+    routing::{delete, get},
+};
+use jkbase_control::store::Store;
+use jkbase_objectstore::ObjectStore;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tracing::warn;
+
+mod bucket_cors;
+mod console;
+mod quota;
+mod request;
+mod s3;
+
+use console::{
+    console_create_bucket, console_delete_bucket, console_delete_object, console_get_object,
+    console_list_buckets, console_list_objects, console_put_object,
+};
+use request::is_valid_project_id;
+
+/// How often a project's authoritative on-disk footprint is re-walked. Between
+/// refreshes, write reservations accumulate so the cap holds within the window;
+/// short enough that deleted space frees quickly AND that the documented soft-cap
+/// overshoot window (a tenant's own concurrent writes racing a re-walk) stays small,
+/// long enough to keep the dir-walk off the per-request hot path (and out of reach
+/// as an O(n²) amplifier). Lowered 10s→3s to tighten the overshoot window ~3×
+/// (residual #1) — the full hard cap would need per-mutation ledger reconciliation.
+const QUOTA_TTL: Duration = Duration::from_secs(3);
+
+/// Bound the per-project entry cache so a churn of distinct project ids can't grow
+/// it without limit. Entries are cheap to reopen (a stateless `ObjectStore` + fresh
+/// usage counters) and the per-request owner re-check makes a stale one safe, so
+/// arbitrary eviction when over the cap is fine.
+const PROJECT_CACHE_CAP: usize = 4096;
+
+/// Cap on concurrent in-flight (un-completed) multipart uploads per project — a
+/// floor against `.uploads/{id}` staging-dir / inode amplification (staging already
+/// counts toward the tenant's own byte quota, so this is defense-in-depth).
+const MAX_INFLIGHT_UPLOADS: u64 = 1000;
+
+/// Mutable per-project usage accounting, guarded by its OWN lock so one project's
+/// (potentially large) dir-walk never blocks another project's requests. Both bytes
+/// AND object count are gated; each carries an in-flight reservation that fails
+/// CLOSED (over-counts) until the next authoritative TTL re-walk reconciles it.
+struct Usage {
+    base_bytes: u64,
+    base_objects: u64,
+    base_buckets: u64,
+    sampled_at: Instant,
+    reserved_bytes: u64,
+    reserved_objects: u64,
+    reserved_buckets: u64,
+}
+
+struct ProjectEntry {
+    store: Arc<ObjectStore>,
+    usage: Mutex<Usage>,
+}
+
+pub struct ObjectStoreService {
+    data_dir: PathBuf,
+    control: Store,
+    public_host: String,
+    projects: Mutex<HashMap<String, Arc<ProjectEntry>>>,
+    /// One opener per project at a time. Requests for a project whose store is still
+    /// opening (a layout-1 migration can take seconds) wait here, in async land, instead
+    /// of each parking a blocking-pool thread on the store's open slot. One small entry
+    /// per project ever opened (bounded by the registered projects).
+    opening: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl ObjectStoreService {
+    pub fn new(data_dir: PathBuf, control: Store, public_host: String) -> Self {
+        Self {
+            data_dir,
+            control,
+            public_host,
+            projects: Mutex::new(HashMap::new()),
+            opening: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The axum app: a single fallback that authenticates, resolves the project,
+    /// gates writes, and dispatches into the per-project engine router.
+    pub fn into_router(self: Arc<Self>) -> Router {
+        // The Bearer-authenticated CONSOLE object API (`/_console/*`) lives on this same
+        // service — the only component allowed to touch a tenant's store (the control
+        // plane must not, per the no-S3-for-control-plane rule). It reuses this service's
+        // per-project isolation + quota machinery; auth is the session Bearer token, not
+        // SigV4, so no tenant secret ever reaches the browser. CORS is scoped to the
+        // console sub-router only — the S3 fallback gets no CORS headers. The `_console`
+        // path can't collide with a bucket (underscore is illegal in bucket names).
+        let cors = self.console_cors();
+        let console = Router::new()
+            .route(
+                "/_console/projects/{id}/buckets",
+                get(console_list_buckets).post(console_create_bucket),
+            )
+            .route(
+                "/_console/projects/{id}/buckets/{bucket}",
+                delete(console_delete_bucket),
+            )
+            .route(
+                "/_console/projects/{id}/buckets/{bucket}/objects",
+                get(console_list_objects),
+            )
+            .route(
+                "/_console/projects/{id}/buckets/{bucket}/object",
+                get(console_get_object)
+                    .put(console_put_object)
+                    .delete(console_delete_object),
+            )
+            .layer(cors);
+        Router::new()
+            .merge(console)
+            .fallback(dispatch)
+            .with_state(self)
+    }
+
+    /// Get-or-open the per-project entry. Opening creates `{data_dir}/objectstore/{id}`
+    /// lazily (mirrors how data disks / content images are made on first use).
+    ///
+    /// Opening is blocking work (redb open + recovery, and a layout-1 migration on the
+    /// first open after the index layout shipped), so it runs on the blocking pool and
+    /// never under the `projects` lock: a slow open stalls only that project's requests.
+    async fn project_entry(&self, project_id: &str) -> std::io::Result<Arc<ProjectEntry>> {
+        // Defense-in-depth: project_id becomes a path component for the store root.
+        // The control plane only ever mints keys for validated `[a-z0-9-]` slugs, but
+        // refuse to join anything else (esp. empty → the shared `objectstore/` parent)
+        // so a malformed id that ever lands in ACCESS_KEYS fails closed here too.
+        if !is_valid_project_id(project_id) {
+            return Err(std::io::Error::other(format!(
+                "invalid project id {project_id:?}"
+            )));
+        }
+        // A store is stateful (its index is open), so a cached entry is only good while
+        // its index is still the one on disk: a project deleted and recreated under the
+        // same id must not keep writing into the old incarnation's unlinked index.
+        let stale = {
+            let mut map = self.projects.lock().unwrap();
+            match map.get(project_id) {
+                Some(e) if e.store.is_current() => return Ok(e.clone()),
+                Some(_) => map.remove(project_id),
+                None => None,
+            }
+        };
+        close_off_runtime(stale);
+        let gate = self
+            .opening
+            .lock()
+            .unwrap()
+            .entry(project_id.to_string())
+            .or_default()
+            .clone();
+        let _opening = gate.lock().await;
+        // Whoever held the gate before us may have opened it already.
+        if let Some(e) = self.projects.lock().unwrap().get(project_id)
+            && e.store.is_current()
+        {
+            return Ok(e.clone());
+        }
+        let root = self.data_dir.join("objectstore").join(project_id);
+        let store = tokio::task::spawn_blocking(move || ObjectStore::open(&root))
+            .await
+            .map_err(std::io::Error::other)?
+            .map_err(|e| std::io::Error::other(format!("open object store: {e}")))?;
+        let entry = Arc::new(ProjectEntry {
+            store: Arc::new(store),
+            usage: Mutex::new(Usage {
+                base_bytes: 0,
+                base_objects: 0,
+                base_buckets: 0,
+                // Force a fresh walk on the first write (sampled "in the past").
+                sampled_at: Instant::now()
+                    .checked_sub(QUOTA_TTL)
+                    .unwrap_or_else(Instant::now),
+                reserved_bytes: 0,
+                reserved_objects: 0,
+                reserved_buckets: 0,
+            }),
+        });
+        let evicted = {
+            let mut map = self.projects.lock().unwrap();
+            // Another request opened it meanwhile: same store (one per root), keep the
+            // entry already there so its usage reservations stay in one place.
+            if let Some(e) = map.get(project_id)
+                && e.store.is_current()
+            {
+                return Ok(e.clone());
+            }
+            // Keep the cache bounded: evict an arbitrary entry once at capacity (cheap to
+            // reopen). Never evicts the one we're about to insert.
+            let victim = if map.len() >= PROJECT_CACHE_CAP && !map.contains_key(project_id) {
+                map.keys().next().cloned()
+            } else {
+                None
+            };
+            let evicted = victim.and_then(|v| map.remove(&v));
+            map.insert(project_id.to_string(), entry.clone());
+            evicted
+        };
+        close_off_runtime(evicted);
+        Ok(entry)
+    }
+
+    /// Drop a project's cached entry (e.g. after the project is deleted/recreated).
+    /// Self-healing today via the per-request owner re-check + stateless store, so
+    /// this is an opportunistic eviction the cache bound also covers.
+    #[allow(dead_code)]
+    pub fn invalidate(&self, project_id: &str) {
+        self.projects.lock().unwrap().remove(project_id);
+    }
+
+    /// Sweep every registered project's store: abort abandoned multipart uploads and
+    /// reclaim unreachable segments. Returns the number of uploads aborted. Driven on boot
+    /// (which is also when a layout-1 store gets migrated) + on a timer.
+    pub async fn sweep_all_stale_uploads(&self, max_age: Duration) -> usize {
+        let projects = match self.control.list_projects() {
+            Ok(p) => p,
+            Err(_) => return 0,
+        };
+        let mut total = 0usize;
+        for p in projects {
+            if !is_valid_project_id(&p.id) {
+                continue;
+            }
+            let root = self.data_dir.join("objectstore").join(&p.id);
+            if !tokio::fs::try_exists(&root).await.unwrap_or(false) {
+                continue;
+            }
+            // Opening may migrate a layout-1 store (first boot of the index layout):
+            // blocking filesystem work, kept off the async workers.
+            let opened = tokio::task::spawn_blocking(move || ObjectStore::open(&root)).await;
+            let store = match opened {
+                Ok(Ok(store)) => store,
+                Ok(Err(e)) => {
+                    warn!(project = %p.id, error = %e, "object-store: open failed during sweep");
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            match store.sweep_stale_uploads(max_age).await {
+                Ok(n) => total += n,
+                Err(e) => warn!(project = %p.id, error = %e, "object-store: sweep failed"),
+            }
+            close_off_runtime(Some(store));
+        }
+        total
+    }
+}
+
+/// Drop what may be the last handle on a project store on the blocking pool: closing a
+/// redb index flushes and fsyncs, which must not run on an async worker.
+fn close_off_runtime<T: Send + 'static>(handle: Option<T>) {
+    if let Some(h) = handle {
+        tokio::task::spawn_blocking(move || drop(h));
+    }
+}
+
+async fn dispatch(State(svc): State<Arc<ObjectStoreService>>, req: Request) -> Response {
+    svc.handle(req).await
+}
+
+#[cfg(test)]
+mod tests;
