@@ -50,49 +50,17 @@ pub(super) async fn create_project(
             .into_response();
     }
 
-    if state.store.get_project(&id).ok().flatten().is_some() {
-        return (
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: format!("project '{id}' already exists"),
-            }),
-        )
-            .into_response();
+    // Taken by a live project, or by a deleted one whose cleanup hasn't finished (tombstoned):
+    // the same answer either way, so the tombstone isn't an oracle for another tenant's delete.
+    match state.store.project_id_taken(&id) {
+        Ok(false) => {}
+        Ok(true) => return project_exists(&id),
+        Err(e) => return internal_error(e),
     }
-
-    // Defense-in-depth: a crashed/interrupted teardown of a prior same-slug project
-    // could have left orphaned per-id state — tenant env secrets, S3 access keys, or
-    // the object-store root — that the deploy/auth paths would otherwise serve to the
-    // NEW owner (cross-tenant inheritance). Purge it before the slug is reused.
-    let _ = state.store.delete_all_secrets(&id);
-    let _ = state.store.delete_all_access_keys(&id);
-    let _ = state.store.remove_all_port_allocations(&id);
-    let _ = state.store.delete_l4_transit_secret(&id);
-    let _ = state.store.delete_all_db_access_keys(&id);
-    let _ = state.store.delete_db_splice_secret(&id);
-    let _ = state.store.delete_deployed_tier(&id);
-    let _ = state.store.delete_deploy_version_hwm(&id);
-    // An admin-granted L4 egress override is per-slug, so an interrupted teardown would hand the
-    // grant to the new owner of the name.
-    let _ = state.store.remove_l4_egress_limits(&id);
-    // Managed-DB backups ([RB11]): drop the admin token + catalog rows, and reap the backup
-    // blobs, so a recreated same-slug project can't inherit a prior tenant's snapshots.
-    let _ = state.store.delete_db_admin_token(&id);
-    let _ = state.store.delete_all_db_backups(&id);
-    let _ = std::fs::remove_dir_all(data_dir(&state).join("db-backups").join(&id));
-    // jkbase-Auth (P3): drop the project's signing key + all issuer keys so a recreated same-slug
-    // project starts with a fresh keypair and can't inherit a prior tenant's issuer credential
-    // (P0-AUTH-3); any token still bearing an old kid then fails closed (unknown kid).
-    let _ = state.store.delete_signing_key(&id);
-    let _ = state.store.delete_all_issuer_keys(&id);
-    // [R5] Drop any LIVE managed-DB relay for this project now that its credentials are gone.
-    if let Some(cb) = &state.db_revoke_callback {
-        cb(DbRevokeScope::Project(id.clone()));
-    }
-    let _ = tokio::fs::remove_dir_all(data_dir(&state).join("objectstore").join(&id)).await;
 
     // Claim the project's primary subdomain (host-key == project id). This also
-    // reserves the name in the unified hostname namespace.
+    // reserves the name in the unified hostname namespace — taken BEFORE the purge below, so
+    // a concurrent registration of the same id can't have its fresh state purged by ours.
     let primary = DomainRecord {
         host: id.clone(),
         project_id: id.clone(),
@@ -118,6 +86,21 @@ pub(super) async fn create_project(
         Err(e) => return internal_error(e),
     }
 
+    // Defense-in-depth for ids deleted before deletes were tombstoned: a crashed/interrupted
+    // teardown could have left per-id state (secrets, keys, object-store root, backups, …) that
+    // the deploy/auth paths would serve to the NEW owner. Purge it, fail-closed: the id is not
+    // handed out unless the purge succeeded. (Per-VM artifacts — data disk, snapshots, hosting —
+    // are reaped by the boot orphan sweep, which runs before the API serves.)
+    if let Err(errors) = purge_control_state(&state, &id).await {
+        let _ = state.store.remove_domain(&id); // roll back the claim
+        tracing::error!(project_id = %id, errors = %errors, "pre-registration purge failed; refusing the id");
+        return internal_error("could not prepare the project; try again");
+    }
+    // [R5] Drop any LIVE managed-DB relay for the id now that its credentials are gone.
+    if let Some(cb) = &state.db_revoke_callback {
+        cb(DbRevokeScope::Project(id.clone()));
+    }
+
     let project = Project {
         id: id.clone(),
         name: req.name,
@@ -128,9 +111,17 @@ pub(super) async fn create_project(
         domains: Vec::new(),
     };
 
-    if let Err(e) = state.store.create_project(&project) {
-        let _ = state.store.remove_domain(&id); // roll back the claim
-        return internal_error(e);
+    // Insert-if-free, re-checking the tombstone in the same transaction as the insert.
+    match state.store.register_project(&project) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = state.store.remove_domain(&id); // roll back the claim
+            return project_exists(&id);
+        }
+        Err(e) => {
+            let _ = state.store.remove_domain(&id); // roll back the claim
+            return internal_error(e);
+        }
     }
 
     // Register the primary in the live map so the subdomain resolves (waking the
@@ -193,141 +184,55 @@ pub(super) async fn get_project(
     }
 }
 
+/// `DELETE /projects/{id}`. The row is swapped for a tombstone FIRST (one transaction), so the
+/// id can't be re-registered — by anyone — until every piece of its state is gone; then the
+/// cleanup runs (see `project_delete`). 204 = fully reaped; 202 = the project is deleted but
+/// part of its cleanup failed and will be retried (the id stays reserved meanwhile).
 pub(super) async fn delete_project(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.store.get_project(&id) {
-        Ok(Some(project)) if project.tenant_id.as_deref() == Some(&tenant.id) => {
-            // Serialize against an in-flight deploy/build/rollback for this project
-            // so teardown can't race a deployment that is mid-activation.
-            let Some(_guard) = DeployLockGuard::try_acquire(&state, &id) else {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(ErrorResponse {
-                        error: "a deploy/build/rollback is in progress for this project"
-                            .to_string(),
-                    }),
-                )
-                    .into_response();
-            };
-            match state.store.delete_project(&id) {
-                Ok(_) => {
-                    if let Err(e) = state.log_store.clear(&id) {
-                        tracing::warn!(project_id = %id, error = %e, "failed to clear project logs");
-                    }
-                    if let Ok(deployments) = state.store.list_deployments(&id) {
-                        for d in deployments {
-                            let _ = state.store.remove_deployment(&id, d.version);
-                        }
-                    }
-                    // Drop any cron schedules so the host scheduler stops firing.
-                    if let Ok(schedules) = state.store.list_schedules_for_project(&id) {
-                        for s in schedules {
-                            let _ = state.store.remove_schedule(&id, &s.function);
-                        }
-                    }
-                    // Drop metering buckets + quota override + enforcement state.
-                    let _ = state.store.purge_usage(&id);
-                    let _ = state.store.remove_quota(&id);
-                    let _ = state.store.remove_quota_status(&id);
-                    // ...including any admin-granted L4 egress override. Project ids are a GLOBAL
-                    // first-come slug namespace, so leaving this row behind lets the next tenant to
-                    // claim the slug inherit a raised aggregate they were never vetted for — with
-                    // no admin action and nothing in the log.
-                    let _ = state.store.remove_l4_egress_limits(&id);
-                    // Purge the project's secrets so a recreated project of the same
-                    // slug can't inherit them — the deploy path injects secrets into the
-                    // container env, so a stale secret would leak to a new tenant.
-                    let _ = state.store.delete_all_secrets(&id);
-                    // Revoke all object-store access keys + purge the project's
-                    // object-store root, same reasoning as secrets: a recreated
-                    // same-slug project must not inherit a prior tenant's S3
-                    // credentials or stored objects (keys gate cross-tenant access).
-                    let _ = state.store.delete_all_access_keys(&id);
-                    // Same reasoning for the managed-DB reach-plane keys: a recreated
-                    // same-slug project must not inherit a prior tenant's DB credential.
-                    let _ = state.store.delete_all_db_access_keys(&id);
-                    let _ = state.store.delete_db_splice_secret(&id);
-                    let _ = state.store.delete_deployed_tier(&id);
-                    let _ = state.store.delete_deploy_version_hwm(&id);
-                    // Managed-DB backups ([RB11]): admin token + catalog rows + backup blobs.
-                    let _ = state.store.delete_db_admin_token(&id);
-                    let _ = state.store.delete_all_db_backups(&id);
-                    let _ =
-                        tokio::fs::remove_dir_all(data_dir(&state).join("db-backups").join(&id))
-                            .await;
-                    // jkbase-Auth (P3): drop the signing key + all issuer keys so a recreated
-                    // same-slug project starts fresh and can't inherit a prior issuer credential
-                    // (P0-AUTH-3); any token bearing an old kid fails closed.
-                    let _ = state.store.delete_signing_key(&id);
-                    let _ = state.store.delete_all_issuer_keys(&id);
-                    // [R5] Drop any LIVE managed-DB relay now that credentials are gone.
-                    if let Some(cb) = &state.db_revoke_callback {
-                        cb(DbRevokeScope::Project(id.clone()));
-                    }
-                    let _ =
-                        tokio::fs::remove_dir_all(data_dir(&state).join("objectstore").join(&id))
-                            .await;
-                    // Reap the git-push credential + bare repo so a recreated
-                    // project of the same slug can't inherit a prior tenant's
-                    // token or pushed objects (the auth tenant-check is the
-                    // primary guard; this is cleanup + disk reclaim).
-                    let _ = state.store.delete_repo_trigger(&id);
-                    let _ = tokio::fs::remove_dir_all(crate::git_http::bare_repo_path(
-                        data_dir(&state),
-                        &id,
-                    ))
-                    .await;
-                    // Release all claimed hostnames so they can't be taken over
-                    // or left dangling in the routing maps.
-                    // Conditional: a row taken over by another tenant since the
-                    // listing is theirs now and stays.
-                    if let Ok(domains) = state.store.list_domains_for_project(&id) {
-                        for d in domains {
-                            if let Ok(true) =
-                                state.store.remove_domain_if_owned(&d.host, &d.tenant_id, &id)
-                            {
-                                deactivate_host(&state, &d.host).await;
-                            }
-                        }
-                    }
-                    // Stop the VM, free the IP/TAP, and remove on-disk artifacts.
-                    // Best-effort: a failure is reconciled by the boot-time orphan
-                    // sweep, so it must not fail the delete.
-                    if let Some(cb) = &state.teardown_callback
-                        && let Err(e) = cb(id.clone()).await
-                    {
-                        tracing::warn!(project_id = %id, error = %e, "project teardown failed; boot-time orphan sweep will reconcile");
-                    }
-                    info!(project_id = %id, "project deleted");
-                    StatusCode::NO_CONTENT.into_response()
-                }
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-                    .into_response(),
-            }
+    // Serialize against an in-flight deploy/build/rollback so teardown can't race a deployment
+    // that is mid-activation. Ownership is checked under the lock.
+    let _guard = match DeployLockGuard::try_acquire(&state, &id, &tenant.id) {
+        Ok(g) => g,
+        Err(r) => {
+            return r.into_response(
+                &id,
+                "a deploy/build/rollback is in progress for this project",
+            );
         }
-        Ok(_) => (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: format!("project '{id}' not found"),
-            }),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )
-            .into_response(),
+    };
+    match state.store.tombstone_project(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return project_not_found(&id),
+        Err(e) => return internal_error(e),
     }
+    info!(project_id = %id, "project tombstoned; reaping its state");
+    if finish_project_delete(&state, &id).await {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::ACCEPTED,
+            Json(ErrorResponse {
+                error: format!(
+                    "project '{id}' is deleted; some of its cleanup failed and is being retried"
+                ),
+            }),
+        )
+            .into_response()
+    }
+}
+
+fn project_exists(id: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(ErrorResponse {
+            error: format!("project '{id}' already exists"),
+        }),
+    )
+        .into_response()
 }
 
 pub(super) fn slug(name: &str) -> String {

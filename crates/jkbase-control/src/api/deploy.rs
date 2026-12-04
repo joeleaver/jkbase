@@ -188,14 +188,9 @@ pub(super) async fn deploy(
 
     // Serialize against concurrent deploy/build/rollback; the guard releases the
     // lock on drop, even if `do_deploy` unwinds.
-    let Some(_guard) = DeployLockGuard::try_acquire(&state, &id) else {
-        return (
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: "deploy already in progress".to_string(),
-            }),
-        )
-            .into_response();
+    let _guard = match DeployLockGuard::try_acquire(&state, &id, &tenant.id) {
+        Ok(g) => g,
+        Err(r) => return r.into_response(&id, "deploy already in progress"),
     };
 
     let result = do_deploy(&state, &mut project, &body).await;

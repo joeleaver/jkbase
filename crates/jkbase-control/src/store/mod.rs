@@ -23,6 +23,7 @@ mod domains;
 mod hosts;
 mod l4_ports;
 mod projects;
+mod tombstones;
 mod quota;
 mod repo_triggers;
 mod schedules;
@@ -42,6 +43,7 @@ pub use domains::*;
 pub use hosts::*;
 pub use l4_ports::*;
 pub use projects::*;
+pub use tombstones::*;
 pub use quota::*;
 pub use repo_triggers::*;
 pub use schedules::*;
@@ -93,6 +95,7 @@ impl Store {
         let _ = txn.open_table(PORT_ALLOCATIONS)?;
         let _ = txn.open_table(PORT_QUARANTINE)?;
         let _ = txn.open_table(L4_TRANSIT)?;
+        let _ = txn.open_table(PROJECT_TOMBSTONES)?;
         txn.commit()?;
 
         Ok(Store { db: Arc::new(db) })

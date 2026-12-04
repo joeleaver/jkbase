@@ -249,7 +249,7 @@ async fn async_main() -> Result<()> {
         boot::db_wiring::wire_db_callbacks(&mut state, &planes, &data_dir);
 
     let state = Arc::new(state);
-    let router = api::router(state, args.domain.clone());
+    let router = api::router(state.clone(), args.domain.clone());
 
     let proxy_config = boot::proxy::proxy_config(
         &args,
@@ -293,6 +293,11 @@ async fn async_main() -> Result<()> {
 
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;
+
+    // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
+    // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
+    // so the teardown sees the settled platform state.
+    boot::loops::spawn_project_delete_retry_loop(state);
 
     boot::loops::spawn_loops(
         &args,

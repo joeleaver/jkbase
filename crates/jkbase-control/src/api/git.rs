@@ -165,30 +165,27 @@ pub(super) fn is_valid_project_id(id: &str) -> bool {
 /// same slug can't authenticate a different tenant — cross-tenant takeover), and
 /// the token fingerprint must match (constant-time). Looking up by the path `{id}`
 /// (not by token) is O(1) and rejects a token minted for a different project.
-fn git_authenticated(state: &AppState, project_id: &str, headers: &HeaderMap) -> bool {
+/// Returns the owning tenant on success (a triggered build re-checks it under the deploy lock).
+fn git_authenticated(state: &AppState, project_id: &str, headers: &HeaderMap) -> Option<String> {
     if !is_valid_project_id(project_id) {
-        return false;
+        return None;
     }
-    let Some(cfg) = state.store.get_repo_trigger(project_id).ok().flatten() else {
-        return false;
-    };
-    let Some(stored_fp) = cfg.git_token_fingerprint else {
-        return false;
-    };
+    let cfg = state.store.get_repo_trigger(project_id).ok().flatten()?;
+    let stored_fp = cfg.git_token_fingerprint?;
     // The project must exist now and still be owned by the token's tenant.
     let Ok(Some(project)) = state.store.get_project(project_id) else {
-        return false;
+        return None;
     };
     if project.tenant_id.is_none() || project.tenant_id != cfg.tenant_id {
-        return false;
+        return None;
     }
-    let Some(token) = basic_auth_token(headers) else {
-        return false;
-    };
+    let token = basic_auth_token(headers)?;
     ct_eq(
         auth::token_fingerprint(&token).as_bytes(),
         stored_fp.as_bytes(),
     )
+    .then_some(project.tenant_id)
+    .flatten()
 }
 
 /// 401 with `WWW-Authenticate` so a git client (re)sends Basic credentials.
@@ -270,7 +267,7 @@ pub(super) async fn git_info_refs(
 ) -> Response {
     // Auth first, so every unauthorized request gets a uniform 401 (and git's
     // initial unauthenticated probe is challenged into retrying with creds).
-    if !git_authenticated(&state, &id, &headers) {
+    if git_authenticated(&state, &id, &headers).is_none() {
         return git_unauthorized();
     }
     if params.get("service").map(String::as_str) != Some("git-receive-pack") {
@@ -309,9 +306,9 @@ pub(super) async fn git_receive_pack(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if !git_authenticated(&state, &id, &headers) {
+    let Some(owner) = git_authenticated(&state, &id, &headers) else {
         return git_unauthorized();
-    }
+    };
     // Bound concurrent in-flight packs (each buffers up to PACK_MAX_BYTES) before
     // reading anything, so a flood of pushes can't OOM the shared control plane.
     let Ok(_permit) = state.git_pack_permits.clone().try_acquire_owned() else {
@@ -357,7 +354,7 @@ pub(super) async fn git_receive_pack(
     if let Some(commit) = crate::git_http::branch_tip(&repo, GIT_PUSH_TRIGGER_BRANCH).await
         && before.as_deref() != Some(commit.as_str())
     {
-        spawn_git_push_build(state.clone(), id.clone(), repo.clone(), commit);
+        spawn_git_push_build(state.clone(), id.clone(), owner, repo.clone(), commit);
     }
 
     (
@@ -382,7 +379,13 @@ pub(super) async fn git_receive_pack(
 /// tip when that build finishes. Without this, the ref has already advanced, so
 /// re-pushing the same commit would be a no-op (`before == commit`) and prod
 /// would silently stay on the old build.
-fn spawn_git_push_build(state: Arc<AppState>, id: String, repo: PathBuf, commit: String) {
+fn spawn_git_push_build(
+    state: Arc<AppState>,
+    id: String,
+    owner: String,
+    repo: PathBuf,
+    commit: String,
+) {
     tokio::spawn(async move {
         let targz = match crate::git_http::archive_commit_targz(&repo, &commit).await {
             Ok(t) => t,
@@ -391,7 +394,7 @@ fn spawn_git_push_build(state: Arc<AppState>, id: String, repo: PathBuf, commit:
                 return;
             }
         };
-        match start_build_job(&state, &id, targz, false) {
+        match start_build_job(&state, &id, &owner, targz, false) {
             Ok(build_id) => {
                 tracing::info!(project = %id, build_id, commit = %commit, "git-push triggered build")
             }
@@ -400,11 +403,14 @@ fn spawn_git_push_build(state: Arc<AppState>, id: String, repo: PathBuf, commit:
                     .pending_git_pushes
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .insert(id.clone());
+                    .insert(id.clone(), owner.clone());
                 tracing::info!(project = %id, commit = %commit, "git-push: build in progress; queued a rebuild of the latest tip")
             }
             Err(StartBuildError::OverQuota(m)) => {
                 tracing::warn!(project = %id, reason = %m, "git-push: build skipped (over quota)")
+            }
+            Err(StartBuildError::Gone) => {
+                tracing::warn!(project = %id, "git-push: build skipped (project deleted or changed owner)")
             }
             Err(StartBuildError::NotEnabled) => {
                 tracing::warn!(project = %id, "git-push: build pipeline not enabled")
@@ -420,18 +426,18 @@ fn spawn_git_push_build(state: Arc<AppState>, id: String, repo: PathBuf, commit:
 /// this project, rebuild its current tip — coalescing any pushes that arrived
 /// while the lock was held into a single rebuild of the newest commit.
 pub(super) async fn drain_pending_git_push(state: Arc<AppState>, id: String) {
-    let pending = state
+    let Some(owner) = state
         .pending_git_pushes
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .remove(&id);
-    if !pending {
+        .remove(&id)
+    else {
         return;
-    }
+    };
     let repo = crate::git_http::bare_repo_path(data_dir(&state), &id);
     if let Some(commit) = crate::git_http::branch_tip(&repo, GIT_PUSH_TRIGGER_BRANCH).await {
         // spawn_git_push_build re-queues if it's *still* locked (a new build
         // grabbed the lock first); that build will drain again on completion.
-        spawn_git_push_build(state, id, repo, commit);
+        spawn_git_push_build(state, id, owner, repo, commit);
     }
 }

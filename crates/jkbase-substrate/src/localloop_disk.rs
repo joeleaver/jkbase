@@ -355,8 +355,15 @@ impl DataDiskProvider for LocalLoop {
     async fn destroy(&self, id: &str) -> Result<()> {
         validate_id(id)?;
         self.detach(id).await?;
-        let _ = std::fs::remove_file(self.img_path(id));
-        let _ = std::fs::remove_file(self.holder_path(id));
+        // The image IS the tenant's data: a failed unlink must surface, so project teardown
+        // keeps the id tombstoned (never re-registrable) until a retry removes it. Absent ⇒ done.
+        for path in [self.img_path(id), self.holder_path(id)] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(())
     }
 }
@@ -553,6 +560,23 @@ mod tests {
         assert_eq!(len(), m16);
         assert_eq!(p.ensure("d", m8).await.unwrap(), Ensured::Unchanged, "never shrinks");
         assert_eq!(len(), m16);
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+
+    /// `destroy` is idempotent (absent image ⇒ Ok) but must REPORT a failed unlink: project
+    /// teardown keeps a deleted id unregistrable until the tenant's image is really gone.
+    #[tokio::test]
+    async fn destroy_is_idempotent_but_reports_unlink_failure() {
+        let p = LocalLoop::open(dir("destroy")).unwrap();
+        p.destroy("never-made").await.unwrap();
+        // A directory where the image should be: `remove_file` fails with a non-NotFound error.
+        std::fs::create_dir_all(p.img_path("d")).unwrap();
+        assert!(
+            p.destroy("d").await.is_err(),
+            "a failed unlink must not read as destroyed"
+        );
+        std::fs::remove_dir(p.img_path("d")).unwrap();
+        p.destroy("d").await.unwrap();
         let _ = std::fs::remove_dir_all(&p.dir);
     }
 

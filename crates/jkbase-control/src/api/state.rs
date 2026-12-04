@@ -199,7 +199,8 @@ pub struct AppState {
     /// server-side policy (tests without an orchestrator).
     pub deploy_precheck_callback: Option<DeployPrecheckCallback>,
     /// Tears down a deleted project's VM + IP/TAP + on-disk artifacts (mirrors
-    /// `deploy_callback`). `None` leaves cleanup to the boot-time orphan sweep.
+    /// `deploy_callback`). An `Err` keeps the id tombstoned and the cleanup is retried
+    /// (`retry_pending_project_deletes`). `None` ⇒ no orchestrator (tests).
     pub teardown_callback: Option<TeardownCallback>,
     /// Server-provided per-target build orchestrator (mirrors `deploy_callback`).
     /// `None` disables the server-side build pipeline (`POST /build` → 501).
@@ -250,7 +251,9 @@ pub struct AppState {
     pub(super) git_pack_permits: Arc<tokio::sync::Semaphore>,
     /// Projects whose git-push build was deferred because a build was already
     /// running; drained (rebuilding the latest tip) when the deploy lock frees.
-    pub(super) pending_git_pushes: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Keyed by project id → the tenant that owned it at push time (re-checked under the
+    /// deploy lock when the rebuild starts).
+    pub(super) pending_git_pushes: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl AppState {
@@ -282,7 +285,7 @@ impl AppState {
             admin_token: None,
             deploy_locks: std::sync::Mutex::new(std::collections::HashSet::new()),
             git_pack_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PACKS)),
-            pending_git_pushes: std::sync::Mutex::new(std::collections::HashSet::new()),
+            pending_git_pushes: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -323,9 +326,43 @@ pub(super) struct DeployLockGuard {
     id: String,
 }
 
+/// Why [`DeployLockGuard::try_acquire`] refused.
+pub(super) enum LockRefused {
+    /// A deploy/build/rollback/delete already holds the lock (409).
+    Busy,
+    /// Under the lock the project no longer exists, or is no longer `owner`'s (404). Nothing
+    /// may be built or deployed for it: that would recreate per-id state for a deleted project
+    /// — or, once the id is re-registered, write into ANOTHER tenant's project.
+    Gone,
+    /// The store couldn't be read to tell (500; fail closed).
+    Store(String),
+}
+
 impl DeployLockGuard {
-    /// Lock `id`, or `None` if a deploy/build/rollback is already in progress.
-    pub(super) fn try_acquire(state: &Arc<AppState>, id: &str) -> Option<Self> {
+    /// Lock `id` for work on the project as `owner` owns it. The project row is re-read UNDER
+    /// the lock: delete tombstones the row while holding this same lock, so a holder that sees
+    /// it here, owned by `owner`, knows no delete (and no re-registration by another tenant)
+    /// can land until it releases. An ownership check made before acquiring is not enough.
+    pub(super) fn try_acquire(
+        state: &Arc<AppState>,
+        id: &str,
+        owner: &str,
+    ) -> Result<Self, LockRefused> {
+        let guard = Self::lock(state, id).ok_or(LockRefused::Busy)?;
+        match state.store.get_project(id) {
+            Ok(Some(p)) if p.tenant_id.as_deref() == Some(owner) => Ok(guard),
+            Ok(_) => Err(LockRefused::Gone), // guard drops ⇒ lock released
+            Err(e) => Err(LockRefused::Store(e.to_string())),
+        }
+    }
+
+    /// Lock a deleted (tombstoned) id for its cleanup retry: there is no row to check, and
+    /// none can reappear while the tombstone stands.
+    pub(super) fn try_acquire_for_cleanup(state: &Arc<AppState>, id: &str) -> Option<Self> {
+        Self::lock(state, id)
+    }
+
+    fn lock(state: &Arc<AppState>, id: &str) -> Option<Self> {
         let mut locks = state.deploy_locks.lock().unwrap_or_else(|p| p.into_inner());
         if locks.insert(id.to_string()) {
             Some(Self {
@@ -335,6 +372,18 @@ impl DeployLockGuard {
         } else {
             None
         }
+    }
+}
+
+impl LockRefused {
+    /// The HTTP response for a refusal; `busy` is the 409 message for this caller.
+    pub(super) fn into_response(self, id: &str, busy: &str) -> Response {
+        let (code, error) = match self {
+            LockRefused::Busy => (StatusCode::CONFLICT, busy.to_string()),
+            LockRefused::Gone => (StatusCode::NOT_FOUND, format!("project '{id}' not found")),
+            LockRefused::Store(e) => (StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        (code, Json(ErrorResponse { error })).into_response()
     }
 }
 

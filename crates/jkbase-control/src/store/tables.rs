@@ -142,3 +142,11 @@ pub(super) const PORT_ALLOCATIONS: TableDefinition<&str, &[u8]> = TableDefinitio
 /// cooldown so a torn-down tenant's stale clients can't have their datagrams admitted
 /// into a different tenant that reused the port [threat M1]. Pruned on expiry.
 pub(super) const PORT_QUARANTINE: TableDefinition<&str, &[u8]> = TableDefinition::new("port_quarantine");
+
+/// Projects whose delete has begun but whose cleanup has not yet fully succeeded
+/// (`project_id` → JSON [`super::ProjectTombstone`]). Written in the SAME transaction that
+/// removes the `PROJECTS` row and cleared only once every cleanup step has succeeded; while a
+/// row exists the id can't be re-registered (project ids are a global first-come slug
+/// namespace, so leftover per-id state would otherwise be inherited by the next tenant). A
+/// separate table on purpose: a stale whole-row `PROJECTS` upsert can never overwrite it.
+pub(super) const PROJECT_TOMBSTONES: TableDefinition<&str, &[u8]> = TableDefinition::new("project_tombstones");
