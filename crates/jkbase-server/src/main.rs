@@ -39,12 +39,14 @@ mod project_facts;
 mod rootfs_cas;
 mod scheduler;
 mod shutdown;
+mod snapshot_invalidate;
 mod socket_activation;
 mod tap;
 mod teardown;
 mod vm_identity;
 mod vm_runtime;
 mod wake;
+mod wake_commit;
 mod wake_vm;
 
 use crate::adoption::adopt_or_reap_runtime_vms;

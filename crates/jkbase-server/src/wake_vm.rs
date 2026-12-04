@@ -3,7 +3,7 @@
 //! Running.
 
 use crate::agent_client::{resync_clock_agent, wait_for_agent};
-use crate::data_disk::{DiskLeaseGuard, data_disk_mib, disk_cap_bytes, fence_data_disk};
+use crate::data_disk::{data_disk_mib, disk_cap_bytes, fence_data_disk};
 use crate::db_vm::wait_for_db_vm_running;
 use crate::deploy::handle_deploy;
 use crate::log_shipper::LogShipper;
@@ -13,10 +13,11 @@ use crate::project_facts::{
 };
 use crate::tap::setup_tap;
 use crate::vm_runtime::{register_active_routes, write_handoff_record};
+use crate::snapshot_invalidate::drop_snapshot_record;
 use crate::wake::{WAKE_BACKOFF, WakingGuard, snapshot_restore_decision, wait_for_route};
-use crate::{handoff, layer_plan, vm_identity};
+use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
+use crate::{layer_plan, vm_identity};
 use anyhow::Result;
-use jkbase_control::store::ProjectState;
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use jkbase_proxy::DomainMap;
 use std::path::{Path, PathBuf};
@@ -153,6 +154,10 @@ pub(crate) async fn wake_project_inner(
         .ok()
         .flatten()
         .and_then(|p| p.current_version);
+    // The incarnation this wake serves: the commit below proceeds only if the base project is
+    // still this one, so a delete (+ re-register, possibly by another tenant) at ANY point during
+    // the wake aborts it rather than handing the old incarnation's VM to the new row.
+    let wake_generation = plat.store.project_generation(base_pid)?;
     let current_rootfs_hash = plat.base_rootfs_hash.clone();
     let cas_dir = plat.data_dir.join("base-rootfs");
     let snapshot_dir = plat.data_dir.join("snapshots").join(project_id);
@@ -230,8 +235,8 @@ pub(crate) async fn wake_project_inner(
         if g.grown && restore_hash.is_some() {
             restore_hash = None;
             nonviable_outcome = "skipped_disk_grown";
-            let _ = platform.lock().await.store.remove_snapshot_meta(project_id);
-            let _ = tokio::fs::remove_dir_all(&snapshot_dir).await;
+            let stale = drop_snapshot_record(&platform.lock().await.store, project_id, &snapshot_dir);
+            stale.remove_files().await;
         }
         Some(g)
     } else {
@@ -298,11 +303,9 @@ pub(crate) async fn wake_project_inner(
                         if let Err(re) = restored.stop().await {
                             tracing::warn!(project = %project_id, error = %re, "reap of restored FC before cold boot reported an error");
                         }
-                        {
-                            let p = platform.lock().await;
-                            let _ = p.store.remove_snapshot_meta(project_id);
-                        }
-                        let _ = tokio::fs::remove_dir_all(&snapshot_dir).await;
+                        let stale =
+                            drop_snapshot_record(&platform.lock().await.store, project_id, &snapshot_dir);
+                        stale.remove_files().await;
                         cold_boot(
                             project_id,
                             &config,
@@ -357,7 +360,7 @@ pub(crate) async fn wake_project_inner(
         Ok((vm, ran_hash, outcome))
     }
     .await;
-    let (mut vm, ran_hash, outcome) = match boot {
+    let (vm, ran_hash, outcome) = match boot {
         Ok(t) => t,
         Err(e) => {
             // Release the fenced disk AWAITED, THEN record the failure. Ordering matters: the
@@ -377,38 +380,29 @@ pub(crate) async fn wake_project_inner(
 
     let mut plat = platform.lock().await;
 
-    // Re-validate the project still exists before committing the VM. handle_teardown
-    // waits out our `Waking` state, so a delete can't race the body above — but a
-    // delete that landed BEFORE we set Waking would leave us booting a ghost. If so,
-    // abort (see [`abort_wake`]).
+    // Re-validate the project is still the incarnation this wake started for before committing
+    // the VM. handle_teardown waits out our `Waking` state, so a delete can't race the body above
+    // — but a delete that landed BEFORE we set Waking would leave us booting a ghost, and a
+    // re-register of the slug must not inherit this wake's VM. If so, abort (see [`abort_wake`]).
     //
     // Look up the BASE project: a dedicated DB VM (`{id}.db`) has no project row of its own, so
     // checking the rendered id aborted EVERY DB-VM wake as "deleted" — a hibernated DB VM could
     // never come back short of a redeploy, and each attempt was a full unthrottled FC boot.
-    if plat.store.get_project(base_pid).ok().flatten().is_none() {
-        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir).await;
-        anyhow::bail!("project {project_id} was deleted during wake; aborting");
+    if !still_this_incarnation(&plat.store, base_pid, wake_generation.as_deref()) {
+        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir, &snapshot_dir).await;
+        anyhow::bail!("project {project_id} was deleted or replaced during wake; aborting");
     }
 
     // Record Firecracker's PID as the data-disk writer (FATAL — see the deploy commit) and
     // capture the fence facts for the handoff. The guard stays ARMED until the VM is committed
     // below, so every abort before then releases the disk awaited.
     let fc_pid = vm.pid();
+    let mut writer_pid_err = None;
     let (loop_dev, lease_epoch) = if let Some(guard) = &disk_guard {
         if let Some(pid) = fc_pid {
             let dd2 = plat.data_disk.clone();
             if let Err(e) = dd2.set_writer_pid(project_id, guard.token(), pid).await {
-                drop(plat);
-                // Kill the FC synchronously-to-death BEFORE releasing (detaching) the disk it maps.
-                let _ = vm.stop().await;
-                if let Some(g) = disk_guard {
-                    g.release().await;
-                }
-                let mut p = platform.lock().await;
-                p.wake_failures
-                    .insert(project_id.to_string(), std::time::Instant::now());
-                drop(p);
-                return Err(anyhow::anyhow!("commit set_writer_pid {project_id}: {e}"));
+                writer_pid_err = Some(e);
             }
         }
         let dev = guard.device().to_string_lossy().into_owned();
@@ -416,23 +410,17 @@ pub(crate) async fn wake_project_inner(
     } else {
         (None, None)
     };
+    if let Some(e) = writer_pid_err {
+        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir, &snapshot_dir).await;
+        return Err(anyhow::anyhow!("commit set_writer_pid {project_id}: {e}"));
+    }
 
-    // Persist Active BEFORE committing the VM. `update_project` is a CAS on the generation: a
-    // refusal means the project was deleted (or deleted and re-registered, possibly by another
-    // tenant) since the read just above, so the VM must not run — abort exactly like a ghost
-    // wake, never recreate the row. A store failure aborts too, rather than leaving a VM marked
-    // Running whose wake reported an error. A DB VM has no row of its own (the read is `None`);
-    // its base row was checked above.
-    let persisted = match plat.store.get_project(project_id) {
-        Ok(Some(mut proj)) => {
-            proj.state = ProjectState::Active;
-            plat.store.update_project(&proj)
-        }
-        Ok(None) => Ok(()),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = persisted {
-        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir).await;
+    // Persist Active BEFORE committing the VM, as a CAS on the generation captured when the wake
+    // started (see [`persist_active`]). A refusal means the project was deleted or re-registered
+    // during the wake, so the VM must not run; a store failure aborts too, rather than leaving a
+    // VM marked Running whose wake reported an error.
+    if let Err(e) = persist_active(&plat.store, project_id, wake_generation) {
+        abort_wake(plat, project_id, vm, disk_guard, &runtime_dir, &snapshot_dir).await;
         if jkbase_control::store::is_project_write_conflict(&e) {
             anyhow::bail!("{e} during wake; aborting");
         }
@@ -485,31 +473,4 @@ pub(crate) async fn wake_project_inner(
 
     info!(project = %project_id, ip = %alloc.ip, wake_outcome = outcome, "VM awake");
     Ok(alloc.ip)
-}
-
-/// Abandon a booted-but-uncommitted wake: the project was deleted (or replaced) under it, or its
-/// state couldn't be persisted. Clear the wake's lifecycle state and throttle like any failed
-/// wake (so traffic at a deleted project can't drive serial boots), then SIGKILL the FC FIRST and
-/// release the guard AWAITED — not via the fire-and-forget Drop backstop, whose deferred detach
-/// could later `losetup -d` a recreated same-slug VM's live device. The platform lock is dropped
-/// first so the release's losetup I/O isn't held under the mutex. No handoff was written this
-/// wake (that happens at commit), but a stale one from a prior incarnation must not survive a
-/// delete-during-wake, so it is removed defensively.
-async fn abort_wake(
-    mut plat: tokio::sync::MutexGuard<'_, PlatformState>,
-    project_id: &str,
-    mut vm: VmInstance,
-    disk_guard: Option<DiskLeaseGuard>,
-    runtime_dir: &Path,
-) {
-    plat.vm_states.remove(project_id);
-    plat.vm_rootfs_hashes.remove(project_id);
-    plat.wake_failures
-        .insert(project_id.to_string(), std::time::Instant::now());
-    drop(plat);
-    let _ = vm.stop().await; // synchronous-to-death before detaching the disk it maps
-    if let Some(g) = disk_guard {
-        g.release().await; // detach + lease release inline; disarms so Drop no-ops
-    }
-    handoff::remove(runtime_dir, project_id);
 }
