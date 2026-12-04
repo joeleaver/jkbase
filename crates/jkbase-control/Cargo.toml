@@ -26,3 +26,8 @@ http-body-util = { workspace = true }
 reqwest = { workspace = true }
 cron = { workspace = true }
 chrono = { workspace = true }
+
+[features]
+# Test-only helpers (`DeployLockWitness::standalone`). Enabled by dependents' dev-dependencies
+# ONLY: under resolver 2 a dev-dependency's features never reach a non-test build.
+test-support = []

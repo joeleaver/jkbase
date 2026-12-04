@@ -146,7 +146,9 @@ impl DeployLockWitness {
 
     /// A witness held for as long as the returned `Arc` lives. ONLY for harnesses that drive the
     /// orchestrator without the control API (on-box tests); a real build job's witness comes
-    /// from its [`DeployLockGuard`].
+    /// from its [`DeployLockGuard`]. Compiled only for tests (the `test-support` feature, which
+    /// dependents enable from their dev-dependencies), so production code cannot forge one.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn standalone() -> (Arc<()>, Self) {
         let held = Arc::new(());
         let w = Self(Arc::downgrade(&held));
