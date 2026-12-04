@@ -216,6 +216,23 @@ dockerfile = "./Dockerfile"
 port = 8080
 ```
 
+The whole build normally runs inside the 600 s network window. For a longer build, split the
+Dockerfile so the steps that download come first, in a named stage, and set `fetch_stage`: that
+stage builds online, then the network is sealed and the rest builds offline, up to the project's
+build timeout. A later stage that needs the network fails, naming the step; every fetch-stage step
+must be reproducible, since the offline phase starts by checking it rebuilds to the same image.
+
+```toml
+[servers.api]
+builder = "dockerfile"
+fetch_stage = "deps"          # FROM rust:1.91 AS deps … RUN cargo fetch --locked
+port = 8080
+```
+
+`ADD <url>` and `ADD <git remote>` are refused in every Dockerfile (buildah downloads them again
+to check its layer cache, so they can never be reused offline): download with `RUN curl …` instead
+(in the fetch stage for a two-phase build), and `COPY` your own files.
+
 Volumes persist across deploys. Build output does not — that's the point.
 
 **Rust toolchain.** Rust servers and `build = "trunk"` sites build with the compiler your repo pins:
@@ -842,6 +859,7 @@ volumes      = [{ name = "data", mount = "/app/data" }]
 [servers.legacy]
 builder    = "dockerfile"
 dockerfile = "./Dockerfile"      # defaults to <source>/Dockerfile
+# fetch_stage = "deps"           # two-phase: only this stage builds online, the rest offline
 port       = 3000                # do NOT set `language` here (mutually exclusive)
 
 # --- A WASI function (HTTP and/or cron) -----------------------------------
