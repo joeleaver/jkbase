@@ -28,7 +28,8 @@ mod console;
 
 pub use cache::sweep_cache_leftovers;
 pub use config::{
-    BuildOutcome, BuildRun, BuildVmConfig, BuildVmExit, CaptureRoom, ReturnedCache, SealFn,
+    BuildOutcome, BuildRun, BuildVmConfig, BuildVmExit, CaptureRoom, ReturnedCache, SealCause,
+    SealFn,
 };
 pub use console::{CACHE_SYNCED_MARKER, FETCH_COMPLETE_MARKER};
 
@@ -101,7 +102,8 @@ impl BuildVm {
 
         let started = std::time::Instant::now();
         let capture = std::sync::Mutex::new(SealCapture::NotReached);
-        let result = Self::run_inner(&id, config, runtime_dir, &layout, &capture).await;
+        let seal = std::sync::OnceLock::new();
+        let result = Self::run_inner(&id, config, runtime_dir, &layout, &capture, &seal).await;
         let wall = started.elapsed();
         // Teardown runs whether the build succeeded, errored, or timed out — and
         // is the real containment guarantee (see [`Self::teardown`]). It also
@@ -112,6 +114,7 @@ impl BuildVm {
         BuildVmExit {
             result: result.map(|outcome| BuildRun {
                 outcome,
+                seal: seal.get().copied(),
                 cpu_usec,
                 wall,
             }),
@@ -125,6 +128,7 @@ impl BuildVm {
         runtime_dir: &Path,
         layout: &JailerLayout,
         capture: &std::sync::Mutex<SealCapture>,
+        seal: &std::sync::OnceLock<SealCause>,
     ) -> Result<BuildOutcome> {
         // Hard-linking RO images into the jail requires same-fs.
         jailer::assert_same_fs(&config.chroot_base, &config.toolchain_rootfs)?;
@@ -238,6 +242,7 @@ impl BuildVm {
             seal_notify,
             &synced,
             capture,
+            seal,
         )
         .await;
 
@@ -289,6 +294,7 @@ impl BuildVm {
         seal_notify: Arc<Notify>,
         synced: &AtomicBool,
         capture: &std::sync::Mutex<SealCapture>,
+        seal_cause: &std::sync::OnceLock<SealCause>,
     ) -> Result<BuildOutcome> {
         wait_for_socket(&layout.host_socket, process).await?;
         // Host connects at the absolute socket path; firecracker's --api-sock
@@ -356,6 +362,10 @@ impl BuildVm {
             // build. Same single-token / no-traversal guarantee as `dockerfile`.
             boot_args.push_str(&format!(" jkbase.build_subdir={sub}"));
         }
+        // The network window rides along only when the host will seal (a networked build).
+        let window =
+            (config.tap_device.is_some() && config.seal.is_some()).then_some(config.fetch_deadline);
+        boot_args.push_str(&phase_args(config.fetch_stage.as_deref(), window)?);
         client
             .set_boot_source(&BootSource {
                 kernel_image_path: "kernel".to_string(),
@@ -443,10 +453,12 @@ impl BuildVm {
                 tokio::select! {
                     _ = seal_notify.notified() => {
                         info!(id, "guest signalled fetch-complete; sealing network");
+                        let _ = seal_cause.set(SealCause::Signalled);
                     }
                     _ = tokio::time::sleep(config.fetch_deadline) => {
                         warn!(id, deadline_secs = config.fetch_deadline.as_secs(),
                               "fetch deadline reached; force-sealing network");
+                        let _ = seal_cause.set(SealCause::Deadline);
                     }
                 }
                 if let Some(seal) = &config.seal {
@@ -605,6 +617,30 @@ async fn wait_for_socket(socket_path: &Path, process: &mut Child) -> Result<()> 
 }
 
 
+/// The two-phase Dockerfile cmdline tokens (design §4.1, §4.3): the fetch stage, and the
+/// network window (`window`, when the host will seal) the guest bounds that stage by. An
+/// invalid stage refuses the boot: dropping the token would silently build the whole
+/// Dockerfile inside the window instead.
+fn phase_args(fetch_stage: Option<&str>, window: Option<Duration>) -> Result<String> {
+    use jkbuild_types::dockerfile::{
+        FETCH_DEADLINE_CMDLINE_KEY, FETCH_STAGE_CMDLINE_KEY, is_valid_stage_name,
+    };
+    let mut args = String::new();
+    if let Some(stage) = fetch_stage {
+        if !is_valid_stage_name(stage) {
+            bail!("fetch_stage {stage:?} is not a valid Dockerfile stage name");
+        }
+        args.push_str(&format!(" {FETCH_STAGE_CMDLINE_KEY}={stage}"));
+    }
+    if let Some(window) = window {
+        args.push_str(&format!(
+            " {FETCH_DEADLINE_CMDLINE_KEY}={}",
+            window.as_secs()
+        ));
+    }
+    Ok(args)
+}
+
 /// A path is safe to land verbatim on the kernel cmdline (as `jkbase.dockerfile=`
 /// or `jkbase.build_subdir=`) iff it is a single token of path-y characters only:
 /// alphanumerics plus `._-/`, non-empty, no leading `/` or `-`, and no `..`
@@ -636,5 +672,22 @@ mod tests {
         assert!(!is_safe_cmdline_path("a b/Dockerfile")); // space => extra token
         assert!(!is_safe_cmdline_path("Dockerfile;rm -rf")); // shell meta
         assert!(!is_safe_cmdline_path("-rf")); // leading dash => flag
+    }
+
+    #[test]
+    fn phase_args_carry_the_stage_and_window_or_refuse_the_boot() {
+        let window = Some(Duration::from_secs(600));
+        assert_eq!(phase_args(None, None).unwrap(), "", "single-phase, offline");
+        assert_eq!(
+            phase_args(None, window).unwrap(),
+            " jkbase.fetch_deadline=600"
+        );
+        assert_eq!(
+            phase_args(Some("deps"), window).unwrap(),
+            " jkbase.fetch_stage=deps jkbase.fetch_deadline=600"
+        );
+        for bad in ["", "Deps", "deps x", "deps jkbase.proxy=http://evil", "-x"] {
+            assert!(phase_args(Some(bad), window).is_err(), "{bad:?}");
+        }
     }
 }

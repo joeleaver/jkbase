@@ -2022,6 +2022,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "jkbuild-types",
  "serde",
  "serde_json",
  "tar",
