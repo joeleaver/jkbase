@@ -12,6 +12,12 @@ pub const FETCH_STAGE_CMDLINE_KEY: &str = "jkbase.fetch_stage";
 /// at its own boot, after the host's, so it never fires before the host's seal.
 pub const FETCH_DEADLINE_CMDLINE_KEY: &str = "jkbase.fetch_deadline";
 
+/// The longest network window, in seconds, the guest accepts on
+/// [`FETCH_DEADLINE_CMDLINE_KEY`] (a day; the host's default is 600 s). The host refuses to
+/// boot with a window outside `1..=` this, and the guest fails a build given one: it bounds
+/// the deadline arithmetic, and a value past it is a garbled cmdline.
+pub const MAX_FETCH_WINDOW_SECS: u64 = 86_400;
+
 /// Longest `fetch_stage` accepted.
 pub const MAX_STAGE_NAME_LEN: usize = 64;
 

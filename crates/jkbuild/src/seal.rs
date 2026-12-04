@@ -13,9 +13,8 @@ use std::time::{Duration, Instant};
 
 const CACHE: &str = crate::cache_drive::CACHE_MOUNTPOINT;
 
-/// The longest window the guest accepts from the host (a day; the host's is 600 s). Bounds
-/// the deadline arithmetic; a value past it is a garbled cmdline.
-const MAX_WINDOW_SECS: u64 = 86_400;
+/// The longest window the guest accepts from the host (shared with the host's check).
+const MAX_WINDOW_SECS: u64 = jkbuild_types::dockerfile::MAX_FETCH_WINDOW_SECS;
 
 /// The network window the host passed (`jkbase.fetch_deadline=<secs>`), or `None` if it
 /// passed none. A value that isn't a whole number of seconds in `1..=`[`MAX_WINDOW_SECS`]
