@@ -38,20 +38,43 @@ fn generation_is_minted_on_create_and_fresh_after_delete_recreate() {
 fn create_never_takes_the_generation_from_the_caller() {
     let (store, _p) = tmp_db();
     project(&store, "foo", "t");
-    let g = store.project_generation("foo").unwrap().unwrap();
-    // Re-registering over an existing row keeps the stored generation, forged or not.
-    let mut p = store.get_project("foo").unwrap().unwrap();
-    p.generation = Some("forged".into());
-    p.current_version = Some(3);
-    store.create_project(&p).unwrap();
-    let back = store.get_project("foo").unwrap().unwrap();
-    assert_eq!(back.generation.as_deref(), Some(g.as_str()));
-    assert_eq!(back.current_version, Some(3), "the rest of the write lands");
-    // Nor can create_project's caller pick one for a new row.
+    let p = store.get_project("foo").unwrap().unwrap();
     store
         .create_project(&Project { id: "bar".into(), generation: Some("forged".into()), ..p })
         .unwrap();
-    assert_ne!(store.project_generation("bar").unwrap().as_deref(), Some("forged"));
+    let g = store.project_generation("bar").unwrap().unwrap();
+    assert_ne!(g, "forged");
+    assert_eq!(g.len(), 32, "minted, 128 bits hex");
+}
+
+#[test]
+fn create_on_an_existing_row_is_refused_and_leaves_it_unchanged() {
+    let (store, _p) = tmp_db();
+    project(&store, "foo", "tenant-a");
+    let mut before = store.get_project("foo").unwrap().unwrap();
+    before.current_version = Some(3);
+    store.update_project(&before).unwrap();
+
+    // Another registration of the slug — carrying the stored generation or not — never lands:
+    // an upsert would hand tenant B tenant A's incarnation (and its build caches).
+    for generation in [None, before.generation.clone()] {
+        let err = store
+            .create_project(&Project {
+                tenant_id: Some("tenant-b".into()),
+                current_version: None,
+                generation,
+                ..before.clone()
+            })
+            .unwrap_err();
+        assert!(is_project_exists(&err));
+        assert_eq!(err.downcast_ref::<ProjectExists>(), Some(&ProjectExists { id: "foo".into() }));
+        assert!(!is_project_write_conflict(&err));
+    }
+    let after = store.get_project("foo").unwrap().unwrap();
+    assert_eq!(after.tenant_id.as_deref(), Some("tenant-a"));
+    assert_eq!(after.current_version, Some(3));
+    assert_eq!(after.generation, before.generation);
+    assert!(!is_project_exists(&anyhow::anyhow!("io")));
 }
 
 #[test]

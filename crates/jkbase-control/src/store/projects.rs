@@ -136,6 +136,26 @@ pub fn is_project_write_conflict(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ProjectWriteConflict>().is_some()
 }
 
+/// Why [`Store::create_project`] refused: a row for the slug already exists. Carried inside the
+/// `anyhow::Error` (test with [`is_project_exists`]); the existing row is left untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectExists {
+    pub id: String,
+}
+
+impl std::fmt::Display for ProjectExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "project '{}' already exists", self.id)
+    }
+}
+
+impl std::error::Error for ProjectExists {}
+
+/// Whether `e` is a [`ProjectExists`] refusal (as opposed to a store failure).
+pub fn is_project_exists(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ProjectExists>().is_some()
+}
+
 /// Give every legacy row (from before generations) one, inside the caller's write txn. Run at
 /// [`Store::open`], before any copy of a row can be read, so every copy a caller holds carries
 /// its incarnation and [`Store::update_project`]'s comparison is exact. A row that won't decode
@@ -161,20 +181,22 @@ pub(super) fn backfill_generations(txn: &redb::WriteTransaction) -> Result<usize
 }
 
 impl Store {
-    /// Register `project`, keeping the STORED generation (or minting one if the row is new) —
-    /// the caller's `generation` is ignored, so a hand-built copy can never forge it. A
-    /// read-modify-write of an existing row goes through [`Self::update_project`] instead,
-    /// which refuses stale copies. Read + write in one txn: no lost update.
+    /// Register `project` as a NEW incarnation of its slug: insert-only, with a freshly minted
+    /// generation (the caller's `generation` is ignored, so a hand-built copy can never forge
+    /// it). Refuses ([`ProjectExists`]) when the row already exists — an upsert would keep the
+    /// old incarnation's generation and hand its build caches to whoever re-registered the slug.
+    /// A read-modify-write of an existing row goes through [`Self::update_project`] instead.
+    /// Check + insert in one write txn: two racing creates can't both land.
     pub fn create_project(&self, project: &Project) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(PROJECTS)?;
-            let stored = match table.get(project.id.as_str())? {
-                Some(data) => serde_json::from_slice::<Project>(data.value())?.generation,
-                None => None,
-            };
+            if table.get(project.id.as_str())?.is_some() {
+                let id = project.id.clone();
+                return Err(ProjectExists { id }.into());
+            }
             let mut row = project.clone();
-            row.generation = Some(stored.unwrap_or_else(mint_generation));
+            row.generation = Some(mint_generation());
             let data = serde_json::to_vec(&row)?;
             table.insert(project.id.as_str(), data.as_slice())?;
         }

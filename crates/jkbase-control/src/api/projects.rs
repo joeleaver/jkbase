@@ -131,6 +131,18 @@ pub(super) async fn create_project(
 
     if let Err(e) = state.store.create_project(&project) {
         let _ = state.store.remove_domain(&id); // roll back the claim
+        // A row for the slug appeared after the existence check above (or outlived its primary
+        // domain claim): the same conflict as that check. The store refused without touching
+        // the row, so it keeps its own incarnation; only our claim is rolled back.
+        if crate::store::is_project_exists(&e) {
+            return (
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: format!("project '{id}' already exists"),
+                }),
+            )
+                .into_response();
+        }
         return internal_error(e);
     }
 
