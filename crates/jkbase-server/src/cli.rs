@@ -186,6 +186,16 @@ pub(crate) struct Args {
     #[arg(long, default_value = "18432")]
     pub(crate) build_mem_budget_mib: u32,
 
+    /// Fixed floor (GiB) of free {data_dir} disk that build VMs may never reserve. Every build
+    /// VM reserves its drives' logical size (plus a cache-capture allowance) before booting,
+    /// from the filesystem's free space minus this floor minus every data disk's unallocated
+    /// remainder; builds that don't fit queue, fairly per tenant, like build memory. The floor
+    /// covers host writes no reservation tracks: package-mirror growth up to its 10 GiB cap,
+    /// deploy staging (a 2 GiB upload unpacked, its source image and collected artifacts),
+    /// hibernation snapshots, the control store and logs.
+    #[arg(long, default_value = "16")]
+    pub(crate) build_disk_floor_gib: u64,
+
     /// Ceiling (bytes) on the package mirror's content store. Once the cached blobs
     /// exceed this, the mirror evicts least-recently-used artifacts (via the substrate
     /// delete seam) back under the cap, so an untrusted tenant flooding the mirror with

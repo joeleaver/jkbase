@@ -13,7 +13,7 @@ use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_ar
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
 use super::toolchain::{detect_language, toolchain_builder_digest};
 use super::warm_cache::is_seal_captured_toolchain;
-use super::{BuildDeps, BuildNetwork, dockerfile, lease::SharedLease, now, warm_cache};
+use super::{BuildDeps, BuildNetwork, admission, dockerfile, lease::SharedLease, now, warm_cache};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::api::DeployLockWitness;
@@ -277,48 +277,27 @@ pub(super) async fn build_one_target_inner(
         warm_cache::provision(deps, project_id, cache_target.as_deref(), seal_captured).await;
     let cache_drive = attached_cache.as_ref().map(|c| c.image.clone());
 
-    // Size the VM (host default, or the project's admin-granted build memory, timeout and
-    // vCPUs) and reserve its memory from the host-wide budget, admitted fairly per TENANT (so
-    // one tenant's backlog can't stall everyone's builds). Taken AFTER the per-language cache
-    // lock (a target queued on that lock holds nothing) and BEFORE the network lease (a target
-    // queued for memory holds no TAP); dropped as soon as the VM exits. A store read error
-    // falls back to the defaults — never larger or longer than intended.
-    let quota = match deps.store.get_quota(project_id) {
-        Ok(q) => Some(q),
-        Err(e) => {
-            warn!(project = %project_id, target = %spec.name, error = %e,
-                  "could not read build quota; using the default build VM size");
-            None
-        }
-    };
-    let vm = crate::build_sizing::for_project(
-        &crate::build_sizing::BuildVmDefaults {
-            mem_size_mib: deps.mem_size_mib,
-            cgroup_mem_max_bytes: deps.cgroup_mem_max_bytes,
-            timeout: deps.timeout,
-            vcpu_count: deps.vcpu_count,
-            cgroup_cpu_max: &deps.cgroup_cpu_max,
+    // Size the VM and reserve its build disk and memory from the host-wide budgets, fairly per
+    // tenant (`admission`). The memory is returned as soon as the VM exits; the disk when this
+    // target is done (its output image is read until then). Both release on every path.
+    let admission::Admitted {
+        vm,
+        mem: mem_reservation,
+        disk: _disk_reservation,
+        capture_room,
+    } = admission::admit(
+        deps,
+        project_id,
+        &spec.name,
+        &admission::Drives {
+            scratch_bytes: scratch_size_bytes,
+            output_bytes: output_size_bytes,
+            cache: cache_drive.as_deref(),
+            seal_captured,
         },
-        quota.as_ref(),
-    );
-    // The fairness key: the owning tenant, so many projects of one tenant count as one. A
-    // project with no owner is its own key (namespaced, so it can never alias a tenant id). An
-    // unreadable project FAILS the target rather than falling back to a per-project key, which
-    // would hand a many-project tenant one fair slot per project for as long as the store errs.
-    let project = deps
-        .store
-        .get_project(project_id)
-        .with_context(|| format!("read project '{project_id}' for its build-memory turn"))?;
-    let tenant_key = match project.and_then(|p| p.tenant_id) {
-        Some(tenant) => format!("tenant:{tenant}"),
-        None => format!("project:{project_id}"),
-    };
+    )
+    .await?;
     let size = vm.size;
-    let mem_reservation = deps
-        .mem_budget
-        .reserve(&tenant_key, size.reserve_mib())
-        .await
-        .with_context(|| format!("reserve build memory for '{}'", spec.name))?;
 
     // Lease an isolated TAP when a build network is configured, so this VM can
     // fetch deps through the egress proxy during FETCH and is sealed for COMPILE. The seal
@@ -366,6 +345,7 @@ pub(super) async fn build_one_target_inner(
         output_size_bytes,
         cache_drive: cache_drive.clone(),
         persist_cache_from_seal: seal_captured,
+        cache_capture_room: capture_room,
         vcpu_count: vm.vcpu_count,
         mem_size_mib: size.mem_size_mib,
         vsock_cid: None,

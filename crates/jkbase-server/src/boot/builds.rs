@@ -2,13 +2,13 @@
 //! build network (+ its public-any proxy listener) and the `BuildDeps` the callback runs on.
 
 use crate::cli::Args;
-use crate::{build_mem_budget, build_orchestrator, build_reaper, build_sizing};
-use anyhow::Result;
+use crate::{build_disk_budget, build_mem_budget, build_orchestrator, build_reaper, build_sizing};
+use anyhow::{Context, Result};
 use jkbase_control::store::Store;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
 
 /// The public-any (:3129) egress proxy listener, bound before the firewall scoping is armed.
 pub(crate) type PublicAnyProxy = (u16, String, tokio::net::TcpListener);
@@ -173,6 +173,32 @@ pub(crate) fn prepare_build_deps(
         budget_mib = build_mem_budget.total_mib(),
         "build-memory budget"
     );
+    // The build-disk budget is re-sampled at every admission, so nothing is refused here: a
+    // full disk at boot only means builds wait or are refused until space frees.
+    let floor_bytes = args
+        .build_disk_floor_gib
+        .checked_mul(1 << 30)
+        .context("--build-disk-floor-gib overflows")?;
+    let build_disk_budget = Arc::new(build_disk_budget::BuildDiskBudget::new(
+        Arc::new(build_disk_budget::HostDiskProbe {
+            data_dir: data_dir.to_path_buf(),
+            floor_bytes,
+        }),
+        build_sizing::budget_max_wait(),
+    ));
+    match build_disk_budget.sample() {
+        Ok(s) => info!(
+            free = %build_disk_budget::gib(s.free_bytes),
+            reserve = %build_disk_budget::gib(s.reserve_bytes),
+            capacity = %build_disk_budget::gib(s.capacity()),
+            "build-disk budget"
+        ),
+        Err(e) => warn!(
+            error = %e,
+            data_dir = %data_dir.display(),
+            "build-disk budget: cannot sample the data-dir filesystem; builds are refused until it can"
+        ),
+    }
     let build_deps = Arc::new(build_orchestrator::BuildDeps {
         jailer_bin: fc_release.join("jailer-v1.15.1-x86_64"),
         firecracker_bin: fc_release.join("firecracker-v1.15.1-x86_64"),
@@ -206,6 +232,7 @@ pub(crate) fn prepare_build_deps(
         console_log_max_bytes: 1024 * 1024,
         max_concurrent: 4,
         mem_budget: build_mem_budget.clone(),
+        disk_budget: build_disk_budget,
         net: build_net,
         fetch_deadline: Duration::from_secs(600),
         cache_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),

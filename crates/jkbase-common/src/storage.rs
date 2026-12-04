@@ -21,9 +21,10 @@
 //!
 //! Known gaps, both bounded: build-cache images (`buildcache/{id}/*.img`) are also guest-fillable
 //! (by the build VM's fetch phase) but count by allocated blocks in both views — reserving each
-//! at its multi-GiB size would eat most default quotas; and an object upload still streaming is
-//! only in the object store's in-memory reservation (a TTL-bounded soft cap), which a disk sized
-//! meanwhile doesn't see.
+//! at its multi-GiB size would eat most default quotas (the HOST is bounded instead by the
+//! server's build-disk admission, which reserves them at logical size while a build runs); and
+//! an object upload still streaming is only in the object store's in-memory reservation (a
+//! TTL-bounded soft cap), which a disk sized meanwhile doesn't see.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
