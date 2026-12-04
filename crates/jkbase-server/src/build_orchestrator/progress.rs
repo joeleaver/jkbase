@@ -3,14 +3,23 @@
 use super::targets::TargetSpec;
 use super::{BuildDeps, now};
 use jkbase_control::store::{BuildPhase, BuildTargetStatus, Store};
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::warn;
 
 /// Combined build-log tail kept in the build record (per-target logs concatenated).
 pub(super) const LOG_TAIL_CAP: usize = 64 * 1024;
 
-pub(super) fn seed_targets(store: &Store, project_id: &str, build_id: u64, specs: &[TargetSpec]) {
+/// Seed the record's per-target rows (all queued) and the VM timeout its targets run under.
+pub(super) fn seed_targets(
+    store: &Store,
+    project_id: &str,
+    build_id: u64,
+    specs: &[TargetSpec],
+    vm_timeout: Duration,
+) {
     if let Ok(Some(mut r)) = store.get_build(project_id, build_id) {
+        r.build_timeout_secs = Some(u32::try_from(vm_timeout.as_secs()).unwrap_or(u32::MAX));
         r.targets = specs
             .iter()
             .map(|s| BuildTargetStatus {

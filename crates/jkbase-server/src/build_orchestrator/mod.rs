@@ -30,7 +30,9 @@
 //! - [`dockerfile`] — what is specific to `builder = "dockerfile"`: drive sizing, the
 //!   toolchain requirement, the warm-cache opt-out, the boot hint, and the per-lease
 //!   public-any egress grant.
-//! - [`net`] — the isolated build network: TAP slots, firewall checks, L2 source guard, seal.
+//! - [`net`] — the isolated build network: the TAP slot pool, firewall checks, L2 source guard.
+//! - [`lease`] — one VM's slot lease and the seal, which returns the lease as soon as the
+//!   network is gone. [`net_host`] is the seam its host commands run through.
 //! - [`warm_cache`] — the per-`(project,language)` persistent cache drive.
 //! - [`toolchain`] — toolchain-image selection, the host-side language sniff, its digest.
 //! - [`reuse`] — per-target build keys, build-cache reuse, and build provenance.
@@ -47,7 +49,9 @@ mod collect;
 mod dockerfile;
 mod host_setup;
 mod manifest;
+mod lease;
 mod net;
+mod net_host;
 mod progress;
 mod quota;
 mod reuse;
@@ -65,7 +69,7 @@ mod test_prelude;
 mod tests;
 
 pub use host_setup::{provision_cgroup, reconcile_on_boot, stage_kernel};
-pub use net::BuildNet;
+pub use net::{BuildNet, BuildNetwork, gate_on_socket_destroy};
 pub use run::run_project_build;
 
 use jkbase_control::store::Store;
@@ -97,7 +101,11 @@ pub struct BuildDeps {
     pub parent_cgroup: String,
     pub uid: u32,
     pub gid: u32,
+    /// DEFAULT build-VM wall-clock cap; a project's admin-set `QuotaLimits::build_timeout_secs`
+    /// replaces it (see [`crate::build_sizing`]).
     pub timeout: Duration,
+    /// DEFAULT build-VM vCPUs, set with `cgroup_cpu_max`; a project's admin-set
+    /// `QuotaLimits::build_vcpus` replaces both together.
     pub vcpu_count: u32,
     /// DEFAULT build-VM guest RAM; a project's admin-granted `QuotaLimits::build_mem_mib`
     /// replaces it (see [`crate::build_sizing`]).
@@ -115,8 +123,8 @@ pub struct BuildDeps {
     pub max_concurrent: usize,
     /// Host-wide guest-RAM budget every build VM of every job reserves from before booting.
     pub mem_budget: Arc<crate::build_mem_budget::BuildMemBudget>,
-    /// Isolated build network for dependency fetches; `None` → offline builds.
-    pub net: Option<Arc<BuildNet>>,
+    /// Isolated build network for dependency fetches, offline, or refused (every build VM fails).
+    pub net: BuildNetwork,
     /// Max time the FETCH phase may hold the network before the host force-seals.
     pub fetch_deadline: Duration,
     /// Per-`(project,language)` locks serializing the shared warm-cache image:

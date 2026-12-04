@@ -18,7 +18,7 @@ pub(crate) struct BuildNetPrep {
     pub(crate) fc_release: PathBuf,
     pub(crate) build_kernel: PathBuf,
     pub(crate) build_uid: u32,
-    pub(crate) build_net: Option<Arc<build_orchestrator::BuildNet>>,
+    pub(crate) build_net: build_orchestrator::BuildNetwork,
 }
 
 pub(crate) async fn prepare_build_net(
@@ -82,6 +82,8 @@ pub(crate) async fn prepare_build_net(
             effective_any_port, // armed only if the :3129 listener actually bound
             build_uid,
             64, // concurrent build-network slots
+            // Shared with the egress proxies (main hands `BuildNet::peers` to them).
+            crate::egress_peers::PeerRegistry::new(),
         )))
     } else {
         None
@@ -91,10 +93,20 @@ pub(crate) async fn prepare_build_net(
     // public-any (:3129) proxy is active, also install the L2 source-guard that pins
     // each build VM to its own source IP/MAC — without it the per-lease :3129 grant
     // is spoofable (a hostile non-dockerfile VM could forge a dockerfile VM's IP).
-    if let Some(net) = &build_net {
-        net.verify_firewall().await?;
-        net.ensure_source_guard().await?;
-    }
+    // Fail closed on socket destroy too: without it a released slot can carry its last
+    // holder's queued proxy connection to the next (see `gate_on_socket_destroy`). That is a
+    // missing kernel capability rather than a provisioning step, so it switches build
+    // networking off — no pool, no proxies, every build VM refused — instead of keeping the
+    // whole server (and its hosted projects) down.
+    let (build_net, public_any_proxy) = match build_net {
+        Some(net) => {
+            net.verify_firewall().await?;
+            net.ensure_source_guard().await?;
+            let socket_destroy = net.probe_socket_destroy().await;
+            gate_build_network(net, socket_destroy, public_any_proxy)
+        }
+        None => (build_orchestrator::BuildNetwork::Offline, public_any_proxy),
+    };
     Ok((
         BuildNetPrep {
             fc_release,
@@ -104,6 +116,25 @@ pub(crate) async fn prepare_build_net(
         },
         public_any_proxy,
     ))
+}
+
+/// The build network a verified pool runs as, gated on the boot socket-destroy probe
+/// ([`build_orchestrator::gate_on_socket_destroy`]), and the public-any listener that goes with
+/// it. A refusal logs the operator's full reason and drops the already-bound :3129 listener, so
+/// nothing serves it; generic over the listener so the decision is testable without binding.
+fn gate_build_network<L>(
+    net: Arc<build_orchestrator::BuildNet>,
+    socket_destroy: bool,
+    public_any_proxy: Option<L>,
+) -> (build_orchestrator::BuildNetwork, Option<L>) {
+    let network = build_orchestrator::gate_on_socket_destroy(net, socket_destroy);
+    match &network {
+        build_orchestrator::BuildNetwork::Refused(reason) => {
+            tracing::error!("{reason}");
+            (network, None)
+        }
+        _ => (network, public_any_proxy),
+    }
 }
 
 pub(crate) fn prepare_build_deps(
@@ -133,11 +164,10 @@ pub(crate) fn prepare_build_deps(
             default_build_vm.reserve_mib()
         );
     }
-    // The fairest waiter waits at most for the running VMs to exit (one build-VM timeout), so
-    // a wait of twice that only expires behind a real backlog.
+    // Bounded by the longest build any project may be granted, not the default (see there).
     let build_mem_budget = Arc::new(build_mem_budget::BuildMemBudget::new(
         args.build_mem_budget_mib,
-        2 * BUILD_VM_TIMEOUT,
+        build_sizing::budget_max_wait(),
     ));
     info!(
         budget_mib = build_mem_budget.total_mib(),
@@ -163,6 +193,8 @@ pub(crate) fn prepare_build_deps(
         // install + source + build output needs GiB of scratch, and the app erofs blob
         // needs room in the output drive even after the production prune. The cgroup
         // memory cap (> guest RAM) keeps a hostile build from host-OOM. Tunable per box.
+        // DEFAULT timeout + vCPUs; a project's admin-set `build_timeout_secs` / `build_vcpus`
+        // replace them (`build_sizing`). `fetch_deadline` below is host-wide, never per project.
         timeout: BUILD_VM_TIMEOUT,
         vcpu_count: 4,
         mem_size_mib: BUILD_VM_MEM_MIB,
@@ -195,4 +227,49 @@ pub(crate) fn prepare_build_deps(
         &build_deps.deploy_dir,
     );
     Ok(build_deps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use build_orchestrator::{BuildNet, BuildNetwork};
+
+    fn pool() -> Arc<BuildNet> {
+        Arc::new(BuildNet::new(
+            "jkbuild0".into(),
+            "172.31.0.1".into(),
+            3128,
+            Some(3129),
+            100_000,
+            4,
+            crate::egress_peers::PeerRegistry::new(),
+        ))
+    }
+
+    /// A failed socket-destroy probe must not leave the pool running (`On`) nor keep the bound
+    /// public-any listener; a passing one keeps both.
+    #[test]
+    fn failed_probe_refuses_the_pool_and_drops_the_public_any_listener() {
+        let (network, any) = gate_build_network(pool(), false, Some("listener"));
+        assert!(
+            matches!(network, BuildNetwork::Refused(_)),
+            "a failed probe refuses"
+        );
+        assert!(
+            network.pool().is_none(),
+            "no pool, so no leases and no gated proxies"
+        );
+        assert!(
+            any.is_none(),
+            "the bound :3129 listener is dropped, not served"
+        );
+
+        let net = pool();
+        let (network, any) = gate_build_network(Arc::clone(&net), true, Some("listener"));
+        match network {
+            BuildNetwork::On(on) => assert!(Arc::ptr_eq(&on, &net)),
+            _ => panic!("a passing probe keeps the build network"),
+        }
+        assert_eq!(any, Some("listener"));
+    }
 }

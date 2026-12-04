@@ -1,4 +1,10 @@
-//! Build-VM memory: per-project sizing + the host-wide budget every build VM draws from.
+//! Build-VM sizing: per-project memory, timeout and vCPUs, and the host-wide memory budget
+//! every build VM draws from.
+//!
+//! Timeout and vCPUs follow memory's rule: the host default unless the platform operator set
+//! the project's `QuotaLimits::build_timeout_secs` / `build_vcpus` (admin-only, design §5).
+//! Neither touches the network window (`fetch_deadline` is host-wide, D4), and vCPUs are not
+//! admitted against a budget — oversubscribed CPU slows builds, it can't take the host down.
 //!
 //! A build VM's guest RAM is the host default (`BuildDeps::mem_size_mib`) unless the platform
 //! operator granted the project more (`QuotaLimits::build_mem_mib`, admin-only — a tenant can
@@ -17,6 +23,11 @@
 //! RAM, so the host never sees it): the compiler dies of SIGKILL and the build script exits 1.
 //! jkbuild records the guest's `oom_kill` counter in `/out/oom_kills`; [`oom_failure`] turns that
 //! into an error that names the cause and the size, instead of an opaque "status Some(1)".
+
+use jkbase_control::store::{
+    BUILD_TIMEOUT_SECS_MAX, BUILD_TIMEOUT_SECS_MIN, BUILD_VCPUS_MAX, BUILD_VCPUS_MIN, QuotaLimits,
+};
+use std::time::Duration;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -59,6 +70,78 @@ pub fn size_for(
             }
         }
     }
+}
+
+/// The host's default build VM, which a project's admin-set overrides replace field by field.
+pub struct BuildVmDefaults<'a> {
+    pub mem_size_mib: u32,
+    pub cgroup_mem_max_bytes: u64,
+    pub timeout: Duration,
+    pub vcpu_count: u32,
+    pub cgroup_cpu_max: &'a str,
+}
+
+/// One project's build VM: everything its admin-set quota can change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectBuildVm {
+    pub size: BuildVmSize,
+    pub timeout: Duration,
+    pub vcpu_count: u32,
+    pub cgroup_cpu_max: String,
+}
+
+/// Resolve a project's build VM from the host defaults and its quota. `None` (the quota
+/// couldn't be read) is the host default throughout — never larger or longer than intended.
+pub fn for_project(d: &BuildVmDefaults, quota: Option<&QuotaLimits>) -> ProjectBuildVm {
+    let (vcpu_count, cgroup_cpu_max) =
+        cpu_for(d.vcpu_count, d.cgroup_cpu_max, quota.and_then(|q| q.build_vcpus));
+    ProjectBuildVm {
+        size: size_for(
+            d.mem_size_mib,
+            d.cgroup_mem_max_bytes,
+            quota.and_then(|q| q.build_mem_mib),
+        ),
+        timeout: timeout_for(d.timeout, quota.and_then(|q| q.build_timeout_secs)),
+        vcpu_count,
+        cgroup_cpu_max,
+    }
+}
+
+/// A project's build-VM wall-clock cap. Clamped to the API's bounds as well, so a stored value
+/// that somehow escaped them can't outlive the memory budget's wait bound
+/// (`2 * BUILD_TIMEOUT_SECS_MAX`, sized on the assumption that no VM runs longer).
+pub fn timeout_for(default: Duration, override_secs: Option<u32>) -> Duration {
+    match override_secs {
+        None => default,
+        Some(secs) => Duration::from_secs(u64::from(
+            secs.clamp(BUILD_TIMEOUT_SECS_MIN, BUILD_TIMEOUT_SECS_MAX),
+        )),
+    }
+}
+
+/// A project's build-VM CPU: `(vcpu_count, cgroup cpu.max)`. Always set together — a VM with
+/// more vCPUs than its `cpu.max` quota just throttles, one with fewer can't use its quota.
+/// With no override it is the host default, byte-identical.
+pub fn cpu_for(default_vcpus: u32, default_cpu_max: &str, override_vcpus: Option<u32>) -> (u32, String) {
+    match override_vcpus {
+        None => (default_vcpus, default_cpu_max.to_string()),
+        Some(n) => {
+            let n = n.clamp(BUILD_VCPUS_MIN, BUILD_VCPUS_MAX);
+            (n, format!("{} {CPU_PERIOD_US}", u64::from(n) * CPU_PERIOD_US))
+        }
+    }
+}
+
+/// The cgroup `cpu.max` period: `<n × period> <period>` grants n full CPUs.
+const CPU_PERIOD_US: u64 = 100_000;
+
+/// How long a build VM may wait for memory: twice the LONGEST any VM can hold it. The pinned
+/// head waits at most for the running VMs to exit (one VM lifetime), so a wait past this only
+/// happens behind a real backlog. Sized from the per-project ceiling, not the host default:
+/// with admin-set timeouts a 60-min build may hold memory, and a default-sized bound would
+/// turn that into spurious "budget wait expired" failures for everyone queued behind it.
+pub fn budget_max_wait() -> Duration {
+    2 * Duration::from_secs(u64::from(BUILD_TIMEOUT_SECS_MAX))
 }
 
 /// Parse jkbuild's `/out/oom_kills` (the guest kernel's `oom_kill` count). Guest-written, so
@@ -120,6 +203,79 @@ mod tests {
             cgroup_mem_max_bytes: MIB + 1,
         };
         assert_eq!(odd.reserve_mib(), 2, "rounded up, never under-reserved");
+    }
+
+    #[test]
+    fn timeout_is_the_host_default_or_the_bounded_override() {
+        let d = Duration::from_secs(900);
+        assert_eq!(timeout_for(d, None), d);
+        assert_eq!(timeout_for(d, Some(2700)), Duration::from_secs(2700));
+        assert_eq!(timeout_for(d, Some(3600)), Duration::from_secs(3600));
+        // Out-of-range stored values (the API refuses them) are clamped, never trusted.
+        assert_eq!(timeout_for(d, Some(86_400)), Duration::from_secs(3600));
+        assert_eq!(timeout_for(d, Some(10)), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn vcpus_set_count_and_cpu_max_together() {
+        assert_eq!(cpu_for(4, "400000 100000", None), (4, "400000 100000".into()));
+        // A host default that isn't n×100000 is passed through untouched.
+        assert_eq!(cpu_for(2, "150000 100000", None), (2, "150000 100000".into()));
+        assert_eq!(cpu_for(4, "400000 100000", Some(1)), (1, "100000 100000".into()));
+        assert_eq!(cpu_for(4, "400000 100000", Some(8)), (8, "800000 100000".into()));
+        assert_eq!(cpu_for(4, "400000 100000", Some(16)), (16, "1600000 100000".into()));
+        assert_eq!(cpu_for(4, "400000 100000", Some(64)), (16, "1600000 100000".into()));
+        assert_eq!(cpu_for(4, "400000 100000", Some(0)), (1, "100000 100000".into()));
+    }
+
+    #[test]
+    fn project_vm_takes_each_override_and_defaults_the_rest() {
+        use jkbase_control::store::DEFAULT_QUOTA;
+        let d = BuildVmDefaults {
+            mem_size_mib: 4096,
+            cgroup_mem_max_bytes: 4608 * MIB,
+            timeout: Duration::from_secs(900),
+            vcpu_count: 4,
+            cgroup_cpu_max: "400000 100000",
+        };
+        let host = ProjectBuildVm {
+            size: size_for(4096, 4608 * MIB, None),
+            timeout: Duration::from_secs(900),
+            vcpu_count: 4,
+            cgroup_cpu_max: "400000 100000".into(),
+        };
+        assert_eq!(for_project(&d, None), host, "unreadable quota → host default");
+        assert_eq!(for_project(&d, Some(&DEFAULT_QUOTA)), host, "no overrides → host default");
+
+        let long = QuotaLimits {
+            build_timeout_secs: Some(3600),
+            ..DEFAULT_QUOTA
+        };
+        let vm = for_project(&d, Some(&long));
+        assert_eq!(vm.timeout, Duration::from_secs(3600));
+        assert_eq!((vm.size, vm.vcpu_count), (host.size, 4), "only the timeout moves");
+
+        let all = QuotaLimits {
+            build_mem_mib: Some(8192),
+            build_timeout_secs: Some(2700),
+            build_vcpus: Some(8),
+            ..DEFAULT_QUOTA
+        };
+        assert_eq!(
+            for_project(&d, Some(&all)),
+            ProjectBuildVm {
+                size: size_for(4096, 4608 * MIB, Some(8192)),
+                timeout: Duration::from_secs(2700),
+                vcpu_count: 8,
+                cgroup_cpu_max: "800000 100000".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn budget_wait_covers_two_of_the_longest_build() {
+        assert_eq!(budget_max_wait(), Duration::from_secs(7200));
+        assert!(budget_max_wait() >= 2 * timeout_for(Duration::from_secs(900), Some(u32::MAX)));
     }
 
     #[test]

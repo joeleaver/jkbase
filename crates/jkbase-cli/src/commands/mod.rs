@@ -110,6 +110,14 @@ pub enum Command {
         /// --admin-token). `0` returns it to the server's default build-VM size.
         #[arg(long)]
         set_build_mem_mib: Option<u32>,
+        /// Set this project's build-VM timeout, in seconds (900..=3600; platform operator
+        /// only). `0` returns it to the server's default. The network window stays fixed.
+        #[arg(long)]
+        set_build_timeout: Option<u32>,
+        /// Set this project's build-VM vCPUs (1..=16; platform operator only). `0` returns
+        /// it to the server's default.
+        #[arg(long)]
+        set_build_vcpus: Option<u32>,
         /// Platform-operator admin token. With a valid token the server allows
         /// raising limits above the platform defaults (operator-only; ignored by a
         /// server started without --admin-token). Falls back to $JKBASE_ADMIN_TOKEN.
@@ -224,6 +232,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             set_bandwidth_gib,
             set_build_minutes,
             set_build_mem_mib,
+            set_build_timeout,
+            set_build_vcpus,
             admin_token,
             api,
         } => {
@@ -232,6 +242,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 bandwidth_gib: set_bandwidth_gib,
                 build_minutes: set_build_minutes,
                 build_mem_mib: set_build_mem_mib,
+                build_timeout_secs: set_build_timeout,
+                build_vcpus: set_build_vcpus,
             };
             quota::run_quota(project, set, admin_token, api).await
         }

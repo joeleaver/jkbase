@@ -1,9 +1,10 @@
 //! `jkbase quota`: show or set a project's resource quotas.
 //!
 //! Tenant sets are clamped to the platform defaults server-side; an operator's
-//! `--admin-token` may raise them. Build memory (`--set-build-mem-mib`) is operator-only —
-//! it sizes a shared-host build VM — so a tenant attempt is refused by the server, and the
-//! server's reason is printed rather than a bare status.
+//! `--admin-token` may raise them. The build-VM size and length (`--set-build-mem-mib`,
+//! `--set-build-timeout`, `--set-build-vcpus`) are operator-only — they spend shared-host
+//! build capacity — so a tenant attempt is refused by the server, and the server's reason is
+//! printed rather than a bare status.
 
 use super::resolve_project_id;
 use super::usage::{GIB, fmt_bytes};
@@ -14,6 +15,8 @@ pub(super) struct QuotaSet {
     pub bandwidth_gib: Option<f64>,
     pub build_minutes: Option<f64>,
     pub build_mem_mib: Option<u32>,
+    pub build_timeout_secs: Option<u32>,
+    pub build_vcpus: Option<u32>,
 }
 
 impl QuotaSet {
@@ -39,6 +42,12 @@ impl QuotaSet {
         }
         if let Some(mib) = self.build_mem_mib {
             body.insert("build_mem_mib".into(), mib.into());
+        }
+        if let Some(secs) = self.build_timeout_secs {
+            body.insert("build_timeout_secs".into(), secs.into());
+        }
+        if let Some(n) = self.build_vcpus {
+            body.insert("build_vcpus".into(), n.into());
         }
         body
     }
@@ -112,6 +121,8 @@ pub(super) async fn run_quota(
         v["build_seconds_per_month"].as_u64().unwrap_or(0) as f64 / 60.0
     );
     println!("  Build memory:  {}", build_mem_line(&v["build_mem_mib"]));
+    println!("  Build timeout: {}", build_timeout_line(&v["build_timeout_secs"]));
+    println!("  Build vCPUs:   {}", build_vcpus_line(&v["build_vcpus"]));
     println!(
         "  Source:        {}",
         if v["overridden"].as_bool().unwrap_or(false) {
@@ -136,6 +147,22 @@ fn build_mem_line(v: &serde_json::Value) -> String {
     }
 }
 
+/// As [`build_mem_line`], for the build-VM timeout.
+fn build_timeout_line(v: &serde_json::Value) -> String {
+    match v.as_u64() {
+        Some(secs) => format!("{secs} s ({} min) per build VM", secs / 60),
+        None => "server default per build VM".into(),
+    }
+}
+
+/// As [`build_mem_line`], for the build-VM vCPUs.
+fn build_vcpus_line(v: &serde_json::Value) -> String {
+    match v.as_u64() {
+        Some(n) => format!("{n} per build VM"),
+        None => "server default per build VM".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,16 +174,22 @@ mod tests {
             bandwidth_gib: None,
             build_minutes: Some(3000.0),
             build_mem_mib: Some(8192),
+            build_timeout_secs: Some(3600),
+            build_vcpus: Some(0),
         };
         let body = set.body();
-        assert_eq!(body.len(), 2);
+        assert_eq!(body.len(), 4);
         assert_eq!(body["build_seconds_per_month"], 180000);
         assert_eq!(body["build_mem_mib"], 8192);
+        assert_eq!(body["build_timeout_secs"], 3600);
+        assert_eq!(body["build_vcpus"], 0, "0 is sent: it clears the override");
         let none = QuotaSet {
             storage_gib: None,
             bandwidth_gib: None,
             build_minutes: None,
             build_mem_mib: None,
+            build_timeout_secs: None,
+            build_vcpus: None,
         };
         assert!(none.body().is_empty());
     }
@@ -168,5 +201,17 @@ mod tests {
             build_mem_line(&serde_json::Value::Null),
             "server default per build VM"
         );
+    }
+
+    #[test]
+    fn build_timeout_and_vcpus_lines_distinguish_override_from_default() {
+        assert_eq!(build_timeout_line(&3600.into()), "3600 s (60 min) per build VM");
+        assert_eq!(build_vcpus_line(&8.into()), "8 per build VM");
+        // Null from a default project; absent (Null on index) from a server predating them.
+        let old = serde_json::json!({ "build_mem_mib": null });
+        for v in [&serde_json::Value::Null, &old["build_timeout_secs"]] {
+            assert_eq!(build_timeout_line(v), "server default per build VM");
+            assert_eq!(build_vcpus_line(v), "server default per build VM");
+        }
     }
 }

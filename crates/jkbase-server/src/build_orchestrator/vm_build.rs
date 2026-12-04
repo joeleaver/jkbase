@@ -4,6 +4,7 @@
 
 use super::collect::{collect_layered_server, collect_static_site, precompile_function};
 use super::manifest::resolve_in_source;
+use super::net::refused_build_vm;
 use super::quota::{
     BUILD_QUOTA_OVERDRAFT_SECS, build_quota_state, build_quota_tripped, warn_if_build_quota_low,
 };
@@ -11,7 +12,7 @@ use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_ar
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
 use super::toolchain::{detect_language, toolchain_builder_digest};
 use super::warm_cache::is_seal_captured_toolchain;
-use super::{BuildDeps, dockerfile, net::make_seal, now, warm_cache};
+use super::{BuildDeps, BuildNetwork, dockerfile, lease::SharedLease, now, warm_cache};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::store::TargetKind;
@@ -180,6 +181,14 @@ pub(super) async fn build_one_target_inner(
         }
     }
 
+    // This target needs a build VM. Every build VM on a `--build-net` host runs networked, so
+    // one whose build network was refused at boot (see `BuildNetwork::Refused`) fails here,
+    // before it takes a cache lock or memory: the operator's reason to the log, a neutral
+    // message to the tenant.
+    if let BuildNetwork::Refused(reason) = &deps.net {
+        return Err(refused_build_vm(project_id, &spec.name, reason));
+    }
+
     // This target is going to build. If the ONLY difference from an earlier build is in the
     // hinted paths, say so — with the exact `exclude` line that would have made it a reuse.
     // (Computed only when there is something to hint; the digest memo means no file is re-read.)
@@ -277,20 +286,30 @@ pub(super) async fn build_one_target_inner(
     let (_cache_guard, cache_drive) =
         warm_cache::provision(deps, project_id, cache_target.as_deref(), seal_captured).await;
 
-    // Size the VM (host default, or the project's admin-granted build memory) and reserve its
-    // memory from the host-wide budget, admitted fairly per TENANT (so one tenant's backlog
-    // can't stall everyone's builds). Taken AFTER the per-language cache lock (a
-    // target queued on that lock holds nothing) and BEFORE the network lease (a target queued
-    // for memory holds no TAP); dropped as soon as the VM exits. A store read error falls back
-    // to the default size — never larger than intended.
-    let mem_override = match deps.store.get_quota(project_id) {
-        Ok(q) => q.build_mem_mib,
+    // Size the VM (host default, or the project's admin-granted build memory, timeout and
+    // vCPUs) and reserve its memory from the host-wide budget, admitted fairly per TENANT (so
+    // one tenant's backlog can't stall everyone's builds). Taken AFTER the per-language cache
+    // lock (a target queued on that lock holds nothing) and BEFORE the network lease (a target
+    // queued for memory holds no TAP); dropped as soon as the VM exits. A store read error
+    // falls back to the defaults — never larger or longer than intended.
+    let quota = match deps.store.get_quota(project_id) {
+        Ok(q) => Some(q),
         Err(e) => {
             warn!(project = %project_id, target = %spec.name, error = %e,
-                  "could not read build-memory quota; using the default build VM size");
+                  "could not read build quota; using the default build VM size");
             None
         }
     };
+    let vm = crate::build_sizing::for_project(
+        &crate::build_sizing::BuildVmDefaults {
+            mem_size_mib: deps.mem_size_mib,
+            cgroup_mem_max_bytes: deps.cgroup_mem_max_bytes,
+            timeout: deps.timeout,
+            vcpu_count: deps.vcpu_count,
+            cgroup_cpu_max: &deps.cgroup_cpu_max,
+        },
+        quota.as_ref(),
+    );
     // The fairness key: the owning tenant, so many projects of one tenant count as one. A
     // project with no owner is its own key (namespaced, so it can never alias a tenant id). An
     // unreadable project FAILS the target rather than falling back to a per-project key, which
@@ -303,8 +322,7 @@ pub(super) async fn build_one_target_inner(
         Some(tenant) => format!("tenant:{tenant}"),
         None => format!("project:{project_id}"),
     };
-    let size =
-        crate::build_sizing::size_for(deps.mem_size_mib, deps.cgroup_mem_max_bytes, mem_override);
+    let size = vm.size;
     let mem_reservation = deps
         .mem_budget
         .reserve(&tenant_key, size.reserve_mib())
@@ -312,26 +330,36 @@ pub(super) async fn build_one_target_inner(
         .with_context(|| format!("reserve build memory for '{}'", spec.name))?;
 
     // Lease an isolated TAP when a build network is configured, so this VM can
-    // fetch deps through the egress proxy during FETCH and is sealed for COMPILE.
+    // fetch deps through the egress proxy during FETCH and is sealed for COMPILE. The seal
+    // returns the lease once the TAP is gone; the exit path below returns it otherwise.
     let lease = match &deps.net {
-        Some(net) => Some(
+        BuildNetwork::On(net) => Some(
             net.acquire(is_dockerfile)
                 .await
                 .context("acquire build network")?,
         ),
-        None => None,
+        BuildNetwork::Offline => None,
+        // Already refused above, before the cache lock and memory; kept fail-closed.
+        BuildNetwork::Refused(reason) => {
+            return Err(refused_build_vm(project_id, &spec.name, reason));
+        }
     };
-    let (tap_device, guest_mac, guest_ip, gateway_ip, egress_proxy, seal) =
-        match (&deps.net, &lease) {
-            (Some(net), Some(l)) => (
-                Some(l.tap.clone()),
-                Some(l.mac.clone()),
-                Some(l.guest_ip.clone()),
-                Some(net.gateway.clone()),
-                Some(net.proxy_url_for(is_dockerfile)),
-                Some(make_seal(l.tap.clone())),
-            ),
-            _ => (None, None, None, None, None, None),
+    let (tap_device, guest_mac, guest_ip, gateway_ip, egress_proxy, seal, lease) =
+        match (deps.net.pool(), lease) {
+            (Some(net), Some(l)) => {
+                let (tap, mac, ip) = (l.tap.clone(), l.mac.clone(), l.guest_ip.clone());
+                let shared = SharedLease::new(l);
+                (
+                    Some(tap),
+                    Some(mac),
+                    Some(ip),
+                    Some(net.gateway.clone()),
+                    Some(net.proxy_url_for(is_dockerfile)),
+                    Some(shared.seal()),
+                    Some(shared),
+                )
+            }
+            _ => (None, None, None, None, None, None, None),
         };
 
     let cfg = BuildVmConfig {
@@ -347,10 +375,10 @@ pub(super) async fn build_one_target_inner(
         output_size_bytes,
         cache_drive: cache_drive.clone(),
         persist_cache_from_seal: seal_captured,
-        vcpu_count: deps.vcpu_count,
+        vcpu_count: vm.vcpu_count,
         mem_size_mib: size.mem_size_mib,
         vsock_cid: None,
-        timeout: deps.timeout,
+        timeout: vm.timeout,
         chroot_base: deps.chroot_base.clone(),
         cgroup_mount: deps.cgroup_mount.clone(),
         uid: deps.uid,
@@ -358,7 +386,7 @@ pub(super) async fn build_one_target_inner(
         parent_cgroup: deps.parent_cgroup.clone(),
         cgroup_pids_max: deps.cgroup_pids_max,
         cgroup_mem_max_bytes: size.cgroup_mem_max_bytes,
-        cgroup_cpu_max: deps.cgroup_cpu_max.clone(),
+        cgroup_cpu_max: vm.cgroup_cpu_max,
         // RLIMIT_FSIZE is process-wide on Firecracker, so it must cover the
         // LARGEST RW backing file it writes — the scratch drive, not just output
         // (a 64 MiB cap with a 256 MiB scratch SIGXFSZ-kills any real build that
@@ -408,9 +436,10 @@ pub(super) async fn build_one_target_inner(
     // The VM has exited (or never booted): its memory is free for the next build now, not
     // after this target's post-run collection.
     drop(mem_reservation);
-    // Always return the network lease (delete TAP + free slot), even on error.
-    if let (Some(net), Some(l)) = (&deps.net, lease) {
-        net.release(l).await;
+    // Always return the network lease (revoke its grant, delete TAP, free slot), even on
+    // error — unless the seal already did.
+    if let Some(l) = lease {
+        l.release().await;
     }
     let run = run_res.with_context(|| format!("run build VM for '{}'", spec.name))?;
 
@@ -424,9 +453,9 @@ pub(super) async fn build_one_target_inner(
     // quota API both call "build-MINUTES". The unit now means what it says.
     //
     // Anti-mining is unweakened: a miner has to HOLD the VM for the compute it
-    // steals, and wall-clock bills exactly that. The real containment is the 900 s
-    // per-build wall ceiling, `cpu.max` throttling, and `max_concurrent`. CPU-time
-    // billing never distinguished a miner from a legitimate `cargo build --release`
+    // steals, and wall-clock bills exactly that. The real containment is the per-build
+    // wall ceiling (900 s default, admin-set up to 3600 s), `cpu.max` throttling, and
+    // `max_concurrent`. CPU-time billing never distinguished a miner from a legitimate `cargo build --release`
     // (both saturate 4 vCPUs) — it only taxed tenants for using the cores we gave
     // them. `wall` starts before drive staging + boot, so idle/sub-tick builds still
     // bill ≥1 s and cannot escape the meter.

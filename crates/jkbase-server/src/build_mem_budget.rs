@@ -14,8 +14,8 @@
 //!   else is admitted until it fits or gives up, even a smaller request that would fit, or a
 //!   tenant that turns fairer meanwhile (re-choosing the head on every release would let tenants cycling small
 //!   builds starve a big — admin-granted — VM forever). So the head waits at most until the VMs
-//!   already running exit: one build-VM lifetime. `max_wait` (twice that) therefore only
-//!   expires for a waiter queued behind OTHER waiters, e.g. its own tenant's backlog, and the
+//!   already running exit: one build-VM lifetime. `max_wait` (twice the longest one, see
+//!   `build_sizing::budget_max_wait`) therefore only expires for a waiter queued behind OTHER waiters, e.g. its own tenant's backlog, and the
 //!   error says which.
 //! - Work-conserving: with no contention, one tenant may use the whole budget.
 //!

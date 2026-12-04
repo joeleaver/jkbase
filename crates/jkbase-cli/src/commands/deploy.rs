@@ -13,7 +13,7 @@ use jkbase_common::config::ProjectConfig;
 use jkbase_common::source_globs::DeployIgnore;
 use serde::Deserialize;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Args)]
 pub struct DeployArgs {
@@ -51,6 +51,10 @@ struct BuildStatus {
     deployed_version: Option<u64>,
     #[serde(default)]
     error: Option<String>,
+    /// The wall-clock cap each of this build's VMs runs under (the server default, or the
+    /// project's admin-set timeout). Absent from servers that predate it.
+    #[serde(default)]
+    build_timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -126,15 +130,18 @@ pub async fn run(args: DeployArgs) -> Result<()> {
         "{}/projects/{}/builds/{}",
         args.api, project_id, started.build_id
     );
-    // Overall budget: the server caps a build at 600s; allow margin, then bail
-    // rather than poll forever (e.g. if the server restarted mid-build).
-    let deadline = std::time::Instant::now() + Duration::from_secs(720);
+    // Poll for as long as the build may really run (see `poll_deadline`), then bail rather
+    // than poll forever (e.g. if the server restarted mid-build).
+    let started = Instant::now();
+    let mut deadline = started + LEGACY_POLL_WINDOW;
+    let mut progressed_at = started;
     let mut last_fingerprint = String::new();
     loop {
-        if std::time::Instant::now() > deadline {
+        if Instant::now() > deadline {
             anyhow::bail!(
-                "build did not finish within 12 minutes; the server may have restarted — \
-                 re-run `jkbase deploy` or check the build status later"
+                "build did not finish within {} minutes; the server may have restarted — \
+                 re-run `jkbase deploy` or check the build status later",
+                started.elapsed().as_secs() / 60
             );
         }
         let resp = client
@@ -171,7 +178,9 @@ pub async fn run(args: DeployArgs) -> Result<()> {
                 }
             }
             last_fingerprint = fingerprint;
+            progressed_at = Instant::now();
         }
+        deadline = poll_deadline(deadline, progressed_at, status.build_timeout_secs);
 
         match status.phase.as_str() {
             "succeeded" => {
@@ -214,6 +223,32 @@ pub async fn run(args: DeployArgs) -> Result<()> {
 /// build/VCS dirs and `[project] ignore` paths (so those never leave this machine; the
 /// host re-applies the list on intake). Keeps `jkbase.toml` + `Dockerfile` + all other
 /// source — the platform reads the manifest and builds each target from its declared subdir.
+/// How long a server that doesn't report its build timeout is polled: today's fixed window.
+const LEGACY_POLL_WINDOW: Duration = Duration::from_secs(720);
+/// Slack past a build VM's timeout: boot, artifact collection and activation run outside it.
+const POLL_MARGIN: Duration = Duration::from_secs(300);
+
+/// The longest build-VM timeout a server can set (its `BUILD_TIMEOUT_SECS_MAX`). A reported
+/// value above it is clamped: the server's response is not trusted to keep the CLI polling
+/// (or overflow an `Instant`) for longer than any build can run.
+const MAX_BUILD_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// When to stop polling. A server that reports the build-VM timeout is polled until that
+/// timeout (clamped to [`MAX_BUILD_TIMEOUT`], plus [`POLL_MARGIN`]) after the build last
+/// progressed — a target that starts late, queued for memory or behind another wave, pushes it
+/// out. The deadline never moves earlier, and an old server (no timeout reported) keeps the
+/// fixed [`LEGACY_POLL_WINDOW`], as does an `Instant` that can't be advanced that far.
+fn poll_deadline(current: Instant, progressed_at: Instant, vm_timeout_secs: Option<u64>) -> Instant {
+    let Some(secs) = vm_timeout_secs else {
+        return current;
+    };
+    let vm_timeout = Duration::from_secs(secs).min(MAX_BUILD_TIMEOUT);
+    match progressed_at.checked_add(vm_timeout + POLL_MARGIN) {
+        Some(deadline) => current.max(deadline),
+        None => current,
+    }
+}
+
 fn tar_source(project_dir: &Path, ignore: &DeployIgnore) -> Result<Vec<u8>> {
     let enc = GzEncoder::new(Vec::new(), Compression::fast());
     let mut tar = tar::Builder::new(enc);
@@ -282,6 +317,46 @@ fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_deadline_follows_the_reported_build_timeout() {
+        let t0 = Instant::now();
+        let legacy = t0 + LEGACY_POLL_WINDOW;
+        // An old server: the fixed window, however the build progresses.
+        assert_eq!(poll_deadline(legacy, t0 + Duration::from_secs(600), None), legacy);
+        // The default 900 s VM outlasts the old 720 s window; an admin-set hour more so.
+        assert_eq!(poll_deadline(legacy, t0, Some(900)), t0 + Duration::from_secs(1200));
+        let long = poll_deadline(legacy, t0, Some(3600));
+        assert_eq!(long, t0 + Duration::from_secs(3900));
+        // A later target start extends it; an earlier one never shortens it.
+        let later = t0 + Duration::from_secs(1000);
+        assert_eq!(poll_deadline(long, later, Some(3600)), later + Duration::from_secs(3900));
+        assert_eq!(poll_deadline(long, t0, Some(900)), long);
+        // A hostile or broken server can't keep the CLI polling past the longest build: a
+        // reported timeout above the cap is the cap, and u64::MAX neither panics nor wraps.
+        let capped = t0 + Duration::from_secs(3900);
+        assert_eq!(poll_deadline(legacy, t0, Some(86_400)), capped);
+        assert_eq!(poll_deadline(legacy, t0, Some(u64::MAX)), capped);
+        // An `Instant` that can't be advanced that far keeps the deadline it had.
+        let mut edge = t0;
+        let mut step = Duration::from_secs(u64::MAX / 2);
+        while step >= Duration::from_secs(1) {
+            match edge.checked_add(step) {
+                Some(next) => edge = next,
+                None => step /= 2,
+            }
+        }
+        assert_eq!(poll_deadline(legacy, edge, Some(900)), legacy);
+    }
+
+    #[test]
+    fn build_status_reads_the_timeout_and_tolerates_old_servers() {
+        let new: BuildStatus =
+            serde_json::from_str(r#"{"phase":"building","build_timeout_secs":3600}"#).unwrap();
+        assert_eq!(new.build_timeout_secs, Some(3600));
+        let old: BuildStatus = serde_json::from_str(r#"{"phase":"building"}"#).unwrap();
+        assert_eq!(old.build_timeout_secs, None);
+    }
 
     #[test]
     fn tar_source_preserves_symlinks() {
