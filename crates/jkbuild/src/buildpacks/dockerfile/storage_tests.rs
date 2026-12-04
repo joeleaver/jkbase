@@ -156,6 +156,9 @@ fn storage_errors_are_told_from_build_errors() {
         "Error: locating item named \"manifest\" for image with ID \"3f2a\": file does not exist",
         "Error: identifier is not a container",
         "Error: readlink /cache/containers/storage/overlay/l/ABCD: no such file or directory",
+        "Error: creating build container: reading \"/cache/containers/storage/overlay-layers/layers.json\": unexpected end of JSON input",
+        "Error: open /cache/containers/storage/overlay-images/images.lock: input/output error",
+        "Error: building at STEP \"RUN make\": mounting new container: creating overlay mount to /cache/containers/storage/overlay/3f2a/merged, mount_data=\"lowerdir=/cache/containers/storage/overlay/l/AB\": no such file or directory",
     ] {
         assert!(
             is_storage_error(&format!("STEP 1/2: FROM alpine\n{line}\n"), root),
@@ -173,4 +176,38 @@ fn storage_errors_are_told_from_build_errors() {
         assert!(!is_storage_error(&format!("{line}\n"), root), "{line}");
     }
     assert!(!is_storage_error("", root));
+}
+
+#[test]
+fn a_missing_source_in_a_dockerfile_is_not_a_storage_error() {
+    let root = Path::new("/cache/containers/storage");
+    let merged = "/cache/containers/storage/overlay/3f2a1b4c5d6e/merged";
+    for line in [
+        // `COPY --from=deps /app/missing .`
+        format!(
+            "Error: building at STEP \"COPY --from=deps /app/missing .\": checking on sources \
+             under \"{merged}\": copier: stat: \"/app/missing\": no such file or directory"
+        ),
+        // `RUN --mount=type=bind,from=deps,source=/missing,target=/m true`
+        format!(
+            "Error: building at STEP \"RUN --mount=type=bind,from=deps,source=/missing,target=/m \
+             true\": resolving mountpoints for container \"x\": lstat {merged}/missing: no such \
+             file or directory"
+        ),
+        // A missing source whose name reads like a storage error, in the quoted instruction.
+        "Error: building at STEP \"COPY layer-not-known image not known .\": checking on \
+         sources under \"/x\": no such file or directory"
+            .to_string(),
+        // A tenant path that spells the store's own records out, quoted and under a merged rootfs.
+        format!(
+            "Error: building at STEP \"COPY --from=deps /cache/containers/storage/overlay/l/x .\": \
+             lstat {merged}/cache/containers/storage/overlay/l/x: no such file or directory"
+        ),
+        // The overlay mount, failing for something other than a missing lower layer.
+        format!(
+            "Error: mounting new container: creating overlay mount to {merged}: invalid argument"
+        ),
+    ] {
+        assert!(!is_storage_error(&format!("{line}\n"), root), "{line}");
+    }
 }

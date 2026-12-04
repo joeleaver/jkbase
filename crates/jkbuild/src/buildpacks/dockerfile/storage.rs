@@ -313,9 +313,14 @@ pub(super) fn step_image_ids(build_output: &str) -> Vec<String> {
 }
 
 /// Whether a failed build's output says the container store is broken, rather than the
-/// Dockerfile or a `RUN` step failed. Only buildah's own `Error:` lines count, and only when
-/// they name a lookup the store should have answered or a path inside the store. A tenant's
-/// `RUN` can forge such a line; that only wipes and rebuilds its own cache. Pure.
+/// Dockerfile or a `RUN` step failed. Only buildah's own `Error:` lines count, and only when they
+/// name a lookup the store should have answered, or a path in the store that no Dockerfile can
+/// name: its link dir or its layer/image/container records, or the overlay mount of a container
+/// whose lower layers are gone. Not merely a path under the root — a container's merged rootfs
+/// is there too, so `COPY --from=deps /missing` or a `--mount=type=bind,from=…` with a missing
+/// source would read as a broken store and throw the whole cache away. A tenant's `RUN` can
+/// still forge such a line; that only wipes and rebuilds its own cache. The Dockerfile
+/// instruction an error quotes is ignored ([`without_step_text`]). Pure.
 pub(super) fn is_storage_error(build_output: &str, root: &Path) -> bool {
     const MARKERS: [&str; 5] = [
         "layer not known",
@@ -328,9 +333,52 @@ pub(super) fn is_storage_error(build_output: &str, root: &Path) -> bool {
     build_output
         .lines()
         .filter(|l| l.starts_with("Error: ") && !l.contains("while running runtime"))
-        .any(|l| {
-            MARKERS.iter().any(|m| l.contains(m)) || (!root.is_empty() && l.contains(root.as_ref()))
-        })
+        .map(without_step_text)
+        .any(|l| MARKERS.iter().any(|m| l.contains(m)) || names_store_internals(l, &root))
+}
+
+/// An `Error:` line without the Dockerfile instruction it quotes (`building at STEP "<the
+/// tenant's text>": <cause>`), so nothing the tenant wrote in the Dockerfile is read as buildah's
+/// own words.
+fn without_step_text(line: &str) -> &str {
+    const STEP: &str = "building at STEP \"";
+    match line.find(STEP) {
+        Some(at) => {
+            let step = &line[at + STEP.len()..];
+            step.find("\": ").map_or("", |end| &step[end + 3..])
+        }
+        None => line,
+    }
+}
+
+/// Whether `line` names one of the store's own records under `root` (see [`is_storage_error`]).
+/// `root` counts only where a path starts (not inside a longer path, such as a tenant path that
+/// spells the root out under a container's merged rootfs).
+fn names_store_internals(line: &str, root: &str) -> bool {
+    /// Under the root: the overlay driver's short-link dir and its layer, image and container
+    /// records. buildah reads them; a Dockerfile can't name them.
+    const INTERNALS: [&str; 4] = [
+        "/overlay/l/",
+        "/overlay-layers/",
+        "/overlay-images/",
+        "/overlay-containers/",
+    ];
+    /// The overlay mount of a container, failing because a lower layer it lists is gone.
+    const MOUNT: &str = "creating overlay mount to ";
+    const MISSING: &str = "no such file or directory";
+    if root.is_empty() {
+        return false;
+    }
+    line.match_indices(root).any(|(at, _)| {
+        let starts_path = line[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || "/._-".contains(c)));
+        let rest = &line[at + root.len()..];
+        starts_path
+            && (INTERNALS.iter().any(|i| rest.starts_with(i))
+                || (line[..at].ends_with(MOUNT) && rest.starts_with('/') && line.contains(MISSING)))
+    })
 }
 
 #[cfg(test)]
