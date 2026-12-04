@@ -29,11 +29,17 @@ pub fn ro_ext4_size_bytes(src_dir: &Path, headroom_mib: u64) -> Result<u64> {
         bail!("source directory {} does not exist", src_dir.display());
     }
     let content_kib = dir_size_kib(src_dir)?;
+    ro_ext4_size_for_kib(content_kib, headroom_mib)
+        .with_context(|| format!("the image of {} is too large to size", src_dir.display()))
+}
+
+/// [`ro_ext4_size_bytes`] of a directory whose content takes `content_kib` (as `du -sk` counts
+/// it), so a caller can bound the image before the directory exists. `None` on overflow.
+pub fn ro_ext4_size_for_kib(content_kib: u64, headroom_mib: u64) -> Option<u64> {
     content_kib
         .checked_add(content_kib / 2)
         .and_then(|k| k.checked_add(headroom_mib.checked_mul(1024)?))
         .and_then(|k| k.max(1024).checked_mul(1024))
-        .with_context(|| format!("the image of {} is too large to size", src_dir.display()))
 }
 
 /// [`build_ro_ext4_from_dir`] at a size the caller already computed with

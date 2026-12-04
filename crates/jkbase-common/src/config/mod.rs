@@ -100,7 +100,12 @@ impl ProjectConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        toml::from_str(&content).with_context(|| format!("failed to parse {}", path.display()))
+        Self::parse(&content).with_context(|| format!("failed to parse {}", path.display()))
+    }
+
+    /// Parse a `jkbase.toml`'s text.
+    pub fn parse(content: &str) -> Result<Self> {
+        Ok(toml::from_str(content)?)
     }
 
     pub fn find_and_load() -> Result<(Self, std::path::PathBuf)> {
