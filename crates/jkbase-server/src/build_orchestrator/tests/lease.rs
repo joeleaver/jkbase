@@ -9,10 +9,10 @@ use crate::build_orchestrator::net_host::{CmdFuture, NetHost};
 use std::collections::HashSet;
 use crate::egress_peers::PeerRegistry;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 
 /// Emulates `ip` (links come and go), `iptables -I/-D/-C` on one chain's rule specs, and the
-/// sysfs link check. Every command is logged.
+/// sysfs link check. Every command is logged; each `ss` also records the pool's state.
 #[derive(Default)]
 struct FakeHost {
     rules: Mutex<Vec<Vec<String>>>,
@@ -20,6 +20,10 @@ struct FakeHost {
     log: Mutex<Vec<String>>,
     /// The TAP survives `ip link delete` (the seal's fail-closed case).
     sticky_links: Mutex<bool>,
+    /// The pool this host serves, so an `ss` run can see how far the release has got.
+    pool: Mutex<Weak<BuildNet>>,
+    /// Per `ss` run: (the leased TAP was already gone, free slots at that moment).
+    ss_seen: Mutex<Vec<(bool, usize)>>,
 }
 
 impl FakeHost {
@@ -68,6 +72,13 @@ impl FakeHost {
                 }
             }
             "sysctl" | "conntrack" => true,
+            "ss" => {
+                let tap_gone = !self.has_link(TAP);
+                let pool = self.pool.lock().unwrap().upgrade();
+                let free = pool.map_or(usize::MAX, |n| free_slots(&n));
+                self.ss_seen.lock().unwrap().push((tap_gone, free));
+                true
+            }
             other => panic!("unexpected host command {other}"),
         }
     }
@@ -102,7 +113,7 @@ impl NetHost for FakeHost {
 
 /// A one-slot pool with the public-any proxy armed, so slot reuse is forced.
 fn net(host: &Arc<FakeHost>) -> Arc<BuildNet> {
-    Arc::new(
+    let net = Arc::new(
         BuildNet::new(
             "jkbuild0".into(),
             "172.31.0.1".into(),
@@ -113,7 +124,9 @@ fn net(host: &Arc<FakeHost>) -> Arc<BuildNet> {
             PeerRegistry::new(),
         )
         .with_host(host.clone()),
-    )
+    );
+    *host.pool.lock().unwrap() = Arc::downgrade(&net);
+    net
 }
 
 fn free_slots(net: &BuildNet) -> usize {
@@ -230,9 +243,11 @@ fn ip() -> IpAddr {
 
 /// The proxy side of a lease: the egress proxies serve the guest IP only while it is leased,
 /// and every release path — seal, exit, `Drop` — ends that grant (aborting the IP's open
-/// proxy connections) and flushes its conntrack entries.
+/// proxy connections), then destroys every host socket whose peer is the IP (the accept
+/// backlog and orphaned closes the grant can't reach) and flushes its conntrack entries —
+/// the socket kill after the TAP is gone and before the slot is back in the pool.
 #[tokio::test]
-async fn every_release_path_ends_the_proxy_grant_and_flushes_conntrack() {
+async fn every_release_path_ends_the_proxy_grant_and_purges_the_ip() {
     for path in ["seal", "exit", "drop"] {
         let host = Arc::new(FakeHost::default());
         let net = net(&host);
@@ -249,6 +264,14 @@ async fn every_release_path_ends_the_proxy_grant_and_flushes_conntrack() {
         let log = host.log.lock().unwrap().join("\n");
         assert!(log.contains("conntrack -D -s 172.31.0.2"), "{path}: {log}");
         assert!(log.contains("conntrack -D -d 172.31.0.2"), "{path}: {log}");
+        let kills: Vec<_> = log.lines().filter(|l| l.starts_with("ss ")).collect();
+        assert_eq!(kills, ["ss -K dst 172.31.0.2"], "{path}: {log}");
+        assert_eq!(
+            *host.ss_seen.lock().unwrap(),
+            [(true, 0)],
+            "{path}: sockets are killed once the TAP is gone, before the slot is free"
+        );
+        assert_eq!(free_slots(&net), 1, "{path}: and then the slot is returned");
     }
 }
 

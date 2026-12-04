@@ -96,6 +96,9 @@ pub(crate) async fn prepare_build_net(
     if let Some(net) = &build_net {
         net.verify_firewall().await?;
         net.ensure_source_guard().await?;
+        // Not fail-closed: the release-time socket purge is a backstop behind the proxies'
+        // own revoke, so a kernel without it only gets a warning.
+        net.probe_socket_destroy().await;
     }
     Ok((
         BuildNetPrep {

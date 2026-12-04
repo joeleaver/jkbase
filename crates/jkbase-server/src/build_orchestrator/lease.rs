@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use jkbase_orch::build_vm::SealFn;
 use std::net::IpAddr;
 use std::sync::Arc;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 /// A leased build-network slot (its TAP + guest IP/MAC); returned via [`BuildNet::release`].
 pub struct NetLease {
@@ -46,9 +46,6 @@ impl Drop for NetLease {
         // an IP with a connection still live.
         self.net.peers.revoke(self.peer_ip);
         let host = &self.net.host;
-        for args in conntrack_flush(&self.guest_ip) {
-            host.run_blocking("conntrack", args);
-        }
         if self.any_egress
             && let Some(any_port) = self.net.proxy_any_port
         {
@@ -64,6 +61,9 @@ impl Drop for NetLease {
             }
         }
         host.run_blocking("ip", argv(&["link", "delete", &self.tap]));
+        for (program, args) in purge_ip(&self.guest_ip) {
+            host.run_blocking(program, args);
+        }
         if let Ok(mut slots) = self.net.free_slots.lock() {
             slots.push(self.slot);
         }
@@ -147,17 +147,11 @@ impl BuildNet {
     /// the lease released so its `Drop` safety-net is a no-op.
     ///
     /// Before the slot goes back: the egress proxies stop serving the IP and reset its open
-    /// connections, and the host's conntrack entries for it are flushed, so the next holder
-    /// of this IP — possibly another tenant's build — inherits no flow of this one's.
+    /// connections, then — once the TAP is gone, so nothing more can arrive from the IP — every
+    /// host socket and conntrack flow still tied to it is destroyed ([`purge_ip`]), so the next
+    /// holder of this IP — possibly another tenant's build — inherits no flow of this one's.
     pub async fn release(&self, mut lease: NetLease) {
         self.peers.revoke(lease.peer_ip);
-        for args in conntrack_flush(&lease.guest_ip) {
-            if !self.host.run("conntrack", args).await {
-                // Also exit 1 when there was simply nothing to delete, or no conntrack tool on
-                // a host that doesn't track the bridge; JKBUILD matches no conntrack state.
-                debug!(ip = %lease.guest_ip, "conntrack flush deleted nothing or failed");
-            }
-        }
         if lease.any_egress
             && let Some(any_port) = self.proxy_any_port
         {
@@ -165,8 +159,45 @@ impl BuildNet {
             self.clear_any_egress(&lease.guest_ip, any_port).await;
         }
         self.host.run("ip", argv(&["link", "delete", &lease.tap])).await;
+        for (program, args) in purge_ip(&lease.guest_ip) {
+            if !self.host.run(program, args).await {
+                // conntrack also exits 1 when there was simply nothing to delete, or on a host
+                // that doesn't track the bridge (JKBUILD matches no conntrack state). `ss -K`
+                // exits 0 even where the kernel can't destroy sockets — the boot probe
+                // ([`BuildNet::probe_socket_destroy`]) is what reports that.
+                debug!(ip = %lease.guest_ip, %program, "IP purge deleted nothing or failed");
+            }
+        }
         self.free_slots.lock().unwrap().push(lease.slot);
         lease.released = true;
+    }
+
+    /// Check, once at boot, that this host can destroy sockets by peer (`ss -K`, which needs
+    /// a kernel with CONFIG_INET_DIAG_DESTROY and CAP_NET_ADMIN), and warn if it can't: the
+    /// release-time purge then can't close the windows only it covers (see [`purge_ip`]).
+    /// `ss -K` exits 0 either way, so the probe proves it on a real loopback connection: it
+    /// kills the accepted end, matched on both ports so no other socket is touched, and looks
+    /// for the abort (ECONNABORTED) on it.
+    pub async fn probe_socket_destroy(&self) {
+        let destroyed = async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.ok()?;
+            let lport = listener.local_addr().ok()?.port();
+            let client = tokio::net::TcpStream::connect(("127.0.0.1", lport)).await.ok()?;
+            let (server, _) = listener.accept().await.ok()?;
+            let cport = client.local_addr().ok()?.port();
+            let (sport, dport) = (format!(":{lport}"), format!(":{cport}"));
+            let mut args = argv(&["-K", "-t", "src", "127.0.0.1", "and", "sport", "="]);
+            args.extend(argv(&[&sport, "and", "dport", "=", &dport]));
+            self.host.run("ss", args).await;
+            Some(server.take_error().ok().flatten().is_some())
+        };
+        if destroyed.await != Some(true) {
+            warn!(
+                "build network: this host can't destroy sockets by peer (`ss -K` needs \
+                 CONFIG_INET_DIAG_DESTROY + CAP_NET_ADMIN); a released build IP's not-yet-\
+                 accepted or orphaned proxy sockets can outlive its lease"
+            );
+        }
     }
 
     async fn setup_tap(&self, tap: &str) -> Result<()> {
@@ -197,9 +228,24 @@ impl BuildNet {
     }
 }
 
-/// The `conntrack -D` invocations that drop every tracked flow from or to `ip`.
-fn conntrack_flush(ip: &str) -> [Vec<String>; 2] {
-    [argv(&["-D", "-s", ip]), argv(&["-D", "-d", ip])]
+/// The host commands that end everything still tied to a released guest IP, run after its TAP
+/// is gone (so nothing new can arrive from it) and before its slot is reused:
+///
+/// - `ss -K dst <ip>` destroys (sock_diag SOCK_DESTROY) every host socket whose peer is `ip`.
+///   The registry's revoke only reaches connections a proxy has accepted; this also gets the
+///   two it can't see — a connection whose handshake completed but still sits in a proxy
+///   listener's accept backlog (accepted later, it would be admitted under the NEXT holder's
+///   grant: `accept` can't say when the handshake happened, so no grant epoch checked after it
+///   could tell the two holders apart), and a proxy socket closed normally just before the
+///   release, orphaned in the kernel with unacked data it would retransmit to the next holder.
+///   Destroying one sends at most an RST, which goes nowhere: the TAP is already gone.
+/// - `conntrack -D -s/-d <ip>` drops every tracked flow from or to `ip`.
+fn purge_ip(ip: &str) -> [(&'static str, Vec<String>); 3] {
+    [
+        ("ss", argv(&["-K", "dst", ip])),
+        ("conntrack", argv(&["-D", "-s", ip])),
+        ("conntrack", argv(&["-D", "-d", ip])),
+    ]
 }
 
 /// A lease the seal and the run's exit path share: whichever comes first returns it, exactly

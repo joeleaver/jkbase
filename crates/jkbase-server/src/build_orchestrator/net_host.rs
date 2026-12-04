@@ -1,8 +1,8 @@
-//! The host commands a build-network lease runs (`ip`, `iptables`, `sysctl`) and the TAP
-//! existence check the seal relies on, behind one seam. Production runs the real tools; tests
-//! substitute a fake that keeps the JKBUILD rule set and the link table, so the lease
-//! lifecycle — above all, that the public-any grant is revoked on every path — is provable
-//! without root.
+//! The host commands a build-network lease runs (`ip`, `iptables`, `sysctl`, `conntrack`, `ss`)
+//! and the TAP existence check the seal relies on, behind one seam. Production runs the real
+//! tools (stdout discarded: `ss -K` lists what it killed); tests substitute a fake that keeps
+//! the JKBUILD rule set and the link table, so the lease lifecycle — above all, that the
+//! public-any grant is revoked on every path — is provable without root.
 
 use std::future::Future;
 use std::path::Path;
@@ -28,6 +28,7 @@ impl NetHost for SystemNetHost {
         Box::pin(async move {
             tokio::process::Command::new(program)
                 .args(&args)
+                .stdout(std::process::Stdio::null())
                 .status()
                 .await
                 .map(|s| s.success())
@@ -38,6 +39,7 @@ impl NetHost for SystemNetHost {
     fn run_blocking(&self, program: &'static str, args: Vec<String>) -> bool {
         std::process::Command::new(program)
             .args(&args)
+            .stdout(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
