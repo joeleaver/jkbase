@@ -361,50 +361,64 @@ v1; D7.
   checked only at intake, so one tenant with several projects could fill the host disk and
   ENOSPC every tenant's data disks. Two host checks close it:
   1. **Admission:** a host-wide build-disk budget, the disk twin of `BuildMemBudget` (same fair
-     per-tenant admission). Each build VM reserves, before anything of it is written: the
-     logical size of its scratch + output + cache drives, one cache-capture allowance, its
-     source image (sized from the build input, then written to exactly that size), and one
-     collection allowance equal to the output drive's logical size, plus its console log
-     (`console_log_max_bytes`, guest-filled). Every host copy out of the output image (the
-     dumped artifact, the untarred static tree, a precompiled module) is charged against the
-     collection allowance before it is written and refused past it. A Dockerfile build reserves
-     16 + 6 + 16 GiB of drives, 16 GiB of capture and 6 GiB of collection, plus its source.
-     **The build job's own files** reserve too. Every job owns two trees, its workspace (the
-     unpacked upload, each target's build input, images and temporaries) and its staged
-     deployment, and every write into either is charged to a reservation BEFORE it is made, by
-     the only code that writes there (`build_orchestrator::workspace`). The job reserves nothing
-     up front: it grows through the same fair admission (64 MiB steps), up to the project's
-     storage quota (a deployment past it is refused at activation anyway). So a gzip bomb in an
-     upload, or in a cached site tarball, stops at that limit with nothing past it written.
-     What a target collects, out of its VM's allowance, passes to the job. **Every job
-     reservation is held until the trees are deleted** (the workspace always, the staged
-     deployment on failure; on success it is handed to activation, where the storage quota
-     governs what is kept), so a failed collection's partial artifact stays reserved as long as
-     it exists. If a delete fails, the reservation is never released. Nothing is copied: the
-     build input, committed site content and staged DB files are hard-linked from the unpacked
-     upload (one directory entry each), and a reused build-cache file is hard-linked and charged
-     its full size (the cache may prune it while the link lives). A file that can't be linked
-     fails the write; no copy fallback. The
-     budget is the data-dir filesystem's free space minus a reserve, sampled at each admission
-     **minus the outstanding reservations** (this double-counts blocks running builds already
-     wrote, which errs safe; not subtracting would let builds admitted together overcommit). The
-     reserve is not a fixed number: it is the unallocated remainder of every tenant data disk
-     (logical minus allocated, the same quantity `storage.rs`'s Reserved view protects) plus a
-     fixed floor (`--build-disk-floor-gib`, default 16, at least 4), so builds never eat space
-     the data disks may still claim. This also bounds today's language builds. Free space is
-     re-sampled while builds wait; if it shrinks so far that the build at the head of the queue
-     can never fit, even once every running build releases, and stays that way across a
-     re-sample (a momentary dip is not a refusal), that build is refused with the same message
-     as one too big to ever fit, and the next one is considered. A new reservation that can
-     never fit is likewise refused only once a re-sample agrees. "Every running build
-     releases" leaves out the requesting job's own files: they are released only when the job
-     ends, so a VM that would fit only if they came back is refused, not pinned for the whole
-     wait. A job's own growth is served before every waiting VM (FIFO), so it never queues
-     behind its own, or anyone's, pinned VM while that job's VMs wait on it. The memory budget
-     is fixed, so its head is never refused this way. Archives are unpacked only if every entry
-     is plain: a relative path (no `/` root, no `..`) at most 128 deep, a file, directory or
-     link, and at most a million entries; tar-rs would otherwise create parents nobody charged
-     (it strips a leading `/`) or write a device entry as a file of any size.
+     per-tenant admission), taken **once per build job, at intake, before the job's first
+     write**, for the job's whole worst case (`build_orchestrator::job_need`). The upload is
+     surveyed in memory first (`workspace::unpack::survey`): what its unpack will charge,
+     exactly (refused past the project's storage quota, as a deployment past it is refused at
+     activation anyway, so a gzip bomb is refused with nothing written), a bound on one link
+     pass over it, and a bound on any subtree's content; its `jkbase.toml` is read from the
+     archive, so the targets are known too. The job then asks for
+     `files + per_vm`, plus up to `n − 1` more `per_vm` steps, `n = min(targets,
+     max_concurrent)`:
+     - `files = U + P·(K + 2 blocks) + sidecars + the job's own directories + Σ out_t`: the
+       unpack `U`, one link pass `K` per target build input and committed site (`P` of them),
+       the rendered sidecars, and one output drive's logical size per target for what it
+       collects (or replays from the build cache: the two share that cap).
+     - `per_vm`, the most over the job's targets of scratch + output + source image + cache +
+       one cache-capture allowance + the console log (`console_log_max_bytes`, guest-filled).
+       A Dockerfile build: 16 + 6 GiB of drives plus its source (it has no warm cache). The
+       source image is bounded from the survey's content bound; a cache image longer than the
+       configured cache size is dropped at attach, so the cache's real size is within it.
+     **Scale-down:** when its turn comes, the job is granted the most VM steps that fit now (at
+     least one, else it waits) and runs at most that many VMs at once. Its VMs draw on slots of
+     that grant (`host_writes::VmPool`), never on the host-wide budget: a VM whose actual need
+     is past its slot fails, it never waits for more. **No hold-and-wait:** a job waits only
+     before it holds anything; once admitted, it never asks the disk budget again; the memory
+     budget is asked only by a VM already holding its disk slot, and a memory holder is a
+     running VM that waits on nothing. So no cycle of waits can form. A request whose minimum
+     (its files and one VM) can never fit, even once every running build releases, is refused
+     at once with a message that names its own size and no host detail; a momentary dip in
+     free space is not a refusal (a re-sample must agree). Otherwise it waits, bounded, in its
+     tenant's fair queue, so one tenant's queued deploys can't starve another's.
+     Every write into the job's two trees, its workspace (the unpacked upload, each target's
+     build input, images and temporaries) and its staged deployment, is charged before it is
+     made, by the only code that writes there (`build_orchestrator::workspace`), and refused
+     past what the admission reserved. **Every part is released only after its bytes are
+     deleted:** a VM slot once its target's files are (or, if the delete fails, it is retired
+     and passes to the job), the job's unused slots once its last VM is done, and the job's
+     files once its trees are (the workspace always, the staged deployment on failure; on
+     success it is handed to activation, where the storage quota governs what is kept). If a
+     delete fails, the reservation is never released. Nothing is copied: the build input,
+     committed site content and staged DB files are hard-linked from the unpacked upload (one
+     directory entry each), and a reused build-cache file is hard-linked and charged its full
+     size (the cache may prune it while the link lives). A file that can't be linked fails the
+     write; no copy fallback.
+     The budget is the data-dir filesystem's free space minus a reserve, sampled at each
+     admission **minus the outstanding reservations** (this double-counts blocks running
+     builds already wrote, which errs safe; not subtracting would let builds admitted together
+     overcommit). The reserve is not a fixed number: it is the unallocated remainder of every
+     tenant data disk (logical minus allocated, the same quantity `storage.rs`'s Reserved view
+     protects) plus a fixed floor (`--build-disk-floor-gib`, default 16, at least 4), so builds
+     never eat space the data disks may still claim. Free space is re-sampled while builds
+     wait; a head that can never fit, across a re-sample, is refused and the next considered.
+     The memory budget is fixed, so its head is never refused this way.
+     Archives are unpacked only if every entry is plain: a relative path (no `/` root, no `..`)
+     at most 128 deep, a file, directory or link, and at most a million entries; tar-rs would
+     otherwise create parents nobody charged (it strips a leading `/`) or write a device entry
+     as a file of any size. **Inodes** are bounded per job by that entry cap, and per host only
+     through bytes: every entry is charged at least a block, so the admitted jobs create at
+     most their reservations / 4 KiB inodes, about four times ext4's default share (one per
+     16 KiB); the floor's share of inodes covers that excess.
   2. **Capture:** before the seal-time copy, skip the capture (nothing persists) if the live
      image's allocated size exceeds the VM's capture allowance or free space minus the reserve.
   Counting Dockerfile caches at logical size in the quota's Reserved view was considered: it
