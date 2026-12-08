@@ -1232,6 +1232,7 @@ async fn handle_request(
         return static_server::handle_static_with_path(
             &site.root,
             sub_path,
+            req.uri(),
             site.spa,
             &static_server::ReqConds::from_headers(req.headers()),
         )
