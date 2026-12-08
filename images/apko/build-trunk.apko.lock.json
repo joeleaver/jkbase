@@ -1105,6 +1105,25 @@
         "checksum": "Q1hfrUBFTygzhU7bt8RsImH9eO1VM="
       },
       {
+        "name": "jsoncpp",
+        "url": "https://packages.wolfi.dev/os/x86_64/jsoncpp-1.9.7-r0.apk",
+        "version": "1.9.7-r0",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-6618",
+          "checksum": "sha1-x94ZHbYcTdtKdGUNro/eY4pPGMA="
+        },
+        "data": {
+          "range": "bytes=6619-138454",
+          "checksum": "sha256-WNefzZj0vwFJNB5grvkMlkec5HS9elqAlmJBSjEXE9I="
+        },
+        "checksum": "Q1x94ZHbYcTdtKdGUNro/eY4pPGMA="
+      },
+      {
         "name": "librhash0",
         "url": "https://packages.wolfi.dev/os/x86_64/librhash0-1.4.6-r7.apk",
         "version": "1.4.6-r7",
@@ -1141,25 +1160,6 @@
           "checksum": "sha256-ihBdbq8HZW75MrGDStB4ajdoUmVxmF5dJnBCUUHHrLI="
         },
         "checksum": "Q1uFC1+FQX+MCUsuYCxpe6HgJRWHw="
-      },
-      {
-        "name": "jsoncpp",
-        "url": "https://packages.wolfi.dev/os/x86_64/jsoncpp-1.9.8-r7.apk",
-        "version": "1.9.8-r7",
-        "architecture": "x86_64",
-        "signature": {
-          "range": "",
-          "checksum": ""
-        },
-        "control": {
-          "range": "bytes=0-14953",
-          "checksum": "sha1-n164VRuJC8cuFTMkYDfWicfD6Xk="
-        },
-        "data": {
-          "range": "bytes=14954-170386",
-          "checksum": "sha256-7d68pzwqrWzTrnJZmPgFYaJ7AMT6ABMm5AWOWNvllpQ="
-        },
-        "checksum": "Q1n164VRuJC8cuFTMkYDfWicfD6Xk="
       },
       {
         "name": "cmake",
