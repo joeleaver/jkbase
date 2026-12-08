@@ -2,7 +2,7 @@
   "version": "v1",
   "config": {
     "name": "images/apko/build-rust.apko.yaml",
-    "checksum": "sha256-GTPH1rdUTy/p1kfU1B2DdcT0n4vFD/aw7apQ3zOTy3M="
+    "checksum": "sha256-SqCbotRKmiP4Ihj/vL0tDBQojvt0PHFGssYH1FJfoys="
   },
   "contents": {
     "keyring": [
