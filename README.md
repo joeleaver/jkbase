@@ -114,6 +114,11 @@ public = "./dist"
 spa = true   # client-side routing → fall back to index.html
 ```
 
+Files are served the way Apache or nginx would serve them: a folder serves its `index.html`
+(or `index.htm`, or `index.shtml`), `/docs` redirects to `/docs/`, and names with spaces or
+other escaped characters work. `.shtml` pages are served as HTML; server-side includes in
+them are not processed.
+
 ### Multi-site hosting
 
 Several static directories, one project, prefix routing — and each site can claim its own
