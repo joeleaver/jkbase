@@ -4,8 +4,10 @@
 //! to the one admin route, so nothing here can aim the engine at a host- or tenant-chosen route.
 //! The secret gate and permit pool are shared with the rest of the reach seam ([`crate::db_reach`]).
 
+use crate::AgentState;
+use crate::backend_proxy::upgrade_permits;
 use crate::db_reach::{RHYPEDB_HTTP_PORT, bad_gateway, db_secret_ok, too_many_db_connections};
-use crate::{AgentState, not_found_response, upgrade_permits};
+use crate::http_front::not_found_response;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request, Response, StatusCode};
