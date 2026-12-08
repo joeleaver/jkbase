@@ -39,6 +39,15 @@ contents:
     # build scripts (cc/bindgen/native-sys) need a working C compiler.
     - build-base
     - pkgconf
+    # cmake: `-sys` crates whose build scripts drive CMake through the `cmake` crate
+    # (aws-lc-sys's CMake builder, libz-sys/zlib-ng, rdkafka's cmake-build, …). CMake 4
+    # dropped pre-3.5 compatibility, so a crate with a very old CMakeLists needs
+    # `CMAKE_POLICY_VERSION_MINIMUM = "3.5"` in its `.cargo/config.toml` `[env]`, as on
+    # any cmake-4 machine. aws-lc-sys's CMake build on x86_64 needs nothing else (no
+    # perl/go/nasm/clang): onbox rust_cmake_sys_pipeline_to_http_200. The lock pins
+    # jsoncpp 1.9.7 with cmake 4.3.3-r1; jsoncpp 1.9.8 breaks its ABI without a soname
+    # bump, so re-lock cmake and jsoncpp together and run `cmake --version` in the image.
+    - cmake
     # openssl headers — the single most common native dependency (openssl-sys). An
     # app on rustls needs neither, but shipping them costs nothing at build time.
     - openssl

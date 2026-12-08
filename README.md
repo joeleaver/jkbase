@@ -261,6 +261,16 @@ accepted. With no pin, the builder's baked toolchain is used. A floating channel
 `nightly`) resolves at build time, but a new upstream release alone doesn't trigger a rebuild:
 unchanged source is reused as-is. Pin an exact release for reproducible builds.
 
+**Native dependencies.** The Rust server builder carries a C toolchain (gcc, make), `pkg-config`,
+CMake 4, the OpenSSL 3 headers and git, so `-sys` crates that compile C with `cc`, find OpenSSL
+through pkg-config, or drive CMake (such as `aws-lc-sys`, behind `aws-lc-rs`) build as they do on
+your machine. A server that dynamically links a library from the builder (openssl, say) gets
+that library shipped with its build. Rust functions and
+`build = "trunk"` sites have the same C toolchain and CMake for their build scripts. There's no
+per-app system package list: a crate that needs another system library needs a Dockerfile (see
+**Bring your own Dockerfile** above). A crate with a pre-3.5 `CMakeLists.txt` fails on CMake 4 as
+it does anywhere; set `CMAKE_POLICY_VERSION_MINIMUM = "3.5"` in its `.cargo/config.toml` `[env]`.
+
 ### Monorepos & workspaces
 
 By default a target is built from **just its `source` subdir** — that subdir is all that's mounted

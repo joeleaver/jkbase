@@ -1,4 +1,5 @@
-//! Language buildpacks (node, rust, python, go, trunk) built and served.
+//! Language buildpacks (node, rust, python, go, trunk) built and served, plus the
+//! Rust image's native-build contract (openssl via pkg-config, aws-lc via CMake).
 
 use super::*;
 
@@ -443,6 +444,76 @@ async fn rust_native_lib_pipeline_to_http_200() {
     println!(
         "PASS: rust native-FFI (openssl) build -> app-layer /usr/lib closure -> runtime -> HTTP 200 ({body:?})"
     );
+}
+
+/// Build a Rust app on `aws-lc-rs` (default features) with aws-lc-sys forced onto its
+/// CMake builder (`AWS_LC_SYS_CMAKE_BUILDER=1` via the app's own `.cargo/config.toml`
+/// `[env]`, the way a tenant sets build-script env). On x86_64 Linux aws-lc-sys
+/// otherwise picks its cc builder, which needs no cmake; forcing CMake makes the build
+/// fail outright on a toolchain without cmake, so this pins the image's cmake contract.
+async fn rust_cmake_sys_build(build_id: u64) -> Option<BuildFixture> {
+    let data = std::env::var("JKB_DATA").ok()?;
+    let src = PathBuf::from(data).join("rust-cmake-src");
+    let _ = std::fs::remove_dir_all(&src);
+    write_lang_manifest(&src, "rustcmake", "rust");
+    write(
+        src.join("server/Cargo.toml"),
+        "[package]\nname = \"rustcmake\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ntiny_http = \"0.12\"\naws-lc-rs = \"1\"\n",
+    );
+    write(
+        src.join("server/.cargo/config.toml"),
+        "[env]\nAWS_LC_SYS_CMAKE_BUILDER = \"1\"\n",
+    );
+    // A SHA-256 through aws-lc's libcrypto at runtime: the body is the digest's first
+    // 8 bytes in hex, so a stubbed or unlinked crypto library cannot produce it.
+    write(
+        src.join("server/src/main.rs"),
+        "use aws_lc_rs::digest;\n\nfn main() {\n    let port: u16 = std::env::var(\"PORT\").ok().and_then(|p| p.parse().ok()).unwrap_or(3000);\n    let d = digest::digest(&digest::SHA256, b\"jkbase\");\n    let hex: String = d.as_ref()[..8].iter().map(|b| format!(\"{b:02x}\")).collect();\n    let body = format!(\"aws-lc-ok {hex}\\n\");\n    let server = tiny_http::Server::http((\"0.0.0.0\", port)).unwrap();\n    println!(\"listening on {port}\");\n    for req in server.incoming_requests() {\n        let _ = req.respond(tiny_http::Response::from_string(body.clone()));\n    }\n}\n",
+    );
+    networked_lang_build(
+        "rustcmake",
+        "onbox-rustcmake.redb",
+        "rust.ext4",
+        &src,
+        BuildTuning {
+            vcpu: 4,
+            guest_mem_mib: 2048,
+            cgroup_mem_mib: 2560,
+            cgroup_cpu_max: "400000 100000",
+            scratch_mib: 2048,
+            output_mib: 128,
+            timeout_secs: 900,
+            fetch_deadline_secs: 240,
+        },
+        build_id,
+    )
+    .await
+}
+
+/// CMake acceptance: a Rust app whose `-sys` dependency (aws-lc-sys) builds its C
+/// library with CMake builds in rust.ext4 → the layered runtime serves it → HTTP 200
+/// with the SHA-256 of "jkbase" computed by aws-lc.
+///
+///   sudo env JKB_DATA=… JKB_FC_RELEASE=… JKB_BASELAYERS=… JKB_AGENT=… \
+///       <test-bin> --ignored --nocapture rust_cmake_sys_pipeline_to_http_200
+#[tokio::test]
+#[ignore = "rust cmake-sys pipeline: needs KVM + root + rust.ext4 + rust runtime layer + agent + build bridge"]
+async fn rust_cmake_sys_pipeline_to_http_200() {
+    let Some(fx) = rust_cmake_sys_build(1).await else {
+        return;
+    };
+    let Some((store_dir, agent_bin)) = resolve_runtime_env(&fx) else {
+        return;
+    };
+    let body = boot_layered_and_curl(
+        &fx, &store_dir, &agent_bin, "rustk", "172.20.0.1", "172.20.0.2", "AA:FC:00:00:20:02",
+    )
+    .await
+    .expect("agent should serve HTTP 200 from a rust server built with aws-lc-sys's CMake builder");
+    // sha256("jkbase")[..8]
+    assert_eq!(body, "aws-lc-ok 15b14a3580f46819", "aws-lc must compute SHA-256 at runtime");
+    let _ = std::fs::remove_dir_all(&fx.staged);
+    println!("PASS: rust aws-lc-sys (CMake builder) build -> runtime -> HTTP 200 ({body:?})");
 }
 
 /// Build a minimal Trunk (Rust/WASM frontend) STATIC site through the pipeline:
