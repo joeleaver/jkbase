@@ -37,6 +37,10 @@ contents:
     # required even though the function itself links via the bundled rust-lld.
     - build-base
     - pkgconf
+    # cmake: host-side build scripts that drive CMake through the `cmake` crate
+    # (`*-sys` build-dependencies, cmake-built codegen tools) — the same cmake as
+    # build-rust, so a crate that builds there builds here.
+    - cmake
     # git deps (`git = "..."` in Cargo.toml / `git+https` npm specs) via the git CLI.
     - git
     # Component inspection / sanity (not required to build; cheap to ship).

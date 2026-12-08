@@ -2,7 +2,7 @@
   "version": "v1",
   "config": {
     "name": "images/apko/build-trunk.apko.yaml",
-    "checksum": "sha256-B6hWFoPt6wdyawzuAqA5xd+fdnc0D1brStjTBt+mfBs="
+    "checksum": "sha256-VVj67uJNQsLfXItaOAWk0ZGALkpJvShpdot7ObPOYPA="
   },
   "contents": {
     "keyring": [
@@ -1105,6 +1105,82 @@
         "checksum": "Q1hfrUBFTygzhU7bt8RsImH9eO1VM="
       },
       {
+        "name": "librhash0",
+        "url": "https://packages.wolfi.dev/os/x86_64/librhash0-1.4.6-r7.apk",
+        "version": "1.4.6-r7",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-7484",
+          "checksum": "sha1-RP2yk4CpCtYpttCSl1f15PnFvhg="
+        },
+        "data": {
+          "range": "bytes=7485-174612",
+          "checksum": "sha256-BaM3gyd3x3jcYI35Nu/CIDd71fxz6Nhj1EyLiAHj+kA="
+        },
+        "checksum": "Q1RP2yk4CpCtYpttCSl1f15PnFvhg="
+      },
+      {
+        "name": "libuv",
+        "url": "https://packages.wolfi.dev/os/x86_64/libuv-1.53.0-r1.apk",
+        "version": "1.53.0-r1",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-13473",
+          "checksum": "sha1-uFC1+FQX+MCUsuYCxpe6HgJRWHw="
+        },
+        "data": {
+          "range": "bytes=13474-142582",
+          "checksum": "sha256-ihBdbq8HZW75MrGDStB4ajdoUmVxmF5dJnBCUUHHrLI="
+        },
+        "checksum": "Q1uFC1+FQX+MCUsuYCxpe6HgJRWHw="
+      },
+      {
+        "name": "jsoncpp",
+        "url": "https://packages.wolfi.dev/os/x86_64/jsoncpp-1.9.8-r7.apk",
+        "version": "1.9.8-r7",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-14953",
+          "checksum": "sha1-n164VRuJC8cuFTMkYDfWicfD6Xk="
+        },
+        "data": {
+          "range": "bytes=14954-170386",
+          "checksum": "sha256-7d68pzwqrWzTrnJZmPgFYaJ7AMT6ABMm5AWOWNvllpQ="
+        },
+        "checksum": "Q1n164VRuJC8cuFTMkYDfWicfD6Xk="
+      },
+      {
+        "name": "cmake",
+        "url": "https://packages.wolfi.dev/os/x86_64/cmake-4.3.3-r1.apk",
+        "version": "4.3.3-r1",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-5741",
+          "checksum": "sha1-FNZC6ylebor0Chhde2wPBn+9OSU="
+        },
+        "data": {
+          "range": "bytes=5742-35694551",
+          "checksum": "sha256-g2GXlmwxj5Bh+ZCA/gbjti333QoX7xe0Lze8ITEmSQc="
+        },
+        "checksum": "Q1FNZC6ylebor0Chhde2wPBn+9OSU="
+      },
+      {
         "name": "curl",
         "url": "https://packages.wolfi.dev/os/x86_64/curl-8.21.0-r0.apk",
         "version": "8.21.0-r0",
@@ -1255,6 +1331,63 @@
           "checksum": "sha256-Ur6ITPMaX3cot0jCgmDHBGOsx9DIjsfMrq07ciRfkgw="
         },
         "checksum": "Q1xMbaAqRKwa/Tx0fRXhz88d+0V3M="
+      },
+      {
+        "name": "libacl1",
+        "url": "https://packages.wolfi.dev/os/x86_64/libacl1-2.4.0-r6.apk",
+        "version": "2.4.0-r6",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-15341",
+          "checksum": "sha1-M4MYCpOSW6opdDDe/VqhVmWehIM="
+        },
+        "data": {
+          "range": "bytes=15342-41514",
+          "checksum": "sha256-8amC7dChLKyCgfj9aa1m8wxkryxz0GPNqk1rsTPI2jo="
+        },
+        "checksum": "Q1M4MYCpOSW6opdDDe/VqhVmWehIM="
+      },
+      {
+        "name": "libbz2-1",
+        "url": "https://packages.wolfi.dev/os/x86_64/libbz2-1-1.0.8-r31.apk",
+        "version": "1.0.8-r31",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-19913",
+          "checksum": "sha1-w3lPNIRO2HgicFqZrR2d/a20ShU="
+        },
+        "data": {
+          "range": "bytes=19914-60515",
+          "checksum": "sha256-BK+HU83HabOzyeo1eJQwVBdBgfJJIuel7HIZj3F/Z6Q="
+        },
+        "checksum": "Q1w3lPNIRO2HgicFqZrR2d/a20ShU="
+      },
+      {
+        "name": "libarchive",
+        "url": "https://packages.wolfi.dev/os/x86_64/libarchive-3.8.9-r2.apk",
+        "version": "3.8.9-r2",
+        "architecture": "x86_64",
+        "signature": {
+          "range": "",
+          "checksum": ""
+        },
+        "control": {
+          "range": "bytes=0-8979",
+          "checksum": "sha1-F3xG7H0M3AxXEESzxvKRGTBuH0E="
+        },
+        "data": {
+          "range": "bytes=8980-475671",
+          "checksum": "sha256-5j3gYZFQBMcD8Zss3g0Zti80fYy/N6mgvewUBRz2ayI="
+        },
+        "checksum": "Q1F3xG7H0M3AxXEESzxvKRGTBuH0E="
       },
       {
         "name": "rustup",

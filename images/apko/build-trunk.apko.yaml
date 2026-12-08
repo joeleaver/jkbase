@@ -37,6 +37,10 @@ contents:
     # compiler even for a wasm target build.
     - build-base
     - pkgconf
+    # cmake: host-side build scripts that drive CMake through the `cmake` crate
+    # (`*-sys` build-dependencies, cmake-built codegen tools) — the same cmake as
+    # build-rust, so a crate that builds there builds here.
+    - cmake
     # wasm-opt (binaryen): trunk runs it on the wasm bundle in --release. Baking it on
     # PATH lets trunk skip its own github download for wasm-opt (only wasm-bindgen is
     # version-matched and warmed from the cache during fetch).
