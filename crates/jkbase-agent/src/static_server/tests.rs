@@ -484,3 +484,71 @@ async fn mounted_site_redirects_keep_the_mount_prefix() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn malformed_and_encoded_paths_meet_the_spa_fallback() {
+    let dir = scratch("spa-malformed");
+    fs::write(dir.join("index.html"), "app").unwrap();
+
+    // A bare `%` in a route: the app on an SPA site, 400 elsewhere.
+    assert_eq!(get(&dir, "/tag/100%", true, false).await.2, b"app");
+    assert_eq!(get(&dir, "/tag/100%", false, false).await.0, 400);
+    // A malformed path that looks like an asset is not handed the app shell.
+    assert_eq!(get(&dir, "/x%zz.js", true, false).await.0, 400);
+    // A missing asset is recognised after decoding (`%2E` is `.`).
+    assert_eq!(get(&dir, "/app-deadbeef%2Ejs", true, false).await.0, 404);
+    assert_eq!(get(&dir, "/app-deadbeef%2Ewasm", true, false).await.0, 404);
+    // Dot segments are refused even on an SPA site.
+    assert_eq!(get(&dir, "/a/%2e%2e/index.html", true, false).await.0, 404);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn empty_client_path_is_the_root_not_a_redirect() {
+    let dir = scratch("authority");
+    fs::write(dir.join("index.html"), "root").unwrap();
+    let uri: Uri = "example.com:80".parse().unwrap();
+    assert_eq!(uri.path(), "");
+    let resp = serve_static(&dir, "", &uri, false, true, &ReqConds::default())
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert!(resp.headers().get("location").is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn folder_index_honors_conditional_and_range() {
+    let dir = scratch("index-conds");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/index.shtml"), "0123456789").unwrap();
+
+    let (st, h, _) = serve_conds(&dir, "/sub/", ReqConds::default()).await;
+    assert_eq!(st, 200);
+    let etag = h.get("etag").unwrap().to_str().unwrap().to_string();
+    let (st, _, body) = serve_conds(
+        &dir,
+        "/sub/",
+        ReqConds {
+            if_none_match: Some(etag),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!((st, body.len()), (304, 0));
+    let (st, h, body) = serve_conds(
+        &dir,
+        "/sub/",
+        ReqConds {
+            range: Some("bytes=2-4".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!((st, body.as_slice()), (206, &b"234"[..]));
+    assert_eq!(h.get("content-type").unwrap(), "text/html; charset=utf-8");
+
+    let _ = fs::remove_dir_all(&dir);
+}

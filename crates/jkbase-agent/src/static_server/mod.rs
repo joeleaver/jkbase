@@ -80,50 +80,62 @@ async fn serve_static(
     block_internal: bool,
     conds: &ReqConds,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
-    // Decode before anything touches the filesystem; a refused path gets no SPA
-    // fallback (it isn't a route, it's an attack or a broken link).
-    let site_path = match SitePath::parse(path) {
-        Ok(p) => p,
-        Err(PathError::Malformed) => return Ok(plain(StatusCode::BAD_REQUEST)),
-        Err(PathError::DotSegment) => return Ok(not_found()),
-    };
+    // Decode before anything touches the filesystem. A dot segment is refused outright;
+    // a malformed path never reaches the filesystem, but on an SPA site it may still be
+    // a client route (`/tag/100%`, which browsers send unescaped), so it gets the app.
+    let parsed = SitePath::parse(path);
+    if parsed == Err(PathError::DotSegment) {
+        return Ok(not_found());
+    }
     let Ok(root) = tokio::fs::canonicalize(root).await else {
         return Ok(not_found());
     };
     // Whether the CLIENT asked for a folder (`/sub/`). Taken from the client's path, not
-    // the in-site one: a mounted site's own root arrives here as `""` from `/play`.
-    let dir_form = client.path().ends_with('/');
+    // the in-site one: a mounted site's own root arrives here as `""` from `/play`. An
+    // empty client path (authority-form) names the root itself.
+    let dir_form = client.path().is_empty() || client.path().ends_with('/');
 
-    match locate(&root, &site_path.under(&root), block_internal).await {
-        // `file/` is not the file (Apache/nginx 404 it too): fall through.
-        Some(Located::File(file, meta)) if !dir_form => {
-            return Ok(serve_file(&file, &meta, conds).await);
-        }
-        Some(Located::Dir(dir)) => {
-            if let Some((index, meta)) = find_index(&root, &dir, block_internal).await {
-                // `/sub` → `/sub/`, so the index's relative links resolve inside `sub/`.
-                if !dir_form {
-                    return Ok(redirect_to_folder(client));
-                }
-                return Ok(serve_file(&index, &meta, conds).await);
+    if let Ok(site_path) = &parsed {
+        match locate(&root, &site_path.under(&root), block_internal).await {
+            // `file/` is not the file (Apache/nginx 404 it too): fall through.
+            Some(Located::File(file, meta)) if !dir_form => {
+                return Ok(serve_file(&file, &meta, conds).await);
             }
+            Some(Located::Dir(dir)) => {
+                if let Some((index, meta)) = find_index(&root, &dir, block_internal).await {
+                    // `/sub` → `/sub/`, so the index's relative links resolve inside it.
+                    if !dir_form {
+                        return Ok(redirect_to_folder(client));
+                    }
+                    return Ok(serve_file(&index, &meta, conds).await);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 
     // SPA fallback serves the root index for a route-like path so client-side routing
-    // resolves. A missing path that LOOKS like a build asset (`.wasm`/`.js`/`.css`/…)
-    // 404s instead: serving HTML in its place would let a client holding a stale
-    // index.html (old asset hash) fetch HTML as wasm/js and break `instantiate`. The
-    // fallback is a fresh document, so conditional/range headers meant for the missing
-    // asset don't apply — serve it whole.
+    // resolves. A missing path that LOOKS like a build asset (`.wasm`/`.js`/`.css`/…,
+    // judged on the DECODED name so `app%2Ejs` counts) 404s instead: serving HTML in its
+    // place would let a client holding a stale index.html (old asset hash) fetch HTML as
+    // wasm/js and break `instantiate`. The fallback is a fresh document, so
+    // conditional/range headers meant for the missing asset don't apply — serve it whole.
+    let looks_like_asset = match &parsed {
+        Ok(site_path) => site_path
+            .last()
+            .is_some_and(|name| has_asset_extension(Path::new(name))),
+        Err(_) => has_asset_extension(Path::new(path)),
+    };
     if spa
-        && !has_asset_extension(Path::new(path))
+        && !looks_like_asset
         && let Some((index, meta)) = find_index(&root, &root, block_internal).await
     {
         return Ok(serve_file(&index, &meta, &ReqConds::default()).await);
     }
-    Ok(not_found())
+    Ok(match parsed {
+        Ok(_) => not_found(),
+        Err(_) => plain(StatusCode::BAD_REQUEST),
+    })
 }
 
 /// What a request path resolved to, after every check: a canonical path inside the root.

@@ -7,7 +7,7 @@
 //! component at a time, so the joined path cannot climb above the root by construction;
 //! the caller's canonicalize + `starts_with` check still guards against symlinks.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
@@ -22,7 +22,7 @@ pub(super) enum PathError {
 }
 
 /// A decoded request path: its segments, each a single non-empty file name.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct SitePath {
     segments: Vec<OsString>,
 }
@@ -43,6 +43,11 @@ impl SitePath {
             segments.push(OsString::from_vec(seg));
         }
         Ok(Self { segments })
+    }
+
+    /// The final decoded segment (the file or folder name), if any.
+    pub(super) fn last(&self) -> Option<&OsStr> {
+        self.segments.last().map(OsString::as_os_str)
     }
 
     /// `root` with each segment pushed as one normal component.
