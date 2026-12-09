@@ -415,7 +415,9 @@ pub(crate) fn mount_erofs_ro(source: &Path, target: &Path) -> std::io::Result<()
 /// return (`server name` → its ordered lowerdir mountpoints, the managed DB's ordered
 /// lowerdir mountpoints if declared). App first, base last. A server (or the DB) whose
 /// layers don't all mount is omitted (it won't be started layered).
-pub(crate) fn mount_layers(rl: &RuntimeLayers) -> (HashMap<String, Vec<PathBuf>>, Option<Vec<PathBuf>>) {
+pub(crate) fn mount_layers(
+    rl: &RuntimeLayers,
+) -> (HashMap<String, Vec<PathBuf>>, Option<Vec<PathBuf>>) {
     let base = Path::new("/tmp/layers");
     let _ = std::fs::create_dir_all(base);
 
@@ -617,11 +619,32 @@ mod tests {
         let (img, mnt) = (base.join("d.img"), base.join("mnt"));
         std::fs::create_dir_all(&mnt).unwrap();
         let mib = 1024 * 1024u64;
-        std::fs::File::create(&img).unwrap().set_len(32 * mib).unwrap();
-        assert!(Command::new("mkfs.ext4").args(["-F", "-q"]).arg(&img).status().unwrap().success());
-        let out = Command::new("losetup").args(["--find", "--show"]).arg(&img).output().unwrap();
+        std::fs::File::create(&img)
+            .unwrap()
+            .set_len(32 * mib)
+            .unwrap();
+        assert!(
+            Command::new("mkfs.ext4")
+                .args(["-F", "-q"])
+                .arg(&img)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let out = Command::new("losetup")
+            .args(["--find", "--show"])
+            .arg(&img)
+            .output()
+            .unwrap();
         let dev = String::from_utf8(out.stdout).unwrap().trim().to_string();
-        assert!(Command::new("mount").arg(&dev).arg(&mnt).status().unwrap().success());
+        assert!(
+            Command::new("mount")
+                .arg(&dev)
+                .arg(&mnt)
+                .status()
+                .unwrap()
+                .success()
+        );
         let size = || {
             let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
             let c = std::ffi::CString::new(mnt.to_str().unwrap()).unwrap();
@@ -633,8 +656,19 @@ mod tests {
         grow_data_fs(&dev, mnt.to_str().unwrap()).unwrap();
         assert_eq!(size(), before);
         // Host side: extend the backing file + refresh the loop size.
-        std::fs::OpenOptions::new().write(true).open(&img).unwrap().set_len(64 * mib).unwrap();
-        assert!(Command::new("losetup").args(["-c", &dev]).status().unwrap().success());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&img)
+            .unwrap()
+            .set_len(64 * mib)
+            .unwrap();
+        assert!(
+            Command::new("losetup")
+                .args(["-c", &dev])
+                .status()
+                .unwrap()
+                .success()
+        );
         grow_data_fs(&dev, mnt.to_str().unwrap()).unwrap();
         let after = size();
         let _ = Command::new("umount").arg(&mnt).status();

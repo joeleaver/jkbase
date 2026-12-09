@@ -30,7 +30,6 @@ pub(crate) struct SiteEntry {
     pub(crate) domain: Option<String>,
 }
 
-
 pub(crate) fn load_sites_config(serve_dir: &Path) -> Vec<SiteEntry> {
     let sites_path = serve_dir.join("_sites.json");
     if !sites_path.exists() {
@@ -143,11 +142,17 @@ pub(crate) fn select_site<'s, 'p>(
     sites: &'s [SiteEntry],
     host_site: Option<&str>,
     path: &'p str,
-) -> Option<(&'s SiteEntry, &'p str)> {
+) -> Option<SiteMatch<'s, 'p>> {
     let longest = |candidates: &mut dyn Iterator<Item = &'s SiteEntry>| {
         candidates
-            .filter_map(|s| mount(&s.prefix, path).map(|rest| (s, rest)))
-            .max_by_key(|(s, _)| s.prefix.trim_end_matches('/').len())
+            .filter_map(|s| {
+                mount(&s.prefix, path).map(|rest| SiteMatch {
+                    site: s,
+                    rest,
+                    depth: prefix_depth(&s.prefix),
+                })
+            })
+            .max_by_key(|m| m.depth)
     };
     let Some(bound) = host_site.and_then(|name| sites.iter().find(|s| s.name == name)) else {
         return longest(&mut sites.iter());
@@ -169,8 +174,33 @@ pub(crate) fn select_site<'s, 'p>(
             && s.name != root.name
             && !s.prefix.trim_end_matches('/').is_empty()
     }));
-    Some(mounted.unwrap_or((root, path)))
+    // The root serves the host's whole tree, so it is mounted at `/` whatever its own prefix.
+    Some(mounted.unwrap_or(SiteMatch {
+        site: root,
+        rest: path,
+        depth: 0,
+    }))
 }
+
+/// The static site chosen for a request: the site, the path within it, and how specific its
+/// mount is ([`prefix_depth`] of the prefix it was matched at; 0 for a host's root site).
+pub(crate) struct SiteMatch<'s, 'p> {
+    pub(crate) site: &'s SiteEntry,
+    pub(crate) rest: &'p str,
+    pub(crate) depth: usize,
+}
+
+/// How specific a route or site prefix is: its length without the trailing `/` and route `*`,
+/// so `/`, `` and `*` are 0 and `/games`, `/games/` and `/games*` are all 6. The request
+/// handler serves whichever of the matching route and the matching site is deeper, and the
+/// route on a tie — so a `"/"` route still beats a site at `/` (or a host's root site), while
+/// a `/games` site is served beside it.
+pub(crate) fn prefix_depth(prefix: &str) -> usize {
+    prefix.trim_end_matches('*').trim_end_matches('/').len()
+}
+
+/// The implicit function route: `/functions/{name}` invokes function `name`.
+pub(crate) const LEGACY_FUNCTIONS_PREFIX: &str = "/functions";
 
 pub(crate) fn extract_function_name(path: &str) -> Option<String> {
     let parts: Vec<&str> = path.trim_start_matches('/').splitn(3, '/').collect();
@@ -230,7 +260,10 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let order: Vec<String> = load_route_config(&dir).into_iter().map(|r| r.prefix).collect();
+        let order: Vec<String> = load_route_config(&dir)
+            .into_iter()
+            .map(|r| r.prefix)
+            .collect();
         assert_eq!(order, ["/api/projects/*", "/api/*", "/api", "/", "/*"]);
         let first = |path: &str| {
             load_route_config(&dir)
@@ -256,7 +289,7 @@ mod tests {
 
     /// `(site, path within it)` for a request, or `None`.
     fn pick(sites: &[SiteEntry], host_site: Option<&str>, path: &str) -> Option<(String, String)> {
-        select_site(sites, host_site, path).map(|(s, rest)| (s.name.clone(), rest.to_string()))
+        select_site(sites, host_site, path).map(|m| (m.site.name.clone(), m.rest.to_string()))
     }
 
     fn at(name: &str, rest: &str) -> Option<(String, String)> {
@@ -285,10 +318,16 @@ mod tests {
             site("app", "/app", None),
             site("terms", "/terms", None),
         ];
-        assert_eq!(pick(&sites, None, "/favicon.ico"), at("home", "/favicon.ico"));
+        assert_eq!(
+            pick(&sites, None, "/favicon.ico"),
+            at("home", "/favicon.ico")
+        );
         assert_eq!(pick(&sites, None, "/f/abc"), at("f", "/abc"));
         assert_eq!(pick(&sites, None, "/f"), at("f", ""));
-        assert_eq!(pick(&sites, None, "/apple-touch-icon.png"), at("home", "/apple-touch-icon.png"));
+        assert_eq!(
+            pick(&sites, None, "/apple-touch-icon.png"),
+            at("home", "/apple-touch-icon.png")
+        );
         assert_eq!(pick(&sites, None, "/app/settings"), at("app", "/settings"));
         // No root site: an unmatched path has no site.
         assert_eq!(pick(&sites[1..], None, "/other"), None);
@@ -305,13 +344,24 @@ mod tests {
             ];
             // Whichever site the control plane recorded for the host: the first to claim
             // it, so `play` too when both declare the domain.
-            let headers: &[&str] = if play_domain.is_some() { &["studio", "play"] } else { &["studio"] };
+            let headers: &[&str] = if play_domain.is_some() {
+                &["studio", "play"]
+            } else {
+                &["studio"]
+            };
             for &header in headers {
                 let h = Some(header);
-                assert_eq!(pick(&sites, h, "/"), at("studio", "/"), "{play_domain:?} {header}");
+                assert_eq!(
+                    pick(&sites, h, "/"),
+                    at("studio", "/"),
+                    "{play_domain:?} {header}"
+                );
                 assert_eq!(pick(&sites, h, "/verify"), at("studio", "/verify"));
                 assert_eq!(pick(&sites, h, "/play/p123"), at("play", "/p123"));
-                assert_eq!(pick(&sites, h, "/play/assets/g.wasm"), at("play", "/assets/g.wasm"));
+                assert_eq!(
+                    pick(&sites, h, "/play/assets/g.wasm"),
+                    at("play", "/assets/g.wasm")
+                );
                 assert_eq!(pick(&sites, h, "/playground"), at("studio", "/playground"));
             }
         }
@@ -349,12 +399,48 @@ mod tests {
         // An API-bound host whose site declares no domain: that site is the root, and
         // unbound longer prefixes still mount.
         let sites = [site("main", "/", None), site("admin", "/admin", None)];
-        assert_eq!(pick(&sites, Some("main"), "/admin/users"), at("admin", "/users"));
+        assert_eq!(
+            pick(&sites, Some("main"), "/admin/users"),
+            at("admin", "/users")
+        );
         assert_eq!(pick(&sites, Some("main"), "/x"), at("main", "/x"));
         // A header naming no deployed site falls back to plain prefix routing.
         assert_eq!(pick(&sites, Some("gone"), "/x"), at("main", "/x"));
     }
 
+    #[test]
+    fn prefix_depth_ignores_trailing_slash_and_star() {
+        for (prefix, depth) in [
+            ("", 0),
+            ("/", 0),
+            ("*", 0),
+            ("/*", 0),
+            ("/games", 6),
+            ("/games/", 6),
+            ("/games*", 6),
+            ("/games/*", 6),
+        ] {
+            assert_eq!(prefix_depth(prefix), depth, "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn a_site_match_reports_its_mount_depth() {
+        let depth = |sites: &[SiteEntry], host: Option<&str>, path: &str| {
+            select_site(sites, host, path).map(|m| m.depth)
+        };
+        let sites = vec![
+            site("root", "/", None),
+            site("games", "/games/", None),
+            site("main", "/main", Some("example.com")),
+        ];
+        assert_eq!(depth(&sites, None, "/games/x"), Some(6));
+        assert_eq!(depth(&sites, None, "/x"), Some(0));
+        // A host's root site serves the whole tree, so it counts as mounted at `/` even
+        // though its own prefix is longer.
+        assert_eq!(depth(&sites, Some("main"), "/x"), Some(0));
+        assert_eq!(depth(&sites, Some("main"), "/games/x"), Some(6));
+    }
 
     #[test]
     fn function_name_extraction() {

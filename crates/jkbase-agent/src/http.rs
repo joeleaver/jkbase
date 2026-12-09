@@ -9,7 +9,9 @@ use crate::backends::{
 use crate::clock;
 use crate::db_engine::{DbHttpOp, handle_db_query, handle_db_rewrite_covers};
 use crate::db_reach::{handle_db_backup, handle_db_restore, handle_db_splice};
-use crate::routing::{RouteKind, extract_function_name, select_site};
+use crate::routing::{
+    LEGACY_FUNCTIONS_PREFIX, RouteKind, extract_function_name, prefix_depth, select_site,
+};
 use crate::static_server;
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -53,11 +55,15 @@ pub(crate) async fn handle_request(
     }
 
     if path == "/_jkbase/db/schema" {
-        return Ok(box_full(handle_db_query(state, req, DbHttpOp::Schema).await));
+        return Ok(box_full(
+            handle_db_query(state, req, DbHttpOp::Schema).await,
+        ));
     }
 
     if path == "/_jkbase/db/status" {
-        return Ok(box_full(handle_db_query(state, req, DbHttpOp::Status).await));
+        return Ok(box_full(
+            handle_db_query(state, req, DbHttpOp::Status).await,
+        ));
     }
 
     if path == "/_jkbase/db/rewrite-covers" {
@@ -85,9 +91,23 @@ pub(crate) async fn handle_request(
     // declared-but-missing function 404s WITHOUT falling through to static — so a misspelled
     // function name can't accidentally serve the static site or probe the metadata image.
     // A SERVER route that matches but has no running backend falls through (unchanged).
+    //
+    // A route only takes a path that no MORE specific static site mounts: the deeper prefix
+    // wins and a tie goes to the route, so `"/" = server` still owns `/` (and a host's root
+    // site) while `[sites.games] prefix = "/games"` serves `/games/…` beside it. The proxy
+    // sets X-Jkbase-Site (stripped from inbound, so trusted) when the request's hostname is
+    // bound to a site; `select_site` mounts that host's root site plus any longer-prefix
+    // site, and otherwise picks by prefix alone.
+    let host_site = req
+        .headers()
+        .get("x-jkbase-site")
+        .and_then(|v| v.to_str().ok());
+    let site = select_site(&state.sites, host_site, &path);
+    let site_depth = site.as_ref().map(|m| m.depth);
+    let outranked = |depth: usize| site_depth.is_some_and(|d| d > depth);
     for route in &state.route_config {
         let prefix = route.prefix.trim_end_matches('*');
-        if !path.starts_with(prefix) {
+        if !path.starts_with(prefix) || outranked(prefix_depth(&route.prefix)) {
             continue;
         }
         match route.kind {
@@ -112,8 +132,11 @@ pub(crate) async fn handle_request(
     }
 
     // Legacy implicit function route: `/functions/{name}`. Same request/response rules —
-    // 426 on upgrade, 404 (no fallthrough) on a missing function.
-    if let Some(func_name) = extract_function_name(&path) {
+    // 426 on upgrade, 404 (no fallthrough) on a missing function — and the same precedence,
+    // as a route at `/functions`.
+    if let Some(func_name) =
+        extract_function_name(&path).filter(|_| !outranked(prefix_depth(LEGACY_FUNCTIONS_PREFIX)))
+    {
         if jkbase_wsproxy::is_upgrade_request(req.headers()) {
             return Ok(box_full(upgrade_required_response()));
         }
@@ -124,19 +147,13 @@ pub(crate) async fn handle_request(
         return Ok(box_full(not_found_response()));
     }
 
-    // Static sites. The proxy sets X-Jkbase-Site (stripped from inbound, so trusted) when
-    // the request's hostname is bound to a site; `select_site` mounts that host's root
-    // site plus any longer-prefix site, and otherwise picks by prefix alone.
-    let host_site = req
-        .headers()
-        .get("x-jkbase-site")
-        .and_then(|v| v.to_str().ok());
-    if let Some((site, sub_path)) = select_site(&state.sites, host_site, &path) {
+    // Static sites: the site chosen above, when no route took the path.
+    if let Some(m) = site {
         return static_server::handle_static_with_path(
-            &site.root,
-            sub_path,
+            &m.site.root,
+            m.rest,
             req.uri(),
-            site.spa,
+            m.site.spa,
             &static_server::ReqConds::from_headers(req.headers()),
         )
         .await
@@ -188,7 +205,9 @@ pub(crate) async fn health_response(state: &AgentState) -> Response<Full<Bytes>>
 /// snapshot — the guest clock is frozen at snapshot time, so it lags by the paused
 /// duration; stepping it now (rather than waiting for chrony's next poll) means the
 /// first request after wake already sees correct time. chrony keeps disciplining.
-pub(crate) async fn resync_clock_response(_req: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
+pub(crate) async fn resync_clock_response(
+    _req: Request<hyper::body::Incoming>,
+) -> Response<Full<Bytes>> {
     let r = clock::resync_now();
     if r.ok {
         info!(detail = %r.detail, "clock resynced (direct PHC step)");
@@ -241,10 +260,10 @@ pub(crate) async fn logs_response(
 mod tests {
     use super::*;
     use crate::container_supervisor::ContainerSupervisor;
+    use crate::function_egress;
     use crate::function_runtime::FunctionRuntime;
     use crate::log_sink::LogSink;
     use crate::routing::{load_route_config, load_sites_config};
-    use crate::function_egress;
     use http_body_util::BodyExt;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
@@ -381,8 +400,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jkagent-sites-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (site, files) in [
-            ("studio", &[("index.html", "STUDIO"), ("app.js", "studio-js")][..]),
-            ("play", &[("index.html", "PLAY"), ("assets/g.js", "play-js")][..]),
+            (
+                "studio",
+                &[("index.html", "STUDIO"), ("app.js", "studio-js")][..],
+            ),
+            (
+                "play",
+                &[("index.html", "PLAY"), ("assets/g.js", "play-js")][..],
+            ),
             ("docs", &[("index.html", "DOCS")][..]),
         ] {
             for (name, body) in files {
@@ -405,11 +430,26 @@ mod tests {
         // The control plane may have recorded either site for the host.
         for host_site in ["studio", "play"] {
             let h = Some(host_site);
-            assert_eq!(get(addr, h, "/").await, (200, "STUDIO".into()), "{host_site}");
+            assert_eq!(
+                get(addr, h, "/").await,
+                (200, "STUDIO".into()),
+                "{host_site}"
+            );
             assert_eq!(get(addr, h, "/app.js").await, (200, "studio-js".into()));
-            assert_eq!(get(addr, h, "/verify").await, (200, "STUDIO".into()), "studio SPA fallback");
-            assert_eq!(get(addr, h, "/play/p123").await, (200, "PLAY".into()), "play SPA fallback");
-            assert_eq!(get(addr, h, "/play/assets/g.js").await, (200, "play-js".into()));
+            assert_eq!(
+                get(addr, h, "/verify").await,
+                (200, "STUDIO".into()),
+                "studio SPA fallback"
+            );
+            assert_eq!(
+                get(addr, h, "/play/p123").await,
+                (200, "PLAY".into()),
+                "play SPA fallback"
+            );
+            assert_eq!(
+                get(addr, h, "/play/assets/g.js").await,
+                (200, "play-js".into())
+            );
             assert_eq!(get(addr, h, "/playground").await, (200, "STUDIO".into()));
             // docs is bound elsewhere: on this host /docs is just a studio route.
             assert_eq!(get(addr, h, "/docs").await, (200, "STUDIO".into()));
@@ -419,4 +459,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A route takes only the paths no deeper static site mounts: legacy folders keep their
+    /// paths beside a catch-all `"/"` app, and a tie (a site at `/`) still goes to the route.
+    /// The routes target functions that aren't deployed, because a missing function answers
+    /// 404 without falling through to static — so a 404 here proves the ROUTE took the path.
+    #[tokio::test]
+    async fn a_deeper_site_beats_a_shallower_route_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("jkagent-route-site-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (site, file, body) in [
+            ("games", "space/index.html", "GAMES"),
+            ("old", "index.shtml", "OLD"),
+            ("root", "index.html", "ROOT"),
+            ("apidocs", "index.html", "APIDOCS"),
+            ("fndocs", "index.html", "FNDOCS"),
+        ] {
+            let f = dir.join(format!("_site_{site}")).join(file);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, body).unwrap();
+        }
+        std::fs::write(
+            dir.join("_sites.json"),
+            r#"[
+              {"name":"games","public":"g","spa":false,"prefix":"/games"},
+              {"name":"old","public":"o","spa":false,"prefix":"/old/"},
+              {"name":"root","public":"r","spa":false,"prefix":"/"},
+              {"name":"apidocs","public":"a","spa":false,"prefix":"/api/docs"},
+              {"name":"fndocs","public":"f","spa":false,"prefix":"/functions/docs"}
+            ]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("_routes.json"),
+            r#"{"/": {"service":"function","name":"web"},
+                "/api/*": {"service":"function","name":"api"}}"#,
+        )
+        .unwrap();
+        let addr = serve_agent(&dir).await;
+        for (path, want) in [
+            ("/games/space/", (200, "GAMES")),
+            ("/games/space/index.html", (200, "GAMES")),
+            ("/old/", (200, "OLD")),
+            ("/old", (301, "301 Moved Permanently")), // the site's own folder redirect
+            ("/api/docs/", (200, "APIDOCS")),
+            ("/functions/docs/", (200, "FNDOCS")),
+            // The tie: `"/"` route vs the site at `/` — the route keeps it.
+            ("/", (404, "not found")),
+            ("/index.html", (404, "not found")),
+            ("/wp-admin/", (404, "not found")),
+            // Sites mount at segment boundaries, so these stay the route's.
+            ("/gamesx", (404, "not found")),
+            ("/oldies/", (404, "not found")),
+            ("/api/x", (404, "not found")),
+            ("/api/docsx", (404, "not found")),
+            // The legacy `/functions/{name}` route outranks the `/` route, not a deeper site.
+            ("/functions/hello", (404, "not found")),
+        ] {
+            assert_eq!(
+                get(addr, None, path).await,
+                (want.0, want.1.into()),
+                "{path}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
