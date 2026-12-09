@@ -6,8 +6,9 @@
 //! gated on the per-deploy splice secret (fail-closed 404). `/admin/*` is reached ONLY on
 //! hard-coded paths with the in-guest admin token, which never leaves the guest.
 
+use crate::AgentState;
+use crate::backends::{not_found_response, upgrade_permits};
 use crate::container_supervisor::{self, ContainerSupervisor};
-use crate::{AgentState, not_found_response, upgrade_permits};
 use anyhow::{Context, Result};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;

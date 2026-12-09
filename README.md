@@ -206,8 +206,19 @@ server named `api` is reached by whatever paths/hosts you route to it.
 > "/" = { service = "server", name = "web" }
 > ```
 >
-> Longer route prefixes still win over `"/"`. Routes are checked before static sites, though, so a
-> `"/"` route takes every path a static site would otherwise serve.
+> Longer route prefixes still win over `"/"`. Static sites share the same rule: the **longer prefix
+> wins** between a route and a site, and a tie goes to the route. So a `"/"` route keeps `/` (even
+> with a site at `/`), while a site at a longer prefix is served beside it — handy for legacy
+> folders that keep their paths next to an app:
+>
+> ```toml
+> [routes]
+> "/" = { service = "server", name = "web" }
+>
+> [sites.games]                # https://<project>.jkbase.app/games/…
+> public = "./legacy/games"
+> prefix = "/games"
+> ```
 
 **Bring your own Dockerfile** (the escape hatch). The platform builds it *server-side* with
 [buildah](https://buildah.io/) — still no Docker on your machine — and runs the resulting image as
@@ -668,9 +679,10 @@ domains = ["example.com", "www.example.com"]
 
 `service` is either `"server"` or `"function"` (the only two honored values — anything else, and the
 route silently doesn't exist); `name` matches a `[servers.*]`/`[functions.*]` key. When several
-routes match, the **longest** prefix wins — `"/api/projects/*"` beats `"/api/*"` — and routes are
-checked before static sites. Static sites are routed by their own `prefix`/`domain`, not through
-`[routes]`.
+routes match, the **longest** prefix wins — `"/api/projects/*"` beats `"/api/*"`. Static sites are
+routed by their own `prefix`/`domain`, not through `[routes]`, and the same rule settles a route
+against a site: a site at `/docs` serves `/docs/…` under a `"/"` route, while a route and a site at
+the same prefix go to the route.
 
 Or attach domains imperatively with `jkbase domain add` (handy for `_acme-challenge` /
 TXT-verification flows). `--site <name>` binds a domain to one site within a multi-site project.

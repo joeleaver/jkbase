@@ -1200,8 +1200,8 @@ mod tests {
                 );
                 libc::close(fd);
             }
-            crate::add_loopback_flow_source(L4_FLOW_SOURCE_ADDR).expect("add alias");
-            crate::add_loopback_flow_source(L4_FLOW_SOURCE_ADDR).expect("re-add is idempotent");
+            crate::boot::add_loopback_flow_source(L4_FLOW_SOURCE_ADDR).expect("add alias");
+            crate::boot::add_loopback_flow_source(L4_FLOW_SOURCE_ADDR).expect("re-add is idempotent");
 
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
