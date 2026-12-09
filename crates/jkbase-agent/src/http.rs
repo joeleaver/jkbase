@@ -521,6 +521,12 @@ mod tests {
                 "{path}"
             );
         }
+        // On a host bound to `root`, that root site (depth 0) still loses to the `"/"` route,
+        // while the deeper sites still mount beside it.
+        let bound = Some("root");
+        assert_eq!(get(addr, bound, "/").await, (404, "not found".into()));
+        assert_eq!(get(addr, bound, "/games/space/").await, (200, "GAMES".into()));
+        assert_eq!(get(addr, bound, "/old/").await, (200, "OLD".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
