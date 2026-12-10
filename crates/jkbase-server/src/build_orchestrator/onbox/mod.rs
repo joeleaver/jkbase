@@ -17,6 +17,8 @@ use jkbase_control::store::{BuildPhase, BuildRecord, Project, ProjectState, Stor
 
 mod bun;
 mod cache_lineage;
+mod df_harness;
+mod df_layer_cache;
 mod dockerfile;
 mod fanout;
 mod fetch_seal;
@@ -32,6 +34,8 @@ mod managed_db_reach;
 mod pipeline;
 mod readoption;
 mod snapshots;
+mod two_phase;
+mod two_phase_seal;
 
 pub(crate) use lang_harness::{BuildTuning, networked_lang_build_opts, write_lang_manifest};
 use lang_harness::{networked_lang_build, networked_lang_build_try};

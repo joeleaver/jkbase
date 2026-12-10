@@ -3,6 +3,11 @@
 //!
 //! Phase 1 ([`fetch`], before the seal): pull every external image the fetch stage and the
 //! final stage reach, then `buildah build --target <fetch_stage>`, recording its image id.
+//!
+//! Neither build here passes `--iidfile`: given one, buildah (1.44) stops printing the
+//! `--> <id>` line for each step it builds, and those lines are what keeps phase 1's step
+//! images from GC (`storage::keep`) and what lets the guard name the step that changed. Each
+//! build tags its image instead and the id is read back from the tag ([`tagged_id`]).
 //! Both stop at the window's end ([`FetchWindow`]); the host's seal is what really ends the
 //! window, and a phase 1 it cut short fails there too.
 //!
@@ -19,15 +24,17 @@ use super::storage::{self, Attempt, Store};
 use super::{IMAGE_TAG, apply_proxy, build_command, steps, supervise};
 use crate::buildpack::{BuildContext, FetchWindow};
 use anyhow::{Context, Result, anyhow};
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
 /// The tag phase 1 gives the fetch stage's image (it also keeps it from GC).
 const FETCH_TAG: &str = "jkbuild-fetch:latest";
+/// The tag the reuse guard gives its offline rebuild of the fetch stage, to read its id. It
+/// never persists: phase 2's writes are not captured (N3).
+const GUARD_TAG: &str = "jkbuild-guard:latest";
 /// Under scratch: the fetch stage's image id, as phase 1 built it.
 const FETCH_IID: &str = "fetch-image-id";
-/// Under scratch: the fetch stage's image id, as the reuse guard rebuilt it offline.
-const GUARD_IID: &str = "guard-image-id";
 
 /// Read the Dockerfile at `path` for two-phase mode and check what the mode requires before
 /// anything is built (design §4.2 step 1, §4.6): every stage parses as buildah parses it, and
@@ -94,14 +101,7 @@ pub(super) fn fetch(
             &store.buildah,
             dockerfile,
             ctx.app_dir,
-            [
-                "--target".into(),
-                stage.into(),
-                "--iidfile".into(),
-                iid.clone().into_os_string(),
-                "-t".into(),
-                FETCH_TAG.into(),
-            ],
+            target_flags(stage, FETCH_TAG, false),
         );
         apply_proxy(&mut cmd, ctx);
         let run = storage::run_kept(store, "buildah build", cmd, until)?;
@@ -112,15 +112,54 @@ pub(super) fn fetch(
             );
             return Err(window_exceeded(stage, window, &at));
         }
-        Ok(if run.output.status.success() {
-            Attempt::Built
-        } else {
-            Attempt::Failed {
+        if !run.output.status.success() {
+            return Ok(Attempt::Failed {
                 what: format!("fetch stage `{stage}` (phase 1, online)"),
                 out: run.output,
-            }
-        })
+            });
+        }
+        let id = tagged_id(&store.buildah, FETCH_TAG)?;
+        std::fs::write(&iid, id).with_context(|| format!("writing {}", iid.display()))?;
+        Ok(Attempt::Built)
     })
+}
+
+/// `buildah build` flags that build `stage` and tag it `tag` (`--pull=never` for an offline
+/// build). Never `--iidfile`: see the module docs. Pure.
+fn target_flags(stage: &str, tag: &str, offline: bool) -> Vec<OsString> {
+    let mut flags: Vec<OsString> = Vec::new();
+    if offline {
+        flags.push("--pull=never".into());
+    }
+    flags.extend(["--target".into(), stage.into(), "-t".into(), tag.into()]);
+    flags
+}
+
+/// The full id of the image `tag` names, as `buildah inspect` reports it.
+fn tagged_id(buildah: &Buildah, tag: &str) -> Result<String> {
+    let out = buildah.capture(
+        "buildah inspect",
+        [
+            "inspect",
+            "--type",
+            "image",
+            "--format",
+            "{{.FromImageID}}",
+            tag,
+        ],
+    )?;
+    image_id(&out).with_context(|| format!("reading the image id of {tag}"))
+}
+
+/// A full image id (64 lowercase hex digits) from `buildah inspect`'s output. Pure.
+fn image_id(out: &str) -> Result<String> {
+    let id = out.trim();
+    let id = id.strip_prefix("sha256:").unwrap_or(id);
+    if id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(id.to_string())
+    } else {
+        Err(anyhow!("`{id}` is not an image id"))
+    }
 }
 
 /// `buildah pull` for one image, through the proxy. A digest-pinned reference is pulled only
@@ -165,24 +204,21 @@ pub(super) fn offline(
     let scratch = storage::scratch_of(ctx);
     let fetched = std::fs::read_to_string(scratch.join(FETCH_IID))
         .context("reading the fetch stage's image id (phase 1 recorded none)")?;
-    let guard_iid = scratch.join(GUARD_IID);
-    let _ = std::fs::remove_file(&guard_iid);
     let guard = buildah::output(
         "buildah build (reuse guard)",
         build_command(
             buildah,
             dockerfile,
             ctx.app_dir,
-            [
-                "--pull=never".into(),
-                "--target".into(),
-                stage.into(),
-                "--iidfile".into(),
-                guard_iid.clone().into_os_string(),
-            ],
+            target_flags(stage, GUARD_TAG, true),
         ),
     )?;
-    let rebuilt = std::fs::read_to_string(&guard_iid).ok();
+    // Only a guard that succeeded tagged an image; a stale tag must not be read as its result.
+    let rebuilt = if guard.status.success() {
+        Some(tagged_id(buildah, GUARD_TAG)?)
+    } else {
+        None
+    };
     reuse_verdict(stage, &fetched, rebuilt.as_deref(), &guard)?;
 
     let out = buildah::output(
@@ -209,7 +245,7 @@ pub(super) fn offline(
     ))
 }
 
-/// Whether the guard's offline rebuild of the fetch stage (`guard`, which wrote the image id
+/// Whether the guard's offline rebuild of the fetch stage (`guard`, whose image id is
 /// `rebuilt`) reproduced phase 1's image `fetched`. Pure.
 fn reuse_verdict(
     stage: &str,
@@ -254,6 +290,41 @@ mod tests {
     }
 
     const ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn builds_tag_their_image_and_never_write_an_iidfile() {
+        // buildah prints no `--> <id>` step lines when given `--iidfile`, which would leave
+        // phase 1's step images unkept and the guard unable to name a changed step.
+        let online = target_flags("deps", FETCH_TAG, false);
+        assert_eq!(online, ["--target", "deps", "-t", FETCH_TAG]);
+        let offline = target_flags("deps", GUARD_TAG, true);
+        assert_eq!(
+            offline,
+            ["--pull=never", "--target", "deps", "-t", GUARD_TAG]
+        );
+        assert!(
+            online
+                .iter()
+                .chain(&offline)
+                .all(|f| !f.to_string_lossy().contains("iidfile"))
+        );
+    }
+
+    #[test]
+    fn an_image_id_is_read_from_inspect() {
+        assert_eq!(image_id(ID).unwrap(), ID);
+        assert_eq!(image_id(&format!("{ID}\n")).unwrap(), ID);
+        assert_eq!(image_id(&format!("sha256:{ID}")).unwrap(), ID);
+        for bad in [
+            "",
+            "0123456789ab",
+            &ID.to_uppercase(),
+            &format!("{ID}0"),
+            "image not known",
+        ] {
+            assert!(image_id(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn the_same_image_passes_the_guard() {
