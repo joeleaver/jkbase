@@ -68,6 +68,18 @@ name = "api"
         // throws and the handler returns 503 (caught) so the poll keeps retrying.
         // Seeding only-when-empty makes it idempotent against poll retries AND lets a
         // post-reboot request read "alpha" back WITHOUT re-seeding — proving persistence.
+        // The cold-start rung: like `OfflineNoDep`, but the app sleeps 5 s before it binds its
+        // port, so the agent's :80 is up long before the app is (the 2026-12-10 incident shape).
+        Workload::LateListen => {
+            write(
+                src.join("server/server.ts"),
+                "const port = Number(process.env.PORT) || 3000;\nconsole.log(\"sleeping before listen\");\nawait Bun.sleep(5000);\nBun.serve({ port, fetch() { return new Response(\"ok\\n\"); } });\nconsole.log(\"listening on \" + port);\n",
+            );
+            write(
+                src.join("server/package.json"),
+                "{\n  \"name\": \"bunfix\",\n  \"module\": \"server.ts\",\n  \"packageManager\": \"bun@1.3.14\",\n  \"scripts\": { \"start\": \"bun run server.ts\" }\n}\n",
+            );
+        }
         Workload::OfflineDatabase => {
             write(
                 src.join("server/server.ts"),
