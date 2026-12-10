@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
-
 /// Reserved supervised-server name of the managed database. It is loopback-only and must
 /// NEVER be reachable via a tenant route: `get_server_for_route` excludes it, and the host
 /// fences the name from `[routes.*]`/server/site names at deploy (validate_manifest).
@@ -133,7 +132,6 @@ fn db_manifest(admin_token: Option<&str>, meta_dir: &Path) -> ServerManifest {
 }
 
 impl ContainerSupervisor {
-
     /// Start the managed database (RhypeDB) as a dedicated, loopback-only supervised
     /// server composed from the rhypedb runtime layer (`lowerdir=rhypedb:base`). This is
     /// NOT a tenant server: it never appears in `_servers/` or the route table, binds only
@@ -196,16 +194,13 @@ impl ContainerSupervisor {
         );
         let process = spawn_server_layered(NAME, &manifest, &lowerdirs, &self.logs)?;
         let mut servers = self.servers.write().await;
-        servers.push(ManagedServer {
-            name: NAME.to_string(),
+        servers.push(ManagedServer::new(
+            NAME.to_string(),
             manifest,
-            rootfs_dir: PathBuf::from("/"),
-            layers: Some(lowerdirs),
-            process: Some(process),
-            healthy: false,
-            restart_count: 0,
-            next_restart_at: None,
-        });
+            PathBuf::from("/"),
+            Some(lowerdirs),
+            process,
+        ));
         Ok(())
     }
 
@@ -233,8 +228,7 @@ impl ContainerSupervisor {
         let manifest = db_manifest(admin_token, Path::new(RHYPEDB_META_DIR)); // sees the staged snapshot → restore env
         let process = spawn_server_layered(&srv.name, &manifest, &lowerdirs, &self.logs)?;
         srv.manifest = manifest;
-        srv.process = Some(process);
-        srv.healthy = false;
+        srv.set_process(process);
         srv.restart_count = 0;
         srv.next_restart_at = None;
         Ok(())

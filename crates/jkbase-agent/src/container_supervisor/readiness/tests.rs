@@ -1,0 +1,123 @@
+use super::*;
+use crate::container_supervisor::test_support::{alive_child, free_port};
+use tokio::net::TcpListener;
+use tokio::process::Command;
+
+#[tokio::test]
+async fn a_late_binder_is_waited_for_and_becomes_ready() {
+    let port = free_port().await;
+    let child = alive_child();
+    let r = Readiness::track("app", port, child.id(), Duration::from_secs(10));
+    assert_eq!(r.phase(), Phase::Starting);
+    let bind = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        TcpListener::bind(("127.0.0.1", port)).await.unwrap()
+    });
+    let t0 = std::time::Instant::now();
+    assert_eq!(r.settled().await, Phase::Ready);
+    let waited = t0.elapsed();
+    assert!(
+        waited >= Duration::from_millis(350),
+        "returned before the bind: {waited:?}"
+    );
+    assert!(
+        waited < Duration::from_secs(2),
+        "slow to notice the bind: {waited:?}"
+    );
+    drop(bind.await.unwrap());
+}
+
+#[tokio::test]
+async fn a_server_that_never_binds_times_out_at_the_window_then_stops_waiting() {
+    let port = free_port().await;
+    let child = alive_child();
+    let r = Readiness::track("app", port, child.id(), Duration::from_millis(300));
+    let t0 = std::time::Instant::now();
+    assert_eq!(r.settled().await, Phase::StartTimedOut);
+    let waited = t0.elapsed();
+    assert!(
+        waited >= Duration::from_millis(250) && waited < Duration::from_secs(2),
+        "{waited:?}"
+    );
+    // Past the window nobody waits any more.
+    let t1 = std::time::Instant::now();
+    assert_eq!(r.settled().await, Phase::StartTimedOut);
+    assert!(t1.elapsed() < Duration::from_millis(50));
+}
+
+#[tokio::test]
+async fn an_exiting_process_releases_waiters_at_once() {
+    let port = free_port().await;
+    let child = Command::new("sh")
+        .args(["-c", "sleep 0.2; exit 3"])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    // A long window: only the pidfd can end the wait early.
+    let r = Readiness::track("app", port, child.id(), Duration::from_secs(20));
+    let t0 = std::time::Instant::now();
+    assert_eq!(r.settled().await, Phase::Exited);
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    drop(child);
+}
+
+#[tokio::test]
+async fn an_already_listening_server_is_ready_promptly() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let child = alive_child();
+    let r = Readiness::track("app", port, child.id(), Duration::from_secs(10));
+    let t0 = std::time::Instant::now();
+    assert_eq!(r.settled().await, Phase::Ready);
+    assert!(t0.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn phases_only_move_forward() {
+    let port = free_port().await;
+    let child = alive_child();
+    let r = Readiness::track("app", port, child.id(), Duration::from_millis(100));
+    assert_eq!(r.settled().await, Phase::StartTimedOut);
+    // A late binder seen after the window is still promoted.
+    r.mark_ready();
+    assert_eq!(r.phase(), Phase::Ready);
+    // Ready never goes back to a starting state; only a reap moves it on.
+    transition(&r.inner.tx, Phase::StartTimedOut);
+    transition(&r.inner.tx, Phase::Starting);
+    assert_eq!(r.phase(), Phase::Ready);
+    r.mark_exited();
+    assert_eq!(r.phase(), Phase::Exited);
+    // Exited is terminal: a respawn gets a new handle.
+    r.mark_ready();
+    assert_eq!(r.phase(), Phase::Exited);
+}
+
+#[tokio::test]
+async fn many_waiters_share_one_probe_and_all_see_the_bind() {
+    let port = free_port().await;
+    let child = alive_child();
+    let r = Readiness::track("app", port, child.id(), Duration::from_secs(10));
+    let waiters: Vec<_> = (0..200)
+        .map(|_| {
+            let r = r.clone();
+            tokio::spawn(async move { r.settled().await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    for w in waiters {
+        assert_eq!(w.await.unwrap(), Phase::Ready);
+    }
+}
+
+#[tokio::test]
+async fn the_probe_ends_when_its_handle_is_dropped() {
+    let port = free_port().await;
+    let child = alive_child();
+    let r = Readiness::track("app", port, child.id(), Duration::from_secs(30));
+    let weak = Arc::downgrade(&r.inner);
+    drop(r);
+    // The probe holds only a Weak, so the state is freed at once and the task exits on its next
+    // tick instead of polling out the 30s window.
+    assert!(weak.upgrade().is_none());
+}

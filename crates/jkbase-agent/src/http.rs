@@ -112,8 +112,8 @@ pub(crate) async fn handle_request(
         }
         match route.kind {
             RouteKind::Server => {
-                if let Some(port) = state.containers.get_server_for_route(&route.name).await {
-                    return Ok(proxy_to_server(port, req).await);
+                if let Some(target) = state.containers.get_server_for_route(&route.name).await {
+                    return Ok(proxy_to_server(target, req).await);
                 }
             }
             RouteKind::Function => {

@@ -3,10 +3,14 @@
 //! the managed-database specifics in [`database`].
 
 mod database;
+mod readiness;
 mod spawn;
+#[cfg(test)]
+pub(crate) mod test_support;
 
-pub(crate) use database::snapshot_is_complete;
 use database::DB_SERVER_NAME;
+pub(crate) use database::snapshot_is_complete;
+pub(crate) use readiness::{Phase, Readiness};
 use spawn::{bind_mount, extract_tarball, remount_rw, spawn_server_chroot, spawn_server_layered};
 
 use crate::log_sink::LogSink;
@@ -19,7 +23,6 @@ use std::time::{Duration, Instant};
 use tokio::process::Child;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeMount {
@@ -54,6 +57,10 @@ struct ManagedServer {
     /// `None` ⇒ legacy flat chroot server.
     layers: Option<Vec<PathBuf>>,
     process: Option<Child>,
+    /// Whether the CURRENT `process` is accepting on `manifest.port` yet — the signal the request
+    /// path waits on during a cold start instead of failing on the first refused connect. Replaced
+    /// with each spawn ([`ManagedServer::set_process`]); see [`readiness`].
+    readiness: Readiness,
     healthy: bool,
     /// Consecutive (re)spawn attempts since the server was last healthy. Reset to 0 once
     /// it passes a health check. Drives the exponential restart backoff so a crash-looping
@@ -62,6 +69,50 @@ struct ManagedServer {
     /// Earliest instant the next (re)spawn may be attempted (the backoff gate). `None` ⇒
     /// respawn immediately on the next pass (a fresh server or a recovered one).
     next_restart_at: Option<Instant>,
+}
+
+impl ManagedServer {
+    fn new(
+        name: String,
+        manifest: ServerManifest,
+        rootfs_dir: PathBuf,
+        layers: Option<Vec<PathBuf>>,
+        process: Child,
+    ) -> Self {
+        let readiness = track(&name, &manifest, &process);
+        Self {
+            name,
+            manifest,
+            rootfs_dir,
+            layers,
+            process: Some(process),
+            readiness,
+            healthy: false,
+            restart_count: 0,
+            next_restart_at: None,
+        }
+    }
+
+    /// Install a freshly spawned process (the previous one is already gone): it starts not
+    /// ready, under a new readiness signal. Anyone still waiting on the old signal is released
+    /// with `Exited` rather than left to sit out its window.
+    fn set_process(&mut self, process: Child) {
+        self.readiness.mark_exited();
+        self.readiness = track(&self.name, &self.manifest, &process);
+        self.process = Some(process);
+        self.healthy = false;
+    }
+}
+
+/// Start the readiness signal for `process`, just spawned to serve `manifest.port`.
+fn track(name: &str, manifest: &ServerManifest, process: &Child) -> Readiness {
+    Readiness::track(name, manifest.port, process.id(), readiness::STARTUP_WINDOW)
+}
+
+/// A routable server's port and the readiness signal of its current process.
+pub(crate) struct RouteTarget {
+    pub port: u16,
+    pub readiness: Readiness,
 }
 
 pub struct ContainerSupervisor {
@@ -83,6 +134,9 @@ pub struct ServerStatus {
     pub port: u16,
     pub running: bool,
     pub healthy: bool,
+    /// Startup phase of the current process (`starting` / `ready` / `start_timed_out` /
+    /// `exited`) — diagnostic, on `/_jkbase/health`.
+    pub phase: Phase,
 }
 
 impl ContainerSupervisor {
@@ -186,16 +240,9 @@ impl ContainerSupervisor {
                 (rootfs_dir, process)
             };
 
-            servers.push(ManagedServer {
-                name,
-                manifest,
-                rootfs_dir,
-                layers,
-                process: Some(process),
-                healthy: false,
-                restart_count: 0,
-                next_restart_at: None,
-            });
+            servers.push(ManagedServer::new(
+                name, manifest, rootfs_dir, layers, process,
+            ));
         }
 
         Ok(())
@@ -216,6 +263,7 @@ impl ContainerSupervisor {
                     port: s.manifest.port,
                     running,
                     healthy: s.healthy,
+                    phase: s.readiness.phase(),
                 }
             })
             .collect()
@@ -234,6 +282,7 @@ impl ContainerSupervisor {
                         warn!(server = %server.name, exit_code = ?status.code(), "server process exited");
                         server.healthy = false;
                         server.process = None;
+                        server.readiness.mark_exited();
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -267,7 +316,7 @@ impl ContainerSupervisor {
                 match respawn {
                     Ok(new_process) => {
                         info!(server = %server.name, attempt = server.restart_count, "restarted server");
-                        server.process = Some(new_process);
+                        server.set_process(new_process);
                     }
                     Err(e) => {
                         error!(server = %server.name, attempt = server.restart_count, error = %e, "failed to restart server; retrying after backoff");
@@ -293,8 +342,10 @@ impl ContainerSupervisor {
                 warn!(server = %server.name, "server health check failed");
             }
 
-            // A healthy server clears its restart backoff so a later crash restarts promptly.
+            // A healthy server clears its restart backoff so a later crash restarts promptly, and
+            // counts as ready (this is how a binder later than its startup window gets promoted).
             if server.healthy {
+                server.readiness.mark_ready();
                 server.restart_count = 0;
                 server.next_restart_at = None;
             }
@@ -308,7 +359,7 @@ impl ContainerSupervisor {
         !self.servers.read().await.is_empty()
     }
 
-    pub async fn get_server_for_route(&self, route_name: &str) -> Option<u16> {
+    pub(crate) async fn get_server_for_route(&self, route_name: &str) -> Option<RouteTarget> {
         let servers = self.servers.read().await;
         servers
             .iter()
@@ -316,7 +367,10 @@ impl ContainerSupervisor {
             // route named `rhypedb` can never be proxied to (defense in depth — the host
             // also rejects such a route at deploy). See DB_SERVER_NAME.
             .find(|s| s.name != DB_SERVER_NAME && s.name == route_name)
-            .map(|s| s.manifest.port)
+            .map(|s| RouteTarget {
+                port: s.manifest.port,
+                readiness: s.readiness.clone(),
+            })
     }
 }
 
