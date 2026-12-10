@@ -259,7 +259,7 @@ async fn hibernated_vm_restores_after_restart_onbox() {
             // backfill registers the BASE project Hibernated; a DB VM has no state of its own
             // until woken, and a stateless wake takes the same allocation path as a Hibernated one.
             if p.vm_states.get(pid) != Some(&VmLifecycle::Hibernated)
-                || p.vm_states.get(&vm).is_some()
+                || p.vm_states.contains_key(&vm)
             {
                 return Err("unexpected lifecycle state after the restart".into());
             }
