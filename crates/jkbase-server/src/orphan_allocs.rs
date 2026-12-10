@@ -128,6 +128,10 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
 }
 
 #[cfg(test)]
+#[path = "orphan_allocs_onbox.rs"]
+mod onbox;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use jkbase_control::store::{Project, ProjectState, SnapshotMeta};
