@@ -1,11 +1,12 @@
 //! Process shutdown. An UPGRADE restart (fresh `.upgrading` flag) drains HTTP and leaves tenant
-//! VMs running for the successor to re-adopt; a real shutdown hibernates every running VM.
+//! VMs running for the successor to re-adopt; a real shutdown hibernates every running VM it can
+//! within systemd's stop timeout and leaves the rest running for re-adoption.
 
 use crate::hibernate::hibernate_project;
-use crate::l4_runtime;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::teardown::force_stop_and_cleanup;
+use crate::{build_reaper, l4_runtime};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,6 +72,9 @@ pub(crate) async fn shutdown_signal(
         _ = ctrl_c => {},
         _ = sigterm.recv() => {},
     }
+    // The stop budget runs from the SIGTERM — systemd's TimeoutStopSec does — not from whenever
+    // the hibernation pass gets the platform lock.
+    let sigterm_at = tokio::time::Instant::now();
 
     // VM re-adoption §8: an UPGRADE restart (a fresh .upgrading flag) leaves tenant VMs RUNNING for
     // the next process to re-adopt — the zero-bounce goal. Phase 2 ALSO keeps the data plane up:
@@ -125,9 +129,26 @@ pub(crate) async fn shutdown_signal(
     }
 
     // Normal shutdown: the VMs hibernate, so no agent survives to resume against. Drop any
-    // hand-off rather than leaving the client 5-tuples of every live session on disk.
+    // hand-off rather than leaving the client 5-tuples of every live session on disk. (A VM the
+    // pass runs out of time for, or one a request wakes during it, is re-adopted without its L4
+    // flow identities: it keeps serving, at the cost of tuple continuity.)
     l4_runtime::handover::discard(&data_dir);
-    info!("shutdown signal received, hibernating running VMs...");
+    // Kill the build VMs running at the SIGTERM first: their memory + I/O go to the snapshots, and
+    // the out-of-time exit below skips the jailer's kill_on_drop, which otherwise ends them on a
+    // stop. Runtime VMs are untouched. A build admitted DURING the pass is ended by that destructor
+    // on the normal return, but outlives an out-of-time exit until the next start's reaper — as
+    // every build did when systemd SIGKILLed the stop. Inside the budget: the bounds count from
+    // the SIGTERM.
+    let reaped = build_reaper::reap_orphan_builds(&build_reaper::ReapPaths::host(
+        Path::new("/sys/fs/cgroup"),
+        "jkbase-build",
+        &data_dir.join("bj"),
+    ))
+    .await;
+    info!(
+        ?reaped,
+        "shutdown signal received, build VMs killed; hibernating running VMs..."
+    );
 
     let running_projects: Vec<String> = {
         let plat = platform.lock().await;
@@ -138,24 +159,247 @@ pub(crate) async fn shutdown_signal(
             .collect()
     };
 
-    for project_id in &running_projects {
-        info!(project = %project_id, "hibernating for shutdown");
-        if let Err(e) = hibernate_project(
-            project_id,
-            platform.clone(),
-            routing.clone(),
-            shipper.clone(),
-            None,
-            None,
-        )
-        .await
-        {
-            // hibernate_project self-cleans its own wedge/timeout paths; this is a
-            // last-resort catch for an unexpected Err, routed through the same helper.
-            tracing::error!(project = %project_id, error = %e, "hibernate errored, force stopping");
-            force_stop_and_cleanup(project_id, &platform, None).await;
+    let n = running_projects.len();
+    let outcome = bounded_shutdown(
+        sigterm_at,
+        running_projects,
+        SHUTDOWN_HIBERNATE_CONCURRENCY,
+        SHUTDOWN_LAUNCH_WINDOW,
+        SHUTDOWN_HARD_DEADLINE,
+        move |project_id| {
+            let (platform, routing, shipper) = (platform.clone(), routing.clone(), shipper.clone());
+            async move {
+                info!(project = %project_id, "hibernating for shutdown");
+                if let Err(e) =
+                    hibernate_project(&project_id, platform.clone(), routing, shipper, None, None)
+                        .await
+                {
+                    // hibernate_project self-cleans its own wedge/timeout paths; this is a
+                    // last-resort catch for an unexpected Err, routed through the same helper.
+                    tracing::error!(project = %project_id, error = %e, "hibernate errored, force stopping");
+                    force_stop_and_cleanup(&project_id, &platform, None).await;
+                }
+            }
+        },
+    )
+    .await;
+
+    if outcome.left_running.is_empty() && outcome.unsettled == 0 {
+        // Return: axum drains the api and `main` returns, running the destructors (build VMs die
+        // with their tasks). A VM a request woke during the pass dies with them, unsnapshotted, as
+        // before this pass was bounded.
+        info!(vms = n, "all VMs hibernated, shutdown complete");
+        return;
+    }
+    // Out of time. The VMs never started keep their hand-off records and run on in the
+    // jkbase-runtime cgroup (KillMode=mixed spares it), so the next start re-adopts them as after an
+    // upgrade; a host going down takes them with it, as systemd's SIGKILL would have. A hibernation
+    // still in flight has already dropped its hand-off record (hibernate.rs R4), so the next start
+    // reaps its paused FC and it cold-boots: no snapshot meta was published, so nothing
+    // half-written is ever restored. Exit WITHOUT destructors: returning would drop PlatformState,
+    // and VmInstance's kill_on_drop would SIGKILL the very VMs left for re-adoption.
+    tracing::warn!(
+        left_running = ?outcome.left_running,
+        unsettled = outcome.unsettled,
+        "shutdown hibernation out of time; leaving the rest running for re-adoption"
+    );
+    std::process::exit(0);
+}
+
+/// Hibernations run at once during a real shutdown. Serial hibernation of a busy host overran
+/// `TimeoutStopSec` (2026-12-10: SIGKILLed mid-snapshot), and snapshot I/O, not CPU, is the cost.
+pub(crate) const SHUTDOWN_HIBERNATE_CONCURRENCY: usize = 4;
+/// No hibernation STARTS after this much of the stop. A started one needs ~65 s at worst on its own
+/// (2 s health probe + 3 s log flush + the 60 s snapshot bound in `hibernate_project`), plus any
+/// wait for the platform lock and the force-stop arm's cleanup; the ~5 s left before
+/// [`SHUTDOWN_HARD_DEADLINE`] absorbs that, and the deadline bounds it whatever happens.
+pub(crate) const SHUTDOWN_LAUNCH_WINDOW: Duration = Duration::from_secs(40);
+/// The whole shutdown hibernation pass ends by here — under the units' `TimeoutStopSec=120`
+/// (tools/provision.sh, tools/deploy-server.sh), so this process exits on its own terms rather
+/// than being SIGKILLed mid-snapshot.
+pub(crate) const SHUTDOWN_HARD_DEADLINE: Duration = Duration::from_secs(110);
+
+/// What a bounded shutdown pass left behind.
+#[derive(Debug, Default)]
+pub(crate) struct ShutdownOutcome {
+    /// Never started before the launch window closed: still running, hand-off intact.
+    pub(crate) left_running: Vec<String>,
+    /// Started but not finished by the hard deadline.
+    pub(crate) unsettled: usize,
+}
+
+/// Run `hibernate` over `ids`, at most `concurrency` at a time, starting none after
+/// `launch_window` and waiting for none past `hard_deadline` (both from `start`, the SIGTERM).
+pub(crate) async fn bounded_shutdown<F, Fut>(
+    start: tokio::time::Instant,
+    ids: Vec<String>,
+    concurrency: usize,
+    launch_window: Duration,
+    hard_deadline: Duration,
+    hibernate: F,
+) -> ShutdownOutcome
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let slots = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+    let mut running = tokio::task::JoinSet::new();
+    let mut out = ShutdownOutcome::default();
+    for id in ids {
+        // Checked first: `timeout_at` polls its future before the deadline, so with a free slot
+        // an acquire past the window would still succeed and start a hibernation too late to
+        // settle — one that has already dropped its hand-off when the process exits.
+        if tokio::time::Instant::now() >= start + launch_window {
+            out.left_running.push(id);
+            continue;
         }
+        let slot =
+            tokio::time::timeout_at(start + launch_window, slots.clone().acquire_owned()).await;
+        let Ok(Ok(slot)) = slot else {
+            out.left_running.push(id);
+            continue;
+        };
+        let fut = hibernate(id);
+        running.spawn(async move {
+            fut.await;
+            drop(slot);
+        });
+    }
+    let drained = tokio::time::timeout_at(start + hard_deadline, async {
+        while running.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        out.unsettled = running.len();
+        // Leave them be rather than abort them: an abort would run their destructors mid-snapshot
+        // (SIGKILL the paused FC, half-run cleanup). The caller exits next, skipping all of it.
+        running.detach_all();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn ids(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("p{i}")).collect()
     }
 
-    info!("all VMs hibernated, shutdown complete");
+    /// Fast hibernations all run, never more than `concurrency` at once, and settle the pass.
+    #[tokio::test(start_paused = true)]
+    async fn bounded_shutdown_runs_all_within_the_concurrency_cap() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(StdMutex::new(Vec::new()));
+        let (l, p, d) = (live.clone(), peak.clone(), done.clone());
+        let out = bounded_shutdown(
+            tokio::time::Instant::now(),
+            ids(10),
+            3,
+            SHUTDOWN_LAUNCH_WINDOW,
+            SHUTDOWN_HARD_DEADLINE,
+            move |id| {
+                let (l, p, d) = (l.clone(), p.clone(), d.clone());
+                async move {
+                    let now = l.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    l.fetch_sub(1, Ordering::SeqCst);
+                    d.lock().unwrap().push(id);
+                }
+            },
+        )
+        .await;
+        assert!(out.left_running.is_empty());
+        assert_eq!(out.unsettled, 0);
+        assert_eq!(done.lock().unwrap().len(), 10);
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+    }
+
+    /// The 2026-12-10 shape: slow snapshots on a busy host. Nothing starts after the launch
+    /// window (those VMs are left running, by id, for re-adoption), and the pass returns by the
+    /// hard deadline even when started hibernations hang.
+    #[tokio::test(start_paused = true)]
+    async fn bounded_shutdown_stops_launching_and_returns_by_the_deadline() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let s = started.clone();
+        let t0 = tokio::time::Instant::now();
+        // Each takes 30 s, except p4 which hangs forever.
+        let out = bounded_shutdown(
+            tokio::time::Instant::now(),
+            ids(12),
+            2,
+            Duration::from_secs(40),
+            Duration::from_secs(110),
+            move |id| {
+                s.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let secs = if id == "p4" { 10_000 } else { 30 };
+                    tokio::time::sleep(Duration::from_secs(secs)).await;
+                }
+            },
+        )
+        .await;
+        assert!(t0.elapsed() <= Duration::from_secs(110));
+        // Slots free at 30 s (p0,p1 → p2,p3 start); the next free at 60 s, past the window.
+        assert_eq!(started.load(Ordering::SeqCst), 4);
+        assert_eq!(out.left_running, ids(12)[4..].to_vec());
+        assert_eq!(
+            out.unsettled, 0,
+            "p2/p3 settle at 60 s, well inside the deadline"
+        );
+
+        // A started hibernation that outlives the hard deadline is reported, not awaited.
+        let t0 = tokio::time::Instant::now();
+        let out = bounded_shutdown(
+            tokio::time::Instant::now(),
+            ids(1),
+            4,
+            Duration::from_secs(40),
+            Duration::from_secs(110),
+            |_| async {
+                tokio::time::sleep(Duration::from_secs(10_000)).await;
+            },
+        )
+        .await;
+        assert_eq!(t0.elapsed(), Duration::from_secs(110));
+        assert!(out.left_running.is_empty());
+        assert_eq!(out.unsettled, 1);
+    }
+
+    /// A pass that only gets going after the window (e.g. the platform lock was held) starts
+    /// nothing, even with every slot free.
+    #[tokio::test(start_paused = true)]
+    async fn bounded_shutdown_past_the_window_starts_nothing() {
+        let sigterm_at = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let started = Arc::new(AtomicUsize::new(0));
+        let s = started.clone();
+        let out = bounded_shutdown(
+            sigterm_at,
+            ids(3),
+            4,
+            SHUTDOWN_LAUNCH_WINDOW,
+            SHUTDOWN_HARD_DEADLINE,
+            move |_| {
+                s.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        )
+        .await;
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert_eq!(out.left_running, ids(3));
+        assert_eq!(out.unsettled, 0);
+    }
+
+    /// The constants keep their reason: a hibernation started at the edge of the window
+    /// (~65 s worst case) settles by the deadline, and the deadline beats systemd's SIGKILL.
+    #[test]
+    fn shutdown_budget_fits_the_stop_timeout() {
+        assert!(SHUTDOWN_LAUNCH_WINDOW + Duration::from_secs(65) <= SHUTDOWN_HARD_DEADLINE);
+        assert!(SHUTDOWN_HARD_DEADLINE < Duration::from_secs(120));
+    }
 }

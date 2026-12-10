@@ -77,11 +77,12 @@ pub(crate) async fn handle_deploy(
         .map_err(|e| jkbase_control::api::DeployRefused(format!("{e:#}")))?;
 
     // A deploy/rollback supersedes any prior snapshot UNCONDITIONALLY — not only when
-    // `Hibernated`. A VM that was restored-then-Running still carries its snapshot (restore
-    // doesn't delete it), and the metadata image / layers it baked are about to be rewritten in
-    // place; leaving that snapshot would let a later restart restore stale guest RAM against the
-    // new bytes if the version happened to re-match (e.g. a rollback). Clearing here closes that
-    // window — the `deployment_version` viability gate is then defence in depth, not the only guard.
+    // `Hibernated`. A wake consumes its snapshot record before booting (`snapshot_single_use`), so
+    // a Running VM normally has none — but the metadata image / layers a snapshot baked are about to
+    // be rewritten in place, and a snapshot left behind would let a later restart restore stale
+    // guest RAM against the new bytes if the version happened to re-match (e.g. a rollback).
+    // Clearing here closes that window — the `deployment_version` viability gate is then defence in
+    // depth, not the only guard.
     {
         info!(project = %project_id, "clearing any stale snapshot for fresh deploy");
         let snapshot_dir = plat.data_dir.join("snapshots").join(project_id);
