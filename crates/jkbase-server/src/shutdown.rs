@@ -3,10 +3,10 @@
 //! within systemd's stop timeout and leaves the rest running for re-adoption.
 
 use crate::hibernate::hibernate_project;
-use crate::l4_runtime;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::teardown::force_stop_and_cleanup;
+use crate::{build_reaper, l4_runtime};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -129,9 +129,25 @@ pub(crate) async fn shutdown_signal(
     }
 
     // Normal shutdown: the VMs hibernate, so no agent survives to resume against. Drop any
-    // hand-off rather than leaving the client 5-tuples of every live session on disk.
+    // hand-off rather than leaving the client 5-tuples of every live session on disk. (A VM the
+    // pass runs out of time for, or one a request wakes during it, is re-adopted without its L4
+    // flow identities: it keeps serving, at the cost of tuple continuity.)
     l4_runtime::handover::discard(&data_dir);
-    info!("shutdown signal received, hibernating running VMs...");
+    // This path ends in `exit(0)` (below), which skips the build tasks' destructors — the jailer
+    // child's kill_on_drop that used to end every build VM on a stop. Kill them here instead,
+    // first, so a stopped server never leaves untrusted build code running until the next start's
+    // reaper (and their memory + I/O go to the snapshots). Runtime VMs are untouched. Inside the
+    // budget: the bounds below count from the SIGTERM.
+    let reaped = build_reaper::reap_orphan_builds(&build_reaper::ReapPaths::host(
+        Path::new("/sys/fs/cgroup"),
+        "jkbase-build",
+        &data_dir.join("bj"),
+    ))
+    .await;
+    info!(
+        ?reaped,
+        "shutdown signal received, build VMs killed; hibernating running VMs..."
+    );
 
     let running_projects: Vec<String> = {
         let plat = platform.lock().await;
@@ -229,6 +245,13 @@ where
     let mut running = tokio::task::JoinSet::new();
     let mut out = ShutdownOutcome::default();
     for id in ids {
+        // Checked first: `timeout_at` polls its future before the deadline, so with a free slot
+        // an acquire past the window would still succeed and start a hibernation too late to
+        // settle — one that has already dropped its hand-off when the process exits.
+        if tokio::time::Instant::now() >= start + launch_window {
+            out.left_running.push(id);
+            continue;
+        }
         let slot =
             tokio::time::timeout_at(start + launch_window, slots.clone().acquire_owned()).await;
         let Ok(Ok(slot)) = slot else {
@@ -344,6 +367,31 @@ mod tests {
         assert_eq!(t0.elapsed(), Duration::from_secs(110));
         assert!(out.left_running.is_empty());
         assert_eq!(out.unsettled, 1);
+    }
+
+    /// A pass that only gets going after the window (e.g. the platform lock was held) starts
+    /// nothing, even with every slot free.
+    #[tokio::test(start_paused = true)]
+    async fn bounded_shutdown_past_the_window_starts_nothing() {
+        let sigterm_at = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let started = Arc::new(AtomicUsize::new(0));
+        let s = started.clone();
+        let out = bounded_shutdown(
+            sigterm_at,
+            ids(3),
+            4,
+            SHUTDOWN_LAUNCH_WINDOW,
+            SHUTDOWN_HARD_DEADLINE,
+            move |_| {
+                s.fetch_add(1, Ordering::SeqCst);
+                async {}
+            },
+        )
+        .await;
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert_eq!(out.left_running, ids(3));
+        assert_eq!(out.unsettled, 0);
     }
 
     /// The constants keep their reason: a hibernation started at the edge of the window
