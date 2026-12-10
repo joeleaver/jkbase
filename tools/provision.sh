@@ -33,6 +33,20 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 
+# OS upgrades must never restart jkbase.service. needrestart (Ubuntu's default, run by
+# unattended-upgrades and by every apt upgrade) would `systemctl restart` it after a library
+# update: a plain stop that hibernates VMs serially, can overrun TimeoutStopSec and be
+# SIGKILLed, and skips the zero-bounce upgrade path (docs/zero-bounce-phase2-design.md).
+# jkbase restarts only via tools/deploy-server.sh. Written BEFORE the upgrade below, so
+# re-running this on a live box can't trigger that restart itself. (Incident 2026-12-10.)
+echo "[0/7] Keeping OS upgrades from restarting jkbase..."
+sudo mkdir -p /etc/needrestart/conf.d
+sudo tee /etc/needrestart/conf.d/50-jkbase.conf >/dev/null << 'NEEDRESTART'
+# jkbase: never restart jkbase.service after package upgrades; it restarts only via
+# tools/deploy-server.sh (the zero-bounce upgrade path). Managed by tools/provision.sh.
+$nrconf{override_rc}{qr(^jkbase)} = 0;
+NEEDRESTART
+
 echo "[1/7] Updating packages..."
 sudo apt-get update -qq
 sudo apt-get upgrade -y -qq
