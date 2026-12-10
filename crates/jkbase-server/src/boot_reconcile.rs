@@ -305,17 +305,23 @@ pub(crate) fn project_can_wake(data_dir: &Path, store: &Store, project_id: &str)
     {
         return true; // can cold-boot from the deployed content
     }
+    // can restore from snapshot
+    snapshot_on_disk(data_dir, store, project_id).unwrap_or(false)
+}
+
+/// Whether VM `vm_id` (a project id, or a rendered DB VM id `{base}.db`) has a snapshot a wake
+/// could restore: its record, both files it names, and the metadata image it was taken over.
+/// Only the on-disk half of viability — the wake's restore plan still gates the rootfs hash and
+/// deploy version, failing open to a cold boot. A store read error is returned, not guessed.
+pub(crate) fn snapshot_on_disk(data_dir: &Path, store: &Store, vm_id: &str) -> anyhow::Result<bool> {
     let content_image = data_dir
         .join("content-images")
-        .join(format!("{project_id}.ext4"))
+        .join(format!("{vm_id}.ext4"))
         .is_file();
-    let snapshot_ok = store
-        .get_snapshot_meta(project_id)
-        .ok()
-        .flatten()
-        .map(|m| Path::new(&m.snapshot_path).exists() && Path::new(&m.mem_file_path).exists())
-        .unwrap_or(false);
-    content_image && snapshot_ok // can restore from snapshot
+    let files = store
+        .get_snapshot_meta(vm_id)?
+        .is_some_and(|m| Path::new(&m.snapshot_path).exists() && Path::new(&m.mem_file_path).exists());
+    Ok(content_image && files)
 }
 
 pub(crate) async fn backfill_domains(platform: &Arc<Mutex<PlatformState>>, domain_map: &DomainMap) {

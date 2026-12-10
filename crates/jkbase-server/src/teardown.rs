@@ -1,4 +1,4 @@
-//! Tearing VMs and projects down: orphan cleanup at boot, full project teardown, dropping a
+//! Tearing VMs and projects down: full project teardown, dropping a
 //! dedicated DB (and its sibling VM), and the force-stop path every failed lifecycle step falls
 //! back to.
 
@@ -16,48 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::info;
-
-pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
-    let plat = platform.lock().await;
-    let me_host = plat.host_id.clone();
-    let allocs = match plat.store.list_vm_allocations() {
-        Ok(a) => a,
-        Err(_) => return,
-    };
-
-    for alloc in &allocs {
-        // VM re-adoption §7: never reap a survivor re-adopted Running this start — adoption
-        // already proved its liveness via the agent HTTP probe, and a momentarily-slow guest
-        // could otherwise false-negative this 2s TCP probe and sever a live VM's allocation.
-        if plat.vm_states.get(&alloc.project_id) == Some(&VmLifecycle::Running) {
-            continue;
-        }
-        // Only probe our OWN VMs. A peer host's VM IP lives on its own network island,
-        // unreachable from here, so a TCP probe would false-negative and wrongly reap a
-        // live peer's allocation; peer/host liveness is via heartbeats (HOSTS), not TCP.
-        // (Empty host_id = single-node / pre-placement = treat as local.)
-        if !alloc.host_id.is_empty() && alloc.host_id != me_host {
-            continue;
-        }
-        let reachable = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::TcpStream::connect(format!("{}:80", alloc.ip)),
-        )
-        .await
-        .map(|r| r.is_ok())
-        .unwrap_or(false);
-
-        if !reachable {
-            info!(
-                project = %alloc.project_id,
-                ip = %alloc.ip,
-                "cleaning up orphaned allocation"
-            );
-            let _ = teardown_tap(&alloc.tap_device).await;
-            let _ = plat.store.remove_vm_allocation(&alloc.project_id);
-        }
-    }
-}
 
 /// Fully reap a deleted project (the `teardown_callback` control invokes from
 /// `DELETE /projects/{id}`): stop the VM, free its IP/TAP allocation, drop its
