@@ -27,6 +27,7 @@ mod l4_tuple_pin;
 mod l4_udp;
 mod lang_harness;
 mod languages;
+mod late_listen;
 mod managed_db;
 mod managed_db_dedicated;
 mod managed_db_engine;
@@ -83,6 +84,9 @@ pub(crate) struct BuildFixture {
 enum Workload {
     /// No deps, no build script — the offline rung (no bridge/proxy/seal).
     OfflineNoDep,
+    /// Like `OfflineNoDep`, but the app waits 5 s before binding its port: the cold-start
+    /// readiness gate's fixture (the first request must wait for it, not get a 502).
+    LateListen,
     /// Like `OfflineNoDep`, but the app talks to the co-located managed DB over
     /// loopback at runtime (no build network — the query is a runtime `fetch`).
     OfflineDatabase,
@@ -210,6 +214,35 @@ async fn boot_layered_and_curl(
     guest_ip: &str,
     guest_mac: &str,
 ) -> Option<String> {
+    let ip = guest_ip.to_string();
+    boot_layered_then(
+        fx,
+        store_dir,
+        agent_bin,
+        tag,
+        host_ip,
+        guest_ip,
+        guest_mac,
+        poll_http_200(&ip, 80, Duration::from_secs(45)),
+    )
+    .await
+}
+
+/// Boot the real `jkbase-agent` runtime VM for `fx`'s built deployment over a point-to-point tap,
+/// run `probe` against it once it is started, then tear the VM and tap down and return what the
+/// probe returned. `probe` is created by the caller (it captures the guest IP) and only starts
+/// polling once awaited here, after the VM is up.
+#[allow(clippy::too_many_arguments)]
+async fn boot_layered_then<T>(
+    fx: &BuildFixture,
+    store_dir: &Path,
+    agent_bin: &Path,
+    tag: &str,
+    host_ip: &str,
+    guest_ip: &str,
+    guest_mac: &str,
+    probe: impl std::future::Future<Output = T>,
+) -> T {
     use jkbase_orch::vm::{VmConfig, VmInstance};
 
     // Host glue under test: resolve the layer plan + bake the metadata image,
@@ -315,7 +348,7 @@ async fn boot_layered_and_curl(
         .await
         .expect("runtime VM should start");
 
-    let res = poll_http_200(guest_ip, 80, Duration::from_secs(45)).await;
+    let res = probe.await;
     let _ = vm.stop().await;
     let _ = sh("ip", &["link", "del", &tap]).await;
     res
