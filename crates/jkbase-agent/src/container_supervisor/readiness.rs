@@ -37,7 +37,8 @@ use tracing::{info, warn};
 pub(crate) const STARTUP_WINDOW: Duration = Duration::from_secs(30);
 
 /// Connect-poll cadence while starting. A refused loopback connect costs a few µs; the first
-/// ACCEPTED one ends probing, so the app sees at most one empty probe connection.
+/// ACCEPTED one ends probing, so the app sees at most one empty probe connection (opened and
+/// closed without a byte — on top of the health loop's existing 5 s connect check).
 const PROBE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Bound on one probe connect: a full listen backlog can leave a loopback SYN unanswered, and the
@@ -71,9 +72,21 @@ struct Inner {
 
 impl Readiness {
     /// Start tracking a process just spawned to serve `port`: spawns its single probe task.
-    /// `pid` is the child's pid while it is still unreaped (so the pidfd can't name a reused pid).
-    /// Must be called inside the tokio runtime.
+    /// `pid` is the child's pid while it is still unreaped. Invariant: nothing may reap the child
+    /// between its spawn and this call — the agent has no `waitpid(-1)` reaper and only the
+    /// supervisor's own `try_wait` reaps it, after it is listed — so the pidfd can't name a
+    /// recycled pid. Must be called inside the tokio runtime.
     pub(crate) fn track(name: &str, port: u16, pid: Option<u32>, window: Duration) -> Self {
+        Self::start(name, port, pid, window).0
+    }
+
+    /// [`track`](Self::track), also returning the probe task's handle (tests watch it end).
+    fn start(
+        name: &str,
+        port: u16,
+        pid: Option<u32>,
+        window: Duration,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
         let deadline = Instant::now() + window;
         let (tx, _) = watch::channel(Phase::Starting);
         let inner = Arc::new(Inner { tx, deadline });
@@ -85,14 +98,14 @@ impl Readiness {
                 None
             }
         });
-        tokio::spawn(probe(
+        let task = tokio::spawn(probe(
             Arc::downgrade(&inner),
             name.to_string(),
             port,
             exit_fd,
             deadline,
         ));
-        Self { inner }
+        (Self { inner }, task)
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -181,12 +194,20 @@ async fn probe(
                     Some(i) if *i.tx.borrow() == Phase::Starting => {}
                     _ => return,
                 }
-                let attempt = tokio::time::timeout(
-                    PROBE_CONNECT_TIMEOUT,
-                    tokio::net::TcpStream::connect(addr),
-                );
-                if let Ok(Ok(_stream)) = attempt.await {
-                    break Phase::Ready;
+                // The connect races the exit and the deadline too, so a slow connect (a full
+                // backlog) never holds waiters past either.
+                tokio::select! {
+                    biased;
+                    _ = &mut exited => break Phase::Exited,
+                    _ = &mut expired => break Phase::StartTimedOut,
+                    attempt = tokio::time::timeout(
+                        PROBE_CONNECT_TIMEOUT,
+                        tokio::net::TcpStream::connect(addr),
+                    ) => {
+                        if let Ok(Ok(_stream)) = attempt {
+                            break Phase::Ready;
+                        }
+                    }
                 }
             }
         }

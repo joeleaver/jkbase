@@ -75,7 +75,9 @@ fn server_unavailable(body: &'static str) -> Response<AgentBody> {
 /// A just-spawned server gets its startup window to start accepting (see
 /// `container_supervisor::readiness`): the request parks on the server's shared readiness signal
 /// — no connect polling of its own — so the first visitor after a cold boot is served, not 502'd.
-/// - process exited (crashed, or in restart backoff) → 503 + `Retry-After`, at once;
+/// - process exited (crashed, or in restart backoff) and nothing accepts → 503 + `Retry-After`, at
+///   once. Still one connect first: a start command that daemonizes (`pm2 start`, `server &`)
+///   exits while its orphaned child serves the port, and that must keep being served;
 /// - still not accepting when the window ends → 503 + `Retry-After` (later requests don't wait);
 /// - was seen accepting, now refused → a real outage: 502, at once.
 ///
@@ -85,17 +87,18 @@ pub(crate) async fn connect_to_server(
     readiness: &Readiness,
 ) -> Result<TcpStream, Response<AgentBody>> {
     let phase = readiness.settled().await;
-    if phase == Phase::Exited {
-        warn!(port, "server process is not running; answering 503");
-        return Err(server_unavailable(
-            "app server is not running; retry shortly",
-        ));
-    }
     match TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await {
         Ok(stream) => {
-            // A late binder past its window is promoted by its first successful connect.
+            // A late binder past its window is promoted by its first successful connect (a no-op
+            // after `Exited`: a daemonized orphan is served, but the phase stays terminal).
             readiness.mark_ready();
             Ok(stream)
+        }
+        Err(e) if phase == Phase::Exited => {
+            warn!(port, error = %e, "server process is not running; answering 503");
+            Err(server_unavailable(
+                "app server is not running; retry shortly",
+            ))
         }
         Err(e) if phase == Phase::Ready => {
             error!(port, error = %e, "failed to connect to server");
@@ -473,6 +476,23 @@ mod tests {
         assert_eq!(retry.as_deref(), Some(STARTING_RETRY_AFTER));
         assert_eq!(body, "app server is not running; retry shortly");
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A start command that daemonizes: the tracked process exits at once while an orphan it left
+    /// behind serves the port. That app was always served and must stay served, not 503'd as
+    /// "not running".
+    #[tokio::test]
+    async fn a_daemonizing_start_command_is_still_served() {
+        let port = free_port().await;
+        let mut child = Command::new("true").spawn().unwrap();
+        let r = Readiness::track("app", port, child.id(), Duration::from_secs(20));
+        let _ = child.wait().await;
+        assert_eq!(r.settled().await, Phase::Exited);
+        serve_app(port).await; // the "orphan"
+        let agent = agent_in_front_of(port, r.clone()).await;
+        let (status, _, body, _) = get(agent).await;
+        assert_eq!((status, body.as_str()), (200, "hello"));
+        assert_eq!(r.phase(), Phase::Exited, "Exited stays terminal");
     }
 
     /// Once an app has been seen accepting, a refused connect is a real outage: fail fast, 502.

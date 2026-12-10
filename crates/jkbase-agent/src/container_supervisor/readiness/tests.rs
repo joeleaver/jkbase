@@ -92,6 +92,8 @@ async fn phases_only_move_forward() {
     assert_eq!(r.phase(), Phase::Exited);
 }
 
+/// 200 requests parked on one starting server cost exactly one probe: the app sees a single
+/// probe connection, not one per waiter.
 #[tokio::test]
 async fn many_waiters_share_one_probe_and_all_see_the_bind() {
     let port = free_port().await;
@@ -104,20 +106,27 @@ async fn many_waiters_share_one_probe_and_all_see_the_bind() {
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let _l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     for w in waiters {
         assert_eq!(w.await.unwrap(), Phase::Ready);
     }
+    // Count what reached the listener: the one probe connection, and nothing else.
+    let mut accepted = 0;
+    while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(300), l.accept()).await {
+        accepted += 1;
+    }
+    assert_eq!(accepted, 1, "waiters must not connect-poll on their own");
 }
 
 #[tokio::test]
 async fn the_probe_ends_when_its_handle_is_dropped() {
     let port = free_port().await;
     let child = alive_child();
-    let r = Readiness::track("app", port, child.id(), Duration::from_secs(30));
-    let weak = Arc::downgrade(&r.inner);
+    let (r, task) = Readiness::start("app", port, child.id(), Duration::from_secs(30));
     drop(r);
-    // The probe holds only a Weak, so the state is freed at once and the task exits on its next
-    // tick instead of polling out the 30s window.
-    assert!(weak.upgrade().is_none());
+    // The probe holds only a Weak: it must exit within a few ticks, not poll out its 30 s window.
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("probe task still running after its handle was dropped")
+        .unwrap();
 }
