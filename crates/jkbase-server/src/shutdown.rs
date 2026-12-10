@@ -133,11 +133,12 @@ pub(crate) async fn shutdown_signal(
     // pass runs out of time for, or one a request wakes during it, is re-adopted without its L4
     // flow identities: it keeps serving, at the cost of tuple continuity.)
     l4_runtime::handover::discard(&data_dir);
-    // This path ends in `exit(0)` (below), which skips the build tasks' destructors — the jailer
-    // child's kill_on_drop that used to end every build VM on a stop. Kill them here instead,
-    // first, so a stopped server never leaves untrusted build code running until the next start's
-    // reaper (and their memory + I/O go to the snapshots). Runtime VMs are untouched. Inside the
-    // budget: the bounds below count from the SIGTERM.
+    // Kill the build VMs running at the SIGTERM first: their memory + I/O go to the snapshots, and
+    // the out-of-time exit below skips the jailer's kill_on_drop, which otherwise ends them on a
+    // stop. Runtime VMs are untouched. A build admitted DURING the pass is ended by that destructor
+    // on the normal return, but outlives an out-of-time exit until the next start's reaper — as
+    // every build did when systemd SIGKILLed the stop. Inside the budget: the bounds count from
+    // the SIGTERM.
     let reaped = build_reaper::reap_orphan_builds(&build_reaper::ReapPaths::host(
         Path::new("/sys/fs/cgroup"),
         "jkbase-build",
@@ -184,24 +185,24 @@ pub(crate) async fn shutdown_signal(
     .await;
 
     if outcome.left_running.is_empty() && outcome.unsettled == 0 {
+        // Return: axum drains the api and `main` returns, running the destructors (build VMs die
+        // with their tasks). A VM a request woke during the pass dies with them, unsnapshotted, as
+        // before this pass was bounded.
         info!(vms = n, "all VMs hibernated, shutdown complete");
-    } else {
-        // Out of time. The VMs never started keep their hand-off records and run on in the
-        // jkbase-runtime cgroup (KillMode=mixed spares it), so the next start re-adopts them as
-        // after an upgrade; a host going down takes them with it, as systemd's SIGKILL would have.
-        // A hibernation still in flight has already dropped its hand-off record (hibernate.rs R4),
-        // so the next start reaps its paused FC and it cold-boots: no snapshot meta was published,
-        // so nothing half-written is ever restored.
-        tracing::warn!(
-            left_running = ?outcome.left_running,
-            unsettled = outcome.unsettled,
-            "shutdown hibernation out of time; leaving the rest running for re-adoption"
-        );
+        return;
     }
-    // Exit WITHOUT destructors either way. The proxy serves throughout the pass, so a request can
-    // wake a VM this pass already hibernated (its snapshot consumed by that wake); returning would
-    // drop PlatformState and VmInstance's kill_on_drop would SIGKILL it, and any VM left above,
-    // with no snapshot and a dirty disk. Exiting leaves them, hand-off intact, for re-adoption.
+    // Out of time. The VMs never started keep their hand-off records and run on in the
+    // jkbase-runtime cgroup (KillMode=mixed spares it), so the next start re-adopts them as after an
+    // upgrade; a host going down takes them with it, as systemd's SIGKILL would have. A hibernation
+    // still in flight has already dropped its hand-off record (hibernate.rs R4), so the next start
+    // reaps its paused FC and it cold-boots: no snapshot meta was published, so nothing
+    // half-written is ever restored. Exit WITHOUT destructors: returning would drop PlatformState,
+    // and VmInstance's kill_on_drop would SIGKILL the very VMs left for re-adoption.
+    tracing::warn!(
+        left_running = ?outcome.left_running,
+        unsettled = outcome.unsettled,
+        "shutdown hibernation out of time; leaving the rest running for re-adoption"
+    );
     std::process::exit(0);
 }
 
