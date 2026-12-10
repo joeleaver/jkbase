@@ -1980,7 +1980,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         task.abort();
         let _ = task.await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The release runs in a task the drop spawns, so wait for it to finish rather
+        // than for a fixed time a loaded CI runner can exceed. Wait on the index rows as
+        // well as the file: the pending row is recorded before the file is created, and
+        // the garbage row is forgotten only after the file is deleted, so "no file" alone
+        // can hold before the release has finished. The deadline only bounds a real failure.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while (s.inner.index.unreleased_count().unwrap() != 0 || segment_files(&dir) != 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         // Neither left pending (a claim far in the future would retire it) nor garbage.
         let later = now_secs() + crate::index::PENDING_ORPHAN_AGE + 1;
         let left = s.inner.index.claim_due(later, usize::MAX).unwrap();

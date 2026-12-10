@@ -309,13 +309,13 @@ mod tests {
         assert!(lim.allow("other"));
     }
 
-    fn tmp_store() -> Store {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("jkbase-auth-svc-test-{nanos}.redb"));
-        Store::open(&path).unwrap()
+    /// A fresh store in its own temp dir. The dir is returned so the caller keeps it alive
+    /// for the test's duration. (A timestamp-named file collided when two tests started in
+    /// the same clock tick: "Database already open".)
+    fn tmp_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("auth-svc-test.redb")).unwrap();
+        (dir, store)
     }
 
     fn seed_project(store: &Store, id: &str, tenant: &str) {
@@ -346,7 +346,7 @@ mod tests {
     /// The full P3c seam over real HTTP: mint via the issuer key → fetch JWKS → verify offline.
     #[tokio::test]
     async fn mint_jwks_and_offline_verify_roundtrip() {
-        let store = tmp_store();
+        let (_dir, store) = tmp_store();
         seed_project(&store, "proj", "tenantA");
         let (_rec, secret) = store.create_issuer_key("proj", "tenantA", "web").unwrap();
         let base = spawn(store).await;
@@ -393,7 +393,7 @@ mod tests {
     /// Fail-closed HTTP surface: bad bearer, cross-project mint, unknown-project JWKS.
     #[tokio::test]
     async fn mint_fails_closed_on_bad_auth_and_scope() {
-        let store = tmp_store();
+        let (_dir, store) = tmp_store();
         seed_project(&store, "proj", "tenantA");
         seed_project(&store, "other", "tenantB");
         let (_r, secret) = store.create_issuer_key("proj", "tenantA", "web").unwrap();
