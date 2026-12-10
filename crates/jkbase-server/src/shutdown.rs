@@ -72,6 +72,9 @@ pub(crate) async fn shutdown_signal(
         _ = ctrl_c => {},
         _ = sigterm.recv() => {},
     }
+    // The stop budget runs from the SIGTERM — systemd's TimeoutStopSec does — not from whenever
+    // the hibernation pass gets the platform lock.
+    let sigterm_at = tokio::time::Instant::now();
 
     // VM re-adoption §8: an UPGRADE restart (a fresh .upgrading flag) leaves tenant VMs RUNNING for
     // the next process to re-adopt — the zero-bounce goal. Phase 2 ALSO keeps the data plane up:
@@ -141,6 +144,7 @@ pub(crate) async fn shutdown_signal(
 
     let n = running_projects.len();
     let outcome = bounded_shutdown(
+        sigterm_at,
         running_projects,
         SHUTDOWN_HIBERNATE_CONCURRENCY,
         SHUTDOWN_LAUNCH_WINDOW,
@@ -165,29 +169,33 @@ pub(crate) async fn shutdown_signal(
 
     if outcome.left_running.is_empty() && outcome.unsettled == 0 {
         info!(vms = n, "all VMs hibernated, shutdown complete");
-        return;
+    } else {
+        // Out of time. The VMs never started keep their hand-off records and run on in the
+        // jkbase-runtime cgroup (KillMode=mixed spares it), so the next start re-adopts them as
+        // after an upgrade; a host going down takes them with it, as systemd's SIGKILL would have.
+        // A hibernation still in flight has already dropped its hand-off record (hibernate.rs R4),
+        // so the next start reaps its paused FC and it cold-boots: no snapshot meta was published,
+        // so nothing half-written is ever restored.
+        tracing::warn!(
+            left_running = ?outcome.left_running,
+            unsettled = outcome.unsettled,
+            "shutdown hibernation out of time; leaving the rest running for re-adoption"
+        );
     }
-    // Out of time. The VMs never started keep their hand-off records and run on in the
-    // jkbase-runtime cgroup (KillMode=mixed spares it), so the next start re-adopts them exactly as
-    // after an upgrade; a host going down takes them with it, as systemd's SIGKILL would have.
-    // A hibernation still in flight has already dropped its hand-off record (hibernate.rs R4), so
-    // the next start reaps its paused FC and it cold-boots: no snapshot meta was published, so
-    // nothing half-written is ever restored. Exit WITHOUT destructors: returning would drop
-    // PlatformState, and VmInstance's kill_on_drop would SIGKILL the very VMs left for re-adoption.
-    tracing::warn!(
-        left_running = ?outcome.left_running,
-        unsettled = outcome.unsettled,
-        "shutdown hibernation out of time; leaving the rest running for re-adoption"
-    );
+    // Exit WITHOUT destructors either way. The proxy serves throughout the pass, so a request can
+    // wake a VM this pass already hibernated (its snapshot consumed by that wake); returning would
+    // drop PlatformState and VmInstance's kill_on_drop would SIGKILL it, and any VM left above,
+    // with no snapshot and a dirty disk. Exiting leaves them, hand-off intact, for re-adoption.
     std::process::exit(0);
 }
 
 /// Hibernations run at once during a real shutdown. Serial hibernation of a busy host overran
 /// `TimeoutStopSec` (2026-12-10: SIGKILLed mid-snapshot), and snapshot I/O, not CPU, is the cost.
 pub(crate) const SHUTDOWN_HIBERNATE_CONCURRENCY: usize = 4;
-/// No hibernation STARTS after this much of the stop. A started one needs up to ~65 s (2 s health
-/// probe + 3 s log flush + the 60 s snapshot bound in `hibernate_project`), so one started at the
-/// edge still settles by [`SHUTDOWN_HARD_DEADLINE`].
+/// No hibernation STARTS after this much of the stop. A started one needs ~65 s at worst on its own
+/// (2 s health probe + 3 s log flush + the 60 s snapshot bound in `hibernate_project`), plus any
+/// wait for the platform lock and the force-stop arm's cleanup; the ~5 s left before
+/// [`SHUTDOWN_HARD_DEADLINE`] absorbs that, and the deadline bounds it whatever happens.
 pub(crate) const SHUTDOWN_LAUNCH_WINDOW: Duration = Duration::from_secs(40);
 /// The whole shutdown hibernation pass ends by here — under the units' `TimeoutStopSec=120`
 /// (tools/provision.sh, tools/deploy-server.sh), so this process exits on its own terms rather
@@ -204,8 +212,9 @@ pub(crate) struct ShutdownOutcome {
 }
 
 /// Run `hibernate` over `ids`, at most `concurrency` at a time, starting none after
-/// `launch_window` and waiting for none past `hard_deadline` (both from the call).
+/// `launch_window` and waiting for none past `hard_deadline` (both from `start`, the SIGTERM).
 pub(crate) async fn bounded_shutdown<F, Fut>(
+    start: tokio::time::Instant,
     ids: Vec<String>,
     concurrency: usize,
     launch_window: Duration,
@@ -216,7 +225,6 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let start = tokio::time::Instant::now();
     let slots = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     let mut running = tokio::task::JoinSet::new();
     let mut out = ShutdownOutcome::default();
@@ -264,6 +272,7 @@ mod tests {
         let done = Arc::new(StdMutex::new(Vec::new()));
         let (l, p, d) = (live.clone(), peak.clone(), done.clone());
         let out = bounded_shutdown(
+            tokio::time::Instant::now(),
             ids(10),
             3,
             SHUTDOWN_LAUNCH_WINDOW,
@@ -296,6 +305,7 @@ mod tests {
         let t0 = tokio::time::Instant::now();
         // Each takes 30 s, except p4 which hangs forever.
         let out = bounded_shutdown(
+            tokio::time::Instant::now(),
             ids(12),
             2,
             Duration::from_secs(40),
@@ -321,6 +331,7 @@ mod tests {
         // A started hibernation that outlives the hard deadline is reported, not awaited.
         let t0 = tokio::time::Instant::now();
         let out = bounded_shutdown(
+            tokio::time::Instant::now(),
             ids(1),
             4,
             Duration::from_secs(40),
