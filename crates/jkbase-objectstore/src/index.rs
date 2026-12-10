@@ -771,11 +771,12 @@ impl Index {
         Ok(r.open_table(UPLOADS)?.len()?)
     }
 
-    /// Segments recorded pending, read without retiring any (unlike [`claim_due`](Self::claim_due)).
+    /// Segments still pending or awaiting deletion as garbage, read without retiring any
+    /// (unlike [`claim_due`](Self::claim_due)). Zero once every release has fully finished.
     #[cfg(test)]
-    pub fn pending_count(&self) -> Result<u64> {
+    pub fn unreleased_count(&self) -> Result<u64> {
         let r = self.db.begin_read()?;
-        Ok(r.open_table(PENDING)?.len()?)
+        Ok(r.open_table(PENDING)?.len()? + r.open_table(GARBAGE)?.len()?)
     }
 }
 

@@ -1981,11 +1981,12 @@ mod tests {
         task.abort();
         let _ = task.await;
         // The release runs in a task the drop spawns, so wait for it to finish rather
-        // than for a fixed time a loaded CI runner can exceed. Wait on the pending row as
-        // well as the file: the row is recorded before the file is created, so "no file"
-        // alone can hold before the release has run. The deadline only bounds a real failure.
+        // than for a fixed time a loaded CI runner can exceed. Wait on the index rows as
+        // well as the file: the pending row is recorded before the file is created, and
+        // the garbage row is forgotten only after the file is deleted, so "no file" alone
+        // can hold before the release has finished. The deadline only bounds a real failure.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while (s.inner.index.pending_count().unwrap() != 0 || segment_files(&dir) != 0)
+        while (s.inner.index.unreleased_count().unwrap() != 0 || segment_files(&dir) != 0)
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
