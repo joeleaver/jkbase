@@ -770,6 +770,13 @@ impl Index {
         let r = self.db.begin_read()?;
         Ok(r.open_table(UPLOADS)?.len()?)
     }
+
+    /// Segments recorded pending, read without retiring any (unlike [`claim_due`](Self::claim_due)).
+    #[cfg(test)]
+    pub fn pending_count(&self) -> Result<u64> {
+        let r = self.db.begin_read()?;
+        Ok(r.open_table(PENDING)?.len()?)
+    }
 }
 
 // ---- transaction helpers ----------------------------------------------------
