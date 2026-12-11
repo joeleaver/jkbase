@@ -1,17 +1,27 @@
 //! The 2026-12-11 pimble outage: the agent stopped accepting while the VM stayed up.
 //!
-//! The agent logs a failed client connection (`connection error`) to its stdout, which is the
-//! guest's serial console, and the console drains slowly. This floods it with such failures on a
-//! real microVM and checks the agent still answers `/_jkbase/health` within the host's own probe
-//! budget throughout. Before the fix the agent's workers queued on the console, tasks piled up
-//! holding their sockets, `accept` hit EMFILE and PID 1 exited: a kernel panic.
+//! The old agent logged every client that hung up mid-request (`connection error`) to its stdout,
+//! the guest's serial console, which drains slowly. This floods it with such hang-ups on a real
+//! microVM and checks the agent still answers `/_jkbase/health` within the host's own probe budget
+//! throughout. The old agent's workers queued on the console, tasks piled up holding their
+//! sockets, `accept` hit EMFILE and PID 1 exited — a kernel panic, after 2.5–4.5 minutes of this.
+//!
+//! A soak, not a deterministic reproduction: the old agent died in 2 of 7 runs (the first two,
+//! while the host was building), and survived the rest. The deterministic guards are the agent's
+//! unit tests (`console`: a stalled console never blocks a logger; `serve`: EMFILE never ends the
+//! accept loop).
 
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// How long the flood runs, and how often the agent's health is sampled while it does.
-const FLOOD_FOR: Duration = Duration::from_secs(240);
+const FLOOD_FOR: Duration = Duration::from_secs(360);
 const ABORTS_PER_SAMPLE: usize = 200;
+/// Average hang-ups per second, at most. Each leaves the host a TIME_WAIT socket for 60 s, and the
+/// ~28k ephemeral ports run out at ~470/s. The old agent drained ~250 console lines/s and was sent
+/// ~335/s, unpaced, when it died; a cap per batch held it to ~250/s, which it survived — so the cap
+/// is on the running average and only ever slows a client that is ahead of it.
+const MAX_RATE: f64 = 430.0;
 
 ///   tools/dev test agent_keeps_accepting_under_a_console_log_flood
 #[tokio::test]
@@ -74,6 +84,8 @@ async fn flood_and_watch(ip: &str, console: &Path) -> (usize, Option<String>) {
                 aborts += 1;
             }
         }
+        let due = Duration::from_secs_f64(aborts as f64 / MAX_RATE);
+        tokio::time::sleep(due.saturating_sub(start.elapsed())).await;
         if let Err(e) = health(ip).await {
             let failed_after = start.elapsed();
             // Tell a wedged agent from a dead one from a gone guest: wait, then look again.
