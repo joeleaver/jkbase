@@ -69,6 +69,10 @@ impl Incarnations {
             None => self.commit(id),
         }
     }
+    /// The live VM's marker, if one is committed (read-only, unlike [`Self::capture`]).
+    pub(crate) fn current(&self, id: &str) -> Option<u64> {
+        self.current.get(id).copied()
+    }
     pub(crate) fn is_current(&self, id: &str, marker: u64) -> bool {
         self.current.get(id) == Some(&marker)
     }
