@@ -29,6 +29,9 @@ pub(crate) async fn accept_forever(listener: TcpListener, state: Arc<AgentState>
     accept_loop(listener, move |stream| serve(stream, state.clone())).await
 }
 
+/// `accept` calls that failed, process-wide (the tests check the error path really ran).
+static ACCEPT_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Hand every accepted connection to `on_conn`; no accept error ends the loop.
 async fn accept_loop(listener: TcpListener, mut on_conn: impl FnMut(TcpStream)) -> ! {
     let mut errors = ErrorLog::default();
@@ -36,6 +39,7 @@ async fn accept_loop(listener: TcpListener, mut on_conn: impl FnMut(TcpStream)) 
         match listener.accept().await {
             Ok((stream, _peer)) => on_conn(stream),
             Err(e) => {
+                ACCEPT_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 errors.record(&e, Instant::now());
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
             }
@@ -171,6 +175,8 @@ mod tests {
         }
         tokio::time::sleep(ACCEPT_BACKOFF * 3).await;
         assert!(!lp.is_finished(), "the accept loop ended");
+        let failures = ACCEPT_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(failures > 0, "accept never failed: the fd budget wasn't exhausted");
         // Free everything; a fresh connection must be served by the same loop.
         held.lock().unwrap().clear();
         clients.clear();
