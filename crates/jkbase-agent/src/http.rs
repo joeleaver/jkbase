@@ -71,7 +71,10 @@ pub(crate) async fn handle_request(
     }
 
     if path == "/_jkbase/sync" {
-        unsafe { libc::sync() };
+        // sync(2) can take as long as the disks need to flush: run it on the blocking pool,
+        // never on a runtime worker (a few concurrent syncs would stall every connection).
+        // SAFETY: sync(2) takes no arguments and touches no memory of ours.
+        let _ = tokio::task::spawn_blocking(|| unsafe { libc::sync() }).await;
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .body(full_body("{\"synced\":true}"))

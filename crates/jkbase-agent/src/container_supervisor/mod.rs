@@ -3,6 +3,7 @@
 //! the managed-database specifics in [`database`].
 
 mod database;
+mod log_pipe;
 mod readiness;
 mod spawn;
 #[cfg(test)]
@@ -383,8 +384,18 @@ fn restart_backoff(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << shift).min(60))
 }
 
+/// How long a health connect may take. Probes run under the `servers` write lock, which every
+/// routed request reads, and a loopback connect to a server whose accept backlog is full isn't
+/// refused — its SYN is dropped and retried for ~2 minutes. Unbounded, one wedged server stalled
+/// all routing (and status) for that long each pass; a loopback connect that's answered at all
+/// completes in microseconds.
+const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
 async fn tcp_health_check(addr: &str) -> bool {
-    tokio::net::TcpStream::connect(addr).await.is_ok()
+    matches!(
+        tokio::time::timeout(HEALTH_CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 mod adoption;
 mod agent_client;
+mod agent_watchdog;
 mod auth_service;
 mod boot;
 mod boot_reconcile;
@@ -331,9 +332,13 @@ async fn async_main() -> Result<()> {
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;
 
+    // Probe every Running VM's agent; record + restart one that stops answering (2026-12-11).
+    agent_watchdog::spawn(planes.platform.clone(), state.clone());
+
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
     // so the teardown sees the settled platform state.
+
     boot::loops::spawn_project_delete_retry_loop(state);
 
     boot::loops::spawn_loops(

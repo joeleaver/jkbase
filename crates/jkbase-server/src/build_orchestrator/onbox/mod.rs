@@ -16,6 +16,7 @@ use super::test_prelude::*;
 use jkbase_control::store::{BuildPhase, BuildRecord, Project, ProjectState, Store};
 
 mod bun;
+mod console_flood;
 mod cache_lineage;
 mod df_harness;
 mod df_layer_cache;

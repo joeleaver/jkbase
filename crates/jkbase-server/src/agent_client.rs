@@ -58,19 +58,32 @@ pub(crate) async fn agent_protocol_version(ip: &str) -> Option<u32> {
         .flatten()
 }
 
-pub(crate) async fn sync_agent(ip: &str) -> Result<()> {
-    if let Ok(stream) = tokio::net::TcpStream::connect(format!("{ip}:80")).await {
+/// Ask the agent to flush the guest's dirty pages before its VM is stopped. Best-effort and
+/// bounded: callers hold the platform lock across it, and a wedged agent whose accept backlog is
+/// full leaves the connect's SYN unanswered — unbounded, that held every wake and deploy on the
+/// host for the kernel's ~2 min of SYN retries (2026-12-11, pimble's restart).
+pub(crate) async fn sync_agent(ip: &str) {
+    let send = async {
+        let stream = tokio::net::TcpStream::connect(format!("{ip}:80"))
+            .await
+            .ok()?;
         let io = hyper_util::rt::TokioIo::new(stream);
-        if let Ok((mut sender, conn)) = hyper::client::conn::http1::handshake(io).await {
-            tokio::spawn(conn);
-            let req = hyper::Request::builder()
-                .uri(format!("http://{ip}:80/_jkbase/sync"))
-                .body(http_body_util::Empty::<hyper::body::Bytes>::new())?;
-            let _ = sender.send_request(req).await;
-        }
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.ok()?;
+        tokio::spawn(conn);
+        let req = hyper::Request::builder()
+            .uri(format!("http://{ip}:80/_jkbase/sync"))
+            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+            .ok()?;
+        let _ = sender.send_request(req).await;
+        Some(())
+    };
+    if tokio::time::timeout(SYNC_BUDGET, send).await.is_err() {
+        tracing::warn!(ip, "agent did not answer the pre-stop sync in time; stopping anyway");
     }
-    Ok(())
 }
+
+/// How long a pre-stop sync may take. A guest `sync(2)` of a busy data disk can take seconds.
+const SYNC_BUDGET: Duration = Duration::from_secs(10);
 
 /// Ask the agent to step the guest wall clock to its PTP reference now (the agent
 /// runs `chronyc makestep`). Used after wake/restore so a restored snapshot — whose

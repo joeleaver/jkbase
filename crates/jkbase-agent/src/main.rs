@@ -1,11 +1,13 @@
 mod backends;
 mod boot;
 mod clock;
+mod console;
 mod db_engine;
 mod db_reach;
 use db_reach::{DB_LEG_MAX_CONNS, RHYPEDB_HTTP_PORT, RHYPEDB_TCP_PORT, db_leg_loopback_proxy};
 mod container_supervisor;
 mod dmverity;
+mod fd_limit;
 mod function_egress;
 mod function_runtime;
 mod http;
@@ -13,6 +15,7 @@ mod l4_forward;
 mod log_sink;
 mod objectstore_host;
 mod routing;
+mod serve;
 mod static_server;
 
 use anyhow::{Context, Result};
@@ -23,10 +26,6 @@ use boot::{
 };
 use container_supervisor::ContainerSupervisor;
 use function_runtime::FunctionRuntime;
-use http::handle_request;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use jkbase_common::layers::RuntimeLayers;
 use log_sink::LogSink;
 use routing::{RouteEntry, SiteEntry, load_route_config, load_sites_config};
@@ -80,7 +79,14 @@ async fn main() -> Result<()> {
         seed_entropy();
     }
 
-    tracing_subscriber::fmt::init();
+    // Console logging goes through a lossy queue to its own thread: see console.rs.
+    let _console = console::init();
+    if is_pid1() {
+        match fd_limit::raise_own() {
+            Ok(l) => info!(soft = l.rlim_cur, hard = l.rlim_max, "open-file limit raised"),
+            Err(e) => warn!(error = %e, "could not raise the open-file limit"),
+        }
+    }
 
     // Discipline the guest wall clock against the host's KVM PTP device via chrony
     // (refclock PHC /dev/ptp0): it corrects the free-running-tsc frequency error and
@@ -371,29 +377,5 @@ async fn main() -> Result<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = TcpListener::bind(addr).await?;
 
-    loop {
-        let (stream, _peer) = listener.accept().await?;
-        // Which interface accepted this connection: the host reaches the agent over the
-        // VM's eth0 (dest = guest_ip), the in-VM tenant app over loopback. Used to fence
-        // `/_jkbase/*` control endpoints off guest loopback ([R3]). Unknown ⇒ not-loopback
-        // (allow) so a local_addr glitch can't break host health checks — the /_jkbase/db
-        // splice secret is the real gate regardless.
-        let on_loopback = stream
-            .local_addr()
-            .map(|a| a.ip().is_loopback())
-            .unwrap_or(false);
-        let state = state.clone();
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let svc = service_fn(move |req| handle_request(state.clone(), req, on_loopback));
-            // with_upgrades(): required to proxy WebSockets through to the container.
-            if let Err(e) = http1::Builder::new()
-                .serve_connection(io, svc)
-                .with_upgrades()
-                .await
-            {
-                error!(error = %e, "connection error");
-            }
-        });
-    }
+    serve::accept_forever(listener, state).await
 }

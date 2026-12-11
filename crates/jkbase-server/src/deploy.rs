@@ -94,7 +94,7 @@ pub(crate) async fn handle_deploy(
         plat.vm_rootfs_hashes.remove(project_id);
         info!(project = %project_id, "syncing and stopping old VM for redeploy");
         if let Ok(Some(alloc)) = plat.store.get_vm_allocation(project_id) {
-            let _ = sync_agent(&alloc.ip).await;
+            sync_agent(&alloc.ip).await;
             // Capture any final log lines before the old agent goes away.
             shipper.ship(project_id, &alloc.ip).await;
         }
