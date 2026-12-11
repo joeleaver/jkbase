@@ -389,8 +389,9 @@ pub(crate) async fn remove_project_artifacts(
     }
     // `buildcache/{id}/` holds the per-(project,language) warm-cache images: purged so a
     // recreated same-name project can't inherit the prior tenant's cache (the project id IS
-    // the slug). `git/{id}.git` is the push-to-deploy bare repo.
-    let mut dirs: Vec<PathBuf> = ["snapshots", "run", "hosting", "builds", "buildcache"]
+    // the slug). `git/{id}.git` is the push-to-deploy bare repo. `diagnostics/{id}/` holds the
+    // agent watchdog's reports, which quote the tenant's console output.
+    let mut dirs: Vec<PathBuf> = ["snapshots", "run", "hosting", "builds", "buildcache", "diagnostics"]
         .iter()
         .map(|d| data_dir.join(d).join(project_id))
         .collect();

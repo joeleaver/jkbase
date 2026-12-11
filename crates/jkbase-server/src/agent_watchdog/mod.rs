@@ -104,7 +104,11 @@ async fn watchdog_loop(platform: Arc<Mutex<PlatformState>>, control: Arc<AppStat
                     }
                     tracker.restarted(&t.id, Instant::now());
                     history.remove(&t.id);
-                    restart(&control, &t.id).await;
+                    // Off the probe loop: a restart can take minutes (the deploy callback), and
+                    // the other VMs must keep being probed meanwhile. `restarted` above already
+                    // holds this project off until the backoff passes.
+                    let (control, id) = (control.clone(), t.id.clone());
+                    tokio::spawn(async move { restart(&control, &id).await });
                 }
             }
         }

@@ -332,11 +332,12 @@ async fn async_main() -> Result<()> {
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;
 
+    // Probe every Running VM's agent; record + restart one that stops answering (2026-12-11).
+    agent_watchdog::spawn(planes.platform.clone(), state.clone());
+
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
     // so the teardown sees the settled platform state.
-    // Probe every Running VM's agent; record + restart one that stops answering (2026-12-11).
-    agent_watchdog::spawn(planes.platform.clone(), state.clone());
 
     boot::loops::spawn_project_delete_retry_loop(state);
 

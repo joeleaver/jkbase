@@ -196,7 +196,21 @@ fn console_tail(path: &Path) -> String {
     let _ = f.seek(SeekFrom::Start(len.saturating_sub(CONSOLE_TAIL)));
     let mut buf = Vec::new();
     let _ = f.take(CONSOLE_TAIL).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    defang(&String::from_utf8_lossy(&buf))
+}
+
+/// The console is guest-written: escape every control character but newline and tab, so a
+/// report shown in an operator's terminal can't carry escape sequences (ANSI/OSC) into it.
+fn defang(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && c != '\n' && c != '\t' {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Keep the newest [`KEEP_REPORTS`] reports in `dir`.
@@ -280,6 +294,11 @@ mod tests {
         assert!(left.contains(&"agent-hang-100.txt".to_string()));
         assert!(left.contains(&"other.txt".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn console_control_characters_are_escaped() {
+        assert_eq!(defang("ok\n\t\x1b]0;pwned\x07\r!"), "ok\n\t\\u{1b}]0;pwned\\u{7}\\r!");
     }
 
     #[test]

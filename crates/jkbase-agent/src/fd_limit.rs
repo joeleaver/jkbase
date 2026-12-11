@@ -76,6 +76,9 @@ mod tests {
     /// A child gets the conventional soft limit whatever the agent's own is.
     #[test]
     fn a_child_starts_at_the_default_soft_limit() {
+        // Raise our own soft limit first, so a child that merely inherited it would fail.
+        let own = raise_own().unwrap();
+        assert!(own.rlim_cur > CHILD_NOFILE_SOFT, "can't raise the test's limit: {own:?}");
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "ulimit -Sn"]);
         child_default(&mut cmd);

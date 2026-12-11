@@ -96,7 +96,8 @@ pub(crate) async fn probe_within(ip: &str, port: u16, budget: Duration) -> Probe
     match (parts.next(), parts.next()) {
         (Some(v), Some("200")) if v.starts_with("HTTP/1.") => ProbeOutcome::Healthy,
         _ if head.is_empty() => ProbeOutcome::BadAnswer("closed without answering".into()),
-        _ => ProbeOutcome::BadAnswer(status.chars().take(80).collect()),
+        // Guest-written bytes: escaped, so they can't forge or rewrite host log lines.
+        _ => ProbeOutcome::BadAnswer(status.chars().take(80).collect::<String>().escape_debug().to_string()),
     }
 }
 
