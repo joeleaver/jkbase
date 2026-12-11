@@ -94,8 +94,7 @@ impl VmInstance {
         }
 
         let log_path = vm_dir.join("console.log");
-        let log_file =
-            std::fs::File::create(&log_path).context("failed to create VM console log")?;
+        let log_file = crate::console_log::fresh(&log_path).context("failed to create VM console log")?;
         let stderr_log = log_file
             .try_clone()
             .context("failed to clone log file handle")?;
@@ -462,7 +461,7 @@ impl VmInstance {
         }
 
         let log_path = vm_dir.join("console.log");
-        let log_file = std::fs::File::create(&log_path)?;
+        let log_file = crate::console_log::fresh(&log_path)?;
         let stderr_log = log_file.try_clone()?;
 
         info!(id, "starting Firecracker for snapshot restore");
