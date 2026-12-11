@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::ptr;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tracing::{info, warn};
 
@@ -109,28 +108,11 @@ fn apply_server_env(
 
 /// Drain the child's stdout/stderr into the shared log sink.
 fn attach_log_readers(child: &mut Child, name: &str, logs: &Arc<LogSink>) {
-    let server_name = name.to_string();
     if let Some(stdout) = child.stdout.take() {
-        let sink = logs.clone();
-        let sname = server_name.clone();
-        tokio::spawn(async move {
-            let reader = BufReader::new(stdout);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                sink.push(&sname, "stdout", line).await;
-            }
-        });
+        tokio::spawn(super::log_pipe::drain_lines(stdout, logs.clone(), name.to_string(), "stdout"));
     }
     if let Some(stderr) = child.stderr.take() {
-        let sink = logs.clone();
-        let sname = server_name.clone();
-        tokio::spawn(async move {
-            let reader = BufReader::new(stderr);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                sink.push(&sname, "stderr", line).await;
-            }
-        });
+        tokio::spawn(super::log_pipe::drain_lines(stderr, logs.clone(), name.to_string(), "stderr"));
     }
 }
 
@@ -160,6 +142,7 @@ pub(super) fn spawn_server_chroot(
         std_cmd.args(&manifest.cmd[1..]);
     }
     apply_server_env(&mut std_cmd, manifest, "", false);
+    crate::fd_limit::child_default(&mut std_cmd);
 
     unsafe {
         std_cmd.pre_exec(move || {
@@ -302,6 +285,7 @@ pub(super) fn spawn_server_layered(
     // runtime beneath it, so honour the image's own PATH/HOME and skip /opt/bun.
     let extra_path = if image_self { "" } else { "/opt/bun/bin" };
     apply_server_env(&mut std_cmd, manifest, extra_path, image_self);
+    crate::fd_limit::child_default(&mut std_cmd);
 
     unsafe {
         std_cmd.pre_exec(move || setup.enter());
