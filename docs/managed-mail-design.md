@@ -435,11 +435,14 @@ The project an event belongs to is found from the **stored provider message id**
 submit, never from tags or headers in the event. Then: hard bounce → the project's suppression list.
 Complaint → suppress, and count toward reputation. Delivery → metering and events. Every event is
 also queued for the project's `[mail.events]` webhook (§4(g)). **Except jkbase's own re-subscribe
-confirmations (§4(l)):** their bounces and complaints count toward the project's marketing reputation,
-but they never reach `[mail.events]` and never touch the project's suppression list. A complaint or
-hard bounce on one only stops further confirmations to that address. Otherwise the tenant would learn
-who asked to re-subscribe, and a recipient who reported a confirmation would lose the project's
-password resets.
+confirmations (§4(l)), which are jkbase's mail, not the project's, and invisible to the tenant on
+every surface:** no `[mail.events]`, no delivery-log line (`jkbase mail log`, the console's recent
+log), no metering or quota counter (`mail_sent`, `mail_bytes`, rate caps), no suppression-list entry.
+They are logged and metered to jkbase alone. They count only toward the project's marketing
+reputation gate and the confirmation cap; the one thing the tenant can see is the gate's outcome (a
+pause, with complaint totals, never addresses or times). A complaint or hard bounce on one only stops
+further confirmations to that address. Otherwise the tenant would learn who asked to re-subscribe,
+and a recipient who reported a confirmation would lose the project's password resets.
 
 **SES account-level suppression is turned off** on every configuration set (`SuppressionOptions`).
 Otherwise one project's complaint puts the address on the account-wide list, and every other project
@@ -529,10 +532,13 @@ and admin `jkbase quota --set-…` flags (`jkbase-cli/src/commands/quota.rs`):
 | `mail_queued_bytes` (inbound + outbound spool) | 256 MiB per project, plus the host-wide ceiling (§4(b)) | full → `452` |
 | `mail_bytes` (in + out) | counted into the existing bandwidth quota | no new billing line |
 
+Re-subscribe confirmations (§4(l)) are counted in none of these; they are metered to jkbase (§4(e)).
+
 ### 4(j) Logging & retention
 
 Delivery logs hold **envelope metadata only**: ids, envelope from and to, size, status, provider id,
-timestamps. No subjects and no bodies. Kept 30 days. Message bodies are deleted from the spool
+timestamps. No subjects and no bodies. Kept 30 days. Re-subscribe confirmations go to a
+jkbase-only log, never the project's (§4(e)). Message bodies are deleted from the spool
 after delivery (inbound) or after the provider accepts them (outbound). No BAA is planned, so the
 ToS excludes PHI (D15); this retention rule is about minimising what jkbase holds, not compliance.
 
@@ -604,7 +610,8 @@ concrete, and they are enforced at the gate, not left to the tenant:
     scopes in that project (each list, and "all"; under "all", also each list the project has sent
     on in the last 90 days, so the recipient can pick exceptions); only a POST of the boxes the
     recipient ticks lifts them, and the tenant gets a `resubscribed` event naming the scopes. A
-    complaint about a confirmation suppresses the address for confirmations from every project.
+    complaint about a confirmation stops confirmations to that address from every project for 180
+    days (below).
   - **Caps on confirmations (D16).** The form can be scripted from both sides. A hostile tenant
     knows every address that unsubscribed from it (its `unsubscribed` events) and can submit them
     all. An outsider can subscribe mailboxes of their own (a catch-all domain gives unlimited
@@ -724,7 +731,7 @@ concrete, and they are enforced at the gate, not left to the tenant:
   never re-subscribes. No tenant call starts or completes a re-subscribe, and no admin path lifts
   one. A block lifts only by an Undo nonce returned to the unsubscribing request itself, or by a
   POST behind a link that jkbase mailed from its own address to the recipient after the recipient
-  asked on jkbase's page; neither secret is ever sent to the tenant. A tenant can cause at most one
+  asked on jkbase's page; neither secret is ever sent to the tenant, and a confirmation appears on no tenant surface (§4(e)). A tenant can cause at most one
   jkbase-worded confirmation per (project, address) per 30 days, within a daily cap set only by
   the project's own sending. Confirmations go out on the requesting project's own marketing SES
   tenant and count only in its gate, so no complaint or bounce can stop or slow confirmations for
@@ -777,9 +784,9 @@ per junk connection near zero.
   their complaints count in that project's gate and in no other project's, and their events never
   reach the tenant's webhook; a confirmation complaint suppresses only that address; a missing,
   reused or wrong-request proof of work is refused, and a busy source gets a harder puzzle, not a
-  refusal. A no-op unsubscribe POST voids outstanding Undo nonces. Confirmation events never
-  reach `[mail.events]` or the project's suppression list, and don't use the project's daily send
-  cap; a confirmation complaint stops confirmations to that address for 180 days; a tenant send
+  refusal. A no-op unsubscribe POST voids outstanding Undo nonces. A confirmation shows up on no
+  tenant surface (`[mail.events]`, `jkbase mail log`, console log, `mail_sent`/`mail_bytes`, rate
+  caps, suppression list) and doesn't use the project's daily send cap; a confirmation complaint stops confirmations to that address for 180 days; a tenant send
   with a From under `m.{domain}` is refused.
   "All": re-subscribing to a list under "all" lets that list through and no other; a newer
   "all" blocks it again. Stream-scoped pause (marketing complaints leave transactional sending), the
