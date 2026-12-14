@@ -317,7 +317,11 @@ fn run_buildpack_pipeline(
         // fetch failed: the host deletes an attached image that isn't flushed, and a cache whose
         // sources were re-stamped without a compile is still correct (compile_cache::mtimes).
         ctx.compile_cache = CompileCache::attach_after_seal(ccache, Path::new(WORKSPACE));
-        let compiled = fetched.and_then(|()| chosen.compile(&mut ctx).context("compile phase"));
+        let compiled = fetched.and_then(|()| {
+            compile_cache::retry::compile_falling_back_cold(chosen.as_ref(), &mut ctx, Path::new(LAYERS), |m| {
+                let _ = append_log(m);
+            })
+        });
         if let Some(cc) = ctx.compile_cache.take() {
             cc.finish();
         }

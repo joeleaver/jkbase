@@ -248,6 +248,17 @@ Build scripts that read files outside the package without `rerun-if-changed`, or
 variables without `rerun-if-env-changed`, get cargo's normal incremental behaviour — the same as
 on a developer's machine. `--no-cache` is the escape hatch.
 
+One case differs from a developer's machine, so it is handled rather than left to the tenant: a
+build script that writes generated sources **into the source tree** (e.g. prost/tonic with an
+`out_dir` under `src/`). Each build starts from a fresh copy of the workspace, so the generated
+file is gone while the cache still holds the build script's run as fresh, and rustc fails to find
+it. A warm build must never fail where a cold one builds, so (`compile_cache/retry.rs`): a compile
+that fails with a non-empty cached `target/` bound clears the cache and runs once more, cold, in
+the same VM. A genuine compile error then costs one cold build, as every build did before the
+cache. A cold retry that builds records `cold-only` on the cache, so later builds of that app
+start cold at once instead of paying a doomed warm attempt first; a toolchain change (the stamp)
+clears the mark, and the host's lineage rotation (7 days) starts a fresh image anyway.
+
 ## 5. Tests
 
 - Unit (jkbuild): manifest mtime assignment (unchanged/changed/new/deleted, mode change, directory

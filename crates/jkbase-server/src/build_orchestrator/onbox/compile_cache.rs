@@ -35,14 +35,19 @@ fn main_rs(body: &str) -> String {
 struct Built {
     fx: BuildFixture,
     secs: f64,
+    log: String,
 }
 
 /// One forced (VM-booting) build of the fixture.
 async fn build(src: &Path, build_id: u64) -> Option<Built> {
+    build_in(PROJECT, REDB, src, build_id).await
+}
+
+async fn build_in(project: &str, redb: &str, src: &Path, build_id: u64) -> Option<Built> {
     let start = Instant::now();
     let fx = networked_lang_build_opts(
-        PROJECT,
-        REDB,
+        project,
+        redb,
         "rust.ext4",
         src,
         BuildTuning {
@@ -61,12 +66,10 @@ async fn build(src: &Path, build_id: u64) -> Option<Built> {
     .await?
     .expect("rust build should succeed");
     let secs = start.elapsed().as_secs_f64();
-    let record = fx.store.get_build(PROJECT, build_id).unwrap().expect("build record");
-    eprintln!(
-        "[ccache] build {build_id}: {secs:.1}s wall; phases {:?}; notes {:?}",
-        record.phase_timings_ms, record.notes
-    );
-    Some(Built { fx, secs })
+    let record = fx.store.get_build(project, build_id).unwrap().expect("build record");
+    eprintln!("[ccache] {project} build {build_id}: {secs:.1}s wall; notes {:?}", record.notes);
+    let log = record.log_tail.clone();
+    Some(Built { fx, secs, log })
 }
 
 fn cc_image(cache_dir: &Path) -> PathBuf {
@@ -157,4 +160,49 @@ async fn rust_compile_cache_cold_then_warm() {
         "PASS: compile cache — cold {cold:.1}s, warm unchanged {warm:.1}s, warm one-line change \
          {changed:.1}s (serves the change), corrupt→cold {recold:.1}s"
     );
+}
+
+/// A build script that writes generated code INTO the source tree (design §4.3): each build gets
+/// a fresh workspace without the generated file while the cache holds the script's run as fresh,
+/// so the warm compile fails. It must retry cold and build, and the next build must go straight
+/// to cold (the cache is marked cold-only) — never a failed deploy.
+#[tokio::test]
+#[ignore = "needs KVM + root + internet + build bridge + a rust.ext4 with the compile-cache jkbuild-init"]
+async fn rust_compile_cache_survives_a_build_script_writing_into_src() {
+    const GEN_PROJECT: &str = "ccgen";
+    const GEN_REDB: &str = "onbox-ccache-gen.redb";
+    const RETRY: &str = "retrying once from a cold one";
+    let Ok(data) = std::env::var("JKB_DATA").map(PathBuf::from) else {
+        eprintln!("skip: set JKB_DATA");
+        return;
+    };
+    let _ = std::fs::remove_file(data.join(GEN_REDB));
+    let _ = std::fs::remove_dir_all(data.join("buildcache").join(GEN_PROJECT));
+    let src = data.join("ccache-gen-fixture-src");
+    let _ = std::fs::remove_dir_all(&src);
+    write_lang_manifest(&src, GEN_PROJECT, "rust");
+    write(
+        src.join("server/Cargo.toml"),
+        "[package]\nname = \"ccgen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        src.join("server/build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    \
+         std::fs::write(\"src/gen.rs\", \"pub const MSG: &str = \\\"generated\\\";\\n\").unwrap();\n}\n",
+    );
+    write(
+        src.join("server/src/main.rs"),
+        "mod gen;\nfn main() { println!(\"{}\", gen::MSG); }\n",
+    );
+
+    let Some(b1) = build_in(GEN_PROJECT, GEN_REDB, &src, 1).await else { return };
+    assert!(!b1.log.contains(RETRY), "a cold build has nothing to retry");
+    drop(b1);
+    let b2 = build_in(GEN_PROJECT, GEN_REDB, &src, 2).await.expect("warm build falls back cold");
+    assert!(b2.log.contains(RETRY), "the warm compile failed and was retried cold:\n{}", b2.log);
+    drop(b2);
+    let b3 = build_in(GEN_PROJECT, GEN_REDB, &src, 3).await.expect("third build");
+    assert!(!b3.log.contains(RETRY), "cold-only: no doomed warm attempt:\n{}", b3.log);
+    eprintln!("PASS: a build script writing into src/ retries cold once, then builds cold-only");
+    let _ = std::fs::remove_dir_all(&src);
 }

@@ -12,6 +12,7 @@
 //! here means building as before, with `target/` on scratch.
 
 pub mod mtimes;
+pub mod retry;
 pub mod stamp;
 
 use jkbuild_types::{COMPILE_CACHE_CMDLINE_KEY, COMPILE_CACHE_SYNCED_MARKER};
@@ -69,7 +70,17 @@ pub struct CompileCache {
     manifest: mtimes::Manifest,
     /// Where [`Self::bind`] mounted the cached `target/`, to unmount first at the end.
     bound: Option<PathBuf>,
+    /// [`Self::bind`] found the cached `target/` non-empty: this compile ran warm, so a failure
+    /// may be the cache's doing ([`retry`]).
+    warm: bool,
 }
+
+/// Recorded on the cache when a warm compile failed and the cold retry built: this app's
+/// workspace doesn't survive a warm build (e.g. a build script that writes generated sources
+/// into the tree, which a fresh workspace lacks while its run is still fresh). Later builds then
+/// start cold at once rather than paying a doomed warm attempt first. Cleared with a toolchain
+/// change (the stamp); the host's lineage rotation (7 days) also starts a fresh image.
+const COLD_ONLY: &str = "cold-only";
 
 impl CompileCache {
     /// Attach after the seal (module docs). `None` — build as before — when not expected, the
@@ -121,6 +132,9 @@ impl CompileCache {
                 ));
             }
         }
+        if root.join(COLD_ONLY).exists() {
+            remove_dir_if_present(&target)?;
+        }
         let manifest_path = root.join("mtimes");
         let previous = match mtimes::load(&manifest_path) {
             Some(m) => m,
@@ -137,6 +151,7 @@ impl CompileCache {
             root,
             manifest,
             bound: None,
+            warm: false,
         })
     }
 
@@ -161,10 +176,34 @@ impl CompileCache {
             )));
         }
         self.key(stamp)?;
+        let warm = std::fs::read_dir(self.target_dir())?.next().is_some();
         std::fs::create_dir_all(target_dir)?;
         bind_mount(&self.target_dir(), target_dir)?;
         self.bound = Some(target_dir.to_path_buf());
+        self.warm = warm;
         Ok(())
+    }
+
+    /// This compile ran against a non-empty cached `target/`.
+    pub fn bound_warm(&self) -> bool {
+        self.warm
+    }
+
+    /// Empty the cached `target/` for a cold retry in the same build: unbind it and clear it, so
+    /// the retry's own [`Self::bind`] binds an empty one (same stamp, so kept).
+    pub fn clear_for_cold_retry(&mut self) -> std::io::Result<()> {
+        if let Some(at) = self.bound.take()
+            && !unmount(&at)
+        {
+            return Err(std::io::Error::other("could not unbind the compile cache"));
+        }
+        self.warm = false;
+        remove_dir_if_present(&self.target_dir())
+    }
+
+    /// Record that this app builds only cold ([`COLD_ONLY`]).
+    pub fn mark_cold_only(&self) -> std::io::Result<()> {
+        std::fs::write(self.root.join(COLD_ONLY), b"")
     }
 
     /// Key the cached `target/` on `stamp`: clear it when the recorded stamp differs (or is
@@ -174,6 +213,7 @@ impl CompileCache {
         let same = std::fs::read(&path).is_ok_and(|b| b == stamp.as_bytes());
         if !same {
             remove_dir_if_present(&self.target_dir())?;
+            remove_file_if_present(&self.root.join(COLD_ONLY))?;
             std::fs::write(&path, stamp)?;
         }
         std::fs::create_dir_all(self.target_dir())
@@ -218,6 +258,13 @@ fn wait_for_attach() -> bool {
 
 fn read_sectors(path: &str) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn remove_file_if_present(p: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn remove_dir_if_present(p: &Path) -> std::io::Result<()> {

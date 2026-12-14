@@ -213,10 +213,17 @@ impl BuildVm {
     }
 }
 
-/// Rename the never-attached image back, refusing anything but a regular file.
+/// A regular file with no other name: not a symlink or special file, and not hard-linked to
+/// another file in the jail (a compromised VMM could link `ccache.img` to one it owns).
+fn sole_regular_file(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    m.is_file() && m.nlink() == 1
+}
+
+/// Rename the never-attached image back, refusing anything but a sole regular file.
 fn put_back(in_jail: &Path, image: &Path) -> std::io::Result<()> {
-    if !std::fs::symlink_metadata(in_jail)?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
+    if !sole_regular_file(&std::fs::symlink_metadata(in_jail)?) {
+        return Err(std::io::Error::other("not a sole regular file"));
     }
     std::fs::rename(in_jail, image)
 }
@@ -228,7 +235,7 @@ async fn take_out(in_jail: &Path, image: &Path) -> Option<ReturnedCache> {
               "could not move the compile cache out of the jail; it will not persist");
         return None;
     }
-    let regular = std::fs::symlink_metadata(&out).is_ok_and(|m| m.is_file());
+    let regular = std::fs::symlink_metadata(&out).is_ok_and(|m| sole_regular_file(&m));
     if regular && fsync_file(&out).await {
         Some(ReturnedCache {
             path: out,

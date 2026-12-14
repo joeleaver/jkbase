@@ -97,3 +97,141 @@ fn bind_refuses_a_target_dir_that_overlaps_the_cache() {
         assert!(cc.bound.is_none());
     }
 }
+
+fn prepared(root: &Path, ws: &Path) -> CompileCache {
+    CompileCache::prepare(root.to_path_buf(), ws, NEED, |_| Ok(PLENTY), 100 * S).unwrap()
+}
+
+#[test]
+fn a_cold_only_cache_starts_every_build_cold() {
+    let (_d, root, ws) = dirs();
+    put_target(&root);
+    std::fs::write(root.join(COLD_ONLY), b"").unwrap();
+    let cc = prepared(&root, &ws);
+    assert!(!root.join("target").exists(), "cold-only: target/ cleared at prepare");
+    assert!(root.join(COLD_ONLY).exists(), "the mark stays for the next build");
+    drop(cc);
+}
+
+#[test]
+fn a_toolchain_change_clears_the_cold_only_mark() {
+    let (_d, root, ws) = dirs();
+    let cc = prepared(&root, &ws);
+    cc.key("stamp-a").unwrap();
+    cc.mark_cold_only().unwrap();
+    cc.key("stamp-a").unwrap();
+    assert!(root.join(COLD_ONLY).exists(), "same stamp keeps it");
+    cc.key("stamp-b").unwrap();
+    assert!(!root.join(COLD_ONLY).exists(), "a new toolchain gets a warm chance again");
+}
+
+#[test]
+fn clearing_for_a_cold_retry_empties_target() {
+    let (_d, root, ws) = dirs();
+    let mut cc = prepared(&root, &ws);
+    put_target(&root);
+    cc.warm = true;
+    cc.clear_for_cold_retry().unwrap();
+    assert!(!cc.bound_warm());
+    assert!(!root.join("target").exists());
+}
+
+mod retry_driver {
+    use super::*;
+    use crate::buildpack::{BuildContext, BuildOutput, Buildpack, Decision, DetectContext};
+    use crate::env::BuildEnv;
+    use std::cell::RefCell;
+
+    /// Fails the first `fail` compiles, recording whether each ran warm and leaving a file in
+    /// the layers dir (which a retry must find gone).
+    struct Flaky {
+        fail: usize,
+        runs: RefCell<Vec<bool>>,
+        layers: PathBuf,
+    }
+
+    impl Buildpack for Flaky {
+        fn id(&self) -> &'static str {
+            "test/flaky"
+        }
+        fn detect(&self, _: &DetectContext) -> Decision {
+            unreachable!()
+        }
+        fn fetch(&self, _: &mut BuildContext) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn compile(&self, ctx: &mut BuildContext) -> anyhow::Result<BuildOutput> {
+            let warm = ctx.compile_cache.as_ref().is_some_and(CompileCache::bound_warm);
+            let mut runs = self.runs.borrow_mut();
+            assert!(!self.layers.join("partial").exists(), "layers emptied before a retry");
+            std::fs::write(self.layers.join("partial"), b"").unwrap();
+            runs.push(warm);
+            if runs.len() <= self.fail {
+                anyhow::bail!("rustc: file not found for module `pb`");
+            }
+            Ok(BuildOutput::default())
+        }
+    }
+
+    type Ran = (tempfile::TempDir, anyhow::Result<BuildOutput>, Vec<bool>, PathBuf, Vec<String>);
+
+    fn run(fail: usize, warm: bool) -> Ran {
+        let (d, root, ws) = dirs();
+        let layers = d.path().join("layers");
+        std::fs::create_dir_all(&layers).unwrap();
+        let mut cc = prepared(&root, &ws);
+        put_target(&root);
+        cc.warm = warm;
+        let bp = Flaky { fail, runs: RefCell::new(vec![]), layers: layers.clone() };
+        let mut ctx = BuildContext {
+            app_dir: &ws,
+            workspace_root: &ws,
+            layers_dir: &layers,
+            cache_dir: Path::new("/cache"),
+            env: BuildEnv::new(),
+            proxy: None,
+            dockerfile: None,
+            fetch_stage: None,
+            fetch_window: None,
+            cache_forfeited: false,
+            compile_cache: Some(cc),
+        };
+        let logs = RefCell::new(vec![]);
+        let out = retry::compile_falling_back_cold(&bp, &mut ctx, &layers, |m| logs.borrow_mut().push(m.to_string()));
+        drop(ctx);
+        (d, out, bp.runs.into_inner(), root, logs.into_inner())
+    }
+
+    #[test]
+    fn a_warm_failure_retries_cold_and_marks_the_cache_cold_only() {
+        let (_d, out, runs, root, logs) = run(1, true);
+        assert!(out.is_ok(), "the cold retry builds");
+        assert_eq!(runs, [true, false], "warm, then cold");
+        assert!(root.join(COLD_ONLY).exists());
+        assert!(logs.iter().any(|l| l.contains("retrying once from a cold one")));
+    }
+
+    #[test]
+    fn a_genuine_error_fails_after_one_cold_retry() {
+        let (_d, out, runs, root, _) = run(2, true);
+        assert!(out.is_err());
+        assert_eq!(runs, [true, false]);
+        assert!(!root.join(COLD_ONLY).exists(), "only a retry that builds marks it");
+    }
+
+    #[test]
+    fn a_cold_failure_is_not_retried() {
+        let (_d, out, runs, _, logs) = run(1, false);
+        assert!(out.is_err());
+        assert_eq!(runs, [false]);
+        assert!(logs.is_empty());
+    }
+
+    #[test]
+    fn a_warm_success_runs_once() {
+        let (_d, out, runs, root, _) = run(0, true);
+        assert!(out.is_ok());
+        assert_eq!(runs, [true]);
+        assert!(!root.join(COLD_ONLY).exists());
+    }
+}

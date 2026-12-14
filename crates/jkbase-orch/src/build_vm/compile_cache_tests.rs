@@ -59,3 +59,16 @@ async fn take_out_returns_a_regular_file_beside_the_image() {
     std::os::unix::fs::symlink("/etc/passwd", &in_jail).unwrap();
     assert!(take_out(&in_jail, &image).await.is_none(), "a planted symlink");
 }
+
+#[tokio::test]
+async fn a_hard_linked_image_is_neither_put_back_nor_taken_out() {
+    let d = tempfile::tempdir().unwrap();
+    let (in_jail, image, other) =
+        (d.path().join("jail.img"), d.path().join("cc-x.img"), d.path().join("output.img"));
+    std::fs::write(&other, b"someone else's").unwrap();
+    std::fs::hard_link(&other, &in_jail).unwrap();
+    assert!(put_back(&in_jail, &image).is_err(), "put back");
+    assert!(!image.exists());
+    assert!(take_out(&in_jail, &image).await.is_none(), "taken out");
+    assert_eq!(std::fs::read(&other).unwrap(), b"someone else's");
+}
