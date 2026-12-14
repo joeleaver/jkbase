@@ -119,3 +119,35 @@ async fn a_write_refused_anyway_keeps_the_caches() {
     assert_eq!(st, StatusCode::OK, "{b}");
     assert!(!f.has("df-api-1.sealcap.img") && !f.has("cc-web-2.img"));
 }
+
+/// A delete that lands while a quota walk runs must not keep the older sample in force: the
+/// walk's figures are adopted (so a tenant streaming deletes can't pin a stale, low base and
+/// write past its cap), but left stale so the next check re-walks and credits the freed space.
+#[test]
+fn a_walk_overtaken_by_an_invalidation_is_adopted_but_stays_stale() {
+    let stale = Instant::now().checked_sub(QUOTA_TTL * 2).unwrap();
+    let mut u = Usage {
+        base_bytes: 0,
+        base_objects: 0,
+        base_buckets: 0,
+        sampled_at: stale,
+        reserved_bytes: 5,
+        reserved_objects: 1,
+        reserved_buckets: 0,
+        epoch: 7,
+    };
+    // The walk began at epoch 6; a delete bumped it to 7 while it ran.
+    u.adopt_walk(6, 10 << 30, 3, 1);
+    assert_eq!((u.base_bytes, u.base_objects, u.base_buckets), (10 << 30, 3, 1));
+    assert_eq!((u.reserved_bytes, u.reserved_objects), (0, 0));
+    assert!(u.sampled_at.elapsed() > QUOTA_TTL, "left stale: the next check walks again");
+
+    // An un-overtaken walk is installed fresh.
+    u.adopt_walk(7, 9 << 30, 2, 1);
+    assert_eq!(u.base_bytes, 9 << 30);
+    assert!(u.sampled_at.elapsed() <= QUOTA_TTL);
+
+    // A fresher concurrent refresh is never clobbered.
+    u.adopt_walk(7, 1, 1, 1);
+    assert_eq!(u.base_bytes, 9 << 30);
+}

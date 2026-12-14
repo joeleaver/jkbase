@@ -63,9 +63,10 @@ pub(crate) async fn drop_layer_caches(dir: &Path, project_id: &str, locks: &Cach
 }
 
 /// Delete every layer cache of `project_id` no one holds, skipping (never waiting for) one whose
-/// lock is held. A build holds it from attach through promotion — minutes, with the image moved
-/// into its jail, so not billed here — and its promotion keeps the image only if it fits the
-/// quota (`QuotaGate`), so skipping it never lets a cache outlive the shed in a quota it busts.
+/// lock is held. A build holds it from attach through promotion — minutes; a held image may be in
+/// its jail (unbilled) or, a compile cache before the seal, still at its path (billed, so a write
+/// it blocks is refused, never let through) — and its promotion keeps the image only if it fits
+/// the quota (`QuotaGate`), so skipping it never lets a cache outlive the shed in a quota it busts.
 /// Returns how many were deleted.
 pub(crate) async fn drop_idle_layer_caches(
     dir: &Path,

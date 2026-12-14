@@ -62,18 +62,7 @@ impl ObjectStoreService {
                 ));
             }
         };
-        let mut u = entry.usage.lock().unwrap();
-        // Re-check under the lock: don't clobber a fresher concurrent refresh, nor adopt a walk
-        // that began before a forced re-walk (it may predate the space that freed).
-        if u.epoch == epoch && u.sampled_at.elapsed() > QUOTA_TTL {
-            u.base_bytes = bytes;
-            u.base_objects = objects;
-            u.base_buckets = buckets;
-            u.reserved_bytes = 0;
-            u.reserved_objects = 0;
-            u.reserved_buckets = 0;
-            u.sampled_at = Instant::now();
-        }
+        entry.usage.lock().unwrap().adopt_walk(epoch, bytes, objects, buckets);
         Ok(())
     }
 
@@ -266,4 +255,28 @@ fn storage_refusal(projected_bytes: u64, quota: &QuotaLimits) -> Response {
             quota.storage_bytes_max
         ),
     )
+}
+
+impl super::Usage {
+    /// Install a finished walk's figures, taken when the sample's epoch was `epoch`.
+    ///
+    /// A fresher concurrent refresh is never clobbered. A walk that an invalidation overtook
+    /// (a delete or a cache shed landed while it ran) is still adopted: it can only OVER-count
+    /// what has since been freed, so it is a safe base, and refusing it would leave the older
+    /// sample in force for as long as deletes keep landing mid-walk, unboundedly stale. It is
+    /// installed still stale, though, so the next check walks again and credits the freed space.
+    pub(super) fn adopt_walk(&mut self, epoch: u64, bytes: u64, objects: u64, buckets: u64) {
+        if self.sampled_at.elapsed() <= QUOTA_TTL {
+            return;
+        }
+        self.base_bytes = bytes;
+        self.base_objects = objects;
+        self.base_buckets = buckets;
+        self.reserved_bytes = 0;
+        self.reserved_objects = 0;
+        self.reserved_buckets = 0;
+        if self.epoch == epoch {
+            self.sampled_at = Instant::now();
+        }
+    }
 }

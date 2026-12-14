@@ -84,8 +84,8 @@ struct Usage {
     reserved_objects: u64,
     reserved_buckets: u64,
     /// Bumped by every forced re-walk ([`ObjectStoreService::invalidate_usage_sample`]): a walk
-    /// adopts its figures only if no invalidation landed while it ran, so one that began before
-    /// space was freed can't install its pre-free base as fresh.
+    /// that one overtook is adopted but left stale ([`Usage::adopt_walk`]), so its pre-free base
+    /// is never taken as fresh, yet the sample never falls further behind than one walk.
     epoch: u64,
 }
 

@@ -207,8 +207,9 @@ pub trait LayerCaches: Send + Sync {
         &'a self,
         project_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = usize> + Send + 'a>>;
-    /// Delete those no build is using, never waiting for one that is: its image is in its
-    /// build's jail (not billed here), and its promotion keeps it only if it fits the quota. For
+    /// Delete those no build is using, never waiting for one that is: its promotion keeps it
+    /// only if it fits the quota, so skipping it never lets it outlive the shed in a quota it
+    /// busts (a write it still blocks is refused, never let through). For
     /// callers that must not stall behind a build — an object write, a VM wake. Returns how many
     /// were deleted.
     fn drop_idle<'a>(

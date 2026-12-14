@@ -113,7 +113,9 @@ fn disk_size_for(data_dir: &Path, disk_id: &str, holds_db: bool, cap_bytes: u64)
 /// [`disk_size_for`], shedding the project's per-target build caches first when the quota cuts
 /// the disk's growth short and they hold any of it (design §2.3: rebuildable, so they yield to
 /// real data), then sizing again. Runs only on the growth path: a disk already at its wanted size
-/// comes back unshortened, so a steady-state wake never walks or sheds.
+/// comes back unshortened, so a steady-state wake never walks or sheds. Unlike an object write
+/// (which either fits or not), any shed helps here: the disk grows by what the caches freed, even
+/// when the quota still keeps it short of `[database].size`.
 ///
 /// Sheds with [`LayerCaches::drop_idle`], never waiting on a cache a build holds: a wake is awaited
 /// inline by the proxy, and a build holds its cache lock for minutes. So no lock this path holds
