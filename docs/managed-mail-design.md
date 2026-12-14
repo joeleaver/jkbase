@@ -85,17 +85,40 @@ platform's whole account paused. A message is tagged with `TenantName` on the v2
 a high-impact finding. jkbase still enforces its own stricter thresholds first (§4(f)). SES is then
 the second line, not the only one.
 
-To check during the spike (S1):
-- the tenants-per-account limit (reported 10,000, adjustable; two per project) and that one identity
-  can be associated with both of a project's tenants;
-- that BYODKIM signing covers `List-Unsubscribe` and `List-Unsubscribe-Post` (§4(l));
-- Tenants availability in the chosen region (D12);
-- per-tenant suppression lists (reported June 2026, not confirmed on an AWS page), and turning off
-  account-level suppression per configuration set (§4(e));
-- whether SES refuses a send whose From identity isn't associated with the sending tenant (§4(d));
-- precedence between an `X-SES-TENANT` header and the API's `TenantName`;
-- that BYODKIM verification and custom MAIL FROM both work through a CNAME chain (§4(c));
-- BYODKIM key sizes accepted.
+**S1 results (2026-12-14, account 315720995216, `ca-central-1`, SES sandbox).** Run with a stand-in
+tenant domain whose records were CNAMEs into `m.jkbase.app`, exactly as §4(c) specifies. Everything
+was torn down afterwards.
+
+- **The CNAME model (D6) works.** SES verified the BYODKIM key and the custom MAIL FROM through the
+  tenant's CNAMEs to our records (verified in about 3 minutes). Received copies carried
+  `DKIM-Signature d=<tenant domain> s=jk1` with our key, plus SES's own `amazonses.com` signature.
+  Return-Path was `<id>@bounce.<tenant domain>`, and SPF passed through the CNAME.
+- **DKIM covers `List-Unsubscribe` and `List-Unsubscribe-Post`** (both signatures' `h=`), so
+  one-click unsubscribe (§4(l)) qualifies at Gmail.
+- **Tenants are available in `ca-central-1`** (D12 settled). The account quota is 10,000 tenants, and
+  the same for identities and configuration sets. **One identity can belong to two tenants**, so two
+  tenants per project (one per stream) work.
+- **SES enforces tenant membership.** A send naming a tenant is refused (`AccessDeniedException`) if
+  the From identity or the configuration set isn't associated with that tenant.
+- **`X-SES-TENANT` in a raw message takes effect when the API call names no tenant; the API's
+  `TenantName` wins when both are present.** So jkbase strips `X-SES-*` (P0-MAIL-2) and always sets
+  `TenantName`. A missing `TenantName` would let a tenant pick another tenant by header.
+- **SES rewrites the From header to `FromEmailAddress` on raw sends when that's given.** No spoofing
+  results from it, but it means SES isn't a check on the header From. jkbase validates the header From
+  itself (P0-MAIL-2) and never passes a `FromEmailAddress` that differs from it.
+- **Suppression:** a configuration set accepts `SuppressedReasons=[]`, which turns off account-level
+  suppression for it. SES also keeps a **per-tenant suppression list** (`put-tenant-suppression-attributes`,
+  scope `TENANT`).
+- **Reputation:** each tenant gets the AWS-managed `standard` reputation policy by default (others:
+  `none`, `strict`). `set_paused` maps to `update-reputation-entity-customer-managed-status`.
+  Auto-pause itself wasn't triggered (it needs real complaint volume).
+- **Events** carry the tenant as the `ses:tenant` tag, beside `ses:configuration-set`.
+- **Key sizes:** creating an identity accepted RSA 1024, 2048, 3072 and 4096 keys. AWS documents only
+  1024 and 2048 for signing, so jkbase uses 2048.
+- **Receiving** exists in `ca-central-1` (the spike used it to capture messages). jkbase's own MX
+  stays the inbound path (§4(b)).
+- **Separate zone candidate:** Joe's `jkhost.app` zone is on the same Cloudflare account. It could host
+  the mail records instead of `m.jkbase.app`, so the DNS token never touches `jkbase.app` (§4(c)).
 
 ## 2. Scope
 
@@ -682,7 +705,7 @@ per junk connection near zero.
 | Step | Content | Lands as |
 |---|---|---|
 | M0 | Drop tenant `tcp/25` egress (§2.1) | own small PR, first |
-| S1 | SES spike: confirm §1.3 and §4(c) assumptions | notes in this doc |
+| S1 | SES spike: confirm §1.3 and §4(c) assumptions | **done 2026-12-14**, results in §1.3 |
 | M1 | Mail domains, DKIM keys, mail keys, `DnsProvider` + Cloudflare reconciler for `m.jkbase.app` (D7), `jkbase mail domain/key` | PR |
 | M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | PR (largest) |
 | M3 | VM submission on `172.16.0.1:587` | PR |
@@ -719,7 +742,7 @@ Phase 2 (mailboxes) is outlined in §12 and starts after M6.
 | D10 | Spool on substrate `ControlStore` (redb) + `BlobStore` (local FS), vs. plain redb/files | **Substrate** |
 | D11 | Who may send | **Off for every project, including all free accounts. Admin-approved only; at launch only Joe's projects and lost-conn.** |
 | D11a | Daily cap after approval | **200/day**, raised by admin |
-| D12 | AWS account and SES region | **Joe sets up the account** (may already exist). Region `ca-central-1` if S1 shows SES Tenants there, else `us-east-1`. |
+| D12 | AWS account and SES region | **Account 315720995216** (exists, billing on; admin IAM user `joe` with MFA). Region **`ca-central-1`** (S1: Tenants available). |
 | D13 | Inbound retry window to a down app: 3 days | **Yes** |
 | D14 | DNSBL for inbound | **None.** Open-source content filtering (rspamd's Bayesian classifier, Stalwart's filter) later. |
 | D15 | PHI | **No BAA, now or planned.** The ToS excludes PHI; not aimed at Apex. |
