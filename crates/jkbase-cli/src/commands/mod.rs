@@ -90,20 +90,22 @@ pub enum Command {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
-    /// Show or set per-project resource quotas. Set values can only restrict
-    /// (never raise above platform defaults); build memory is operator-only.
+    /// Show or set per-project resource quotas. Set values are capped at the platform
+    /// default, or at the project's current cap where an operator granted more; build
+    /// memory is operator-only.
     Quota {
         /// Project name (inferred from jkbase.toml if not specified)
         #[arg(long)]
         project: Option<String>,
-        /// Set the storage cap, in GiB (clamped to the platform default)
+        /// Set the storage cap, in GiB (capped at the platform default or current grant)
         #[arg(long)]
         set_storage_gib: Option<f64>,
-        /// Set the monthly bandwidth cap, in GiB (clamped to the platform default)
+        /// Set the monthly bandwidth cap, in GiB (capped at the platform default or
+        /// current grant)
         #[arg(long)]
         set_bandwidth_gib: Option<f64>,
-        /// Set the monthly server-side build cap, in build-minutes (clamped to the
-        /// platform default unless a valid --admin-token raises it).
+        /// Set the monthly server-side build cap, in build-minutes (capped at the platform
+        /// default of 1000, or the current grant, unless a valid --admin-token raises it).
         #[arg(long)]
         set_build_minutes: Option<f64>,
         /// Set this project's build-VM RAM, in MiB (platform operator only: needs

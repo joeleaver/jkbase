@@ -101,7 +101,10 @@ pub const BUILD_VCPUS_MIN: u32 = 1;
 /// Most build-VM vCPUs an override may set — a sanity ceiling against a typo.
 pub const BUILD_VCPUS_MAX: u32 = 16;
 
-const DEFAULT_BUILD_SECONDS_PER_MONTH: u64 = 200 * 60; // 200 build-minutes/month
+/// 1000 build-minutes/month. Billing is wall clock per build VM, one VM per target, and a
+/// Rust target takes ~6–9 min: at the old 200 a two-target Rust app got ~12 deploys a month
+/// (plotweb was blocked by it on 2026-12-12).
+const DEFAULT_BUILD_SECONDS_PER_MONTH: u64 = 1000 * 60;
 fn default_build_seconds_per_month() -> u64 {
     DEFAULT_BUILD_SECONDS_PER_MONTH
 }
