@@ -156,11 +156,19 @@ async fn async_main() -> Result<()> {
     // One write-gate set per process, shared by the object-store service and the control
     // plane's delete (P0-DEL-1).
     let project_gates = Arc::new(jkbase_control::project_gate::ProjectWriteGates::default());
+    // One set of per-cache locks per process: the builds take them, and so does everything that
+    // sheds a project's per-target build caches to make room for real data (design §2.3) —
+    // activation, object writes refused for the storage quota, data-disk growth.
+    let cache_locks: Arc<build_orchestrator::CacheLocks> = Arc::default();
+    let layer_caches: Arc<dyn jkbase_control::api::LayerCaches> = Arc::new(
+        build_orchestrator::ProjectLayerCaches::new(data_dir.clone(), cache_locks.clone()),
+    );
     let (storage_join, objectstore_svc) = boot::services::spawn_storage(
         &args,
         data_dir.clone(),
         &store,
         project_gates.clone(),
+        layer_caches.clone(),
         storage_shutdown.clone(),
     );
     let auth_join = boot::services::spawn_auth(&args, &store, auth_shutdown.clone());
@@ -222,6 +230,7 @@ async fn async_main() -> Result<()> {
         host_id,
         platform_egress,
         is_leader: is_leader.clone(),
+        layer_caches: Some(layer_caches.clone()),
     }));
 
     boot::ha::spawn_cluster_loops(
@@ -270,17 +279,19 @@ async fn async_main() -> Result<()> {
         let _g = runtime_ebtables_lock().lock().await;
         ensure_runtime_source_guard_chain().await?;
     }
-    let build_deps =
-        boot::builds::prepare_build_deps(&args, &data_dir, store_for_builds, build_prep)?;
+    let build_deps = boot::builds::prepare_build_deps(
+        &args,
+        &data_dir,
+        store_for_builds,
+        build_prep,
+        cache_locks,
+    )?;
     // Build-cache lineage sweep (boot + periodic): ages out idle projects' caches and any a
     // deleted project's interrupted purge left (design §6.2–6.3).
     build_orchestrator::spawn_cache_sweeper(build_deps.clone());
     // Activation drops a project's layer caches when a deploy fits its storage quota only
     // without them (design §6.4); it takes their per-cache locks, shared with the builds.
-    state.layer_caches = Some(Arc::new(build_orchestrator::ProjectLayerCaches::new(
-        build_deps.data_dir.clone(),
-        build_deps.cache_locks.clone(),
-    )));
+    state.layer_caches = Some(layer_caches);
     state.build_callback = Some(build_orchestrator::build_callback(build_deps));
 
     let (db_relay_registry, db_backup_ctx) =

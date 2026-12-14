@@ -86,9 +86,9 @@ pub use net::{BuildNet, BuildNetwork, gate_on_socket_destroy};
 pub use run::run_project_build;
 pub use warm_cache::spawn_sweeper as spawn_cache_sweeper;
 pub use warm_cache::ProjectLayerCaches;
+pub(crate) use warm_cache::CacheLocks;
 
 use jkbase_control::store::Store;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -153,7 +153,7 @@ pub struct BuildDeps {
     /// would race the path and its `.meta`. Entries created lazily; bounded by
     /// project×language cardinality (never evicted). The `LogShipper::project_lock`
     /// pattern.
-    pub cache_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub cache_locks: Arc<CacheLocks>,
     /// Sparse logical size of a per-`(project,language)` build cache image (`vde`);
     /// grows on demand, billed by ACTUAL blocks against the project storage quota. A build's
     /// admission counts its cache at this size, so a longer image is dropped at attach.

@@ -142,6 +142,7 @@ pub(crate) fn prepare_build_deps(
     data_dir: &Path,
     store_for_builds: Store,
     prep: BuildNetPrep,
+    cache_locks: Arc<build_orchestrator::CacheLocks>,
 ) -> Result<Arc<build_orchestrator::BuildDeps>> {
     let BuildNetPrep {
         fc_release,
@@ -235,7 +236,7 @@ pub(crate) fn prepare_build_deps(
         disk_budget: build_disk_budget,
         net: build_net,
         fetch_deadline: Duration::from_secs(600),
-        cache_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cache_locks,
         // Per-(project,language) warm cache image (vde): sparse 4 GiB logical, grows
         // on demand, billed by actual blocks against the project storage quota.
         cache_size_bytes: 4096 * 1024 * 1024,

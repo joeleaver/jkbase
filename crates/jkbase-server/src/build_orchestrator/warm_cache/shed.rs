@@ -1,8 +1,8 @@
 //! Deleting a project's per-target caches — Dockerfile layer caches (`df-*`) and Rust compile
 //! caches (`cc-*`) — on purpose, not by the lineage rules: those of targets the project no
 //! longer declares, after each build; and all of them when activation finds that a deploy fits
-//! the storage quota only without them (§6.4). Both are rebuildable, so they always yield to
-//! real data.
+//! the storage quota only without them (§6.4), when an object write would, or when they cut a
+//! data disk's growth short. Both are rebuildable, so they always yield to real data.
 
 use super::sweep::{cache_images, remove_meta_temps};
 use super::{CacheLocks, key_of, lineage, lock_for};
@@ -59,10 +59,34 @@ pub(crate) async fn discard(deps: &super::BuildDeps, project_id: &str, key: &str
 /// Delete every layer cache of `project_id`, each under its per-cache lock — waited for, so a
 /// sweep (or a build) holding one finishes with it first. Returns how many were deleted.
 pub(crate) async fn drop_layer_caches(dir: &Path, project_id: &str, locks: &CacheLocks) -> usize {
+    drop_each(dir, project_id, locks, true).await
+}
+
+/// Delete every layer cache of `project_id` no one holds, skipping (never waiting for) one whose
+/// lock is held. A build holds it from attach through promotion — minutes, with the image moved
+/// into its jail, so not billed here — and its promotion keeps the image only if it fits the
+/// quota (`QuotaGate`), so skipping it never lets a cache outlive the shed in a quota it busts.
+/// Returns how many were deleted.
+pub(crate) async fn drop_idle_layer_caches(
+    dir: &Path,
+    project_id: &str,
+    locks: &CacheLocks,
+) -> usize {
+    drop_each(dir, project_id, locks, false).await
+}
+
+async fn drop_each(dir: &Path, project_id: &str, locks: &CacheLocks, wait: bool) -> usize {
     let mut dropped = 0;
     for (image, key) in layer_images(dir) {
         let lock = lock_for(locks, &format!("{project_id}/{key}")).await;
-        let _held = lock.lock_owned().await;
+        let _held = if wait {
+            lock.lock_owned().await
+        } else {
+            let Ok(held) = lock.try_lock_owned() else {
+                continue;
+            };
+            held
+        };
         remove(&image);
         info!(project = %project_id, image = %image.display(), "layer cache dropped for the storage quota");
         dropped += 1;
@@ -102,8 +126,8 @@ fn remove(image: &Path) {
     lineage::remove_image(image);
 }
 
-/// The server's [`jkbase_control::api::LayerCaches`]: what activation drops when a deploy fits
-/// the storage quota only without them.
+/// The server's [`jkbase_control::api::LayerCaches`]: what activation, an object write refused
+/// for the storage quota, and a data disk the quota keeps from growing drop to make room.
 pub struct ProjectLayerCaches {
     data_dir: PathBuf,
     locks: Arc<CacheLocks>,
@@ -131,5 +155,14 @@ impl jkbase_control::api::LayerCaches for ProjectLayerCaches {
         Box::pin(
             async move { drop_layer_caches(&self.dir(project_id), project_id, &self.locks).await },
         )
+    }
+
+    fn drop_idle<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = usize> + Send + 'a>> {
+        Box::pin(async move {
+            drop_idle_layer_caches(&self.dir(project_id), project_id, &self.locks).await
+        })
     }
 }

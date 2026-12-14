@@ -67,7 +67,7 @@ async fn cache_lock(deps: &BuildDeps, key: &str) -> Arc<tokio::sync::Mutex<()>> 
     lock_for(&deps.cache_locks, key).await
 }
 
-pub(super) type CacheLocks =
+pub(crate) type CacheLocks =
     tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 
 async fn lock_for(locks: &CacheLocks, key: &str) -> Arc<tokio::sync::Mutex<()>> {

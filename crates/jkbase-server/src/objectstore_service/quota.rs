@@ -5,7 +5,7 @@ use axum::{http::StatusCode, response::Response};
 use jkbase_control::store::QuotaLimits;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::s3::s3_error;
 use super::{ObjectStoreService, ProjectEntry, QUOTA_TTL};
@@ -23,7 +23,10 @@ impl ObjectStoreService {
         entry: &Arc<ProjectEntry>,
         project_id: &str,
     ) -> Result<(), Response> {
-        let stale = { entry.usage.lock().unwrap().sampled_at.elapsed() > QUOTA_TTL };
+        let (stale, epoch) = {
+            let u = entry.usage.lock().unwrap();
+            (u.sampled_at.elapsed() > QUOTA_TTL, u.epoch)
+        };
         if !stale {
             return Ok(());
         }
@@ -60,8 +63,9 @@ impl ObjectStoreService {
             }
         };
         let mut u = entry.usage.lock().unwrap();
-        // Re-check under the lock: don't clobber a fresher concurrent refresh.
-        if u.sampled_at.elapsed() > QUOTA_TTL {
+        // Re-check under the lock: don't clobber a fresher concurrent refresh, nor adopt a walk
+        // that began before a forced re-walk (it may predate the space that freed).
+        if u.epoch == epoch && u.sampled_at.elapsed() > QUOTA_TTL {
             u.base_bytes = bytes;
             u.base_objects = objects;
             u.base_buckets = buckets;
@@ -80,6 +84,10 @@ impl ObjectStoreService {
     /// while a concurrent re-walk is in flight can have its reservation reset before its
     /// bytes land in `base`, so a tenant's own concurrent writes can briefly overshoot
     /// by up to what lands within one ≤TTL window; the next walk reconciles it.
+    ///
+    /// A write refused for the STORAGE cap that would fit without the project's per-target
+    /// build caches sheds them (design §2.3: rebuildable, so they never cost a write), forces a
+    /// re-walk, and is checked once more; only then refused.
     pub(super) async fn refresh_and_reserve(
         &self,
         entry: &Arc<ProjectEntry>,
@@ -91,44 +99,57 @@ impl ObjectStoreService {
         if let Err(resp) = self.refresh_if_stale(entry, project_id).await {
             return Some(resp);
         }
-        let mut u = entry.usage.lock().unwrap();
-        let projected_bytes = u
-            .base_bytes
-            .saturating_add(u.reserved_bytes)
-            .saturating_add(len);
-        // A write that adds no bytes (a same-or-smaller overwrite, CompleteMultipart) never grows
-        // the footprint, so it passes even over the cap — as a non-growing deploy does. A project
-        // can be over through no write of its own (a lowered quota, disks counted at full size).
-        if len > 0 && projected_bytes > quota.storage_bytes_max {
-            return Some(s3_error(
-                StatusCode::INSUFFICIENT_STORAGE,
-                "QuotaExceeded",
-                &format!(
-                    "storage quota exceeded: would use {projected_bytes} bytes (data disks count \
-                     at their full size), cap is {}",
-                    quota.storage_bytes_max
-                ),
-            ));
+        let projected = match try_reserve(entry, len, adds_object, quota) {
+            Reserved::Yes => return None,
+            Reserved::No(resp) => return Some(resp),
+            Reserved::OverStorage(projected) => projected,
+        };
+        if !self
+            .shed_layer_caches(entry, project_id, projected, quota)
+            .await
+        {
+            return Some(storage_refusal(projected, quota));
         }
-        if adds_object {
-            let projected_objs = u
-                .base_objects
-                .saturating_add(u.reserved_objects)
-                .saturating_add(1);
-            if projected_objs > quota.max_objects {
-                return Some(s3_error(
-                    StatusCode::INSUFFICIENT_STORAGE,
-                    "TooManyObjects",
-                    &format!(
-                        "object-count quota exceeded: would hold {projected_objs} objects, cap is {}",
-                        quota.max_objects
-                    ),
-                ));
-            }
-            u.reserved_objects = u.reserved_objects.saturating_add(1);
+        if let Err(resp) = self.refresh_if_stale(entry, project_id).await {
+            return Some(resp);
         }
-        u.reserved_bytes = u.reserved_bytes.saturating_add(len);
-        None
+        match try_reserve(entry, len, adds_object, quota) {
+            Reserved::Yes => None,
+            Reserved::No(resp) => Some(resp),
+            Reserved::OverStorage(projected) => Some(storage_refusal(projected, quota)),
+        }
+    }
+
+    /// Drop `project_id`'s per-target build caches when a write projected at `projected` bytes
+    /// fits `quota` without them, and force the next check to re-walk. `true` when any went.
+    ///
+    /// Never waits on a cache a build holds (`LayerCaches::drop_idle`): this request holds the
+    /// project's write gate, which delete drains, and a build holds its cache lock for minutes.
+    /// Skipping can't deadlock or stall either, and a skipped cache's promotion keeps it only if
+    /// the quota allows. Nothing here is held across the await but the gate, which no build takes.
+    async fn shed_layer_caches(
+        &self,
+        entry: &ProjectEntry,
+        project_id: &str,
+        projected: u64,
+        quota: &QuotaLimits,
+    ) -> bool {
+        let Some(caches) = &self.layer_caches else {
+            return false;
+        };
+        let held = caches.footprint_bytes(project_id);
+        // Shed only for a write it lets through: a cold rebuild buys a refusal nothing.
+        if held == 0 || projected.saturating_sub(held) > quota.storage_bytes_max {
+            return false;
+        }
+        let dropped = caches.drop_idle(project_id).await;
+        info!(project = %project_id, dropped, held, projected, cap = quota.storage_bytes_max,
+              "object write over the storage quota: per-target build caches shed");
+        if dropped == 0 {
+            return false;
+        }
+        self.invalidate_usage_sample(entry);
+        true
     }
 
     /// Reserve one bucket against `max_buckets` under the per-project lock — closes the
@@ -179,8 +200,70 @@ impl ObjectStoreService {
     /// space/objects) so reclaimed capacity is credited promptly, not in ≤TTL.
     pub(super) fn invalidate_usage_sample(&self, entry: &ProjectEntry) {
         let mut u = entry.usage.lock().unwrap();
+        u.epoch = u.epoch.wrapping_add(1);
         u.sampled_at = Instant::now()
             .checked_sub(QUOTA_TTL)
             .unwrap_or_else(Instant::now);
     }
+}
+
+/// What [`try_reserve`] made of a write.
+enum Reserved {
+    Yes,
+    /// Over the storage cap, at this projected footprint: the caller may shed caches and retry.
+    OverStorage(u64),
+    /// Refused for another cap; shedding caches can't help.
+    No(Response),
+}
+
+/// Check `len` bytes (and maybe one object) against the caps on the current sample and, if both
+/// fit, reserve them — all under one hold of the per-project lock.
+fn try_reserve(entry: &ProjectEntry, len: u64, adds_object: bool, quota: &QuotaLimits) -> Reserved {
+    let mut u = entry.usage.lock().unwrap();
+    let projected_bytes = u
+        .base_bytes
+        .saturating_add(u.reserved_bytes)
+        .saturating_add(len);
+    let projected_objs = u
+        .base_objects
+        .saturating_add(u.reserved_objects)
+        .saturating_add(1);
+    let objects_over = adds_object && projected_objs > quota.max_objects;
+    // A write that adds no bytes (a same-or-smaller overwrite, CompleteMultipart) never grows
+    // the footprint, so it passes even over the cap — as a non-growing deploy does. A project
+    // can be over through no write of its own (a lowered quota, disks counted at full size).
+    if len > 0 && projected_bytes > quota.storage_bytes_max {
+        // Over the object count too: shedding caches couldn't let it through.
+        if objects_over {
+            return Reserved::No(storage_refusal(projected_bytes, quota));
+        }
+        return Reserved::OverStorage(projected_bytes);
+    }
+    if objects_over {
+        return Reserved::No(s3_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "TooManyObjects",
+            &format!(
+                "object-count quota exceeded: would hold {projected_objs} objects, cap is {}",
+                quota.max_objects
+            ),
+        ));
+    }
+    if adds_object {
+        u.reserved_objects = u.reserved_objects.saturating_add(1);
+    }
+    u.reserved_bytes = u.reserved_bytes.saturating_add(len);
+    Reserved::Yes
+}
+
+fn storage_refusal(projected_bytes: u64, quota: &QuotaLimits) -> Response {
+    s3_error(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "QuotaExceeded",
+        &format!(
+            "storage quota exceeded: would use {projected_bytes} bytes (data disks count at their \
+             full size), cap is {}",
+            quota.storage_bytes_max
+        ),
+    )
 }

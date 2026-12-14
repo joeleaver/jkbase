@@ -8,6 +8,7 @@ use jkbase_objectstore::sigv4;
 use tower::ServiceExt; // oneshot
 
 mod bucket_cors;
+mod cache_shed;
 mod console_api;
 mod delete_race;
 mod e2e;
