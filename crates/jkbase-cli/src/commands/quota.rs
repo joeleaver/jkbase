@@ -1,10 +1,12 @@
 //! `jkbase quota`: show or set a project's resource quotas.
 //!
-//! Tenant sets are clamped to the platform defaults server-side; an operator's
-//! `--admin-token` may raise them. The build-VM size and length (`--set-build-mem-mib`,
-//! `--set-build-timeout`, `--set-build-vcpus`) are operator-only — they spend shared-host
-//! build capacity — so a tenant attempt is refused by the server, and the server's reason is
-//! printed rather than a bare status.
+//! Tenant sets are capped server-side at the platform default, or at the cap's current
+//! value where an operator granted more; an operator's `--admin-token` may raise them.
+//! A set that the server capped is reported, so a refused raise never reads as a success.
+//! The build-VM size and length (`--set-build-mem-mib`, `--set-build-timeout`,
+//! `--set-build-vcpus`) are operator-only — they spend shared-host build capacity — so a
+//! tenant attempt is refused by the server, and the server's reason is printed rather than
+//! a bare status.
 
 use super::resolve_project_id;
 use super::usage::{GIB, fmt_bytes};
@@ -36,8 +38,8 @@ impl QuotaSet {
             );
         }
         if let Some(m) = self.build_minutes {
-            // Quota is stored in build-SECONDS; the CLI takes minutes for parity with the
-            // 200-build-minute default. Non-admin sets are clamped to that default server-side.
+            // Quota is stored in build-SECONDS; the CLI takes minutes, the unit the default
+            // (1000 build-minutes) is stated in. Non-admin sets are capped server-side.
             body.insert("build_seconds_per_month".into(), ((m * 60.0) as u64).into());
         }
         if let Some(mib) = self.build_mem_mib {
@@ -67,7 +69,7 @@ pub(super) async fn run_quota(
 
     let body = set.body();
     if !body.is_empty() {
-        let mut post = client.post(&url).json(&serde_json::Value::Object(body));
+        let mut post = client.post(&url).json(&serde_json::Value::Object(body.clone()));
         if let Some(tok) = &admin_token {
             post = post.header("X-Admin-Token", tok);
         }
@@ -89,7 +91,7 @@ pub(super) async fn run_quota(
             if admin_token.is_some() {
                 "Quota updated (admin override)."
             } else {
-                "Quota updated (values are clamped to platform defaults)."
+                "Quota updated (values are capped at the platform default or your current grant)."
             }
         );
     }
@@ -107,6 +109,9 @@ pub(super) async fn run_quota(
         anyhow::bail!("failed to read quota ({})", resp.status());
     }
     let v: serde_json::Value = resp.json().await?;
+    for note in capped_notes(&body, &v) {
+        println!("Note: {note}");
+    }
     println!("Quota for '{project_id}':");
     println!(
         "  Storage cap:   {}",
@@ -136,6 +141,40 @@ pub(super) async fn run_quota(
         println!("  STATUS:        BLOCKED — {reason}");
     }
     Ok(())
+}
+
+/// One line per cap the invocation asked to set that the project doesn't now carry: the
+/// server capped it (a tenant asked for more than the default or its current grant). An
+/// admin write is never capped, so this only fires for a tenant. Shown in the units the
+/// flag took (GiB, minutes), not the wire's bytes and seconds.
+fn capped_notes(
+    sent: &serde_json::Map<String, serde_json::Value>,
+    got: &serde_json::Value,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (key, want) in sent {
+        let (Some(want), Some(have)) = (want.as_u64(), got[key.as_str()].as_u64()) else {
+            continue;
+        };
+        if want == have {
+            continue;
+        }
+        let (what, want, have) = match key.as_str() {
+            "build_seconds_per_month" => (
+                "build cap",
+                format!("{:.0} build-minutes", want as f64 / 60.0),
+                format!("{:.0}", have as f64 / 60.0),
+            ),
+            "storage_bytes_max" => ("storage cap", fmt_bytes(want), fmt_bytes(have)),
+            "bandwidth_bytes_per_month" => ("bandwidth cap", fmt_bytes(want), fmt_bytes(have)),
+            _ => (key.as_str(), want.to_string(), have.to_string()),
+        };
+        notes.push(format!(
+            "the {what} was capped: you asked for {want}, the project has {have}. Only the \
+             platform operator can raise a cap above the default or a current grant."
+        ));
+    }
+    notes
 }
 
 /// `build_mem_mib` is `null` (or absent, from a server predating it) when the project uses
@@ -192,6 +231,33 @@ mod tests {
             build_vcpus: None,
         };
         assert!(none.body().is_empty());
+    }
+
+    #[test]
+    fn a_capped_set_is_reported_not_silent() {
+        let sent = QuotaSet {
+            storage_gib: None,
+            bandwidth_gib: None,
+            build_minutes: Some(3000.0),
+            build_mem_mib: None,
+            build_timeout_secs: None,
+            build_vcpus: None,
+        }
+        .body();
+        let capped = serde_json::json!({ "build_seconds_per_month": 60000 });
+        let notes = capped_notes(&sent, &capped);
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].contains("build cap was capped: you asked for 3000 build-minutes, the project has 1000"),
+            "{}",
+            notes[0]
+        );
+        let granted = serde_json::json!({ "build_seconds_per_month": 180000 });
+        assert!(capped_notes(&sent, &granted).is_empty());
+        // `0` clears a build-VM override to `null`: that is the request honoured, not capped.
+        let mut clear = serde_json::Map::new();
+        clear.insert("build_vcpus".into(), 0.into());
+        assert!(capped_notes(&clear, &serde_json::json!({ "build_vcpus": null })).is_empty());
     }
 
     #[test]

@@ -120,3 +120,47 @@ fn quota_default_override_and_status() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// The stored override row, raw: what a server with different defaults would read back.
+fn raw_quota_row(store: &Store, id: &str) -> serde_json::Value {
+    let txn = store.db.begin_read().unwrap();
+    let table = txn.open_table(QUOTAS).unwrap();
+    serde_json::from_slice(table.get(id).unwrap().unwrap().value()).unwrap()
+}
+
+// An override stores only the caps moved off the default, so a later change of a default
+// reaches the project. A full row froze the build cap at 200 minutes on every project with an
+// override for anything else when the default went to 1000 (2026-12-14).
+#[test]
+fn quota_override_is_sparse_so_defaults_still_reach_it() {
+    let (store, path) = tmp_db();
+    let limits = QuotaLimits {
+        storage_bytes_max: 5 * 1024 * 1024 * 1024,
+        build_mem_mib: Some(8192),
+        ..DEFAULT_QUOTA
+    };
+    store.set_quota("p", &limits).unwrap();
+    let row = raw_quota_row(&store, "p");
+    let keys: Vec<&String> = row.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["build_mem_mib", "storage_bytes_max"], "only the moved caps: {row}");
+    // Round trip is exact, and the project still counts as overridden.
+    let back = store.get_quota("p").unwrap();
+    assert_eq!(back.storage_bytes_max, limits.storage_bytes_max);
+    assert_eq!(back.build_mem_mib, Some(8192));
+    assert_eq!(back.build_seconds_per_month, DEFAULT_QUOTA.build_seconds_per_month);
+    assert!(store.get_quota_override("p").unwrap().is_some());
+
+    // An override equal to the default on every cap still keeps a (empty) row.
+    store.set_quota("q", &DEFAULT_QUOTA).unwrap();
+    assert_eq!(raw_quota_row(&store, "q"), serde_json::json!({}));
+    assert!(store.get_quota_override("q").unwrap().is_some());
+
+    // A row from a server whose defaults differ reads every missing cap as THIS server's
+    // default: an empty row is the default on every field.
+    let q = store.get_quota("q").unwrap();
+    assert_eq!(q.storage_bytes_max, DEFAULT_QUOTA.storage_bytes_max);
+    assert_eq!(q.bandwidth_bytes_per_month, DEFAULT_QUOTA.bandwidth_bytes_per_month);
+    assert_eq!(q.build_seconds_per_month, DEFAULT_QUOTA.build_seconds_per_month);
+    assert_eq!(q.build_vcpus, None);
+    let _ = std::fs::remove_file(path);
+}

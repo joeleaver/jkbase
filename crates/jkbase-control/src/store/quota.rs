@@ -43,9 +43,18 @@ pub struct L4EgressLimits {
 }
 
 /// Per-project resource limits. Absent override -> [`DEFAULT_QUOTA`].
+///
+/// A stored override is SPARSE (see [`Store::set_quota`]): a cap equal to the platform default
+/// is left out of the row, and a missing field reads back as the default of the running
+/// server. So a project follows the default on every cap nobody moved off it, and a later
+/// change of a default reaches it. A full row froze every cap at the default of the day it
+/// was written: raising the build default 200 -> 1000 would have skipped every project with
+/// an override for anything else (an owner's storage cap, an operator's build memory).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct QuotaLimits {
+    #[serde(default = "default_storage_bytes_max")]
     pub storage_bytes_max: u64,
+    #[serde(default = "default_bandwidth_bytes_per_month")]
     pub bandwidth_bytes_per_month: u64,
     /// Server-side build-VM seconds per UTC month. `#[serde(default)]` so quota
     /// overrides stored before build metering existed still deserialize.
@@ -101,7 +110,10 @@ pub const BUILD_VCPUS_MIN: u32 = 1;
 /// Most build-VM vCPUs an override may set — a sanity ceiling against a typo.
 pub const BUILD_VCPUS_MAX: u32 = 16;
 
-const DEFAULT_BUILD_SECONDS_PER_MONTH: u64 = 200 * 60; // 200 build-minutes/month
+/// 1000 build-minutes/month. Billing is wall clock per build VM, one VM per target, and a
+/// Rust target takes ~6–9 min: at the old 200 a two-target Rust app got ~12 deploys a month
+/// (plotweb was blocked by it on 2026-12-12).
+const DEFAULT_BUILD_SECONDS_PER_MONTH: u64 = 1000 * 60;
 fn default_build_seconds_per_month() -> u64 {
     DEFAULT_BUILD_SECONDS_PER_MONTH
 }
@@ -116,9 +128,19 @@ fn default_max_buckets() -> u64 {
     DEFAULT_MAX_BUCKETS
 }
 
+const DEFAULT_STORAGE_BYTES_MAX: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+fn default_storage_bytes_max() -> u64 {
+    DEFAULT_STORAGE_BYTES_MAX
+}
+
+const DEFAULT_BANDWIDTH_BYTES_PER_MONTH: u64 = 100 * 1024 * 1024 * 1024; // 100 GiB/month
+fn default_bandwidth_bytes_per_month() -> u64 {
+    DEFAULT_BANDWIDTH_BYTES_PER_MONTH
+}
+
 pub const DEFAULT_QUOTA: QuotaLimits = QuotaLimits {
-    storage_bytes_max: 16 * 1024 * 1024 * 1024, // 16 GiB
-    bandwidth_bytes_per_month: 100 * 1024 * 1024 * 1024, // 100 GiB/month
+    storage_bytes_max: DEFAULT_STORAGE_BYTES_MAX,
+    bandwidth_bytes_per_month: DEFAULT_BANDWIDTH_BYTES_PER_MONTH,
     build_seconds_per_month: DEFAULT_BUILD_SECONDS_PER_MONTH,
     max_objects: DEFAULT_MAX_OBJECTS,
     max_buckets: DEFAULT_MAX_BUCKETS,
@@ -181,14 +203,33 @@ pub const DEFAULT_TENANT_QUOTA: TenantQuotaLimits = TenantQuotaLimits {
     warm_relay_max: DEFAULT_WARM_RELAY_MAX,
 };
 
+/// `limits` as a JSON object without the fields equal to [`DEFAULT_QUOTA`]'s. Every field of
+/// [`QuotaLimits`] reads back a missing key as that default, so the round trip is exact today
+/// and follows the default tomorrow.
+fn sparse_override(limits: &QuotaLimits) -> Result<serde_json::Value> {
+    let mut row = serde_json::to_value(limits)?;
+    let defaults = serde_json::to_value(DEFAULT_QUOTA)?;
+    if let (Some(row), Some(defaults)) = (row.as_object_mut(), defaults.as_object()) {
+        row.retain(|key, value| defaults.get(key) != Some(value));
+    }
+    Ok(row)
+}
+
 impl Store {
     // -- Quotas --
 
+    /// Store `limits` as the project's override, SPARSE: every field equal to
+    /// [`DEFAULT_QUOTA`] (a `None` build-VM override included) is left out, so it keeps
+    /// following the default when that changes (see [`QuotaLimits`]). The row still exists,
+    /// so `get_quota_override` reports an override even when every cap equals the default.
+    /// The trade-off: a value set to exactly today's default can't be pinned. An owner's
+    /// limit at the default rises with it, and an operator's grant at the default falls
+    /// with it; set a value off the default to fix it in place.
     pub fn set_quota(&self, project_id: &str, limits: &QuotaLimits) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(QUOTAS)?;
-            let data = serde_json::to_vec(limits)?;
+            let data = serde_json::to_vec(&sparse_override(limits)?)?;
             table.insert(project_id, data.as_slice())?;
         }
         txn.commit()?;

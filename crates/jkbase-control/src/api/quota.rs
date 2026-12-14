@@ -145,9 +145,14 @@ pub(super) fn check_build_limits(
 }
 
 /// Merge a partial [`SetQuotaRequest`] onto the project's CURRENT effective limits.
-/// An omitted cap keeps `current` (never resets to 0). A present cap is clamped to the
-/// platform default for tenants; a platform-admin write (`is_admin`) may raise it above
-/// the default. Pure so the merge/clamp is unit-testable without an `AppState`.
+/// An omitted cap keeps `current` (never resets to 0). A present cap is clamped for
+/// tenants to the higher of the platform default and the cap's current value: a tenant
+/// can never take a cap above what it already has (it only exceeds the default where an
+/// admin granted it), and asking for more never LOWERS an admin grant. Clamping to the
+/// default alone did exactly that: plotweb's 400-minute grant became 200 when its owner
+/// asked for more after hitting the cap (2026-12-12..14). A platform-admin write
+/// (`is_admin`) may set any value. Pure so the merge/clamp is unit-testable without an
+/// `AppState`.
 pub(super) fn resolve_quota(
     req: &SetQuotaRequest,
     current: &crate::store::QuotaLimits,
@@ -156,7 +161,7 @@ pub(super) fn resolve_quota(
     let field = |requested: Option<u64>, current: u64, default: u64| match requested {
         None => current,
         Some(v) if is_admin => v,
-        Some(v) => v.min(default),
+        Some(v) => v.min(default.max(current)),
     };
     let d = crate::store::DEFAULT_QUOTA;
     crate::store::QuotaLimits {
@@ -327,10 +332,10 @@ pub(super) async fn get_project_quota(
 
 /// Set a per-project quota override by merging a PARTIAL request onto the project's
 /// current effective limits. Owner-scoped. A cap the request actually carries is CLAMPED
-/// to [`DEFAULT_QUOTA`] for tenants — a tenant can only *restrict* the caps it sets, never
-/// raise one above the default (untrusted-tenant threat model); a cap it omits is left at
-/// its current value (so a tenant write can't disturb an admin-granted above-default cap
-/// it didn't touch). A platform operator presenting a valid `X-Admin-Token` (server
+/// for tenants to the higher of [`DEFAULT_QUOTA`] and its current value — a tenant can
+/// never raise a cap above the default or an admin grant (untrusted-tenant threat model),
+/// nor lose a grant by asking for more (see [`resolve_quota`]); a cap it omits is left at
+/// its current value. A platform operator presenting a valid `X-Admin-Token` (server
 /// `--admin-token`) bypasses both the owner-scoping and the clamp, so it can grant a
 /// higher limit. No admin token configured ⇒ no admin path: every set is clamped. A body
 /// carrying no cap at all is rejected (400) rather than written as a no-op override.
@@ -368,7 +373,8 @@ pub(super) async fn set_project_quota(
             .into_response();
     }
     // Merge the partial request onto the project's CURRENT effective limits: an omitted
-    // cap is preserved (NOT zeroed), a present cap is clamped to default for tenants and
+    // cap is preserved (NOT zeroed), a present cap is clamped for tenants (see
+    // `resolve_quota`) and
     // may be raised above it by an admin. Reading `current` here (not on the client) is
     // what makes a partial admin set safe cross-tenant — the CLI's own GET is owner-scoped
     // and would 404→0 for a project the admin doesn't own. FAIL CLOSED on a store read

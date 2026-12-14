@@ -248,7 +248,7 @@ builder  = "auto"               # auto (CNB detect) | paketo/node | dockerfile (
 path = "/healthz"
 
 [build]
-minutes_cap   = 200             # per-project build-minute quota (402 over-cap)
+minutes_cap   = 1000            # per-project build-minute quota (402 over-cap)
 allow_network = false           # fetch-then-seal default (compile is host-enforced network-off)
 [build.repo]                    # phase 4 connected-repo
 url    = "github.com/acme/app"

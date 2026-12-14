@@ -55,6 +55,52 @@ fn partial_quota_set_preserves_unspecified_caps() {
     );
 }
 
+// A tenant asking for MORE than it has must never end up with LESS. plotweb (2026-12-12..14)
+// held a 400-minute admin grant over the 200-minute default; its owner asked for more and the
+// clamp-to-default wrote 200, which `jkbase quota` then showed and the build gate enforced.
+#[test]
+fn tenant_raise_never_lowers_an_admin_grant() {
+    let default = DEFAULT_QUOTA.build_seconds_per_month;
+    let build = |v| SetQuotaRequest {
+        build_seconds_per_month: Some(v),
+        ..Default::default()
+    };
+    let granted = QuotaLimits {
+        build_seconds_per_month: default * 3,
+        ..DEFAULT_QUOTA
+    };
+    let set = |v, current: &QuotaLimits| resolve_quota(&build(v), current, false).build_seconds_per_month;
+
+    assert_eq!(set(u64::MAX, &granted), default * 3, "a raise past the grant keeps the grant");
+    assert_eq!(set(default * 2, &granted), default * 2, "lowering within a grant is honoured");
+    assert_eq!(set(60, &granted), 60);
+    // Without a grant the ceiling is the default, both from the default and from a restriction.
+    assert_eq!(set(u64::MAX, &DEFAULT_QUOTA), default);
+    let restricted = QuotaLimits {
+        build_seconds_per_month: 150 * 60,
+        ..DEFAULT_QUOTA
+    };
+    assert_eq!(set(u64::MAX, &restricted), default, "a restriction can be lifted to the default");
+    assert_eq!(set(100 * 60, &restricted), 100 * 60);
+    // The same rule holds for every cap, not only build minutes.
+    let big = QuotaLimits {
+        storage_bytes_max: 64 * GIB,
+        ..DEFAULT_QUOTA
+    };
+    let storage = SetQuotaRequest {
+        storage_bytes_max: Some(u64::MAX),
+        ..Default::default()
+    };
+    assert_eq!(resolve_quota(&storage, &big, false).storage_bytes_max, 64 * GIB);
+}
+
+// The platform default: 1000 build-minutes a month (raised from 200 on 2026-12-14, when
+// Rust targets were measured at ~6–9 min each).
+#[test]
+fn default_build_quota_is_1000_minutes() {
+    assert_eq!(DEFAULT_QUOTA.build_seconds_per_month, 1000 * 60);
+}
+
 // The wire contract the CLI now relies on: a partial JSON body (only the passed caps)
 // deserializes with every untouched cap as `None`, so the merge preserves them.
 #[test]
