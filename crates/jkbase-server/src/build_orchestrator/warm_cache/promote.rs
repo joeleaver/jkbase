@@ -117,6 +117,13 @@ fn keep(
     let meta = match &attached.layer {
         None => attached.lineage.clone(),
         Some(policy) => {
+            // Firecracker passes no discards, so an image past the rotation mark only grows: it
+            // would be dropped at its next attach, so it isn't kept now.
+            let md = std::fs::symlink_metadata(from)?;
+            if layer::must_rotate(layer::allocated_bytes(&md), md.len()) {
+                info!(project = %project_id, "cache image past its rotation mark not kept; next build starts cold");
+                return Ok(Promotion::Dropped);
+            }
             if let Some(footprint) = gate.over(project_id) {
                 info!(project = %project_id, footprint, cap = gate.cap_bytes,
                       "layer cache not kept: the project would be over its storage quota");

@@ -53,6 +53,7 @@
 mod admission;
 mod assemble;
 mod collect;
+mod compile_cache;
 mod dockerfile;
 mod host_setup;
 mod host_writes;
@@ -66,6 +67,7 @@ mod progress;
 mod quota;
 mod reuse;
 mod run;
+mod target_caches;
 mod targets;
 mod toolchain;
 mod vm_build;

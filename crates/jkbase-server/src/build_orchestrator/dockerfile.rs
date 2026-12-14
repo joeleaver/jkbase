@@ -73,7 +73,7 @@ pub(super) fn warm_cache_language(
         .then_some(toolchain_lang)
         .flatten()
         .map(sanitize)
-        .filter(|l| !l.is_empty() && !l.starts_with(warm_cache::layer::LAYER_KEY_PREFIX))
+        .filter(|l| !l.is_empty() && !warm_cache::layer::is_per_target_key(l))
 }
 
 /// The layer-cache key of the Dockerfile target tagged `tag`: one image per (project, target),

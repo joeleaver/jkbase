@@ -1,6 +1,8 @@
-//! Deleting a project's Dockerfile layer caches (`df-*`) on purpose, not by the lineage rules:
-//! those of targets the project no longer declares, after each build; and all of them when
-//! activation finds that a deploy fits the storage quota only without them (§6.4).
+//! Deleting a project's per-target caches — Dockerfile layer caches (`df-*`) and Rust compile
+//! caches (`cc-*`) — on purpose, not by the lineage rules: those of targets the project no
+//! longer declares, after each build; and all of them when activation finds that a deploy fits
+//! the storage quota only without them (§6.4). Both are rebuildable, so they always yield to
+//! real data.
 
 use super::sweep::{cache_images, remove_meta_temps};
 use super::{CacheLocks, key_of, lineage, lock_for};
@@ -10,10 +12,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::info;
 
-/// After a build of `project_id` in which every target built or was reused: delete the layer
-/// caches (`df-*`) of Dockerfile targets the project no longer declares (renamed, removed, or
-/// no longer `builder = "dockerfile"`), so they stop being billed now rather than when their
-/// lineage ages out. `live_keys` are the cache keys of this build's Dockerfile targets. Runs
+/// After a build of `project_id` in which every target built or was reused: delete the
+/// per-target caches of targets the project no longer declares (renamed, removed, or no longer
+/// `builder = "dockerfile"`), so they stop being billed now rather than when their lineage ages
+/// out. `live_keys` are the per-target cache keys this build's targets may use. Runs
 /// inside the build job (deploy lock held), so no other build of the project holds a cache
 /// lock; one that is held anyway (the sweep) is skipped. Returns how many were deleted.
 pub(crate) async fn prune_orphan_layer_caches(
@@ -36,6 +38,22 @@ pub(crate) async fn prune_orphan_layer_caches(
         pruned += 1;
     }
     pruned
+}
+
+/// Delete `project_id`'s per-target cache `key`, under its per-cache lock (waited for): a target
+/// whose build no longer takes that cache.
+pub(crate) async fn discard(deps: &super::BuildDeps, project_id: &str, key: &str) {
+    let dir = deps.data_dir.join("buildcache").join(project_id);
+    let image = dir.join(super::image_name(key, false));
+    if std::fs::symlink_metadata(&image).is_err()
+        && std::fs::symlink_metadata(lineage::meta_path(&image)).is_err()
+    {
+        return;
+    }
+    let lock = lock_for(&deps.cache_locks, &format!("{project_id}/{key}")).await;
+    let _held = lock.lock_owned().await;
+    remove(&image);
+    info!(project = %project_id, image = %image.display(), "cache of a target that no longer takes it deleted");
 }
 
 /// Delete every layer cache of `project_id`, each under its per-cache lock — waited for, so a
@@ -65,14 +83,13 @@ pub(crate) fn layer_cache_footprint(dir: &Path) -> u64 {
         })
 }
 
-/// Every layer-cache image named in `dir` (by its image or its record), with its key.
+/// Every per-target cache image (`df-*`, `cc-*`) named in `dir` (by its image or its record), with its key.
 fn layer_images(dir: &Path) -> Vec<(PathBuf, String)> {
     cache_images(dir)
         .into_iter()
         .filter_map(|image| {
             let key = image.file_name()?.to_str().and_then(key_of)?.to_string();
-            key.starts_with(super::layer::LAYER_KEY_PREFIX)
-                .then_some((image, key))
+            super::layer::is_per_target_key(&key).then_some((image, key))
         })
         .collect()
 }

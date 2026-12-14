@@ -334,6 +334,20 @@ async fn layer_promotion_records_the_toolchain_and_extent_hash() {
 }
 
 #[tokio::test]
+async fn an_image_past_its_rotation_mark_is_not_promoted() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let g = create_project(&store, "p");
+    let (attached, r) = layer_build(root.path(), &g);
+    // Fill it past 3/4 allocated: the next attach would only rotate it.
+    sparse_image(&r.path, &[(0, &vec![1u8; (SIZE * 7 / 8) as usize])]);
+    let (_held, lock) = DeployLockWitness::standalone();
+    let out = promote(&store, "p", &attached, Some(r.clone()), &lock, &no_quota(root.path())).await;
+    assert_eq!(out, Promotion::Dropped);
+    assert!(!r.path.exists() && !attached.image.exists());
+}
+
+#[tokio::test]
 async fn layer_promotion_refused_past_the_storage_quota() {
     let root = tempfile::tempdir().unwrap();
     let store = store(root.path());
