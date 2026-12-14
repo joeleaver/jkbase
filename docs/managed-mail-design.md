@@ -576,23 +576,46 @@ concrete, and they are enforced at the gate, not left to the tenant:
   - **Undo, for a misclick.** A POST that newly unsubscribes returns a page with an Undo button
     whose nonce exists only in that HTTP response: single use, 10 minutes, and it reverts only the
     record that POST created. A POST on an already-unsubscribed scope creates nothing and offers no
-    Undo, and any later unsubscribe (POST or mailto) of that (project, address) voids every
-    outstanding nonce. So a tenant replaying a leaked token can at most undo its own unsubscribe,
+    Undo, but any later unsubscribe request (POST or mailto) of that (project, address), including
+    one that changes nothing, voids every outstanding nonce. So a tenant replaying a leaked token can at most undo its own unsubscribe,
     and can't beat the recipient's click and then revert it. No mail is involved.
   - **Re-subscribe, started by the recipient on jkbase.** `https://mail.{domain}/r/{project-id}` is
     a jkbase page the tenant may link to (from its signup form, say). The recipient enters the
-    address (POST; never in a URL). jkbase answers the same either way, and sends a confirmation
-    only if that address has an unsubscribe in that project, isn't suppressed, and has had none
-    from this project in the last 30 days. The limit is keyed on (project, case-folded address),
+    address (POST; never in a URL) and solves the form's challenge (below). jkbase answers the same
+    page in the same time either way: the request is only queued, and a worker decides later. It
+    sends a confirmation only if that address has an unsubscribe in that project, isn't suppressed,
+    has had none from this project in the last 30 days, and every cap below has room. The limit is keyed on (project, case-folded address),
     not on list, so list names don't widen it, and a new project has no unsubscribes to mail
     about. The confirmation goes from jkbase's own address (`confirm@unsub.m.{domain}`, jkbase's
     envelope sender, its own SES configuration set, no Reply-To), so auto-replies, out-of-office
     quotes and bounces come back to jkbase, which discards them. Its text is fixed by jkbase and
     names only the verified From domain, so it can't carry tenant content. Its link holds a fresh
     128-bit token (stored hashed, single use, 7 days). Opening it shows the address's unsubscribed
-    scopes in that project (each list, and "all"); only a POST of the boxes the recipient ticks
-    lifts them, and the tenant gets a `resubscribed` event naming the scopes. A complaint about a
-    confirmation suppresses the address for confirmations from every project.
+    scopes in that project (each list, and "all"; under "all", also each list the project has sent
+    on in the last 90 days, so the recipient can pick exceptions); only a POST of the boxes the
+    recipient ticks lifts them, and the tenant gets a `resubscribed` event naming the scopes. A
+    complaint about a confirmation suppresses the address for confirmations from every project.
+  - **Caps on confirmations (D16).** The form can be scripted: a hostile tenant knows every address
+    that unsubscribed from it (its `unsubscribed` events) and could submit them all, so jkbase's own
+    address would mail a burst of unrequested confirmations, with complaints landing on the shared
+    account. The 30-day limit per address doesn't stop that. So:
+    - **Per project:** at most 20 confirmations in any 24 hours. Requests over the cap are dropped
+      silently (the page doesn't change), and the project gets an admin event at the first drop in
+      a day.
+    - **Global:** at most 500 confirmations an hour across jkbase (a token bucket), and a **circuit
+      breaker** that stops all confirmations, with an admin alert, when the confirmation stream
+      reaches 0.05% complaints or 2% bounces over its last 1,000 sends (or 5 complaints in any 24
+      hours while the volume is small). Only an admin restarts it. Confirmations use their own SES
+      configuration set and tenant, so the breaker and their reputation are apart from every
+      project's.
+    - **Challenge on the form:** a proof-of-work puzzle issued by jkbase (about a second of browser
+      work, bound to the request and single use; no third-party CAPTCHA), plus a rate limit per
+      source IP and /64. This raises the cost of scripting; the caps are what bound the harm.
+    - **Complaints count against the project, but can't pause its sending.** Anyone can post to
+      another tenant's form, so confirmation complaints don't feed the project's sending
+      reputation, which would let an outsider pause a victim's marketing. Instead each project has a
+      confirmation-complaint counter: 2 complaints in 30 days turn off its `/r/` page and raise an
+      admin event. An admin turns it back on.
   - **After "unsubscribe from all".** "All" also blocks lists that don't exist yet. Re-subscribing
     to list `L` adds an exception to it, not a deletion: the gate drops a send to `L` unless the
     newest record for `L` is a re-subscribe newer than the newest "all". A later "unsubscribe from
@@ -602,7 +625,8 @@ concrete, and they are enforced at the gate, not left to the tenant:
     move the tenant's request to us. Support can point a recipient at the page above; an erasure
     request turns the stored address into a keyed hash, so the block survives it.
   - **The bound.** The only mail a tenant can cause to an unsubscribed address is a jkbase-worded
-    confirmation, at most one per (project, address) per 30 days, by submitting the form itself.
+    confirmation, at most one per (project, address) per 30 days, by submitting the form itself;
+    at most 20 a day per project and 500 an hour across jkbase, and none once the breaker trips.
     Zero would need address proof without mail; mail *from* the address isn't proof, because a
     tenant can aim the recipient's auto-responder at any jkbase address.
 - **`list` id required** on marketing sends (a short tenant-chosen name, such as `weekly`), so
@@ -647,8 +671,10 @@ concrete, and they are enforced at the gate, not left to the tenant:
   one. A block lifts only by an Undo nonce returned to the unsubscribing request itself, or by a
   POST behind a link that jkbase mailed from its own address to the recipient after the recipient
   asked on jkbase's page; neither secret is ever sent to the tenant. A tenant can cause at most one
-  jkbase-worded confirmation per (project, address) per 30 days, and a newer "unsubscribe from all"
-  overrides every earlier re-subscribe.
+  jkbase-worded confirmation per (project, address) per 30 days and 20 per day in all, and
+  confirmations stop jkbase-wide when their complaint or bounce rate trips the breaker. An
+  "unsubscribe from all" blocks every list, including ones created later, until the recipient lifts
+  it or adds a per-list exception, and a newer "all" overrides every earlier exception.
 
 ## 6. What it reuses
 
@@ -687,7 +713,11 @@ per junk connection near zero.
   address) per 30 days however many list names are used; the confirmation's From, envelope sender
   and absence of Reply-To are jkbase's, and an auto-reply quoting its link reaches only jkbase's
   discard; GET on the link changes nothing; only ticked scopes lift; the link is single use and
-  expires. "All": re-subscribing to a list under "all" lets that list through and no other; a newer
+  expires; the form's response is the same in content and timing whether or not mail is sent. Caps:
+  the 21st request in 24 hours sends nothing; the global bucket holds; the breaker trips at each
+  threshold and stays off until an admin resets it; a missing, reused or wrong-request proof of
+  work is refused; 2 confirmation complaints turn off the project's page without pausing its
+  sending. A no-op unsubscribe POST voids outstanding Undo nonces. "All": re-subscribing to a list under "all" lets that list through and no other; a newer
   "all" blocks it again. Stream-scoped pause (marketing complaints leave transactional sending), the
   bulk-on-transactional flag.
 - **Integration with `CaptureBackend`:** API send → queue → capture, with crash-restart mid-queue
@@ -746,6 +776,7 @@ Phase 2 (mailboxes) is outlined in §12 and starts after M6.
 | D13 | Inbound retry window to a down app: 3 days | **Yes** |
 | D14 | DNSBL for inbound | **None.** Open-source content filtering (rspamd's Bayesian classifier, Stalwart's filter) later. |
 | D15 | PHI | **No BAA, now or planned.** The ToS excludes PHI; not aimed at Apex. |
+| D16 | How an unsubscribed recipient gets back on a list | **Capped confirmations** (§4(l)): recipient-started form with a proof-of-work challenge; at most 20 confirmations a day per project and 500 an hour across jkbase; a circuit breaker on their complaint and bounce rate; confirmation complaints switch off the project's page, never its sending. |
 
 
 ## 12. Phase 2: mailboxes (outline, not yet designed in detail)
