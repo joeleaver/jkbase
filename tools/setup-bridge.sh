@@ -8,7 +8,9 @@
 # and — under the all-tenants-untrusted threat model — DROPS forwarding from jkbr0 to
 # link-local / cloud-metadata (169.254.169.254) so a hostile app can't steal cloud
 # instance credentials. (RFC1918 egress is left open for apps that need private
-# services; cross-tenant VM↔VM is blocked by per-TAP port isolation, not here.)
+# services; cross-tenant VM↔VM is blocked by per-TAP port isolation, not here.) It
+# also REJECTs tcp/25 from jkbr0, so a tenant can't send mail-to-MX from the shared
+# host IP.
 #
 # This is the SINGLE SOURCE OF TRUTH for the runtime bridge: provision.sh installs it as
 # the systemd ExecStartPre /usr/local/bin/jkbase-bridge.sh, and deploy-server.sh re-syncs
@@ -65,6 +67,20 @@ if [ -n "$PUB_IFACE" ]; then
     # RFC1918, add `-d 10.0.0.0/8 -d 172.16.0.0/12 -d 192.168.0.0/16` DROPs here.
     if ! iptables -C FORWARD -i "$BRIDGE" -d 169.254.0.0/16 -j DROP 2>/dev/null; then
         iptables -I FORWARD 1 -i "$BRIDGE" -d 169.254.0.0/16 -j DROP
+    fi
+
+    # P0-MAIL-1: no direct SMTP (tcp/25) from tenant VMs to ANY forwarded destination
+    # (no `-o`: this deliberately fences RFC1918 relays on :25 too, unlike the general
+    # RFC1918 egress left open above; a private relay can take submission on 587). Every tenant
+    # shares the host's IP, so one tenant's spam would blocklist it and stop every other
+    # tenant's mail. Mail-to-MX must go through the platform's policy gate (see
+    # docs/managed-mail-design.md). Only :25 (MX relay) is fenced: 465/587 are
+    # authenticated submission to the tenant's OWN provider account (their SES, Gmail…),
+    # i.e. their reputation, not ours. REJECT with a TCP reset rather than DROP so a
+    # tenant's mail library fails at once with "connection refused" instead of hanging
+    # for minutes. Inserted at the top so it precedes the uplink ACCEPT below.
+    if ! iptables -C FORWARD -i "$BRIDGE" -p tcp --dport 25 -j REJECT --reject-with tcp-reset 2>/dev/null; then
+        iptables -I FORWARD 1 -i "$BRIDGE" -p tcp --dport 25 -j REJECT --reject-with tcp-reset
     fi
 
     # MASQUERADE only rewrites the source; whether a packet is forwarded at all is

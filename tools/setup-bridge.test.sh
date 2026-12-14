@@ -1,0 +1,106 @@
+#!/bin/bash
+# Test for tools/setup-bridge.sh's egress policy, run against the real script inside
+# throwaway network namespaces so it needs no internet and never touches the caller's
+# own firewall or routes (iptables, routes and ip_forward are all per-netns).
+#
+#   inet  ── veth ──  host (runs setup-bridge.sh; uplink = default route)  ── jkbr0 ──  guest
+#   listeners on :25 / :587 / :443                                                    172.16.0.50
+#
+# Pins:
+#   - P0-MAIL-1: guest → internet tcp/25 is refused (TCP reset), at once
+#   - guest → internet tcp/587 and tcp/443 still connect (NAT path intact)
+#   - guest → 169.254.169.254 is fenced (the existing metadata SSRF guard)
+#   - re-running the script adds no duplicate rules (it runs on every server start)
+#
+# Needs root (or passwordless sudo), iproute2, iptables and python3.
+#   sudo tools/setup-bridge.test.sh
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo -E "$0" "$@"
+fi
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT="$HERE/setup-bridge.sh"
+TAG="jkbt$$"
+HOST="${TAG}h" INET="${TAG}i" GUEST="${TAG}g"
+INET_IP=203.0.113.10   # TEST-NET-3: a "public" address no real host will answer for
+HOST_UP_IP=203.0.113.1
+GUEST_IP=172.16.0.50
+FAILS=0
+
+cleanup() {
+    for ns in "$HOST" "$INET" "$GUEST"; do
+        ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true
+        ip netns del "$ns" 2>/dev/null || true
+    done
+}
+trap cleanup EXIT
+
+pass() { echo "ok   - $1"; }
+fail() { echo "FAIL - $1"; FAILS=$((FAILS + 1)); }
+
+for ns in "$HOST" "$INET" "$GUEST"; do ip netns add "$ns"; ip -n "$ns" link set lo up; done
+
+# host ↔ inet: the host's uplink, with its default route pointing at "the internet".
+ip link add "${TAG}u0" netns "$HOST" type veth peer name "${TAG}u1" netns "$INET"
+ip -n "$HOST" addr add "$HOST_UP_IP/24" dev "${TAG}u0"
+ip -n "$HOST" link set "${TAG}u0" up
+ip -n "$HOST" route add default via "$INET_IP"
+ip -n "$INET" addr add "$INET_IP/24" dev "${TAG}u1"
+ip -n "$INET" link set "${TAG}u1" up
+
+# The script under test, run as the host. It creates jkbr0 inside the host netns.
+ip netns exec "$HOST" "$SCRIPT" >/dev/null
+
+# guest on jkbr0.
+ip link add "${TAG}g0" netns "$HOST" type veth peer name "${TAG}g1" netns "$GUEST"
+ip -n "$HOST" link set "${TAG}g0" master jkbr0 up
+ip -n "$GUEST" addr add "$GUEST_IP/24" dev "${TAG}g1"
+ip -n "$GUEST" link set "${TAG}g1" up
+ip -n "$GUEST" route add default via 172.16.0.1
+
+# "Internet" listeners: accept and close. One process, three ports.
+ip netns exec "$INET" python3 -c '
+import socket, select
+ss = []
+for p in (25, 587, 443):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", p)); s.listen(16); ss.append(s)
+while True:
+    for s in select.select(ss, [], [])[0]:
+        c, _ = s.accept(); c.close()
+' &
+sleep 0.5
+
+# connect <ip> <port> → prints "connected" | "refused" | "timeout"
+probe() {
+    ip netns exec "$GUEST" python3 -c '
+import socket, sys
+s = socket.socket(); s.settimeout(3)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2]))); print("connected")
+except ConnectionRefusedError: print("refused")
+except (socket.timeout, OSError): print("timeout")
+' "$1" "$2"
+}
+
+r=$(probe "$INET_IP" 25)
+[ "$r" = refused ] && pass "guest → internet :25 is reset" || fail "guest → internet :25: expected refused, got $r"
+r=$(probe "$INET_IP" 587)
+[ "$r" = connected ] && pass "guest → internet :587 connects" || fail "guest → internet :587: expected connected, got $r"
+r=$(probe "$INET_IP" 443)
+[ "$r" = connected ] && pass "guest → internet :443 connects" || fail "guest → internet :443: expected connected, got $r"
+r=$(probe 169.254.169.254 80)
+[ "$r" != connected ] && pass "guest → metadata 169.254.169.254 is fenced" || fail "guest reached 169.254.169.254"
+
+# Idempotence: the script runs as ExecStartPre on every start.
+before=$(ip netns exec "$HOST" iptables -S | sort)
+ip netns exec "$HOST" "$SCRIPT" >/dev/null
+after=$(ip netns exec "$HOST" iptables -S | sort)
+[ "$before" = "$after" ] && pass "re-run adds no rules" || fail "re-run changed the ruleset: $(diff <(echo "$before") <(echo "$after") | tr '\n' ' ')"
+n=$(ip netns exec "$HOST" iptables -S FORWARD | grep -c -- '--dport 25' || true)
+[ "$n" = 1 ] && pass "exactly one :25 rule" || fail "expected one :25 rule, found $n"
+
+if [ "$FAILS" -ne 0 ]; then echo "$FAILS failure(s)"; exit 1; fi
+echo "all passed"
