@@ -121,3 +121,5 @@ jobs:
       - uses: actions/checkout@v5
       - name: rhypedb cover guard
         run: python3 tools/rhypedb-cover-guard.test.py
+      - name: runtime bridge egress policy (netns)
+        run: sudo tools/setup-bridge.test.sh

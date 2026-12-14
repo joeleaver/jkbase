@@ -69,7 +69,9 @@ if [ -n "$PUB_IFACE" ]; then
         iptables -I FORWARD 1 -i "$BRIDGE" -d 169.254.0.0/16 -j DROP
     fi
 
-    # P0-MAIL-1: no direct SMTP (tcp/25) from tenant VMs to the internet. Every tenant
+    # P0-MAIL-1: no direct SMTP (tcp/25) from tenant VMs to ANY forwarded destination
+    # (no `-o`: this deliberately fences RFC1918 relays on :25 too, unlike the general
+    # RFC1918 egress left open above; a private relay can take submission on 587). Every tenant
     # shares the host's IP, so one tenant's spam would blocklist it and stop every other
     # tenant's mail. Mail-to-MX must go through the platform's policy gate (see
     # docs/managed-mail-design.md). Only :25 (MX relay) is fenced: 465/587 are
