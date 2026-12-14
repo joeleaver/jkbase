@@ -372,7 +372,9 @@ DATA) are parsed with **one strict header parser** and normalised before policy 
 submitter, nothing queued):
 1. The project has **outbound approved** (§4(f)) and is not paused.
 2. The header `From` domain (and `Sender`, if present) is one of the project's verified, enabled
-   mail domains, or a subdomain of one. The envelope MAIL FROM is **forced** to that domain's bounce
+   mail domains, or a subdomain of one, and never a name under `m.{domain}` (jkbase's own
+   `unsub.m.{domain}` identity is associated with every marketing tenant, so here SES is no second
+   barrier for it). The envelope MAIL FROM is **forced** to that domain's bounce
    domain. A project can never send as a domain it hasn't proven (**P0-MAIL-2**). This check is the
    only barrier: every project's domains are verified identities in the same SES account, so SES alone
    would let project A send as B (unless S1 shows Tenants refuse identities not associated with the
@@ -432,7 +434,12 @@ whitespace before the colon is rejected, not normalised.
 The project an event belongs to is found from the **stored provider message id** recorded at
 submit, never from tags or headers in the event. Then: hard bounce → the project's suppression list.
 Complaint → suppress, and count toward reputation. Delivery → metering and events. Every event is
-also queued for the project's `[mail.events]` webhook (§4(g)).
+also queued for the project's `[mail.events]` webhook (§4(g)). **Except jkbase's own re-subscribe
+confirmations (§4(l)):** their bounces and complaints count toward the project's marketing reputation,
+but they never reach `[mail.events]` and never touch the project's suppression list. A complaint or
+hard bounce on one only stops further confirmations to that address. Otherwise the tenant would learn
+who asked to re-subscribe, and a recipient who reported a confirmation would lose the project's
+password resets.
 
 **SES account-level suppression is turned off** on every configuration set (`SuppressionOptions`).
 Otherwise one project's complaint puts the address on the account-wide list, and every other project
@@ -609,7 +616,10 @@ concrete, and they are enforced at the gate, not left to the tenant:
       project's marketing gate (§4(f)) like a newsletter's. There is no shared confirmation tenant,
       no global breaker and no global bucket. Its SES events are attributed by stored message id as
       usual but never forwarded to the tenant's `[mail.events]` route, so the tenant can't see who
-      asked.
+      asked. Confirmations are made by `jkbase-mail` itself, not submitted by the tenant, so the
+      policy above (§4(d)) doesn't apply to them, and they don't count toward the project's daily
+      send cap: otherwise outsiders' requests would eat the tenant's own quota. They count only
+      toward this subsection's cap and the marketing reputation gate.
     - **Only addresses the project has mailed.** An unsubscribe exists only through a token from a
       marketing message the project sent to that address. So every eligible address cost a real send
       from that project, and gets at most one confirmation per 30 days.
@@ -625,9 +635,11 @@ concrete, and they are enforced at the gate, not left to the tenant:
       work, bound to the request and single use; no third-party CAPTCHA). A source (IPv4 /32, IPv6
       /64) that asks often gets a harder puzzle, not a refusal, so users sharing a CGNAT address pay
       seconds, not a lockout. This raises the cost of scripting; the points above bound the harm.
-    - **Complaints and bounces.** A complaint about a confirmation suppresses that address for
-      confirmations from every project (it only ever affects the address that complained); a hard
-      bounce puts it on the project's suppression list. One daily admin digest, not an event per
+    - **Complaints and bounces.** A complaint about a confirmation stops confirmations to that
+      address from every project for 180 days (it only ever affects the address that complained,
+      and it expires, so a recipient annoyed by an outsider's requests isn't locked out for good); a
+      hard bounce stops confirmations to it. Neither reaches the project's suppression list or
+      events (§4(e)). One daily admin digest, not an event per
       complaint, lists projects whose confirmations drew complaints or whose queue is over 7 days
       behind, so an admin can look at the tenant behind either.
     - **Why no one can stop re-subscribe for other projects.** No rate is computed over jkbase's
@@ -649,9 +661,13 @@ concrete, and they are enforced at the gate, not left to the tenant:
       daily count is at most 1% of the audience the project already mails.
     - **Residual.** Mailbox providers keep their own reputation for the From domain
       `unsub.m.{domain}`, which every project's confirmations share; and a tenant with a large,
-      clean newsletter can spend some of its own margin under 0.08% on unwanted confirmations. The
-      per-address and per-project bounds above keep both small. S1 proved one identity in two
-      tenants; M2b confirms jkbase's identity can join every project's marketing tenant.
+      clean newsletter can spend some of its own margin under 0.08% on unwanted confirmations. Gmail
+      sends no per-message complaint reports to SES, so Gmail users' reports on confirmations never
+      reach any project's gate and fall only on `unsub.m.{domain}`'s reputation. The per-address
+      limit and the cap bound this, but a project with a large audience and a raised cap could still
+      spend it, so jkbase watches that domain in Gmail Postmaster Tools and the daily digest flags
+      projects with high confirmation volume. S1 proved one identity in two tenants; M2b confirms
+      jkbase's identity can join a realistic number of marketing tenants (thousands).
   - **After "unsubscribe from all".** "All" also blocks lists that don't exist yet. Re-subscribing
     to list `L` adds an exception to it, not a deletion: the gate drops a send to `L` unless the
     newest record for `L` is a re-subscribe newer than the newest "all". A later "unsubscribe from
@@ -761,7 +777,10 @@ per junk connection near zero.
   their complaints count in that project's gate and in no other project's, and their events never
   reach the tenant's webhook; a confirmation complaint suppresses only that address; a missing,
   reused or wrong-request proof of work is refused, and a busy source gets a harder puzzle, not a
-  refusal. A no-op unsubscribe POST voids outstanding Undo nonces.
+  refusal. A no-op unsubscribe POST voids outstanding Undo nonces. Confirmation events never
+  reach `[mail.events]` or the project's suppression list, and don't use the project's daily send
+  cap; a confirmation complaint stops confirmations to that address for 180 days; a tenant send
+  with a From under `m.{domain}` is refused.
   "All": re-subscribing to a list under "all" lets that list through and no other; a newer
   "all" blocks it again. Stream-scoped pause (marketing complaints leave transactional sending), the
   bulk-on-transactional flag.
@@ -785,7 +804,7 @@ per junk connection near zero.
 | M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | PR (largest) |
 | M3 | VM submission on `172.16.0.1:587` | PR |
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
-| M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation, per-list unsubscribe store with "all" exceptions, gate check, events | PR |
+| M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | PR |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
 | M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), first tenants (Joe's projects, lost-conn) | ops |
 
