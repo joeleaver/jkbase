@@ -334,6 +334,20 @@ async fn layer_promotion_records_the_toolchain_and_extent_hash() {
 }
 
 #[tokio::test]
+async fn an_image_past_its_rotation_mark_is_not_promoted() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let g = create_project(&store, "p");
+    let (attached, r) = layer_build(root.path(), &g);
+    // Fill it past 3/4 allocated: the next attach would only rotate it.
+    sparse_image(&r.path, &[(0, &vec![1u8; (SIZE * 7 / 8) as usize])]);
+    let (_held, lock) = DeployLockWitness::standalone();
+    let out = promote(&store, "p", &attached, Some(r.clone()), &lock, &no_quota(root.path())).await;
+    assert_eq!(out, Promotion::Dropped);
+    assert!(!r.path.exists() && !attached.image.exists());
+}
+
+#[tokio::test]
 async fn layer_promotion_refused_past_the_storage_quota() {
     let root = tempfile::tempdir().unwrap();
     let store = store(root.path());
@@ -484,4 +498,31 @@ async fn activation_drops_every_layer_cache_and_counts_what_they_hold() {
     }
     assert!(lang.exists(), "language warm caches stay");
     assert_eq!(caches.footprint_bytes("p"), 0);
+}
+
+/// An object write or a wake sheds without waiting: a cache a build holds is skipped (it's in
+/// that build's jail; its promotion answers to the quota), the rest go at once.
+#[tokio::test]
+async fn drop_idle_skips_a_held_cache_without_waiting() {
+    use jkbase_control::api::LayerCaches;
+    let root = tempfile::tempdir().unwrap();
+    let dir = cache_dir(root.path(), "p");
+    let put = |name: &str| {
+        let image = dir.join(name);
+        std::fs::write(&image, vec![7u8; MIB as usize]).unwrap();
+        lineage::write_meta(&image, &CacheMeta::fresh("g", NOW)).unwrap();
+        image
+    };
+    let idle = put("df-server-a-1.sealcap.img");
+    let busy = put("cc-web-2.img");
+    let locks = std::sync::Arc::new(CacheLocks::default());
+    let caches = super::super::ProjectLayerCaches::new(root.path().to_path_buf(), locks.clone());
+    let busy_lock = super::super::lock_for(&locks, "p/cc-web-2").await;
+    let _building = busy_lock.lock_owned().await;
+    let dropped = tokio::time::timeout(std::time::Duration::from_secs(5), caches.drop_idle("p"))
+        .await
+        .expect("never waits for the held cache");
+    assert_eq!(dropped, 1);
+    assert!(!idle.exists() && !lineage::meta_path(&idle).exists());
+    assert!(busy.exists() && lineage::meta_path(&busy).exists());
 }

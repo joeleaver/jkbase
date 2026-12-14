@@ -36,6 +36,17 @@ pub(crate) const ROTATE_AT: (u64, u64) = (3, 4);
 /// refused a warm cache if they start with this prefix (`dockerfile::warm_cache_language`).
 pub(crate) const LAYER_KEY_PREFIX: &str = "df-";
 
+/// The cache key prefix of a Rust target's compile cache (`cc-{target tag}`,
+/// `rust-compile-cache-design.md` §2.3): reserved like [`LAYER_KEY_PREFIX`], held to the same
+/// rules (a [`LayerPolicy`]), and shed with the layer caches.
+pub(crate) const COMPILE_KEY_PREFIX: &str = "cc-";
+
+/// Whether `key` names a rebuildable per-target cache (a layer or compile cache): never a
+/// language's warm cache, and what activation, the quota and orphan pruning may delete.
+pub(crate) fn is_per_target_key(key: &str) -> bool {
+    key.starts_with(LAYER_KEY_PREFIX) || key.starts_with(COMPILE_KEY_PREFIX)
+}
+
 /// What a layer cache is checked against at attach and recorded with at promotion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LayerPolicy {

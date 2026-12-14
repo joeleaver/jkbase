@@ -22,7 +22,7 @@ mod sweep;
 
 pub(crate) use promote::{Promotion, promote};
 pub use shed::ProjectLayerCaches;
-pub(super) use shed::prune_orphan_layer_caches;
+pub(super) use shed::{discard, prune_orphan_layer_caches};
 pub use sweep::spawn_sweeper;
 
 use super::BuildDeps;
@@ -67,7 +67,7 @@ async fn cache_lock(deps: &BuildDeps, key: &str) -> Arc<tokio::sync::Mutex<()>> 
     lock_for(&deps.cache_locks, key).await
 }
 
-pub(super) type CacheLocks =
+pub(crate) type CacheLocks =
     tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
 
 async fn lock_for(locks: &CacheLocks, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -120,6 +120,14 @@ pub(super) struct AttachedCache {
     /// `RLIMIT_FSIZE` must allow (admission reads the same length).
     pub(super) logical_bytes: u64,
     pub(super) layer: Option<LayerPolicy>,
+}
+
+impl AttachedCache {
+    /// The bytes the attached image holds on the host now (0 if it can't be read: the caller
+    /// then reserves its whole logical size).
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        std::fs::symlink_metadata(&self.image).map_or(0, |m| layer::allocated_bytes(&m))
+    }
 }
 
 /// Attach the target's persistent cache (the `vde` drive): a per-`(project,language)` warm
@@ -285,9 +293,13 @@ pub(super) async fn finish(
         staged: staged.to_path_buf(),
         cap_bytes: crate::data_disk::disk_cap_bytes(&deps.store, project_id),
     };
+    let what = match attached.image.file_name().and_then(|n| n.to_str()) {
+        Some(n) if n.starts_with(layer::COMPILE_KEY_PREFIX) => "compile cache",
+        _ => "layer cache",
+    };
     match promote(&deps.store, project_id, attached, returned, lock, &gate).await {
         Promotion::OverQuota { footprint } => Some(format!(
-            "layer cache not kept: storage quota (the project would use {} of its {})",
+            "{what} not kept: storage quota (the project would use {} of its {})",
             gib(footprint),
             gib(gate.cap_bytes)
         )),

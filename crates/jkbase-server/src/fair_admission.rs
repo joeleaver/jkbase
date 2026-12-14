@@ -519,9 +519,9 @@ impl FairBudget {
         }))
     }
 
-    /// Grant `units` at once if they fit right now with nobody waiting, without waiting or
-    /// sampling on a runtime (tests set up holdings with it).
-    #[cfg(test)]
+    /// Grant `units` at once if they fit right now with nobody waiting, or not at all: never
+    /// queues, so it can't jump the fair queue or hold anyone up. A sampled capacity is read on
+    /// THIS thread (blocking): call it off the async runtime.
     pub fn reserve_now(&self, tenant: &str, units: u64) -> Option<Reservation> {
         let capacity = match &self.inner.capacity {
             Capacity::Fixed(total) => *total,

@@ -259,10 +259,14 @@ async fn run_inner(
     );
     seed_targets(&deps.store, project_id, build_id, &specs, vm_timeout);
     let live_tags: Vec<String> = specs.iter().map(target_tag).collect();
+    // A target that no longer builds with `rust`/`trunk` drops its compile cache in its own
+    // build (`compile_cache::provision`); a Dockerfile target never has one.
     let live_layer_keys: Vec<String> = specs
         .iter()
-        .filter(|s| s.builder == Builder::Dockerfile)
-        .map(|s| super::dockerfile::layer_cache_key(&target_tag(s)))
+        .map(|s| match s.builder {
+            Builder::Dockerfile => super::dockerfile::layer_cache_key(&target_tag(s)),
+            _ => super::compile_cache::key(&target_tag(s)),
+        })
         .collect();
 
     // 6. Fan out one build VM per target, each in a slot of the job's pool (which bounds how

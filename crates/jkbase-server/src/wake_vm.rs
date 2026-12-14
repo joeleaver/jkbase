@@ -3,7 +3,7 @@
 //! Running.
 
 use crate::agent_client::{resync_clock_agent, wait_for_agent};
-use crate::data_disk::{data_disk_mib, disk_cap_bytes, fence_data_disk};
+use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::db_vm::wait_for_db_vm_running;
 use crate::deploy::handle_deploy;
 use crate::log_shipper::LogShipper;
@@ -165,7 +165,7 @@ pub(crate) async fn wake_project_inner(
         }
     };
     let dd = plat.data_disk.clone();
-    let disk_cap = disk_cap_bytes(&plat.store, base_pid);
+    let disk_budget = DiskBudget::of(&plat, base_pid);
     let ls = plat.lease.clone();
     let hid = plat.host_id.clone();
     let data_dir = plat.data_dir.clone();
@@ -215,7 +215,7 @@ pub(crate) async fn wake_project_inner(
         // Sized from the BASE project's `_database.json` ([database].size) — the DB VM has no
         // `hosting/<id>.db/` — within the project-wide budget; fenced under the RENDERED id.
         let holds_db = vm_role == vm_identity::VmRole::Db || !dedicated;
-        let disk_mib = data_disk_mib(&data_dir, project_id, holds_db, disk_cap).await;
+        let disk_mib = data_disk_mib(&data_dir, project_id, holds_db, &disk_budget).await;
         let g = fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?;
         config.data_disk_path = Some(g.device());
         Some(g)

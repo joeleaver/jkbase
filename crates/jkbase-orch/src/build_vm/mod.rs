@@ -24,6 +24,7 @@
 
 mod cache;
 mod cmdline;
+mod compile_cache;
 mod config;
 mod console;
 
@@ -36,6 +37,7 @@ pub use config::{
 pub use console::{CACHE_SYNCED_MARKER, FETCH_COMPLETE_MARKER};
 
 use cache::SealCapture;
+use compile_cache::CcRun;
 use cmdline::phase_args;
 use console::{BoundedLog, drain_into};
 
@@ -60,6 +62,8 @@ use tracing::{error, info, warn};
 struct SealRecord {
     capture: std::sync::Mutex<SealCapture>,
     cause: std::sync::OnceLock<SealCause>,
+    /// The compile cache's attach at the seal and the marker after it.
+    compile_cache: Arc<CcRun>,
 }
 
 /// Host-side orchestrator for a single ephemeral, jailed build microVM.
@@ -90,7 +94,15 @@ impl BuildVm {
         let failed = |e| BuildVmExit {
             result: Err(e),
             cache: None,
+            compile_cache: None,
         };
+        if config.compile_cache.is_some()
+            && !(config.cache_drive.is_some() && config.persist_cache_from_seal && config.seal.is_some())
+        {
+            return failed(anyhow::anyhow!(
+                "a compile cache needs a seal-captured cache drive and a seal"
+            ));
+        }
         let id = match jailer::sanitize_id(id) {
             Ok(id) => id,
             Err(e) => return failed(e),
@@ -114,6 +126,7 @@ impl BuildVm {
         let record = SealRecord {
             capture: std::sync::Mutex::new(SealCapture::NotReached),
             cause: std::sync::OnceLock::new(),
+            compile_cache: Arc::new(CcRun::default()),
         };
         let result = Self::run_inner(&id, config, runtime_dir, &layout, &record).await;
         let wall = started.elapsed();
@@ -123,7 +136,9 @@ impl BuildVm {
         // A poisoned lock means a capture was in flight: fail closed.
         let seal = record.cause.get().copied();
         let capture = record.capture.into_inner().unwrap_or(SealCapture::Started);
-        let (cpu_usec, cache) = Self::teardown(config, &layout, capture).await;
+        let outcome = result.as_ref().ok().copied();
+        let (cpu_usec, cache, compile_cache) =
+            Self::teardown(config, &layout, capture, &record.compile_cache, outcome).await;
         BuildVmExit {
             result: result.map(|outcome| BuildRun {
                 outcome,
@@ -132,6 +147,7 @@ impl BuildVm {
                 wall,
             }),
             cache,
+            compile_cache,
         }
     }
 
@@ -196,6 +212,11 @@ impl BuildVm {
                 .with_context(|| format!("move cache image {} into jail", cache.display()))?;
             jailer::chown_to(&layout.drives_dir.join("cache.img"), config.uid, config.gid)?;
         }
+        if let Some(image) = &config.compile_cache {
+            // The image itself stays outside the jail until the seal (compile_cache.rs).
+            jailer::assert_same_fs(&config.chroot_base, image)?;
+            Self::stage_compile_cache_placeholder(config, layout)?;
+        }
 
         // Bound the console log: a hostile guest can spam ttyS0 without limit, so
         // pipe firecracker's stdout/stderr and drain them into a byte-capped file
@@ -235,6 +256,7 @@ impl BuildVm {
                 log.clone(),
                 seal_notify.clone(),
                 synced.clone(),
+                record.compile_cache.clone(),
             )));
         }
         if let Some(err) = process.stderr.take() {
@@ -243,6 +265,7 @@ impl BuildVm {
                 log.clone(),
                 seal_notify.clone(),
                 synced.clone(),
+                record.compile_cache.clone(),
             )));
         }
 
@@ -343,6 +366,9 @@ impl BuildVm {
         if config.export_layered {
             boot_args.push_str(" jkbase.export=layered");
         }
+        if config.compile_cache.is_some() {
+            boot_args.push_str(&format!(" {}=1", compile_cache::COMPILE_CACHE_CMDLINE_KEY));
+        }
         if config.build_function {
             boot_args.push_str(" jkbase.kind=function");
         } else if config.build_static {
@@ -426,6 +452,10 @@ impl BuildVm {
                 })
                 .await?;
         }
+        if config.compile_cache.is_some() {
+            // After `cache`, so it is always `vdf`.
+            Self::set_compile_cache_drive(&client, layout).await?;
+        }
 
         if let (Some(tap), Some(mac)) = (&config.tap_device, &config.guest_mac) {
             client
@@ -480,7 +510,7 @@ impl BuildVm {
                             &client,
                             seal,
                             synced,
-                            &record.capture,
+                            record,
                         )
                         .await?;
                     } else {
@@ -537,7 +567,9 @@ impl BuildVm {
         config: &BuildVmConfig,
         layout: &JailerLayout,
         capture: SealCapture,
-    ) -> (Option<u64>, Option<ReturnedCache>) {
+        compile_cache: &CcRun,
+        outcome: Option<BuildOutcome>,
+    ) -> (Option<u64>, Option<ReturnedCache>, Option<ReturnedCache>) {
         // Move the output image out as RAW BYTES before deleting the jail. It is
         // attacker-controlled ext4, so the extractor MUST NOT mount it or run
         // any ext4 userspace tool (mount/losetup/blkid/file/e2fsck) — threat
@@ -558,6 +590,7 @@ impl BuildVm {
             Some(cache) => Self::return_cache(config, layout, cache, &capture).await,
             None => None,
         };
+        let returned_cc = Self::return_compile_cache(config, layout, compile_cache, outcome).await;
 
         // Read the build cgroup's cumulative CPU (cpu.stat `usage_usec`) before it
         // is reaped below — observability only; billing is on `wall` (see `BuildRun`).
@@ -594,7 +627,7 @@ impl BuildVm {
                    "build VM jail NOT fully removed — possible leaked device node (escape primitive)");
         }
 
-        (cpu_usec, returned)
+        (cpu_usec, returned, returned_cc)
     }
 }
 

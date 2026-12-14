@@ -19,6 +19,7 @@ use crate::buildpack::{
     BuildContext, BuildOutput, Buildpack, Decision, DetectContext, Layer, LayerTypes, Process,
 };
 use super::rust_native_libs::ship_native_lib_closure;
+use super::rust_ccache;
 use super::rust_toolchain::{self, Toolchain};
 use anyhow::{Context, Result};
 use jkbuild_types::LayerRole;
@@ -71,6 +72,9 @@ impl Buildpack for RustBuildpack {
         let cargo_home = ctx.cache_dir.join("cargo");
         let has_lock = ctx.app_dir.join("Cargo.lock").exists();
         let toolchain = rust_toolchain::for_compile(ctx, &[])?;
+        rust_ccache::bind(ctx, &[], &cargo_home, |program| {
+            tool_command(program, toolchain.as_ref(), &cargo_home)
+        });
 
         // Offline (post-seal) release build. `--offline` makes a build that tries to
         // touch the network fail here by design (every dep was fetched above).
@@ -306,18 +310,30 @@ fn assemble_app_layer(app_dir: &Path, app_at: &Path, bins: &[(String, PathBuf)])
 /// (which honours the proxy env) rather than libgit2. `toolchain` is the app's pinned
 /// toolchain (its cargo + rustc), or `None` for the baked one on `PATH`.
 fn cargo_command(toolchain: Option<&Toolchain>, cargo_home: &Path) -> Command {
-    let mut cmd = match toolchain {
+    match toolchain {
         Some(tc) => {
             let mut c = Command::new(tc.cargo());
             tc.apply(&mut c, BUILD_PATH);
-            c
+            with_cargo_env(c, cargo_home)
         }
+        None => tool_command("cargo", None, cargo_home),
+    }
+}
+
+/// `program` (`cargo`, `rustc`) resolved on the build `PATH` — the pinned `toolchain`'s `bin/`
+/// first — with [`cargo_command`]'s environment.
+fn tool_command(program: &str, toolchain: Option<&Toolchain>, cargo_home: &Path) -> Command {
+    let mut c = Command::new(program);
+    match toolchain {
+        Some(tc) => tc.apply(&mut c, BUILD_PATH),
         None => {
-            let mut c = Command::new("cargo");
             c.env("PATH", BUILD_PATH);
-            c
         }
-    };
+    }
+    with_cargo_env(c, cargo_home)
+}
+
+fn with_cargo_env(mut cmd: Command, cargo_home: &Path) -> Command {
     cmd.env("CARGO_HOME", cargo_home)
         .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
         // Be explicit that the sparse protocol is in use (default since cargo 1.70,

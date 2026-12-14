@@ -213,10 +213,20 @@ impl BuildDiskBudget {
         self.probe.sample()
     }
 
-    /// [`FairBudget::reserve_now`]: a test's holding, granted at once or not at all.
-    #[cfg(test)]
+    /// [`FairBudget::reserve_now`]: granted at once if it fits now with nobody queued, or not at
+    /// all. Blocks (it samples the filesystem); [`Self::try_reserve`] is the async form.
     pub fn reserve_now(&self, tenant: &str, bytes: u64) -> Option<DiskReservation> {
         self.budget.reserve_now(tenant, bytes)
+    }
+
+    /// [`Self::reserve_now`] on the blocking pool: for an optional extra (a build's compile
+    /// cache) that is skipped rather than waited for.
+    pub async fn try_reserve(self: &Arc<Self>, tenant: &str, bytes: u64) -> Option<DiskReservation> {
+        let (budget, tenant) = (self.clone(), tenant.to_string());
+        tokio::task::spawn_blocking(move || budget.reserve_now(&tenant, bytes))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Build jobs waiting for disk right now.

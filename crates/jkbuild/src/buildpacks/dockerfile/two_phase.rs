@@ -406,6 +406,7 @@ mod tests {
             fetch_stage: Some("deps".into()),
             fetch_window: None,
             cache_forfeited: false,
+            compile_cache: None,
         };
         let args = |image: ExternalImage| -> Vec<String> {
             pull_command(&b, &image, &ctx)

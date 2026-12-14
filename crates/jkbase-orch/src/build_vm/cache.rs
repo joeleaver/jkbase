@@ -28,8 +28,9 @@ impl BuildVm {
         client: &FirecrackerClient,
         seal: &SealFn,
         synced: &AtomicBool,
-        capture: &std::sync::Mutex<SealCapture>,
+        record: &super::SealRecord,
     ) -> Result<()> {
+        let capture = &record.capture;
         set_capture(capture, SealCapture::Started);
         // `None` = the pause call timed out: it may still land after any resume we send,
         // stranding the VM paused, so that run is failed (killed) once sealed.
@@ -81,6 +82,12 @@ impl BuildVm {
                     }
                 }
             }
+        }
+        // Only now, with the network verifiably gone, may the guest see the compile cache — and
+        // before the resume, so it is there when the guest looks. Not on a timed-out pause: that
+        // run is failed below.
+        if sealed.is_ok() && paused.is_some() {
+            Self::attach_compile_cache(id, config, layout, client, &record.compile_cache).await;
         }
         // A failed seal leaves the network up: fail (the caller kills the VM) WITHOUT
         // resuming, so the guest never runs again.
@@ -254,7 +261,7 @@ pub(super) fn set_capture(capture: &std::sync::Mutex<SealCapture>, to: SealCaptu
 /// Infix of a seal-time copy of a cache image.
 const SEALED_INFIX: &str = ".sealed-";
 /// Infix of a live cache image moved out of a finished run's jail.
-const RETURNED_INFIX: &str = ".returned-";
+pub(super) const RETURNED_INFIX: &str = ".returned-";
 
 /// A fresh path for this run's seal-time copy of `cache`: beside it (same fs as the
 /// jail, outside it, so the jailed VMM can't reach it) and unique per run, so a
@@ -264,7 +271,7 @@ fn capture_path(cache: &Path) -> PathBuf {
 }
 
 /// `<cache file name><infix><pid>-<nanos>`, beside `cache`.
-fn unique_sibling(cache: &Path, infix: &str) -> PathBuf {
+pub(super) fn unique_sibling(cache: &Path, infix: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -297,7 +304,7 @@ pub fn sweep_cache_leftovers(cache: &Path) {
     sweep_leftovers_except(cache, None);
 }
 
-fn sweep_leftovers_except(cache: &Path, keep: Option<&Path>) {
+pub(super) fn sweep_leftovers_except(cache: &Path, keep: Option<&Path>) {
     let Some(dir) = cache.parent() else {
         return;
     };

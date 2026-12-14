@@ -15,9 +15,11 @@ use super::quota::{
 use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_artifact};
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
 use super::toolchain::{detect_language, toolchain_builder_digest};
-use super::warm_cache::is_seal_captured_toolchain;
+use super::target_caches::{self, TargetCaches};
 use super::workspace::{JobDisk, TargetWrites};
-use super::{BuildDeps, BuildNetwork, admission, dockerfile, lease::SharedLease, now, warm_cache};
+use super::{
+    BuildDeps, BuildNetwork, admission, dockerfile, lease::SharedLease, now,
+};
 use anyhow::{Context, Result, bail};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::api::{BuildOptions, DeployLockWitness};
@@ -372,22 +374,23 @@ async fn build_target(
     // and throwaway like the drives.
     scratch.add(runtime_dir.join(format!("{vm_id}.console.log")));
 
-    // The persistent cache (the `vde` drive): the language's warm cache, or a Dockerfile
-    // target's layer cache. Its guard is held across the whole target build and the cache's
-    // promotion (see `warm_cache::provision`).
-    let seal_captured = is_seal_captured_toolchain(&toolchain);
-    let cache_request = dockerfile::cache_request(
-        deps.cache_size_bytes,
-        is_dockerfile,
-        &tag,
-        toolchain_lang.as_deref(),
-        seal_captured,
-        toolchain_digest.as_deref(),
-        options.no_cache,
-    );
-    let (_cache_guard, attached_cache) =
-        warm_cache::provision(deps, project_id, cache_request).await;
-    let cache_drive = attached_cache.as_ref().map(|c| c.image.clone());
+    // The persistent caches (`vde`, and a Rust target's `vdf` compile cache), held across the
+    // whole target build and their promotion (`target_caches`).
+    let caches = TargetCaches::provision(
+        deps,
+        project_id,
+        &target_caches::For {
+            tag: &tag,
+            is_dockerfile,
+            toolchain: &toolchain,
+            toolchain_lang: toolchain_lang.as_deref(),
+            toolchain_digest: toolchain_digest.as_deref(),
+            scratch_size_bytes,
+            reset: options.no_cache,
+        },
+    )
+    .await;
+    let (cache_drive, seal_captured) = (caches.cache_drive(), caches.seal_captured);
 
     // Size the VM, check its build disk against the slot it runs in, and reserve its memory
     // from the host-wide budget, fairly per tenant (`admission`). The memory is returned as
@@ -471,6 +474,7 @@ async fn build_target(
         output_size_bytes,
         cache_drive: cache_drive.clone(),
         persist_cache_from_seal: seal_captured,
+        compile_cache: caches.compile_cache(),
         cache_capture_room: capture_room,
         vcpu_count: vm.vcpu_count,
         mem_size_mib: size.mem_size_mib,
@@ -488,12 +492,12 @@ async fn build_target(
         // LARGEST RW backing file it writes — the scratch drive, not just output
         // (a 64 MiB cap with a 256 MiB scratch SIGXFSZ-kills any real build that
         // writes past 64 MiB of scratch). The artifact size is already bounded by
-        // the fixed output-drive size; the attached cache image's own length must be
-        // covered too (16 GiB for a Dockerfile layer cache).
+        // the fixed output-drive size; the attached cache images' own lengths must be
+        // covered too (16 GiB for a Dockerfile layer cache, 2x scratch for a compile cache).
         fsize_limit_bytes: Some(
             scratch_size_bytes
                 .max(output_size_bytes)
-                .max(attached_cache.as_ref().map_or(0, |c| c.logical_bytes)),
+                .max(caches.largest_image_bytes()),
         ),
         console_log_max_bytes: deps.console_log_max_bytes,
         seccomp_filter: None,
@@ -537,17 +541,10 @@ async fn build_target(
     if let Some(l) = lease {
         l.release().await;
     }
-    // Promote (or drop) the cache the VM handed back — failed runs included, as before — still
-    // under the per-cache guard and, P0-BC-2, inside this deploy-lock-holding job (`lock`).
-    // A layer cache the storage quota kept from persisting says so in the build record.
-    let cache_note = match &attached_cache {
-        Some(attached) => {
-            warm_cache::finish(deps, project_id, attached, exit.cache, lock, job.staged()).await
-        }
-        None => None,
-    };
-    let run = exit
-        .result
+    // Promote (or drop) the caches the VM handed back; a cache the storage quota kept from
+    // persisting says so in the build record.
+    let (result, cache_note) = caches.finish(deps, project_id, exit, lock, job.staged()).await;
+    let run = result
         .with_context(|| format!("run build VM for '{}'", spec.name))?;
 
     // Meter on exit BEFORE any outcome bail — even timed-out/crashed builds held

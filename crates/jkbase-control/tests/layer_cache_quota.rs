@@ -64,6 +64,13 @@ impl LayerCaches for FileLayerCaches {
             files.len()
         })
     }
+
+    fn drop_idle<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = usize> + Send + 'a>> {
+        self.drop_all(project_id)
+    }
 }
 
 struct Harness {

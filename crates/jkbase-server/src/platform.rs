@@ -148,6 +148,9 @@ pub(crate) struct PlatformState {
     /// so the in-VM agent can recognize OWN-storage (Zone 1) and deny the control-plane /
     /// proxy IP(s) (Zone 2). Computed once at startup; the same for every VM on this host.
     pub(crate) platform_egress: PlatformEgress,
+    /// The projects' per-target build caches, shed before a data disk's growth is cut short by
+    /// the storage quota ([`crate::data_disk::data_disk_mib`]). `None` ⇒ none kept on this host.
+    pub(crate) layer_caches: Option<Arc<dyn jkbase_control::api::LayerCaches>>,
 }
 
 /// Parent cgroup-v2 dir for runtime Firecrackers. Every runtime FC is migrated into a
@@ -187,6 +190,7 @@ impl PlatformState {
             host_id,
             is_leader: Arc::new(AtomicBool::new(true)),
             platform_egress: PlatformEgress::default(),
+            layer_caches: None,
         }
     }
 }

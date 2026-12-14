@@ -3,7 +3,7 @@
 //! it to come up.
 
 use crate::agent_client::wait_for_agent;
-use crate::data_disk::{data_disk_mib, disk_cap_bytes, fence_data_disk, release_data_disk};
+use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk, release_data_disk};
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, lifecycle_in_flight};
 use crate::tap::setup_tap;
 use crate::vm_runtime::write_handoff_record;
@@ -46,7 +46,7 @@ pub(crate) async fn boot_db_vm(
     // Snapshot the substrate handles + supersede any prior DB VM (redeploy), then release the lock
     // for the slow build + fence + boot.
     let (
-        disk_cap,
+        disk_budget,
         data_dir,
         dd,
         ls,
@@ -121,9 +121,9 @@ pub(crate) async fn boot_db_vm(
                 a
             }
         };
-        let disk_cap = disk_cap_bytes(&plat.store, project_id);
+        let disk_budget = DiskBudget::of(&plat, project_id);
         (
-            disk_cap,
+            disk_budget,
             plat.data_dir.clone(),
             plat.data_disk.clone(),
             plat.lease.clone(),
@@ -178,7 +178,7 @@ pub(crate) async fn boot_db_vm(
     // Fence the DB VM's OWN data disk (`{id}.db.img`), sized from the BASE project's
     // `_database.json` (`[database].size`) within the project-wide storage budget. The `.db`
     // scope is validator-legal (F1).
-    let disk_mib = data_disk_mib(&data_dir, &db_id, true, disk_cap).await;
+    let disk_mib = data_disk_mib(&data_dir, &db_id, true, &disk_budget).await;
     let disk_guard = fence_data_disk(&dd, &ls, &hid, &db_id, disk_mib).await?;
 
     let db_size = vm_identity::vm_size_for(vm_identity::VmRole::Db);

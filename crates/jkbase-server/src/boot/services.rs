@@ -3,6 +3,7 @@
 
 use crate::cli::Args;
 use crate::{auth_service, objectstore_service};
+use jkbase_control::api::LayerCaches;
 use jkbase_control::project_gate::ProjectWriteGates;
 use jkbase_control::store::Store;
 use std::path::PathBuf;
@@ -17,21 +18,26 @@ use tracing::info;
 /// app: SigV4 auth (not Bearer), no global body cap (uploads stream to disk), and
 /// it must never co-mingle with control-plane state.
 ///
-/// `gates` MUST be the same instance the control plane's delete drains (P0-DEL-1). The service
+/// `gates` MUST be the same instance the control plane's delete drains (P0-DEL-1), and
+/// `layer_caches` must take the builds' own per-cache locks. The service
 /// is returned too, for the control plane's `objectstore_evict` hook.
 pub(crate) fn spawn_storage(
     args: &Args,
     data_dir: PathBuf,
     store: &Store,
     gates: Arc<ProjectWriteGates>,
+    layer_caches: Arc<dyn LayerCaches>,
     storage_tok: CancellationToken,
 ) -> (JoinHandle<()>, Arc<objectstore_service::ObjectStoreService>) {
-    let svc = Arc::new(objectstore_service::ObjectStoreService::new(
-        data_dir,
-        store.clone(),
-        format!("storage.{}", args.domain),
-        gates,
-    ));
+    let svc = Arc::new(
+        objectstore_service::ObjectStoreService::new(
+            data_dir,
+            store.clone(),
+            format!("storage.{}", args.domain),
+            gates,
+        )
+        .with_layer_caches(Some(layer_caches)),
+    );
     let handle = svc.clone();
     // Object-store sweeper, on boot then on a timer: aborts multipart uploads older
     // than MULTIPART_MAX_AGE (S3's abort-incomplete-multipart lifecycle) and deletes

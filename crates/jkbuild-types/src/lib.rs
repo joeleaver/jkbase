@@ -26,6 +26,16 @@ pub const FETCH_COMPLETE_MARKER: &str = "[seal] FETCH-COMPLETE";
 /// Same byte-for-byte contract as the fetch-complete marker.
 pub const CACHE_SYNCED_MARKER: &str = "[seal] CACHE-SYNCED";
 
+/// Kernel cmdline key (`jkbase.ccache=1`): the host will attach this build's compile cache
+/// (`vdf`) after the seal, so the guest should wait for it (design
+/// `docs/rust-compile-cache-design.md` §2.1).
+pub const COMPILE_CACHE_CMDLINE_KEY: &str = "jkbase.ccache";
+
+/// Console marker the guest prints once COMPILE is over and the compile cache is flushed and
+/// unmounted. The host keeps the compile-cache image only if it saw this after attaching it and
+/// the VM then powered off by itself. Same byte-for-byte contract as the seal markers.
+pub const COMPILE_CACHE_SYNCED_MARKER: &str = "[ccache] SYNCED";
+
 /// Fixed `/out` filenames the in-VM lifecycle writes and the host reads by name
 /// (the host never lists the untrusted guest fs — it dumps known paths only).
 pub mod out {
@@ -145,6 +155,8 @@ mod tests {
         // ever changes, both sides must change together.
         assert_eq!(FETCH_COMPLETE_MARKER, "[seal] FETCH-COMPLETE");
         assert_eq!(CACHE_SYNCED_MARKER, "[seal] CACHE-SYNCED");
+        assert_eq!(COMPILE_CACHE_SYNCED_MARKER, "[ccache] SYNCED");
+        assert_eq!(COMPILE_CACHE_CMDLINE_KEY, "jkbase.ccache");
     }
 
     #[test]

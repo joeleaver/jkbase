@@ -427,6 +427,7 @@ mod tests {
             fetch_stage: None,
             fetch_window: None,
             cache_forfeited: false,
+            compile_cache: None,
         }
     }
 

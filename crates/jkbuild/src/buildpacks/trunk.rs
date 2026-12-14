@@ -32,6 +32,7 @@
 use crate::buildpack::{
     BuildContext, BuildOutput, Buildpack, Decision, DetectContext, Layer, LayerTypes,
 };
+use super::rust_ccache;
 use super::rust_toolchain::{self, Toolchain};
 use anyhow::{Context, Result};
 use jkbuild_types::LayerRole;
@@ -123,6 +124,22 @@ impl Buildpack for TrunkBuildpack {
         let cargo_home = ctx.cache_dir.join("cargo");
         let trunk_cache = ctx.cache_dir.join("trunk");
         let toolchain = rust_toolchain::for_compile(ctx, &[WASM_TARGET])?;
+        let bound = rust_ccache::bind(ctx, &[WASM_TARGET], &cargo_home, |program| {
+            let mut c = Command::new(program);
+            apply_common_env(&mut c, toolchain.as_ref(), &cargo_home, &trunk_cache);
+            c
+        });
+        if let Some(target) = bound {
+            // Trunk reuses its wasm-bindgen output dir under the target without a fingerprint
+            // of its own; a cached one must not outlive the build that wrote it.
+            let bindgen = target.join("wasm-bindgen");
+            match std::fs::remove_dir_all(&bindgen) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    anyhow::bail!("clearing {}: {e}", bindgen.display());
+                }
+                _ => {}
+            }
+        }
 
         // Offline (post-seal) release build. `--offline` makes cargo fail rather than
         // touch the network (every crate was fetched above); the exact `wasm-bindgen` was
