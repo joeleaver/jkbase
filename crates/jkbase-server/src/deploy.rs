@@ -3,7 +3,7 @@
 //! typed, before anything is torn down, so the control plane can undo the `live` swap.
 
 use crate::agent_client::{sync_agent, wait_for_agent};
-use crate::data_disk::{data_disk_mib, disk_cap_bytes, fence_data_disk, release_data_disk};
+use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk, release_data_disk};
 use crate::db_vm::boot_db_vm;
 use crate::deploy_gate::{deploy_refusal, record_deployed_tier};
 use crate::l4_ports::read_l4_port_decls;
@@ -156,7 +156,7 @@ pub(crate) async fn handle_deploy(
         || plat.data_disk.exists(project_id).await.unwrap_or(false);
     let data_dir = plat.data_dir.clone();
     let dd = plat.data_disk.clone();
-    let disk_cap = disk_cap_bytes(&plat.store, project_id);
+    let disk_budget = DiskBudget::of(&plat, project_id);
     let ls = plat.lease.clone();
     let hid = plat.host_id.clone();
     let firecracker_bin = plat.firecracker_bin.clone();
@@ -380,7 +380,7 @@ pub(crate) async fn handle_deploy(
     // any prior writer. Held by an RAII guard until the VM is up, so a boot failure (or
     // a cancelled future) releases the lease instead of bricking the project.
     let disk_guard = if has_disk {
-        let disk_mib = data_disk_mib(&data_dir, project_id, !dedicated, disk_cap).await;
+        let disk_mib = data_disk_mib(&data_dir, project_id, !dedicated, &disk_budget).await;
         Some(fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?)
     } else {
         None

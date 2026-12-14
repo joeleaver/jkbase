@@ -29,6 +29,7 @@ use axum::{
     response::Response,
     routing::{delete, get},
 };
+use jkbase_control::api::LayerCaches;
 use jkbase_control::project_gate::{ProjectWriteGates, ProjectWriteGuard};
 use jkbase_control::store::Store;
 use jkbase_objectstore::ObjectStore;
@@ -82,6 +83,10 @@ struct Usage {
     reserved_bytes: u64,
     reserved_objects: u64,
     reserved_buckets: u64,
+    /// Bumped by every forced re-walk ([`ObjectStoreService::invalidate_usage_sample`]): a walk
+    /// adopts its figures only if no invalidation landed while it ran, so one that began before
+    /// space was freed can't install its pre-free base as fresh.
+    epoch: u64,
 }
 
 struct ProjectEntry {
@@ -101,6 +106,9 @@ pub struct ObjectStoreService {
     /// of each parking a blocking-pool thread on the store's open slot. One small entry
     /// per project ever opened (bounded by the registered projects).
     opening: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The projects' per-target build caches, shed when a write is refused for the storage
+    /// quota (they're rebuildable, so they never cost a tenant a write). `None` ⇒ no builds.
+    layer_caches: Option<Arc<dyn LayerCaches>>,
 }
 
 impl ObjectStoreService {
@@ -117,7 +125,15 @@ impl ObjectStoreService {
             public_host,
             projects: Mutex::new(HashMap::new()),
             opening: Mutex::new(HashMap::new()),
+            layer_caches: None,
         }
+    }
+
+    /// Shed `caches` (the SAME per-cache locks the builds take) before refusing a write for the
+    /// storage quota.
+    pub fn with_layer_caches(mut self, caches: Option<Arc<dyn LayerCaches>>) -> Self {
+        self.layer_caches = caches;
+        self
     }
 
     /// The axum app: a single fallback that authenticates, resolves the project,
@@ -217,6 +233,7 @@ impl ObjectStoreService {
                 reserved_bytes: 0,
                 reserved_objects: 0,
                 reserved_buckets: 0,
+                epoch: 0,
             }),
         });
         let evicted = {

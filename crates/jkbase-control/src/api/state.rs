@@ -193,16 +193,25 @@ pub type BuildCallback = Arc<
         + Sync,
 >;
 
-/// A project's Dockerfile layer caches (`buildcache/{id}/df-*`, design §6.4), as activation
-/// sees them. They are a cache, so a kept one must never cost the tenant a deploy: when the
-/// storage cap would refuse a deploy that fits without them, activation drops them all and the
-/// deploy goes ahead. Provided by the server, which owns their per-cache locks.
+/// A project's per-target build caches — Dockerfile layer caches (`buildcache/{id}/df-*`,
+/// design §6.4) and Rust compile caches (`cc-*`). They are rebuildable, so a kept one must never
+/// cost the tenant a write: when the storage cap would refuse a deploy that fits without them,
+/// activation drops them all and the deploy goes ahead (the object store and data-disk sizing
+/// shed them the same way). Provided by the server, which owns their per-cache locks.
 pub trait LayerCaches: Send + Sync {
     /// What they count toward the project's storage footprint: the allocated bytes of each
     /// image and its record, as `jkbase_common::storage` counts every build-cache file.
     fn footprint_bytes(&self, project_id: &str) -> u64;
     /// Delete them all, each under its per-cache lock. Returns how many were deleted.
     fn drop_all<'a>(
+        &'a self,
+        project_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = usize> + Send + 'a>>;
+    /// Delete those no build is using, never waiting for one that is: its image is in its
+    /// build's jail (not billed here), and its promotion keeps it only if it fits the quota. For
+    /// callers that must not stall behind a build — an object write, a VM wake. Returns how many
+    /// were deleted.
+    fn drop_idle<'a>(
         &'a self,
         project_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = usize> + Send + 'a>>;
