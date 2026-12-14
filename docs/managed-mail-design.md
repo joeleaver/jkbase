@@ -439,8 +439,10 @@ confirmations (§4(l)), which are jkbase's mail, not the project's, and invisibl
 every surface:** no `[mail.events]`, no delivery-log line (`jkbase mail log`, the console's recent
 log), no metering or quota counter (`mail_sent`, `mail_bytes`, rate caps), no suppression-list entry.
 They are logged and metered to jkbase alone. They count only toward the project's marketing
-reputation gate and the confirmation cap; the one thing the tenant can see is the gate's outcome (a
-pause, with complaint totals, never addresses or times). A complaint or hard bounce on one only stops
+reputation gate and the confirmation cap; the one thing the tenant can see is the gate's outcome:
+paused or not. The rates and totals shown to the tenant (`jkbase mail outbound status`, console)
+are computed over its own sends only, so confirmations appear in no number it can poll; a pause
+that confirmations caused says only that it "includes complaints on re-subscribe confirmations". A complaint or hard bounce on one only stops
 further confirmations to that address. Otherwise the tenant would learn who asked to re-subscribe,
 and a recipient who reported a confirmation would lose the project's password resets.
 
@@ -599,7 +601,8 @@ concrete, and they are enforced at the gate, not left to the tenant:
     page in the same time either way: the request is only queued, and a worker decides later. It
     sends a confirmation only if that address has an unsubscribe in that project, isn't suppressed,
     and has had none from this project in the last 30 days; an eligible request then waits its turn
-    in the project's queue (below). Only a confirmation actually sent uses up the address's 30-day
+    in the project's queue (below), and a request inside the address's 30-day window waits until the
+    window ends rather than being dropped. Only a confirmation actually sent uses up the address's 30-day
     allowance. The limit is keyed on (project, case-folded address),
     not on list, so list names don't widen it, and a new project has no unsubscribes to mail
     about. The confirmation goes from jkbase's own address (`confirm@unsub.m.{domain}`, jkbase's
@@ -636,8 +639,12 @@ concrete, and they are enforced at the gate, not left to the tenant:
       gets 20.
     - **Queued, never silently dropped.** Eligible requests wait in a per-project FIFO, one entry per
       address (a repeat keeps its place), served at the cap; eligibility is checked again when an
-      entry is served. The page shows the project's current expected wait, which doesn't depend on
-      the address entered. While the project's marketing stream is paused, its queue waits.
+      entry is served. The page never shows the queue: it always says the same fixed text (a
+      confirmation, if one is due, arrives within 7 days, or it may take longer). A live wait would
+      be an oracle: the tenant could submit a known unsubscriber and see whether the queue grew (so
+      whether that address had already asked), or watch it grow to time real requests. A queue more
+      than 7 days behind shows in the admin digest. While the project's marketing stream is paused,
+      its queue waits.
     - **Challenge on the form:** a proof-of-work puzzle issued by jkbase (about a second of browser
       work, bound to the request and single use; no third-party CAPTCHA). A source (IPv4 /32, IPv6
       /64) that asks often gets a harder puzzle, not a refusal, so users sharing a CGNAT address pay
@@ -660,7 +667,10 @@ concrete, and they are enforced at the gate, not left to the tenant:
       outside. Keeping it full needs at least 600 addresses, or 3/7 of the project's real audience
       if more (each refills once per 30 days, and each grows the cap it fills), all mailed by the
       project and all unsubscribed, which the tenant sees. Even then real requests keep their place
-      in the queue: delayed by about (fake addresses ÷ cap) days, never dropped.
+      in the queue: delayed by about (fake addresses ÷ cap) days, never dropped. Likewise a tenant
+      that submits all its unsubscribers up front uses up their 30-day windows; a real request in
+      that window waits for it to end (at most 30 days), and every one of those unwanted
+      confirmations counts in the tenant's own gate.
     - **Why a hostile tenant can't spend jkbase's reputation.** Its confirmations go out on its own
       SES tenant and count in its own gate: if they draw complaints, the gate pauses its marketing
       stream, confirmations included, with no admin step, and SES's own per-tenant policy can pause
@@ -787,7 +797,9 @@ per junk connection near zero.
   refusal. A no-op unsubscribe POST voids outstanding Undo nonces. A confirmation shows up on no
   tenant surface (`[mail.events]`, `jkbase mail log`, console log, `mail_sent`/`mail_bytes`, rate
   caps, suppression list) and doesn't use the project's daily send cap; a confirmation complaint stops confirmations to that address for 180 days; a tenant send
-  with a From under `m.{domain}` is refused.
+  with a From under `m.{domain}` is refused. The re-subscribe page is byte-identical whatever the
+  queue holds; the tenant's shown complaint rates exclude confirmations; a request inside an
+  address's 30-day window is held, not dropped.
   "All": re-subscribing to a list under "all" lets that list through and no other; a newer
   "all" blocks it again. Stream-scoped pause (marketing complaints leave transactional sending), the
   bulk-on-transactional flag.
