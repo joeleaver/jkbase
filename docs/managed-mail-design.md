@@ -1,0 +1,934 @@
+# jkbase — managed mail design (inbound to apps, outbound transactional + marketing, mailboxes)
+
+> Status: **design, not built**, except step zero (§2.1, shipped in PR #150). Decisions are marked
+> **(D#)**; §11 records what Joe decided on 2026-12-14. Phase 2 (mailboxes, §12) has its own open
+> decisions (**MB#**). Threat-model invariants are **P0-MAIL-#**.
+> Siblings: `docs/managed-turn-design.md` (branch `docs/managed-turn-design`; the "sandboxed host
+> process next to jkbase-server" model reused here), `docs/managed-rhypedb-p3-design.md` (per-project
+> host-held signing keys, the DKIM key model), `docs/wildcard-domains.md` (CNAME delegation, the DNS
+> indirection model), `docs/smarter-l4-limiting-design.md` (absolute caps over ratio clamps).
+> Threat model: **all tenants untrusted, and so is everyone who sends them mail.** Outbound mail is
+> a service that sends messages *from the platform's reputation* to addresses *the tenant chooses*;
+> inbound mail is the platform parsing protocol input *from anyone on the internet*. Every
+> load-bearing decision below bounds one of those two.
+
+---
+
+## 1. Summary
+
+Phase 1 is two products sharing one host-side process (`jkbase-mail`); Phase 2 adds mailboxes (§12):
+
+- **Inbound to apps.** Mail sent to `anything@app.example.com` reaches the tenant's app as a signed
+  HTTP POST to a path the project chooses, through the normal proxy and wake path. jkbase is the MX
+  and checks SPF, DKIM, DMARC and ARC. The tenant gets the raw message and the authentication results;
+  it does the MIME parsing in its own VM.
+- **Outbound, transactional and marketing.** A tenant app sends with an HTTPS API (`mail.{domain}`) or plain SMTP
+  submission on the host gateway (`172.16.0.1:587`, for apps that already speak SMTP). jkbase checks
+  the sender domain, caps, suppression list and per-project reputation, queues durably, and hands
+  the message to a **pluggable delivery backend**. The first backend is **Amazon SES**, with one SES
+  *tenant* per jkbase project per stream. Marketing mail (newsletters to opted-in lists) rides a separate stream
+  with enforced one-click unsubscribe (§4(l)). Bulk mail to non-opted-in recipients is never allowed.
+
+```js
+// Tenant backend:
+await fetch("https://mail.jkbase.app/v1/send", {
+  method: "POST",
+  headers: { authorization: `Bearer ${process.env.JKBASE_MAIL_KEY}` },   // jkmk_…
+  body: JSON.stringify({
+    from: "Acme <noreply@acme.example>",
+    to: ["user@gmail.com"],
+    subject: "Reset your password",
+    text: "…", html: "…",
+  }),
+});
+// → 202 { "id": "msg_…" }   later: POST to the project's [mail.events] route: delivered / bounced / complained
+```
+
+**Mailboxes (IMAP/JMAP) are Phase 2**, one Stalwart instance per project in its own microVM (§12).
+
+### 1.1 Why a host-side service and not "run Postfix in a tenant VM"
+
+- **Inbound can't be routed per tenant at L4.** SMTP has no `Host` header, and senders don't send
+  SNI before STARTTLS in practice. The connection only names its tenant at `RCPT TO`, after it is
+  accepted. One public :25 must be terminated by the host and dispatched per recipient domain.
+- **Outbound from a VM means outbound from the platform IP.** Every tenant shares the host's IP.
+  One tenant's spam lists it, and every other tenant's mail stops. Reputation has to be held, metered
+  and isolated by the platform.
+- **Scale-to-zero.** A mail server in a VM keeps the VM awake. Inbound delivery as an HTTP POST
+  reuses the wake path that already exists.
+
+### 1.2 Why a delivery backend (SES) and not direct-to-MX from the host
+
+- **IP reputation.** The prod host is one IPv4 in an OVH range, and OVH ranges start with poor
+  reputation. Direct delivery to Gmail and Outlook from it would land in spam however well it is
+  configured. SES has warmed, monitored pools and the mailbox-provider relationships.
+- **Operations.** No PTR records, IP warm-up, blocklist monitoring or feedback-loop registrations in
+  v1.
+- **It stays pluggable.** jkbase owns the API, keys, DNS, suppression, metering and abuse policy.
+  The backend only delivers. A `DirectMx` backend can come later, once there are dedicated IPs and a
+  track record (§10). Same principle as the no-S3-assumption rule: a vendor is one backend, never a
+  foundation.
+
+### 1.3 Why SES and not another provider (as of 2026-12)
+
+| | SES | Postmark | Resend | Cloudflare Email Service |
+|---|---|---|---|---|
+| Per-tenant reputation isolation in one account | **Yes: SES Tenants (Aug 2025), auto-pause per tenant** | One "server" per customer; account-level standing still shared | Not documented | Not documented |
+| Platform sending for its customers | Allowed; you answer for them | Supported, with their vetting checklist | Terms silent | — |
+| Bring-your-own DKIM key | Yes (BYODKIM) | No (as far as known) | No (as far as known) | — |
+| Price | ~$0.10 / 1k | ~$1.15–1.50 / 1k | ~$0.40 / 1k at Pro | Beta |
+| Maturity | GA, long-running | GA | GA | Public beta since 2026-04 |
+
+SES Tenants is the deciding feature. It answers the worst outbound risk: one bad tenant gets the
+platform's whole account paused. A message is tagged with `TenantName` on the v2 API (or an
+`X-SES-TENANT` header on SMTP). With the *Standard* reputation policy, SES pauses only that tenant on
+a high-impact finding. jkbase still enforces its own stricter thresholds first (§4(f)). SES is then
+the second line, not the only one.
+
+**S1 results (2026-12-14, account 315720995216, `ca-central-1`, SES sandbox).** Run with a stand-in
+tenant domain whose records were CNAMEs into `m.jkbase.app`, exactly as §4(c) specifies. Everything
+was torn down afterwards.
+
+- **The CNAME model (D6) works.** SES verified the BYODKIM key and the custom MAIL FROM through the
+  tenant's CNAMEs to our records (verified in about 3 minutes). Received copies carried
+  `DKIM-Signature d=<tenant domain> s=jk1` with our key, plus SES's own `amazonses.com` signature.
+  Return-Path was `<id>@bounce.<tenant domain>`, and SPF passed through the CNAME.
+- **DKIM covers `List-Unsubscribe` and `List-Unsubscribe-Post`** (both signatures' `h=`), so
+  one-click unsubscribe (§4(l)) qualifies at Gmail.
+- **Tenants are available in `ca-central-1`** (D12 settled). The account quota is 10,000 tenants, and
+  the same for identities and configuration sets. **One identity can belong to two tenants**, so two
+  tenants per project (one per stream) work.
+- **SES enforces tenant membership.** A send naming a tenant is refused (`AccessDeniedException`) if
+  the From identity or the configuration set isn't associated with that tenant.
+- **`X-SES-TENANT` in a raw message takes effect when the API call names no tenant; the API's
+  `TenantName` wins when both are present.** So jkbase strips `X-SES-*` (P0-MAIL-2) and always sets
+  `TenantName`. A missing `TenantName` would let a tenant pick another tenant by header.
+- **SES rewrites the From header to `FromEmailAddress` on raw sends when that's given.** No spoofing
+  results from it, but it means SES isn't a check on the header From. jkbase validates the header From
+  itself (P0-MAIL-2) and never passes a `FromEmailAddress` that differs from it.
+- **Suppression:** a configuration set accepts `SuppressedReasons=[]`, which turns off account-level
+  suppression for it. SES also keeps a **per-tenant suppression list** (`put-tenant-suppression-attributes`,
+  scope `TENANT`).
+- **Reputation:** each tenant gets the AWS-managed `standard` reputation policy by default (others:
+  `none`, `strict`). `set_paused` maps to `update-reputation-entity-customer-managed-status`.
+  Auto-pause itself wasn't triggered (it needs real complaint volume).
+- **Events** carry the tenant as the `ses:tenant` tag, beside `ses:configuration-set`.
+- **Key sizes:** creating an identity accepted RSA 1024, 2048, 3072 and 4096 keys. AWS documents only
+  1024 and 2048 for signing, so jkbase uses 2048.
+- **Receiving** exists in `ca-central-1` (the spike used it to capture messages). jkbase's own MX
+  stays the inbound path (§4(b)).
+- **Separate zone candidate:** Joe's `jkhost.app` zone is on the same Cloudflare account. It could host
+  the mail records instead of `m.jkbase.app`, so the DNS token never touches `jkbase.app` (§4(c)).
+
+## 2. Scope
+
+### 2.1 Step zero: close the existing SMTP egress hole (independent of everything else)
+
+`tools/setup-bridge.sh:74-75` ACCEPTs **all** forwarded traffic from `jkbr0` to the uplink, and the
+only FORWARD drops are link-local (`:66-67`) and IPv6. So **any tenant VM can open TCP/25 to any MX
+on the internet today** and send mail from the prod IP. That is a working spam path now, before any
+mail feature exists, and it is the exact reason Heroku, Fly, Vercel and most clouds block port 25.
+
+**Shipped 2026-12-14 (PR #150, live on prod):** `setup-bridge.sh` REJECTs (TCP reset) `tcp/25`
+from `jkbr0` at the top of FORWARD (**P0-MAIL-1**), with a netns CI test
+(`tools/setup-bridge.test.sh`). Ports 465 and 587 stay open: those are authenticated submission to
+a provider the tenant has its own account with (their SES, Gmail, Postmark…), which is the tenant's
+reputation, not ours. Prod had no open :25 connections from tenants when it shipped.
+
+### 2.2 What is in scope, and in which phase
+
+- **Phase 1:** inbound to apps (§4(g)), outbound **transactional** and **marketing** mail (§4(l)).
+- **Phase 2:** **mailboxes** (IMAP/JMAP, submission for mail clients), §12. Outbound from mailboxes
+  goes through the same Phase 1 policy gate and backend.
+
+### 2.3 Non-goals
+
+- **Bulk mail, ever.** Defined here as mail to recipients who didn't ask the sender for it: bought,
+  rented, scraped, shared or "co-registered" lists, and cold outreach. Newsletters and marketing to
+  people who opted in to *that sender* are allowed (§4(l)); bulk is not, and the ToS says so.
+- **Content spam filtering of inbound mail to apps.** Phase 1 gives the tenant authentication
+  results and enforces DMARC `p=reject`. No DNSBL (D14). Content scoring later uses open-source
+  filtering: rspamd (which includes a Bayesian classifier) or, for mailboxes, Stalwart's built-in
+  filter, which also learns per mailbox (§12).
+- **PHI.** No BAA will be signed. The ToS says mail through jkbase must not carry protected health
+  information (D15).
+- **Direct-to-MX delivery from the host.** Later backend (§10).
+- **Public SMTP submission (:587 on the internet).** v1 submission is the HTTPS API from anywhere,
+  plus SMTP on the host gateway for apps inside jkbase. Public 587 is a credential-stuffing target,
+  so it waits until there's demand.
+
+## 3. Topology & process model
+
+```
+                      internet
+          ┌──────────────┼───────────────────────────────┐
+          │ :25 (MX)     │ :443 mail.{domain}             │ SES events (SNS → HTTPS)
+          ▼              ▼                                ▼
+   systemd jkbase-smtp.socket      jkbase-proxy (reserved label `mail`)
+          │ fd hand-off                   │ loopback
+          ▼                               ▼
+   ┌──────────────────── jkbase-mail (sandboxed host process) ───────────────────┐
+   │ SMTP-in state machine │ HTTP send API │ VM submission :587 │ SES event intake │
+   │            policy client ──── local socket ──── jkbase-server (policy,      │
+   │                                                 keys, quotas, metering)     │
+   │ spool: inbound queue / outbound queue (fsync'd before any 250 / 202)        │
+   │ DeliveryBackend: Ses │ (DirectMx later) │ Capture (tests)                    │
+   │ inbound dispatcher → signed POST → jkbase-proxy → wake → tenant app          │
+   └──────────────────────────────────────────────────────────────────────────────┘
+   tenant VM ──172.16.0.1:587 (source-IP identity, ebtables source guard)──┘
+```
+
+**(D4) A separate process, not in `jkbase-server`.** SMTP is untrusted protocol input from the whole
+internet. It runs in its own process with seccomp, Landlock, no access to tenant disks or the
+control-plane database, and a narrow local-socket protocol to `jkbase-server`. That protocol covers
+looking up a recipient domain, identifying a gateway source IP, checking send policy, fetching DKIM
+keys (only for host-side signing backends), metering and reporting events. This
+is the model the TURN design uses for `jkbase-turn`. A crash or exploit in the SMTP parser then has
+no tenant data within reach. Cost: one more supervised unit and an internal protocol. The object
+store, by contrast, runs in-process, but it only takes SigV4-authenticated HTTP through the proxy.
+
+Who owns what:
+
+| `jkbase-server` (trusted control) | `jkbase-mail` (untrusted-input edge) |
+|---|---|
+| mail domain records, DKIM keys, mail keys (`jkmk_`) | SMTP-in, HTTP send API, VM submission |
+| policy: approvals, caps, suppression, reputation, pause | spool and retries |
+| metering and quota | backend calls (SES) |
+| the Cloudflare reconciler for `m.jkbase.app` (§4(c)) | inbound dispatch to tenant apps |
+
+## 4. Design detail
+
+### 4(a) Listeners
+
+| Listener | Where | Notes |
+|---|---|---|
+| `:25` SMTP (MX) | public, all host IPv4s | a `jkbase-mail-smtp.socket` unit owned by **`jkbase-mail.service`**, not by jkbase-server (`take_listener` at `socket_activation.rs:194` lives in jkbase-server; jkbase-mail gets its own copy of the fd-adoption code). Upgrades of jkbase-mail then keep the listening socket. STARTTLS with the ACME cert for `mx.{domain}`. |
+| `mail.{domain}:443` | through `jkbase-proxy` | new reserved label `mail` in `RESERVED_LABELS` (`jkbase-control/src/store/domains.rs:8`), and a routing branch beside `storage`/`auth` (`jkbase-proxy/src/lib.rs:629-659`). The proxy terminates TLS and forwards to loopback, as for the object store. |
+| `172.16.0.1:587` SMTP submission | host gateway, guests only | a new line in the `JKRUNFW` INPUT allow-list (`tools/setup-bridge.sh:108-153`), **plus** the same `! -i jkbr0 … DROP` weak-host guard that 4230/4231 and :53 have, so the port isn't reachable from the uplink. The project is identified by source IP with the db-gateway lookup (`db_gateway.rs:323`), which the per-TAP ebtables source guard makes unforgeable. jkbase-mail has no store access, so the lookup goes over the local socket, and a **dedicated DB VM's address (`<p>.db`) is refused**: only app VMs submit mail. |
+
+Reserved labels: add `mail`, `mx` and `m` to `RESERVED_LABELS`, so no project can take a name the
+mail service uses.
+
+Zero-bounce: the drain needs designing for jkbase-mail as its own unit (it isn't the proxy's drain).
+An SMTP session in DATA when drain starts gets a grace period to finish. After that, a `421`
+(temporary failure) is correct, and the sender retries. Spooled messages survive the restart by
+construction (P0-MAIL-5).
+
+### 4(b) The SMTP-in state machine (P0-MAIL-4)
+
+Built on `smtp-proto` (Stalwart's protocol crate; check its licence, believed Apache-2.0/MIT) with
+the policy around it written here:
+
+- **Strict CRLF.** Reject bare LF and bare CR anywhere in commands and DATA. End of data is only
+  `<CRLF>.<CRLF>`. This closes **SMTP smuggling** (the 2023 Postfix, Exim and Sendmail class, where
+  an `<LF>.<LF>` that one hop treats as end-of-data hides a second message). It's the most important
+  parser rule here.
+- **Limits:** line ≤ 1000 octets (RFC 5321), message ≤ the per-domain cap (default 25 MiB, D9),
+  advertised with `SIZE` and **enforced while DATA streams** (abort with `552` at the cap, not after
+  reading it all), ≤ 100 RCPT, header count and size limits, command and idle timeouts (slow-loris),
+  connections per source IP, and a global concurrency cap.
+- **Global spool cap.** The spool shares a disk with VM data, so beside the per-project quota there
+  is a host-wide ceiling on spooled bytes (inbound and outbound together). At the ceiling, new
+  inbound gets `452` and new outbound gets `503`/`452`, never a disk-full host.
+- **Strip forged results.** Any incoming `Authentication-Results` header carrying our authserv-id
+  (`mx.{domain}`) is removed before we add ours (RFC 8601 §5), so a sender can't forge `dkim=pass`
+  for a tenant that reads the message rather than our header.
+- **RCPT-time decisions (P0-MAIL-3).** Unknown domain → `550` (we are not an open relay). Domain
+  known but the local part not accepted by the project's recipient rule → `550` there and then.
+  **Never accept and bounce later**, which would make jkbase a backscatter source. A project whose
+  inbound quota or queue is full → `452`, so the sender queues on their side.
+- **Pipelining** allowed (RFC 2920) but with bounded buffering. `CHUNKING`/`BDAT` off in v1. `SMTPUTF8`
+  on (international addresses are real), `8BITMIME` on. No `VRFY`/`EXPN`.
+- **250 only after fsync (P0-MAIL-5).** The message and its envelope are on disk, fsync'd, before
+  the reply. Once we answer `250`, losing the message is the one unacceptable failure.
+
+### 4(c) Domains, DNS and DKIM
+
+A mail domain is a custom domain the project has already verified (`_jkbase-challenge` TXT,
+`jkbase-control/src/api/dns.rs:5-8`), plus a mail enablement. `jkbase mail domain add acme.example`
+prints the records to publish (`dom-xyz` is a per-mail-domain id, not per project):
+
+```
+acme.example.                MX     10 mx.jkbase.app.                  (inbound only)
+jk1._domainkey.acme.example. CNAME  jk1.dom-xyz.dkim.m.jkbase.app.      (outbound)
+jk2._domainkey.acme.example. CNAME  jk2.dom-xyz.dkim.m.jkbase.app.      (outbound, for rotation)
+bounce.acme.example.         CNAME  dom-xyz.bounce.m.jkbase.app.        (outbound)
+_dmarc.acme.example.         TXT    "v=DMARC1; p=none; rua=mailto:…"    (recommended)
+```
+
+**No apex SPF record.** SPF is evaluated on the envelope MAIL FROM domain, which is always
+`bounce.acme.example`, and that gets its SPF through the CNAME. Asking for an apex `v=spf1` record
+would give a tenant who already has one (Google Workspace, say) two SPF records, which is a permerror
+that breaks their existing mail. If a tenant also sends as `acme.example` from elsewhere, their own
+apex record is unaffected.
+
+**(D6) Every outbound record is a CNAME into a zone jkbase controls.** The tenant publishes them
+once. Afterwards jkbase can rotate DKIM keys, change the custom MAIL FROM's MX, or move to another
+delivery backend by changing **its own** records, never by asking every tenant to edit their DNS.
+That's the one decision here that would be prohibitively expensive to change later. (Without it,
+tenants publish SES-specific `*.dkim.amazonses.com` CNAMEs, and switching providers means touching
+every tenant's zone.)
+
+- `dom-xyz.bounce.m.jkbase.app` has `MX 10 feedback-smtp.<region>.amazonses.com` and the TXT
+  `v=spf1 include:amazonses.com -all` (plus our own IPs if `DirectMx` arrives), so SES's custom MAIL
+  FROM works, and the Return-Path domain aligns (relaxed) with `acme.example` for DMARC. A CNAME at a
+  non-apex name redirects every record type, so `bounce.acme.example` gets both.
+- `jk1.dom-xyz.dkim.m.jkbase.app` holds the TXT `v=DKIM1; k=rsa; p=…` for the active key. `jk2`
+  holds the next key, or nothing.
+- **Bounce domain per mail domain, not per project.** A project with two mail domains has two bounce
+  domains, and each From domain sends with its own, or SPF alignment fails for the second.
+
+**Rotation uses the two pre-published selectors.** Receivers look up the selector named in the
+signature, so a key can only move to a selector the tenant already has a CNAME for. To rotate from
+`jk1` to `jk2`: publish the new key at `jk2` in our zone; once it resolves, switch the SES identity's
+BYODKIM signing attributes to selector `jk2` (`PutEmailIdentityDkimSigningAttributes`); keep `jk1`
+answering for a week so in-flight signatures still verify; then clear it. The next rotation goes back
+to `jk1`. No tenant DNS change, ever.
+
+**Who answers for `m.jkbase.app`? (D7, decided: Cloudflare.)** jkbase doesn't serve public DNS
+until it runs on more than one physical box, since a single-host DNS server is redundant on paper
+only. The records under `m.jkbase.app` are written to the existing `jkbase.app` zone on Cloudflare
+through its API:
+
+- **The control store stays the source of truth.** A `DnsProvider` trait (`ensure_records` /
+  `delete_records` for a set of names) with a `CloudflareDns` implementation, driven by a
+  **reconciler**: on every mint, rotation or removal, and on a periodic sweep, it makes Cloudflare
+  match the control store (create, update, delete; idempotent). A record deleted by hand at
+  Cloudflare comes back; a record for a removed domain goes away. The desired set includes a
+  retiring selector's record until its grace week ends, so the sweep never deletes `jk1` while
+  in-flight signatures still need it.
+- **Blast radius.** Cloudflare can't scope a token below a zone, and a `jkbase.app` DNS-edit token
+  could repoint `api.`, the apex or ACME records for the whole platform. So: only `jkbase-server`
+  holds it, never the sandboxed `jkbase-mail`; and the reconciler refuses, in code, any create,
+  update or delete whose name isn't under `m.jkbase.app`, and lists only records under it. "Under"
+  is a DNS label-boundary match after normalising (lowercase, trailing dot stripped): the name is
+  `m.jkbase.app` or ends in `.m.jkbase.app`, so `evilm.jkbase.app` fails. An update checks the
+  existing record's name as well as the new one, so it can't move a record in or out. Moving
+  `m.` to a zone of its own (a separate domain, or a Cloudflare subdomain zone if the plan allows)
+  removes the risk; S1 checks the cost.
+- **Explicit records beat the `*.jkbase.app` wildcard**, so names under `m.` resolve to what we wrote,
+  not to the proxy.
+- **Credential:** a Cloudflare API token scoped to *DNS edit on the `jkbase.app` zone only*, in a
+  host drop-in like the admin token. Never another zone, never account-level.
+- **Rate limits** (about 1,200 requests per 5 minutes) are far above the record churn here: a few
+  records per domain at add, two per rotation.
+- **Ordering:** a key rotation switches the SES signing selector only once the new record is visible
+  at Cloudflare's public resolvers, not just accepted by the API, and once the zone's negative-cache
+  TTL has passed since the record was created (a resolver that looked it up early may cache the
+  NXDOMAIN).
+- The trait keeps a delegated authoritative server possible once there's more than one box.
+
+**DKIM keys.** One RSA-2048 key per mail domain per selector (Ed25519 DKIM, RFC 8463, isn't verified
+widely enough yet to sign with alone). Stored like the jkbase-Auth signing keys: a new
+`MAIL_DKIM_KEYS` redb table keyed by mail domain, minted under the write lock, rotated between `jk1`
+and `jk2` as above (the `AUTH_SIGNING_KEYS` pattern: `store/tables.rs:117`,
+`store/auth_keys.rs:139` mint, `:201` rotate). **Who signs:** with the SES backend, SES signs (BYODKIM)
+and jkbase does not, so messages carry one signature for the tenant's domain plus SES's own
+`amazonses.com` one. `DirectMx` and `CaptureBackend` sign on the host with the same key, so the e2e
+test checks a real signature. Unlike the jkbase-Auth key, **the
+DKIM private key has to be given to the sending backend**: SES BYODKIM uploads it, so SES signs as
+the tenant's domain. That's a stated deviation from "the private key never leaves the host". It goes
+only to the delivery backend, over its API, and the same key works with `DirectMx` later. The
+alternative, SES Easy DKIM (SES-generated keys), keeps the key at AWS only, but ties signing to SES.
+With the CNAME indirection, either works. BYODKIM keeps jkbase as the owner of the key (D8).
+
+SES domain identity: registering `acme.example` with BYODKIM is also what verifies the identity at
+SES. Spike S1 must confirm SES follows the tenant's CNAME to our record under `m.jkbase.app` when it
+checks the selector.
+
+### 4(d) Outbound: submission, policy, queue
+
+**Submission paths.**
+- `POST https://mail.{domain}/v1/send`, `Authorization: Bearer jkmk_…`. A project mail key, minted
+  and revoked with the CLI and stored like object-store access keys (`ACCESS_KEYS` pattern,
+  `store/tables.rs:56`), but hashed, since we never need to recompute a signature with it. JSON body,
+  or `{"raw": "<base64 RFC 5322>", "to": [...]}` with the envelope recipients given explicitly.
+- SMTP on `172.16.0.1:587` from inside the project's VMs. Identity is the source IP. `AUTH PLAIN`
+  with the mail key is accepted and, if given, must match the source project. That way apps whose
+  libraries insist on auth still work, and a key from project A can't send as B even inside B's VM
+  (D5).
+
+**Message construction.** JSON sends are built with a proper builder (`mail-builder`), and header
+values containing CR or LF are rejected, which closes header injection. Raw sends (API `raw` or SMTP
+DATA) are parsed with **one strict header parser** and normalised before policy runs:
+
+- **Exactly one `From` header with exactly one mailbox**, and at most one `Sender` with one mailbox.
+  Duplicate headers, group syntax, several mailboxes, or an address that only resolves after
+  encoded-word or comment decoding are rejected. The From that policy checks must be the only From
+  the provider or a mail client can see.
+- **Every `X-SES-*` header is stripped** (`X-SES-TENANT`, `X-SES-CONFIGURATION-SET`,
+  `X-SES-MESSAGE-TAGS`, the `X-SES-*-ARN` family…). SES acts on these, so a tenant could otherwise
+  choose another project's tenant or configuration set. jkbase sets tenant and configuration set only
+  through API parameters.
+- **`Bcc` is stripped**, and the envelope recipients are passed explicitly as SES's `Destination`,
+  so SES never falls back to reading recipients out of the headers.
+- **Auto-replies:** jkbase can't know, for an arbitrary outbound send, who the "original sender" was,
+  so this is guidance, not enforcement: the docs tell tenants to honour RFC 3834 (never auto-reply to
+  mail that is itself `Auto-Submitted`, a bounce, or a list message, and reply only to the envelope
+  sender jkbase passed in `Jkbase-Mail-From`). Auto-responder loops are still bounded by the send
+  caps and the reputation gate.
+
+**Policy, in order** (in `jkbase-server`, called over the local socket; any failure → 4xx/5xx to the
+submitter, nothing queued):
+1. The project has **outbound approved** (§4(f)) and is not paused.
+2. The header `From` domain (and `Sender`, if present) is one of the project's verified, enabled
+   mail domains, or a subdomain of one, and never a name under `m.{domain}` (jkbase's own
+   `unsub.m.{domain}` identity is associated with every marketing tenant, so here SES is no second
+   barrier for it). The envelope MAIL FROM is **forced** to that domain's bounce
+   domain. A project can never send as a domain it hasn't proven (**P0-MAIL-2**). This check is the
+   only barrier: every project's domains are verified identities in the same SES account, so SES alone
+   would let project A send as B (unless S1 shows Tenants refuse identities not associated with the
+   sending tenant, which would be a second barrier, not a replacement).
+3. Recipients ≤ 50 per message, and none on the project's suppression list.
+4. Message size ≤ 10 MiB (D9).
+5. Rate and volume caps (§4(f)) have room. Then reserve.
+
+**Queue.** fsync'd spool, then `202` with the message id (P0-MAIL-5 applies to `202` exactly as to
+`250`). Delivery workers call the backend with bounded concurrency. Backend temporary failure
+(throttle, 5xx) → exponential backoff, up to 24 h, then fail with a `failed` event. The spool's
+storage is (D10).
+
+### 4(e) The delivery backend
+
+```rust
+#[async_trait]
+pub trait DeliveryBackend: Send + Sync {
+    /// Ensure the provider knows this project's stream (SES: CreateTenant + config set + identity
+    /// association). One provider tenant per (project, stream), so the streams pause apart.
+    async fn ensure_tenant(&self, project: &ProjectId, stream: Stream, domains: &[MailDomain]) -> Result<()>;
+    /// Ensure the domain identity exists with our DKIM key and custom MAIL FROM.
+    async fn ensure_identity(&self, project: &ProjectId, domain: &MailDomain, dkim: &DkimKey) -> Result<()>;
+    /// Hand off one message. Ok = accepted by the provider (not delivered).
+    async fn submit(&self, msg: &OutboundMessage) -> Result<ProviderMessageId, SubmitError>;
+    /// Pause/resume one stream of a project at the provider (belt-and-braces with our own gate).
+    async fn set_paused(&self, project: &ProjectId, stream: Stream, paused: bool) -> Result<()>;
+}
+```
+
+`SesBackend` uses `aws-sdk-sesv2`: `SendEmail` with `Content::Raw` and `TenantName = prj-…-tx` or `prj-…-mk` (one SES tenant
+per project per stream, §4(l)), each with its own configuration set whose event destination is the
+SNS topic. Both tenants are associated with the project's identities, and the marketing tenant
+also with jkbase's `unsub.m.{domain}` identity, for re-subscribe confirmations (§4(l)). S1 confirms one identity can
+belong to two tenants, and the tenant count stays well inside the per-account limit at two per project. `CaptureBackend` stores
+messages for tests and the on-box e2e. AWS credentials are an IAM user scoped to `ses:*` on the one
+account and region, in a drop-in like the admin token. Region (D12).
+
+**Events back (P0-MAIL-9).** SNS posts to `https://mail.{domain}/_provider/ses`. A valid SNS
+signature only proves that *some* AWS topic sent the message: anyone can create a topic in their own
+account and have AWS sign forged complaint events naming another project's messages, pushing that
+project over the reputation gate. So jkbase-mail accepts an event only if **all** of these hold:
+
+- `TopicArn` equals the one configured topic (our account id, our region, our topic name);
+- `SignatureVersion` is `2` (SHA-256), and the signature verifies;
+- `SigningCertURL` matches `^https://sns\.<region>\.amazonaws\.com/[^/?#]+\.pem$` exactly (anchored,
+  not a substring), and the fetched cert is cached by URL;
+- the `Timestamp` is within an hour, and the `MessageId` hasn't been processed (replay cache; an
+  id is recorded only after its event is durably applied, so an SNS retry after a crash still lands);
+- for `SubscriptionConfirmation`, the topic matches and `SubscribeURL` is `https` with host exactly
+  `sns.<region>.amazonaws.com` (host check only; the path is SNS's) before we fetch it (otherwise
+  it's an SSRF).
+
+Header names are matched case-insensitively everywhere in this doc, and a header name with
+whitespace before the colon is rejected, not normalised.
+
+The project an event belongs to is found from the **stored provider message id** recorded at
+submit, never from tags or headers in the event. Then: hard bounce → the project's suppression list.
+Complaint → suppress, and count toward reputation. Delivery → metering and events. Every event is
+also queued for the project's `[mail.events]` webhook (§4(g)). **Except jkbase's own re-subscribe
+confirmations (§4(l)), which are jkbase's mail, not the project's, and invisible to the tenant on
+every surface:** no `[mail.events]`, no delivery-log line (`jkbase mail log`, the console's recent
+log), no metering or quota counter (`mail_sent`, `mail_bytes`, rate caps), no suppression-list entry.
+They are logged and metered to jkbase alone. They count only toward the project's marketing
+reputation gate and the confirmation cap; the one thing the tenant can see is the gate's outcome:
+paused or not. The rates and totals shown to the tenant (`jkbase mail outbound status`, console)
+are computed over its own sends only, so confirmations appear in no number it can poll; a pause
+that confirmations caused says only that it "includes complaints on re-subscribe confirmations". A complaint or hard bounce on one only stops
+further confirmations to that address. Otherwise the tenant would learn who asked to re-subscribe,
+and a recipient who reported a confirmation would lose the project's password resets.
+
+**SES account-level suppression is turned off** on every configuration set (`SuppressionOptions`).
+Otherwise one project's complaint puts the address on the account-wide list, and every other project
+silently can't reach it. jkbase's per-project list replaces it (or SES's per-tenant list, if S1
+confirms it).
+
+### 4(f) Abuse controls (the outbound risk)
+
+Outbound is **off by default**, and the gates are absolute caps, per `smarter-l4-limiting-design.md`:
+
+- **Approval (D11, decided).** Outbound is off for every project, and every free account. Only an
+  admin turns it on (`jkbase mail outbound approve <project>`, admin token). `jkbase mail outbound
+  request` lets a tenant record what they'd use it for. At launch the only approved projects are
+  Joe's and lost-conn's. This is also the gate the SES production-access review will ask about. Any
+  loosening (paid plans, say) is a later product decision, not a default.
+- **Caps (decided).** Per project: 200 messages per day after approval (raised by admin, like build
+  minutes), messages per minute (burst 20), recipients per message (50). Transactional and marketing
+  share the daily cap. A warm-up schedule doubles the daily cap weekly up to the admin-set ceiling,
+  while bounce and complaint rates stay clean.
+- **Reputation gate.** Rolling 7-day rates per project **per stream**, counted only once that stream
+  has sent ≥ 100 messages: hard bounce > 3% **or** complaint > 0.08% → automatic **pause of that stream**, event to the owner,
+  admin to unpause. That's deliberately inside SES's account-review thresholds (~5% / ~0.1%). SES
+  Tenants' own auto-pause is the second line.
+- **Kill switch.** `jkbase mail outbound pause <project> [--stream …]` (both streams by default), and
+  a global pause for all outbound. An admin pauses the whole project for abuse; the automatic gate
+  pauses only the stream whose rates crossed.
+- **No content scanning in v1.** Senders are hand-approved and capped, so outbound content scanning
+  isn't worth its false positives yet. Revisit if abuse gets past the approval step.
+
+### 4(g) Inbound dispatch to the app
+
+```toml
+[mail.inbound]
+route = "/_jkbase/mail"          # path on this project's app the host POSTs to
+recipients = ["support", "hello", "reply+*"]   # local parts accepted; "*" = catch-all
+
+[mail.events]
+route = "/_jkbase/mail-events"   # delivered / bounced / complained / failed for outbound
+```
+
+`[mail]` is a new optional section on `ProjectConfig` (`crates/jkbase-common/src/config/mod.rs`).
+Domains aren't in the toml: they're managed by the CLI and console like custom domains, because
+they need DNS verification.
+
+The dispatcher sends `POST <route>` to the project through `jkbase-proxy` like any request, so a
+hibernated app wakes. The request has:
+
+- `Content-Type: message/rfc822`, with the **raw message, unparsed**, as the body.
+- Headers: `Jkbase-Mail-From` (envelope), `Jkbase-Mail-To` (the one recipient; one POST per
+  accepted recipient), `Jkbase-Mail-Id`, `Jkbase-Mail-Auth` (the `Authentication-Results` value),
+  `Jkbase-Mail-Remote-Ip`, `Jkbase-Mail-Timestamp`, and **`Jkbase-Signature`**: HMAC-SHA256 over a
+  canonical string of id, timestamp, envelope from, recipient, auth results, remote IP and the body's
+  SHA-256, with a per-project secret injected as `JKBASE_MAIL_SIGNING_SECRET`. Every header the app
+  might act on is covered. The app checks it (and rejects timestamps older than 5 minutes), so a
+  forged POST from the internet to the same path is rejected. SDK helpers verify it.
+- `route` must be a plain absolute path (no scheme, host, query, `..` or encoded separators). It is
+  always dispatched to the project's own app, never to a URL.
+- 2xx → delivered and the spool copy deleted. 4xx (except 408/429) → permanent failure, logged, no
+  bounce to the sender (we already accepted it; backscatter rule). 5xx, 408, 429 or a timeout → retry
+  with backoff for up to 3 days (D13), counted against the project's queued-bytes quota.
+
+**The host does not parse MIME bodies (P0-MAIL-4).** DKIM and ARC verification need the headers and a
+canonicalised body hash, which `mail-auth` (Stalwart's crate; check its licence) computes without
+MIME parsing. Everything else (parts, attachments, charsets) is the tenant's code, in the tenant's
+VM.
+
+### 4(h) Inbound authentication and spam signals
+
+- **SPF, DKIM, DMARC, ARC** verified with `mail-auth`. The result goes into `Authentication-Results`
+  (RFC 8601), prepended to the message and copied to `Jkbase-Mail-Auth`.
+- **DMARC `p=reject` failure → `550` at end of DATA** (unless a trusted ARC chain says otherwise).
+  `p=quarantine` → accept, marked in the results.
+- **No DNSBL (D14, decided).** Spamhaus's free terms exclude commercial use, and a paid feed isn't
+  wanted now.
+- Content scoring: later, open source (rspamd with its Bayesian classifier, sandboxed), §10. For
+  mailboxes, Stalwart's own filter runs per project (§12).
+
+### 4(i) Metering & quota
+
+New hourly-bucket usage fields with `QuotaLimits` entries (`jkbase-control/src/store/quota.rs:47`)
+and admin `jkbase quota --set-…` flags (`jkbase-cli/src/commands/quota.rs`):
+
+| Resource | Default | Notes |
+|---|---|---|
+| `mail_sent` (messages) | 0 until approved, then 200/day → warm-up | the outbound cap |
+| `mail_received` (messages) | 2,000/day | |
+| `mail_queued_bytes` (inbound + outbound spool) | 256 MiB per project, plus the host-wide ceiling (§4(b)) | full → `452` |
+| `mail_bytes` (in + out) | counted into the existing bandwidth quota | no new billing line |
+
+Re-subscribe confirmations (§4(l)) are counted in none of these; they are metered to jkbase (§4(e)).
+
+### 4(j) Logging & retention
+
+Delivery logs hold **envelope metadata only**: ids, envelope from and to, size, status, provider id,
+timestamps. No subjects and no bodies. Kept 30 days. Re-subscribe confirmations go to a
+jkbase-only log, never the project's (§4(e)). Message bodies are deleted from the spool
+after delivery (inbound) or after the provider accepts them (outbound). No BAA is planned, so the
+ToS excludes PHI (D15); this retention rule is about minimising what jkbase holds, not compliance.
+
+### 4(k) Tenant surface
+
+- CLI: `jkbase mail domain add|list|verify|remove`, `jkbase mail key create|list|revoke`,
+  `jkbase mail outbound request|status`, `jkbase mail log [--failed]`, `jkbase mail suppression
+  list|remove`. Admin: `jkbase mail outbound approve|pause|unpause`, quota flags.
+- Console: a Mail tab (domains with DNS-record status, keys, recent log, suppression list).
+- SDK: `sdk/js` grows `sendMail()` and `verifyInboundSignature()`, zero dependencies like the rest.
+- Docs page with the DNS records and a full worked example.
+
+### 4(l) Marketing mail: newsletters to opted-in lists
+
+Allowed in Phase 1 alongside transactional; **bulk mail (recipients who never opted in to this
+sender) never is** (§2.3). Gmail and Yahoo's 2024 sender rules make the marketing requirements
+concrete, and they are enforced at the gate, not left to the tenant:
+
+- **Two streams per project.** Every message is `transactional` (default) or `marketing`, set by the
+  API's `stream` field or the `Jkbase-Mail-Stream` header on SMTP submission (stripped before
+  delivery). Each stream is **its own SES tenant** with its own configuration set (§4(e)), and
+  jkbase's reputation gate is per stream (§4(f)), so a newsletter's complaints pause marketing
+  without stopping password resets, at jkbase and at SES. Both streams share the project's daily cap.
+  Sending a newsletter as `transactional` to dodge the unsubscribe is a ToS breach. The gate flags
+  it: the same body hash to more than 50 recipients in a day on the transactional stream raises an
+  admin event.
+- **One-click unsubscribe (RFC 8058), injected by jkbase.** On every `marketing` message jkbase adds
+  `List-Unsubscribe: <https://mail.{domain}/u/{token}>, <mailto:u-{token}@unsub.m.{domain}>` and
+  `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, replacing any the tenant set.
+  - **Token:** a random 128-bit id for a stored row (project, list, recipient), plus a 64-bit MAC over
+    the id under a per-project key, encoded lowercase base32 (192 bits, 39 characters unpadded, so it fits a mailto
+    local part). It reveals nothing and can't be forged or enumerated. The row is created at send.
+  - **HTTPS:** a POST records the unsubscribe within the request. A GET only shows a page with two
+    buttons, "unsubscribe from *list*" and "unsubscribe from all of *sender*'s marketing". Link
+    scanners prefetch GETs, so a GET never changes anything.
+  - **mailto:** `unsub.m.{domain}` has an MX pointing at jkbase's own MX (`mx.{domain}`), a static
+    record the reconciler owns. jkbase-mail accepts mail there only for well-formed tokens that
+    verify, and only to record the unsubscribe; it never replies or bounces (P0-MAIL-3). `unsub` sits
+    under the reserved `m` label, so no tenant can claim it.
+  - Either path sends an `unsubscribed` event to the project's `[mail.events]` route.
+  - **DKIM coverage:** Gmail honours one-click only if the DKIM signature covers both headers. S1
+    checks that SES's BYODKIM signature includes `List-Unsubscribe` and `List-Unsubscribe-Post`.
+- **Per-project unsubscribe list, enforced.** A `marketing` send to an address that unsubscribed from
+  that list, or from all of the project's marketing, is dropped at the gate with an event, as a
+  suppression is. Addresses match case-folded. **The tenant can't undo it, start a re-subscribe, or
+  see anything that completes one.** There is no tenant `resubscribe` call. Assume every
+  unsubscribe token can leak to the tenant (ARF complaints and some auto-replies carry full
+  headers), so a token can unsubscribe but never re-subscribe. Two ways back, both run by jkbase:
+  - **Undo, for a misclick.** A POST that newly unsubscribes returns a page with an Undo button
+    whose nonce exists only in that HTTP response: single use, 10 minutes, and it reverts only the
+    record that POST created. A POST on an already-unsubscribed scope creates nothing and offers no
+    Undo, but any later unsubscribe request (POST or mailto) of that (project, address), including
+    one that changes nothing, voids every outstanding nonce. So a tenant replaying a leaked token can at most undo its own unsubscribe,
+    and can't beat the recipient's click and then revert it. No mail is involved.
+  - **Re-subscribe, started by the recipient on jkbase.** `https://mail.{domain}/r/{project-id}` is
+    a jkbase page the tenant may link to (from its signup form, say). The recipient enters the
+    address (POST; never in a URL) and solves the form's challenge (below). jkbase answers the same
+    page in the same time either way: the request is only queued, and a worker decides later. It
+    sends a confirmation only if that address has an unsubscribe in that project, isn't suppressed,
+    and has had none from this project in the last 30 days; an eligible request then waits its turn
+    in the project's queue (below), and a request inside the address's 30-day window waits until the
+    window ends rather than being dropped. Only a confirmation actually sent uses up the address's 30-day
+    allowance. The limit is keyed on (project, case-folded address),
+    not on list, so list names don't widen it, and a new project has no unsubscribes to mail
+    about. The confirmation goes from jkbase's own address (`confirm@unsub.m.{domain}`, jkbase's
+    envelope sender, no Reply-To; sent on the project's own marketing SES tenant, below), so auto-replies, out-of-office
+    quotes and bounces come back to jkbase, which discards them. Its text is fixed by jkbase and
+    names only the verified From domain, so it can't carry tenant content. Its link holds a fresh
+    128-bit token (stored hashed, single use, 7 days). Opening it shows the address's unsubscribed
+    scopes in that project (each list, and "all"; under "all", also each list the project has sent
+    on in the last 90 days, so the recipient can pick exceptions); only a POST of the boxes the
+    recipient ticks lifts them, and the tenant gets a `resubscribed` event naming the scopes. A
+    complaint about a confirmation stops confirmations to that address from every project for 180
+    days (below).
+  - **Caps on confirmations (D16).** The form can be scripted from both sides. A hostile tenant
+    knows every address that unsubscribed from it (its `unsubscribed` events) and can submit them
+    all. An outsider can subscribe mailboxes of their own (a catch-all domain gives unlimited
+    addresses) to any public newsletter, unsubscribe, ask for confirmations and report them. So each
+    confirmation's cost falls on the project it's for, and there is no shared switch to pull:
+    - **Sent on the project's own reputation.** A confirmation goes out through the project's
+      marketing SES tenant and configuration set (`prj-…-mk`; jkbase's `unsub.m.{domain}` identity is
+      associated with every marketing tenant, §4(e)), and its bounces and complaints count in that
+      project's marketing gate (§4(f)) like a newsletter's. There is no shared confirmation tenant,
+      no global breaker and no global bucket. Its SES events are attributed by stored message id as
+      usual but never forwarded to the tenant's `[mail.events]` route, so the tenant can't see who
+      asked. Confirmations are made by `jkbase-mail` itself, not submitted by the tenant, so the
+      policy above (§4(d)) doesn't apply to them, and they don't count toward the project's daily
+      send cap: otherwise outsiders' requests would eat the tenant's own quota. They count only
+      toward this subsection's cap and the marketing reputation gate.
+    - **Only addresses the project has mailed.** An unsubscribe exists only through a token from a
+      marketing message the project sent to that address. So every eligible address cost a real send
+      from that project, and gets at most one confirmation per 30 days.
+    - **Per-project cap, set only by the project's own sending:** at most max(20, 1% of the distinct
+      addresses its marketing stream reached in the last 30 days) confirmations in any 24 hours.
+      Complaints don't shrink it, and nothing an outsider sends to jkbase moves it. A new project
+      gets 20.
+    - **Queued, never silently dropped.** Eligible requests wait in a per-project FIFO, one entry per
+      address (a repeat keeps its place), served at the cap; eligibility is checked again when an
+      entry is served. The page never shows the queue: it always says the same fixed text (a
+      confirmation, if one is due, arrives within 7 days, or it may take longer). A live wait would
+      be an oracle: the tenant could submit a known unsubscriber and see whether the queue grew (so
+      whether that address had already asked), or watch it grow to time real requests. A queue more
+      than 7 days behind shows in the admin digest. While the project's marketing stream is paused,
+      its queue waits.
+    - **Challenge on the form:** a proof-of-work puzzle issued by jkbase (about a second of browser
+      work, bound to the request and single use; no third-party CAPTCHA). A source (IPv4 /32, IPv6
+      /64) that asks often gets a harder puzzle, not a refusal, so users sharing a CGNAT address pay
+      seconds, not a lockout. This raises the cost of scripting; the points above bound the harm.
+    - **Complaints and bounces.** A complaint about a confirmation stops confirmations to that
+      address from every project for 180 days (it only ever affects the address that complained,
+      and it expires, so a recipient annoyed by an outsider's requests isn't locked out for good); a
+      hard bounce stops confirmations to it. Neither reaches the project's suppression list or
+      events (§4(e)). One daily admin digest, not an event per
+      complaint, lists projects whose confirmations drew complaints or whose queue is over 7 days
+      behind, so an admin can look at the tenant behind either.
+    - **Why no one can stop re-subscribe for other projects.** No rate is computed over jkbase's
+      confirmations as a whole, so there's no small window or "distinct projects" count to tip. A
+      complaint or bounce lands only on its own project's gate and its own address.
+    - **Why an outsider can't deny it on a victim.** The only switch is the victim's own marketing
+      pause, which needs complaints over 0.08% of the victim's whole marketing volume. Each
+      confirmation goes to an address the victim already mailed, which could as well have reported
+      that newsletter, so confirmations at most double what any subscriber can already do, and the
+      pause stops the newsletter, not re-subscribe in particular. The cap can't be shrunk from
+      outside. Keeping it full needs at least 600 addresses, or 3/7 of the project's real audience
+      if more (each refills once per 30 days, and each grows the cap it fills), all mailed by the
+      project and all unsubscribed, which the tenant sees. Even then real requests keep their place
+      in the queue: delayed by about (fake addresses ÷ cap) days, never dropped. Likewise a tenant
+      that submits all its unsubscribers up front uses up their 30-day windows; a real request in
+      that window waits for it to end (at most 30 days), and every one of those unwanted
+      confirmations counts in the tenant's own gate.
+    - **Why a hostile tenant can't spend jkbase's reputation.** Its confirmations go out on its own
+      SES tenant and count in its own gate: if they draw complaints, the gate pauses its marketing
+      stream, confirmations included, with no admin step, and SES's own per-tenant policy can pause
+      only `prj-…-mk`. Each address gets at most one per 30 days and none after a complaint, and the
+      daily count is at most 1% of the audience the project already mails.
+    - **Residual.** Mailbox providers keep their own reputation for the From domain
+      `unsub.m.{domain}`, which every project's confirmations share; and a tenant with a large,
+      clean newsletter can spend some of its own margin under 0.08% on unwanted confirmations. Gmail
+      sends no per-message complaint reports to SES, so Gmail users' reports on confirmations never
+      reach any project's gate and fall only on `unsub.m.{domain}`'s reputation. The per-address
+      limit and the cap bound this, but a project with a large audience and a raised cap could still
+      spend it, so jkbase watches that domain in Gmail Postmaster Tools and the daily digest flags
+      projects with high confirmation volume. S1 proved one identity in two tenants; M2b confirms
+      jkbase's identity can join a realistic number of marketing tenants (thousands).
+    - **Accepted leak (Joe, 2026-12-14).** The marketing gate counts confirmations, and the tenant
+      sees whether the gate paused it. A tenant can steer its own bounce rate to sit exactly at the
+      gate's line (mail dead addresses on a domain it controls), then submit a known unsubscriber on
+      the form: if the gate trips, a confirmation went out, so that address had *not* asked in the
+      last 30 days; if not, it had. Each probe answers one yes/no about an address the tenant already
+      knows unsubscribed, and pauses the tenant's own marketing. Closing it would mean judging
+      confirmations by a separate pause, which an outsider with a few addresses could then hold
+      shut on any project, 7 days at a time; the denial is worse than this leak.
+  - **After "unsubscribe from all".** "All" also blocks lists that don't exist yet. Re-subscribing
+    to list `L` adds an exception to it, not a deletion: the gate drops a send to `L` unless the
+    newest record for `L` is a re-subscribe newer than the newest "all". A later "unsubscribe from
+    all" therefore overrides every earlier exception, and a later unsubscribe from `L` removes
+    `L`'s. Lifting "all" itself is a box of its own and leaves per-list unsubscribes in place.
+  - **Support.** No admin or support path lifts an unsubscribe directly, since that would just
+    move the tenant's request to us. Support can point a recipient at the page above; an erasure
+    request turns the stored address into a keyed hash, so the block survives it.
+  - **The bound.** The only mail a tenant can cause to an unsubscribed address is a jkbase-worded
+    confirmation, by submitting the form itself: at most one per (project, address) per 30 days and
+    none after the address complains about one, at most max(20, 1% of its 30-day marketing audience)
+    a day, sent on the project's own SES tenant and counted in its own gate.
+    Zero would need address proof without mail; mail *from* the address isn't proof, because a
+    tenant can aim the recipient's auto-responder at any jkbase address.
+- **`list` id required** on marketing sends (a short tenant-chosen name, such as `weekly`; it must
+  match `[a-z0-9-]{1,32}`, since jkbase shows it on its own pages), so
+  unsubscribes are per list, and the log can say which list a complaint came from.
+- **Complaint threshold stays 0.08%,** measured per stream (§4(f)). Gmail's line is 0.3%, and SES reviews
+  near 0.1%, so pausing at 0.08% keeps the shared account well clear.
+- **What jkbase doesn't do:** list storage, double opt-in flows, templates, scheduling, campaign
+  analytics. The tenant's app owns its subscribers; jkbase owns the compliance gate. A hosted list
+  manager could come later.
+- **ToS.** The tenant must have the recipient's opt-in to that sender, a physical address in the
+  footer (CAN-SPAM) is the tenant's responsibility, and purchased or scraped lists end the project's
+  outbound.
+
+## 5. Threat model — invariants
+
+- **P0-MAIL-1** No tenant VM can send SMTP to the internet on port 25. Outbound mail from jkbase IPs
+  or reputation goes only through `jkbase-mail`'s policy gate.
+- **P0-MAIL-2** A project can send only with a single header From in a domain it has verified and
+  enabled; the envelope sender is always that domain's bounce domain; tenant-supplied provider
+  control headers (`X-SES-*`) never reach the provider. Never an open relay.
+- **P0-MAIL-3** Inbound mail is accepted only for recipients a project's rules accept, decided at
+  RCPT time. jkbase never generates a bounce to an unauthenticated envelope sender (no backscatter).
+- **P0-MAIL-4** SMTP input is parsed with strict CRLF framing and hard limits, in a sandboxed process
+  with no tenant data within reach. The host never parses inbound MIME bodies.
+- **P0-MAIL-5** `250`/`202` is sent only after the message is fsync'd. Loss after acceptance is a
+  bug.
+- **P0-MAIL-6** One project's sending can't pause another's, and a project's marketing can't
+  automatically pause its transactional mail: jkbase's gate fires first, SES Tenants second, both
+  scoped to the (project, stream).
+- **P0-MAIL-7** Inbound POSTs are signed per project. A project's mail reaches only that project's
+  app.
+- **P0-MAIL-8** DKIM private keys leave the host only to the configured delivery backend, over its
+  API.
+- **P0-MAIL-9** Provider events are accepted only from jkbase's own configured topic, with a valid
+  signature, fresh and not replayed, and are attributed to a project only by the stored provider
+  message id.
+- **P0-MAIL-10** Logs carry no message content.
+- **P0-MAIL-11** Every `marketing` message carries a jkbase-injected one-click unsubscribe, and a
+  send to an address unsubscribed from that list is refused at the gate. Unsubscribe tokens are
+  unforgeable (random id + per-project MAC), a GET never unsubscribes, and an unsubscribe token
+  never re-subscribes. No tenant call starts or completes a re-subscribe, and no admin path lifts
+  one. A block lifts only by an Undo nonce returned to the unsubscribing request itself, or by a
+  POST behind a link that jkbase mailed from its own address to the recipient after the recipient
+  asked on jkbase's page; neither secret is ever sent to the tenant, and a confirmation appears on no tenant surface (§4(e)). A tenant can cause at most one
+  jkbase-worded confirmation per (project, address) per 30 days, within a daily cap set only by
+  the project's own sending. Confirmations go out on the requesting project's own marketing SES
+  tenant and count only in its gate, so no complaint or bounce can stop or slow confirmations for
+  another project, and an eligible request is queued, never silently dropped. An
+  "unsubscribe from all" blocks every list, including ones created later, until the recipient lifts
+  it or adds a per-list exception, and a newer "all" overrides every earlier exception.
+
+## 6. What it reuses
+
+- Socket activation and drain (`socket_activation.rs`, `tools/units/*.socket`) for `:25`.
+- Reserved-label routing to a loopback service (`storage.`/`auth.` pattern).
+- Source-IP project identity on the host gateway (`db_gateway.rs`, ebtables source guard).
+- Per-project key storage, mint and rotation (`AUTH_SIGNING_KEYS`, `ensure_signing_key`).
+- Domain verification (`_jkbase-challenge`) and CNAME delegation (wildcard domains).
+- Hourly usage buckets, `QuotaLimits`, admin quota flags.
+- ACME issuance for `mx.{domain}`.
+- Substrate `ControlStore`/`BlobStore` for the spool, if (D10) picks it. It would be their first
+  real user in the server.
+
+## 7. Capacity (single host)
+
+Transactional volumes are small. 1M messages a month is ~0.4/s average and ~50 KB each, so
+bandwidth is negligible. The limits that matter are SES's account sending quota and rate (raised by
+request after production access) and inbound spam volume on :25. Bots will connect within hours of
+the MX going live. The per-IP connection caps and RCPT-time rejection keep the cost
+per junk connection near zero.
+
+## 8. Testing
+
+- **Unit:** the SMTP state machine (smuggling vectors: bare LF, `<LF>.<LF>`, `<CR>.<CR>`, mixed;
+  oversized lines; pipelining floods; RCPT limits; `SIZE` enforced mid-DATA), policy (From alignment,
+  subdomains, duplicate From/Sender, multi-mailbox From, encoded-word tricks, `X-SES-*` and `Bcc`
+  stripping, suppression, caps, pause), DKIM rotation between `jk1`/`jk2`, SNS verification (real AWS
+  test vectors, plus a validly signed message from a **foreign topic** that must be rejected, replays,
+  and a hostile `SubscribeURL`), HMAC signing, forged `Authentication-Results` stripping.
+- **Marketing (§4(l)):** token round-trip and tamper/forgery rejection, GET has no side effect,
+  POST and mailto both unsubscribe, unsubscribed sends dropped per list and for "all", case-folded
+  matching. Undo: works once within 10 minutes; none offered on an already-unsubscribed scope; a
+  later unsubscribe voids it; a replayed leaked token can't revert the recipient's own unsubscribe.
+  Re-subscribe: an unsubscribe token can't lift a block; the form answers identically and sends
+  nothing for a subscribed, suppressed or other-project address; one confirmation per (project,
+  address) per 30 days however many list names are used; the confirmation's From, envelope sender
+  and absence of Reply-To are jkbase's, and an auto-reply quoting its link reaches only jkbase's
+  discard; GET on the link changes nothing; only ticked scopes lift; the link is single use and
+  expires; the form's response is the same in content and timing whether or not mail is sent. Caps:
+  the 21st eligible request in 24 hours (small project) waits in the queue, keeps its place, is
+  sent the next day and only then uses up the 30-day allowance; the cap follows 1% of 30-day
+  marketing reach and ignores complaints; a paused marketing stream holds the queue and loses
+  nothing; the page's wait estimate is identical for any address; confirmations use `prj-…-mk`,
+  their complaints count in that project's gate and in no other project's, and their events never
+  reach the tenant's webhook; a confirmation complaint suppresses only that address; a missing,
+  reused or wrong-request proof of work is refused, and a busy source gets a harder puzzle, not a
+  refusal. A no-op unsubscribe POST voids outstanding Undo nonces. A confirmation shows up on no
+  tenant surface (`[mail.events]`, `jkbase mail log`, console log, `mail_sent`/`mail_bytes`, rate
+  caps, suppression list) and doesn't use the project's daily send cap; a confirmation complaint stops confirmations to that address for 180 days; a tenant send
+  with a From under `m.{domain}` is refused. The re-subscribe page is byte-identical whatever the
+  queue holds; the tenant's shown complaint rates exclude confirmations; a request inside an
+  address's 30-day window is held, not dropped.
+  "All": re-subscribing to a list under "all" lets that list through and no other; a newer
+  "all" blocks it again. Stream-scoped pause (marketing complaints leave transactional sending), the
+  bulk-on-transactional flag.
+- **Integration with `CaptureBackend`:** API send → queue → capture, with crash-restart mid-queue
+  (nothing lost, nothing sent twice past the provider idempotency window).
+- **On-box e2e (real microVM):** a test app with `[mail.inbound]`. Inject with `swaks` at `:25` →
+  signed POST arrives, app verifies it. App sends via `172.16.0.1:587` and via the API →
+  `CaptureBackend` has the DKIM-signed message. A tenant VM's direct `:25` egress is dropped.
+- **SES spike (S1), against a real SES sandbox account:** tenant creation (two per project), BYODKIM
+  through the CNAME to our record under `m.jkbase.app`, DKIM coverage of `List-Unsubscribe`, custom MAIL FROM via CNAME, event delivery via SNS, auto-pause behaviour.
+- **Adversarial review** before merge (CLAUDE.md: hardening work is reviewed adversarially),
+  briefed with §5.
+
+## 9. Implementation outline
+
+| Step | Content | Lands as |
+|---|---|---|
+| M0 | Drop tenant `tcp/25` egress (§2.1) | own small PR, first |
+| S1 | SES spike: confirm §1.3 and §4(c) assumptions | **done 2026-12-14**, results in §1.3 |
+| M1 | Mail domains, DKIM keys, mail keys, `DnsProvider` + Cloudflare reconciler for `m.jkbase.app` (D7), `jkbase mail domain/key` | PR |
+| M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | PR (largest) |
+| M3 | VM submission on `172.16.0.1:587` | PR |
+| M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
+| M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | PR |
+| M5 | Console Mail tab, JS SDK, docs page | PR |
+| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), first tenants (Joe's projects, lost-conn) | ops |
+
+M1 → M2 → M3 are sequential; M2b follows M2. M4 depends only on M1 and can run beside M2.
+Phase 2 (mailboxes) is outlined in §12 and starts after M6.
+
+## 10. Later
+
+- `DirectMx` backend: dedicated IPs, PTR, warm-up, FBL registrations, signing on the host.
+- Content spam scoring for inbound to apps: rspamd (Bayesian classifier included), sandboxed.
+- Public submission on `:587` for apps outside jkbase (mailbox users get it in §12).
+- A hosted list manager (subscribers, double opt-in) on top of §4(l).
+- A delegated authoritative DNS server for `m.jkbase.app`, once jkbase runs on more than one box.
+
+## 11. Decisions (Joe, 2026-12-14)
+
+| # | Decision | Decided |
+|---|---|---|
+| D0 | Block tenant tcp/25 egress now, as its own PR (465/587 stay open) | **Done** (PR #150, live on prod) |
+| D1 | Scope | **Phase 1: inbound-to-app + outbound transactional and marketing (opted-in newsletters, §4(l)). Phase 2: mailboxes (§12). Bulk mail never.** |
+| D2 | Outbound through a pluggable `DeliveryBackend`; SES first, one SES tenant per project | **Yes** |
+| D3 | Inbound delivered as a signed raw `message/rfc822` POST through the normal wake path | **Yes** |
+| D4 | `jkbase-mail` as a separate sandboxed process (not inside jkbase-server) | **Yes** |
+| D5 | VM submission on `172.16.0.1:587` with source-IP identity; AUTH optional but checked | **Yes** |
+| D6 | All tenant outbound DNS records are CNAMEs into a jkbase-controlled zone | **Yes** |
+| D7 | Who serves `m.jkbase.app` | **Cloudflare API** (zone-scoped token, reconciler from the control store). jkbase serves no public DNS until it runs on more than one physical box. |
+| D8 | SES BYODKIM (jkbase-owned key given to SES) vs. SES Easy DKIM | **BYODKIM** |
+| D9 | Size caps: 10 MiB outbound, 25 MiB inbound default | **Yes** |
+| D10 | Spool on substrate `ControlStore` (redb) + `BlobStore` (local FS), vs. plain redb/files | **Substrate** |
+| D11 | Who may send | **Off for every project, including all free accounts. Admin-approved only; at launch only Joe's projects and lost-conn.** |
+| D11a | Daily cap after approval | **200/day**, raised by admin |
+| D12 | AWS account and SES region | **Account 315720995216** (exists, billing on; admin IAM user `joe` with MFA). Region **`ca-central-1`** (S1: Tenants available). |
+| D13 | Inbound retry window to a down app: 3 days | **Yes** |
+| D14 | DNSBL for inbound | **None.** Open-source content filtering (rspamd's Bayesian classifier, Stalwart's filter) later. |
+| D15 | PHI | **No BAA, now or planned.** The ToS excludes PHI; not aimed at Apex. |
+| D16 | How an unsubscribed recipient gets back on a list | **Capped confirmations** (§4(l)): recipient-started form with a proof-of-work challenge; only addresses the project mailed; one per address per 30 days; sent on the project's own marketing SES tenant and counted in its own gate (no shared tenant or breaker); per-project cap max(20, 1% of 30-day marketing reach), requests queued, never dropped. |
+
+
+## 12. Phase 2: mailboxes (outline, not yet designed in detail)
+
+Real mailboxes (`alice@acme.example` read in Apple Mail, Thunderbird or a phone) for a project's
+domains. Built on **Stalwart**, the Rust mail server (IMAP4rev2, JMAP, CalDAV/CardDAV, a learning
+spam filter).
+
+### 12.1 The key idea: one Stalwart per project, in its own microVM
+
+Stalwart's multi-tenancy (tenant isolation, per-tenant quotas, branding) is in its commercial
+Enterprise edition. jkbase doesn't need it: **the microVM is the tenant boundary**, exactly as for
+the dedicated DB VM (`managed-rhypedb-p2-design.md`). Each mail-enabled project gets a sibling `.mail`
+VM running the **unmodified AGPL Community edition**, single-tenant, with its store on the project's
+RWO data disk. One compromised or misbehaving instance reaches only its own project's mail, and no
+licence beyond AGPL is needed (we publish any patches we make, and link the source from the console).
+Spike S2 confirms the Community edition has everything a single-tenant instance needs (accounts,
+aliases, quotas, the filter, JMAP) and its memory footprint per idle instance.
+
+### 12.2 How it plugs into Phase 1
+
+- **Inbound:** jkbase-mail stays the only MX. For a domain with mailboxes, an accepted message is
+  relayed over LMTP to the project's `.mail` VM through the wake path, carrying jkbase's
+  `Authentication-Results` (the VM trusts only jkbase's, stripped and re-added as in §4(h)).
+  Recipient checks at RCPT time ask the project's mailbox list, so P0-MAIL-3 holds.
+- **Outbound:** each Stalwart's only route out is jkbase-mail on `172.16.0.1:587` (its smarthost),
+  so P0-MAIL-1/2/6, approval, caps, suppression and the reputation gate apply unchanged, with a new
+  `personal` stream beside transactional and marketing. The `.mail` VM is admitted on `:587` as a
+  third kind of sender (today only app VMs are; §4(a) refuses others). Per-mailbox caps can't rest
+  on source IP alone, since every mailbox shares the VM's address, and the VM is tenant-controlled.
+  So jkbase enforces the per-project caps itself, and per-mailbox limits are Stalwart's, defence in
+  depth only. Forwarding and auto-replies would relay inbound spam out through SES. Phase 2 needs
+  SRS and ARC for forwards, caps on both, and no forwarding of mail that failed DMARC.
+- **Spam:** Stalwart's built-in filter (including its Bayesian classifier, trained per mailbox by
+  moving mail to Junk) runs on the LMTP path. This is the open-source filtering D14 points to.
+
+### 12.3 What's new and hard
+
+- **Public client ports.** IMAPS 993 and submission 465/587 from the internet, which jkbase has no
+  L4 TCP ingress for today. The host terminates TLS (SNI on 993/465; STARTTLS on 587 handled by the
+  host before anything reaches the VM), using the tenant's `imap.`/`smtp.` names on the same ACME
+  path as sites, then forwards to the VM over its TAP. The client's AUTH then happens inside the
+  forwarded session, so Stalwart checks the credential, and the host only rate-limits by IP and
+  counts failures by the username it sees. The exact hand-off (plaintext over TAP vs. re-wrapped TLS,
+  and how Stalwart learns the client IP, e.g. PROXY protocol) is for the detailed design. These ports are a credential-stuffing target:
+  per-IP and per-account auth rate limits at the host, app passwords, and lockout events.
+- **Always-on VMs.** IMAP IDLE and push keep a client connected, so a `.mail` VM with active users
+  rarely hibernates. That's a capacity cost per mail-enabled project, which decides pricing and the
+  memory budget (S2 measures it).
+- **Mail is precious data.** Backups of the data disk on the managed-DB backup path, storage counted
+  against the project's quota, and export (mbox/JMAP) so a tenant can leave.
+- **Webmail.** Stalwart has an admin web UI but no full end-user webmail. A separate webmail
+  (SnappyMail, Roundcube, or a JMAP client) is a choice to make (MB4).
+- **Autoconfig / autodiscover** records and SRV records so mail clients set themselves up.
+
+### 12.4 Open decisions for Phase 2
+
+| # | Decision | Recommendation |
+|---|---|---|
+| MB1 | Stalwart Community per project VM, vs. one Enterprise instance with multi-tenancy | **Per-project VM**: VM isolation, no commercial licence |
+| MB2 | Who can have mailboxes: admin-approved like outbound, and how many per project | **Admin-approved**; small default count, raised by admin |
+| MB3 | Public client ports terminated on the host (TLS) and forwarded to the VM | **Yes** |
+| MB4 | Webmail: none at first, SnappyMail/Roundcube in the VM, or a JMAP web client | **None at first**; native clients cover it, decide once used |
+| MB5 | Calendars/contacts (CalDAV/CardDAV), which Stalwart also serves | **Off at first**; turn on later |
