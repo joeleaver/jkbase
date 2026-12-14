@@ -222,6 +222,9 @@ impl Store {
     /// [`DEFAULT_QUOTA`] (a `None` build-VM override included) is left out, so it keeps
     /// following the default when that changes (see [`QuotaLimits`]). The row still exists,
     /// so `get_quota_override` reports an override even when every cap equals the default.
+    /// The trade-off: a value set to exactly today's default can't be pinned. An owner's
+    /// limit at the default rises with it, and an operator's grant at the default falls
+    /// with it; set a value off the default to fix it in place.
     pub fn set_quota(&self, project_id: &str, limits: &QuotaLimits) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
