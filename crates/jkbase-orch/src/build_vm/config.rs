@@ -64,6 +64,13 @@ pub struct BuildVmConfig {
     /// pause/seal/copy, a guest that never reported `CACHE_SYNCED_MARKER`. `false` →
     /// the live image always persists. Ignored without `cache_drive`.
     pub persist_cache_from_seal: bool,
+    /// The compile cache image (design `rust-compile-cache-design.md`): moved into the jail and
+    /// attached as `ccache` (`vdf`) only once the seal has succeeded; until then the guest sees
+    /// an all-zero placeholder. Handed back in [`BuildVmExit::compile_cache`] only when the
+    /// guest flushed it after the attach and the VM powered off by itself. Requires
+    /// `cache_drive`, `persist_cache_from_seal` and `seal` (it is always `vdf`, and nothing
+    /// network-up may ever read it); a run asking for it without them is refused.
+    pub compile_cache: Option<PathBuf>,
     /// Bounds the seal-time capture's copy (see [`CaptureRoom`]). `None` = unbounded, for
     /// callers that keep no host disk budget (smoke harnesses). Ignored unless capturing.
     pub cache_capture_room: Option<CaptureRoom>,
@@ -229,4 +236,6 @@ pub struct ReturnedCache {
 pub struct BuildVmExit {
     pub result: Result<BuildRun>,
     pub cache: Option<ReturnedCache>,
+    /// The compile cache image to keep ([`BuildVmConfig::compile_cache`]).
+    pub compile_cache: Option<ReturnedCache>,
 }

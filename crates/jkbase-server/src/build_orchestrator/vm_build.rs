@@ -471,6 +471,7 @@ async fn build_target(
         output_size_bytes,
         cache_drive: cache_drive.clone(),
         persist_cache_from_seal: seal_captured,
+        compile_cache: None,
         cache_capture_room: capture_room,
         vcpu_count: vm.vcpu_count,
         mem_size_mib: size.mem_size_mib,

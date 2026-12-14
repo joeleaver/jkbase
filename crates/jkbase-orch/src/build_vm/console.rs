@@ -70,14 +70,20 @@ impl<W: Write> BoundedLog<W> {
 /// host can seal the network early). A [`CACHE_SYNCED_MARKER`] seen before it sets
 /// `synced`. A small rolling window catches a marker even when it straddles two
 /// reads.
+///
+/// Once the compile cache is armed (just before its attach at the seal), the same stream is
+/// also scanned for its flush marker, which sets `compile_cache.synced`; output before the arm
+/// never counts.
 pub(super) async fn drain_into<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     log: Arc<Mutex<BoundedLog<std::fs::File>>>,
     seal: Arc<Notify>,
     synced: Arc<AtomicBool>,
+    compile_cache: Arc<super::CcRun>,
 ) {
     let mut buf = [0u8; 8192];
     let mut scan = MarkerScan::default();
+    let mut cc_scan = CompileCacheScan::default();
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
@@ -97,6 +103,9 @@ pub(super) async fn drain_into<R: tokio::io::AsyncRead + Unpin>(
                     // notify_one stores a permit if the seal task isn't yet
                     // waiting, so the wakeup is never lost.
                     seal.notify_one();
+                }
+                if cc_scan.feed(compile_cache.armed.load(Ordering::SeqCst), &buf[..n]) {
+                    compile_cache.synced.store(true, Ordering::SeqCst);
                 }
             }
         }
@@ -137,9 +146,46 @@ impl MarkerScan {
     }
 }
 
+/// Rolling scan for the compile cache's flush marker, counting only output read while armed.
+#[derive(Default)]
+struct CompileCacheScan {
+    tail: Vec<u8>,
+}
+
+impl CompileCacheScan {
+    /// Feed one read; `true` when the marker is in it (or straddles it and an earlier armed read).
+    fn feed(&mut self, armed: bool, chunk: &[u8]) -> bool {
+        if !armed {
+            self.tail.clear();
+            return false;
+        }
+        let marker = super::compile_cache::COMPILE_CACHE_SYNCED_MARKER.as_bytes();
+        self.tail.extend_from_slice(chunk);
+        let found = self.tail.windows(marker.len()).any(|w| w == marker);
+        if self.tail.len() > marker.len() {
+            self.tail.drain(..self.tail.len() - marker.len());
+        }
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compile_cache_marker_counts_only_once_armed() {
+        let mut s = CompileCacheScan::default();
+        assert!(!s.feed(false, b"[ccache] SYNCED\n"), "before the attach");
+        assert!(!s.feed(false, b"[ccache] SY"));
+        assert!(!s.feed(true, b"NCED\n"), "half of it came before the arm");
+        assert!(!s.feed(true, b"x[ccache] SY"));
+        assert!(s.feed(true, b"NCED\n"), "split across two armed reads");
+        let mut big = b"noise\n".repeat(2000);
+        big.extend_from_slice(b"[ccache] SYNCED\n");
+        big.extend(b"tail\n".repeat(2000));
+        assert!(CompileCacheScan::default().feed(true, &big));
+    }
 
     #[test]
     fn bounded_log_caps_and_marks_once() {
