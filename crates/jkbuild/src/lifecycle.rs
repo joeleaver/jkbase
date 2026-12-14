@@ -15,6 +15,7 @@
 use crate::buildpack::{BuildContext, BuildOutput, DetectContext, FetchWindow};
 use crate::env::BuildEnv;
 use crate::seal::seal_network;
+use crate::compile_cache::{self, CompileCache};
 use crate::{buildpacks, export, function_build};
 use anyhow::{Context, Result};
 use jkbuild_types::dockerfile::{FETCH_STAGE_CMDLINE_KEY, is_valid_stage_name};
@@ -147,6 +148,8 @@ pub fn run() -> Result<i32> {
     // the context root), the non-monorepo default. `build_subdir` validates the token
     // (no traversal/absolute) and falls back to "." on a bad value.
     let subdir = build_subdir(&cmdline);
+    // Read now, before the seal: `vdf` must still be the host's placeholder (compile_cache §2.1).
+    let ccache = compile_cache::expected_at_boot(&cmdline);
 
     let result = match kind.as_deref() {
         Some("function") => {
@@ -159,7 +162,7 @@ pub fn run() -> Result<i32> {
             // the produced static tree as a plain `/out/static.tar.gz` the host untars
             // into the served site location — no erofs layer, no server manifest.
             docker.and_then(|docker| {
-                drive_static(proxy, lang.as_deref(), builder.as_deref(), docker, &subdir)
+                drive_static(proxy, lang.as_deref(), builder.as_deref(), docker, &subdir, ccache)
             })
         }
         _ => docker.and_then(|docker| {
@@ -170,6 +173,7 @@ pub fn run() -> Result<i32> {
                 docker,
                 mode,
                 &subdir,
+                ccache,
             )
         }),
     };
@@ -212,8 +216,9 @@ fn drive(
     docker: DockerfileArgs,
     mode: ExportMode,
     subdir: &str,
+    ccache: bool,
 ) -> Result<()> {
-    let output = run_buildpack_pipeline(proxy, lang, builder, docker, subdir)?;
+    let output = run_buildpack_pipeline(proxy, lang, builder, docker, subdir, ccache)?;
     export_artifact(&output, mode)
 }
 
@@ -228,8 +233,9 @@ fn drive_static(
     builder: Option<&str>,
     docker: DockerfileArgs,
     subdir: &str,
+    ccache: bool,
 ) -> Result<()> {
-    let output = run_buildpack_pipeline(proxy, lang, builder, docker, subdir)?;
+    let output = run_buildpack_pipeline(proxy, lang, builder, docker, subdir, ccache)?;
     let dest = Path::new(OUT).join("static.tar.gz");
     export::pack_flat_tarball(&output, &dest).context("pack static tarball")?;
     let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
@@ -238,13 +244,15 @@ fn drive_static(
 }
 
 /// Shared detect→fetch→seal→compile for the server and static paths. Returns the
-/// buildpack's [`BuildOutput`]; the caller picks the export shape.
+/// buildpack's [`BuildOutput`]; the caller picks the export shape. `ccache`: the host promised a
+/// compile cache after the seal ([`compile_cache::expected_at_boot`]).
 fn run_buildpack_pipeline(
     proxy: Option<String>,
     lang: Option<&str>,
     builder: Option<&str>,
     docker: DockerfileArgs,
     subdir: &str,
+    ccache: bool,
 ) -> Result<BuildOutput> {
     // The build root WITHIN the mounted context: `/src/<subdir>` (subdir `"."` →
     // `/src`, today's behaviour). With a monorepo `context` mounted wider than the
@@ -293,6 +301,7 @@ fn run_buildpack_pipeline(
         fetch_stage: docker.fetch_stage,
         fetch_window: docker.fetch_window,
         cache_forfeited: false,
+        compile_cache: None,
     };
     std::fs::create_dir_all(LAYERS).ok();
 
@@ -303,12 +312,19 @@ fn run_buildpack_pipeline(
         // code — without the seal the whole warm cache would be dropped.
         let fetched = chosen.fetch(&mut ctx).context("fetch phase");
         seal_network(proxy.as_deref(), !ctx.cache_forfeited)?;
-        fetched?;
         ctx.proxy = None; // network is gone; compile must be offline
-    } else {
-        // Offline build: no separate fetch window.
-        chosen.fetch(&mut ctx).context("fetch phase (offline)")?;
+        // The host attaches the compile cache only now. Mounted (and flushed back) even when
+        // fetch failed: the host deletes an attached image that isn't flushed, and a cache whose
+        // sources were re-stamped without a compile is still correct (compile_cache::mtimes).
+        ctx.compile_cache = CompileCache::attach_after_seal(ccache, Path::new(WORKSPACE));
+        let compiled = fetched.and_then(|()| chosen.compile(&mut ctx).context("compile phase"));
+        if let Some(cc) = ctx.compile_cache.take() {
+            cc.finish();
+        }
+        return compiled;
     }
+    // Offline build: no separate fetch window, no seal, so never a compile cache.
+    chosen.fetch(&mut ctx).context("fetch phase (offline)")?;
     chosen.compile(&mut ctx).context("compile phase")
 }
 

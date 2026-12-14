@@ -20,6 +20,7 @@
 pub mod buildpack;
 pub mod buildpacks;
 pub mod cache_drive;
+pub mod compile_cache;
 pub mod env;
 pub mod export;
 pub mod function_build;

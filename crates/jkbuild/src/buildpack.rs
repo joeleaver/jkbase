@@ -110,6 +110,10 @@ pub struct BuildContext<'a> {
     /// failed half-way): the seal then doesn't report the drive synced, so the host keeps none
     /// of this build's capture and the next build starts from an empty cache.
     pub cache_forfeited: bool,
+    /// The compile cache, mounted after the seal (`rust`/`trunk` toolchains only): the buildpack
+    /// binds its cached `target/` before compiling ([`crate::compile_cache`]). `None` → `target/`
+    /// stays on scratch, as without a cache.
+    pub compile_cache: Option<crate::compile_cache::CompileCache>,
 }
 
 /// The fetch phase's network window as the guest can time it: when it ends and its length.
@@ -215,6 +219,7 @@ mod tests {
             fetch_stage: None,
             fetch_window: None,
             cache_forfeited: false,
+            compile_cache: None,
         }
     }
 
