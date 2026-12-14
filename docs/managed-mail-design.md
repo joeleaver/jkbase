@@ -405,7 +405,8 @@ pub trait DeliveryBackend: Send + Sync {
 
 `SesBackend` uses `aws-sdk-sesv2`: `SendEmail` with `Content::Raw` and `TenantName = prj-…-tx` or `prj-…-mk` (one SES tenant
 per project per stream, §4(l)), each with its own configuration set whose event destination is the
-SNS topic. Both tenants are associated with the project's identities. S1 confirms one identity can
+SNS topic. Both tenants are associated with the project's identities, and the marketing tenant
+also with jkbase's `unsub.m.{domain}` identity, for re-subscribe confirmations (§4(l)). S1 confirms one identity can
 belong to two tenants, and the tenant count stays well inside the per-account limit at two per project. `CaptureBackend` stores
 messages for tests and the on-box e2e. AWS credentials are an IAM user scoped to `ses:*` on the one
 account and region, in a drop-in like the admin token. Region (D12).
@@ -584,12 +585,12 @@ concrete, and they are enforced at the gate, not left to the tenant:
     address (POST; never in a URL) and solves the form's challenge (below). jkbase answers the same
     page in the same time either way: the request is only queued, and a worker decides later. It
     sends a confirmation only if that address has an unsubscribe in that project, isn't suppressed,
-    has had none from this project in the last 30 days, the caps below have room, and the breaker
-    is closed. Only a confirmation actually sent uses up the address's 30-day allowance; a request
-    dropped by a cap or the breaker doesn't. The limit is keyed on (project, case-folded address),
+    and has had none from this project in the last 30 days; an eligible request then waits its turn
+    in the project's queue (below). Only a confirmation actually sent uses up the address's 30-day
+    allowance. The limit is keyed on (project, case-folded address),
     not on list, so list names don't widen it, and a new project has no unsubscribes to mail
     about. The confirmation goes from jkbase's own address (`confirm@unsub.m.{domain}`, jkbase's
-    envelope sender, its own SES configuration set, no Reply-To), so auto-replies, out-of-office
+    envelope sender, no Reply-To; sent on the project's own marketing SES tenant, below), so auto-replies, out-of-office
     quotes and bounces come back to jkbase, which discards them. Its text is fixed by jkbase and
     names only the verified From domain, so it can't carry tenant content. Its link holds a fresh
     128-bit token (stored hashed, single use, 7 days). Opening it shows the address's unsubscribed
@@ -597,40 +598,60 @@ concrete, and they are enforced at the gate, not left to the tenant:
     on in the last 90 days, so the recipient can pick exceptions); only a POST of the boxes the
     recipient ticks lifts them, and the tenant gets a `resubscribed` event naming the scopes. A
     complaint about a confirmation suppresses the address for confirmations from every project.
-  - **Caps on confirmations (D16).** The form can be scripted: a hostile tenant knows every address
-    that unsubscribed from it (its `unsubscribed` events) and could submit them all, so jkbase's own
-    address would mail a burst of unrequested confirmations, with complaints landing on the shared
-    account. The 30-day limit per address doesn't stop that. So:
-    - **Per project:** at most 20 confirmations in any 24 hours. Requests over the cap are dropped
-      silently (the page doesn't change), and the project gets an admin event at the first drop in
-      a day.
-    - **Global:** at most 500 confirmations an hour across jkbase (a token bucket).
+  - **Caps on confirmations (D16).** The form can be scripted from both sides. A hostile tenant
+    knows every address that unsubscribed from it (its `unsubscribed` events) and can submit them
+    all. An outsider can subscribe mailboxes of their own (a catch-all domain gives unlimited
+    addresses) to any public newsletter, unsubscribe, ask for confirmations and report them. So each
+    confirmation's cost falls on the project it's for, and there is no shared switch to pull:
+    - **Sent on the project's own reputation.** A confirmation goes out through the project's
+      marketing SES tenant and configuration set (`prj-…-mk`; jkbase's `unsub.m.{domain}` identity is
+      associated with every marketing tenant, §4(e)), and its bounces and complaints count in that
+      project's marketing gate (§4(f)) like a newsletter's. There is no shared confirmation tenant,
+      no global breaker and no global bucket. Its SES events are attributed by stored message id as
+      usual but never forwarded to the tenant's `[mail.events]` route, so the tenant can't see who
+      asked.
+    - **Only addresses the project has mailed.** An unsubscribe exists only through a token from a
+      marketing message the project sent to that address. So every eligible address cost a real send
+      from that project, and gets at most one confirmation per 30 days.
+    - **Per-project cap, set only by the project's own sending:** at most max(20, 1% of the distinct
+      addresses its marketing stream reached in the last 30 days) confirmations in any 24 hours.
+      Complaints don't shrink it, and nothing an outsider sends to jkbase moves it. A new project
+      gets 20.
+    - **Queued, never silently dropped.** Eligible requests wait in a per-project FIFO, one entry per
+      address (a repeat keeps its place), served at the cap; eligibility is checked again when an
+      entry is served. The page shows the project's current expected wait, which doesn't depend on
+      the address entered. While the project's marketing stream is paused, its queue waits.
     - **Challenge on the form:** a proof-of-work puzzle issued by jkbase (about a second of browser
-      work, bound to the request and single use; no third-party CAPTCHA), plus rate limits per
-      source address: per IPv4 /32 and /24, per IPv6 /64 and /48. This raises the cost of
-      scripting; the caps are what bound the harm.
-    - **Complaints and bounces throttle the project, never switch anything off.** Anyone can post to
-      another tenant's form, and anyone can subscribe a few addresses of their own to a newsletter,
-      unsubscribe, ask for confirmations and report them as spam. So a handful of complaints must
-      not be able to turn off re-subscribe for a project, or for jkbase. Confirmation complaints
-      don't feed the project's sending reputation, which would let an outsider pause a victim's
-      marketing. Instead they shrink that project's confirmation cap: each complaint, or each 3
-      hard bounces, in the last 30 days halves it (20 → 10 → 5 → 2, floor 2 a day), and it doubles
-      back after each 7 days with none. Every complaint raises an admin event naming the project,
-      so an admin can see a project whose confirmations draw complaints and act on the tenant if
-      it's the tenant's doing. Hard-bounced addresses are suppressed, so they never get a second
-      confirmation. The worst an outsider can do is slow one project's confirmations to 2 a day,
-      which costs a real recipient a delay, not the way back.
-    - **Global breaker, as a last resort only.** Confirmations use their own SES configuration set
-      and tenant, so their reputation is apart from every project's. A breaker stops all
-      confirmations, with an admin alert, when over the last 5,000 confirmations the complaint rate
-      reaches 0.3% (Gmail's line; the stream is small, so jkbase's 0.08% sending threshold would
-      trip on two or three complaints) or hard bounces reach 5%, **counting at most 2 complaints
-      and 6 bounces per requesting project per 30 days, and only when complaints come from at
-      least 5 projects.** One project, or one outsider aiming at one project, can't move it. It
-      half-opens by itself after 24 hours at 50 an hour and closes again after 1,000 clean sends;
-      an admin can also reset it. Attacking it needs complaints across many projects, and it then
-      costs a day of slowed confirmations, not an outage that waits for an admin.
+      work, bound to the request and single use; no third-party CAPTCHA). A source (IPv4 /32, IPv6
+      /64) that asks often gets a harder puzzle, not a refusal, so users sharing a CGNAT address pay
+      seconds, not a lockout. This raises the cost of scripting; the points above bound the harm.
+    - **Complaints and bounces.** A complaint about a confirmation suppresses that address for
+      confirmations from every project (it only ever affects the address that complained); a hard
+      bounce puts it on the project's suppression list. One daily admin digest, not an event per
+      complaint, lists projects whose confirmations drew complaints or whose queue is over 7 days
+      behind, so an admin can look at the tenant behind either.
+    - **Why no one can stop re-subscribe for other projects.** No rate is computed over jkbase's
+      confirmations as a whole, so there's no small window or "distinct projects" count to tip. A
+      complaint or bounce lands only on its own project's gate and its own address.
+    - **Why an outsider can't deny it on a victim.** The only switch is the victim's own marketing
+      pause, which needs complaints over 0.08% of the victim's whole marketing volume. Each
+      confirmation goes to an address the victim already mailed, which could as well have reported
+      that newsletter, so confirmations at most double what any subscriber can already do, and the
+      pause stops the newsletter, not re-subscribe in particular. The cap can't be shrunk from
+      outside. Keeping it full needs at least 600 addresses, or 3/7 of the project's real audience
+      if more (each refills once per 30 days, and each grows the cap it fills), all mailed by the
+      project and all unsubscribed, which the tenant sees. Even then real requests keep their place
+      in the queue: delayed by about (fake addresses ÷ cap) days, never dropped.
+    - **Why a hostile tenant can't spend jkbase's reputation.** Its confirmations go out on its own
+      SES tenant and count in its own gate: if they draw complaints, the gate pauses its marketing
+      stream, confirmations included, with no admin step, and SES's own per-tenant policy can pause
+      only `prj-…-mk`. Each address gets at most one per 30 days and none after a complaint, and the
+      daily count is at most 1% of the audience the project already mails.
+    - **Residual.** Mailbox providers keep their own reputation for the From domain
+      `unsub.m.{domain}`, which every project's confirmations share; and a tenant with a large,
+      clean newsletter can spend some of its own margin under 0.08% on unwanted confirmations. The
+      per-address and per-project bounds above keep both small. S1 proved one identity in two
+      tenants; M2b confirms jkbase's identity can join every project's marketing tenant.
   - **After "unsubscribe from all".** "All" also blocks lists that don't exist yet. Re-subscribing
     to list `L` adds an exception to it, not a deletion: the gate drops a send to `L` unless the
     newest record for `L` is a re-subscribe newer than the newest "all". A later "unsubscribe from
@@ -640,8 +661,9 @@ concrete, and they are enforced at the gate, not left to the tenant:
     move the tenant's request to us. Support can point a recipient at the page above; an erasure
     request turns the stored address into a keyed hash, so the block survives it.
   - **The bound.** The only mail a tenant can cause to an unsubscribed address is a jkbase-worded
-    confirmation, at most one per (project, address) per 30 days, by submitting the form itself;
-    at most 20 a day per project (fewer after complaints) and 500 an hour across jkbase.
+    confirmation, by submitting the form itself: at most one per (project, address) per 30 days and
+    none after the address complains about one, at most max(20, 1% of its 30-day marketing audience)
+    a day, sent on the project's own SES tenant and counted in its own gate.
     Zero would need address proof without mail; mail *from* the address isn't proof, because a
     tenant can aim the recipient's auto-responder at any jkbase address.
 - **`list` id required** on marketing sends (a short tenant-chosen name, such as `weekly`; it must
@@ -687,8 +709,10 @@ concrete, and they are enforced at the gate, not left to the tenant:
   one. A block lifts only by an Undo nonce returned to the unsubscribing request itself, or by a
   POST behind a link that jkbase mailed from its own address to the recipient after the recipient
   asked on jkbase's page; neither secret is ever sent to the tenant. A tenant can cause at most one
-  jkbase-worded confirmation per (project, address) per 30 days and at most 20 per project per day, and
-  no project's complaints alone can stop confirmations for other projects. An
+  jkbase-worded confirmation per (project, address) per 30 days, within a daily cap set only by
+  the project's own sending. Confirmations go out on the requesting project's own marketing SES
+  tenant and count only in its gate, so no complaint or bounce can stop or slow confirmations for
+  another project, and an eligible request is queued, never silently dropped. An
   "unsubscribe from all" blocks every list, including ones created later, until the recipient lifts
   it or adds a per-list exception, and a newer "all" overrides every earlier exception.
 
@@ -730,12 +754,14 @@ per junk connection near zero.
   and absence of Reply-To are jkbase's, and an auto-reply quoting its link reaches only jkbase's
   discard; GET on the link changes nothing; only ticked scopes lift; the link is single use and
   expires; the form's response is the same in content and timing whether or not mail is sent. Caps:
-  the 21st eligible confirmation in 24 hours isn't sent and doesn't use up that address's 30-day
-  allowance; the global bucket holds; a missing, reused or wrong-request proof of work is refused;
-  each complaint (or 3 hard bounces) halves the project's cap down to 2 and it recovers after clean
-  weeks, without pausing the project's sending; the breaker ignores complaints beyond a project's
-  share and any set from fewer than 5 projects, trips at its thresholds, half-opens after 24 hours
-  and closes after clean sends. A no-op unsubscribe POST voids outstanding Undo nonces.
+  the 21st eligible request in 24 hours (small project) waits in the queue, keeps its place, is
+  sent the next day and only then uses up the 30-day allowance; the cap follows 1% of 30-day
+  marketing reach and ignores complaints; a paused marketing stream holds the queue and loses
+  nothing; the page's wait estimate is identical for any address; confirmations use `prj-…-mk`,
+  their complaints count in that project's gate and in no other project's, and their events never
+  reach the tenant's webhook; a confirmation complaint suppresses only that address; a missing,
+  reused or wrong-request proof of work is refused, and a busy source gets a harder puzzle, not a
+  refusal. A no-op unsubscribe POST voids outstanding Undo nonces.
   "All": re-subscribing to a list under "all" lets that list through and no other; a newer
   "all" blocks it again. Stream-scoped pause (marketing complaints leave transactional sending), the
   bulk-on-transactional flag.
@@ -795,7 +821,7 @@ Phase 2 (mailboxes) is outlined in §12 and starts after M6.
 | D13 | Inbound retry window to a down app: 3 days | **Yes** |
 | D14 | DNSBL for inbound | **None.** Open-source content filtering (rspamd's Bayesian classifier, Stalwart's filter) later. |
 | D15 | PHI | **No BAA, now or planned.** The ToS excludes PHI; not aimed at Apex. |
-| D16 | How an unsubscribed recipient gets back on a list | **Capped confirmations** (§4(l)): recipient-started form with a proof-of-work challenge; at most 20 confirmations a day per project and 500 an hour across jkbase; complaints shrink the project's cap (floor 2 a day) but never its sending; a self-healing global breaker that one project can't trip. |
+| D16 | How an unsubscribed recipient gets back on a list | **Capped confirmations** (§4(l)): recipient-started form with a proof-of-work challenge; only addresses the project mailed; one per address per 30 days; sent on the project's own marketing SES tenant and counted in its own gate (no shared tenant or breaker); per-project cap max(20, 1% of 30-day marketing reach), requests queued, never dropped. |
 
 
 ## 12. Phase 2: mailboxes (outline, not yet designed in detail)
