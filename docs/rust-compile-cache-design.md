@@ -39,15 +39,20 @@ The rule that makes it safe: **what COMPILE writes is only ever seen by a later 
 Firecracker can't hot-add a drive, but it can repoint one (`PATCH /drives/{id}`, already used for
 the data disk after a snapshot restore). So:
 
-1. At boot the VM gets drive `ccache` (`vdf`) backed by a 4 KiB all-zero **placeholder** inside the
-   jail. The real image is moved into the jail too (`ccache.img`) but isn't attached.
-2. At the seal, after `seal()` has returned `Ok` (the TAP is verifiably gone) and while the VM is
-   still paused for the warm-cache capture, the host `PATCH`es `ccache` to `ccache.img`. Firecracker
-   reopens the file, updates the virtio config space and raises a config interrupt, which the guest
-   handles after resume (`virtblk_config_changed` → `set_capacity_and_notify`; a capacity change
-   does not rescan partitions).
-3. If the PATCH fails or times out, the image was never seen by the guest: it goes back untouched
-   (re-promoted with its old record) and the build runs cold.
+1. At boot the VM gets drive `ccache` (`vdf`) backed by a **placeholder**: a fresh 4 KiB all-zero
+   file created in this jail, owned by the jail uid, never a link to anything shared. The real
+   image stays at its persistent path, outside the jail.
+2. At the seal, once `seal()` has returned `Ok` (the TAP is verifiably gone), the host renames the
+   image into the jail (`ccache.img`) and `PATCH`es `ccache` to it. This runs while the VM is paused
+   for the warm-cache capture; if the pause itself failed, it still runs, since the seal is what the
+   rule needs, not the pause. Firecracker reopens the file, updates the virtio config space and
+   raises a config interrupt, which the guest handles after resume (`virtblk_config_changed` →
+   `set_capacity_and_notify`; a capacity change does not rescan partitions).
+3. **Attempted means attached.** Firecracker's API has no transaction: a PATCH that errors or times
+   out may still have repointed the drive. So from the moment the PATCH is sent, the image is treated
+   as guest-written: it is kept only under the §2.2.5 rule, else deleted. Only an image that was never
+   renamed into the jail (no seal, a seal failure, a rename failure) goes back untouched, with its old
+   record.
 
 So the guest kernel doesn't see a single byte of a COMPILE-written image before the network is
 gone — not the partition-table probe at device registration, not an ext4 mount. A guest kernel bug
@@ -56,65 +61,95 @@ only kernel control of a later build VM of the same project, after its seal: tha
 runs the tenant's code as root, offline, so nothing is gained.
 
 `ccache` is attached only when the warm cache (`vde`) is, so it is always `vdf` and never takes the
-`vde` slot the guest mounts before the seal. The guest also checks `/sys/block/vdf/serial` reads
-`ccache` (Firecracker answers `VIRTIO_BLK_T_GET_ID` with the drive id) before using it.
+`vde` slot the guest mounts before the seal (and were it ever there, the guest would only see the
+all-zero placeholder, fail the ext4 mount and fall back to its tmpfs). Firecracker's virtio-blk serial
+is derived from the backing file, not the drive id, so it can't name the drive; the guest instead
+requires `vdf` to be exactly the placeholder's 8 sectors before the seal.
+
+Verified on this box (Firecracker v1.15.1, guest 6.12.92): PATCH while paused, then resume; the guest
+logs `detected capacity change from 8 to 2097152` about 0.2 s after resume, does no partition rescan,
+and mounts the image. The guest's wall clock at boot matches the host's (kvm-clock's wall-clock MSR;
+no RTC needed).
 
 Only toolchain images `rust` and `trunk` get one (keyed on the image, like
 `SEAL_CAPTURED_TOOLCHAINS`, not on the tenant's `language` string), and only on a host with a build
 network (no seal, no attach). The kernel cmdline carries `jkbase.ccache=1` so the guest knows to
-wait for it.
+wait for it; it is set only when the image was provisioned and its disk growth reserved (§2.4).
+
+The console marker scan for the compile cache starts **after** the PATCH: a `[ccache] SYNCED` the
+guest printed before it can't count. The marker is advisory, and that is in-model: a tenant who
+forges it only gets an unclean image kept for its own later builds (§3).
 
 ### 2.2 Guest (jkbuild)
 
 After `wait_for_seal` returns:
 
-1. If `jkbase.ccache=1`: wait up to 10 s for `/sys/block/vdf/size` to exceed the placeholder, check
-   the serial, mount it at `/ccache` (`nosuid,nodev`). Any failure → build exactly as today
-   (target on scratch), print `[ccache] UNUSED`; the host then deletes the image.
+1. If `jkbase.ccache=1` and `vdf` was 8 sectors before the seal: wait up to 10 s for
+   `/sys/block/vdf/size` to exceed the placeholder, then mount it at `/ccache` (`nosuid,nodev`). Any
+   failure → build exactly as today (target on scratch); the host then deletes the image.
 2. **Room guarantee:** if `/ccache` has less free space than the scratch drive's size (what a cold
-   build has today), delete `/ccache/target` first. A cold build therefore always has at least the
-   room it has today; the image's logical size is twice the scratch size, so the cache can hold one
-   full target plus churn.
-3. **Toolchain stamp:** `rustc -vV` of the toolchain this build compiles with, plus the target
-   triple set, recorded in `/ccache/stamp`. A mismatch deletes `/ccache/target` (space, not
-   safety — see §4).
-4. **Source mtimes** (§4.2), then `CARGO_TARGET_DIR=/ccache/target` for `cargo build` / `trunk build`.
-5. After COMPILE, success or failure: write the mtime manifest, `syncfs`, unmount, print
-   `[ccache] SYNCED`. The host keeps the image only if it saw that marker after the PATCH and the VM
-   powered off by itself (`BuildOutcome::Completed`). A timeout, crash or OOM-kill deletes it (an
-   unclean ext4 is never carried forward).
+   build has today), or fewer free inodes than a fresh ext4 of that size, delete `/ccache/target`
+   first. A cold build therefore always has at least the room it has today; the image's logical size
+   is twice the scratch size, so the cache can hold one full target plus churn.
+3. **Toolchain stamp** (`/ccache/stamp`): `rustc -vV` of the toolchain this build compiles with, the
+   target triple set, and a hash of every vendored source directory the workspace's
+   `.cargo/config(.toml)` files point at (`source.*.directory`, `local-registry`; §4.1). A mismatch
+   deletes `/ccache/target`.
+4. **Source mtimes** (§4.2), and the manifest written **before** COMPILE starts.
+5. **Target directory:** the cache's `/ccache/target` is bind-mounted onto the target directory
+   cargo would use anyway (`cargo metadata --offline --no-deps`'s `target_directory`), so every path
+   the tenant's build sees is the same as today. Trunk: its `wasm-bindgen` output dir under the target
+   is deleted first (trunk reuses it without a fingerprint).
+6. After COMPILE, success or failure (cargo leaves `target/` consistent after a failed build): unmount
+   the bind, rewrite the manifest's high-water mark, `syncfs`, unmount, print `[ccache] SYNCED`. Any
+   step failing prints nothing. The host keeps the image only if it saw that marker after the PATCH
+   and the VM powered off by itself (`BuildOutcome::Completed`). A timeout, crash or OOM-kill deletes
+   it (an unclean ext4 is never carried forward).
 
 ### 2.3 Host lifecycle (reuses `warm_cache`)
 
-The compile cache is a `CacheRequest` with a `LayerPolicy`, the same machinery as the Dockerfile
-layer cache, so it inherits every at-rest rule:
+The compile cache is a second `CacheRequest` with a `LayerPolicy`, the same machinery as the
+Dockerfile layer cache, so it inherits every at-rest rule:
 
 - **Lineage** (`.meta`): project generation (P0-BC-1), and a **7-day max lineage age** — a cold build
   at least weekly.
 - **Toolchain digest:** the image is bound to the sha256 of the toolchain image it was built under.
   A rebake of `rust.ext4`/`trunk.ext4` drops every compile cache built under the old one.
 - **Extent hash:** sha256 over the allocated extents, recorded at promotion and checked at attach
-  (host-side corruption at rest becomes a cold build, never a silently wrong `.rlib`).
-- **Rotation** at 3/4 allocated (Firecracker passes no discards, so host blocks only grow).
+  (host-side corruption at rest becomes a cold build, never a silently wrong `.rlib`). Reading up to
+  the image's allocated size at each attach is host I/O bounded by the logical size; accepted.
+- **Rotation** at 3/4 allocated, checked at attach and at promotion (Firecracker passes no discards,
+  so host blocks only grow; an image past the mark is never kept).
 - **Quota:** a returned image that would put the project over its storage quota isn't kept
   (`QuotaGate`); at rest it is billed by allocated blocks like every `buildcache/{id}/*.img`
   (`storage::project_reserved_bytes`).
-- **Promotion** under the per-cache lock and the deploy lock, crash-safe `.meta` order.
-- **`--no-cache`** resets it. **Project delete** purges `buildcache/{id}/` (unchanged). Targets that
-  are gone have their `cc-*` images shed with the `df-*` ones.
-- **Leftover sweep** and idle-age sweep cover `cc-*` as they cover every image.
+- **Caches yield to real data.** Compile caches and Dockerfile layer caches are rebuildable, so they
+  never cost a tenant a refused write: a deploy that fits the quota only without them sheds them at
+  activation (as `df-` already does), an object-store PUT refused for the quota sheds them and
+  re-checks once, and a data disk that would grow less than asked because of them sheds them first.
+- **Promotion** under the per-cache lock and the deploy lock, crash-safe `.meta` order. Lock order:
+  the warm-cache lock, then the compile-cache lock.
+- **`--no-cache`** resets it. **Project delete** purges `buildcache/{id}/` (unchanged). After each
+  build, `cc-*` images of targets that are gone or no longer build with `rust`/`trunk` are pruned with
+  the orphan `df-*` ones.
+- **Leftovers:** the leftover sweep and idle-age sweep cover `cc-*`; the boot reaper removes images
+  a crash left inside a jail.
+- **Returned files** are checked like the warm cache's: a regular file, fsynced, renamed to a unique
+  sibling. Teardown is told the run's outcome, so it can drop a compile cache from a run that did not
+  complete before anything else sees it.
 
 Key: `cc-{target tag}`; the `cc-` prefix is reserved like `df-` (a language key starting with it gets
 no warm cache), so the two never share a name or lock.
 
 ### 2.4 Disk admission
 
-The guest can grow the image's allocation up to its logical size during the build. That growth is
-reserved **without waiting** from the host build-disk budget (`BuildDiskBudget::reserve_now`) for
-`logical − allocated`, held until promotion is done. If it doesn't fit right now, the build runs
-without a compile cache (cold, logged). No change to `job_need` (no hold-and-wait, and non-Rust jobs
-reserve nothing more); `RLIMIT_FSIZE` covers the image's logical size. The move into and out of the
-jail is a rename (no copy).
+The guest can grow the image's allocation up to its logical size during the build. That growth
+(`logical − allocated`) is reserved **without waiting** from the host build-disk budget, at provision
+(sampled off the runtime, granted only if it fits now with nobody queued, so it never jumps the
+fair queue) and held, RAII, until the VM has exited and promotion is done. If it doesn't fit, the
+build runs without a compile cache (cold, logged). No change to `job_need` (no hold-and-wait, and
+non-Rust jobs reserve nothing more); `RLIMIT_FSIZE` covers the image's logical size. The moves into
+and out of the jail are renames (no copy).
 
 Logical size: `2 × scratch_size_bytes` (8 GiB on prod), so the attach check (`len == size`) also drops
 images made under an older size.
@@ -144,8 +179,9 @@ All tenants are hostile. What each property rests on:
   dependency, which also wipes the warm cache). The same bound already applies to the per-target
   artifact cache and to Go's compile-written GOCACHE.
 - **Disk exhaustion.** Fixed logical size; growth reserved from the build-disk budget or the cache is
-  skipped; at rest counted in the storage quota and refused at promotion past it; rotated past 3/4
-  allocation; one image per `(project, target)`, shed when the target goes.
+  skipped; at rest counted in the storage quota and refused at promotion past it; shed whenever it
+  would cost the tenant a deploy, an object or data-disk room; rotated past 3/4 allocation; one image
+  per `(project, target)`, pruned when the target goes.
 - **Fail open.** Every failure — no image, bad `.meta`, stale toolchain, extent mismatch, no budget,
   PATCH failure, guest mount failure, no `SYNCED` marker, quota — is a cold build, never a failed
   deploy. The room guarantee (§2.2.2) keeps a cold build from failing on a full cache.
@@ -165,6 +201,12 @@ Not covered by cargo: system libraries baked into the toolchain image that a `bu
 against (`rust_native_libs`) without declaring them with `rerun-if-changed`. The **toolchain-image
 digest** binding (§2.3) covers that: a rebake drops the cache.
 
+Also not covered: **vendored sources** (`cargo vendor` with a `source.*.directory` or
+`local-registry` replacement). Cargo fingerprints those packages by name and version only, so a
+re-vendored crate whose version didn't change would be called fresh. The stamp (§2.2.3) hashes every
+such directory a workspace `.cargo/config(.toml)` names (the app dir and its ancestors inside the
+workspace), so any change there deletes `target/`.
+
 ### 4.2 Path sources: mtimes
 
 Local (path) packages — the app's own crates — are fingerprinted by **mtime**: a unit is dirty when a
@@ -179,8 +221,17 @@ workspace path to `(sha256, assigned mtime)`. Before COMPILE, with `T` = the bui
 
 - a file whose hash matches its entry gets the recorded mtime;
 - a new or changed file gets `T` and a new entry;
-- a directory gets its recorded mtime if its sorted entry names hash the same, else `T` (cargo's
-  `rerun-if-changed=<dir>` scans directory mtimes, which is how a deletion shows).
+- a file's hash covers its mode bits too (an executable bit flipped is a change);
+- a directory gets its recorded mtime if its sorted (kind, name) entries hash the same, else `T`
+  (cargo's `rerun-if-changed=<dir>` scans directory mtimes, which is how a deletion shows);
+- **symlinks** keep whatever mtime the copy gives them, but their targets are recorded; if any link
+  was added, removed or retargeted since the last build, every workspace file gets `T` (a link can
+  change what a path resolves to without any file's content changing, and cargo follows links).
+
+The manifest is written (temp, fsync, rename) **before** COMPILE starts, with the high-water mark set
+to `T`. If that fails, the build runs without the cache. A `target/` with no readable manifest beside
+it is deleted (mtimes it was built against are unknown). After COMPILE the high-water mark is raised
+to the time COMPILE ended.
 
 A changed file's `T` is later than every output of an earlier build, so cargo rebuilds what it
 feeds; an unchanged file's recorded mtime is no later than the build that first saw it, so its
@@ -199,12 +250,15 @@ on a developer's machine. `--no-cache` is the escape hatch.
 
 ## 5. Tests
 
-- Unit (jkbuild): manifest mtime assignment (unchanged/changed/new/deleted, directory entry
-  changes, clock going backwards), room guarantee, stamp mismatch, serial check, cmdline flag.
-- Unit (orch): PATCH only after a successful seal; never before; disposition table (marker ×
-  outcome × attached).
+- Unit (jkbuild): manifest mtime assignment (unchanged/changed/new/deleted, mode change, directory
+  entry changes, symlink retarget, clock going backwards), manifest-first and missing-manifest wipe,
+  room guarantee (bytes and inodes), stamp mismatch incl. vendored dirs, placeholder check, cmdline
+  flag.
+- Unit (orch): PATCH only after a successful seal; never before; image moved into the jail only at
+  the seal; disposition table (marker-after-PATCH × outcome × attempted).
 - Unit (server): key/prefix reservation, request only for `rust`/`trunk` with a build network,
-  promotion/shed/sweep of `cc-*`, no-budget → none.
+  promotion/shed/prune/sweep of `cc-*`, no-budget → none, shed on object-store and data-disk
+  refusal.
 - On-box (`tools/dev test`, KVM): a real Rust server app built cold, then warm unchanged, then warm
   with one source line changed (and the new binary's behaviour checked, so a stale build fails the
   test), timed; plus corrupting the image at rest → cold build that still succeeds.
