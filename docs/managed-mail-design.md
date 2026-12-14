@@ -277,7 +277,10 @@ through its API:
 - **Blast radius.** Cloudflare can't scope a token below a zone, and a `jkbase.app` DNS-edit token
   could repoint `api.`, the apex or ACME records for the whole platform. So: only `jkbase-server`
   holds it, never the sandboxed `jkbase-mail`; and the reconciler refuses, in code, any create,
-  update or delete whose name isn't under `m.jkbase.app`, and lists only records under it. Moving
+  update or delete whose name isn't under `m.jkbase.app`, and lists only records under it. "Under"
+  is a DNS label-boundary match after normalising (lowercase, trailing dot stripped): the name is
+  `m.jkbase.app` or ends in `.m.jkbase.app`, so `evilm.jkbase.app` fails. An update checks the
+  existing record's name as well as the new one, so it can't move a record in or out. Moving
   `m.` to a zone of its own (a separate domain, or a Cloudflare subdomain zone if the plan allows)
   removes the risk; S1 checks the cost.
 - **Explicit records beat the `*.jkbase.app` wildcard**, so names under `m.` resolve to what we wrote,
@@ -529,7 +532,7 @@ concrete, and they are enforced at the gate, not left to the tenant:
   `List-Unsubscribe: <https://mail.{domain}/u/{token}>, <mailto:u-{token}@unsub.m.{domain}>` and
   `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, replacing any the tenant set.
   - **Token:** a random 128-bit id for a stored row (project, list, recipient), plus a 64-bit MAC over
-    the id under a per-project key, encoded lowercase base32 (42 characters, so it fits a mailto
+    the id under a per-project key, encoded lowercase base32 (192 bits, 39 characters unpadded, so it fits a mailto
     local part). It reveals nothing and can't be forged or enumerated. The row is created at send.
   - **HTTPS:** a POST records the unsubscribe within the request. A GET only shows a page with two
     buttons, "unsubscribe from *list*" and "unsubscribe from all of *sender*'s marketing". Link
@@ -543,11 +546,42 @@ concrete, and they are enforced at the gate, not left to the tenant:
     checks that SES's BYODKIM signature includes `List-Unsubscribe` and `List-Unsubscribe-Post`.
 - **Per-project unsubscribe list, enforced.** A `marketing` send to an address that unsubscribed from
   that list, or from all of the project's marketing, is dropped at the gate with an event, as a
-  suppression is. **The tenant can't undo it.** A re-subscribe counts only when the recipient
-  confirms it through jkbase: the tenant calls `resubscribe(list, address)`, and jkbase sends one
-  confirmation message itself (transactional stream, from the tenant's domain, with a jkbase-hosted
-  confirm link carrying its own token; confirm by POST). At most one confirmation per address per
-  list per 30 days. Only the recipient's click lifts the block.
+  suppression is. Addresses match case-folded. **The tenant can't undo it, start a re-subscribe, or
+  see anything that completes one.** There is no tenant `resubscribe` call. Assume every
+  unsubscribe token can leak to the tenant (ARF complaints and some auto-replies carry full
+  headers), so a token can unsubscribe but never re-subscribe. Two ways back, both run by jkbase:
+  - **Undo, for a misclick.** A POST that newly unsubscribes returns a page with an Undo button
+    whose nonce exists only in that HTTP response: single use, 10 minutes, and it reverts only the
+    record that POST created. A POST on an already-unsubscribed scope creates nothing and offers no
+    Undo, and any later unsubscribe (POST or mailto) of that (project, address) voids every
+    outstanding nonce. So a tenant replaying a leaked token can at most undo its own unsubscribe,
+    and can't beat the recipient's click and then revert it. No mail is involved.
+  - **Re-subscribe, started by the recipient on jkbase.** `https://mail.{domain}/r/{project-id}` is
+    a jkbase page the tenant may link to (from its signup form, say). The recipient enters the
+    address (POST; never in a URL). jkbase answers the same either way, and sends a confirmation
+    only if that address has an unsubscribe in that project, isn't suppressed, and has had none
+    from this project in the last 30 days. The limit is keyed on (project, case-folded address),
+    not on list, so list names don't widen it, and a new project has no unsubscribes to mail
+    about. The confirmation goes from jkbase's own address (`confirm@unsub.m.{domain}`, jkbase's
+    envelope sender, its own SES configuration set, no Reply-To), so auto-replies, out-of-office
+    quotes and bounces come back to jkbase, which discards them. Its text is fixed by jkbase and
+    names only the verified From domain, so it can't carry tenant content. Its link holds a fresh
+    128-bit token (stored hashed, single use, 7 days). Opening it shows the address's unsubscribed
+    scopes in that project (each list, and "all"); only a POST of the boxes the recipient ticks
+    lifts them, and the tenant gets a `resubscribed` event naming the scopes. A complaint about a
+    confirmation suppresses the address for confirmations from every project.
+  - **After "unsubscribe from all".** "All" also blocks lists that don't exist yet. Re-subscribing
+    to list `L` adds an exception to it, not a deletion: the gate drops a send to `L` unless the
+    newest record for `L` is a re-subscribe newer than the newest "all". A later "unsubscribe from
+    all" therefore overrides every earlier exception, and a later unsubscribe from `L` removes
+    `L`'s. Lifting "all" itself is a box of its own and leaves per-list unsubscribes in place.
+  - **Support.** No admin or support path lifts an unsubscribe directly, since that would just
+    move the tenant's request to us. Support can point a recipient at the page above; an erasure
+    request turns the stored address into a keyed hash, so the block survives it.
+  - **The bound.** The only mail a tenant can cause to an unsubscribed address is a jkbase-worded
+    confirmation, at most one per (project, address) per 30 days, by submitting the form itself.
+    Zero would need address proof without mail; mail *from* the address isn't proof, because a
+    tenant can aim the recipient's auto-responder at any jkbase address.
 - **`list` id required** on marketing sends (a short tenant-chosen name, such as `weekly`), so
   unsubscribes are per list, and the log can say which list a complaint came from.
 - **Complaint threshold stays 0.08%,** measured per stream (§4(f)). Gmail's line is 0.3%, and SES reviews
@@ -585,8 +619,13 @@ concrete, and they are enforced at the gate, not left to the tenant:
 - **P0-MAIL-10** Logs carry no message content.
 - **P0-MAIL-11** Every `marketing` message carries a jkbase-injected one-click unsubscribe, and a
   send to an address unsubscribed from that list is refused at the gate. Unsubscribe tokens are
-  unforgeable (random id + per-project MAC), a GET never unsubscribes, and only the recipient's own
-  confirmation through jkbase lifts an unsubscribe.
+  unforgeable (random id + per-project MAC), a GET never unsubscribes, and an unsubscribe token
+  never re-subscribes. No tenant call starts or completes a re-subscribe, and no admin path lifts
+  one. A block lifts only by an Undo nonce returned to the unsubscribing request itself, or by a
+  POST behind a link that jkbase mailed from its own address to the recipient after the recipient
+  asked on jkbase's page; neither secret is ever sent to the tenant. A tenant can cause at most one
+  jkbase-worded confirmation per (project, address) per 30 days, and a newer "unsubscribe from all"
+  overrides every earlier re-subscribe.
 
 ## 6. What it reuses
 
@@ -617,10 +656,17 @@ per junk connection near zero.
   test vectors, plus a validly signed message from a **foreign topic** that must be rejected, replays,
   and a hostile `SubscribeURL`), HMAC signing, forged `Authentication-Results` stripping.
 - **Marketing (§4(l)):** token round-trip and tamper/forgery rejection, GET has no side effect,
-  POST and mailto both unsubscribe, unsubscribed sends dropped per list and for "all", tenant
-  `resubscribe` doesn't lift the block until the recipient confirms, the 30-day confirmation limit,
-  stream-scoped pause (marketing complaints leave transactional sending), the bulk-on-transactional
-  flag.
+  POST and mailto both unsubscribe, unsubscribed sends dropped per list and for "all", case-folded
+  matching. Undo: works once within 10 minutes; none offered on an already-unsubscribed scope; a
+  later unsubscribe voids it; a replayed leaked token can't revert the recipient's own unsubscribe.
+  Re-subscribe: an unsubscribe token can't lift a block; the form answers identically and sends
+  nothing for a subscribed, suppressed or other-project address; one confirmation per (project,
+  address) per 30 days however many list names are used; the confirmation's From, envelope sender
+  and absence of Reply-To are jkbase's, and an auto-reply quoting its link reaches only jkbase's
+  discard; GET on the link changes nothing; only ticked scopes lift; the link is single use and
+  expires. "All": re-subscribing to a list under "all" lets that list through and no other; a newer
+  "all" blocks it again. Stream-scoped pause (marketing complaints leave transactional sending), the
+  bulk-on-transactional flag.
 - **Integration with `CaptureBackend`:** API send → queue → capture, with crash-restart mid-queue
   (nothing lost, nothing sent twice past the provider idempotency window).
 - **On-box e2e (real microVM):** a test app with `[mail.inbound]`. Inject with `swaks` at `:25` →
@@ -641,7 +687,7 @@ per junk connection near zero.
 | M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | PR (largest) |
 | M3 | VM submission on `172.16.0.1:587` | PR |
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
-| M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), resubscribe confirmation, per-list unsubscribe store, gate check, events | PR |
+| M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation, per-list unsubscribe store with "all" exceptions, gate check, events | PR |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
 | M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), first tenants (Joe's projects, lost-conn) | ops |
 
