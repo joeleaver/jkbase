@@ -18,6 +18,7 @@ use jkbase_control::store::{BuildPhase, BuildRecord, Project, ProjectState, Stor
 mod bun;
 mod console_flood;
 mod cache_lineage;
+mod compile_cache;
 mod df_harness;
 mod df_layer_cache;
 mod dockerfile;
