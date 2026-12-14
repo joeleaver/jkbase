@@ -143,9 +143,10 @@ pub(super) async fn run_quota(
     Ok(())
 }
 
-/// One line per cap the operator asked to set that the project doesn't now carry: the
-/// server capped it (a tenant asked for more than the default or its grant). Compared on
-/// the wire values, in the units the body was sent in.
+/// One line per cap the invocation asked to set that the project doesn't now carry: the
+/// server capped it (a tenant asked for more than the default or its current grant). An
+/// admin write is never capped, so this only fires for a tenant. Shown in the units the
+/// flag took (GiB, minutes), not the wire's bytes and seconds.
 fn capped_notes(
     sent: &serde_json::Map<String, serde_json::Value>,
     got: &serde_json::Value,
@@ -155,12 +156,23 @@ fn capped_notes(
         let (Some(want), Some(have)) = (want.as_u64(), got[key.as_str()].as_u64()) else {
             continue;
         };
-        if want != have {
-            notes.push(format!(
-                "{key} was capped: asked for {want}, the project has {have}. Only the \
-                 platform operator can raise a cap above the default or a current grant."
-            ));
+        if want == have {
+            continue;
         }
+        let (what, want, have) = match key.as_str() {
+            "build_seconds_per_month" => (
+                "build cap",
+                format!("{:.0} build-minutes", want as f64 / 60.0),
+                format!("{:.0}", have as f64 / 60.0),
+            ),
+            "storage_bytes_max" => ("storage cap", fmt_bytes(want), fmt_bytes(have)),
+            "bandwidth_bytes_per_month" => ("bandwidth cap", fmt_bytes(want), fmt_bytes(have)),
+            _ => (key.as_str(), want.to_string(), have.to_string()),
+        };
+        notes.push(format!(
+            "the {what} was capped: you asked for {want}, the project has {have}. Only the \
+             platform operator can raise a cap above the default or a current grant."
+        ));
     }
     notes
 }
@@ -235,7 +247,11 @@ mod tests {
         let capped = serde_json::json!({ "build_seconds_per_month": 60000 });
         let notes = capped_notes(&sent, &capped);
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("asked for 180000, the project has 60000"), "{}", notes[0]);
+        assert!(
+            notes[0].contains("build cap was capped: you asked for 3000 build-minutes, the project has 1000"),
+            "{}",
+            notes[0]
+        );
         let granted = serde_json::json!({ "build_seconds_per_month": 180000 });
         assert!(capped_notes(&sent, &granted).is_empty());
         // `0` clears a build-VM override to `null`: that is the request honoured, not capped.

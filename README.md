@@ -964,8 +964,9 @@ after the subcommand; the token can also come from `$JKBASE_TOKEN`. (`jkbase aut
 `jkbase l4 pin <name> <port>` and raising quotas above defaults via `--admin-token`
 (`$JKBASE_ADMIN_TOKEN`) — both no-ops on a server started without an admin token. Every project gets
 **1000 build-minutes** a month by default (wall clock per build VM, one VM per target); a project
-owner's `jkbase quota --set-build-minutes N` can lower its own cap, or raise it back up to the default
-or an operator's grant, never past them. With the admin
+owner's `jkbase quota --set-build-minutes N` can lower its own cap or raise it to the default; where an
+operator granted more, the owner can't go past that grant, and lowering it below the default gives the
+grant up. With the admin
 token, `jkbase quota --set-build-mem-mib N` sizes a project's build VMs (1024–32768 MiB; `0` returns
 it to the server default). `--set-build-timeout SECS` gives its build VMs longer to run
 (900–3600 s; default 900) and `--set-build-vcpus N` more CPUs (1–16; default 4); `0` clears either.

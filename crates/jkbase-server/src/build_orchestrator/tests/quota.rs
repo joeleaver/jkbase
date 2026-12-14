@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn quota_breaker_lets_an_admitted_build_finish_then_stops_it() {
-    let cap = 12_000; // the 200-build-minute platform default
+    let cap = 12_000; // 200 build-minutes (the platform default until 2026-12-14)
     // Admitted at the cap, the fan-out continues into the overdraft: the deploy the
     // intake gate let in is not billed for targets it then refuses to activate.
     assert!(!build_quota_tripped(cap, cap));

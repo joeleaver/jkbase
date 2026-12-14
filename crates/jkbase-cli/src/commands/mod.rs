@@ -105,7 +105,8 @@ pub enum Command {
         #[arg(long)]
         set_bandwidth_gib: Option<f64>,
         /// Set the monthly server-side build cap, in build-minutes (capped at the platform
-        /// default of 1000, or the current grant, unless a valid --admin-token raises it).
+        /// default of 1000, or at the current cap where an operator granted more, unless a
+        /// valid --admin-token raises it).
         #[arg(long)]
         set_build_minutes: Option<f64>,
         /// Set this project's build-VM RAM, in MiB (platform operator only: needs
