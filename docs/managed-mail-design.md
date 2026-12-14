@@ -85,9 +85,15 @@ platform's whole account paused. A message is tagged with `TenantName` on the v2
 a high-impact finding. jkbase still enforces its own stricter thresholds first (§4(f)). SES is then
 the second line, not the only one.
 
-To check during the spike (S1): tenants-per-account limit (reported 10,000, adjustable),
-per-tenant suppression lists (reported June 2026, not confirmed on an AWS page), and whether BYODKIM
-verification follows a CNAME chain (§4(c)).
+To check during the spike (S1):
+- the tenants-per-account limit (reported 10,000, adjustable);
+- Tenants availability in the chosen region (D12);
+- per-tenant suppression lists (reported June 2026, not confirmed on an AWS page), and turning off
+  account-level suppression per configuration set (§4(e));
+- whether SES refuses a send whose From identity isn't associated with the sending tenant (§4(d));
+- precedence between an `X-SES-TENANT` header and the API's `TenantName`;
+- that BYODKIM verification and custom MAIL FROM both work through a CNAME chain (§4(c));
+- BYODKIM key sizes accepted.
 
 ## 2. Scope
 
@@ -147,7 +153,8 @@ running its own outbound MTA), so we can tell them before it breaks.
 **(D4) A separate process, not in `jkbase-server`.** SMTP is untrusted protocol input from the whole
 internet. It runs in its own process with seccomp, Landlock, no access to tenant disks or the
 control-plane database, and a narrow local-socket protocol to `jkbase-server`. That protocol covers
-looking up a recipient domain, checking send policy, signing, metering and reporting events. This
+looking up a recipient domain, identifying a gateway source IP, checking send policy, fetching DKIM
+keys (only for host-side signing backends), metering and reporting events. This
 is the model the TURN design uses for `jkbase-turn`. A crash or exploit in the SMTP parser then has
 no tenant data within reach. Cost: one more supervised unit and an internal protocol. The object
 store, by contrast, runs in-process, but it only takes SigV4-authenticated HTTP through the proxy.
@@ -167,13 +174,17 @@ Who owns what:
 
 | Listener | Where | Notes |
 |---|---|---|
-| `:25` SMTP (MX) | public, all host IPv4s | socket-activated `jkbase-smtp.socket` → `take_listener("smtp")` (`socket_activation.rs:194`), so upgrades don't refuse connections. STARTTLS with the ACME cert for `mx.{domain}`. |
-| `mail.{domain}:443` | through `jkbase-proxy` | new reserved label `mail` in `RESERVED_LABELS` (`jkbase-control/src/store.rs:158`), and a routing branch beside `storage`/`auth` (`jkbase-proxy/src/lib.rs:629-659`). The proxy terminates TLS and forwards to loopback, as for the object store. |
-| `172.16.0.1:587` SMTP submission | host gateway, guests only | a new line in the `JKRUNFW` INPUT allow-list (`tools/setup-bridge.sh:108-153`). The project is identified by source IP via `project_for_ip`, the db-gateway pattern (`db_gateway.rs:249-254`), which the per-TAP ebtables source guard makes unforgeable. |
+| `:25` SMTP (MX) | public, all host IPv4s | a `jkbase-mail-smtp.socket` unit owned by **`jkbase-mail.service`**, not by jkbase-server (`take_listener` at `socket_activation.rs:194` lives in jkbase-server; jkbase-mail gets its own copy of the fd-adoption code). Upgrades of jkbase-mail then keep the listening socket. STARTTLS with the ACME cert for `mx.{domain}`. |
+| `mail.{domain}:443` | through `jkbase-proxy` | new reserved label `mail` in `RESERVED_LABELS` (`jkbase-control/src/store/domains.rs:8`), and a routing branch beside `storage`/`auth` (`jkbase-proxy/src/lib.rs:629-659`). The proxy terminates TLS and forwards to loopback, as for the object store. |
+| `172.16.0.1:587` SMTP submission | host gateway, guests only | a new line in the `JKRUNFW` INPUT allow-list (`tools/setup-bridge.sh:108-153`), **plus** the same `! -i jkbr0 … DROP` weak-host guard that 4230/4231 and :53 have, so the port isn't reachable from the uplink. The project is identified by source IP with the db-gateway lookup (`db_gateway.rs:323`), which the per-TAP ebtables source guard makes unforgeable. jkbase-mail has no store access, so the lookup goes over the local socket, and a **dedicated DB VM's address (`<p>.db`) is refused**: only app VMs submit mail. |
 
-Zero-bounce: `:25` follows the `:443` hand-off and drain. An SMTP session in DATA when drain starts
-gets the drain grace to finish. After that, a `421` (temporary failure) is correct, and the sender
-retries.
+Reserved labels: add `mail`, `mx` and `m` to `RESERVED_LABELS`, so no project can take a name the
+mail service uses.
+
+Zero-bounce: the drain needs designing for jkbase-mail as its own unit (it isn't the proxy's drain).
+An SMTP session in DATA when drain starts gets a grace period to finish. After that, a `421`
+(temporary failure) is correct, and the sender retries. Spooled messages survive the restart by
+construction (P0-MAIL-5).
 
 ### 4(b) The SMTP-in state machine (P0-MAIL-4)
 
@@ -185,8 +196,15 @@ the policy around it written here:
   an `<LF>.<LF>` that one hop treats as end-of-data hides a second message). It's the most important
   parser rule here.
 - **Limits:** line ≤ 1000 octets (RFC 5321), message ≤ the per-domain cap (default 25 MiB, D9),
-  ≤ 100 RCPT, header count and size limits, command and idle timeouts (slow-loris), connections per
-  source IP, and a global concurrency cap.
+  advertised with `SIZE` and **enforced while DATA streams** (abort with `552` at the cap, not after
+  reading it all), ≤ 100 RCPT, header count and size limits, command and idle timeouts (slow-loris),
+  connections per source IP, and a global concurrency cap.
+- **Global spool cap.** The spool shares a disk with VM data, so beside the per-project quota there
+  is a host-wide ceiling on spooled bytes (inbound and outbound together). At the ceiling, new
+  inbound gets `452` and new outbound gets `503`/`452`, never a disk-full host.
+- **Strip forged results.** Any incoming `Authentication-Results` header carrying our authserv-id
+  (`mx.{domain}`) is removed before we add ours (RFC 8601 §5), so a sender can't forge `dkim=pass`
+  for a tenant that reads the message rather than our header.
 - **RCPT-time decisions (P0-MAIL-3).** Unknown domain → `550` (we are not an open relay). Domain
   known but the local part not accepted by the project's recipient rule → `550` there and then.
   **Never accept and bounce later**, which would make jkbase a backscatter source. A project whose
@@ -199,38 +217,55 @@ the policy around it written here:
 ### 4(c) Domains, DNS and DKIM
 
 A mail domain is a custom domain the project has already verified (`_jkbase-challenge` TXT,
-`jkbase-control/src/api.rs:4898`), plus a mail enablement. `jkbase mail domain add acme.example`
-prints the records to publish:
+`jkbase-control/src/api/dns.rs:5-8`), plus a mail enablement. `jkbase mail domain add acme.example`
+prints the records to publish (`dom-xyz` is a per-mail-domain id, not per project):
 
 ```
-acme.example.                MX     10 mx.jkbase.app.                      (inbound only)
-acme.example.                TXT    "v=spf1 include:_spf.jkbase.app ~all"   (outbound)
-jk1._domainkey.acme.example. CNAME  jk1.prj-abc.dkim.jkbase.app.            (outbound)
-bounce.acme.example.         CNAME  prj-abc.bounce.jkbase.app.              (outbound)
-_dmarc.acme.example.         TXT    "v=DMARC1; p=none; rua=mailto:…"        (recommended)
+acme.example.                MX     10 mx.jkbase.app.                  (inbound only)
+jk1._domainkey.acme.example. CNAME  jk1.dom-xyz.dkim.m.jkbase.app.      (outbound)
+jk2._domainkey.acme.example. CNAME  jk2.dom-xyz.dkim.m.jkbase.app.      (outbound, for rotation)
+bounce.acme.example.         CNAME  dom-xyz.bounce.m.jkbase.app.        (outbound)
+_dmarc.acme.example.         TXT    "v=DMARC1; p=none; rua=mailto:…"    (recommended)
 ```
 
-**(D6) Every outbound record is a CNAME into a zone jkbase controls**, except the SPF include, which
-is also ours. The tenant publishes them once. Afterwards jkbase can rotate DKIM keys, change the
-custom MAIL FROM's MX, or move to another delivery backend by changing **its own** records, never by
-asking every tenant to edit their DNS. That's the one decision here that would be prohibitively
-expensive to change later. (Without it, tenants publish SES-specific `*.dkim.amazonses.com` CNAMEs,
-and switching providers means touching every tenant's zone.)
+**No apex SPF record.** SPF is evaluated on the envelope MAIL FROM domain, which is always
+`bounce.acme.example`, and that gets its SPF through the CNAME. Asking for an apex `v=spf1` record
+would give a tenant who already has one (Google Workspace, say) two SPF records, which is a permerror
+that breaks their existing mail. If a tenant also sends as `acme.example` from elsewhere, their own
+apex record is unaffected.
 
-- `_spf.jkbase.app` contains `include:amazonses.com` today, plus our own IPs if `DirectMx` arrives.
-- `prj-abc.bounce.jkbase.app` has `MX 10 feedback-smtp.<region>.amazonses.com` and an SPF TXT, so
-  SES's custom MAIL FROM works, and the Return-Path domain aligns for DMARC SPF alignment. A CNAME at
-  a non-apex name carries all record types, so `bounce.acme.example` inherits both.
-- `jk1.prj-abc.dkim.jkbase.app` holds the TXT `v=DKIM1; k=rsa; p=…` for the project's key.
+**(D6) Every outbound record is a CNAME into a zone jkbase controls.** The tenant publishes them
+once. Afterwards jkbase can rotate DKIM keys, change the custom MAIL FROM's MX, or move to another
+delivery backend by changing **its own** records, never by asking every tenant to edit their DNS.
+That's the one decision here that would be prohibitively expensive to change later. (Without it,
+tenants publish SES-specific `*.dkim.amazonses.com` CNAMEs, and switching providers means touching
+every tenant's zone.)
 
-**Who answers for `dkim.jkbase.app` and `bounce.jkbase.app`? (D7)** jkbase's apex zone is on
-Cloudflare. Two options:
+- `dom-xyz.bounce.m.jkbase.app` has `MX 10 feedback-smtp.<region>.amazonses.com` and the TXT
+  `v=spf1 include:amazonses.com -all` (plus our own IPs if `DirectMx` arrives), so SES's custom MAIL
+  FROM works, and the Return-Path domain aligns (relaxed) with `acme.example` for DMARC. A CNAME at a
+  non-apex name redirects every record type, so `bounce.acme.example` gets both.
+- `jk1.dom-xyz.dkim.m.jkbase.app` holds the TXT `v=DKIM1; k=rsa; p=…` for the active key. `jk2`
+  holds the next key, or nothing.
+- **Bounce domain per mail domain, not per project.** A project with two mail domains has two bounce
+  domains, and each From domain sends with its own, or SPF alignment fails for the second.
 
-1. **Delegate a subzone** (`m.jkbase.app NS mx.jkbase.app`) to a small **authoritative-only** DNS
-   responder in `jkbase-server`. It answers from the control store, so a key change is instant and
-   there's no dependency on a DNS vendor. It needs response-rate limiting and minimal answers so it
-   isn't an amplifier, and it's a second DNS service to run (beside the forwarder at
-   `dns_forwarder.rs`). `hickory-server` covers the protocol.
+**Rotation uses the two pre-published selectors.** Receivers look up the selector named in the
+signature, so a key can only move to a selector the tenant already has a CNAME for. To rotate from
+`jk1` to `jk2`: publish the new key at `jk2` in our zone; once it resolves, switch the SES identity's
+BYODKIM signing attributes to selector `jk2` (`PutEmailIdentityDkimSigningAttributes`); keep `jk1`
+answering for a week so in-flight signatures still verify; then clear it. The next rotation goes back
+to `jk1`. No tenant DNS change, ever.
+
+**Who answers for `m.jkbase.app`? (D7)** jkbase's apex zone is on Cloudflare, where a `*.jkbase.app`
+wildcard would otherwise answer these names. Two options:
+
+1. **Delegate the subzone** `m.jkbase.app` (with **two NS names**, per RFC 2182, both reaching the
+   host's addresses now and spread across hosts when HA lands) to a small **authoritative-only** DNS
+   responder in `jkbase-server`. Every name above is under `m.`. It answers from the control store,
+   so a key change is instant and there's no dependency on a DNS vendor. It needs response-rate
+   limiting and minimal answers so it isn't an amplifier, and it's a second DNS service to run (beside
+   the forwarder at `dns_forwarder.rs`). `hickory-server` covers the protocol.
 2. **Write records through the DNS provider's API** (Cloudflare today, pluggable). No new public
    service, but every key mint or rotation depends on a vendor API and its rate limits, and the
    records live outside the control store.
@@ -240,8 +275,12 @@ authoritative answer set is tiny and fully determined by the control store.
 
 **DKIM keys.** One RSA-2048 key per project per selector (Ed25519 DKIM, RFC 8463, isn't verified
 widely enough yet to sign with alone). Stored like the jkbase-Auth signing keys: a new
-`MAIL_DKIM_KEYS` redb table keyed by project, minted under the write lock, rotated by adding selector
-`jk2` before retiring `jk1` (`store.rs:3257`/`:3319` pattern). Unlike the jkbase-Auth key, **the
+`MAIL_DKIM_KEYS` redb table keyed by mail domain, minted under the write lock, rotated between `jk1`
+and `jk2` as above (the `AUTH_SIGNING_KEYS` pattern: `store/tables.rs:117`,
+`store/auth_keys.rs:139` mint, `:201` rotate). **Who signs:** with the SES backend, SES signs (BYODKIM)
+and jkbase does not, so messages carry one signature for the tenant's domain plus SES's own
+`amazonses.com` one. `DirectMx` and `CaptureBackend` sign on the host with the same key, so the e2e
+test checks a real signature. Unlike the jkbase-Auth key, **the
 DKIM private key has to be given to the sending backend**: SES BYODKIM uploads it, so SES signs as
 the tenant's domain. That's a stated deviation from "the private key never leaves the host". It goes
 only to the delivery backend, over its API, and the same key works with `DirectMx` later. The
@@ -257,23 +296,41 @@ selector.
 **Submission paths.**
 - `POST https://mail.{domain}/v1/send`, `Authorization: Bearer jkmk_…`. A project mail key, minted
   and revoked with the CLI and stored like object-store access keys (`ACCESS_KEYS` pattern,
-  `store.rs:66-72`), but hashed, since we never need to recompute a signature with it. JSON body, or
-  `{"raw": "<base64 RFC 5322>"}`.
+  `store/tables.rs:56`), but hashed, since we never need to recompute a signature with it. JSON body,
+  or `{"raw": "<base64 RFC 5322>", "to": [...]}` with the envelope recipients given explicitly.
 - SMTP on `172.16.0.1:587` from inside the project's VMs. Identity is the source IP. `AUTH PLAIN`
   with the mail key is accepted and, if given, must match the source project. That way apps whose
   libraries insist on auth still work, and a key from project A can't send as B even inside B's VM
   (D5).
 
 **Message construction.** JSON sends are built with a proper builder (`mail-builder`), and header
-values containing CR or LF are rejected, which closes header injection. Raw sends are parsed only far
-enough to read `From`, `Sender`, `To`/`Cc`/`Bcc` and size.
+values containing CR or LF are rejected, which closes header injection. Raw sends (API `raw` or SMTP
+DATA) are parsed with **one strict header parser** and normalised before policy runs:
+
+- **Exactly one `From` header with exactly one mailbox**, and at most one `Sender` with one mailbox.
+  Duplicate headers, group syntax, several mailboxes, or an address that only resolves after
+  encoded-word or comment decoding are rejected. The From that policy checks must be the only From
+  the provider or a mail client can see.
+- **Every `X-SES-*` header is stripped** (`X-SES-TENANT`, `X-SES-CONFIGURATION-SET`,
+  `X-SES-MESSAGE-TAGS`, the `X-SES-*-ARN` family…). SES acts on these, so a tenant could otherwise
+  choose another project's tenant or configuration set. jkbase sets tenant and configuration set only
+  through API parameters.
+- **`Bcc` is stripped**, and the envelope recipients are passed explicitly as SES's `Destination`,
+  so SES never falls back to reading recipients out of the headers.
+- **Auto-replies:** a message with `Auto-Submitted` other than `no` is sent only to the original
+  envelope sender, never to addresses taken from the message, which keeps tenant auto-responders
+  from becoming a backscatter path. The docs tell tenants to set and honour `Auto-Submitted`
+  (RFC 3834).
 
 **Policy, in order** (in `jkbase-server`, called over the local socket; any failure → 4xx/5xx to the
 submitter, nothing queued):
 1. The project has **outbound approved** (§4(f)) and is not paused.
 2. The header `From` domain (and `Sender`, if present) is one of the project's verified, enabled
-   mail domains, or a subdomain of one. The envelope MAIL FROM is **forced** to the project's bounce
-   domain. A project can never send as a domain it hasn't proven (**P0-MAIL-2**).
+   mail domains, or a subdomain of one. The envelope MAIL FROM is **forced** to that domain's bounce
+   domain. A project can never send as a domain it hasn't proven (**P0-MAIL-2**). This check is the
+   only barrier: every project's domains are verified identities in the same SES account, so SES alone
+   would let project A send as B (unless S1 shows Tenants refuse identities not associated with the
+   sending tenant, which would be a second barrier, not a replacement).
 3. Recipients ≤ 50 per message, and none on the project's suppression list.
 4. Message size ≤ 10 MiB (D9).
 5. Rate and volume caps (§4(f)) have room. Then reserve.
@@ -304,11 +361,28 @@ per-project configuration set whose event destination is an SNS topic. `CaptureB
 messages for tests and the on-box e2e. AWS credentials are an IAM user scoped to `ses:*` on the one
 account and region, in a drop-in like the admin token. Region (D12).
 
-**Events back.** SNS posts to `https://mail.{domain}/_provider/ses`. jkbase-mail **verifies the SNS
-message signature** (fetching the signing cert only from `sns.<region>.amazonaws.com` over HTTPS) and
-rejects anything unsigned. Bounce → hard bounces go on the project's suppression list. Complaint →
-suppress, and count toward reputation. Delivery → metering and events. Every event is also queued
-for the project's `[mail.events]` webhook (§4(g)).
+**Events back (P0-MAIL-9).** SNS posts to `https://mail.{domain}/_provider/ses`. A valid SNS
+signature only proves that *some* AWS topic sent the message: anyone can create a topic in their own
+account and have AWS sign forged complaint events naming another project's messages, pushing that
+project over the reputation gate. So jkbase-mail accepts an event only if **all** of these hold:
+
+- `TopicArn` equals the one configured topic (our account id, our region, our topic name);
+- `SignatureVersion` is `2` (SHA-256), and the signature verifies;
+- `SigningCertURL` matches `^https://sns\.<region>\.amazonaws\.com/[^/?#]+\.pem$` exactly (anchored,
+  not a substring), and the fetched cert is cached by URL;
+- the `Timestamp` is within an hour, and the `MessageId` hasn't been seen (replay cache);
+- for `SubscriptionConfirmation`, the topic matches and `SubscribeURL` matches the same anchored
+  host pattern before we fetch it (otherwise it's an SSRF).
+
+The project an event belongs to is found from the **stored provider message id** recorded at
+submit, never from tags or headers in the event. Then: hard bounce → the project's suppression list.
+Complaint → suppress, and count toward reputation. Delivery → metering and events. Every event is
+also queued for the project's `[mail.events]` webhook (§4(g)).
+
+**SES account-level suppression is turned off** on every configuration set (`SuppressionOptions`).
+Otherwise one project's complaint puts the address on the account-wide list, and every other project
+silently can't reach it. jkbase's per-project list replaces it (or SES's per-tenant list, if S1
+confirms it).
 
 ### 4(f) Abuse controls (the outbound risk)
 
@@ -350,9 +424,13 @@ hibernated app wakes. The request has:
 - `Content-Type: message/rfc822`, with the **raw message, unparsed**, as the body.
 - Headers: `Jkbase-Mail-From` (envelope), `Jkbase-Mail-To` (the one recipient; one POST per
   accepted recipient), `Jkbase-Mail-Id`, `Jkbase-Mail-Auth` (the `Authentication-Results` value),
-  `Jkbase-Mail-Remote-Ip`, and **`Jkbase-Signature`**: HMAC-SHA256 over id, timestamp and body hash,
-  with a per-project secret injected as `JKBASE_MAIL_SIGNING_SECRET`. The app checks it, and a forged
-  POST from the internet to the same path is rejected. SDK helpers verify it.
+  `Jkbase-Mail-Remote-Ip`, `Jkbase-Mail-Timestamp`, and **`Jkbase-Signature`**: HMAC-SHA256 over a
+  canonical string of id, timestamp, envelope from, recipient, auth results, remote IP and the body's
+  SHA-256, with a per-project secret injected as `JKBASE_MAIL_SIGNING_SECRET`. Every header the app
+  might act on is covered. The app checks it (and rejects timestamps older than 5 minutes), so a
+  forged POST from the internet to the same path is rejected. SDK helpers verify it.
+- `route` must be a plain absolute path (no scheme, host, query, `..` or encoded separators). It is
+  always dispatched to the project's own app, never to a URL.
 - 2xx → delivered and the spool copy deleted. 4xx (except 408/429) → permanent failure, logged, no
   bounce to the sender (we already accepted it; backscatter rule). 5xx, 408, 429 or a timeout → retry
   with backoff for up to 3 days (D13), counted against the project's queued-bytes quota.
@@ -369,20 +447,21 @@ VM.
 - **DMARC `p=reject` failure → `550` at end of DATA** (unless a trusted ARC chain says otherwise).
   `p=quarantine` → accept, marked in the results.
 - **Connecting-IP reputation.** A DNSBL lookup tagged in a header, not a rejection, in v1. Trap:
-  Spamhaus's public mirrors refuse queries from large shared resolvers and from commercial users at
-  volume. A paid DQS key or a different list is needed, so it's an ops decision (D14).
+  Spamhaus's public mirrors refuse queries from large shared resolvers, and their free terms exclude
+  commercial use, which a hosting platform almost certainly is. So it's a paid DQS subscription, a
+  different list, or no DNSBL in v1. An ops decision (D14).
 - Content scoring: later (rspamd, sandboxed, §10).
 
 ### 4(i) Metering & quota
 
-New hourly-bucket fields (`store.rs:626-658` pattern) with `QuotaLimits` entries (`:701`) and admin
-`jkbase quota --set-…` flags (`commands/quota.rs`):
+New hourly-bucket usage fields with `QuotaLimits` entries (`jkbase-control/src/store/quota.rs:47`)
+and admin `jkbase quota --set-…` flags (`jkbase-cli/src/commands/quota.rs`):
 
 | Resource | Default | Notes |
 |---|---|---|
 | `mail_sent` (messages) | 0 until approved, then 200/day → warm-up | the outbound cap |
 | `mail_received` (messages) | 2,000/day | |
-| `mail_queued_bytes` (inbound spool) | 256 MiB | full → `452` at RCPT |
+| `mail_queued_bytes` (inbound + outbound spool) | 256 MiB per project, plus the host-wide ceiling (§4(b)) | full → `452` |
 | `mail_bytes` (in + out) | counted into the existing bandwidth quota | no new billing line |
 
 ### 4(j) Logging & retention
@@ -406,8 +485,9 @@ the content (D15).
 
 - **P0-MAIL-1** No tenant VM can send SMTP to the internet on port 25. Outbound mail from jkbase IPs
   or reputation goes only through `jkbase-mail`'s policy gate.
-- **P0-MAIL-2** A project can send only with a header From in a domain it has verified and enabled;
-  the envelope sender is always the project's own bounce domain. Never an open relay.
+- **P0-MAIL-2** A project can send only with a single header From in a domain it has verified and
+  enabled; the envelope sender is always that domain's bounce domain; tenant-supplied provider
+  control headers (`X-SES-*`) never reach the provider. Never an open relay.
 - **P0-MAIL-3** Inbound mail is accepted only for recipients a project's rules accept, decided at
   RCPT time. jkbase never generates a bounce to an unauthenticated envelope sender (no backscatter).
 - **P0-MAIL-4** SMTP input is parsed with strict CRLF framing and hard limits, in a sandboxed process
@@ -420,7 +500,9 @@ the content (D15).
   app.
 - **P0-MAIL-8** DKIM private keys leave the host only to the configured delivery backend, over its
   API.
-- **P0-MAIL-9** Provider events are accepted only with a valid provider signature (SNS).
+- **P0-MAIL-9** Provider events are accepted only from jkbase's own configured topic, with a valid
+  signature, fresh and not replayed, and are attributed to a project only by the stored provider
+  message id.
 - **P0-MAIL-10** Logs carry no message content.
 
 ## 6. What it reuses
@@ -446,8 +528,11 @@ per junk connection near zero.
 ## 8. Testing
 
 - **Unit:** the SMTP state machine (smuggling vectors: bare LF, `<LF>.<LF>`, `<CR>.<CR>`, mixed;
-  oversized lines; pipelining floods; RCPT limits), policy (From alignment, subdomains, suppression,
-  caps, pause), DKIM key rotation, SNS signature verification (real AWS test vectors), HMAC signing.
+  oversized lines; pipelining floods; RCPT limits; `SIZE` enforced mid-DATA), policy (From alignment,
+  subdomains, duplicate From/Sender, multi-mailbox From, encoded-word tricks, `X-SES-*` and `Bcc`
+  stripping, suppression, caps, pause), DKIM rotation between `jk1`/`jk2`, SNS verification (real AWS
+  test vectors, plus a validly signed message from a **foreign topic** that must be rejected, replays,
+  and a hostile `SubscribeURL`), HMAC signing, forged `Authentication-Results` stripping.
 - **Integration with `CaptureBackend`:** API send → queue → capture, with crash-restart mid-queue
   (nothing lost, nothing sent twice past the provider idempotency window).
 - **On-box e2e (real microVM):** a test app with `[mail.inbound]`. Inject with `swaks` at `:25` →
@@ -499,5 +584,5 @@ M1 → M2 → M3 are sequential. M4 depends only on M1 and can run beside M2.
 | D11 | Outbound needs manual admin approval per project in v1 | **Yes** |
 | D12 | SES region: `ca-central-1` (near the OVH host) vs. `us-east-1` | **`ca-central-1`**, if S1 shows Tenants are available there |
 | D13 | Inbound retry window to a down app: 3 days | **Yes** |
-| D14 | DNSBL source for inbound IP reputation (Spamhaus DQS is paid) | **Spamhaus DQS free tier if eligible, else tag-only off** |
+| D14 | DNSBL source for inbound IP reputation (Spamhaus's free terms exclude commercial use) | **No DNSBL in v1**; revisit with a paid DQS subscription once inbound volume shows a need |
 | D15 | Mail content may carry PHI only after an AWS BAA covers the SES account | **Yes; no PHI before then** |
