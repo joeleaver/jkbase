@@ -260,8 +260,11 @@ to `jk1`. No tenant DNS change, ever.
 **Who answers for `m.jkbase.app`? (D7)** jkbase's apex zone is on Cloudflare, where a `*.jkbase.app`
 wildcard would otherwise answer these names. Two options:
 
-1. **Delegate the subzone** `m.jkbase.app` (with **two NS names**, per RFC 2182, both reaching the
-   host's addresses now and spread across hosts when HA lands) to a small **authoritative-only** DNS
+1. **Delegate the subzone** `m.jkbase.app` with **two NS names** (`ns1.m.jkbase.app`,
+   `ns2.m.jkbase.app`, with glue A records at Cloudflare since they sit inside the zone). Per RFC 2182
+   they should be on separate hosts; on a single host that is met on paper only, and a host outage
+   takes DKIM and bounce-domain lookups down with everything else. They spread across hosts when HA
+   lands. The delegation goes to a small **authoritative-only** DNS
    responder in `jkbase-server`. Every name above is under `m.`. It answers from the control store,
    so a key change is instant and there's no dependency on a DNS vendor. It needs response-rate
    limiting and minimal answers so it isn't an amplifier, and it's a second DNS service to run (beside
@@ -273,7 +276,7 @@ wildcard would otherwise answer these names. Two options:
 Recommendation: **(1)**. It stays consistent with "the platform holds its own state", and the
 authoritative answer set is tiny and fully determined by the control store.
 
-**DKIM keys.** One RSA-2048 key per project per selector (Ed25519 DKIM, RFC 8463, isn't verified
+**DKIM keys.** One RSA-2048 key per mail domain per selector (Ed25519 DKIM, RFC 8463, isn't verified
 widely enough yet to sign with alone). Stored like the jkbase-Auth signing keys: a new
 `MAIL_DKIM_KEYS` redb table keyed by mail domain, minted under the write lock, rotated between `jk1`
 and `jk2` as above (the `AUTH_SIGNING_KEYS` pattern: `store/tables.rs:117`,
@@ -317,10 +320,11 @@ DATA) are parsed with **one strict header parser** and normalised before policy 
   through API parameters.
 - **`Bcc` is stripped**, and the envelope recipients are passed explicitly as SES's `Destination`,
   so SES never falls back to reading recipients out of the headers.
-- **Auto-replies:** a message with `Auto-Submitted` other than `no` is sent only to the original
-  envelope sender, never to addresses taken from the message, which keeps tenant auto-responders
-  from becoming a backscatter path. The docs tell tenants to set and honour `Auto-Submitted`
-  (RFC 3834).
+- **Auto-replies:** jkbase can't know, for an arbitrary outbound send, who the "original sender" was,
+  so this is guidance, not enforcement: the docs tell tenants to honour RFC 3834 (never auto-reply to
+  mail that is itself `Auto-Submitted`, a bounce, or a list message, and reply only to the envelope
+  sender jkbase passed in `Jkbase-Mail-From`). Auto-responder loops are still bounded by the send
+  caps and the reputation gate.
 
 **Policy, in order** (in `jkbase-server`, called over the local socket; any failure → 4xx/5xx to the
 submitter, nothing queued):
@@ -370,9 +374,14 @@ project over the reputation gate. So jkbase-mail accepts an event only if **all*
 - `SignatureVersion` is `2` (SHA-256), and the signature verifies;
 - `SigningCertURL` matches `^https://sns\.<region>\.amazonaws\.com/[^/?#]+\.pem$` exactly (anchored,
   not a substring), and the fetched cert is cached by URL;
-- the `Timestamp` is within an hour, and the `MessageId` hasn't been seen (replay cache);
-- for `SubscriptionConfirmation`, the topic matches and `SubscribeURL` matches the same anchored
-  host pattern before we fetch it (otherwise it's an SSRF).
+- the `Timestamp` is within an hour, and the `MessageId` hasn't been processed (replay cache; an
+  id is recorded only after its event is durably applied, so an SNS retry after a crash still lands);
+- for `SubscriptionConfirmation`, the topic matches and `SubscribeURL` is `https` with host exactly
+  `sns.<region>.amazonaws.com` (host check only; the path is SNS's) before we fetch it (otherwise
+  it's an SSRF).
+
+Header names are matched case-insensitively everywhere in this doc, and a header name with
+whitespace before the colon is rejected, not normalised.
 
 The project an event belongs to is found from the **stored provider message id** recorded at
 submit, never from tags or headers in the event. Then: hard bounce → the project's suppression list.
@@ -554,7 +563,7 @@ per junk connection near zero.
 | M3 | VM submission on `172.16.0.1:587` | PR |
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
-| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, DNS (`mx`, `_spf`, subzone NS), first tenant | ops |
+| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, DNS (`mx`, `m.` delegation with glue), first tenant | ops |
 
 M1 → M2 → M3 are sequential. M4 depends only on M1 and can run beside M2.
 
