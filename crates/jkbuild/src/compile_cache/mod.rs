@@ -19,8 +19,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Where the guest mounts the compile cache.
-pub const MOUNTPOINT: &str = "/ccache";
+/// Where the guest mounts the compile cache: under the init's own `/run` tmpfs, since the
+/// toolchain root is read-only (a mountpoint can't be made there) and anywhere under
+/// `/scratch` would overlap the workspace it is bound into.
+pub const MOUNTPOINT: &str = "/run/ccache";
 /// Its device node: always the drive after the warm cache (`vde`), which the host requires.
 pub const DEVICE: &str = "/dev/vdf";
 /// The sysfs size (512-byte sectors) of [`DEVICE`].

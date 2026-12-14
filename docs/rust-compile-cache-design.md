@@ -85,18 +85,18 @@ forges it only gets an unclean image kept for its own later builds (§3).
 After `wait_for_seal` returns:
 
 1. If `jkbase.ccache=1` and `vdf` was 8 sectors before the seal: wait up to 10 s for
-   `/sys/block/vdf/size` to exceed the placeholder, then mount it at `/ccache` (`nosuid,nodev`). Any
+   `/sys/block/vdf/size` to exceed the placeholder, then mount it at `/run/ccache` (`nosuid,nodev`; under the init's `/run` tmpfs, as the toolchain root is read-only). Any
    failure → build exactly as today (target on scratch); the host then deletes the image.
-2. **Room guarantee:** if `/ccache` has less free space than the scratch drive's size (what a cold
-   build has today), or fewer free inodes than a fresh ext4 of that size, delete `/ccache/target`
+2. **Room guarantee:** if `/run/ccache` has less free space than the scratch drive's size (what a cold
+   build has today), or fewer free inodes than a fresh ext4 of that size, delete `/run/ccache/target`
    first. A cold build therefore always has at least the room it has today; the image's logical size
    is twice the scratch size, so the cache can hold one full target plus churn.
-3. **Toolchain stamp** (`/ccache/stamp`): `rustc -vV` of the toolchain this build compiles with, the
+3. **Toolchain stamp** (`/run/ccache/stamp`): `rustc -vV` of the toolchain this build compiles with, the
    target triple set, and a hash of every vendored source directory the workspace's
    `.cargo/config(.toml)` files point at (`source.*.directory`, `local-registry`; §4.1). A mismatch
-   deletes `/ccache/target`.
+   deletes `/run/ccache/target`.
 4. **Source mtimes** (§4.2), and the manifest written **before** COMPILE starts.
-5. **Target directory:** the cache's `/ccache/target` is bind-mounted onto the target directory
+5. **Target directory:** the cache's `/run/ccache/target` is bind-mounted onto the target directory
    cargo would use anyway (`cargo metadata --offline --no-deps`'s `target_directory`), so every path
    the tenant's build sees is the same as today. Trunk: its `wasm-bindgen` output dir under the target
    is deleted first (trunk reuses it without a fingerprint).
@@ -216,7 +216,7 @@ upload mtimes instead would be *wrong*: redeploying an older tree, or a tree fro
 clock is behind, could carry a changed file with an mtime older than the cached output, and cargo
 would call it fresh.
 
-So jkbuild assigns mtimes from **content**: a manifest on the cache (`/ccache/mtimes`) maps each
+So jkbuild assigns mtimes from **content**: a manifest on the cache (`/run/ccache/mtimes`) maps each
 workspace path to `(sha256, assigned mtime)`. Before COMPILE, with `T` = the build's start time:
 
 - a file whose hash matches its entry gets the recorded mtime;
