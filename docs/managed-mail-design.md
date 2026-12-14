@@ -685,6 +685,14 @@ concrete, and they are enforced at the gate, not left to the tenant:
       spend it, so jkbase watches that domain in Gmail Postmaster Tools and the daily digest flags
       projects with high confirmation volume. S1 proved one identity in two tenants; M2b confirms
       jkbase's identity can join a realistic number of marketing tenants (thousands).
+    - **Accepted leak (Joe, 2026-12-14).** The marketing gate counts confirmations, and the tenant
+      sees whether the gate paused it. A tenant can steer its own bounce rate to sit exactly at the
+      gate's line (mail dead addresses on a domain it controls), then submit a known unsubscriber on
+      the form: if the gate trips, a confirmation went out, so that address had *not* asked in the
+      last 30 days; if not, it had. Each probe answers one yes/no about an address the tenant already
+      knows unsubscribed, and pauses the tenant's own marketing. Closing it would mean judging
+      confirmations by a separate pause, which an outsider with a few addresses could then hold
+      shut on any project, 7 days at a time; the denial is worse than this leak.
   - **After "unsubscribe from all".** "All" also blocks lists that don't exist yet. Re-subscribing
     to list `L` adds an exception to it, not a deletion: the gate drops a send to `L` unless the
     newest record for `L` is a re-subscribe newer than the newest "all". A later "unsubscribe from
