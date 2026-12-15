@@ -179,6 +179,9 @@ fn accepted_is_idempotent_and_meters_once() {
         report("nope", "p1", &["a@acme.test"]),
         report("in_zz", "p1", &["a@acme.test"]),
         report("in_01", "p1", &[]),
+        // Not this project's domain: can't be metered against it.
+        report("in_02", "p1", &["a@other.test"]),
+        report("in_03", "p2", &["a@acme.test"]),
     ] {
         assert!(!store.record_mail_inbound_accepted(&bad, NOW).unwrap());
     }
@@ -238,6 +241,7 @@ fn settle_moves_queued_once() {
 fn secret_is_sticky_and_teardown_drops_everything() {
     let (store, _p) = tmp_db();
     receiver(&store, "p1", "t1", "acme.test");
+    receiver(&store, "p10", "t1", "x.test");
     let s = store.mail_inbound_secret("p1").unwrap();
     assert!(s.starts_with("jkms_") && s.len() > 40);
     assert_eq!(store.mail_inbound_secret("p1").unwrap(), s);
@@ -260,6 +264,7 @@ fn secret_is_sticky_and_teardown_drops_everything() {
 #[test]
 fn gc_drops_old_rows_and_days() {
     let (store, _p) = tmp_db();
+    receiver(&store, "p1", "t1", "acme.test");
     store
         .record_mail_inbound_accepted(&report("in_0e", "p1", &["a@acme.test"]), NOW)
         .unwrap();

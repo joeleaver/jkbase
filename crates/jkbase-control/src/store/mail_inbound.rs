@@ -162,7 +162,7 @@ impl Store {
 
     /// Record a spooled message: one `Queued` row per recipient, the daily count and metering, in
     /// one transaction. Idempotent per row, so a retried report counts nothing twice. `false` =
-    /// the report is malformed (never retried).
+    /// the report is malformed or names a recipient that isn't the project's (never retried).
     pub fn record_mail_inbound_accepted(&self, r: &AcceptedReport, now: u64) -> Result<bool> {
         if !valid_in_id(&r.in_id)
             || r.recipients.is_empty()
@@ -170,6 +170,17 @@ impl Store {
             || r.size > MAX_INBOUND_MESSAGE_BYTES
         {
             return Ok(false);
+        }
+        // Each recipient must be a mail domain of the project the report names (bound now), so
+        // a report can't meter or log mail against someone else's project.
+        for a in &r.recipients {
+            let Some((_, domain)) = split_recipient(&a.recipient) else {
+                return Ok(false);
+            };
+            match self.get_mail_domain(&domain)? {
+                Some(md) if md.project_id == a.project_id && self.mail_domain_binding_valid(&md)? => {}
+                _ => return Ok(false),
+            }
         }
         let txn = self.db.begin_write()?;
         {
