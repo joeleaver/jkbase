@@ -34,7 +34,7 @@ fn guard_accepts_only_the_two_owned_shapes() {
         format!("jk1.{DOM}.dkim.m.jkbase.app.evil.com"),
         format!("jk3.{DOM}.dkim.m.jkbase.app"),
         format!("x.jk1.{DOM}.dkim.m.jkbase.app"),
-        format!("jk1.dom-0123.dkim.m.jkbase.app"),
+        "jk1.dom-0123.dkim.m.jkbase.app".to_string(),
         format!("{DOM}.dkim.m.jkbase.app"),
         format!("x.{DOM}.bounce.m.jkbase.app"),
         format!("{DOM}.bounce.m.jkhost.app"),
