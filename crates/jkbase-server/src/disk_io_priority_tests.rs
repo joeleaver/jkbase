@@ -101,6 +101,72 @@ fn prod_raid1_caps_builds_and_ops_on_md_not_its_members() {
     assert_eq!(f.io_max(OPS_CGROUP), want);
     assert_eq!(f.io_max("jkbase-runtime"), "", "tenants stay uncapped");
     assert_eq!(r.host_leaf, Some(f.cg.join("jkbase-build/_host")));
+    assert!(r.delegated);
+    assert_eq!(
+        std::fs::read_to_string(f.cg.join("jkbase-build/cgroup.subtree_control")).unwrap(),
+        "+io",
+        "each build its own throttle group, not one shared FIFO"
+    );
+}
+
+#[test]
+fn an_md_partition_is_capped_on_the_md_device() {
+    let f = Fake::new();
+    f.prod();
+    let p = f.sys.join("devices/virtual/block/md3/md3p1");
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::write(p.join("partition"), "1\n").unwrap();
+    std::fs::write(p.join("dev"), "259:7\n").unwrap();
+    f.dev_link("259:7", &p);
+
+    let r = provision(&f.sys, &f.cg, (259, 7), "jkbase-build", CAPS);
+
+    assert_eq!(r.device.as_deref(), Some("9:3"));
+    assert_eq!(r.rotational, ["sda", "sdb"]);
+}
+
+#[test]
+fn a_refused_delegation_is_reported_and_the_cap_still_holds() {
+    let f = Fake::new();
+    f.prod();
+    std::fs::create_dir(f.cg.join("jkbase-build/cgroup.subtree_control")).unwrap();
+
+    let r = provision(&f.sys, &f.cg, (9, 3), "jkbase-build", CAPS);
+
+    assert!(!r.delegated);
+    assert!(
+        r.failures.iter().any(|e| e.contains("delegating io")),
+        "{:?}",
+        r.failures
+    );
+    assert!(
+        r.capped.contains(&"jkbase-build".to_string()),
+        "tenants stay protected"
+    );
+}
+
+#[test]
+fn a_cap_of_ours_on_another_device_is_cleared() {
+    let f = Fake::new();
+    f.prod();
+    // An earlier start, with the data dir on another device.
+    std::fs::write(
+        f.cg.join("jkbase-build/io.max"),
+        "8:32 rbps=62914560 wbps=62914560 riops=120 wiops=120\n",
+    )
+    .unwrap();
+    let r = provision(&f.sys, &f.cg, (9, 3), "jkbase-build", CAPS);
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.cleared, ["jkbase-build 8:32"]);
+    assert_eq!(r.capped, ["jkbase-build", OPS_CGROUP]);
+
+    // An operator's own line (not our shape) is left alone.
+    std::fs::write(
+        f.cg.join("jkbase-build/io.max"),
+        "8:32 rbps=max wbps=1000 riops=max wiops=max\n",
+    )
+    .unwrap();
+    assert!(stale_devices(&f.cg.join("jkbase-build"), "9:3").is_empty());
 }
 
 #[test]
@@ -208,7 +274,12 @@ fn an_unknown_device_or_missing_build_parent_does_nothing() {
     std::fs::remove_dir_all(f.cg.join("jkbase-build")).unwrap();
     let r = provision(&f.sys, &f.cg, (1, 2), "jkbase-build", CAPS);
     assert_eq!(r.host_leaf, None, "no build cgroup, no host leaf");
-    assert!(r.failures.is_empty());
+    assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+    assert!(
+        r.failures[0].contains("not a block device"),
+        "btrfs/ZFS/overlay: loud, not silent: {:?}",
+        r.failures
+    );
 
     // A rotational host whose build parent is missing caps ops and names no leaf.
     f.prod();

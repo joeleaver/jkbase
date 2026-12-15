@@ -25,6 +25,9 @@
 //! it: blk-throttle is hierarchical, cgroupfs isn't in the jail, and the jailed VMM is
 //! unprivileged. Writes go through the page cache (Firecracker's `Unsafe` cache) and are
 //! charged to the dirtying cgroup by cgroup writeback, so they are capped at writeback.
+//! And one build can't hold the others: `io` is delegated below the parent, so each build is
+//! its own throttle group and the parent dispatches from them round-robin (undelegated, the
+//! subtree is one FIFO, and a hostile build's backlog would queue every other build behind it).
 //!
 //! The members are NEVER capped: a cap there would throttle `raid1d` again (the bitmap case),
 //! which is the inversion this avoids.
@@ -35,7 +38,9 @@
 //!    `slaves/` and partitions) to tell whether any is ROTATIONAL. SSD/NVMe hosts are left
 //!    alone: they don't stall like this.
 //! 2. writes the caps to `io.max` on the build parent and [`OPS_CGROUP`], and reads them back.
-//!    With both caps 0, it clears a cap an earlier start left (`max`), so the flags back it out.
+//!    With both caps 0, it clears a cap an earlier start left (`max`), so the flags back it out;
+//!    a cap of ours left on another device is cleared either way. Then it delegates `io` below
+//!    the build parent (`+io` in its `cgroup.subtree_control`).
 //! 3. creates [`OPS_CGROUP`], where `tools/deploy-server.sh` and `tools/rebake-toolchains.sh`
 //!    put themselves: it is NOT under the build parent, whose every leaf the build reaper kills
 //!    at each start and stop (it would kill the deploy that restarted the server).
@@ -104,6 +109,8 @@ pub(crate) struct Report {
     pub capped: Vec<String>,
     /// Cgroups whose earlier cap was cleared.
     pub cleared: Vec<String>,
+    /// `io` is delegated below the build parent: each build is its own throttle group.
+    pub delegated: bool,
     /// What failed (already logged at WARN).
     pub failures: Vec<String>,
     /// Where the host's build subprocesses go (`<build parent>/_host`), when the build cap holds.
@@ -171,12 +178,14 @@ pub(crate) fn provision(
     let build = cgroup_mount.join(build_parent);
 
     let Some(majmin) = report.device.clone() else {
-        if !report.rotational.is_empty() {
-            fail(
-                &mut report,
-                "no readable dev number for the data dir's device".into(),
-            );
-        }
+        // btrfs, ZFS, overlayfs, tmpfs: `st_dev` is anonymous, so there is no device to cap.
+        fail(
+            &mut report,
+            format!(
+                "the data dir's device {}:{} is not a block device; builds are NOT capped",
+                dev.0, dev.1
+            ),
+        );
         return report;
     };
     let want = if report.rotational.is_empty() {
@@ -189,6 +198,14 @@ pub(crate) fn provision(
             continue;
         }
         let name = file_name(cg);
+        // A cap an earlier start wrote for another device (the data dir moved, an md was
+        // renumbered) would otherwise stay for good.
+        for stale in stale_devices(cg, &majmin) {
+            match set_cap(cg, &stale, Caps::NONE) {
+                Ok(()) => report.cleared.push(format!("{name} {stale}")),
+                Err(e) => fail(&mut report, format!("{} {stale}: {e}", cg.display())),
+            }
+        }
         if want.is_uncapped() {
             // Only touch a cgroup an earlier start capped: on an SSD host or one without the
             // io controller the write would just fail, for nothing.
@@ -203,6 +220,25 @@ pub(crate) fn provision(
         match set_cap(cg, &majmin, want) {
             Ok(()) => report.capped.push(name),
             Err(e) => fail(&mut report, format!("{}: {e}", cg.display())),
+        }
+    }
+    // Delegate io below the build parent, so each build (and `_host`) is its own throttle group.
+    // Undelegated, the whole subtree is ONE group, and blk-throttle holds a group's bios in one
+    // FIFO per direction: a hostile build's dirty backlog, draining at the cap, would hold every
+    // other build's writes (and the host's mkfs/cp/fsync for them) behind it for minutes. With
+    // children, the parent's cap still bounds the total and it dispatches from its children
+    // round-robin. Leaves get `io.*` files then, but only root can write them: cgroupfs isn't
+    // in the jail.
+    if report.capped.contains(&file_name(&build)) {
+        match std::fs::write(build.join("cgroup.subtree_control"), "+io") {
+            Ok(()) => report.delegated = true,
+            Err(e) => fail(
+                &mut report,
+                format!(
+                    "delegating io below {}: {e}; one build's backlog can hold the others'",
+                    build.display()
+                ),
+            ),
         }
     }
     // Host subprocesses only move to the build leaf when that buys something: the build cap is
@@ -312,6 +348,20 @@ fn parse_cap(io_max: &str, majmin: &str) -> Option<Caps> {
         mibps: rbps / MIB,
         iops: riops,
     })
+}
+
+/// Devices other than `majmin` that a cgroup's `io.max` holds a cap of ours for. A line in
+/// another shape is an operator's: left alone.
+fn stale_devices(cgroup: &Path, majmin: &str) -> Vec<String> {
+    let Ok(s) = std::fs::read_to_string(cgroup.join("io.max")) else {
+        return Vec::new();
+    };
+    s.lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|dev| *dev != majmin)
+        .filter(|dev| parse_cap(&s, dev).is_some_and(|c| !c.is_uncapped()))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Write `caps` for `majmin` to a cgroup's `io.max` and read it back.

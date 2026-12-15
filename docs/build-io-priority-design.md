@@ -138,14 +138,24 @@ At startup (`boot/builds.rs`, after the build cgroup is provisioned, before any 
    `jkbase-ops`, then reads it back. Defaults: **60 MiB/s and 120 IOPS** each way
    (`--build-io-max-mibps`, `--build-io-max-iops`; 0 lifts one). blk-throttle is hierarchical, so
    the parent's cap bounds the whole build subtree whatever it spreads across. With both caps 0 a
-   cap an earlier start left is cleared (`max`), so the flags also back it out. Tenants
-   (`jkbase-runtime`) and the service stay uncapped.
-3. Creates `jkbase-ops` (root level), for operator jobs. `tools/join-ops-cgroup.sh`, sourced by
+   cap an earlier start left is cleared (`max`), so the flags also back it out; a cap of ours
+   left on another device (the data dir moved) is cleared either way. Tenants
+   (`jkbase-runtime`) and the service stay uncapped. A data dir with no block device (btrfs,
+   ZFS, overlayfs: an anonymous `st_dev`) can't be capped, and says so at WARN.
+3. Delegates `io` below `jkbase-build` (`+io` in its `cgroup.subtree_control`), so each build and
+   `_host` is its own throttle group. Undelegated, the whole subtree is one group, and
+   blk-throttle holds a group's bios in one FIFO per direction: a hostile build's dirty backlog,
+   draining at the cap, would hold every other build's writes (and the host's `mkfs`/`cp`/`fsync`
+   for them) behind it, for minutes at 120 IOPS of 4 KiB writes. With children, the parent's cap
+   still bounds the total, and it dispatches from its children round-robin (§3.3). If the
+   delegation is refused, the cap stays (tenants come first) and the failure is logged.
+4. Creates `jkbase-ops` (root level), for operator jobs. `tools/join-ops-cgroup.sh`, sourced by
    `deploy-server.sh` (after the pull) and `rebake-toolchains.sh`, moves the job's shell into it
    with `sudo`. It is deliberately *not* under `jkbase-build`, whose every leaf the build reaper
    kills on each server start and stop (that would kill the deploy that restarted the server). It
-   has its own cap, so builds and ops together can use up to twice it.
-4. When the build cap is in force, points `jkbase_orch::host_io` at `jkbase-build/_host`. Every host
+   has its own cap, so builds and ops together can use up to twice it. The cap covers reads too,
+   so a deploy compile with a cold cargo cache, or a rebake, is slower than before.
+5. When the build cap is in force, points `jkbase_orch::host_io` at `jkbase-build/_host`. Every host
    subprocess done for a build (`fallocate`, `truncate`, `mkfs.ext4`, `du`, `debugfs`, `cp`,
    function precompile) is built with `host_io::command`/`tokio_command`, whose `pre_exec` writes
    `0` to the leaf's `cgroup.procs` (open/write/close only, async-signal-safe) before exec.
@@ -164,11 +174,14 @@ Everything is best-effort and logged, like the build cgroup: a host that refuses
 
 ## 5. Can a hostile build escape?
 
-- **Change its cap or cgroup:** the VMM is jailed (chroot, unprivileged uid, no cgroupfs), the
-  jailer places it in `jkbase-build/<id>` before exec, and leaves have no `io.weight`/`io.max`
-  files (`io` isn't delegated below `jkbase-build`, so they share its group).
-- **Spread out:** more vCPUs, queues, drives or concurrent builds all land in the same io group,
-  bounded by the parent's cap (the hostile rows in §3.2).
+- **Change its cap or cgroup:** the VMM is jailed (chroot, unprivileged uid, no cgroupfs), and the
+  jailer places it in `jkbase-build/<id>` before exec. Its leaf has `io.*` files (io is delegated
+  to the leaves), but only root can write them, and a leaf's own `io.max` can only lower its
+  limit: blk-throttle applies every ancestor's cap too.
+- **Spread out:** more vCPUs, queues, drives or concurrent builds are all under the parent's cap
+  (the hostile rows in §3.2).
+- **Starve the other builds:** each build is its own throttle group, served round-robin under the
+  parent's cap, so a flood only delays its own bios (§3.3).
 - **Get the host to do its I/O:** the host's build subprocesses run in `_host`. What's left in the
   server process itself is small and bounded: hashing collected layers (read right after `debugfs`
   wrote them, so mostly page cache) and writing manifests, all capped by the output quotas.
@@ -181,6 +194,10 @@ Everything is best-effort and logged, like the build cgroup: a host that refuses
   likely the fsync max in §3.2.
 - **Shared page cache:** a cache miss is charged to whoever reads, so a build's reads of shared
   toolchain images are charged to the build.
+- **Writeback ownership lag:** an inode first dirtied by the service and later by a build is
+  charged to the service until cgroup writeback's ownership switch catches up. That lets a little
+  build I/O through uncapped for a while; it's bounded, and creating build images from `_host`
+  covers the main cases.
 
 ## 6. Deploy and rollback
 
