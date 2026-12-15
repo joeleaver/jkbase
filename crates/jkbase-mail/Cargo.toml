@@ -22,8 +22,8 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 http-body-util = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true }
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["server", "service"] }
 reqwest = { workspace = true }
 rsa = { workspace = true, features = ["sha2"] }
 serde = { workspace = true }
@@ -40,6 +40,8 @@ mail-builder = "2"
 x509-parser = "0.18"
 # RFC 3339 SNS/SES timestamps.
 chrono = { workspace = true }
+# Message and capture ids (already in the tree).
+getrandom = "0.2"
 # The SES backend (D2, D12). Credentials are a static key pair from a drop-in file, so
 # aws-config's provider chain (SSO, STS, IMDS) isn't linked.
 aws-sdk-sesv2 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
@@ -49,3 +51,6 @@ aws-credential-types = "1"
 # Self-signed RSA certs for the SNS verifier tests.
 rcgen = { workspace = true }
 tempfile = "3"
+# The e2e tests run the REAL server side of the edge protocol (store + edge router).
+jkbase-control = { workspace = true }
+tower = { workspace = true, features = ["util"] }
