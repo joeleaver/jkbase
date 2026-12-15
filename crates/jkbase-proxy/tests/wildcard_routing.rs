@@ -56,6 +56,7 @@ fn config(proxy_port: u16, backend_port: u16) -> ProxyConfig {
         api_addr: None,
         storage_addr: None,
         auth_addr: None,
+        mail_addr: None,
         domains: None,
         activity_tracker: None,
         wake_callback: None,

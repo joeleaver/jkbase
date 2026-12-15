@@ -312,6 +312,7 @@ async fn wake_on_ws_restamp_e2e() {
         api_addr: None,
         storage_addr: None,
         auth_addr: None,
+        mail_addr: None,
         domains: Some(domains),
         activity_tracker: Some(tracker.clone()),
         wake_callback: None,

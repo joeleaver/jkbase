@@ -208,6 +208,10 @@ pub struct ProxyConfig {
     /// Local address of the jkbase-Auth issuer service (P3). `auth.{domain}` is forwarded
     /// here. `None` disables the reserved host. Same in-process-loopback model as `storage_addr`.
     pub auth_addr: Option<String>,
+    /// Loopback address of the jkbase-mail edge's HTTP listener (a separate, sandboxed process,
+    /// not in-process like `storage_addr`). `mail.{domain}` — the send API and SES's SNS event
+    /// posts — is forwarded here, streamed. `None` disables the reserved host.
+    pub mail_addr: Option<String>,
     pub domains: Option<DomainMap>,
     pub activity_tracker: Option<ActivityTracker>,
     /// Wakes the project's APP VM — the one HTTP/WebSocket routing forwards to. Must resolve the
@@ -256,6 +260,7 @@ struct SharedState {
     api_addr: Arc<Option<String>>,
     storage_addr: Arc<Option<String>>,
     auth_addr: Arc<Option<String>>,
+    mail_addr: Arc<Option<String>>,
     domains: Option<DomainMap>,
     activity: Option<ActivityTracker>,
     wake_cb: Option<WakeCallback>,
@@ -310,6 +315,7 @@ pub async fn serve(
         api_addr: Arc::new(config.api_addr),
         storage_addr: Arc::new(config.storage_addr),
         auth_addr: Arc::new(config.auth_addr),
+        mail_addr: Arc::new(config.mail_addr),
         domains: config.domains,
         activity,
         wake_cb: config.wake_callback,
@@ -663,6 +669,22 @@ async fn proxy_request(
             Ok(resp) => Ok(resp),
             Err(e) => {
                 error!(error = %e, "jkbase-auth forward failed");
+                Ok(bad_gateway())
+            }
+        };
+    }
+
+    // Route mail.{domain} to the jkbase-mail edge (infra host — `mail` is a RESERVED_LABEL). Same
+    // local-forward pattern as storage: identity headers stripped and re-stamped, the body
+    // streamed with no proxy-side cap, so a ~15 MiB raw send passes and the edge enforces its own
+    // limit. The edge authenticates by mail key / SNS signature, never by Host.
+    if subdomain.as_deref() == Some("mail")
+        && let Some(ref addr) = *shared.mail_addr
+    {
+        return match forward_to_api(&shared, addr, client, req).await {
+            Ok(resp) => Ok(resp),
+            Err(e) => {
+                error!(error = %e, "mail edge forward failed");
                 Ok(bad_gateway())
             }
         };
