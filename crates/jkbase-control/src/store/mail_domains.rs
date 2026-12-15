@@ -570,18 +570,26 @@ impl Store {
         Ok(dropped)
     }
 
-    /// Every mail domain whose records belong in DNS now: Verified and still bound, with its DKIM
-    /// state, read in one snapshot. The reconciler's desired set is built from exactly this.
+    /// Every mail domain whose records belong in DNS now: Verified, still bound, and its project
+    /// approved for outbound (D11: nothing is published for a project an admin hasn't approved),
+    /// with its DKIM state, read in one snapshot. The DNS reconciler's and the provisioner's
+    /// desired sets are built from exactly this.
     pub fn list_publishable_mail_domains(&self) -> Result<Vec<PublishableMailDomain>> {
         let txn = self.db.begin_read()?;
         let mail = txn.open_table(MAIL_DOMAINS)?;
         let domains = txn.open_table(DOMAINS)?;
         let projects = txn.open_table(PROJECTS)?;
         let keys = txn.open_table(MAIL_DKIM_KEYS)?;
+        let outbound = txn.open_table(MAIL_OUTBOUND)?;
         let mut out = Vec::new();
         for entry in mail.iter()? {
             let md: MailDomain = decode(entry?.1.value())?;
             if md.status != MailDomainStatus::Verified || !binding_valid_in(&domains, &projects, &md)? {
+                continue;
+            }
+            let approved = Self::outbound_bound_in(&outbound, &projects, &md.project_id)?
+                .is_some_and(|o| o.approved() && o.tenant_id == md.tenant_id);
+            if !approved {
                 continue;
             }
             let dkim = match keys.get(md.dom_id.as_str())? {

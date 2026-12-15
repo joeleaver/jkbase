@@ -599,7 +599,7 @@ pub(super) async fn remove_domain(
     // re-derives the binding), and dropping the row here takes its DNS records down on the next
     // reconcile pass instead of the next GC sweep.
     match state.store.remove_mail_domain(&id, &host) {
-        Ok(true) => state.mail.kick.notify_one(),
+        Ok(true) => state.mail.changed(),
         Ok(false) => {}
         Err(e) => tracing::warn!(error = %e, host = %host, "mail domain cascade failed; GC will retry"),
     }

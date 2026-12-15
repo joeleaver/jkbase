@@ -298,7 +298,7 @@ impl Store {
             .filter_map(|e| e.ok())
             .filter(|(k, _)| {
                 let k = k.value();
-                let created = k.rsplitn(3, ':').nth(1).and_then(|c| c.parse::<u64>().ok());
+                let created = k.rsplit(':').nth(1).and_then(|c| c.parse::<u64>().ok());
                 created.is_some_and(|c| c < cutoff)
             })
             .map(|(k, v)| {

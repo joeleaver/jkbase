@@ -245,6 +245,9 @@ fn verified(store: &Store, p: &str, host: &str) -> String {
                 generation: None,
             })
             .unwrap();
+        // D11: records are published only for an approved project.
+        store.request_mail_outbound(p, "t1", "", 1).unwrap();
+        store.approve_mail_outbound(p, 1).unwrap();
     }
     assert!(store
         .claim_domain(&DomainRecord {

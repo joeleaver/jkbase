@@ -13,10 +13,12 @@ fn key(selector: Selector, tag: &str) -> DkimKey {
     }
 }
 
-/// Project `p` of tenant `t` with `host` as an Active custom domain.
+/// Project `p` of tenant `t`, approved for outbound (D11), with `host` as an Active custom domain.
 fn setup(store: &Store, p: &str, t: &str, host: &str) {
     if store.get_project(p).unwrap().is_none() {
         project(store, p, t);
+        store.request_mail_outbound(p, t, "", 1).unwrap();
+        store.approve_mail_outbound(p, 1).unwrap();
     }
     assert!(store.claim_domain(&domain(host, p, t, DomainStatus::Active)).unwrap());
 }
@@ -230,6 +232,24 @@ fn mail_keys_are_tenant_bound_hashed_and_capped() {
         assert!(matches!(store.create_mail_key("a", "t1", &format!("k{i}")).unwrap(), MailKeyCreate::Created(..)));
     }
     assert!(matches!(store.create_mail_key("a", "t1", "over").unwrap(), MailKeyCreate::LimitReached));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn nothing_is_published_until_outbound_is_approved() {
+    let (store, path) = tmp_db();
+    project(&store, "a", "t1");
+    assert!(store.claim_domain(&domain("a.example.com", "a", "t1", DomainStatus::Active)).unwrap());
+    let md = added(store.add_mail_domain("a.example.com", "a", "t1", 1).unwrap());
+    store.verify_mail_domain(&md, key(Selector::Jk1, "k1"), 2).unwrap();
+    assert!(store.list_publishable_mail_domains().unwrap().is_empty(), "verified but not approved");
+    store.request_mail_outbound("a", "t1", "", 3).unwrap();
+    assert!(store.list_publishable_mail_domains().unwrap().is_empty(), "requested but not approved");
+    store.approve_mail_outbound("a", 4).unwrap();
+    assert_eq!(store.list_publishable_mail_domains().unwrap().len(), 1);
+    // Losing the approval (teardown) unpublishes at once.
+    store.delete_mail_outbound("a").unwrap();
+    assert!(store.list_publishable_mail_domains().unwrap().is_empty());
     let _ = std::fs::remove_file(&path);
 }
 

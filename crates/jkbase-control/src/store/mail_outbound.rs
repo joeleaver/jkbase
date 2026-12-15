@@ -396,6 +396,17 @@ impl Store {
         Ok(())
     }
 
+    /// The public key the provider signs `dom_id`'s domain with, if an identity for it is
+    /// provisioned. The DNS reconciler promotes a pending key only once this is that key.
+    pub fn provider_signing_key(&self, dom_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .list_mail_provisioned()?
+            .into_iter()
+            .flat_map(|p| p.identities.into_values())
+            .find(|i| i.dom_id == dom_id)
+            .map(|i| i.public_spki_b64))
+    }
+
     pub fn delete_mail_provisioned(&self, mail_id: &str) -> Result<()> {
         let txn = self.db.begin_write()?;
         txn.open_table(MAIL_PROVISIONED)?.remove(mail_id)?;

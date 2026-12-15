@@ -1,0 +1,312 @@
+//! The provisioning pass against a recording provider: create, converge idempotently, pause,
+//! rotate (provider first, then promotion), resume after a failed step, take over, tear down.
+
+use super::dkim::{DkimKey, Selector};
+use super::provision::*;
+use crate::store::{
+    DomainKind, DomainRecord, DomainStatus, MailDomainAdd, OutboundWrite, Project, ProjectState,
+    Store,
+};
+use jkbase_common::mail_edge::Stream;
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct Recorder {
+    calls: Mutex<Vec<String>>,
+    /// Calls whose name starts with this fail.
+    fail: Mutex<Option<String>>,
+}
+
+impl Recorder {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+    fn call(&self, c: String) -> anyhow::Result<()> {
+        if let Some(f) = self.fail.lock().unwrap().as_deref()
+            && c.starts_with(f)
+        {
+            anyhow::bail!("injected");
+        }
+        self.calls.lock().unwrap().push(c);
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl MailProvider for Recorder {
+    async fn ensure_tenant(&self, t: &str) -> anyhow::Result<()> {
+        self.call(format!("ensure_tenant {t}"))
+    }
+    async fn delete_tenant(&self, t: &str) -> anyhow::Result<()> {
+        self.call(format!("delete_tenant {t}"))
+    }
+    async fn ensure_identity(&self, d: &str, k: &DkimKey) -> anyhow::Result<()> {
+        self.call(format!("ensure_identity {d} {}", k.public_spki_b64))
+    }
+    async fn set_signing_key(&self, d: &str, k: &DkimKey) -> anyhow::Result<()> {
+        self.call(format!("set_signing_key {d} {}", k.public_spki_b64))
+    }
+    async fn associate(&self, t: &str, d: &str) -> anyhow::Result<()> {
+        self.call(format!("associate {t} {d}"))
+    }
+    async fn dissociate(&self, t: &str, d: &str) -> anyhow::Result<()> {
+        self.call(format!("dissociate {t} {d}"))
+    }
+    async fn delete_identity(&self, d: &str) -> anyhow::Result<()> {
+        self.call(format!("delete_identity {d}"))
+    }
+    async fn set_paused(&self, t: &str, p: bool) -> anyhow::Result<()> {
+        self.call(format!("set_paused {t} {p}"))
+    }
+}
+
+fn key(selector: Selector, tag: &str) -> DkimKey {
+    DkimKey {
+        selector,
+        private_pkcs8_b64: format!("priv-{tag}"),
+        public_spki_b64: format!("pub-{tag}"),
+        created_unix: 1,
+    }
+}
+
+fn tmp() -> (Store, std::path::PathBuf) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("jkbase-provision-test-{nanos}.redb"));
+    (Store::open(&path).unwrap(), path)
+}
+
+/// Project `p` of `t`, approved, with `host` verified. Returns the mail domain's dom_id.
+fn approved(store: &Store, p: &str, t: &str, host: &str) -> String {
+    if store.get_project(p).unwrap().is_none() {
+        store
+            .create_project(&Project {
+                id: p.into(),
+                name: p.into(),
+                tenant_id: Some(t.into()),
+                current_version: None,
+                state: ProjectState::Stopped,
+                vm_ip: None,
+                domains: vec![],
+                generation: None,
+            })
+            .unwrap();
+        store.request_mail_outbound(p, t, "", 1).unwrap();
+        assert_eq!(
+            store.approve_mail_outbound(p, 1).unwrap(),
+            OutboundWrite::Done
+        );
+    }
+    assert!(
+        store
+            .claim_domain(&DomainRecord {
+                host: host.into(),
+                project_id: p.into(),
+                tenant_id: t.into(),
+                site: None,
+                kind: DomainKind::Custom,
+                status: DomainStatus::Active,
+                token: String::new(),
+                created_at: 0,
+                acme_delegation: None,
+            })
+            .unwrap()
+    );
+    let MailDomainAdd::Added(md) = store.add_mail_domain(host, p, t, 1).unwrap() else {
+        panic!()
+    };
+    store
+        .verify_mail_domain(&md, key(Selector::Jk1, host), 1)
+        .unwrap();
+    md.dom_id
+}
+
+fn tenant(store: &Store, p: &str) -> String {
+    store
+        .get_mail_outbound(p)
+        .unwrap()
+        .unwrap()
+        .provider_tenant(Stream::Transactional)
+}
+
+#[tokio::test]
+async fn approval_provisions_once_and_converges() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    approved(&store, "a", "t1", "a.example.com");
+    let t = tenant(&store, "a");
+    provision_pass(&store, &rec, 10).await.unwrap();
+    assert_eq!(
+        rec.take(),
+        vec![
+            format!("ensure_tenant {t}"),
+            "ensure_identity a.example.com pub-a.example.com".to_string(),
+            format!("associate {t} a.example.com"),
+            format!("set_paused {t} false"),
+        ]
+    );
+    let row = store
+        .get_mail_provisioned(&store.get_mail_outbound("a").unwrap().unwrap().mail_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.streams, vec![Stream::Transactional]);
+    assert!(row.identities.contains_key("a.example.com"));
+    // Nothing changed: nothing called.
+    let r = provision_pass(&store, &rec, 11).await.unwrap();
+    assert_eq!(r, ProvisionReport::default());
+    assert!(rec.take().is_empty());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn an_unapproved_project_gets_nothing() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    approved(&store, "a", "t1", "a.example.com");
+    store.delete_mail_outbound("a").unwrap();
+    store.request_mail_outbound("a", "t1", "", 2).unwrap();
+    provision_pass(&store, &rec, 10).await.unwrap();
+    assert!(rec.take().is_empty());
+    assert!(store.list_mail_provisioned().unwrap().is_empty());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn pauses_reach_the_provider() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    approved(&store, "a", "t1", "a.example.com");
+    let t = tenant(&store, "a");
+    provision_pass(&store, &rec, 10).await.unwrap();
+    rec.take();
+    store
+        .pause_mail_outbound("a", Some(Stream::Transactional), "", 11)
+        .unwrap();
+    provision_pass(&store, &rec, 12).await.unwrap();
+    assert_eq!(rec.take(), vec![format!("set_paused {t} true")]);
+    store.unpause_mail_outbound("a", None, 13).unwrap();
+    store.set_global_mail_pause(true, "", 13).unwrap();
+    provision_pass(&store, &rec, 14).await.unwrap();
+    assert!(
+        rec.take().is_empty(),
+        "still paused, by the global switch now"
+    );
+    store.set_global_mail_pause(false, "", 15).unwrap();
+    provision_pass(&store, &rec, 16).await.unwrap();
+    assert_eq!(rec.take(), vec![format!("set_paused {t} false")]);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn a_failed_step_resumes_where_it_stopped() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    approved(&store, "a", "t1", "a.example.com");
+    let t = tenant(&store, "a");
+    *rec.fail.lock().unwrap() = Some("associate".into());
+    let r = provision_pass(&store, &rec, 10).await.unwrap();
+    assert_eq!(r.failed, 1);
+    let row = store.list_mail_provisioned().unwrap().pop().unwrap();
+    assert!(
+        row.identities.is_empty(),
+        "an identity not associated isn't recorded, so the gate refuses it"
+    );
+    *rec.fail.lock().unwrap() = None;
+    rec.take();
+    provision_pass(&store, &rec, 11).await.unwrap();
+    assert_eq!(
+        rec.take(),
+        vec![
+            "ensure_identity a.example.com pub-a.example.com".to_string(),
+            format!("associate {t} a.example.com")
+        ]
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn rotation_switches_the_provider_before_promotion() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    let dom = approved(&store, "a", "t1", "a.example.com");
+    provision_pass(&store, &rec, 10).await.unwrap();
+    rec.take();
+    store
+        .start_dkim_rotation("a", "a.example.com", key(Selector::Jk2, "k2"))
+        .unwrap();
+    assert!(
+        store
+            .mark_dkim_pending_visible(&dom, "pub-k2", 100)
+            .unwrap()
+    );
+    // Visible but not yet a negative-cache TTL: the provider keeps the active key.
+    provision_pass(
+        &store,
+        &rec,
+        100 + Store::DKIM_PROMOTE_AFTER_VISIBLE_SECS - 1,
+    )
+    .await
+    .unwrap();
+    assert!(rec.take().is_empty());
+    assert_eq!(
+        store.provider_signing_key(&dom).unwrap().as_deref(),
+        Some("pub-a.example.com")
+    );
+    let ready = 100 + Store::DKIM_PROMOTE_AFTER_VISIBLE_SECS;
+    provision_pass(&store, &rec, ready).await.unwrap();
+    assert_eq!(
+        rec.take(),
+        vec!["set_signing_key a.example.com pub-k2".to_string()]
+    );
+    assert_eq!(
+        store.provider_signing_key(&dom).unwrap().as_deref(),
+        Some("pub-k2")
+    );
+    // After promotion the active key is the one already signing: no further call.
+    assert!(store.promote_dkim_pending(&dom, "pub-k2", ready).unwrap());
+    provision_pass(&store, &rec, ready + 1).await.unwrap();
+    assert!(rec.take().is_empty());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn teardown_removes_everything_but_a_domain_someone_else_now_holds() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    approved(&store, "a", "t1", "a.example.com");
+    approved(&store, "a", "t1", "shared.example.com");
+    let ta = tenant(&store, "a");
+    provision_pass(&store, &rec, 10).await.unwrap();
+    // shared.example.com moves to tenant t2's approved project b.
+    assert!(store.remove_domain("shared.example.com").unwrap());
+    store.gc_unbound_mail_domains().unwrap();
+    approved(&store, "b", "t2", "shared.example.com");
+    let tb = tenant(&store, "b");
+    rec.take();
+    provision_pass(&store, &rec, 11).await.unwrap();
+    let calls = rec.take();
+    assert!(calls.contains(&format!("dissociate {ta} shared.example.com")));
+    assert!(calls.contains(&format!("associate {tb} shared.example.com")));
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c == "delete_identity shared.example.com"),
+        "b still sends from it: {calls:?}"
+    );
+    // a's approval goes: its tenant and its own identity are deleted, b's survives.
+    store.delete_mail_outbound("a").unwrap();
+    provision_pass(&store, &rec, 12).await.unwrap();
+    let calls = rec.take();
+    assert_eq!(
+        calls,
+        vec![
+            format!("dissociate {ta} a.example.com"),
+            "delete_identity a.example.com".to_string(),
+            format!("delete_tenant {ta}"),
+        ]
+    );
+    assert_eq!(store.list_mail_provisioned().unwrap().len(), 1);
+    let _ = std::fs::remove_file(&path);
+}
