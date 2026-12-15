@@ -14,7 +14,9 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use super::{ApiState, BODY_READ_TIMEOUT, read_body};
+use super::ApiState;
+use super::admission::ClientId;
+use super::body::{read_body, refused};
 use crate::policy::PolicyError;
 use crate::sns::{MAX_BODY_BYTES, SnsError, Verified, parse_ses_event};
 
@@ -22,13 +24,24 @@ pub(super) async fn ses(State(st): State<Arc<ApiState>>, req: Request) -> Respon
     let Some(verifier) = st.sns.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let body = match read_body(req.into_body(), MAX_BODY_BYTES, BODY_READ_TIMEOUT).await {
-        Ok(b) => b,
+    // SNS has no key to tell it apart: it shares the per-address bounds every client gets, in a
+    // pool of its own so junk sends can't crowd it out.
+    let client = ClientId::from_headers(req.headers());
+    let mut ticket = match st.provider.enter(client.clone()) {
+        Ok(t) => t,
+        Err(r) => return refused(r),
+    };
+    let body = match read_body(req.into_body(), MAX_BODY_BYTES, &mut ticket).await {
+        Ok(b) => b.concat(),
         Err(r) => return r,
     };
-    let verified = match verifier.verify(&body, crate::now_unix()).await {
+    let verified = match verifier
+        .verify(&body, crate::now_unix(), &client.to_string())
+        .await
+    {
         Ok(v) => v,
-        // Our side couldn't check it now (cert fetch failed or metered): 503, so SNS retries.
+        // Our side couldn't check it now (cert fetch failed or this client's fetch is throttled):
+        // 503, so SNS retries.
         Err(e @ (SnsError::CertFetch(_) | SnsError::Busy)) => {
             tracing::warn!(error = %e, "SNS body deferred");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();

@@ -56,8 +56,10 @@ RestartSec=2
 TimeoutStopSec=30
 
 # --- Resources ---
-# Bodies in flight are capped in the edge (16 sends × ~60 MiB); this is the backstop, so a bug
-# OOMs the edge, never a tenant VM or jkbase-server.
+# Bodies in flight are capped in the edge (byte pools reserved as data arrives, ~1.2 GiB in all;
+# src/api/admission.rs); this is the backstop, so a bug OOMs the edge, never a tenant VM or
+# jkbase-server. The edge also keeps its trusted SNS signing certs in the spool dir
+# (sns-certs.json), so a restart doesn't start with a cold cert cache.
 MemoryMax=2G
 TasksMax=512
 

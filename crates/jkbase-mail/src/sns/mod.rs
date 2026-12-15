@@ -11,13 +11,13 @@
 //! the event (so an SNS retry after a crash still lands). Which project an event belongs to is not
 //! decided here either — see [`parse_ses_event`].
 
+mod certs;
 mod checks;
 mod fetch;
 mod ses;
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::path::Path;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use rsa::RsaPublicKey;
@@ -27,17 +27,15 @@ use rsa::signature::Verifier as _;
 use serde::Deserialize;
 use sha2::Sha256;
 
-use crate::api::TokenBucket;
+use certs::{CachedCert, CertStore};
 
+pub use certs::{FETCH_INTERVAL, FETCHED_MAX, INFLIGHT_MAX, TRUSTED_MAX};
 pub use checks::MAX_SKEW_SECS;
 pub use fetch::{CertFetcher, HttpsCertFetcher, MAX_CERT_BYTES};
 pub use ses::{MAX_EVENT_RECIPIENTS, parse_ses_event};
 
 /// SNS bodies are at most 256 KiB of message plus a small envelope; past this it isn't SNS.
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
-/// Signing certs cached. SNS rotates its cert rarely, so a handful of entries is plenty; the
-/// bound only stops a stream of distinct (pinned-host) URLs from growing memory.
-const CERT_CACHE_MAX: usize = 32;
 
 pub struct SnsConfig {
     pub region: String,
@@ -78,7 +76,7 @@ pub enum SnsError {
     Stale,
     #[error("SNS SubscribeURL is not the pinned SNS host")]
     BadSubscribeUrl,
-    #[error("SNS cert fetches are over their rate")]
+    #[error("this client's SNS cert fetch is throttled, or too many are in flight")]
     Busy,
 }
 
@@ -110,31 +108,10 @@ enum Kind {
     Unsubscribe,
 }
 
-#[derive(Clone)]
-struct CachedCert {
-    key: RsaPublicKey,
-    not_before: i64,
-    not_after: i64,
-}
-
-#[derive(Default)]
-struct CertCache {
-    map: HashMap<String, CachedCert>,
-    order: VecDeque<String>,
-}
-
 pub struct SnsVerifier {
     cfg: SnsConfig,
-    fetcher: Arc<dyn CertFetcher>,
-    cache: Mutex<CertCache>,
-    /// Meters cert fetches: distinct `*.pem` names on the pinned host each cost an outbound
-    /// HTTPS fetch. SNS rotates its signing cert rarely, so a handful a minute is plenty.
-    fetches: Mutex<TokenBucket>,
+    certs: CertStore,
 }
-
-/// Cert fetches: a burst of [`CERT_FETCH_BURST`], then one per [`CERT_FETCH_EVERY_SECS`].
-const CERT_FETCH_BURST: u32 = 4;
-const CERT_FETCH_EVERY_SECS: f64 = 15.0;
 
 impl SnsVerifier {
     /// Refuses a region or topic that isn't a plain `aws`-partition shape, so a typo in config
@@ -152,17 +129,28 @@ impl SnsVerifier {
         }
         Ok(Self {
             cfg,
-            fetcher,
-            cache: Mutex::new(CertCache::default()),
-            fetches: Mutex::new(TokenBucket::new(
-                CERT_FETCH_BURST,
-                1.0 / CERT_FETCH_EVERY_SECS,
-            )),
+            certs: CertStore::new(fetcher),
         })
     }
 
-    /// Authenticate one POST body. `now_unix` is injected so tests can pin the clock.
-    pub async fn verify(&self, body: &[u8], now_unix: u64) -> Result<Verified, SnsError> {
+    /// Keep the trusted signing certs in `path` (the edge's spool dir), so a restart doesn't
+    /// start with a cold cache; see [`certs`].
+    pub fn with_cert_file(mut self, path: &Path) -> Self {
+        let region = self.cfg.region.clone();
+        self.certs = self
+            .certs
+            .with_file(path, |u| checks::valid_cert_url(u, &region));
+        self
+    }
+
+    /// Authenticate one POST body from `client` (whose account a cert fetch is charged to).
+    /// `now_unix` is injected so tests can pin the clock.
+    pub async fn verify(
+        &self,
+        body: &[u8],
+        now_unix: u64,
+        client: &str,
+    ) -> Result<Verified, SnsError> {
         if body.len() > MAX_BODY_BYTES {
             return Err(SnsError::Malformed("body too large".into()));
         }
@@ -207,10 +195,18 @@ impl SnsVerifier {
             .map_err(|_| SnsError::BadSignature)?;
         let sig = Signature::try_from(sig.as_slice()).map_err(|_| SnsError::BadSignature)?;
 
-        let key = self.cert_key(&env.signing_cert_url, now_unix).await?;
-        VerifyingKey::<Sha256>::new(key)
+        let cert = self.certs.get(&env.signing_cert_url, client).await?;
+        // The validity window is checked on every use, not just at fetch, so a cached cert can't
+        // outlive its `notAfter`.
+        let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
+        if now < cert.not_before || now > cert.not_after {
+            return Err(SnsError::BadCert("outside its validity period".into()));
+        }
+        VerifyingKey::<Sha256>::new(cert.key.clone())
             .verify(to_sign.as_bytes(), &sig)
             .map_err(|_| SnsError::BadSignature)?;
+        // Only now is it known to be the cert SNS signs our topic with.
+        self.certs.verified(&env.signing_cert_url, &cert).await;
 
         Ok(match kind {
             Kind::Notification => Verified::Notification {
@@ -223,50 +219,13 @@ impl SnsVerifier {
             Kind::Unsubscribe => Verified::UnsubscribeConfirmation,
         })
     }
-
-    /// The cert's RSA key, from cache or fetched (the URL is already pinned). The validity window
-    /// is checked on every use, not just at fetch, so a cached cert can't outlive its `notAfter`.
-    async fn cert_key(&self, url: &str, now_unix: u64) -> Result<RsaPublicKey, SnsError> {
-        let cached = self.cache.lock().unwrap().map.get(url).cloned();
-        let cert = match cached {
-            Some(c) => c,
-            None => {
-                if !self.fetches.lock().unwrap().take_at(Instant::now()) {
-                    return Err(SnsError::Busy);
-                }
-                // Fetched outside the lock: a slow fetch mustn't stall verification of cached certs.
-                let pem = self
-                    .fetcher
-                    .fetch(url)
-                    .await
-                    .map_err(|e| SnsError::CertFetch(e.to_string()))?;
-                let c = parse_cert(&pem)?;
-                let mut cache = self.cache.lock().unwrap();
-                if !cache.map.contains_key(url) {
-                    while cache.map.len() >= CERT_CACHE_MAX {
-                        let Some(old) = cache.order.pop_front() else {
-                            break;
-                        };
-                        cache.map.remove(&old);
-                    }
-                    cache.order.push_back(url.to_owned());
-                    cache.map.insert(url.to_owned(), c.clone());
-                }
-                c
-            }
-        };
-        let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
-        if now < cert.not_before || now > cert.not_after {
-            return Err(SnsError::BadCert("outside its validity period".into()));
-        }
-        Ok(cert.key)
-    }
 }
 
 /// PEM X.509 → its RSA SubjectPublicKeyInfo and validity window. Chain trust isn't checked here:
 /// it comes from fetching only from the pinned host over webpki-verified HTTPS.
-fn parse_cert(pem: &[u8]) -> Result<CachedCert, SnsError> {
+fn parse_cert(pem_bytes: &[u8]) -> Result<CachedCert, SnsError> {
     let bad = |m: &str| SnsError::BadCert(m.into());
+    let pem = pem_bytes;
     let (_, pem) = x509_parser::pem::parse_x509_pem(pem).map_err(|_| bad("not PEM"))?;
     if pem.label != "CERTIFICATE" {
         return Err(bad("PEM is not a CERTIFICATE"));
@@ -280,6 +239,7 @@ fn parse_cert(pem: &[u8]) -> Result<CachedCert, SnsError> {
         key,
         not_before: v.not_before.timestamp(),
         not_after: v.not_after.timestamp(),
+        pem: Arc::from(pem_bytes),
     })
 }
 

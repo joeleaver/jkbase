@@ -12,11 +12,15 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod certs;
+
 const REGION: &str = "ca-central-1";
 const TOPIC: &str = "arn:aws:sns:ca-central-1:123456789012:jkbase-mail-events";
 const CERT_URL: &str = "https://sns.ca-central-1.amazonaws.com/SimpleNotificationService-9c6465fa7f48f5cacd23014631ec1136.pem";
 const NOW: u64 = 1_797_328_800; // 2026-12-15T10:00:00Z
 const TS: &str = "2026-12-15T10:00:00.000Z";
+/// The client address SNS's deliveries come from, as the proxy stamps it.
+const CLIENT: &str = "addr:203.0.113.1";
 
 struct Fixture {
     key: RsaPrivateKey,
@@ -153,7 +157,7 @@ async fn valid_notification() {
     let (v, f) = verifier();
     let mut n = notification(TOPIC);
     let b = sign(&mut n);
-    let got = v.verify(&b, NOW).await.unwrap();
+    let got = v.verify(&b, NOW, CLIENT).await.unwrap();
     assert_eq!(
         got,
         Verified::Notification {
@@ -166,7 +170,7 @@ async fn valid_notification() {
     let mut n = notification(TOPIC);
     n["Subject"] = json!("Amazon SES Email Event Notification");
     let b = sign(&mut n);
-    assert!(v.verify(&b, NOW).await.is_ok());
+    assert!(v.verify(&b, NOW, CLIENT).await.is_ok());
 }
 
 /// The key test: a body AWS really signed, from a topic that isn't ours, is refused — and before
@@ -183,7 +187,7 @@ async fn foreign_topic_with_valid_signature_is_refused() {
         let mut n = notification(t);
         let b = sign(&mut n);
         assert!(
-            matches!(v.verify(&b, NOW).await, Err(SnsError::WrongTopic)),
+            matches!(v.verify(&b, NOW, CLIENT).await, Err(SnsError::WrongTopic)),
             "{t}"
         );
     }
@@ -197,7 +201,7 @@ async fn signature_version_1_refused() {
     n["SignatureVersion"] = json!("1");
     let b = sign(&mut n);
     assert!(matches!(
-        v.verify(&b, NOW).await,
+        v.verify(&b, NOW, CLIENT).await,
         Err(SnsError::BadSignatureVersion)
     ));
 }
@@ -220,7 +224,10 @@ async fn tampering_breaks_the_signature() {
         sign(&mut n);
         n[field] = val;
         assert!(
-            matches!(v.verify(&body(&n), NOW).await, Err(SnsError::BadSignature)),
+            matches!(
+                v.verify(&body(&n), NOW, CLIENT).await,
+                Err(SnsError::BadSignature)
+            ),
             "{field}"
         );
     }
@@ -233,7 +240,7 @@ async fn tampering_breaks_the_signature() {
         .sign(string_to_sign(&env, Kind::Notification).unwrap().as_bytes());
     n["Signature"] = json!(base64::engine::general_purpose::STANDARD.encode(sig.to_vec()));
     assert!(matches!(
-        v.verify(&body(&n), NOW).await,
+        v.verify(&body(&n), NOW, CLIENT).await,
         Err(SnsError::BadSignature)
     ));
 }
@@ -255,7 +262,7 @@ async fn hostile_cert_urls_are_never_fetched() {
         n["SigningCertURL"] = json!(u);
         let b = sign(&mut n);
         assert!(
-            matches!(v.verify(&b, NOW).await, Err(SnsError::BadCertUrl)),
+            matches!(v.verify(&b, NOW, CLIENT).await, Err(SnsError::BadCertUrl)),
             "{u}"
         );
     }
@@ -275,7 +282,7 @@ async fn stale_and_future_timestamps() {
         let mut n = notification(TOPIC);
         n["Timestamp"] = json!(ts);
         let b = sign(&mut n);
-        let r = v.verify(&b, NOW).await;
+        let r = v.verify(&b, NOW, CLIENT).await;
         if ok {
             assert!(r.is_ok(), "{ts}: {r:?}");
         } else {
@@ -286,7 +293,7 @@ async fn stale_and_future_timestamps() {
     n["Timestamp"] = json!("Tue, 15 Dec 2026 10:00:00 GMT");
     let b = sign(&mut n);
     assert!(matches!(
-        v.verify(&b, NOW).await,
+        v.verify(&b, NOW, CLIENT).await,
         Err(SnsError::Malformed(_))
     ));
 }
@@ -296,7 +303,7 @@ async fn subscription_confirmation() {
     let (v, _) = verifier();
     let mut c = confirmation("SubscriptionConfirmation");
     let b = sign(&mut c);
-    let got = v.verify(&b, NOW).await.unwrap();
+    let got = v.verify(&b, NOW, CLIENT).await.unwrap();
     assert_eq!(
         got,
         Verified::SubscriptionConfirmation {
@@ -306,7 +313,7 @@ async fn subscription_confirmation() {
     let mut u = confirmation("UnsubscribeConfirmation");
     let b = sign(&mut u);
     assert_eq!(
-        v.verify(&b, NOW).await.unwrap(),
+        v.verify(&b, NOW, CLIENT).await.unwrap(),
         Verified::UnsubscribeConfirmation
     );
 }
@@ -326,7 +333,10 @@ async fn hostile_subscribe_url_refused() {
         c["SubscribeURL"] = json!(u);
         let b = sign(&mut c);
         assert!(
-            matches!(v.verify(&b, NOW).await, Err(SnsError::BadSubscribeUrl)),
+            matches!(
+                v.verify(&b, NOW, CLIENT).await,
+                Err(SnsError::BadSubscribeUrl)
+            ),
             "{u}"
         );
     }
@@ -335,7 +345,7 @@ async fn hostile_subscribe_url_refused() {
     let mut c2 = c.clone();
     c2["Signature"] = json!("AAAA");
     assert!(matches!(
-        v.verify(&body(&c2), NOW).await,
+        v.verify(&body(&c2), NOW, CLIENT).await,
         Err(SnsError::BadSubscribeUrl)
     ));
 }
@@ -346,14 +356,16 @@ async fn cert_is_cached_by_url() {
     let mut a = notification(TOPIC);
     let mut b = notification(TOPIC);
     b["MessageId"] = json!("another-id");
-    v.verify(&sign(&mut a), NOW).await.unwrap();
-    v.verify(&sign(&mut b), NOW).await.unwrap();
+    v.verify(&sign(&mut a), NOW, CLIENT).await.unwrap();
+    v.verify(&sign(&mut b), NOW, CLIENT).await.unwrap();
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     // A different (still pinned) URL is a separate entry.
     let mut c = notification(TOPIC);
     c["SigningCertURL"] =
         json!("https://sns.ca-central-1.amazonaws.com/SimpleNotificationService-other.pem");
-    v.verify(&sign(&mut c), NOW).await.unwrap();
+    v.verify(&sign(&mut c), NOW, "addr:203.0.113.2")
+        .await
+        .unwrap();
     assert_eq!(f.calls.load(Ordering::SeqCst), 2);
 }
 
@@ -362,14 +374,14 @@ async fn cert_validity_window_checked_even_when_cached() {
     let (v, _) = verifier();
     let mut n = notification(TOPIC);
     let b = sign(&mut n);
-    v.verify(&b, NOW).await.unwrap();
+    v.verify(&b, NOW, CLIENT).await.unwrap();
     // 2027-07-01: after notAfter (timestamp moved too, so only the cert can be the reason).
     let later = 1_814_400_000;
     let mut n = notification(TOPIC);
     n["Timestamp"] = json!("2027-07-01T00:00:00.000Z");
     let b = sign(&mut n);
     assert!(matches!(
-        v.verify(&b, later).await,
+        v.verify(&b, later, CLIENT).await,
         Err(SnsError::BadCert(_))
     ));
 }
@@ -404,7 +416,7 @@ async fn non_rsa_or_junk_cert_refused() {
         .unwrap();
         let mut n = notification(TOPIC);
         assert!(matches!(
-            v.verify(&sign(&mut n), NOW).await,
+            v.verify(&sign(&mut n), NOW, CLIENT).await,
             Err(SnsError::BadCert(_))
         ));
     }
@@ -428,7 +440,7 @@ async fn malformed_bodies() {
         dup.into_bytes(),
     ] {
         assert!(matches!(
-            v.verify(&b, NOW).await,
+            v.verify(&b, NOW, CLIENT).await,
             Err(SnsError::Malformed(_))
         ));
     }
@@ -451,30 +463,4 @@ fn config_shapes() {
     assert!(mk("us-east-1", TOPIC).is_err());
     assert!(mk("ca-central-1.evil.com", TOPIC).is_err());
     assert!(mk(REGION, "arn:aws:sns:ca-central-1:123456789012:").is_err());
-}
-
-/// A flood of bodies naming fresh `*.pem` files on the pinned host costs a bounded number of
-/// fetches, answers `Busy` (the route's 503, so real SNS retries), and never blocks events whose
-/// cert is already cached: the junk can't make SNS give up on real bounces and complaints.
-#[tokio::test]
-async fn cert_fetches_are_metered_but_cached_certs_still_verify() {
-    let (v, f) = verifier();
-    let mut real = notification(TOPIC);
-    v.verify(&sign(&mut real), NOW).await.unwrap();
-    let mut busy = 0;
-    for i in 0..50 {
-        let mut junk = notification(TOPIC);
-        junk["MessageId"] = json!(format!("junk-{i}"));
-        junk["SigningCertURL"] = json!(format!(
-            "https://sns.ca-central-1.amazonaws.com/SimpleNotificationService-x{i}.pem"
-        ));
-        if matches!(v.verify(&sign(&mut junk), NOW).await, Err(SnsError::Busy)) {
-            busy += 1;
-        }
-    }
-    assert!(f.calls.load(Ordering::SeqCst) <= 1 + CERT_FETCH_BURST as usize);
-    assert!(busy >= 50 - CERT_FETCH_BURST as usize);
-    let mut later = notification(TOPIC);
-    later["MessageId"] = json!("after-the-flood");
-    v.verify(&sign(&mut later), NOW).await.unwrap();
 }

@@ -247,6 +247,16 @@ impl Harness {
         policy: Arc<dyn PolicyClient>,
         backend: Option<Arc<dyn DeliveryBackend>>,
     ) -> Edge {
+        self.edge_tuned(policy, backend, |_| {}).await
+    }
+
+    /// [`Self::edge_with`], with `tune` applied to the API state (e.g. smaller pools).
+    pub async fn edge_tuned(
+        &self,
+        policy: Arc<dyn PolicyClient>,
+        backend: Option<Arc<dyn DeliveryBackend>>,
+        tune: impl FnOnce(&mut ApiState),
+    ) -> Edge {
         let spool = Arc::new(Spool::open(self.spool_dir()).await.unwrap());
         let capture = Arc::new(CaptureBackend::new(self.dir.path().join("capture")).unwrap());
         let backend = backend.unwrap_or_else(|| capture.clone());
@@ -266,6 +276,8 @@ impl Harness {
             worker.wake_handle(),
         )
         .unwrap();
+        let mut state = state;
+        tune(&mut state);
         let state = Arc::new(state);
         Edge {
             spool,
@@ -297,6 +309,46 @@ pub async fn post(
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, v)
+}
+
+/// Start a POST of `body` from client address `ip` (as the proxy stamps it) without waiting.
+pub fn post_from(
+    app: &Router,
+    path: &str,
+    bearer: Option<&str>,
+    ip: &str,
+    body: Body,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let mut req = Request::post(path)
+        .header("content-type", "application/json")
+        .header("x-real-ip", ip);
+    if let Some(b) = bearer {
+        req = req.header("authorization", format!("Bearer {b}"));
+    }
+    let req = req.body(body).unwrap();
+    let app = app.clone();
+    tokio::spawn(async move {
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    })
+}
+
+/// A body that sends `sent` bytes and then nothing, never ending: a slow or stalled client.
+pub fn stalled_body(sent: usize) -> Body {
+    use futures_util::StreamExt as _;
+    let first = (sent > 0).then(|| {
+        Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(bytes::Bytes::from(vec![
+            b' ';
+            sent
+        ])))
+    });
+    let s = futures_util::stream::iter(first).chain(futures_util::stream::pending());
+    Body::new(http_body_util::StreamBody::new(s))
 }
 
 /// A JSON send from `from` to `to`.

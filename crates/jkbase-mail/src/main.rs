@@ -83,13 +83,17 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let sns = match &args.sns_topic_arn {
-        Some(arn) => Some(Arc::new(SnsVerifier::new(
-            SnsConfig {
-                region: args.ses_region.clone(),
-                topic_arn: arn.clone(),
-            },
-            Arc::new(HttpsCertFetcher::new()?),
-        )?)),
+        Some(arn) => Some(Arc::new(
+            SnsVerifier::new(
+                SnsConfig {
+                    region: args.ses_region.clone(),
+                    topic_arn: arn.clone(),
+                },
+                Arc::new(HttpsCertFetcher::new()?),
+            )?
+            // Beside the spool's own files (bodies/, envelopes.redb): the one writable path.
+            .with_cert_file(&args.spool_dir.join("sns-certs.json")),
+        )),
         None => {
             tracing::warn!("no --sns-topic-arn: provider events are not accepted");
             None

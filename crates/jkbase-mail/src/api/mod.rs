@@ -6,77 +6,65 @@
 //!
 //! Everything here is untrusted input. Nothing is logged from a message (no subject, body,
 //! recipients) or from the `Authorization` header (P0-MAIL-10).
+//!
+//! What unauthenticated and slow clients can cost is bounded in [`admission`] and [`body`]. The
+//! pools below hold at most 320 + 320 MiB of bodies being read, 192 + 192 MiB of parse work and
+//! 64 MiB of SNS bodies; hyper's per-connection buffers add at most 1024 × 128 KiB
+//! ([`serve`]). That's ~1.2 GiB, under the unit's `MemoryMax=2G` with room for the worker.
 
+pub mod admission;
+mod body;
 mod provider;
 mod send;
 mod serve;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Router;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 
 use crate::policy::PolicyClient;
 use crate::sns::SnsVerifier;
 use crate::spool::Spool;
 
+pub use admission::{ClientId, KnownKeys, Pool, PoolLimits};
+pub use body::{BODY_GRACE, BODY_READ_TIMEOUT, MIN_BODY_RATE};
 pub use serve::serve;
 
 /// Largest `/v1/send` body. A 10 MiB message (D9) base64-encoded in `raw` is ~13.4 MiB, plus the
 /// JSON around it.
 pub const MAX_SEND_BODY: usize = 15 * 1024 * 1024;
-/// The whole request body must arrive within this (slow-loris: a client trickling bytes holds a
-/// connection and a buffer). 15 MiB in two minutes is ~128 KiB/s.
-pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// A token bucket. It meters only the SNS cert *fetch* (the one costly step a forged body can
-/// trigger), never the route: a route-wide bucket let anyone flooding junk at `/_provider/ses` make
-/// SNS's real bounce and complaint deliveries 429 until SNS gave up, so a tenant could dodge its own
-/// reputation gate. Parsing, the topic match and a cached-cert signature check are cheap and
-/// bounded by the connection cap and body limit.
-pub struct TokenBucket {
-    capacity: f64,
-    per_sec: f64,
-    tokens: f64,
-    last: Instant,
-}
-
-impl TokenBucket {
-    pub fn new(capacity: u32, per_sec: f64) -> Self {
-        Self {
-            capacity: f64::from(capacity),
-            per_sec,
-            tokens: f64::from(capacity),
-            last: Instant::now(),
-        }
-    }
-
-    /// Take one token at `now`; `false` = over the rate.
-    pub fn take_at(&mut self, now: Instant) -> bool {
-        let dt = now.saturating_duration_since(self.last).as_secs_f64();
-        self.last = now;
-        self.tokens = (self.tokens + dt * self.per_sec).min(self.capacity);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// `/v1/send` bodies being read or worked on at once. Each can hold ~4 copies of a 15 MiB body
-/// (the read, the parsed `raw`, the decode, the canonical form), and the bearer is only checked for
-/// shape until the server's gate runs, so without this 1024 fake-key connections could make the
-/// edge allocate ~50 GiB. 16 × ~60 MiB stays under the unit's `MemoryMax`.
-pub const SENDS_IN_FLIGHT: usize = 16;
-/// How long a send waits for a slot before a 503 (the client retries).
-pub const SEND_SLOT_WAIT: Duration = Duration::from_secs(30);
+/// The send pool for keys the server hasn't authorized yet (unknown, fake, or not seen since a
+/// restart), charged per client address. One client's share fits one largest body.
+pub const ANON_SEND_POOL: PoolLimits = PoolLimits {
+    total_bytes: 320 << 20,
+    client_bytes: 16 << 20,
+    client_requests: 32,
+    process_bytes: 192 << 20,
+};
+/// The send pool for keys the server has authorized ([`KnownKeys`]), charged per project.
+pub const TENANT_SEND_POOL: PoolLimits = PoolLimits {
+    total_bytes: 320 << 20,
+    client_bytes: 48 << 20,
+    client_requests: 64,
+    process_bytes: 192 << 20,
+};
+/// `/_provider/ses`, per client address. Its bodies are small and parsed in place.
+pub const PROVIDER_POOL: PoolLimits = PoolLimits {
+    total_bytes: 64 << 20,
+    client_bytes: 8 << 20,
+    client_requests: 32,
+    process_bytes: 0,
+};
+// Every pool's per-client share must fit one largest body, or that body could never arrive.
+const _: () = assert!(ANON_SEND_POOL.client_bytes >= MAX_SEND_BODY);
+const _: () = assert!(TENANT_SEND_POOL.client_bytes >= MAX_SEND_BODY);
+const _: () = assert!(PROVIDER_POOL.client_bytes >= crate::sns::MAX_BODY_BYTES);
 
 pub struct ApiState {
     pub policy: Arc<dyn PolicyClient>,
@@ -86,8 +74,12 @@ pub struct ApiState {
     /// GETs a verified `SubscribeURL`: HTTPS only, no redirects (the verifier pinned the host;
     /// a redirect would leave it).
     pub subscribe_client: reqwest::Client,
-    /// See [`SENDS_IN_FLIGHT`]; taken before the body is read.
-    pub send_slots: Arc<Semaphore>,
+    /// Sends with a key the server hasn't vouched for ([`ANON_SEND_POOL`]).
+    pub anon_sends: Arc<Pool>,
+    /// Sends with a key it has ([`TENANT_SEND_POOL`]).
+    pub tenant_sends: Arc<Pool>,
+    pub provider: Arc<Pool>,
+    pub known_keys: KnownKeys,
     /// Kicks the delivery worker after an accept.
     pub wake: Arc<Notify>,
 }
@@ -110,7 +102,10 @@ impl ApiState {
             spool,
             sns,
             subscribe_client,
-            send_slots: Arc::new(Semaphore::new(SENDS_IN_FLIGHT)),
+            anon_sends: Pool::new(ANON_SEND_POOL),
+            tenant_sends: Pool::new(TENANT_SEND_POOL),
+            provider: Pool::new(PROVIDER_POOL),
+            known_keys: KnownKeys::default(),
             wake,
         })
     }
@@ -131,51 +126,4 @@ pub(crate) fn error(status: StatusCode, code: &str, message: &str) -> Response {
         axum::Json(json!({ "error": message, "code": code })),
     )
         .into_response()
-}
-
-/// Read a request body: at most `max` bytes, all of it within `timeout`.
-pub(crate) async fn read_body(
-    body: axum::body::Body,
-    max: usize,
-    timeout: Duration,
-) -> Result<bytes::Bytes, Response> {
-    use http_body_util::{BodyExt, Limited};
-    match tokio::time::timeout(timeout, Limited::new(body, max).collect()).await {
-        Err(_) => Err(error(
-            StatusCode::REQUEST_TIMEOUT,
-            "timeout",
-            "request body not received in time",
-        )),
-        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => Err(error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "too_large",
-            "request body too large",
-        )),
-        Ok(Err(_)) => Err(error(
-            StatusCode::BAD_REQUEST,
-            "bad_body",
-            "request body could not be read",
-        )),
-        Ok(Ok(c)) => Ok(c.to_bytes()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bucket_refills_at_its_rate() {
-        let t0 = Instant::now();
-        let mut b = TokenBucket::new(2, 1.0);
-        b.last = t0;
-        assert!(b.take_at(t0));
-        assert!(b.take_at(t0));
-        assert!(!b.take_at(t0));
-        assert!(!b.take_at(t0 + Duration::from_millis(500)));
-        assert!(b.take_at(t0 + Duration::from_millis(1000)));
-        // Refill never exceeds capacity.
-        let later = t0 + Duration::from_secs(60);
-        assert!(b.take_at(later) && b.take_at(later) && !b.take_at(later));
-    }
 }

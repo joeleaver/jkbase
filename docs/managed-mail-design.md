@@ -576,11 +576,25 @@ better one):**
 - **The spool** keeps envelopes in `RedbControlStore` and bodies as fsync'd files (temp, fsync,
   rename, fsync dir) before `202`; `LocalFsBlobStore` wasn't used because it doesn't fsync the
   directory after its rename. The per-project queued-bytes cap is reserved before any write.
-- **The edge bounds what an unauthenticated caller can cost.** At most 16 send bodies are read at
-  once (a fake `jkmk_` key is only refused after its body is parsed), under a `MemoryMax`. The SNS
-  route has no route-wide rate limit: that let a flood of junk make SNS's real complaint deliveries
-  fail until SNS gave up, dodging the gate. Only cert fetches are metered, a refused fetch is a
-  503 so SNS retries, and cached-cert events always verify.
+- **The edge bounds what an unauthenticated or slow caller can cost**, without letting one hold
+  anything it hasn't paid for. A fake `jkmk_` key is only refused after its body is parsed, so
+  send bodies are charged as they arrive, never before: a connection that sends nothing holds
+  nothing. Bytes come from a pool with a per-client share (the proxy-stamped address, IPv6 by
+  /64), and a body must stay ahead of a minimum rate (10 s grace, then 8 KiB/s; 120 s in all), so
+  holding memory costs the holder bandwidth. A key the server has authorized before draws on a
+  separate pool charged per project, so junk under fake keys can't crowd out a tenant that has
+  sent before (a new or unseen key falls back to its address's share). Parse work (~3 more
+  copies) has its own budget, taken only once the whole body is in. The pools, hyper's
+  per-connection buffers and SNS bodies add up to ~1.2 GiB under `MemoryMax=2G`.
+- **SNS events can't be starved or made to fail by forged bodies.** The route has no rate limit
+  (a route-wide one let junk make SNS's real deliveries fail until SNS gave up, dodging the
+  gate). A signing cert becomes *trusted* only when a body for our topic verifies under it;
+  trusted certs (4) are never evicted by fetched-but-unverified ones (a separate bounded cache)
+  and are kept in the spool dir so a restart doesn't start cold. Cert fetches are single-flight
+  per URL and charged to the client that asked (one cache-miss fetch per address per 5 s), not a
+  shared allowance: a real event's fetch never waits on forged ones. The cert file name isn't
+  narrowed to `SimpleNotificationService-<hex>.pem`; that bounds nothing and would 4xx every real
+  event if AWS changed the scheme.
 - **A refusal of jkbase's own request** (stale key, clock skew, IAM) keeps the mail until the 24 h
   horizon; only a message-specific SES error fails it at once.
 - **Spooled mail is re-checked against its sender before every attempt:** a From domain the

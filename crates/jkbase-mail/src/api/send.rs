@@ -10,10 +10,14 @@ use std::sync::Arc;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use jkbase_common::mail_edge::{Authorization, AuthorizeRequest, AuthorizeResponse, Stream};
+use jkbase_common::mail_edge::{
+    Authorization, AuthorizeRequest, AuthorizeResponse, RefusalCode, Stream,
+};
 use serde_json::json;
 
-use super::{ApiState, BODY_READ_TIMEOUT, MAX_SEND_BODY, SEND_SLOT_WAIT, error, read_body};
+use super::admission::{ClientId, Refused};
+use super::body::{read_body, refused};
+use super::{ApiState, MAX_SEND_BODY, error};
 use crate::message::{MessageError, Prepared, SendRequest, prepare};
 use crate::policy::PolicyError;
 use crate::spool::SpoolError;
@@ -70,21 +74,25 @@ pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Respo
             "send needs Authorization: Bearer jkmk_…",
         );
     };
-    let slot =
-        match tokio::time::timeout(SEND_SLOT_WAIT, st.send_slots.clone().acquire_owned()).await {
-            Ok(Ok(permit)) => permit,
-            _ => {
-                return error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "busy",
-                    "too many sends in progress; retry shortly",
-                );
-            }
-        };
-    let body = match read_body(req.into_body(), MAX_SEND_BODY, BODY_READ_TIMEOUT).await {
+    // Charged to the project if the server has authorized this key before, else to the client's
+    // address in the anonymous pool: junk under fake keys can't crowd out a known tenant.
+    let (pool, client) = match st.known_keys.project(&key) {
+        Some(p) => (&st.tenant_sends, ClientId::Project(p)),
+        None => (&st.anon_sends, ClientId::from_headers(req.headers())),
+    };
+    let mut ticket = match pool.enter(client) {
+        Ok(t) => t,
+        Err(r) => return refused(r),
+    };
+    let received = match read_body(req.into_body(), MAX_SEND_BODY, &mut ticket).await {
         Ok(b) => b,
         Err(r) => return r,
     };
+    // Parse budget only now that the whole body is here: a slow client never holds it.
+    let Some(work) = ticket.process(received.len).await else {
+        return refused(Refused::Full);
+    };
+    let body = received.concat();
     // Serde's message goes back to the tenant (it's their own input) but is never logged.
     let sr: SendRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -128,10 +136,10 @@ pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Respo
     drop(sr);
     // From here the work runs to completion in its own task: a client that disconnects (dropping
     // this handler) must not cancel a spool write halfway, or strand a reservation.
-    // The slot goes with it: the body's copies live until the spool write is done.
+    // The reservations go with it: the body's copies live until the spool write is done.
     let task = tokio::spawn(async move {
         let r = accept(st, key, stream, msg_id, prepared, now).await;
-        drop(slot);
+        drop((work, ticket));
         r
     });
     match task.await {
@@ -161,8 +169,14 @@ async fn accept(
         size: prepared.bytes.len() as u64,
     };
     let auth: Authorization = match st.policy.authorize(&areq).await {
-        Ok(AuthorizeResponse::Authorized(a)) => a,
+        Ok(AuthorizeResponse::Authorized(a)) => {
+            st.known_keys.learn(&areq.key_secret, &a.project_id);
+            a
+        }
         Ok(AuthorizeResponse::Refused(r)) => {
+            if r.code == RefusalCode::Unauthorized {
+                st.known_keys.forget(&areq.key_secret);
+            }
             let status =
                 StatusCode::from_u16(r.code.http_status()).unwrap_or(StatusCode::FORBIDDEN);
             let code = serde_json::to_value(r.code)
