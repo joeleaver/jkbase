@@ -1,8 +1,14 @@
 use super::*;
 use std::os::unix::fs::symlink;
 
+const CAPS: Caps = Caps {
+    mibps: DEFAULT_MAX_MIBPS,
+    iops: DEFAULT_MAX_IOPS,
+};
+
 /// A sysfs + cgroupfs stand-in. `disk(..)` makes a whole disk with one partition, the
-/// way the kernel nests them.
+/// way the kernel nests them. Its `io.max` files hold only the LAST write, as a single-device
+/// cgroupfs would show it.
 struct Fake {
     _dir: tempfile::TempDir,
     sys: PathBuf,
@@ -17,13 +23,13 @@ impl Fake {
         std::fs::create_dir_all(sys.join("dev/block")).unwrap();
         for c in ["jkbase-build", "jkbase-runtime"] {
             std::fs::create_dir_all(cg.join(c)).unwrap();
-            std::fs::write(cg.join(c).join("io.weight"), "default 100\n").unwrap();
+            std::fs::write(cg.join(c).join("io.max"), "").unwrap();
         }
-        std::fs::write(cg.join("io.cost.qos"), "").unwrap();
         Fake { _dir: dir, sys, cg }
     }
 
-    /// `devices/<bus>/<name>` (`dev` = `majmin`, `queue/rotational`) with partition `<name><part>`.
+    /// `devices/<bus>/<name>` (`dev` = `majmin`, `queue/rotational`) with partition
+    /// `<name><part>` (`dev` = `part_majmin`).
     fn disk(&self, bus: &str, name: &str, part: &str, rotational: bool, majmin: &str) -> PathBuf {
         let d = self.sys.join("devices").join(bus).join(name);
         std::fs::create_dir_all(d.join("queue")).unwrap();
@@ -36,6 +42,9 @@ impl Fake {
         let p = d.join(format!("{name}{part}"));
         std::fs::create_dir_all(&p).unwrap();
         std::fs::write(p.join("partition"), "3\n").unwrap();
+        let (maj, min) = majmin.split_once(':').unwrap();
+        let min: u32 = min.parse().unwrap();
+        std::fs::write(p.join("dev"), format!("{maj}:{}\n", min + 1)).unwrap();
         p
     }
 
@@ -43,123 +52,151 @@ impl Fake {
         symlink(target, self.sys.join("dev/block").join(majmin)).unwrap();
     }
 
-    /// Prod: `/` (and `/var/jkbase`) on md3 = RAID1 of sda3 + sdb3, both HDDs on mq-deadline.
+    /// Prod: `/` (and `/var/jkbase`) on md3 = RAID1 of sda3 + sdb3, both HDDs.
     fn prod(&self) {
         let a = self.disk("pci0/host0/block", "sda", "3", true, "8:0");
         let b = self.disk("pci0/host1/block", "sdb", "3", true, "8:16");
         let md = self.sys.join("devices/virtual/block/md3");
         std::fs::create_dir_all(md.join("slaves")).unwrap();
         std::fs::create_dir_all(md.join("queue")).unwrap();
+        std::fs::write(md.join("dev"), "9:3\n").unwrap();
         symlink(&a, md.join("slaves/sda3")).unwrap();
         symlink(&b, md.join("slaves/sdb3")).unwrap();
         self.dev_link("9:3", &md);
     }
 
-    /// The fake `io.cost.qos` holds only the LAST write (cgroupfs keeps one line per device).
-    fn qos(&self) -> String {
-        std::fs::read_to_string(self.cg.join("io.cost.qos")).unwrap()
+    /// The ops cgroup's `io.max` appears with the dir on cgroupfs; fake it.
+    fn ops(&self) {
+        std::fs::create_dir_all(self.cg.join(OPS_CGROUP)).unwrap();
+        std::fs::write(self.cg.join(OPS_CGROUP).join("io.max"), "").unwrap();
     }
 
-    fn weight(&self, cg: &str) -> String {
-        std::fs::read_to_string(self.cg.join(cg).join("io.weight")).unwrap()
+    fn io_max(&self, cg: &str) -> String {
+        std::fs::read_to_string(self.cg.join(cg).join("io.max")).unwrap()
     }
 }
 
 #[test]
-fn prod_raid1_hdds_get_iocost_and_builds_get_the_low_weight() {
+fn prod_raid1_caps_builds_and_ops_on_md_not_its_members() {
     let f = Fake::new();
     f.prod();
-    // The ops cgroup's weight file appears with the dir on cgroupfs; fake it.
-    std::fs::create_dir_all(f.cg.join(OPS_CGROUP)).unwrap();
-    std::fs::write(f.cg.join(OPS_CGROUP).join("io.weight"), "default 100\n").unwrap();
+    f.ops();
 
-    let r = provision(&f.sys, &f.cg, (9, 3), "jkbase-build", true);
+    let r = provision(&f.sys, &f.cg, (9, 3), "jkbase-build", CAPS);
 
-    assert_eq!(
-        r.iocost,
-        ["sda", "sdb"],
-        "both RAID1 members, found through md and partitions"
-    );
     assert!(r.failures.is_empty(), "{:?}", r.failures);
     assert_eq!(
-        f.qos(),
-        "8:16 enable=1",
-        "only `enable` is written, per member disk"
+        r.rotational,
+        ["sda", "sdb"],
+        "found through md and partitions"
     );
-    assert_eq!(r.weighted, ["jkbase-build", OPS_CGROUP]);
-    assert_eq!(f.weight("jkbase-build"), BUILD_IO_WEIGHT.to_string());
-    assert_eq!(f.weight(OPS_CGROUP), BUILD_IO_WEIGHT.to_string());
     assert_eq!(
-        f.weight("jkbase-runtime"),
-        "default 100\n",
-        "tenants keep the default"
+        r.device.as_deref(),
+        Some("9:3"),
+        "md itself: a member cap would throttle raid1d"
     );
+    assert_eq!(r.capped, ["jkbase-build", OPS_CGROUP]);
+    let want = "9:3 rbps=62914560 wbps=62914560 riops=120 wiops=120";
+    assert_eq!(f.io_max("jkbase-build"), want);
+    assert_eq!(f.io_max(OPS_CGROUP), want);
+    assert_eq!(f.io_max("jkbase-runtime"), "", "tenants stay uncapped");
     assert_eq!(r.host_leaf, Some(f.cg.join("jkbase-build/_host")));
 }
 
 #[test]
-fn ssd_and_nvme_are_left_alone_and_nothing_is_weighed() {
+fn a_partition_is_capped_on_its_whole_disk() {
+    let f = Fake::new();
+    f.ops();
+    let p = f.disk("pci0/host0/block", "sda", "1", true, "8:0");
+    f.dev_link("8:1", &p);
+
+    let r = provision(&f.sys, &f.cg, (8, 1), "jkbase-build", CAPS);
+
+    assert_eq!(
+        r.device.as_deref(),
+        Some("8:0"),
+        "blk-throttle refuses partitions"
+    );
+    assert!(f.io_max("jkbase-build").starts_with("8:0 rbps="));
+}
+
+#[test]
+fn ssd_and_nvme_are_left_alone() {
     let f = Fake::new();
     let p = f.disk("pci0/nvme/nvme0/block", "nvme0n1", "p2", false, "259:0");
-    f.dev_link("259:2", &p);
+    f.dev_link("259:1", &p);
 
-    let r = provision(&f.sys, &f.cg, (259, 2), "jkbase-build", true);
+    let r = provision(&f.sys, &f.cg, (259, 1), "jkbase-build", CAPS);
 
     assert_eq!(r.skipped, ["nvme0n1"]);
-    assert!(r.iocost.is_empty() && r.weighted.is_empty() && r.failures.is_empty());
-    assert_eq!(f.qos(), "");
-    assert_eq!(f.weight("jkbase-build"), "default 100\n");
+    assert!(r.capped.is_empty() && r.cleared.is_empty() && r.failures.is_empty());
+    assert_eq!(f.io_max("jkbase-build"), "", "not even written");
     assert!(
         f.cg.join(OPS_CGROUP).is_dir(),
         "the ops cgroup exists either way"
     );
-    assert_eq!(r.host_leaf, None, "no weight in force, so helpers stay plain children");
+    assert_eq!(r.host_leaf, None, "no cap, so helpers stay plain children");
 }
 
 #[test]
-fn a_disk_with_iocost_already_on_is_not_rewritten() {
-    let f = Fake::new();
-    let p = f.disk("pci0/host0/block", "sda", "1", true, "8:0");
-    f.dev_link("8:1", &p);
-    // An operator's own QoS: must survive untouched.
-    let own = "8:0 enable=1 ctrl=user rpct=95.00 rlat=50000 wpct=95.00 wlat=200000 min=10.00 max=100.00\n";
-    std::fs::write(f.cg.join("io.cost.qos"), own).unwrap();
-
-    let r = provision(&f.sys, &f.cg, (8, 1), "jkbase-build", true);
-
-    assert_eq!(r.iocost, ["sda"]);
-    assert_eq!(f.qos(), own);
-    assert_eq!(f.weight("jkbase-build"), BUILD_IO_WEIGHT.to_string());
-}
-
-#[test]
-fn no_io_cost_leaves_the_disks_alone() {
+fn caps_of_zero_clear_an_earlier_cap_and_leave_uncapped_cgroups_alone() {
     let f = Fake::new();
     f.prod();
+    f.ops();
+    // An earlier start capped the build parent; ops is uncapped (empty io.max).
+    std::fs::write(
+        f.cg.join("jkbase-build/io.max"),
+        "9:3 rbps=62914560 wbps=62914560 riops=120 wiops=120\n",
+    )
+    .unwrap();
 
-    let r = provision(&f.sys, &f.cg, (9, 3), "jkbase-build", false);
+    let r = provision(&f.sys, &f.cg, (9, 3), "jkbase-build", Caps::NONE);
 
-    assert!(r.iocost.is_empty() && r.weighted.is_empty());
-    assert_eq!(f.qos(), "");
-    assert_eq!(f.weight("jkbase-build"), "default 100\n");
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.cleared, ["jkbase-build"]);
+    assert!(r.capped.is_empty());
+    assert_eq!(
+        f.io_max("jkbase-build"),
+        "9:3 rbps=max wbps=max riops=max wiops=max"
+    );
+    assert_eq!(f.io_max(OPS_CGROUP), "", "never capped, never written");
     assert_eq!(r.host_leaf, None);
 }
 
 #[test]
-fn a_refused_enable_is_reported_and_nothing_is_weighed() {
+fn one_cap_at_zero_leaves_the_other_in_force() {
     let f = Fake::new();
-    let p = f.disk("pci0/host0/block", "sda", "1", true, "8:0");
-    f.dev_link("8:1", &p);
-    // A directory where io.cost.qos should be: the write fails, as on a kernel without iocost.
-    std::fs::remove_file(f.cg.join("io.cost.qos")).unwrap();
-    std::fs::create_dir(f.cg.join("io.cost.qos")).unwrap();
+    f.prod();
+    let r = provision(
+        &f.sys,
+        &f.cg,
+        (9, 3),
+        "jkbase-build",
+        Caps { mibps: 0, iops: 80 },
+    );
+    assert_eq!(
+        f.io_max("jkbase-build"),
+        "9:3 rbps=max wbps=max riops=80 wiops=80"
+    );
+    assert!(r.host_leaf.is_some(), "an IOPS cap alone still holds");
+}
 
-    let r = provision(&f.sys, &f.cg, (8, 1), "jkbase-build", true);
+#[test]
+fn a_refused_write_is_reported_and_helpers_stay_plain_children() {
+    let f = Fake::new();
+    f.prod();
+    // A directory where io.max should be: the write fails, as without the io controller.
+    std::fs::remove_file(f.cg.join("jkbase-build/io.max")).unwrap();
+    std::fs::create_dir(f.cg.join("jkbase-build/io.max")).unwrap();
 
-    assert!(r.iocost.is_empty());
-    assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
-    assert!(r.failures[0].starts_with("sda (8:0): "), "{:?}", r.failures);
-    assert_eq!(f.weight("jkbase-build"), "default 100\n");
+    let r = provision(&f.sys, &f.cg, (9, 3), "jkbase-build", CAPS);
+
+    assert!(!r.capped.contains(&"jkbase-build".to_string()));
+    assert!(
+        r.failures.iter().any(|e| e.contains("jkbase-build")),
+        "{:?}",
+        r.failures
+    );
     assert_eq!(r.host_leaf, None);
 }
 
@@ -167,10 +204,18 @@ fn a_refused_enable_is_reported_and_nothing_is_weighed() {
 fn an_unknown_device_or_missing_build_parent_does_nothing() {
     let f = Fake::new();
     assert!(backing_disks(&f.sys, (1, 2)).is_empty());
+    assert_eq!(throttle_device(&f.sys, (1, 2)), None);
     std::fs::remove_dir_all(f.cg.join("jkbase-build")).unwrap();
-    let r = provision(&f.sys, &f.cg, (1, 2), "jkbase-build", true);
+    let r = provision(&f.sys, &f.cg, (1, 2), "jkbase-build", CAPS);
     assert_eq!(r.host_leaf, None, "no build cgroup, no host leaf");
     assert!(r.failures.is_empty());
+
+    // A rotational host whose build parent is missing caps ops and names no leaf.
+    f.prod();
+    f.ops();
+    let r = provision(&f.sys, &f.cg, (9, 3), "jkbase-build", CAPS);
+    assert_eq!(r.capped, [OPS_CGROUP]);
+    assert_eq!(r.host_leaf, None);
 }
 
 #[test]
@@ -184,21 +229,34 @@ fn a_slave_loop_is_bounded() {
 }
 
 #[test]
-fn qos_lines_are_matched_by_device_and_enable() {
-    let qos = "8:16 enable=0 ctrl=auto rpct=0.00\n8:0 enable=1 ctrl=auto rpct=0.00\n";
-    assert!(qos_enabled(qos, "8:0"));
-    assert!(!qos_enabled(qos, "8:16"), "listed but disabled");
-    assert!(!qos_enabled(qos, "8:1"), "a prefix of 8:16 is not 8:1");
-    assert!(!qos_enabled("", "8:0"));
+fn io_max_lines_are_matched_by_device_and_only_our_shape_parses() {
+    let ours = "9:3 rbps=62914560 wbps=62914560 riops=120 wiops=120\n";
+    assert_eq!(parse_cap(ours, "9:3"), Some(CAPS));
+    assert_eq!(
+        parse_cap(ours, "9:31"),
+        Some(Caps::NONE),
+        "no line: uncapped"
+    );
+    assert_eq!(parse_cap("", "9:3"), Some(Caps::NONE));
+    assert_eq!(
+        parse_cap("9:3 rbps=max wbps=max riops=80 wiops=80", "9:3"),
+        Some(Caps { mibps: 0, iops: 80 })
+    );
+    // An operator's asymmetric cap is not ours: None, so it is overwritten, not trusted.
+    assert_eq!(
+        parse_cap("9:3 rbps=max wbps=1000 riops=max wiops=max", "9:3"),
+        None
+    );
+    assert_eq!(parse_cap("9:3 rbps=junk", "9:3"), None);
 }
 
 /// On-box, against the real kernel: `JKB_IO_DATA_DIR=<dir on a rotational disk> <testbin>
-/// --ignored onbox_provisions_iocost`, as root. CHANGES THE HOST: that disk's members get
-/// iocost and jkbase-build / jkbase-ops the low weight, as a real server start would. Skips
-/// without the variable (so `tools/dev test` leaves the box alone).
+/// --ignored onbox_caps`, as root. CHANGES THE HOST: jkbase-build / jkbase-ops get the default
+/// caps on that device, as a real server start would. Skips without the variable (so
+/// `tools/dev test` leaves the box alone).
 #[test]
 #[ignore]
-fn onbox_provisions_iocost_and_routes_build_subprocesses() {
+fn onbox_caps_builds_and_routes_build_subprocesses() {
     use std::os::unix::fs::MetadataExt;
     let Some(dir) = std::env::var_os("JKB_IO_DATA_DIR") else {
         eprintln!("skipping: set JKB_IO_DATA_DIR to a dir on a rotational disk");
@@ -211,19 +269,14 @@ fn onbox_provisions_iocost_and_routes_build_subprocesses() {
         cg,
         (libc::major(dev), libc::minor(dev)),
         "jkbase-build",
-        true,
+        CAPS,
     );
     eprintln!("{r:?}");
     assert!(r.failures.is_empty(), "{:?}", r.failures);
-    assert!(!r.iocost.is_empty(), "no rotational disk under {dir:?}");
-    let qos = std::fs::read_to_string(cg.join("io.cost.qos")).unwrap();
-    for d in &r.iocost {
-        let majmin = std::fs::read_to_string(format!("/sys/block/{d}/dev")).unwrap();
-        assert!(qos_enabled(&qos, majmin.trim()), "{d}: {qos}");
-    }
+    assert!(!r.rotational.is_empty(), "no rotational disk under {dir:?}");
+    let majmin = r.device.clone().unwrap();
     for c in ["jkbase-build", OPS_CGROUP] {
-        let w = std::fs::read_to_string(cg.join(c).join("io.weight")).unwrap();
-        assert_eq!(w.trim(), format!("default {BUILD_IO_WEIGHT}"), "{c}");
+        assert_eq!(read_cap(&cg.join(c), &majmin), Some(CAPS), "{c}");
     }
     // A host subprocess placed through the leaf really runs in it.
     let leaf = r.host_leaf.expect("build parent exists");

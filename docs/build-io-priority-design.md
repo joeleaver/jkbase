@@ -1,7 +1,8 @@
 # Builds yield the disk to tenants
 
 Status: implemented (`crates/jkbase-server/src/disk_io_priority.rs`, `crates/jkbase-orch/src/host_io.rs`,
-`tools/join-ops-cgroup.sh`). Date: 2026-12-14.
+`tools/join-ops-cgroup.sh`). Date: 2026-12-14; revised 2026-12-15 from iocost to an `io.max` cap
+after the md bitmap finding (§3.2).
 
 ## 1. Problem
 
@@ -13,7 +14,8 @@ writes stalled tenants' reads twice: a penneyknightly.com image took 13 s to its
 
 ## 2. What prod looks like (read-only, 2026-12-14)
 
-- **Disks:** two HGST HUS726040AL (4 TB, 7200 rpm) in md RAID1. `md3` holds `/`, so tenant data,
+- **Disks:** two HGST HUS726040AL (4 TB, 7200 rpm) in md RAID1 **with an internal write-intent
+  bitmap** (`md3`, 9:3, and `md2` both). `md3` holds `/`, so tenant data,
   `/var/jkbase/{builds,buildcache,toolchains}` and the OS share the same two spindles. NCQ depth 32,
   `nr_requests` 64.
 - **Scheduler:** `mq-deadline` on `sda`/`sdb` (`md3` is bio-based and has none).
@@ -34,6 +36,8 @@ So nothing told the disk that a build is less urgent than a tenant: `io.weight` 
 mq-deadline, and the controller that would read it was off.
 
 ## 3. Options, measured
+
+### 3.1 First round: read probe, RAID1 without a bitmap
 
 Emulated prod disk on the dev box: md RAID1 over two `null_blk` devices (memory-backed,
 `rotational=1`, queue depth 1, 4 ms per request, 150 MB/s cap, mq-deadline), ext4 on top, real
@@ -57,7 +61,7 @@ Tenant read latency, ms (p50 / p95 / p99 / max), and the build's write throughpu
 | bfq, `io.bfq.weight` 10 | 6.9 / 9.8 / 16.8 / 20.7 · 90 MiB/s | 7.2 / 38.2 / **106.9 / 122.7** |
 | bfq w10, `timeout_sync` 25 ms | — | 7.1 / 68.0 / 131.7 / 159.5 |
 | bfq + iocost, weight 10 | 5.1 / 15.3 / 24.2 / 26.8 | 5.5 / 16.6 / 33.6 / 66.6<br>4.7 / 14.1 / 17.5 / 35.5 |
-| **iocost, `io.weight` 10 (chosen)** | 4.5 / 22.4 / 25.4 / 38.3 · 50 MiB/s<br>4.4 / 19.0 / 23.9 / 39.6 · 47 MiB/s | 4.4 / 19.0 / 41.4 / 47.5 · 51 MiB/s<br>4.2 / 15.4 / 23.2 / 35.7 · 48 MiB/s |
+| iocost, `io.weight` 10 (first choice) | 4.5 / 22.4 / 25.4 / 38.3 · 50 MiB/s<br>4.4 / 19.0 / 23.9 / 39.6 · 47 MiB/s | 4.4 / 19.0 / 41.4 / 47.5 · 51 MiB/s<br>4.2 / 15.4 / 23.2 / 35.7 · 48 MiB/s |
 | iocost, ops writer in `jkbase-ops` | 5.6 / 21.6 / 24.6 / 26.6 | — |
 
 What the runs say:
@@ -72,85 +76,132 @@ What the runs say:
   than sequential. It cuts the tail ~3× for both the normal and the hostile build, and the hostile
   build gets no more than the normal one. bfq underneath adds nothing clear and is one more host
   change, so mq-deadline stays.
-- **`io.max`** caps were not run: a fixed cap wastes the disk when tenants are idle, and on a
-  disk whose capacity swings ~100× between sequential and random I/O there's no cap that is both
-  safe and useful.
+- **`io.max`** caps were not run in this round: a fixed cap wastes the disk when tenants are
+  idle. §3.2 changed that.
 - The cost: while tenants read, builds write slower (64 → ~49 MiB/s here). When tenants are idle,
   builds get the whole disk (iocost is work-conserving).
 
-Attribution checks on the same setup: build writeback through md showed up in `jkbase-build`'s
+Attribution checks on the same setup (they hold for §3.2 too): build writeback through md showed up in `jkbase-build`'s
 `io.stat` on *both* member disks (md RAID1 clones keep the issuer's cgroup; cgroup writeback
 charges the dirtier), and a real on-box build (`full_fanout_builds_all_targets`) charged its
 VM's reads to `jkbase-build`.
+
+### 3.2 Second round: prod has a write-intent bitmap
+
+The first emulated array had no bitmap; prod's does. With a bitmap, md RAID1 doesn't submit a write
+to the members from the writer's thread: it plugs the bio and hands it to the array's single
+`raid1d` kernel thread, which writes the bitmap and then submits to `sda`/`sdb`. The bio keeps the
+build's cgroup, so iocost on the members charges it to the build and puts **`raid1d` to sleep** on
+the build's small budget. Every tenant and host write queued behind it in `raid1d` waits too: a
+priority inversion. iocost can't be put on `md3` itself instead: md is bio-based, and enabling it
+there fails with `EOPNOTSUPP` (checked on 7.0; 6.8 is the same).
+
+The probe now adds a **tenant fsync** (16 KiB append + `fdatasync` every 200 ms, in
+`jkbase-runtime/_bench`: a host redb commit or a journald flush) beside the cold read. Same loads,
+ms (p50 / p95 / p99 / max):
+
+| Array | Config | Build | Tenant read | Tenant fsync |
+|---|---|---|---|---|
+| bitmap | before | normal | 11.5 / 117 / 160 / 1066 | 128 / 381 / 626 / 1241 |
+| bitmap | before | hostile | 20.1 / 60.4 / 114 / 260 | 296 / 483 / 1060 / 1060 |
+| bitmap | iocost w10 | normal | 6.1 / 26.6 / 45.8 / 235 | 25 / 182 / 917 / 1943 |
+| bitmap | iocost w10 | hostile | 5.9 / 27.1 / 43.9 / 64.7 | 21 / 197 / **4531 / 4940** |
+| bitmap | **`io.max` on md (chosen)** | normal | 7.3 / 16.8 / 23.8 / 25.5 | 32 / 68 / 313 / 845 |
+| bitmap | **`io.max` on md (chosen)** | hostile | 7.9 / 17.2 / 23.5 / 29.5 | 32 / 64 / 436 / 1596 |
+| no bitmap | before | hostile | 19.8 / 98.6 / 627 / 843 | 274 / 845 / 1261 / 1261 |
+| no bitmap | iocost w10 | hostile | 5.0 / 38 / 68 / 120 | 20 / 176 / 328 / 494 |
+
+`io.max` here is 60 MiB/s and 120 IOPS each way on the md device, on `jkbase-build`.
+
+- **iocost on a bitmap array** fixes reads but makes the fsync tail ~4× worse under a hostile build:
+  the `raid1d` inversion. Without a bitmap it is good, but removing prod's bitmap means a full 4 TB
+  resync after any crash instead of seconds, so that was not taken.
+- **`io.max` on the md device** is blk-throttle, which works on bio-based devices. It holds the
+  build's bios in the throttle queue at submission to md, before md or `raid1d` sees them, so
+  nothing of anyone else's queues behind a held build bio. It beats today at every percentile up to
+  p99 for reads and fsync; the fsync max (one sample in ~200) is about where it was.
+- The cost is the one §3.1 noted: a cap isn't work-conserving, so builds are held to it on an idle
+  disk too. Hence both caps are flags.
 
 ## 4. Design
 
 At startup (`boot/builds.rs`, after the build cgroup is provisioned, before any build is admitted),
 `disk_io_priority::provision_host`:
 
-1. Resolves the whole disks under the data dir's filesystem: `stat(data_dir).st_dev` →
-   `/sys/dev/block/M:m`, following `slaves/` (md, dm) down and partitions up (bounded depth). On
-   prod: `md3` → `sda3`, `sdb3` → `sda`, `sdb`.
-2. For each **rotational** disk, writes `"<maj:min> enable=1"` to the root's `io.cost.qos` unless it
-   is already enabled, then reads it back. Only `enable` is written: the kernel's built-in model and
-   QoS for HDDs apply (`ctrl=auto`), and an operator's own `ctrl=user` parameters survive.
-   SSD/NVMe are left alone (they don't stall like this, and dev boxes stay untouched).
-3. Sets `io.weight` to **10** on `jkbase-build` and `jkbase-ops` (everything else keeps 100).
-   Weights are hierarchical, so the parent's weight bounds the whole build subtree whatever it
-   spreads across.
-4. Creates `jkbase-ops` (root level), for operator jobs. `tools/join-ops-cgroup.sh`, sourced by
+1. Resolves the data dir's block device: `stat(data_dir).st_dev` → `/sys/dev/block/M:m`. The cap
+   goes on that device, or on its disk if it is a partition (blk-throttle refuses partitions). On
+   prod that is **`md3` (9:3) itself, never `sda`/`sdb`**: a cap on the members would throttle
+   `raid1d` again. It also follows `slaves/` (md, dm) down and partitions up (bounded depth) to the
+   whole disks, and caps only if one is **rotational**. SSD/NVMe hosts (and dev boxes) are left
+   alone.
+2. Writes `"<maj:min> rbps=B wbps=B riops=N wiops=N"` to `io.max` on `jkbase-build` and
+   `jkbase-ops`, then reads it back. Defaults: **60 MiB/s and 120 IOPS** each way
+   (`--build-io-max-mibps`, `--build-io-max-iops`; 0 lifts one). blk-throttle is hierarchical, so
+   the parent's cap bounds the whole build subtree whatever it spreads across. With both caps 0 a
+   cap an earlier start left is cleared (`max`), so the flags also back it out. Tenants
+   (`jkbase-runtime`) and the service stay uncapped.
+3. Creates `jkbase-ops` (root level), for operator jobs. `tools/join-ops-cgroup.sh`, sourced by
    `deploy-server.sh` (after the pull) and `rebake-toolchains.sh`, moves the job's shell into it
    with `sudo`. It is deliberately *not* under `jkbase-build`, whose every leaf the build reaper
-   kills on each server start and stop (that would kill the deploy that restarted the server).
-5. Points `jkbase_orch::host_io` at `jkbase-build/_host`. Every host subprocess done for a build
-   (`fallocate`, `truncate`, `mkfs.ext4`, `du`, `debugfs`, `cp`, function precompile) is built with
-   `host_io::command`/`tokio_command`, whose `pre_exec` writes `0` to the leaf's `cgroup.procs`
-   (open/write/close only, async-signal-safe) before exec. Fail-closed: a child that can't join
-   doesn't run. The leaf name can't collide with a build id (`[A-Za-z0-9-]`). Creating build images
-   from this leaf also makes the build cgroup their page-cache owner from the first write, so a VM's
-   writeback to them isn't charged to the service while the kernel would otherwise still be
-   deciding whose inode it is.
+   kills on each server start and stop (that would kill the deploy that restarted the server). It
+   has its own cap, so builds and ops together can use up to twice it.
+4. When the build cap is in force, points `jkbase_orch::host_io` at `jkbase-build/_host`. Every host
+   subprocess done for a build (`fallocate`, `truncate`, `mkfs.ext4`, `du`, `debugfs`, `cp`,
+   function precompile) is built with `host_io::command`/`tokio_command`, whose `pre_exec` writes
+   `0` to the leaf's `cgroup.procs` (open/write/close only, async-signal-safe) before exec.
+   Fail-closed: a child that can't join doesn't run. The leaf name can't collide with a build id
+   (`[A-Za-z0-9-]`). Creating build images from this leaf also makes the build cgroup their
+   page-cache owner from the first write. Helpers that also serve tenants (`debugfs` reading a
+   layer list on wake or GC, the metadata image `mkfs` for a deploy or a DB VM) take
+   `IoClass::Service` and stay at the service's priority: they must not wait behind a build's cap,
+   nor fail while the reaper is clearing the build cgroup.
 
 Lifecycle: `_host` is under the build parent, so the reaper kills a child left mid-run at the
 next start or stop, as systemd's kill-on-stop did when these children were in the service cgroup.
-The leaf is recreated on the next spawn after the reaper removes it.
+An idle `_host` is removed quietly. The leaf is recreated on the next spawn.
 
 Everything is best-effort and logged, like the build cgroup: a host that refuses runs as before.
 
 ## 5. Can a hostile build escape?
 
-- **Change its weight or cgroup:** the VMM is jailed (chroot, unprivileged uid, no cgroupfs), the
+- **Change its cap or cgroup:** the VMM is jailed (chroot, unprivileged uid, no cgroupfs), the
   jailer places it in `jkbase-build/<id>` before exec, and leaves have no `io.weight`/`io.max`
   files (`io` isn't delegated below `jkbase-build`, so they share its group).
 - **Spread out:** more vCPUs, queues, drives or concurrent builds all land in the same io group,
-  bounded by the parent's weight (the hostile row in §3).
+  bounded by the parent's cap (the hostile rows in §3.2).
 - **Get the host to do its I/O:** the host's build subprocesses run in `_host`. What's left in the
   server process itself is small and bounded: hashing collected layers (read right after `debugfs`
   wrote them, so mostly page cache) and writing manifests, all capped by the output quotas.
 - **Push I/O to the root cgroup** (unthrottled): journal commits (`jbd2`) and flushes. A guest can't
   force host flushes: build drives use Firecracker's default `cache_type` (`Unsafe`), so guest
   flushes are acknowledged without an `fsync`.
+- **Make others wait behind its held bios:** blk-throttle holds them before md, not in `raid1d` or
+  a device queue, so only the build waits. The one coupling left is ext4's ordered mode: a host
+  fsync's journal commit can wait for a build's dirty data in the same transaction, which is
+  likely the fsync max in §3.2.
 - **Shared page cache:** a cache miss is charged to whoever reads, so a build's reads of shared
   toolchain images are charged to the build.
 
 ## 6. Deploy and rollback
 
-- **Deploy:** the new server binary only (`tools/deploy-server.sh`). No reboot, no manual host
-  config: the server enables iocost and sets the weights at startup, every start. The first deploy's
-  own compile still runs at the default weight (the old server hasn't created `jkbase-ops`); later
-  deploys and rebakes are contained.
-- **Check:** `cat /sys/fs/cgroup/io.cost.qos` shows `8:0 enable=1 …` and `8:16 enable=1 …`;
-  `cat /sys/fs/cgroup/jkbase-build/io.weight` shows `default 10`; the boot log line
-  `disk I/O priority provisioned` lists `iocost: ["sda", "sdb"]`.
-- **Rollback:** `echo "8:0 enable=0" > /sys/fs/cgroup/io.cost.qos` (and `8:16`) takes effect at
-  once; start the server with `--no-io-cost` to keep it off across restarts.
+- **Deploy:** the new server binary only (`tools/deploy-server.sh`). No reboot, no flags, no host
+  config: the server writes the caps at startup, every start. The first deploy's own compile is
+  still uncapped (the old server hasn't created `jkbase-ops`); later deploys and rebakes are capped.
+- **Check:** `cat /sys/fs/cgroup/jkbase-build/io.max` and `…/jkbase-ops/io.max` show
+  `9:3 rbps=62914560 wbps=62914560 riops=120 wiops=120`; the boot log line
+  `disk I/O priority provisioned` has `device: Some("9:3")`, `rotational: ["sda", "sdb"]` and
+  `capped: ["jkbase-build", "jkbase-ops"]`.
+- **Tune or roll back:** `echo "9:3 rbps=max wbps=max riops=max wiops=max" >
+  /sys/fs/cgroup/jkbase-build/io.max` (and `jkbase-ops`) lifts it at once; start the server with
+  `--build-io-max-mibps 0 --build-io-max-iops 0` to keep it off across restarts, or with other
+  values to retune.
 
 ## 7. Not covered here
 
 - **Tenant vs tenant:** `io` isn't delegated within `jkbase-runtime`, so one tenant's VM can still
   out-read another. Delegating it would give each tenant an equal share. That's a separate change.
-- **QoS tuning:** `ctrl=auto` sets no latency targets. Prod numbers after the deploy (iocost's
-  `cost.vrate` in `io.stat`, tenants' first-byte times) will say whether `rlat`/`wlat` targets or a
-  measured `io.cost.model` would help.
-- **SSD/NVMe hosts** get no iocost. Revisit if prod gains flash.
+- **Cap sizing on prod:** 60 MiB/s and 120 IOPS were sized on the emulation (~250 IOPS of capacity);
+  a 7200 rpm disk does ~150–200 random IOPS, with RAID1 reads spread over two. Prod numbers after the
+  deploy (tenants' first-byte times during a build, the build's own times) say whether to move them.
+- **SSD/NVMe hosts** get no cap. Revisit if prod gains flash.
 - **Toolchain re-hash** (Overboard `cmxnvkqmn`) runs in the server process and isn't moved by this.
