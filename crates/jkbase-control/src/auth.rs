@@ -240,6 +240,44 @@ pub fn generate_issuer_key() -> String {
     )
 }
 
+/// Mint a managed-mail **sending key** secret (256-bit, `jkmk_`): the bearer an app presents to
+/// the send API. Never stored — only its [`token_fingerprint`] is. Shown once at creation.
+pub fn generate_mail_key() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    format!(
+        "jkmk_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    )
+}
+
+/// Mint a public, non-secret mail-key handle (`JKMK` + 16 hex), for list/revoke only.
+pub fn generate_mail_key_id() -> String {
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    let mut s = String::with_capacity(20);
+    s.push_str("JKMK");
+    for b in bytes {
+        s.push_str(&format!("{b:02X}"));
+    }
+    s
+}
+
+/// Mint a mail domain's id (`dom-` + 32 lowercase hex = 128 random bits), the label that names its
+/// records in jkbase's zone (`jk1.<id>.dkim.m.{domain}`, `<id>.bounce.m.{domain}`). Random and
+/// never reused, so a CNAME left behind in a former owner's zone can never come to resolve to a
+/// key another tenant controls. Public (it's in the tenant's DNS), not a secret.
+pub fn generate_mail_dom_id() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    let mut s = String::with_capacity(36);
+    s.push_str("dom-");
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
 /// SHA-256 (hex) fingerprint of a high-entropy token, used to store and look up
 /// the per-project git-push token WITHOUT keeping the plaintext. A 256-bit random
 /// token makes SHA-256 preimage-resistant (unlike a low-entropy password, which

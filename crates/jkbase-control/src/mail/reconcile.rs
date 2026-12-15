@@ -1,0 +1,200 @@
+//! The mail DNS reconciler (design §4(c), D7): the control store is the source of truth, and on
+//! every mint, rotation or removal (a kick) and on a periodic sweep, the [`DnsProvider`] is made to
+//! match it — create, update, delete, idempotently. A record deleted by hand comes back; a removed
+//! domain's records go away. The same pass drives the DKIM rotation clock: it garbage-collects
+//! unbound mail domains, retires keys whose grace week is over, and promotes a pending key once it
+//! has been visible at a public resolver for a negative-cache TTL.
+
+use super::dkim::{dkim_txt_value, normalize_txt};
+use super::dns::{DnsOp, DnsProvider, DomainDnsInput, MailDnsGuard, budget, desired_records, diff};
+use crate::api::DnsLookup;
+use crate::store::Store;
+use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Periodic sweep interval (kicks run a pass sooner).
+pub const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
+/// After a kick, wait this long so a burst of API calls costs one pass.
+const KICK_DEBOUNCE: Duration = Duration::from_secs(2);
+
+/// What jkbase's mail DNS looks like on this server, shared by the API (to print the records a
+/// tenant must publish) and the reconciler.
+#[derive(Clone)]
+pub struct MailSettings {
+    pub guard: MailDnsGuard,
+    /// SES region (D12): the bounce domains' feedback MX.
+    pub ses_region: String,
+    /// Wakes the reconciler after a store change.
+    pub kick: Arc<tokio::sync::Notify>,
+    /// Bounds concurrent RSA keygens platform-wide (each is ~100 ms of a core even optimised), so
+    /// many tenants verifying or rotating at once can't monopolise the control plane's CPU.
+    pub keygen_permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl MailSettings {
+    pub fn new(suffix: &str, ses_region: &str) -> Result<Self> {
+        let region_ok = !ses_region.is_empty()
+            && ses_region.len() <= 32
+            && ses_region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        anyhow::ensure!(region_ok, "invalid SES region '{ses_region}'");
+        Ok(Self {
+            guard: MailDnsGuard::new(suffix)?,
+            ses_region: ses_region.to_string(),
+            kick: Arc::new(tokio::sync::Notify::new()),
+            keygen_permits: Arc::new(tokio::sync::Semaphore::new(2)),
+        })
+    }
+}
+
+/// Counts from one pass (logged; asserted on in tests).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PassReport {
+    pub gc_domains: usize,
+    pub retired_keys: usize,
+    pub created: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub deferred: usize,
+    pub failed: usize,
+    pub marked_visible: usize,
+    pub promoted: usize,
+}
+
+/// Whether `name` currently answers a TXT whose logical value is exactly `want` at the resolver
+/// behind `lookup`. `Err` = the lookup failed (not evidence either way).
+async fn txt_visible(lookup: &DnsLookup, name: &str, want: &str) -> Result<bool> {
+    let answers = lookup(name.to_string(), "TXT").await?;
+    Ok(answers.iter().any(|a| normalize_txt(a) == want))
+}
+
+/// One reconcile pass. Store errors abort the pass (never read as "no domains"); individual provider
+/// operations that fail are logged, counted and retried next pass.
+pub async fn run_pass(
+    store: &Store,
+    provider: Option<&dyn DnsProvider>,
+    lookup: &DnsLookup,
+    settings: &MailSettings,
+    now: u64,
+) -> Result<PassReport> {
+    let mut report = PassReport::default();
+    let store_c = store.clone();
+    report.gc_domains = tokio::task::spawn_blocking(move || store_c.gc_unbound_mail_domains())
+        .await??
+        .len();
+    let store_c = store.clone();
+    report.retired_keys =
+        tokio::task::spawn_blocking(move || store_c.retire_expired_dkim(now)).await??;
+
+    let Some(provider) = provider else {
+        return Ok(report);
+    };
+    let guard = &settings.guard;
+    let store_c = store.clone();
+    let publishable =
+        tokio::task::spawn_blocking(move || store_c.list_publishable_mail_domains()).await??;
+    let inputs: Vec<DomainDnsInput<'_>> = publishable
+        .iter()
+        .filter_map(|p| {
+            p.dkim.as_ref().map(|d| DomainDnsInput {
+                dom_id: &p.domain.dom_id,
+                dkim: d.published(),
+            })
+        })
+        .collect();
+    let desired = desired_records(guard, &settings.ses_region, &inputs);
+
+    let existing = provider.list_records().await?;
+    let existing_names: HashMap<&str, &str> =
+        existing.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect();
+    let (ops, deferred) = budget(diff(guard, &existing, &desired));
+    report.deferred = deferred;
+    if deferred > 0 {
+        tracing::warn!(deferred, "mail DNS: pass budget reached; the rest waits for the next pass");
+    }
+    for op in ops {
+        // Second fence: re-check every name (and an update's EXISTING name) before calling out.
+        let result = match &op {
+            DnsOp::Create(r) => match guard.check(&r.name) {
+                Ok(_) => provider.create_record(r).await,
+                Err(e) => Err(e),
+            },
+            DnsOp::Update { id, record } => {
+                let old = existing_names.get(id.as_str()).copied().unwrap_or("");
+                match guard.check(old).and_then(|_| guard.check(&record.name)) {
+                    Ok(_) => provider.update_record(id, record).await,
+                    Err(e) => Err(e),
+                }
+            }
+            DnsOp::Delete { id, name } => match guard.check(name) {
+                Ok(_) => provider.delete_record(id).await,
+                Err(e) => Err(e),
+            },
+        };
+        match (result, &op) {
+            (Ok(()), DnsOp::Create(_)) => report.created += 1,
+            (Ok(()), DnsOp::Update { .. }) => report.updated += 1,
+            (Ok(()), DnsOp::Delete { .. }) => report.deleted += 1,
+            (Err(e), op) => {
+                report.failed += 1;
+                tracing::error!(error = %e, ?op, "mail DNS operation failed");
+            }
+        }
+    }
+
+    // Rotation clock: a pending key is credited as visible only when the public resolver returns
+    // exactly its record, and promoted only a negative-cache TTL after that first sighting.
+    for p in &publishable {
+        let Some(pending) = p.dkim.as_ref().and_then(|d| d.pending.as_ref()) else {
+            continue;
+        };
+        let public = pending.key.public_spki_b64.clone();
+        let dom_id = p.domain.dom_id.clone();
+        if pending.visible_since.is_none() {
+            let name = guard.dkim_name(pending.key.selector, &dom_id);
+            match txt_visible(lookup, &name, &dkim_txt_value(&public)).await {
+                Ok(true) => {
+                    let (s, d, k) = (store.clone(), dom_id.clone(), public.clone());
+                    if tokio::task::spawn_blocking(move || s.mark_dkim_pending_visible(&d, &k, now))
+                        .await??
+                    {
+                        report.marked_visible += 1;
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = %e, %name, "mail DNS: visibility lookup failed"),
+            }
+            continue;
+        }
+        let s = store.clone();
+        if tokio::task::spawn_blocking(move || s.promote_dkim_pending(&dom_id, &public, now)).await??
+        {
+            report.promoted += 1;
+        }
+    }
+    Ok(report)
+}
+
+/// Run passes forever: immediately, then on each kick (debounced) or every [`SWEEP_EVERY`]. Without
+/// a provider (no DNS credential configured) passes still garbage-collect and retire, but publish
+/// nothing — and since a pending key can't become visible, no rotation completes.
+pub async fn reconcile_loop(
+    store: Store,
+    provider: Option<Arc<dyn DnsProvider>>,
+    lookup: DnsLookup,
+    settings: MailSettings,
+) {
+    loop {
+        let now = crate::auth::timestamp();
+        match run_pass(&store, provider.as_deref(), &lookup, &settings, now).await {
+            Ok(r) if r != PassReport::default() => tracing::info!(report = ?r, "mail DNS reconcile pass"),
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "mail DNS reconcile pass failed"),
+        }
+        tokio::select! {
+            _ = settings.kick.notified() => tokio::time::sleep(KICK_DEBOUNCE).await,
+            _ = tokio::time::sleep(SWEEP_EVERY) => {}
+        }
+    }
+}

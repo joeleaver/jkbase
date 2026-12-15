@@ -4,8 +4,11 @@
 use super::*;
 
 /// Subdomain labels reserved for the platform; tenants cannot claim them as new
-/// hostnames (existing projects with these ids are grandfathered at backfill).
-pub const RESERVED_LABELS: &[&str] = &["api", "www", "console", "storage", "auth"];
+/// hostnames (existing projects with these ids are grandfathered at backfill). Managed mail
+/// (docs/managed-mail-design.md) takes `m` (jkbase's DNS records live under `m.{domain}`; once one
+/// exists, `m.{domain}` stops matching the `*.{domain}` wildcard, so a tenant there would go dark),
+/// `mail` (the send API, M2) and `mx` (the inbound MX, M4).
+pub const RESERVED_LABELS: &[&str] = &["api", "www", "console", "storage", "auth", "m", "mail", "mx"];
 
 /// Outcome of [`Store::claim_project_domain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
