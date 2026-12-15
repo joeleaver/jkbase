@@ -165,33 +165,55 @@ At startup (`boot/builds.rs`, after the build cgroup is provisioned, before any 
    left on another device (the data dir moved) is cleared either way. Tenants
    (`jkbase-runtime`) and the service stay uncapped. A data dir with no block device (btrfs,
    ZFS, overlayfs: an anonymous `st_dev`) can't be capped, and says so at WARN.
-3. Delegates `io` below `jkbase-build` (`+io` in its `cgroup.subtree_control`), so each build and
-   `_host` is its own throttle group. Undelegated, the whole subtree is one group, and
+3. Delegates `io` below `jkbase-build` (`+io` in its `cgroup.subtree_control`), so each build VM
+   and each build's host-work leaf (item 5) is its own throttle group. Undelegated, the whole subtree is one group, and
    blk-throttle holds a group's bios in one FIFO per direction: a hostile build's dirty backlog,
    draining at the cap, would hold every other build's writes (and the host's `mkfs`/`cp`/`fsync`
    for them) behind it, for minutes at 120 IOPS of 4 KiB writes. With children, the parent's cap
    still bounds the total, and it dispatches from its children round-robin (§3.3). If the
-   delegation is refused, the cap stays (tenants come first) and the failure is logged.
+   delegation is refused, the cap stays (tenants come first) and the failure is logged. Only a
+   parent the cap was written to is delegated (not on an SSD host, nor when the cap write
+   failed). Delegation is never undone: a later start that lifts the cap leaves `+io` in place,
+   which is harmless, since an uncapped parent's children with empty `io.max` limit nothing.
 4. Creates `jkbase-ops` (root level), for operator jobs. `tools/join-ops-cgroup.sh`, sourced by
    `deploy-server.sh` (after the pull) and `rebake-toolchains.sh`, moves the job's shell into it
    with `sudo`. It is deliberately *not* under `jkbase-build`, whose every leaf the build reaper
    kills on each server start and stop (that would kill the deploy that restarted the server). It
    has its own cap, so builds and ops together can use up to twice it. The cap covers reads too,
    so a deploy compile with a cold cargo cache, or a rebake, is slower than before.
-5. When the build cap is in force, points `jkbase_orch::host_io` at `jkbase-build/_host`. Every host
-   subprocess done for a build (`fallocate`, `truncate`, `mkfs.ext4`, `du`, `debugfs`, `cp`,
-   function precompile) is built with `host_io::command`/`tokio_command`, whose `pre_exec` writes
-   `0` to the leaf's `cgroup.procs` (open/write/close only, async-signal-safe) before exec.
-   Fail-closed: a child that can't join doesn't run. The leaf name can't collide with a build id
-   (`[A-Za-z0-9-]`). Creating build images from this leaf also makes the build cgroup their
-   page-cache owner from the first write. Helpers that also serve tenants (`debugfs` reading a
-   layer list on wake or GC, the metadata image `mkfs` for a deploy or a DB VM) take
-   `IoClass::Service` and stay at the service's priority: they must not wait behind a build's cap,
-   nor fail while the reaper is clearing the build cgroup.
+5. When the build cap is in force, points `jkbase_orch::host_io` at `jkbase-build`, under which
+   **each build target gets its own host-work leaf**, `jkbase-build/_host-<vm id>-<n>`: a
+   `host_io::BuildIo`, made in `vm_build` right after the VM id and threaded to every host
+   subprocess done for that build (`du` + `mkfs.ext4 -d` of the source image, `truncate` +
+   `mkfs.ext4` of a fresh cache image, `fallocate` + `mkfs.ext4` of its drives, the seal-time
+   `cp` of its cache, every `debugfs` of its output, the function precompile). Each command's
+   `pre_exec` writes `0` to the leaf's `cgroup.procs` (open/write/close only, async-signal-safe)
+   before exec. Fail-closed: a leaf that can't be created fails the build, and a child that can't
+   join doesn't run. The `_` prefix can't collide with a build id (`[A-Za-z0-9-]`), and `<n>` (a
+   per-process counter) keeps two targets whose names truncate alike apart. Creating build images
+   from the build's leaf also makes the build cgroup their page-cache owner from the first write.
+   Helpers that also serve tenants (`debugfs` reading a layer list on wake or GC, the metadata
+   image `mkfs` for a deploy or a DB VM) take `IoClass::Service` and stay at the service's
+   priority: they must not wait behind a build's cap, nor fail while the reaper is clearing the
+   build cgroup.
 
-Lifecycle: `_host` is under the build parent, so the reaper kills a child left mid-run at the
-next start or stop, as systemd's kill-on-stop did when these children were in the service cgroup.
-An idle `_host` is removed quietly. The leaf is recreated on the next spawn.
+   Per build, and a *sibling* of the VM leaves, because blk-throttle queues an over-cap bio at
+   the capped ancestor in a FIFO per **direct** child the bio climbed through, and round-robins
+   only between those. One shared `_host` leaf put build B's drive `fallocate`/`mkfs` behind
+   build A's seal-time `cp` of a cache image (up to 4 GiB) or its output dump, draining at
+   `_host`'s share of the cap, before B's VM even booted. Nesting per-build leaves under an
+   uncapped `_host` does not help: `_host` passes the bios up unthrottled, and at the parent they
+   share `_host`'s one FIFO again. Measured on this box (parent capped at 4 MiB/s writes, 16
+   O_DIRECT 1 MiB writers in one leaf, a 4 KiB O_DIRECT write from another): the victim took
+   3.8 s when both leaves were under a shared uncapped child, 21–32 ms when they were siblings.
+
+Lifecycle: a build's leaf is removed when the last holder of its `BuildIo` drops (the target's
+build has returned, on every path, and any `spawn_blocking` helper still holding a clone has
+finished); a `cp` killed on drop that is still exiting is waited out off-thread for up to 10 s.
+A leaf left behind (a crash, an unkillable straggler) is under the build parent, so the reaper
+kills what is in it at the next start or stop, as systemd's kill-on-stop did when these children
+were in the service cgroup, and removes idle ones quietly. The parent itself never holds a
+process (cgroup v2's no-internal-process rule for a delegating parent).
 
 Everything is best-effort and logged, like the build cgroup: a host that refuses runs as before.
 
@@ -204,10 +226,15 @@ Everything is best-effort and logged, like the build cgroup: a host that refuses
 - **Spread out:** more vCPUs, queues, drives or concurrent builds are all under the parent's cap
   (the hostile rows in §3.2).
 - **Starve the other builds:** each build is its own throttle group, served round-robin under the
-  parent's cap, so a flood only delays its own bios (§3.3).
-- **Get the host to do its I/O:** the host's build subprocesses run in `_host`. What's left in the
-  server process itself is small and bounded: hashing collected layers (read right after `debugfs`
-  wrote them, so mostly page cache) and writing manifests, all capped by the output quotas.
+  parent's cap, so a flood only delays its own bios (§3.3). That includes the host's work for it:
+  each build's helpers have their own group too, so another build's drive formatting or output
+  dump never queues behind its cache copy (§4 item 5). A build with more targets has more groups,
+  as it has more VMs; the job's VM-slot pool (a target holds a slot for its whole build) bounds
+  both.
+- **Get the host to do its I/O:** the host's build subprocesses run in that build's own
+  `_host-…` leaf, under the cap. What's left in the server process itself is small and bounded:
+  hashing collected layers (read right after `debugfs` wrote them, so mostly page cache) and
+  writing manifests, all capped by the output quotas.
 - **Push I/O to the root cgroup** (unthrottled): journal commits (`jbd2`) and flushes. A guest can't
   force host flushes: build drives use Firecracker's default `cache_type` (`Unsafe`), so guest
   flushes are acknowledged without an `fsync`.
@@ -219,8 +246,8 @@ Everything is best-effort and logged, like the build cgroup: a host that refuses
   toolchain images are charged to the build.
 - **Writeback ownership lag:** an inode first dirtied by the service and later by a build is
   charged to the service until cgroup writeback's ownership switch catches up. That lets a little
-  build I/O through uncapped for a while; it's bounded, and creating build images from `_host`
-  covers the main cases.
+  build I/O through uncapped for a while; it's bounded, and creating build images from the build's
+  own leaf covers the main cases.
 
 ## 6. Deploy and rollback
 
