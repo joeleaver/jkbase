@@ -28,6 +28,9 @@ REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." 2>/dev/null
 [ -d "${REPO_ROOT:-}/tools" ] || REPO_ROOT="$HOME/jkbase"
 [ -d "$REPO_ROOT/tools" ] || { echo "ERROR: cannot locate repo (set REPO_ROOT=)" >&2; exit 1; }
 
+# Baking writes GBs of images on the live host: do it at the ops disk weight, behind tenants.
+source "$REPO_ROOT/tools/join-ops-cgroup.sh"
+
 DATA_DIR="/var/jkbase"
 CA=""
 LANGS=()

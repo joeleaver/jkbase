@@ -248,6 +248,15 @@ pub(crate) fn prepare_build_deps(
     let _ = std::fs::create_dir_all(&build_deps.chroot_base);
     let _ = std::fs::create_dir_all(&build_deps.toolchain_dir);
     build_orchestrator::provision_cgroup(&build_deps.cgroup_mount, &build_deps.parent_cgroup);
+    // Builds (their VMs and the host's own mkfs/cp/debugfs for them) and ops jobs yield the
+    // disk to tenants: iocost + low io.weight, then route build subprocesses into the build
+    // cgroup. After the cgroup exists, before any build can be admitted.
+    crate::disk_io_priority::provision_host(
+        &build_deps.data_dir,
+        &build_deps.cgroup_mount,
+        &build_deps.parent_cgroup,
+        !args.no_io_cost,
+    );
     // Fail builds left mid-flight by a previous crash + reap their orphan dirs.
     build_orchestrator::reconcile_on_boot(
         &build_deps.store,

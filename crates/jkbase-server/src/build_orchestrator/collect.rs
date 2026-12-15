@@ -142,7 +142,14 @@ fn precompile_charged(w: &mut TargetWrites, agent_bin: &Path, wasm: &Path, cwasm
 /// removed, having written at most `max_bytes`.
 pub(super) fn precompile_function(agent_bin: &Path, wasm: &Path, cwasm: &Path, max_bytes: u64) {
     use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new(agent_bin);
+    // Guest-sized output: write it from the build I/O cgroup, at the build's disk weight.
+    let mut cmd = match jkbase_orch::host_io::command(agent_bin) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            warn!(error = %e, "could not place the precompile in the build I/O cgroup (non-fatal; compiles at boot)");
+            return;
+        }
+    };
     cmd.arg("--precompile").arg(wasm).arg(cwasm);
     // SAFETY: the closure runs in the forked child before exec and only calls setrlimit,
     // which is async-signal-safe; it allocates nothing.

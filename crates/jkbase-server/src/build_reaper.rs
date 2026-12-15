@@ -28,6 +28,9 @@
 //! per host is the only supported configuration. On a dev box that means starting a server kills
 //! any on-box e2e build VM running at the same moment.
 //!
+//! The same pass kills the host's own build subprocesses left mid-run: they run in the
+//! `_host` leaf under the same parent (`jkbase_orch::host_io`), so they are reaped like a VM.
+//!
 //! Runtime VMs are untouched: they live under `jkbase-runtime`, outside the chroot base, and are
 //! re-adopted by the zero-bounce path. Every step is bounded, best-effort and logged: a reap
 //! failure must not keep the platform (and every tenant's site) from starting.

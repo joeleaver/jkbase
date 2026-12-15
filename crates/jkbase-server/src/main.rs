@@ -20,6 +20,7 @@ mod db_ops;
 mod db_vm;
 mod deploy;
 mod deploy_gate;
+mod disk_io_priority;
 mod dns_forwarder;
 mod egress;
 mod egress_peers;

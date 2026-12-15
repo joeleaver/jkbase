@@ -38,6 +38,11 @@ cd "$HOME/jkbase"
 echo "Pulling latest..."
 git pull --ff-only
 
+# The release compile below (and everything else this script starts) yields the disk to
+# tenants: it runs in the low-weight jkbase-ops cgroup. Sourced AFTER the pull so the
+# helper is the version being deployed.
+source tools/join-ops-cgroup.sh
+
 echo "Building jkbase-server + CLI..."
 cargo build --release -p jkbase-server -p jkbase-cli 2>&1 | tail -3
 

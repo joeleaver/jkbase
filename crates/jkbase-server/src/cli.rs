@@ -151,6 +151,12 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) build_net: bool,
 
+    /// Don't enable blk-iocost on the data dir's spinning disks at startup (build and ops
+    /// cgroups still get their low `io.weight` if iocost is already on). For backing iocost
+    /// out: see docs/build-io-priority-design.md §6.
+    #[arg(long)]
+    pub(crate) no_io_cost: bool,
+
     #[arg(long, default_value = "jkbuild0")]
     pub(crate) build_bridge: String,
 
