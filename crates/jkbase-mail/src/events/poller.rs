@@ -4,22 +4,41 @@
 //! must be saved).
 //!
 //! It never spins. An empty receive already waited 20 s (long poll); a failed receive, or a round
-//! that leaves failed messages in hand, pauses before the next, doubling from 1 s to
-//! [`RETRY_PAUSE_MAX`] with jitter, so a server or SQS outage costs a call a minute (and a
-//! batched visibility renewal per ten messages in hand every [`RENEW_AFTER`]). Stopping is quick:
-//! the stop signal cuts a long poll or a pause short and is checked between chunks, and whatever
-//! was in hand comes back after its visibility.
+//! that leaves failed messages in hand while our side looks down (below), pauses before the next,
+//! doubling from 1 s to [`RETRY_PAUSE_MAX`] with jitter, so a server or SQS outage costs a call a
+//! minute (and a batched visibility renewal per ten messages in hand every [`RENEW_AFTER`]).
+//! Stopping is quick: the stop signal cuts a long poll or a pause short and is checked between
+//! chunks, and whatever was in hand comes back after its visibility.
 //!
 //! **A held message never reappears while held.** Visibility is renewed before every chunk, after
 //! every receive and at the end of every round, so the longest gap between two renewals is one
 //! step (a chunk, a receive or a pause, each with its own deadline) and the const assert below
-//! keeps that inside [`IN_HAND_SECS`]. Retrying the held also stops at the first all-failed
-//! chunk or after [`RETRY_ROUND_MAX`], so a slow server can't stretch a round.
+//! keeps that, plus a whole renewal pass, a minute inside [`IN_HAND_SECS`].
 //!
-//! Holding never blocks the queue: new batches are still received while up to [`HELD_MAX`] are in
-//! hand, so one event the server keeps failing on (a per-event 5xx) doesn't stall every other
-//! project's bounces. It rides its five receives, held up to [`HOLD_MAX`] each, into the
-//! dead-letter queue.
+//! **One project can't hold up another's.** The hand is shared by project (the event's SES
+//! tenant, see [`super::share`]), and one project's failures never stop the receive:
+//! - Retries go round-robin by project, a [`CHUNK`] at a time, so another project's held event is
+//!   in the first chunk however many one project has stuck. A round stops at the first chunk in
+//!   which every one failed (up to ten projects: our side, not one of them) or after
+//!   [`RETRY_ROUND_MAX`].
+//! - Past [`HELD_MAX`] in hand, the project with the most in hand *parks* its worst: the message's
+//!   visibility is set to the rest of its hold and it leaves the hand, with a `warn!`. A parked
+//!   receive costs what a held one does (one per [`HOLD_MAX`]); it just isn't retried until it
+//!   comes back. So a project whose events always fail (a per-project 5xx, a flood of its sends
+//!   bouncing) rides its own five receives into the dead-letter queue, while every other
+//!   project's events are received and applied as before, a round or two after they arrive.
+//! - Only when our side looks down for everyone does the receive stop at [`HELD_MAX`]: since the
+//!   server last answered any event, events of two or more projects failed, or an envelope
+//!   couldn't be verified. Then nothing is parked: a whole outage holds everything in hand, and
+//!   the rest waits in the queue, unreceived and spending nothing, until the server answers a
+//!   retry. One project's failures, however many, never look like this: alone they say nothing
+//!   about the rest, so the receive goes on and finds out.
+//!
+//! Sharing by "the largest gives up first" needs no quota per project, and a project below
+//! everyone else's share is never parked. What remains: a whole outage while only one project's
+//! events are arriving looks like that project failing, so its events past [`HELD_MAX`] are
+//! parked and come back when their hold ends rather than when the server does (no extra receive,
+//! only later).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -28,6 +47,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::share::{self, Held};
 use super::{EventQueue, IN_HAND_SECS, Outcome, QueueMessage, handle, sns_message_id};
 use crate::policy::PolicyClient;
 use crate::sns::SnsVerifier;
@@ -44,31 +64,33 @@ pub const RECEIVE_MAX: Duration = Duration::from_secs(40);
 pub const MUTATE_MAX: Duration = Duration::from_secs(10);
 /// Longest a round spends retrying what is in hand before it receives again.
 pub const RETRY_ROUND_MAX: Duration = Duration::from_secs(60);
-/// How long one receive is held. SQS keeps a receive in flight at most 12 h; holding past this
-/// lets it lapse, so the next receive (which counts) takes it up again.
+/// How long one receive is held, in hand or parked. SQS keeps a receive in flight at most 12 h;
+/// holding past this lets it lapse, so the next receive (which counts) takes it up again.
 pub const HOLD_MAX: Duration = Duration::from_secs(11 * 3600);
-/// Most messages in hand. At this many, nothing new is received until some are done: SQS allows
-/// 120 000 in flight, and an SNS envelope is at most 256 KiB, so this is at most ~250 MiB.
+/// Most messages in hand, past a receive's batch: beyond it the largest share is parked, or,
+/// with our side down for everyone, nothing new is received. SQS allows 120 000 in flight, and an
+/// SNS envelope is at most 256 KiB, so the hand is at most ~250 MiB.
 pub const HELD_MAX: usize = 1000;
 /// A held message's visibility is renewed once this old.
-pub const RENEW_AFTER: Duration = Duration::from_secs(120);
+pub const RENEW_AFTER: Duration = Duration::from_secs(90);
 /// Messages handled at once, and renewed per call (SQS's batch limit).
 pub const CHUNK: usize = 10;
 /// Renewal calls in flight at once.
-const RENEW_CONCURRENCY: usize = 10;
+const RENEW_CONCURRENCY: usize = 20;
 
 /// A failed renewal is asked again this much later, not before every chunk.
 const RENEW_RETRY: Duration = Duration::from_secs(15);
 
-// A message renewed at t is due at t + RENEW_AFTER and renewed at the next renewal point, at
-// most one step later (a pause, a receive, or a chunk's handling plus its deletes), the renewal
-// pass itself taking up to RENEW_PASS_MAX (everything in hand, ten to a call, RENEW_CONCURRENCY
-// calls at once, each at most MUTATE_MAX). So with SQS answering it never comes back while held.
-// And a hold's last renewal stays inside SQS's 12 h.
+// A message renewed at t (asked then, so its visibility runs to at least t + IN_HAND_SECS) is
+// due at t + RENEW_AFTER, and renewed at the next renewal point, at most one step later (a pause,
+// a receive, or a chunk's handling plus its deletes and parking), within one renewal pass
+// (everything in hand, at most HELD_MAX + CHUNK, ten to a call, RENEW_CONCURRENCY calls at once,
+// each at most MUTATE_MAX). That is 90 + 60 + 60 = 210 s of the 300, and the assert keeps at
+// least a minute spare. And a hold's last renewal stays inside SQS's 12 h.
 const RENEW_PASS_MAX: u64 =
     (HELD_MAX + CHUNK).div_ceil(CHUNK * RENEW_CONCURRENCY) as u64 * MUTATE_MAX.as_secs();
 const STEP_MAX: u64 = {
-    let chunk = HANDLE_TIMEOUT.as_secs() + MUTATE_MAX.as_secs();
+    let chunk = HANDLE_TIMEOUT.as_secs() + 2 * MUTATE_MAX.as_secs();
     let a = if RETRY_PAUSE_MAX.as_secs() > RECEIVE_MAX.as_secs() {
         RETRY_PAUSE_MAX.as_secs()
     } else {
@@ -77,7 +99,8 @@ const STEP_MAX: u64 = {
     if a > chunk { a } else { chunk }
 };
 const _: () = assert!(
-    RENEW_AFTER.as_secs() + STEP_MAX + RENEW_PASS_MAX < IN_HAND_SECS as u64
+    RENEW_AFTER.as_secs() + STEP_MAX + RENEW_PASS_MAX + 60 <= IN_HAND_SECS as u64
+        && RENEW_RETRY.as_secs() < RENEW_AFTER.as_secs()
         && HOLD_MAX.as_secs() + IN_HAND_SECS as u64 <= 12 * 3600
 );
 
@@ -109,11 +132,13 @@ pub struct PassStats {
     /// Newly received this round.
     pub received: usize,
     pub deleted: usize,
-    /// Failed for our own reasons this round, or not tried: in hand.
+    /// Failed for our own reasons this round, or not tried: in hand (or parked, below).
     pub retried: usize,
     /// Matched no send: in hand for a later try, or deleted at the last.
     pub unmatched: usize,
     pub poisoned: usize,
+    /// Over its project's share of the hand: back in the queue, hidden for the rest of its hold.
+    pub parked: usize,
 }
 
 impl PassStats {
@@ -123,25 +148,17 @@ impl PassStats {
         self.retried += o.retried;
         self.unmatched += o.unmatched;
         self.poisoned += o.poisoned;
+        self.parked += o.parked;
     }
-}
-
-/// A message in hand.
-struct Held {
-    msg: QueueMessage,
-    /// When this receive was taken: the hold ends [`HOLD_MAX`] after.
-    since: Instant,
-    /// When its visibility was last set.
-    hidden: Instant,
-    /// Not tried again before this.
-    not_before: Instant,
-    /// How many times the server matched it to no send.
-    unmatched: u32,
 }
 
 /// How a round ended.
 enum Round {
-    Done { st: PassStats, polled: bool },
+    Done {
+        st: PassStats,
+        polled: bool,
+        down: bool,
+    },
     ReceiveFailed(anyhow::Error),
     Stopped,
 }
@@ -153,6 +170,8 @@ pub struct Poller {
     /// Everything in hand, by queue id: what failed for our own reasons and what waits for a
     /// later try, and, during a round, what is about to be handled.
     held: Mutex<HashMap<String, Held>>,
+    /// When the server last answered an event (see [`share::looks_down`]).
+    last_answer: Mutex<Option<Instant>>,
     /// The clock (tests pin it).
     now: fn() -> u64,
 }
@@ -168,6 +187,7 @@ impl Poller {
             verifier,
             policy,
             held: Mutex::new(HashMap::new()),
+            last_answer: Mutex::new(None),
             now: crate::now_unix,
         }
     }
@@ -184,11 +204,23 @@ impl Poller {
             h.since -= d;
             h.hidden -= d;
             h.not_before -= d;
+            if let Some(f) = &mut h.failed_at {
+                *f -= d;
+            }
+        }
+        if let Some(a) = &mut *self.last_answer.lock().unwrap() {
+            *a -= d;
         }
     }
 
-    /// One round, as [`Self::run`] does it: retry what is due in hand, then (below [`HELD_MAX`])
-    /// receive and handle a batch.
+    /// Whether our side looks down for everyone (the module doc).
+    fn down(&self) -> bool {
+        let last = *self.last_answer.lock().unwrap();
+        share::looks_down(&self.held.lock().unwrap(), last)
+    }
+
+    /// One round, as [`Self::run`] does it: retry what is due in hand, receive and handle a batch
+    /// (unless our side is down for everyone and the hand is full), and park what is over share.
     pub async fn pass(&self) -> anyhow::Result<PassStats> {
         let (_tx, mut stop) = watch::channel(false);
         match self.round(&mut stop).await {
@@ -203,9 +235,8 @@ impl Poller {
         if *stop.borrow() {
             return Round::Stopped;
         }
-        let mut polled = false;
-        if self.holding() < HELD_MAX {
-            polled = true;
+        let polled = self.holding() < HELD_MAX || !self.down();
+        if polled {
             // The last chunk was a step; the receive is another.
             self.renew_due().await;
             let got = tokio::select! {
@@ -226,19 +257,24 @@ impl Poller {
                 }
             }
         }
+        let down = self.down();
+        if !down {
+            st.parked += self.park_over_share().await;
+        }
         self.renew_due().await;
-        Round::Done { st, polled }
+        Round::Done { st, polled, down }
     }
 
     /// Put a received batch in hand, due now. A message already in hand (its visibility lapsed
-    /// and it came back) keeps its count of unmatched answers but takes the new receipt.
+    /// and it came back) keeps what it learned (its unmatched answers, key and failures) but
+    /// takes the new receipt.
     fn take_in(&self, msgs: Vec<QueueMessage>) -> Vec<String> {
         let at = Instant::now();
         let mut held = self.held.lock().unwrap();
         msgs.into_iter()
             .map(|msg| {
                 let id = msg.id.clone();
-                let unmatched = held.get(&id).map_or(0, |h| h.unmatched);
+                let old = held.remove(&id);
                 held.insert(
                     id.clone(),
                     Held {
@@ -246,7 +282,10 @@ impl Poller {
                         since: at,
                         hidden: at,
                         not_before: at,
-                        unmatched,
+                        unmatched: old.as_ref().map_or(0, |h| h.unmatched),
+                        failures: old.as_ref().map_or(0, |h| h.failures),
+                        failed_at: old.as_ref().and_then(|h| h.failed_at),
+                        key: old.and_then(|h| h.key),
                     },
                 );
                 id
@@ -254,22 +293,12 @@ impl Poller {
             .collect()
     }
 
-    /// Retry what in hand is due, least recently tried first, a chunk at a time, stopping at the
-    /// first chunk in which every one failed again (our side is still down), after
-    /// [`RETRY_ROUND_MAX`], or on `stop`. A retry sets `not_before` to when it failed, so what
-    /// keeps failing goes to the back: ten events the server always fails on can't stand in
-    /// front of everyone else's.
+    /// Retry what in hand is due, round-robin by project ([`share::round_robin`]), a chunk at a
+    /// time, stopping at the first chunk in which every one failed again (our side is still
+    /// down), after [`RETRY_ROUND_MAX`], or on `stop`.
     async fn retry_held(&self, stop: &watch::Receiver<bool>) -> PassStats {
         let now = Instant::now();
-        let mut due: Vec<(Instant, String)> = {
-            let held = self.held.lock().unwrap();
-            held.iter()
-                .filter(|(_, h)| h.not_before <= now)
-                .map(|(id, h)| (h.not_before, id.clone()))
-                .collect()
-        };
-        due.sort();
-        let ids: Vec<String> = due.into_iter().map(|(_, id)| id).collect();
+        let ids = share::round_robin(&self.held.lock().unwrap(), now);
         // Renew first even with nothing due: the pause before this round was a step.
         self.renew_due().await;
         self.work(&ids, Some(now + RETRY_ROUND_MAX), Some(stop))
@@ -312,21 +341,29 @@ impl Poller {
     /// Handle `batch` at once, then act on each outcome; what stays in hand goes back.
     async fn process(&self, batch: Vec<Held>) -> PassStats {
         let now = (self.now)();
-        let outcomes = futures_util::future::join_all(batch.iter().map(|h| {
-            let work = handle(&self.verifier, &*self.policy, h.msg.body.as_bytes(), now);
-            async move {
-                tokio::time::timeout(HANDLE_TIMEOUT, work)
-                    .await
-                    .unwrap_or_else(|_| Outcome::Retry("no answer in time".into()))
-            }
+        let handled = futures_util::future::join_all(batch.iter().map(|h| {
+            handle(
+                &self.verifier,
+                &*self.policy,
+                h.msg.body.as_bytes(),
+                now,
+                HANDLE_TIMEOUT,
+            )
         }))
         .await;
+        // One instant for the whole chunk: an answer and a failure in the same chunk are
+        // simultaneous, so the failure alone doesn't make our side look down.
+        let at = Instant::now();
+        if handled.iter().any(|r| r.answered) {
+            *self.last_answer.lock().unwrap() = Some(at);
+        }
         let mut st = PassStats::default();
         let mut keep = Vec::new();
         let mut deletes = Vec::new();
-        for (mut h, outcome) in batch.into_iter().zip(outcomes) {
+        for (mut h, r) in batch.into_iter().zip(handled) {
+            h.key = r.key;
             let m = &h.msg;
-            match outcome {
+            match r.outcome {
                 Outcome::Done => {
                     st.deleted += 1;
                     deletes.push(h.msg);
@@ -334,9 +371,10 @@ impl Poller {
                 Outcome::Unmatched => {
                     st.unmatched += 1;
                     h.unmatched += 1;
+                    h.failed_at = None;
                     match unmatched_wait(h.unmatched) {
                         Some(wait) => {
-                            h.not_before = Instant::now() + wait;
+                            h.not_before = at + wait;
                             keep.push(h);
                         }
                         None => {
@@ -353,8 +391,10 @@ impl Poller {
                 }
                 Outcome::Retry(why) => {
                     st.retried += 1;
-                    tracing::warn!(sqs_id = %m.id, receives = m.receive_count, error = %why, "SES event deferred; held");
-                    h.not_before = Instant::now();
+                    tracing::warn!(sqs_id = %m.id, receives = m.receive_count, key = ?h.key, error = %why, "SES event deferred; held");
+                    h.failures += 1;
+                    h.failed_at = Some(at);
+                    h.not_before = at;
                     keep.push(h);
                 }
                 Outcome::Poison(why) => {
@@ -377,6 +417,38 @@ impl Poller {
         }
         futures_util::future::join_all(deletes.iter().map(|m| self.delete(m))).await;
         st
+    }
+
+    /// Park what is over share ([`share::over_share`]) until at most [`HELD_MAX`] are in hand:
+    /// hidden for the rest of its hold (what failed) or of its wait (what waits on an unmatched
+    /// grace), at least [`IN_HAND_SECS`], so it costs no receive a hold wouldn't. If SQS doesn't
+    /// take the change it comes back within its last visibility instead, one receive sooner.
+    async fn park_over_share(&self) -> usize {
+        let parked: Vec<Held> = {
+            let mut held = self.held.lock().unwrap();
+            let ids = share::over_share(&held, HELD_MAX);
+            ids.iter().filter_map(|id| held.remove(id)).collect()
+        };
+        let now = Instant::now();
+        futures_util::future::join_all(parked.iter().map(|h| async move {
+            let rest = match h.failed_at {
+                Some(_) => HOLD_MAX.saturating_sub(now.saturating_duration_since(h.since)),
+                None => h.not_before.saturating_duration_since(now),
+            };
+            let secs = rest.as_secs().clamp(u64::from(IN_HAND_SECS), HOLD_MAX.as_secs()) as u32;
+            let m = &h.msg;
+            tracing::warn!(sqs_id = %m.id, receives = m.receive_count, key = ?h.key, failures = h.failures, secs, "SES event over its project's share of the hand; parked in the queue");
+            let r = tokio::time::timeout(MUTATE_MAX, self.queue.change_visibility(&m.receipt, secs))
+                .await;
+            if let Some(e) = match r {
+                Ok(r) => r.err(),
+                Err(_) => Some(anyhow::anyhow!("no answer in time")),
+            } {
+                tracing::warn!(sqs_id = %m.id, error = %e, "SES event not parked; back within its visibility");
+            }
+        }))
+        .await;
+        parked.len()
     }
 
     /// Let holds past [`HOLD_MAX`] lapse back to the queue, and renew the visibility of the rest
@@ -416,8 +488,11 @@ impl Poller {
                     h.hidden = at;
                 }
             }
-            // Due again in RENEW_RETRY; its last visibility still has most of IN_HAND_SECS.
-            let retry_at = at.checked_sub(RENEW_AFTER - RENEW_RETRY).unwrap_or(at);
+            // Due again in RENEW_RETRY; its last visibility still has most of IN_HAND_SECS. If
+            // the clock can't go back that far (just after boot), it stays due as it is.
+            let Some(retry_at) = at.checked_sub(RENEW_AFTER - RENEW_RETRY) else {
+                continue;
+            };
             for id in failed {
                 if let Some(h) = held.get_mut(&id) {
                     h.hidden = h.hidden.max(retry_at);
@@ -481,7 +556,9 @@ impl Poller {
             }
             match self.round(&mut stop).await {
                 Round::Stopped => break,
-                Round::Done { st, polled } if st.retried == 0 && polled => {
+                // Something held while our side is up for the rest: one project's trouble, which
+                // mustn't slow the receive for everyone else.
+                Round::Done { st, polled, down } if polled && (st.retried == 0 || !down) => {
                     failures = 0;
                     continue;
                 }

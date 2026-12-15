@@ -492,13 +492,14 @@ project over the reputation gate. So jkbase-mail accepts an event only if **all*
   processed (replay cache, kept two days; an id is recorded only after its event is durably
   applied, so a redelivery after a crash still lands).
 
-Each message ends one of three ways: applied, already applied, an unknown provider id, or SES's
-setup notice → deleted; our side failed (server unreachable, cert fetch failed) → hidden for
-30 s × 4ⁿ up to 2 h and tried again; anything else (signature, topic, cert or age check failed, not
-a readable SES event, the server refused it) → logged as an error with its SNS `MessageId` and
-left, so after five receives the redrive policy moves it to `jkbase-mail-events-dlq` for the
-operator. The poller never spins: after a failed receive or a retry it pauses 2 s, doubling to a
-minute, with jitter.
+Each message ends one of three ways: applied, already applied, or SES's setup notice → deleted
+(an unknown provider id too, after a short grace); our side failed (server unreachable, cert fetch
+failed) → held in hand, hidden and retried, or parked past its project's share (see "Our own
+outage doesn't spend receives" in §4(f) "As built in M2"); anything else (signature, topic, cert
+or age check failed, not a readable SES event, the server refused it) → logged as an error with
+its SNS `MessageId` and left, so after five receives the redrive policy moves it to
+`jkbase-mail-events-dlq` for the operator. The poller never spins: after a failed receive, or a
+round with failures while our side looks down for everyone, it pauses 2 s, doubling to a minute, with jitter.
 
 Header names are matched case-insensitively everywhere in this doc, and a header name with
 whitespace before the colon is rejected, not normalised.
@@ -638,15 +639,31 @@ better one):**
   of silently dropping events.
 - **Our own outage doesn't spend receives.** The 5 receives before the dead-letter queue are the
   scarce thing, so an event that fails for our reasons (server down or hung, 5xx, cert fetch) is
-  *held*: kept hidden (300 s, renewed in batches before every chunk, receive and pause, so it
-  never reappears while held), retried every round, and handled at most 25 s at a time. New
-  batches are still received while up to 1000 are held, so one event the server keeps failing on
-  can't stall everyone's bounces; retrying the held stops at the first all-failed chunk of 10 or
-  after 60 s. Each receive is held up to 11 h (SQS's limit is 12 h), so 5 receives ride out ~55 h
-  before the dead-letter queue.
+  *held*: kept hidden (300 s, renewed in batches every 90 s at the latest, before every chunk,
+  receive and pause, so it never reappears while held), retried every round, and handled at most
+  25 s at a time. Each receive is held up to 11 h (SQS's limit is 12 h), so 5 receives ride out
+  ~55 h before the dead-letter queue.
+- **No project holds up another's.** The poller's hand (1000) is shared by project, keyed by
+  SES's own `ses:tenant` tag (the configuration set if absent), which tenants can't set and which
+  is used for fairness only, never attribution. Retrying the held goes round-robin by project, ten
+  at a time, stopping at the first all-failed chunk or after 60 s. Past 1000 in hand, the project
+  with the most in hand *parks* its most-failed events: their visibility is set to the rest of
+  their hold and they leave the hand, with a warning. Parking costs no receive a hold wouldn't
+  (one per 11 h); a parked event just isn't retried until it comes back. So one project whose
+  events always fail (a per-project 5xx, a flood of bounces) rides its own receives into the
+  dead-letter queue while everyone else's are still received and applied a round or two after
+  they arrive.
+- **A whole outage holds everything.** The receive stops at a full hand only when our side looks
+  down for everyone: since the server last answered any event, events of two or more projects
+  failed, or an envelope couldn't be verified. Then nothing is parked; the rest waits in the
+  queue, spending nothing, and rounds back off to one a minute until the server answers a retry.
+  One project's failures alone never stop the receive. Residual: a whole outage while only one
+  project's events arrive looks like that project failing, so its events past 1000 are parked and
+  come back when their hold ends rather than when the server does.
 - **An event that matches no send yet** (it beat the edge's `submitted`) is held too and asked
   about again after 30 s, then 2 min, and dropped with a warning on the server's third such
-  answer. The grace counts answers, not receives, so receives spent by restarts never cut it short.
+  answer. The grace counts answers, not receives, so receives spent by restarts never cut it short
+  (a restart, or parking, starts the count again).
 - **Freshness is 18 days**: the dead-letter queue's 14 plus the events queue's 4 after a redrive
   back to it, so a late redrive is still applied. The server remembers applied SNS ids for 19
   days, so a replay inside the window is still a duplicate.

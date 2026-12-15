@@ -8,20 +8,13 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::events::*;
 use common::*;
-use jkbase_common::mail_edge::*;
 use jkbase_mail::events::{
-    CHUNK, EventQueue, HOLD_MAX, IN_HAND_SECS, MemoryQueue, PassStats, Poller, QueueMessage,
-    RENEW_AFTER,
+    CHUNK, EventQueue, HOLD_MAX, IN_HAND_SECS, PassStats, Poller, QueueMessage, RENEW_AFTER,
 };
-use jkbase_mail::policy::{PolicyClient, PolicyError};
+use jkbase_mail::policy::PolicyClient;
 use serde_json::{Value, json};
-
-fn complaint(pid: &str) -> Value {
-    json!({"eventType": "Complaint", "mail": {"messageId": pid, "timestamp": "2026-12-15T10:00:00.000Z"},
-    "complaint": {"complainedRecipients": [{"emailAddress": "a@example.org"}],
-                  "timestamp": "2026-12-15T10:00:00.000Z"}})
-}
 
 fn stats(received: usize, deleted: usize, retried: usize, poisoned: usize) -> PassStats {
     PassStats {
@@ -30,6 +23,7 @@ fn stats(received: usize, deleted: usize, retried: usize, poisoned: usize) -> Pa
         retried,
         poisoned,
         unmatched: 0,
+        parked: 0,
     }
 }
 
@@ -39,89 +33,6 @@ fn unmatched(received: usize, deleted: usize) -> PassStats {
         deleted,
         unmatched: 1,
         ..PassStats::default()
-    }
-}
-
-/// `d` passes for both the queue (visibility runs out) and the poller (what it holds ages).
-fn elapse(q: &MemoryQueue, p: &Poller, d: Duration) {
-    q.advance(d);
-    p.age_held(d);
-}
-
-type EventHook = Box<dyn Fn(usize) + Send + Sync>;
-
-/// The real server, but `event` fails retryably while `down`, or always for one provider id:
-/// our side failing, not the message.
-struct Flaky {
-    inner: Arc<dyn PolicyClient>,
-    down: std::sync::atomic::AtomicBool,
-    /// Answer `Unknown` (no send has the id yet) without asking the server.
-    unknown: std::sync::atomic::AtomicBool,
-    fails_for: Option<String>,
-    events: std::sync::atomic::AtomicUsize,
-    /// Called on every `event`, with the call's number (from 1).
-    on_event: Mutex<Option<EventHook>>,
-}
-
-impl Flaky {
-    fn new(inner: Arc<dyn PolicyClient>, down: bool, fails_for: Option<String>) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            down: down.into(),
-            unknown: false.into(),
-            fails_for,
-            events: 0.into(),
-            on_event: Mutex::new(None),
-        })
-    }
-    fn set_unknown(&self, u: bool) {
-        self.unknown.store(u, std::sync::atomic::Ordering::SeqCst);
-    }
-    fn set_down(&self, d: bool) {
-        self.down.store(d, std::sync::atomic::Ordering::SeqCst);
-    }
-    fn events(&self) -> usize {
-        self.events.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-#[async_trait::async_trait]
-impl PolicyClient for Flaky {
-    async fn key(&self, k: &str) -> Result<KeyResponse, PolicyError> {
-        self.inner.key(k).await
-    }
-    async fn authorize(&self, r: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {
-        self.inner.authorize(r).await
-    }
-    async fn release(&self, id: &str) -> Result<(), PolicyError> {
-        self.inner.release(id).await
-    }
-    async fn check(&self, id: &str) -> Result<CheckResponse, PolicyError> {
-        self.inner.check(id).await
-    }
-    async fn submitted(&self, id: &str, pid: &str) -> Result<(), PolicyError> {
-        self.inner.submitted(id, pid).await
-    }
-    async fn failed(&self, id: &str, why: &str) -> Result<(), PolicyError> {
-        self.inner.failed(id, why).await
-    }
-    async fn event(&self, ev: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
-        let n = self
-            .events
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        if let Some(f) = &*self.on_event.lock().unwrap() {
-            f(n);
-        }
-        if self.unknown.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok(EventOutcome::Unknown);
-        }
-        if self.down.load(std::sync::atomic::Ordering::SeqCst)
-            || self.fails_for.as_deref() == Some(ev.provider_message_id.as_str())
-        {
-            return Err(PolicyError::Retryable("HTTP 503".into()));
-        }
-        self.inner.event(ev).await
     }
 }
 

@@ -14,7 +14,7 @@
 //! | Applied or already applied | done | `DeleteMessage` |
 //! | SES's topic-setup notice ([`crate::sns::SES_TOPIC_VALIDATED`]) or an event type we ignore | done | `DeleteMessage` |
 //! | No send has its provider id (`Unknown`): the event may have beaten the edge's `submitted` | unmatched | held, asked again after 30 s, then 2 min; on the 3rd such answer `DeleteMessage` with a `warn!` |
-//! | Server unreachable, 5xx or no answer in [`HANDLE_TIMEOUT`]; signing cert couldn't be fetched | retry | held ([`Poller`]): hidden, renewed, retried every round |
+//! | Server unreachable, 5xx or no answer in [`HANDLE_TIMEOUT`]; signing cert couldn't be fetched | retry | held ([`Poller`]): hidden, renewed, retried every round; past its project's share of the hand, parked (hidden for the rest of its hold) |
 //! | Signature, topic, cert or freshness check failed; not an SES event we can read; server 4xx (`Final`) | poison | none: `error!` with the SNS `MessageId` |
 //!
 //! Poison is never deleted: it comes back after the queue's visibility timeout, and after
@@ -27,12 +27,18 @@
 //! [`CHUNK`] at a time (each message at most [`HANDLE_TIMEOUT`]). What fails for our own
 //! reasons, and what the server matched to no send yet, stays *in hand*: the poller keeps it
 //! hidden, renewing its visibility before every step, and tries it again (a failure every round,
-//! an unmatched one after its wait), while still receiving new batches (up to [`HELD_MAX`] in
-//! hand), so one event the server keeps failing on doesn't hold up the rest. SQS lets one receive
-//! stay in flight 12 h, so a message is held up to [`HOLD_MAX`] per receive: five receives ride
-//! out ~55 h of outage before the dead-letter queue, inside the queue's 4-day retention. The
-//! unmatched grace counts the server's answers, not receives, so receives spent elsewhere (an
-//! edge restart) never cut it short; a restart only starts the count again.
+//! an unmatched one after its wait). SQS lets one receive stay in flight 12 h, so a message is
+//! held up to [`HOLD_MAX`] per receive: five receives ride out ~55 h of outage before the
+//! dead-letter queue, inside the queue's 4-day retention. The unmatched grace counts the
+//! server's answers, not receives, so receives spent elsewhere (an edge restart) never cut it
+//! short; a restart, or parking, only starts the count again.
+//!
+//! **No project holds up another's.** The hand ([`HELD_MAX`]) is shared by project (the event's
+//! SES tenant): retries go round-robin by project, and past [`HELD_MAX`] the project with the
+//! most in hand parks its worst back in the queue, hidden for the rest of its hold, so one
+//! project's stuck events cost only that project's receives while everyone else's keep flowing.
+//! Only when our side looks down for everyone (two projects failing, nothing answered) does the
+//! receive stop at a full hand, so a whole outage spends nothing ([`Poller`] says how).
 //!
 //! The freshness window ([`crate::sns::MAX_AGE_SECS`]) covers the dead-letter queue's 14 days
 //! plus the events queue's 4 after a redrive back to it, so a redriven event is applied however
@@ -40,7 +46,10 @@
 
 mod memory;
 mod poller;
+mod share;
 mod sqs;
+
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jkbase_common::mail_edge::EventOutcome;
@@ -108,34 +117,62 @@ pub enum Outcome {
     Poison(String),
 }
 
-/// Authenticate one SNS envelope and report its event. Never panics on hostile input.
+/// What [`handle`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handled {
+    pub outcome: Outcome,
+    /// Its share key ([`Poller`]), once the envelope verified; `None` if it couldn't be.
+    pub key: Option<String>,
+    /// The server gave an answer (any but a retryable failure): our side is up, for this event.
+    pub answered: bool,
+}
+
+/// Authenticate one SNS envelope and report its event, all within `within`. Never panics on
+/// hostile input.
 pub async fn handle(
     verifier: &SnsVerifier,
     policy: &dyn PolicyClient,
     body: &[u8],
     now_unix: u64,
-) -> Outcome {
-    let n = match verifier.verify(body, now_unix).await {
-        Ok(n) => n,
-        Err(e) if e.is_transient() => return Outcome::Retry(e.to_string()),
-        // The error names the failed check, never a field's value.
-        Err(e) => return Outcome::Poison(e.to_string()),
+    within: Duration,
+) -> Handled {
+    let deadline = tokio::time::Instant::now() + within;
+    let done = |outcome, key| Handled {
+        outcome,
+        key,
+        answered: false,
     };
+    let late = || Outcome::Retry("no answer in time".into());
+    let n = match tokio::time::timeout_at(deadline, verifier.verify(body, now_unix)).await {
+        Err(_) => return done(late(), None),
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) if e.is_transient() => return done(Outcome::Retry(e.to_string()), None),
+        // The error names the failed check, never a field's value.
+        Ok(Err(e)) => return done(Outcome::Poison(e.to_string()), None),
+    };
+    // Known before the server is asked, so a hung answer still counts against its own share.
+    let key = Some(share::share_key(&n.message));
     let ev = match parse_ses_event(&n.message_id, &n.message) {
         Ok(Some(ev)) => ev,
-        Ok(None) => return Outcome::Done,
+        Ok(None) => return done(Outcome::Done, key),
         // Signed by AWS for our topic, yet not an event we can read: if SES changed its format,
         // real bounces and complaints are being lost. Loud, for the operator.
-        Err(e) => return Outcome::Poison(e.to_string()),
+        Err(e) => return done(Outcome::Poison(e.to_string()), key),
     };
-    match policy.event(&ev).await {
-        Ok(EventOutcome::Unknown) => Outcome::Unmatched,
-        Ok(outcome) => {
+    let outcome = match tokio::time::timeout_at(deadline, policy.event(&ev)).await {
+        Err(_) => return done(late(), key),
+        Ok(Ok(EventOutcome::Unknown)) => Outcome::Unmatched,
+        Ok(Ok(outcome)) => {
             tracing::info!(?outcome, "SES event reported");
             Outcome::Done
         }
-        Err(e @ PolicyError::Final(_)) => Outcome::Poison(e.to_string()),
-        Err(e @ PolicyError::Retryable(_)) => Outcome::Retry(e.to_string()),
+        Ok(Err(e @ PolicyError::Final(_))) => Outcome::Poison(e.to_string()),
+        Ok(Err(e @ PolicyError::Retryable(_))) => return done(Outcome::Retry(e.to_string()), key),
+    };
+    Handled {
+        outcome,
+        key,
+        answered: true,
     }
 }
 

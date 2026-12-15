@@ -2,8 +2,9 @@
 //!
 //! Attribution is by `mail.messageId` alone (P0-MAIL-9): the server looks up which send that id was
 //! recorded for. `mail.tags`, `mail.headers`, the configuration-set name and every other field the
-//! sending tenant could influence are never read — a tenant controls its own headers, and a tag
-//! naming another project must not move an event there.
+//! sending tenant could influence are never read for it — a tenant controls its own headers, and
+//! a tag naming another project must not move an event there. (The poller reads SES's own
+//! `ses:tenant` tag only to share its hand fairly, never to attribute: `events::share`.)
 //!
 //! Which events we act on:
 //! - `Delivery`, `Bounce`, `Complaint`, `Reject`, `DeliveryDelay` → their own kinds.
