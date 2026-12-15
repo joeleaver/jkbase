@@ -219,11 +219,15 @@ async fn accept(
     let auth: Authorization = match st.policy.authorize(&areq).await {
         Ok(AuthorizeResponse::Authorized(a)) => a,
         Ok(AuthorizeResponse::Refused(r)) => {
-            // The key can't send at all now: its next send asks the server again, and gets the
-            // 401 before its body.
+            // The key may not be able to send at all now (a bandwidth block is refused as a
+            // rate limit): its next send asks the server again, and gets the 401 before its body
+            // if so. A cap that clears in seconds only costs that send a key lookup.
             if matches!(
                 r.code,
-                RefusalCode::Unauthorized | RefusalCode::NotApproved | RefusalCode::Paused
+                RefusalCode::Unauthorized
+                    | RefusalCode::NotApproved
+                    | RefusalCode::Paused
+                    | RefusalCode::RateLimited
             ) {
                 st.known_keys.forget(&areq.key_secret);
             }

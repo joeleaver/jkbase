@@ -17,6 +17,8 @@ jkbase-common = { workspace = true }
 jkbase-substrate = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+# getrlimit: the edge refuses to start with too few open files for its connection slots.
+libc = "0.2"
 # The event poller handles a batch a chunk at a time (`buffered`).
 futures-util = { workspace = true }
 axum = { workspace = true }

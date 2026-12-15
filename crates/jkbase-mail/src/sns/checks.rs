@@ -7,13 +7,14 @@
 
 /// How far ahead of our clock an SNS `Timestamp` may be.
 pub const MAX_SKEW_SECS: i64 = 3600;
-/// How old an SNS `Timestamp` may be: the dead-letter queue's 14-day retention, so an event
-/// redriven from it on its last day is still applied (SQS ages a dead-lettered message from its
-/// first enqueue, so nothing in either queue is older). Only our topic can put a message in the
-/// queue, so this window is about replays, and the server remembers applied ids longer
-/// (`jkbase_control::store::mail_events::SNS_SEEN_RETENTION_SECS`, 15 days), so anything
+/// How old an SNS `Timestamp` may be: the dead-letter queue's 14-day retention plus the events
+/// queue's 4 days, so an event redriven back on the dead-letter queue's last day is still applied
+/// in the time the events queue keeps it (SQS ages a dead-lettered message from its first
+/// enqueue; a redrive enqueues it again). Only our topic can put a message in the queue, so this
+/// window is about replays, and the server remembers applied ids longer
+/// (`jkbase_control::store::mail_events::SNS_SEEN_RETENTION_SECS`, 19 days), so anything
 /// accepted is still recognised if it was applied before.
-pub const MAX_AGE_SECS: i64 = 14 * 86_400;
+pub const MAX_AGE_SECS: i64 = 18 * 86_400;
 
 /// `us-east-1`, `ap-southeast-2`, `us-gov-west-1`: lowercase alpha groups then a number. Only the
 /// `aws` partition — the cert host is pinned to `amazonaws.com`, so a `cn-` region (whose SNS host
@@ -178,8 +179,8 @@ mod tests {
     fn freshness() {
         let now = parse_rfc3339("2026-12-15T10:00:00.000Z").unwrap() as u64;
         assert_eq!(fresh("2026-12-15T10:00:00.000Z", now), Some(true));
-        assert_eq!(fresh("2026-12-01T10:00:00.000Z", now), Some(true));
-        assert_eq!(fresh("2026-12-01T09:59:59.999Z", now), Some(false));
+        assert_eq!(fresh("2026-11-27T10:00:00.000Z", now), Some(true));
+        assert_eq!(fresh("2026-11-27T09:59:59.999Z", now), Some(false));
         assert_eq!(fresh("2026-12-15T11:00:00Z", now), Some(true));
         assert_eq!(fresh("2026-12-15T11:00:01Z", now), Some(false));
         assert_eq!(fresh("2026-12-15T05:30:00-05:00", now), Some(true));

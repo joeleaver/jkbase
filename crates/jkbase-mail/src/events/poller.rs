@@ -1,21 +1,27 @@
 //! The loop that drains the event queue: retry what is in hand, receive a batch, [`handle`] it,
-//! act on each outcome. While our side fails, what failed is *held* rather than handed back (the
-//! module doc of [`super`] says why receives are what must be saved).
+//! act on each outcome. What fails for our own reasons, and what the server matched to no send
+//! yet, is *held* rather than handed back (the module doc of [`super`] says why receives are what
+//! must be saved).
 //!
 //! It never spins. An empty receive already waited 20 s (long poll); a failed receive, or a round
-//! that leaves messages in hand, pauses before the next, doubling from 1 s to
+//! that leaves failed messages in hand, pauses before the next, doubling from 1 s to
 //! [`RETRY_PAUSE_MAX`] with jitter, so a server or SQS outage costs a call a minute (and a
-//! visibility renewal per message in hand every [`RENEW_AFTER`]). Stopping is clean: the stop
-//! signal cuts a long poll or a pause short, never a handling round, and whatever was in hand
-//! comes back after its visibility.
+//! batched visibility renewal per ten messages in hand every [`RENEW_AFTER`]). Stopping is quick:
+//! the stop signal cuts a long poll or a pause short and is checked between chunks, and whatever
+//! was in hand comes back after its visibility.
+//!
+//! **A held message never reappears while held.** Visibility is renewed before every chunk, after
+//! every receive and at the end of every round, so the longest gap between two renewals is one
+//! step (a chunk, a receive or a pause, each with its own deadline) and the const assert below
+//! keeps that inside [`IN_HAND_SECS`]. Retrying the held also stops at the first all-failed
+//! chunk or after [`RETRY_ROUND_MAX`], so a slow server can't stretch a round.
 //!
 //! Holding never blocks the queue: new batches are still received while up to [`HELD_MAX`] are in
 //! hand, so one event the server keeps failing on (a per-event 5xx) doesn't stall every other
 //! project's bounces. It rides its five receives, held up to [`HOLD_MAX`] each, into the
-//! dead-letter queue. When the server is down outright, retrying stops at the first all-failed
-//! chunk of a round ([`CHUNK`]), so a hung server costs one [`HANDLE_TIMEOUT`] per round, not one
-//! per message in hand.
+//! dead-letter queue.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,39 +37,54 @@ pub const RETRY_PAUSE_MAX: Duration = Duration::from_secs(60);
 /// Longest one message's handling may take: a signing-cert fetch (10 s) then the server's answer
 /// (10 s), with room. Past it the message is ours to retry (a hung server, not the message).
 pub const HANDLE_TIMEOUT: Duration = Duration::from_secs(25);
+/// Longest a receive may take: SQS's 20 s long poll, with room.
+pub const RECEIVE_MAX: Duration = Duration::from_secs(40);
+/// Longest a delete or visibility change may take. Past it the message comes back when its
+/// visibility ends, which is never sooner than a renewal would have been due.
+pub const MUTATE_MAX: Duration = Duration::from_secs(10);
+/// Longest a round spends retrying what is in hand before it receives again.
+pub const RETRY_ROUND_MAX: Duration = Duration::from_secs(60);
 /// How long one receive is held. SQS keeps a receive in flight at most 12 h; holding past this
 /// lets it lapse, so the next receive (which counts) takes it up again.
 pub const HOLD_MAX: Duration = Duration::from_secs(11 * 3600);
 /// Most messages in hand. At this many, nothing new is received until some are done: SQS allows
-/// 120 000 in flight, and each held message costs a renewal every [`RENEW_AFTER`].
+/// 120 000 in flight, and an SNS envelope is at most 256 KiB, so this is at most ~250 MiB.
 pub const HELD_MAX: usize = 1000;
 /// A held message's visibility is renewed once this old.
 pub const RENEW_AFTER: Duration = Duration::from_secs(120);
-/// Messages handled at once.
+/// Messages handled at once, and renewed per call (SQS's batch limit).
 pub const CHUNK: usize = 10;
-/// SQS's long poll: the longest a receive waits.
-const LONG_POLL: Duration = Duration::from_secs(20);
+/// Renewal calls in flight at once.
+const RENEW_CONCURRENCY: usize = 10;
 
-// Between two renewals of a held message fit: a round's held chunk and new chunk (each at most
-// one HANDLE_TIMEOUT, since a held round stops at its first all-failed chunk), a long poll, and
-// a pause. So it never comes back while held. And a hold's last renewal stays inside SQS's 12 h.
+// A message renewed at t is due at t + RENEW_AFTER and renewed at the next renewal point, at
+// most one step later (a pause, a receive, or a chunk's handling plus its deletes and hides),
+// the renewal itself taking up to MUTATE_MAX. So with SQS answering it never comes back while
+// held. And a hold's last renewal stays inside SQS's 12 h.
+const STEP_MAX: u64 = {
+    let chunk = HANDLE_TIMEOUT.as_secs() + MUTATE_MAX.as_secs();
+    let a = if RETRY_PAUSE_MAX.as_secs() > RECEIVE_MAX.as_secs() {
+        RETRY_PAUSE_MAX.as_secs()
+    } else {
+        RECEIVE_MAX.as_secs()
+    };
+    if a > chunk { a } else { chunk }
+};
 const _: () = assert!(
-    RENEW_AFTER.as_secs()
-        + 2 * HANDLE_TIMEOUT.as_secs()
-        + LONG_POLL.as_secs()
-        + RETRY_PAUSE_MAX.as_secs()
-        < IN_HAND_SECS as u64
+    RENEW_AFTER.as_secs() + STEP_MAX + MUTATE_MAX.as_secs() < IN_HAND_SECS as u64
         && HOLD_MAX.as_secs() + IN_HAND_SECS as u64 <= 12 * 3600
 );
 
-/// How long to hide an event the server matched to no send, on its `receive_count`th receive:
-/// it may have beaten the edge's `submitted` report, which lands within seconds. 30 s, then
-/// 2 min; `None` from the third receive on, when it is deleted (a deleted project's events are
-/// unmatched forever, and must not pile up in the dead-letter queue).
-pub fn unmatched_visibility(receive_count: u32) -> Option<u32> {
-    match receive_count {
-        0 | 1 => Some(30),
-        2 => Some(120),
+/// How long to wait before asking again about an event the server matched to no send, after its
+/// `answers`th such answer: it may have beaten the edge's `submitted` report, which the worker
+/// retries every 30 s. 30 s, then 2 min; `None` from the third answer on, when it is deleted (a
+/// deleted project's events are unmatched forever, and must not pile up in the dead-letter
+/// queue). Counted in hand, not by receives, so a receive spent elsewhere (an edge restart, a
+/// lapsed hold) never shortens the grace.
+pub fn unmatched_wait(answers: u32) -> Option<Duration> {
+    match answers {
+        0 | 1 => Some(Duration::from_secs(30)),
+        2 => Some(Duration::from_secs(120)),
         _ => None,
     }
 }
@@ -82,9 +103,9 @@ pub struct PassStats {
     /// Newly received this round.
     pub received: usize,
     pub deleted: usize,
-    /// Failed for our own reasons this round: in hand.
+    /// Failed for our own reasons this round, or not tried: in hand.
     pub retried: usize,
-    /// Matched no send: hidden for a later receive, or deleted at the last.
+    /// Matched no send: in hand for a later try, or deleted at the last.
     pub unmatched: usize,
     pub poisoned: usize,
 }
@@ -102,18 +123,30 @@ impl PassStats {
 /// A message in hand.
 struct Held {
     msg: QueueMessage,
-    /// When it was received: a hold ends [`HOLD_MAX`] after.
+    /// When this receive was taken: the hold ends [`HOLD_MAX`] after.
     since: Instant,
     /// When its visibility was last set.
     hidden: Instant,
+    /// Not tried again before this.
+    not_before: Instant,
+    /// How many times the server matched it to no send.
+    unmatched: u32,
+}
+
+/// How a round ended.
+enum Round {
+    Done { st: PassStats, polled: bool },
+    ReceiveFailed(anyhow::Error),
+    Stopped,
 }
 
 pub struct Poller {
     queue: Arc<dyn EventQueue>,
     verifier: Arc<SnsVerifier>,
     policy: Arc<dyn PolicyClient>,
-    /// What failed for our own reasons, retried every round.
-    held: Mutex<Vec<Held>>,
+    /// Everything in hand, by queue id: what failed for our own reasons and what waits for a
+    /// later try, and, during a round, what is about to be handled.
+    held: Mutex<HashMap<String, Held>>,
     /// The clock (tests pin it).
     now: fn() -> u64,
 }
@@ -128,7 +161,7 @@ impl Poller {
             queue,
             verifier,
             policy,
-            held: Mutex::new(Vec::new()),
+            held: Mutex::new(HashMap::new()),
             now: crate::now_unix,
         }
     }
@@ -138,86 +171,163 @@ impl Poller {
         self.held.lock().unwrap().len()
     }
 
-    /// One round: retry what is in hand, then (below [`HELD_MAX`]) receive and handle a batch.
-    pub async fn pass(&self) -> anyhow::Result<PassStats> {
-        let mut st = self.retry_held().await;
-        if self.holding() < HELD_MAX {
-            let msgs = self.queue.receive().await?;
-            st.add(self.receive_batch(msgs).await);
+    /// Tests: what is in hand behaves as if `d` had passed (its holds, renewals and waits age).
+    #[doc(hidden)]
+    pub fn age_held(&self, d: Duration) {
+        for h in self.held.lock().unwrap().values_mut() {
+            h.since -= d;
+            h.hidden -= d;
+            h.not_before -= d;
         }
-        self.tend_held().await;
-        Ok(st)
     }
 
-    /// Retry the held messages a chunk at a time, stopping at the first chunk in which every one
-    /// failed again (our side is still down); the rest stay held untried.
-    async fn retry_held(&self) -> PassStats {
-        let mut todo = std::mem::take(&mut *self.held.lock().unwrap());
+    /// One round, as [`Self::run`] does it: retry what is due in hand, then (below [`HELD_MAX`])
+    /// receive and handle a batch.
+    pub async fn pass(&self) -> anyhow::Result<PassStats> {
+        let (_tx, mut stop) = watch::channel(false);
+        match self.round(&mut stop).await {
+            Round::Done { st, .. } => Ok(st),
+            Round::ReceiveFailed(e) => Err(e),
+            Round::Stopped => unreachable!("nothing stops a pass"),
+        }
+    }
+
+    async fn round(&self, stop: &mut watch::Receiver<bool>) -> Round {
+        let mut st = self.retry_held(stop).await;
+        if *stop.borrow() {
+            return Round::Stopped;
+        }
+        let mut polled = false;
+        if self.holding() < HELD_MAX {
+            polled = true;
+            let got = tokio::select! {
+                r = tokio::time::timeout(RECEIVE_MAX, self.queue.receive()) => {
+                    r.unwrap_or_else(|_| Err(anyhow::anyhow!("SQS receive: no answer in time")))
+                }
+                _ = stop.wait_for(|s| *s) => return Round::Stopped,
+            };
+            match got {
+                Ok(msgs) => {
+                    st.received += msgs.len();
+                    let ids = self.take_in(msgs);
+                    st.add(self.work(&ids, None, None).await);
+                }
+                Err(e) => {
+                    self.renew_due().await;
+                    return Round::ReceiveFailed(e);
+                }
+            }
+        }
+        self.renew_due().await;
+        Round::Done { st, polled }
+    }
+
+    /// Put a received batch in hand, due now. A message already in hand (its visibility lapsed
+    /// and it came back) keeps its count of unmatched answers but takes the new receipt.
+    fn take_in(&self, msgs: Vec<QueueMessage>) -> Vec<String> {
+        let at = Instant::now();
+        let mut held = self.held.lock().unwrap();
+        msgs.into_iter()
+            .map(|msg| {
+                let id = msg.id.clone();
+                let unmatched = held.get(&id).map_or(0, |h| h.unmatched);
+                held.insert(
+                    id.clone(),
+                    Held {
+                        msg,
+                        since: at,
+                        hidden: at,
+                        not_before: at,
+                        unmatched,
+                    },
+                );
+                id
+            })
+            .collect()
+    }
+
+    /// Retry what in hand is due, a chunk at a time, stopping at the first chunk in which every
+    /// one failed again (our side is still down), after [`RETRY_ROUND_MAX`], or on `stop`.
+    async fn retry_held(&self, stop: &watch::Receiver<bool>) -> PassStats {
+        let now = Instant::now();
+        let mut due: Vec<(Instant, String)> = {
+            let held = self.held.lock().unwrap();
+            held.iter()
+                .filter(|(_, h)| h.not_before <= now)
+                .map(|(id, h)| (h.since, id.clone()))
+                .collect()
+        };
+        due.sort();
+        let ids: Vec<String> = due.into_iter().map(|(_, id)| id).collect();
+        // Renew first even with nothing due: the pause before this round was a step.
+        self.renew_due().await;
+        self.work(&ids, Some(now + RETRY_ROUND_MAX), Some(stop))
+            .await
+    }
+
+    /// Handle the messages in hand named by `ids`, [`CHUNK`] at a time, renewing what is due
+    /// before each chunk. With a `deadline` (retrying the held), it stops at the first chunk
+    /// that all failed or once past the deadline; what it didn't try stays in hand and counts as
+    /// retried.
+    async fn work(
+        &self,
+        ids: &[String],
+        deadline: Option<Instant>,
+        stop: Option<&watch::Receiver<bool>>,
+    ) -> PassStats {
         let mut st = PassStats::default();
-        while !todo.is_empty() {
-            let rest = todo.split_off(todo.len().min(CHUNK));
-            let chunk = std::mem::replace(&mut todo, rest);
-            let n = chunk.len();
-            let s = self.process(chunk).await;
+        let mut tried = 0;
+        for chunk in ids.chunks(CHUNK) {
+            if stop.is_some_and(|s| *s.borrow()) || deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+            self.renew_due().await;
+            let batch: Vec<Held> = {
+                let mut held = self.held.lock().unwrap();
+                chunk.iter().filter_map(|id| held.remove(id)).collect()
+            };
+            tried += chunk.len();
+            let n = batch.len();
+            let s = self.process(batch).await;
             st.add(s);
-            if s.retried == n {
+            if deadline.is_some() && n > 0 && s.retried == n {
                 break;
             }
         }
-        // Untried: still ours, and counted as retried (the server didn't take them).
-        st.retried += todo.len();
-        self.held.lock().unwrap().extend(todo);
+        st.retried += ids.len() - tried;
         st
     }
 
-    async fn receive_batch(&self, msgs: Vec<QueueMessage>) -> PassStats {
-        let at = Instant::now();
-        let batch: Vec<Held> = msgs
-            .into_iter()
-            .map(|msg| Held {
-                msg,
-                since: at,
-                hidden: at,
-            })
-            .collect();
-        let mut st = PassStats {
-            received: batch.len(),
-            ..PassStats::default()
-        };
-        st.add(self.process(batch).await);
-        st
-    }
-
-    /// Handle `batch` [`CHUNK`] at a time, then act on each outcome.
+    /// Handle `batch` at once, then act on each outcome; what stays in hand goes back.
     async fn process(&self, batch: Vec<Held>) -> PassStats {
-        let mut st = PassStats::default();
         let now = (self.now)();
-        let mut outcomes = Vec::with_capacity(batch.len());
-        for chunk in batch.chunks(CHUNK) {
-            outcomes.extend(
-                futures_util::future::join_all(chunk.iter().map(|h| {
-                    let work = handle(&self.verifier, &*self.policy, h.msg.body.as_bytes(), now);
-                    async move {
-                        tokio::time::timeout(HANDLE_TIMEOUT, work)
-                            .await
-                            .unwrap_or_else(|_| Outcome::Retry("no answer in time".into()))
-                    }
-                }))
-                .await,
-            );
-        }
+        let outcomes = futures_util::future::join_all(batch.iter().map(|h| {
+            let work = handle(&self.verifier, &*self.policy, h.msg.body.as_bytes(), now);
+            async move {
+                tokio::time::timeout(HANDLE_TIMEOUT, work)
+                    .await
+                    .unwrap_or_else(|_| Outcome::Retry("no answer in time".into()))
+            }
+        }))
+        .await;
+        let mut st = PassStats::default();
         let mut keep = Vec::new();
-        for (h, outcome) in batch.into_iter().zip(outcomes) {
+        let mut deletes = Vec::new();
+        for (mut h, outcome) in batch.into_iter().zip(outcomes) {
             let m = &h.msg;
             match outcome {
                 Outcome::Done => {
                     st.deleted += 1;
-                    self.delete(m).await;
+                    deletes.push(h.msg);
                 }
                 Outcome::Unmatched => {
                     st.unmatched += 1;
-                    match unmatched_visibility(m.receive_count) {
-                        Some(secs) => self.hide(m, secs).await,
+                    h.unmatched += 1;
+                    match unmatched_wait(h.unmatched) {
+                        Some(wait) => {
+                            h.not_before = Instant::now() + wait;
+                            keep.push(h);
+                        }
                         None => {
                             tracing::warn!(
                                 sns_message_id = %sns_message_id(m.body.as_bytes()),
@@ -226,13 +336,14 @@ impl Poller {
                                 "SES event matches no send; dropped"
                             );
                             st.deleted += 1;
-                            self.delete(m).await;
+                            deletes.push(h.msg);
                         }
                     }
                 }
                 Outcome::Retry(why) => {
                     st.retried += 1;
                     tracing::warn!(sqs_id = %m.id, receives = m.receive_count, error = %why, "SES event deferred; held");
+                    h.not_before = Instant::now();
                     keep.push(h);
                 }
                 Outcome::Poison(why) => {
@@ -247,41 +358,96 @@ impl Poller {
                 }
             }
         }
-        self.held.lock().unwrap().extend(keep);
+        {
+            let mut held = self.held.lock().unwrap();
+            for h in keep {
+                held.insert(h.msg.id.clone(), h);
+            }
+        }
+        futures_util::future::join_all(deletes.iter().map(|m| self.delete(m))).await;
         st
     }
 
-    /// End of a round: let holds past [`HOLD_MAX`] lapse back to the queue, and renew the rest
-    /// that are due.
-    async fn tend_held(&self) {
-        let held = std::mem::take(&mut *self.held.lock().unwrap());
-        let mut keep = Vec::with_capacity(held.len());
-        for mut h in held {
-            if h.since.elapsed() >= HOLD_MAX {
-                // Its visibility runs out within IN_HAND_SECS; the next receive holds it afresh.
-                tracing::warn!(sqs_id = %h.msg.id, receives = h.msg.receive_count, "SES event still failing; back to the queue");
-                continue;
-            }
-            if h.hidden.elapsed() >= RENEW_AFTER {
-                self.hide(&h.msg, IN_HAND_SECS).await;
-                h.hidden = Instant::now();
-            }
-            keep.push(h);
+    /// Let holds past [`HOLD_MAX`] lapse back to the queue, and renew the visibility of the rest
+    /// that are due, ten to a call.
+    async fn renew_due(&self) {
+        let due: Vec<(String, String)> = {
+            let mut held = self.held.lock().unwrap();
+            held.retain(|_, h| {
+                let lapse = h.since.elapsed() >= HOLD_MAX;
+                if lapse {
+                    // Its visibility runs out within IN_HAND_SECS; the next receive holds it.
+                    tracing::warn!(sqs_id = %h.msg.id, receives = h.msg.receive_count, "SES event still failing; back to the queue");
+                }
+                !lapse
+            });
+            let mut due: Vec<_> = held
+                .values()
+                .filter(|h| h.hidden.elapsed() >= RENEW_AFTER)
+                .map(|h| (h.hidden, h.msg.id.clone(), h.msg.receipt.clone()))
+                .collect();
+            due.sort();
+            due.into_iter().map(|(_, id, r)| (id, r)).collect()
+        };
+        if due.is_empty() {
+            return;
         }
-        self.held.lock().unwrap().extend(keep);
+        let batches: Vec<&[(String, String)]> = due.chunks(CHUNK).collect();
+        let mut renewed = Vec::with_capacity(batches.len());
+        for group in batches.chunks(RENEW_CONCURRENCY) {
+            renewed
+                .extend(futures_util::future::join_all(group.iter().map(|c| self.renew(c))).await);
+        }
+        let mut held = self.held.lock().unwrap();
+        for (at, ids) in renewed {
+            for id in ids {
+                if let Some(h) = held.get_mut(&id) {
+                    h.hidden = at;
+                }
+            }
+        }
+    }
+
+    /// Renew up to ten messages' visibility in one call: when it was asked, and which it renewed.
+    async fn renew(&self, c: &[(String, String)]) -> (Instant, Vec<String>) {
+        let receipts: Vec<&str> = c.iter().map(|(_, r)| r.as_str()).collect();
+        let at = Instant::now();
+        let ok = match tokio::time::timeout(
+            MUTATE_MAX,
+            self.queue.change_visibility_batch(&receipts, IN_HAND_SECS),
+        )
+        .await
+        {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, n = c.len(), "SES event visibility not renewed");
+                Vec::new()
+            }
+            Err(_) => {
+                tracing::warn!(
+                    n = c.len(),
+                    "SES event visibility renewal: no answer in time"
+                );
+                Vec::new()
+            }
+        };
+        let ids = c
+            .iter()
+            .zip(ok)
+            .filter(|(_, ok)| *ok)
+            .map(|((id, _), _)| id.clone())
+            .collect();
+        (at, ids)
     }
 
     async fn delete(&self, m: &QueueMessage) {
-        if let Err(e) = self.queue.delete(&m.receipt).await {
+        let r = tokio::time::timeout(MUTATE_MAX, self.queue.delete(&m.receipt)).await;
+        if let Some(e) = match r {
+            Ok(r) => r.err(),
+            Err(_) => Some(anyhow::anyhow!("no answer in time")),
+        } {
             // It comes back and is reported again; the server answers `duplicate`.
             tracing::warn!(sqs_id = %m.id, error = %e, "SES event not deleted");
-        }
-    }
-
-    async fn hide(&self, m: &QueueMessage, secs: u32) {
-        if let Err(e) = self.queue.change_visibility(&m.receipt, secs).await {
-            // It comes back when its current visibility ends instead.
-            tracing::warn!(sqs_id = %m.id, error = %e, "SES event visibility not changed");
         }
     }
 
@@ -292,25 +458,16 @@ impl Poller {
             if *stop.borrow() {
                 break;
             }
-            let mut st = self.retry_held().await;
-            let mut ok = true;
-            if self.holding() < HELD_MAX {
-                let got = tokio::select! {
-                    r = self.queue.receive() => r,
-                    _ = stop.wait_for(|s| *s) => break,
-                };
-                match got {
-                    Ok(msgs) => st.add(self.receive_batch(msgs).await),
-                    Err(e) => {
-                        tracing::error!(error = %e, failures = failures + 1, "SES event queue receive failed");
-                        ok = false;
-                    }
+            match self.round(&mut stop).await {
+                Round::Stopped => break,
+                Round::Done { st, polled } if st.retried == 0 && polled => {
+                    failures = 0;
+                    continue;
                 }
-            }
-            self.tend_held().await;
-            if ok && st.retried == 0 {
-                failures = 0;
-                continue;
+                Round::Done { .. } => {}
+                Round::ReceiveFailed(e) => {
+                    tracing::error!(error = %e, failures = failures + 1, "SES event queue receive failed");
+                }
             }
             failures = failures.saturating_add(1);
             tokio::select! {
@@ -328,8 +485,9 @@ mod tests {
 
     #[test]
     fn unmatched_is_retried_twice_then_dropped() {
-        let v: Vec<_> = (1..=4).map(unmatched_visibility).collect();
-        assert_eq!(v, [Some(30), Some(120), None, None]);
+        let v: Vec<_> = (1..=4).map(unmatched_wait).collect();
+        let s = Duration::from_secs;
+        assert_eq!(v, [Some(s(30)), Some(s(120)), None, None]);
     }
 
     #[test]

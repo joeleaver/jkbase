@@ -13,7 +13,7 @@
 //! |---|---|---|
 //! | Applied or already applied | done | `DeleteMessage` |
 //! | SES's topic-setup notice ([`crate::sns::SES_TOPIC_VALIDATED`]) or an event type we ignore | done | `DeleteMessage` |
-//! | No send has its provider id (`Unknown`): the event may have beaten the edge's `submitted` | unmatched | hide 30 s, then 2 min; on the 3rd receive `DeleteMessage` with a `warn!` |
+//! | No send has its provider id (`Unknown`): the event may have beaten the edge's `submitted` | unmatched | held, asked again after 30 s, then 2 min; on the 3rd such answer `DeleteMessage` with a `warn!` |
 //! | Server unreachable, 5xx or no answer in [`HANDLE_TIMEOUT`]; signing cert couldn't be fetched | retry | held ([`Poller`]): hidden, renewed, retried every round |
 //! | Signature, topic, cert or freshness check failed; not an SES event we can read; server 4xx (`Final`) | poison | none: `error!` with the SNS `MessageId` |
 //!
@@ -25,15 +25,18 @@
 //! **Receives are the scarce thing.** Every receive counts toward the five, so our own outage
 //! must not spend them. A batch is received hidden for [`IN_HAND_SECS`] and handled
 //! [`CHUNK`] at a time (each message at most [`HANDLE_TIMEOUT`]). What fails for our own
-//! reasons stays *in hand*: the poller keeps it hidden, renewing its visibility, and retries it
-//! every round, while still receiving new batches (up to [`HELD_MAX`] in hand), so one event the
-//! server keeps failing on doesn't hold up the rest. SQS lets one receive stay in flight 12 h, so
-//! a message is held up to [`HOLD_MAX`] per receive: five receives ride out ~55 h of outage
-//! before the dead-letter queue, inside the queue's 4-day retention.
+//! reasons, and what the server matched to no send yet, stays *in hand*: the poller keeps it
+//! hidden, renewing its visibility before every step, and tries it again (a failure every round,
+//! an unmatched one after its wait), while still receiving new batches (up to [`HELD_MAX`] in
+//! hand), so one event the server keeps failing on doesn't hold up the rest. SQS lets one receive
+//! stay in flight 12 h, so a message is held up to [`HOLD_MAX`] per receive: five receives ride
+//! out ~55 h of outage before the dead-letter queue, inside the queue's 4-day retention. The
+//! unmatched grace counts the server's answers, not receives, so receives spent elsewhere (an
+//! edge restart) never cut it short; a restart only starts the count again.
 //!
-//! The freshness window ([`crate::sns::MAX_AGE_SECS`]) is the dead-letter queue's 14 days, so a
-//! redrive from it is applied however late. What remains: each edge restart during an outage
-//! spends a receive on what it had in hand.
+//! The freshness window ([`crate::sns::MAX_AGE_SECS`]) covers the dead-letter queue's 14 days
+//! plus the events queue's 4 after a redrive back to it, so a redriven event is applied however
+//! late. What remains: each edge restart during an outage spends a receive on what it had in hand.
 
 mod memory;
 mod poller;
@@ -48,13 +51,13 @@ use crate::sns::{SnsVerifier, parse_ses_event};
 
 pub use memory::MemoryQueue;
 pub use poller::{
-    CHUNK, HANDLE_TIMEOUT, HELD_MAX, HOLD_MAX, PassStats, Poller, RENEW_AFTER, RETRY_PAUSE_MAX,
-    unmatched_visibility,
+    CHUNK, HANDLE_TIMEOUT, HELD_MAX, HOLD_MAX, MUTATE_MAX, PassStats, Poller, RECEIVE_MAX,
+    RENEW_AFTER, RETRY_PAUSE_MAX, RETRY_ROUND_MAX, unmatched_wait,
 };
 
 /// How long a received message stays hidden at a time while the poller holds it: set on the
-/// receive itself and renewed once [`RENEW_AFTER`] old, so it covers a round's handling, long
-/// poll and pause with room to spare, and a crashed edge's batch comes back within minutes.
+/// receive itself and renewed once [`RENEW_AFTER`] old, so it covers the longest step between two
+/// renewals with room to spare, and a crashed edge's batch comes back within minutes.
 pub const IN_HAND_SECS: u32 = 300;
 pub use sqs::{SqsQueue, valid_queue_url};
 
@@ -78,6 +81,19 @@ pub trait EventQueue: Send + Sync {
     async fn delete(&self, receipt: &str) -> anyhow::Result<()>;
     /// Hide the message for `secs` more seconds from now.
     async fn change_visibility(&self, receipt: &str, secs: u32) -> anyhow::Result<()>;
+    /// [`Self::change_visibility`] for up to ten messages in one call (SQS's batch form, which
+    /// the same IAM action allows); which of them it changed, in order.
+    async fn change_visibility_batch(
+        &self,
+        receipts: &[&str],
+        secs: u32,
+    ) -> anyhow::Result<Vec<bool>> {
+        let mut ok = Vec::with_capacity(receipts.len());
+        for r in receipts {
+            ok.push(self.change_visibility(r, secs).await.is_ok());
+        }
+        Ok(ok)
+    }
 }
 
 /// What to do with a message (see the module table).

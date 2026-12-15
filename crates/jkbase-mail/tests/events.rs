@@ -6,10 +6,14 @@ mod common;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
 use jkbase_common::mail_edge::*;
-use jkbase_mail::events::{CHUNK, EventQueue, IN_HAND_SECS, PassStats, Poller, QueueMessage};
+use jkbase_mail::events::{
+    CHUNK, EventQueue, HOLD_MAX, IN_HAND_SECS, MemoryQueue, PassStats, Poller, QueueMessage,
+    RENEW_AFTER,
+};
 use jkbase_mail::policy::{PolicyClient, PolicyError};
 use serde_json::{Value, json};
 
@@ -38,13 +42,25 @@ fn unmatched(received: usize, deleted: usize) -> PassStats {
     }
 }
 
+/// `d` passes for both the queue (visibility runs out) and the poller (what it holds ages).
+fn elapse(q: &MemoryQueue, p: &Poller, d: Duration) {
+    q.advance(d);
+    p.age_held(d);
+}
+
+type EventHook = Box<dyn Fn(usize) + Send + Sync>;
+
 /// The real server, but `event` fails retryably while `down`, or always for one provider id:
 /// our side failing, not the message.
 struct Flaky {
     inner: Arc<dyn PolicyClient>,
     down: std::sync::atomic::AtomicBool,
+    /// Answer `Unknown` (no send has the id yet) without asking the server.
+    unknown: std::sync::atomic::AtomicBool,
     fails_for: Option<String>,
     events: std::sync::atomic::AtomicUsize,
+    /// Called on every `event`, with the call's number (from 1).
+    on_event: Mutex<Option<EventHook>>,
 }
 
 impl Flaky {
@@ -52,9 +68,14 @@ impl Flaky {
         Arc::new(Self {
             inner,
             down: down.into(),
+            unknown: false.into(),
             fails_for,
             events: 0.into(),
+            on_event: Mutex::new(None),
         })
+    }
+    fn set_unknown(&self, u: bool) {
+        self.unknown.store(u, std::sync::atomic::Ordering::SeqCst);
     }
     fn set_down(&self, d: bool) {
         self.down.store(d, std::sync::atomic::Ordering::SeqCst);
@@ -85,7 +106,16 @@ impl PolicyClient for Flaky {
         self.inner.failed(id, why).await
     }
     async fn event(&self, ev: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
-        self.events.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let n = self
+            .events
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if let Some(f) = &*self.on_event.lock().unwrap() {
+            f(n);
+        }
+        if self.unknown.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(EventOutcome::Unknown);
+        }
         if self.down.load(std::sync::atomic::Ordering::SeqCst)
             || self.fails_for.as_deref() == Some(ev.provider_message_id.as_str())
         {
@@ -127,8 +157,8 @@ impl Captured {
 }
 
 /// An applied event and SES's setup notice are done with: deleted. An event naming a provider id
-/// no send has may have beaten the edge's `submitted`: hidden 30 s, then 2 min, and deleted on
-/// its third receive, changing nothing.
+/// no send has may have beaten the edge's `submitted`: held, asked about again after 30 s, then
+/// 2 min, and deleted on the third such answer, changing nothing and spending one receive.
 #[tokio::test]
 async fn applied_setup_and_unknown_events_are_deleted() {
     let h = Harness::new().await;
@@ -145,14 +175,19 @@ async fn applied_setup_and_unknown_events_are_deleted() {
         ))
         .await;
     assert_eq!(st, unmatched(1, 0));
-    assert_eq!(edge.events.visibility(&q), Some(30));
-    edge.events.expire_visibility();
-    assert_eq!(edge.poller.pass().await.unwrap(), unmatched(1, 0));
-    assert_eq!(edge.events.visibility(&q), Some(120));
+    assert_eq!(edge.poller.holding(), 1);
+    // Not asked again before its wait.
+    assert_eq!(edge.poller.pass().await.unwrap(), PassStats::default());
+    elapse(&edge.events, &edge.poller, Duration::from_secs(30));
+    assert_eq!(edge.poller.pass().await.unwrap(), unmatched(0, 0));
     assert!(edge.events.deleted().is_empty());
-    edge.events.expire_visibility();
-    assert_eq!(edge.poller.pass().await.unwrap(), unmatched(1, 1));
+    elapse(&edge.events, &edge.poller, Duration::from_secs(119));
+    assert_eq!(edge.poller.pass().await.unwrap(), PassStats::default());
+    elapse(&edge.events, &edge.poller, Duration::from_secs(1));
+    assert_eq!(edge.events.receives(&q), Some(1));
+    assert_eq!(edge.poller.pass().await.unwrap(), unmatched(0, 1));
     assert_eq!(edge.events.deleted(), vec![q]);
+    assert_eq!(edge.poller.holding(), 0);
     assert!(edge.events.dead().is_empty());
     assert_eq!(format!("{:?}", send_record(&h.store, &id)), before);
     assert!(h.store.list_mail_suppressions(PROJECT).unwrap().is_empty());
@@ -259,10 +294,13 @@ async fn transient_failure_holds_without_spending_receives() {
         .events
         .push(String::from_utf8(sns_notification("n-later", &complaint(&pid))).unwrap());
     assert_eq!(poller.pass().await.unwrap(), stats(1, 0, 1, 0));
+    assert_eq!(edge.events.visibility(&q), Some(IN_HAND_SECS));
+    // Far longer than one visibility in all: it stays hidden only because the poller renews it.
     for _ in 0..MAX_RECEIVES + 2 {
-        assert_eq!(edge.events.visibility(&q), Some(IN_HAND_SECS));
-        assert_eq!(poller.holding(), 1);
+        elapse(&edge.events, &poller, RENEW_AFTER + Duration::from_secs(30));
         assert_eq!(poller.pass().await.unwrap(), stats(0, 0, 1, 0));
+        assert!(edge.events.in_flight(&q));
+        assert_eq!(poller.holding(), 1);
     }
     assert_eq!(edge.events.receives(&q), Some(1));
     assert!(edge.events.dead().is_empty());
@@ -328,6 +366,122 @@ async fn a_down_server_is_probed_one_chunk_a_round() {
     assert_eq!(st, stats(0, 0, n, 0));
     assert_eq!(flaky.events() - before, CHUNK);
     assert_eq!(poller.holding(), n);
+}
+
+/// A hold ends after [`HOLD_MAX`]: the poller lets the message's visibility run out, and the next
+/// receive (which counts) holds it afresh, once, not twice.
+#[tokio::test]
+async fn a_hold_lapses_after_hold_max() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    let flaky = Flaky::new(h.policy.clone(), true, None);
+    let poller = Poller::new(edge.events.clone(), Arc::new(verifier()), flaky);
+    let q = edge
+        .events
+        .push(String::from_utf8(sns_notification("n-long", &complaint("p-x"))).unwrap());
+    assert_eq!(poller.pass().await.unwrap(), stats(1, 0, 1, 0));
+    let step = RENEW_AFTER + Duration::from_secs(30);
+    let mut t = Duration::ZERO;
+    while t + step < HOLD_MAX {
+        elapse(&edge.events, &poller, step);
+        t += step;
+        poller.pass().await.unwrap();
+        assert!(edge.events.in_flight(&q), "lapsed at {t:?}");
+    }
+    elapse(&edge.events, &poller, HOLD_MAX - t);
+    assert_eq!(poller.pass().await.unwrap().received, 0);
+    assert_eq!(poller.holding(), 0);
+    elapse(
+        &edge.events,
+        &poller,
+        Duration::from_secs(u64::from(IN_HAND_SECS)),
+    );
+    assert_eq!(poller.pass().await.unwrap(), stats(1, 0, 1, 0));
+    assert_eq!(edge.events.receives(&q), Some(2));
+    assert_eq!(poller.holding(), 1);
+}
+
+/// A slow server that answers some of each chunk keeps a round going chunk after chunk; what is
+/// in hand is renewed between chunks, so none of it comes back while held (no receive spent, no
+/// second copy in hand), however long the round runs.
+#[tokio::test]
+async fn a_long_round_renews_between_chunks() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    let flaky = Flaky::new(h.policy.clone(), true, None);
+    let poller = Arc::new(Poller::new(
+        edge.events.clone(),
+        Arc::new(verifier()),
+        flaky.clone(),
+    ));
+    let n = 10 * CHUNK;
+    let ids: Vec<String> = (0..n)
+        .map(|i| {
+            edge.events.push(
+                String::from_utf8(sns_notification(&format!("n-{i}"), &complaint("p-x"))).unwrap(),
+            )
+        })
+        .collect();
+    while poller.holding() < n {
+        poller.pass().await.unwrap();
+    }
+    // Every handling now takes 3 s (a chunk ~30 s), and the first of each chunk gets an answer
+    // (unmatched: in hand, not a failure), so the round doesn't stop early: 10 chunks, ~300 s,
+    // a whole visibility.
+    let base = flaky.events();
+    let (q, w, f) = (
+        edge.events.clone(),
+        Arc::downgrade(&poller),
+        Arc::downgrade(&flaky),
+    );
+    *flaky.on_event.lock().unwrap() = Some(Box::new(move |k| {
+        if let (Some(p), Some(f)) = (w.upgrade(), f.upgrade()) {
+            elapse(&q, &p, Duration::from_secs(3));
+            f.set_down((k - base) % CHUNK != 1);
+            f.set_unknown((k - base) % CHUNK == 1);
+        }
+    }));
+    let st = poller.pass().await.unwrap();
+    assert!(st.retried + st.unmatched >= n, "{st:?}");
+    assert!(flaky.events() - base >= n, "the round stopped early");
+    for id in &ids {
+        assert!(edge.events.in_flight(id), "{id} came back while held");
+        assert_eq!(edge.events.receives(id), Some(1), "{id}");
+    }
+    assert_eq!(poller.holding(), n);
+}
+
+/// The grace for an event that beat its send counts the server's answers, not receives: an event
+/// whose receives were spent elsewhere (edge restarts during an outage) still gets it, and is
+/// applied once the send is recorded.
+#[tokio::test]
+async fn the_unmatched_grace_does_not_count_receives() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    send_ok(&edge, &h.secret, &["a@example.org"]).await;
+    edge.worker.tick(now()).await.unwrap();
+    let pid = edge.capture.captured()[0].provider_id.clone();
+    let q = edge
+        .events
+        .push(String::from_utf8(sns_notification("n-early", &complaint(&pid))).unwrap());
+    // Two receives spent by edges that restarted before handling it.
+    for _ in 0..2 {
+        assert_eq!(edge.events.receive().await.unwrap().len(), 1);
+        edge.events.expire_visibility();
+    }
+    let flaky = Flaky::new(h.policy.clone(), false, None);
+    flaky.set_unknown(true);
+    let poller = Poller::new(edge.events.clone(), Arc::new(verifier()), flaky.clone());
+    assert_eq!(poller.pass().await.unwrap(), unmatched(1, 0));
+    assert_eq!(edge.events.receives(&q), Some(3));
+    elapse(&edge.events, &poller, Duration::from_secs(30));
+    assert_eq!(poller.pass().await.unwrap(), unmatched(0, 0));
+    // The send's `submitted` lands; the third ask applies it.
+    flaky.set_unknown(false);
+    elapse(&edge.events, &poller, Duration::from_secs(120));
+    assert_eq!(poller.pass().await.unwrap(), stats(0, 1, 0, 0));
+    assert_eq!(h.store.list_mail_suppressions(PROJECT).unwrap().len(), 1);
+    assert_eq!(edge.events.deleted(), vec![q]);
 }
 
 /// A stopped poller returns promptly, even mid long-poll, and handles nothing after the stop.

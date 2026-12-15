@@ -27,6 +27,37 @@ pub const MAX_CONNECTIONS: usize = 4096;
 /// 4096 × 32 KiB = 128 MiB. It also caps a request head, which here is a few hundred bytes, and
 /// a body chunk (a 15 MiB body is ~480 reads).
 pub const CONN_BUF_BYTES: usize = 32 * 1024;
+/// Files the edge needs open beyond its connections: spool bodies being written or sent, the
+/// spool's database, the server's Unix socket, SES/SQS/cert-host connections.
+pub const FD_HEADROOM: u64 = 1024;
+/// The soft open-file limit the edge refuses to start below: every connection slot is a socket,
+/// and running out turns into EMFILE on spool files, the server socket and SQS, which fails every
+/// tenant at once. The unit sets `LimitNOFILE` well above it.
+pub const MIN_OPEN_FILES: u64 = MAX_CONNECTIONS as u64 + FD_HEADROOM;
+
+/// Refuse to run with a soft open-file limit below [`MIN_OPEN_FILES`] (systemd's default soft
+/// limit is 1024, and Rust doesn't raise it).
+pub fn check_open_files() -> anyhow::Result<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one `rlimit` through a valid pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        anyhow::bail!(
+            "getrlimit(RLIMIT_NOFILE): {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let cur = lim.rlim_cur;
+    if cur < MIN_OPEN_FILES {
+        anyhow::bail!(
+            "open-file limit is {cur}, below the {MIN_OPEN_FILES} the edge's connection slots \
+             need: set LimitNOFILE (the unit sets 16384)"
+        );
+    }
+    Ok(cur)
+}
 
 /// Serve `app` on `listener` until the task is dropped.
 pub async fn serve(listener: TcpListener, app: Router) -> std::io::Result<()> {

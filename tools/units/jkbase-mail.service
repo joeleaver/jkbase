@@ -66,6 +66,9 @@ TimeoutStopSec=30
 # (sns-certs.json), so a restart doesn't start with a cold cert cache.
 MemoryMax=2G
 TasksMax=512
+# Every connection slot (4096) is a socket, plus spool files, the server socket and SES/SQS. The
+# edge refuses to start below 5120 (MIN_OPEN_FILES); systemd's default soft limit is 1024.
+LimitNOFILE=16384
 
 # --- Network ---
 # The edge talks to SES, SQS and the SNS cert host over the internet and to the server over a Unix socket. It never

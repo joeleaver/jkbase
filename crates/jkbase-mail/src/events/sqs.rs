@@ -1,7 +1,8 @@
 //! [`SqsQueue`]: the event queue on SQS.
 //!
 //! The edge's IAM user may make exactly three calls on this one queue — `ReceiveMessage`,
-//! `DeleteMessage`, `ChangeMessageVisibility` — and this uses nothing else (no
+//! `DeleteMessage`, `ChangeMessageVisibility` (which also allows its batch form, used for
+//! renewals) — and this uses nothing else (no
 //! `GetQueueAttributes`: the receive count comes with the message). Credentials are the same
 //! static key pair as [`crate::backend::ses`], never the provider chain. The SDK's own retries are
 //! off: the poller owns backoff.
@@ -12,7 +13,7 @@ use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_sqs::error::DisplayErrorContext;
-use aws_sdk_sqs::types::MessageSystemAttributeName;
+use aws_sdk_sqs::types::{ChangeMessageVisibilityBatchRequestEntry, MessageSystemAttributeName};
 
 use super::{EventQueue, IN_HAND_SECS, QueueMessage};
 
@@ -135,6 +136,45 @@ impl EventQueue for SqsQueue {
             .map_err(|e| anyhow::anyhow!("{}", DisplayErrorContext(&e)))
             .context("SQS ChangeMessageVisibility")?;
         Ok(())
+    }
+
+    async fn change_visibility_batch(
+        &self,
+        receipts: &[&str],
+        secs: u32,
+    ) -> anyhow::Result<Vec<bool>> {
+        if receipts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let secs = i32::try_from(secs).unwrap_or(i32::MAX);
+        let entries = receipts
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                ChangeMessageVisibilityBatchRequestEntry::builder()
+                    .id(i.to_string())
+                    .receipt_handle(*r)
+                    .visibility_timeout(secs)
+                    .build()
+                    .context("SQS ChangeMessageVisibilityBatch entry")
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let out = self
+            .client
+            .change_message_visibility_batch()
+            .queue_url(&self.url)
+            .set_entries(Some(entries))
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", DisplayErrorContext(&e)))
+            .context("SQS ChangeMessageVisibilityBatch")?;
+        let mut ok = vec![false; receipts.len()];
+        for e in out.successful() {
+            if let Some(slot) = e.id().parse::<usize>().ok().and_then(|i| ok.get_mut(i)) {
+                *slot = true;
+            }
+        }
+        Ok(ok)
     }
 }
 

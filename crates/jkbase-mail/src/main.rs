@@ -74,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
     if !args.listen.ip().is_loopback() {
         bail!("--listen must be a loopback address: TLS and routing are the proxy's");
     }
+    let open_files = api::check_open_files()?;
 
     let backend: Arc<dyn DeliveryBackend> = match args.backend {
         BackendKind::Ses => {
@@ -122,7 +123,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
-    tracing::info!(listen = %args.listen, backend = ?args.backend, "jkbase-mail up");
+    tracing::info!(listen = %args.listen, backend = ?args.backend, open_files, "jkbase-mail up");
 
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
     let mut events = poller.map(|p| tokio::spawn(p.run(stop)));

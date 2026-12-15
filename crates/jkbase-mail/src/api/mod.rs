@@ -58,7 +58,10 @@ use crate::spool::Spool;
 pub use admission::{ClientId, Pool, PoolLimits};
 pub use body::{BODY_GRACE, BODY_READ_TIMEOUT, MIN_BODY_RATE};
 pub use keygate::{GATE_LIMITS, GateLimits, KeyCache, KeyGate};
-pub use serve::{CONN_BUF_BYTES, HEADER_READ_TIMEOUT, MAX_CONNECTIONS, serve};
+pub use serve::{
+    CONN_BUF_BYTES, FD_HEADROOM, HEADER_READ_TIMEOUT, MAX_CONNECTIONS, MIN_OPEN_FILES,
+    check_open_files, serve,
+};
 
 /// Largest `/v1/send` body. A 10 MiB message (D9) base64-encoded in `raw` is ~13.4 MiB, plus the
 /// JSON around it.
