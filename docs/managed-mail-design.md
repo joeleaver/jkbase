@@ -533,6 +533,54 @@ Outbound is **off by default**, and the gates are absolute caps, per `smarter-l4
 - **No content scanning in v1.** Senders are hand-approved and capped, so outbound content scanning
   isn't worth its false positives yet. Revisit if abuse gets past the approval step.
 
+**As built in M2 (transactional stream only; where §4(d)–(f) left a choice, or the build found a
+better one):**
+
+- **The `DeliveryBackend` trait is split by process.** Provisioning (`MailProvider`,
+  `jkbase-control/src/mail/provision.rs`; `SesProvisioner` in `jkbase-server/src/mail_ses/`) runs in
+  the trusted server, which holds the DKIM keys and approval state. The sandboxed edge only
+  `submit`s (`jkbase-mail/src/backend/`), so its credential can only send and it never sees a
+  private key (P0-MAIL-8). Two IAM users: `jkbase-mail-send` (SendEmail, only with a `prj-*` tenant)
+  and `jkbase-mail-control` (tenants, configuration sets, identities, pause; can't send).
+- **Provider names use a random `mail_id`**, minted when outbound is requested: tenant and
+  configuration set are both `prj-<mail_id>-tx`. Counters and suppressions are keyed by it, so a
+  re-created slug (new owner, new `mail_id`) starts clean, and teardown works from the provisioned
+  row even after the project row is gone.
+- **Provisioning is a reconcile pass**, like DNS: for each approved project, the tenant +
+  configuration set (account suppression off, events to our SNS topic), one BYODKIM identity per
+  verified domain with MAIL FROM `bounce.<domain>` (the private key sent as base64 PKCS#1 DER),
+  association, and the provider pause mirrored from ours. Each step is recorded as it succeeds, so a
+  failed call resumes next pass; an identity a domain's new owner still uses is dissociated, not
+  deleted. An identity is recorded (and so sendable) only once it is associated.
+- **D11 gates DNS too:** records are published only for approved projects, and losing approval
+  unpublishes at once.
+- **Rotation switches the provider first.** Once a pending key has been visible a negative-cache
+  TTL, the provisioner switches the identity to it; the DNS reconciler promotes only when the
+  provider already signs with the pending key.
+- **The daily cap counts recipients**, not messages (stricter: a 50-recipient message is 50).
+  Warm-up starts at 200/day and doubles per week since approval up to `mail_sent_per_day`; lifting a
+  gate pause restarts warm-up. The 20/minute burst is per `mail_id` and in memory (a restart forgives
+  at most a minute; the daily cap is durable). A project blocked for bandwidth can't send:
+  `mail_bytes` count toward bandwidth (§4(i)).
+- **The gate is one write transaction** (`Store::authorize_mail_send`): key → owner re-bind →
+  approval → global/project/stream pause → stream → provisioned → From/Sender alignment → recipients
+  → suppression → size → bandwidth block → daily cap → burst → reservation. A refusal reserves
+  nothing. Failed and released sends return their reservation.
+- **Pauses stop spooled mail too.** The edge asks `/v1/check` before every submission attempt: a
+  pause holds the message (it still expires at 24 h), a lost approval or project drops it.
+- **Delivery is at-least-once.** SES has no idempotency key: a crash after SES accepted but before
+  the edge recorded the id can resend. The `Message-ID` (from the From domain) is stable, so
+  recipients' clients dedupe. Once the id is recorded only the report is retried.
+- **The spool** keeps envelopes in `RedbControlStore` and bodies as fsync'd files (temp, fsync,
+  rename, fsync dir) before `202`; `LocalFsBlobStore` wasn't used because it doesn't fsync the
+  directory after its rename. The per-project queued-bytes cap is reserved before any write.
+- **The edge socket** (`/run/jkbase/mail-edge/policy.sock`) lives in a root-owned 0711 directory;
+  the socket is 0660 and the server checks `SO_PEERCRED` (the edge's uid, never root) on every
+  connection. Replies: 200 done, 409 final (stop retrying), 5xx retry.
+- **Not in M2:** the `[mail.events]` webhook (M4 brings `[mail.*]` config), marketing (M2b),
+  VM submission (M3), and the console tab (M5). In capture mode nothing is DKIM-signed (SES signs
+  in production).
+
 ### 4(g) Inbound dispatch to the app
 
 ```toml
@@ -887,7 +935,7 @@ per junk connection near zero.
 | M0 | Drop tenant `tcp/25` egress (§2.1) | own small PR, first |
 | S1 | SES spike: confirm §1.3 and §4(c) assumptions | **done 2026-12-14**, results in §1.3 |
 | M1 | Mail domains, DKIM keys, mail keys, `DnsProvider` + Cloudflare reconciler for `m.jkbase.app` (D7), `jkbase mail domain/key` | PR; as built in §4(c) |
-| M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | PR (largest) |
+| M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | **done**: PR; as built in §4(f) |
 | M3 | VM submission on `172.16.0.1:587` | PR |
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
 | M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | PR |
