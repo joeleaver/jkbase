@@ -340,6 +340,45 @@ async fn a_held_event_does_not_block_the_queue() {
     assert_eq!(poller.holding(), 1);
 }
 
+/// Ten or more events the server always fails on, older than everything else in hand, don't stand
+/// in front of it: what keeps failing goes to the back, so another project's held event is
+/// retried and applied within a round or two, not when the stuck ones' holds lapse.
+#[tokio::test]
+async fn stuck_events_do_not_starve_the_rest_in_hand() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    send_ok(&edge, &h.secret, &["a@example.org"]).await;
+    edge.worker.tick(now()).await.unwrap();
+    let pid = edge.capture.captured()[0].provider_id.clone();
+    let flaky = Flaky::new(h.policy.clone(), true, Some("p-stuck".into()));
+    let poller = Poller::new(edge.events.clone(), Arc::new(verifier()), flaky.clone());
+    for i in 0..2 * CHUNK {
+        edge.events.push(
+            String::from_utf8(sns_notification(
+                &format!("n-stuck-{i}"),
+                &complaint("p-stuck"),
+            ))
+            .unwrap(),
+        );
+    }
+    while poller.holding() < 2 * CHUNK {
+        poller.pass().await.unwrap();
+    }
+    let q = edge
+        .events
+        .push(String::from_utf8(sns_notification("n-other", &complaint(&pid))).unwrap());
+    poller.pass().await.unwrap();
+    assert_eq!(poller.holding(), 2 * CHUNK + 1);
+    // The server is back, except for the stuck project's events.
+    flaky.set_down(false);
+    for _ in 0..3 {
+        poller.pass().await.unwrap();
+    }
+    assert_eq!(edge.events.deleted(), vec![q]);
+    assert_eq!(h.store.list_mail_suppressions(PROJECT).unwrap().len(), 1);
+    assert_eq!(poller.holding(), 2 * CHUNK);
+}
+
 /// With the server down, a round stops retrying at its first all-failed chunk: a hung server
 /// costs one handling timeout a round, not one per message in hand. All stay held.
 #[tokio::test]

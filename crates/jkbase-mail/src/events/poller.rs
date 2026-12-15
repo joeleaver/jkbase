@@ -57,10 +57,16 @@ pub const CHUNK: usize = 10;
 /// Renewal calls in flight at once.
 const RENEW_CONCURRENCY: usize = 10;
 
+/// A failed renewal is asked again this much later, not before every chunk.
+const RENEW_RETRY: Duration = Duration::from_secs(15);
+
 // A message renewed at t is due at t + RENEW_AFTER and renewed at the next renewal point, at
-// most one step later (a pause, a receive, or a chunk's handling plus its deletes and hides),
-// the renewal itself taking up to MUTATE_MAX. So with SQS answering it never comes back while
-// held. And a hold's last renewal stays inside SQS's 12 h.
+// most one step later (a pause, a receive, or a chunk's handling plus its deletes), the renewal
+// pass itself taking up to RENEW_PASS_MAX (everything in hand, ten to a call, RENEW_CONCURRENCY
+// calls at once, each at most MUTATE_MAX). So with SQS answering it never comes back while held.
+// And a hold's last renewal stays inside SQS's 12 h.
+const RENEW_PASS_MAX: u64 =
+    (HELD_MAX + CHUNK).div_ceil(CHUNK * RENEW_CONCURRENCY) as u64 * MUTATE_MAX.as_secs();
 const STEP_MAX: u64 = {
     let chunk = HANDLE_TIMEOUT.as_secs() + MUTATE_MAX.as_secs();
     let a = if RETRY_PAUSE_MAX.as_secs() > RECEIVE_MAX.as_secs() {
@@ -71,7 +77,7 @@ const STEP_MAX: u64 = {
     if a > chunk { a } else { chunk }
 };
 const _: () = assert!(
-    RENEW_AFTER.as_secs() + STEP_MAX + MUTATE_MAX.as_secs() < IN_HAND_SECS as u64
+    RENEW_AFTER.as_secs() + STEP_MAX + RENEW_PASS_MAX < IN_HAND_SECS as u64
         && HOLD_MAX.as_secs() + IN_HAND_SECS as u64 <= 12 * 3600
 );
 
@@ -200,6 +206,8 @@ impl Poller {
         let mut polled = false;
         if self.holding() < HELD_MAX {
             polled = true;
+            // The last chunk was a step; the receive is another.
+            self.renew_due().await;
             let got = tokio::select! {
                 r = tokio::time::timeout(RECEIVE_MAX, self.queue.receive()) => {
                     r.unwrap_or_else(|_| Err(anyhow::anyhow!("SQS receive: no answer in time")))
@@ -246,15 +254,18 @@ impl Poller {
             .collect()
     }
 
-    /// Retry what in hand is due, a chunk at a time, stopping at the first chunk in which every
-    /// one failed again (our side is still down), after [`RETRY_ROUND_MAX`], or on `stop`.
+    /// Retry what in hand is due, least recently tried first, a chunk at a time, stopping at the
+    /// first chunk in which every one failed again (our side is still down), after
+    /// [`RETRY_ROUND_MAX`], or on `stop`. A retry sets `not_before` to when it failed, so what
+    /// keeps failing goes to the back: ten events the server always fails on can't stand in
+    /// front of everyone else's.
     async fn retry_held(&self, stop: &watch::Receiver<bool>) -> PassStats {
         let now = Instant::now();
         let mut due: Vec<(Instant, String)> = {
             let held = self.held.lock().unwrap();
             held.iter()
                 .filter(|(_, h)| h.not_before <= now)
-                .map(|(id, h)| (h.since, id.clone()))
+                .map(|(id, h)| (h.not_before, id.clone()))
                 .collect()
         };
         due.sort();
@@ -399,17 +410,25 @@ impl Poller {
                 .extend(futures_util::future::join_all(group.iter().map(|c| self.renew(c))).await);
         }
         let mut held = self.held.lock().unwrap();
-        for (at, ids) in renewed {
-            for id in ids {
+        for (at, ok, failed) in renewed {
+            for id in ok {
                 if let Some(h) = held.get_mut(&id) {
                     h.hidden = at;
+                }
+            }
+            // Due again in RENEW_RETRY; its last visibility still has most of IN_HAND_SECS.
+            let retry_at = at.checked_sub(RENEW_AFTER - RENEW_RETRY).unwrap_or(at);
+            for id in failed {
+                if let Some(h) = held.get_mut(&id) {
+                    h.hidden = h.hidden.max(retry_at);
                 }
             }
         }
     }
 
-    /// Renew up to ten messages' visibility in one call: when it was asked, and which it renewed.
-    async fn renew(&self, c: &[(String, String)]) -> (Instant, Vec<String>) {
+    /// Renew up to ten messages' visibility in one call: when it was asked, which it renewed and
+    /// which it didn't.
+    async fn renew(&self, c: &[(String, String)]) -> (Instant, Vec<String>, Vec<String>) {
         let receipts: Vec<&str> = c.iter().map(|(_, r)| r.as_str()).collect();
         let at = Instant::now();
         let ok = match tokio::time::timeout(
@@ -431,13 +450,15 @@ impl Poller {
                 Vec::new()
             }
         };
-        let ids = c
-            .iter()
-            .zip(ok)
-            .filter(|(_, ok)| *ok)
-            .map(|((id, _), _)| id.clone())
-            .collect();
-        (at, ids)
+        let (mut done, mut failed) = (Vec::new(), Vec::new());
+        for (i, (id, _)) in c.iter().enumerate() {
+            if ok.get(i).copied().unwrap_or(false) {
+                done.push(id.clone());
+            } else {
+                failed.push(id.clone());
+            }
+        }
+        (at, done, failed)
     }
 
     async fn delete(&self, m: &QueueMessage) {
