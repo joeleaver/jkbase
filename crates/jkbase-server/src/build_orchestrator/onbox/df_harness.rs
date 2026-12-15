@@ -321,6 +321,7 @@ pub(super) fn cached_images(image: &Path) -> BTreeMap<String, String> {
         image,
         "/containers/storage/overlay-images/images.json",
         64 << 20,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
     )
     .expect("read the layer cache with debugfs")
     .expect("the layer cache holds a container store");

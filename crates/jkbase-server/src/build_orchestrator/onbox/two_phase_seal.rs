@@ -37,7 +37,13 @@ async fn two_phase_vm(
     let _ = std::fs::remove_dir_all(&workspace);
     std::fs::create_dir_all(&workspace).unwrap();
     let (source_img, output_img) = (workspace.join("source.img"), workspace.join("output.img"));
-    build_ro_ext4_from_dir(&src, &source_img, 16, jkbase_orch::host_io::IoClass::Build).unwrap();
+    build_ro_ext4_from_dir(
+        &src,
+        &source_img,
+        16,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )
+    .unwrap();
     let chroot_base = data.join(format!("bj-{tag}"));
     std::fs::create_dir_all(&chroot_base).unwrap();
 
@@ -59,6 +65,7 @@ async fn two_phase_vm(
         persist_cache_from_seal: false,
         compile_cache: None,
         cache_capture_room: None,
+        host_io: jkbase_orch::host_io::BuildIo::unplaced(),
         vcpu_count: 2,
         mem_size_mib: 2048,
         vsock_cid: None,
@@ -99,12 +106,20 @@ async fn two_phase_vm(
         released_at_seal,
         "{tag}: the seal must return the network lease"
     );
-    let status = build_output::read_status(&output_img).ok().flatten();
-    let log = build_output::read_capped(&output_img, "/build.log", 16 * 1024)
-        .ok()
-        .flatten()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
+    let status =
+        build_output::read_status(&output_img, jkbase_orch::host_io::IoClass::unplaced_build())
+            .ok()
+            .flatten();
+    let log = build_output::read_capped(
+        &output_img,
+        "/build.log",
+        16 * 1024,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )
+    .ok()
+    .flatten()
+    .map(|b| String::from_utf8_lossy(&b).into_owned())
+    .unwrap_or_default();
     println!(
         "--- {tag}: {:?} seal={:?} wall={:?} status={status:?}\n{log}",
         run.outcome, run.seal, run.wall

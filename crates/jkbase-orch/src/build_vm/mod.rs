@@ -197,12 +197,14 @@ impl BuildVm {
             config.scratch_size_bytes,
             config.uid,
             config.gid,
+            &config.host_io,
         )?;
         jailer::stage_rw_prealloc(
             &layout.drives_dir.join("output.img"),
             config.output_size_bytes,
             config.uid,
             config.gid,
+            &config.host_io,
         )?;
         if let Some(cache) = &config.cache_drive {
             jailer::assert_same_fs(&config.chroot_base, cache)?;

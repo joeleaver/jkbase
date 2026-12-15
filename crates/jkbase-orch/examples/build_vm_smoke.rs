@@ -41,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
         persist_cache_from_seal: false,
         compile_cache: None,
         cache_capture_room: None,
+        host_io: jkbase_orch::host_io::BuildIo::unplaced(),
         vcpu_count: env_or("VCPUS", 1),
         mem_size_mib: env_or("MEM_MIB", 256),
         vsock_cid: None,
@@ -83,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
             std::path::Path::new(&src_dir),
             &cfg.source_drive,
             8,
-        jkbase_orch::host_io::IoClass::Build,
+            jkbase_orch::host_io::IoClass::unplaced_build(),
         )?;
     }
 

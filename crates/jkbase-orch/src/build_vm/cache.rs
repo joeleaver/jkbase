@@ -63,7 +63,7 @@ impl BuildVm {
                 warn!(id, reason = %why, "skipping the build cache capture at the seal; it will not persist");
             } else {
                 let (from, to) = (layout.drives_dir.join("cache.img"), capture_path(cache));
-                let copy = copy_image_sparse(&from, &to);
+                let copy = copy_image_sparse(&from, &to, &config.host_io);
                 match tokio::time::timeout(CACHE_CAPTURE_TIMEOUT, copy).await {
                     Ok(Ok(())) => set_capture(capture, SealCapture::Captured(to)),
                     Ok(Err(e)) => {
@@ -328,14 +328,16 @@ pub(super) fn sweep_leftovers_except(cache: &Path, keep: Option<&Path>) {
 /// the contents, so this stays inside threat-model P0-3 (the host never parses a
 /// guest filesystem). The source must be a regular file (not a planted symlink), and
 /// `-T` stops `cp` copying INTO a directory at the destination. Killed if the caller
-/// is dropped (e.g. the capture timed out).
-async fn copy_image_sparse(from: &Path, to: &Path) -> Result<()> {
+/// is dropped (e.g. the capture timed out). Build I/O, in `io`'s group: up to the whole cache
+/// drive, so never in a group another build's helpers wait in.
+async fn copy_image_sparse(from: &Path, to: &Path, io: &crate::host_io::BuildIo) -> Result<()> {
     let meta =
         std::fs::symlink_metadata(from).with_context(|| format!("stat {}", from.display()))?;
     if !meta.is_file() {
         bail!("{} is not a regular file", from.display());
     }
-    let status = crate::host_io::tokio_command("cp")?
+    let status = io
+        .tokio_command("cp")?
         .arg("--sparse=always")
         .arg("-T")
         .arg("--")
@@ -487,6 +489,7 @@ mod tests {
     async fn copy_image_sparse_keeps_bytes_and_holes() {
         use std::io::{Seek, SeekFrom};
         use std::os::unix::fs::MetadataExt;
+        let io = crate::host_io::BuildIo::unplaced();
         let dir = std::env::temp_dir().join(format!("jkb-cache-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -501,7 +504,7 @@ mod tests {
         drop(f);
         std::fs::write(&to, b"stale capture").unwrap(); // overwritten, not appended
 
-        copy_image_sparse(&from, &to).await.unwrap();
+        copy_image_sparse(&from, &to, &io).await.unwrap();
         let (a, b) = (std::fs::read(&from).unwrap(), std::fs::read(&to).unwrap());
         assert_eq!(a, b, "byte-identical copy");
         let allocated = std::fs::metadata(&to).unwrap().blocks() * 512;
@@ -511,7 +514,7 @@ mod tests {
         );
 
         assert!(
-            copy_image_sparse(&dir.join("missing.img"), &to)
+            copy_image_sparse(&dir.join("missing.img"), &to, &io)
                 .await
                 .is_err()
         );
@@ -519,12 +522,16 @@ mod tests {
         let link = dir.join("link.img");
         std::os::unix::fs::symlink(&from, &link).unwrap();
         assert!(
-            copy_image_sparse(&link, &dir.join("via-link"))
+            copy_image_sparse(&link, &dir.join("via-link"), &io)
                 .await
                 .is_err()
         );
         std::fs::create_dir_all(dir.join("adir")).unwrap();
-        assert!(copy_image_sparse(&from, &dir.join("adir")).await.is_err());
+        assert!(
+            copy_image_sparse(&from, &dir.join("adir"), &io)
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

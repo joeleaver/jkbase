@@ -28,6 +28,8 @@
 //! And one build can't hold the others: `io` is delegated below the parent, so each build is
 //! its own throttle group and the parent dispatches from them round-robin (undelegated, the
 //! subtree is one FIFO, and a hostile build's backlog would queue every other build behind it).
+//! That holds for the host's helpers too: each build's run in its own leaf, a sibling of the
+//! VMs' ([`jkbase_orch::host_io::BuildIo`]).
 //!
 //! The members are NEVER capped: a cap there would throttle `raid1d` again (the bitmap case),
 //! which is the inversion this avoids.
@@ -44,8 +46,13 @@
 //! 3. creates [`OPS_CGROUP`], where `tools/deploy-server.sh` and `tools/rebake-toolchains.sh`
 //!    put themselves: it is NOT under the build parent, whose every leaf the build reaper kills
 //!    at each start and stop (it would kill the deploy that restarted the server).
-//! 4. names `<build parent>/_host` as the cgroup for the host's own build subprocesses (mkfs,
-//!    cp, debugfs, …; [`jkbase_orch::host_io`]), when the build cap is in force.
+//! 4. names the build parent as where each build's host subprocesses (mkfs, cp, debugfs, …;
+//!    [`jkbase_orch::host_io`]) get their own leaf, `_host-<build>-<n>`, when the build cap is
+//!    in force.
+//!
+//! Delegation is never undone: a later start that lifts the cap leaves `+io` in the parent's
+//! `subtree_control`. Harmless — with no cap on the parent, the children's empty `io.max`
+//! limits nothing.
 //!
 //! Best-effort and loud, like the build cgroup itself: a host that refuses logs why and runs as
 //! before.
@@ -113,8 +120,9 @@ pub(crate) struct Report {
     pub delegated: bool,
     /// What failed (already logged at WARN).
     pub failures: Vec<String>,
-    /// Where the host's build subprocesses go (`<build parent>/_host`), when the build cap holds.
-    pub host_leaf: Option<PathBuf>,
+    /// The parent each build's host-work leaf is made under (the build parent), when the build
+    /// cap holds.
+    pub host_parent: Option<PathBuf>,
 }
 
 /// Startup entry point on the real host.
@@ -134,10 +142,10 @@ pub(crate) fn provision_host(data_dir: &Path, cgroup_mount: &Path, build_parent:
         build_parent,
         caps,
     );
-    if let Some(leaf) = &report.host_leaf
-        && !jkbase_orch::host_io::set_build_io_cgroup(leaf.clone())
+    if let Some(parent) = &report.host_parent
+        && !jkbase_orch::host_io::set_build_io_parent(parent.clone())
     {
-        warn!(leaf = %leaf.display(), "disk I/O priority: build I/O cgroup was already set elsewhere");
+        warn!(parent = %parent.display(), "disk I/O priority: build I/O cgroup was already set elsewhere");
     }
     info!(
         ?caps,
@@ -222,7 +230,8 @@ pub(crate) fn provision(
             Err(e) => fail(&mut report, format!("{}: {e}", cg.display())),
         }
     }
-    // Delegate io below the build parent, so each build (and `_host`) is its own throttle group.
+    // Delegate io below the build parent, so each build VM and each build's host-work leaf is
+    // its own throttle group.
     // Undelegated, the whole subtree is ONE group, and blk-throttle holds a group's bios in one
     // FIFO per direction: a hostile build's dirty backlog, draining at the cap, would hold every
     // other build's writes (and the host's mkfs/cp/fsync for them) behind it for minutes. With
@@ -241,11 +250,11 @@ pub(crate) fn provision(
             ),
         }
     }
-    // Host subprocesses only move to the build leaf when that buys something: the build cap is
+    // Host subprocesses only move to build leaves when that buys something: the build cap is
     // in force. Otherwise they stay plain children, and the fail-closed join can't fail a build
-    // for no benefit.
+    // for no benefit. (Without delegation they still go: the cap holds, only one FIFO.)
     if report.capped.contains(&file_name(&build)) {
-        report.host_leaf = Some(build.join(jkbase_orch::host_io::HOST_LEAF));
+        report.host_parent = Some(build);
     }
     report
 }

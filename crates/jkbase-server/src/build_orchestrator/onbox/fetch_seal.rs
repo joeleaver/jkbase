@@ -66,7 +66,13 @@ esac
     std::fs::create_dir_all(&workspace).unwrap();
     let source_img = workspace.join("source.img");
     let output_img = workspace.join("output.img");
-    build_ro_ext4_from_dir(&src, &source_img, 16, jkbase_orch::host_io::IoClass::Build).unwrap();
+    build_ro_ext4_from_dir(
+        &src,
+        &source_img,
+        16,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )
+    .unwrap();
 
     let net = Arc::new(BuildNet::new(
         "jkbuild0".into(),
@@ -96,6 +102,7 @@ esac
         persist_cache_from_seal: false,
         compile_cache: None,
         cache_capture_room: None,
+        host_io: jkbase_orch::host_io::BuildIo::unplaced(),
         vcpu_count: 1,
         mem_size_mib: 512,
         vsock_cid: None,
@@ -142,11 +149,16 @@ esac
     );
 
     let read = |name: &str| {
-        build_output::read_capped(&output_img, name, 64)
-            .ok()
-            .flatten()
-            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-            .unwrap_or_else(|| "<missing>".into())
+        build_output::read_capped(
+            &output_img,
+            name,
+            64,
+            jkbase_orch::host_io::IoClass::unplaced_build(),
+        )
+        .ok()
+        .flatten()
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .unwrap_or_else(|| "<missing>".into())
     };
     let (allow, block, direct, sealed) = (
         read("/allow"),
@@ -262,7 +274,13 @@ fn main() {
     let _ = std::fs::remove_dir_all(&workspace);
     std::fs::create_dir_all(&workspace).unwrap();
     let source_img = workspace.join("source.img");
-    build_ro_ext4_from_dir(&src, &source_img, 16, jkbase_orch::host_io::IoClass::Build).unwrap();
+    build_ro_ext4_from_dir(
+        &src,
+        &source_img,
+        16,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )
+    .unwrap();
     std::fs::create_dir_all(data.join("bj")).unwrap();
 
     // (build 2 planted log, persisted cache after build 1) per mode.
@@ -270,8 +288,14 @@ fn main() {
     for persist in [false, true] {
         let mode = if persist { "seal" } else { "live" };
         let cache = workspace.join(mode).join("rust.img");
-        jkbase_orch::build_image::build_empty_ext4(&cache, 1 << 30, 100_000, 100_000)
-            .unwrap();
+        jkbase_orch::build_image::build_empty_ext4(
+            &cache,
+            1 << 30,
+            100_000,
+            100_000,
+            &jkbase_orch::host_io::BuildIo::unplaced(),
+        )
+        .unwrap();
         let mut planted = None;
         let mut cache_after_first = None;
         for n in 1..=2 {
@@ -297,9 +321,14 @@ fn main() {
                     .unwrap_or_else(|e| panic!("{tag}: cache must persist ({e})"));
                 cache_after_first = Some(copy);
             } else {
-                planted = jkbase_orch::build_output::read_capped(&output, "/planted", 4096)
-                    .unwrap()
-                    .map(|b| String::from_utf8_lossy(&b).into_owned());
+                planted = jkbase_orch::build_output::read_capped(
+                    &output,
+                    "/planted",
+                    4096,
+                    jkbase_orch::host_io::IoClass::unplaced_build(),
+                )
+                .unwrap()
+                .map(|b| String::from_utf8_lossy(&b).into_owned());
             }
         }
         results.push((persist, planted, cache_after_first.unwrap()));
@@ -307,7 +336,14 @@ fn main() {
 
     // Force-sealed before fetch can finish (no CACHE-SYNCED): nothing may persist.
     let cache = workspace.join("deadline").join("rust.img");
-    jkbase_orch::build_image::build_empty_ext4(&cache, 1 << 30, 100_000, 100_000).unwrap();
+    jkbase_orch::build_image::build_empty_ext4(
+        &cache,
+        1 << 30,
+        100_000,
+        100_000,
+        &jkbase_orch::host_io::BuildIo::unplaced(),
+    )
+    .unwrap();
     let output = workspace.join("scap-deadline.out.img");
     let status = sealcap_build(
         &data,
@@ -338,9 +374,22 @@ fn main() {
     .unwrap();
     std::fs::write(bad_src.join("src/main.rs"), "fn main() {}\n").unwrap();
     let bad_img = workspace.join("bad-source.img");
-    build_ro_ext4_from_dir(&bad_src, &bad_img, 16, jkbase_orch::host_io::IoClass::Build).unwrap();
+    build_ro_ext4_from_dir(
+        &bad_src,
+        &bad_img,
+        16,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )
+    .unwrap();
     let cache = workspace.join("fetchfail").join("rust.img");
-    jkbase_orch::build_image::build_empty_ext4(&cache, 1 << 30, 100_000, 100_000).unwrap();
+    jkbase_orch::build_image::build_empty_ext4(
+        &cache,
+        1 << 30,
+        100_000,
+        100_000,
+        &jkbase_orch::host_io::BuildIo::unplaced(),
+    )
+    .unwrap();
     let output = workspace.join("scap-fetchfail.out.img");
     let status = sealcap_build(
         &data,
@@ -359,8 +408,13 @@ fn main() {
     assert!(cache.exists(), "a failed fetch still seals, so its cache persists");
 
     for (persist, planted, cache1) in &results {
-        let config = jkbase_orch::build_output::read_capped(cache1, "/cargo/config.toml", 4096)
-            .unwrap();
+        let config = jkbase_orch::build_output::read_capped(
+            cache1,
+            "/cargo/config.toml",
+            4096,
+            jkbase_orch::host_io::IoClass::unplaced_build(),
+        )
+        .unwrap();
         let crates = debugfs_ls(cache1, "/cargo/registry/cache")
             .into_iter()
             .filter(|d| d.starts_with("index.crates.io-"))
@@ -386,8 +440,13 @@ fn main() {
             .expect("unpacked itoa");
         let base = format!("/cargo/registry/src/{src_dir}/{itoa}");
         let read = |f: &str| {
-            jkbase_orch::build_output::read_capped(cache1, &format!("{base}/{f}"), 1 << 20)
-                .unwrap()
+            jkbase_orch::build_output::read_capped(
+                cache1,
+                &format!("{base}/{f}"),
+                1 << 20,
+                jkbase_orch::host_io::IoClass::unplaced_build(),
+            )
+            .unwrap()
         };
         assert!(read(".cargo-ok").is_some(), "cargo's unpacked stamp persisted");
         assert!(
@@ -443,6 +502,7 @@ async fn sealcap_build(
         persist_cache_from_seal: persist,
         compile_cache: None,
         cache_capture_room: None,
+        host_io: jkbase_orch::host_io::BuildIo::unplaced(),
         vcpu_count: 2,
         mem_size_mib: 2048,
         vsock_cid: None,
@@ -487,15 +547,32 @@ async fn sealcap_build(
     }
     jkbase_orch::build_vm::sweep_cache_leftovers(cache);
     let run = exit.result.expect("build VM run");
-    let log = jkbase_orch::build_output::read_capped(output_img, "/build.log", 8192)
-        .ok()
-        .flatten()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
+    let log = jkbase_orch::build_output::read_capped(
+        output_img,
+        "/build.log",
+        8192,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )
+    .ok()
+    .flatten()
+    .map(|b| String::from_utf8_lossy(&b).into_owned())
+    .unwrap_or_default();
     println!("--- {tag}: {:?} wall={:?}\n{log}", run.outcome, run.wall);
-    assert_eq!(run.outcome, BuildOutcome::Completed, "{tag}: VM must complete");
-    assert!(released_at_seal, "{tag}: the seal must return the network lease");
-    jkbase_orch::build_output::read_status(output_img).ok().flatten()
+    assert_eq!(
+        run.outcome,
+        BuildOutcome::Completed,
+        "{tag}: VM must complete"
+    );
+    assert!(
+        released_at_seal,
+        "{tag}: the seal must return the network lease"
+    );
+    jkbase_orch::build_output::read_status(
+        output_img,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )
+    .ok()
+    .flatten()
 }
 
 /// Entry names in `dir` of a TEST-owned ext4 image (debugfs, never mounted).

@@ -154,15 +154,18 @@ pub(crate) fn move_tree(c: &mut impl Charge, src: &Path, dst: &Path, guard: bool
 
 /// Dump `guest_path` out of the (unmounted) output image to `dest`, its inode's size charged
 /// BEFORE debugfs writes a byte. `Ok(false)` (nothing charged) if the build didn't produce it.
+/// Both debugfs runs are the build's I/O, in its group `io`.
 pub(crate) fn dump(
     c: &mut impl Charge,
+    io: &jkbase_orch::host_io::BuildIo,
     image: &Path,
     guest_path: &str,
     dest: &Path,
     what: &str,
 ) -> Result<bool> {
     c.job().owns(dest)?;
-    let Some(size) = build_output::inode_size(image, guest_path)? else {
+    let class = jkbase_orch::host_io::IoClass::Build(io);
+    let Some(size) = build_output::inode_size(image, guest_path, class)? else {
         return Ok(false);
     };
     if let Some(parent) = dest.parent() {
@@ -170,7 +173,7 @@ pub(crate) fn dump(
     }
     let cost = file_cost(size);
     c.charge(cost, what)?;
-    match build_output::dump_file(image, guest_path, dest, size, jkbase_orch::host_io::IoClass::Build) {
+    match build_output::dump_file(image, guest_path, dest, size, class) {
         Ok(true) => Ok(true),
         Ok(false) => {
             c.refund(cost);

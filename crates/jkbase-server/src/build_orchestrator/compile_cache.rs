@@ -93,6 +93,8 @@ pub(super) struct Want<'a> {
     /// The warm cache attached to this build is seal-captured.
     pub warm_sealcap: bool,
     pub reset: bool,
+    /// The build's host I/O group: a fresh image is formatted in it.
+    pub io: &'a jkbase_orch::host_io::BuildIo,
 }
 
 /// Provision the target's compile cache, or `None` (the build runs cold, as today). Call with
@@ -117,7 +119,7 @@ pub(super) async fn provision(
         want.warm_sealcap,
         want.reset,
     )?;
-    let (guard, attached) = warm_cache::provision(deps, project_id, Some(request)).await;
+    let (guard, attached) = warm_cache::provision(deps, project_id, Some(request), want.io).await;
     let (guard, attached) = (guard?, attached?);
     let growth = attached.logical_bytes.saturating_sub(attached.allocated_bytes());
     let tenant = admission::tenant_key(deps, project_id).ok()?;

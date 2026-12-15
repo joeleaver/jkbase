@@ -214,13 +214,20 @@ pub fn stage_ro(src: &Path, dst: &Path) -> Result<()> {
 /// Create a **preallocated** (non-sparse) read-write image and chown it to the
 /// build uid/gid. Preallocation (not `truncate`/`set_len`, which are sparse)
 /// means guest writes inside the image can never trigger host `ENOSPC` via thin
-/// growth.
-pub fn stage_rw_prealloc(dst: &Path, size_bytes: u64, uid: u32, gid: u32) -> Result<()> {
+/// growth. Build I/O, in `io`'s group.
+pub fn stage_rw_prealloc(
+    dst: &Path,
+    size_bytes: u64,
+    uid: u32,
+    gid: u32,
+    io: &crate::host_io::BuildIo,
+) -> Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     // `fallocate` reserves real blocks. (util-linux; orch runs as root.)
-    let status = crate::host_io::command("fallocate")?
+    let status = io
+        .command("fallocate")?
         .arg("-l")
         .arg(size_bytes.to_string())
         .arg(dst)
@@ -232,7 +239,8 @@ pub fn stage_rw_prealloc(dst: &Path, size_bytes: u64, uid: u32, gid: u32) -> Res
     // Format as an empty journal-less ext4 so the guest can mount it RW. Safe:
     // the image is empty and host-created — the host never parses guest-written
     // data here (build output is read back out-of-band, never host-mounted).
-    let status = crate::host_io::command("mkfs.ext4")?
+    let status = io
+        .command("mkfs.ext4")?
         .args(["-F", "-q", "-O", "^has_journal"])
         .arg(dst)
         .status()

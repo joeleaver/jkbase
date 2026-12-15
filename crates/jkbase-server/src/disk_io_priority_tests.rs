@@ -100,7 +100,7 @@ fn prod_raid1_caps_builds_and_ops_on_md_not_its_members() {
     assert_eq!(f.io_max("jkbase-build"), want);
     assert_eq!(f.io_max(OPS_CGROUP), want);
     assert_eq!(f.io_max("jkbase-runtime"), "", "tenants stay uncapped");
-    assert_eq!(r.host_leaf, Some(f.cg.join("jkbase-build/_host")));
+    assert_eq!(r.host_parent, Some(f.cg.join("jkbase-build")));
     assert!(r.delegated);
     assert_eq!(
         std::fs::read_to_string(f.cg.join("jkbase-build/cgroup.subtree_control")).unwrap(),
@@ -201,7 +201,15 @@ fn ssd_and_nvme_are_left_alone() {
         f.cg.join(OPS_CGROUP).is_dir(),
         "the ops cgroup exists either way"
     );
-    assert_eq!(r.host_leaf, None, "no cap, so helpers stay plain children");
+    assert_eq!(
+        r.host_parent, None,
+        "no cap, so helpers stay plain children"
+    );
+    assert!(!r.delegated);
+    assert!(
+        !f.cg.join("jkbase-build/cgroup.subtree_control").exists(),
+        "an uncapped parent is not delegated"
+    );
 }
 
 #[test]
@@ -226,7 +234,7 @@ fn caps_of_zero_clear_an_earlier_cap_and_leave_uncapped_cgroups_alone() {
         "9:3 rbps=max wbps=max riops=max wiops=max"
     );
     assert_eq!(f.io_max(OPS_CGROUP), "", "never capped, never written");
-    assert_eq!(r.host_leaf, None);
+    assert_eq!(r.host_parent, None);
 }
 
 #[test]
@@ -244,7 +252,7 @@ fn one_cap_at_zero_leaves_the_other_in_force() {
         f.io_max("jkbase-build"),
         "9:3 rbps=max wbps=max riops=80 wiops=80"
     );
-    assert!(r.host_leaf.is_some(), "an IOPS cap alone still holds");
+    assert!(r.host_parent.is_some(), "an IOPS cap alone still holds");
 }
 
 #[test]
@@ -263,7 +271,12 @@ fn a_refused_write_is_reported_and_helpers_stay_plain_children() {
         "{:?}",
         r.failures
     );
-    assert_eq!(r.host_leaf, None);
+    assert_eq!(r.host_parent, None);
+    assert!(!r.delegated);
+    assert!(
+        !f.cg.join("jkbase-build/cgroup.subtree_control").exists(),
+        "a parent whose cap failed is not delegated"
+    );
 }
 
 #[test]
@@ -273,7 +286,7 @@ fn an_unknown_device_or_missing_build_parent_does_nothing() {
     assert_eq!(throttle_device(&f.sys, (1, 2)), None);
     std::fs::remove_dir_all(f.cg.join("jkbase-build")).unwrap();
     let r = provision(&f.sys, &f.cg, (1, 2), "jkbase-build", CAPS);
-    assert_eq!(r.host_leaf, None, "no build cgroup, no host leaf");
+    assert_eq!(r.host_parent, None, "no build cgroup, no host leaves");
     assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
     assert!(
         r.failures[0].contains("not a block device"),
@@ -286,7 +299,7 @@ fn an_unknown_device_or_missing_build_parent_does_nothing() {
     f.ops();
     let r = provision(&f.sys, &f.cg, (9, 3), "jkbase-build", CAPS);
     assert_eq!(r.capped, [OPS_CGROUP]);
-    assert_eq!(r.host_leaf, None);
+    assert_eq!(r.host_parent, None);
 }
 
 #[test]
@@ -349,15 +362,34 @@ fn onbox_caps_builds_and_routes_build_subprocesses() {
     for c in ["jkbase-build", OPS_CGROUP] {
         assert_eq!(read_cap(&cg.join(c), &majmin), Some(CAPS), "{c}");
     }
-    // A host subprocess placed through the leaf really runs in it.
-    let leaf = r.host_leaf.expect("build parent exists");
-    let out = jkbase_orch::host_io::command_in("cat", Some(&leaf))
-        .unwrap()
-        .arg("/proc/self/cgroup")
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        "0::/jkbase-build/_host"
+    // Two builds' host subprocesses really run in their OWN leaves, each a direct child of the
+    // capped parent (so blk-throttle serves them round-robin), and the leaves go with the builds.
+    let parent = r.host_parent.expect("build parent exists");
+    let cgroup_of = |io: &jkbase_orch::host_io::BuildIo| {
+        let out = io
+            .command("cat")
+            .unwrap()
+            .arg("/proc/self/cgroup")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let a = jkbase_orch::host_io::BuildIo::under(Some(&parent), "b1-s-onbox").unwrap();
+    let b = jkbase_orch::host_io::BuildIo::under(Some(&parent), "b2-s-onbox").unwrap();
+    let (in_a, in_b) = (cgroup_of(&a), cgroup_of(&b));
+    eprintln!("{in_a}\n{in_b}");
+    assert_ne!(in_a, in_b);
+    for (io, got) in [(&a, &in_a), (&b, &in_b)] {
+        let name = io.leaf().unwrap().file_name().unwrap().to_str().unwrap();
+        assert_eq!(*got, format!("0::/jkbase-build/{name}"));
+    }
+    let leaves = [
+        a.leaf().unwrap().to_path_buf(),
+        b.leaf().unwrap().to_path_buf(),
+    ];
+    drop((a, b));
+    assert!(
+        leaves.iter().all(|l| !l.exists()),
+        "no cgroup leaks per build"
     );
 }

@@ -28,8 +28,9 @@
 //! per host is the only supported configuration. On a dev box that means starting a server kills
 //! any on-box e2e build VM running at the same moment.
 //!
-//! The same pass kills the host's own build subprocesses left mid-run: they run in the
-//! `_host` leaf under the same parent (`jkbase_orch::host_io`), so they are reaped like a VM.
+//! The same pass kills the host's own build subprocesses left mid-run: each build's run in its
+//! own `_host-…` leaf under the same parent (`jkbase_orch::host_io`), so they are reaped like a
+//! VM. An idle one (a build whose group's removal was still being retried) is removed quietly.
 //!
 //! Runtime VMs are untouched: they live under `jkbase-runtime`, outside the chroot base, and are
 //! re-adopted by the zero-bounce path. Every step is bounded, best-effort and logged: a reap
@@ -142,8 +143,8 @@ async fn kill_cgroups(build_cgroup: &Path, report: &mut ReapReport) -> Option<BT
     // killed before any wait, so N wedged orphans cost one deadline, not N.
     for leaf in leaves {
         if idle_host_leaf(&leaf) {
-            // The host-work leaf with nothing in it is not an orphan: it is recreated by the
-            // next build spawn. Removed quietly (a failed rmdir is harmless), never reported.
+            // A host-work leaf with nothing in it is not an orphan, only leftover bookkeeping.
+            // Removed quietly (a failed rmdir is harmless), never reported.
             let _ = std::fs::remove_dir(&leaf);
             continue;
         }
@@ -201,10 +202,10 @@ async fn kill_cgroups(build_cgroup: &Path, report: &mut ReapReport) -> Option<BT
     Some(maybe_alive)
 }
 
-/// The `_host` leaf ([`jkbase_orch::host_io::HOST_LEAF`]) with no live process. One whose
-/// state can't be read goes through the kill like any other leaf.
+/// A build's host-work leaf ([`jkbase_orch::host_io::is_host_leaf`]) with no live process.
+/// One whose state can't be read goes through the kill like any other leaf.
 fn idle_host_leaf(leaf: &Path) -> bool {
-    file_name(leaf) == jkbase_orch::host_io::HOST_LEAF
+    jkbase_orch::host_io::is_host_leaf(&file_name(leaf))
         && std::fs::read_to_string(leaf.join("cgroup.events")).is_ok_and(|e| !populated(&e))
 }
 

@@ -147,26 +147,36 @@ async fn a_symlinked_chroot_base_still_sees_mounts_inside_jails() {
     assert!(!plain.exists());
 }
 
-// An idle `_host` leaf (the host-work leaf, recreated on the next spawn) is no orphan: it is
-// not killed or reported. One with a live helper in it is reaped like a VM.
+// An idle per-build host-work leaf is no orphan: it is removed quietly, not killed or
+// reported. One with a live helper in it is reaped like a VM — each build's on its own.
 #[tokio::test(start_paused = true)]
 async fn an_idle_host_leaf_is_not_reported_but_a_busy_one_is_killed() {
     let d = tempfile::tempdir().unwrap();
     let paths = paths_in(d.path());
-    let host = paths.build_cgroup.join(jkbase_orch::host_io::HOST_LEAF);
-    std::fs::create_dir_all(&host).unwrap();
     std::fs::write(&paths.mountinfo, "").unwrap();
-    std::fs::write(host.join("cgroup.events"), "populated 0
-frozen 0
-").unwrap();
+    let leaf = |name: &str, populated: u8| {
+        let leaf = paths.build_cgroup.join(name);
+        std::fs::create_dir_all(&leaf).unwrap();
+        let events = format!("populated {populated}\nfrozen 0\n");
+        std::fs::write(leaf.join("cgroup.events"), events).unwrap();
+        leaf
+    };
+    let idle = leaf("_host-b1-s-web-0", 0);
     assert_eq!(reap_orphan_builds(&paths).await, ReapReport::default());
-    assert!(!host.join("cgroup.kill").exists(), "an idle leaf is not killed");
+    assert!(
+        !idle.join("cgroup.kill").exists(),
+        "an idle leaf is not killed"
+    );
 
-    std::fs::write(host.join("cgroup.events"), "populated 1
-frozen 0
-").unwrap();
+    let busy_a = leaf("_host-b2-s-web-1", 1);
+    let busy_b = leaf("_host-b3-f-fn-2", 1);
     reap_orphan_builds(&paths).await;
-    assert_eq!(std::fs::read_to_string(host.join("cgroup.kill")).unwrap(), "1");
+    for busy in [busy_a, busy_b] {
+        assert_eq!(
+            std::fs::read_to_string(busy.join("cgroup.kill")).unwrap(),
+            "1"
+        );
+    }
 }
 
 // A leaf whose kill can't be confirmed (here: no cgroup.events, as if the kernel refused)

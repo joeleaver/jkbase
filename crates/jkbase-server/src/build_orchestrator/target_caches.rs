@@ -9,6 +9,7 @@ use super::warm_cache::{self, AttachedCache, is_seal_captured_toolchain};
 use super::{BuildDeps, dockerfile};
 use jkbase_control::api::DeployLockWitness;
 use jkbase_orch::build_vm::BuildVmExit;
+use jkbase_orch::host_io::BuildIo;
 use std::path::{Path, PathBuf};
 use tokio::sync::OwnedMutexGuard;
 
@@ -22,6 +23,8 @@ pub(super) struct For<'a> {
     pub scratch_size_bytes: u64,
     /// `jkbase deploy --no-cache`.
     pub reset: bool,
+    /// The build's host I/O group: a fresh cache image is formatted in it.
+    pub io: &'a BuildIo,
 }
 
 /// A target's provisioned caches (either may be absent: the build then runs without it).
@@ -45,7 +48,7 @@ impl TargetCaches {
             t.toolchain_digest,
             t.reset,
         );
-        let (guard, cache) = warm_cache::provision(deps, project_id, request).await;
+        let (guard, cache) = warm_cache::provision(deps, project_id, request, t.io).await;
         let compile = compile_cache::provision(
             deps,
             project_id,
@@ -56,6 +59,7 @@ impl TargetCaches {
                 scratch_size_bytes: t.scratch_size_bytes,
                 warm_sealcap: seal_captured && cache.is_some(),
                 reset: t.reset,
+                io: t.io,
             },
         )
         .await;
