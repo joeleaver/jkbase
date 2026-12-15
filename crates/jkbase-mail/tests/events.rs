@@ -8,8 +8,9 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use jkbase_mail::events::{EventQueue, PassStats, Poller, QueueMessage, retry_visibility};
-use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
+use jkbase_common::mail_edge::*;
+use jkbase_mail::events::{CHUNK, EventQueue, IN_HAND_SECS, PassStats, Poller, QueueMessage};
+use jkbase_mail::policy::{PolicyClient, PolicyError};
 use serde_json::{Value, json};
 
 fn complaint(pid: &str) -> Value {
@@ -24,6 +25,73 @@ fn stats(received: usize, deleted: usize, retried: usize, poisoned: usize) -> Pa
         deleted,
         retried,
         poisoned,
+        unmatched: 0,
+    }
+}
+
+fn unmatched(received: usize, deleted: usize) -> PassStats {
+    PassStats {
+        received,
+        deleted,
+        unmatched: 1,
+        ..PassStats::default()
+    }
+}
+
+/// The real server, but `event` fails retryably while `down`, or always for one provider id:
+/// our side failing, not the message.
+struct Flaky {
+    inner: Arc<dyn PolicyClient>,
+    down: std::sync::atomic::AtomicBool,
+    fails_for: Option<String>,
+    events: std::sync::atomic::AtomicUsize,
+}
+
+impl Flaky {
+    fn new(inner: Arc<dyn PolicyClient>, down: bool, fails_for: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            down: down.into(),
+            fails_for,
+            events: 0.into(),
+        })
+    }
+    fn set_down(&self, d: bool) {
+        self.down.store(d, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn events(&self) -> usize {
+        self.events.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl PolicyClient for Flaky {
+    async fn key(&self, k: &str) -> Result<KeyResponse, PolicyError> {
+        self.inner.key(k).await
+    }
+    async fn authorize(&self, r: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {
+        self.inner.authorize(r).await
+    }
+    async fn release(&self, id: &str) -> Result<(), PolicyError> {
+        self.inner.release(id).await
+    }
+    async fn check(&self, id: &str) -> Result<CheckResponse, PolicyError> {
+        self.inner.check(id).await
+    }
+    async fn submitted(&self, id: &str, pid: &str) -> Result<(), PolicyError> {
+        self.inner.submitted(id, pid).await
+    }
+    async fn failed(&self, id: &str, why: &str) -> Result<(), PolicyError> {
+        self.inner.failed(id, why).await
+    }
+    async fn event(&self, ev: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
+        self.events.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.down.load(std::sync::atomic::Ordering::SeqCst)
+            || self.fails_for.as_deref() == Some(ev.provider_message_id.as_str())
+        {
+            return Err(PolicyError::Retryable("HTTP 503".into()));
+        }
+        self.inner.event(ev).await
     }
 }
 
@@ -58,8 +126,9 @@ impl Captured {
     }
 }
 
-/// An applied event, SES's setup notice and an event naming a provider id we never issued are all
-/// done with: deleted, and the unknown one changes nothing.
+/// An applied event and SES's setup notice are done with: deleted. An event naming a provider id
+/// no send has may have beaten the edge's `submitted`: hidden 30 s, then 2 min, and deleted on
+/// its third receive, changing nothing.
 #[tokio::test]
 async fn applied_setup_and_unknown_events_are_deleted() {
     let h = Harness::new().await;
@@ -75,7 +144,16 @@ async fn applied_setup_and_unknown_events_are_deleted() {
             &complaint("never-issued-0001"),
         ))
         .await;
-    assert_eq!((st, edge.events.deleted()), (stats(1, 1, 0, 0), vec![q]));
+    assert_eq!(st, unmatched(1, 0));
+    assert_eq!(edge.events.visibility(&q), Some(30));
+    edge.events.expire_visibility();
+    assert_eq!(edge.poller.pass().await.unwrap(), unmatched(1, 0));
+    assert_eq!(edge.events.visibility(&q), Some(120));
+    assert!(edge.events.deleted().is_empty());
+    edge.events.expire_visibility();
+    assert_eq!(edge.poller.pass().await.unwrap(), unmatched(1, 1));
+    assert_eq!(edge.events.deleted(), vec![q]);
+    assert!(edge.events.dead().is_empty());
     assert_eq!(format!("{:?}", send_record(&h.store, &id)), before);
     assert!(h.store.list_mail_suppressions(PROJECT).unwrap().is_empty());
     send_ok(&edge, &h.secret, &["a@example.org"]).await;
@@ -164,33 +242,92 @@ async fn poison_is_logged_and_left_for_the_dead_letter_queue() {
     assert!(h.store.list_mail_suppressions(PROJECT).unwrap().is_empty());
 }
 
-/// The server unreachable is our fault, not the message's: it stays in the queue, hidden for a
-/// growing time, and is applied once the server is back.
+/// The server failing is our fault, not the message's: the poller holds it, hidden for
+/// [`IN_HAND_SECS`], and retries it every round without receiving it again (receives are what
+/// send a message to the dead-letter queue). Once the server is back it is applied.
 #[tokio::test]
-async fn transient_failure_leaves_the_message() {
+async fn transient_failure_holds_without_spending_receives() {
     let h = Harness::new().await;
     let edge = h.edge().await;
     send_ok(&edge, &h.secret, &["a@example.org"]).await;
     edge.worker.tick(now()).await.unwrap();
     let pid = edge.capture.captured()[0].provider_id.clone();
 
-    let down: Arc<dyn PolicyClient> =
-        Arc::new(UdsPolicyClient::new(h.dir.path().join("nobody.sock")));
-    let poller = Poller::new(edge.events.clone(), Arc::new(verifier()), down);
+    let flaky = Flaky::new(h.policy.clone(), true, None);
+    let poller = Poller::new(edge.events.clone(), Arc::new(verifier()), flaky.clone());
     let q = edge
         .events
         .push(String::from_utf8(sns_notification("n-later", &complaint(&pid))).unwrap());
-    for n in 1..=2 {
-        assert_eq!(poller.pass().await.unwrap(), stats(1, 0, 1, 0));
-        assert_eq!(edge.events.visibility(&q), Some(retry_visibility(n)));
-        assert_eq!(edge.events.ids(), vec![q.clone()]);
-        edge.events.expire_visibility();
+    assert_eq!(poller.pass().await.unwrap(), stats(1, 0, 1, 0));
+    for _ in 0..MAX_RECEIVES + 2 {
+        assert_eq!(edge.events.visibility(&q), Some(IN_HAND_SECS));
+        assert_eq!(poller.holding(), 1);
+        assert_eq!(poller.pass().await.unwrap(), stats(0, 0, 1, 0));
     }
+    assert_eq!(edge.events.receives(&q), Some(1));
+    assert!(edge.events.dead().is_empty());
     assert!(h.store.list_mail_suppressions(PROJECT).unwrap().is_empty());
 
-    assert_eq!(edge.poller.pass().await.unwrap(), stats(1, 1, 0, 0));
+    flaky.set_down(false);
+    assert_eq!(poller.pass().await.unwrap(), stats(0, 1, 0, 0));
+    assert_eq!(poller.holding(), 0);
     assert_eq!(edge.events.deleted(), vec![q]);
     assert_eq!(h.store.list_mail_suppressions(PROJECT).unwrap().len(), 1);
+}
+
+/// One event the server keeps failing on doesn't hold up the rest: new batches are still received
+/// and applied while it is in hand.
+#[tokio::test]
+async fn a_held_event_does_not_block_the_queue() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    send_ok(&edge, &h.secret, &["a@example.org"]).await;
+    send_ok(&edge, &h.secret, &["b@example.org"]).await;
+    edge.worker.tick(now()).await.unwrap();
+    let cap = edge.capture.captured();
+    let (stuck, fine) = (cap[0].provider_id.clone(), cap[1].provider_id.clone());
+
+    let flaky = Flaky::new(h.policy.clone(), false, Some(stuck.clone()));
+    let poller = Poller::new(edge.events.clone(), Arc::new(verifier()), flaky);
+    let q_stuck = edge
+        .events
+        .push(String::from_utf8(sns_notification("n-stuck", &complaint(&stuck))).unwrap());
+    assert_eq!(poller.pass().await.unwrap(), stats(1, 0, 1, 0));
+    let q_fine = edge
+        .events
+        .push(String::from_utf8(sns_notification("n-fine", &complaint(&fine))).unwrap());
+    assert_eq!(poller.pass().await.unwrap(), stats(1, 1, 1, 0));
+    assert_eq!(edge.events.deleted(), vec![q_fine]);
+    assert_eq!(edge.events.ids(), vec![q_stuck]);
+    assert_eq!(poller.holding(), 1);
+}
+
+/// With the server down, a round stops retrying at its first all-failed chunk: a hung server
+/// costs one handling timeout a round, not one per message in hand. All stay held.
+#[tokio::test]
+async fn a_down_server_is_probed_one_chunk_a_round() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    let flaky = Flaky::new(h.policy.clone(), true, None);
+    let poller = Poller::new(edge.events.clone(), Arc::new(verifier()), flaky.clone());
+    let n = 3 * CHUNK;
+    for i in 0..n {
+        edge.events.push(
+            String::from_utf8(sns_notification(&format!("n-{i}"), &complaint("p-unknown")))
+                .unwrap(),
+        );
+    }
+    // Received in batches of 10: each round retries one held chunk, then takes a new batch.
+    let mut received = 0;
+    while received < n {
+        received += poller.pass().await.unwrap().received;
+    }
+    assert_eq!(poller.holding(), n);
+    let before = flaky.events();
+    let st = poller.pass().await.unwrap();
+    assert_eq!(st, stats(0, 0, n, 0));
+    assert_eq!(flaky.events() - before, CHUNK);
+    assert_eq!(poller.holding(), n);
 }
 
 /// A stopped poller returns promptly, even mid long-poll, and handles nothing after the stop.

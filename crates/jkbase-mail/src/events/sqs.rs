@@ -14,7 +14,7 @@ use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_sqs::error::DisplayErrorContext;
 use aws_sdk_sqs::types::MessageSystemAttributeName;
 
-use super::{EventQueue, QueueMessage};
+use super::{EventQueue, IN_HAND_SECS, QueueMessage};
 
 /// SQS's longest long poll.
 const WAIT_SECS: i32 = 20;
@@ -82,6 +82,8 @@ impl EventQueue for SqsQueue {
             .queue_url(&self.url)
             .max_number_of_messages(MAX_MESSAGES)
             .wait_time_seconds(WAIT_SECS)
+            // The whole batch is hidden while it's in hand, whatever the queue's default.
+            .visibility_timeout(IN_HAND_SECS as i32)
             .message_system_attribute_names(MessageSystemAttributeName::ApproximateReceiveCount)
             .send()
             .await

@@ -636,6 +636,16 @@ better one):**
   exact text is deleted as done; any other verified notification that isn't a readable event is
   logged as an error and left for the dead-letter queue, so an SES format change surfaces instead
   of silently dropping events.
+- **Our own outage doesn't spend receives.** The 5 receives before the dead-letter queue are the
+  scarce thing, so an event that fails for our reasons (server down or hung, 5xx, cert fetch) is
+  *held*: kept hidden (300 s, renewed), retried every round, and handled at most 25 s at a time.
+  New batches are still received while up to 1000 are held, so one event the server keeps
+  failing on can't stall everyone's bounces. A down server is probed one chunk of 10 a round.
+  Each receive is held up to 11 h (SQS's limit is 12 h), so 5 receives ride out ~55 h before the
+  dead-letter queue. An event that matches no send yet (it beat the edge's `submitted`) is hidden
+  30 s, then 2 min, and dropped with a warning on its third receive.
+- **Freshness is the dead-letter queue's 14 days**, so a late redrive is still applied. The server
+  remembers applied SNS ids for 15 days, so a replay inside the window is still a duplicate.
 - **A refusal of jkbase's own request** (stale key, clock skew, IAM) keeps the mail until the 24 h
   horizon; only a message-specific SES error fails it at once.
 - **Spooled mail is re-checked against its sender before every attempt:** a From domain the

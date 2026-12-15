@@ -79,6 +79,12 @@ impl MemoryQueue {
         self.inner.lock().unwrap().dead.clone()
     }
 
+    /// How many times message `id` has been received.
+    pub fn receives(&self, id: &str) -> Option<u32> {
+        let q = self.inner.lock().unwrap();
+        Some(q.entries.iter().find(|e| e.id == id)?.receives)
+    }
+
     /// The visibility the poller last set on message `id`.
     pub fn visibility(&self, id: &str) -> Option<u32> {
         let q = self.inner.lock().unwrap();
@@ -104,6 +110,8 @@ impl EventQueue for MemoryQueue {
             e.receives += 1;
             let receipt = format!("{}#{}", e.id, e.receives);
             e.receipt = Some(receipt.clone());
+            // As `SqsQueue` asks on every receive.
+            e.visibility = Some(super::IN_HAND_SECS);
             out.push(QueueMessage {
                 id: e.id.clone(),
                 receipt,

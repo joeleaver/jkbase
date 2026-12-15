@@ -16,10 +16,10 @@ use jkbase_common::mail_edge::{
     EventOutcome, ProviderEvent, ProviderEventKind, Stream, fold_address,
 };
 
-/// How long an applied notification id is remembered: past the edge's freshness window
-/// (`jkbase_mail::sns::MAX_AGE_SECS`, 44 h, so a replay the edge still accepts is recognised); the
-/// per-send outcome set makes a later replay harmless anyway.
-pub const SNS_SEEN_RETENTION_SECS: u64 = 2 * 86_400;
+/// How long an applied notification id is remembered: a day past the edge's freshness window
+/// (`jkbase_mail::sns::MAX_AGE_SECS`, 14 days, so a replay the edge still accepts is recognised);
+/// the per-send outcome set makes a later replay harmless anyway.
+pub const SNS_SEEN_RETENTION_SECS: u64 = 15 * 86_400;
 /// Day rows are kept for the gate's window plus today.
 const DAY_RETENTION_DAYS: u64 = GATE_WINDOW_DAYS + 1;
 

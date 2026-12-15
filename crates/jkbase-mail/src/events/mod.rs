@@ -11,28 +11,51 @@
 //!
 //! | What happened | Outcome | Queue action |
 //! |---|---|---|
-//! | Applied, already applied, or no send has its provider id (`Unknown`) | done | `DeleteMessage` |
+//! | Applied or already applied | done | `DeleteMessage` |
 //! | SES's topic-setup notice ([`crate::sns::SES_TOPIC_VALIDATED`]) or an event type we ignore | done | `DeleteMessage` |
-//! | Server unreachable or 5xx; signing cert couldn't be fetched | retry | visibility → [`retry_visibility`] |
+//! | No send has its provider id (`Unknown`): the event may have beaten the edge's `submitted` | unmatched | hide 30 s, then 2 min; on the 3rd receive `DeleteMessage` with a `warn!` |
+//! | Server unreachable, 5xx or no answer in [`HANDLE_TIMEOUT`]; signing cert couldn't be fetched | retry | held ([`Poller`]): hidden, renewed, retried every round |
 //! | Signature, topic, cert or freshness check failed; not an SES event we can read; server 4xx (`Final`) | poison | none: `error!` with the SNS `MessageId` |
 //!
 //! Poison is never deleted: it comes back after the queue's visibility timeout, and after
 //! `maxReceiveCount` (5) receives the redrive policy moves it to the dead-letter queue, where the
 //! operator sees it. A retried event doesn't double-apply: the server records the SNS `MessageId`
-//! in the transaction that applies it.
+//! in the transaction that applies it (and only then, so an unmatched one can come back).
+//!
+//! **Receives are the scarce thing.** Every receive counts toward the five, so our own outage
+//! must not spend them. A batch is received hidden for [`IN_HAND_SECS`] and handled
+//! [`CHUNK`] at a time (each message at most [`HANDLE_TIMEOUT`]). What fails for our own
+//! reasons stays *in hand*: the poller keeps it hidden, renewing its visibility, and retries it
+//! every round, while still receiving new batches (up to [`HELD_MAX`] in hand), so one event the
+//! server keeps failing on doesn't hold up the rest. SQS lets one receive stay in flight 12 h, so
+//! a message is held up to [`HOLD_MAX`] per receive: five receives ride out ~55 h of outage
+//! before the dead-letter queue, inside the queue's 4-day retention.
+//!
+//! The freshness window ([`crate::sns::MAX_AGE_SECS`]) is the dead-letter queue's 14 days, so a
+//! redrive from it is applied however late. What remains: each edge restart during an outage
+//! spends a receive on what it had in hand.
 
 mod memory;
 mod poller;
 mod sqs;
 
 use async_trait::async_trait;
+use jkbase_common::mail_edge::EventOutcome;
 use serde_json::Value;
 
 use crate::policy::{PolicyClient, PolicyError};
 use crate::sns::{SnsVerifier, parse_ses_event};
 
 pub use memory::MemoryQueue;
-pub use poller::{PassStats, Poller, RETRY_PAUSE_MAX, retry_visibility};
+pub use poller::{
+    CHUNK, HANDLE_TIMEOUT, HELD_MAX, HOLD_MAX, PassStats, Poller, RENEW_AFTER, RETRY_PAUSE_MAX,
+    unmatched_visibility,
+};
+
+/// How long a received message stays hidden at a time while the poller holds it: set on the
+/// receive itself and renewed once [`RENEW_AFTER`] old, so it covers a round's handling, long
+/// poll and pause with room to spare, and a crashed edge's batch comes back within minutes.
+pub const IN_HAND_SECS: u32 = 300;
 pub use sqs::{SqsQueue, valid_queue_url};
 
 /// One received message.
@@ -50,7 +73,7 @@ pub struct QueueMessage {
 /// The queue, as the poller needs it: exactly the three calls the edge's IAM user may make.
 #[async_trait]
 pub trait EventQueue: Send + Sync {
-    /// Up to 10 messages, waiting up to 20 s for one.
+    /// Up to 10 messages, waiting up to 20 s for one, each hidden for [`IN_HAND_SECS`].
     async fn receive(&self) -> anyhow::Result<Vec<QueueMessage>>;
     async fn delete(&self, receipt: &str) -> anyhow::Result<()>;
     /// Hide the message for `secs` more seconds from now.
@@ -61,6 +84,8 @@ pub trait EventQueue: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Done,
+    /// The server knows no send with its provider id (yet): try a couple more times.
+    Unmatched,
     /// Our side couldn't finish now; it may succeed later.
     Retry(String),
     /// It will never succeed as it is.
@@ -88,6 +113,7 @@ pub async fn handle(
         Err(e) => return Outcome::Poison(e.to_string()),
     };
     match policy.event(&ev).await {
+        Ok(EventOutcome::Unknown) => Outcome::Unmatched,
         Ok(outcome) => {
             tracing::info!(?outcome, "SES event reported");
             Outcome::Done
