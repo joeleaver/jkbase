@@ -162,7 +162,7 @@ reputation, not ours. Prod had no open :25 connections from tenants when it ship
 ```
                       internet
           ┌──────────────┼───────────────────────────────┐
-          │ :25 (MX)     │ :443 mail.{domain}             │ SES events (SNS → HTTPS)
+          │ :25 (MX)     │ :443 mail.{domain}             │ SES events (SNS → SQS, pulled)
           ▼              ▼                                ▼
    systemd jkbase-smtp.socket      jkbase-proxy (reserved label `mail`)
           │ fd hand-off                   │ loopback
@@ -472,8 +472,14 @@ belong to two tenants, and the tenant count stays well inside the per-account li
 messages for tests and the on-box e2e. AWS credentials are an IAM user scoped to `ses:*` on the one
 account and region, in a drop-in like the admin token. Region (D12).
 
-**Events back (P0-MAIL-9).** SNS posts to `https://mail.{domain}/_provider/ses`. A valid SNS
-signature only proves that *some* AWS topic sent the message: anyone can create a topic in their own
+**Events back (P0-MAIL-9).** SES publishes to our SNS topic, which delivers to one SQS queue
+(raw delivery off, so each message is the signed SNS envelope); jkbase-mail long-polls that queue
+(`ReceiveMessage`, 20 s wait, up to 10 messages) with the send key, whose only other rights are
+`DeleteMessage` and `ChangeMessageVisibility` on that queue. There is no public endpoint: a push
+endpoint does a cert fetch, an RSA verify and a server call for anyone who posts, and no limit on
+it could keep junk from making SNS give up on real events. SQS confirms its own subscription, so
+the edge accepts only `Notification` envelopes. The queue policy admits only our topic, but the
+edge still checks every envelope in full, as defence in depth. A valid SNS signature only proves that *some* AWS topic sent the message: anyone can create a topic in their own
 account and have AWS sign forged complaint events naming another project's messages, pushing that
 project over the reputation gate. So jkbase-mail accepts an event only if **all** of these hold:
 
@@ -481,11 +487,18 @@ project over the reputation gate. So jkbase-mail accepts an event only if **all*
 - `SignatureVersion` is `2` (SHA-256), and the signature verifies;
 - `SigningCertURL` matches `^https://sns\.<region>\.amazonaws\.com/[^/?#]+\.pem$` exactly (anchored,
   not a substring), and the fetched cert is cached by URL;
-- the `Timestamp` is within an hour, and the `MessageId` hasn't been processed (replay cache; an
-  id is recorded only after its event is durably applied, so an SNS retry after a crash still lands);
-- for `SubscriptionConfirmation`, the topic matches and `SubscribeURL` is `https` with host exactly
-  `sns.<region>.amazonaws.com` (host check only; the path is SNS's) before we fetch it (otherwise
-  it's an SSRF).
+- the `Timestamp` is at most a day old (a message waits in the queue through retries, and may be
+  redriven from the dead-letter queue) and at most an hour ahead, and the `MessageId` hasn't been
+  processed (replay cache, kept two days; an id is recorded only after its event is durably
+  applied, so a redelivery after a crash still lands).
+
+Each message ends one of three ways: applied, already applied, an unknown provider id, or SES's
+setup notice → deleted; our side failed (server unreachable, cert fetch failed) → hidden for
+30 s × 4ⁿ up to 2 h and tried again; anything else (signature, topic, cert or age check failed, not
+a readable SES event, the server refused it) → logged as an error with its SNS `MessageId` and
+left, so after five receives the redrive policy moves it to `jkbase-mail-events-dlq` for the
+operator. The poller never spins: after a failed receive or a retry it pauses 2 s, doubling to a
+minute, with jitter.
 
 Header names are matched case-insensitively everywhere in this doc, and a header name with
 whitespace before the colon is rejected, not normalised.
@@ -576,25 +589,24 @@ better one):**
 - **The spool** keeps envelopes in `RedbControlStore` and bodies as fsync'd files (temp, fsync,
   rename, fsync dir) before `202`; `LocalFsBlobStore` wasn't used because it doesn't fsync the
   directory after its rename. The per-project queued-bytes cap is reserved before any write.
-- **The edge bounds what an unauthenticated or slow caller can cost**, without letting one hold
-  anything it hasn't paid for. A fake `jkmk_` key is only refused after its body is parsed, so
-  send bodies are charged as they arrive, never before: a connection that sends nothing holds
-  nothing. Bytes come from a pool with a per-client share (the proxy-stamped address, IPv6 by
-  /64), and a body must stay ahead of a minimum rate (10 s grace, then 8 KiB/s; 120 s in all), so
-  holding memory costs the holder bandwidth. A key the server has authorized before draws on a
-  separate pool charged per project, so junk under fake keys can't crowd out a tenant that has
-  sent before (a new or unseen key falls back to its address's share). Parse work (~3 more
-  copies) has its own budget, taken only once the whole body is in. The pools, hyper's
-  per-connection buffers and SNS bodies add up to ~1.2 GiB under `MemoryMax=2G`.
-- **SNS events can't be starved or made to fail by forged bodies.** The route has no rate limit
-  (a route-wide one let junk make SNS's real deliveries fail until SNS gave up, dodging the
-  gate). A signing cert becomes *trusted* only when a body for our topic verifies under it;
+- **A send is authenticated before any of its body is read.** After the head (5 s to arrive; one
+  request per connection, 1024 connections) the edge asks the server `POST /v1/key` whose the
+  bearer key is; an unknown key is a 401 with the body unread. What's left to a caller without a
+  key, per source (the proxy-stamped address, IPv6 by /64): 32 requests in progress, and key
+  lookups at 2 waiting or in flight and 5/s after a burst of 10. Lookups reach the server at most
+  8 at a time platform-wide, handed out round-robin by source, so a flood from many addresses
+  can't starve a tenant's; one that can't get a turn in 5 s is a 503. A known key is cached for
+  60 s (8192 keys) only to skip the lookup; every send is still authorized in full.
+- **Bytes are only held for a known key, charged to its project:** 48 MiB and 32 requests per
+  project within 512 MiB, read as they arrive, and a body must stay ahead of a minimum rate (10 s
+  grace, then 8 KiB/s; 120 s in all), so holding memory costs the holder bandwidth. Parse work
+  (~3 more copies) has its own 256 MiB budget, taken once the whole body is in. With hyper's
+  per-connection buffers (1024 × 128 KiB) that's under 1 GiB, inside `MemoryMax=2G`.
+- **SNS signing certs:** one becomes *trusted* only when a body for our topic verifies under it;
   trusted certs (4) are never evicted by fetched-but-unverified ones (a separate bounded cache)
-  and are kept in the spool dir so a restart doesn't start cold. Cert fetches are single-flight
-  per URL and charged to the client that asked (one cache-miss fetch per address per 5 s), not a
-  shared allowance: a real event's fetch never waits on forged ones. The cert file name isn't
-  narrowed to `SimpleNotificationService-<hex>.pem`; that bounds nothing and would 4xx every real
-  event if AWS changed the scheme.
+  and are kept in the spool dir so a restart doesn't start cold. Fetches are single-flight per
+  URL. The cert file name isn't narrowed to `SimpleNotificationService-<hex>.pem`; that bounds
+  nothing and would refuse every real event if AWS changed the scheme.
 - **The SNS topic must sign with `SignatureVersion=2`.** A new topic signs with 1 (SHA-1) by
   default; the edge refuses version-1 envelopes (`sns/tests.rs`), so every event would be lost
   until the topic is set to 2 (`aws sns set-topic-attributes --attribute-name SignatureVersion
@@ -602,8 +614,9 @@ better one):**
 - **One non-event message is acknowledged:** SES's verbatim topic-setup notice ("Successfully
   validated SNS topic for Amazon SES event publishing."), sent when a configuration set gains its
   SNS destination. It arrives whenever SES gets to it, interleaved with real events. Only that
-  exact text is accepted; any other verified notification that isn't a readable event is refused
-  and logged as an error, so an SES format change surfaces instead of silently dropping events.
+  exact text is deleted as done; any other verified notification that isn't a readable event is
+  logged as an error and left for the dead-letter queue, so an SES format change surfaces instead
+  of silently dropping events.
 - **A refusal of jkbase's own request** (stale key, clock skew, IAM) keeps the mail until the 24 h
   horizon; only a message-specific SES error fails it at once.
 - **Spooled mail is re-checked against its sender before every attempt:** a From domain the
