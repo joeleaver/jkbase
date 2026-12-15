@@ -383,8 +383,17 @@ checks the selector.
 - **Server flags**, separate from the ACME DNS-01 credential: `--mail-dns-zone-id` and
   `--mail-dns-token-file` (both or neither; a file so the token never shows in `ps`),
   `--mail-dns-suffix` (default `m.{domain}`, so M6 can choose a zone of its own) and
-  `--mail-ses-region`. At boot the zone is fetched and must contain the suffix. Without them the
-  reconciler still garbage-collects and retires keys but publishes nothing.
+  `--mail-ses-region`. Boot fails only on local misconfiguration (one flag without the other, an
+  unreadable token file, a bad suffix); it never calls Cloudflare. The reconciler checks the zone
+  contains the suffix before its first write and retries that with backoff, so a Cloudflare outage
+  or a revoked token never stops the server; until it passes, nothing is published. Without the
+  flags the reconciler still garbage-collects and retires keys but publishes nothing.
+- **Deletes are budgeted by wall-clock time**: at most 50 per 10 minutes, however often tenant
+  actions kick a pass, so even a store bug that reads as "no domains" drains the zone slowly.
+- **Rows a newer binary wrote** (a custom domain with a kind or status this binary can't read) are
+  neither published nor garbage-collected, so a rollback never destroys DKIM keys.
+- **Before M6:** check prod has no project named `m`, `mail` or `mx` (the reservation only stops new
+  ones; an existing one stops resolving once records exist under `m.`).
 
 ### 4(d) Outbound: submission, policy, queue
 

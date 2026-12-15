@@ -2,6 +2,7 @@
 //! is returned once, at creation, and only its fingerprint is stored.
 
 use super::*;
+use crate::store::MailKeyCreate;
 
 #[derive(Deserialize)]
 pub struct CreateMailKeyRequest {
@@ -40,7 +41,7 @@ pub(super) async fn create_mail_key(
         return bad_request("label must be <= 64 bytes and contain no control characters");
     }
     match state.store.create_mail_key(&id, &tenant.id, label) {
-        Ok(Some((key, secret))) => {
+        Ok(MailKeyCreate::Created(key, secret)) => {
             info!(project = %id, key_id = %key.key_id, "mail key created");
             (
                 StatusCode::CREATED,
@@ -53,8 +54,11 @@ pub(super) async fn create_mail_key(
             )
                 .into_response()
         }
-        Ok(None) => project_not_found(&id),
-        Err(e) if e.to_string().starts_with("mail key limit") => conflict(e.to_string()),
+        Ok(MailKeyCreate::ProjectGone) => project_not_found(&id),
+        Ok(MailKeyCreate::LimitReached) => conflict(format!(
+            "mail key limit reached ({} per project)",
+            crate::store::Store::MAX_MAIL_KEYS_PER_PROJECT
+        )),
         Err(e) => {
             tracing::error!(error = %e, "mail key create failed");
             internal_error("internal error")

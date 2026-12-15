@@ -29,6 +29,16 @@ impl MailKey {
     }
 }
 
+/// Outcome of [`Store::create_mail_key`].
+pub enum MailKeyCreate {
+    /// The record and the plaintext secret (which exists only here).
+    Created(MailKey, String),
+    /// The project is gone or no longer the caller's.
+    ProjectGone,
+    /// [`Store::MAX_MAIL_KEYS_PER_PROJECT`] reached.
+    LimitReached,
+}
+
 impl Store {
     /// Mail keys per project: bounds index growth and a compromised owner's blast radius.
     pub const MAX_MAIL_KEYS_PER_PROJECT: usize = 25;
@@ -42,7 +52,7 @@ impl Store {
         project_id: &str,
         tenant_id: &str,
         label: &str,
-    ) -> Result<Option<(MailKey, String)>> {
+    ) -> Result<MailKeyCreate> {
         let secret = auth::generate_mail_key();
         let key = MailKey {
             key_id: auth::generate_mail_key_id(),
@@ -55,17 +65,14 @@ impl Store {
         let index_key = format!("{project_id}:{}", key.key_id);
         let txn = self.db.begin_write()?;
         if !Self::project_owned_in(&txn, project_id, tenant_id)? {
-            return Ok(None);
+            return Ok(MailKeyCreate::ProjectGone);
         }
         {
             let lo = format!("{project_id}:");
             let hi = format!("{project_id};");
             let mut index = txn.open_table(MAIL_KEYS_BY_PROJECT)?;
             if index.range(lo.as_str()..hi.as_str())?.count() >= Self::MAX_MAIL_KEYS_PER_PROJECT {
-                anyhow::bail!(
-                    "mail key limit reached ({} per project)",
-                    Self::MAX_MAIL_KEYS_PER_PROJECT
-                );
+                return Ok(MailKeyCreate::LimitReached);
             }
             let mut primary = txn.open_table(MAIL_KEYS)?;
             anyhow::ensure!(
@@ -76,7 +83,7 @@ impl Store {
             index.insert(index_key.as_str(), key.token_fingerprint.as_bytes())?;
         }
         txn.commit()?;
-        Ok(Some((key, secret)))
+        Ok(MailKeyCreate::Created(key, secret))
     }
 
     /// Resolve a presented `jkmk_` secret (M2's send path). `None` if unknown or revoked. The caller

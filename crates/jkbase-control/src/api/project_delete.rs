@@ -84,6 +84,8 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
     // Managed mail: a recreated same-slug project must not inherit mail domains (their DKIM keys)
     // or sending keys. The reconciler's next pass takes the domains' records out of DNS.
     f.note("mail domains", s.delete_all_mail_domains(id));
+    // Their records leave DNS on the next pass, not the next sweep.
+    state.mail.kick.notify_one();
     f.note("mail keys", s.delete_all_mail_keys(id));
 }
 

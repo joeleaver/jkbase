@@ -131,12 +131,12 @@ fn budget_restores_before_it_deletes() {
     };
     let mut ops: Vec<DnsOp> = (0..120).map(|i| DnsOp::Delete { id: format!("d{i}"), name: format!("n{i}") }).collect();
     ops.extend((0..10).map(|i| DnsOp::Create(rec(i))));
-    let (run, deferred) = budget(ops);
+    let (run, deferred) = budget(ops, MAX_DELETES_PER_PASS);
     assert_eq!(run.iter().filter(|o| matches!(o, DnsOp::Create(_))).count(), 10);
     assert_eq!(run.iter().filter(|o| matches!(o, DnsOp::Delete { .. })).count(), MAX_DELETES_PER_PASS);
     assert_eq!(deferred, 120 - MAX_DELETES_PER_PASS);
     let many: Vec<DnsOp> = (0..MAX_WRITES_PER_PASS + 5).map(|i| DnsOp::Create(rec(i))).collect();
-    let (run, deferred) = budget(many);
+    let (run, deferred) = budget(many, MAX_DELETES_PER_PASS);
     assert_eq!((run.len(), deferred), (MAX_WRITES_PER_PASS, 5));
 }
 
@@ -146,6 +146,8 @@ fn budget_restores_before_it_deletes() {
 struct FakeDns {
     records: Mutex<Vec<ExistingRecord>>,
     next: Mutex<u32>,
+    /// Preflight fails while set (a provider outage or a bad credential).
+    down: Mutex<bool>,
 }
 
 impl FakeDns {
@@ -191,6 +193,10 @@ impl DnsProvider for FakeDns {
     }
     async fn delete_record(&self, id: &str) -> anyhow::Result<()> {
         self.records.lock().unwrap().retain(|e| e.id != id);
+        Ok(())
+    }
+    async fn preflight(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!*self.down.lock().unwrap(), "provider down");
         Ok(())
     }
 }
@@ -272,7 +278,7 @@ async fn passes_publish_heal_rotate_and_unpublish() {
     let look = dns.add("x.evilm.jkbase.app", "TXT", "\"v=DKIM1\"");
     let pass = |now| {
         let (store, dns, lookup, settings) = (store.clone(), dns.clone(), lookup.clone(), settings.clone());
-        async move { run_pass(&store, Some(dns.as_ref() as &dyn DnsProvider), &lookup, &settings, now).await.unwrap() }
+        async move { run_pass(&store, Some(dns.as_ref() as &dyn DnsProvider), &lookup, &settings, now, MAX_DELETES_PER_PASS).await.unwrap() }
     };
 
     // Unverified domains publish nothing.
@@ -314,8 +320,13 @@ async fn passes_publish_heal_rotate_and_unpublish() {
     assert_eq!((r.retired_keys, r.deleted), (1, 1));
     assert!(dns.at(&jk1).is_empty());
 
-    // Removal unpublishes; the platform's and look-alike records are never touched.
+    // Removal unpublishes, within the caller's delete allowance; the platform's and look-alike
+    // records are never touched.
     store.remove_mail_domain("a", "a.example.com").unwrap();
+    let r = run_pass(&store, Some(dns.as_ref() as &dyn DnsProvider), &lookup, &settings, t + Store::DKIM_RETIRE_GRACE_SECS, 0)
+        .await
+        .unwrap();
+    assert_eq!((r.deleted, r.deferred), (0, 3), "no allowance left: deletes wait");
     let r = pass(t + Store::DKIM_RETIRE_GRACE_SECS + 1).await;
     assert_eq!(r.deleted, 3);
     let left: Vec<String> = dns.records.lock().unwrap().iter().map(|e| e.id.clone()).collect();
@@ -331,7 +342,7 @@ async fn without_a_provider_passes_still_gc() {
     let lookup = lookup(Arc::new(FakeDns::default()), Arc::new(Mutex::new(false)));
     verified(&store, "a", "a.example.com");
     store.remove_domain("a.example.com").unwrap();
-    let r = run_pass(&store, None, &lookup, &settings, 5).await.unwrap();
+    let r = run_pass(&store, None, &lookup, &settings, 5, MAX_DELETES_PER_PASS).await.unwrap();
     assert_eq!(r.gc_domains, 1);
     assert!(store.get_mail_domain("a.example.com").unwrap().is_none());
     let _ = std::fs::remove_file(&path);
@@ -343,4 +354,35 @@ fn settings_reject_bad_regions() {
     for bad in ["", "CA", "a/b", "x.amazonaws.com"] {
         assert!(MailSettings::new("m.jkbase.app", bad).is_err(), "{bad}");
     }
+}
+
+/// A provider that's down when the loop starts publishes nothing (and the loop keeps running: GC
+/// still happens), then publishes once its preflight passes on a retry.
+#[tokio::test]
+async fn the_loop_waits_out_a_provider_outage() {
+    let (store, path) = tmp_store();
+    let settings = MailSettings::new("m.jkbase.app", "ca-central-1").unwrap();
+    let dns = Arc::new(FakeDns::default());
+    *dns.down.lock().unwrap() = true;
+    let lookup = lookup(dns.clone(), Arc::new(Mutex::new(false)));
+    verified(&store, "a", "a.example.com");
+    let provider: Arc<dyn DnsProvider> = dns.clone();
+    let task = tokio::spawn(reconcile_loop(store.clone(), Some(provider), lookup, settings.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(dns.len(), 0, "nothing is written before the preflight passes");
+    assert!(!task.is_finished(), "a provider outage never ends the loop");
+    *dns.down.lock().unwrap() = false;
+    // The retry comes after the backoff; a paused clock gets there without waiting 30 s.
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(31)).await;
+    tokio::time::resume();
+    for _ in 0..50 {
+        if dns.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(dns.len(), 3, "published once the provider is back");
+    task.abort();
+    let _ = std::fs::remove_file(&path);
 }

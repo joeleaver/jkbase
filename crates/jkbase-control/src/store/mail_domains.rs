@@ -123,22 +123,46 @@ fn binding_valid_in(
     projects: &impl ReadableTable<&'static str, &'static [u8]>,
     md: &MailDomain,
 ) -> Result<bool> {
+    Ok(binding_in(domains, projects, md)? == Binding::Bound)
+}
+
+/// Whether a mail domain's binding holds. `Indeterminate` = a row written by a newer binary (an
+/// unknown domain kind or status): it is neither published nor garbage-collected, so a rollback
+/// never destroys keys (and forces new tenant CNAMEs) over a status this binary can't read.
+#[derive(Debug, PartialEq, Eq)]
+enum Binding {
+    Bound,
+    Unbound,
+    Indeterminate,
+}
+
+fn binding_in(
+    domains: &impl ReadableTable<&'static str, &'static [u8]>,
+    projects: &impl ReadableTable<&'static str, &'static [u8]>,
+    md: &MailDomain,
+) -> Result<Binding> {
     let Some(row) = domains.get(md.domain.as_str())? else {
-        return Ok(false);
+        return Ok(Binding::Unbound);
     };
     let row: DomainRecord = decode(row.value())?;
-    if row.kind != DomainKind::Custom
-        || row.status != DomainStatus::Active
-        || row.project_id != md.project_id
-        || row.tenant_id != md.tenant_id
-    {
-        return Ok(false);
+    if row.project_id != md.project_id || row.tenant_id != md.tenant_id {
+        return Ok(Binding::Unbound);
+    }
+    if row.kind == DomainKind::Unknown || row.status == DomainStatus::Unknown {
+        return Ok(Binding::Indeterminate);
+    }
+    if row.kind != DomainKind::Custom || row.status != DomainStatus::Active {
+        return Ok(Binding::Unbound);
     }
     let Some(p) = projects.get(md.project_id.as_str())? else {
-        return Ok(false);
+        return Ok(Binding::Unbound);
     };
     let p: Project = decode(p.value())?;
-    Ok(p.tenant_id.as_deref() == Some(md.tenant_id.as_str()))
+    Ok(if p.tenant_id.as_deref() == Some(md.tenant_id.as_str()) {
+        Binding::Bound
+    } else {
+        Binding::Unbound
+    })
 }
 
 impl Store {
@@ -535,9 +559,8 @@ impl Store {
                 v
             };
             for md in all {
-                let bound =
-                    binding_valid_in(&txn.open_table(DOMAINS)?, &txn.open_table(PROJECTS)?, &md)?;
-                if !bound {
+                let binding = binding_in(&txn.open_table(DOMAINS)?, &txn.open_table(PROJECTS)?, &md)?;
+                if binding == Binding::Unbound {
                     Self::drop_mail_domain_in(&txn, &md)?;
                     dropped.push(md);
                 }

@@ -163,6 +163,10 @@ impl CloudflareDns {
 
 #[async_trait::async_trait]
 impl DnsProvider for CloudflareDns {
+    async fn preflight(&self) -> Result<()> {
+        self.verify_zone().await.map(|_| ())
+    }
+
     async fn list_records(&self) -> Result<Vec<ExistingRecord>> {
         let mut out = Vec::new();
         let filter = format!(".{}", self.guard.suffix());

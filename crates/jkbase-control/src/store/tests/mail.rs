@@ -202,7 +202,7 @@ fn teardown_removes_everything() {
         let md = added(store.add_mail_domain(d, "a", "t1", 1).unwrap());
         store.verify_mail_domain(&md, key(Selector::Jk1, d), 2).unwrap();
     }
-    store.create_mail_key("a", "t1", "web").unwrap().unwrap();
+    assert!(matches!(store.create_mail_key("a", "t1", "web").unwrap(), MailKeyCreate::Created(..)));
     assert_eq!(store.delete_all_mail_domains("a").unwrap(), 2);
     assert_eq!(store.delete_all_mail_keys("a").unwrap(), 1);
     assert!(store.list_publishable_mail_domains().unwrap().is_empty());
@@ -215,8 +215,8 @@ fn mail_keys_are_tenant_bound_hashed_and_capped() {
     let (store, path) = tmp_db();
     project(&store, "a", "t1");
     project(&store, "b", "t2");
-    assert!(store.create_mail_key("a", "t2", "x").unwrap().is_none(), "not t2's project");
-    let (k, secret) = store.create_mail_key("a", "t1", "web").unwrap().unwrap();
+    assert!(matches!(store.create_mail_key("a", "t2", "x").unwrap(), MailKeyCreate::ProjectGone), "not t2's project");
+    let MailKeyCreate::Created(k, secret) = store.create_mail_key("a", "t1", "web").unwrap() else { panic!() };
     assert!(secret.starts_with("jkmk_"));
     assert!(!k.token_fingerprint.contains(&secret[5..]), "only a fingerprint is stored");
     let found = store.lookup_mail_key_by_secret(&secret).unwrap().unwrap();
@@ -227,8 +227,25 @@ fn mail_keys_are_tenant_bound_hashed_and_capped() {
     assert!(store.delete_mail_key("a", &k.key_id).unwrap());
     assert!(store.lookup_mail_key_by_secret(&secret).unwrap().is_none());
     for i in 0..Store::MAX_MAIL_KEYS_PER_PROJECT {
-        store.create_mail_key("a", "t1", &format!("k{i}")).unwrap().unwrap();
+        assert!(matches!(store.create_mail_key("a", "t1", &format!("k{i}")).unwrap(), MailKeyCreate::Created(..)));
     }
-    assert!(store.create_mail_key("a", "t1", "over").is_err());
+    assert!(matches!(store.create_mail_key("a", "t1", "over").unwrap(), MailKeyCreate::LimitReached));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rows_a_newer_binary_wrote_are_neither_published_nor_collected() {
+    let (store, path) = tmp_db();
+    setup(&store, "a", "t1", "a.example.com");
+    let md = added(store.add_mail_domain("a.example.com", "a", "t1", 1).unwrap());
+    store.verify_mail_domain(&md, key(Selector::Jk1, "k1"), 2).unwrap();
+    // A status this binary can't read (a rollback after a newer one wrote it).
+    store.save_domain(&domain("a.example.com", "a", "t1", DomainStatus::Unknown)).unwrap();
+    assert!(store.list_publishable_mail_domains().unwrap().is_empty());
+    assert!(store.gc_unbound_mail_domains().unwrap().is_empty());
+    assert!(store.get_dkim_state(&md.dom_id).unwrap().is_some(), "keys survive the rollback");
+    // Once it reads Active again, mail resumes under the same dom_id (no tenant DNS change).
+    store.save_domain(&domain("a.example.com", "a", "t1", DomainStatus::Active)).unwrap();
+    assert_eq!(store.list_publishable_mail_domains().unwrap()[0].domain.dom_id, md.dom_id);
     let _ = std::fs::remove_file(&path);
 }

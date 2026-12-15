@@ -33,3 +33,7 @@ chrono = { workspace = true }
 # Test-only helpers (`DeployLockWitness::standalone`). Enabled by dependents' dev-dependencies
 # ONLY: under resolver 2 a dev-dependency's features never reach a non-test build.
 test-support = []
+
+[dev-dependencies]
+# Paused-clock tests of the mail reconciler loop (`tokio::time::pause`).
+tokio = { workspace = true, features = ["test-util"] }

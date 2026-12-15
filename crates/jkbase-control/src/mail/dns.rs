@@ -88,6 +88,11 @@ pub trait DnsProvider: Send + Sync {
     async fn update_record(&self, id: &str, record: &DnsRecord) -> Result<()>;
     /// Delete record `id`, which must currently be at a guarded name.
     async fn delete_record(&self, id: &str) -> Result<()>;
+    /// Check the provider is usable (credential valid, zone right) before the first pass writes.
+    /// Retried by the reconciler until it succeeds; until then nothing is published.
+    async fn preflight(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// DNS-name normalisation for comparisons: ASCII-lowercase, one trailing dot stripped.
@@ -301,14 +306,15 @@ pub fn diff(guard: &MailDnsGuard, existing: &[ExistingRecord], desired: &[DnsRec
 }
 
 /// Apply the pass budget: creates and updates first (they restore service), then at most
-/// [`MAX_DELETES_PER_PASS`] deletes, all within [`MAX_WRITES_PER_PASS`]. Returns the ops to run and
+/// `max_deletes` deletes (the reconciler's remaining allowance: [`MAX_DELETES_PER_PASS`] per sweep
+/// interval of wall-clock time, however often kicks run passes), all within [`MAX_WRITES_PER_PASS`]. Returns the ops to run and
 /// how many were deferred to a later pass.
-pub fn budget(ops: Vec<DnsOp>) -> (Vec<DnsOp>, usize) {
+pub fn budget(ops: Vec<DnsOp>, max_deletes: usize) -> (Vec<DnsOp>, usize) {
     let total = ops.len();
     let (deletes, writes): (Vec<DnsOp>, Vec<DnsOp>) =
         ops.into_iter().partition(|o| matches!(o, DnsOp::Delete { .. }));
     let mut out: Vec<DnsOp> = writes.into_iter().take(MAX_WRITES_PER_PASS).collect();
-    let room = MAX_WRITES_PER_PASS.saturating_sub(out.len()).min(MAX_DELETES_PER_PASS);
+    let room = MAX_WRITES_PER_PASS.saturating_sub(out.len()).min(max_deletes);
     out.extend(deletes.into_iter().take(room));
     let deferred = total - out.len();
     (out, deferred)

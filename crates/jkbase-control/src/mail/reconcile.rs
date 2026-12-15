@@ -6,7 +6,9 @@
 //! has been visible at a public resolver for a negative-cache TTL.
 
 use super::dkim::{dkim_txt_value, normalize_txt};
-use super::dns::{DnsOp, DnsProvider, DomainDnsInput, MailDnsGuard, budget, desired_records, diff};
+use super::dns::{
+    DnsOp, DnsProvider, DomainDnsInput, MAX_DELETES_PER_PASS, MailDnsGuard, budget, desired_records, diff,
+};
 use crate::api::DnsLookup;
 use crate::store::Store;
 use anyhow::Result;
@@ -18,6 +20,9 @@ use std::time::Duration;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 /// After a kick, wait this long so a burst of API calls costs one pass.
 const KICK_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Provider preflight retry backoff (doubling between these bounds).
+const PREFLIGHT_BACKOFF_MIN: Duration = Duration::from_secs(30);
+const PREFLIGHT_BACKOFF_MAX: Duration = Duration::from_secs(600);
 
 /// What jkbase's mail DNS looks like on this server, shared by the API (to print the records a
 /// tenant must publish) and the reconciler.
@@ -77,6 +82,7 @@ pub async fn run_pass(
     lookup: &DnsLookup,
     settings: &MailSettings,
     now: u64,
+    max_deletes: usize,
 ) -> Result<PassReport> {
     let mut report = PassReport::default();
     let store_c = store.clone();
@@ -108,7 +114,7 @@ pub async fn run_pass(
     let existing = provider.list_records().await?;
     let existing_names: HashMap<&str, &str> =
         existing.iter().map(|e| (e.id.as_str(), e.name.as_str())).collect();
-    let (ops, deferred) = budget(diff(guard, &existing, &desired));
+    let (ops, deferred) = budget(diff(guard, &existing, &desired), max_deletes);
     report.deferred = deferred;
     if deferred > 0 {
         tracing::warn!(deferred, "mail DNS: pass budget reached; the rest waits for the next pass");
@@ -185,16 +191,57 @@ pub async fn reconcile_loop(
     lookup: DnsLookup,
     settings: MailSettings,
 ) {
+    // The provider is used only once its preflight passed: a provider outage or a bad credential
+    // at boot must never stop the server, so it is retried here (with backoff) instead.
+    let mut ready = false;
+    let mut next_preflight = tokio::time::Instant::now();
+    let mut preflight_backoff = PREFLIGHT_BACKOFF_MIN;
+    // Deletes are budgeted per SWEEP_EVERY of wall-clock time, not per pass, so tenant-triggered
+    // kicks can't turn a store bug that reads as "no domains" into a fast drain of the zone.
+    let mut window_start = tokio::time::Instant::now();
+    let mut deletes_in_window = 0usize;
     loop {
+        if let Some(p) = provider.as_deref()
+            && !ready
+            && tokio::time::Instant::now() >= next_preflight
+        {
+            match p.preflight().await {
+                Ok(()) => {
+                    ready = true;
+                    tracing::info!("mail DNS provider ready");
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, retry_in = ?preflight_backoff,
+                        "mail DNS provider preflight failed; publishing nothing until it passes");
+                    next_preflight = tokio::time::Instant::now() + preflight_backoff;
+                    preflight_backoff = (preflight_backoff * 2).min(PREFLIGHT_BACKOFF_MAX);
+                }
+            }
+        }
+        if window_start.elapsed() >= SWEEP_EVERY {
+            window_start = tokio::time::Instant::now();
+            deletes_in_window = 0;
+        }
+        let allowance = MAX_DELETES_PER_PASS.saturating_sub(deletes_in_window);
+        let active = if ready { provider.as_deref() } else { None };
         let now = crate::auth::timestamp();
-        match run_pass(&store, provider.as_deref(), &lookup, &settings, now).await {
-            Ok(r) if r != PassReport::default() => tracing::info!(report = ?r, "mail DNS reconcile pass"),
-            Ok(_) => {}
+        match run_pass(&store, active, &lookup, &settings, now, allowance).await {
+            Ok(r) => {
+                deletes_in_window += r.deleted;
+                if r != PassReport::default() {
+                    tracing::info!(report = ?r, "mail DNS reconcile pass");
+                }
+            }
             Err(e) => tracing::error!(error = %e, "mail DNS reconcile pass failed"),
         }
+        let wait = if provider.is_some() && !ready {
+            SWEEP_EVERY.min(next_preflight.saturating_duration_since(tokio::time::Instant::now()))
+        } else {
+            SWEEP_EVERY
+        };
         tokio::select! {
             _ = settings.kick.notified() => tokio::time::sleep(KICK_DEBOUNCE).await,
-            _ = tokio::time::sleep(SWEEP_EVERY) => {}
+            _ = tokio::time::sleep(wait) => {}
         }
     }
 }
