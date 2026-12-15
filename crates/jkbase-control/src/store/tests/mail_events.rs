@@ -112,6 +112,7 @@ fn events_attribute_through_the_provider_id_and_count_once() {
 fn the_gate_pauses_only_the_stream_and_restarts_warmup() {
     let (store, path) = tmp_db();
     let a = sender(&store, "a", "t1", "a.example.com");
+    let b = sender(&store, "b", "t2", "b.example.com");
     let mut q = store.get_quota("a").unwrap();
     q.mail_sent_per_day = 1000;
     store.set_quota("a", &q).unwrap();
@@ -168,6 +169,19 @@ fn the_gate_pauses_only_the_stream_and_restarts_warmup() {
             &req(&a, "hi@a.example.com", &["new@d.example"])
         )),
         RefusalCode::Paused
+    );
+    // P0-MAIL-6: another project's sending is untouched.
+    ok(authorize(
+        &store,
+        &req(&b, "hi@b.example.com", &["new@d.example"]),
+    ));
+    assert!(
+        store
+            .get_mail_outbound("b")
+            .unwrap()
+            .unwrap()
+            .stream_paused
+            .is_empty()
     );
     // Another bounce doesn't re-pause.
     let ev = event(
