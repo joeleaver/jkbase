@@ -611,6 +611,25 @@ better one):**
   default; the edge refuses version-1 envelopes (`sns/tests.rs`), so every event would be lost
   until the topic is set to 2 (`aws sns set-topic-attributes --attribute-name SignatureVersion
   --attribute-value 2`). The live proof hit exactly this.
+- **AWS resources (account 315720995216, `ca-central-1`; created 2026-12-15, Joe-approved).**
+  - SNS topic `jkbase-mail-events`. Only `ses.amazonaws.com` may publish to it, and only with
+    `aws:SourceAccount` set to our account. It signs with `SignatureVersion=2`.
+  - SQS queue `jkbase-mail-events`. SSE-SQS, 4-day retention, 60 s visibility, 20 s long-poll.
+    Its policy allows only `sqs:SendMessage` from `sns.amazonaws.com` with `aws:SourceArn` equal
+    to the topic. It is subscribed to the topic with raw delivery off, so the SNS envelope and
+    its signature survive.
+  - Dead-letter queue `jkbase-mail-events-dlq`. 14-day retention; the redrive moves a message
+    there after 5 receives (`maxReceiveCount`), and only from the events queue. Its policy only
+    denies other accounts and grants nothing. A message in it is an event we could not apply:
+    the operator reads the edge's `error!` line for its SNS MessageId, fixes the cause and
+    redrives.
+  - IAM user `jkbase-mail-send` (the edge) has one inline policy with two statements:
+    - `ses:SendEmail` and `ses:SendRawEmail` on `identity/*` and `configuration-set/prj-*`,
+      with `ses:TenantName` like `prj-*`;
+    - `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility` on
+      `arn:aws:sqs:ca-central-1:315720995216:jkbase-mail-events`, and nothing else.
+  - IAM user `jkbase-mail-control` (the server's provisioner) is unchanged from M1/M2.
+  - Keys are in 0600 files outside the repo, and Pimble Personal/Keys records where they are.
 - **One non-event message is acknowledged:** SES's verbatim topic-setup notice ("Successfully
   validated SNS topic for Amazon SES event publishing."), sent when a configuration set gains its
   SNS destination. It arrives whenever SES gets to it, interleaved with real events. Only that
@@ -989,7 +1008,7 @@ per junk connection near zero.
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
 | M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | PR |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
-| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the SNS topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1) and its HTTPS subscription to `mail.{domain}/_provider/ses`, first tenants (Joe's projects, lost-conn) | ops |
+| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the AWS event path exactly as listed in §4(f) "As built in M2": topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1), queue `jkbase-mail-events` (policy: `sqs:SendMessage` only from the topic via `aws:SourceArn`) with DLQ `jkbase-mail-events-dlq` (`maxReceiveCount` 5), the `jkbase-mail-send` SQS statement, and the unit's `--sqs-queue-url`, plus an alarm on the DLQ's depth, first tenants (Joe's projects, lost-conn) | ops |
 
 M1 → M2 → M3 are sequential; M2b follows M2. M4 depends only on M1 and can run beside M2.
 Phase 2 (mailboxes) is outlined in §12 and starts after M6.

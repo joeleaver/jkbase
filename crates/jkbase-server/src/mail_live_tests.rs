@@ -4,13 +4,13 @@
 //! approval → DNS published (Cloudflare, under a throwaway zone) → SES tenant + configuration set +
 //! BYODKIM identity + MAIL FROM (`SesProvisioner`, the control IAM user) → SES verifies the domain
 //! → `/v1/send` on the real edge → `SesBackend` (the send-only IAM user) → mailbox-simulator
-//! delivery, bounce and complaint → SNS → SQS → the edge's event handler (`events::handle`) with
-//! the real SNS signature check → the store's gate counters and suppression list → provider pause
+//! delivery, bounce and complaint → SNS → the events queue → the edge's own `Poller` over
+//! `SqsQueue` (the send-only IAM user again) with the real SNS signature check → the store's gate counters and suppression list → provider pause
 //! and unpause → teardown.
 //!
 //! Teardown runs whatever happened: approval is withdrawn and the provisioner deletes what it made,
 //! the reconciler unpublishes, and the tenant CNAMEs are deleted. The test's own reads (identity
-//! status, the queue) go through the `aws` CLI with `JKBASE_MAIL_LIVE_AWS_PROFILE`.
+//! status) go through the `aws` CLI with `JKBASE_MAIL_LIVE_AWS_PROFILE`.
 //!
 //! ```text
 //! JKBASE_MAIL_LIVE_CF_ZONE=<zone id> JKBASE_MAIL_LIVE_ZONE_NAME=<zone, never jkbase.app>
@@ -34,8 +34,8 @@ use jkbase_control::mail::reconcile::{MailSettings, run_pass};
 use jkbase_control::store::*;
 use jkbase_mail::api::{self, ApiState};
 use jkbase_mail::backend::ses::{SesBackend, load_credentials};
-use jkbase_mail::events::{Outcome, handle};
-use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
+use jkbase_mail::events::{PassStats, Poller, SqsQueue};
+use jkbase_mail::policy::UdsPolicyClient;
 use jkbase_mail::sns::{HttpsCertFetcher, SnsConfig, SnsVerifier};
 use jkbase_mail::spool::Spool;
 use jkbase_mail::worker::Worker;
@@ -380,11 +380,15 @@ async fn run(
     let MailKeyCreate::Created(_, secret) = store.create_mail_key(PROJECT, TENANT, "live")? else {
         bail!("mail key");
     };
-    let events = Events {
-        sns: &sns,
-        policy: &*policy,
-    };
-    let outcome = edge_round_trip(store, &app, &worker, &events, &secret, host, profile).await;
+    // The production event path: the edge's own poller on the real queue, under the send-only
+    // IAM user (which proves its one SQS statement is enough).
+    let queue = SqsQueue::new(
+        load_credentials(Path::new(&env("JKBASE_MAIL_LIVE_SES_SEND")))?,
+        REGION,
+        &env("JKBASE_MAIL_LIVE_QUEUE"),
+    )?;
+    let poller = Poller::new(Arc::new(queue), Arc::new(sns), policy.clone());
+    let outcome = edge_round_trip(store, &app, &worker, &poller, &secret, host).await;
     server.abort();
     outcome
 }
@@ -413,20 +417,13 @@ async fn post(
     ))
 }
 
-/// What the edge's SES event poller hands each queue message to.
-struct Events<'a> {
-    sns: &'a SnsVerifier,
-    policy: &'a dyn PolicyClient,
-}
-
 async fn edge_round_trip(
     store: &Store,
     app: &axum::Router,
     worker: &Worker,
-    events: &Events<'_>,
+    poller: &Poller,
     secret: &str,
     host: &str,
-    profile: &str,
 ) -> Result<()> {
     let from = format!("receipts@{host}");
     for to in SIM {
@@ -464,75 +461,34 @@ async fn edge_round_trip(
         .get_mail_outbound(PROJECT)?
         .context("outbound")?
         .mail_id;
-    let queue = env("JKBASE_MAIL_LIVE_QUEUE");
-    let keep = std::env::var("JKBASE_MAIL_LIVE_FIXTURE_DIR").ok();
-    let mut kinds = std::collections::BTreeSet::new();
+    // Three `Send`, one `Delivery`, one `Bounce`, one `Complaint`, and SES's setup notice for the
+    // new configuration set: every one must be applied and deleted, none deferred or poisoned.
+    let mut total = PassStats::default();
     let deadline = std::time::Instant::now() + Duration::from_secs(900);
     let counts = loop {
         ensure!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for SES events; saw {kinds:?}"
+            "timed out waiting for SES events; so far {total:?}"
         );
-        let got = aws(
-            profile,
-            &[
-                "sqs",
-                "receive-message",
-                "--queue-url",
-                &queue,
-                "--max-number-of-messages",
-                "10",
-                "--wait-time-seconds",
-                "10",
-            ],
-        )?;
-        for m in got["Messages"].as_array().into_iter().flatten() {
-            let body = m["Body"].as_str().unwrap_or_default();
-            let env: Value = serde_json::from_str(body)?;
-            let event: Value = serde_json::from_str(env["Message"].as_str().unwrap_or("{}"))
-                .unwrap_or(Value::Null);
-            let kind = event["eventType"]
-                .as_str()
-                .or(event["notificationType"].as_str())
-                .unwrap_or("?")
-                .to_owned();
-            if let Some(d) = &keep {
-                let id = env["MessageId"].as_str().unwrap_or("x");
-                let name = format!(
-                    "ses-{}-{}.json",
-                    kind.to_lowercase(),
-                    &id[..id.len().min(8)]
-                );
-                std::fs::write(
-                    Path::new(d).join(name),
-                    env["Message"].as_str().unwrap_or_default(),
-                )?;
-            }
-            let out = handle(events.sns, events.policy, body.as_bytes(), now()).await;
-            eprintln!("   SNS {kind} -> {out:?}");
-            ensure!(
-                out == Outcome::Done,
-                "the edge refused a real SNS {kind}: {out:?}"
-            );
-            kinds.insert(kind);
-            aws(
-                profile,
-                &[
-                    "sqs",
-                    "delete-message",
-                    "--queue-url",
-                    &queue,
-                    "--receipt-handle",
-                    m["ReceiptHandle"].as_str().unwrap_or_default(),
-                ],
-            )?;
+        let st = poller.pass().await?;
+        if st.received > 0 {
+            eprintln!("   poller pass: {st:?}");
         }
+        ensure!(
+            st.retried == 0 && st.poisoned == 0,
+            "the poller didn't apply a real event: {st:?}"
+        );
+        total.received += st.received;
+        total.deleted += st.deleted;
         let (c, _) = store.mail_window_counts(&mail_id, Stream::Transactional, now())?;
-        if c.hard_bounces >= 1 && c.complaints >= 1 && kinds.contains("Delivery") {
+        if c.hard_bounces >= 1 && c.complaints >= 1 && total.deleted >= 7 {
             break c;
         }
     };
-    eprintln!("-- gate counters: {counts:?}; event kinds seen: {kinds:?}");
+    eprintln!(
+        "-- gate counters: {counts:?}; events applied and deleted: {}",
+        total.deleted
+    );
     ensure!(counts.sent == 3, "sent counter {counts:?}");
     let suppressed: Vec<String> = store
         .list_mail_suppressions(PROJECT)?
