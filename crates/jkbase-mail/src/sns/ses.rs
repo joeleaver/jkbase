@@ -37,12 +37,22 @@ fn bad(what: &str) -> SnsError {
     SnsError::Malformed(format!("SES event: {what}"))
 }
 
+/// What SES publishes, once, when a configuration set gains an SNS event destination (captured
+/// verbatim from SES in the M2 live proof). Matched exactly: the one non-event message we accept.
+/// Anything else that isn't an event is refused, so a format change SES makes shows up as refusals
+/// in the log instead of events silently dropped.
+pub const SES_TOPIC_VALIDATED: &str =
+    "Successfully validated SNS topic for Amazon SES event publishing.";
+
 /// Map an SES event (the SNS `Message`) to the protocol event. `Ok(None)` for types we don't act
 /// on (see the module docs). `notification_id` is the SNS `MessageId`, the server's replay key.
 pub fn parse_ses_event(
     notification_id: &str,
     message: &str,
 ) -> Result<Option<ProviderEvent>, SnsError> {
+    if message == SES_TOPIC_VALIDATED {
+        return Ok(None);
+    }
     let v: Value = serde_json::from_str(message).map_err(|_| bad("not JSON"))?;
     let obj = v.as_object().ok_or_else(|| bad("not an object"))?;
     let ty = match (obj.get("eventType"), obj.get("notificationType")) {
@@ -299,6 +309,25 @@ mod tests {
                 r#"{{"eventType":"{t}","mail":{{"timestamp":"2025-12-15T10:00:00Z","messageId":"m"}}}}"#
             );
             assert_eq!(parse_ses_event("n", &m).unwrap(), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn topic_validation_notice_is_ignored_exactly() {
+        assert_eq!(parse_ses_event("n", SES_TOPIC_VALIDATED).unwrap(), None);
+        // Only that exact text: anything near it is refused, not quietly acknowledged.
+        for m in [
+            "Successfully validated SNS topic for Amazon SES event publishing",
+            "Successfully validated SNS topic for Amazon SES event publishing.\n",
+            " Successfully validated SNS topic for Amazon SES event publishing.",
+            "successfully validated SNS topic for Amazon SES event publishing.",
+            "Successfully validated SNS topic for Amazon SES event publishing. Bounce",
+            "\"Successfully validated SNS topic for Amazon SES event publishing.\"",
+        ] {
+            assert!(
+                matches!(parse_ses_event("n", m), Err(SnsError::Malformed(_))),
+                "{m:?}"
+            );
         }
     }
 

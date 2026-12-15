@@ -595,6 +595,15 @@ better one):**
   shared allowance: a real event's fetch never waits on forged ones. The cert file name isn't
   narrowed to `SimpleNotificationService-<hex>.pem`; that bounds nothing and would 4xx every real
   event if AWS changed the scheme.
+- **The SNS topic must sign with `SignatureVersion=2`.** A new topic signs with 1 (SHA-1) by
+  default; the edge refuses version-1 envelopes (`sns/tests.rs`), so every event would be lost
+  until the topic is set to 2 (`aws sns set-topic-attributes --attribute-name SignatureVersion
+  --attribute-value 2`). The live proof hit exactly this.
+- **One non-event message is acknowledged:** SES's verbatim topic-setup notice ("Successfully
+  validated SNS topic for Amazon SES event publishing."), sent when a configuration set gains its
+  SNS destination. It arrives whenever SES gets to it, interleaved with real events. Only that
+  exact text is accepted; any other verified notification that isn't a readable event is refused
+  and logged as an error, so an SES format change surfaces instead of silently dropping events.
 - **A refusal of jkbase's own request** (stale key, clock skew, IAM) keeps the mail until the 24 h
   horizon; only a message-specific SES error fails it at once.
 - **Spooled mail is re-checked against its sender before every attempt:** a From domain the
@@ -967,7 +976,7 @@ per junk connection near zero.
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
 | M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | PR |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
-| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), first tenants (Joe's projects, lost-conn) | ops |
+| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the SNS topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1) and its HTTPS subscription to `mail.{domain}/_provider/ses`, first tenants (Joe's projects, lost-conn) | ops |
 
 M1 → M2 → M3 are sequential; M2b follows M2. M4 depends only on M1 and can run beside M2.
 Phase 2 (mailboxes) is outlined in §12 and starts after M6.

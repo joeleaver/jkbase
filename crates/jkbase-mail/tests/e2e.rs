@@ -593,3 +593,37 @@ async fn stalled_body_is_cut_off_at_the_minimum_rate() {
     );
     assert_eq!(edge.state.anon_sends.used(), 0);
 }
+
+/// A verified notification carrying SES's topic-setup notice is acknowledged; any other verified
+/// message that isn't a readable event is refused (and logged as an error), never acknowledged.
+#[tokio::test]
+async fn only_the_known_setup_notice_is_acknowledged() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    let notice = jkbase_mail::sns::SES_TOPIC_VALIDATED;
+    let (s, _) = post(
+        &edge.app,
+        "/_provider/ses",
+        None,
+        sns_notification_raw("n-setup", notice),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    for (i, m) in [
+        "Successfully validated SNS topic for Amazon SES event publishing",
+        "Your SES event format has changed.",
+        r#"{"eventKind":"Bounce"}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (s, _) = post(
+            &edge.app,
+            "/_provider/ses",
+            None,
+            sns_notification_raw(&format!("n-odd-{i}"), m),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{m}");
+    }
+}

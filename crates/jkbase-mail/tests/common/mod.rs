@@ -160,7 +160,11 @@ impl CertFetcher for FixtureFetcher {
 
 /// An SNS Notification carrying `message` (SES event JSON), signed as SNS signs.
 pub fn sns_notification(notification_id: &str, message: &Value) -> Vec<u8> {
-    let message = message.to_string();
+    sns_notification_raw(notification_id, &message.to_string())
+}
+
+/// A signed SNS notification whose `Message` is `message` verbatim (not necessarily JSON).
+pub fn sns_notification_raw(notification_id: &str, message: &str) -> Vec<u8> {
     let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let canonical = format!(
         "Message\n{message}\nMessageId\n{notification_id}\nTimestamp\n{ts}\nTopicArn\n{TOPIC}\nType\nNotification\n"

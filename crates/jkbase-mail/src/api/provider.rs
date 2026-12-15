@@ -80,8 +80,10 @@ pub(super) async fn ses(State(st): State<Arc<ApiState>>, req: Request) -> Respon
             let ev = match parse_ses_event(&message_id, &message) {
                 Ok(Some(ev)) => ev,
                 Ok(None) => return StatusCode::OK.into_response(),
+                // Signed by AWS for our topic, yet not an event we can read: if SES changed its
+                // format, real bounces and complaints are being lost. Loud, for the operator.
                 Err(e) => {
-                    tracing::warn!(error = %e, "SES event unreadable");
+                    tracing::error!(error = %e, %message_id, "verified SNS notification is not a readable SES event");
                     return StatusCode::BAD_REQUEST.into_response();
                 }
             };

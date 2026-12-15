@@ -32,7 +32,7 @@ use certs::{CachedCert, CertStore};
 pub use certs::{FETCH_INTERVAL, FETCHED_MAX, INFLIGHT_MAX, TRUSTED_MAX};
 pub use checks::MAX_SKEW_SECS;
 pub use fetch::{CertFetcher, HttpsCertFetcher, MAX_CERT_BYTES};
-pub use ses::{MAX_EVENT_RECIPIENTS, parse_ses_event};
+pub use ses::{MAX_EVENT_RECIPIENTS, SES_TOPIC_VALIDATED, parse_ses_event};
 
 /// SNS bodies are at most 256 KiB of message plus a small envelope; past this it isn't SNS.
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
