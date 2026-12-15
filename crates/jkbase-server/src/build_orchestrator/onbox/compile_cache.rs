@@ -46,7 +46,7 @@ async fn build(src: &Path, build_id: u64) -> Option<Built> {
 /// Build-log lines naming the compile cache's path ([`jkbuild`'s `compile_cache::report`]).
 const COLD_NEW: &str = "jkbuild: compile cache: cold (no earlier build to reuse)";
 const WARM: &str = "jkbuild: compile cache: warm (reusing target/ from an earlier build)";
-const SAVED: &str = "jkbuild: compile cache: saved for the next build";
+const SAVED: &str = "jkbuild: compile cache: flushed for the next build";
 
 /// `b`'s build log has every one of `lines`.
 fn says(b: &Built, lines: &[&str]) {
@@ -217,6 +217,7 @@ async fn rust_compile_cache_survives_a_build_script_writing_into_src() {
     drop(b1);
     let b2 = build_in(GEN_PROJECT, GEN_REDB, &src, 2).await.expect("warm build falls back cold");
     assert!(b2.log.contains(RETRY), "the warm compile failed and was retried cold:\n{}", b2.log);
+    says(&b2, &[WARM, "jkbuild: compile cache: cold (retrying after the warm compile failed)", SAVED]);
     drop(b2);
     let b3 = build_in(GEN_PROJECT, GEN_REDB, &src, 3).await.expect("third build");
     assert!(!b3.log.contains(RETRY), "cold-only: no doomed warm attempt:\n{}", b3.log);

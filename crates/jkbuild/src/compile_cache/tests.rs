@@ -170,6 +170,17 @@ mod cold_reasons {
     }
 
     #[test]
+    fn a_toolchain_change_outranks_cold_only() {
+        let (_d, root, ws) = dirs();
+        prepared(&root, &ws).key("A").unwrap();
+        std::fs::write(root.join(COLD_ONLY), b"").unwrap();
+        let mut cc = prepared(&root, &ws);
+        assert_eq!(cc.cold, Some(Cold::ColdOnly));
+        cc.key("B").unwrap();
+        assert_eq!(cc.cold, Some(Cold::ToolchainChanged), "the mark is cleared: the next build may run warm");
+    }
+
+    #[test]
     fn a_cold_retry_says_so() {
         let (_d, root, ws) = dirs();
         prepared(&root, &ws).key("A").unwrap();

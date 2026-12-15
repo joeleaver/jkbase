@@ -226,8 +226,13 @@ impl CompileCache {
         let path = self.root.join("stamp");
         let recorded = std::fs::read(&path).ok();
         if recorded.as_deref() != Some(stamp.as_bytes()) {
-            let why = if recorded.is_some() { Cold::ToolchainChanged } else { Cold::NoEarlierBuild };
-            self.cold = self.cold.or(Some(why));
+            // A toolchain change outranks cold-only: it clears the mark below, so the next
+            // build gets a warm chance again.
+            self.cold = match (recorded.is_some(), self.cold) {
+                (true, None | Some(Cold::ColdOnly)) => Some(Cold::ToolchainChanged),
+                (false, None) => Some(Cold::NoEarlierBuild),
+                (_, kept) => kept,
+            };
             remove_dir_if_present(&self.target_dir())?;
             remove_file_if_present(&self.root.join(COLD_ONLY))?;
             std::fs::write(&path, stamp)?;
@@ -245,7 +250,7 @@ impl CompileCache {
             && syncfs(&self.root)
             && unmount(&self.root);
         if ok {
-            report::log("jkbuild: compile cache: saved for the next build\n");
+            report::log("jkbuild: compile cache: flushed for the next build\n");
             println!("{COMPILE_CACHE_SYNCED_MARKER}");
             let _ = std::io::stdout().flush();
         } else {

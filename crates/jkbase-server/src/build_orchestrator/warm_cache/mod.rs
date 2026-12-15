@@ -316,7 +316,7 @@ pub(super) async fn finish(
         }
         Promotion::NothingReturned => {
             info!(project = %project_id, cache = what, %image,
-                  "cache: nothing came back from the build VM (an image it never attached is put back as it was)");
+                  "cache: nothing came back from the build VM (see the build VM's reason above)");
             None
         }
         Promotion::Dropped => {

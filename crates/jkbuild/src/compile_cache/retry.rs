@@ -28,7 +28,7 @@ pub fn compile_falling_back_cold(
     ));
     if let Err(e) = cc.clear_for_cold_retry() {
         // No marker: the host deletes the image. The retry builds on scratch, as without a cache.
-        log(&format!("jkbuild: compile cache: could not be cleared ({e}); retrying without it\n"));
+        log(&format!("jkbuild: compile cache: could not be cleared ({e}); retrying without it (the next build starts cold)\n"));
         ctx.compile_cache = None;
     }
     let _ = std::fs::remove_dir_all(layers);
