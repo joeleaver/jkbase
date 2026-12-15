@@ -234,7 +234,7 @@ async fn health(State(st): State<Arc<EdgeState>>, Json(_): Json<HealthRequest>) 
     }
 }
 
-/// Ledger retention (sends 30 days, day rows 8, replay keys 2), hourly.
+/// Ledger retention (sends 30 days, day rows 8, replay keys 19: `SNS_SEEN_RETENTION_SECS`), hourly.
 pub async fn ledger_gc_loop(store: Store) {
     loop {
         let s = store.clone();
