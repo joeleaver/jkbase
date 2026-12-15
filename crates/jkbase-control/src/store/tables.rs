@@ -126,6 +126,22 @@ pub(super) const AUTH_ISSUER_KEYS: TableDefinition<&str, &[u8]> = TableDefinitio
 /// O(keys-for-this-project) and one project can't address another's key by guessing an id.
 pub(super) const AUTH_ISSUER_KEYS_BY_PROJECT: TableDefinition<&str, &[u8]> =
     TableDefinition::new("auth_issuer_keys_by_project");
+/// Managed mail (M1) **mail domains**, keyed by the (normalised) domain → [`super::MailDomain`].
+/// Global like the custom domain each rides on; its validity is always re-derived from `DOMAINS`.
+pub(super) const MAIL_DOMAINS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_domains");
+/// Per-project index for mail domains: `{project_id}:{domain}` → domain.
+pub(super) const MAIL_DOMAINS_BY_PROJECT: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_domains_by_project");
+/// Managed mail **DKIM key state**, keyed by the mail domain's `dom_id` → [`super::DkimState`]
+/// (RSA-2048 private keys, host-only — P0-MAIL-8). Keyed by the never-reused id rather than the
+/// domain, so a domain re-added by anyone starts with fresh keys.
+pub(super) const MAIL_DKIM_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_dkim_keys");
+/// Managed mail **sending keys** (`jkmk_`), keyed by the secret's sha256 fingerprint →
+/// [`super::MailKey`]. Its own keyspace (table + prefix), like the issuer keys.
+pub(super) const MAIL_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_keys");
+/// Per-project index for mail keys: `{project_id}:{key_id}` → fingerprint.
+pub(super) const MAIL_KEYS_BY_PROJECT: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_keys_by_project");
 /// Cluster fleet membership (HA), one row per `jkbase-server` host instance, keyed
 /// by `host_id`. The leader's placement + dead-host detection (P3) read this; at HA
 /// P0 it is schema only — CRUD + tests, no loop touches it yet.

@@ -18,6 +18,7 @@ pub(crate) mod egress_proxies;
 pub(crate) mod gen_build_ca;
 pub(crate) mod ha;
 pub(crate) mod loops;
+pub(crate) mod mail;
 pub(crate) mod proxy;
 pub(crate) mod services;
 pub(crate) mod tls;

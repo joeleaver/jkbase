@@ -320,7 +320,7 @@ through its API:
 
 **DKIM keys.** One RSA-2048 key per mail domain per selector (Ed25519 DKIM, RFC 8463, isn't verified
 widely enough yet to sign with alone). Stored like the jkbase-Auth signing keys: a new
-`MAIL_DKIM_KEYS` redb table keyed by mail domain, minted under the write lock, rotated between `jk1`
+`MAIL_DKIM_KEYS` redb table keyed by the mail domain's `dom-id`, minted under the write lock, rotated between `jk1`
 and `jk2` as above (the `AUTH_SIGNING_KEYS` pattern: `store/tables.rs:117`,
 `store/auth_keys.rs:139` mint, `:201` rotate). **Who signs:** with the SES backend, SES signs (BYODKIM)
 and jkbase does not, so messages carry one signature for the tenant's domain plus SES's own
@@ -335,6 +335,65 @@ With the CNAME indirection, either works. BYODKIM keeps jkbase as the owner of t
 SES domain identity: registering `acme.example` with BYODKIM is also what verifies the identity at
 SES. Spike S1 must confirm SES follows the tenant's CNAME to our record under `m.jkbase.app` when it
 checks the selector.
+
+**As built in M1 (where this section was ambiguous, the choice that holds up against hostile tenants):**
+
+- **The guard is narrower than "under `m.`".** The reconciler, and `CloudflareDns` on its own,
+  accept exactly two name shapes: `jk1|jk2.<dom-id>.dkim.<suffix>` and `<dom-id>.bounce.<suffix>`,
+  where `<dom-id>` is `dom-` + 32 lowercase hex, matched label by label after normalising. Anything
+  else (the apex of `m.`, `unsub.m.`, a third selector, an extra label) is neither listed, written
+  nor deleted. M2b's `unsub.m.` MX must add its own shape to `MailDnsGuard` deliberately.
+- **Two independent fences.** `CloudflareDns` checks every create's name, and fetches record `id`
+  and checks its *current* name before an update or delete (so an id can't be used to reach a
+  platform record), and lists only guarded names. The reconciler re-checks every name, and an
+  update's existing name, before calling it. Record ids are validated before they reach a URL.
+- **`DnsProvider` is list/create/update/delete**, not `ensure`/`delete`: the diff (one record per
+  name and type; extras, stray types such as a CNAME at one of our names, and undesired records
+  deleted; TXT compared by logical value so re-chunking isn't churn) lives in pure, tested code
+  (`jkbase-control/src/mail/dns.rs`). A pass does at most 200 writes, creates and updates first,
+  and at most 50 deletes, so a bug or a corrupt store can't empty the zone in one go.
+- **`dom-id` is random (128 bits) and never reused**, and DKIM keys are keyed by it, not by the
+  domain. A re-added or taken-over domain gets a new `dom-id`, so a CNAME left in a former owner's
+  zone never resolves to a key someone else controls.
+- **The binding is re-derived on every read.** A mail domain counts only while its custom domain
+  is an Active custom domain of the same project and tenant, and that project is still that
+  tenant's. A row that fails this is never published and is garbage-collected by the reconciler.
+  Removing the custom domain removes the mail domain at once; project teardown removes all of them.
+- **Records are published only for verified domains** (the tenant's three CNAMEs resolved). Nothing
+  for a merely added domain appears in our zone. M2 adds the next gate: publish (and register the
+  SES identity) only once outbound is approved (D11).
+- **Keys are minted at verify (jk1) and at rotation**, never at add, so adding domains costs no
+  CPU. Keygen runs off the async runtime, at most two at a time platform-wide, and verify and rotate
+  are rate-limited per tenant.
+- **Caps:** 5 mail domains per project, 10 per tenant, 1,000 in all; 25 mail keys per project.
+- **Rotation clock.** A rotation is refused while a key is pending or the previous one is still
+  retiring (so at most one rotation per grace week). The reconciler credits the pending key as
+  visible only when the public resolver returns exactly its record, and promotes it an hour after
+  that first sighting (the SOA minimum, i.e. the negative-cache TTL, is 1,800 s for both
+  `jkbase.app` and `jkhost.app`). The old key's public half stays published for 7 days. **M2:** the
+  SES signing selector must be switched (`PutEmailIdentityDkimSigningAttributes`) before
+  `promote_dkim_pending` commits, so the store never names a selector SES isn't using.
+- **Private keys** are stored as PKCS#8 DER (base64), host-only; they leave only for the delivery
+  backend in M2 (P0-MAIL-8). The API never returns them.
+- **The inbound MX line isn't printed yet.** Publishing it today would send a tenant's existing mail
+  to a host that doesn't accept it; M4 adds it to the record list.
+- **Reserved labels `m`, `mail`, `mx`.** Once records exist under `m.jkbase.app`, `m` is an empty
+  non-terminal and the `*.jkbase.app` wildcard no longer covers it, so a project named `m` would
+  stop resolving. None of the three can be a project subdomain.
+- **Server flags**, separate from the ACME DNS-01 credential: `--mail-dns-zone-id` and
+  `--mail-dns-token-file` (both or neither; a file so the token never shows in `ps`),
+  `--mail-dns-suffix` (default `m.{domain}`, so M6 can choose a zone of its own) and
+  `--mail-ses-region`. Boot fails only on local misconfiguration (one flag without the other, an
+  unreadable token file, a bad suffix); it never calls Cloudflare. The reconciler checks the zone
+  contains the suffix before its first write and retries that with backoff, so a Cloudflare outage
+  or a revoked token never stops the server; until it passes, nothing is published. Without the
+  flags the reconciler still garbage-collects and retires keys but publishes nothing.
+- **Deletes are budgeted by wall-clock time**: at most 50 per 10 minutes, however often tenant
+  actions kick a pass, so even a store bug that reads as "no domains" drains the zone slowly.
+- **Rows a newer binary wrote** (a custom domain with a kind or status this binary can't read) are
+  neither published nor garbage-collected, so a rollback never destroys DKIM keys.
+- **Before M6:** check prod has no project named `m`, `mail` or `mx` (the reservation only stops new
+  ones; an existing one stops resolving once records exist under `m.`).
 
 ### 4(d) Outbound: submission, policy, queue
 
@@ -546,7 +605,7 @@ ToS excludes PHI (D15); this retention rule is about minimising what jkbase hold
 
 ### 4(k) Tenant surface
 
-- CLI: `jkbase mail domain add|list|verify|remove`, `jkbase mail key create|list|revoke`,
+- CLI: `jkbase mail domain add|list|verify|rotate|remove`, `jkbase mail key create|list|revoke`,
   `jkbase mail outbound request|status`, `jkbase mail log [--failed]`, `jkbase mail suppression
   list|remove`. Admin: `jkbase mail outbound approve|pause|unpause`, quota flags.
 - Console: a Mail tab (domains with DNS-record status, keys, recent log, suppression list).
@@ -827,7 +886,7 @@ per junk connection near zero.
 |---|---|---|
 | M0 | Drop tenant `tcp/25` egress (§2.1) | own small PR, first |
 | S1 | SES spike: confirm §1.3 and §4(c) assumptions | **done 2026-12-14**, results in §1.3 |
-| M1 | Mail domains, DKIM keys, mail keys, `DnsProvider` + Cloudflare reconciler for `m.jkbase.app` (D7), `jkbase mail domain/key` | PR |
+| M1 | Mail domains, DKIM keys, mail keys, `DnsProvider` + Cloudflare reconciler for `m.jkbase.app` (D7), `jkbase mail domain/key` | PR; as built in §4(c) |
 | M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | PR (largest) |
 | M3 | VM submission on `172.16.0.1:587` | PR |
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |

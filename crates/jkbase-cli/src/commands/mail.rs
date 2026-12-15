@@ -1,0 +1,254 @@
+//! `jkbase mail`: managed mail (docs/managed-mail-design.md). M1 covers sending domains (with their
+//! DKIM keys) and mail keys; nothing here sends mail yet.
+
+use clap::Subcommand;
+use serde_json::Value;
+
+use super::{api_json, auth_client, resolve_project_id};
+
+#[derive(Subcommand)]
+pub enum MailCommand {
+    /// Manage the domains this project sends mail from
+    #[command(subcommand)]
+    Domain(MailDomainCommand),
+    /// Manage mail keys (the `jkmk_` bearer your app sends mail with)
+    #[command(subcommand)]
+    Key(MailKeyCommand),
+}
+
+#[derive(Subcommand)]
+pub enum MailDomainCommand {
+    /// Add a sending domain. It must already be a verified custom domain of this project.
+    Add {
+        domain: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// List sending domains with their status and DNS records
+    List {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Check the domain's DNS records; on success the domain is verified and its DKIM key minted
+    Verify {
+        domain: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Rotate the domain's DKIM key (no DNS change needed: both selectors are CNAMEd already)
+    Rotate {
+        domain: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Stop sending from a domain (its DKIM keys are deleted)
+    #[command(alias = "rm")]
+    Remove {
+        domain: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MailKeyCommand {
+    /// Create a mail key (the secret is shown ONCE)
+    Create {
+        /// Optional label (e.g. web-backend)
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// List mail keys (ids + labels; secrets are never shown)
+    List {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Revoke a mail key
+    #[command(alias = "rm")]
+    Revoke {
+        key_id: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+}
+
+pub(super) async fn run_mail(cmd: MailCommand) -> anyhow::Result<()> {
+    match cmd {
+        MailCommand::Domain(c) => run_domain(c).await,
+        MailCommand::Key(c) => run_key(c).await,
+    }
+}
+
+/// A domain as a URL path segment. Domains are LDH names, so anything else is refused here rather
+/// than spliced into the path.
+fn domain_segment(domain: &str) -> anyhow::Result<String> {
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if d.is_empty() || !d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+        anyhow::bail!("'{domain}' is not a valid domain name");
+    }
+    Ok(d)
+}
+
+fn print_records(records: &Value) {
+    for r in records.as_array().into_iter().flatten() {
+        let opt = if r["required"].as_bool() == Some(false) { " (optional)" } else { "" };
+        println!(
+            "    {:<5} {}  →  {}{opt}",
+            r["type"].as_str().unwrap_or(""),
+            r["name"].as_str().unwrap_or(""),
+            r["value"].as_str().unwrap_or("")
+        );
+    }
+}
+
+fn print_domain(d: &Value) {
+    println!("{}  [{}]", d["domain"].as_str().unwrap_or(""), d["status"].as_str().unwrap_or(""));
+    if let Some(active) = d["dkim"]["active_selector"].as_str() {
+        let mut line = format!("  DKIM: signing with {active}");
+        if let Some(p) = d["dkim"]["pending"]["selector"].as_str() {
+            line.push_str(&format!(", rotating to {p}"));
+        }
+        println!("{line}");
+    }
+    println!("  DNS records to add at your DNS provider:");
+    print_records(&d["records"]);
+}
+
+async fn run_domain(cmd: MailDomainCommand) -> anyhow::Result<()> {
+    let client = auth_client()?;
+    match cmd {
+        MailDomainCommand::Add { domain, project, api } => {
+            let id = resolve_project_id(project)?;
+            let resp = client
+                .post(format!("{api}/projects/{id}/mail/domains"))
+                .json(&serde_json::json!({ "domain": domain }))
+                .send()
+                .await?;
+            let d: Value = api_json(resp).await?;
+            print_domain(&d);
+            println!("\nThen run: jkbase mail domain verify {}", d["domain"].as_str().unwrap_or(&domain));
+        }
+        MailDomainCommand::List { project, api } => {
+            let id = resolve_project_id(project)?;
+            let resp = client.get(format!("{api}/projects/{id}/mail/domains")).send().await?;
+            let list: Vec<Value> = api_json(resp).await?;
+            if list.is_empty() {
+                println!("No mail domains for project '{id}'.");
+            }
+            for d in &list {
+                print_domain(d);
+            }
+        }
+        MailDomainCommand::Verify { domain, project, api } => {
+            let id = resolve_project_id(project)?;
+            let seg = domain_segment(&domain)?;
+            let resp = client
+                .post(format!("{api}/projects/{id}/mail/domains/{seg}/verify"))
+                .send()
+                .await?;
+            let v: Value = api_json(resp).await?;
+            for c in v["checks"].as_array().into_iter().flatten() {
+                println!(
+                    "  {:<13} {} {}  →  {}",
+                    c["result"].as_str().unwrap_or(""),
+                    c["type"].as_str().unwrap_or(""),
+                    c["name"].as_str().unwrap_or(""),
+                    c["expected"].as_str().unwrap_or("")
+                );
+            }
+            match v["status"].as_str() {
+                Some("verified") => println!("'{seg}' is verified."),
+                Some(s) => println!("'{seg}' is {s}: add the missing records and run verify again."),
+                None => {}
+            }
+        }
+        MailDomainCommand::Rotate { domain, project, api } => {
+            let id = resolve_project_id(project)?;
+            let seg = domain_segment(&domain)?;
+            let resp = client
+                .post(format!("{api}/projects/{id}/mail/domains/{seg}/rotate"))
+                .send()
+                .await?;
+            let d: Value = api_json(resp).await?;
+            println!(
+                "Started DKIM rotation for '{seg}': the new key signs once its DNS record has been \
+                 visible for an hour; the old one is retired a week later."
+            );
+            print_domain(&d);
+        }
+        MailDomainCommand::Remove { domain, project, api } => {
+            let id = resolve_project_id(project)?;
+            let seg = domain_segment(&domain)?;
+            let resp = client
+                .delete(format!("{api}/projects/{id}/mail/domains/{seg}"))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                api_json::<Value>(resp).await?;
+            }
+            println!("Removed mail domain '{seg}'. You can delete its DNS records now.");
+        }
+    }
+    Ok(())
+}
+
+async fn run_key(cmd: MailKeyCommand) -> anyhow::Result<()> {
+    let client = auth_client()?;
+    match cmd {
+        MailKeyCommand::Create { label, project, api } => {
+            let id = resolve_project_id(project)?;
+            let resp = client
+                .post(format!("{api}/projects/{id}/mail/keys"))
+                .json(&serde_json::json!({ "label": label }))
+                .send()
+                .await?;
+            let k: Value = api_json(resp).await?;
+            println!("Created mail key {}", k["key_id"].as_str().unwrap_or(""));
+            println!("  Secret (shown once, store it now): {}", k["secret"].as_str().unwrap_or(""));
+        }
+        MailKeyCommand::List { project, api } => {
+            let id = resolve_project_id(project)?;
+            let resp = client.get(format!("{api}/projects/{id}/mail/keys")).send().await?;
+            let keys: Vec<Value> = api_json(resp).await?;
+            if keys.is_empty() {
+                println!("No mail keys for project '{id}'.");
+            }
+            for k in &keys {
+                println!("  {}  {}", k["key_id"].as_str().unwrap_or(""), k["label"].as_str().unwrap_or(""));
+            }
+        }
+        MailKeyCommand::Revoke { key_id, project, api } => {
+            let id = resolve_project_id(project)?;
+            if key_id.is_empty() || !key_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                anyhow::bail!("'{key_id}' is not a mail key id");
+            }
+            let resp = client
+                .delete(format!("{api}/projects/{id}/mail/keys/{key_id}"))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                api_json::<Value>(resp).await?;
+            }
+            println!("Revoked mail key {key_id}.");
+        }
+    }
+    Ok(())
+}

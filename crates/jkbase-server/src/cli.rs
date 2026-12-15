@@ -221,6 +221,25 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
     pub(crate) admin_token: Option<String>,
 
+    // --- Managed mail (docs/managed-mail-design.md) ---
+    /// Where jkbase's own mail DNS records live (DKIM keys, bounce domains). Default `m.{domain}`.
+    #[arg(long, env = "JKBASE_MAIL_DNS_SUFFIX")]
+    pub(crate) mail_dns_suffix: Option<String>,
+
+    /// Cloudflare zone id holding the mail DNS suffix. Set together with the token file to publish
+    /// mail records; unset = nothing is published.
+    #[arg(long, env = "JKBASE_MAIL_DNS_ZONE_ID")]
+    pub(crate) mail_dns_zone_id: Option<String>,
+
+    /// File holding a Cloudflare API token scoped to DNS edit on that zone only. A file, not a
+    /// flag, so the token never shows in `ps` or the unit file.
+    #[arg(long, env = "JKBASE_MAIL_DNS_TOKEN_FILE")]
+    pub(crate) mail_dns_token_file: Option<PathBuf>,
+
+    /// SES region (bounce domains' feedback MX).
+    #[arg(long, env = "JKBASE_MAIL_SES_REGION", default_value = "ca-central-1")]
+    pub(crate) mail_ses_region: String,
+
     /// The platform's own public/uplink IP(s) (comma-separated) — where the proxy /
     /// control API / object-store terminate. Stamped into each VM's `_platform.json` as the
     /// Zone-2 deny-set so a function cannot reach `api.{domain}` (control plane) by IP or

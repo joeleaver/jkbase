@@ -333,6 +333,10 @@ pub struct AppState {
     /// When `Some` and a request presents a matching `X-Admin-Token`, the quota
     /// endpoint may raise limits above defaults. `None` = no admin path at all.
     pub admin_token: Option<String>,
+    /// Managed mail: where jkbase's own mail DNS records live (`m.{domain}`), the SES region, the
+    /// reconciler's kick and the DKIM keygen permits. The server sets it from its flags; the
+    /// default (`m.jkbase.app`, `ca-central-1`) only matters to tests.
+    pub mail: crate::mail::reconcile::MailSettings,
     /// Per-project serialization for deploy/build/rollback. A plain
     /// `std::sync::Mutex` (critical sections never await) so [`DeployLockGuard`]
     /// can release on `Drop` — a panicking spawned build task can't leak the lock.
@@ -378,6 +382,8 @@ impl AppState {
             db_drop_callback: None,
             platform_domain: "jkbase.app".to_string(),
             admin_token: None,
+            mail: crate::mail::reconcile::MailSettings::new("m.jkbase.app", "ca-central-1")
+                .expect("static default mail settings are valid"),
             deploy_locks: std::sync::Mutex::new(std::collections::HashSet::new()),
             git_pack_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PACKS)),
             pending_git_pushes: std::sync::Mutex::new(std::collections::HashMap::new()),

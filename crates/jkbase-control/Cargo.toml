@@ -17,6 +17,8 @@ tar = { workspace = true }
 argon2 = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
+rsa = { workspace = true }
+async-trait = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 tower-http = { version = "0.6", features = ["cors"] }
@@ -31,3 +33,7 @@ chrono = { workspace = true }
 # Test-only helpers (`DeployLockWitness::standalone`). Enabled by dependents' dev-dependencies
 # ONLY: under resolver 2 a dev-dependency's features never reach a non-test build.
 test-support = []
+
+[dev-dependencies]
+# Paused-clock tests of the mail reconciler loop (`tokio::time::pause`).
+tokio = { workspace = true, features = ["test-util"] }

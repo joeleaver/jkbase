@@ -4,6 +4,7 @@ pub mod domain_name;
 pub mod git_http;
 pub mod jose;
 pub mod logstore;
+pub mod mail;
 pub mod project_gate;
 pub mod store;
 pub mod webhook;
