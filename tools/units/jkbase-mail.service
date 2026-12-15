@@ -1,0 +1,91 @@
+[Unit]
+Description=jkbase managed mail edge (sandboxed; docs/managed-mail-design.md §3, D4)
+# jkbase-mail takes untrusted input (tenant sends, SNS posts) and holds no tenant data: no store,
+# no DKIM keys, no tenant disks. Every policy decision goes over the policy socket that
+# jkbase-server owns, which admits only this unit's uid (SO_PEERCRED). The server creates the
+# socket, so start after it; Wants (not Requires) so a server restart doesn't bounce the edge:
+# spooled mail waits, and the edge's socket client reconnects.
+After=network-online.target jkbase.service
+Wants=network-online.target jkbase.service
+
+# Install (not done by provision.sh or deploy-server.sh yet; nothing here changes prod):
+#   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin jkbase-mail
+#   install -m 0644 tools/units/jkbase-mail.service /etc/systemd/system/
+#   install -d -m 0700 -o root -g root /etc/jkbase-mail
+#   install -m 0600 -o root -g root /dev/null /etc/jkbase-mail/ses-send   # then fill it
+# /etc/jkbase-mail/ses-send holds the `jkbase-mail-send` key (send-only IAM user), env-file style:
+#   AWS_ACCESS_KEY_ID=...
+#   AWS_SECRET_ACCESS_KEY=...
+# It reaches the process as a systemd credential (LoadCredential below): systemd, as root, copies
+# it to a private 0400 path under $CREDENTIALS_DIRECTORY owned by the unit's user, so the source
+# stays root-only and jkbase-mail's group/other-readable check passes on its copy.
+#
+# The matching jkbase-server settings go in /var/jkbase/.env (jkbase.service's EnvironmentFile;
+# every flag has a JKBASE_* env twin, so its ExecStart doesn't change):
+#   JKBASE_MAIL_SOCKET=/run/jkbase/mail-edge/policy.sock   # = --policy-socket below
+#   JKBASE_MAIL_EDGE_UID=<uid of jkbase-mail>          # `id -u jkbase-mail`
+#   JKBASE_MAIL_EDGE_ADDR=127.0.0.1:9097               # = --listen below; mail.{domain} → here
+#   JKBASE_MAIL_SES_CONTROL_CREDENTIALS_FILE=/var/jkbase/secrets/ses-control   # 0600 root, the
+#                                                      # jkbase-mail-control key (can't send)
+#   JKBASE_MAIL_SES_EVENTS_TOPIC_ARN=arn:aws:sns:ca-central-1:315720995216:jkbase-mail-events
+#   JKBASE_MAIL_SES_REGION=ca-central-1                # the default
+# jkbase-server creates /run/jkbase/mail-edge itself (root, 0711) and refuses a directory anyone
+# else can write: the edge can reach the socket but never replace it. The socket is 0660, owned by
+# the edge's uid, and the server checks SO_PEERCRED on every connection.
+
+[Service]
+Type=simple
+User=jkbase-mail
+Group=jkbase-mail
+DynamicUser=no
+# /var/lib/jkbase-mail/spool, owned by jkbase-mail, 0700: the only path it can write.
+StateDirectory=jkbase-mail/spool
+StateDirectoryMode=0700
+LoadCredential=ses-send:/etc/jkbase-mail/ses-send
+ExecStart=/usr/local/bin/jkbase-mail \
+    --listen 127.0.0.1:9097 \
+    --policy-socket /run/jkbase/mail-edge/policy.sock \
+    --spool-dir /var/lib/jkbase-mail/spool \
+    --backend ses \
+    --ses-credentials-file ${CREDENTIALS_DIRECTORY}/ses-send \
+    --ses-region ca-central-1 \
+    --sns-topic-arn arn:aws:sns:ca-central-1:315720995216:jkbase-mail-events \
+    --message-id-domain m.jkbase.app
+Restart=on-failure
+RestartSec=2
+# Give an in-flight send time to finish and be reported; the spool keeps the rest (P0-MAIL-5).
+TimeoutStopSec=30
+
+# --- Sandbox ---
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/jkbase-mail/spool
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+RemoveIPC=yes
+KeyringMode=private
+
+[Install]
+WantedBy=multi-user.target
