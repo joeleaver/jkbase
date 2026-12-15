@@ -2494,7 +2494,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-credential-types",
+ "aws-sdk-sesv2",
  "axum",
+ "base64",
  "chrono",
  "clap",
  "cron",
@@ -2516,6 +2519,7 @@ dependencies = [
  "libc",
  "rcgen 0.13.2",
  "reqwest",
+ "rsa",
  "rustls 0.23.40",
  "rustls-pemfile",
  "serde",
@@ -2533,6 +2537,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

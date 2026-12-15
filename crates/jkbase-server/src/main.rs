@@ -34,6 +34,7 @@ mod l4_runtime;
 mod layer_plan;
 mod log_shipper;
 mod mail_dns_cloudflare;
+mod mail_ses;
 mod metering;
 mod metering_loop;
 mod mirror;
