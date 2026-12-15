@@ -215,6 +215,12 @@ kills what is in it at the next start or stop, as systemd's kill-on-stop did whe
 were in the service cgroup, and removes idle ones quietly. The parent itself never holds a
 process (cgroup v2's no-internal-process rule for a delegating parent).
 
+Two side effects of a leaf per target. The leaves inherit `+memory`, so page cache a `cp` or dump
+charged to one pins that removed leaf's memory cgroup as a dying cgroup until the cache is
+reclaimed; the VM leaves already do the same, and this doubles it. And dirty data still unwritten
+when a leaf is removed moves to the nearest live ancestor, `jkbase-build`: it stays under the cap,
+in the parent's own queue, which is served in turn with the leaves.
+
 Everything is best-effort and logged, like the build cgroup: a host that refuses runs as before.
 
 ## 5. Can a hostile build escape?
@@ -232,9 +238,11 @@ Everything is best-effort and logged, like the build cgroup: a host that refuses
   as it has more VMs; the job's VM-slot pool (a target holds a slot for its whole build) bounds
   both.
 - **Get the host to do its I/O:** the host's build subprocesses run in that build's own
-  `_host-…` leaf, under the cap. What's left in the server process itself is small and bounded:
-  hashing collected layers (read right after `debugfs` wrote them, so mostly page cache) and
-  writing manifests, all capped by the output quotas.
+  `_host-…` leaf, under the cap. Some reads still happen in the server process, at the service's
+  priority: hashing collected layers (read right after `debugfs` wrote them, so mostly page
+  cache), the layer cache's extent hash of a warm-cache image (up to its allocated size), and
+  writing manifests. These predate this design and are bounded by the output and cache quotas,
+  but are not capped.
 - **Push I/O to the root cgroup** (unthrottled): journal commits (`jbd2`) and flushes. A guest can't
   force host flushes: build drives use Firecracker's default `cache_type` (`Unsafe`), so guest
   flushes are acknowledged without an `fsync`.
