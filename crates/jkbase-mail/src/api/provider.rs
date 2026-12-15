@@ -9,29 +9,14 @@
 //! SNS delivers the event again later (the server's replay key makes that safe).
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-use super::{ApiState, BODY_READ_TIMEOUT, error, read_body};
+use super::{ApiState, BODY_READ_TIMEOUT, read_body};
 use crate::policy::PolicyError;
-use crate::sns::{MAX_BODY_BYTES, Verified, parse_ses_event};
-
-/// The global token bucket, ahead of the body read.
-pub(super) async fn rate_limit(
-    State(st): State<Arc<ApiState>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let ok = st.sns_bucket.lock().unwrap().take_at(Instant::now());
-    if !ok {
-        return error(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "slow down");
-    }
-    next.run(req).await
-}
+use crate::sns::{MAX_BODY_BYTES, SnsError, Verified, parse_ses_event};
 
 pub(super) async fn ses(State(st): State<Arc<ApiState>>, req: Request) -> Response {
     let Some(verifier) = st.sns.clone() else {
@@ -43,6 +28,11 @@ pub(super) async fn ses(State(st): State<Arc<ApiState>>, req: Request) -> Respon
     };
     let verified = match verifier.verify(&body, crate::now_unix()).await {
         Ok(v) => v,
+        // Our side couldn't check it now (cert fetch failed or metered): 503, so SNS retries.
+        Err(e @ (SnsError::CertFetch(_) | SnsError::Busy)) => {
+            tracing::warn!(error = %e, "SNS body deferred");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         Err(e) => {
             // The error names the failed check, never a field's value.
             tracing::warn!(error = %e, "SNS body refused");

@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use aws_sdk_sesv2::config::{BehaviorVersion, Credentials, Region};
-use aws_sdk_sesv2::error::SdkError;
+use aws_sdk_sesv2::error::{ProvideErrorMetadata as _, SdkError};
 use aws_sdk_sesv2::operation::send_email::SendEmailError;
 use aws_sdk_sesv2::primitives::Blob;
 use aws_sdk_sesv2::types::{Destination, EmailContent, RawMessage};
@@ -116,13 +116,38 @@ fn classify_service(e: &SendEmailError, status: u16) -> SubmitError {
         }
         E::NotFoundException(_) => SubmitError::Permanent("NotFound".into()),
         E::BadRequestException(_) => SubmitError::Permanent("BadRequest".into()),
-        // An error code this SDK doesn't model: judge by status, keep the mail on a 5xx.
+        // An error code this SDK doesn't model: judge by code and status.
+        _ => classify_unmodelled(e.code(), status),
+    }
+}
+
+/// Codes that say *our* request was refused: a stale or rotated send key, a clock out of step,
+/// an IAM change. The message is fine, so a 202'd message must wait (to the 24 h horizon, where it
+/// fails visibly) rather than be dropped as if the tenant had sent something bad.
+const PLATFORM_FAULT_CODES: &[&str] = &[
+    "AccessDenied",
+    "AccessDeniedException",
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "IncompleteSignature",
+    "InvalidClientTokenId",
+    "InvalidSignatureException",
+    "MissingAuthenticationToken",
+    "RequestExpired",
+    "SignatureDoesNotMatch",
+    "UnrecognizedClientException",
+];
+
+fn classify_unmodelled(code: Option<&str>, status: u16) -> SubmitError {
+    match code {
+        Some(c) if PLATFORM_FAULT_CODES.contains(&c) => SubmitError::Temporary(c.to_owned()),
         _ => classify_status(status),
     }
 }
 
 fn classify_status(status: u16) -> SubmitError {
-    if status == 429 || status >= 500 {
+    // 401/403 without a code we know is still an auth refusal of our request, not of the message.
+    if status == 401 || status == 403 || status == 429 || status >= 500 {
         SubmitError::Temporary(format!("HTTP{status}"))
     } else {
         SubmitError::Permanent(format!("HTTP{status}"))
@@ -230,7 +255,24 @@ mod tests {
         ));
         assert!(matches!(classify_status(503), SubmitError::Temporary(_)));
         assert!(matches!(classify_status(429), SubmitError::Temporary(_)));
-        assert!(matches!(classify_status(403), SubmitError::Permanent(_)));
+        // A refusal of *our* request (key, clock, IAM) keeps the mail; a bad message doesn't.
+        assert!(matches!(classify_status(403), SubmitError::Temporary(_)));
+        assert!(matches!(classify_status(401), SubmitError::Temporary(_)));
+        assert!(matches!(classify_status(400), SubmitError::Permanent(_)));
+        for c in [
+            "RequestExpired",
+            "SignatureDoesNotMatch",
+            "InvalidClientTokenId",
+        ] {
+            assert!(matches!(
+                classify_unmodelled(Some(c), 400),
+                SubmitError::Temporary(_)
+            ));
+        }
+        assert!(matches!(
+            classify_unmodelled(Some("SomethingElse"), 400),
+            SubmitError::Permanent(_)
+        ));
     }
 
     #[test]

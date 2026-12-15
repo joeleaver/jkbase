@@ -452,3 +452,29 @@ fn config_shapes() {
     assert!(mk("ca-central-1.evil.com", TOPIC).is_err());
     assert!(mk(REGION, "arn:aws:sns:ca-central-1:123456789012:").is_err());
 }
+
+/// A flood of bodies naming fresh `*.pem` files on the pinned host costs a bounded number of
+/// fetches, answers `Busy` (the route's 503, so real SNS retries), and never blocks events whose
+/// cert is already cached: the junk can't make SNS give up on real bounces and complaints.
+#[tokio::test]
+async fn cert_fetches_are_metered_but_cached_certs_still_verify() {
+    let (v, f) = verifier();
+    let mut real = notification(TOPIC);
+    v.verify(&sign(&mut real), NOW).await.unwrap();
+    let mut busy = 0;
+    for i in 0..50 {
+        let mut junk = notification(TOPIC);
+        junk["MessageId"] = json!(format!("junk-{i}"));
+        junk["SigningCertURL"] = json!(format!(
+            "https://sns.ca-central-1.amazonaws.com/SimpleNotificationService-x{i}.pem"
+        ));
+        if matches!(v.verify(&sign(&mut junk), NOW).await, Err(SnsError::Busy)) {
+            busy += 1;
+        }
+    }
+    assert!(f.calls.load(Ordering::SeqCst) <= 1 + CERT_FETCH_BURST as usize);
+    assert!(busy >= 50 - CERT_FETCH_BURST as usize);
+    let mut later = notification(TOPIC);
+    later["MessageId"] = json!("after-the-flood");
+    v.verify(&sign(&mut later), NOW).await.unwrap();
+}

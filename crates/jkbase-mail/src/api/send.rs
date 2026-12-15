@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use jkbase_common::mail_edge::{Authorization, AuthorizeRequest, AuthorizeResponse, Stream};
 use serde_json::json;
 
-use super::{ApiState, BODY_READ_TIMEOUT, MAX_SEND_BODY, error, read_body};
+use super::{ApiState, BODY_READ_TIMEOUT, MAX_SEND_BODY, SEND_SLOT_WAIT, error, read_body};
 use crate::message::{MessageError, Prepared, SendRequest, prepare};
 use crate::policy::PolicyError;
 use crate::spool::SpoolError;
@@ -70,6 +70,17 @@ pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Respo
             "send needs Authorization: Bearer jkmk_…",
         );
     };
+    let slot =
+        match tokio::time::timeout(SEND_SLOT_WAIT, st.send_slots.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            _ => {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "busy",
+                    "too many sends in progress; retry shortly",
+                );
+            }
+        };
     let body = match read_body(req.into_body(), MAX_SEND_BODY, BODY_READ_TIMEOUT).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -117,7 +128,12 @@ pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Respo
     drop(sr);
     // From here the work runs to completion in its own task: a client that disconnects (dropping
     // this handler) must not cancel a spool write halfway, or strand a reservation.
-    let task = tokio::spawn(accept(st, key, stream, msg_id, prepared, now));
+    // The slot goes with it: the body's copies live until the spool write is done.
+    let task = tokio::spawn(async move {
+        let r = accept(st, key, stream, msg_id, prepared, now).await;
+        drop(slot);
+        r
+    });
     match task.await {
         Ok(r) => r,
         Err(_) => error(

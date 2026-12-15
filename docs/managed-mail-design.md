@@ -561,7 +561,9 @@ better one):**
   Warm-up starts at 200/day and doubles per week since approval up to `mail_sent_per_day`; lifting a
   gate pause restarts warm-up. The 20/minute burst is per `mail_id` and in memory (a restart forgives
   at most a minute; the daily cap is durable). A project blocked for bandwidth can't send:
-  `mail_bytes` count toward bandwidth (§4(i)).
+  `mail_bytes` count toward bandwidth (§4(i)). `mail_bytes` is the leg to the provider, which
+  jkbase pays for wherever the message came from; a send from the project's own VM also crossed
+  its TAP, and that leg is metered as the VM's traffic like any other request it makes.
 - **The gate is one write transaction** (`Store::authorize_mail_send`): key → owner re-bind →
   approval → global/project/stream pause → stream → provisioned → From/Sender alignment → recipients
   → suppression → size → bandwidth block → daily cap → burst → reservation. A refusal reserves
@@ -574,6 +576,17 @@ better one):**
 - **The spool** keeps envelopes in `RedbControlStore` and bodies as fsync'd files (temp, fsync,
   rename, fsync dir) before `202`; `LocalFsBlobStore` wasn't used because it doesn't fsync the
   directory after its rename. The per-project queued-bytes cap is reserved before any write.
+- **The edge bounds what an unauthenticated caller can cost.** At most 16 send bodies are read at
+  once (a fake `jkmk_` key is only refused after its body is parsed), under a `MemoryMax`. The SNS
+  route has no route-wide rate limit: that let a flood of junk make SNS's real complaint deliveries
+  fail until SNS gave up, dodging the gate. Only cert fetches are metered, a refused fetch is a
+  503 so SNS retries, and cached-cert events always verify.
+- **A refusal of jkbase's own request** (stale key, clock skew, IAM) keeps the mail until the 24 h
+  horizon; only a message-specific SES error fails it at once.
+- **Spooled mail is re-checked against its sender before every attempt:** a From domain the
+  project no longer holds, or a revoked key, drops it.
+- **The edge's unit** hides `/var/jkbase` (the store, holding every DKIM key, and the server's
+  tokens) and the private address ranges (the tenant bridges) from the edge entirely.
 - **The edge socket** (`/run/jkbase/mail-edge/policy.sock`) lives in a root-owned 0711 directory;
   the socket is 0660 and the server checks `SO_PEERCRED` (the edge's uid, never root) on every
   connection. Replies: 200 done, 409 final (stop retrying), 5xx retry.

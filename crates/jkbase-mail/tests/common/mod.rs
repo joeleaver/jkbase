@@ -188,6 +188,7 @@ pub struct Edge {
     pub capture: Arc<CaptureBackend>,
     pub worker: Worker,
     pub app: Router,
+    pub state: Arc<ApiState>,
 }
 
 pub struct Harness {
@@ -265,11 +266,13 @@ impl Harness {
             worker.wake_handle(),
         )
         .unwrap();
+        let state = Arc::new(state);
         Edge {
             spool,
             capture,
             worker,
-            app: api::router(Arc::new(state)),
+            app: api::router(state.clone()),
+            state,
         }
     }
 }

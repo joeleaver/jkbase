@@ -11,7 +11,7 @@ mod provider;
 mod send;
 mod serve;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -19,7 +19,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::policy::PolicyClient;
 use crate::sns::SnsVerifier;
@@ -34,8 +34,11 @@ pub const MAX_SEND_BODY: usize = 15 * 1024 * 1024;
 /// connection and a buffer). 15 MiB in two minutes is ~128 KiB/s.
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// A global token bucket: the SNS route's only defence against a flood of signed-looking bodies,
-/// each of which could cost a signature check (and, for a new cert URL on the pinned host, a fetch).
+/// A token bucket. It meters only the SNS cert *fetch* (the one costly step a forged body can
+/// trigger), never the route: a route-wide bucket let anyone flooding junk at `/_provider/ses` make
+/// SNS's real bounce and complaint deliveries 429 until SNS gave up, so a tenant could dodge its own
+/// reputation gate. Parsing, the topic match and a cached-cert signature check are cheap and
+/// bounded by the connection cap and body limit.
 pub struct TokenBucket {
     capacity: f64,
     per_sec: f64,
@@ -44,10 +47,10 @@ pub struct TokenBucket {
 }
 
 impl TokenBucket {
-    pub fn new(capacity: u32, per_sec: u32) -> Self {
+    pub fn new(capacity: u32, per_sec: f64) -> Self {
         Self {
             capacity: f64::from(capacity),
-            per_sec: f64::from(per_sec),
+            per_sec,
             tokens: f64::from(capacity),
             last: Instant::now(),
         }
@@ -67,10 +70,13 @@ impl TokenBucket {
     }
 }
 
-/// SNS deliveries allowed per second, sustained, and as a burst. SES events track sends (a few
-/// per message), and SNS retries what we refuse, so a cap only delays a genuine spike.
-pub const SNS_PER_SEC: u32 = 100;
-pub const SNS_BURST: u32 = 500;
+/// `/v1/send` bodies being read or worked on at once. Each can hold ~4 copies of a 15 MiB body
+/// (the read, the parsed `raw`, the decode, the canonical form), and the bearer is only checked for
+/// shape until the server's gate runs, so without this 1024 fake-key connections could make the
+/// edge allocate ~50 GiB. 16 × ~60 MiB stays under the unit's `MemoryMax`.
+pub const SENDS_IN_FLIGHT: usize = 16;
+/// How long a send waits for a slot before a 503 (the client retries).
+pub const SEND_SLOT_WAIT: Duration = Duration::from_secs(30);
 
 pub struct ApiState {
     pub policy: Arc<dyn PolicyClient>,
@@ -80,7 +86,8 @@ pub struct ApiState {
     /// GETs a verified `SubscribeURL`: HTTPS only, no redirects (the verifier pinned the host;
     /// a redirect would leave it).
     pub subscribe_client: reqwest::Client,
-    pub sns_bucket: Mutex<TokenBucket>,
+    /// See [`SENDS_IN_FLIGHT`]; taken before the body is read.
+    pub send_slots: Arc<Semaphore>,
     /// Kicks the delivery worker after an accept.
     pub wake: Arc<Notify>,
 }
@@ -103,24 +110,17 @@ impl ApiState {
             spool,
             sns,
             subscribe_client,
-            sns_bucket: Mutex::new(TokenBucket::new(SNS_BURST, SNS_PER_SEC)),
+            send_slots: Arc::new(Semaphore::new(SENDS_IN_FLIGHT)),
             wake,
         })
     }
 }
 
 pub fn router(state: Arc<ApiState>) -> Router {
-    let sns = Router::new()
-        .route("/_provider/ses", post(provider::ses))
-        // Before the body is read: a flood costs a token check, not a 256 KiB read.
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            provider::rate_limit,
-        ));
     Router::new()
         .route("/v1/send", post(send::send))
+        .route("/_provider/ses", post(provider::ses))
         .route("/healthz", get(|| async { "ok" }))
-        .merge(sns)
         .with_state(state)
 }
 
@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn bucket_refills_at_its_rate() {
         let t0 = Instant::now();
-        let mut b = TokenBucket::new(2, 1);
+        let mut b = TokenBucket::new(2, 1.0);
         b.last = t0;
         assert!(b.take_at(t0));
         assert!(b.take_at(t0));

@@ -485,3 +485,38 @@ async fn orphaned_body_reservation_is_released() {
     assert_eq!(reserved_today(&h.store), 0);
     assert!(edge.capture.captured().is_empty());
 }
+
+/// Bodies in flight are bounded before any is read: with every slot taken, a send waits, then
+/// gets 503 without its body ever being buffered (a fake key can't make the edge allocate).
+#[tokio::test]
+async fn sends_in_flight_are_bounded() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    let held = edge
+        .state
+        .send_slots
+        .clone()
+        .acquire_many_owned(jkbase_mail::api::SENDS_IN_FLIGHT as u32)
+        .await
+        .unwrap();
+    tokio::time::pause();
+    let (s, v) = post(
+        &edge.app,
+        "/v1/send",
+        Some("jkmk_not_a_real_key"),
+        send_body("receipts@acme.example", &["bob@example.org"]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["code"], "busy");
+    tokio::time::resume();
+    drop(held);
+    let (s, v) = post(
+        &edge.app,
+        "/v1/send",
+        Some(&h.secret),
+        send_body("receipts@acme.example", &["bob@example.org"]),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+}

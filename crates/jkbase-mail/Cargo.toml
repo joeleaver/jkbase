@@ -51,6 +51,8 @@ aws-credential-types = "1"
 # Self-signed RSA certs for the SNS verifier tests.
 rcgen = { workspace = true }
 tempfile = "3"
+# `time::pause` for the send-slot test.
+tokio = { workspace = true, features = ["test-util"] }
 # The e2e tests run the REAL server side of the edge protocol (store + edge router).
 jkbase-control = { workspace = true }
 tower = { workspace = true, features = ["util"] }

@@ -55,6 +55,18 @@ RestartSec=2
 # Give an in-flight send time to finish and be reported; the spool keeps the rest (P0-MAIL-5).
 TimeoutStopSec=30
 
+# --- Resources ---
+# Bodies in flight are capped in the edge (16 sends × ~60 MiB); this is the backstop, so a bug
+# OOMs the edge, never a tenant VM or jkbase-server.
+MemoryMax=2G
+TasksMax=512
+
+# --- Network ---
+# The edge talks to SES/SNS over the internet and to the server over a Unix socket. It never
+# needs the tenant bridges or private ranges: a compromised edge mustn't reach a VM's :80 behind
+# the proxy's back. Loopback stays open (its listener is there; the proxy connects to it).
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10
+
 # --- Sandbox ---
 UMask=0077
 NoNewPrivileges=yes
@@ -62,6 +74,10 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
 ReadWritePaths=/var/lib/jkbase-mail/spool
+# ProtectSystem leaves the host *readable*. The server's state (control.redb holds every tenant's
+# DKIM key, .env the DNS-01 token) and the server's drop-ins must be invisible, not just
+# read-only: a bug in the edge's hostile-input parsers must not read them (P0-MAIL-8).
+InaccessiblePaths=/var/jkbase -/etc/jkbase -/root -/var/backups
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

@@ -50,6 +50,9 @@ pub struct SendRecord {
     pub key_id: String,
     pub stream: Stream,
     pub from: String,
+    /// The `Sender` the gate allowed, if any; re-checked with `from` before every attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
     /// Envelope recipients, case-folded and deduplicated.
     pub recipients: Vec<String>,
     pub size: u64,
@@ -311,6 +314,7 @@ impl Store {
             key_id: key.key_id.clone(),
             stream: req.stream,
             from: fold_address(&req.from),
+            sender: req.sender.as_deref().map(fold_address),
             recipients,
             size: req.size,
             created_unix: now,
@@ -509,14 +513,14 @@ impl Store {
     /// The worker's pre-submit question: may this spooled send go now? A pause holds it (it
     /// still expires at the edge's retry horizon); a send whose project or approval is gone, or
     /// that is already settled, is dropped.
-    pub fn check_mail_send(&self, send_id: &str) -> Result<CheckResponse> {
-        let txn = self.db.begin_read()?;
-        let Some(v) = txn.open_table(MAIL_SENDS)?.get(send_id)? else {
+    pub fn check_mail_send(&self, send_id: &str, mail_suffix: &str) -> Result<CheckResponse> {
+        // A write transaction only to share the gate's readers; it is dropped, never committed.
+        let txn = self.db.begin_write()?;
+        let Some(rec) = Self::get_send_in(&txn, send_id)? else {
             return Ok(CheckResponse::Drop {
                 reason: "unknown send".into(),
             });
         };
-        let rec: SendRecord = decode(v.value())?;
         if rec.state != SendState::Authorized {
             return Ok(CheckResponse::Drop {
                 reason: "send already settled".into(),
@@ -547,6 +551,39 @@ impl Store {
             return Ok(CheckResponse::Hold {
                 reason: pause_message(rec.stream, p),
             });
+        }
+        // A send can wait up to a day: re-ask what the gate asked about the sender. A From domain
+        // the project lost (and someone else may now hold), or a revoked key, stops it here
+        // (P0-MAIL-2), instead of trusting that the provider was already re-pointed.
+        let key_live = txn
+            .open_table(MAIL_KEYS_BY_PROJECT)?
+            .get(format!("{}:{}", rec.project_id, rec.key_id).as_str())?
+            .is_some();
+        if !key_live {
+            return Ok(CheckResponse::Drop {
+                reason: "the mail key was revoked".into(),
+            });
+        }
+        let provisioned: Option<MailProvisioned> = match txn
+            .open_table(MAIL_PROVISIONED)?
+            .get(rec.mail_id.as_str())?
+        {
+            Some(v) => Some(decode(v.value())?),
+            None => None,
+        };
+        let verified = match provisioned
+            .filter(|p| p.project_id == rec.project_id && p.streams.contains(&rec.stream))
+        {
+            Some(p) => Self::sendable_domains_in(&txn, &rec.project_id, &p)?,
+            None => Vec::new(),
+        };
+        let senders = std::iter::once(rec.from.as_str()).chain(rec.sender.as_deref());
+        for addr in senders {
+            if policy::sending_domain(addr, &verified, mail_suffix).is_none() {
+                return Ok(CheckResponse::Drop {
+                    reason: "the From domain is no longer this project's".into(),
+                });
+            }
         }
         Ok(CheckResponse::Proceed)
     }

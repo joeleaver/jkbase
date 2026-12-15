@@ -156,7 +156,11 @@ async fn release(State(st): State<Arc<EdgeState>>, Json(req): Json<ReleaseReques
 
 async fn check(State(st): State<Arc<EdgeState>>, Json(req): Json<CheckRequest>) -> Response {
     let s = st.clone();
-    match blocking("check", move || s.store.check_mail_send(&req.send_id)).await {
+    match blocking("check", move || {
+        s.store.check_mail_send(&req.send_id, &s.mail_suffix)
+    })
+    .await
+    {
         Ok(r) => Json(r).into_response(),
         Err(r) => r,
     }

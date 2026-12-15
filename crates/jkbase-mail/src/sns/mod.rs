@@ -17,6 +17,7 @@ mod ses;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use base64::Engine as _;
 use rsa::RsaPublicKey;
@@ -25,6 +26,8 @@ use rsa::pkcs8::DecodePublicKey;
 use rsa::signature::Verifier as _;
 use serde::Deserialize;
 use sha2::Sha256;
+
+use crate::api::TokenBucket;
 
 pub use checks::MAX_SKEW_SECS;
 pub use fetch::{CertFetcher, HttpsCertFetcher, MAX_CERT_BYTES};
@@ -75,6 +78,8 @@ pub enum SnsError {
     Stale,
     #[error("SNS SubscribeURL is not the pinned SNS host")]
     BadSubscribeUrl,
+    #[error("SNS cert fetches are over their rate")]
+    Busy,
 }
 
 /// The envelope fields we read. Unknown fields are ignored (SNS adds e.g. `UnsubscribeURL`);
@@ -122,7 +127,14 @@ pub struct SnsVerifier {
     cfg: SnsConfig,
     fetcher: Arc<dyn CertFetcher>,
     cache: Mutex<CertCache>,
+    /// Meters cert fetches: distinct `*.pem` names on the pinned host each cost an outbound
+    /// HTTPS fetch. SNS rotates its signing cert rarely, so a handful a minute is plenty.
+    fetches: Mutex<TokenBucket>,
 }
+
+/// Cert fetches: a burst of [`CERT_FETCH_BURST`], then one per [`CERT_FETCH_EVERY_SECS`].
+const CERT_FETCH_BURST: u32 = 4;
+const CERT_FETCH_EVERY_SECS: f64 = 15.0;
 
 impl SnsVerifier {
     /// Refuses a region or topic that isn't a plain `aws`-partition shape, so a typo in config
@@ -142,6 +154,10 @@ impl SnsVerifier {
             cfg,
             fetcher,
             cache: Mutex::new(CertCache::default()),
+            fetches: Mutex::new(TokenBucket::new(
+                CERT_FETCH_BURST,
+                1.0 / CERT_FETCH_EVERY_SECS,
+            )),
         })
     }
 
@@ -215,6 +231,9 @@ impl SnsVerifier {
         let cert = match cached {
             Some(c) => c,
             None => {
+                if !self.fetches.lock().unwrap().take_at(Instant::now()) {
+                    return Err(SnsError::Busy);
+                }
                 // Fetched outside the lock: a slow fetch mustn't stall verification of cached certs.
                 let pem = self
                     .fetcher
