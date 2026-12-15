@@ -1,0 +1,266 @@
+//! `POST /v1/send` (§4(d)): bearer key → strict parse → server authorize → durable spool → `202`.
+//!
+//! The order is the point. Nothing reaches the server without a well-formed `jkmk_` bearer (a
+//! malformed one never costs a store lookup). The server sees only what the strict parser read
+//! (one From, the envelope, the final size). `202` is answered only after the spool's fsyncs
+//! (P0-MAIL-5); if spooling fails the reservation goes back.
+
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use jkbase_common::mail_edge::{Authorization, AuthorizeRequest, AuthorizeResponse, Stream};
+use serde_json::json;
+
+use super::{ApiState, BODY_READ_TIMEOUT, MAX_SEND_BODY, error, read_body};
+use crate::message::{MessageError, Prepared, SendRequest, prepare};
+use crate::policy::PolicyError;
+use crate::spool::SpoolError;
+
+/// `jkmk_` + base64url of 32 bytes is 48 chars; allow headroom, refuse anything absurd.
+const MAX_KEY_LEN: usize = 128;
+
+/// The presented key, if the header is exactly `Bearer jkmk_<base64url>`.
+fn bearer_key(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, key) = v.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let rest = key.strip_prefix("jkmk_")?;
+    let ok = key.len() <= MAX_KEY_LEN
+        && !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    ok.then(|| key.to_string())
+}
+
+/// The `Message-ID` value (without brackets) of the normalised message: ours, or the tenant's
+/// own where the raw parser kept a well-formed one.
+fn message_id_of(bytes: &[u8]) -> Option<String> {
+    let head_end = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(bytes.len());
+    let head = std::str::from_utf8(&bytes[..head_end]).ok()?;
+    let mut lines = head.split("\r\n").peekable();
+    while let Some(line) = lines.next() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("message-id") {
+            continue;
+        }
+        let mut v = value.trim().to_string();
+        while let Some(next) = lines.next_if(|l| l.starts_with([' ', '\t'])) {
+            v.push_str(next.trim());
+        }
+        return Some(v.trim_start_matches('<').trim_end_matches('>').to_string());
+    }
+    None
+}
+
+pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Response {
+    let Some(key) = bearer_key(req.headers()) else {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "send needs Authorization: Bearer jkmk_…",
+        );
+    };
+    let body = match read_body(req.into_body(), MAX_SEND_BODY, BODY_READ_TIMEOUT).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    // Serde's message goes back to the tenant (it's their own input) but is never logged.
+    let sr: SendRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                &format!("body is not a valid send request: {e}"),
+            );
+        }
+    };
+    drop(body);
+    let stream = match sr.stream.as_deref() {
+        None => Stream::Transactional,
+        Some(s) => match Stream::parse(s) {
+            Some(s) => s,
+            None => {
+                return error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "bad_stream",
+                    "stream must be \"transactional\" or \"marketing\"",
+                );
+            }
+        },
+    };
+    let msg_id = format!("msg_{}", crate::random_hex(16));
+    let now = crate::now_unix();
+    let prepared = match prepare(&sr, &msg_id, now) {
+        Ok(p) => p,
+        Err(MessageError::TooLarge) => {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                &MessageError::TooLarge.to_string(),
+            );
+        }
+        Err(e @ MessageError::Invalid(_)) => {
+            return error(StatusCode::BAD_REQUEST, "invalid_message", &e.to_string());
+        }
+    };
+    drop(sr);
+    // From here the work runs to completion in its own task: a client that disconnects (dropping
+    // this handler) must not cancel a spool write halfway, or strand a reservation.
+    let task = tokio::spawn(accept(st, key, stream, msg_id, prepared, now));
+    match task.await {
+        Ok(r) => r,
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        ),
+    }
+}
+
+async fn accept(
+    st: Arc<ApiState>,
+    key: String,
+    stream: Stream,
+    msg_id: String,
+    prepared: Prepared,
+    now: u64,
+) -> Response {
+    let areq = AuthorizeRequest {
+        key_secret: key,
+        stream,
+        from: prepared.from.clone(),
+        sender: prepared.sender.clone(),
+        recipients: prepared.recipients.clone(),
+        size: prepared.bytes.len() as u64,
+    };
+    let auth: Authorization = match st.policy.authorize(&areq).await {
+        Ok(AuthorizeResponse::Authorized(a)) => a,
+        Ok(AuthorizeResponse::Refused(r)) => {
+            let status =
+                StatusCode::from_u16(r.code.http_status()).unwrap_or(StatusCode::FORBIDDEN);
+            let code = serde_json::to_value(r.code)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            tracing::info!(code = %code, "mail send refused by policy");
+            return error(status, &code, &r.message);
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "mail authorize failed");
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "mail is temporarily unavailable; try again",
+            );
+        }
+    };
+    let message_id = message_id_of(&prepared.bytes).unwrap_or_else(|| msg_id.clone());
+    let res = st
+        .spool
+        .accept(
+            &auth,
+            &msg_id,
+            &prepared.from,
+            &prepared.recipients,
+            prepared.bytes,
+            now,
+        )
+        .await;
+    match res {
+        Ok(()) => {
+            st.wake.notify_one();
+            tracing::info!(send_id = %auth.send_id, project = %auth.project_id, "mail spooled");
+            (
+                StatusCode::ACCEPTED,
+                axum::Json(json!({ "id": auth.send_id, "message_id": message_id })),
+            )
+                .into_response()
+        }
+        Err(SpoolError::OverCap) => {
+            release(&st, &auth.send_id).await;
+            error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "queue_full",
+                "this project's outbound queue is full; try again later",
+            )
+        }
+        Err(SpoolError::Io(e)) => {
+            tracing::error!(send_id = %auth.send_id, error = %e, "mail spool write failed");
+            release(&st, &auth.send_id).await;
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "mail is temporarily unavailable; try again",
+            )
+        }
+    }
+}
+
+/// Give a reservation back now, or remember to (the worker retries pending releases).
+async fn release(st: &ApiState, send_id: &str) {
+    match st.policy.release(send_id).await {
+        Ok(()) | Err(PolicyError::Final(_)) => {}
+        Err(e) => {
+            tracing::warn!(send_id, error = %e, "mail release deferred");
+            if let Err(e) = st.spool.add_release(send_id).await {
+                // The server's record stays reserved until its own retention ends it.
+                tracing::error!(send_id, error = %e, "mail release could not be recorded");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn h(v: &str) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        m.insert(header::AUTHORIZATION, HeaderValue::from_str(v).unwrap());
+        m
+    }
+
+    #[test]
+    fn bearer_shape() {
+        assert_eq!(
+            bearer_key(&h("Bearer jkmk_abc-_09")).as_deref(),
+            Some("jkmk_abc-_09")
+        );
+        assert_eq!(bearer_key(&h("bearer jkmk_x")).as_deref(), Some("jkmk_x"));
+        assert!(bearer_key(&HeaderMap::new()).is_none());
+        for bad in [
+            "Bearer jkmk_",
+            "Bearer jkak_abc",
+            "Basic jkmk_abc",
+            "Bearer  jkmk_abc",
+            "Bearer jkmk_a b",
+            "Bearer jkmk_a.b",
+            "jkmk_abc",
+        ] {
+            assert!(bearer_key(&h(bad)).is_none(), "{bad}");
+        }
+        let long = format!("Bearer jkmk_{}", "a".repeat(200));
+        assert!(bearer_key(&h(&long)).is_none());
+    }
+
+    #[test]
+    fn finds_the_message_id() {
+        let m = b"From: a@b\r\nMessage-ID: <msg_1@b.example>\r\nSubject: x\r\n\r\nMessage-ID: no";
+        assert_eq!(message_id_of(m).as_deref(), Some("msg_1@b.example"));
+        let folded = b"message-id:\r\n <x@y>\r\n\r\n";
+        assert_eq!(message_id_of(folded).as_deref(), Some("x@y"));
+        assert_eq!(message_id_of(b"Subject: x\r\n\r\n"), None);
+    }
+}
