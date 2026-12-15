@@ -6,6 +6,7 @@ mod database;
 mod facts;
 mod function;
 mod l4;
+mod mail;
 mod server;
 mod site;
 
@@ -16,6 +17,7 @@ pub use facts::{
 };
 pub use function::{EgressPolicy, FunctionConfig, ResolvedEgress, resolve_egress};
 pub use l4::{L4PortConfig, L4Proto};
+pub use mail::{MailConfig, MailEventsConfig, MailInboundConfig};
 pub use server::{Builder, HealthCheckConfig, ServerConfig, VolumeConfig, rel_within};
 pub use site::{HostingConfig, ResolvedSite, SiteBuild, SiteConfig};
 
@@ -55,6 +57,9 @@ pub struct ProjectConfig {
     /// channel), never authored here. v1 = UDP (TeamSpeak voice); TCP is a follow-on.
     #[serde(default)]
     pub l4: HashMap<String, L4PortConfig>,
+    /// `[mail.*]` — managed mail for the app: `[mail.inbound]` delivers mail sent to the
+    /// project's mail domains as a signed POST (docs/managed-mail-design.md §4(g)).
+    pub mail: Option<MailConfig>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -268,6 +273,13 @@ impl ProjectConfig {
     /// `_l4.json` channel). `None` when no `[l4.*]` is declared. Preflight `validate` has
     /// already rejected an unknown proto, so a still-unresolvable entry is dropped rather
     /// than emitting a half-formed sidecar (mirrors [`Self::database_json`]).
+    /// `_mail.json` sidecar: the validated `[mail]` section with recipient patterns folded.
+    /// The inbound MX reads it back from the live deployment at RCPT time (so a rollback rolls
+    /// the rules back). `None` when there's no `[mail.inbound]`.
+    pub fn mail_json(&self) -> Option<String> {
+        self.mail.as_ref()?.sidecar_json()
+    }
+
     pub fn l4_json(&self) -> Option<String> {
         if self.l4.is_empty() {
             return None;
