@@ -10,6 +10,7 @@ mod domain_claims;
 mod domains;
 mod hosts;
 mod l4_ports;
+mod mail;
 mod projects;
 mod quota;
 mod schedules;
