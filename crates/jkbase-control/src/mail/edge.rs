@@ -238,7 +238,12 @@ async fn health(State(st): State<Arc<EdgeState>>, Json(_): Json<HealthRequest>) 
 pub async fn ledger_gc_loop(store: Store) {
     loop {
         let s = store.clone();
-        match tokio::task::spawn_blocking(move || s.gc_mail_ledger(crate::auth::timestamp())).await
+        match tokio::task::spawn_blocking(move || {
+            let now = crate::auth::timestamp();
+            // Outbound sends, then (M4) the inbound ledger and its day counters (30 days / 8).
+            Ok::<_, anyhow::Error>(s.gc_mail_ledger(now)? + s.gc_mail_inbound(now)?)
+        })
+        .await
         {
             Ok(Ok(n)) if n > 0 => tracing::info!(removed = n, "mail ledger gc"),
             Ok(Ok(_)) => {}

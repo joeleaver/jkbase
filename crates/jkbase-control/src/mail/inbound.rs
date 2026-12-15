@@ -261,9 +261,7 @@ async fn deliver(State(st): State<Arc<InboundEdge>>, body: Bytes) -> Response {
         .await;
     let now = (st.now)();
     match classify(&outcome) {
-        Classified::Delivered => {
-            settle(&st, &meta, InboundState::Delivered { at: now }).await
-        }
+        Classified::Delivered => settle(&st, &meta, InboundState::Delivered { at: now }).await,
         Classified::Retry(why) => {
             tracing::info!(in_id = %meta.in_id, project = %meta.project_id, why = %why,
                 "inbound delivery deferred");
@@ -296,10 +294,7 @@ fn classify(o: &AppOutcome) -> Classified {
 }
 
 fn retry(why: &str) -> Response {
-    Json(DeliverResponse::Retry {
-        reason: clip(why),
-    })
-    .into_response()
+    Json(DeliverResponse::Retry { reason: clip(why) }).into_response()
 }
 
 /// Record a final outcome and answer with it. A copy someone else settled first answers with

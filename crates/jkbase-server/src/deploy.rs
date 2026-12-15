@@ -168,11 +168,28 @@ pub(crate) async fn handle_deploy(
     // ONLY on deploy; wake/restore reuse the last-deployed image (a restored live
     // process can't be re-env'd), so a secret change takes effect on the next DEPLOY,
     // not on an idle wake/restart.
-    let secrets: std::collections::BTreeMap<String, String> = plat
+    let mut secrets: std::collections::BTreeMap<String, String> = plat
         .store
         .list_secrets(project_id)
         .map(|v| v.into_iter().map(|s| (s.key, s.value)).collect())
         .unwrap_or_default();
+    // Inbound mail (M4): the key the app checks each delivered message's signature with, when
+    // the (already swapped-in) live tree takes mail. Sticky across deploys; a platform value, so
+    // it replaces any tenant secret of the same name.
+    if crate::mail_inbound_host::read_live_inbound(&data_dir, project_id).is_some() {
+        match plat.store.mail_inbound_secret(project_id) {
+            Ok(s) => {
+                secrets.insert(
+                    jkbase_common::mail_inbound::SIGNING_SECRET_ENV.to_string(),
+                    s,
+                );
+            }
+            // Not fatal: deliveries wait (retry) until a deploy carries a secret.
+            Err(e) => {
+                tracing::warn!(project = %project_id, error = %e, "mail signing secret unavailable")
+            }
+        }
+    }
     // Host-asserted platform egress facts, stamped into this VM's metadata image as
     // `_platform.json` (the agent's OWN-storage host + Zone-2 deny-set). Read under the lock.
     let platform_egress = plat.platform_egress.clone();

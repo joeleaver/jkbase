@@ -85,8 +85,9 @@ pub struct AddMailDomainRequest {
 
 /// The records `md`'s owner publishes (design §4(c)): both DKIM selectors and the bounce domain as
 /// CNAMEs into our zone, plus a recommended DMARC policy. No apex SPF (it would collide with an
-/// existing one); no inbound MX until inbound mail exists (M4) — publishing one now would break a
-/// tenant's existing mail.
+/// existing one). The inbound MX (M4) is listed but never required: publishing it moves the
+/// domain's mail to jkbase, which only a tenant that wants `[mail.inbound]` should do (it would
+/// break a mailbox they host elsewhere).
 pub fn tenant_records(state: &AppState, md: &MailDomain) -> Vec<TenantDnsRecord> {
     let guard = &state.mail.guard;
     let mut out: Vec<TenantDnsRecord> = Selector::ALL
@@ -111,6 +112,16 @@ pub fn tenant_records(state: &AppState, md: &MailDomain) -> Vec<TenantDnsRecord>
         rtype: "TXT",
         value: "v=DMARC1; p=none;".into(),
         purpose: "dmarc (recommended)",
+        required: false,
+    });
+    out.push(TenantDnsRecord {
+        name: md.domain.clone(),
+        rtype: "MX",
+        value: format!(
+            "10 mx.{}",
+            jkbase_common::routing::normalize_host(&state.platform_domain)
+        ),
+        purpose: "inbound mail (only with [mail.inbound])",
         required: false,
     });
     out

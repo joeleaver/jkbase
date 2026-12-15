@@ -132,6 +132,10 @@ pub enum Command {
         /// Set how much outbound mail may wait in the spool at once, in MiB (capped likewise)
         #[arg(long)]
         set_mail_spool_mib: Option<u64>,
+        /// Set the daily inbound-mail ceiling, in recipients (capped likewise). Past it the MX
+        /// answers 452 and senders retry the next day.
+        #[arg(long)]
+        set_mail_received_per_day: Option<u64>,
         /// Platform-operator admin token. With a valid token the server allows
         /// raising limits above the platform defaults (operator-only; ignored by a
         /// server started without --admin-token). Falls back to $JKBASE_ADMIN_TOKEN.
@@ -253,6 +257,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             set_build_vcpus,
             set_mail_per_day,
             set_mail_spool_mib,
+            set_mail_received_per_day,
             admin_token,
             api,
         } => {
@@ -265,6 +270,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 build_vcpus: set_build_vcpus,
                 mail_per_day: set_mail_per_day,
                 mail_spool_mib: set_mail_spool_mib,
+                mail_received_per_day: set_mail_received_per_day,
             };
             quota::run_quota(project, set, admin_token, api).await
         }
