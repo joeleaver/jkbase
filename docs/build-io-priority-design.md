@@ -123,6 +123,29 @@ ms (p50 / p95 / p99 / max):
 - The cost is the one §3.1 noted: a cap isn't work-conserving, so builds are held to it on an idle
   disk too. Hence both caps are flags.
 
+### 3.3 Build vs build: one throttle group or one per build
+
+A cap on an undelegated `jkbase-build` makes the whole subtree one blk-throttle group, and a group
+holds its bios in one FIFO per direction. A second, single-disk emulation (rotational null_blk,
+queue depth 1, 4 ms per request, ext4) tested that: `jkbase-build` capped at 60 MiB/s and 120 IOPS,
+one leaf flooding 4 KiB buffered random writes to a 512 MiB file for 45 s, and a second build leaf
+doing a 16 KiB append + `fdatasync` every 200 ms for 30 s. ms (p50 / p95 / p99 / max), fsyncs done:
+
+| Config | Second build's fsync | Done |
+|---|---|---|
+| No cap (today) | 135 / 609 / 1004 / 1004<br>102 / 599 / 733 / 733 | 72<br>74 |
+| Cap, `io` not delegated | 39 803 (every one) ×2 runs | 2 |
+| **Cap, `io` delegated (chosen)** | 101 / 936 / 5973 / 5973<br>101 / 860 / 6476 / 6476 (with its own 32 MiB write too) | 68<br>57 |
+
+- Undelegated, the second build waits behind the flood's whole backlog: 40 s per fsync, which
+  would time builds out. Delegated, it is served round-robin and its median is today's.
+- Its tail is worse than today's (p99 ~6 s against ~1 s), because two builds now share 120 IOPS
+  instead of the whole disk. That's the cost of capping builds at all, and the flood only takes
+  its share.
+- The flood's dirty backlog (~1.4 GB here, bounded by its memory cgroup's dirty limit) drains
+  slowly at the cap. Its 4 KiB random writes drain at an HDD's random-write rate without a cap,
+  too.
+
 ## 4. Design
 
 At startup (`boot/builds.rs`, after the build cgroup is provisioned, before any build is admitted),
