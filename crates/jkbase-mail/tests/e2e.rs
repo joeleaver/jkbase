@@ -1,5 +1,6 @@
 //! The edge end to end against the REAL server side (store + edge router on a Unix socket): API →
-//! policy gate → spool → worker → capture, and events back. CI never needs AWS.
+//! policy gate → spool → worker → capture, and events back (through the in-memory queue; the
+//! poller's own outcomes are in `events.rs`). CI never needs AWS.
 
 mod common;
 
@@ -140,21 +141,17 @@ async fn refusals_capture_nothing() {
     let (s, _) = post(&edge.app, "/v1/send", Some(&h.secret), b"{".to_vec()).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
-    // A suppressed recipient: deliver once, hard-bounce it through the real SNS route, refuse.
+    // A suppressed recipient: deliver once, hard-bounce it through the event queue, refuse.
     send_ok(&edge, &h.secret, &["gone@example.org"]).await;
     edge.worker.tick(now()).await.unwrap();
     let pid = edge.capture.captured()[0].provider_id.clone();
     let bounce = json!({"eventType": "Bounce", "mail": {"messageId": pid, "timestamp": "2026-12-15T10:00:00.000Z"},
         "bounce": {"bounceType": "Permanent", "bouncedRecipients": [{"emailAddress": "gone@example.org"}],
                    "timestamp": "2026-12-15T10:00:00.000Z"}});
-    let (s, _) = post(
-        &edge.app,
-        "/_provider/ses",
-        None,
-        sns_notification("n-bounce", &bounce),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
+    let (_, st) = edge
+        .deliver_event(sns_notification("n-bounce", &bounce))
+        .await;
+    assert_eq!(st.deleted, 1, "{st:?}");
     let (s, v) = post(
         &edge.app,
         "/v1/send",
@@ -374,60 +371,6 @@ async fn temporary_retries_permanent_fails() {
     assert!(edge.spool.all().await.unwrap().is_empty());
 }
 
-/// (f) An event naming a provider id we never issued is `unknown` and changes nothing.
-#[tokio::test]
-async fn unknown_provider_id_changes_nothing() {
-    let h = Harness::new().await;
-    let edge = h.edge().await;
-    let id = send_ok(&edge, &h.secret, &["a@example.org"]).await;
-    edge.worker.tick(now()).await.unwrap();
-    let before = format!("{:?}", send_record(&h.store, &id));
-
-    let complaint = |pid: &str| {
-        json!({"eventType": "Complaint", "mail": {"messageId": pid, "timestamp": "2026-12-15T10:00:00.000Z"},
-        "complaint": {"complainedRecipients": [{"emailAddress": "a@example.org"}],
-                      "timestamp": "2026-12-15T10:00:00.000Z"}})
-    };
-    let (s, _) = post(
-        &edge.app,
-        "/_provider/ses",
-        None,
-        sns_notification("n-foreign", &complaint("never-issued-0001")),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    let out = h
-        .policy
-        .event(&ProviderEvent {
-            notification_id: "n-direct".into(),
-            provider_message_id: "never-issued-0002".into(),
-            kind: ProviderEventKind::Complaint {
-                recipients: vec!["a@example.org".into()],
-            },
-            timestamp: now(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(out, EventOutcome::Unknown);
-    assert_eq!(format!("{:?}", send_record(&h.store, &id)), before);
-    assert!(h.store.list_mail_suppressions(PROJECT).unwrap().is_empty());
-    // And the project can still send to that address.
-    send_ok(&edge, &h.secret, &["a@example.org"]).await;
-
-    // A body for another topic never reaches the server.
-    let mut forged: serde_json::Value =
-        serde_json::from_slice(&sns_notification("n-x", &complaint("p"))).unwrap();
-    forged["TopicArn"] = json!("arn:aws:sns:ca-central-1:999999999999:attacker");
-    let (s, _) = post(
-        &edge.app,
-        "/_provider/ses",
-        None,
-        serde_json::to_vec(&forged).unwrap(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-}
-
 /// (g) The per-project queued-bytes ceiling: over it is 429 and the reservation goes back.
 #[tokio::test]
 async fn spool_cap_is_enforced() {
@@ -524,38 +467,4 @@ async fn stalled_body_is_cut_off_at_the_minimum_rate() {
         "{took:?}"
     );
     assert_eq!(edge.state.sends.used(), 0);
-}
-
-/// A verified notification carrying SES's topic-setup notice is acknowledged; any other verified
-/// message that isn't a readable event is refused (and logged as an error), never acknowledged.
-#[tokio::test]
-async fn only_the_known_setup_notice_is_acknowledged() {
-    let h = Harness::new().await;
-    let edge = h.edge().await;
-    let notice = jkbase_mail::sns::SES_TOPIC_VALIDATED;
-    let (s, _) = post(
-        &edge.app,
-        "/_provider/ses",
-        None,
-        sns_notification_raw("n-setup", notice),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    for (i, m) in [
-        "Successfully validated SNS topic for Amazon SES event publishing",
-        "Your SES event format has changed.",
-        r#"{"eventKind":"Bounce"}"#,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (s, _) = post(
-            &edge.app,
-            "/_provider/ses",
-            None,
-            sns_notification_raw(&format!("n-odd-{i}"), m),
-        )
-        .await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{m}");
-    }
 }

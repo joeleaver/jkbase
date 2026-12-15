@@ -1,6 +1,8 @@
 //! SNS event authentication (§4(e), P0-MAIL-9).
 //!
-//! A valid SNS signature only proves that *some* AWS topic sent the body: anyone can make a topic
+//! Events reach us by SQS ([`crate::events`]), from a queue only our topic may send to; nothing
+//! here is public. The signature is still checked in full, as defence in depth: a queue policy
+//! is one IAM statement away from letting something else in. A valid SNS signature only proves that *some* AWS topic sent the body: anyone can make a topic
 //! in their own account and have AWS sign a forged complaint naming another project's message,
 //! pushing that project over its reputation gate. So a body is accepted only if its `TopicArn` is
 //! byte-equal to our one configured topic **and** it is signed (v2, SHA-256) by a cert fetched from
@@ -29,8 +31,8 @@ use sha2::Sha256;
 
 use certs::{CachedCert, CertStore};
 
-pub use certs::{FETCH_INTERVAL, FETCHED_MAX, INFLIGHT_MAX, TRUSTED_MAX};
-pub use checks::MAX_SKEW_SECS;
+pub use certs::{FETCHED_MAX, TRUSTED_MAX};
+pub use checks::{MAX_AGE_SECS, MAX_SKEW_SECS};
 pub use fetch::{CertFetcher, HttpsCertFetcher, MAX_CERT_BYTES};
 pub use ses::{MAX_EVENT_RECIPIENTS, SES_TOPIC_VALIDATED, parse_ses_event};
 
@@ -42,18 +44,12 @@ pub struct SnsConfig {
     pub topic_arn: String,
 }
 
+/// An SNS `Notification` for our topic, signature verified. (SQS confirms its own subscription,
+/// so `SubscriptionConfirmation` and `UnsubscribeConfirmation` are refused as malformed.)
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Verified {
-    Notification {
-        message_id: String,
-        message: String,
-    },
-    /// The caller GETs `subscribe_url` (already host-checked) to confirm. Its client must not
-    /// follow redirects, or the host check is moot.
-    SubscriptionConfirmation {
-        subscribe_url: String,
-    },
-    UnsubscribeConfirmation,
+pub struct Verified {
+    pub message_id: String,
+    pub message: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -72,12 +68,15 @@ pub enum SnsError {
     BadCert(String),
     #[error("SNS signature does not verify")]
     BadSignature,
-    #[error("SNS Timestamp is more than an hour from now")]
+    #[error("SNS Timestamp is more than a day old or an hour ahead")]
     Stale,
-    #[error("SNS SubscribeURL is not the pinned SNS host")]
-    BadSubscribeUrl,
-    #[error("this client's SNS cert fetch is throttled, or too many are in flight")]
-    Busy,
+}
+
+impl SnsError {
+    /// Our side couldn't check it now (the cert fetch failed); it may verify later.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, SnsError::CertFetch(_))
+    }
 }
 
 /// The envelope fields we read. Unknown fields are ignored (SNS adds e.g. `UnsubscribeURL`);
@@ -96,16 +95,6 @@ struct Envelope {
     #[serde(rename = "SigningCertURL")]
     signing_cert_url: String,
     subject: Option<String>,
-    token: Option<String>,
-    #[serde(rename = "SubscribeURL")]
-    subscribe_url: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Notification,
-    Subscribe,
-    Unsubscribe,
 }
 
 pub struct SnsVerifier {
@@ -143,25 +132,16 @@ impl SnsVerifier {
         self
     }
 
-    /// Authenticate one POST body from `client` (whose account a cert fetch is charged to).
-    /// `now_unix` is injected so tests can pin the clock.
-    pub async fn verify(
-        &self,
-        body: &[u8],
-        now_unix: u64,
-        client: &str,
-    ) -> Result<Verified, SnsError> {
+    /// Authenticate one SNS envelope. `now_unix` is injected so tests can pin the clock.
+    pub async fn verify(&self, body: &[u8], now_unix: u64) -> Result<Verified, SnsError> {
         if body.len() > MAX_BODY_BYTES {
             return Err(SnsError::Malformed("body too large".into()));
         }
         let env: Envelope = serde_json::from_slice(body)
             .map_err(|_| SnsError::Malformed("not an SNS envelope".into()))?;
-        let kind = match env.ty.as_str() {
-            "Notification" => Kind::Notification,
-            "SubscriptionConfirmation" => Kind::Subscribe,
-            "UnsubscribeConfirmation" => Kind::Unsubscribe,
-            _ => return Err(SnsError::Malformed("unknown Type".into())),
-        };
+        if env.ty != "Notification" {
+            return Err(SnsError::Malformed("Type is not Notification".into()));
+        }
         // Cheap checks first: nothing is fetched for a topic that isn't ours.
         if env.topic_arn.as_bytes() != self.cfg.topic_arn.as_bytes() {
             return Err(SnsError::WrongTopic);
@@ -183,19 +163,13 @@ impl SnsVerifier {
         if !checks::valid_cert_url(&env.signing_cert_url, &self.cfg.region) {
             return Err(SnsError::BadCertUrl);
         }
-        if kind == Kind::Subscribe {
-            let url = env.subscribe_url.as_deref().unwrap_or("");
-            if !checks::valid_subscribe_url(url, &self.cfg.region) {
-                return Err(SnsError::BadSubscribeUrl);
-            }
-        }
-        let to_sign = string_to_sign(&env, kind)?;
+        let to_sign = string_to_sign(&env);
         let sig = base64::engine::general_purpose::STANDARD
             .decode(env.signature.as_bytes())
             .map_err(|_| SnsError::BadSignature)?;
         let sig = Signature::try_from(sig.as_slice()).map_err(|_| SnsError::BadSignature)?;
 
-        let cert = self.certs.get(&env.signing_cert_url, client).await?;
+        let cert = self.certs.get(&env.signing_cert_url).await?;
         // The validity window is checked on every use, not just at fetch, so a cached cert can't
         // outlive its `notAfter`.
         let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
@@ -208,15 +182,9 @@ impl SnsVerifier {
         // Only now is it known to be the cert SNS signs our topic with.
         self.certs.verified(&env.signing_cert_url, &cert).await;
 
-        Ok(match kind {
-            Kind::Notification => Verified::Notification {
-                message_id: env.message_id,
-                message: env.message,
-            },
-            Kind::Subscribe => Verified::SubscriptionConfirmation {
-                subscribe_url: env.subscribe_url.unwrap_or_default(),
-            },
-            Kind::Unsubscribe => Verified::UnsubscribeConfirmation,
+        Ok(Verified {
+            message_id: env.message_id,
+            message: env.message,
         })
     }
 }
@@ -243,34 +211,15 @@ fn parse_cert(pem_bytes: &[u8]) -> Result<CachedCert, SnsError> {
     })
 }
 
-/// The AWS-documented canonical string: selected keys in byte order, each as `key\nvalue\n`.
-/// `Subject` is included only when present (Notification only).
-fn string_to_sign(env: &Envelope, kind: Kind) -> Result<String, SnsError> {
-    let missing = |k: &str| SnsError::Malformed(format!("{k} missing"));
+/// The AWS-documented canonical string for a `Notification`: selected keys in byte order, each as
+/// `key\nvalue\n`; `Subject` only when present.
+fn string_to_sign(env: &Envelope) -> String {
     let mut fields: Vec<(&str, &str)> =
         vec![("Message", &env.message), ("MessageId", &env.message_id)];
-    match kind {
-        Kind::Notification => {
-            if let Some(s) = &env.subject {
-                fields.push(("Subject", s));
-            }
-        }
-        Kind::Subscribe | Kind::Unsubscribe => {
-            fields.push((
-                "SubscribeURL",
-                env.subscribe_url
-                    .as_deref()
-                    .ok_or_else(|| missing("SubscribeURL"))?,
-            ));
-        }
+    if let Some(s) = &env.subject {
+        fields.push(("Subject", s));
     }
     fields.push(("Timestamp", &env.timestamp));
-    if kind != Kind::Notification {
-        fields.push((
-            "Token",
-            env.token.as_deref().ok_or_else(|| missing("Token"))?,
-        ));
-    }
     fields.push(("TopicArn", &env.topic_arn));
     fields.push(("Type", &env.ty));
     let mut s = String::new();
@@ -280,7 +229,7 @@ fn string_to_sign(env: &Envelope, kind: Kind) -> Result<String, SnsError> {
         s.push_str(v);
         s.push('\n');
     }
-    Ok(s)
+    s
 }
 
 #[cfg(test)]

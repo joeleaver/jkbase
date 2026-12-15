@@ -1,8 +1,9 @@
 //! The edge's HTTP surface (§4(a), §4(d), §4(e)), on loopback behind `jkbase-proxy` (which
 //! terminates TLS for `mail.{domain}`):
 //! - `POST /v1/send` — tenant sends ([`send`]);
-//! - `POST /_provider/ses` — SNS-delivered SES events ([`provider`]);
 //! - `GET /healthz`.
+//!
+//! SES events don't come in here: the edge pulls them from its own queue ([`crate::events`]).
 //!
 //! Everything here is untrusted input. Nothing is logged from a message (no subject, body,
 //! recipients) or from the `Authorization` header (P0-MAIL-10).
@@ -19,18 +20,16 @@
 //!
 //! Bytes are only ever held for a known key, charged to its project ([`SEND_POOL`]: a per-project
 //! cap within a total), and a body must keep up a minimum rate ([`body`]). The send pool (512 MiB
-//! of bodies, 256 MiB of parse work), SNS bodies (64 MiB) and hyper's per-connection buffers
-//! (1024 × 128 KiB) come to under 1 GiB, inside the unit's `MemoryMax=2G` with room for the worker.
+//! of bodies, 256 MiB of parse work) and hyper's per-connection buffers (1024 × 128 KiB) come
+//! to under 1 GiB, inside the unit's `MemoryMax=2G` with room for the worker.
 
 pub mod admission;
 mod body;
 pub mod keygate;
-mod provider;
 mod send;
 mod serve;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Router;
 use axum::http::StatusCode;
@@ -40,7 +39,6 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use crate::policy::PolicyClient;
-use crate::sns::SnsVerifier;
 use crate::spool::Spool;
 
 pub use admission::{ClientId, Pool, PoolLimits};
@@ -68,30 +66,16 @@ pub const SOURCE_POOL: PoolLimits = PoolLimits {
     client_requests: SOURCE_REQUESTS,
     process_bytes: 0,
 };
-/// `/_provider/ses`, per client address. Its bodies are small and parsed in place.
-pub const PROVIDER_POOL: PoolLimits = PoolLimits {
-    total_bytes: 64 << 20,
-    client_bytes: 8 << 20,
-    client_requests: 32,
-    process_bytes: 0,
-};
-// Every pool's per-client share must fit one largest body, or that body could never arrive.
+// A project's share must fit one largest body, or that body could never arrive.
 const _: () = assert!(SEND_POOL.client_bytes >= MAX_SEND_BODY);
-const _: () = assert!(PROVIDER_POOL.client_bytes >= crate::sns::MAX_BODY_BYTES);
 
 pub struct ApiState {
     pub policy: Arc<dyn PolicyClient>,
     pub spool: Arc<Spool>,
-    /// `None`: provider events aren't configured, and `/_provider/ses` answers 404.
-    pub sns: Option<Arc<SnsVerifier>>,
-    /// GETs a verified `SubscribeURL`: HTTPS only, no redirects (the verifier pinned the host;
-    /// a redirect would leave it).
-    pub subscribe_client: reqwest::Client,
     /// Send bodies, per project ([`SEND_POOL`]).
     pub sends: Arc<Pool>,
     /// Sends in progress, per source address ([`SOURCE_POOL`]).
     pub sources: Arc<Pool>,
-    pub provider: Arc<Pool>,
     /// Key lookups before a body is read ([`keygate`]).
     pub keys: Arc<KeyGate>,
     pub known_keys: KeyCache,
@@ -100,37 +84,22 @@ pub struct ApiState {
 }
 
 impl ApiState {
-    pub fn new(
-        policy: Arc<dyn PolicyClient>,
-        spool: Arc<Spool>,
-        sns: Option<Arc<SnsVerifier>>,
-        wake: Arc<Notify>,
-    ) -> anyhow::Result<Self> {
-        let subscribe_client = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(5))
-            .build()?;
-        Ok(Self {
+    pub fn new(policy: Arc<dyn PolicyClient>, spool: Arc<Spool>, wake: Arc<Notify>) -> Self {
+        Self {
             policy,
             spool,
-            sns,
-            subscribe_client,
             sends: Pool::new(SEND_POOL),
             sources: Pool::new(SOURCE_POOL),
-            provider: Pool::new(PROVIDER_POOL),
             keys: KeyGate::new(GATE_LIMITS),
             known_keys: KeyCache::default(),
             wake,
-        })
+        }
     }
 }
 
 pub fn router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/v1/send", post(send::send))
-        .route("/_provider/ses", post(provider::ses))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)
 }

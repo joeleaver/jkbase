@@ -4,9 +4,9 @@
 //! approval → DNS published (Cloudflare, under a throwaway zone) → SES tenant + configuration set +
 //! BYODKIM identity + MAIL FROM (`SesProvisioner`, the control IAM user) → SES verifies the domain
 //! → `/v1/send` on the real edge → `SesBackend` (the send-only IAM user) → mailbox-simulator
-//! delivery, bounce and complaint → SNS → (test SQS queue, since a dev box has no public HTTPS) →
-//! the edge's `/_provider/ses` with the real SNS signature check → the store's gate counters and
-//! suppression list → provider pause and unpause → teardown.
+//! delivery, bounce and complaint → SNS → SQS → the edge's event handler (`events::handle`) with
+//! the real SNS signature check → the store's gate counters and suppression list → provider pause
+//! and unpause → teardown.
 //!
 //! Teardown runs whatever happened: approval is withdrawn and the provisioner deletes what it made,
 //! the reconciler unpublishes, and the tenant CNAMEs are deleted. The test's own reads (identity
@@ -34,7 +34,8 @@ use jkbase_control::mail::reconcile::{MailSettings, run_pass};
 use jkbase_control::store::*;
 use jkbase_mail::api::{self, ApiState};
 use jkbase_mail::backend::ses::{SesBackend, load_credentials};
-use jkbase_mail::policy::UdsPolicyClient;
+use jkbase_mail::events::{Outcome, handle};
+use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
 use jkbase_mail::sns::{HttpsCertFetcher, SnsConfig, SnsVerifier};
 use jkbase_mail::spool::Spool;
 use jkbase_mail::worker::Worker;
@@ -372,15 +373,18 @@ async fn run(
         Arc::new(HttpsCertFetcher::new()?),
     )?;
     let app = api::router(Arc::new(ApiState::new(
-        policy,
+        policy.clone(),
         spool.clone(),
-        Some(Arc::new(sns)),
         worker.wake_handle(),
-    )?));
+    )));
     let MailKeyCreate::Created(_, secret) = store.create_mail_key(PROJECT, TENANT, "live")? else {
         bail!("mail key");
     };
-    let outcome = edge_round_trip(store, &app, &worker, &secret, host, profile).await;
+    let events = Events {
+        sns: &sns,
+        policy: &*policy,
+    };
+    let outcome = edge_round_trip(store, &app, &worker, &events, &secret, host, profile).await;
     server.abort();
     outcome
 }
@@ -409,10 +413,17 @@ async fn post(
     ))
 }
 
+/// What the edge's SES event poller hands each queue message to.
+struct Events<'a> {
+    sns: &'a SnsVerifier,
+    policy: &'a dyn PolicyClient,
+}
+
 async fn edge_round_trip(
     store: &Store,
     app: &axum::Router,
     worker: &Worker,
+    events: &Events<'_>,
     secret: &str,
     host: &str,
     profile: &str,
@@ -497,9 +508,12 @@ async fn edge_round_trip(
                     env["Message"].as_str().unwrap_or_default(),
                 )?;
             }
-            let (s, v) = post(app, "/_provider/ses", None, body.as_bytes().to_vec()).await?;
-            eprintln!("   SNS {kind} -> {s}");
-            ensure!(s == 200, "the edge refused a real SNS {kind}: {s} {v}");
+            let out = handle(events.sns, events.policy, body.as_bytes(), now()).await;
+            eprintln!("   SNS {kind} -> {out:?}");
+            ensure!(
+                out == Outcome::Done,
+                "the edge refused a real SNS {kind}: {out:?}"
+            );
             kinds.insert(kind);
             aws(
                 profile,

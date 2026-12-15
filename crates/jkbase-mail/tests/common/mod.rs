@@ -1,6 +1,6 @@
 //! The e2e harness: the REAL server side of the edge protocol (a temp `jkbase_control` store and
-//! its `edge_router` on a Unix socket), the edge API in-process, a `CaptureBackend`, and a worker
-//! driven tick by tick on an injected clock.
+//! its `edge_router` on a Unix socket), the edge API in-process, a `CaptureBackend`, a worker
+//! driven tick by tick on an injected clock, and the SES event poller over an in-memory queue.
 
 #![allow(dead_code)]
 
@@ -19,6 +19,7 @@ use jkbase_control::store::*;
 use jkbase_mail::api::{self, ApiState};
 use jkbase_mail::backend::DeliveryBackend;
 use jkbase_mail::backend::capture::CaptureBackend;
+use jkbase_mail::events::{MemoryQueue, PassStats, Poller};
 use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
 use jkbase_mail::sns::{CertFetcher, SnsConfig, SnsVerifier};
 use jkbase_mail::spool::Spool;
@@ -193,6 +194,32 @@ pub struct Edge {
     pub worker: Worker,
     pub app: Router,
     pub state: Arc<ApiState>,
+    /// The SES event queue (redrive after [`MAX_RECEIVES`]) and its poller.
+    pub events: Arc<MemoryQueue>,
+    pub poller: Poller,
+}
+
+/// The production queue's redrive `maxReceiveCount`.
+pub const MAX_RECEIVES: u32 = 5;
+
+/// The poller's verifier: our topic, the fixture cert.
+pub fn verifier() -> SnsVerifier {
+    SnsVerifier::new(
+        SnsConfig {
+            region: REGION.into(),
+            topic_arn: TOPIC.into(),
+        },
+        Arc::new(FixtureFetcher),
+    )
+    .unwrap()
+}
+
+impl Edge {
+    /// Queue `body` as SNS would and run one poller pass; its queue id and what the pass did.
+    pub async fn deliver_event(&self, body: Vec<u8>) -> (String, PassStats) {
+        let id = self.events.push(String::from_utf8(body).unwrap());
+        (id, self.poller.pass().await.unwrap())
+    }
 }
 
 pub struct Harness {
@@ -265,22 +292,9 @@ impl Harness {
         let capture = Arc::new(CaptureBackend::new(self.dir.path().join("capture")).unwrap());
         let backend = backend.unwrap_or_else(|| capture.clone());
         let worker = Worker::new(spool.clone(), policy.clone(), backend);
-        let sns = SnsVerifier::new(
-            SnsConfig {
-                region: REGION.into(),
-                topic_arn: TOPIC.into(),
-            },
-            Arc::new(FixtureFetcher),
-        )
-        .unwrap();
-        let state = ApiState::new(
-            policy,
-            spool.clone(),
-            Some(Arc::new(sns)),
-            worker.wake_handle(),
-        )
-        .unwrap();
-        let mut state = state;
+        let events = Arc::new(MemoryQueue::new(MAX_RECEIVES));
+        let poller = Poller::new(events.clone(), Arc::new(verifier()), policy.clone());
+        let mut state = ApiState::new(policy, spool.clone(), worker.wake_handle());
         tune(&mut state);
         let state = Arc::new(state);
         Edge {
@@ -289,6 +303,8 @@ impl Harness {
             worker,
             app: api::router(state.clone()),
             state,
+            events,
+            poller,
         }
     }
 }

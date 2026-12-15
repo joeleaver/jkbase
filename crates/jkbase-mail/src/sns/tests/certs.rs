@@ -1,5 +1,5 @@
-//! Who can make the verifier fetch, and what can push a real cert out: forged bodies naming
-//! other `*.pem` files on the pinned host must never cost a real event its verification.
+//! What can push a real cert out: bodies naming other `*.pem` files on the pinned host must never
+//! cost a real event its verification, and a restart doesn't start cold.
 
 use std::collections::HashMap;
 
@@ -91,38 +91,6 @@ fn real(id: &str) -> Vec<u8> {
     naming(CERT_URL, id)
 }
 
-/// Cold cache (a restart, or SNS rotating its cert): a flood of bodies from many addresses, each
-/// naming a fresh made-up `*.pem`, used to spend the shared fetch allowance so the real event got
-/// a 503 until SNS gave up. Fetches are now charged per client: the real one still goes through.
-#[tokio::test]
-async fn forged_cert_urls_cannot_starve_a_cold_cache() {
-    let (v, f) = map_verifier(&[(CERT_URL, real_cert())]);
-    for i in 0..200 {
-        let r = v
-            .verify(
-                &naming(&pem_url(&format!("{i:032x}")), &format!("j{i}")),
-                NOW,
-                &format!("addr:198.51.100.{}", i % 250),
-            )
-            .await;
-        assert!(matches!(r, Err(SnsError::CertFetch(_))), "{i}: {r:?}");
-    }
-    v.verify(&real("real-1"), NOW, CLIENT).await.unwrap();
-    assert_eq!(f.calls_to(CERT_URL), 1);
-
-    // One address can't make us fetch more than once per interval.
-    let (v, f) = map_verifier(&[(CERT_URL, real_cert())]);
-    let mut busy = 0;
-    for i in 0..50 {
-        let r = v
-            .verify(&naming(&pem_url(&format!("x{i}")), "j"), NOW, "addr:x")
-            .await;
-        busy += usize::from(matches!(r, Err(SnsError::Busy)));
-    }
-    assert_eq!((busy, f.calls.lock().unwrap().len()), (49, 1));
-    v.verify(&real("real-2"), NOW, CLIENT).await.unwrap();
-}
-
 /// Naming many real (older) SNS certs fetches each once, fails its signature, and fills only the
 /// unverified cache: the cert that verified our topic is never evicted or refetched.
 #[tokio::test]
@@ -133,19 +101,16 @@ async fn forged_cert_urls_cannot_evict_the_trusted_cert() {
     let mut certs: Vec<(&str, &[u8])> = vec![(CERT_URL, real_cert())];
     certs.extend(olds.iter().map(|u| (u.as_str(), other_cert().as_slice())));
     let (v, f) = map_verifier(&certs);
-    v.verify(&real("real-1"), NOW, CLIENT).await.unwrap();
+    v.verify(&real("real-1"), NOW).await.unwrap();
     for (i, u) in olds.iter().enumerate() {
-        let r = v
-            .verify(&naming(u, &format!("j{i}")), NOW, &format!("addr:{i}"))
-            .await;
+        let r = v.verify(&naming(u, &format!("j{i}")), NOW).await;
         assert!(matches!(r, Err(SnsError::BadSignature)), "{u}: {r:?}");
     }
-    v.verify(&real("real-2"), NOW, CLIENT).await.unwrap();
+    v.verify(&real("real-2"), NOW).await.unwrap();
     assert_eq!(f.calls_to(CERT_URL), 1);
 }
 
-/// Many deliveries naming the same new cert at once make one fetch, and an address already
-/// throttled still joins a fetch that's in flight rather than getting a 503.
+/// Many deliveries naming the same new cert at once make one fetch.
 #[tokio::test]
 async fn cert_fetch_is_single_flight() {
     let gate = Arc::new(Semaphore::new(0));
@@ -168,7 +133,7 @@ async fn cert_fetch_is_single_flight() {
     for i in 0..10 {
         let v = v.clone();
         tasks.push(tokio::spawn(async move {
-            v.verify(&real(&format!("r{i}")), NOW, CLIENT).await
+            v.verify(&real(&format!("r{i}")), NOW).await
         }));
     }
     for _ in 0..10 {
@@ -179,36 +144,6 @@ async fn cert_fetch_is_single_flight() {
         t.await.unwrap().unwrap();
     }
     assert_eq!(f.calls.lock().unwrap().len(), 1);
-}
-
-/// The fetch allowance is per address and comes back after [`FETCH_INTERVAL`].
-#[tokio::test(start_paused = true)]
-async fn fetch_throttle_is_per_client() {
-    let (v, f) = map_verifier(&[]);
-    let try_fetch = |name: &str, client: &str| {
-        let b = naming(&pem_url(name), "j");
-        let v = &v;
-        let client = client.to_owned();
-        async move { v.verify(&b, NOW, &client).await }
-    };
-    assert!(matches!(
-        try_fetch("a", "addr:a").await,
-        Err(SnsError::CertFetch(_))
-    ));
-    assert!(matches!(
-        try_fetch("b", "addr:a").await,
-        Err(SnsError::Busy)
-    ));
-    assert!(matches!(
-        try_fetch("b", "addr:b").await,
-        Err(SnsError::CertFetch(_))
-    ));
-    tokio::time::advance(FETCH_INTERVAL).await;
-    assert!(matches!(
-        try_fetch("c", "addr:a").await,
-        Err(SnsError::CertFetch(_))
-    ));
-    assert_eq!(f.calls.lock().unwrap().len(), 3);
 }
 
 /// The trusted cert is on disk: a restarted edge verifies without fetching anything. Certs that
@@ -223,12 +158,12 @@ async fn trusted_cert_survives_a_restart() {
         (old.as_str(), other_cert().as_slice()),
     ]);
     let v = v.with_cert_file(&path);
-    v.verify(&real("r1"), NOW, CLIENT).await.unwrap();
-    assert!(v.verify(&naming(&old, "j"), NOW, "addr:j").await.is_err());
+    v.verify(&real("r1"), NOW).await.unwrap();
+    assert!(v.verify(&naming(&old, "j"), NOW).await.is_err());
 
     let (v2, f2) = map_verifier(&[]);
     let v2 = v2.with_cert_file(&path);
-    v2.verify(&real("r2"), NOW, CLIENT).await.unwrap();
+    v2.verify(&real("r2"), NOW).await.unwrap();
     assert!(f2.calls.lock().unwrap().is_empty());
     let saved: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.len(), 1);
@@ -248,6 +183,6 @@ async fn trusted_cert_survives_a_restart() {
     std::fs::write(&path, b"{not json").unwrap();
     let (v3, f3) = map_verifier(&[(CERT_URL, real_cert())]);
     let v3 = v3.with_cert_file(&path);
-    v3.verify(&real("r3"), NOW, CLIENT).await.unwrap();
+    v3.verify(&real("r3"), NOW).await.unwrap();
     assert_eq!(f3.calls.lock().unwrap().len(), 1);
 }

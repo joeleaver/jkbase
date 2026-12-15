@@ -1,12 +1,17 @@
 //! Shape checks for the strings an SNS body hands us before anything is fetched: the configured
-//! region and topic, the signing-cert URL, the subscribe URL and the timestamp.
+//! region and topic, the signing-cert URL and the timestamp.
 //!
 //! The URLs are checked by exact byte comparison against a prefix we build ourselves, never by a
 //! URL parser: parsers normalise (case, percent-encoding, `\`, default ports, userinfo) and every
 //! normalisation is a place where "the host we checked" and "the host we connect to" can differ.
 
-/// How far an SNS `Timestamp` may be from now, either way (§4(e)).
+/// How far ahead of our clock an SNS `Timestamp` may be.
 pub const MAX_SKEW_SECS: i64 = 3600;
+/// How old an SNS `Timestamp` may be. Events wait in our queue through retries (hours, at most) and
+/// may be redriven from its dead-letter queue, so this is wider than a push endpoint would need;
+/// it stays under the server's two-day replay-key retention, so anything accepted is still
+/// recognised if it was applied before.
+pub const MAX_AGE_SECS: i64 = 24 * 3600;
 
 /// `us-east-1`, `ap-southeast-2`, `us-gov-west-1`: lowercase alpha groups then a number. Only the
 /// `aws` partition — the cert host is pinned to `amazonaws.com`, so a `cn-` region (whose SNS host
@@ -64,22 +69,12 @@ pub fn valid_cert_url(url: &str, region: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// `https://sns.<region>.amazonaws.com/` + a path we don't interpret (it's SNS's). The prefix
-/// fixes scheme, host and the absence of userinfo and port; the rest may not hold controls or
-/// whitespace (WHATWG parsers strip tab/LF mid-URL) or a backslash (parsed as `/`).
-pub fn valid_subscribe_url(url: &str, region: &str) -> bool {
-    let Some(rest) = url.strip_prefix(sns_origin(region).as_str()) else {
-        return false;
-    };
-    url.len() <= 2048 && rest.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
-}
-
-/// Parse an RFC 3339 `Timestamp` to unix seconds and check it's within [`MAX_SKEW_SECS`] of now.
-/// `None` if it doesn't parse.
+/// Parse an RFC 3339 `Timestamp` to unix seconds and check it's at most [`MAX_AGE_SECS`] old and
+/// [`MAX_SKEW_SECS`] ahead. `None` if it doesn't parse.
 pub fn fresh(ts: &str, now_unix: u64) -> Option<bool> {
     let t = parse_rfc3339(ts)?;
     let now = i64::try_from(now_unix).ok()?;
-    Some((t - now).abs() <= MAX_SKEW_SECS)
+    Some((-MAX_SKEW_SECS..=MAX_AGE_SECS).contains(&(now - t)))
 }
 
 /// RFC 3339 → unix seconds (sub-second part dropped).
@@ -178,32 +173,12 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_urls() {
-        assert!(valid_subscribe_url(
-            "https://sns.ca-central-1.amazonaws.com/?Action=ConfirmSubscription&TopicArn=arn:aws:sns:ca-central-1:123456789012:t&Token=2336412f37",
-            R
-        ));
-        for bad in [
-            "https://sns.ca-central-1.amazonaws.com.evil.com/?Action=ConfirmSubscription",
-            "https://evil@sns.ca-central-1.amazonaws.com/",
-            "https://sns.ca-central-1.amazonaws.com:8443/",
-            "http://sns.ca-central-1.amazonaws.com/",
-            "https://169.254.169.254/latest/meta-data/",
-            "https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription",
-            "https://sns.ca-central-1.amazonaws.com/\\\\evil.com/",
-            "https://sns.ca-central-1.amazonaws.com/a\tb",
-            "https://sns.ca-central-1.amazonaws.com",
-        ] {
-            assert!(!valid_subscribe_url(bad, R), "{bad:?}");
-        }
-    }
-
-    #[test]
     fn freshness() {
         let now = parse_rfc3339("2026-12-15T10:00:00.000Z").unwrap() as u64;
         assert_eq!(fresh("2026-12-15T10:00:00.000Z", now), Some(true));
-        assert_eq!(fresh("2026-12-15T09:00:00.000Z", now), Some(true));
-        assert_eq!(fresh("2026-12-15T08:59:59.999Z", now), Some(false));
+        assert_eq!(fresh("2026-12-14T10:00:00.000Z", now), Some(true));
+        assert_eq!(fresh("2026-12-14T09:59:59.999Z", now), Some(false));
+        assert_eq!(fresh("2026-12-15T11:00:00Z", now), Some(true));
         assert_eq!(fresh("2026-12-15T11:00:01Z", now), Some(false));
         assert_eq!(fresh("2026-12-15T05:30:00-05:00", now), Some(true));
         assert_eq!(fresh("2026-12-15 10:00:00", now), None);

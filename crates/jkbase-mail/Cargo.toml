@@ -45,13 +45,16 @@ getrandom = "0.2"
 # The SES backend (D2, D12). Credentials are a static key pair from a drop-in file, so
 # aws-config's provider chain (SSO, STS, IMDS) isn't linked.
 aws-sdk-sesv2 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+# SES events, pulled from our own SQS queue (no public endpoint): the same static key pair and
+# feature set as SES.
+aws-sdk-sqs = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-credential-types = "1"
 
 [dev-dependencies]
 # Self-signed RSA certs for the SNS verifier tests.
 rcgen = { workspace = true }
 tempfile = "3"
-# `time::pause` for the body-rate and cert-throttle tests.
+# `time::pause` for the body-rate and key-gate tests.
 tokio = { workspace = true, features = ["test-util"] }
 # The e2e tests run the REAL server side of the edge protocol (store + edge router).
 jkbase-control = { workspace = true }

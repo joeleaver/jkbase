@@ -1,33 +1,25 @@
-//! SNS signing certs: which are trusted, which are only fetched, and who may make us fetch.
+//! SNS signing certs: which are trusted and which are only fetched.
 //!
-//! Anyone can post a body naming any `*.pem` on the pinned host, and a cert is only known to be
-//! *ours* once a body for our topic verifies under it. Two earlier designs let that be abused:
-//! one cache evicted in arrival order (name 32 real old SNS certs and the current one is gone),
-//! and one shared fetch allowance (spend it on made-up names while the cache is cold, and real
-//! events lose the race). Either way a tenant's bounces and complaints failed while it sent.
-//! So:
+//! Only messages from our own queue get here, so the names asked for are SNS's, not an attacker's;
+//! the pinned host check ([`super::checks`]) is what keeps any other name from being fetched. Still,
+//! a cert is only known to be *ours* once a body for our topic verifies under it, so:
 //! - **Trusted** certs are the ones that verified a real event. Only a verified signature puts a
-//!   cert there (a forger can't make one), nothing else evicts from it, and it's written to disk
-//!   so a restart doesn't start cold. SNS rotates rarely: [`TRUSTED_MAX`] covers an overlap.
-//! - **Fetched** certs that haven't verified anything (yet) sit in a separate bounded cache, so
-//!   flooding it costs the trusted set nothing.
-//! - **Fetches** are single-flight per URL and charged to the client that asked: one cache-miss
-//!   fetch per client per [`FETCH_INTERVAL`]. A real event's fetch never waits on anyone else's;
-//!   starving it takes [`INFLIGHT_MAX`] client addresses fetching at once.
+//!   cert there, nothing else evicts from it, and it's written to disk so a restart doesn't start
+//!   cold. SNS rotates rarely: [`TRUSTED_MAX`] covers an overlap.
+//! - **Fetched** certs that haven't verified anything (yet) sit in a separate bounded cache.
+//! - **Fetches** are single-flight per URL and detached, so a poller stopped mid-fetch doesn't
+//!   cancel it for the next message naming the same URL.
 //!
-//! The file name isn't narrowed to `SimpleNotificationService-<hex>.pem`: that leaves the
-//! attacker 16^32 names, so it bounds nothing, and if AWS changed the scheme every real event
-//! would get a 4xx, which SNS doesn't retry.
+//! The file name isn't narrowed to `SimpleNotificationService-<hex>.pem`: that bounds nothing, and
+//! if AWS changed the scheme every real event would be refused.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rsa::RsaPublicKey;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::time::Instant;
 
 use super::{CertFetcher, SnsError, parse_cert};
 
@@ -35,12 +27,6 @@ use super::{CertFetcher, SnsError, parse_cert};
 pub const TRUSTED_MAX: usize = 4;
 /// Fetched-but-unverified certs kept. There are only so many real SNS certs to name.
 pub const FETCHED_MAX: usize = 32;
-/// One cache-miss fetch per client per this.
-pub const FETCH_INTERVAL: Duration = Duration::from_secs(5);
-/// Cert fetches in flight at once.
-pub const INFLIGHT_MAX: usize = 64;
-/// Clients remembered for [`FETCH_INTERVAL`]; past this, new clients' fetches wait.
-const CLIENTS_MAX: usize = 16384;
 
 #[derive(Clone)]
 pub(super) struct CachedCert {
@@ -65,7 +51,6 @@ struct State {
     fetched: HashMap<String, CachedCert>,
     fetched_order: VecDeque<String>,
     inflight: HashMap<String, watch::Receiver<Outcome>>,
-    last_fetch: HashMap<String, Instant>,
     /// Bumped on every change to `trusted`; the file write with the highest wins.
     generation: u64,
 }
@@ -121,8 +106,8 @@ impl CertStore {
         self
     }
 
-    /// The cert at `url` (already pinned), from either cache or fetched on `client`'s account.
-    pub async fn get(&self, url: &str, client: &str) -> Result<CachedCert, SnsError> {
+    /// The cert at `url` (already pinned), from either cache or fetched.
+    pub async fn get(&self, url: &str) -> Result<CachedCert, SnsError> {
         let mut rx = {
             let mut st = self.state.lock().unwrap();
             if let Some((_, c)) = st.trusted.iter().find(|(u, _)| u == url) {
@@ -133,7 +118,7 @@ impl CertStore {
             }
             match st.inflight.get(url) {
                 Some(rx) => rx.clone(),
-                None => self.start_fetch(&mut st, url, client)?,
+                None => self.start_fetch(&mut st, url),
             }
         };
         let outcome = rx
@@ -149,33 +134,9 @@ impl CertStore {
         }
     }
 
-    /// Start the one fetch of `url`, charged to `client`. Detached: a client that hangs up
-    /// doesn't cancel it for whoever is waiting on the same URL.
-    fn start_fetch(
-        &self,
-        st: &mut State,
-        url: &str,
-        client: &str,
-    ) -> Result<watch::Receiver<Outcome>, SnsError> {
-        let now = Instant::now();
-        if st
-            .last_fetch
-            .get(client)
-            .is_some_and(|t| now.duration_since(*t) < FETCH_INTERVAL)
-        {
-            return Err(SnsError::Busy);
-        }
-        if st.inflight.len() >= INFLIGHT_MAX {
-            return Err(SnsError::Busy);
-        }
-        if st.last_fetch.len() >= CLIENTS_MAX {
-            st.last_fetch
-                .retain(|_, t| now.duration_since(*t) < FETCH_INTERVAL);
-            if st.last_fetch.len() >= CLIENTS_MAX {
-                return Err(SnsError::Busy);
-            }
-        }
-        st.last_fetch.insert(client.to_owned(), now);
+    /// Start the one fetch of `url`. Detached: a caller that goes away doesn't cancel it for
+    /// whoever is waiting on the same URL.
+    fn start_fetch(&self, st: &mut State, url: &str) -> watch::Receiver<Outcome> {
         let (tx, rx) = watch::channel(None);
         st.inflight.insert(url.to_owned(), rx.clone());
         let fetcher = self.fetcher.clone();
@@ -196,7 +157,7 @@ impl CertStore {
             }
             let _ = tx.send(Some(r));
         });
-        Ok(rx)
+        rx
     }
 
     #[cfg(test)]
