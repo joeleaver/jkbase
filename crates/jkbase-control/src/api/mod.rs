@@ -45,6 +45,7 @@ mod git;
 mod l4;
 mod mail;
 mod mail_keys;
+mod mail_outbound;
 mod project_delete;
 mod projects;
 mod quota;
@@ -76,6 +77,7 @@ use l4::*;
 pub use mail::{MailDomainResponse, MailVerifyResponse, TenantDnsRecord};
 use mail::*;
 use mail_keys::*;
+use mail_outbound::*;
 use project_delete::*;
 
 pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
@@ -206,6 +208,33 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             get(list_mail_keys).post(create_mail_key),
         )
         .route("/projects/{id}/mail/keys/{key_id}", delete(revoke_mail_key))
+        .route(
+            "/projects/{id}/mail/outbound",
+            get(get_mail_outbound).post(request_mail_outbound),
+        )
+        .route(
+            "/projects/{id}/mail/outbound/approve",
+            post(admin_approve_mail_outbound),
+        )
+        .route(
+            "/projects/{id}/mail/outbound/pause",
+            post(admin_pause_mail_outbound),
+        )
+        .route(
+            "/projects/{id}/mail/outbound/unpause",
+            post(admin_unpause_mail_outbound),
+        )
+        .route("/projects/{id}/mail/log", get(list_mail_log))
+        .route(
+            "/projects/{id}/mail/suppressions",
+            get(list_mail_suppressions),
+        )
+        .route(
+            "/projects/{id}/mail/suppressions/{address}",
+            delete(remove_mail_suppression),
+        )
+        .route("/mail/outbound", get(admin_list_mail_outbound))
+        .route("/mail/pause", post(admin_global_mail_pause))
         .route("/me", get(get_me))
         .route("/me/token", post(generate_new_token))
         .route("/me/password", post(change_password))
@@ -240,3 +269,5 @@ mod tests;
 mod delete_race_tests;
 #[cfg(test)]
 mod mail_tests;
+#[cfg(test)]
+mod mail_outbound_tests;

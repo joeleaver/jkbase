@@ -82,8 +82,13 @@ impl MailOutbound {
     /// Provider tenant and configuration-set name for a stream. Fixed shape, `[a-z0-9-]`, 23
     /// characters: inside SES's 64-character tenant-name limit whatever the project's slug.
     pub fn provider_tenant(&self, stream: Stream) -> String {
-        format!("prj-{}-{}", self.mail_id, stream.suffix())
+        provider_tenant_name(&self.mail_id, stream)
     }
+}
+
+/// See [`MailOutbound::provider_tenant`]; teardown names tenants from the provisioned row alone.
+pub fn provider_tenant_name(mail_id: &str, stream: Stream) -> String {
+    format!("prj-{mail_id}-{}", stream.suffix())
 }
 
 /// The platform-wide kill switch (§4(f)).
@@ -300,6 +305,21 @@ impl Store {
             txn.open_table(MAIL_OUTBOUND)?
                 .insert(project_id, serde_json::to_vec(&o)?.as_slice())?;
             txn.commit()?;
+        }
+        Ok(out)
+    }
+
+    /// Every still-bound outbound row, requested or approved (the admin's queue and overview).
+    pub fn list_mail_outbound(&self) -> Result<Vec<MailOutbound>> {
+        let txn = self.db.begin_read()?;
+        let outbound = txn.open_table(MAIL_OUTBOUND)?;
+        let projects = txn.open_table(PROJECTS)?;
+        let mut out = Vec::new();
+        for entry in outbound.iter()? {
+            let (k, _) = entry?;
+            if let Some(o) = Self::outbound_bound_in(&outbound, &projects, k.value())? {
+                out.push(o);
+            }
         }
         Ok(out)
     }

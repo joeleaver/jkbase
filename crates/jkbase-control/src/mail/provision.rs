@@ -18,6 +18,7 @@
 use super::dkim::DkimKey;
 use crate::store::{
     DkimState, MailOutbound, MailProvisioned, ProvisionedIdentity, PublishableMailDomain, Store,
+    provider_tenant_name,
 };
 use anyhow::Result;
 use jkbase_common::mail_edge::Stream;
@@ -224,7 +225,7 @@ async fn remove_identity(
     report: &mut ProvisionReport,
 ) -> bool {
     for stream in &row.streams {
-        let tenant = tenant_name(&row.mail_id, *stream);
+        let tenant = provider_tenant_name(&row.mail_id, *stream);
         if let Err(e) = provider.dissociate(&tenant, domain).await {
             failed(report, "dissociate", domain, e);
             return false;
@@ -238,10 +239,6 @@ async fn remove_identity(
     }
     report.identities_removed += 1;
     true
-}
-
-fn tenant_name(mail_id: &str, stream: Stream) -> String {
-    format!("prj-{mail_id}-{}", stream.suffix())
 }
 
 async fn teardown(
@@ -260,7 +257,7 @@ async fn teardown(
         save(store, &row).await?;
     }
     for stream in row.streams.clone() {
-        let tenant = tenant_name(&row.mail_id, stream);
+        let tenant = provider_tenant_name(&row.mail_id, stream);
         if let Err(e) = provider.delete_tenant(&tenant).await {
             failed(report, "delete_tenant", &tenant, e);
             return Ok(());
@@ -288,7 +285,7 @@ async fn converge(
         if row.streams.contains(&stream) {
             continue;
         }
-        let tenant = tenant_name(&row.mail_id, stream);
+        let tenant = provider_tenant_name(&row.mail_id, stream);
         if let Err(e) = provider.ensure_tenant(&tenant).await {
             failed(report, "ensure_tenant", &tenant, e);
             return Ok(());
@@ -336,7 +333,7 @@ async fn converge(
                 let mut ok = true;
                 for stream in &row.streams {
                     if let Err(e) = provider
-                        .associate(&tenant_name(&row.mail_id, *stream), domain)
+                        .associate(&provider_tenant_name(&row.mail_id, *stream), domain)
                         .await
                     {
                         failed(report, "associate", domain, e);
@@ -365,7 +362,7 @@ async fn converge(
         if row.provider_paused.get(stream) == Some(paused) || !row.streams.contains(stream) {
             continue;
         }
-        let tenant = tenant_name(&row.mail_id, *stream);
+        let tenant = provider_tenant_name(&row.mail_id, *stream);
         if let Err(e) = provider.set_paused(&tenant, *paused).await {
             failed(report, "set_paused", &tenant, e);
             continue;
