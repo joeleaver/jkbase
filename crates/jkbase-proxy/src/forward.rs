@@ -1,0 +1,239 @@
+//! Forwarding to a backend — an infra loopback service (api/storage/auth/mail) or a tenant VM —
+//! the 101 relay for upgrades, and the proxy's own error responses.
+
+use crate::body::{ActivityBody, ProxyBody, activity_stamp, full_body};
+use crate::headers::{ClientInfo, build_forward_headers};
+use crate::{SITE_HEADER, SharedState};
+use anyhow::Result;
+use http_body_util::BodyExt;
+use hyper::body::Bytes;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use std::sync::Arc;
+use tracing::error;
+
+pub(crate) fn payment_required(reason: &str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::PAYMENT_REQUIRED)
+        .header("Content-Type", "text/plain")
+        .body(full_body(format!("project over quota: {reason}")))
+        .unwrap()
+}
+
+pub(crate) fn bad_gateway() -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::BAD_GATEWAY)
+        .header("Content-Type", "text/plain")
+        .body(full_body("bad gateway"))
+        .unwrap()
+}
+
+pub(crate) fn not_found(project_id: &str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header("Content-Type", "text/plain")
+        .body(full_body(format!("project not found: '{project_id}'")))
+        .unwrap()
+}
+
+/// Drive the backend client connection. When the request may upgrade, the
+/// connection future must run `with_upgrades()` so the raw stream can be
+/// reclaimed from the 101 response; otherwise the plain future is fine.
+pub(crate) fn spawn_backend_conn<B>(
+    conn: hyper::client::conn::http1::Connection<TokioIo<tokio::net::TcpStream>, B>,
+    upgrade: bool,
+) where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    if upgrade {
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+    } else {
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+    }
+}
+
+/// A backend answered `101 Switching Protocols`. Splice the two upgraded byte
+/// streams together (via [`jkbase_wsproxy::spawn_upgrade_relay`], which bounds
+/// concurrency with `relay_permits` and reaps an idle relay after
+/// `relay_idle_timeout`) and return the 101 — with its headers sanitized — so hyper
+/// finishes the client-side switch (only because the listener runs
+/// `serve_connection(...).with_upgrades()`).
+///
+/// `client_upgrade` is the `OnUpgrade` captured from the inbound request BEFORE its
+/// body was moved into the backend request. A backend `101` with no client upgrade
+/// becomes `502`; a relay refused by the cap becomes `503`.
+pub(crate) fn relay_upgrade(
+    client_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    mut backend_resp: Response<hyper::body::Incoming>,
+    shared: &SharedState,
+    strip_hsts: bool,
+    on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Response<ProxyBody> {
+    use jkbase_wsproxy::UpgradeOutcome;
+    match jkbase_wsproxy::spawn_upgrade_relay(
+        client_upgrade,
+        &mut backend_resp,
+        shared.relay_idle_timeout,
+        &shared.relay_permits,
+        on_activity,
+    ) {
+        UpgradeOutcome::Relayed => {}
+        UpgradeOutcome::Unsolicited => {
+            error!("backend sent 101 without a client upgrade request");
+            return bad_gateway();
+        }
+        UpgradeOutcome::CapReached => {
+            error!("in-flight upgrade cap reached; refusing relay");
+            return upgrades_overloaded();
+        }
+    }
+
+    let mut headers = backend_resp.headers().clone();
+    // Preserve Connection+Upgrade (they carry the switch); strip the rest.
+    jkbase_wsproxy::sanitize_response_headers(&mut headers, &shared.domain, strip_hsts, true);
+    let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+    for (key, value) in &headers {
+        builder = builder.header(key, value);
+    }
+    builder.body(full_body(Bytes::new())).unwrap()
+}
+
+/// 503 for an upgrade refused because the shared edge's in-flight-upgrade cap is full.
+pub(crate) fn upgrades_overloaded() -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("Content-Type", "text/plain")
+        .header("Retry-After", "5")
+        .body(full_body("too many concurrent upgrades, please retry"))
+        .unwrap()
+}
+
+pub(crate) async fn forward_to_api(
+    shared: &SharedState,
+    api_addr: &str,
+    client: ClientInfo,
+    mut req: Request<hyper::body::Incoming>,
+) -> Result<Response<ProxyBody>> {
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let uri = format!("http://{api_addr}{path}");
+
+    let upgrade = jkbase_wsproxy::is_upgrade_request(req.headers());
+    let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
+
+    let stream = tokio::net::TcpStream::connect(api_addr).await?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    spawn_backend_conn(conn, upgrade);
+
+    // Strips host, the trusted internal site header, and any client-supplied identity headers,
+    // then stamps the verified ones (anti-spoof).
+    let mut builder = Request::builder().method(req.method()).uri(&uri);
+    for (key, value) in &build_forward_headers(req.headers(), client, true) {
+        builder = builder.header(key, value);
+    }
+    let proxy_req = builder.body(req.into_body()).unwrap();
+
+    let resp = sender.send_request(proxy_req).await?;
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        // Infra hosts (api/storage/auth): keep their HSTS (`strip_hsts = false`) and never
+        // re-stamp — they are in-process loopback services, not hibernatable tenant VMs.
+        return Ok(relay_upgrade(client_upgrade, resp, shared, false, None));
+    }
+    let status = resp.status();
+    let mut headers = resp.headers().clone();
+    // Drop hop-by-hop + any apex-scoped Set-Cookie even for infra: the platform's own
+    // session cookie must never be apex-scoped (it would leak to every tenant). HSTS
+    // is kept — the console/API legitimately set their transport policy.
+    jkbase_wsproxy::sanitize_response_headers(&mut headers, &shared.domain, false, false);
+    // Stream the backend body through instead of buffering it in proxy RAM — an
+    // object download (or any large tenant response) must not sit wholly in memory.
+    let body = resp.into_body().map_err(std::io::Error::other).boxed();
+
+    let mut builder = Response::builder().status(status);
+    for (key, value) in &headers {
+        builder = builder.header(key, value);
+    }
+    Ok(builder.body(body).unwrap())
+}
+
+pub(crate) async fn forward_request(
+    shared: &SharedState,
+    backend_ip: &str,
+    project_id: &str,
+    site: Option<&str>,
+    client: ClientInfo,
+    mut req: Request<hyper::body::Incoming>,
+) -> Result<Response<ProxyBody>> {
+    let port = shared.backend_port;
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let uri = format!("http://{backend_ip}:{port}{path_and_query}");
+
+    // Capture the client-side upgrade future before the body is consumed below.
+    let upgrade = jkbase_wsproxy::is_upgrade_request(req.headers());
+    let client_upgrade = upgrade.then(|| hyper::upgrade::on(&mut req));
+
+    let stream = tokio::net::TcpStream::connect(format!("{backend_ip}:{port}")).await?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    spawn_backend_conn(conn, upgrade);
+
+    // Drops any inbound site header (a client must not pick the served site) and any inbound
+    // client-identity headers, then stamps the verified client IP + scheme. The proxy is the sole
+    // authority for all of them.
+    let mut builder = Request::builder().method(req.method()).uri(&uri);
+    for (key, value) in &build_forward_headers(req.headers(), client, false) {
+        builder = builder.header(key, value);
+    }
+    if let Some(site) = site {
+        builder = builder.header(SITE_HEADER, site);
+    }
+    let proxy_req = builder.body(req.into_body()).unwrap();
+
+    let resp = sender.send_request(proxy_req).await?;
+    // Re-stamp activity on frame flow so a long-lived WS splice or streamed response keeps its
+    // VM warm — the connection never re-enters `proxy_request` after this (wake-on-WS).
+    let on_activity = activity_stamp(&shared.activity, project_id);
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        // Tenant backend (untrusted): strip HSTS too — the platform owns transport
+        // policy for `*.{domain}`.
+        return Ok(relay_upgrade(
+            client_upgrade,
+            resp,
+            shared,
+            true,
+            on_activity,
+        ));
+    }
+    let status = resp.status();
+    let mut headers = resp.headers().clone();
+    jkbase_wsproxy::sanitize_response_headers(&mut headers, &shared.domain, true, false);
+    // Stream the backend body through instead of buffering it in proxy RAM — an
+    // object download (or any large tenant response) must not sit wholly in memory.
+    let raw = resp.into_body().map_err(std::io::Error::other).boxed();
+    // Wrap streamed bodies so an SSE/chunked stream re-stamps activity per frame (throttled);
+    // a short response completes before the throttle re-fires, so this is a no-op for it.
+    let body = match on_activity {
+        Some(stamp) => ActivityBody::new(raw, stamp).boxed(),
+        None => raw,
+    };
+
+    let mut builder = Response::builder().status(status);
+    for (key, value) in &headers {
+        builder = builder.header(key, value);
+    }
+    Ok(builder.body(body).unwrap())
+}

@@ -49,6 +49,14 @@ socket2 = "0.6"
 futures-util = { workspace = true }
 # SO_PEERCRED on the Firecracker api-sock at VM re-adoption time (binds the socket probe to fc_pid).
 libc = "0.2"
+# Managed mail provisioning (design §4(e), D12): SES v2 with a static key pair from a drop-in, so
+# aws-config's provider chain (SSO, STS, IMDS) isn't linked. Same pins as jkbase-mail.
+aws-sdk-sesv2 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-credential-types = "1"
+# DKIM keys: PKCS#8 (stored) to PKCS#1 (SES BYODKIM), the decoded bytes zeroed on drop.
+rsa = { workspace = true }
+base64 = { workspace = true }
+zeroize = "1"
 
 [dev-dependencies]
 # Unlocks jkbase-control's test-only helpers for this crate's tests (never for its binary).

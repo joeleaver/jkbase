@@ -108,6 +108,7 @@ async fn http_wake_uses_the_app_seam_never_the_db_seam() {
         api_addr: None,
         storage_addr: None,
         auth_addr: None,
+        mail_addr: None,
         domains: Some(domains),
         activity_tracker: None,
         // The app VM answers on loopback; the "DB VM" address is unroutable, so a misdirected

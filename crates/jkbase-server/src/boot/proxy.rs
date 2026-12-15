@@ -118,6 +118,7 @@ pub(crate) fn proxy_config(
         api_addr: Some(api_addr),
         storage_addr: Some(format!("127.0.0.1:{}", args.storage_port)),
         auth_addr: Some(format!("127.0.0.1:{}", args.auth_port)),
+        mail_addr: super::mail::edge_http_addr(args)?,
         domains: Some(planes.domains.clone()),
         activity_tracker: Some(activity_tracker.clone()),
         wake_callback: Some(wake_callback),
