@@ -310,7 +310,7 @@ async fn boot_layered_then<T>(
             std::fs::set_permissions(&p, perm).unwrap();
         }
         let rootfs_img = fx.data.join(format!("{tag}-vda.ext4"));
-        jkbase_orch::build_image::build_ro_ext4_from_dir(&rootfs_stage, &rootfs_img, 48)
+        jkbase_orch::build_image::build_ro_ext4_from_dir(&rootfs_stage, &rootfs_img, 48, jkbase_orch::host_io::IoClass::unplaced_build())
             .unwrap();
         rootfs_img
     };

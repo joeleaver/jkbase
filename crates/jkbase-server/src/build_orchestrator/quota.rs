@@ -1,7 +1,49 @@
-//! The mid-fan-out build-minute circuit breaker, and the approach warning.
+//! Build-minute metering of a build VM, the mid-fan-out circuit breaker, and the approach
+//! warning.
 
 use super::{BuildDeps, now};
-use tracing::warn;
+use tracing::{debug, warn};
+
+/// Meter a build VM that has exited, whatever its outcome: timed-out and crashed builds held
+/// resources too (anti-mining, threat-model P1-4).
+///
+/// Billed on the VM's WALL time, NOT its CPU time. The cgroup runs at
+/// `cpu.max = 400%` over `vcpu_count: 4`, so CPU-second billing charged up to 4
+/// quota-seconds per wall-second — every parallel build (npm/Vite/cargo/go all
+/// parallelize by default) paid a ~3.5x multiplier against a cap the CLI and the
+/// quota API both call "build-MINUTES". The unit now means what it says.
+///
+/// Anti-mining is unweakened: a miner has to HOLD the VM for the compute it
+/// steals, and wall-clock bills exactly that. The real containment is the per-build
+/// wall ceiling (900 s default, admin-set up to 3600 s), `cpu.max` throttling, and
+/// `max_concurrent`. CPU-time billing never distinguished a miner from a legitimate
+/// `cargo build --release` (both saturate 4 vCPUs) — it only taxed tenants for using the
+/// cores we gave them. `wall` starts before drive staging + boot, so idle/sub-tick builds
+/// still bill ≥1 s and cannot escape the meter.
+pub(super) fn meter_build_vm(
+    deps: &BuildDeps,
+    project_id: &str,
+    target: &str,
+    run: &jkbase_orch::build_vm::BuildRun,
+) {
+    let build_secs = billable_build_secs(run.wall);
+    if build_secs > 0 {
+        let hour = (now() / 3600) * 3600;
+        if let Err(e) = deps.store.add_build_usage(project_id, hour, build_secs) {
+            warn!(project = %project_id, target, error = %e,
+                  "failed to record build-minute usage");
+        }
+    }
+    // CPU is no longer billed, but keep it observable: a build whose CPU-seconds far
+    // exceed its wall time is a parallelism signal, and one with near-zero CPU over a
+    // long wall is stalled (usually on the fetch phase).
+    debug!(
+        project = %project_id, target, build_secs,
+        cpu_secs = run.cpu_usec.map(|u| u.div_ceil(1_000_000)).unwrap_or(0),
+        "build VM metered"
+    );
+    warn_if_build_quota_low(deps, project_id, target);
+}
 
 /// Month-to-date build-seconds used vs the project's monthly cap, or `None` on a
 /// store error (callers then proceed — fail-open mid-build is acceptable; the

@@ -3,6 +3,7 @@ pub mod build_output;
 pub mod build_vm;
 mod console_log;
 pub mod firecracker;
+pub mod host_io;
 pub mod jailer;
 pub mod rootfs;
 pub mod uds;

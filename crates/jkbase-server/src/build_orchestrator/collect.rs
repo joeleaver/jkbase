@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use jkbase_common::config::{Builder, ProjectConfig};
 use jkbase_control::store::TargetKind;
 use jkbase_orch::build_output;
+use jkbase_orch::host_io::{BuildIo, IoClass};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
@@ -31,7 +32,9 @@ pub(super) struct Collected {
 }
 
 /// Read a successful build's artifact out of `output_img` into the staged deployment, every
-/// write charged to `w` first (see the module docs).
+/// write charged to `w` first (see the module docs). Every host helper (debugfs, the
+/// precompile) runs in the build's host I/O group `io`.
+#[allow(clippy::too_many_arguments)] // one target's collection context
 pub(super) fn collect_artifact(
     output_img: &Path,
     tag: &str,
@@ -39,14 +42,24 @@ pub(super) fn collect_artifact(
     spec: &TargetSpec,
     toolchain_lang: Option<&str>,
     agent_bin: Option<&Path>,
+    io: &BuildIo,
     w: &mut TargetWrites,
 ) -> Result<Collected> {
     use crate::build_cache::CachedArtifact;
     let staged = w.job().staged().to_path_buf();
     match spec.kind {
         TargetKind::Function => {
-            let dest = staged.join("_functions").join(format!("{}.wasm", spec.name));
-            if !ops::dump(w, output_img, "/function.wasm", &dest, "the function's .wasm")? {
+            let dest = staged
+                .join("_functions")
+                .join(format!("{}.wasm", spec.name));
+            if !ops::dump(
+                w,
+                io,
+                output_img,
+                "/function.wasm",
+                &dest,
+                "the function's .wasm",
+            )? {
                 bail!("function build produced no /function.wasm artifact");
             }
             // Best-effort AOT precompile to a sibling `.cwasm`, moving the (multi-second, for
@@ -55,7 +68,7 @@ pub(super) fn collect_artifact(
             // or CPU/version-incompatible.
             let cwasm = dest.with_extension("cwasm");
             if let Some(agent_bin) = agent_bin {
-                precompile_charged(w, agent_bin, &dest, &cwasm);
+                precompile_charged(w, io, agent_bin, &dest, &cwasm);
             }
             let mut files = vec![("function.wasm", dest)];
             if cwasm.is_file() {
@@ -66,7 +79,7 @@ pub(super) fn collect_artifact(
             })
         }
         TargetKind::Server => {
-            let built = collect_layered_server(output_img, config, spec, toolchain_lang, w)?;
+            let built = collect_layered_server(output_img, config, spec, toolchain_lang, io, w)?;
             let blob = staged.join("_layers").join(&built.app_file);
             Ok(Collected {
                 cached: (
@@ -83,7 +96,7 @@ pub(super) fn collect_artifact(
             })
         }
         TargetKind::Static => {
-            let tarball = collect_static_site(output_img, tag, config, spec, w)?;
+            let tarball = collect_static_site(output_img, tag, config, spec, io, w)?;
             Ok(Collected {
                 cached: (CachedArtifact::Static, vec![("static.tar.gz", tarball)]),
             })
@@ -120,14 +133,20 @@ impl Default for BuiltServerManifest {
 
 /// [`precompile_function`] with the whole cap left charged up front (the module can be no
 /// larger), the unused part refunded after. Non-fatal: with no room left there is no `.cwasm`.
-fn precompile_charged(w: &mut TargetWrites, agent_bin: &Path, wasm: &Path, cwasm: &Path) {
+fn precompile_charged(
+    w: &mut TargetWrites,
+    io: &BuildIo,
+    agent_bin: &Path,
+    wasm: &Path,
+    cwasm: &Path,
+) {
     let cap = w.left() / super::workspace::BLOCK * super::workspace::BLOCK;
     if let Err(e) = w.job().owns(cwasm).and_then(|()| w.charge(cap, "the precompiled function"))
     {
         warn!(error = %e, "skipping the function precompile (non-fatal; compiles at boot)");
         return;
     }
-    precompile_function(agent_bin, wasm, cwasm, cap);
+    precompile_function(io, agent_bin, wasm, cwasm, cap);
     let used = std::fs::metadata(cwasm).map_or(0, |m| file_cost(m.len()).min(cap));
     w.refund(cap - used);
 }
@@ -140,9 +159,22 @@ fn precompile_charged(w: &mut TargetWrites, agent_bin: &Path, wasm: &Path, cwasm
 /// The module is compiled from guest-chosen code, so its size is too: the child runs under
 /// `RLIMIT_FSIZE = max_bytes`, and a module that would be larger fails (SIGXFSZ) and is
 /// removed, having written at most `max_bytes`.
-pub(super) fn precompile_function(agent_bin: &Path, wasm: &Path, cwasm: &Path, max_bytes: u64) {
+pub(super) fn precompile_function(
+    io: &BuildIo,
+    agent_bin: &Path,
+    wasm: &Path,
+    cwasm: &Path,
+    max_bytes: u64,
+) {
     use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new(agent_bin);
+    // Guest-sized output: write it from the build's host I/O group, under the build cap.
+    let mut cmd = match io.command(agent_bin) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            warn!(error = %e, "could not place the precompile in the build I/O cgroup (non-fatal; compiles at boot)");
+            return;
+        }
+    };
     cmd.arg("--precompile").arg(wasm).arg(cwasm);
     // SAFETY: the closure runs in the forked child before exec and only calls setrlimit,
     // which is async-signal-safe; it allocates nothing.
@@ -189,11 +221,17 @@ pub(super) fn collect_layered_server(
     // The language the host resolved for this target (explicit jkbase.toml hint or
     // the cheap source sniff) — keys the shared runtime layer the app stacks on.
     resolved_language: Option<&str>,
+    io: &BuildIo,
     w: &mut TargetWrites,
 ) -> Result<CollectedServer> {
     let staged = w.job().staged().to_path_buf();
     // Read the layered index the in-VM exporter wrote (in memory, capped).
-    let Some(index) = build_output::read_whole(output_img, jkbuild_types::out::INDEX, SMALL_JSON_MAX)?
+    let Some(index) = build_output::read_whole(
+        output_img,
+        jkbuild_types::out::INDEX,
+        SMALL_JSON_MAX,
+        IoClass::Build(io),
+    )?
     else {
         bail!(
             "server build produced no {} (expected a layered export)",
@@ -225,7 +263,7 @@ pub(super) fn collect_layered_server(
 
     let blob_dest = staged.join("_layers").join(&file);
     let blob_path = format!("/layers/{file}");
-    if !ops::dump(w, output_img, &blob_path, &blob_dest, "the app layer")? {
+    if !ops::dump(w, io, output_img, &blob_path, &blob_dest, "the app layer")? {
         bail!("layered build missing blob {file} referenced by index.json");
     }
 
@@ -237,7 +275,7 @@ pub(super) fn collect_layered_server(
         "app layer digest mismatch: index {want}, dumped blob {got}"
     );
 
-    let built = read_built_manifest(output_img)?;
+    let built = read_built_manifest(output_img, io)?;
     write_server_manifest(w, config, spec, &file, &app.digest, &built, resolved_language)?;
     Ok(CollectedServer {
         app_file: file,
@@ -343,13 +381,21 @@ pub(super) fn collect_static_site(
     tag: &str,
     config: &ProjectConfig,
     spec: &TargetSpec,
+    io: &BuildIo,
     w: &mut TargetWrites,
 ) -> Result<PathBuf> {
     // 1. Dump the plain tarball the lifecycle's static path wrote. It stays in the (throwaway)
     //    workspace so the build cache can record it.
     let tar_tmp = w.job().workspace().join(format!("{tag}.static.tar.gz"));
     let tarball = jkbuild_types::out::STATIC_TARBALL;
-    if !ops::dump(w, output_img, tarball, &tar_tmp, "the built site's tarball")? {
+    if !ops::dump(
+        w,
+        io,
+        output_img,
+        tarball,
+        &tar_tmp,
+        "the built site's tarball",
+    )? {
         bail!("static build produced no {tarball} (expected a flat static export)");
     }
     install_static_tarball(&tar_tmp, tag, config, spec, w)?;
@@ -433,8 +479,13 @@ pub(super) fn sha256_hex(path: &Path) -> Result<String> {
 
 /// Read the build-derived `/manifest.json` (server targets; in memory, capped), or defaults if
 /// absent.
-fn read_built_manifest(output_img: &Path) -> Result<BuiltServerManifest> {
-    match build_output::read_whole(output_img, "/manifest.json", SMALL_JSON_MAX)? {
+fn read_built_manifest(output_img: &Path, io: &BuildIo) -> Result<BuiltServerManifest> {
+    match build_output::read_whole(
+        output_img,
+        "/manifest.json",
+        SMALL_JSON_MAX,
+        IoClass::Build(io),
+    )? {
         Some(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
         None => Ok(BuiltServerManifest::default()),
     }

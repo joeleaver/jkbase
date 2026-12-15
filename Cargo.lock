@@ -2036,6 +2036,7 @@ dependencies = [
  "hyper-util",
  "jkbase-common",
  "jkbuild-types",
+ "libc",
  "serde",
  "serde_json",
  "tar",

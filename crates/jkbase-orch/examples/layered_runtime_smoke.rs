@@ -163,7 +163,12 @@ async fn main() -> anyhow::Result<()> {
     set_exec(&vda_stage.join("init"))?;
     set_exec(&vda_stage.join("bin/busybox"))?;
     let vda_img = work.join("vda.ext4");
-    build_ro_ext4_from_dir(&vda_stage, &vda_img, 8)?;
+    build_ro_ext4_from_dir(
+        &vda_stage,
+        &vda_img,
+        8,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )?;
     println!("[3/5] built init rootfs {}", vda_img.display());
 
     // --- point-to-point tap (host 172.30.0.1, guest 172.30.0.2) ---

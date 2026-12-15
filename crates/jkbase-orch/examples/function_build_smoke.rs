@@ -71,7 +71,12 @@ async fn main() -> anyhow::Result<()> {
         fn_src.display()
     );
     // The vendored tree can be tens of MiB; give the source fs generous slack.
-    build_ro_ext4_from_dir(&fn_src, &source_img, 64)?;
+    build_ro_ext4_from_dir(
+        &fn_src,
+        &source_img,
+        64,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )?;
 
     let cfg = BuildVmConfig {
         jailer_bin: release.join("jailer-v1.15.1-x86_64"),
@@ -87,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
         persist_cache_from_seal: false,
         compile_cache: None,
         cache_capture_room: None,
+        host_io: jkbase_orch::host_io::BuildIo::unplaced(),
         vcpu_count: 4,
         mem_size_mib: 2048,
         vsock_cid: None,
@@ -135,7 +141,12 @@ async fn main() -> anyhow::Result<()> {
         run.cpu_usec, run.wall
     );
 
-    if let Some(log) = build_output::read_capped(&output_img, "/build.log", 32 * 1024)? {
+    if let Some(log) = build_output::read_capped(
+        &output_img,
+        "/build.log",
+        32 * 1024,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )? {
         println!(
             "    --- build.log ---\n{}\n    -----------------",
             String::from_utf8_lossy(&log).trim_end()
@@ -146,7 +157,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     println!("[3/4] reading the lifecycle status ...");
-    let status = build_output::read_status(&output_img)?;
+    let status =
+        build_output::read_status(&output_img, jkbase_orch::host_io::IoClass::unplaced_build())?;
     println!("    /status (lifecycle exit code): {status:?}");
     if status != Some(0) {
         anyhow::bail!("jkbuild lifecycle exited non-zero: {status:?}");
@@ -154,7 +166,13 @@ async fn main() -> anyhow::Result<()> {
 
     println!("[4/4] reading /function.wasm and checking it is a component ...");
     let wasm_out = workspace.join("function.wasm");
-    if !build_output::dump_file(&output_img, "/function.wasm", &wasm_out, u64::MAX)? {
+    if !build_output::dump_file(
+        &output_img,
+        "/function.wasm",
+        &wasm_out,
+        u64::MAX,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )? {
         anyhow::bail!("no /function.wasm on the output drive");
     }
     let bytes = std::fs::read(&wasm_out)?;

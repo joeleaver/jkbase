@@ -84,7 +84,12 @@ async fn main() -> anyhow::Result<()> {
     let source_img = workspace.join("nodeprobe.source.img");
     let output_img = workspace.join("nodeprobe.output.img");
     println!("[1/3] baking RO source drive (no mount) ...");
-    build_ro_ext4_from_dir(&src_dir, &source_img, 16)?;
+    build_ro_ext4_from_dir(
+        &src_dir,
+        &source_img,
+        16,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )?;
 
     let cfg = BuildVmConfig {
         jailer_bin: release.join("jailer-v1.15.1-x86_64"),
@@ -99,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
         persist_cache_from_seal: false,
         compile_cache: None,
         cache_capture_room: None,
+        host_io: jkbase_orch::host_io::BuildIo::unplaced(),
         vcpu_count: 2,
         mem_size_mib: 1024,
         vsock_cid: None,
@@ -158,7 +164,8 @@ async fn main() -> anyhow::Result<()> {
     if run.outcome != BuildOutcome::Completed {
         anyhow::bail!("build VM did not power off cleanly: {:?}", run.outcome);
     }
-    let status = build_output::read_status(&output_img)?;
+    let status =
+        build_output::read_status(&output_img, jkbase_orch::host_io::IoClass::unplaced_build())?;
     if status != Some(0) {
         anyhow::bail!(
             "jkbuild lifecycle exited non-zero: {status:?} (node missing from the toolchain?)"

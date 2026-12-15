@@ -40,7 +40,12 @@ async fn main() -> anyhow::Result<()> {
         "[1/3] building RO source drive from {} (no mount) ...",
         source_dir.display()
     );
-    build_ro_ext4_from_dir(&source_dir, &source_img, 16)?;
+    build_ro_ext4_from_dir(
+        &source_dir,
+        &source_img,
+        16,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )?;
 
     let cfg = BuildVmConfig {
         jailer_bin: release.join("jailer-v1.15.1-x86_64"),
@@ -55,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
         persist_cache_from_seal: false,
         compile_cache: None,
         cache_capture_room: None,
+        host_io: jkbase_orch::host_io::BuildIo::unplaced(),
         vcpu_count: 1,
         mem_size_mib: 512,
         vsock_cid: None,
@@ -100,7 +106,12 @@ async fn main() -> anyhow::Result<()> {
         run.cpu_usec, run.wall
     );
 
-    if let Some(log) = build_output::read_capped(&output_img, "/build.log", 8 * 1024)? {
+    if let Some(log) = build_output::read_capped(
+        &output_img,
+        "/build.log",
+        8 * 1024,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )? {
         println!(
             "    --- build.log ---\n{}",
             String::from_utf8_lossy(&log).trim_end()
@@ -111,14 +122,21 @@ async fn main() -> anyhow::Result<()> {
     }
 
     println!("[3/3] reading artifacts back from output drive via debugfs (no mount) ...");
-    let status = build_output::read_status(&output_img)?;
+    let status =
+        build_output::read_status(&output_img, jkbase_orch::host_io::IoClass::unplaced_build())?;
     println!("    status (build exit code): {status:?}");
     if status != Some(0) {
         anyhow::bail!("build script exited non-zero: {status:?}");
     }
 
     let wasm_out = workspace.join("function.wasm");
-    let present = build_output::dump_file(&output_img, "/function.wasm", &wasm_out, u64::MAX)?;
+    let present = build_output::dump_file(
+        &output_img,
+        "/function.wasm",
+        &wasm_out,
+        u64::MAX,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )?;
     if !present {
         anyhow::bail!("no /function.wasm artifact on the output drive");
     }

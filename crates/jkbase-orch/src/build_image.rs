@@ -9,26 +9,42 @@
 //! into a jail and opened by the dropped non-root build uid.
 
 use anyhow::{Context, Result, bail};
+use crate::host_io::{BuildIo, IoClass};
 use std::path::Path;
 
 /// Build a read-only ext4 image at `out_path`, populated from `src_dir` and
 /// sized to the directory's contents plus `headroom_mib`. No mount, no root.
 ///
-/// Used for the build VM's source-snapshot drive and (platform-built) toolchain
-/// images. Returns an error if `e2fsprogs` (`mkfs.ext4`) is unavailable.
-pub fn build_ro_ext4_from_dir(src_dir: &Path, out_path: &Path, headroom_mib: u64) -> Result<()> {
-    let size_bytes = ro_ext4_size_bytes(src_dir, headroom_mib)?;
-    build_ro_ext4_sized(src_dir, out_path, size_bytes)
+/// Used for runtime VMs' metadata images and by the on-box harnesses; a build's source drive
+/// goes through [`build_ro_ext4_sized`]. Returns an error if `e2fsprogs` (`mkfs.ext4`) is
+/// unavailable.
+///
+/// `class` says whose I/O the image is ([`IoClass`]): a build's drive is that build's
+/// [`IoClass::Build`]; a runtime VM's metadata image (built on deploy and on a dedicated DB
+/// VM's boot) is [`IoClass::Service`].
+pub fn build_ro_ext4_from_dir(
+    src_dir: &Path,
+    out_path: &Path,
+    headroom_mib: u64,
+    class: IoClass<'_>,
+) -> Result<()> {
+    let size_bytes = ro_ext4_size(src_dir, headroom_mib, class)?;
+    build_ro_ext4(src_dir, out_path, size_bytes, class)
 }
 
 /// The logical size [`build_ro_ext4_from_dir`] gives the image of `src_dir`: content + 50%
 /// ext4 metadata slack + `headroom_mib`, floored at 1 MiB. Exposed so a caller can reserve
 /// host disk for the image BEFORE writing it (the image never allocates more than this).
-pub fn ro_ext4_size_bytes(src_dir: &Path, headroom_mib: u64) -> Result<u64> {
+/// Build I/O, in `io`'s group: this sizes a build's source drive.
+pub fn ro_ext4_size_bytes(src_dir: &Path, headroom_mib: u64, io: &BuildIo) -> Result<u64> {
+    ro_ext4_size(src_dir, headroom_mib, IoClass::Build(io))
+}
+
+fn ro_ext4_size(src_dir: &Path, headroom_mib: u64, class: IoClass<'_>) -> Result<u64> {
     if !src_dir.is_dir() {
         bail!("source directory {} does not exist", src_dir.display());
     }
-    let content_kib = dir_size_kib(src_dir)?;
+    let content_kib = dir_size_kib(src_dir, class)?;
     ro_ext4_size_for_kib(content_kib, headroom_mib)
         .with_context(|| format!("the image of {} is too large to size", src_dir.display()))
 }
@@ -44,11 +60,26 @@ pub fn ro_ext4_size_for_kib(content_kib: u64, headroom_mib: u64) -> Option<u64> 
 
 /// [`build_ro_ext4_from_dir`] at a size the caller already computed with
 /// [`ro_ext4_size_bytes`] (and reserved disk for).
-pub fn build_ro_ext4_sized(src_dir: &Path, out_path: &Path, size_bytes: u64) -> Result<()> {
+/// Build I/O, in `io`'s group: this packs a build's source drive.
+pub fn build_ro_ext4_sized(
+    src_dir: &Path,
+    out_path: &Path,
+    size_bytes: u64,
+    io: &BuildIo,
+) -> Result<()> {
+    build_ro_ext4(src_dir, out_path, size_bytes, IoClass::Build(io))
+}
+
+fn build_ro_ext4(
+    src_dir: &Path,
+    out_path: &Path,
+    size_bytes: u64,
+    class: IoClass<'_>,
+) -> Result<()> {
     if !src_dir.is_dir() {
         bail!("source directory {} does not exist", src_dir.display());
     }
-    let status = std::process::Command::new("truncate")
+    let status = crate::host_io::command_as(class, "truncate")?
         .arg("-s")
         .arg(size_bytes.to_string())
         .arg(out_path)
@@ -60,7 +91,7 @@ pub fn build_ro_ext4_sized(src_dir: &Path, out_path: &Path, size_bytes: u64) -> 
 
     // Populate ext4 from the directory in userspace: no mount, no loop device,
     // no journal (a RO mount of a journalled fs needs recovery and fails).
-    let status = std::process::Command::new("mkfs.ext4")
+    let status = crate::host_io::command_as(class, "mkfs.ext4")?
         .args(["-F", "-q", "-O", "^has_journal", "-d"])
         .arg(src_dir)
         .arg(out_path)
@@ -92,12 +123,19 @@ pub fn build_ro_ext4_sized(src_dir: &Path, out_path: &Path, size_bytes: u64) -> 
 /// a fresh `node`/`cargo` cache costs real blocks, not a flat multi-GiB. Host-ENOSPC
 /// from cache growth is instead bounded by the build's `RLIMIT_FSIZE` + the project
 /// storage quota. No mount, no root (userspace `mke2fs`); owned by the build uid so
-/// the dropped guest mounts it read-write. No journal → clean RW mount.
+/// the dropped guest mounts it read-write. No journal → clean RW mount. Build I/O, in `io`'s
+/// group (the build about to attach it).
 ///
 /// NB callers MUST serialize creation/use per cache image (the orchestrator's
 /// per-`(project,language)` lock): `build_vm` *moves* this image into the jail and
 /// back, so two concurrent users of one path would race.
-pub fn build_empty_ext4(out_path: &Path, size_bytes: u64, uid: u32, gid: u32) -> Result<()> {
+pub fn build_empty_ext4(
+    out_path: &Path,
+    size_bytes: u64,
+    uid: u32,
+    gid: u32,
+    io: &BuildIo,
+) -> Result<()> {
     if out_path.exists() {
         return Ok(());
     }
@@ -105,7 +143,8 @@ pub fn build_empty_ext4(out_path: &Path, size_bytes: u64, uid: u32, gid: u32) ->
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create cache image dir {}", parent.display()))?;
     }
-    let status = std::process::Command::new("truncate")
+    let status = io
+        .command("truncate")?
         .arg("-s")
         .arg(size_bytes.to_string())
         .arg(out_path)
@@ -114,7 +153,8 @@ pub fn build_empty_ext4(out_path: &Path, size_bytes: u64, uid: u32, gid: u32) ->
     if !status.success() {
         bail!("truncate failed for {} ({status})", out_path.display());
     }
-    let status = std::process::Command::new("mkfs.ext4")
+    let status = io
+        .command("mkfs.ext4")?
         .args(["-F", "-q", "-O", "^has_journal"])
         .arg(out_path)
         .status()
@@ -135,8 +175,8 @@ pub fn build_empty_ext4(out_path: &Path, size_bytes: u64, uid: u32, gid: u32) ->
 }
 
 /// Apparent size of a directory tree in KiB, via `du -sk`.
-fn dir_size_kib(dir: &Path) -> Result<u64> {
-    let out = std::process::Command::new("du")
+fn dir_size_kib(dir: &Path, class: IoClass<'_>) -> Result<u64> {
+    let out = crate::host_io::command_as(class, "du")?
         .arg("-sk")
         .arg(dir)
         .output()

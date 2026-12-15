@@ -141,6 +141,7 @@ pub(super) async fn provision(
     deps: &BuildDeps,
     project_id: &str,
     request: Option<CacheRequest>,
+    io: &jkbase_orch::host_io::BuildIo,
 ) -> (Option<OwnedMutexGuard<()>>, Option<AttachedCache>) {
     let Some(request) = request else {
         return (None, None);
@@ -169,10 +170,10 @@ pub(super) async fn provision(
     };
     // Off the async workers: the layer cache's extent hash reads up to its allocated size, and
     // creating an image runs mkfs.
-    let (uid, gid) = (deps.uid, deps.gid);
+    let (uid, gid, io) = (deps.uid, deps.gid, io.clone());
     let attached = tokio::task::spawn_blocking(move || {
         attach(&image, &request, &generation, lineage::unix_now(), |path| {
-            jkbase_orch::build_image::build_empty_ext4(path, request.size_bytes, uid, gid)
+            jkbase_orch::build_image::build_empty_ext4(path, request.size_bytes, uid, gid, &io)
         })
     })
     .await

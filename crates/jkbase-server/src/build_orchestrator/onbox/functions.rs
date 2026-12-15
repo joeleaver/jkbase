@@ -97,7 +97,13 @@ async fn function_pipeline_to_http_200() {
         std::fs::set_permissions(&p, perm).unwrap();
     }
     let rootfs_img = data.join("fn-e2e-vda.ext4");
-    jkbase_orch::build_image::build_ro_ext4_from_dir(&rootfs_stage, &rootfs_img, 48).unwrap();
+    jkbase_orch::build_image::build_ro_ext4_from_dir(
+        &rootfs_stage,
+        &rootfs_img,
+        48,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )
+    .unwrap();
 
     let (tag, host_ip, guest_ip, guest_mac) =
         ("fne2e", "172.23.0.1", "172.23.0.2", "AA:FC:00:00:23:02");
@@ -335,7 +341,13 @@ async fn function_egress_e2e() {
         std::fs::set_permissions(&p, perm).unwrap();
     }
     let rootfs_img = data.join("egr-e2e-vda.ext4");
-    jkbase_orch::build_image::build_ro_ext4_from_dir(&rootfs_stage, &rootfs_img, 48).unwrap();
+    jkbase_orch::build_image::build_ro_ext4_from_dir(
+        &rootfs_stage,
+        &rootfs_img,
+        48,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )
+    .unwrap();
 
     // Networking: the resolver is hardcoded to 172.16.0.1, so the gateway IS 172.16.0.1.
     let (host_ip, guest_ip, guest_mac) = ("172.16.0.1", "172.16.0.2", "AA:FC:00:00:16:02");

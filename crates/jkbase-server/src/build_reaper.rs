@@ -28,6 +28,10 @@
 //! per host is the only supported configuration. On a dev box that means starting a server kills
 //! any on-box e2e build VM running at the same moment.
 //!
+//! The same pass kills the host's own build subprocesses left mid-run: each build's run in its
+//! own `_host-…` leaf under the same parent (`jkbase_orch::host_io`), so they are reaped like a
+//! VM. An idle one (a build whose group's removal was still being retried) is removed quietly.
+//!
 //! Runtime VMs are untouched: they live under `jkbase-runtime`, outside the chroot base, and are
 //! re-adopted by the zero-bounce path. Every step is bounded, best-effort and logged: a reap
 //! failure must not keep the platform (and every tenant's site) from starting.
@@ -138,6 +142,12 @@ async fn kill_cgroups(build_cgroup: &Path, report: &mut ReapReport) -> Option<BT
     // way out of the kill the way it could race a read-procs-then-kill loop. All leaves are
     // killed before any wait, so N wedged orphans cost one deadline, not N.
     for leaf in leaves {
+        if idle_host_leaf(&leaf) {
+            // A host-work leaf with nothing in it is not an orphan, only leftover bookkeeping.
+            // Removed quietly (a failed rmdir is harmless), never reported.
+            let _ = std::fs::remove_dir(&leaf);
+            continue;
+        }
         match std::fs::write(leaf.join("cgroup.kill"), "1") {
             Ok(()) => pending.push(Pending { leaf, dead: false }),
             Err(e) => {
@@ -190,6 +200,13 @@ async fn kill_cgroups(build_cgroup: &Path, report: &mut ReapReport) -> Option<BT
     }
     report.killed.sort();
     Some(maybe_alive)
+}
+
+/// A build's host-work leaf ([`jkbase_orch::host_io::is_host_leaf`]) with no live process.
+/// One whose state can't be read goes through the kill like any other leaf.
+fn idle_host_leaf(leaf: &Path) -> bool {
+    jkbase_orch::host_io::is_host_leaf(&file_name(leaf))
+        && std::fs::read_to_string(leaf.join("cgroup.events")).is_ok_and(|e| !populated(&e))
 }
 
 /// One poll of a killed leaf: `Ok(true)` once it's gone, `Ok(false)` to poll again.

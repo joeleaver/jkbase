@@ -74,6 +74,10 @@ pub struct BuildVmConfig {
     /// Bounds the seal-time capture's copy (see [`CaptureRoom`]). `None` = unbounded, for
     /// callers that keep no host disk budget (smoke harnesses). Ignored unless capturing.
     pub cache_capture_room: Option<CaptureRoom>,
+    /// The host I/O group this build's host-side helpers run in (drive `fallocate`/`mkfs`,
+    /// the cache capture's `cp`): this build's own throttle group under the build cap, never
+    /// another build's ([`crate::host_io`]). [`crate::host_io::BuildIo::unplaced`] = plain.
+    pub host_io: crate::host_io::BuildIo,
 
     pub vcpu_count: u32,
     pub mem_size_mib: u32,

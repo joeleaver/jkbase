@@ -135,10 +135,19 @@ pub(super) struct BuildProvenance {
 /// unparseable. A build without it is valid — the in-VM cache keying may not be
 /// populated yet — so this never fails the build over provenance.
 /// Read in memory, capped, never dumped to the host disk.
-pub(super) fn read_cache_meta(output_img: &Path) -> jkbuild_types::CacheMeta {
-    build_output::read_whole(output_img, jkbuild_types::out::CACHE, super::collect::SMALL_JSON_MAX)
-        .ok()
-        .flatten()
-        .and_then(|b| serde_json::from_slice::<jkbuild_types::CacheMeta>(&b).ok())
-        .unwrap_or_default()
+pub(super) fn read_cache_meta(
+    output_img: &Path,
+    io: &jkbase_orch::host_io::BuildIo,
+) -> jkbuild_types::CacheMeta {
+    let class = jkbase_orch::host_io::IoClass::Build(io);
+    build_output::read_whole(
+        output_img,
+        jkbuild_types::out::CACHE,
+        super::collect::SMALL_JSON_MAX,
+        class,
+    )
+    .ok()
+    .flatten()
+    .and_then(|b| serde_json::from_slice::<jkbuild_types::CacheMeta>(&b).ok())
+    .unwrap_or_default()
 }

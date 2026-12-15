@@ -9,8 +9,7 @@ use super::manifest::resolve_in_source;
 use super::net::refused_build_vm;
 use super::outcome;
 use super::quota::{
-    BUILD_QUOTA_OVERDRAFT_SECS, billable_build_secs, build_quota_state, build_quota_tripped,
-    warn_if_build_quota_low,
+    BUILD_QUOTA_OVERDRAFT_SECS, build_quota_state, build_quota_tripped, meter_build_vm,
 };
 use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_artifact};
 use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
@@ -27,6 +26,7 @@ use jkbase_control::store::TargetKind;
 use jkbase_orch::build_image::{build_ro_ext4_sized, ro_ext4_size_bytes};
 use jkbase_orch::build_output;
 use jkbase_orch::build_vm::{BuildVm, BuildVmConfig};
+use jkbase_orch::host_io::{BuildIo, IoClass};
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
@@ -348,20 +348,11 @@ async fn build_target(
     let source_img = workspace.join(format!("{tag}.source.img"));
     let output_img = workspace.join(format!("{tag}.output.img"));
 
-    // The RO source image's size, so its disk is reserved BEFORE it is written (it is only
-    // written once this target is admitted, below).
-    let source_size_bytes = {
-        let dir = input_dir.clone();
-        tokio::task::spawn_blocking(move || ro_ext4_size_bytes(&dir, SOURCE_IMAGE_HEADROOM_MIB))
-            .await
-            .context("source image sizing task")?
-            .with_context(|| format!("size the source image for '{}'", spec.name))?
-    };
-
-    // The VM id names the jailer chroot (`<chroot_base>/<exec>/<vm_id>/root`) and the cgroup
-    // leaf. Its length no longer has to fit the API socket path into sun_path — the host
-    // reaches that socket through `jkbase_orch::uds::UdsAddr`, which works at any depth — but
-    // it stays short and sanitized: it lands in paths and the jailer caps `--id` at 64 chars.
+    // The VM id names the jailer chroot (`<chroot_base>/<exec>/<vm_id>/root`), the cgroup
+    // leaf and this target's host I/O group. Its length no longer has to fit the API socket
+    // path into sun_path — the host reaches that socket through `jkbase_orch::uds::UdsAddr`,
+    // which works at any depth — but it stays short and sanitized: it lands in paths and the
+    // jailer caps `--id` at 64 chars.
     let kind_char = match spec.kind {
         TargetKind::Function => 'f',
         TargetKind::Server => 's',
@@ -369,6 +360,21 @@ async fn build_target(
     };
     let short_name: String = sanitize(&spec.name).chars().take(16).collect();
     let vm_id = format!("b{build_id}-{kind_char}-{short_name}");
+    // Every host helper for this target (source image, cache image, drives, cache capture,
+    // collection) runs in its OWN group, so it never queues behind another build's (`host_io`).
+    let io = BuildIo::for_build(&vm_id).context("create the build's host I/O cgroup")?;
+
+    // The RO source image's size, so its disk is reserved BEFORE it is written (it is only
+    // written once this target is admitted, below).
+    let source_size_bytes = {
+        let (dir, io) = (input_dir.clone(), io.clone());
+        tokio::task::spawn_blocking(move || {
+            ro_ext4_size_bytes(&dir, SOURCE_IMAGE_HEADROOM_MIB, &io)
+        })
+        .await
+        .context("source image sizing task")?
+        .with_context(|| format!("size the source image for '{}'", spec.name))?
+    };
     let runtime_dir = workspace.join("run");
     // The VM's console log: guest-filled (up to `console_log_max_bytes`, reserved with the VM)
     // and throwaway like the drives.
@@ -387,6 +393,7 @@ async fn build_target(
             toolchain_digest: toolchain_digest.as_deref(),
             scratch_size_bytes,
             reset: options.no_cache,
+            io: &io,
         },
     )
     .await;
@@ -421,11 +428,13 @@ async fn build_target(
     // workspace root) so sibling path-deps are present; the build still runs in
     // `build_subdir` within it.
     {
-        let (dir, img) = (input_dir.clone(), source_img.clone());
-        tokio::task::spawn_blocking(move || build_ro_ext4_sized(&dir, &img, source_size_bytes))
-            .await
-            .context("source image task")?
-            .with_context(|| format!("build source image for '{}'", spec.name))?;
+        let (dir, img, io) = (input_dir.clone(), source_img.clone(), io.clone());
+        tokio::task::spawn_blocking(move || {
+            build_ro_ext4_sized(&dir, &img, source_size_bytes, &io)
+        })
+        .await
+        .context("source image task")?
+        .with_context(|| format!("build source image for '{}'", spec.name))?;
     }
 
     // Lease an isolated TAP when a build network is configured, so this VM can
@@ -476,6 +485,7 @@ async fn build_target(
         persist_cache_from_seal: seal_captured,
         compile_cache: caches.compile_cache(),
         cache_capture_room: capture_room,
+        host_io: io.clone(),
         vcpu_count: vm.vcpu_count,
         mem_size_mib: size.mem_size_mib,
         vsock_cid: None,
@@ -549,43 +559,18 @@ async fn build_target(
 
     // Meter on exit BEFORE any outcome bail — even timed-out/crashed builds held
     // resources (anti-mining, threat-model P1-4).
-    //
-    // Billed on the VM's WALL time, NOT its CPU time. The cgroup runs at
-    // `cpu.max = 400%` over `vcpu_count: 4`, so CPU-second billing charged up to 4
-    // quota-seconds per wall-second — every parallel build (npm/Vite/cargo/go all
-    // parallelize by default) paid a ~3.5x multiplier against a cap the CLI and the
-    // quota API both call "build-MINUTES". The unit now means what it says.
-    //
-    // Anti-mining is unweakened: a miner has to HOLD the VM for the compute it
-    // steals, and wall-clock bills exactly that. The real containment is the per-build
-    // wall ceiling (900 s default, admin-set up to 3600 s), `cpu.max` throttling, and
-    // `max_concurrent`. CPU-time billing never distinguished a miner from a legitimate `cargo build --release`
-    // (both saturate 4 vCPUs) — it only taxed tenants for using the cores we gave
-    // them. `wall` starts before drive staging + boot, so idle/sub-tick builds still
-    // bill ≥1 s and cannot escape the meter.
-    let build_secs = billable_build_secs(run.wall);
-    if build_secs > 0 {
-        let hour = (now() / 3600) * 3600;
-        if let Err(e) = deps.store.add_build_usage(project_id, hour, build_secs) {
-            warn!(project = %project_id, target = %spec.name, error = %e,
-                  "failed to record build-minute usage");
-        }
-    }
-    // CPU is no longer billed, but keep it observable: a build whose CPU-seconds far
-    // exceed its wall time is a parallelism signal, and one with near-zero CPU over a
-    // long wall is stalled (usually on the fetch phase).
-    debug!(
-        project = %project_id, target = %spec.name, build_secs,
-        cpu_secs = run.cpu_usec.map(|u| u.div_ceil(1_000_000)).unwrap_or(0),
-        "build VM metered"
-    );
-    warn_if_build_quota_low(deps, project_id, &spec.name);
+    meter_build_vm(deps, project_id, &spec.name, &run);
     let outcome = run.outcome;
 
     // Best-effort: the log tail is useful even when the build failed.
-    let log_tail = build_output::read_capped(&output_img, "/build.log", TARGET_LOG_CAP)
-        .ok()
-        .flatten();
+    let log_tail = build_output::read_capped(
+        &output_img,
+        "/build.log",
+        TARGET_LOG_CAP,
+        IoClass::Build(&io),
+    )
+    .ok()
+    .flatten();
     let log_str = || {
         log_tail
             .as_deref()
@@ -607,16 +592,17 @@ async fn build_target(
         bail!("{failure}\n{}", log_str());
     }
 
-    let status = build_output::read_status(&output_img)?;
+    let status = build_output::read_status(&output_img, IoClass::Build(&io))?;
     if status != Some(0) {
         // jkbuild records the guest's OOM-kill count; a failure with kills is an OOM, named
         // as one (with the VM's size) rather than a bare exit status. Absent on toolchain
         // images baked before jkbuild wrote it — then the plain message stands.
-        let oom_kills = build_output::read_small(&output_img, "/oom_kills", 32)
-            .ok()
-            .flatten()
-            .and_then(|b| crate::build_sizing::parse_oom_kills(&b))
-            .filter(|&n| n > 0);
+        let oom_kills =
+            build_output::read_small(&output_img, "/oom_kills", 32, IoClass::Build(&io))
+                .ok()
+                .flatten()
+                .and_then(|b| crate::build_sizing::parse_oom_kills(&b))
+                .filter(|&n| n > 0);
         if let Some(kills) = oom_kills {
             bail!(crate::build_sizing::oom_failure(
                 size.mem_size_mib,
@@ -633,9 +619,18 @@ async fn build_target(
     let collected = {
         let mut w = writes;
         let (img, tag, config, spec) = (output_img.clone(), tag.clone(), config.clone(), spec.clone());
-        let (lang, agent_bin) = (toolchain_lang.clone(), deps.agent_bin.clone());
+        let (lang, agent_bin, io) = (toolchain_lang.clone(), deps.agent_bin.clone(), io.clone());
         tokio::task::spawn_blocking(move || {
-            collect_artifact(&img, &tag, &config, &spec, lang.as_deref(), agent_bin.as_deref(), &mut w)
+            collect_artifact(
+                &img,
+                &tag,
+                &config,
+                &spec,
+                lang.as_deref(),
+                agent_bin.as_deref(),
+                &io,
+                &mut w,
+            )
         })
         .await
         .context("artifact collection task")??
@@ -659,7 +654,7 @@ async fn build_target(
     // (best-effort — defaults until the in-VM cache keying lands) and the sha256 of
     // the toolchain image this target built with. Provenance must never fail a build
     // that otherwise succeeded, so a digest error degrades to None.
-    let meta = read_cache_meta(&output_img);
+    let meta = read_cache_meta(&output_img, &io);
     let provenance = BuildProvenance {
         // A VM build is never a reuse; the key is the host's (what the next deploy matches).
         cache_hit: false,

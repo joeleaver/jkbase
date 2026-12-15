@@ -53,14 +53,29 @@ fn a_failed_collections_bytes_stay_reserved_until_the_job_is_gone() {
     });
     std::fs::write(out.join("layers/index.json"), index.to_string()).unwrap();
     let img = dir.join("output.img");
-    build_ro_ext4_from_dir(&out, &img, 8).expect("mkfs.ext4 (e2fsprogs) is required");
+    build_ro_ext4_from_dir(
+        &out,
+        &img,
+        8,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )
+    .expect("mkfs.ext4 (e2fsprogs) is required");
 
     let (config, spec) =
         only_target("[project]\nname = \"x\"\n[servers.api]\nsource = \"api\"\nport = 3000\n");
     let vm = BuildDiskBudget::unlimited();
     let job = JobDisk::for_test_with(&dir.join("job"), &vm, 32 * MIB, None);
     let mut w = TargetWrites::new(job.clone(), 16 * MIB);
-    let Err(err) = collect_artifact(&img, "tag", &config, &spec, None, None, &mut w) else {
+    let Err(err) = collect_artifact(
+        &img,
+        "tag",
+        &config,
+        &spec,
+        None,
+        None,
+        &jkbase_orch::host_io::BuildIo::unplaced(),
+        &mut w,
+    ) else {
         panic!("a layer that fails its digest check must fail collection");
     };
     assert!(format!("{err:#}").contains("digest mismatch"), "{err:#}");
@@ -178,7 +193,13 @@ fn a_precompiled_module_cannot_grow_past_its_cap() {
     let (wasm, cwasm) = (root.join("f.wasm"), root.join("f.cwasm"));
     std::fs::write(&wasm, b"\0asm").unwrap();
 
-    precompile_function(&agent, &wasm, &cwasm, 2 << 20);
+    precompile_function(
+        &jkbase_orch::host_io::BuildIo::unplaced(),
+        &agent,
+        &wasm,
+        &cwasm,
+        2 << 20,
+    );
     assert_eq!(
         std::fs::metadata(&cwasm).unwrap().len(),
         1 << 20,
@@ -186,7 +207,13 @@ fn a_precompiled_module_cannot_grow_past_its_cap() {
     );
     std::fs::remove_file(&cwasm).unwrap();
 
-    precompile_function(&agent, &wasm, &cwasm, 64 << 10);
+    precompile_function(
+        &jkbase_orch::host_io::BuildIo::unplaced(),
+        &agent,
+        &wasm,
+        &cwasm,
+        64 << 10,
+    );
     assert!(
         !cwasm.exists(),
         "over the cap the write fails and the module is dropped"

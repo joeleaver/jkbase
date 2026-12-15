@@ -57,7 +57,12 @@ esac
     std::fs::create_dir_all(&workspace)?;
     let source_img = workspace.join("source.img");
     let output_img = workspace.join("output.img");
-    build_ro_ext4_from_dir(&src, &source_img, 16)?;
+    build_ro_ext4_from_dir(
+        &src,
+        &source_img,
+        16,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )?;
 
     // Host TAP, owned by the jailed build uid so the dropped firecracker can open
     // it; assigned the gateway IP and a connectivity listener.
@@ -105,6 +110,7 @@ esac
         persist_cache_from_seal: false,
         compile_cache: None,
         cache_capture_room: None,
+        host_io: jkbase_orch::host_io::BuildIo::unplaced(),
         vcpu_count: 1,
         mem_size_mib: 512,
         vsock_cid: None,
@@ -150,7 +156,12 @@ esac
         "outcome: {:?} (cpu={:?}us wall={:?})",
         run.outcome, run.cpu_usec, run.wall
     );
-    if let Some(log) = build_output::read_capped(&output_img, "/build.log", 8 * 1024)? {
+    if let Some(log) = build_output::read_capped(
+        &output_img,
+        "/build.log",
+        8 * 1024,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )? {
         println!(
             "--- build.log ---\n{}",
             String::from_utf8_lossy(&log).trim_end()
@@ -161,11 +172,16 @@ esac
     }
 
     let read = |name: &str| -> String {
-        build_output::read_capped(&output_img, name, 64)
-            .ok()
-            .flatten()
-            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-            .unwrap_or_else(|| "<missing>".to_string())
+        build_output::read_capped(
+            &output_img,
+            name,
+            64,
+            jkbase_orch::host_io::IoClass::unplaced_build(),
+        )
+        .ok()
+        .flatten()
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .unwrap_or_else(|| "<missing>".to_string())
     };
     let fetch_net = read("/fetch-net");
     let compile_net = read("/compile-net");

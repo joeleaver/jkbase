@@ -80,7 +80,12 @@ async fn main() -> anyhow::Result<()> {
     let source_img = workspace.join("bun-app.source.img");
     let output_img = workspace.join("bun-app.output.img");
     println!("[1/4] baking RO source drive from inline Bun fixture ...");
-    build_ro_ext4_from_dir(&src_dir, &source_img, 16)?;
+    build_ro_ext4_from_dir(
+        &src_dir,
+        &source_img,
+        16,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )?;
 
     let cfg = BuildVmConfig {
         jailer_bin: release.join("jailer-v1.15.1-x86_64"),
@@ -95,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
         persist_cache_from_seal: false,
         compile_cache: None,
         cache_capture_room: None,
+        host_io: jkbase_orch::host_io::BuildIo::unplaced(),
         vcpu_count: 2,
         mem_size_mib: 1024,
         vsock_cid: None,
@@ -134,7 +140,12 @@ async fn main() -> anyhow::Result<()> {
         "    outcome: {:?} (wall={:?})",
         run_res.outcome, run_res.wall
     );
-    if let Some(log) = build_output::read_capped(&output_img, "/build.log", 16 * 1024)? {
+    if let Some(log) = build_output::read_capped(
+        &output_img,
+        "/build.log",
+        16 * 1024,
+        jkbase_orch::host_io::IoClass::unplaced_build(),
+    )? {
         println!(
             "    --- build.log ---\n{}\n    -----------------",
             String::from_utf8_lossy(&log).trim_end()
@@ -146,14 +157,21 @@ async fn main() -> anyhow::Result<()> {
         run_res.outcome
     );
     anyhow::ensure!(
-        build_output::read_status(&output_img)? == Some(0),
+        build_output::read_status(&output_img, jkbase_orch::host_io::IoClass::unplaced_build())?
+            == Some(0),
         "lifecycle status != 0"
     );
 
     println!("[3/4] reading /out/layers/index.json via debugfs ...");
     let index_out = workspace.join("index.json");
     anyhow::ensure!(
-        build_output::dump_file(&output_img, "/layers/index.json", &index_out, u64::MAX)?,
+        build_output::dump_file(
+            &output_img,
+            "/layers/index.json",
+            &index_out,
+            u64::MAX,
+            jkbase_orch::host_io::IoClass::unplaced_build()
+        )?,
         "no /layers/index.json on the output drive"
     );
     let index: serde_json::Value = serde_json::from_slice(&std::fs::read(&index_out)?)?;
@@ -182,7 +200,13 @@ async fn main() -> anyhow::Result<()> {
     println!("[4/4] extracting + mount-checking the app erofs layer ...");
     let blob = workspace.join("app.erofs");
     anyhow::ensure!(
-        build_output::dump_file(&output_img, &format!("/layers/{file}"), &blob, u64::MAX)?,
+        build_output::dump_file(
+            &output_img,
+            &format!("/layers/{file}"),
+            &blob,
+            u64::MAX,
+            jkbase_orch::host_io::IoClass::unplaced_build()
+        )?,
         "app layer blob {file} missing on the output drive"
     );
     // Host-side sha256 must match the claimed digest (the integrity guarantee).

@@ -151,6 +151,16 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) build_net: bool,
 
+    /// Cap on build and ops disk bandwidth, MiB/s each way, on a data dir backed by spinning
+    /// disks (`io.max` on the build cgroup and `jkbase-ops`). 0 lifts it. With both caps 0 a
+    /// cap left by an earlier start is cleared. See docs/build-io-priority-design.md.
+    #[arg(long, default_value_t = crate::disk_io_priority::DEFAULT_MAX_MIBPS)]
+    pub(crate) build_io_max_mibps: u64,
+
+    /// Cap on build and ops disk IOPS, each way, alongside `--build-io-max-mibps`. 0 lifts it.
+    #[arg(long, default_value_t = crate::disk_io_priority::DEFAULT_MAX_IOPS)]
+    pub(crate) build_io_max_iops: u64,
+
     #[arg(long, default_value = "jkbuild0")]
     pub(crate) build_bridge: String,
 
