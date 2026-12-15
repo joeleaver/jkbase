@@ -117,21 +117,26 @@ impl Spool {
             *queued.entry(e.project_id.clone()).or_insert(0) += e.size;
         }
         *spool.queued.lock().unwrap() = queued;
-        spool.sweep(&envelopes).await?;
+        spool.sweep().await?;
         Ok(spool)
     }
 
     /// Temp files are half-written bodies (never answered `202`): delete. A body with no envelope
     /// was never answered `202` either: its reservation goes back (a durable pending release),
     /// then the body goes.
-    async fn sweep(&self, envelopes: &[Envelope]) -> anyhow::Result<()> {
-        let live: std::collections::HashSet<&str> =
-            envelopes.iter().map(|e| e.send_id.as_str()).collect();
+    async fn sweep(&self) -> anyhow::Result<()> {
+        // Keyed on the raw rows, not the decoded envelopes: a row we can't read still owns its
+        // body (it's left in place for an operator, never released and deleted).
+        let rows = self.store.scan_prefix(ENVELOPES, b"").await?;
+        let live: std::collections::HashSet<String> = rows
+            .iter()
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect();
         for entry in std::fs::read_dir(&self.bodies)? {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if valid_send_id(&name) && live.contains(name.as_ref()) {
+            if valid_send_id(&name) && live.contains(name.as_ref() as &str) {
                 continue;
             }
             if valid_send_id(&name) {
@@ -445,6 +450,30 @@ mod tests {
         assert_eq!(names, vec!["snd_a"]);
         s.clear_release("snd_orphan").await.unwrap();
         assert!(s.pending_releases().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_envelope_keeps_its_body() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Spool::open(dir.path()).await.unwrap();
+            put(&s, "snd_a", 1000, b"kept").await.unwrap();
+            s.store
+                .transact(
+                    vec![],
+                    vec![Write::Put {
+                        table: ENVELOPES.into(),
+                        key: Bytes::from_static(b"snd_a"),
+                        value: Bytes::from_static(b"not json"),
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+        let s = Spool::open(dir.path()).await.unwrap();
+        assert!(s.all().await.unwrap().is_empty());
+        assert!(s.pending_releases().await.unwrap().is_empty());
+        assert_eq!(s.read_body("snd_a").await.unwrap(), b"kept");
     }
 
     #[tokio::test]
