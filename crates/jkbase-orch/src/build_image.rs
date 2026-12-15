@@ -9,26 +9,42 @@
 //! into a jail and opened by the dropped non-root build uid.
 
 use anyhow::{Context, Result, bail};
+use crate::host_io::IoClass;
 use std::path::Path;
 
 /// Build a read-only ext4 image at `out_path`, populated from `src_dir` and
 /// sized to the directory's contents plus `headroom_mib`. No mount, no root.
 ///
-/// Used for the build VM's source-snapshot drive and (platform-built) toolchain
-/// images. Returns an error if `e2fsprogs` (`mkfs.ext4`) is unavailable.
-pub fn build_ro_ext4_from_dir(src_dir: &Path, out_path: &Path, headroom_mib: u64) -> Result<()> {
-    let size_bytes = ro_ext4_size_bytes(src_dir, headroom_mib)?;
-    build_ro_ext4_sized(src_dir, out_path, size_bytes)
+/// Used for runtime VMs' metadata images and by the on-box harnesses; a build's source drive
+/// goes through [`build_ro_ext4_sized`]. Returns an error if `e2fsprogs` (`mkfs.ext4`) is
+/// unavailable.
+///
+/// `class` says whose I/O the image is ([`IoClass`]): a build's drive is
+/// [`IoClass::Build`]; a runtime VM's metadata image (built on deploy and on a dedicated DB
+/// VM's boot) is [`IoClass::Service`].
+pub fn build_ro_ext4_from_dir(
+    src_dir: &Path,
+    out_path: &Path,
+    headroom_mib: u64,
+    class: IoClass,
+) -> Result<()> {
+    let size_bytes = ro_ext4_size(src_dir, headroom_mib, class)?;
+    build_ro_ext4(src_dir, out_path, size_bytes, class)
 }
 
 /// The logical size [`build_ro_ext4_from_dir`] gives the image of `src_dir`: content + 50%
 /// ext4 metadata slack + `headroom_mib`, floored at 1 MiB. Exposed so a caller can reserve
 /// host disk for the image BEFORE writing it (the image never allocates more than this).
+/// Build I/O ([`IoClass::Build`]): this sizes a build's source drive.
 pub fn ro_ext4_size_bytes(src_dir: &Path, headroom_mib: u64) -> Result<u64> {
+    ro_ext4_size(src_dir, headroom_mib, IoClass::Build)
+}
+
+fn ro_ext4_size(src_dir: &Path, headroom_mib: u64, class: IoClass) -> Result<u64> {
     if !src_dir.is_dir() {
         bail!("source directory {} does not exist", src_dir.display());
     }
-    let content_kib = dir_size_kib(src_dir)?;
+    let content_kib = dir_size_kib(src_dir, class)?;
     ro_ext4_size_for_kib(content_kib, headroom_mib)
         .with_context(|| format!("the image of {} is too large to size", src_dir.display()))
 }
@@ -44,11 +60,16 @@ pub fn ro_ext4_size_for_kib(content_kib: u64, headroom_mib: u64) -> Option<u64> 
 
 /// [`build_ro_ext4_from_dir`] at a size the caller already computed with
 /// [`ro_ext4_size_bytes`] (and reserved disk for).
+/// Build I/O ([`IoClass::Build`]): this packs a build's source drive.
 pub fn build_ro_ext4_sized(src_dir: &Path, out_path: &Path, size_bytes: u64) -> Result<()> {
+    build_ro_ext4(src_dir, out_path, size_bytes, IoClass::Build)
+}
+
+fn build_ro_ext4(src_dir: &Path, out_path: &Path, size_bytes: u64, class: IoClass) -> Result<()> {
     if !src_dir.is_dir() {
         bail!("source directory {} does not exist", src_dir.display());
     }
-    let status = crate::host_io::command("truncate")?
+    let status = crate::host_io::command_as(class, "truncate")?
         .arg("-s")
         .arg(size_bytes.to_string())
         .arg(out_path)
@@ -60,7 +81,7 @@ pub fn build_ro_ext4_sized(src_dir: &Path, out_path: &Path, size_bytes: u64) -> 
 
     // Populate ext4 from the directory in userspace: no mount, no loop device,
     // no journal (a RO mount of a journalled fs needs recovery and fails).
-    let status = crate::host_io::command("mkfs.ext4")?
+    let status = crate::host_io::command_as(class, "mkfs.ext4")?
         .args(["-F", "-q", "-O", "^has_journal", "-d"])
         .arg(src_dir)
         .arg(out_path)
@@ -135,8 +156,8 @@ pub fn build_empty_ext4(out_path: &Path, size_bytes: u64, uid: u32, gid: u32) ->
 }
 
 /// Apparent size of a directory tree in KiB, via `du -sk`.
-fn dir_size_kib(dir: &Path) -> Result<u64> {
-    let out = crate::host_io::command("du")?
+fn dir_size_kib(dir: &Path, class: IoClass) -> Result<u64> {
+    let out = crate::host_io::command_as(class, "du")?
         .arg("-sk")
         .arg(dir)
         .output()

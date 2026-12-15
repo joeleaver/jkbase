@@ -22,6 +22,7 @@
 
 use anyhow::{Context, Result, bail};
 use std::path::Path;
+use crate::host_io::IoClass;
 
 /// Dump one known file from the untrusted ext4 `image` to `dest` on the host via
 /// `debugfs` (no mount). `guest_path` is absolute within the image (e.g.
@@ -43,7 +44,17 @@ use std::path::Path;
 /// an error, refused before anything is written (the guest sizes its files, and an ext4
 /// inode can claim terabytes of holes). The dump writes at most the inode's size, so the
 /// host write is bounded by whatever the caller reserved for it.
-pub fn dump_file(image: &Path, guest_path: &str, dest: &Path, max_bytes: u64) -> Result<bool> {
+///
+/// `class` says whose I/O the dump is: a build collecting its output passes
+/// [`IoClass::Build`]; a tenant-facing read (a wake reading a project's metadata image, the
+/// baselayers GC) passes [`IoClass::Service`], so it never waits behind a build's budget.
+pub fn dump_file(
+    image: &Path,
+    guest_path: &str,
+    dest: &Path,
+    max_bytes: u64,
+    class: IoClass,
+) -> Result<bool> {
     let dest_str = dest
         .to_str()
         .with_context(|| format!("non-UTF-8 dest path {}", dest.display()))?;
@@ -77,7 +88,7 @@ pub fn dump_file(image: &Path, guest_path: &str, dest: &Path, max_bytes: u64) ->
     }
     let _ = std::fs::remove_file(&tmp);
 
-    let out = crate::host_io::command("debugfs")?
+    let out = crate::host_io::command_as(class, "debugfs")?
         .arg("-R")
         .arg(format!("dump {guest_path} {tmp_str}"))
         .arg(image)
@@ -303,11 +314,11 @@ mod tests {
         assert_eq!(read_status(&img).unwrap(), Some(0));
         // binary artifact round-trips byte-for-byte
         let got = dir.join("got.wasm");
-        assert!(dump_file(&img, "/artifact.wasm", &got, 4096).unwrap());
+        assert!(dump_file(&img, "/artifact.wasm", &got, 4096, IoClass::Build).unwrap());
         assert_eq!(std::fs::read(&got).unwrap(), wasm);
         // a file over the caller's cap is refused BEFORE anything is written to the host
         let capped = dir.join("capped.wasm");
-        let e = dump_file(&img, "/artifact.wasm", &capped, 4095).unwrap_err();
+        let e = dump_file(&img, "/artifact.wasm", &capped, 4095, IoClass::Build).unwrap_err();
         assert!(
             format!("{e:#}").contains("over the 4095-byte limit"),
             "{e:#}"
@@ -323,7 +334,7 @@ mod tests {
         );
         // absent file → false, no dest created
         let absent = dir.join("nope");
-        assert!(!dump_file(&img, "/does-not-exist", &absent, u64::MAX).unwrap());
+        assert!(!dump_file(&img, "/does-not-exist", &absent, u64::MAX, IoClass::Build).unwrap());
         assert!(!absent.exists());
         // whole reads: in memory, refused over the cap, None when absent
         assert_eq!(
@@ -358,7 +369,7 @@ mod tests {
         let corrupt = dir.join("corrupt.img");
         std::fs::write(&corrupt, vec![0u8; 4096]).unwrap();
         assert!(
-            dump_file(&corrupt, "/status", &dir.join("x"), u64::MAX).is_err(),
+            dump_file(&corrupt, "/status", &dir.join("x"), u64::MAX, IoClass::Build).is_err(),
             "an unreadable image must Err, not Ok(false)"
         );
 

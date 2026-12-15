@@ -147,6 +147,28 @@ async fn a_symlinked_chroot_base_still_sees_mounts_inside_jails() {
     assert!(!plain.exists());
 }
 
+// An idle `_host` leaf (the host-work leaf, recreated on the next spawn) is no orphan: it is
+// not killed or reported. One with a live helper in it is reaped like a VM.
+#[tokio::test(start_paused = true)]
+async fn an_idle_host_leaf_is_not_reported_but_a_busy_one_is_killed() {
+    let d = tempfile::tempdir().unwrap();
+    let paths = paths_in(d.path());
+    let host = paths.build_cgroup.join(jkbase_orch::host_io::HOST_LEAF);
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(&paths.mountinfo, "").unwrap();
+    std::fs::write(host.join("cgroup.events"), "populated 0
+frozen 0
+").unwrap();
+    assert_eq!(reap_orphan_builds(&paths).await, ReapReport::default());
+    assert!(!host.join("cgroup.kill").exists(), "an idle leaf is not killed");
+
+    std::fs::write(host.join("cgroup.events"), "populated 1
+frozen 0
+").unwrap();
+    reap_orphan_builds(&paths).await;
+    assert_eq!(std::fs::read_to_string(host.join("cgroup.kill")).unwrap(), "1");
+}
+
 // A leaf whose kill can't be confirmed (here: no cgroup.events, as if the kernel refused)
 // may still hold a live VMM; its jail is left for an operator while the others go.
 #[tokio::test]

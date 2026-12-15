@@ -37,7 +37,7 @@ async fn two_phase_vm(
     let _ = std::fs::remove_dir_all(&workspace);
     std::fs::create_dir_all(&workspace).unwrap();
     let (source_img, output_img) = (workspace.join("source.img"), workspace.join("output.img"));
-    build_ro_ext4_from_dir(&src, &source_img, 16).unwrap();
+    build_ro_ext4_from_dir(&src, &source_img, 16, jkbase_orch::host_io::IoClass::Build).unwrap();
     let chroot_base = data.join(format!("bj-{tag}"));
     std::fs::create_dir_all(&chroot_base).unwrap();
 

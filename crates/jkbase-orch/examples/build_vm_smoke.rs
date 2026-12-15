@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
             std::path::Path::new(&src_dir),
             &cfg.source_drive,
             8,
+        jkbase_orch::host_io::IoClass::Build,
         )?;
     }
 

@@ -170,7 +170,7 @@ pub(crate) fn dump(
     }
     let cost = file_cost(size);
     c.charge(cost, what)?;
-    match build_output::dump_file(image, guest_path, dest, size) {
+    match build_output::dump_file(image, guest_path, dest, size, jkbase_orch::host_io::IoClass::Build) {
         Ok(true) => Ok(true),
         Ok(false) => {
             c.refund(cost);

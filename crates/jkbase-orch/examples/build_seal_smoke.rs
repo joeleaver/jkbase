@@ -57,7 +57,7 @@ esac
     std::fs::create_dir_all(&workspace)?;
     let source_img = workspace.join("source.img");
     let output_img = workspace.join("output.img");
-    build_ro_ext4_from_dir(&src, &source_img, 16)?;
+    build_ro_ext4_from_dir(&src, &source_img, 16, jkbase_orch::host_io::IoClass::Build)?;
 
     // Host TAP, owned by the jailed build uid so the dropped firecracker can open
     // it; assigned the gateway IP and a connectivity listener.

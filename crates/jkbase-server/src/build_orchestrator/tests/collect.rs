@@ -53,7 +53,7 @@ fn a_failed_collections_bytes_stay_reserved_until_the_job_is_gone() {
     });
     std::fs::write(out.join("layers/index.json"), index.to_string()).unwrap();
     let img = dir.join("output.img");
-    build_ro_ext4_from_dir(&out, &img, 8).expect("mkfs.ext4 (e2fsprogs) is required");
+    build_ro_ext4_from_dir(&out, &img, 8, jkbase_orch::host_io::IoClass::Build).expect("mkfs.ext4 (e2fsprogs) is required");
 
     let (config, spec) =
         only_target("[project]\nname = \"x\"\n[servers.api]\nsource = \"api\"\nport = 3000\n");

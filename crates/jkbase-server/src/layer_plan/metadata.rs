@@ -51,6 +51,7 @@ pub(crate) fn try_read_layer_paths(metadata_image: &Path) -> Result<Vec<PathBuf>
         &format!("/{LAYER_PATHS_FILE}"),
         &dest,
         LAYER_PATHS_MAX,
+        jkbase_orch::host_io::IoClass::Service,
     )
     .with_context(|| {
         format!(
@@ -220,7 +221,7 @@ pub fn build_metadata_image_with(
         write_fresh(&stage.join(L4Facts::FILE), &serde_json::to_vec_pretty(l4)?)?;
     }
 
-    build_ro_ext4_from_dir(&stage, &tmp_img, 8)
+    build_ro_ext4_from_dir(&stage, &tmp_img, 8, jkbase_orch::host_io::IoClass::Service)
         .with_context(|| format!("mkfs metadata image for {}", out.display()))?;
 
     // Publish atomically: one rename of the finished image (with both control files

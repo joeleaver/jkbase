@@ -124,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
     std::fs::copy(&agent_bin, vda_stage.join("sbin/init"))?;
     set_exec(&vda_stage.join("sbin/init"))?;
     let vda_img = work.join("vda.ext4");
-    build_ro_ext4_from_dir(&vda_stage, &vda_img, 48)?;
+    build_ro_ext4_from_dir(&vda_stage, &vda_img, 48, jkbase_orch::host_io::IoClass::Build)?;
     println!("[3/6] built agent rootfs {}", vda_img.display());
 
     // --- metadata image (vdb): server manifest + routes + the host-written layer map ---
@@ -159,7 +159,7 @@ async fn main() -> anyhow::Result<()> {
         serde_json::to_vec_pretty(&layers)?,
     )?;
     let meta_img = work.join("metadata.ext4");
-    build_ro_ext4_from_dir(&meta_stage, &meta_img, 8)?;
+    build_ro_ext4_from_dir(&meta_stage, &meta_img, 8, jkbase_orch::host_io::IoClass::Build)?;
     println!("[4/6] built metadata image {}", meta_img.display());
 
     // --- point-to-point tap ---

@@ -131,7 +131,10 @@ pub(crate) fn provision(
     }
 
     // Children only get `io.*` files if the root delegates io (systemd normally does).
-    let _ = std::fs::write(cgroup_mount.join("cgroup.subtree_control"), "+io");
+    // A refusal is only logged: an `io.weight` write below then fails with the real error.
+    if let Err(e) = std::fs::write(cgroup_mount.join("cgroup.subtree_control"), "+io") {
+        warn!("disk I/O priority: enabling +io at the cgroup root: {e}");
+    }
     let ops = cgroup_mount.join(OPS_CGROUP);
     if let Err(e) = std::fs::create_dir_all(&ops) {
         fail(&mut report, format!("create {}: {e}", ops.display()));
@@ -146,7 +149,10 @@ pub(crate) fn provision(
             }
         }
     }
-    if build.is_dir() {
+    // Host subprocesses only move to the build leaf when that buys something: the build weight
+    // is in force. Otherwise (SSD host, --no-io-cost, no io controller) they stay plain
+    // children, and the fail-closed join can't fail a build for no benefit.
+    if report.weighted.contains(&file_name(&build)) {
         report.host_leaf = Some(build.join(jkbase_orch::host_io::HOST_LEAF));
     }
     report

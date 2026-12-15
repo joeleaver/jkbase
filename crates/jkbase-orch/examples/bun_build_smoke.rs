@@ -94,7 +94,7 @@ async fn main() -> anyhow::Result<()> {
     let source_img = workspace.join("bun-app.source.img");
     let output_img = workspace.join("bun-app.output.img");
     println!("[1/4] baking RO source drive from inline Bun fixture (no mount) ...");
-    build_ro_ext4_from_dir(&src_dir, &source_img, 16)?;
+    build_ro_ext4_from_dir(&src_dir, &source_img, 16, jkbase_orch::host_io::IoClass::Build)?;
 
     let cfg = BuildVmConfig {
         jailer_bin: release.join("jailer-v1.15.1-x86_64"),
@@ -181,7 +181,7 @@ async fn main() -> anyhow::Result<()> {
 
     // /rootfs.tar.gz — present, gzip-framed, and contains the app source.
     let rootfs_out = workspace.join("rootfs.tar.gz");
-    if !build_output::dump_file(&output_img, "/rootfs.tar.gz", &rootfs_out, u64::MAX)? {
+    if !build_output::dump_file(&output_img, "/rootfs.tar.gz", &rootfs_out, u64::MAX, jkbase_orch::host_io::IoClass::Build)? {
         anyhow::bail!("no /rootfs.tar.gz on the output drive");
     }
     let tar_gz = std::fs::read(&rootfs_out)?;
@@ -200,7 +200,7 @@ async fn main() -> anyhow::Result<()> {
 
     println!("[4/4] checking the launch manifest ...");
     let mani_out = workspace.join("manifest.json");
-    if !build_output::dump_file(&output_img, "/manifest.json", &mani_out, u64::MAX)? {
+    if !build_output::dump_file(&output_img, "/manifest.json", &mani_out, u64::MAX, jkbase_orch::host_io::IoClass::Build)? {
         anyhow::bail!("no /manifest.json on the output drive");
     }
     let mani: serde_json::Value = serde_json::from_slice(&std::fs::read(&mani_out)?)?;

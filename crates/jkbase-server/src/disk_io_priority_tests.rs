@@ -113,7 +113,7 @@ fn ssd_and_nvme_are_left_alone_and_nothing_is_weighed() {
         f.cg.join(OPS_CGROUP).is_dir(),
         "the ops cgroup exists either way"
     );
-    assert_eq!(r.host_leaf, Some(f.cg.join("jkbase-build/_host")));
+    assert_eq!(r.host_leaf, None, "no weight in force, so helpers stay plain children");
 }
 
 #[test]
@@ -142,6 +142,7 @@ fn no_io_cost_leaves_the_disks_alone() {
     assert!(r.iocost.is_empty() && r.weighted.is_empty());
     assert_eq!(f.qos(), "");
     assert_eq!(f.weight("jkbase-build"), "default 100\n");
+    assert_eq!(r.host_leaf, None);
 }
 
 #[test]
@@ -159,6 +160,7 @@ fn a_refused_enable_is_reported_and_nothing_is_weighed() {
     assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
     assert!(r.failures[0].starts_with("sda (8:0): "), "{:?}", r.failures);
     assert_eq!(f.weight("jkbase-build"), "default 100\n");
+    assert_eq!(r.host_leaf, None);
 }
 
 #[test]

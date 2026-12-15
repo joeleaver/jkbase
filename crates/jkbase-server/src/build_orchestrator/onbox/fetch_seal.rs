@@ -66,7 +66,7 @@ esac
     std::fs::create_dir_all(&workspace).unwrap();
     let source_img = workspace.join("source.img");
     let output_img = workspace.join("output.img");
-    build_ro_ext4_from_dir(&src, &source_img, 16).unwrap();
+    build_ro_ext4_from_dir(&src, &source_img, 16, jkbase_orch::host_io::IoClass::Build).unwrap();
 
     let net = Arc::new(BuildNet::new(
         "jkbuild0".into(),
@@ -262,7 +262,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&workspace);
     std::fs::create_dir_all(&workspace).unwrap();
     let source_img = workspace.join("source.img");
-    build_ro_ext4_from_dir(&src, &source_img, 16).unwrap();
+    build_ro_ext4_from_dir(&src, &source_img, 16, jkbase_orch::host_io::IoClass::Build).unwrap();
     std::fs::create_dir_all(data.join("bj")).unwrap();
 
     // (build 2 planted log, persisted cache after build 1) per mode.
@@ -338,7 +338,7 @@ fn main() {
     .unwrap();
     std::fs::write(bad_src.join("src/main.rs"), "fn main() {}\n").unwrap();
     let bad_img = workspace.join("bad-source.img");
-    build_ro_ext4_from_dir(&bad_src, &bad_img, 16).unwrap();
+    build_ro_ext4_from_dir(&bad_src, &bad_img, 16, jkbase_orch::host_io::IoClass::Build).unwrap();
     let cache = workspace.join("fetchfail").join("rust.img");
     jkbase_orch::build_image::build_empty_ext4(&cache, 1 << 30, 100_000, 100_000).unwrap();
     let output = workspace.join("scap-fetchfail.out.img");

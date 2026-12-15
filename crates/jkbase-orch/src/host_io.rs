@@ -18,6 +18,12 @@
 //! kills a child left mid-run exactly as it kills an orphaned build VM. That replaces the
 //! service cgroup's kill-on-stop these children had before.
 //!
+//! Only work done *for a build* belongs there. A helper the tenant-facing paths share (a wake
+//! reading a project's metadata image, the baselayers GC, a DB VM's metadata image) takes an
+//! [`IoClass`] from its caller and runs [`IoClass::Service`] as a plain child of the service:
+//! a wake must never queue behind a hostile build's I/O budget, nor fail because the build
+//! leaf was being reaped.
+//!
 //! Unconfigured (tests, dev runs without a provisioned build cgroup, the smoke examples) the
 //! helpers return plain commands. Configured, placement is fail-closed: a child that could not
 //! join the leaf does not run at the service's priority, the spawn fails instead.
@@ -40,6 +46,32 @@ pub const HOST_LEAF: &str = "_host";
 /// First call wins; returns false if a different leaf was already configured.
 pub fn set_build_io_cgroup(leaf: PathBuf) -> bool {
     BUILD_IO_LEAF.get_or_init(|| leaf.clone()) == &leaf
+}
+
+/// Whose disk I/O a helper's child is: the caller decides, since some helpers serve both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoClass {
+    /// Work done for a build: joins the build I/O cgroup ([`command`]).
+    Build,
+    /// Work on a tenant-facing path (wake, GC, a runtime VM's metadata): a plain child, at the
+    /// service's weight.
+    Service,
+}
+
+/// A `std` command for `program`, placed by `class`.
+pub fn command_as(class: IoClass, program: impl AsRef<OsStr>) -> Result<std::process::Command> {
+    command_as_in(class, program, build_io_cgroup())
+}
+
+fn command_as_in(
+    class: IoClass,
+    program: impl AsRef<OsStr>,
+    leaf: Option<&Path>,
+) -> Result<std::process::Command> {
+    match class {
+        IoClass::Build => command_in(program, leaf),
+        IoClass::Service => Ok(std::process::Command::new(program)),
+    }
 }
 
 /// The configured leaf, if any.
@@ -184,6 +216,19 @@ mod tests {
     fn unconfigured_is_a_plain_command() {
         let out = command_in("true", None).unwrap().output().unwrap();
         assert!(out.status.success());
+    }
+
+    #[test]
+    fn a_service_child_never_touches_the_build_leaf() {
+        // A leaf no child can join: Build must refuse to run, Service must run regardless,
+        // so a wake never depends on (or queues behind) the build cgroup.
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("leaf");
+        std::fs::create_dir_all(leaf.join("cgroup.procs")).unwrap();
+        let mut service = command_as_in(IoClass::Service, "true", Some(&leaf)).unwrap();
+        assert!(service.status().unwrap().success());
+        let mut build = command_as_in(IoClass::Build, "true", Some(&leaf)).unwrap();
+        assert!(build.status().is_err(), "a build child that cannot join must not run");
     }
 
     #[tokio::test]

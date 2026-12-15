@@ -71,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
         fn_src.display()
     );
     // The vendored tree can be tens of MiB; give the source fs generous slack.
-    build_ro_ext4_from_dir(&fn_src, &source_img, 64)?;
+    build_ro_ext4_from_dir(&fn_src, &source_img, 64, jkbase_orch::host_io::IoClass::Build)?;
 
     let cfg = BuildVmConfig {
         jailer_bin: release.join("jailer-v1.15.1-x86_64"),
@@ -154,7 +154,7 @@ async fn main() -> anyhow::Result<()> {
 
     println!("[4/4] reading /function.wasm and checking it is a component ...");
     let wasm_out = workspace.join("function.wasm");
-    if !build_output::dump_file(&output_img, "/function.wasm", &wasm_out, u64::MAX)? {
+    if !build_output::dump_file(&output_img, "/function.wasm", &wasm_out, u64::MAX, jkbase_orch::host_io::IoClass::Build)? {
         anyhow::bail!("no /function.wasm on the output drive");
     }
     let bytes = std::fs::read(&wasm_out)?;

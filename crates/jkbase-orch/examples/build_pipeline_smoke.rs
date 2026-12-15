@@ -40,7 +40,7 @@ async fn main() -> anyhow::Result<()> {
         "[1/3] building RO source drive from {} (no mount) ...",
         source_dir.display()
     );
-    build_ro_ext4_from_dir(&source_dir, &source_img, 16)?;
+    build_ro_ext4_from_dir(&source_dir, &source_img, 16, jkbase_orch::host_io::IoClass::Build)?;
 
     let cfg = BuildVmConfig {
         jailer_bin: release.join("jailer-v1.15.1-x86_64"),
@@ -118,7 +118,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let wasm_out = workspace.join("function.wasm");
-    let present = build_output::dump_file(&output_img, "/function.wasm", &wasm_out, u64::MAX)?;
+    let present = build_output::dump_file(&output_img, "/function.wasm", &wasm_out, u64::MAX, jkbase_orch::host_io::IoClass::Build)?;
     if !present {
         anyhow::bail!("no /function.wasm artifact on the output drive");
     }
