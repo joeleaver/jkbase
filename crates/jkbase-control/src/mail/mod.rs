@@ -6,6 +6,7 @@
 
 pub mod dkim;
 pub mod dns;
+pub mod edge;
 pub mod policy;
 pub mod provision;
 pub mod reconcile;
