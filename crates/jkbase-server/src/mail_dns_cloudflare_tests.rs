@@ -158,3 +158,52 @@ async fn zone_check_requires_the_suffix_inside_the_zone() {
     let mismatched = CloudflareDns::with_api(api, "t".into(), "zone123".into(), guard).unwrap();
     assert!(mismatched.verify_zone().await.is_err());
 }
+
+/// Live round trip against real Cloudflare, run by hand only:
+/// `JKBASE_MAIL_DNS_LIVE_ZONE=<zone id> JKBASE_MAIL_DNS_LIVE_ZONE_NAME=<zone name>
+/// JKBASE_MAIL_DNS_LIVE_TOKEN_FILE=<path> cargo test -p jkbase-server live_cloudflare -- --ignored`
+/// (`verify_zone` confirms the id and name agree). Writes two TTL-60 records under
+/// `jkm-live.<zone>` and deletes them again. Refuses the platform's own `jkbase.app` zone.
+#[tokio::test]
+#[ignore]
+async fn live_cloudflare_round_trip() {
+    let zone = std::env::var("JKBASE_MAIL_DNS_LIVE_ZONE").expect("JKBASE_MAIL_DNS_LIVE_ZONE");
+    let token_file = std::env::var("JKBASE_MAIL_DNS_LIVE_TOKEN_FILE").expect("JKBASE_MAIL_DNS_LIVE_TOKEN_FILE");
+    let token = std::fs::read_to_string(token_file).unwrap().trim().to_string();
+    let zone_name = std::env::var("JKBASE_MAIL_DNS_LIVE_ZONE_NAME").expect("JKBASE_MAIL_DNS_LIVE_ZONE_NAME");
+    assert_ne!(zone_name, "jkbase.app", "never write to the live platform zone");
+    let guard = MailDnsGuard::new(&format!("jkm-live.{zone_name}")).unwrap();
+    let dns = CloudflareDns::new(token, zone, guard.clone()).unwrap();
+    assert_eq!(dns.verify_zone().await.unwrap(), zone_name);
+
+    let bounce = guard.bounce_name(DOM);
+    let dkim = guard.dkim_name(jkbase_control::mail::dkim::Selector::Jk1, DOM);
+    let long = jkbase_control::mail::dkim::dkim_txt_value(&"A".repeat(392));
+    let rec = |name: &str, value: &str| DnsRecord {
+        name: name.into(),
+        rtype: RecordType::Txt,
+        content: jkbase_control::mail::dkim::txt_wire_content(value),
+        priority: None,
+        ttl: 60,
+    };
+    let result = async {
+        anyhow::ensure!(dns.list_records().await?.is_empty(), "suffix not empty before the test");
+        dns.create_record(&rec(&bounce, "v=spf1 -all")).await?;
+        dns.create_record(&rec(&dkim, &long)).await?;
+        let listed = dns.list_records().await?;
+        anyhow::ensure!(listed.len() == 2, "listed {listed:?}");
+        let d = listed.iter().find(|r| r.name == dkim).expect("dkim listed");
+        anyhow::ensure!(jkbase_control::mail::dkim::normalize_txt(&d.content) == long, "chunked TXT changed: {}", d.content);
+        let b = listed.iter().find(|r| r.name == bounce).expect("bounce listed");
+        dns.update_record(&b.id, &rec(&bounce, "v=spf1 include:amazonses.com -all")).await?;
+        let after = dns.list_records().await?;
+        anyhow::ensure!(after.iter().any(|r| r.content.contains("amazonses")), "update not applied");
+        Ok(())
+    }
+    .await;
+    for r in dns.list_records().await.unwrap() {
+        dns.delete_record(&r.id).await.unwrap();
+    }
+    assert!(dns.list_records().await.unwrap().is_empty(), "cleanup left records");
+    result.unwrap();
+}
