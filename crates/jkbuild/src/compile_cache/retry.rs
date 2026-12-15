@@ -28,7 +28,7 @@ pub fn compile_falling_back_cold(
     ));
     if let Err(e) = cc.clear_for_cold_retry() {
         // No marker: the host deletes the image. The retry builds on scratch, as without a cache.
-        eprintln!("jkbuild: could not clear the compile cache ({e}); retrying without it");
+        log(&format!("jkbuild: compile cache: could not be cleared ({e}); retrying without it (the next build starts cold)\n"));
         ctx.compile_cache = None;
     }
     let _ = std::fs::remove_dir_all(layers);
@@ -38,7 +38,7 @@ pub fn compile_falling_back_cold(
         && let Some(cc) = ctx.compile_cache.as_ref()
         && let Err(e) = cc.mark_cold_only()
     {
-        eprintln!("jkbuild: could not mark the compile cache cold-only ({e})");
+        log(&format!("jkbuild: compile cache: could not be marked cold-only ({e})\n"));
     }
     retried
 }

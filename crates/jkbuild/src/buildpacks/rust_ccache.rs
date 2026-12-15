@@ -4,7 +4,7 @@
 //! `target/` on scratch, as without a cache, and the build goes on.
 
 use crate::buildpack::BuildContext;
-use crate::compile_cache::stamp;
+use crate::compile_cache::{report, stamp};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,10 +22,13 @@ pub(super) fn bind(
     match try_bind(ctx, targets, cargo_home, &command) {
         Ok(dir) => {
             eprintln!("jkbuild: compile cache bound at {}", dir.display());
+            if let Some(cc) = &ctx.compile_cache {
+                report::log(&cc.describe());
+            }
             Some(dir)
         }
         Err(e) => {
-            eprintln!("jkbuild: compile cache not used ({e:#}); building cold");
+            report::log(&format!("jkbuild: compile cache: not used ({e:#}); building cold\n"));
             None
         }
     }

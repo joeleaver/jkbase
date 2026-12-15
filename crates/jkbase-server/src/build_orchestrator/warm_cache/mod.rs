@@ -297,13 +297,32 @@ pub(super) async fn finish(
         Some(n) if n.starts_with(layer::COMPILE_KEY_PREFIX) => "compile cache",
         _ => "layer cache",
     };
+    let image = attached.image.display();
+    // INFO each outcome: on a live host this line and the build log are the only record of
+    // whether the next build of this target can start warm.
     match promote(&deps.store, project_id, attached, returned, lock, &gate).await {
-        Promotion::OverQuota { footprint } => Some(format!(
-            "{what} not kept: storage quota (the project would use {} of its {})",
-            gib(footprint),
-            gib(gate.cap_bytes)
-        )),
-        Promotion::NothingReturned | Promotion::Promoted | Promotion::Dropped => None,
+        Promotion::OverQuota { footprint } => {
+            info!(project = %project_id, cache = what, %image, footprint,
+                  "cache not kept: over the storage quota");
+            Some(format!(
+                "{what} not kept: storage quota (the project would use {} of its {})",
+                gib(footprint),
+                gib(gate.cap_bytes)
+            ))
+        }
+        Promotion::Promoted => {
+            info!(project = %project_id, cache = what, %image, "cache kept for the next build");
+            None
+        }
+        Promotion::NothingReturned => {
+            info!(project = %project_id, cache = what, %image,
+                  "cache: nothing came back from the build VM (see the build VM's reason above)");
+            None
+        }
+        Promotion::Dropped => {
+            info!(project = %project_id, cache = what, %image, "cache dropped at promotion");
+            None
+        }
     }
 }
 

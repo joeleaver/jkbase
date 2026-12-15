@@ -12,10 +12,12 @@
 //! here means building as before, with `target/` on scratch.
 
 pub mod mtimes;
+pub mod report;
 pub mod retry;
 pub mod stamp;
 
 use jkbuild_types::{COMPILE_CACHE_CMDLINE_KEY, COMPILE_CACHE_SYNCED_MARKER};
+use report::Cold;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -73,6 +75,8 @@ pub struct CompileCache {
     /// [`Self::bind`] found the cached `target/` non-empty: this compile ran warm, so a failure
     /// may be the cache's doing ([`retry`]).
     warm: bool,
+    /// Why this build's `target/` was emptied, if it was (the first reason; [`report`]).
+    cold: Option<Cold>,
 }
 
 /// Recorded on the cache when a warm compile failed and the cold retry built: this app's
@@ -90,12 +94,12 @@ impl CompileCache {
             return None;
         }
         if !wait_for_attach() {
-            eprintln!("jkbuild: the compile cache was not attached after the seal; building cold");
+            report::log("jkbuild: compile cache: not attached after the seal; building cold\n");
             return None;
         }
         let root = PathBuf::from(MOUNTPOINT);
         if let Err(e) = std::fs::create_dir_all(&root).and_then(|()| mount_cache(&root)) {
-            eprintln!("jkbuild: could not mount the compile cache ({e}); building cold");
+            report::log(&format!("jkbuild: compile cache: could not be mounted ({e}); building cold\n"));
             return None;
         }
         let prepared = statvfs(Path::new(SCRATCH)).and_then(|scratch| {
@@ -104,7 +108,7 @@ impl CompileCache {
         match prepared {
             Ok(cc) => Some(cc),
             Err(e) => {
-                eprintln!("jkbuild: could not prepare the compile cache ({e}); building cold");
+                report::log(&format!("jkbuild: compile cache: could not be prepared ({e}); building cold\n"));
                 unmount(&root);
                 None
             }
@@ -122,10 +126,11 @@ impl CompileCache {
         now: mtimes::Nanos,
     ) -> std::io::Result<Self> {
         let target = root.join("target");
+        let mut cold = None;
         // §2.2 room guarantee: a cold build never has less room for `target/` than today.
         if !free(&root)?.covers(&cold_need) {
-            eprintln!("jkbuild: compile cache short of room; clearing it");
             remove_dir_if_present(&target)?;
+            cold = Some(Cold::ShortOfRoom);
             if !free(&root)?.covers(&cold_need) {
                 return Err(std::io::Error::other(
                     "the compile cache is smaller than the scratch drive",
@@ -134,6 +139,7 @@ impl CompileCache {
         }
         if root.join(COLD_ONLY).exists() {
             remove_dir_if_present(&target)?;
+            cold = cold.or(Some(Cold::ColdOnly));
         }
         let manifest_path = root.join("mtimes");
         let previous = match mtimes::load(&manifest_path) {
@@ -141,6 +147,7 @@ impl CompileCache {
             None => {
                 // A `target/` built against unknown source mtimes can't be trusted fresh.
                 remove_dir_if_present(&target)?;
+                cold = cold.or(Some(Cold::NoEarlierBuild));
                 mtimes::Manifest::default()
             }
         };
@@ -152,6 +159,7 @@ impl CompileCache {
             manifest,
             bound: None,
             warm: false,
+            cold,
         })
     }
 
@@ -189,6 +197,11 @@ impl CompileCache {
         self.warm
     }
 
+    /// The build-log line for the bound cache: warm, or cold and why ([`report`]).
+    pub fn describe(&self) -> String {
+        report::bound(self.warm, self.cold)
+    }
+
     /// Empty the cached `target/` for a cold retry in the same build: unbind it and clear it, so
     /// the retry's own [`Self::bind`] binds an empty one (same stamp, so kept).
     pub fn clear_for_cold_retry(&mut self) -> std::io::Result<()> {
@@ -198,6 +211,7 @@ impl CompileCache {
             return Err(std::io::Error::other("could not unbind the compile cache"));
         }
         self.warm = false;
+        self.cold = Some(Cold::Retry);
         remove_dir_if_present(&self.target_dir())
     }
 
@@ -208,10 +222,17 @@ impl CompileCache {
 
     /// Key the cached `target/` on `stamp`: clear it when the recorded stamp differs (or is
     /// missing), then record `stamp`. Leaves `target/` existing.
-    fn key(&self, stamp: &str) -> std::io::Result<()> {
+    fn key(&mut self, stamp: &str) -> std::io::Result<()> {
         let path = self.root.join("stamp");
-        let same = std::fs::read(&path).is_ok_and(|b| b == stamp.as_bytes());
-        if !same {
+        let recorded = std::fs::read(&path).ok();
+        if recorded.as_deref() != Some(stamp.as_bytes()) {
+            // A toolchain change outranks cold-only: it clears the mark below, so the next
+            // build gets a warm chance again.
+            self.cold = match (recorded.is_some(), self.cold) {
+                (true, None | Some(Cold::ColdOnly)) => Some(Cold::ToolchainChanged),
+                (false, None) => Some(Cold::NoEarlierBuild),
+                (_, kept) => kept,
+            };
             remove_dir_if_present(&self.target_dir())?;
             remove_file_if_present(&self.root.join(COLD_ONLY))?;
             std::fs::write(&path, stamp)?;
@@ -229,10 +250,11 @@ impl CompileCache {
             && syncfs(&self.root)
             && unmount(&self.root);
         if ok {
+            report::log("jkbuild: compile cache: flushed for the next build\n");
             println!("{COMPILE_CACHE_SYNCED_MARKER}");
             let _ = std::io::stdout().flush();
         } else {
-            eprintln!("jkbuild: could not flush the compile cache; the next build starts cold");
+            report::log("jkbuild: compile cache: could not be saved; the next build starts cold\n");
         }
     }
 
