@@ -114,6 +114,10 @@ pub struct MailProvisioned {
     /// The paused state last pushed to the provider, per stream.
     #[serde(default)]
     pub provider_paused: BTreeMap<Stream, bool>,
+    /// jkbase's confirmation identity (`unsub.{suffix}`) associated with this project's marketing
+    /// tenant, so re-subscribe confirmations can go out on it (§4(l)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -372,7 +376,8 @@ impl Store {
         Ok(())
     }
 
-    /// Teardown: drop the project's outbound row, sends and suppression list. Gate counters age
+    /// Teardown: drop the project's outbound row, sends, suppression list and marketing state
+    /// (unsubscribes, re-subscribe queue, events). Gate counters age
     /// out; the provisioned row stays until the provisioner has removed the provider resources.
     pub fn delete_mail_outbound(&self, project_id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
@@ -383,6 +388,7 @@ impl Store {
             };
         if let Some(o) = &removed {
             Self::drop_suppressions_in(&txn, &o.mail_id)?;
+            Self::drop_marketing_in(&txn, &o.mail_id)?;
         }
         Self::drop_sends_for_project_in(&txn, project_id)?;
         txn.commit()?;

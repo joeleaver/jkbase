@@ -3,14 +3,16 @@
 //! match it — create, update, delete, idempotently. A record deleted by hand comes back; a removed
 //! domain's records go away. The same pass drives the DKIM rotation clock: it garbage-collects
 //! unbound mail domains, retires keys whose grace week is over, and promotes a pending key once it
-//! has been visible at a public resolver for a negative-cache TTL.
+//! has been visible at a public resolver for a negative-cache TTL. It also creates and publishes
+//! jkbase's own confirmation identity (`unsub.{suffix}`, M2b).
 
-use super::dkim::{dkim_txt_value, normalize_txt};
+use super::dkim::{Selector, dkim_txt_value, generate_dkim_key, normalize_txt};
 use super::dns::{
     DnsOp, DnsProvider, DomainDnsInput, MAX_DELETES_PER_PASS, MailDnsGuard, budget, desired_records, diff,
+    normalize_name, platform_records,
 };
 use crate::api::DnsLookup;
-use crate::store::Store;
+use crate::store::{PlatformMailIdentity, Store, platform_confirm_domain};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,6 +40,9 @@ pub struct MailSettings {
     /// Bounds concurrent RSA keygens platform-wide (each is ~100 ms of a core even optimised), so
     /// many tenants verifying or rotating at once can't monopolise the control plane's CPU.
     pub keygen_permits: Arc<tokio::sync::Semaphore>,
+    /// jkbase's inbound MX host (`mx.{domain}`), the mailto unsubscribe address's MX target. `None`
+    /// publishes no `unsub.` MX (the HTTPS one-click still works).
+    pub mx_host: Option<String>,
 }
 
 impl MailSettings {
@@ -52,7 +57,13 @@ impl MailSettings {
             kick: Arc::new(tokio::sync::Notify::new()),
             provision_kick: Arc::new(tokio::sync::Notify::new()),
             keygen_permits: Arc::new(tokio::sync::Semaphore::new(2)),
+            mx_host: None,
         })
+    }
+
+    pub fn with_mx_host(mut self, mx_host: &str) -> Self {
+        self.mx_host = Some(normalize_name(mx_host));
+        self
     }
 
     /// A mail domain, key state, approval or pause changed: wake both the DNS reconciler and the
@@ -121,7 +132,14 @@ pub async fn run_pass(
             })
         })
         .collect();
-    let desired = desired_records(guard, &settings.ses_region, &inputs);
+    let mut desired = desired_records(guard, &settings.ses_region, &inputs);
+    let platform = ensure_platform_identity(store, settings, now).await?;
+    desired.extend(platform_records(
+        guard,
+        &settings.ses_region,
+        settings.mx_host.as_deref(),
+        (platform.key.selector, &platform.key.public_spki_b64),
+    ));
 
     let existing = provider.list_records().await?;
     let existing_names: HashMap<&str, &str> =
@@ -201,6 +219,33 @@ pub async fn run_pass(
         }
     }
     Ok(report)
+}
+
+/// jkbase's confirmation identity (`store::mail_platform`), its DKIM key generated on first use.
+async fn ensure_platform_identity(
+    store: &Store,
+    settings: &MailSettings,
+    now: u64,
+) -> Result<PlatformMailIdentity> {
+    let domain = platform_confirm_domain(settings.guard.suffix());
+    let s = store.clone();
+    if let Some(p) = tokio::task::spawn_blocking(move || s.get_platform_mail_identity())
+        .await??
+        .filter(|p| p.domain == domain)
+    {
+        return Ok(p);
+    }
+    let _permit = settings.keygen_permits.acquire().await?;
+    let s = store.clone();
+    tokio::task::spawn_blocking(move || {
+        let key = generate_dkim_key(Selector::Jk1, now)?;
+        s.put_platform_mail_identity_if_absent(PlatformMailIdentity {
+            domain,
+            key,
+            provider_ready: false,
+        })
+    })
+    .await?
 }
 
 /// The reconciler's delete allowance: [`MAX_DELETES_PER_PASS`] per [`SWEEP_EVERY`] of wall-clock

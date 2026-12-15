@@ -17,8 +17,8 @@
 
 use super::dkim::DkimKey;
 use crate::store::{
-    DkimState, MailOutbound, MailProvisioned, ProvisionedIdentity, PublishableMailDomain, Store,
-    provider_tenant_name,
+    DkimState, MailOutbound, MailProvisioned, PlatformMailIdentity, ProvisionedIdentity,
+    PublishableMailDomain, Store, provider_tenant_name,
 };
 use anyhow::Result;
 use jkbase_common::mail_edge::Stream;
@@ -26,8 +26,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Streams M2 provisions. M2b adds `Marketing` here and nowhere else.
-pub const PROVISIONED_STREAMS: [Stream; 1] = [Stream::Transactional];
+/// Every project gets both streams' tenants (§4(l)): marketing is opt-in per message, so its
+/// tenant exists from approval on and a first marketing send never waits for a pass.
+pub const PROVISIONED_STREAMS: [Stream; 2] = [Stream::Transactional, Stream::Marketing];
 /// Periodic sweep (kicks run a pass sooner).
 pub const PROVISION_EVERY: Duration = Duration::from_secs(5 * 60);
 
@@ -102,6 +103,8 @@ struct Desired<'a> {
     /// domain → its row's `dom_id` and DKIM state (verified, bound, with a key).
     domains: BTreeMap<&'a str, (&'a str, &'a DkimState)>,
     paused: BTreeMap<Stream, bool>,
+    /// jkbase's confirmation identity, once the provider has it (joins the marketing tenant).
+    platform: Option<&'a PlatformMailIdentity>,
 }
 
 /// The key the provider should sign with now: the pending key once it is promotion-ready (so the
@@ -133,16 +136,39 @@ pub async fn provision_pass(
 ) -> Result<ProvisionReport> {
     let mut report = ProvisionReport::default();
     let s = store.clone();
-    let (approved, publishable, rows, global) = blocking(move || {
+    let (approved, publishable, rows, global, platform) = blocking(move || {
         Ok((
             s.list_approved_mail_outbound()?,
             s.list_publishable_mail_domains()?,
             s.list_mail_provisioned()?,
             s.get_global_mail_outbound()?,
+            s.get_platform_mail_identity()?,
         ))
     })
     .await?;
-    let desired = build_desired(&approved, &publishable, global.paused.is_some());
+    // jkbase's confirmation identity, registered once; projects' marketing tenants join it below.
+    let platform = match platform {
+        Some(p) if !p.provider_ready => match provider.ensure_identity(&p.domain, &p.key).await {
+            Ok(()) => {
+                let (s, k) = (store.clone(), p.key.public_spki_b64.clone());
+                blocking(move || s.mark_platform_mail_identity_ready(&k)).await?;
+                report.identities_created += 1;
+                Some(p)
+            }
+            Err(e) => {
+                failed(&mut report, "ensure_identity", &p.domain, e);
+                None
+            }
+        },
+        Some(p) => Some(p),
+        None => None,
+    };
+    let desired = build_desired(
+        &approved,
+        &publishable,
+        global.paused.is_some(),
+        platform.as_ref(),
+    );
     // Domains some approved project wants: an identity is deleted at the provider only if none
     // does (a domain taken over by another project keeps its identity, re-pointed).
     let wanted: BTreeSet<&str> = desired
@@ -177,6 +203,7 @@ fn build_desired<'a>(
     approved: &'a [MailOutbound],
     publishable: &'a [PublishableMailDomain],
     global_paused: bool,
+    platform: Option<&'a PlatformMailIdentity>,
 ) -> BTreeMap<&'a str, Desired<'a>> {
     approved
         .iter()
@@ -200,6 +227,7 @@ fn build_desired<'a>(
                     outbound: o,
                     domains,
                     paused,
+                    platform,
                 },
             )
         })
@@ -263,6 +291,9 @@ async fn teardown(
             return Ok(());
         }
         report.tenants_deleted += 1;
+        if stream == Stream::Marketing {
+            row.confirm_identity = None;
+        }
         row.streams.retain(|s| *s != stream);
         row.provider_paused.remove(&stream);
         save(store, &row).await?;
@@ -280,7 +311,9 @@ async fn converge(
     now: u64,
     report: &mut ProvisionReport,
 ) -> Result<()> {
-    // Tenants first: identities are associated with them.
+    // Tenants first: identities are associated with them. A stream added to a project that already
+    // has identities (M2b's marketing tenant) gets every one of them before it counts as there, so
+    // a send on it never names an identity its tenant lacks.
     for stream in PROVISIONED_STREAMS {
         if row.streams.contains(&stream) {
             continue;
@@ -290,9 +323,29 @@ async fn converge(
             failed(report, "ensure_tenant", &tenant, e);
             return Ok(());
         }
+        for domain in row.identities.keys() {
+            if let Err(e) = provider.associate(&tenant, domain).await {
+                failed(report, "associate", domain, e);
+                return Ok(());
+            }
+        }
         report.tenants_created += 1;
         row.streams.push(stream);
         save(store, &row).await?;
+    }
+    // jkbase's confirmation identity joins the marketing tenant (§4(l)).
+    if let Some(p) = d.platform
+        && row.streams.contains(&Stream::Marketing)
+        && row.confirm_identity.as_deref() != Some(p.domain.as_str())
+    {
+        let tenant = provider_tenant_name(&row.mail_id, Stream::Marketing);
+        match provider.associate(&tenant, &p.domain).await {
+            Ok(()) => {
+                row.confirm_identity = Some(p.domain.clone());
+                save(store, &row).await?;
+            }
+            Err(e) => failed(report, "associate", &p.domain, e),
+        }
     }
     // Identities no longer wanted here (removed, unbound, or re-added under a new dom_id).
     let stale: Vec<String> = row

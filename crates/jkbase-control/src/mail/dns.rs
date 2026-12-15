@@ -4,14 +4,16 @@
 //!
 //! **Blast radius (the reason for the guard).** Cloudflare can't scope a token below a zone, so the
 //! token that writes these records could also repoint `api.`, the apex or ACME records. The guard
-//! refuses, in code, any write whose name isn't one of the two record shapes this module owns:
+//! refuses, in code, any write whose name isn't one of the record shapes this module owns:
 //!
 //! - `jk1|jk2 . dom-<32 hex> . dkim . <suffix>` — a DKIM key (TXT);
-//! - `dom-<32 hex> . bounce . <suffix>` — a custom MAIL FROM domain (MX + SPF TXT).
+//! - `dom-<32 hex> . bounce . <suffix>` — a custom MAIL FROM domain (MX + SPF TXT);
+//! - M2b, jkbase's own confirmation identity (§4(l)): `unsub . <suffix>` (the mailto MX),
+//!   `jk1|jk2 . _domainkey . unsub . <suffix>` (its DKIM key, TXT) and `bounce . unsub . <suffix>`
+//!   (its MAIL FROM, MX + SPF TXT). `unsub` is not a `dom-` id, so no tenant shape can reach it.
 //!
 //! That is strictly narrower than the design's "under `m.{domain}`" rule: other names under the
-//! suffix (M2b's `unsub.m.`, anything an operator adds by hand) are neither listed as ours nor
-//! touched. Matching is on DNS labels after normalising (lowercase, trailing dot stripped), so
+//! suffix (anything an operator adds by hand) are neither listed as ours nor touched. Matching is on DNS labels after normalising (lowercase, trailing dot stripped), so
 //! `evilm.jkbase.app` or `x.dkim.m.jkbase.app.evil.com` can never pass.
 
 use super::dkim::{Selector, dkim_txt_value, normalize_txt, txt_wire_content};
@@ -105,6 +107,12 @@ pub fn normalize_name(name: &str) -> String {
 pub enum ManagedName {
     Dkim { selector: Selector, dom_id: String },
     Bounce { dom_id: String },
+    /// `unsub.<suffix>`: the mailto unsubscribe address's MX.
+    UnsubMx,
+    /// `<selector>._domainkey.unsub.<suffix>`: the confirmation identity's DKIM key.
+    PlatformDkim { selector: Selector },
+    /// `bounce.unsub.<suffix>`: the confirmation identity's MAIL FROM.
+    PlatformBounce,
 }
 
 /// Whether `s` is a mail-domain id: `dom-` + 32 lowercase hex (128 random bits). Ids are minted
@@ -161,6 +169,11 @@ impl MailDnsGuard {
             [dom, "bounce"] if is_dom_id(dom) => Some(ManagedName::Bounce {
                 dom_id: dom.to_string(),
             }),
+            ["unsub"] => Some(ManagedName::UnsubMx),
+            [sel, "_domainkey", "unsub"] => Some(ManagedName::PlatformDkim {
+                selector: Selector::parse(sel)?,
+            }),
+            ["bounce", "unsub"] => Some(ManagedName::PlatformBounce),
             _ => None,
         }
     }
@@ -182,6 +195,56 @@ impl MailDnsGuard {
     pub fn bounce_name(&self, dom_id: &str) -> String {
         format!("{dom_id}.bounce.{}", self.suffix)
     }
+
+    /// `unsub.<suffix>`: the confirmation identity, and the mailto unsubscribe domain.
+    pub fn unsub_name(&self) -> String {
+        format!("unsub.{}", self.suffix)
+    }
+}
+
+/// jkbase's confirmation identity's records (§4(l)): its DKIM key, its MAIL FROM (as a tenant
+/// domain's bounce domain), and, once jkbase runs an inbound MX (`mx_host`), the mailto MX.
+pub fn platform_records(
+    guard: &MailDnsGuard,
+    region: &str,
+    mx_host: Option<&str>,
+    dkim: (Selector, &str),
+) -> Vec<DnsRecord> {
+    let unsub = guard.unsub_name();
+    let bounce = format!("bounce.{unsub}");
+    let mut out = vec![
+        DnsRecord {
+            name: format!("{}._domainkey.{unsub}", dkim.0),
+            rtype: RecordType::Txt,
+            content: txt_wire_content(&dkim_txt_value(dkim.1)),
+            priority: None,
+            ttl: MAIL_RECORD_TTL,
+        },
+        DnsRecord {
+            name: bounce.clone(),
+            rtype: RecordType::Mx,
+            content: ses_feedback_mx(region),
+            priority: Some(BOUNCE_MX_PRIORITY),
+            ttl: MAIL_RECORD_TTL,
+        },
+        DnsRecord {
+            name: bounce,
+            rtype: RecordType::Txt,
+            content: txt_wire_content(BOUNCE_SPF),
+            priority: None,
+            ttl: MAIL_RECORD_TTL,
+        },
+    ];
+    if let Some(mx) = mx_host {
+        out.push(DnsRecord {
+            name: unsub,
+            rtype: RecordType::Mx,
+            content: normalize_name(mx),
+            priority: Some(BOUNCE_MX_PRIORITY),
+            ttl: MAIL_RECORD_TTL,
+        });
+    }
+    out
 }
 
 /// The SES custom-MAIL-FROM feedback MX for `region` (the bounce domain's MX).

@@ -11,6 +11,7 @@ pub mod layers;
 pub mod logs;
 /// The `jkbase-mail` ⇄ `jkbase-server` local-socket protocol (managed mail, M2).
 pub mod mail_edge;
+pub mod mail_marketing;
 pub mod routing;
 pub mod source_globs;
 /// SigV4 now lives in the `jkbase-sigv4` leaf crate (so the tenant object-store

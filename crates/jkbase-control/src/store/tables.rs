@@ -164,6 +164,50 @@ pub(super) const MAIL_DAILY: TableDefinition<&str, &[u8]> = TableDefinition::new
 pub(super) const MAIL_SUPPRESSION: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_suppression");
 /// Applied provider notification ids → applied-at (u64 LE): the event replay cache.
 pub(super) const MAIL_SNS_SEEN: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_sns_seen");
+// -- Managed mail M2b: the marketing stream (design §4(l)). All keyed by the outbound `mail_id`,
+// so a project re-created under the same slug inherits none of it.
+/// Per-project marketing state, `mail_id` → [`super::MkState`] (token MAC key, reach count,
+/// confirmation cap window, queue counters).
+pub(super) const MAIL_MK_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_mk_state");
+/// Unsubscribe tokens, row id (32 hex) → [`super::UnsubToken`] (project, list, recipient).
+pub(super) const MAIL_UNSUB_TOKENS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_unsub_tokens");
+/// `{mail_id}:{list}:{address}` → token row id, so repeat sends reuse one token.
+pub(super) const MAIL_UNSUB_TOKEN_INDEX: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_unsub_token_index");
+/// `{mail_id}:{address}` → [`super::UnsubState`]: the address's records, Undo slot and 30-day
+/// confirmation window.
+pub(super) const MAIL_UNSUB: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_unsub");
+/// Lists a project sent on, `{mail_id}:{list}` → last send (u64 LE).
+pub(super) const MAIL_MK_LISTS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_mk_lists");
+/// Marketing reach, `{mail_id}:{address}` → last marketing send (u64 LE), 30 days.
+pub(super) const MAIL_MK_REACH: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_mk_reach");
+/// The reach rows by time, `{last:020}:{mail_id}:{address}` → empty: the 30-day sweep's index.
+pub(super) const MAIL_MK_REACH_BY_TIME: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_mk_reach_by_time");
+/// The re-subscribe queue, `{mail_id}:{seq:020}` → [`super::QueueEntry`] (FIFO per project).
+pub(super) const MAIL_RESUB_QUEUE: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_resub_queue");
+/// `{mail_id}:{address}` → queue seq (u64 LE): one entry per address, a repeat keeps its place.
+pub(super) const MAIL_RESUB_PENDING: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_resub_pending");
+/// jkbase's confirmations, `conf_id` → [`super::ConfirmSend`]. Never in `MAIL_SENDS`.
+pub(super) const MAIL_CONFIRMS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_confirms");
+/// Provider message id → `conf_id`: how a confirmation's events find their project.
+pub(super) const MAIL_CONF_PROVIDER_IDS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_conf_provider_ids");
+/// Confirmation links, sha256(token) hex → [`super::ConfirmToken`] (7 days, single use).
+pub(super) const MAIL_CONFIRM_TOKENS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_confirm_tokens");
+/// Addresses no project may send a confirmation to, folded address → [`super::ConfirmBlock`]
+/// (a complaint: 180 days; a hard bounce: for good). Platform-wide by design (§4(l)).
+pub(super) const MAIL_CONF_BLOCK: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_conf_block");
+/// Same transactional body to many recipients, `{mail_id}:{day:010}:{hash}` → recipients (u64 LE).
+pub(super) const MAIL_BODY_COUNTS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_body_counts");
+/// Admin flags for the daily digest, `{day:010}:{mail_id}:{kind}` → [`super::AdminFlag`].
+pub(super) const MAIL_ADMIN_FLAGS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_admin_flags");
+/// Events for the project's `[mail.events]` route, `{project_id}:{seq:020}` →
+/// [`super::TenantMailEvent`]. Never holds anything about a confirmation.
+pub(super) const MAIL_TENANT_EVENTS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_tenant_events");
 /// Cluster fleet membership (HA), one row per `jkbase-server` host instance, keyed
 /// by `host_id`. The leader's placement + dead-host detection (P3) read this; at HA
 /// P0 it is schema only — CRUD + tests, no loop touches it yet.

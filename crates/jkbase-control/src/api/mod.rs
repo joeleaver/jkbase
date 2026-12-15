@@ -45,6 +45,7 @@ mod git;
 mod l4;
 mod mail;
 mod mail_keys;
+mod mail_marketing;
 mod mail_outbound;
 mod project_delete;
 mod projects;
@@ -77,6 +78,7 @@ use l4::*;
 pub use mail::{MailDomainResponse, MailVerifyResponse, TenantDnsRecord};
 use mail::*;
 use mail_keys::*;
+use mail_marketing::*;
 use mail_outbound::*;
 use project_delete::*;
 
@@ -225,6 +227,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             post(admin_unpause_mail_outbound),
         )
         .route("/projects/{id}/mail/log", get(list_mail_log))
+        .route("/projects/{id}/mail/events", get(list_mail_events))
         .route(
             "/projects/{id}/mail/suppressions",
             get(list_mail_suppressions),
@@ -235,6 +238,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         )
         .route("/mail/outbound", get(admin_list_mail_outbound))
         .route("/mail/pause", post(admin_global_mail_pause))
+        .route("/mail/digest", get(admin_mail_digest))
         .route("/me", get(get_me))
         .route("/me/token", post(generate_new_token))
         .route("/me/password", post(change_password))

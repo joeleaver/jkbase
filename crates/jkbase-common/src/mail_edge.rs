@@ -40,8 +40,8 @@ pub const MAX_RECIPIENTS: usize = 50;
 pub const MAX_MESSAGE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// A send stream (§4(l)). Each is its own provider tenant and its own reputation gate, so a
-/// newsletter's complaints can't pause password resets (P0-MAIL-6). M2 accepts only
-/// `Transactional`; `Marketing` is M2b and is refused at the gate until then.
+/// newsletter's complaints can't pause password resets (P0-MAIL-6). A `Marketing` send names a
+/// list, has one recipient, and carries jkbase's one-click unsubscribe (P0-MAIL-11).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
 )]
@@ -120,9 +120,22 @@ pub struct AuthorizeRequest {
     pub sender: Option<String>,
     /// Envelope recipients (addr-specs), already deduplicated case-insensitively.
     pub recipients: Vec<String>,
-    /// Size of the normalised message the edge will spool.
+    /// Size of the normalised message the edge will spool, plus [`UNSUB_HEADER_ROOM`] on a
+    /// marketing send (the headers the edge injects after the gate).
     pub size: u64,
+    /// The list a marketing send is for (`[a-z0-9-]{1,32}`, required there; refused on
+    /// transactional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<String>,
+    /// SHA-256 (first 16 bytes, hex) of the message body, on transactional sends: the gate flags
+    /// the same body to more than 50 recipients a day there (newsletters belong on marketing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_hash: Option<String>,
 }
+
+/// Bytes the edge may add to a marketing message after the gate: the two unsubscribe header
+/// fields, folded, are under 300.
+pub const UNSUB_HEADER_ROOM: u64 = 512;
 
 /// What the edge needs to spool and submit an authorized message. Everything the provider is told
 /// about tenancy comes from here, never from the message.
@@ -136,6 +149,10 @@ pub struct Authorization {
     pub configuration_set: String,
     /// The project's per-project spool ceiling (bytes queued in the edge, `mail_queued_bytes`).
     pub queued_bytes_max: u64,
+    /// On a marketing send: the headers the edge must put on the message, replacing any
+    /// `List-Unsubscribe`/`List-Unsubscribe-Post` the tenant set (P0-MAIL-11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsubscribe: Option<crate::mail_marketing::UnsubHeaders>,
 }
 
 /// A refusal from the policy gate. `code` is stable and machine-readable; `message` is safe to show
@@ -164,8 +181,13 @@ pub enum RefusalCode {
     TooLarge,
     /// A rate or daily cap has no room.
     RateLimited,
-    /// The stream isn't available yet (marketing, until M2b).
+    /// The stream isn't available yet. Kept for wire compatibility; no longer sent.
     StreamUnavailable,
+    /// A marketing send to an address that unsubscribed from its list, or from all of the
+    /// project's marketing.
+    Unsubscribed,
+    /// A marketing send without a valid list id, or a transactional one with a list.
+    BadList,
 }
 
 impl RefusalCode {
@@ -176,7 +198,9 @@ impl RefusalCode {
             RefusalCode::NotApproved | RefusalCode::Paused | RefusalCode::FromNotAllowed => 403,
             RefusalCode::Suppressed
             | RefusalCode::BadRecipients
-            | RefusalCode::StreamUnavailable => 422,
+            | RefusalCode::StreamUnavailable
+            | RefusalCode::Unsubscribed
+            | RefusalCode::BadList => 422,
             RefusalCode::TooLarge => 413,
             RefusalCode::RateLimited => 429,
         }
