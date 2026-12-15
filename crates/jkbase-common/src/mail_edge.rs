@@ -14,6 +14,8 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The cheap bearer check the edge makes before it reads a send's body ([`KeyRequest`]).
+pub const PATH_KEY: &str = "/v1/key";
 pub const PATH_AUTHORIZE: &str = "/v1/authorize";
 pub const PATH_RELEASE: &str = "/v1/release";
 pub const PATH_SUBMITTED: &str = "/v1/submitted";
@@ -64,6 +66,25 @@ impl Stream {
             _ => None,
         }
     }
+}
+
+/// Whose is this `jkmk_` key? Asked before the edge reads a single body byte, so a made-up key
+/// costs one store read and never a body (and the bytes a real key's body holds are charged to
+/// its project). Only a hint for admission: [`AuthorizeRequest`] stays the gate, so a key revoked
+/// mid-upload is still refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyRequest {
+    /// Never logged on either side.
+    pub key_secret: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum KeyResponse {
+    /// A live key, bound to its project's current owner.
+    Known { project_id: String },
+    /// Unknown, revoked or orphaned.
+    Unknown,
 }
 
 /// Ask the server whether a message may be sent, and reserve it against the caps if so.
@@ -262,6 +283,9 @@ mod tests {
         let e = ProviderEventKind::Bounce { permanent: true, recipients: vec!["a@b".into()] };
         assert_eq!(serde_json::to_value(&e).unwrap()["type"], "bounce");
         assert_eq!(serde_json::to_value(Stream::Transactional).unwrap(), "transactional");
+        let k = KeyResponse::Known { project_id: "p".into() };
+        assert_eq!(serde_json::to_value(&k).unwrap()["result"], "known");
+        assert_eq!(serde_json::to_value(KeyResponse::Unknown).unwrap()["result"], "unknown");
     }
 
     #[test]

@@ -97,6 +97,29 @@ impl Store {
         }
     }
 
+    /// The project a presented secret sends for, if the key is live and its project still belongs
+    /// to the tenant that minted it (the same re-bind `authorize_mail_send` does). One read
+    /// transaction: the edge asks this before it reads a send's body (`mail_edge::KeyRequest`).
+    pub fn mail_key_project(&self, secret: &str) -> Result<Option<String>> {
+        let fp = auth::token_fingerprint(secret);
+        let txn = self.db.begin_read()?;
+        let key: MailKey = match txn.open_table(MAIL_KEYS)?.get(fp.as_str())? {
+            Some(v) => serde_json::from_slice(v.value())?,
+            None => return Ok(None),
+        };
+        if !key.verify_secret(secret) {
+            return Ok(None);
+        }
+        let owned = match txn.open_table(PROJECTS)?.get(key.project_id.as_str())? {
+            Some(v) => {
+                let p: Project = serde_json::from_slice(v.value())?;
+                p.tenant_id.as_deref() == Some(key.tenant_id.as_str())
+            }
+            None => false,
+        };
+        Ok(owned.then_some(key.project_id))
+    }
+
     /// A project's mail keys (ids, labels, times — there is no secret to leak).
     pub fn list_mail_keys(&self, project_id: &str) -> Result<Vec<MailKey>> {
         let txn = self.db.begin_read()?;

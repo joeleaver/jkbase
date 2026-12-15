@@ -187,10 +187,13 @@ fn a_recreated_project_slug_does_not_inherit_mail_state() {
     setup(&store, "a", "t1", "a.example.com");
     let md = added(store.add_mail_domain("a.example.com", "a", "t1", 1).unwrap());
     store.verify_mail_domain(&md, key(Selector::Jk1, "k1"), 2).unwrap();
+    let MailKeyCreate::Created(_, secret) = store.create_mail_key("a", "t1", "web").unwrap() else { panic!() };
     // The slug changes hands without teardown having run (the binding check is the backstop).
     store.delete_project("a").unwrap();
+    assert_eq!(store.mail_key_project(&secret).unwrap(), None, "no project");
     project(&store, "a", "t2");
     assert!(!store.mail_domain_binding_valid(&md).unwrap());
+    assert_eq!(store.mail_key_project(&secret).unwrap(), None, "the old owner's key");
     assert!(store.list_publishable_mail_domains().unwrap().is_empty());
     let _ = std::fs::remove_file(&path);
 }
@@ -224,10 +227,13 @@ fn mail_keys_are_tenant_bound_hashed_and_capped() {
     let found = store.lookup_mail_key_by_secret(&secret).unwrap().unwrap();
     assert_eq!((found.project_id.as_str(), found.tenant_id.as_str()), ("a", "t1"));
     assert!(store.lookup_mail_key_by_secret("jkmk_wrong").unwrap().is_none());
+    assert_eq!(store.mail_key_project(&secret).unwrap().as_deref(), Some("a"));
+    assert_eq!(store.mail_key_project("jkmk_wrong").unwrap(), None);
     // Another project can't revoke it.
     assert!(!store.delete_mail_key("b", &k.key_id).unwrap());
     assert!(store.delete_mail_key("a", &k.key_id).unwrap());
     assert!(store.lookup_mail_key_by_secret(&secret).unwrap().is_none());
+    assert_eq!(store.mail_key_project(&secret).unwrap(), None, "revoked");
     for i in 0..Store::MAX_MAIL_KEYS_PER_PROJECT {
         assert!(matches!(store.create_mail_key("a", "t1", &format!("k{i}")).unwrap(), MailKeyCreate::Created(..)));
     }

@@ -80,6 +80,7 @@ impl EdgeState {
 
 pub fn edge_router(state: Arc<EdgeState>) -> Router {
     Router::new()
+        .route(PATH_KEY, post(key))
         .route(PATH_AUTHORIZE, post(authorize))
         .route(PATH_RELEASE, post(release))
         .route(PATH_CHECK, post(check))
@@ -110,6 +111,16 @@ fn report(outcome: ReportOutcome) -> Response {
     match outcome {
         ReportOutcome::Applied | ReportOutcome::AlreadyDone => StatusCode::OK.into_response(),
         ReportOutcome::Rejected => StatusCode::CONFLICT.into_response(),
+    }
+}
+
+/// One read transaction; never reserves or counts anything (the edge bounds how often it asks).
+async fn key(State(st): State<Arc<EdgeState>>, Json(req): Json<KeyRequest>) -> Response {
+    let s = st.clone();
+    match blocking("key", move || s.store.mail_key_project(&req.key_secret)).await {
+        Ok(Some(project_id)) => Json(KeyResponse::Known { project_id }).into_response(),
+        Ok(None) => Json(KeyResponse::Unknown).into_response(),
+        Err(r) => r,
     }
 }
 
