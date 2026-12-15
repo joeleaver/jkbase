@@ -2,9 +2,10 @@
 //! durable spool → `202`.
 //!
 //! The order is the point. A malformed bearer never costs a store lookup. A well-formed one is
-//! looked up ([`super::keygate`]) before a single body byte is read: an unknown key is a 401 with
-//! the body unread, so nobody without a key can make the edge hold or parse anything. The body is
-//! then charged to that project as it arrives. `authorize` is still the gate (a key revoked
+//! looked up ([`super::keygate`]) before a single body byte is read: a key that is unknown, or
+//! whose project can't send now (not approved, paused, over its bandwidth), is a 401 with the body
+//! unread, so nobody without a sending project can make the edge hold or parse anything. The
+//! request and its body are then charged to that key's tenant as they arrive. `authorize` is still the gate (a key revoked
 //! mid-upload is refused there). The server sees only what the strict parser read (one From, the
 //! envelope, the final size). `202` is answered only after the spool's fsyncs (P0-MAIL-5); if
 //! spooling fails the reservation goes back.
@@ -84,11 +85,11 @@ pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Respo
         Ok(t) => t,
         Err(r) => return refused(r),
     };
-    let project = match key_project(&st, source, &key).await {
-        Ok(p) => p,
+    let tenant = match key_tenant(&st, source, &key).await {
+        Ok(t) => t,
         Err(r) => return r,
     };
-    let mut ticket = match st.sends.enter(ClientId::Project(project)) {
+    let mut ticket = match st.sends.enter(ClientId::Tenant(tenant)) {
         Ok(t) => t,
         Err(r) => return refused(r),
     };
@@ -160,19 +161,19 @@ pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Respo
     }
 }
 
-/// The project `key` sends for: from the cache, or asked of the server in this source's turn. An
-/// unknown key is the 401 the send answers, before its body is read.
-async fn key_project(st: &ApiState, source: ClientId, key: &str) -> Result<String, Response> {
-    if let Some(p) = st.known_keys.project(key) {
-        return Ok(p);
+/// The tenant `key` sends for: from the cache, or asked of the server in this source's turn. A
+/// key that can't send is the 401 the send answers, before its body is read.
+async fn key_tenant(st: &ApiState, source: ClientId, key: &str) -> Result<String, Response> {
+    if let Some(t) = st.known_keys.tenant(key) {
+        return Ok(t);
     }
     let turn = st.keys.turn(source).await.map_err(refused)?;
     let answer = st.policy.key(key).await;
     drop(turn);
     match answer {
-        Ok(KeyResponse::Known { project_id }) => {
-            st.known_keys.learn(key, &project_id);
-            Ok(project_id)
+        Ok(KeyResponse::Known { tenant_id, .. }) => {
+            st.known_keys.learn(key, &tenant_id);
+            Ok(tenant_id)
         }
         Ok(KeyResponse::Unknown) => Err(unknown_key()),
         Err(e) => {
@@ -186,7 +187,8 @@ fn unknown_key() -> Response {
     error(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
-        "unknown or revoked mail key",
+        "unknown or revoked mail key, or its project can't send mail now (not approved, paused, \
+         or over its bandwidth quota)",
     )
 }
 
@@ -217,7 +219,12 @@ async fn accept(
     let auth: Authorization = match st.policy.authorize(&areq).await {
         Ok(AuthorizeResponse::Authorized(a)) => a,
         Ok(AuthorizeResponse::Refused(r)) => {
-            if r.code == RefusalCode::Unauthorized {
+            // The key can't send at all now: its next send asks the server again, and gets the
+            // 401 before its body.
+            if matches!(
+                r.code,
+                RefusalCode::Unauthorized | RefusalCode::NotApproved | RefusalCode::Paused
+            ) {
                 st.known_keys.forget(&areq.key_secret);
             }
             let status =

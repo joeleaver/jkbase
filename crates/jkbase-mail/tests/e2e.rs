@@ -98,12 +98,12 @@ async fn refusals_capture_nothing() {
             StatusCode::FORBIDDEN,
             "from_not_allowed",
         ),
-        // A project that never got outbound approval.
+        // A project that never got outbound approval: refused at the key check, body unread.
         (
             Some(&unapproved),
             send_body("x@other.example", &["a@b.example"]),
-            StatusCode::FORBIDDEN,
-            "not_approved",
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
         ),
         // Well-formed but unknown key; malformed and missing never reach the server.
         (

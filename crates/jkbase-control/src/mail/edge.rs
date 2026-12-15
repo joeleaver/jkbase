@@ -115,10 +115,15 @@ fn report(outcome: ReportOutcome) -> Response {
 }
 
 /// One read transaction; never reserves or counts anything (the edge bounds how often it asks).
+/// `Known` only for a key whose project can send now (`Store::mail_key_sender`).
 async fn key(State(st): State<Arc<EdgeState>>, Json(req): Json<KeyRequest>) -> Response {
     let s = st.clone();
-    match blocking("key", move || s.store.mail_key_project(&req.key_secret)).await {
-        Ok(Some(project_id)) => Json(KeyResponse::Known { project_id }).into_response(),
+    match blocking("key", move || s.store.mail_key_sender(&req.key_secret)).await {
+        Ok(Some(k)) => Json(KeyResponse::Known {
+            tenant_id: k.tenant_id,
+            project_id: k.project_id,
+        })
+        .into_response(),
         Ok(None) => Json(KeyResponse::Unknown).into_response(),
         Err(r) => r,
     }

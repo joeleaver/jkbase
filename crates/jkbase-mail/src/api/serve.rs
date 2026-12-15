@@ -18,12 +18,15 @@ use tokio::sync::Semaphore;
 
 /// A request head must arrive within this.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// Connections served at once; past this, accepts wait.
-pub const MAX_CONNECTIONS: usize = 1024;
+/// Connections served at once; past this, accepts wait. Sending tenants can hold at most a
+/// quarter ([`super::SEND_REQUESTS`]); the rest are for requests whose key isn't known yet, which
+/// each hold a slot for at most a lookup's wait (see the [`super`] module's arithmetic).
+pub const MAX_CONNECTIONS: usize = 4096;
 /// hyper's read buffer per connection (its default is ~400 KiB). A body chunk is in this buffer
 /// before the handler can reserve it, so this bounds what a connection costs outside the pools:
-/// 1024 × 128 KiB = 128 MiB. It also caps a request head, which here is a few hundred bytes.
-pub const CONN_BUF_BYTES: usize = 128 * 1024;
+/// 4096 × 32 KiB = 128 MiB. It also caps a request head, which here is a few hundred bytes, and
+/// a body chunk (a 15 MiB body is ~480 reads).
+pub const CONN_BUF_BYTES: usize = 32 * 1024;
 
 /// Serve `app` on `listener` until the task is dropped.
 pub async fn serve(listener: TcpListener, app: Router) -> std::io::Result<()> {

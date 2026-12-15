@@ -1,10 +1,11 @@
 //! What a send may cost the edge while it is being read.
 //!
-//! By the time a body is read its key has been looked up ([`super::keygate`]), so every byte is
-//! charged to a **project** in a [`Pool`]: reserved as it arrives ([`Ticket::reserve`]), against a
-//! per-project cap and a total cap, so one project can't take the pool from the others. A client
-//! that sends nothing holds nothing, and one that sends slowly is cut off by [`super::body`]'s
-//! minimum rate. Parsing needs ~3 more copies of a body; that comes from a separate budget taken
+//! By the time a body is read its key has been looked up ([`super::keygate`]), so every request
+//! and byte is charged to a **tenant** in a [`Pool`]: bytes reserved as they arrive
+//! ([`Ticket::reserve`]), against a per-tenant cap and a total cap, and requests against a
+//! per-tenant and a total count. Per tenant, not per project or key: projects and keys are cheap
+//! to make, so a cap on either is a cap on nothing. A client that sends nothing holds only its
+//! request, and one that sends slowly is cut off by [`super::body`]'s minimum rate. Parsing needs ~3 more copies of a body; that comes from a separate budget taken
 //! only once the whole body is here, held for CPU work and the server's answer, never for a slow
 //! client.
 //!
@@ -27,8 +28,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub enum ClientId {
     /// The client's address; IPv6 masked to its /64 (one host's usual allocation).
     Addr(IpAddr),
-    /// A project whose key the server knows.
-    Project(String),
+    /// A tenant, whose key the server named as able to send now.
+    Tenant(String),
     /// No `X-Real-IP`: a local caller that bypassed the proxy. They share one bucket.
     Unknown,
 }
@@ -37,7 +38,7 @@ impl fmt::Display for ClientId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClientId::Addr(a) => write!(f, "addr:{a}"),
-            ClientId::Project(p) => write!(f, "project:{p}"),
+            ClientId::Tenant(t) => write!(f, "tenant:{t}"),
             ClientId::Unknown => f.write_str("unknown"),
         }
     }
@@ -65,11 +66,12 @@ impl ClientId {
     }
 }
 
-/// A pool's limits. Memory held by a pool's readers is at most `total_bytes`; one client's share
-/// at most `client_bytes` and `client_requests` requests at once.
+/// A pool's limits. Memory held by a pool's readers is at most `total_bytes`, in at most
+/// `total_requests` requests; one client's share at most `client_bytes` and `client_requests`.
 #[derive(Clone, Copy, Debug)]
 pub struct PoolLimits {
     pub total_bytes: usize,
+    pub total_requests: usize,
     pub client_bytes: usize,
     pub client_requests: usize,
     /// Bytes of parse work in flight (0: this pool's bodies need none beyond the read).
@@ -94,6 +96,7 @@ struct Usage {
 #[derive(Default)]
 struct PoolState {
     used: usize,
+    requests: usize,
     clients: HashMap<ClientId, Usage>,
 }
 
@@ -129,17 +132,24 @@ impl Pool {
         self.state.lock().unwrap().used
     }
 
-    /// Admit one request from `client`; it holds nothing yet but its request count.
+    /// Requests in progress now.
+    pub fn requests(&self) -> usize {
+        self.state.lock().unwrap().requests
+    }
+
+    /// Admit one request from `client`; it holds nothing yet but its request count. Its own cap
+    /// is checked first, so a client at its cap is told so (429) even when the pool is full.
     pub fn enter(self: &Arc<Self>, client: ClientId) -> Result<Ticket, Refused> {
         let mut st = self.state.lock().unwrap();
-        let u = st.clients.entry(client.clone()).or_default();
-        if u.requests >= self.limits.client_requests {
-            if u.requests == 0 && u.bytes == 0 {
-                st.clients.remove(&client);
-            }
+        let mine = st.clients.get(&client).map_or(0, |u| u.requests);
+        if mine >= self.limits.client_requests {
             return Err(Refused::Client);
         }
-        u.requests += 1;
+        if st.requests >= self.limits.total_requests {
+            return Err(Refused::Full);
+        }
+        st.requests += 1;
+        st.clients.entry(client.clone()).or_default().requests += 1;
         Ok(Ticket {
             pool: self.clone(),
             client,
@@ -193,6 +203,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let mut st = self.pool.state.lock().unwrap();
         st.used -= self.bytes;
+        st.requests -= 1;
         let gone = match st.clients.get_mut(&self.client) {
             Some(u) => {
                 u.bytes -= self.bytes;
@@ -214,6 +225,7 @@ mod tests {
     fn pool() -> Arc<Pool> {
         Pool::new(PoolLimits {
             total_bytes: 100,
+            total_requests: 5,
             client_bytes: 40,
             client_requests: 2,
             process_bytes: 0,
@@ -239,8 +251,13 @@ mod tests {
         assert_eq!(c.reserve(21), Err(Refused::Full));
         c.reserve(20).unwrap();
         assert_eq!(p.used(), 100);
-        drop((a1, a2, b, c));
-        assert_eq!(p.used(), 0);
+        // Five requests in progress: a sixth client is refused for the pool, not itself.
+        let _e = p.enter(addr("192.0.2.5")).unwrap();
+        assert_eq!(p.enter(addr("192.0.2.6")).err(), Some(Refused::Full));
+        assert_eq!(p.enter(addr("192.0.2.1")).err(), Some(Refused::Client));
+        assert_eq!(p.requests(), 5);
+        drop((a1, a2, b, c, _e));
+        assert_eq!((p.used(), p.requests()), (0, 0));
         assert!(p.state.lock().unwrap().clients.is_empty());
     }
 

@@ -68,9 +68,10 @@ impl Stream {
     }
 }
 
-/// Whose is this `jkmk_` key? Asked before the edge reads a single body byte, so a made-up key
-/// costs one store read and never a body (and the bytes a real key's body holds are charged to
-/// its project). Only a hint for admission: [`AuthorizeRequest`] stays the gate, so a key revoked
+/// Whose is this `jkmk_` key, and can it send now? Asked before the edge reads a single body
+/// byte, so a made-up key, or one of a project that isn't approved, is paused or is blocked for
+/// bandwidth, costs one store read and never a body; the bytes a sendable key's body holds are
+/// charged to its tenant. Only admission: [`AuthorizeRequest`] stays the gate, so a key revoked
 /// mid-upload is still refused.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyRequest {
@@ -81,9 +82,13 @@ pub struct KeyRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum KeyResponse {
-    /// A live key, bound to its project's current owner.
-    Known { project_id: String },
-    /// Unknown, revoked or orphaned.
+    /// A live key, bound to its project's current owner, whose project can send now.
+    Known {
+        tenant_id: String,
+        project_id: String,
+    },
+    /// Unknown, revoked or orphaned; or its project can't send now (not approved, paused,
+    /// bandwidth-blocked).
     Unknown,
 }
 
@@ -283,7 +288,7 @@ mod tests {
         let e = ProviderEventKind::Bounce { permanent: true, recipients: vec!["a@b".into()] };
         assert_eq!(serde_json::to_value(&e).unwrap()["type"], "bounce");
         assert_eq!(serde_json::to_value(Stream::Transactional).unwrap(), "transactional");
-        let k = KeyResponse::Known { project_id: "p".into() };
+        let k = KeyResponse::Known { tenant_id: "t".into(), project_id: "p".into() };
         assert_eq!(serde_json::to_value(&k).unwrap()["result"], "known");
         assert_eq!(serde_json::to_value(KeyResponse::Unknown).unwrap()["result"], "unknown");
     }

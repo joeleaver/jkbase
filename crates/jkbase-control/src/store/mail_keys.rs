@@ -29,6 +29,13 @@ impl MailKey {
     }
 }
 
+/// Who a key sends for ([`Store::mail_key_sender`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySender {
+    pub tenant_id: String,
+    pub project_id: String,
+}
+
 /// Outcome of [`Store::create_mail_key`].
 pub enum MailKeyCreate {
     /// The record and the plaintext secret (which exists only here).
@@ -97,27 +104,63 @@ impl Store {
         }
     }
 
-    /// The project a presented secret sends for, if the key is live and its project still belongs
-    /// to the tenant that minted it (the same re-bind `authorize_mail_send` does). One read
-    /// transaction: the edge asks this before it reads a send's body (`mail_edge::KeyRequest`).
-    pub fn mail_key_project(&self, secret: &str) -> Result<Option<String>> {
+    /// Who a presented secret sends for, if it can send **right now**: the key is live, its
+    /// project still belongs to the tenant that minted it (the re-bind `authorize_mail_send`
+    /// does), outbound is approved (D11) and provisioned for a stream that isn't paused, nothing
+    /// is paused platform-wide or for the project, and the project isn't blocked for bandwidth.
+    /// One read transaction: the edge asks this before it reads a send's body
+    /// (`mail_edge::KeyRequest`), and charges what the body holds to the tenant named here. A key
+    /// whose project can't send gets `None`, so minting keys on unapproved or paused projects
+    /// buys no edge memory or connections. Only admission: `authorize_mail_send` stays the gate.
+    pub fn mail_key_sender(&self, secret: &str) -> Result<Option<KeySender>> {
+        use super::mail_sends::decode;
         let fp = auth::token_fingerprint(secret);
         let txn = self.db.begin_read()?;
         let key: MailKey = match txn.open_table(MAIL_KEYS)?.get(fp.as_str())? {
-            Some(v) => serde_json::from_slice(v.value())?,
+            Some(v) => decode(v.value())?,
             None => return Ok(None),
         };
         if !key.verify_secret(secret) {
             return Ok(None);
         }
-        let owned = match txn.open_table(PROJECTS)?.get(key.project_id.as_str())? {
-            Some(v) => {
-                let p: Project = serde_json::from_slice(v.value())?;
-                p.tenant_id.as_deref() == Some(key.tenant_id.as_str())
-            }
+        let projects = txn.open_table(PROJECTS)?;
+        let owned = match projects.get(key.project_id.as_str())? {
+            Some(v) => decode::<Project>(v.value())?.tenant_id.as_deref() == Some(&key.tenant_id),
             None => false,
         };
-        Ok(owned.then_some(key.project_id))
+        if !owned {
+            return Ok(None);
+        }
+        let outbound =
+            Self::outbound_bound_in(&txn.open_table(MAIL_OUTBOUND)?, &projects, &key.project_id)?;
+        let Some(outbound) =
+            outbound.filter(|o| o.approved() && o.tenant_id == key.tenant_id && o.paused.is_none())
+        else {
+            return Ok(None);
+        };
+        if let Some(v) = txn.open_table(MAIL_GLOBAL)?.get("outbound")?
+            && decode::<GlobalOutbound>(v.value())?.paused.is_some()
+        {
+            return Ok(None);
+        }
+        let prov = match txn.open_table(MAIL_PROVISIONED)?.get(outbound.mail_id.as_str())? {
+            Some(v) => decode::<MailProvisioned>(v.value())?,
+            None => return Ok(None),
+        };
+        let ready = prov.project_id == key.project_id
+            && prov.streams.iter().any(|s| outbound.pause_for(*s).is_none());
+        if !ready {
+            return Ok(None);
+        }
+        if let Some(v) = txn.open_table(QUOTA_STATUS)?.get(key.project_id.as_str())?
+            && decode::<QuotaStatus>(v.value())?.bandwidth_blocked
+        {
+            return Ok(None);
+        }
+        Ok(Some(KeySender {
+            tenant_id: key.tenant_id,
+            project_id: key.project_id,
+        }))
     }
 
     /// A project's mail keys (ids, labels, times — there is no secret to leak).

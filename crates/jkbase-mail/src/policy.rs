@@ -259,6 +259,7 @@ mod tests {
                 post(|axum::Json(r): axum::Json<KeyRequest>| async move {
                     axum::Json(match r.key_secret.as_str() {
                         "jkmk_known" => KeyResponse::Known {
+                            tenant_id: "t1".into(),
                             project_id: "p1".into(),
                         },
                         _ => KeyResponse::Unknown,
@@ -301,6 +302,7 @@ mod tests {
         assert_eq!(
             c.key("jkmk_known").await.unwrap(),
             KeyResponse::Known {
+                tenant_id: "t1".into(),
                 project_id: "p1".into()
             }
         );

@@ -2,10 +2,11 @@
 //!
 //! That lookup is the one piece of work an unauthenticated caller can still make the edge (and the
 //! server's store) do, so it is bounded three ways:
-//! - **Positive cache** ([`KeyCache`]). A key the server named a project for is remembered for
-//!   [`KEY_TTL`], by the SHA-256 of its secret. Only a `Known` answer adds an entry, so junk can't
-//!   add or evict any; a tenant that sent within the TTL never waits on a lookup. It is admission
-//!   only: `authorize` still checks every send, and an `Unauthorized` there forgets the key.
+//! - **Positive cache** ([`KeyCache`]). A key the server named a sending tenant for is remembered
+//!   for [`KEY_TTL`], by the SHA-256 of its secret. Only a `Known` answer adds an entry, so junk
+//!   can't add or evict any; a tenant that sent within the TTL never waits on a lookup. It is
+//!   admission only: `authorize` still checks every send, and a refusal there that means the key
+//!   can't send at all (unknown, not approved, paused) forgets it.
 //! - **Per source** (the proxy-stamped address, IPv6 by /64): at most [`SOURCE_PENDING`] lookups
 //!   waiting or in flight, and [`SOURCE_RATE`] a second after a burst of [`SOURCE_BURST`]. Past
 //!   either, a 429 at once that holds nothing.
@@ -15,7 +16,7 @@
 //!   source (each has at most [`SOURCE_PENDING`] queued), never behind the flood's whole backlog.
 //!   A wait past [`LOOKUP_WAIT`] is a 503.
 //!
-//! A per-project limit can't do this job: until the lookup answers there is no project.
+//! A per-tenant limit can't do this job: until the lookup answers there is no tenant.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -48,7 +49,7 @@ fn key_hash(secret: &str) -> [u8; 32] {
     Sha256::digest(secret.as_bytes()).into()
 }
 
-/// Keys the server has named a project for, each until [`KEY_TTL`] after the answer.
+/// Keys the server has named a sending tenant for, each until [`KEY_TTL`] after the answer.
 #[derive(Default)]
 pub struct KeyCache {
     inner: Mutex<CacheInner>,
@@ -61,7 +62,8 @@ struct CacheInner {
 }
 
 impl KeyCache {
-    pub fn project(&self, secret: &str) -> Option<String> {
+    /// The tenant `secret` sends for, if the server said so within [`KEY_TTL`].
+    pub fn tenant(&self, secret: &str) -> Option<String> {
         let h = key_hash(secret);
         let mut c = self.inner.lock().unwrap();
         match c.map.get(&h) {
@@ -74,12 +76,12 @@ impl KeyCache {
         }
     }
 
-    /// The server named `project` for `secret`.
-    pub fn learn(&self, secret: &str, project: &str) {
+    /// The server named `tenant` for `secret`.
+    pub fn learn(&self, secret: &str, tenant: &str) {
         let h = key_hash(secret);
         let until = Instant::now() + KEY_TTL;
         let mut c = self.inner.lock().unwrap();
-        if c.map.insert(h, (project.to_owned(), until)).is_some() {
+        if c.map.insert(h, (tenant.to_owned(), until)).is_some() {
             return;
         }
         // `forget` and expiry leave stale ids in `order`; sweep them before they add up.
@@ -96,7 +98,7 @@ impl KeyCache {
         }
     }
 
-    /// The server refused `secret` as unknown or revoked.
+    /// The server refused `secret` as one that can't send.
     pub fn forget(&self, secret: &str) {
         self.inner.lock().unwrap().map.remove(&key_hash(secret));
     }
@@ -415,13 +417,13 @@ mod tests {
     async fn cache_answers_until_the_ttl_and_forgets() {
         let k = KeyCache::default();
         k.learn("jkmk_a", "p1");
-        assert_eq!(k.project("jkmk_a").as_deref(), Some("p1"));
-        assert_eq!(k.project("jkmk_b"), None);
+        assert_eq!(k.tenant("jkmk_a").as_deref(), Some("p1"));
+        assert_eq!(k.tenant("jkmk_b"), None);
         tokio::time::advance(KEY_TTL).await;
-        assert_eq!(k.project("jkmk_a"), None);
+        assert_eq!(k.tenant("jkmk_a"), None);
         k.learn("jkmk_a", "p1");
         k.forget("jkmk_a");
-        assert_eq!(k.project("jkmk_a"), None);
+        assert_eq!(k.tenant("jkmk_a"), None);
         for i in 0..KEY_CACHE_MAX + 10 {
             k.learn(&format!("jkmk_{i}"), "p");
             k.forget("jkmk_churn");
