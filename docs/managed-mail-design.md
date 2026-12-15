@@ -499,7 +499,7 @@ outage doesn't spend receives" in §4(f) "As built in M2"); anything else (signa
 or age check failed, not a readable SES event, the server refused it) → logged as an error with
 its SNS `MessageId` and left, so after five receives the redrive policy moves it to
 `jkbase-mail-events-dlq` for the operator. The poller never spins: after a failed receive, or a
-round with failures while our side looks down for everyone, it pauses 2 s, doubling to a minute, with jitter.
+round with failures while our side looks down for everyone, it pauses 1–2 s, doubling to a minute, with jitter.
 
 Header names are matched case-insensitively everywhere in this doc, and a header name with
 whitespace before the colon is rejected, not normalised.
@@ -650,12 +650,15 @@ better one):**
   with the most in hand *parks* its most-failed events: their visibility is set to the rest of
   their hold and they leave the hand, with a warning. Parking costs no receive a hold wouldn't
   (one per 11 h); a parked event just isn't retried until it comes back. So one project whose
-  events always fail (a per-project 5xx, a flood of bounces) rides its own receives into the
+  events always fail (a per-project 5xx) rides its own receives into the
   dead-letter queue while everyone else's are still received and applied a round or two after
   they arrive.
 - **A whole outage holds everything.** The receive stops at a full hand only when our side looks
   down for everyone: since the server last answered any event, events of two or more projects
-  failed, or an envelope couldn't be verified. Then nothing is parked; the rest waits in the
+  failed and the server doesn't answer a health check (`/v1/health`, an empty write transaction,
+  asked only then), or an envelope couldn't be verified. Several projects failing while the server
+  answers is those projects' failure: their excess is parked like one project's. When it is down,
+  nothing is parked; the rest waits in the
   queue, spending nothing, and rounds back off to one a minute until the server answers a retry.
   One project's failures alone never stop the receive. Residual: a whole outage while only one
   project's events arrive looks like that project failing, so its events past 1000 are parked and

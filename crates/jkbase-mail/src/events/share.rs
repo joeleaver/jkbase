@@ -87,17 +87,24 @@ pub(super) fn round_robin(held: &HashMap<String, Held>, now: Instant) -> Vec<Str
 }
 
 /// Whether our side looks down for everyone, not for one project: since the server last answered
-/// any event, events of two or more keys failed, or one couldn't even be verified. One key's
-/// failures alone prove nothing about the rest, so they never stop the receive.
-pub(super) fn looks_down(held: &HashMap<String, Held>, last_answer: Option<Instant>) -> bool {
+/// any event, events of two or more keys failed, or one couldn't even be verified (the signing
+/// cert's host, which no health check covers). One key's failures alone prove nothing about the
+/// rest, so they never stop the receive; nor do several keys' failures once the server has
+/// answered a health check after them (`server_up`): then it is up, and those projects' events
+/// are what fails.
+pub(super) fn looks_down(
+    held: &HashMap<String, Held>,
+    last_answer: Option<Instant>,
+    server_up: Option<Instant>,
+) -> bool {
+    let up = last_answer.max(server_up);
     let mut seen: Option<&String> = None;
     for h in held.values() {
         let Some(f) = h.failed_at else { continue };
-        if last_answer.is_some_and(|a| f <= a) {
-            continue;
-        }
         match (&h.key, seen) {
+            (None, _) if last_answer.is_some_and(|a| f <= a) => {}
             (None, _) => return true,
+            _ if up.is_some_and(|a| f <= a) => {}
             (Some(k), None) => seen = Some(k),
             (Some(k), Some(s)) if k != s => return true,
             _ => {}
@@ -206,14 +213,19 @@ mod tests {
         let mut h = HashMap::new();
         h.insert("a".into(), held(Some("a"), Some(t), 1, t));
         h.insert("a2".into(), held(Some("a"), Some(t), 1, t));
-        assert!(!looks_down(&h, None));
+        assert!(!looks_down(&h, None, None));
         h.insert("b".into(), held(Some("b"), Some(t - s(5)), 1, t));
-        assert!(looks_down(&h, None));
+        assert!(looks_down(&h, None, None));
         // b failed before the last answer, a with it (same chunk): only a since.
-        assert!(!looks_down(&h, Some(t - s(1))));
-        assert!(!looks_down(&h, Some(t)));
+        assert!(!looks_down(&h, Some(t - s(1)), None));
+        assert!(!looks_down(&h, Some(t), None));
+        // The server answered a health check after both failed: up, so a and b are what fail.
+        assert!(!looks_down(&h, None, Some(t)));
+        assert!(looks_down(&h, None, Some(t - s(6))));
         h.insert("u".into(), held(None, Some(t), 1, t));
-        assert!(looks_down(&h, Some(t - s(1))));
+        assert!(looks_down(&h, Some(t - s(1)), None));
+        // A health check says nothing about the signing cert's host.
+        assert!(looks_down(&h, None, Some(t)));
     }
 
     #[test]

@@ -87,6 +87,7 @@ pub fn edge_router(state: Arc<EdgeState>) -> Router {
         .route(PATH_SUBMITTED, post(submitted))
         .route(PATH_FAILED, post(failed))
         .route(PATH_EVENT, post(event))
+        .route(PATH_HEALTH, post(health))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_EDGE_BODY))
         .with_state(state)
 }
@@ -224,6 +225,16 @@ async fn event(State(st): State<Arc<EdgeState>>, Json(ev): Json<ProviderEvent>) 
 }
 
 /// Ledger retention (sends 30 days, day rows 8, replay keys 2), hourly.
+/// An empty write transaction: the store answers and takes a write, as applying an event needs.
+/// The edge asks only when several projects' events are failing, at most once a round.
+async fn health(State(st): State<Arc<EdgeState>>, Json(_): Json<HealthRequest>) -> Response {
+    let s = st.clone();
+    match blocking("health", move || s.store.mail_store_health()).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(r) => r,
+    }
+}
+
 pub async fn ledger_gc_loop(store: Store) {
     loop {
         let s = store.clone();

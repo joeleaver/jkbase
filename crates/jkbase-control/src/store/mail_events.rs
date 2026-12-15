@@ -61,6 +61,12 @@ pub struct EventApplied {
 }
 
 impl Store {
+    /// Whether the store takes a write (an empty write transaction): the mail edge's health check.
+    pub fn mail_store_health(&self) -> Result<()> {
+        self.db.begin_write()?.commit()?;
+        Ok(())
+    }
+
     /// Apply one authenticated provider event.
     pub fn apply_mail_event(&self, ev: &ProviderEvent, now: u64) -> Result<EventApplied> {
         let applied = |outcome| {

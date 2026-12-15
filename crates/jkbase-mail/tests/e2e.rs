@@ -249,6 +249,9 @@ impl PolicyClient for FlakySubmitted {
     async fn event(&self, e: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
         self.inner.event(e).await
     }
+    async fn health(&self) -> Result<(), PolicyError> {
+        self.inner.health().await
+    }
 }
 
 /// (c) The provider accepted it but the report didn't land before the crash: after restart only

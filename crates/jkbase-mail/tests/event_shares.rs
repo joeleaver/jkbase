@@ -99,3 +99,38 @@ async fn a_whole_outage_holds_everything() {
     flaky.set_down(false);
     assert!(p.pass().await.unwrap().received > 0);
 }
+
+/// Two projects whose events the server always fails on, while it answers everyone else: the
+/// failures look like an outage (two keys), but the server answers a health check, so it isn't
+/// one. The receive goes on, the two projects' excess is parked, and a third project's event is
+/// applied within a few rounds.
+#[tokio::test]
+async fn two_failing_projects_are_not_an_outage() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    send_ok(&edge, &h.secret, &["a@example.org"]).await;
+    edge.worker.tick(now()).await.unwrap();
+    let pid = edge.capture.captured()[0].provider_id.clone();
+    let flaky = Flaky::new(h.policy.clone(), false, Some("p-stuck".into()));
+    let p = poller(&edge.events, flaky.clone());
+    for i in 0..HELD_MAX + 2 * CHUNK {
+        let tenant = if i % 2 == 0 { "prj-a" } else { "prj-b" };
+        push_event(
+            &edge.events,
+            &format!("n-stuck-{i}"),
+            &complaint_from(&format!("p-stuck-{i}"), tenant),
+        );
+    }
+    while p.holding() < HELD_MAX {
+        p.pass().await.unwrap();
+    }
+    let q = push_event(&edge.events, "n-other", &complaint_from(&pid, "prj-other"));
+    for _ in 0..6 {
+        p.pass().await.unwrap();
+        assert!(p.holding() <= HELD_MAX, "{} in hand", p.holding());
+    }
+    assert_eq!(edge.events.deleted(), vec![q]);
+    assert_eq!(h.store.list_mail_suppressions(PROJECT).unwrap().len(), 1);
+    assert!(flaky.healths.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    assert!(edge.events.dead().is_empty());
+}

@@ -43,8 +43,9 @@ pub fn elapse(q: &MemoryQueue, p: &Poller, d: Duration) {
 
 pub type EventHook = Box<dyn Fn(usize) + Send + Sync>;
 
-/// The real server, but `event` fails retryably while `down`, or always for one provider id:
-/// our side failing, not the message.
+/// The real server, but `event` fails retryably while `down` (and `health` too), or always for
+/// provider ids starting with `fails_for` (the server up, those events failing): our side
+/// failing, not the message.
 pub struct Flaky {
     pub inner: Arc<dyn PolicyClient>,
     pub down: std::sync::atomic::AtomicBool,
@@ -52,6 +53,7 @@ pub struct Flaky {
     pub unknown: std::sync::atomic::AtomicBool,
     pub fails_for: Option<String>,
     pub events: std::sync::atomic::AtomicUsize,
+    pub healths: std::sync::atomic::AtomicUsize,
     /// Called on every `event`, with the call's number (from 1).
     pub on_event: Mutex<Option<EventHook>>,
 }
@@ -64,6 +66,7 @@ impl Flaky {
             unknown: false.into(),
             fails_for,
             events: 0.into(),
+            healths: 0.into(),
             on_event: Mutex::new(None),
         })
     }
@@ -110,10 +113,21 @@ impl PolicyClient for Flaky {
             return Ok(EventOutcome::Unknown);
         }
         if self.down.load(std::sync::atomic::Ordering::SeqCst)
-            || self.fails_for.as_deref() == Some(ev.provider_message_id.as_str())
+            || self
+                .fails_for
+                .as_deref()
+                .is_some_and(|f| ev.provider_message_id.starts_with(f))
         {
             return Err(PolicyError::Retryable("HTTP 503".into()));
         }
         self.inner.event(ev).await
+    }
+    async fn health(&self) -> Result<(), PolicyError> {
+        self.healths
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PolicyError::Retryable("connect: no such file".into()));
+        }
+        self.inner.health().await
     }
 }

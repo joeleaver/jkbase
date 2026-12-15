@@ -140,6 +140,9 @@ impl PolicyClient for SlowKeys {
     async fn event(&self, e: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
         self.inner.event(e).await
     }
+    async fn health(&self) -> Result<(), PolicyError> {
+        self.inner.health().await
+    }
 }
 
 /// Fake keys from hundreds of addresses at once: the server sees a fixed number of lookups at a

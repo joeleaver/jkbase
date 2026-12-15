@@ -24,15 +24,16 @@
 //! - Past [`HELD_MAX`] in hand, the project with the most in hand *parks* its worst: the message's
 //!   visibility is set to the rest of its hold and it leaves the hand, with a `warn!`. A parked
 //!   receive costs what a held one does (one per [`HOLD_MAX`]); it just isn't retried until it
-//!   comes back. So a project whose events always fail (a per-project 5xx, a flood of its sends
-//!   bouncing) rides its own five receives into the dead-letter queue, while every other
+//!   comes back. So a project whose events always fail (a per-project 5xx) rides its own five receives into the dead-letter queue, while every other
 //!   project's events are received and applied as before, a round or two after they arrive.
 //! - Only when our side looks down for everyone does the receive stop at [`HELD_MAX`]: since the
-//!   server last answered any event, events of two or more projects failed, or an envelope
+//!   server last answered any event, events of two or more projects failed and the server
+//!   doesn't answer a health check ([`PolicyClient::health`], asked only then), or an envelope
 //!   couldn't be verified. Then nothing is parked: a whole outage holds everything in hand, and
 //!   the rest waits in the queue, unreceived and spending nothing, until the server answers a
 //!   retry. One project's failures, however many, never look like this: alone they say nothing
-//!   about the rest, so the receive goes on and finds out.
+//!   about the rest, so the receive goes on and finds out. Nor do several projects' failures
+//!   while the server answers: those projects are what fails, and their excess is parked.
 //!
 //! Sharing by "the largest gives up first" needs no quota per project, and a project below
 //! everyone else's share is never parked. What remains: a whole outage while only one project's
@@ -172,6 +173,8 @@ pub struct Poller {
     held: Mutex<HashMap<String, Held>>,
     /// When the server last answered an event (see [`share::looks_down`]).
     last_answer: Mutex<Option<Instant>>,
+    /// When the server last answered a health check ([`PolicyClient::health`]).
+    server_up: Mutex<Option<Instant>>,
     /// The clock (tests pin it).
     now: fn() -> u64,
 }
@@ -188,6 +191,7 @@ impl Poller {
             policy,
             held: Mutex::new(HashMap::new()),
             last_answer: Mutex::new(None),
+            server_up: Mutex::new(None),
             now: crate::now_unix,
         }
     }
@@ -208,15 +212,36 @@ impl Poller {
                 *f -= d;
             }
         }
-        if let Some(a) = &mut *self.last_answer.lock().unwrap() {
-            *a -= d;
+        for t in [&self.last_answer, &self.server_up] {
+            if let Some(a) = &mut *t.lock().unwrap() {
+                *a -= d;
+            }
         }
     }
 
     /// Whether our side looks down for everyone (the module doc).
     fn down(&self) -> bool {
         let last = *self.last_answer.lock().unwrap();
-        share::looks_down(&self.held.lock().unwrap(), last)
+        let up = *self.server_up.lock().unwrap();
+        share::looks_down(&self.held.lock().unwrap(), last, up)
+    }
+
+    /// [`Self::down`], but asking the server first when only failures it could explain say so:
+    /// several projects' events failing while the server answers is those projects' failure,
+    /// not an outage, and must not stop the receive for everyone else. Asked at most once a
+    /// round before the receive and once after it, and only with the hand full.
+    async fn down_after_asking(&self) -> bool {
+        if !self.down() {
+            return false;
+        }
+        let at = Instant::now();
+        match tokio::time::timeout(HANDLE_TIMEOUT, self.policy.health()).await {
+            Ok(Ok(())) => {
+                *self.server_up.lock().unwrap() = Some(at);
+                self.down()
+            }
+            _ => true,
+        }
     }
 
     /// One round, as [`Self::run`] does it: retry what is due in hand, receive and handle a batch
@@ -235,7 +260,7 @@ impl Poller {
         if *stop.borrow() {
             return Round::Stopped;
         }
-        let polled = self.holding() < HELD_MAX || !self.down();
+        let polled = self.holding() < HELD_MAX || !self.down_after_asking().await;
         if polled {
             // The last chunk was a step; the receive is another.
             self.renew_due().await;
@@ -257,7 +282,13 @@ impl Poller {
                 }
             }
         }
-        let down = self.down();
+        // Over the share only if the receive went on, which needed the server up (or a hand not
+        // yet full): ask again rather than read this round's new failures as an outage.
+        let down = if self.holding() > HELD_MAX {
+            self.down_after_asking().await
+        } else {
+            self.down()
+        };
         if !down {
             st.parked += self.park_over_share().await;
         }
@@ -488,7 +519,9 @@ impl Poller {
                     h.hidden = at;
                 }
             }
-            // Due again in RENEW_RETRY; its last visibility still has most of IN_HAND_SECS. If
+            // Due again in RENEW_RETRY, not before every chunk. Its last visibility may have as
+            // little as IN_HAND_SECS - (RENEW_AFTER + step + pass) left, so a renewal SQS keeps
+            // refusing can let it come back and spend a receive: SQS failing, not our outage. If
             // the clock can't go back that far (just after boot), it stays due as it is.
             let Some(retry_at) = at.checked_sub(RENEW_AFTER - RENEW_RETRY) else {
                 continue;

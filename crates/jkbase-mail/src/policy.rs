@@ -68,6 +68,9 @@ pub trait PolicyClient: Send + Sync {
     async fn failed(&self, send_id: &str, reason: &str) -> Result<(), PolicyError>;
     /// One authenticated provider event.
     async fn event(&self, ev: &ProviderEvent) -> Result<EventOutcome, PolicyError>;
+    /// Whether the server answers and its store takes a write: how the event poller tells an
+    /// outage of ours from some projects' events failing.
+    async fn health(&self) -> Result<(), PolicyError>;
 }
 
 /// [`PolicyClient`] over the server's Unix socket. One connection per call: calls are a handful a
@@ -206,6 +209,10 @@ impl PolicyClient for UdsPolicyClient {
     async fn event(&self, ev: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
         let r: EventResponse = self.call(PATH_EVENT, ev).await?;
         Ok(r.outcome)
+    }
+
+    async fn health(&self) -> Result<(), PolicyError> {
+        self.report(PATH_HEALTH, &HealthRequest {}).await
     }
 }
 

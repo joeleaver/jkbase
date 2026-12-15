@@ -24,6 +24,15 @@ pub const PATH_EVENT: &str = "/v1/event";
 /// Asked by the delivery worker before each submission attempt, so a pause (admin, gate or global)
 /// stops mail already in the spool, not only new sends.
 pub const PATH_CHECK: &str = "/v1/check";
+/// Asked by the event poller when several projects' events fail at once, to tell an outage of
+/// ours (hold everything) from those projects' events failing (keep receiving everyone else's).
+/// 200 when the server's store takes a write.
+pub const PATH_HEALTH: &str = "/v1/health";
+
+/// [`PATH_HEALTH`]'s request: nothing to say.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthRequest {}
 
 /// Envelope recipients per message (§4(d) step 3; also SES's `Destination` limit).
 pub const MAX_RECIPIENTS: usize = 50;
@@ -33,7 +42,9 @@ pub const MAX_MESSAGE_BYTES: u64 = 10 * 1024 * 1024;
 /// A send stream (§4(l)). Each is its own provider tenant and its own reputation gate, so a
 /// newsletter's complaints can't pause password resets (P0-MAIL-6). M2 accepts only
 /// `Transactional`; `Marketing` is M2b and is refused at the gate until then.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Stream {
     #[default]
@@ -163,7 +174,9 @@ impl RefusalCode {
         match self {
             RefusalCode::Unauthorized => 401,
             RefusalCode::NotApproved | RefusalCode::Paused | RefusalCode::FromNotAllowed => 403,
-            RefusalCode::Suppressed | RefusalCode::BadRecipients | RefusalCode::StreamUnavailable => 422,
+            RefusalCode::Suppressed
+            | RefusalCode::BadRecipients
+            | RefusalCode::StreamUnavailable => 422,
             RefusalCode::TooLarge => 413,
             RefusalCode::RateLimited => 429,
         }
@@ -232,16 +245,27 @@ pub struct ProviderEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProviderEventKind {
-    Delivery { recipients: Vec<String> },
+    Delivery {
+        recipients: Vec<String>,
+    },
     /// `permanent` = a hard bounce (suppress, counts toward the gate). Transient bounces are
     /// recorded only.
-    Bounce { permanent: bool, recipients: Vec<String> },
-    Complaint { recipients: Vec<String> },
+    Bounce {
+        permanent: bool,
+        recipients: Vec<String>,
+    },
+    Complaint {
+        recipients: Vec<String>,
+    },
     /// The provider refused the message after accepting it (e.g. a virus verdict).
     Reject,
-    DeliveryDelay { recipients: Vec<String> },
+    DeliveryDelay {
+        recipients: Vec<String>,
+    },
     /// The provider rendered it but the recipient's server never answered; recorded only.
-    Other { name: String },
+    Other {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -285,18 +309,33 @@ mod tests {
         let j = serde_json::to_value(&r).unwrap();
         assert_eq!(j["result"], "refused");
         assert_eq!(j["code"], "from_not_allowed");
-        let e = ProviderEventKind::Bounce { permanent: true, recipients: vec!["a@b".into()] };
+        let e = ProviderEventKind::Bounce {
+            permanent: true,
+            recipients: vec!["a@b".into()],
+        };
         assert_eq!(serde_json::to_value(&e).unwrap()["type"], "bounce");
-        assert_eq!(serde_json::to_value(Stream::Transactional).unwrap(), "transactional");
-        let k = KeyResponse::Known { tenant_id: "t".into(), project_id: "p".into() };
+        assert_eq!(
+            serde_json::to_value(Stream::Transactional).unwrap(),
+            "transactional"
+        );
+        let k = KeyResponse::Known {
+            tenant_id: "t".into(),
+            project_id: "p".into(),
+        };
         assert_eq!(serde_json::to_value(&k).unwrap()["result"], "known");
-        assert_eq!(serde_json::to_value(KeyResponse::Unknown).unwrap()["result"], "unknown");
+        assert_eq!(
+            serde_json::to_value(KeyResponse::Unknown).unwrap()["result"],
+            "unknown"
+        );
     }
 
     #[test]
     fn address_helpers() {
         assert_eq!(fold_address(" A@Example.COM "), "a@example.com");
-        assert_eq!(address_domain("x@Mail.Acme.Example").as_deref(), Some("mail.acme.example"));
+        assert_eq!(
+            address_domain("x@Mail.Acme.Example").as_deref(),
+            Some("mail.acme.example")
+        );
         assert_eq!(address_domain("x@"), None);
         assert_eq!(address_domain("nope"), None);
     }
