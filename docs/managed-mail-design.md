@@ -1037,7 +1037,7 @@ per junk connection near zero.
 | M0 | Drop tenant `tcp/25` egress (§2.1) | own small PR, first |
 | S1 | SES spike: confirm §1.3 and §4(c) assumptions | **done 2026-12-14**, results in §1.3 |
 | M1 | Mail domains, DKIM keys, mail keys, `DnsProvider` + Cloudflare reconciler for `m.jkbase.app` (D7), `jkbase mail domain/key` | PR; as built in §4(c) |
-| M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | **built** (PR; as built in §4(f)); done once the live SES sandbox send has passed |
+| M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | **done**: merged in PR #156 (2026-12-15), not deployed; the live SES sandbox send passed through the SQS event path (as built in §4(f)) |
 | M3 | VM submission on `172.16.0.1:587` | PR |
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
 | M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | PR |
