@@ -7,6 +7,7 @@ mod deployments;
 mod domain;
 mod l4;
 mod logs;
+mod mail;
 mod project;
 mod quota;
 mod release_sig;
@@ -24,6 +25,7 @@ use deployments::{run_deployments, run_restart, run_rollback};
 use domain::run_domain;
 use l4::run_l4;
 use logs::run_logs;
+use mail::run_mail;
 use secret::run_secret;
 use usage::run_usage;
 
@@ -31,6 +33,7 @@ pub use access_key::AccessKeyCommand;
 pub use auth::AuthCommand;
 pub use domain::DomainCommand;
 pub use l4::L4Command;
+pub use mail::MailCommand;
 pub use secret::SecretCommand;
 
 #[derive(Subcommand)]
@@ -174,6 +177,9 @@ pub enum Command {
     /// Manage custom domains
     #[command(subcommand)]
     Domain(DomainCommand),
+    /// Managed mail: sending domains (DKIM) and mail keys
+    #[command(subcommand)]
+    Mail(MailCommand),
     /// Connect a repo for push-to-deploy (git push / GitHub Actions)
     #[command(subcommand)]
     Repo(repo::RepoCommand),
@@ -308,6 +314,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
         Command::Repo(cmd) => repo::run(cmd).await,
         Command::Db(cmd) => run_db(cmd).await,
         Command::Auth(cmd) => run_auth(cmd).await,
+        Command::Mail(cmd) => run_mail(cmd).await,
         Command::L4(cmd) => run_l4(cmd).await,
         Command::Upgrade(args) => upgrade::run(args).await,
     }
