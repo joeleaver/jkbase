@@ -38,10 +38,14 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 mail-builder = "2"
 # SNS signing-certificate parsing (P0-MAIL-9). Already in the tree.
 x509-parser = "0.18"
+# RFC 3339 SNS/SES timestamps.
+chrono = { workspace = true }
 # The SES backend (D2, D12). Credentials are a static key pair from a drop-in file, so
 # aws-config's provider chain (SSO, STS, IMDS) isn't linked.
 aws-sdk-sesv2 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-credential-types = "1"
 
 [dev-dependencies]
+# Self-signed RSA certs for the SNS verifier tests.
+rcgen = { workspace = true }
 tempfile = "3"
