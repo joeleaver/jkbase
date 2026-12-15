@@ -1,0 +1,334 @@
+//! The e2e harness: the REAL server side of the edge protocol (a temp `jkbase_control` store and
+//! its `edge_router` on a Unix socket), the edge API in-process, a `CaptureBackend`, and a worker
+//! driven tick by tick on an injected clock.
+
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::Engine as _;
+use http_body_util::BodyExt;
+use jkbase_common::mail_edge::Stream;
+use jkbase_control::mail::dkim::{DkimKey, Selector};
+use jkbase_control::mail::edge::{EdgeState, edge_router};
+use jkbase_control::store::*;
+use jkbase_mail::api::{self, ApiState};
+use jkbase_mail::backend::DeliveryBackend;
+use jkbase_mail::backend::capture::CaptureBackend;
+use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
+use jkbase_mail::sns::{CertFetcher, SnsConfig, SnsVerifier};
+use jkbase_mail::spool::Spool;
+use jkbase_mail::worker::Worker;
+use rsa::RsaPrivateKey;
+use rsa::pkcs1v15::SigningKey;
+use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+use rsa::signature::{SignatureEncoding, Signer};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use tower::ServiceExt as _;
+
+pub const SUFFIX: &str = "m.jkbase.test";
+pub const PROJECT: &str = "p1";
+pub const TENANT: &str = "t1";
+pub const HOST: &str = "acme.example";
+pub const REGION: &str = "ca-central-1";
+pub const TOPIC: &str = "arn:aws:sns:ca-central-1:123456789012:jkbase-mail-events";
+const CERT_URL: &str =
+    "https://sns.ca-central-1.amazonaws.com/SimpleNotificationService-0123456789abcdef.pem";
+
+pub fn now() -> u64 {
+    jkbase_mail::now_unix()
+}
+
+fn dkim() -> DkimKey {
+    DkimKey {
+        selector: Selector::Jk1,
+        private_pkcs8_b64: "priv".into(),
+        public_spki_b64: "pub".into(),
+        created_unix: 1,
+    }
+}
+
+fn project(store: &Store, id: &str, tenant: &str) {
+    store
+        .create_project(&Project {
+            id: id.into(),
+            name: id.into(),
+            tenant_id: Some(tenant.into()),
+            current_version: None,
+            state: ProjectState::Stopped,
+            vm_ip: None,
+            domains: vec![],
+            generation: None,
+        })
+        .unwrap();
+}
+
+/// Project `p` with a verified mail domain `host` and a mail key; approved and provisioned only
+/// if `approve`. Returns the key secret.
+pub fn sender(store: &Store, p: &str, t: &str, host: &str, approve: bool) -> String {
+    let now = now();
+    project(store, p, t);
+    assert!(
+        store
+            .claim_domain(&DomainRecord {
+                host: host.into(),
+                project_id: p.into(),
+                tenant_id: t.into(),
+                site: None,
+                kind: DomainKind::Custom,
+                status: DomainStatus::Active,
+                token: "tok".into(),
+                created_at: 0,
+                acme_delegation: None,
+            })
+            .unwrap()
+    );
+    let md = match store.add_mail_domain(host, p, t, now).unwrap() {
+        MailDomainAdd::Added(md) => md,
+        _ => panic!("add mail domain"),
+    };
+    assert_eq!(
+        store.verify_mail_domain(&md, dkim(), now).unwrap(),
+        MailDomainWrite::Done
+    );
+    if approve {
+        assert_eq!(
+            store.request_mail_outbound(p, t, "receipts", now).unwrap(),
+            OutboundWrite::Done
+        );
+        let _ = store.approve_mail_outbound(p, now).unwrap();
+        let o = store.get_mail_outbound(p).unwrap().unwrap();
+        let mut prov = store
+            .get_mail_provisioned(&o.mail_id)
+            .unwrap()
+            .unwrap_or_default();
+        prov.mail_id = o.mail_id.clone();
+        prov.project_id = p.into();
+        prov.streams = vec![Stream::Transactional];
+        prov.identities.insert(
+            host.into(),
+            ProvisionedIdentity {
+                dom_id: md.dom_id.clone(),
+                selector: Selector::Jk1,
+                public_spki_b64: "pub".into(),
+            },
+        );
+        store.put_mail_provisioned(&prov).unwrap();
+    }
+    match store.create_mail_key(p, t, "k").unwrap() {
+        MailKeyCreate::Created(_, secret) => secret,
+        _ => panic!("mail key"),
+    }
+}
+
+/// The signing key and self-signed cert SNS bodies are "signed" with (keygen is slow: once).
+struct SnsFixture {
+    key: RsaPrivateKey,
+    cert_pem: Vec<u8>,
+}
+
+fn sns_fixture() -> &'static SnsFixture {
+    static F: OnceLock<SnsFixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let pkcs8 = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let kp =
+            rcgen::KeyPair::from_pkcs8_pem_and_sign_algo(&pkcs8, &rcgen::PKCS_RSA_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["sns.amazonaws.com".into()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2040, 1, 1);
+        let cert_pem = params.self_signed(&kp).unwrap().pem().into_bytes();
+        SnsFixture { key, cert_pem }
+    })
+}
+
+/// Hands out the fixture cert for the pinned URL, as SNS's host would.
+struct FixtureFetcher;
+
+#[async_trait::async_trait]
+impl CertFetcher for FixtureFetcher {
+    async fn fetch(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        assert_eq!(url, CERT_URL);
+        Ok(sns_fixture().cert_pem.clone())
+    }
+}
+
+/// An SNS Notification carrying `message` (SES event JSON), signed as SNS signs.
+pub fn sns_notification(notification_id: &str, message: &Value) -> Vec<u8> {
+    let message = message.to_string();
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let canonical = format!(
+        "Message\n{message}\nMessageId\n{notification_id}\nTimestamp\n{ts}\nTopicArn\n{TOPIC}\nType\nNotification\n"
+    );
+    let sig = SigningKey::<Sha256>::new(sns_fixture().key.clone())
+        .sign(canonical.as_bytes())
+        .to_vec();
+    serde_json::to_vec(&json!({
+        "Type": "Notification",
+        "MessageId": notification_id,
+        "TopicArn": TOPIC,
+        "Message": message,
+        "Timestamp": ts,
+        "SignatureVersion": "2",
+        "Signature": base64::engine::general_purpose::STANDARD.encode(sig),
+        "SigningCertURL": CERT_URL,
+    }))
+    .unwrap()
+}
+
+/// One edge "process": spool, policy client, backend, worker and API router. Dropping it (and
+/// every clone of its spool) is a crash: the spool's files stay.
+pub struct Edge {
+    pub spool: Arc<Spool>,
+    pub capture: Arc<CaptureBackend>,
+    pub worker: Worker,
+    pub app: Router,
+}
+
+pub struct Harness {
+    pub dir: tempfile::TempDir,
+    pub store: Store,
+    pub sock: PathBuf,
+    pub secret: String,
+    pub policy: Arc<UdsPolicyClient>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Harness {
+    pub async fn new() -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("control.redb")).unwrap();
+        let secret = sender(&store, PROJECT, TENANT, HOST, true);
+        let sock = dir.path().join("edge.sock");
+        let state = Arc::new(EdgeState::new(
+            store.clone(),
+            SUFFIX,
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, edge_router(state)).await.unwrap();
+        });
+        let policy = Arc::new(UdsPolicyClient::new(&sock));
+        Harness {
+            dir,
+            store,
+            sock,
+            secret,
+            policy,
+            server,
+        }
+    }
+
+    pub fn spool_dir(&self) -> PathBuf {
+        self.dir.path().join("spool")
+    }
+
+    /// Start an edge on the spool dir, with the real policy client and a fresh capture backend.
+    pub async fn edge(&self) -> Edge {
+        self.edge_with(self.policy.clone(), None).await
+    }
+
+    /// An edge with a chosen policy client and (optionally) backend.
+    pub async fn edge_with(
+        &self,
+        policy: Arc<dyn PolicyClient>,
+        backend: Option<Arc<dyn DeliveryBackend>>,
+    ) -> Edge {
+        let spool = Arc::new(Spool::open(self.spool_dir()).await.unwrap());
+        let capture = Arc::new(CaptureBackend::new(self.dir.path().join("capture")).unwrap());
+        let backend = backend.unwrap_or_else(|| capture.clone());
+        let worker = Worker::new(spool.clone(), policy.clone(), backend);
+        let sns = SnsVerifier::new(
+            SnsConfig {
+                region: REGION.into(),
+                topic_arn: TOPIC.into(),
+            },
+            Arc::new(FixtureFetcher),
+        )
+        .unwrap();
+        let state = ApiState::new(
+            policy,
+            spool.clone(),
+            Some(Arc::new(sns)),
+            worker.wake_handle(),
+        )
+        .unwrap();
+        Edge {
+            spool,
+            capture,
+            worker,
+            app: api::router(Arc::new(state)),
+        }
+    }
+}
+
+/// POST `body` to `path` on `app` with an optional bearer; `(status, json body)`.
+pub async fn post(
+    app: &Router,
+    path: &str,
+    bearer: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, Value) {
+    let mut req = Request::post(path).header("content-type", "application/json");
+    if let Some(b) = bearer {
+        req = req.header("authorization", format!("Bearer {b}"));
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
+/// A JSON send from `from` to `to`.
+pub fn send_body(from: &str, to: &[&str]) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "from": format!("Acme <{from}>"),
+        "to": to,
+        "subject": "Your receipt",
+        "text": "Thanks for your order.",
+    }))
+    .unwrap()
+}
+
+/// Send through the API; the 202's `id`.
+pub async fn send_ok(edge: &Edge, secret: &str, to: &[&str]) -> String {
+    let (s, v) = post(
+        &edge.app,
+        "/v1/send",
+        Some(secret),
+        send_body("receipts@acme.example", to),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    v["id"].as_str().unwrap().to_string()
+}
+
+pub fn send_record(store: &Store, send_id: &str) -> SendRecord {
+    store.get_mail_send(send_id).unwrap().expect("send record")
+}
+
+/// Today's reserved recipients for the harness project.
+pub fn reserved_today(store: &Store) -> u64 {
+    let o = store.get_mail_outbound(PROJECT).unwrap().unwrap();
+    store
+        .mail_window_counts(&o.mail_id, Stream::Transactional, now())
+        .unwrap()
+        .1
+}

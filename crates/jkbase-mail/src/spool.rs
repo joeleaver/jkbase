@@ -1,1 +1,503 @@
-//! PLACEHOLDER
+//! The outbound spool (§4(d), D10): what makes `202` a promise (P0-MAIL-5).
+//!
+//! Envelopes live in the substrate's [`RedbControlStore`] (one ACID commit, fsync'd). Bodies are
+//! plain files under `bodies/`, written to a temp name, fsync'd, renamed into place and the
+//! directory fsync'd. The substrate's `LocalFsBlobStore` isn't used for bodies: it takes only a
+//! source *path* (a second full write of every message) and doesn't fsync the directory after its
+//! rename, so a crash could keep the envelope and lose the body's name — loss after `202`.
+//!
+//! Write order for an accept: body (durable) → envelope (durable) → only then `202`. A crash
+//! between the two leaves a body with no envelope; [`Spool::open`] turns each into a pending
+//! **release** (the body's file name is its send id), so the server gets its reservation back.
+//! Removal runs the other way — envelope, then body — so a crash never leaves an envelope
+//! pointing at nothing.
+//!
+//! The spool holds what the server authorized and nothing it didn't: the tenancy fields come from
+//! the [`Authorization`], never the message.
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::Context as _;
+use bytes::Bytes;
+use jkbase_common::mail_edge::Authorization;
+use jkbase_substrate::redb_control::RedbControlStore;
+use jkbase_substrate::{ControlStore, Guard, SubstrateError, Write};
+use serde::{Deserialize, Serialize};
+
+const ENVELOPES: &str = "env";
+/// Send ids whose reservation must still be released (body orphaned by a crash, or a failed
+/// accept whose immediate release didn't get through).
+const RELEASES: &str = "rel";
+const BODIES: &str = "bodies";
+/// Longest send id we'll use as a file name. The server mints `snd_` + 32 hex.
+const MAX_SEND_ID: usize = 64;
+
+/// One spooled message's metadata. No subject, no body, no headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub send_id: String,
+    pub project_id: String,
+    pub provider_tenant: String,
+    pub configuration_set: String,
+    /// Our message id (`msg_…`), also in the `Message-ID` header.
+    pub msg_id: String,
+    /// The header From addr-spec (the provider's FromEmailAddress).
+    pub from: String,
+    pub recipients: Vec<String>,
+    /// Body bytes, counted against the project's queued-bytes ceiling.
+    pub size: u64,
+    pub created_unix: u64,
+    /// Submission attempts the provider refused temporarily (drives the backoff).
+    pub attempts: u32,
+    pub next_attempt_unix: u64,
+    /// The provider accepted it with this id but the server hasn't recorded that yet: only the
+    /// report is retried, never the submission.
+    #[serde(default)]
+    pub submitted: Option<String>,
+    /// It will never be sent, for this content-free reason, but the server hasn't recorded that
+    /// yet: only the report is retried.
+    #[serde(default)]
+    pub failed: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpoolError {
+    /// Accepting would take the project past its queued-bytes ceiling.
+    #[error("the project's mail queue is full")]
+    OverCap,
+    #[error("spool write failed: {0}")]
+    Io(String),
+}
+
+pub struct Spool {
+    store: RedbControlStore,
+    bodies: PathBuf,
+    /// Bytes spooled per project, the ceiling's ledger. Rebuilt from the envelopes at open; an
+    /// accept reserves here *before* it writes, so two concurrent accepts can't both squeeze in.
+    queued: Mutex<HashMap<String, u64>>,
+}
+
+/// A send id becomes a file name: allow only what the server mints.
+fn valid_send_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SEND_ID
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn sub(e: SubstrateError) -> SpoolError {
+    SpoolError::Io(e.to_string())
+}
+
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+impl Spool {
+    /// Open (creating) the spool in `dir`, sweep crash leftovers, and rebuild the ledger.
+    pub async fn open(dir: impl AsRef<Path>) -> anyhow::Result<Spool> {
+        let dir = dir.as_ref();
+        let bodies = dir.join(BODIES);
+        std::fs::create_dir_all(&bodies)
+            .with_context(|| format!("creating {}", bodies.display()))?;
+        let store = RedbControlStore::open(dir.join("envelopes.redb"))
+            .context("opening the spool's envelope store")?;
+        let spool = Spool {
+            store,
+            bodies,
+            queued: Mutex::new(HashMap::new()),
+        };
+        let envelopes = spool.all().await?;
+        let mut queued = HashMap::new();
+        for e in &envelopes {
+            *queued.entry(e.project_id.clone()).or_insert(0) += e.size;
+        }
+        *spool.queued.lock().unwrap() = queued;
+        spool.sweep().await?;
+        Ok(spool)
+    }
+
+    /// Temp files are half-written bodies (never answered `202`): delete. A body with no envelope
+    /// was never answered `202` either: its reservation goes back (a durable pending release),
+    /// then the body goes.
+    async fn sweep(&self) -> anyhow::Result<()> {
+        // Keyed on the raw rows, not the decoded envelopes: a row we can't read still owns its
+        // body (it's left in place for an operator, never released and deleted).
+        let rows = self.store.scan_prefix(ENVELOPES, b"").await?;
+        let live: std::collections::HashSet<String> = rows
+            .iter()
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect();
+        for entry in std::fs::read_dir(&self.bodies)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if valid_send_id(&name) && live.contains(name.as_ref() as &str) {
+                continue;
+            }
+            if valid_send_id(&name) {
+                self.add_release(&name).await?;
+                tracing::warn!(send_id = %name, "spool: body without envelope; releasing");
+            }
+            std::fs::remove_file(entry.path())?;
+        }
+        fsync_dir(&self.bodies)?;
+        Ok(())
+    }
+
+    fn body_path(&self, send_id: &str) -> PathBuf {
+        self.bodies.join(send_id)
+    }
+
+    /// Spool one authorized message (P0-MAIL-5). `Ok` = durable: the caller may answer `202`.
+    /// On `Err` nothing is left behind and the caller must release the reservation.
+    pub async fn accept(
+        &self,
+        auth: &Authorization,
+        msg_id: &str,
+        from: &str,
+        recipients: &[String],
+        body: Vec<u8>,
+        now: u64,
+    ) -> Result<(), SpoolError> {
+        if !valid_send_id(&auth.send_id) {
+            return Err(SpoolError::Io("server minted an unusable send id".into()));
+        }
+        let size = body.len() as u64;
+        {
+            let mut q = self.queued.lock().unwrap();
+            let cur = q.entry(auth.project_id.clone()).or_insert(0);
+            if cur.saturating_add(size) > auth.queued_bytes_max {
+                return Err(SpoolError::OverCap);
+            }
+            *cur += size;
+        }
+        let env = Envelope {
+            send_id: auth.send_id.clone(),
+            project_id: auth.project_id.clone(),
+            provider_tenant: auth.provider_tenant.clone(),
+            configuration_set: auth.configuration_set.clone(),
+            msg_id: msg_id.into(),
+            from: from.into(),
+            recipients: recipients.to_vec(),
+            size,
+            created_unix: now,
+            attempts: 0,
+            next_attempt_unix: now,
+            submitted: None,
+            failed: None,
+        };
+        let res = self.write_new(&env, body).await;
+        if res.is_err() {
+            self.unreserve(&env.project_id, size);
+        }
+        res
+    }
+
+    async fn write_new(&self, env: &Envelope, body: Vec<u8>) -> Result<(), SpoolError> {
+        let path = self.body_path(&env.send_id);
+        let dir = self.bodies.clone();
+        let tmp = dir.join(format!(".tmp-{}", env.send_id));
+        let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let r = (|| {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?;
+                f.write_all(&body)?;
+                f.sync_all()?;
+                std::fs::rename(&tmp, &path)?;
+                fsync_dir(&dir)
+            })();
+            if r.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            r
+        })
+        .await
+        .map_err(|e| SpoolError::Io(e.to_string()))?;
+        written.map_err(|e| SpoolError::Io(e.to_string()))?;
+        let put = self
+            .store
+            .transact(
+                vec![Guard::Absent {
+                    table: ENVELOPES.into(),
+                    key: Bytes::from(env.send_id.clone()),
+                }],
+                vec![Write::Put {
+                    table: ENVELOPES.into(),
+                    key: Bytes::from(env.send_id.clone()),
+                    value: Bytes::from(serde_json::to_vec(env).expect("envelope serializes")),
+                }],
+            )
+            .await;
+        if let Err(e) = put {
+            // The body is unreferenced: take it back so the sweep doesn't release twice.
+            let _ = self.remove_body(&env.send_id).await;
+            return Err(sub(e));
+        }
+        Ok(())
+    }
+
+    fn unreserve(&self, project_id: &str, size: u64) {
+        let mut q = self.queued.lock().unwrap();
+        if let Some(cur) = q.get_mut(project_id) {
+            *cur = cur.saturating_sub(size);
+            if *cur == 0 {
+                q.remove(project_id);
+            }
+        }
+    }
+
+    /// Bytes spooled for `project_id`.
+    pub fn queued_bytes(&self, project_id: &str) -> u64 {
+        self.queued
+            .lock()
+            .unwrap()
+            .get(project_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Every envelope, in send-id order.
+    pub async fn all(&self) -> Result<Vec<Envelope>, SpoolError> {
+        let rows = self.store.scan_prefix(ENVELOPES, b"").await.map_err(sub)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (k, v) in rows {
+            match serde_json::from_slice(&v) {
+                Ok(e) => out.push(e),
+                // Never silently drop mail: an unreadable row stays put and is shouted about.
+                Err(e) => tracing::error!(key = %String::from_utf8_lossy(&k), error = %e,
+                    "spool: unreadable envelope left in place"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Envelopes whose next attempt is due at `now`.
+    pub async fn due(&self, now: u64) -> Result<Vec<Envelope>, SpoolError> {
+        let mut v = self.all().await?;
+        v.retain(|e| e.next_attempt_unix <= now);
+        Ok(v)
+    }
+
+    /// Overwrite an existing envelope (attempts, schedule, a pending report).
+    pub async fn update(&self, env: &Envelope) -> Result<(), SpoolError> {
+        let key = Bytes::from(env.send_id.clone());
+        self.store
+            .transact(
+                vec![Guard::Present {
+                    table: ENVELOPES.into(),
+                    key: key.clone(),
+                }],
+                vec![Write::Put {
+                    table: ENVELOPES.into(),
+                    key,
+                    value: Bytes::from(serde_json::to_vec(env).expect("envelope serializes")),
+                }],
+            )
+            .await
+            .map_err(sub)
+    }
+
+    pub async fn read_body(&self, send_id: &str) -> std::io::Result<Vec<u8>> {
+        tokio::fs::read(self.body_path(send_id)).await
+    }
+
+    /// Settled: drop the envelope, then the body.
+    pub async fn remove(&self, env: &Envelope) -> Result<(), SpoolError> {
+        self.store
+            .transact(
+                vec![],
+                vec![Write::Delete {
+                    table: ENVELOPES.into(),
+                    key: Bytes::from(env.send_id.clone()),
+                }],
+            )
+            .await
+            .map_err(sub)?;
+        self.unreserve(&env.project_id, env.size);
+        self.remove_body(&env.send_id).await
+    }
+
+    async fn remove_body(&self, send_id: &str) -> Result<(), SpoolError> {
+        match tokio::fs::remove_file(self.body_path(send_id)).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(SpoolError::Io(e.to_string())),
+        }
+    }
+
+    /// Remember that `send_id`'s reservation must go back.
+    pub async fn add_release(&self, send_id: &str) -> Result<(), SpoolError> {
+        self.store
+            .transact(
+                vec![],
+                vec![Write::Put {
+                    table: RELEASES.into(),
+                    key: Bytes::from(send_id.to_owned()),
+                    value: Bytes::new(),
+                }],
+            )
+            .await
+            .map_err(sub)
+    }
+
+    pub async fn pending_releases(&self) -> Result<Vec<String>, SpoolError> {
+        let rows = self.store.scan_prefix(RELEASES, b"").await.map_err(sub)?;
+        Ok(rows
+            .into_iter()
+            .map(|(k, _)| String::from_utf8_lossy(&k).into_owned())
+            .collect())
+    }
+
+    pub async fn clear_release(&self, send_id: &str) -> Result<(), SpoolError> {
+        self.store
+            .transact(
+                vec![],
+                vec![Write::Delete {
+                    table: RELEASES.into(),
+                    key: Bytes::from(send_id.to_owned()),
+                }],
+            )
+            .await
+            .map_err(sub)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth(send_id: &str, max: u64) -> Authorization {
+        Authorization {
+            send_id: send_id.into(),
+            project_id: "p1".into(),
+            provider_tenant: "prj-x-tx".into(),
+            configuration_set: "prj-x-tx".into(),
+            queued_bytes_max: max,
+        }
+    }
+
+    async fn put(s: &Spool, id: &str, max: u64, body: &[u8]) -> Result<(), SpoolError> {
+        let to = vec!["a@b.example".to_string()];
+        s.accept(
+            &auth(id, max),
+            "msg_1",
+            "x@y.example",
+            &to,
+            body.to_vec(),
+            100,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn survives_reopen_and_keeps_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Spool::open(dir.path()).await.unwrap();
+            put(&s, "snd_a", 1000, b"hello").await.unwrap();
+            assert_eq!(s.queued_bytes("p1"), 5);
+        }
+        let s = Spool::open(dir.path()).await.unwrap();
+        let all = s.all().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].provider_tenant, "prj-x-tx");
+        assert_eq!(s.read_body("snd_a").await.unwrap(), b"hello");
+        assert_eq!(s.queued_bytes("p1"), 5);
+        s.remove(&all[0]).await.unwrap();
+        assert_eq!(s.queued_bytes("p1"), 0);
+        assert!(s.read_body("snd_a").await.is_err());
+        assert!(s.pending_releases().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cap_is_per_project_and_counts_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Spool::open(dir.path()).await.unwrap();
+        put(&s, "snd_a", 10, b"123456").await.unwrap();
+        assert!(matches!(
+            put(&s, "snd_b", 10, b"12345").await,
+            Err(SpoolError::OverCap)
+        ));
+        // Nothing of the refused one is on disk or in the ledger.
+        assert!(s.read_body("snd_b").await.is_err());
+        assert_eq!(s.queued_bytes("p1"), 6);
+        put(&s, "snd_c", 10, b"1234").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn orphan_body_becomes_a_pending_release() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Spool::open(dir.path()).await.unwrap();
+            put(&s, "snd_a", 1000, b"kept").await.unwrap();
+        }
+        // A crash between the body and the envelope, and a half-written temp.
+        std::fs::write(dir.path().join(BODIES).join("snd_orphan"), b"x").unwrap();
+        std::fs::write(dir.path().join(BODIES).join(".tmp-snd_z"), b"x").unwrap();
+        let s = Spool::open(dir.path()).await.unwrap();
+        assert_eq!(s.pending_releases().await.unwrap(), vec!["snd_orphan"]);
+        let names: Vec<_> = std::fs::read_dir(dir.path().join(BODIES))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["snd_a"]);
+        s.clear_release("snd_orphan").await.unwrap();
+        assert!(s.pending_releases().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_envelope_keeps_its_body() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Spool::open(dir.path()).await.unwrap();
+            put(&s, "snd_a", 1000, b"kept").await.unwrap();
+            s.store
+                .transact(
+                    vec![],
+                    vec![Write::Put {
+                        table: ENVELOPES.into(),
+                        key: Bytes::from_static(b"snd_a"),
+                        value: Bytes::from_static(b"not json"),
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+        let s = Spool::open(dir.path()).await.unwrap();
+        assert!(s.all().await.unwrap().is_empty());
+        assert!(s.pending_releases().await.unwrap().is_empty());
+        assert_eq!(s.read_body("snd_a").await.unwrap(), b"kept");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_send_id_that_isnt_a_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Spool::open(dir.path()).await.unwrap();
+        for bad in ["../x", "", "a/b", ".tmp"] {
+            assert!(matches!(
+                put(&s, bad, 1000, b"x").await,
+                Err(SpoolError::Io(_))
+            ));
+        }
+        assert_eq!(s.queued_bytes("p1"), 0);
+    }
+
+    #[tokio::test]
+    async fn due_respects_the_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Spool::open(dir.path()).await.unwrap();
+        put(&s, "snd_a", 1000, b"x").await.unwrap();
+        let mut e = s.all().await.unwrap().remove(0);
+        e.next_attempt_unix = 500;
+        s.update(&e).await.unwrap();
+        assert!(s.due(499).await.unwrap().is_empty());
+        assert_eq!(s.due(500).await.unwrap().len(), 1);
+    }
+}
