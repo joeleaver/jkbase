@@ -1,0 +1,147 @@
+//! The edge's HTTP surface (§4(a), §4(d), §4(e)), on loopback behind `jkbase-proxy` (which
+//! terminates TLS for `mail.{domain}`):
+//! - `POST /v1/send` — tenant sends ([`send`]);
+//! - `GET /healthz`.
+//!
+//! SES events don't come in here: the edge pulls them from its own queue ([`crate::events`]).
+//!
+//! Everything here is untrusted input. Nothing is logged from a message (no subject, body,
+//! recipients) or from the `Authorization` header (P0-MAIL-10).
+//!
+//! **What a caller can cost.** A send's key is looked up before a single body byte is read
+//! ([`keygate`]), and the server answers `Known` only for a key whose project can send now
+//! (approved by an admin, D11; not paused; not bandwidth-blocked). Anything else is a 401 with
+//! the body unread. So minting keys, or projects, buys nothing: until an admin approves a project
+//! its keys cost the edge exactly what a made-up key does.
+//!
+//! - **Before the key is known** (anyone): per source address (IPv6 by /64) [`SOURCE_REQUESTS`]
+//!   requests in progress, of which [`keygate::SOURCE_PENDING`] may wait for a lookup (each at
+//!   most [`keygate::LOOKUP_WAIT`]) and [`keygate::SOURCE_RATE`]/s after a burst; a cached key
+//!   passes at once. Platform-wide at most [`keygate::LOOKUPS_IN_FLIGHT`] lookups at the server,
+//!   handed out round-robin by source. Such a connection holds no body (hyper reads none until
+//!   the handler asks) and at most [`CONN_BUF_BYTES`] of buffer.
+//! - **After** (a sending tenant): every request and byte is charged to the **tenant**, however
+//!   many projects or keys it holds: [`TENANT_REQUESTS`] requests and [`TENANT_BYTES`] of body at
+//!   once, out of [`SEND_POOL`]'s [`SEND_REQUESTS`] and [`SEND_BYTES`]. A body must keep up a
+//!   minimum rate ([`body`]), so a stalled one holds its bytes at most [`BODY_READ_TIMEOUT`] and
+//!   an empty one [`BODY_GRACE`], and either only inside its tenant's share.
+//!
+//! **The arithmetic.** Bytes: a tenant at its cap holds 32 MiB (two largest bodies) of 512 MiB,
+//! so filling the pool takes 16 approved tenants acting together; 4 at their cap leave 384 MiB
+//! (25 largest bodies) for everyone else. Connections ([`MAX_CONNECTIONS`], 4096): sending
+//! tenants together hold at most 1024 (64 tenants at their 16), leaving 3072 that only
+//! pre-key requests can take, at most 2 waiting ones per source for at most 5 s each: holding them
+//! all takes some 1536 addresses (or IPv6 /64s; a known limit) sending without pause. Memory:
+//! bodies 512 MiB + parse work 256 MiB + hyper buffers 4096 × 32 KiB = 128 MiB, plus what the
+//! kernel buffers for connections that aren't being read (a loopback socket's receive buffer
+//! stays at `tcp_rmem`'s default, 128 KiB, unless it is read: 4096 × 128 KiB = 512 MiB at worst):
+//! under 1.5 GiB, inside the unit's `MemoryMax=2G`.
+
+pub mod admission;
+mod body;
+pub mod keygate;
+mod send;
+mod serve;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde_json::json;
+use tokio::sync::Notify;
+
+use crate::policy::PolicyClient;
+use crate::spool::Spool;
+
+pub use admission::{ClientId, Pool, PoolLimits};
+pub use body::{BODY_GRACE, BODY_READ_TIMEOUT, MIN_BODY_RATE};
+pub use keygate::{GATE_LIMITS, GateLimits, KeyCache, KeyGate};
+pub use serve::{
+    CONN_BUF_BYTES, FD_HEADROOM, HEADER_READ_TIMEOUT, MAX_CONNECTIONS, MIN_OPEN_FILES,
+    check_open_files, serve,
+};
+
+/// Largest `/v1/send` body. A 10 MiB message (D9) base64-encoded in `raw` is ~13.4 MiB, plus the
+/// JSON around it.
+pub const MAX_SEND_BODY: usize = 15 * 1024 * 1024;
+/// Send bodies in memory at once, from every tenant together.
+pub const SEND_BYTES: usize = 512 << 20;
+/// Sends past the key check at once, from every tenant together: a quarter of
+/// [`MAX_CONNECTIONS`], so sending tenants can never hold the slots a new request needs.
+pub const SEND_REQUESTS: usize = MAX_CONNECTIONS / 4;
+/// One tenant's share, whatever its number of projects and keys: two largest bodies, and
+/// [`SEND_BYTES`] / [`TENANT_BYTES`] = 16 tenants at their cap to fill the pool.
+pub const TENANT_BYTES: usize = 32 << 20;
+/// Sends in progress for one tenant: [`SEND_REQUESTS`] / [`TENANT_REQUESTS`] = 64 tenants to fill.
+pub const TENANT_REQUESTS: usize = 16;
+/// Send bodies being read, charged per tenant ([`ClientId::Tenant`]).
+pub const SEND_POOL: PoolLimits = PoolLimits {
+    total_bytes: SEND_BYTES,
+    total_requests: SEND_REQUESTS,
+    client_bytes: TENANT_BYTES,
+    client_requests: TENANT_REQUESTS,
+    process_bytes: 256 << 20,
+};
+/// Sends in progress from one source address, key known or not.
+pub const SOURCE_REQUESTS: usize = 32;
+/// Counts requests per source address; holds no bytes.
+pub const SOURCE_POOL: PoolLimits = PoolLimits {
+    total_bytes: 0,
+    total_requests: usize::MAX,
+    client_bytes: 0,
+    client_requests: SOURCE_REQUESTS,
+    process_bytes: 0,
+};
+// A tenant's share must fit two largest bodies (one could never arrive otherwise; two lets a
+// tenant send while another of its bodies is still arriving).
+const _: () = assert!(TENANT_BYTES >= 2 * MAX_SEND_BODY);
+// Several tenants at their cap must leave the pool usable: at least 16 to fill either budget.
+const _: () = assert!(SEND_BYTES / TENANT_BYTES >= 16 && SEND_REQUESTS / TENANT_REQUESTS >= 16);
+// Sending tenants together leave most connections to requests whose key isn't known yet.
+const _: () = assert!(SEND_REQUESTS * 4 <= MAX_CONNECTIONS);
+
+pub struct ApiState {
+    pub policy: Arc<dyn PolicyClient>,
+    pub spool: Arc<Spool>,
+    /// Sends and their bodies, per tenant ([`SEND_POOL`]).
+    pub sends: Arc<Pool>,
+    /// Sends in progress, per source address ([`SOURCE_POOL`]).
+    pub sources: Arc<Pool>,
+    /// Key lookups before a body is read ([`keygate`]).
+    pub keys: Arc<KeyGate>,
+    pub known_keys: KeyCache,
+    /// Kicks the delivery worker after an accept.
+    pub wake: Arc<Notify>,
+}
+
+impl ApiState {
+    pub fn new(policy: Arc<dyn PolicyClient>, spool: Arc<Spool>, wake: Arc<Notify>) -> Self {
+        Self {
+            policy,
+            spool,
+            sends: Pool::new(SEND_POOL),
+            sources: Pool::new(SOURCE_POOL),
+            keys: KeyGate::new(GATE_LIMITS),
+            known_keys: KeyCache::default(),
+            wake,
+        }
+    }
+}
+
+pub fn router(state: Arc<ApiState>) -> Router {
+    Router::new()
+        .route("/v1/send", post(send::send))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(state)
+}
+
+/// The tenant-facing error body: `{"error": message, "code": code}`.
+pub(crate) fn error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        axum::Json(json!({ "error": message, "code": code })),
+    )
+        .into_response()
+}

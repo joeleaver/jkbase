@@ -23,6 +23,12 @@ pub struct UsageResponse {
     /// managed-DB reach-plane relay). `#[serde(default)]` on the wire for older clients.
     #[serde(default)]
     pub warm_seconds: u64,
+    /// Month-to-date managed-mail recipients accepted by the provider.
+    #[serde(default)]
+    pub mail_sent: u64,
+    /// Month-to-date managed-mail bytes handed to the provider (also counted as bandwidth).
+    #[serde(default)]
+    pub mail_bytes: u64,
     pub month_start: u64,
 }
 
@@ -39,6 +45,10 @@ pub struct QuotaResponse {
     pub build_timeout_secs: Option<u32>,
     /// Build-VM vCPU override; `null` = the host's default.
     pub build_vcpus: Option<u32>,
+    /// Managed mail: daily send ceiling (recipients); warm-up climbs to it.
+    pub mail_sent_per_day: u64,
+    /// Managed mail: bytes that may sit in the edge's spool for this project at once.
+    pub mail_queued_bytes_max: u64,
     /// True if this project has a per-project override (vs platform defaults).
     pub overridden: bool,
     pub bandwidth_blocked: bool,
@@ -79,6 +89,12 @@ pub struct SetQuotaRequest {
     /// Build-VM vCPUs; admin-only, `0` clears, else `BUILD_VCPUS_MIN..=BUILD_VCPUS_MAX`.
     #[serde(default)]
     pub build_vcpus: Option<u32>,
+    /// Managed-mail daily ceiling (recipients). Clamped for tenants like the other caps, so only
+    /// an admin raises it past what the project already has.
+    #[serde(default)]
+    pub mail_sent_per_day: Option<u64>,
+    #[serde(default)]
+    pub mail_queued_bytes_max: Option<u64>,
 }
 
 impl SetQuotaRequest {
@@ -94,6 +110,8 @@ impl SetQuotaRequest {
             && self.build_mem_mib.is_none()
             && self.build_timeout_secs.is_none()
             && self.build_vcpus.is_none()
+            && self.mail_sent_per_day.is_none()
+            && self.mail_queued_bytes_max.is_none()
     }
 }
 
@@ -186,6 +204,12 @@ pub(super) fn resolve_quota(
         build_mem_mib: build_override(req.build_mem_mib, current.build_mem_mib),
         build_timeout_secs: build_override(req.build_timeout_secs, current.build_timeout_secs),
         build_vcpus: build_override(req.build_vcpus, current.build_vcpus),
+        mail_sent_per_day: field(req.mail_sent_per_day, current.mail_sent_per_day, d.mail_sent_per_day),
+        mail_queued_bytes_max: field(
+            req.mail_queued_bytes_max,
+            current.mail_queued_bytes_max,
+            d.mail_queued_bytes_max,
+        ),
     }
 }
 
@@ -278,6 +302,8 @@ pub(super) async fn get_project_usage(
         storage_reserved_bytes,
         build_seconds: base.build_seconds.saturating_add(db.build_seconds),
         warm_seconds: base.warm_seconds.saturating_add(db.warm_seconds),
+        mail_sent: base.mail_sent,
+        mail_bytes: base.mail_bytes,
         month_start,
     })
     .into_response()
@@ -320,6 +346,8 @@ pub(super) async fn get_project_quota(
         build_mem_mib: limits.build_mem_mib,
         build_timeout_secs: limits.build_timeout_secs,
         build_vcpus: limits.build_vcpus,
+        mail_sent_per_day: limits.mail_sent_per_day,
+        mail_queued_bytes_max: limits.mail_queued_bytes_max,
         overridden,
         bandwidth_blocked: status
             .as_ref()
@@ -406,6 +434,8 @@ pub(super) async fn set_project_quota(
             build_mem_mib: limits.build_mem_mib,
             build_timeout_secs: limits.build_timeout_secs,
             build_vcpus: limits.build_vcpus,
+            mail_sent_per_day: limits.mail_sent_per_day,
+            mail_queued_bytes_max: limits.mail_queued_bytes_max,
             overridden: true,
             bandwidth_blocked: false,
             blocked_reason: None,

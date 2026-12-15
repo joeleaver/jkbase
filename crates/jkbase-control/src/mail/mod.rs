@@ -6,7 +6,12 @@
 
 pub mod dkim;
 pub mod dns;
+pub mod edge;
+pub mod policy;
+pub mod provision;
 pub mod reconcile;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_provision;

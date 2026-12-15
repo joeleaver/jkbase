@@ -33,6 +33,8 @@ pub struct MailSettings {
     pub ses_region: String,
     /// Wakes the reconciler after a store change.
     pub kick: Arc<tokio::sync::Notify>,
+    /// Wakes the provider provisioner (M2) after an approval, pause, domain or project change.
+    pub provision_kick: Arc<tokio::sync::Notify>,
     /// Bounds concurrent RSA keygens platform-wide (each is ~100 ms of a core even optimised), so
     /// many tenants verifying or rotating at once can't monopolise the control plane's CPU.
     pub keygen_permits: Arc<tokio::sync::Semaphore>,
@@ -48,8 +50,16 @@ impl MailSettings {
             guard: MailDnsGuard::new(suffix)?,
             ses_region: ses_region.to_string(),
             kick: Arc::new(tokio::sync::Notify::new()),
+            provision_kick: Arc::new(tokio::sync::Notify::new()),
             keygen_permits: Arc::new(tokio::sync::Semaphore::new(2)),
         })
+    }
+
+    /// A mail domain, key state, approval or pause changed: wake both the DNS reconciler and the
+    /// provider provisioner (each debounces).
+    pub fn changed(&self) {
+        self.kick.notify_one();
+        self.provision_kick.notify_one();
     }
 }
 
@@ -65,6 +75,8 @@ pub struct PassReport {
     pub failed: usize,
     pub marked_visible: usize,
     pub promoted: usize,
+    /// Promotion-ready keys held until the delivery provider signs with them.
+    pub awaiting_provider: usize,
 }
 
 /// Whether `name` currently answers a TXT whose logical value is exactly `want` at the resolver
@@ -171,6 +183,15 @@ pub async fn run_pass(
                 Ok(false) => {}
                 Err(e) => tracing::warn!(error = %e, %name, "mail DNS: visibility lookup failed"),
             }
+            continue;
+        }
+        // The provider must already sign with the pending key (the provisioner switches it once
+        // promotion-ready), or mail would be signed by the outgoing key after the promotion
+        // dropped it from `active` — fine for a week, but the provider would never move.
+        let (s, d) = (store.clone(), dom_id.clone());
+        let signing = tokio::task::spawn_blocking(move || s.provider_signing_key(&d)).await??;
+        if signing.is_some_and(|k| k != public) {
+            report.awaiting_provider += 1;
             continue;
         }
         let s = store.clone();

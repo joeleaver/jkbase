@@ -1,0 +1,349 @@
+//! The policy client: this process's only window onto policy (§3, D4). Every decision — whether a
+//! send may go, which provider tenant it uses, what an event means — is `jkbase-server`'s, asked
+//! over HTTP/1.1 + JSON on its local Unix socket (`jkbase_common::mail_edge`).
+//!
+//! What the edge does with an answer depends on one distinction, so it is typed: a **final** answer
+//! (a 4xx — 409 "this report can never apply", 400 "malformed") is never retried, while a
+//! **retryable** one (a 5xx, an IO error, a timeout, an unreadable body) keeps the envelope spooled
+//! and tries again later. Getting that backwards either loses mail or retries forever.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::StatusCode;
+use hyper_util::rt::TokioIo;
+use jkbase_common::mail_edge::*;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+/// Whole-request deadline (connect, send, read). The server answers from one store transaction; a
+/// call that takes longer than this is a stuck server, and the caller retries.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest response the server sends (an authorization or a verdict); past this it isn't one.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyError {
+    /// A 4xx: this request will never succeed as sent. Don't retry it.
+    #[error("policy server refused the request: HTTP {0}")]
+    Final(u16),
+    /// A 5xx, an IO error or a timeout: try again later.
+    #[error("policy server unavailable: {0}")]
+    Retryable(String),
+}
+
+impl PolicyError {
+    pub fn is_final(&self) -> bool {
+        matches!(self, PolicyError::Final(_))
+    }
+}
+
+/// Map a response status onto the protocol's semantics (`jkbase_control::mail::edge`): 2xx done,
+/// 4xx final, anything else (5xx, or a status the protocol never sends) retryable — when in doubt,
+/// keep the mail.
+pub fn classify(status: StatusCode) -> Result<(), PolicyError> {
+    if status.is_success() {
+        Ok(())
+    } else if status.is_client_error() {
+        Err(PolicyError::Final(status.as_u16()))
+    } else {
+        Err(PolicyError::Retryable(format!("HTTP {}", status.as_u16())))
+    }
+}
+
+#[async_trait]
+pub trait PolicyClient: Send + Sync {
+    /// Whose is this key? Asked before a send's body is read; only `authorize` is the gate.
+    async fn key(&self, key_secret: &str) -> Result<KeyResponse, PolicyError>;
+    /// The policy gate and reservation (§4(d)). A refusal is an `Ok`: it's an answer, not a fault.
+    async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError>;
+    /// Give back a reservation the edge couldn't spool.
+    async fn release(&self, send_id: &str) -> Result<(), PolicyError>;
+    /// May this spooled send go now?
+    async fn check(&self, send_id: &str) -> Result<CheckResponse, PolicyError>;
+    async fn submitted(&self, send_id: &str, provider_message_id: &str) -> Result<(), PolicyError>;
+    async fn failed(&self, send_id: &str, reason: &str) -> Result<(), PolicyError>;
+    /// One authenticated provider event.
+    async fn event(&self, ev: &ProviderEvent) -> Result<EventOutcome, PolicyError>;
+    /// Whether the server answers and its store takes a write: how the event poller tells an
+    /// outage of ours from some projects' events failing.
+    async fn health(&self) -> Result<(), PolicyError>;
+}
+
+/// [`PolicyClient`] over the server's Unix socket. One connection per call: calls are a handful a
+/// second at most, and a fresh connection can't be left half-read by an earlier timeout.
+pub struct UdsPolicyClient {
+    path: PathBuf,
+    timeout: Duration,
+}
+
+impl UdsPolicyClient {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// POST `body` as JSON to `path`; `Ok((status, body))` for any status the server answered.
+    async fn post(&self, path: &str, body: Vec<u8>) -> Result<(StatusCode, Bytes), PolicyError> {
+        match tokio::time::timeout(self.timeout, self.post_inner(path, body)).await {
+            Ok(r) => r,
+            Err(_) => Err(PolicyError::Retryable("timed out".into())),
+        }
+    }
+
+    async fn post_inner(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<(StatusCode, Bytes), PolicyError> {
+        let io_err =
+            |what: &str, e: &dyn std::fmt::Display| PolicyError::Retryable(format!("{what}: {e}"));
+        let stream = tokio::net::UnixStream::connect(&self.path)
+            .await
+            .map_err(|e| io_err("connect", &e))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| io_err("handshake", &e))?;
+        // The connection task ends with the response (or with this future, on timeout).
+        let conn = tokio::spawn(conn);
+        let req = hyper::Request::post(path)
+            .header(hyper::header::HOST, "jkbase-server")
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|e| io_err("request", &e))?;
+        let res = sender.send_request(req).await;
+        let out = async {
+            let resp = res.map_err(|e| io_err("send", &e))?;
+            let status = resp.status();
+            let body = Limited::new(resp.into_body(), MAX_RESPONSE_BYTES)
+                .collect()
+                .await
+                .map_err(|e| io_err("read", &*e))?
+                .to_bytes();
+            Ok((status, body))
+        }
+        .await;
+        conn.abort();
+        out
+    }
+
+    /// A call whose 200 carries a JSON answer.
+    async fn call<Req: Serialize + Sync, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        req: &Req,
+    ) -> Result<Resp, PolicyError> {
+        let body = serde_json::to_vec(req).map_err(|e| PolicyError::Retryable(e.to_string()))?;
+        let (status, body) = self.post(path, body).await?;
+        classify(status)?;
+        // A 2xx we can't read is a server/edge version skew: keep the mail and retry.
+        serde_json::from_slice(&body)
+            .map_err(|_| PolicyError::Retryable(format!("{path}: unreadable answer")))
+    }
+
+    /// A report whose answer is the status alone.
+    async fn report<Req: Serialize + Sync>(
+        &self,
+        path: &str,
+        req: &Req,
+    ) -> Result<(), PolicyError> {
+        let body = serde_json::to_vec(req).map_err(|e| PolicyError::Retryable(e.to_string()))?;
+        let (status, _) = self.post(path, body).await?;
+        classify(status)
+    }
+}
+
+#[async_trait]
+impl PolicyClient for UdsPolicyClient {
+    async fn key(&self, key_secret: &str) -> Result<KeyResponse, PolicyError> {
+        let req = KeyRequest {
+            key_secret: key_secret.into(),
+        };
+        self.call(PATH_KEY, &req).await
+    }
+
+    async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {
+        self.call(PATH_AUTHORIZE, req).await
+    }
+
+    async fn release(&self, send_id: &str) -> Result<(), PolicyError> {
+        let req = ReleaseRequest {
+            send_id: send_id.into(),
+        };
+        self.report(PATH_RELEASE, &req).await
+    }
+
+    async fn check(&self, send_id: &str) -> Result<CheckResponse, PolicyError> {
+        let req = CheckRequest {
+            send_id: send_id.into(),
+        };
+        self.call(PATH_CHECK, &req).await
+    }
+
+    async fn submitted(&self, send_id: &str, provider_message_id: &str) -> Result<(), PolicyError> {
+        let req = SubmittedReport {
+            send_id: send_id.into(),
+            provider_message_id: provider_message_id.into(),
+        };
+        self.report(PATH_SUBMITTED, &req).await
+    }
+
+    async fn failed(&self, send_id: &str, reason: &str) -> Result<(), PolicyError> {
+        let req = FailedReport {
+            send_id: send_id.into(),
+            reason: reason.into(),
+        };
+        self.report(PATH_FAILED, &req).await
+    }
+
+    async fn event(&self, ev: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
+        let r: EventResponse = self.call(PATH_EVENT, ev).await?;
+        Ok(r.outcome)
+    }
+
+    async fn health(&self) -> Result<(), PolicyError> {
+        self.report(PATH_HEALTH, &HealthRequest {}).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::http::StatusCode as S;
+    use axum::routing::post;
+
+    #[test]
+    fn status_mapping() {
+        assert!(classify(S::OK).is_ok());
+        assert!(classify(S::NO_CONTENT).is_ok());
+        assert!(matches!(
+            classify(S::CONFLICT),
+            Err(PolicyError::Final(409))
+        ));
+        assert!(matches!(
+            classify(S::BAD_REQUEST),
+            Err(PolicyError::Final(400))
+        ));
+        assert!(matches!(
+            classify(S::NOT_FOUND),
+            Err(PolicyError::Final(404))
+        ));
+        for s in [
+            S::INTERNAL_SERVER_ERROR,
+            S::SERVICE_UNAVAILABLE,
+            S::BAD_GATEWAY,
+        ] {
+            assert!(matches!(classify(s), Err(PolicyError::Retryable(_))), "{s}");
+        }
+        // A status the protocol never sends keeps the mail rather than dropping it.
+        assert!(matches!(
+            classify(S::MOVED_PERMANENTLY),
+            Err(PolicyError::Retryable(_))
+        ));
+    }
+
+    /// A fake server on a real socket: each path answers a fixed status.
+    async fn serve(dir: &std::path::Path) -> PathBuf {
+        let sock = dir.join("policy.sock");
+        let app = Router::new()
+            .route(PATH_RELEASE, post(|| async { S::CONFLICT }))
+            .route(PATH_FAILED, post(|| async { S::SERVICE_UNAVAILABLE }))
+            .route(PATH_SUBMITTED, post(|| async { S::OK }))
+            .route(PATH_CHECK, post(|| async { (S::OK, "not json") }))
+            .route(
+                PATH_KEY,
+                post(|axum::Json(r): axum::Json<KeyRequest>| async move {
+                    axum::Json(match r.key_secret.as_str() {
+                        "jkmk_known" => KeyResponse::Known {
+                            tenant_id: "t1".into(),
+                            project_id: "p1".into(),
+                        },
+                        _ => KeyResponse::Unknown,
+                    })
+                }),
+            )
+            .route(
+                PATH_EVENT,
+                post(|| async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    S::OK
+                }),
+            )
+            .route(
+                PATH_AUTHORIZE,
+                post(|axum::Json(r): axum::Json<AuthorizeRequest>| async move {
+                    assert_eq!(r.from, "a@b.example");
+                    axum::Json(AuthorizeResponse::Refused(Refusal {
+                        code: RefusalCode::Paused,
+                        message: "paused".into(),
+                    }))
+                }),
+            );
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        sock
+    }
+
+    #[tokio::test]
+    async fn client_maps_server_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = serve(dir.path()).await;
+        let c = UdsPolicyClient::new(&sock).with_timeout(Duration::from_millis(500));
+        assert!(matches!(c.release("s").await, Err(PolicyError::Final(409))));
+        assert!(matches!(
+            c.failed("s", "x").await,
+            Err(PolicyError::Retryable(_))
+        ));
+        assert!(c.submitted("s", "p").await.is_ok());
+        assert_eq!(
+            c.key("jkmk_known").await.unwrap(),
+            KeyResponse::Known {
+                tenant_id: "t1".into(),
+                project_id: "p1".into()
+            }
+        );
+        assert_eq!(c.key("jkmk_other").await.unwrap(), KeyResponse::Unknown);
+        // A 200 we can't parse is skew, not a verdict.
+        assert!(matches!(c.check("s").await, Err(PolicyError::Retryable(_))));
+        let ev = ProviderEvent {
+            notification_id: "n".into(),
+            provider_message_id: "p".into(),
+            kind: ProviderEventKind::Reject,
+            timestamp: 1,
+        };
+        assert!(matches!(c.event(&ev).await, Err(PolicyError::Retryable(_))));
+        let r = c
+            .authorize(&AuthorizeRequest {
+                key_secret: "k".into(),
+                stream: Stream::Transactional,
+                from: "a@b.example".into(),
+                sender: None,
+                recipients: vec!["c@d.example".into()],
+                size: 1,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(r, AuthorizeResponse::Refused(f) if f.code == RefusalCode::Paused));
+    }
+
+    #[tokio::test]
+    async fn no_server_is_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = UdsPolicyClient::new(dir.path().join("absent.sock"));
+        assert!(matches!(
+            c.release("s").await,
+            Err(PolicyError::Retryable(_))
+        ));
+    }
+}

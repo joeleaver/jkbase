@@ -1,0 +1,65 @@
+[package]
+name = "jkbase-mail"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+description = "jkbase managed mail edge: the sandboxed host process that takes tenant sends, spools them and hands them to the delivery backend (docs/managed-mail-design.md)."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "jkbase-mail"
+path = "src/main.rs"
+
+[dependencies]
+jkbase-common = { workspace = true }
+jkbase-substrate = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+# getrlimit: the edge refuses to start with too few open files for its connection slots.
+libc = "0.2"
+# The event poller handles a batch a chunk at a time (`buffered`).
+futures-util = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["server", "service"] }
+reqwest = { workspace = true }
+rsa = { workspace = true, features = ["sha2"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+# JSON sends are built with a real MIME builder (RFC 2047 headers, multipart/alternative,
+# transfer encodings), never by string concatenation (design §4(d)). Stalwart's crate, Apache-2.0 OR MIT.
+mail-builder = "2"
+# SNS signing-certificate parsing (P0-MAIL-9). Already in the tree.
+x509-parser = "0.18"
+# RFC 3339 SNS/SES timestamps.
+chrono = { workspace = true }
+# Message and capture ids (already in the tree).
+getrandom = "0.2"
+# The SES backend (D2, D12). Credentials are a static key pair from a drop-in file, so
+# aws-config's provider chain (SSO, STS, IMDS) isn't linked.
+aws-sdk-sesv2 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+# SES events, pulled from our own SQS queue (no public endpoint): the same static key pair and
+# feature set as SES.
+aws-sdk-sqs = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+aws-credential-types = "1"
+
+[dev-dependencies]
+# Self-signed RSA certs for the SNS verifier tests.
+rcgen = { workspace = true }
+tempfile = "3"
+# `time::pause` for the body-rate and key-gate tests.
+tokio = { workspace = true, features = ["test-util"] }
+# The e2e tests run the REAL server side of the edge protocol (store + edge router).
+jkbase-control = { workspace = true }
+tower = { workspace = true, features = ["util"] }

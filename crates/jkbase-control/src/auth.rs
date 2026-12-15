@@ -278,6 +278,25 @@ pub fn generate_mail_dom_id() -> String {
     s
 }
 
+/// Mint a project's outbound-mail id (16 lowercase hex = 64 random bits), minted when outbound is
+/// first requested. It names the project's provider tenants (`prj-<id>-tx`) and keys its gate
+/// counters and suppression list, so nothing tenant-chosen reaches a provider resource name, and a
+/// slug re-created by anyone starts clean. Not a secret.
+pub fn generate_mail_outbound_id() -> String {
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Mint a send id (`snd_` + 32 lowercase hex): names one authorized message in the ledger, the
+/// spool and the Message-ID's local part.
+pub fn generate_mail_send_id() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("snd_{hex}")
+}
+
 /// SHA-256 (hex) fingerprint of a high-entropy token, used to store and look up
 /// the per-project git-push token WITHOUT keeping the plaintext. A 256-bit random
 /// token makes SHA-256 preimage-resistant (unlike a low-entropy password, which

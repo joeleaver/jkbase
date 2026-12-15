@@ -298,7 +298,7 @@ pub(super) async fn verify_mail_domain(
         match state.store.verify_mail_domain(&md, key, auth::timestamp()) {
             Ok(MailDomainWrite::Done) => {
                 info!(project = %id, domain = %domain, dom_id = %md.dom_id, "mail domain verified");
-                state.mail.kick.notify_one();
+                state.mail.changed();
                 status = "verified";
             }
             // A concurrent verify won, or the domain was removed/re-added meanwhile.
@@ -334,7 +334,7 @@ pub(super) async fn remove_mail_domain(
     match state.store.remove_mail_domain(&id, &domain) {
         Ok(true) => {
             info!(project = %id, domain = %domain, "mail domain removed");
-            state.mail.kick.notify_one();
+            state.mail.changed();
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => mail_not_found(&domain),
@@ -377,7 +377,7 @@ pub(super) async fn rotate_mail_dkim(
     match state.store.start_dkim_rotation(&id, &domain, key) {
         Ok(MailDomainWrite::Done) => {
             info!(project = %id, domain = %domain, selector = %next, "mail DKIM rotation started");
-            state.mail.kick.notify_one();
+            state.mail.changed();
             match mail_domain_response(&state, md) {
                 Ok(r) => (StatusCode::ACCEPTED, Json(r)).into_response(),
                 Err(e) => mail_internal(e),

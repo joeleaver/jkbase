@@ -1,0 +1,402 @@
+//! Provider provisioning (design §4(e), D11): make the delivery provider match the control store,
+//! the way the DNS reconciler makes the zone match it. For every approved project: its stream's
+//! provider tenant (with its configuration set), one identity per verified mail domain signing
+//! with our DKIM key and using our custom MAIL FROM, associated with the tenant, and the tenant
+//! paused exactly when our own gate or an admin paused the stream. Everything for a project that
+//! is no longer approved is removed.
+//!
+//! This runs in `jkbase-server`, which holds the DKIM keys and approval state; the mail edge only
+//! submits (P0-MAIL-8). Every step is recorded in [`MailProvisioned`] as soon as it succeeds, so a
+//! crash or a provider error resumes where it stopped, and teardown knows what exists even after
+//! the project row is gone.
+//!
+//! **Rotation.** A pending DKIM key is promoted by the DNS reconciler only once the provider signs
+//! with it ([`Store::provider_signing_key`]); this pass switches the provider when the pending key
+//! is promotion-ready (visible a negative-cache TTL), so mail is never signed with a key a resolver
+//! may still deny.
+
+use super::dkim::DkimKey;
+use crate::store::{
+    DkimState, MailOutbound, MailProvisioned, ProvisionedIdentity, PublishableMailDomain, Store,
+    provider_tenant_name,
+};
+use anyhow::Result;
+use jkbase_common::mail_edge::Stream;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Streams M2 provisions. M2b adds `Marketing` here and nowhere else.
+pub const PROVISIONED_STREAMS: [Stream; 1] = [Stream::Transactional];
+/// Periodic sweep (kicks run a pass sooner).
+pub const PROVISION_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// The provider side of [`provision_pass`]. Every call is idempotent: "ensure" succeeds when the
+/// resource already exists as asked, "delete"/"dissociate" when it's already gone.
+#[async_trait::async_trait]
+pub trait MailProvider: Send + Sync {
+    /// The provider tenant `tenant` and its configuration set of the same name exist, the set
+    /// associated with the tenant, account-level suppression off on it, and its events going to
+    /// our topic.
+    async fn ensure_tenant(&self, tenant: &str) -> Result<()>;
+    async fn delete_tenant(&self, tenant: &str) -> Result<()>;
+    /// The identity `domain` exists, signs with `key` (BYODKIM, selector `key.selector`), and uses
+    /// `bounce.<domain>` as its MAIL FROM. An identity that already exists (a crash mid-step, or a
+    /// domain another project held) is brought to exactly this state, key included.
+    async fn ensure_identity(&self, domain: &str, key: &DkimKey) -> Result<()>;
+    /// Switch the identity's signing key (rotation).
+    async fn set_signing_key(&self, domain: &str, key: &DkimKey) -> Result<()>;
+    async fn associate(&self, tenant: &str, domain: &str) -> Result<()>;
+    async fn dissociate(&self, tenant: &str, domain: &str) -> Result<()>;
+    async fn delete_identity(&self, domain: &str) -> Result<()>;
+    /// Pause or resume the tenant's sending at the provider (belt and braces with our own gate).
+    async fn set_paused(&self, tenant: &str, paused: bool) -> Result<()>;
+}
+
+/// No provider configured (dev, capture, the on-box e2e): provisioning is recorded as if every
+/// call succeeded, so the send gate's "provisioned" check holds the same way everywhere.
+pub struct LocalProvider;
+
+#[async_trait::async_trait]
+impl MailProvider for LocalProvider {
+    async fn ensure_tenant(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn delete_tenant(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn ensure_identity(&self, _: &str, _: &DkimKey) -> Result<()> {
+        Ok(())
+    }
+    async fn set_signing_key(&self, _: &str, _: &DkimKey) -> Result<()> {
+        Ok(())
+    }
+    async fn associate(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn dissociate(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn delete_identity(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn set_paused(&self, _: &str, _: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProvisionReport {
+    pub tenants_created: usize,
+    pub tenants_deleted: usize,
+    pub identities_created: usize,
+    pub identities_removed: usize,
+    pub keys_switched: usize,
+    pub pause_changes: usize,
+    pub failed: usize,
+}
+
+/// What one approved project should have at the provider.
+struct Desired<'a> {
+    outbound: &'a MailOutbound,
+    /// domain → its row's `dom_id` and DKIM state (verified, bound, with a key).
+    domains: BTreeMap<&'a str, (&'a str, &'a DkimState)>,
+    paused: BTreeMap<Stream, bool>,
+}
+
+/// The key the provider should sign with now: the pending key once it is promotion-ready (so the
+/// DNS reconciler can promote it), else the active key.
+pub fn signing_key_now(state: &DkimState, now: u64) -> &DkimKey {
+    match &state.pending {
+        Some(p)
+            if state.retiring.is_none()
+                && p.visible_since.is_some_and(|t| {
+                    now >= t.saturating_add(Store::DKIM_PROMOTE_AFTER_VISIBLE_SECS)
+                }) =>
+        {
+            &p.key
+        }
+        _ => &state.active,
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await?
+}
+
+/// One provisioning pass. Store errors abort it; a failed provider call is logged, counted, and
+/// retried next pass (the steps already done are recorded).
+pub async fn provision_pass(
+    store: &Store,
+    provider: &dyn MailProvider,
+    now: u64,
+) -> Result<ProvisionReport> {
+    let mut report = ProvisionReport::default();
+    let s = store.clone();
+    let (approved, publishable, rows, global) = blocking(move || {
+        Ok((
+            s.list_approved_mail_outbound()?,
+            s.list_publishable_mail_domains()?,
+            s.list_mail_provisioned()?,
+            s.get_global_mail_outbound()?,
+        ))
+    })
+    .await?;
+    let desired = build_desired(&approved, &publishable, global.paused.is_some());
+    // Domains some approved project wants: an identity is deleted at the provider only if none
+    // does (a domain taken over by another project keeps its identity, re-pointed).
+    let wanted: BTreeSet<&str> = desired
+        .values()
+        .flat_map(|d| d.domains.keys().copied())
+        .collect();
+
+    // 1. Rows of projects no longer approved: everything goes.
+    for row in rows
+        .iter()
+        .filter(|r| !desired.contains_key(r.mail_id.as_str()))
+    {
+        teardown(store, provider, row.clone(), &wanted, &mut report).await?;
+    }
+    // 2. Approved projects.
+    for (mail_id, d) in &desired {
+        let row = rows
+            .iter()
+            .find(|r| r.mail_id == *mail_id)
+            .cloned()
+            .unwrap_or_else(|| MailProvisioned {
+                mail_id: mail_id.to_string(),
+                project_id: d.outbound.project_id.clone(),
+                ..Default::default()
+            });
+        converge(store, provider, row, d, &wanted, now, &mut report).await?;
+    }
+    Ok(report)
+}
+
+fn build_desired<'a>(
+    approved: &'a [MailOutbound],
+    publishable: &'a [PublishableMailDomain],
+    global_paused: bool,
+) -> BTreeMap<&'a str, Desired<'a>> {
+    approved
+        .iter()
+        .map(|o| {
+            let domains = publishable
+                .iter()
+                .filter(|p| p.domain.project_id == o.project_id)
+                .filter_map(|p| {
+                    p.dkim
+                        .as_ref()
+                        .map(|k| (p.domain.domain.as_str(), (p.domain.dom_id.as_str(), k)))
+                })
+                .collect();
+            let paused = PROVISIONED_STREAMS
+                .iter()
+                .map(|s| (*s, global_paused || o.pause_for(*s).is_some()))
+                .collect();
+            (
+                o.mail_id.as_str(),
+                Desired {
+                    outbound: o,
+                    domains,
+                    paused,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Record `row` (or drop it, when `delete`).
+async fn save(store: &Store, row: &MailProvisioned) -> Result<()> {
+    let (s, r) = (store.clone(), row.clone());
+    blocking(move || s.put_mail_provisioned(&r)).await
+}
+
+fn failed(report: &mut ProvisionReport, what: &str, target: &str, e: anyhow::Error) {
+    report.failed += 1;
+    tracing::error!(error = %e, what, target, "mail provisioning step failed");
+}
+
+async fn remove_identity(
+    provider: &dyn MailProvider,
+    row: &MailProvisioned,
+    domain: &str,
+    wanted: &BTreeSet<&str>,
+    report: &mut ProvisionReport,
+) -> bool {
+    for stream in &row.streams {
+        let tenant = provider_tenant_name(&row.mail_id, *stream);
+        if let Err(e) = provider.dissociate(&tenant, domain).await {
+            failed(report, "dissociate", domain, e);
+            return false;
+        }
+    }
+    if !wanted.contains(domain)
+        && let Err(e) = provider.delete_identity(domain).await
+    {
+        failed(report, "delete_identity", domain, e);
+        return false;
+    }
+    report.identities_removed += 1;
+    true
+}
+
+async fn teardown(
+    store: &Store,
+    provider: &dyn MailProvider,
+    mut row: MailProvisioned,
+    wanted: &BTreeSet<&str>,
+    report: &mut ProvisionReport,
+) -> Result<()> {
+    let domains: Vec<String> = row.identities.keys().cloned().collect();
+    for domain in domains {
+        if !remove_identity(provider, &row, &domain, wanted, report).await {
+            return Ok(());
+        }
+        row.identities.remove(&domain);
+        save(store, &row).await?;
+    }
+    for stream in row.streams.clone() {
+        let tenant = provider_tenant_name(&row.mail_id, stream);
+        if let Err(e) = provider.delete_tenant(&tenant).await {
+            failed(report, "delete_tenant", &tenant, e);
+            return Ok(());
+        }
+        report.tenants_deleted += 1;
+        row.streams.retain(|s| *s != stream);
+        row.provider_paused.remove(&stream);
+        save(store, &row).await?;
+    }
+    let (s, id) = (store.clone(), row.mail_id.clone());
+    blocking(move || s.delete_mail_provisioned(&id)).await
+}
+
+async fn converge(
+    store: &Store,
+    provider: &dyn MailProvider,
+    mut row: MailProvisioned,
+    d: &Desired<'_>,
+    wanted: &BTreeSet<&str>,
+    now: u64,
+    report: &mut ProvisionReport,
+) -> Result<()> {
+    // Tenants first: identities are associated with them.
+    for stream in PROVISIONED_STREAMS {
+        if row.streams.contains(&stream) {
+            continue;
+        }
+        let tenant = provider_tenant_name(&row.mail_id, stream);
+        if let Err(e) = provider.ensure_tenant(&tenant).await {
+            failed(report, "ensure_tenant", &tenant, e);
+            return Ok(());
+        }
+        report.tenants_created += 1;
+        row.streams.push(stream);
+        save(store, &row).await?;
+    }
+    // Identities no longer wanted here (removed, unbound, or re-added under a new dom_id).
+    let stale: Vec<String> = row
+        .identities
+        .iter()
+        .filter(|(domain, id)| {
+            d.domains
+                .get(domain.as_str())
+                .is_none_or(|(dom_id, _)| *dom_id != id.dom_id)
+        })
+        .map(|(domain, _)| domain.clone())
+        .collect();
+    for domain in stale {
+        // A re-added domain (new dom_id) is still wanted: dissociate only, then re-create below.
+        if !remove_identity(provider, &row, &domain, wanted, report).await {
+            continue;
+        }
+        row.identities.remove(&domain);
+        save(store, &row).await?;
+    }
+    // Wanted identities: create, or switch the signing key.
+    for (domain, (dom_id, state)) in &d.domains {
+        let key = signing_key_now(state, now);
+        match row.identities.get(*domain) {
+            Some(id) if id.public_spki_b64 == key.public_spki_b64 => continue,
+            Some(_) => {
+                if let Err(e) = provider.set_signing_key(domain, key).await {
+                    failed(report, "set_signing_key", domain, e);
+                    continue;
+                }
+                report.keys_switched += 1;
+            }
+            None => {
+                if let Err(e) = provider.ensure_identity(domain, key).await {
+                    failed(report, "ensure_identity", domain, e);
+                    continue;
+                }
+                let mut ok = true;
+                for stream in &row.streams {
+                    if let Err(e) = provider
+                        .associate(&provider_tenant_name(&row.mail_id, *stream), domain)
+                        .await
+                    {
+                        failed(report, "associate", domain, e);
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                report.identities_created += 1;
+            }
+        }
+        row.identities.insert(
+            domain.to_string(),
+            ProvisionedIdentity {
+                dom_id: dom_id.to_string(),
+                selector: key.selector,
+                public_spki_b64: key.public_spki_b64.clone(),
+            },
+        );
+        save(store, &row).await?;
+    }
+    // Pause state.
+    for (stream, paused) in &d.paused {
+        if row.provider_paused.get(stream) == Some(paused) || !row.streams.contains(stream) {
+            continue;
+        }
+        let tenant = provider_tenant_name(&row.mail_id, *stream);
+        if let Err(e) = provider.set_paused(&tenant, *paused).await {
+            failed(report, "set_paused", &tenant, e);
+            continue;
+        }
+        report.pause_changes += 1;
+        row.provider_paused.insert(*stream, *paused);
+        save(store, &row).await?;
+    }
+    Ok(())
+}
+
+/// Run passes forever: immediately, then on each kick or every [`PROVISION_EVERY`]. After a pass
+/// that switched a signing key, the DNS reconciler is kicked so it promotes without waiting.
+pub async fn provision_loop(
+    store: Store,
+    provider: Arc<dyn MailProvider>,
+    kick: Arc<tokio::sync::Notify>,
+    dns_kick: Arc<tokio::sync::Notify>,
+) {
+    loop {
+        match provision_pass(&store, provider.as_ref(), crate::auth::timestamp()).await {
+            Ok(r) => {
+                if r.keys_switched > 0 {
+                    dns_kick.notify_one();
+                }
+                if r != ProvisionReport::default() {
+                    tracing::info!(report = ?r, "mail provisioning pass");
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "mail provisioning pass failed"),
+        }
+        tokio::select! {
+            _ = kick.notified() => tokio::time::sleep(Duration::from_secs(2)).await,
+            _ = tokio::time::sleep(PROVISION_EVERY) => {}
+        }
+    }
+}

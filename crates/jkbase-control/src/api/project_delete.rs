@@ -84,9 +84,13 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
     // Managed mail: a recreated same-slug project must not inherit mail domains (their DKIM keys)
     // or sending keys. The reconciler's next pass takes the domains' records out of DNS.
     f.note("mail domains", s.delete_all_mail_domains(id));
-    // Their records leave DNS on the next pass, not the next sweep.
-    state.mail.kick.notify_one();
     f.note("mail keys", s.delete_all_mail_keys(id));
+    // Outbound (M2): the approval, the ledger and the suppression list go with the project (a
+    // recreated slug starts unapproved, with a new mail_id); the provisioner then deletes its
+    // provider tenant and identities, from the provisioned row that outlives this.
+    f.note("mail outbound", s.delete_mail_outbound(id));
+    // DNS records and provider resources go on the next passes, not the next sweeps.
+    state.mail.changed();
 }
 
 /// Everything else the control plane keeps per id: stored data (object-store root, managed-DB

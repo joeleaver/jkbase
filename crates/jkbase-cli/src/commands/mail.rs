@@ -1,9 +1,11 @@
-//! `jkbase mail`: managed mail (docs/managed-mail-design.md). M1 covers sending domains (with their
-//! DKIM keys) and mail keys; nothing here sends mail yet.
+//! `jkbase mail`: managed mail (docs/managed-mail-design.md): sending domains (with their DKIM
+//! keys) and mail keys (M1); outbound approval, the suppression list and the log (M2,
+//! [`super::mail_outbound`]). Apps send over HTTPS at `mail.{domain}/v1/send` with a mail key.
 
 use clap::Subcommand;
 use serde_json::Value;
 
+use super::mail_outbound::{OutboundCommand, SuppressionCommand, run_log, run_outbound, run_suppression};
 use super::{api_json, auth_client, resolve_project_id};
 
 #[derive(Subcommand)]
@@ -14,6 +16,24 @@ pub enum MailCommand {
     /// Manage mail keys (the `jkmk_` bearer your app sends mail with)
     #[command(subcommand)]
     Key(MailKeyCommand),
+    /// Outbound approval and status (sending needs an operator's approval first)
+    #[command(subcommand)]
+    Outbound(OutboundCommand),
+    /// The addresses this project won't send to
+    #[command(subcommand)]
+    Suppression(SuppressionCommand),
+    /// Recent sends: envelope, state and provider outcomes (never content)
+    Log {
+        /// Only sends that failed
+        #[arg(long)]
+        failed: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -94,6 +114,9 @@ pub(super) async fn run_mail(cmd: MailCommand) -> anyhow::Result<()> {
     match cmd {
         MailCommand::Domain(c) => run_domain(c).await,
         MailCommand::Key(c) => run_key(c).await,
+        MailCommand::Outbound(c) => run_outbound(c).await,
+        MailCommand::Suppression(c) => run_suppression(c).await,
+        MailCommand::Log { failed, limit, project, api } => run_log(project, failed, limit, api).await,
     }
 }
 

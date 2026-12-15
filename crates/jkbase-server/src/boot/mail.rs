@@ -1,12 +1,17 @@
-//! Managed mail (M1): the server's mail settings and the DNS reconciler for jkbase's own records
-//! under `m.{domain}` (docs/managed-mail-design.md §4(c), D7).
+//! Managed mail: the server's mail settings, the DNS reconciler for jkbase's own records under
+//! `m.{domain}` (M1, docs/managed-mail-design.md §4(c), D7), the provider provisioner (M2, §4(e)),
+//! the send-ledger GC, and the mail edge's policy socket (§3, D4).
 
 use crate::cli::Args;
 use crate::mail_dns_cloudflare::CloudflareDns;
+use crate::mail_ses::SesProvisioner;
 use jkbase_control::api::AppState;
 use jkbase_control::mail::dns::DnsProvider;
+use jkbase_control::mail::edge::{EdgeState, edge_router, ledger_gc_loop};
+use jkbase_control::mail::provision::{LocalProvider, MailProvider, provision_loop};
 use jkbase_control::mail::reconcile::{MailSettings, reconcile_loop};
 use std::sync::Arc;
+use tokio::net::UnixListener;
 
 /// Suffix used when `m.{domain}` isn't a usable name and mail DNS isn't configured: printed
 /// records then point at a reserved-TLD name nobody can mistake for a real one.
@@ -50,30 +55,91 @@ fn provider(args: &Args, settings: &MailSettings) -> anyhow::Result<Option<Arc<d
     Ok(Some(Arc::new(dns)))
 }
 
-/// Mail settings plus the configured DNS provider, both from local configuration only (no
-/// network). Called before the proxy starts serving, so a misconfiguration fails boot cleanly.
+/// The delivery provider the provisioner drives: SES when the control credentials are configured
+/// (then the events topic must be too), else [`LocalProvider`], which records provisioning as
+/// done so the send gate behaves the same in dev. Reads local files only.
+fn mail_provider(args: &Args) -> anyhow::Result<Arc<dyn MailProvider>> {
+    match (&args.mail_ses_control_credentials_file, &args.mail_ses_events_topic_arn) {
+        (Some(creds), Some(topic)) => {
+            let ses = SesProvisioner::from_files(creds, &args.mail_ses_region, topic)?;
+            tracing::info!(region = %args.mail_ses_region, "mail provisioning: SES provider configured");
+            Ok(Arc::new(ses))
+        }
+        (None, None) => Ok(Arc::new(LocalProvider)),
+        _ => anyhow::bail!(
+            "--mail-ses-control-credentials-file and --mail-ses-events-topic-arn must be set together"
+        ),
+    }
+}
+
+/// The mail edge socket, bound now (stale socket replaced, 0660, owned by the edge uid) so a bad
+/// path or uid fails boot. Both flags or neither.
+fn edge_socket(args: &Args) -> anyhow::Result<Option<(UnixListener, u32)>> {
+    match (&args.mail_socket, args.mail_edge_uid) {
+        (Some(path), Some(uid)) => Ok(Some((crate::mail_edge::bind(path, uid)?, uid))),
+        (None, None) => Ok(None),
+        _ => anyhow::bail!("--mail-socket and --mail-edge-uid must be set together"),
+    }
+}
+
+/// `mail.{domain}` forwards to jkbase-mail's HTTP listener, which only ever listens on loopback.
+pub(crate) fn edge_http_addr(args: &Args) -> anyhow::Result<Option<String>> {
+    match args.mail_edge_addr {
+        Some(a) if !a.ip().is_loopback() => {
+            anyhow::bail!("--mail-edge-addr must be a loopback address, got {a}")
+        }
+        a => Ok(a.map(|a| a.to_string())),
+    }
+}
+
+/// Mail settings, the DNS and delivery providers, and the edge socket, all from local
+/// configuration only (no network). Called before the proxy starts serving, so a
+/// misconfiguration fails boot cleanly.
 pub(crate) struct MailBoot {
     pub(crate) settings: MailSettings,
     provider: Option<Arc<dyn DnsProvider>>,
+    mail_provider: Arc<dyn MailProvider>,
+    edge: Option<(UnixListener, u32)>,
 }
 
 pub(crate) fn prepare(args: &Args) -> anyhow::Result<MailBoot> {
     let settings = settings(args)?;
     let provider = provider(args, &settings)?;
-    Ok(MailBoot { settings, provider })
+    let mail_provider = mail_provider(args)?;
+    edge_http_addr(args)?;
+    let edge = edge_socket(args)?;
+    Ok(MailBoot { settings, provider, mail_provider, edge })
 }
 
-/// Spawn the reconciler. Without a provider it still garbage-collects and retires keys.
-pub(crate) fn spawn_reconciler(boot: MailBoot, state: &Arc<AppState>) {
+/// Spawn the mail loops: the DNS reconciler (without a DNS provider it still garbage-collects and
+/// retires keys), the provider provisioner, the ledger GC, and the edge socket server.
+pub(crate) fn spawn(boot: MailBoot, state: &Arc<AppState>) {
     if boot.provider.is_none() {
         tracing::info!("mail DNS reconciler: no provider configured; mail records are not published");
     }
+    let mail = &state.mail;
     tokio::spawn(reconcile_loop(
         state.store.clone(),
         boot.provider,
         state.dns_lookup.clone(),
-        state.mail.clone(),
+        mail.clone(),
     ));
+    tokio::spawn(provision_loop(
+        state.store.clone(),
+        boot.mail_provider,
+        mail.provision_kick.clone(),
+        mail.kick.clone(),
+    ));
+    tokio::spawn(ledger_gc_loop(state.store.clone()));
+    match boot.edge {
+        Some((listener, uid)) => {
+            let edge = EdgeState::new(state.store.clone(), mail.guard.suffix(), mail.provision_kick.clone());
+            let router = edge_router(Arc::new(edge));
+            tracing::info!(edge_uid = uid, "mail edge socket: serving");
+            tokio::spawn(crate::mail_edge::serve(listener, uid, router, crate::mail_edge::so_peercred_uid));
+        }
+        None => tracing::info!("mail edge socket: not configured; outbound mail can't be sent"),
+    }
 }
 
 #[cfg(test)]
@@ -102,5 +168,32 @@ mod tests {
         assert!(prepare(&args(&["--domain", "localhost", "--mail-dns-zone-id", "abc", "--mail-dns-token-file", "/nonexistent"])).is_err());
         assert!(prepare(&args(&["--mail-dns-zone-id", "abc"])).is_err(), "zone id without token file");
         assert!(prepare(&args(&["--mail-dns-suffix", "jkbase.app"])).is_err(), "a zone apex is never a suffix");
+    }
+
+    #[tokio::test]
+    async fn mail_flags_come_in_pairs_and_stay_local() {
+        // SES: credentials and topic together; a bad topic or a missing file fails boot.
+        assert!(prepare(&args(&["--mail-ses-control-credentials-file", "/nonexistent"])).is_err());
+        assert!(prepare(&args(&["--mail-ses-events-topic-arn", "arn:aws:sns:ca-central-1:315720995216:t"])).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let creds = dir.path().join("ses");
+        std::fs::write(&creds, "AWS_ACCESS_KEY_ID=a\nAWS_SECRET_ACCESS_KEY=b\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let c = creds.to_str().unwrap();
+        assert!(prepare(&args(&["--mail-ses-control-credentials-file", c, "--mail-ses-events-topic-arn", "arn:aws:sns:ca-central-1:315720995216:t"])).is_ok());
+        assert!(
+            prepare(&args(&["--mail-ses-control-credentials-file", c, "--mail-ses-events-topic-arn", "arn:aws:sns:us-east-1:315720995216:t"])).is_err(),
+            "topic outside the SES region"
+        );
+        // Edge socket: path and uid together; the edge HTTP addr is loopback only.
+        assert!(prepare(&args(&["--mail-socket", "/x.sock"])).is_err());
+        assert!(prepare(&args(&["--mail-edge-uid", "990"])).is_err());
+        assert!(prepare(&args(&["--mail-edge-addr", "0.0.0.0:8025"])).is_err());
+        let a = args(&["--mail-edge-addr", "127.0.0.1:8025"]);
+        assert_eq!(edge_http_addr(&a).unwrap().as_deref(), Some("127.0.0.1:8025"));
+        assert_eq!(edge_http_addr(&args(&[])).unwrap(), None);
+        let none = prepare(&args(&[])).unwrap();
+        assert!(none.edge.is_none());
     }
 }

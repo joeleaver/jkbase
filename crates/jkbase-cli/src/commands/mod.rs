@@ -8,6 +8,7 @@ mod domain;
 mod l4;
 mod logs;
 mod mail;
+mod mail_outbound;
 mod project;
 mod quota;
 mod release_sig;
@@ -124,6 +125,13 @@ pub enum Command {
         /// it to the server's default.
         #[arg(long)]
         set_build_vcpus: Option<u32>,
+        /// Set the daily outbound-mail ceiling, in recipients (capped at the platform default
+        /// or current grant). Warm-up starts new senders below it and doubles weekly.
+        #[arg(long)]
+        set_mail_per_day: Option<u64>,
+        /// Set how much outbound mail may wait in the spool at once, in MiB (capped likewise)
+        #[arg(long)]
+        set_mail_spool_mib: Option<u64>,
         /// Platform-operator admin token. With a valid token the server allows
         /// raising limits above the platform defaults (operator-only; ignored by a
         /// server started without --admin-token). Falls back to $JKBASE_ADMIN_TOKEN.
@@ -243,6 +251,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             set_build_mem_mib,
             set_build_timeout,
             set_build_vcpus,
+            set_mail_per_day,
+            set_mail_spool_mib,
             admin_token,
             api,
         } => {
@@ -253,6 +263,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 build_mem_mib: set_build_mem_mib,
                 build_timeout_secs: set_build_timeout,
                 build_vcpus: set_build_vcpus,
+                mail_per_day: set_mail_per_day,
+                mail_spool_mib: set_mail_spool_mib,
             };
             quota::run_quota(project, set, admin_token, api).await
         }

@@ -89,6 +89,14 @@ pub struct QuotaLimits {
     /// CPU slows builds but can't take the host down, and the grant is the operator's call.
     #[serde(default)]
     pub build_vcpus: Option<u32>,
+    /// Managed mail: the daily send ceiling, in recipients (§4(f)). Warm-up climbs to it from
+    /// [`crate::mail::policy::DEFAULT_DAILY_CAP`]; only an admin raises it (it spends the shared
+    /// provider account's reputation and quota).
+    #[serde(default = "default_mail_sent_per_day")]
+    pub mail_sent_per_day: u64,
+    /// Managed mail: bytes this project may have queued in the edge's spool at once.
+    #[serde(default = "default_mail_queued_bytes_max")]
+    pub mail_queued_bytes_max: u64,
 }
 
 /// Smallest build-VM RAM an override may set: below this the build kernel + jkbuild +
@@ -116,6 +124,16 @@ pub const BUILD_VCPUS_MAX: u32 = 16;
 const DEFAULT_BUILD_SECONDS_PER_MONTH: u64 = 1000 * 60;
 fn default_build_seconds_per_month() -> u64 {
     DEFAULT_BUILD_SECONDS_PER_MONTH
+}
+
+const DEFAULT_MAIL_SENT_PER_DAY: u64 = crate::mail::policy::DEFAULT_DAILY_CAP;
+fn default_mail_sent_per_day() -> u64 {
+    DEFAULT_MAIL_SENT_PER_DAY
+}
+
+const DEFAULT_MAIL_QUEUED_BYTES_MAX: u64 = 256 * 1024 * 1024;
+fn default_mail_queued_bytes_max() -> u64 {
+    DEFAULT_MAIL_QUEUED_BYTES_MAX
 }
 
 pub(super) const DEFAULT_MAX_OBJECTS: u64 = 1_000_000;
@@ -147,6 +165,8 @@ pub const DEFAULT_QUOTA: QuotaLimits = QuotaLimits {
     build_mem_mib: None,
     build_timeout_secs: None,
     build_vcpus: None,
+    mail_sent_per_day: DEFAULT_MAIL_SENT_PER_DAY,
+    mail_queued_bytes_max: DEFAULT_MAIL_QUEUED_BYTES_MAX,
 };
 
 /// Enforcement state for a project. Source of truth for the wake gate, so a

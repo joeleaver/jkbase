@@ -162,7 +162,7 @@ reputation, not ours. Prod had no open :25 connections from tenants when it ship
 ```
                       internet
           ┌──────────────┼───────────────────────────────┐
-          │ :25 (MX)     │ :443 mail.{domain}             │ SES events (SNS → HTTPS)
+          │ :25 (MX)     │ :443 mail.{domain}             │ SES events (SNS → SQS, pulled)
           ▼              ▼                                ▼
    systemd jkbase-smtp.socket      jkbase-proxy (reserved label `mail`)
           │ fd hand-off                   │ loopback
@@ -472,8 +472,14 @@ belong to two tenants, and the tenant count stays well inside the per-account li
 messages for tests and the on-box e2e. AWS credentials are an IAM user scoped to `ses:*` on the one
 account and region, in a drop-in like the admin token. Region (D12).
 
-**Events back (P0-MAIL-9).** SNS posts to `https://mail.{domain}/_provider/ses`. A valid SNS
-signature only proves that *some* AWS topic sent the message: anyone can create a topic in their own
+**Events back (P0-MAIL-9).** SES publishes to our SNS topic, which delivers to one SQS queue
+(raw delivery off, so each message is the signed SNS envelope); jkbase-mail long-polls that queue
+(`ReceiveMessage`, 20 s wait, up to 10 messages) with the send key, whose only other rights are
+`DeleteMessage` and `ChangeMessageVisibility` on that queue. There is no public endpoint: a push
+endpoint does a cert fetch, an RSA verify and a server call for anyone who posts, and no limit on
+it could keep junk from making SNS give up on real events. SQS confirms its own subscription, so
+the edge accepts only `Notification` envelopes. The queue policy admits only our topic, but the
+edge still checks every envelope in full, as defence in depth. A valid SNS signature only proves that *some* AWS topic sent the message: anyone can create a topic in their own
 account and have AWS sign forged complaint events naming another project's messages, pushing that
 project over the reputation gate. So jkbase-mail accepts an event only if **all** of these hold:
 
@@ -481,11 +487,19 @@ project over the reputation gate. So jkbase-mail accepts an event only if **all*
 - `SignatureVersion` is `2` (SHA-256), and the signature verifies;
 - `SigningCertURL` matches `^https://sns\.<region>\.amazonaws\.com/[^/?#]+\.pem$` exactly (anchored,
   not a substring), and the fetched cert is cached by URL;
-- the `Timestamp` is within an hour, and the `MessageId` hasn't been processed (replay cache; an
-  id is recorded only after its event is durably applied, so an SNS retry after a crash still lands);
-- for `SubscriptionConfirmation`, the topic matches and `SubscribeURL` is `https` with host exactly
-  `sns.<region>.amazonaws.com` (host check only; the path is SNS's) before we fetch it (otherwise
-  it's an SSRF).
+- the `Timestamp` is at most a day old (a message waits in the queue through retries, and may be
+  redriven from the dead-letter queue) and at most an hour ahead, and the `MessageId` hasn't been
+  processed (replay cache, kept two days; an id is recorded only after its event is durably
+  applied, so a redelivery after a crash still lands).
+
+Each message ends one of three ways: applied, already applied, or SES's setup notice → deleted
+(an unknown provider id too, after a short grace); our side failed (server unreachable, cert fetch
+failed) → held in hand, hidden and retried, or parked past its project's share (see "Our own
+outage doesn't spend receives" in §4(f) "As built in M2"); anything else (signature, topic, cert
+or age check failed, not a readable SES event, the server refused it) → logged as an error with
+its SNS `MessageId` and left, so after five receives the redrive policy moves it to
+`jkbase-mail-events-dlq` for the operator. The poller never spins: after a failed receive, or a
+round with failures while our side looks down for everyone, it pauses 1–2 s, doubling to a minute, with jitter.
 
 Header names are matched case-insensitively everywhere in this doc, and a header name with
 whitespace before the colon is rejected, not normalised.
@@ -532,6 +546,142 @@ Outbound is **off by default**, and the gates are absolute caps, per `smarter-l4
   pauses only the stream whose rates crossed.
 - **No content scanning in v1.** Senders are hand-approved and capped, so outbound content scanning
   isn't worth its false positives yet. Revisit if abuse gets past the approval step.
+
+**As built in M2 (transactional stream only; where §4(d)–(f) left a choice, or the build found a
+better one):**
+
+- **The `DeliveryBackend` trait is split by process.** Provisioning (`MailProvider`,
+  `jkbase-control/src/mail/provision.rs`; `SesProvisioner` in `jkbase-server/src/mail_ses/`) runs in
+  the trusted server, which holds the DKIM keys and approval state. The sandboxed edge only
+  `submit`s (`jkbase-mail/src/backend/`), so its credential can only send and it never sees a
+  private key (P0-MAIL-8). Two IAM users: `jkbase-mail-send` (SendEmail, only with a `prj-*` tenant)
+  and `jkbase-mail-control` (tenants, configuration sets, identities, pause; can't send).
+- **Provider names use a random `mail_id`**, minted when outbound is requested: tenant and
+  configuration set are both `prj-<mail_id>-tx`. Counters and suppressions are keyed by it, so a
+  re-created slug (new owner, new `mail_id`) starts clean, and teardown works from the provisioned
+  row even after the project row is gone.
+- **Provisioning is a reconcile pass**, like DNS: for each approved project, the tenant +
+  configuration set (account suppression off, events to our SNS topic), one BYODKIM identity per
+  verified domain with MAIL FROM `bounce.<domain>` (the private key sent as base64 PKCS#1 DER),
+  association, and the provider pause mirrored from ours. Each step is recorded as it succeeds, so a
+  failed call resumes next pass; an identity a domain's new owner still uses is dissociated, not
+  deleted. An identity is recorded (and so sendable) only once it is associated.
+- **D11 gates DNS too:** records are published only for approved projects, and losing approval
+  unpublishes at once.
+- **Rotation switches the provider first.** Once a pending key has been visible a negative-cache
+  TTL, the provisioner switches the identity to it; the DNS reconciler promotes only when the
+  provider already signs with the pending key.
+- **The daily cap counts recipients**, not messages (stricter: a 50-recipient message is 50).
+  Warm-up starts at 200/day and doubles per week since approval up to `mail_sent_per_day`; lifting a
+  gate pause restarts warm-up. The 20/minute burst is per `mail_id` and in memory (a restart forgives
+  at most a minute; the daily cap is durable). A project blocked for bandwidth can't send:
+  `mail_bytes` count toward bandwidth (§4(i)). `mail_bytes` is the leg to the provider, which
+  jkbase pays for wherever the message came from; a send from the project's own VM also crossed
+  its TAP, and that leg is metered as the VM's traffic like any other request it makes.
+- **The gate is one write transaction** (`Store::authorize_mail_send`): key → owner re-bind →
+  approval → global/project/stream pause → stream → provisioned → From/Sender alignment → recipients
+  → suppression → size → bandwidth block → daily cap → burst → reservation. A refusal reserves
+  nothing. Failed and released sends return their reservation.
+- **Pauses stop spooled mail too.** The edge asks `/v1/check` before every submission attempt: a
+  pause holds the message (it still expires at 24 h), a lost approval or project drops it.
+- **Delivery is at-least-once.** SES has no idempotency key: a crash after SES accepted but before
+  the edge recorded the id can resend. The `Message-ID` (from the From domain) is stable, so
+  recipients' clients dedupe. Once the id is recorded only the report is retried.
+- **The spool** keeps envelopes in `RedbControlStore` and bodies as fsync'd files (temp, fsync,
+  rename, fsync dir) before `202`; `LocalFsBlobStore` wasn't used because it doesn't fsync the
+  directory after its rename. The per-project queued-bytes cap is reserved before any write.
+- **A send is authenticated before any of its body is read.** After the head (5 s to arrive; one
+  request per connection, 1024 connections) the edge asks the server `POST /v1/key` whose the
+  bearer key is; an unknown key is a 401 with the body unread. What's left to a caller without a
+  key, per source (the proxy-stamped address, IPv6 by /64): 32 requests in progress, and key
+  lookups at 2 waiting or in flight and 5/s after a burst of 10. Lookups reach the server at most
+  8 at a time platform-wide, handed out round-robin by source, so a flood from many addresses
+  can't starve a tenant's; one that can't get a turn in 5 s is a 503. A known key is cached for
+  60 s (8192 keys) only to skip the lookup; every send is still authorized in full.
+- **Bytes are only held for a known key, charged to its project:** 48 MiB and 32 requests per
+  project within 512 MiB, read as they arrive, and a body must stay ahead of a minimum rate (10 s
+  grace, then 8 KiB/s; 120 s in all), so holding memory costs the holder bandwidth. Parse work
+  (~3 more copies) has its own 256 MiB budget, taken once the whole body is in. With hyper's
+  per-connection buffers (1024 × 128 KiB) that's under 1 GiB, inside `MemoryMax=2G`.
+- **SNS signing certs:** one becomes *trusted* only when a body for our topic verifies under it;
+  trusted certs (4) are never evicted by fetched-but-unverified ones (a separate bounded cache)
+  and are kept in the spool dir so a restart doesn't start cold. Fetches are single-flight per
+  URL. The cert file name isn't narrowed to `SimpleNotificationService-<hex>.pem`; that bounds
+  nothing and would refuse every real event if AWS changed the scheme.
+- **The SNS topic must sign with `SignatureVersion=2`.** A new topic signs with 1 (SHA-1) by
+  default; the edge refuses version-1 envelopes (`sns/tests.rs`), so every event would be lost
+  until the topic is set to 2 (`aws sns set-topic-attributes --attribute-name SignatureVersion
+  --attribute-value 2`). The live proof hit exactly this.
+- **AWS resources (account 315720995216, `ca-central-1`; created 2026-12-15, Joe-approved).**
+  - SNS topic `jkbase-mail-events`. Only `ses.amazonaws.com` may publish to it, and only with
+    `aws:SourceAccount` set to our account. It signs with `SignatureVersion=2`.
+  - SQS queue `jkbase-mail-events`. SSE-SQS, 4-day retention, 60 s visibility, 20 s long-poll.
+    Its policy allows only `sqs:SendMessage` from `sns.amazonaws.com` with `aws:SourceArn` equal
+    to the topic. It is subscribed to the topic with raw delivery off, so the SNS envelope and
+    its signature survive.
+  - Dead-letter queue `jkbase-mail-events-dlq`. 14-day retention; the redrive moves a message
+    there after 5 receives (`maxReceiveCount`), and only from the events queue. Its policy only
+    denies other accounts and grants nothing. A message in it is an event we could not apply:
+    the operator reads the edge's `error!` line for its SNS MessageId, fixes the cause and
+    redrives.
+  - IAM user `jkbase-mail-send` (the edge) has one inline policy with two statements:
+    - `ses:SendEmail` and `ses:SendRawEmail` on `identity/*` and `configuration-set/prj-*`,
+      with `ses:TenantName` like `prj-*`;
+    - `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility` on
+      `arn:aws:sqs:ca-central-1:315720995216:jkbase-mail-events`, and nothing else.
+  - IAM user `jkbase-mail-control` (the server's provisioner) is unchanged from M1/M2.
+  - Keys are in 0600 files outside the repo, and Pimble Personal/Keys records where they are.
+- **One non-event message is acknowledged:** SES's verbatim topic-setup notice ("Successfully
+  validated SNS topic for Amazon SES event publishing."), sent when a configuration set gains its
+  SNS destination. It arrives whenever SES gets to it, interleaved with real events. Only that
+  exact text is deleted as done; any other verified notification that isn't a readable event is
+  logged as an error and left for the dead-letter queue, so an SES format change surfaces instead
+  of silently dropping events.
+- **Our own outage doesn't spend receives.** The 5 receives before the dead-letter queue are the
+  scarce thing, so an event that fails for our reasons (server down or hung, 5xx, cert fetch) is
+  *held*: kept hidden (300 s, renewed in batches every 90 s at the latest, before every chunk,
+  receive and pause, so it never reappears while held), retried every round, and handled at most
+  25 s at a time. Each receive is held up to 11 h (SQS's limit is 12 h), so 5 receives ride out
+  ~55 h before the dead-letter queue.
+- **No project holds up another's.** The poller's hand (1000) is shared by project, keyed by
+  SES's own `ses:tenant` tag (the configuration set if absent), which tenants can't set and which
+  is used for fairness only, never attribution. Retrying the held goes round-robin by project, ten
+  at a time, stopping at the first all-failed chunk or after 60 s. Past 1000 in hand, the project
+  with the most in hand *parks* its most-failed events: their visibility is set to the rest of
+  their hold and they leave the hand, with a warning. Parking costs no receive a hold wouldn't
+  (one per 11 h); a parked event just isn't retried until it comes back. So one project whose
+  events always fail (a per-project 5xx) rides its own receives into the
+  dead-letter queue while everyone else's are still received and applied a round or two after
+  they arrive.
+- **A whole outage holds everything.** The receive stops at a full hand only when our side looks
+  down for everyone: since the server last answered any event, events of two or more projects
+  failed and the server doesn't answer a health check (`/v1/health`, an empty write transaction,
+  asked only then), or an envelope couldn't be verified. Several projects failing while the server
+  answers is those projects' failure: their excess is parked like one project's. When it is down,
+  nothing is parked; the rest waits in the
+  queue, spending nothing, and rounds back off to one a minute until the server answers a retry.
+  One project's failures alone never stop the receive. Residual: a whole outage while only one
+  project's events arrive looks like that project failing, so its events past 1000 are parked and
+  come back when their hold ends rather than when the server does.
+- **An event that matches no send yet** (it beat the edge's `submitted`) is held too and asked
+  about again after 30 s, then 2 min, and dropped with a warning on the server's third such
+  answer. The grace counts answers, not receives, so receives spent by restarts never cut it short
+  (a restart, or parking, starts the count again).
+- **Freshness is 18 days**: the dead-letter queue's 14 plus the events queue's 4 after a redrive
+  back to it, so a late redrive is still applied. The server remembers applied SNS ids for 19
+  days, so a replay inside the window is still a duplicate.
+- **A refusal of jkbase's own request** (stale key, clock skew, IAM) keeps the mail until the 24 h
+  horizon; only a message-specific SES error fails it at once.
+- **Spooled mail is re-checked against its sender before every attempt:** a From domain the
+  project no longer holds, or a revoked key, drops it.
+- **The edge's unit** hides `/var/jkbase` (the store, holding every DKIM key, and the server's
+  tokens) and the private address ranges (the tenant bridges) from the edge entirely.
+- **The edge socket** (`/run/jkbase/mail-edge/policy.sock`) lives in a root-owned 0711 directory;
+  the socket is 0660 and the server checks `SO_PEERCRED` (the edge's uid, never root) on every
+  connection. Replies: 200 done, 409 final (stop retrying), 5xx retry.
+- **Not in M2:** the `[mail.events]` webhook (M4 brings `[mail.*]` config), marketing (M2b),
+  VM submission (M3), and the console tab (M5). In capture mode nothing is DKIM-signed (SES signs
+  in production).
 
 ### 4(g) Inbound dispatch to the app
 
@@ -887,12 +1037,12 @@ per junk connection near zero.
 | M0 | Drop tenant `tcp/25` egress (§2.1) | own small PR, first |
 | S1 | SES spike: confirm §1.3 and §4(c) assumptions | **done 2026-12-14**, results in §1.3 |
 | M1 | Mail domains, DKIM keys, mail keys, `DnsProvider` + Cloudflare reconciler for `m.jkbase.app` (D7), `jkbase mail domain/key` | PR; as built in §4(c) |
-| M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | PR (largest) |
+| M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | **built** (PR; as built in §4(f)); done once the live SES sandbox send has passed |
 | M3 | VM submission on `172.16.0.1:587` | PR |
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
 | M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | PR |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
-| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), first tenants (Joe's projects, lost-conn) | ops |
+| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the AWS event path exactly as listed in §4(f) "As built in M2": topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1), queue `jkbase-mail-events` (policy: `sqs:SendMessage` only from the topic via `aws:SourceArn`) with DLQ `jkbase-mail-events-dlq` (`maxReceiveCount` 5), the `jkbase-mail-send` SQS statement, and the unit's `--sqs-queue-url`, plus an alarm on the DLQ's depth, first tenants (Joe's projects, lost-conn) | ops |
 
 M1 → M2 → M3 are sequential; M2b follows M2. M4 depends only on M1 and can run beside M2.
 Phase 2 (mailboxes) is outlined in §12 and starts after M6.
