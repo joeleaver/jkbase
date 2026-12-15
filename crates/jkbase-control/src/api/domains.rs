@@ -308,7 +308,7 @@ impl VerifyLimiter {
     const REFILL_SECS: f64 = 6.0;
 
     /// Take one verify for `tenant`; `false` = over the limit.
-    fn try_take(&self, tenant: &str) -> bool {
+    pub(super) fn try_take(&self, tenant: &str) -> bool {
         let now = std::time::Instant::now();
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let refill = |(tokens, last): (f64, std::time::Instant)| {
@@ -326,7 +326,7 @@ impl VerifyLimiter {
     }
 }
 
-fn too_many(msg: String) -> axum::response::Response {
+pub(super) fn too_many(msg: String) -> axum::response::Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
         Json(ErrorResponse { error: msg }),
@@ -595,6 +595,14 @@ pub(super) async fn remove_domain(
     }
     deactivate_host(&state, &host).await;
     let _ = refresh_domain_cache(&state, &id);
+    // A mail domain rides on this custom domain: it stops being valid now (every mail read
+    // re-derives the binding), and dropping the row here takes its DNS records down on the next
+    // reconcile pass instead of the next GC sweep.
+    match state.store.remove_mail_domain(&id, &host) {
+        Ok(true) => state.mail.kick.notify_one(),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(error = %e, host = %host, "mail domain cascade failed; GC will retry"),
+    }
     info!(project = %id, host = %host, "domain removed");
     StatusCode::NO_CONTENT.into_response()
 }

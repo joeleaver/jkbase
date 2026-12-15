@@ -33,6 +33,7 @@ mod l4_ports;
 mod l4_runtime;
 mod layer_plan;
 mod log_shipper;
+mod mail_dns_cloudflare;
 mod metering;
 mod metering_loop;
 mod mirror;
@@ -262,6 +263,7 @@ async fn async_main() -> Result<()> {
         shipper: log_shipper.clone(),
     };
     boot::control::wire_lifecycle_callbacks(&mut state, &planes);
+    state.mail = boot::mail::settings(&args)?;
     state.project_gates = project_gates;
     state.objectstore_evict = Some(Arc::new(move |id: &str| objectstore_svc.invalidate(id)));
 
@@ -349,6 +351,9 @@ async fn async_main() -> Result<()> {
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
     // so the teardown sees the settled platform state.
+
+    // Managed mail: make jkbase's own DNS records under `m.{domain}` match the control store.
+    boot::mail::spawn_reconciler(&args, &state).await?;
 
     boot::loops::spawn_project_delete_retry_loop(state);
 

@@ -43,6 +43,8 @@ mod domains;
 mod errors;
 mod git;
 mod l4;
+mod mail;
+mod mail_keys;
 mod project_delete;
 mod projects;
 mod quota;
@@ -71,6 +73,9 @@ use activation::*;
 use domain_routing::*;
 use git::*;
 use l4::*;
+pub use mail::{MailDomainResponse, MailVerifyResponse, TenantDnsRecord};
+use mail::*;
+use mail_keys::*;
 use project_delete::*;
 
 pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
@@ -180,6 +185,27 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             "/projects/{id}/domains/{domain}",
             axum::routing::delete(remove_domain),
         )
+        .route(
+            "/projects/{id}/mail/domains",
+            get(list_mail_domains).post(add_mail_domain),
+        )
+        .route(
+            "/projects/{id}/mail/domains/{domain}",
+            delete(remove_mail_domain),
+        )
+        .route(
+            "/projects/{id}/mail/domains/{domain}/verify",
+            post(verify_mail_domain),
+        )
+        .route(
+            "/projects/{id}/mail/domains/{domain}/rotate",
+            post(rotate_mail_dkim),
+        )
+        .route(
+            "/projects/{id}/mail/keys",
+            get(list_mail_keys).post(create_mail_key),
+        )
+        .route("/projects/{id}/mail/keys/{key_id}", delete(revoke_mail_key))
         .route("/me", get(get_me))
         .route("/me/token", post(generate_new_token))
         .route("/me/password", post(change_password))

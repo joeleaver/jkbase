@@ -81,6 +81,10 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
     f.note("auth signing key", s.delete_signing_key(id));
     f.note("auth issuer keys", s.delete_all_issuer_keys(id));
     f.note("git-push credential", s.delete_repo_trigger(id));
+    // Managed mail: a recreated same-slug project must not inherit mail domains (their DKIM keys)
+    // or sending keys. The reconciler's next pass takes the domains' records out of DNS.
+    f.note("mail domains", s.delete_all_mail_domains(id));
+    f.note("mail keys", s.delete_all_mail_keys(id));
 }
 
 /// Everything else the control plane keeps per id: stored data (object-store root, managed-DB
