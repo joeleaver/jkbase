@@ -259,7 +259,16 @@ impl Store {
                 format!("a message must be 1 to {MAX_MESSAGE_BYTES} bytes"),
             ));
         }
-        // 8. Caps: the daily cap (recipients, warm-up), then the burst.
+        // 8. Caps. Mail bytes count toward bandwidth (§4(i)), so a project blocked for bandwidth
+        // sends nothing; then the daily cap (recipients, warm-up), then the burst.
+        if let Some(v) = txn.open_table(QUOTA_STATUS)?.get(project_id)?
+            && decode::<QuotaStatus>(v.value())?.bandwidth_blocked
+        {
+            return Ok(refuse(
+                RefusalCode::RateLimited,
+                "the project's monthly bandwidth quota is used up".to_string(),
+            ));
+        }
         let quota: QuotaLimits = match txn.open_table(QUOTAS)?.get(project_id)? {
             Some(v) => decode(v.value())?,
             None => DEFAULT_QUOTA,

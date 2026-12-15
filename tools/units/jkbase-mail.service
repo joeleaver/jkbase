@@ -49,8 +49,7 @@ ExecStart=/usr/local/bin/jkbase-mail \
     --backend ses \
     --ses-credentials-file ${CREDENTIALS_DIRECTORY}/ses-send \
     --ses-region ca-central-1 \
-    --sns-topic-arn arn:aws:sns:ca-central-1:315720995216:jkbase-mail-events \
-    --message-id-domain m.jkbase.app
+    --sns-topic-arn arn:aws:sns:ca-central-1:315720995216:jkbase-mail-events
 Restart=on-failure
 RestartSec=2
 # Give an in-flight send time to finish and be reported; the spool keeps the rest (P0-MAIL-5).

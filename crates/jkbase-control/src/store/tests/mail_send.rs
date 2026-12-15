@@ -545,3 +545,31 @@ fn submitted_meters_once_and_provider_ids_are_unique() {
     assert!(store.list_mail_sends("a", 10, true).unwrap().is_empty());
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn a_bandwidth_blocked_project_sends_nothing() {
+    let (store, path) = tmp_db();
+    let a = sender(&store, "a", "t1", "a.example.com");
+    let mut status = crate::store::QuotaStatus {
+        project_id: "a".into(),
+        bandwidth_blocked: true,
+        blocked_reason: Some("over".into()),
+        blocked_at: NOW,
+        blocked_month: 0,
+    };
+    store.save_quota_status(&status).unwrap();
+    assert_eq!(
+        code(authorize(
+            &store,
+            &req(&a, "hi@a.example.com", &["x@d.example"])
+        )),
+        RefusalCode::RateLimited
+    );
+    status.bandwidth_blocked = false;
+    store.save_quota_status(&status).unwrap();
+    ok(authorize(
+        &store,
+        &req(&a, "hi@a.example.com", &["x@d.example"]),
+    ));
+    let _ = std::fs::remove_file(&path);
+}
