@@ -1,0 +1,16 @@
+//! `jkbase-mail`: the managed-mail edge (docs/managed-mail-design.md §3, D4).
+//!
+//! A separate, sandboxed host process. It takes untrusted input — tenant sends on the HTTP API
+//! (`mail.{domain}/v1/send`) and provider events (`/_provider/ses`) — and holds no store, no DKIM
+//! private key and no DNS credential. Every policy decision is the server's, asked over the local
+//! socket ([`policy`]); this process parses strictly ([`message`]), spools durably before it
+//! answers `202` ([`spool`], P0-MAIL-5), hands messages to the [`backend`], and authenticates
+//! provider events before reporting them ([`sns`], P0-MAIL-9).
+
+pub mod api;
+pub mod backend;
+pub mod message;
+pub mod policy;
+pub mod sns;
+pub mod spool;
+pub mod worker;

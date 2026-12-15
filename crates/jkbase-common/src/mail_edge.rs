@@ -1,0 +1,252 @@
+//! The local-socket protocol between `jkbase-mail` (the sandboxed mail edge) and `jkbase-server`
+//! (trusted control), docs/managed-mail-design.md §3 and D4. One definition used by both ends, so
+//! they can't drift on a security seam.
+//!
+//! The edge holds no store, no DKIM key and no DNS credential. For every send it asks the server
+//! to **authorize** (the policy gate, §4(d): approval, pause, From alignment, recipients,
+//! suppression, size, caps — then a reservation), and it reports back what the provider did with
+//! the message (**submitted** / **failed**) and every verified provider **event** (§4(e)). The
+//! server attributes an event to a project only through the provider message id recorded at
+//! `submitted` (P0-MAIL-9), never through anything inside the event.
+//!
+//! Transport: HTTP/1.1 + JSON over a Unix socket that only the edge's uid may connect to (the
+//! server checks `SO_PEERCRED`). Paths are [`PATH_AUTHORIZE`] &c.
+
+use serde::{Deserialize, Serialize};
+
+pub const PATH_AUTHORIZE: &str = "/v1/authorize";
+pub const PATH_RELEASE: &str = "/v1/release";
+pub const PATH_SUBMITTED: &str = "/v1/submitted";
+pub const PATH_FAILED: &str = "/v1/failed";
+pub const PATH_EVENT: &str = "/v1/event";
+
+/// Envelope recipients per message (§4(d) step 3; also SES's `Destination` limit).
+pub const MAX_RECIPIENTS: usize = 50;
+/// Outbound message size cap (D9), checked on the final normalised bytes.
+pub const MAX_MESSAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// A send stream (§4(l)). Each is its own provider tenant and its own reputation gate, so a
+/// newsletter's complaints can't pause password resets (P0-MAIL-6). M2 accepts only
+/// `Transactional`; `Marketing` is M2b and is refused at the gate until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Stream {
+    #[default]
+    Transactional,
+    Marketing,
+}
+
+impl Stream {
+    pub const ALL: [Stream; 2] = [Stream::Transactional, Stream::Marketing];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stream::Transactional => "transactional",
+            Stream::Marketing => "marketing",
+        }
+    }
+
+    /// Suffix of the provider tenant/configuration-set name (`prj-<mail-id>-tx` / `-mk`).
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Stream::Transactional => "tx",
+            Stream::Marketing => "mk",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Stream> {
+        match s {
+            "transactional" => Some(Stream::Transactional),
+            "marketing" => Some(Stream::Marketing),
+            _ => None,
+        }
+    }
+}
+
+/// Ask the server whether a message may be sent, and reserve it against the caps if so.
+///
+/// Every address here was parsed by the edge's strict parser (one From mailbox, no group syntax,
+/// no comments); the server re-validates the shapes it relies on rather than trusting the edge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizeRequest {
+    /// The presented `jkmk_` secret. The server resolves it with `lookup_mail_key_by_secret` and
+    /// re-binds it to the project's current owner. Never logged on either side.
+    pub key_secret: String,
+    pub stream: Stream,
+    /// The single header From addr-spec (`local@domain`).
+    pub from: String,
+    /// The `Sender` addr-spec, if the message has one.
+    #[serde(default)]
+    pub sender: Option<String>,
+    /// Envelope recipients (addr-specs), already deduplicated case-insensitively.
+    pub recipients: Vec<String>,
+    /// Size of the normalised message the edge will spool.
+    pub size: u64,
+}
+
+/// What the edge needs to spool and submit an authorized message. Everything the provider is told
+/// about tenancy comes from here, never from the message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Authorization {
+    /// Server-minted id for this reservation; every later report names it.
+    pub send_id: String,
+    pub project_id: String,
+    /// Provider tenant and configuration-set name (`prj-<mail-id>-tx`).
+    pub provider_tenant: String,
+    pub configuration_set: String,
+    /// The project's per-project spool ceiling (bytes queued in the edge, `mail_queued_bytes`).
+    pub queued_bytes_max: u64,
+}
+
+/// A refusal from the policy gate. `code` is stable and machine-readable; `message` is safe to show
+/// the tenant (it never names another project's data).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: RefusalCode,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalCode {
+    /// Unknown, revoked or orphaned mail key.
+    Unauthorized,
+    /// The project isn't approved for outbound (D11).
+    NotApproved,
+    /// The stream, the project or all outbound is paused.
+    Paused,
+    /// The From/Sender isn't in one of the project's verified mail domains (P0-MAIL-2).
+    FromNotAllowed,
+    /// A recipient is on the project's suppression list.
+    Suppressed,
+    /// Too many recipients, no recipients, or a malformed address.
+    BadRecipients,
+    TooLarge,
+    /// A rate or daily cap has no room.
+    RateLimited,
+    /// The stream isn't available yet (marketing, until M2b).
+    StreamUnavailable,
+}
+
+impl RefusalCode {
+    /// The HTTP status the send API answers with.
+    pub fn http_status(self) -> u16 {
+        match self {
+            RefusalCode::Unauthorized => 401,
+            RefusalCode::NotApproved | RefusalCode::Paused | RefusalCode::FromNotAllowed => 403,
+            RefusalCode::Suppressed | RefusalCode::BadRecipients | RefusalCode::StreamUnavailable => 422,
+            RefusalCode::TooLarge => 413,
+            RefusalCode::RateLimited => 429,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum AuthorizeResponse {
+    Authorized(Authorization),
+    Refused(Refusal),
+}
+
+/// The edge couldn't spool an authorized message (disk, spool ceiling): give the reservation back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseRequest {
+    pub send_id: String,
+}
+
+/// The provider accepted the message. `provider_message_id` is what its events will name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubmittedReport {
+    pub send_id: String,
+    pub provider_message_id: String,
+}
+
+/// The message will never be delivered: a permanent provider refusal, or the retry window ran out.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailedReport {
+    pub send_id: String,
+    /// Short, content-free reason (P0-MAIL-10): an error code, never message text.
+    pub reason: String,
+}
+
+/// One provider event, already authenticated by the edge (topic, signature, cert URL, freshness).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderEvent {
+    /// The notification's own id (SNS `MessageId`): the server's replay key, recorded only in the
+    /// same transaction that applies the event, so a retry after a crash still lands.
+    pub notification_id: String,
+    pub provider_message_id: String,
+    pub kind: ProviderEventKind,
+    /// Event time (unix seconds) as the provider stated it.
+    pub timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProviderEventKind {
+    Delivery { recipients: Vec<String> },
+    /// `permanent` = a hard bounce (suppress, counts toward the gate). Transient bounces are
+    /// recorded only.
+    Bounce { permanent: bool, recipients: Vec<String> },
+    Complaint { recipients: Vec<String> },
+    /// The provider refused the message after accepting it (e.g. a virus verdict).
+    Reject,
+    DeliveryDelay { recipients: Vec<String> },
+    /// The provider rendered it but the recipient's server never answered; recorded only.
+    Other { name: String },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EventOutcome {
+    Applied,
+    /// The notification id was already applied.
+    Duplicate,
+    /// No send has this provider message id (a foreign or expired message): dropped.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventResponse {
+    pub outcome: EventOutcome,
+}
+
+/// Case-fold an addr-spec for suppression and dedup: the domain is case-insensitive (RFC 5321
+/// §2.4) and providers treat local parts case-insensitively in practice, so the safe direction —
+/// a suppression can't be dodged by re-casing — is to fold both.
+pub fn fold_address(addr: &str) -> String {
+    addr.trim().to_ascii_lowercase()
+}
+
+/// The domain of an addr-spec (after the last `@`), lowercased. `None` if there is no `@`.
+pub fn address_domain(addr: &str) -> Option<String> {
+    let (_, d) = addr.rsplit_once('@')?;
+    (!d.is_empty()).then(|| d.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_shapes_are_stable() {
+        let r = AuthorizeResponse::Refused(Refusal {
+            code: RefusalCode::FromNotAllowed,
+            message: "x".into(),
+        });
+        let j = serde_json::to_value(&r).unwrap();
+        assert_eq!(j["result"], "refused");
+        assert_eq!(j["code"], "from_not_allowed");
+        let e = ProviderEventKind::Bounce { permanent: true, recipients: vec!["a@b".into()] };
+        assert_eq!(serde_json::to_value(&e).unwrap()["type"], "bounce");
+        assert_eq!(serde_json::to_value(Stream::Transactional).unwrap(), "transactional");
+    }
+
+    #[test]
+    fn address_helpers() {
+        assert_eq!(fold_address(" A@Example.COM "), "a@example.com");
+        assert_eq!(address_domain("x@Mail.Acme.Example").as_deref(), Some("mail.acme.example"));
+        assert_eq!(address_domain("x@"), None);
+        assert_eq!(address_domain("nope"), None);
+    }
+}

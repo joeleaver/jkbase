@@ -15,6 +15,7 @@ members = [
     "crates/jkbase-objectstore",
     "crates/jkbuild",
     "crates/jkbuild-types",
+    "crates/jkbase-mail",
 ]
 
 # Shared package metadata; crates opt in with `license.workspace = true`.
