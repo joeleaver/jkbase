@@ -43,6 +43,18 @@ async fn build(src: &Path, build_id: u64) -> Option<Built> {
     build_in(PROJECT, REDB, src, build_id).await
 }
 
+/// Build-log lines naming the compile cache's path ([`jkbuild`'s `compile_cache::report`]).
+const COLD_NEW: &str = "jkbuild: compile cache: cold (no earlier build to reuse)";
+const WARM: &str = "jkbuild: compile cache: warm (reusing target/ from an earlier build)";
+const SAVED: &str = "jkbuild: compile cache: saved for the next build";
+
+/// `b`'s build log has every one of `lines`.
+fn says(b: &Built, lines: &[&str]) {
+    for l in lines {
+        assert!(b.log.contains(l), "build log lacks {l:?}:\n{}", b.log);
+    }
+}
+
 async fn build_in(project: &str, redb: &str, src: &Path, build_id: u64) -> Option<Built> {
     let start = Instant::now();
     let fx = networked_lang_build_opts(
@@ -116,8 +128,10 @@ async fn rust_compile_cache_cold_then_warm() {
 
     // Cargo's per-crate lines reach neither the build log nor the console, so reuse shows as
     // time (a warm build skips the whole dependency graph) and correctness as what is served.
+    // The build log names the path each build took (the only record of it on a live host).
     // 1. Cold: the compile cache is promoted with its record.
     let Some(b1) = build(&src, 1).await else { return };
+    says(&b1, &[COLD_NEW, SAVED]);
     let image = cc_image(&cache_dir);
     let meta1 = std::fs::read(meta_path(&image)).expect("promoted with a .meta");
     let cold = b1.secs;
@@ -126,6 +140,7 @@ async fn rust_compile_cache_cold_then_warm() {
     // 2. Unchanged rebuild: the dependency graph is reused.
     let b2 = build(&src, 2).await.expect("warm rebuild");
     let warm = b2.secs;
+    says(&b2, &[WARM, SAVED]);
     assert!(warm < cold * 0.6, "a warm build skips the deps: cold {cold:.1}s, warm {warm:.1}s");
     drop(b2);
 
@@ -133,6 +148,7 @@ async fn rust_compile_cache_cold_then_warm() {
     write(src.join("server/src/main.rs"), &main_rs("hello two"));
     let b3 = build(&src, 3).await.expect("warm build with a change");
     let changed = b3.secs;
+    says(&b3, &[WARM, SAVED]);
     assert!(changed < cold * 0.6, "a one-line change stays warm: cold {cold:.1}s, {changed:.1}s");
     serves(&b3, "hello two").await;
     let _ = std::fs::remove_dir_all(&b3.fx.staged);
@@ -148,6 +164,7 @@ async fn rust_compile_cache_cold_then_warm() {
     }
     let b4 = build(&src, 4).await.expect("a corrupted cache still builds");
     let recold = b4.secs;
+    says(&b4, &[COLD_NEW, SAVED]);
     assert!(recold > warm * 1.5, "the corrupt cache was dropped: warm {warm:.1}s, now {recold:.1}s");
     let meta4 = std::fs::read(meta_path(&cc_image(&cache_dir))).expect("re-promoted");
     assert_ne!(meta1, meta4, "a fresh image, not the corrupted one");
@@ -203,6 +220,7 @@ async fn rust_compile_cache_survives_a_build_script_writing_into_src() {
     drop(b2);
     let b3 = build_in(GEN_PROJECT, GEN_REDB, &src, 3).await.expect("third build");
     assert!(!b3.log.contains(RETRY), "cold-only: no doomed warm attempt:\n{}", b3.log);
+    says(&b3, &["jkbuild: compile cache: cold (this app builds cold", SAVED]);
     eprintln!("PASS: a build script writing into src/ retries cold once, then builds cold-only");
     let _ = std::fs::remove_dir_all(&src);
 }

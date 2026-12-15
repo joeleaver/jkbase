@@ -23,7 +23,7 @@ use jkbuild_types::{CacheMeta, Index};
 use std::ffi::CString;
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SRC: &str = "/src";
 const OUT: &str = "/out";
@@ -318,9 +318,13 @@ fn run_buildpack_pipeline(
         // sources were re-stamped without a compile is still correct (compile_cache::mtimes).
         ctx.compile_cache = CompileCache::attach_after_seal(ccache, Path::new(WORKSPACE));
         let compiled = fetched.and_then(|()| {
-            compile_cache::retry::compile_falling_back_cold(chosen.as_ref(), &mut ctx, Path::new(LAYERS), |m| {
-                let _ = append_log(m);
-            })
+            let started = Instant::now();
+            let compiled =
+                compile_cache::retry::compile_falling_back_cold(chosen.as_ref(), &mut ctx, Path::new(LAYERS), |m| {
+                    let _ = append_log(m);
+                });
+            let _ = append_log(&format!("jkbuild: compile took {:.1}s\n", started.elapsed().as_secs_f64()));
+            compiled
         });
         if let Some(cc) = ctx.compile_cache.take() {
             cc.finish();
@@ -527,7 +531,7 @@ fn reboot() -> ! {
     }
 }
 
-fn append_log(msg: &str) -> Result<()> {
+pub(crate) fn append_log(msg: &str) -> Result<()> {
     eprint!("{msg}");
     let mut f = std::fs::OpenOptions::new()
         .create(true)

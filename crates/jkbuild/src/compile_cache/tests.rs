@@ -75,7 +75,7 @@ fn the_room_guarantee_clears_target_on_bytes_or_inodes() {
 #[test]
 fn a_different_stamp_clears_target() {
     let (_d, root, ws) = dirs();
-    let cc = CompileCache::prepare(root.clone(), &ws, NEED, |_| Ok(PLENTY), 10 * S).unwrap();
+    let mut cc = CompileCache::prepare(root.clone(), &ws, NEED, |_| Ok(PLENTY), 10 * S).unwrap();
     put_target(&root);
     cc.key("A").unwrap();
     assert!(!root.join("target/release").exists(), "no stamp recorded yet: cleared");
@@ -116,13 +116,76 @@ fn a_cold_only_cache_starts_every_build_cold() {
 #[test]
 fn a_toolchain_change_clears_the_cold_only_mark() {
     let (_d, root, ws) = dirs();
-    let cc = prepared(&root, &ws);
+    let mut cc = prepared(&root, &ws);
     cc.key("stamp-a").unwrap();
     cc.mark_cold_only().unwrap();
     cc.key("stamp-a").unwrap();
     assert!(root.join(COLD_ONLY).exists(), "same stamp keeps it");
     cc.key("stamp-b").unwrap();
     assert!(!root.join(COLD_ONLY).exists(), "a new toolchain gets a warm chance again");
+}
+
+/// The build log names why a compile ran cold — the only record of it on a live host.
+mod cold_reasons {
+    use super::*;
+    use crate::compile_cache::report::{self, Cold};
+
+    #[test]
+    fn a_new_cache_has_no_earlier_build() {
+        let (_d, root, ws) = dirs();
+        let mut cc = prepared(&root, &ws);
+        assert_eq!(cc.cold, Some(Cold::NoEarlierBuild), "no manifest yet");
+        cc.key("A").unwrap();
+        assert_eq!(cc.cold, Some(Cold::NoEarlierBuild));
+    }
+
+    #[test]
+    fn a_kept_cache_is_not_cold_until_the_stamp_changes() {
+        let (_d, root, ws) = dirs();
+        prepared(&root, &ws).key("A").unwrap();
+        let mut cc = prepared(&root, &ws);
+        assert_eq!(cc.cold, None, "manifest and stamp from the earlier build");
+        cc.key("A").unwrap();
+        assert_eq!(cc.cold, None);
+        cc.key("B").unwrap();
+        assert_eq!(cc.cold, Some(Cold::ToolchainChanged));
+    }
+
+    #[test]
+    fn the_cold_only_mark_and_the_room_guarantee_say_so() {
+        let (_d, root, ws) = dirs();
+        prepared(&root, &ws).key("A").unwrap();
+        std::fs::write(root.join(COLD_ONLY), b"").unwrap();
+        assert_eq!(prepared(&root, &ws).cold, Some(Cold::ColdOnly));
+
+        let (_d, root, ws) = dirs();
+        prepared(&root, &ws).key("A").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let free = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Ok(if calls.get() == 1 { Room { bytes: 1, inodes: 1 } } else { PLENTY })
+        };
+        let cc = CompileCache::prepare(root.clone(), &ws, NEED, free, 100 * S).unwrap();
+        assert_eq!(cc.cold, Some(Cold::ShortOfRoom));
+    }
+
+    #[test]
+    fn a_cold_retry_says_so() {
+        let (_d, root, ws) = dirs();
+        prepared(&root, &ws).key("A").unwrap();
+        let mut cc = prepared(&root, &ws);
+        cc.warm = true;
+        cc.clear_for_cold_retry().unwrap();
+        assert_eq!(cc.cold, Some(Cold::Retry));
+        assert!(cc.describe().contains("retrying after the warm compile failed"), "{}", cc.describe());
+    }
+
+    #[test]
+    fn the_lines_name_the_path() {
+        assert!(report::bound(true, None).contains("warm (reusing target/"));
+        assert!(report::bound(false, Some(Cold::ToolchainChanged)).contains("cold (the Rust toolchain"));
+        assert!(report::bound(false, None).contains("cold (no earlier build to reuse)"));
+    }
 }
 
 #[test]
