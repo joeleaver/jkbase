@@ -11,6 +11,8 @@ mod domains;
 mod hosts;
 mod l4_ports;
 mod mail;
+mod mail_events;
+mod mail_send;
 mod projects;
 mod quota;
 mod schedules;

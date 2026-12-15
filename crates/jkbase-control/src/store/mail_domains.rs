@@ -118,7 +118,7 @@ fn decode<T: serde::de::DeserializeOwned>(v: &[u8]) -> Result<T> {
 }
 
 /// The binding check over already-open tables (works in read and write txns alike).
-fn binding_valid_in(
+pub(super) fn binding_valid_in(
     domains: &impl ReadableTable<&'static str, &'static [u8]>,
     projects: &impl ReadableTable<&'static str, &'static [u8]>,
     md: &MailDomain,

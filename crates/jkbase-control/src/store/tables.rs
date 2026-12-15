@@ -142,6 +142,28 @@ pub(super) const MAIL_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new(
 /// Per-project index for mail keys: `{project_id}:{key_id}` → fingerprint.
 pub(super) const MAIL_KEYS_BY_PROJECT: TableDefinition<&str, &[u8]> =
     TableDefinition::new("mail_keys_by_project");
+/// Managed mail (M2) **outbound approval**, keyed by project id → [`super::MailOutbound`]
+/// (D11 approval, pauses, warm-up clock, the project's `mail_id`).
+pub(super) const MAIL_OUTBOUND: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_outbound");
+/// The platform-wide outbound kill switch (one row, `outbound`) → [`super::GlobalOutbound`].
+pub(super) const MAIL_GLOBAL: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_global");
+/// What exists at the delivery provider per `mail_id` → [`super::MailProvisioned`]. Outlives the
+/// project row, so teardown knows what to delete at the provider.
+pub(super) const MAIL_PROVISIONED: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_provisioned");
+/// The send ledger, keyed by send id → [`super::SendRecord`] (envelope metadata only, 30 days).
+pub(super) const MAIL_SENDS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_sends");
+/// Per-project log index: `{project_id}:{created:020}:{send_id}` → send id.
+pub(super) const MAIL_SENDS_BY_PROJECT: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_sends_by_project");
+/// Provider message id → send id, written at `submitted`: the ONLY way an event finds its
+/// project (P0-MAIL-9).
+pub(super) const MAIL_PROVIDER_IDS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_provider_ids");
+/// Per-day counters, `{mail_id}:{day:010}` → [`super::MailDay`] (cap reservations, gate counts).
+pub(super) const MAIL_DAILY: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_daily");
+/// The suppression list, `{mail_id}:{folded address}` → [`super::Suppression`].
+pub(super) const MAIL_SUPPRESSION: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_suppression");
+/// Applied provider notification ids → applied-at (u64 LE): the event replay cache.
+pub(super) const MAIL_SNS_SEEN: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_sns_seen");
 /// Cluster fleet membership (HA), one row per `jkbase-server` host instance, keyed
 /// by `host_id`. The leader's placement + dead-host detection (P3) read this; at HA
 /// P0 it is schema only — CRUD + tests, no loop touches it yet.

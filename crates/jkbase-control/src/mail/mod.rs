@@ -6,6 +6,7 @@
 
 pub mod dkim;
 pub mod dns;
+pub mod policy;
 pub mod reconcile;
 
 #[cfg(test)]

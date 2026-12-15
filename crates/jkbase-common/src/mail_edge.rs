@@ -19,6 +19,9 @@ pub const PATH_RELEASE: &str = "/v1/release";
 pub const PATH_SUBMITTED: &str = "/v1/submitted";
 pub const PATH_FAILED: &str = "/v1/failed";
 pub const PATH_EVENT: &str = "/v1/event";
+/// Asked by the delivery worker before each submission attempt, so a pause (admin, gate or global)
+/// stops mail already in the spool, not only new sends.
+pub const PATH_CHECK: &str = "/v1/check";
 
 /// Envelope recipients per message (§4(d) step 3; also SES's `Destination` limit).
 pub const MAX_RECIPIENTS: usize = 50;
@@ -28,7 +31,7 @@ pub const MAX_MESSAGE_BYTES: u64 = 10 * 1024 * 1024;
 /// A send stream (§4(l)). Each is its own provider tenant and its own reputation gate, so a
 /// newsletter's complaints can't pause password resets (P0-MAIL-6). M2 accepts only
 /// `Transactional`; `Marketing` is M2b and is refused at the gate until then.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Stream {
     #[default]
@@ -152,6 +155,25 @@ pub enum AuthorizeResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseRequest {
     pub send_id: String,
+}
+
+/// Before a submission attempt: may this spooled send go now?
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckRequest {
+    pub send_id: String,
+}
+
+/// The server's answer to [`CheckRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum CheckResponse {
+    /// Submit now.
+    Proceed,
+    /// Paused: keep it spooled and ask again later (it still expires at the retry horizon).
+    Hold { reason: String },
+    /// Never send it (the project or its approval is gone, or the send was already settled):
+    /// delete the body and report `failed`.
+    Drop { reason: String },
 }
 
 /// The provider accepted the message. `provider_message_id` is what its events will name.

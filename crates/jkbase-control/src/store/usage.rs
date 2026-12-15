@@ -34,6 +34,14 @@ pub struct UsageBucket {
     /// `#[serde(default)]` for back-compat with pre-warm-metering buckets.
     #[serde(default)]
     pub warm_seconds: u64,
+    /// Managed mail: recipients the provider accepted for this project this hour (metered at
+    /// `submitted`, so a send that never left isn't billed).
+    #[serde(default)]
+    pub mail_sent: u64,
+    /// Managed mail: bytes handed to the provider (message size × recipients, which is what the
+    /// provider carries). Counted into the bandwidth cap with the TAP bytes.
+    #[serde(default)]
+    pub mail_bytes: u64,
 }
 
 /// Summed month-to-date usage. Storage is the latest gauge, not summed.
@@ -46,6 +54,10 @@ pub struct MonthToDate {
     pub build_seconds: u64,
     #[serde(default)]
     pub warm_seconds: u64,
+    #[serde(default)]
+    pub mail_sent: u64,
+    #[serde(default)]
+    pub mail_bytes: u64,
 }
 
 /// Epoch seconds of the start (00:00:00) of the UTC calendar month containing
@@ -171,6 +183,29 @@ impl Store {
         Ok(())
     }
 
+    /// Add managed-mail usage to a project's hourly bucket, inside the caller's transaction (the
+    /// `submitted` report meters in the same commit that marks the send submitted, so a retried
+    /// report can't bill twice).
+    pub(super) fn add_mail_usage_in(
+        txn: &redb::WriteTransaction,
+        project_id: &str,
+        hour_epoch: u64,
+        sent: u64,
+        bytes: u64,
+    ) -> Result<()> {
+        let key = Self::usage_key(project_id, hour_epoch);
+        let mut table = txn.open_table(USAGE)?;
+        let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
+        let mut bucket: UsageBucket = match existing {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => UsageBucket { project_id: project_id.to_string(), hour_epoch, ..Default::default() },
+        };
+        bucket.mail_sent = bucket.mail_sent.saturating_add(sent);
+        bucket.mail_bytes = bucket.mail_bytes.saturating_add(bytes);
+        table.insert(key.as_str(), serde_json::to_vec(&bucket)?.as_slice())?;
+        Ok(())
+    }
+
     /// All buckets for a project with `hour_epoch` in `[from_hour, to_hour]`, oldest first.
     pub fn list_usage_for_project(
         &self,
@@ -217,6 +252,8 @@ impl Store {
                     mtd.tx_bytes = mtd.tx_bytes.saturating_add(b.tx_bytes);
                     mtd.build_seconds = mtd.build_seconds.saturating_add(b.build_seconds);
                     mtd.warm_seconds = mtd.warm_seconds.saturating_add(b.warm_seconds);
+                    mtd.mail_sent = mtd.mail_sent.saturating_add(b.mail_sent);
+                    mtd.mail_bytes = mtd.mail_bytes.saturating_add(b.mail_bytes);
                 }
                 if b.hour_epoch >= newest_hour {
                     newest_hour = b.hour_epoch;

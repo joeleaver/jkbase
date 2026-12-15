@@ -83,6 +83,8 @@ fn quota_default_override_and_status() {
                 build_mem_mib: Some(8192),
                 build_timeout_secs: Some(3600),
                 build_vcpus: Some(8),
+                mail_sent_per_day: 4000,
+                mail_queued_bytes_max: 1 << 20,
             },
         )
         .unwrap();
