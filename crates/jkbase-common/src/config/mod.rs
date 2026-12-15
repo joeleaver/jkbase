@@ -17,7 +17,7 @@ pub use facts::{
 };
 pub use function::{EgressPolicy, FunctionConfig, ResolvedEgress, resolve_egress};
 pub use l4::{L4PortConfig, L4Proto};
-pub use mail::{MailConfig, MailEventsConfig, MailInboundConfig};
+pub use mail::{MailConfig, MailEventsConfig, MailInboundConfig, fold_local, is_local_char};
 pub use server::{Builder, HealthCheckConfig, ServerConfig, VolumeConfig, rel_within};
 pub use site::{HostingConfig, ResolvedSite, SiteBuild, SiteConfig};
 

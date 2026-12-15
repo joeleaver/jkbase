@@ -164,6 +164,16 @@ pub(super) const MAIL_DAILY: TableDefinition<&str, &[u8]> = TableDefinition::new
 pub(super) const MAIL_SUPPRESSION: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_suppression");
 /// Applied provider notification ids → applied-at (u64 LE): the event replay cache.
 pub(super) const MAIL_SNS_SEEN: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_sns_seen");
+/// Inbound ledger (M4), `{in_id}|{project_id}|{folded rcpt}` → [`super::InboundRecord`].
+pub(super) const MAIL_INBOUND: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_inbound");
+/// `{project_id}:{created:020}:{row key}` → row key: the owner's newest-first log and GC.
+pub(super) const MAIL_INBOUND_BY_PROJECT: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_inbound_by_project");
+/// `{project_id}:{day:010}` → recipients accepted that UTC day (u64 JSON).
+pub(super) const MAIL_INBOUND_DAILY: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_inbound_daily");
+/// `project_id` → the inbound POST signing secret (`jkms_…`).
+pub(super) const MAIL_INBOUND_SECRETS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_inbound_secrets");
 /// Cluster fleet membership (HA), one row per `jkbase-server` host instance, keyed
 /// by `host_id`. The leader's placement + dead-host detection (P3) read this; at HA
 /// P0 it is schema only — CRUD + tests, no loop touches it yet.

@@ -24,6 +24,7 @@ mod hosts;
 mod l4_ports;
 mod mail_domains;
 mod mail_events;
+mod mail_inbound;
 mod mail_keys;
 mod mail_outbound;
 mod mail_sends;
@@ -49,6 +50,7 @@ pub use hosts::*;
 pub use l4_ports::*;
 pub use mail_domains::*;
 pub use mail_events::*;
+pub use mail_inbound::*;
 pub use mail_keys::*;
 pub use mail_outbound::*;
 pub use mail_sends::*;
@@ -120,6 +122,10 @@ impl Store {
         let _ = txn.open_table(MAIL_DAILY)?;
         let _ = txn.open_table(MAIL_SUPPRESSION)?;
         let _ = txn.open_table(MAIL_SNS_SEEN)?;
+        let _ = txn.open_table(MAIL_INBOUND)?;
+        let _ = txn.open_table(MAIL_INBOUND_BY_PROJECT)?;
+        let _ = txn.open_table(MAIL_INBOUND_DAILY)?;
+        let _ = txn.open_table(MAIL_INBOUND_SECRETS)?;
         let backfilled = projects::backfill_generations(&txn)?;
         txn.commit()?;
         if backfilled > 0 {

@@ -97,6 +97,10 @@ pub struct QuotaLimits {
     /// Managed mail: bytes this project may have queued in the edge's spool at once.
     #[serde(default = "default_mail_queued_bytes_max")]
     pub mail_queued_bytes_max: u64,
+    /// Managed mail: inbound recipients this project may accept per UTC day (M4, §4(b)). Past
+    /// it RCPT answers 452, so the sender retries tomorrow; nothing is accepted then dropped.
+    #[serde(default = "default_mail_received_per_day")]
+    pub mail_received_per_day: u64,
 }
 
 /// Smallest build-VM RAM an override may set: below this the build kernel + jkbuild +
@@ -136,6 +140,11 @@ fn default_mail_queued_bytes_max() -> u64 {
     DEFAULT_MAIL_QUEUED_BYTES_MAX
 }
 
+const DEFAULT_MAIL_RECEIVED_PER_DAY: u64 = 2000;
+fn default_mail_received_per_day() -> u64 {
+    DEFAULT_MAIL_RECEIVED_PER_DAY
+}
+
 pub(super) const DEFAULT_MAX_OBJECTS: u64 = 1_000_000;
 fn default_max_objects() -> u64 {
     DEFAULT_MAX_OBJECTS
@@ -167,6 +176,7 @@ pub const DEFAULT_QUOTA: QuotaLimits = QuotaLimits {
     build_vcpus: None,
     mail_sent_per_day: DEFAULT_MAIL_SENT_PER_DAY,
     mail_queued_bytes_max: DEFAULT_MAIL_QUEUED_BYTES_MAX,
+    mail_received_per_day: DEFAULT_MAIL_RECEIVED_PER_DAY,
 };
 
 /// Enforcement state for a project. Source of truth for the wake gate, so a

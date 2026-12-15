@@ -2379,6 +2379,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "idna",
  "jkbase-common",
  "redb",
  "reqwest",

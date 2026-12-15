@@ -22,6 +22,7 @@ fn partial_quota_set_preserves_unspecified_caps() {
         build_vcpus: Some(8),
         mail_sent_per_day: 4000,
         mail_queued_bytes_max: 1 << 20,
+        mail_received_per_day: 2000,
     };
 
     // Admin raises ONLY bandwidth (above default); every other cap omitted.
