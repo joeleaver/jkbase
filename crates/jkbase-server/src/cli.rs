@@ -240,6 +240,30 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_SES_REGION", default_value = "ca-central-1")]
     pub(crate) mail_ses_region: String,
 
+    /// 0600 drop-in with the `jkbase-mail-control` SES key pair (`AWS_ACCESS_KEY_ID=` /
+    /// `AWS_SECRET_ACCESS_KEY=` lines), which provisions tenants and identities but can't send.
+    /// Unset = no provider: provisioning is recorded locally (dev, the on-box e2e).
+    #[arg(long, env = "JKBASE_MAIL_SES_CONTROL_CREDENTIALS_FILE")]
+    pub(crate) mail_ses_control_credentials_file: Option<PathBuf>,
+
+    /// The SNS topic every configuration set sends its events to; it also fixes the SES account.
+    /// Required with the credentials file.
+    #[arg(long, env = "JKBASE_MAIL_SES_EVENTS_TOPIC_ARN")]
+    pub(crate) mail_ses_events_topic_arn: Option<String>,
+
+    /// Path of the mail edge's policy socket (jkbase-mail's `--policy-socket`). Unset = no socket.
+    #[arg(long, env = "JKBASE_MAIL_SOCKET")]
+    pub(crate) mail_socket: Option<PathBuf>,
+
+    /// The only uid allowed on the mail socket (the `jkbase-mail` user; never 0). Required with it.
+    #[arg(long, env = "JKBASE_MAIL_EDGE_UID")]
+    pub(crate) mail_edge_uid: Option<u32>,
+
+    /// Loopback address of jkbase-mail's HTTP listener; `mail.{domain}` is forwarded there.
+    /// Unset = the `mail.` host isn't served.
+    #[arg(long, env = "JKBASE_MAIL_EDGE_ADDR")]
+    pub(crate) mail_edge_addr: Option<std::net::SocketAddr>,
+
     /// The platform's own public/uplink IP(s) (comma-separated) — where the proxy /
     /// control API / object-store terminate. Stamped into each VM's `_platform.json` as the
     /// Zone-2 deny-set so a function cannot reach `api.{domain}` (control plane) by IP or

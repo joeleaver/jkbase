@@ -351,8 +351,9 @@ async fn async_main() -> Result<()> {
     // Probe every Running VM's agent; record + restart one that stops answering (2026-12-11).
     agent_watchdog::spawn(planes.platform.clone(), state.clone());
 
-    // Managed mail: make jkbase's own DNS records under `m.{domain}` match the control store.
-    boot::mail::spawn_reconciler(mail_boot, &state);
+    // Managed mail: jkbase's own DNS records under `m.{domain}` and the delivery provider made to
+    // match the control store, the send-ledger GC, and the mail edge's policy socket.
+    boot::mail::spawn(mail_boot, &state);
 
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
