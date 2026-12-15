@@ -64,4 +64,6 @@ jkbase-control = { workspace = true, features = ["test-support"] }
 toml = { workspace = true }
 rustls-pemfile = { workspace = true }
 tempfile = "3"
+# The hand-run live SES proof (`mail_live_tests.rs`) drives the real edge against SES.
+jkbase-mail = { path = "../jkbase-mail" }
 tokio = { workspace = true, features = ["test-util"] }

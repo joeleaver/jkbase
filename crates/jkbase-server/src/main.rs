@@ -36,6 +36,8 @@ mod log_shipper;
 mod mail_dns_cloudflare;
 mod mail_edge;
 mod mail_ses;
+#[cfg(test)]
+mod mail_live_tests;
 mod metering;
 mod metering_loop;
 mod mirror;

@@ -2514,6 +2514,7 @@ dependencies = [
  "hyper-util",
  "jkbase-common",
  "jkbase-control",
+ "jkbase-mail",
  "jkbase-objectstore",
  "jkbase-orch",
  "jkbase-proxy",
