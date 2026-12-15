@@ -171,6 +171,7 @@ async fn live_cloudflare_round_trip() {
     let token_file = std::env::var("JKBASE_MAIL_DNS_LIVE_TOKEN_FILE").expect("JKBASE_MAIL_DNS_LIVE_TOKEN_FILE");
     let token = std::fs::read_to_string(token_file).unwrap().trim().to_string();
     let zone_name = std::env::var("JKBASE_MAIL_DNS_LIVE_ZONE_NAME").expect("JKBASE_MAIL_DNS_LIVE_ZONE_NAME");
+    let zone_name = zone_name.trim().trim_end_matches('.').to_ascii_lowercase();
     assert_ne!(zone_name, "jkbase.app", "never write to the live platform zone");
     let guard = MailDnsGuard::new(&format!("jkm-live.{zone_name}")).unwrap();
     let dns = CloudflareDns::new(token, zone, guard.clone()).unwrap();

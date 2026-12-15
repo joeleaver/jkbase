@@ -386,3 +386,17 @@ async fn the_loop_waits_out_a_provider_outage() {
     task.abort();
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn deletes_are_budgeted_per_window_not_per_pass() {
+    let t0 = tokio::time::Instant::now();
+    let mut w = DeleteWindow::new(t0);
+    assert_eq!(w.allowance(t0), MAX_DELETES_PER_PASS);
+    w.record(30);
+    // Kicked passes seconds apart share what's left.
+    assert_eq!(w.allowance(t0 + std::time::Duration::from_secs(2)), MAX_DELETES_PER_PASS - 30);
+    w.record(MAX_DELETES_PER_PASS - 30);
+    assert_eq!(w.allowance(t0 + std::time::Duration::from_secs(4)), 0);
+    // A new window starts after the sweep interval.
+    assert_eq!(w.allowance(t0 + std::time::Duration::from_secs(601)), MAX_DELETES_PER_PASS);
+}

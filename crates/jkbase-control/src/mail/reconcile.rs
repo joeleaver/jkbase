@@ -182,6 +182,32 @@ pub async fn run_pass(
     Ok(report)
 }
 
+/// The reconciler's delete allowance: [`MAX_DELETES_PER_PASS`] per [`SWEEP_EVERY`] of wall-clock
+/// time, shared by every pass in the window.
+pub(crate) struct DeleteWindow {
+    start: tokio::time::Instant,
+    used: usize,
+}
+
+impl DeleteWindow {
+    pub(crate) fn new(now: tokio::time::Instant) -> Self {
+        Self { start: now, used: 0 }
+    }
+
+    /// Deletes the next pass may make (starting a new window if the current one is over).
+    pub(crate) fn allowance(&mut self, now: tokio::time::Instant) -> usize {
+        if now.saturating_duration_since(self.start) >= SWEEP_EVERY {
+            self.start = now;
+            self.used = 0;
+        }
+        MAX_DELETES_PER_PASS.saturating_sub(self.used)
+    }
+
+    pub(crate) fn record(&mut self, deleted: usize) {
+        self.used = self.used.saturating_add(deleted);
+    }
+}
+
 /// Run passes forever: immediately, then on each kick (debounced) or every [`SWEEP_EVERY`]. Without
 /// a provider (no DNS credential configured) passes still garbage-collect and retire, but publish
 /// nothing — and since a pending key can't become visible, no rotation completes.
@@ -198,8 +224,7 @@ pub async fn reconcile_loop(
     let mut preflight_backoff = PREFLIGHT_BACKOFF_MIN;
     // Deletes are budgeted per SWEEP_EVERY of wall-clock time, not per pass, so tenant-triggered
     // kicks can't turn a store bug that reads as "no domains" into a fast drain of the zone.
-    let mut window_start = tokio::time::Instant::now();
-    let mut deletes_in_window = 0usize;
+    let mut deletes = DeleteWindow::new(tokio::time::Instant::now());
     loop {
         if let Some(p) = provider.as_deref()
             && !ready
@@ -218,16 +243,12 @@ pub async fn reconcile_loop(
                 }
             }
         }
-        if window_start.elapsed() >= SWEEP_EVERY {
-            window_start = tokio::time::Instant::now();
-            deletes_in_window = 0;
-        }
-        let allowance = MAX_DELETES_PER_PASS.saturating_sub(deletes_in_window);
+        let allowance = deletes.allowance(tokio::time::Instant::now());
         let active = if ready { provider.as_deref() } else { None };
         let now = crate::auth::timestamp();
         match run_pass(&store, active, &lookup, &settings, now, allowance).await {
             Ok(r) => {
-                deletes_in_window += r.deleted;
+                deletes.record(r.deleted);
                 if r != PassReport::default() {
                     tracing::info!(report = ?r, "mail DNS reconcile pass");
                 }
