@@ -16,8 +16,9 @@ use jkbase_common::mail_edge::{
     EventOutcome, ProviderEvent, ProviderEventKind, Stream, fold_address,
 };
 
-/// How long an applied notification id is remembered. Far past SNS's retry horizon and the
-/// edge's one-hour freshness window; the per-send outcome set makes a later replay harmless anyway.
+/// How long an applied notification id is remembered: past the edge's freshness window
+/// (`jkbase_mail::sns::MAX_AGE_SECS`, 44 h, so a replay the edge still accepts is recognised); the
+/// per-send outcome set makes a later replay harmless anyway.
 pub const SNS_SEEN_RETENTION_SECS: u64 = 2 * 86_400;
 /// Day rows are kept for the gate's window plus today.
 const DAY_RETENTION_DAYS: u64 = GATE_WINDOW_DAYS + 1;
@@ -79,25 +80,25 @@ impl Store {
         {
             return applied(EventOutcome::Duplicate);
         }
-        txn.open_table(MAIL_SNS_SEEN)?
-            .insert(ev.notification_id.as_str(), now.to_le_bytes().as_slice())?;
+        // No send has this provider id *yet*: the event may have beaten the edge's `submitted`
+        // report, so nothing is committed (the id isn't marked seen) and the edge retries it a
+        // few times before giving up. The transaction is dropped unwritten.
         let send_id = txn
             .open_table(MAIL_PROVIDER_IDS)?
             .get(ev.provider_message_id.as_str())?
             .map(|v| String::from_utf8_lossy(v.value()).into_owned());
         let Some(send_id) = send_id else {
-            txn.commit()?;
             return applied(EventOutcome::Unknown);
         };
         let Some(mut rec) = Self::get_send_in(&txn, &send_id)? else {
-            txn.commit()?;
             return applied(EventOutcome::Unknown);
         };
         if !matches!(&rec.state, SendState::Submitted { provider_message_id, .. } if *provider_message_id == ev.provider_message_id)
         {
-            txn.commit()?;
             return applied(EventOutcome::Unknown);
         }
+        txn.open_table(MAIL_SNS_SEEN)?
+            .insert(ev.notification_id.as_str(), now.to_le_bytes().as_slice())?;
         let (tag, reason, recipients): (&str, Option<SuppressionReason>, &[String]) = match &ev.kind
         {
             ProviderEventKind::Delivery { recipients } => ("delivery", None, recipients),

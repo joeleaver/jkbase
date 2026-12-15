@@ -241,3 +241,40 @@ fn retention_sweep_drops_old_rows() {
     assert!(store.list_mail_suppressions("a").unwrap().is_empty());
     let _ = std::fs::remove_file(&path);
 }
+
+/// An event that beats the edge's `submitted` report is `Unknown` and marks nothing seen, so the
+/// same notification applies once `submitted` lands (before, its id was committed as seen and the
+/// retry came back `Duplicate`: the bounce was lost).
+#[test]
+fn an_event_before_submitted_is_not_marked_seen() {
+    let (store, path) = tmp_db();
+    let a = sender(&store, "a", "t1", "a.example.com");
+    let s = ok(authorize(
+        &store,
+        &req(&a, "hi@a.example.com", &["x@d.example"]),
+    ))
+    .send_id;
+    let ev = event(
+        "n-early",
+        "prov-early",
+        ProviderEventKind::Bounce {
+            permanent: true,
+            recipients: vec!["x@d.example".into()],
+        },
+    );
+    assert_eq!(
+        store.apply_mail_event(&ev, NOW).unwrap().outcome,
+        EventOutcome::Unknown
+    );
+    store.submitted_mail_send(&s, "prov-early", NOW).unwrap();
+    assert_eq!(
+        store.apply_mail_event(&ev, NOW).unwrap().outcome,
+        EventOutcome::Applied
+    );
+    assert_eq!(store.list_mail_suppressions("a").unwrap().len(), 1);
+    assert_eq!(
+        store.apply_mail_event(&ev, NOW).unwrap().outcome,
+        EventOutcome::Duplicate
+    );
+    let _ = std::fs::remove_file(&path);
+}
