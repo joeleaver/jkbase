@@ -224,7 +224,6 @@ async fn event(State(st): State<Arc<EdgeState>>, Json(ev): Json<ProviderEvent>) 
     .into_response()
 }
 
-/// Ledger retention (sends 30 days, day rows 8, replay keys 2), hourly.
 /// An empty write transaction: the store answers and takes a write, as applying an event needs.
 /// The edge asks only when several projects' events are failing, at most once a round.
 async fn health(State(st): State<Arc<EdgeState>>, Json(_): Json<HealthRequest>) -> Response {
@@ -235,6 +234,7 @@ async fn health(State(st): State<Arc<EdgeState>>, Json(_): Json<HealthRequest>) 
     }
 }
 
+/// Ledger retention (sends 30 days, day rows 8, replay keys 2), hourly.
 pub async fn ledger_gc_loop(store: Store) {
     loop {
         let s = store.clone();

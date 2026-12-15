@@ -11,8 +11,9 @@
 //! chunks, and whatever was in hand comes back after its visibility.
 //!
 //! **A held message never reappears while held.** Visibility is renewed before every chunk, after
-//! every receive and at the end of every round, so the longest gap between two renewals is one
-//! step (a chunk, a receive or a pause, each with its own deadline) and the const assert below
+//! every receive, after every health ask and at the end of every round, so the longest gap
+//! between two renewals is one step (a chunk, a receive, a health ask or a pause, each with its
+//! own deadline) and the const assert below
 //! keeps that, plus a whole renewal pass, a minute inside [`IN_HAND_SECS`].
 //!
 //! **One project can't hold up another's.** The hand is shared by project (the event's SES
@@ -24,8 +25,9 @@
 //! - Past [`HELD_MAX`] in hand, the project with the most in hand *parks* its worst: the message's
 //!   visibility is set to the rest of its hold and it leaves the hand, with a `warn!`. A parked
 //!   receive costs what a held one does (one per [`HOLD_MAX`]); it just isn't retried until it
-//!   comes back. So a project whose events always fail (a per-project 5xx) rides its own five receives into the dead-letter queue, while every other
-//!   project's events are received and applied as before, a round or two after they arrive.
+//!   comes back. So a project whose events always fail (a per-project 5xx) rides its own five
+//!   receives into the dead-letter queue, while every other project's events are received and
+//!   applied as before, a round or two after they arrive.
 //! - Only when our side looks down for everyone does the receive stop at [`HELD_MAX`]: since the
 //!   server last answered any event, events of two or more projects failed and the server
 //!   doesn't answer a health check ([`PolicyClient::health`], asked only then), or an envelope
@@ -39,7 +41,10 @@
 //! everyone else's share is never parked. What remains: a whole outage while only one project's
 //! events are arriving looks like that project failing, so its events past [`HELD_MAX`] are
 //! parked and come back when their hold ends rather than when the server does (no extra receive,
-//! only later).
+//! only later). Likewise a server that answers its health check but fails every event (a bug in
+//! applying them) looks like many projects failing: the largest are parked and the backlog is
+//! received at one receive per [`HOLD_MAX`], so it reaches the dead-letter queue in about 55 h
+//! instead of waiting unreceived. Nothing is lost; redrive it once the bug is fixed.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -235,13 +240,17 @@ impl Poller {
             return false;
         }
         let at = Instant::now();
-        match tokio::time::timeout(HANDLE_TIMEOUT, self.policy.health()).await {
-            Ok(Ok(())) => {
-                *self.server_up.lock().unwrap() = Some(at);
-                self.down()
-            }
-            _ => true,
+        let answered = matches!(
+            tokio::time::timeout(HANDLE_TIMEOUT, self.policy.health()).await,
+            Ok(Ok(()))
+        );
+        // The ask was a step of its own.
+        self.renew_due().await;
+        if !answered {
+            return true;
         }
+        *self.server_up.lock().unwrap() = Some(at);
+        self.down()
     }
 
     /// One round, as [`Self::run`] does it: retry what is due in hand, receive and handle a batch
