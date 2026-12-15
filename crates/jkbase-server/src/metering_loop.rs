@@ -7,7 +7,7 @@ use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::db_reach_target_vm;
 use crate::{metering, vm_identity};
-use jkbase_control::store::{QuotaStatus, month_start_epoch};
+use jkbase_control::store::{MonthToDate, QuotaStatus, month_start_epoch};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +19,15 @@ pub(crate) const METERING_TICK: Duration = Duration::from_secs(60);
 
 /// Keep ~3 months of hourly buckets; prune older so month-to-date is never lost.
 pub(crate) const USAGE_RETENTION_SECS: u64 = 90 * 86400;
+
+/// Month-to-date bytes counted against the bandwidth cap: TAP rx + tx, plus mail handed to the
+/// provider (design §4(i): mail is bandwidth, not a separate billing line), so a project can't
+/// move bytes past its cap by mailing them out. Mail is metered at `submitted` by the store.
+pub(crate) fn bandwidth_used(mtd: &MonthToDate) -> u64 {
+    mtd.rx_bytes
+        .saturating_add(mtd.tx_bytes)
+        .saturating_add(mtd.mail_bytes)
+}
 
 /// Host-side metering + quota enforcement. Each tick: sample per-project CPU
 /// (/proc), bandwidth (TAP /sys, delta-accumulated), and storage (on-disk), roll
@@ -240,7 +249,7 @@ pub(crate) async fn metering_loop(
                 .map(|q| q.bandwidth_bytes_per_month)
                 .unwrap_or(u64::MAX);
             let mtd = store.sum_month_to_date(id, month_start).unwrap_or_default();
-            let used = mtd.rx_bytes.saturating_add(mtd.tx_bytes);
+            let used = bandwidth_used(&mtd);
             let status = store.get_quota_status(id).ok().flatten();
             let blocked = status
                 .as_ref()
@@ -302,5 +311,28 @@ pub(crate) async fn metering_loop(
                 tracing::info!(pruned = n, "metering: pruned old usage buckets");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mail_bytes_count_against_the_bandwidth_cap() {
+        let mtd = MonthToDate {
+            rx_bytes: 10,
+            tx_bytes: 20,
+            mail_bytes: 5,
+            mail_sent: 99,
+            ..Default::default()
+        };
+        assert_eq!(bandwidth_used(&mtd), 35, "messages sent are not bytes");
+        let huge = MonthToDate {
+            rx_bytes: u64::MAX,
+            mail_bytes: 1,
+            ..Default::default()
+        };
+        assert_eq!(bandwidth_used(&huge), u64::MAX);
     }
 }
