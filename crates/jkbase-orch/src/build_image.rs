@@ -48,7 +48,7 @@ pub fn build_ro_ext4_sized(src_dir: &Path, out_path: &Path, size_bytes: u64) -> 
     if !src_dir.is_dir() {
         bail!("source directory {} does not exist", src_dir.display());
     }
-    let status = std::process::Command::new("truncate")
+    let status = crate::host_io::command("truncate")?
         .arg("-s")
         .arg(size_bytes.to_string())
         .arg(out_path)
@@ -60,7 +60,7 @@ pub fn build_ro_ext4_sized(src_dir: &Path, out_path: &Path, size_bytes: u64) -> 
 
     // Populate ext4 from the directory in userspace: no mount, no loop device,
     // no journal (a RO mount of a journalled fs needs recovery and fails).
-    let status = std::process::Command::new("mkfs.ext4")
+    let status = crate::host_io::command("mkfs.ext4")?
         .args(["-F", "-q", "-O", "^has_journal", "-d"])
         .arg(src_dir)
         .arg(out_path)
@@ -105,7 +105,7 @@ pub fn build_empty_ext4(out_path: &Path, size_bytes: u64, uid: u32, gid: u32) ->
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create cache image dir {}", parent.display()))?;
     }
-    let status = std::process::Command::new("truncate")
+    let status = crate::host_io::command("truncate")?
         .arg("-s")
         .arg(size_bytes.to_string())
         .arg(out_path)
@@ -114,7 +114,7 @@ pub fn build_empty_ext4(out_path: &Path, size_bytes: u64, uid: u32, gid: u32) ->
     if !status.success() {
         bail!("truncate failed for {} ({status})", out_path.display());
     }
-    let status = std::process::Command::new("mkfs.ext4")
+    let status = crate::host_io::command("mkfs.ext4")?
         .args(["-F", "-q", "-O", "^has_journal"])
         .arg(out_path)
         .status()
@@ -136,7 +136,7 @@ pub fn build_empty_ext4(out_path: &Path, size_bytes: u64, uid: u32, gid: u32) ->
 
 /// Apparent size of a directory tree in KiB, via `du -sk`.
 fn dir_size_kib(dir: &Path) -> Result<u64> {
-    let out = std::process::Command::new("du")
+    let out = crate::host_io::command("du")?
         .arg("-sk")
         .arg(dir)
         .output()

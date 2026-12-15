@@ -77,7 +77,7 @@ pub fn dump_file(image: &Path, guest_path: &str, dest: &Path, max_bytes: u64) ->
     }
     let _ = std::fs::remove_file(&tmp);
 
-    let out = std::process::Command::new("debugfs")
+    let out = crate::host_io::command("debugfs")?
         .arg("-R")
         .arg(format!("dump {guest_path} {tmp_str}"))
         .arg(image)
@@ -159,7 +159,7 @@ fn cat_tail(image: &Path, guest_path: &str, max_bytes: usize) -> Result<Vec<u8>>
     if guest_path.contains(char::is_whitespace) {
         bail!("debugfs cat path must be whitespace-free: {guest_path:?}");
     }
-    let mut child = std::process::Command::new("debugfs")
+    let mut child = crate::host_io::command("debugfs")?
         .arg("-R")
         .arg(format!("cat {guest_path}"))
         .arg(image)
@@ -201,7 +201,7 @@ pub fn inode_size(image: &Path, guest_path: &str) -> Result<Option<u64>> {
     if guest_path.contains(char::is_whitespace) {
         bail!("debugfs stat path must be whitespace-free: {guest_path:?}");
     }
-    let out = std::process::Command::new("debugfs")
+    let out = crate::host_io::command("debugfs")?
         .arg("-R")
         .arg(format!("stat {guest_path}"))
         .arg(image)

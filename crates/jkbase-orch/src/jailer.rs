@@ -220,7 +220,7 @@ pub fn stage_rw_prealloc(dst: &Path, size_bytes: u64, uid: u32, gid: u32) -> Res
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     // `fallocate` reserves real blocks. (util-linux; orch runs as root.)
-    let status = std::process::Command::new("fallocate")
+    let status = crate::host_io::command("fallocate")?
         .arg("-l")
         .arg(size_bytes.to_string())
         .arg(dst)
@@ -232,7 +232,7 @@ pub fn stage_rw_prealloc(dst: &Path, size_bytes: u64, uid: u32, gid: u32) -> Res
     // Format as an empty journal-less ext4 so the guest can mount it RW. Safe:
     // the image is empty and host-created — the host never parses guest-written
     // data here (build output is read back out-of-band, never host-mounted).
-    let status = std::process::Command::new("mkfs.ext4")
+    let status = crate::host_io::command("mkfs.ext4")?
         .args(["-F", "-q", "-O", "^has_journal"])
         .arg(dst)
         .status()

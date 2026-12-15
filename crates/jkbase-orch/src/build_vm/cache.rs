@@ -10,7 +10,6 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::process::Command;
 use tracing::{info, warn};
 
 impl BuildVm {
@@ -336,7 +335,7 @@ async fn copy_image_sparse(from: &Path, to: &Path) -> Result<()> {
     if !meta.is_file() {
         bail!("{} is not a regular file", from.display());
     }
-    let status = Command::new("cp")
+    let status = crate::host_io::tokio_command("cp")?
         .arg("--sparse=always")
         .arg("-T")
         .arg("--")
