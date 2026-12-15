@@ -1,9 +1,13 @@
-//! `POST /v1/send` (§4(d)): bearer key → strict parse → server authorize → durable spool → `202`.
+//! `POST /v1/send` (§4(d)): bearer key → whose key → body → strict parse → server authorize →
+//! durable spool → `202`.
 //!
-//! The order is the point. Nothing reaches the server without a well-formed `jkmk_` bearer (a
-//! malformed one never costs a store lookup). The server sees only what the strict parser read
-//! (one From, the envelope, the final size). `202` is answered only after the spool's fsyncs
-//! (P0-MAIL-5); if spooling fails the reservation goes back.
+//! The order is the point. A malformed bearer never costs a store lookup. A well-formed one is
+//! looked up ([`super::keygate`]) before a single body byte is read: an unknown key is a 401 with
+//! the body unread, so nobody without a key can make the edge hold or parse anything. The body is
+//! then charged to that project as it arrives. `authorize` is still the gate (a key revoked
+//! mid-upload is refused there). The server sees only what the strict parser read (one From, the
+//! envelope, the final size). `202` is answered only after the spool's fsyncs (P0-MAIL-5); if
+//! spooling fails the reservation goes back.
 
 use std::sync::Arc;
 
@@ -11,7 +15,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use jkbase_common::mail_edge::{
-    Authorization, AuthorizeRequest, AuthorizeResponse, RefusalCode, Stream,
+    Authorization, AuthorizeRequest, AuthorizeResponse, KeyResponse, RefusalCode, Stream,
 };
 use serde_json::json;
 
@@ -74,13 +78,17 @@ pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Respo
             "send needs Authorization: Bearer jkmk_…",
         );
     };
-    // Charged to the project if the server has authorized this key before, else to the client's
-    // address in the anonymous pool: junk under fake keys can't crowd out a known tenant.
-    let (pool, client) = match st.known_keys.project(&key) {
-        Some(p) => (&st.tenant_sends, ClientId::Project(p)),
-        None => (&st.anon_sends, ClientId::from_headers(req.headers())),
+    // Everything below, until the answer, holds one of this address's request slots.
+    let source = ClientId::from_headers(req.headers());
+    let _slot = match st.sources.enter(source.clone()) {
+        Ok(t) => t,
+        Err(r) => return refused(r),
     };
-    let mut ticket = match pool.enter(client) {
+    let project = match key_project(&st, source, &key).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let mut ticket = match st.sends.enter(ClientId::Project(project)) {
         Ok(t) => t,
         Err(r) => return refused(r),
     };
@@ -152,6 +160,44 @@ pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Respo
     }
 }
 
+/// The project `key` sends for: from the cache, or asked of the server in this source's turn. An
+/// unknown key is the 401 the send answers, before its body is read.
+async fn key_project(st: &ApiState, source: ClientId, key: &str) -> Result<String, Response> {
+    if let Some(p) = st.known_keys.project(key) {
+        return Ok(p);
+    }
+    let turn = st.keys.turn(source).await.map_err(refused)?;
+    let answer = st.policy.key(key).await;
+    drop(turn);
+    match answer {
+        Ok(KeyResponse::Known { project_id }) => {
+            st.known_keys.learn(key, &project_id);
+            Ok(project_id)
+        }
+        Ok(KeyResponse::Unknown) => Err(unknown_key()),
+        Err(e) => {
+            tracing::error!(error = %e, "mail key lookup failed");
+            Err(unavailable())
+        }
+    }
+}
+
+fn unknown_key() -> Response {
+    error(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "unknown or revoked mail key",
+    )
+}
+
+fn unavailable() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "mail is temporarily unavailable; try again",
+    )
+}
+
 async fn accept(
     st: Arc<ApiState>,
     key: String,
@@ -169,10 +215,7 @@ async fn accept(
         size: prepared.bytes.len() as u64,
     };
     let auth: Authorization = match st.policy.authorize(&areq).await {
-        Ok(AuthorizeResponse::Authorized(a)) => {
-            st.known_keys.learn(&areq.key_secret, &a.project_id);
-            a
-        }
+        Ok(AuthorizeResponse::Authorized(a)) => a,
         Ok(AuthorizeResponse::Refused(r)) => {
             if r.code == RefusalCode::Unauthorized {
                 st.known_keys.forget(&areq.key_secret);

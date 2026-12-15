@@ -56,6 +56,8 @@ pub fn classify(status: StatusCode) -> Result<(), PolicyError> {
 
 #[async_trait]
 pub trait PolicyClient: Send + Sync {
+    /// Whose is this key? Asked before a send's body is read; only `authorize` is the gate.
+    async fn key(&self, key_secret: &str) -> Result<KeyResponse, PolicyError>;
     /// The policy gate and reservation (§4(d)). A refusal is an `Ok`: it's an answer, not a fault.
     async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError>;
     /// Give back a reservation the edge couldn't spool.
@@ -160,6 +162,13 @@ impl UdsPolicyClient {
 
 #[async_trait]
 impl PolicyClient for UdsPolicyClient {
+    async fn key(&self, key_secret: &str) -> Result<KeyResponse, PolicyError> {
+        let req = KeyRequest {
+            key_secret: key_secret.into(),
+        };
+        self.call(PATH_KEY, &req).await
+    }
+
     async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {
         self.call(PATH_AUTHORIZE, req).await
     }
@@ -246,6 +255,17 @@ mod tests {
             .route(PATH_SUBMITTED, post(|| async { S::OK }))
             .route(PATH_CHECK, post(|| async { (S::OK, "not json") }))
             .route(
+                PATH_KEY,
+                post(|axum::Json(r): axum::Json<KeyRequest>| async move {
+                    axum::Json(match r.key_secret.as_str() {
+                        "jkmk_known" => KeyResponse::Known {
+                            project_id: "p1".into(),
+                        },
+                        _ => KeyResponse::Unknown,
+                    })
+                }),
+            )
+            .route(
                 PATH_EVENT,
                 post(|| async {
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -278,6 +298,13 @@ mod tests {
             Err(PolicyError::Retryable(_))
         ));
         assert!(c.submitted("s", "p").await.is_ok());
+        assert_eq!(
+            c.key("jkmk_known").await.unwrap(),
+            KeyResponse::Known {
+                project_id: "p1".into()
+            }
+        );
+        assert_eq!(c.key("jkmk_other").await.unwrap(), KeyResponse::Unknown);
         // A 200 we can't parse is skew, not a verdict.
         assert!(matches!(c.check("s").await, Err(PolicyError::Retryable(_))));
         let ev = ProviderEvent {

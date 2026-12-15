@@ -1,6 +1,11 @@
-//! The accept loop. hyper's HTTP/1 server with a header-read deadline (slow-loris, as
-//! `jkbase-proxy` does) and a cap on open connections; body deadlines and minimum rate are
-//! [`super::body`]'s. Only HTTP/1.1: the proxy in front speaks nothing else to loopback.
+//! The accept loop. hyper's HTTP/1 server with a short header-read deadline and a cap on open
+//! connections; body deadlines and minimum rate are [`super::body`]'s. Only HTTP/1.1: the proxy in
+//! front speaks nothing else to loopback.
+//!
+//! Every connection is the proxy's (loopback only), and the proxy opens one per request after it
+//! has read the client's whole head on its own slow-loris timer, then writes ours at once. So a
+//! connection here serves exactly one request (no idle keep-alive to hold a slot), and a head that
+//! takes more than [`HEADER_READ_TIMEOUT`] isn't the proxy's.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,8 +16,8 @@ use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-/// A client must finish its request head within this.
-pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// A request head must arrive within this.
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connections served at once; past this, accepts wait.
 pub const MAX_CONNECTIONS: usize = 1024;
 /// hyper's read buffer per connection (its default is ~400 KiB). A body chunk is in this buffer
@@ -40,6 +45,7 @@ pub async fn serve(listener: TcpListener, app: Router) -> std::io::Result<()> {
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_READ_TIMEOUT)
+                .keep_alive(false)
                 .max_buf_size(CONN_BUF_BYTES)
                 .serve_connection(TokioIo::new(stream), svc);
             if let Err(e) = conn.await {

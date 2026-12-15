@@ -1,31 +1,25 @@
-//! What a request may cost the edge before anyone has vouched for it.
+//! What a send may cost the edge while it is being read.
 //!
-//! A send's bearer is only shape-checked here; the server's gate needs the parsed message, so a
-//! fake `jkmk_` key costs a full body read and parse before it is refused. The earlier bound — 16
-//! send slots taken *before* the body was read — let 16 sockets that sent nothing hold every slot.
-//! So nothing here is held for a body that hasn't arrived:
-//! - **Bytes are reserved as they arrive** ([`Ticket::reserve`]), from a [`Pool`] with a total cap
-//!   and a per-client cap. A client that sends nothing holds nothing; to hold `n` bytes it must
-//!   send them, and keep sending ([`super::body`]'s minimum rate).
-//! - **The client** is the proxy-stamped `X-Real-IP` (an IPv6 /64 counts as one client), or, for a
-//!   send whose key the server has authorized before ([`KnownKeys`]), its project. Known keys draw
-//!   on their own pool, so unauthenticated junk — however much of it — never stands in the way of
-//!   a tenant that has sent before; a hostile tenant holds at most its own per-project share.
-//! - **Parsing** needs ~3 more copies of a body. That comes from a separate per-pool budget, taken
-//!   only once the whole body is here: it is held for CPU work and the server's answer, never for
-//!   a slow client.
+//! By the time a body is read its key has been looked up ([`super::keygate`]), so every byte is
+//! charged to a **project** in a [`Pool`]: reserved as it arrives ([`Ticket::reserve`]), against a
+//! per-project cap and a total cap, so one project can't take the pool from the others. A client
+//! that sends nothing holds nothing, and one that sends slowly is cut off by [`super::body`]'s
+//! minimum rate. Parsing needs ~3 more copies of a body; that comes from a separate budget taken
+//! only once the whole body is here, held for CPU work and the server's answer, never for a slow
+//! client.
 //!
-//! Only the proxy reaches the edge's loopback listener, and it *replaces* `X-Real-IP` with the
-//! address it accepted the connection from, so the header can't be forged from outside.
+//! A pool with no byte budget also counts requests in progress per **source address** (the
+//! proxy-stamped `X-Real-IP`, an IPv6 /64 as one): that caps what one address can hold before its
+//! key is known. Only the proxy reaches the edge's loopback listener, and it *replaces*
+//! `X-Real-IP` with the address it accepted the connection from, so the header can't be forged.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::HeaderMap;
-use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Who a request is charged to.
@@ -33,7 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub enum ClientId {
     /// The client's address; IPv6 masked to its /64 (one host's usual allocation).
     Addr(IpAddr),
-    /// A project whose key the server has authorized.
+    /// A project whose key the server knows.
     Project(String),
     /// No `X-Real-IP`: a local caller that bypassed the proxy. They share one bucket.
     Unknown,
@@ -213,72 +207,6 @@ impl Drop for Ticket {
     }
 }
 
-/// Keys the server has authorized, by SHA-256 of the secret, to their project: the only thing
-/// here that can move a send out of the anonymous pool. Entries come only from an `Authorized`
-/// answer, so junk can't add any; a project has at most 25 keys, so evicting others' entries
-/// takes hundreds of real projects (and an evicted tenant just falls back to its address).
-pub struct KnownKeys {
-    inner: Mutex<KnownInner>,
-}
-
-#[derive(Default)]
-struct KnownInner {
-    map: HashMap<[u8; 32], String>,
-    order: VecDeque<[u8; 32]>,
-}
-
-/// Known keys remembered.
-pub const KNOWN_KEYS_MAX: usize = 8192;
-
-fn key_hash(secret: &str) -> [u8; 32] {
-    Sha256::digest(secret.as_bytes()).into()
-}
-
-impl Default for KnownKeys {
-    fn default() -> Self {
-        KnownKeys {
-            inner: Mutex::new(KnownInner::default()),
-        }
-    }
-}
-
-impl KnownKeys {
-    pub fn project(&self, secret: &str) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap()
-            .map
-            .get(&key_hash(secret))
-            .cloned()
-    }
-
-    /// The server authorized `secret` for `project`.
-    pub fn learn(&self, secret: &str, project: &str) {
-        let h = key_hash(secret);
-        let mut k = self.inner.lock().unwrap();
-        if k.map.insert(h, project.to_owned()).is_some() {
-            return;
-        }
-        // `forget` leaves stale ids in `order`; sweep them before they add up.
-        if k.order.len() >= 2 * KNOWN_KEYS_MAX {
-            let KnownInner { map, order } = &mut *k;
-            order.retain(|x| map.contains_key(x));
-        }
-        k.order.push_back(h);
-        while k.map.len() > KNOWN_KEYS_MAX {
-            let Some(old) = k.order.pop_front() else {
-                break;
-            };
-            k.map.remove(&old);
-        }
-    }
-
-    /// The server refused `secret` as unknown or revoked.
-    pub fn forget(&self, secret: &str) {
-        self.inner.lock().unwrap().map.remove(&key_hash(secret));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,23 +254,5 @@ mod tests {
         assert_eq!(ClientId::from_headers(&h), addr("192.0.2.9"));
         h.insert("x-real-ip", "not an ip".parse().unwrap());
         assert_eq!(ClientId::from_headers(&h), ClientId::Unknown);
-    }
-
-    #[test]
-    fn known_keys_are_bounded_and_forgettable() {
-        let k = KnownKeys::default();
-        k.learn("jkmk_a", "p1");
-        assert_eq!(k.project("jkmk_a").as_deref(), Some("p1"));
-        assert_eq!(k.project("jkmk_b"), None);
-        k.forget("jkmk_a");
-        assert_eq!(k.project("jkmk_a"), None);
-        for i in 0..KNOWN_KEYS_MAX + 10 {
-            k.learn(&format!("jkmk_{i}"), "p");
-            k.forget("jkmk_churn");
-            k.learn("jkmk_churn", "p");
-        }
-        let inner = k.inner.lock().unwrap();
-        assert!(inner.map.len() <= KNOWN_KEYS_MAX);
-        assert!(inner.order.len() <= 2 * KNOWN_KEYS_MAX + 1);
     }
 }

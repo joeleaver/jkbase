@@ -7,13 +7,24 @@
 //! Everything here is untrusted input. Nothing is logged from a message (no subject, body,
 //! recipients) or from the `Authorization` header (P0-MAIL-10).
 //!
-//! What unauthenticated and slow clients can cost is bounded in [`admission`] and [`body`]. The
-//! pools below hold at most 320 + 320 MiB of bodies being read, 192 + 192 MiB of parse work and
-//! 64 MiB of SNS bodies; hyper's per-connection buffers add at most 1024 × 128 KiB
-//! ([`serve`]). That's ~1.2 GiB, under the unit's `MemoryMax=2G` with room for the worker.
+//! **What an unauthenticated caller can cost.** A send's key is looked up before a single body
+//! byte is read ([`keygate`]); an unknown key is a 401 with the body unread. So what's left to
+//! anyone without a key, per source address, is small and bounded:
+//! - [`SOURCE_REQUESTS`] requests in progress (each a loopback connection from the proxy, which
+//!   holds the client's own slow headers on its timer and writes ours whole; [`serve`] closes a
+//!   connection after one request and gives a head [`HEADER_READ_TIMEOUT`]);
+//! - [`keygate::SOURCE_PENDING`] key lookups waiting or in flight, [`keygate::SOURCE_RATE`]/s
+//!   after a burst, and platform-wide at most [`keygate::LOOKUPS_IN_FLIGHT`] at the server,
+//!   handed out round-robin by source, so a flood from many addresses can't starve a tenant's.
+//!
+//! Bytes are only ever held for a known key, charged to its project ([`SEND_POOL`]: a per-project
+//! cap within a total), and a body must keep up a minimum rate ([`body`]). The send pool (512 MiB
+//! of bodies, 256 MiB of parse work), SNS bodies (64 MiB) and hyper's per-connection buffers
+//! (1024 × 128 KiB) come to under 1 GiB, inside the unit's `MemoryMax=2G` with room for the worker.
 
 pub mod admission;
 mod body;
+pub mod keygate;
 mod provider;
 mod send;
 mod serve;
@@ -32,27 +43,30 @@ use crate::policy::PolicyClient;
 use crate::sns::SnsVerifier;
 use crate::spool::Spool;
 
-pub use admission::{ClientId, KnownKeys, Pool, PoolLimits};
+pub use admission::{ClientId, Pool, PoolLimits};
 pub use body::{BODY_GRACE, BODY_READ_TIMEOUT, MIN_BODY_RATE};
-pub use serve::serve;
+pub use keygate::{GATE_LIMITS, GateLimits, KeyCache, KeyGate};
+pub use serve::{HEADER_READ_TIMEOUT, serve};
 
 /// Largest `/v1/send` body. A 10 MiB message (D9) base64-encoded in `raw` is ~13.4 MiB, plus the
 /// JSON around it.
 pub const MAX_SEND_BODY: usize = 15 * 1024 * 1024;
-/// The send pool for keys the server hasn't authorized yet (unknown, fake, or not seen since a
-/// restart), charged per client address. One client's share fits one largest body.
-pub const ANON_SEND_POOL: PoolLimits = PoolLimits {
-    total_bytes: 320 << 20,
-    client_bytes: 16 << 20,
-    client_requests: 32,
-    process_bytes: 192 << 20,
-};
-/// The send pool for keys the server has authorized ([`KnownKeys`]), charged per project.
-pub const TENANT_SEND_POOL: PoolLimits = PoolLimits {
-    total_bytes: 320 << 20,
+/// Send bodies being read, charged per project. A project's share fits one largest body; no
+/// project can hold more than a tenth of the pool.
+pub const SEND_POOL: PoolLimits = PoolLimits {
+    total_bytes: 512 << 20,
     client_bytes: 48 << 20,
-    client_requests: 64,
-    process_bytes: 192 << 20,
+    client_requests: 32,
+    process_bytes: 256 << 20,
+};
+/// Sends in progress from one source address, key known or not.
+pub const SOURCE_REQUESTS: usize = 32;
+/// Counts requests per source address; holds no bytes.
+pub const SOURCE_POOL: PoolLimits = PoolLimits {
+    total_bytes: 0,
+    client_bytes: 0,
+    client_requests: SOURCE_REQUESTS,
+    process_bytes: 0,
 };
 /// `/_provider/ses`, per client address. Its bodies are small and parsed in place.
 pub const PROVIDER_POOL: PoolLimits = PoolLimits {
@@ -62,8 +76,7 @@ pub const PROVIDER_POOL: PoolLimits = PoolLimits {
     process_bytes: 0,
 };
 // Every pool's per-client share must fit one largest body, or that body could never arrive.
-const _: () = assert!(ANON_SEND_POOL.client_bytes >= MAX_SEND_BODY);
-const _: () = assert!(TENANT_SEND_POOL.client_bytes >= MAX_SEND_BODY);
+const _: () = assert!(SEND_POOL.client_bytes >= MAX_SEND_BODY);
 const _: () = assert!(PROVIDER_POOL.client_bytes >= crate::sns::MAX_BODY_BYTES);
 
 pub struct ApiState {
@@ -74,12 +87,14 @@ pub struct ApiState {
     /// GETs a verified `SubscribeURL`: HTTPS only, no redirects (the verifier pinned the host;
     /// a redirect would leave it).
     pub subscribe_client: reqwest::Client,
-    /// Sends with a key the server hasn't vouched for ([`ANON_SEND_POOL`]).
-    pub anon_sends: Arc<Pool>,
-    /// Sends with a key it has ([`TENANT_SEND_POOL`]).
-    pub tenant_sends: Arc<Pool>,
+    /// Send bodies, per project ([`SEND_POOL`]).
+    pub sends: Arc<Pool>,
+    /// Sends in progress, per source address ([`SOURCE_POOL`]).
+    pub sources: Arc<Pool>,
     pub provider: Arc<Pool>,
-    pub known_keys: KnownKeys,
+    /// Key lookups before a body is read ([`keygate`]).
+    pub keys: Arc<KeyGate>,
+    pub known_keys: KeyCache,
     /// Kicks the delivery worker after an accept.
     pub wake: Arc<Notify>,
 }
@@ -102,10 +117,11 @@ impl ApiState {
             spool,
             sns,
             subscribe_client,
-            anon_sends: Pool::new(ANON_SEND_POOL),
-            tenant_sends: Pool::new(TENANT_SEND_POOL),
+            sends: Pool::new(SEND_POOL),
+            sources: Pool::new(SOURCE_POOL),
             provider: Pool::new(PROVIDER_POOL),
-            known_keys: KnownKeys::default(),
+            keys: KeyGate::new(GATE_LIMITS),
+            known_keys: KeyCache::default(),
             wake,
         })
     }

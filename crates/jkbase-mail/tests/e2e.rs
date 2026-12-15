@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use common::*;
 use jkbase_common::mail_edge::*;
 use jkbase_control::store::SendState;
-use jkbase_mail::api::{BODY_GRACE, MIN_BODY_RATE, Pool, PoolLimits};
+use jkbase_mail::api::{BODY_GRACE, MIN_BODY_RATE};
 use jkbase_mail::backend::capture::Fail;
 use jkbase_mail::backend::{DeliveryBackend, Submission, SubmitError};
 use jkbase_mail::policy::{PolicyClient, PolicyError, UdsPolicyClient};
@@ -228,6 +228,9 @@ struct FlakySubmitted {
 
 #[async_trait]
 impl PolicyClient for FlakySubmitted {
+    async fn key(&self, k: &str) -> Result<KeyResponse, PolicyError> {
+        self.inner.key(k).await
+    }
     async fn authorize(&self, r: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {
         self.inner.authorize(r).await
     }
@@ -488,92 +491,21 @@ async fn orphaned_body_reservation_is_released() {
     assert!(edge.capture.captured().is_empty());
 }
 
-/// Connections that send nothing hold nothing. (Send slots taken before the body let 16 such
-/// sockets under fake keys refuse every real send.)
-#[tokio::test]
-async fn stalled_senders_hold_nothing() {
-    let h = Harness::new().await;
-    let edge = h.edge().await;
-    let stalled: Vec<_> = (0..64)
-        .map(|i| {
-            post_from(
-                &edge.app,
-                "/v1/send",
-                Some("jkmk_not_a_real_key"),
-                &format!("198.51.100.{i}"),
-                stalled_body(0),
-            )
-        })
-        .collect();
-    tokio::task::yield_now().await;
-    assert_eq!(edge.state.anon_sends.used(), 0);
-    send_ok(&edge, &h.secret, &["bob@example.org"]).await;
-    stalled.iter().for_each(|t| t.abort());
-}
-
-/// Junk under fake keys is bounded per client address, and however much there is it can't touch
-/// a tenant the server has authorized before: that tenant's sends come from their own pool.
-#[tokio::test]
-async fn fake_key_bytes_are_bounded_and_cant_crowd_out_tenants() {
-    let h = Harness::new().await;
-    let small = PoolLimits {
-        total_bytes: 64 << 10,
-        client_bytes: 32 << 10,
-        client_requests: 4,
-        process_bytes: 1 << 20,
-    };
-    let edge = h
-        .edge_tuned(h.policy.clone(), None, |st| {
-            st.anon_sends = Pool::new(small);
-        })
-        .await;
-    // The tenant's first send (key not yet known) goes through the anonymous pool.
-    send_ok(&edge, &h.secret, &["bob@example.org"]).await;
-
-    let junk = |ip: &str, n: usize| {
-        post_from(
-            &edge.app,
-            "/v1/send",
-            Some("jkmk_fake"),
-            ip,
-            stalled_body(n),
-        )
-    };
-    let held = [junk("192.0.2.1", 32 << 10), junk("192.0.2.2", 32 << 10)];
-    while edge.state.anon_sends.used() < 64 << 10 {
-        tokio::task::yield_now().await;
-    }
-    // Over its own share: 429. The pool is full: 503. Neither waits.
-    let (s, v) = junk("192.0.2.1", 1).await.unwrap();
-    assert_eq!(
-        (s, v["code"].as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, Some("too_many_requests"))
-    );
-    let (s, v) = junk("192.0.2.3", 1).await.unwrap();
-    assert_eq!(
-        (s, v["code"].as_str()),
-        (StatusCode::SERVICE_UNAVAILABLE, Some("busy"))
-    );
-    assert_eq!(edge.state.anon_sends.used(), 64 << 10);
-
-    // The known tenant isn't in that pool.
-    send_ok(&edge, &h.secret, &["carol@example.org"]).await;
-    held.iter().for_each(|t| t.abort());
-}
-
 /// A client that stops sending is cut off once it falls behind the minimum rate, not after the
 /// whole two-minute body deadline, and its bytes go back to the pool.
 #[tokio::test]
 async fn stalled_body_is_cut_off_at_the_minimum_rate() {
     let h = Harness::new().await;
     let edge = h.edge().await;
+    // The key is known (and cached) before the clock is paused: the lookup is real socket I/O.
+    send_ok(&edge, &h.secret, &["bob@example.org"]).await;
     tokio::time::pause();
     let start = tokio::time::Instant::now();
     let sent = 8 << 10;
     let (s, v) = post_from(
         &edge.app,
         "/v1/send",
-        Some("jkmk_fake"),
+        Some(&h.secret),
         "192.0.2.9",
         stalled_body(sent),
     )
@@ -591,7 +523,7 @@ async fn stalled_body_is_cut_off_at_the_minimum_rate() {
         took >= due && took < due + Duration::from_millis(10),
         "{took:?}"
     );
-    assert_eq!(edge.state.anon_sends.used(), 0);
+    assert_eq!(edge.state.sends.used(), 0);
 }
 
 /// A verified notification carrying SES's topic-setup notice is acknowledged; any other verified
