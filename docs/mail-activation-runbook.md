@@ -140,8 +140,9 @@ restart (they build often).
 
 ## 1. Build and install the `jkbase-mail` binary
 
-`deploy-server.sh` doesn't build or install `jkbase-mail`. Do it by hand, after step 2's `git pull`
-or at the same commit:
+**Run this after step 2**, which pulls the new code. It comes first only because step 3 needs the
+binary. `deploy-server.sh` doesn't build or install `jkbase-mail`, so do it by hand, on the commit
+step 2 deployed:
 ```bash
 cd ~/jkbase && source ~/.cargo/env && source tools/join-ops-cgroup.sh
 cargo build --release -p jkbase-mail 2>&1 | tail -3
@@ -181,7 +182,9 @@ Create Token → Custom token:
 - Permissions: **Zone · DNS · Edit** and **Zone · Zone · Read** (the reconciler reads the zone's name
   to check the suffix is inside it).
 - Zone resources: **Include · Specific zone ·** `jkhost.app` (variant B) or `jkbase.app` (variant A).
-- Client IP filtering: **Is in** `54.39.17.150` (the token then works only from prod).
+- Client IP filtering: **Is in** `54.39.17.150` **and** `2607:5300:203:2896::1`. Prod reaches
+  `api.cloudflare.com` over IPv6, so an IPv4-only filter fails the reconciler's zone check, and it
+  then retries forever and publishes nothing. With both, the token works only from prod.
 - No expiry, or one with a reminder card on Overboard.
 
 Store it on the box (root-only, mode 0600, inside `/var/jkbase`, which the edge's sandbox can't
@@ -269,7 +272,7 @@ for these units. Undo: remove the four files, then `daemon-reload`.
 ```bash
 sudo sh -c 'umask 077 && cat > /var/jkbase/mail.env' <<'EOF'
 JKBASE_MAIL_SOCKET=/run/jkbase/mail-edge/policy.sock
-JKBASE_MAIL_EDGE_UID=<uid of jkbase-mail>
+JKBASE_MAIL_EDGE_UID=UID_HERE
 JKBASE_MAIL_EDGE_ADDR=127.0.0.1:9097
 JKBASE_MAIL_SES_REGION=ca-central-1
 JKBASE_MAIL_SES_CONTROL_CREDENTIALS_FILE=/var/jkbase/secrets/ses-control
@@ -279,6 +282,8 @@ JKBASE_MAIL_DNS_SUFFIX=<SUFFIX>
 JKBASE_MAIL_DNS_ZONE_ID=<ZONE_ID>
 JKBASE_MAIL_DNS_TOKEN_FILE=/var/jkbase/secrets/mail-dns-token
 EOF
+sudo sed -i "s/^JKBASE_MAIL_EDGE_UID=UID_HERE$/JKBASE_MAIL_EDGE_UID=$(id -u jkbase-mail)/" /var/jkbase/mail.env
+sudo grep -nE 'UID_HERE|<' /var/jkbase/mail.env && echo 'FIX THE PLACEHOLDERS ABOVE'   # must print nothing
 printf '[Service]\nEnvironmentFile=/var/jkbase/mail.env\n' | sudo tee /etc/systemd/system/jkbase.service.d/50-mail.conf >/dev/null
 sudo systemctl daemon-reload
 ```
@@ -288,8 +293,16 @@ marker so VMs are re-adopted and orphaned build VMs reaped the usual way, then r
 ```bash
 { date +%s; echo $$; } | sudo tee /var/jkbase/.upgrading >/dev/null
 sudo systemctl restart jkbase; sudo rm -f /var/jkbase/.upgrading
-until curl -sf --max-time 3 http://127.0.0.1:9090/health >/dev/null; do sleep 5; done; echo API up
+for i in $(seq 120); do
+  curl -sf --max-time 3 http://127.0.0.1:9090/health >/dev/null && { echo API up; break; }
+  systemctl is-active --quiet jkbase || { echo 'jkbase FAILED: read the journal, then undo step 4'; sudo journalctl -u jkbase -n 30 --no-pager; break; }
+  sleep 5
+done
 ```
+A local misconfiguration stops boot: a bad suffix, one of zone id and token file without the other,
+or an unreadable token file. The loop above stops when the unit fails. Then undo at once (below);
+prod is down until you do.
+
 Check:
 - `sudo ls -l /run/jkbase/mail-edge/` shows `policy.sock` owned by the `jkbase-mail` uid, mode
   `srw-rw----`, and the directory is root 0711.
@@ -330,11 +343,11 @@ Check:
 - `systemctl is-active jkbase-mail jkbase-mail-smtp.socket jkbase-mail-submission.socket` shows
   three `active`.
 - `sudo journalctl -u jkbase-mail -n 50 --no-pager` has no error. The SQS poller started, and the
-  edge has the `mx-tls` cert (if the cert came after the edge started, the edge picks it up within
-  an hour; `sudo systemctl restart jkbase-mail` picks it up now, and the sockets keep the ports).
+  edge has the `mx-tls` cert. If the cert came after the edge started, the edge asks again every
+  60 s until it has one.
 - `sudo ss -ltnp | grep -E ':25 |172.16.0.1:587 |127.0.0.1:9097 '` shows all three listening (25
   and 587 held by systemd).
-- `curl -s -X POST https://mail.jkbase.app/v1/send` gives `401` (needs a bearer key).
+- `curl -s -o /dev/null -w '%{http_code}\n' -X POST https://mail.jkbase.app/v1/send` prints `401` (it needs a bearer key).
 - `openssl s_client -starttls smtp -connect 127.0.0.1:25 -servername mx.jkbase.app </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate`
   shows `CN = mx.jkbase.app`.
 - `nc -w3 127.0.0.1 25 </dev/null` shows `220 mx.jkbase.app`.
@@ -354,7 +367,8 @@ remove the OVH rule.
 
 ## 7. First outbound (sandbox)
 
-7.1 **Test project (J3).** A server app with an inbound route. See the appendix for a minimal Bun
+7.1 **Test project (J3).** A server app with an inbound route. Its custom domain must route to that
+server (`[servers.web]`): inbound mail is POSTed to the app VM's :80, and the agent passes it on. See the appendix for a minimal Bun
 app that also covers step 9. Add its custom domain on a subdomain (e.g. `mailtest.joeleaver.com`;
 Joe's DNS) and wait until it's Active.
 
@@ -379,18 +393,20 @@ Check: approved. Within a few passes, the provisioner creates the SES tenants an
 (`prj-<mail_id>-tx` / `-mk`) and the BYODKIM identity, and the reconciler publishes the domain's
 records under `SUFFIX`: `dig +short TXT jk1.<dom-id>.dkim.<SUFFIX> @9.9.9.9`. Read-only on AWS
 (AWS MCP `run_script`, never the AWS CLI): `sesv2 GetEmailIdentity` on the domain shows DKIM
-`SUCCESS` and MAIL FROM `SUCCESS`. Undo: `jkbase mail outbound pause mail-smoke`, then remove the
+`SUCCESS` and MAIL FROM `SUCCESS`. Undo: `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound pause mail-smoke`, then remove the
 domain (`jkbase mail domain remove`). Teardown removes the SES resources.
 
 7.5 **Key and simulator sends:**
 ```bash
-jkbase mail key create --project mail-smoke --label smoke    # shown once; keep it in a shell variable
-curl -s https://mail.jkbase.app/v1/send -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
-  -d '{"from":"smoke@mailtest.joeleaver.com","to":["success@simulator.amazonses.com"],"subject":"m6 smoke","text":"hello"}'
-curl -s https://mail.jkbase.app/v1/send -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
-  -d '{"from":"smoke@mailtest.joeleaver.com","to":["bounce@simulator.amazonses.com"],"subject":"m6 bounce","text":"hello"}'
+jkbase mail key create --project mail-smoke --label smoke    # shown once
+read -rs KEY                                                  # paste it; it stays out of history and argv
+send() { printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$KEY" \
+  | curl -s -w ' %{http_code}\n' -H @- https://mail.jkbase.app/v1/send \
+    -d "{\"from\":\"smoke@mailtest.joeleaver.com\",\"to\":[\"$1\"],\"subject\":\"m6 smoke\",\"text\":\"hello\"}"; }
+send success@simulator.amazonses.com
+send bounce@simulator.amazonses.com
 ```
-Check: each returns `202` with an id. Within a minute, `jkbase mail log --project mail-smoke` shows
+Check: each prints an id and `202`. Within a minute, `jkbase mail log --project mail-smoke` shows
 `delivered` for the first and `bounced` for the second (the events came SES → SNS → SQS → the edge).
 `jkbase mail suppression list --project mail-smoke` lists `bounce@simulator.amazonses.com`. The
 events queue drains back to 0 and the DLQ stays at 0.
@@ -418,7 +434,8 @@ Check:
 - The app's log (`jkbase logs`, run in the project's directory) shows the POST, with `Jkbase-Mail-Auth`
   containing `spf=pass`, `dkim=pass` and `dmarc=pass`. That proves the resolver. A `temperror`
   here means the resolver is wrong (step 3.3).
-- Its signature verifies with `JKBASE_MAIL_SIGNING_SECRET`.
+- The app logs `sig ok` (the appendix app checks `Jkbase-Signature` against
+  `JKBASE_MAIL_SIGNING_SECRET`).
 - A message to an address not in `recipients` gets `550` at RCPT.
 - The TLS line in Gmail's "show original" shows the session used STARTTLS.
 
@@ -541,12 +558,26 @@ recipients = ["smoke"]
 ```js
 // server/index.js
 import nodemailer from "nodemailer";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+// jkbase-common/src/mail_inbound.rs `canonical`: the header values as sent, one per line.
+function sigOk(h, body) {
+  const ts = h.get("jkbase-mail-timestamp") ?? "";
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false;
+  const canon = ["jkbase-mail-v1", h.get("jkbase-mail-id"), ts, h.get("jkbase-mail-from"),
+    h.get("jkbase-mail-to"), h.get("jkbase-mail-auth"), h.get("jkbase-mail-remote-ip"),
+    createHash("sha256").update(body).digest("hex")].join("\n");
+  const want = Buffer.from("v1=" + createHmac("sha256", process.env.JKBASE_MAIL_SIGNING_SECRET)
+    .update(canon).digest("hex"));
+  const got = Buffer.from(h.get("jkbase-signature") ?? "");
+  return got.length === want.length && timingSafeEqual(got, want);
+}
 const smtp = nodemailer.createTransport({ host: "172.16.0.1", port: 587, secure: false, ignoreTLS: true });
 Bun.serve({ port: 8080, async fetch(req) {
   const u = new URL(req.url);
   if (req.method === "POST" && u.pathname === "/_jkbase/mail") {
-    // Verify Jkbase-Signature with JKBASE_MAIL_SIGNING_SECRET before trusting anything (§4(g)).
-    console.log("inbound", req.headers.get("jkbase-mail-to"), req.headers.get("jkbase-mail-auth"));
+    const body = Buffer.from(await req.arrayBuffer());
+    if (!sigOk(req.headers, body)) { console.log("inbound: sig BAD"); return new Response("bad sig", { status: 401 }); }
+    console.log("inbound: sig ok", req.headers.get("jkbase-mail-to"), req.headers.get("jkbase-mail-auth"));
     return new Response("ok");
   }
   if (u.pathname === "/smtp-test" && u.searchParams.get("t") === process.env.SMOKE_TOKEN) {
