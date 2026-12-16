@@ -114,9 +114,11 @@ fn classify_service(e: &SendEmailError, status: u16) -> SubmitError {
         E::MailFromDomainNotVerifiedException(_) => {
             SubmitError::Permanent("MailFromDomainNotVerified".into())
         }
-        // The configuration set or provider tenant we named is missing: ours, not the message's.
-        // The provisioner re-creates both (a pass after a teardown race, or a hand deletion), so a
-        // 202'd message waits for that like any other platform fault below.
+        // The configuration set or provider tenant we named is missing: ours, not the message's,
+        // so a 202'd message waits (to the 24 h horizon, where it fails visibly) like the platform
+        // faults below. Nothing here re-creates it: the provisioner skips streams it recorded,
+        // and re-creates a tenant only once a pause change finds it gone (`ProviderGone`); a set
+        // deleted by hand needs an operator.
         E::NotFoundException(_) => SubmitError::Temporary("NotFound".into()),
         E::BadRequestException(_) => SubmitError::Permanent("BadRequest".into()),
         // An error code this SDK doesn't model: judge by code and status.
@@ -258,7 +260,7 @@ mod tests {
             classify_service(&rejected, 400),
             SubmitError::Permanent(c) if c == "MessageRejected"
         ));
-        // Our configuration set or tenant mid re-create: keep the mail.
+        // Our configuration set or tenant missing: keep the mail.
         let missing = SendEmailError::NotFoundException(NotFoundException::builder().build());
         assert!(matches!(
             classify_service(&missing, 404),
