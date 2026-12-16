@@ -73,5 +73,5 @@ tempfile = "3"
 # `time::pause` for the body-rate and key-gate tests.
 tokio = { workspace = true, features = ["test-util"] }
 # The e2e tests run the REAL server side of the edge protocol (store + edge router).
-jkbase-control = { workspace = true }
+jkbase-control = { workspace = true, features = ["test-support"] }
 tower = { workspace = true, features = ["util"] }

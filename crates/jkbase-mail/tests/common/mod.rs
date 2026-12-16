@@ -75,59 +75,7 @@ fn project(store: &Store, id: &str, tenant: &str) {
 /// Project `p` with a verified mail domain `host` and a mail key; approved and provisioned only
 /// if `approve`. Returns the key secret.
 pub fn sender(store: &Store, p: &str, t: &str, host: &str, approve: bool) -> String {
-    let now = now();
-    project(store, p, t);
-    assert!(
-        store
-            .claim_domain(&DomainRecord {
-                host: host.into(),
-                project_id: p.into(),
-                tenant_id: t.into(),
-                site: None,
-                kind: DomainKind::Custom,
-                status: DomainStatus::Active,
-                token: "tok".into(),
-                created_at: 0,
-                acme_delegation: None,
-            })
-            .unwrap()
-    );
-    let md = match store.add_mail_domain(host, p, t, now).unwrap() {
-        MailDomainAdd::Added(md) => md,
-        _ => panic!("add mail domain"),
-    };
-    assert_eq!(
-        store.verify_mail_domain(&md, dkim(), now).unwrap(),
-        MailDomainWrite::Done
-    );
-    if approve {
-        assert_eq!(
-            store.request_mail_outbound(p, t, "receipts", now).unwrap(),
-            OutboundWrite::Done
-        );
-        let _ = store.approve_mail_outbound(p, now).unwrap();
-        let o = store.get_mail_outbound(p).unwrap().unwrap();
-        let mut prov = store
-            .get_mail_provisioned(&o.mail_id)
-            .unwrap()
-            .unwrap_or_default();
-        prov.mail_id = o.mail_id.clone();
-        prov.project_id = p.into();
-        prov.streams = vec![Stream::Transactional];
-        prov.identities.insert(
-            host.into(),
-            ProvisionedIdentity {
-                dom_id: md.dom_id.clone(),
-                selector: Selector::Jk1,
-                public_spki_b64: "pub".into(),
-            },
-        );
-        store.put_mail_provisioned(&prov).unwrap();
-    }
-    match store.create_mail_key(p, t, "k").unwrap() {
-        MailKeyCreate::Created(_, secret) => secret,
-        _ => panic!("mail key"),
-    }
+    test_support::mail_sender(store, p, t, host, approve, now())
 }
 
 /// The signing key and self-signed cert SNS bodies are "signed" with (keygen is slow: once).
