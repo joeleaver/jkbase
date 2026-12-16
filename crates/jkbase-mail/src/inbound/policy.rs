@@ -22,6 +22,13 @@ pub const DELIVER_TIMEOUT: Duration = Duration::from_secs(90);
 pub trait InboundPolicy: Send + Sync {
     /// RCPT TO: accept, refuse (`550`) or defer (`452`) this recipient.
     async fn rcpt(&self, recipient: &str) -> Result<RcptResponse, PolicyError>;
+    /// End of DATA, before the spool: hold each recipient's place in its project's daily cap.
+    async fn reserve(
+        &self,
+        req: &InboundReserveRequest,
+    ) -> Result<InboundReserveResponse, PolicyError>;
+    /// A reserved message was never spooled.
+    async fn release(&self, in_id: &str) -> Result<(), PolicyError>;
     /// A spooled message's recipients. `Final(409)`: the server refused it (a recipient's domain
     /// changed hands since RCPT); drop it.
     async fn accepted(&self, report: &AcceptedReport) -> Result<(), PolicyError>;
@@ -69,6 +76,20 @@ impl InboundPolicy for UdsInboundPolicy {
             recipient: recipient.to_string(),
         };
         self.short.call(PATH_INBOUND_RCPT, &req).await
+    }
+
+    async fn reserve(
+        &self,
+        req: &InboundReserveRequest,
+    ) -> Result<InboundReserveResponse, PolicyError> {
+        self.short.call(PATH_INBOUND_RESERVE, req).await
+    }
+
+    async fn release(&self, in_id: &str) -> Result<(), PolicyError> {
+        let req = InboundReleaseRequest {
+            in_id: in_id.to_string(),
+        };
+        self.short.report(PATH_INBOUND_RELEASE, &req).await
     }
 
     async fn accepted(&self, report: &AcceptedReport) -> Result<(), PolicyError> {

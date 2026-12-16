@@ -16,6 +16,7 @@ mod mail_domain_sweep;
 mod mail_events;
 mod mail_gateway;
 mod mail_inbound;
+mod mail_inbound_gate;
 mod mail_key_sender;
 mod mail_marketing;
 mod mail_marketing_load;

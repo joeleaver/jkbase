@@ -1,10 +1,6 @@
-//! Managed mail (M4): inbound recipient decisions, the inbound ledger, daily counts and the
-//! per-project signing secret (docs/managed-mail-design.md §4(b), §4(g), §4(i), §4(j)).
-//!
-//! [`Store::mail_inbound_rcpt`] is the RCPT-time gate (P0-MAIL-3): a mail domain whose binding
-//! still holds, a project whose *live* deployment takes this local part, room in its daily cap,
-//! and a project that can run. Everything is re-derived on every call; nothing is cached, so a
-//! domain removed or taken over stops taking mail at once.
+//! Managed mail (M4): the inbound ledger, daily counts and the per-project signing secret
+//! (docs/managed-mail-design.md §4(g), §4(i), §4(j)). Who mail is taken for, and the cap, are
+//! [`super::mail_inbound_gate`]'s.
 //!
 //! The ledger holds envelope metadata only (ids, envelope from and to, size, source address,
 //! outcome, times; never a subject or body, P0-MAIL-10), one row per accepted (message, project,
@@ -13,12 +9,7 @@
 use super::mail_sends::decode;
 use super::*;
 use crate::mail::policy::day_of;
-use jkbase_common::config::MailInboundConfig;
 use jkbase_common::mail_address::canonical_address;
-use jkbase_common::mail_inbound::{
-    AcceptedReport, MAX_INBOUND_MESSAGE_BYTES, RcptDefer, RcptReject, RcptResponse,
-};
-use std::collections::BTreeMap;
 
 /// How long an inbound ledger row is kept (§4(j)).
 pub const INBOUND_RETENTION_SECS: u64 = 30 * 86_400;
@@ -69,20 +60,20 @@ pub enum InboundSettle {
 
 /// One row per (message, project, mailbox): the recipient in its canonical form, so `a@bücher.de`
 /// and `a@xn--bcher-kva.de` are one row, counted once. `None`: no such mailbox (no row has it).
-fn row_key(in_id: &str, project_id: &str, recipient: &str) -> Option<String> {
+pub(super) fn row_key(in_id: &str, project_id: &str, recipient: &str) -> Option<String> {
     let r = canonical_address(recipient)?;
     Some(format!("{in_id}|{project_id}|{r}"))
 }
 
-fn index_key(project_id: &str, created: u64, row: &str) -> String {
+pub(super) fn index_key(project_id: &str, created: u64, row: &str) -> String {
     format!("{project_id}:{created:020}:{row}")
 }
 
-fn daily_key(project_id: &str, day: u64) -> String {
+pub(super) fn daily_key(project_id: &str, day: u64) -> String {
     format!("{project_id}:{day:010}")
 }
 
-fn valid_in_id(id: &str) -> bool {
+pub(super) fn valid_in_id(id: &str) -> bool {
     id.starts_with("in_") && id.len() <= MAX_IN_ID && id[3..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -96,140 +87,7 @@ pub fn split_recipient(addr: &str) -> Option<(String, String)> {
     Some((local.to_string(), domain.to_string()))
 }
 
-fn reject(reason: RcptReject) -> RcptResponse {
-    RcptResponse::Reject { reason }
-}
-
 impl Store {
-    /// The RCPT-time gate. `live` reads the project's live `[mail.inbound]` (from its deployed
-    /// `_mail.json`), or `None` when it takes no inbound mail.
-    pub fn mail_inbound_rcpt(
-        &self,
-        recipient: &str,
-        now: u64,
-        live: &dyn Fn(&str) -> Option<MailInboundConfig>,
-    ) -> Result<RcptResponse> {
-        let Some((local, domain)) = split_recipient(recipient) else {
-            return Ok(reject(RcptReject::BadAddress));
-        };
-        let Some(md) = self.get_mail_domain(&domain)? else {
-            return Ok(reject(RcptReject::UnknownDomain));
-        };
-        if md.status == MailDomainStatus::Unknown || !self.mail_domain_binding_valid(&md)? {
-            return Ok(reject(RcptReject::UnknownDomain));
-        }
-        // Domain known: from here a refusal names the recipient, not the domain.
-        match live(&md.project_id) {
-            Some(cfg) if cfg.accepts(&local) => {}
-            _ => return Ok(reject(RcptReject::UnknownRecipient)),
-        }
-        if self
-            .get_quota_status(&md.project_id)?
-            .is_some_and(|s| s.bandwidth_blocked)
-        {
-            return Ok(RcptResponse::Defer {
-                reason: RcptDefer::Unavailable,
-            });
-        }
-        let quota = self.get_quota(&md.project_id)?;
-        if self.mail_received_today(&md.project_id, now)? >= quota.mail_received_per_day {
-            return Ok(RcptResponse::Defer {
-                reason: RcptDefer::DailyCap,
-            });
-        }
-        Ok(RcptResponse::Accept {
-            project_id: md.project_id,
-            domain,
-            max_size: MAX_INBOUND_MESSAGE_BYTES,
-            queued_bytes_max: quota.mail_queued_bytes_max,
-            tenant: md.tenant_id,
-        })
-    }
-
-    /// Recipients accepted for `project_id` today (UTC).
-    pub fn mail_received_today(&self, project_id: &str, now: u64) -> Result<u64> {
-        let txn = self.db.begin_read()?;
-        let t = txn.open_table(MAIL_INBOUND_DAILY)?;
-        Ok(match t.get(daily_key(project_id, day_of(now)).as_str())? {
-            Some(v) => decode(v.value())?,
-            None => 0,
-        })
-    }
-
-    /// Record a spooled message: one `Queued` row per recipient, the daily count and metering, in
-    /// one transaction. Idempotent per row, so a retried report counts nothing twice. `false` =
-    /// the report is malformed or names a recipient that isn't the project's (never retried).
-    pub fn record_mail_inbound_accepted(&self, r: &AcceptedReport, now: u64) -> Result<bool> {
-        if !valid_in_id(&r.in_id)
-            || r.recipients.is_empty()
-            || r.recipients.len() > MAX_INBOUND_RECIPIENTS
-            || r.size > MAX_INBOUND_MESSAGE_BYTES
-        {
-            return Ok(false);
-        }
-        // Each recipient must be a mail domain of the project the report names (bound now), so
-        // a report can't meter or log mail against someone else's project.
-        for a in &r.recipients {
-            let Some((_, domain)) = split_recipient(&a.recipient) else {
-                return Ok(false);
-            };
-            match self.get_mail_domain(&domain)? {
-                Some(md) if md.project_id == a.project_id && self.mail_domain_binding_valid(&md)? => {}
-                _ => return Ok(false),
-            }
-        }
-        let txn = self.db.begin_write()?;
-        {
-            let mut rows = txn.open_table(MAIL_INBOUND)?;
-            let mut index = txn.open_table(MAIL_INBOUND_BY_PROJECT)?;
-            let mut fresh: BTreeMap<&str, u64> = BTreeMap::new();
-            for a in &r.recipients {
-                // Checked canonical by `split_recipient` above.
-                let Some(key) = row_key(&r.in_id, &a.project_id, &a.recipient) else {
-                    return Ok(false);
-                };
-                if rows.get(key.as_str())?.is_some() {
-                    continue;
-                }
-                let rec = InboundRecord {
-                    in_id: r.in_id.clone(),
-                    project_id: a.project_id.clone(),
-                    recipient: a.recipient.clone(),
-                    envelope_from: r.envelope_from.clone(),
-                    remote_ip: r.remote_ip.clone(),
-                    size: r.size,
-                    created_unix: now,
-                    state: InboundState::Queued,
-                };
-                rows.insert(key.as_str(), serde_json::to_vec(&rec)?.as_slice())?;
-                index.insert(index_key(&a.project_id, now, &key).as_str(), key.as_bytes())?;
-                *fresh.entry(a.project_id.as_str()).or_insert(0) += 1;
-            }
-            let mut daily = txn.open_table(MAIL_INBOUND_DAILY)?;
-            for (project, n) in &fresh {
-                let k = daily_key(project, day_of(now));
-                let cur: u64 = match daily.get(k.as_str())? {
-                    Some(v) => decode(v.value())?,
-                    None => 0,
-                };
-                daily.insert(k.as_str(), serde_json::to_vec(&(cur + n))?.as_slice())?;
-            }
-            drop((rows, index, daily));
-            for (project, n) in &fresh {
-                let hour = now - now % 3600;
-                Self::add_mail_received_usage_in(
-                    &txn,
-                    project,
-                    hour,
-                    *n,
-                    r.size.saturating_mul(*n),
-                )?;
-            }
-        }
-        txn.commit()?;
-        Ok(true)
-    }
-
     pub fn get_mail_inbound(
         &self,
         in_id: &str,
@@ -336,7 +194,7 @@ impl Store {
             .map(|v| String::from_utf8_lossy(v.value()).into_owned()))
     }
 
-    /// Teardown: drop the project's secret and ledger, so a recreated same-slug project inherits
+    /// Teardown: drop the project's secret, ledger, counts and reservations, so a recreated same-slug project inherits
     /// neither.
     pub fn delete_mail_inbound(&self, project_id: &str) -> Result<()> {
         let txn = self.db.begin_write()?;
@@ -369,12 +227,23 @@ impl Store {
             for k in days {
                 daily.remove(k.as_str())?;
             }
+            let mut held = txn.open_table(MAIL_INBOUND_RESERVED)?;
+            let held_keys: Vec<String> = held
+                .iter()?
+                .filter_map(|e| e.ok())
+                .map(|(k, _)| k.value().to_string())
+                .filter(|k| k.split('|').nth(1) == Some(project_id))
+                .collect();
+            for k in held_keys {
+                held.remove(k.as_str())?;
+            }
         }
         txn.commit()?;
         Ok(())
     }
 
-    /// Retention: rows past [`INBOUND_RETENTION_SECS`] and day counters past a week.
+    /// Retention: rows past [`INBOUND_RETENTION_SECS`], day counters past a week, and stale cap
+    /// reservations.
     pub fn gc_mail_inbound(&self, now: u64) -> Result<usize> {
         let txn = self.db.begin_write()?;
         let mut removed = 0;
@@ -422,6 +291,7 @@ impl Store {
                 daily.remove(k.as_str())?;
                 removed += 1;
             }
+            removed += Self::gc_mail_inbound_reserved_in(&txn, now)?;
         }
         txn.commit()?;
         Ok(removed)

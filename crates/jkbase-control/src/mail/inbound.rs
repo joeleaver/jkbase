@@ -89,6 +89,8 @@ impl InboundEdge {
 pub fn inbound_router(state: Arc<InboundEdge>) -> Router {
     let small = Router::new()
         .route(PATH_INBOUND_RCPT, post(rcpt))
+        .route(PATH_INBOUND_RESERVE, post(reserve))
+        .route(PATH_INBOUND_RELEASE, post(release))
         .route(PATH_INBOUND_ACCEPTED, post(accepted))
         .route(PATH_INBOUND_FAILED, post(failed))
         .route(PATH_MX_TLS, post(mx_tls))
@@ -173,10 +175,42 @@ async fn rcpt(State(st): State<Arc<InboundEdge>>, Json(req): Json<RcptRequest>) 
     }
 }
 
+/// 200 with the answer; 409 for a request the edge never makes.
+async fn reserve(
+    State(st): State<Arc<InboundEdge>>,
+    Json(r): Json<InboundReserveRequest>,
+) -> Response {
+    let s = st.clone();
+    let res = blocking("reserve", move || {
+        s.store
+            .reserve_mail_inbound(&r.in_id, &r.recipients, (s.now)(), &|p| {
+                s.host.live_inbound(p)
+            })
+    })
+    .await;
+    match res {
+        Ok(Some(a)) => Json(a).into_response(),
+        Ok(None) => StatusCode::CONFLICT.into_response(),
+        Err(r) => r,
+    }
+}
+
+async fn release(
+    State(st): State<Arc<InboundEdge>>,
+    Json(r): Json<InboundReleaseRequest>,
+) -> Response {
+    let s = st.clone();
+    match blocking("release", move || s.store.release_mail_inbound(&r.in_id)).await {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(r) => r,
+    }
+}
+
 async fn accepted(State(st): State<Arc<InboundEdge>>, Json(r): Json<AcceptedReport>) -> Response {
     let s = st.clone();
     match blocking("accepted", move || {
-        s.store.record_mail_inbound_accepted(&r, (s.now)())
+        s.store
+            .record_mail_inbound_accepted(&r, (s.now)(), &|p| s.host.live_inbound(p))
     })
     .await
     {

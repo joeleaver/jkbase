@@ -8,7 +8,7 @@ use jkbase_common::mail_inbound::{
     AcceptedRecipient, AcceptedReport, RcptDefer, RcptReject, RcptResponse,
 };
 
-fn inbound(patterns: &[&str]) -> MailInboundConfig {
+pub(super) fn inbound(patterns: &[&str]) -> MailInboundConfig {
     MailInboundConfig {
         route: "/_mail/in".into(),
         recipients: patterns.iter().map(|s| s.to_string()).collect(),
@@ -16,7 +16,7 @@ fn inbound(patterns: &[&str]) -> MailInboundConfig {
 }
 
 /// Project `p` of tenant `t` with a verified custom domain `host` that is also its mail domain.
-fn receiver(store: &Store, p: &str, t: &str, host: &str) {
+pub(super) fn receiver(store: &Store, p: &str, t: &str, host: &str) {
     project(store, p, t);
     assert!(
         store
@@ -33,13 +33,18 @@ fn receiver(store: &Store, p: &str, t: &str, host: &str) {
     );
 }
 
+/// Live rules taking every local part.
+pub(super) fn all(_: &str) -> Option<MailInboundConfig> {
+    Some(inbound(&["*"]))
+}
+
 fn rcpt(store: &Store, addr: &str, cfg: Option<MailInboundConfig>) -> RcptResponse {
     store
         .mail_inbound_rcpt(addr, NOW, &move |_| cfg.clone())
         .unwrap()
 }
 
-fn report(in_id: &str, p: &str, rcpts: &[&str]) -> AcceptedReport {
+pub(super) fn report(in_id: &str, p: &str, rcpts: &[&str]) -> AcceptedReport {
     AcceptedReport {
         in_id: in_id.into(),
         envelope_from: "a@sender.test".into(),
@@ -129,7 +134,8 @@ fn rcpt_defers_blocked_and_capped() {
         store
             .record_mail_inbound_accepted(
                 &report("in_01", "p1", &["a@acme.test", "b@acme.test"]),
-                NOW
+                NOW,
+                &all
             )
             .unwrap()
     );
@@ -168,8 +174,8 @@ fn accepted_is_idempotent_and_meters_once() {
     let (store, _p) = tmp_db();
     receiver(&store, "p1", "t1", "acme.test");
     let r = report("in_0a", "p1", &["a@acme.test", "b@acme.test"]);
-    assert!(store.record_mail_inbound_accepted(&r, NOW).unwrap());
-    assert!(store.record_mail_inbound_accepted(&r, NOW).unwrap());
+    assert!(store.record_mail_inbound_accepted(&r, NOW, &all).unwrap());
+    assert!(store.record_mail_inbound_accepted(&r, NOW, &all).unwrap());
     assert_eq!(store.mail_received_today("p1", NOW).unwrap(), 2);
     let mtd = store.sum_month_to_date("p1", 0).unwrap();
     assert_eq!(mtd.mail_received, 2);
@@ -189,7 +195,7 @@ fn accepted_is_idempotent_and_meters_once() {
         report("in_02", "p1", &["a@other.test"]),
         report("in_03", "p2", &["a@acme.test"]),
     ] {
-        assert!(!store.record_mail_inbound_accepted(&bad, NOW).unwrap());
+        assert!(!store.record_mail_inbound_accepted(&bad, NOW, &all).unwrap());
     }
 }
 
@@ -198,7 +204,7 @@ fn settle_moves_queued_once() {
     let (store, _p) = tmp_db();
     receiver(&store, "p1", "t1", "acme.test");
     store
-        .record_mail_inbound_accepted(&report("in_0b", "p1", &["A@acme.test"]), NOW)
+        .record_mail_inbound_accepted(&report("in_0b", "p1", &["A@acme.test"]), NOW, &all)
         .unwrap();
     let got = store
         .get_mail_inbound("in_0b", "p1", "a@acme.test")
@@ -253,10 +259,10 @@ fn secret_is_sticky_and_teardown_drops_everything() {
     assert_eq!(store.mail_inbound_secret("p1").unwrap(), s);
     assert_ne!(store.mail_inbound_secret("p2").unwrap(), s);
     store
-        .record_mail_inbound_accepted(&report("in_0c", "p1", &["a@acme.test"]), NOW)
+        .record_mail_inbound_accepted(&report("in_0c", "p1", &["a@acme.test"]), NOW, &all)
         .unwrap();
     store
-        .record_mail_inbound_accepted(&report("in_0d", "p10", &["a@x.test"]), NOW)
+        .record_mail_inbound_accepted(&report("in_0d", "p10", &["a@x.test"]), NOW, &all)
         .unwrap();
 
     store.delete_mail_inbound("p1").unwrap();
@@ -272,7 +278,7 @@ fn gc_drops_old_rows_and_days() {
     let (store, _p) = tmp_db();
     receiver(&store, "p1", "t1", "acme.test");
     store
-        .record_mail_inbound_accepted(&report("in_0e", "p1", &["a@acme.test"]), NOW)
+        .record_mail_inbound_accepted(&report("in_0e", "p1", &["a@acme.test"]), NOW, &all)
         .unwrap();
     assert_eq!(store.gc_mail_inbound(NOW + 86_400).unwrap(), 0);
     let later = NOW + INBOUND_RETENTION_SECS + 1;
@@ -296,7 +302,7 @@ fn ledger_rows_are_keyed_by_the_canonical_recipient() {
             "\"info\"@BÜCHER.de",
         ],
     );
-    assert!(store.record_mail_inbound_accepted(&r, NOW).unwrap());
+    assert!(store.record_mail_inbound_accepted(&r, NOW, &all).unwrap());
     assert_eq!(store.mail_received_today("p1", NOW).unwrap(), 1);
     assert_eq!(store.list_mail_inbound("p1", 10).unwrap().len(), 1);
     assert!(

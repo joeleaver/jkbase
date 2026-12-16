@@ -28,6 +28,11 @@ use sha2::{Digest, Sha256};
 
 pub const PATH_INBOUND_RCPT: &str = "/v1/inbound/rcpt";
 pub const PATH_INBOUND_ACCEPTED: &str = "/v1/inbound/accepted";
+/// End of DATA, before `250`: hold each recipient's place in its project's daily cap
+/// ([`InboundReserveRequest`]). RCPT only reads the count; this is where it rises.
+pub const PATH_INBOUND_RESERVE: &str = "/v1/inbound/reserve";
+/// A reserved message was never spooled: give its places back ([`InboundReleaseRequest`]).
+pub const PATH_INBOUND_RELEASE: &str = "/v1/inbound/release";
 /// Body: one line of [`DeliverMeta`] JSON, `\n`, then the raw message.
 pub const PATH_INBOUND_DELIVER: &str = "/v1/inbound/deliver";
 pub const PATH_INBOUND_FAILED: &str = "/v1/inbound/failed";
@@ -145,6 +150,46 @@ pub struct AcceptedReport {
     pub size: u64,
     pub recipients: Vec<AcceptedRecipient>,
     pub received_unix: u64,
+}
+
+/// Reserve a message's recipients before `250`. Every recipient is decided again as at RCPT, in
+/// the transaction that counts it, so parallel sessions can't overshoot the daily cap.
+/// Idempotent per `(in_id, project, recipient)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundReserveRequest {
+    pub in_id: String,
+    pub recipients: Vec<AcceptedRecipient>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum InboundReserveResponse {
+    /// Every recipient holds a place; spool, then `250`.
+    Reserved,
+    /// Nothing reserved; `452`/`451`. A recipient taken at RCPT and no longer (rules, binding,
+    /// block) is `Unavailable`: the sender retries and RCPT then says why.
+    Defer { reason: RcptDefer },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundReleaseRequest {
+    pub in_id: String,
+}
+
+/// Longest envelope sender kept (RFC 5321 §4.5.3.1.3's reverse-path, brackets aside).
+pub const MAX_ENVELOPE_FROM: usize = 256;
+
+/// An envelope sender the ledger and the app's `Jkbase-Mail-From` take: `""` (the null
+/// reverse-path) or an address with an `@`, at most [`MAX_ENVELOPE_FROM`] bytes, no control
+/// characters and no angle brackets. The edge refuses anything else at DATA; the server refuses a
+/// report naming it.
+pub fn valid_envelope_from(from: &str) -> bool {
+    from.is_empty()
+        || (from.len() <= MAX_ENVELOPE_FROM
+            && from.contains('@')
+            && !from.chars().any(|c| c.is_control() || c == '<' || c == '>'))
 }
 
 /// One recipient's copy to deliver; the first line of a [`PATH_INBOUND_DELIVER`] body.
@@ -318,6 +363,18 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn envelope_senders_the_ledger_takes() {
+        for ok in ["", "a@b.test", "\"a b\"@b.test", "ü@bücher.test"] {
+            assert!(valid_envelope_from(ok), "{ok:?}");
+        }
+        let long = format!("{}@b.test", "a".repeat(MAX_ENVELOPE_FROM));
+        let bad = ["nobody", "a@b.test\r\nX: y", "a\0@b.test", "<a@b.test>", "a@b\u{85}.test"];
+        for bad in bad.iter().copied().chain([long.as_str()]) {
+            assert!(!valid_envelope_from(bad), "{bad:?}");
+        }
+    }
 
     fn fields<'a>(sha: &'a str, ts: u64) -> SignedFields<'a> {
         SignedFields {

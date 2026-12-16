@@ -171,6 +171,11 @@ pub(super) const MAIL_INBOUND_BY_PROJECT: TableDefinition<&str, &[u8]> =
     TableDefinition::new("mail_inbound_by_project");
 /// `{project_id}:{day:010}` → recipients accepted that UTC day (u64 JSON).
 pub(super) const MAIL_INBOUND_DAILY: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_inbound_daily");
+/// Inbound cap reservations (M4), `{in_id}|{project_id}|{folded rcpt}` →
+/// [`super::mail_inbound_gate::Reservation`]: a place counted in [`MAIL_INBOUND_DAILY`] before
+/// `250`, consumed by the report or given back.
+pub(super) const MAIL_INBOUND_RESERVED: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_inbound_reserved");
 /// `project_id` → the inbound POST signing secret (`jkms_…`).
 pub(super) const MAIL_INBOUND_SECRETS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("mail_inbound_secrets");

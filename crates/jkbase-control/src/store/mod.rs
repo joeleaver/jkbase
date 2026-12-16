@@ -26,6 +26,7 @@ mod mail_domain_sweep;
 mod mail_domains;
 mod mail_events;
 mod mail_inbound;
+mod mail_inbound_gate;
 mod mail_gateway;
 mod mail_keys;
 mod mail_ledger;
@@ -146,6 +147,7 @@ impl Store {
         let _ = txn.open_table(MAIL_INBOUND_BY_PROJECT)?;
         let _ = txn.open_table(MAIL_INBOUND_DAILY)?;
         let _ = txn.open_table(MAIL_INBOUND_SECRETS)?;
+        let _ = txn.open_table(MAIL_INBOUND_RESERVED)?;
         let _ = txn.open_table(MAIL_MK_STATE)?;
         let _ = txn.open_table(MAIL_UNSUB_TOKENS)?;
         let _ = txn.open_table(MAIL_UNSUB_TOKEN_INDEX)?;
