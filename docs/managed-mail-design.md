@@ -366,6 +366,8 @@ checks the selector.
   CPU. Keygen runs off the async runtime, at most two at a time platform-wide, and verify and rotate
   are rate-limited per tenant.
 - **Caps:** 5 mail domains per project, 10 per tenant, 1,000 in all; 25 mail keys per project.
+  The 1,000 counts only publishing (verified) rows and binds at verify, so adding without verifying
+  can't fill it; a domain still pending after 7 days is collected (it has no key and no record yet).
 - **Rotation clock.** A rotation is refused while a key is pending or the previous one is still
   retiring (so at most one rotation per grace week). The reconciler credits the pending key as
   visible only when the public resolver returns exactly its record, and promotes it an hour after
@@ -390,6 +392,10 @@ checks the selector.
   flags the reconciler still garbage-collects and retires keys but publishes nothing.
 - **Deletes are budgeted by wall-clock time**: at most 50 per 10 minutes, however often tenant
   actions kick a pass, so even a store bug that reads as "no domains" drains the zone slowly.
+  Kicked passes (of the reconciler and the provisioner) start at most once per 30 s, platform-wide.
+- **An unreadable mail domain or DKIM row** is logged and skipped by every sweep and count, never
+  collected; while one exists, the reconciler deletes nothing and the provisioner removes no
+  identity. The mail loops run supervised: a panic is logged and the loop restarts with backoff.
 - **Rows a newer binary wrote** (a custom domain with a kind or status this binary can't read) are
   neither published nor garbage-collected, so a rollback never destroys DKIM keys.
 - **Before M6:** check prod has no project named `m`, `mail` or `mx` (the reservation only stops new
@@ -1126,7 +1132,8 @@ a gap):**
 - **Unsubscribe headers.** `List-Unsubscribe: <https://mail.{domain}/u/{token}>` and
   `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. The tenant's own copies are removed and the
   body is never touched. The token is base32(16-byte id ‖ first 8 bytes of an HMAC), 39
-  characters, and made-up tokens are rejected on a read transaction. **The mailto address
+  characters, and made-up tokens are rejected on a read transaction. The `/u` and `/c` pages'
+  GETs read on a read transaction even for a valid token; only a real change takes the writer. **The mailto address
   `u-{token}@unsub.<suffix>` and its MX are added only with `--mail-inbound-mx`**, that is once
   M4's listener receives them. An address nobody reads would lose the unsubscribes of every client
   that uses it.
@@ -1149,6 +1156,8 @@ a gap):**
   - Up to max(20, 1% of 30-day reach) confirmations a day are leased to the edge for 900 s. The
     edge never submits within 120 s of a lease's end.
   - An expired lease is voided, its link removed, before the entry is leased again.
+  - A lease is shared across projects: least recently leased first, each up to an even share,
+    then the remainder, so one project's backlog can't starve another's confirmations.
   - A bounce on a confirmation blocks the address from confirmations for good; a complaint blocks
     it for 180 days. The block is platform-wide, so a tenant probing the gate can also learn that
     an address complained about another project's confirmation, a leak of the same size as the
