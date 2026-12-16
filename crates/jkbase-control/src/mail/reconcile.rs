@@ -72,6 +72,9 @@ pub struct MailSettings {
     /// jkbase's inbound MX host (`mx.{domain}`), the mailto unsubscribe address's MX target. `None`
     /// publishes no `unsub.` MX (the HTTPS one-click still works).
     pub mx_host: Option<String>,
+    /// The reconciler's delete budget. Held here, not in the loop, so a supervisor restart after a
+    /// panic resumes the window instead of opening a fresh one (restarts would multiply the cap).
+    pub(crate) deletes: Arc<std::sync::Mutex<DeleteWindow>>,
 }
 
 impl MailSettings {
@@ -87,7 +90,19 @@ impl MailSettings {
             provision_kick: Arc::new(tokio::sync::Notify::new()),
             keygen_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             mx_host: None,
+            deletes: Arc::new(std::sync::Mutex::new(DeleteWindow::new(
+                tokio::time::Instant::now(),
+            ))),
         })
+    }
+
+    fn delete_window(&self) -> std::sync::MutexGuard<'_, DeleteWindow> {
+        // Only ever held for arithmetic, never across a call: a poisoned lock's state is sound.
+        self.deletes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn spend_delete(&self) {
+        self.delete_window().record(1);
     }
 
     pub fn with_mx_host(mut self, mx_host: &str) -> Self {
@@ -209,7 +224,11 @@ pub async fn run_pass(
                 }
             }
             DnsOp::Delete { id, name } => match guard.check(name) {
-                Ok(_) => provider.delete_record(id).await,
+                Ok(_) => {
+                    // Charged before the call: one made just before a panic still counts.
+                    settings.spend_delete();
+                    provider.delete_record(id).await
+                }
                 Err(e) => Err(e),
             },
         };
@@ -294,7 +313,8 @@ async fn ensure_platform_identity(
 }
 
 /// The reconciler's delete allowance: [`MAX_DELETES_PER_PASS`] per [`SWEEP_EVERY`] of wall-clock
-/// time, shared by every pass in the window.
+/// time, shared by every pass in the window (and every restart of the loop: [`MailSettings`] holds
+/// it). A delete is charged as it is attempted, so a failed or interrupted one still counts.
 pub(crate) struct DeleteWindow {
     start: tokio::time::Instant,
     used: usize,
@@ -333,9 +353,9 @@ pub async fn reconcile_loop(
     let mut ready = false;
     let mut next_preflight = tokio::time::Instant::now();
     let mut preflight_backoff = PREFLIGHT_BACKOFF_MIN;
-    // Deletes are budgeted per SWEEP_EVERY of wall-clock time, not per pass, so tenant-triggered
-    // kicks can't turn a store bug that reads as "no domains" into a fast drain of the zone.
-    let mut deletes = DeleteWindow::new(tokio::time::Instant::now());
+    // Deletes are budgeted per SWEEP_EVERY of wall-clock time, not per pass (and not per run of
+    // this loop: the window lives in `settings`), so tenant-triggered kicks or panic restarts can't
+    // turn a store bug that reads as "no domains" into a fast drain of the zone.
     loop {
         if let Some(p) = provider.as_deref()
             && !ready
@@ -355,12 +375,11 @@ pub async fn reconcile_loop(
             }
         }
         let started = tokio::time::Instant::now();
-        let allowance = deletes.allowance(started);
+        let allowance = settings.delete_window().allowance(started);
         let active = if ready { provider.as_deref() } else { None };
         let now = crate::auth::timestamp();
         match run_pass(&store, active, &lookup, &settings, now, allowance).await {
             Ok(r) => {
-                deletes.record(r.deleted);
                 if r != PassReport::default() {
                     tracing::info!(report = ?r, "mail DNS reconcile pass");
                 }

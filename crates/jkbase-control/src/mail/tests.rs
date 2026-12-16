@@ -156,6 +156,9 @@ struct FakeDns {
     next: Mutex<u32>,
     /// Preflight fails while set (a provider outage or a bad credential).
     down: Mutex<bool>,
+    /// Deletes made so far, and the one (1-based) that panics just after it is made.
+    deleted: Mutex<usize>,
+    panic_on_delete: Mutex<Option<usize>>,
 }
 
 impl FakeDns {
@@ -201,6 +204,14 @@ impl DnsProvider for FakeDns {
     }
     async fn delete_record(&self, id: &str) -> anyhow::Result<()> {
         self.records.lock().unwrap().retain(|e| e.id != id);
+        let n = {
+            let mut d = self.deleted.lock().unwrap();
+            *d += 1;
+            *d
+        };
+        if *self.panic_on_delete.lock().unwrap() == Some(n) {
+            panic!("injected panic after delete {n}");
+        }
         Ok(())
     }
     async fn preflight(&self) -> anyhow::Result<()> {
@@ -465,4 +476,28 @@ async fn kicked_passes_are_paced() {
     let last = tokio::time::Instant::now() - Duration::from_secs(600);
     let kicked = tokio::time::Instant::now();
     assert_eq!(kicked_pass_at(last, kicked), kicked + Duration::from_secs(2));
+}
+
+/// PR #172 review: the supervisor restarts a panicked loop. The delete window must outlive the
+/// run, deletes made before the panic included, or each restart would open a fresh budget.
+#[tokio::test]
+async fn a_restarted_loop_keeps_its_delete_window() {
+    let (store, path) = tmp_store();
+    let settings = MailSettings::new("m.jkbase.app", "ca-central-1").unwrap();
+    let dns = Arc::new(FakeDns::default());
+    for i in 0..MAX_DELETES_PER_PASS * 2 {
+        dns.add(&format!("jk1.dom-{i:032x}.dkim.m.jkbase.app"), "TXT", "\"v=DKIM1\"");
+    }
+    *dns.panic_on_delete.lock().unwrap() = Some(30);
+    let lookup = lookup(dns.clone(), Arc::new(Mutex::new(false)));
+    let provider: Arc<dyn DnsProvider> = dns.clone();
+    let run = || tokio::spawn(reconcile_loop(store.clone(), Some(provider.clone()), lookup.clone(), settings.clone()));
+    assert!(run().await.unwrap_err().is_panic());
+    let restarted = run();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(*dns.deleted.lock().unwrap(), MAX_DELETES_PER_PASS, "30 before the panic, 20 after");
+    restarted.abort();
+    let _ = std::fs::remove_file(&path);
 }
