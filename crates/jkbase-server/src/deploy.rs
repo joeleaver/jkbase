@@ -74,6 +74,12 @@ pub(crate) async fn handle_deploy(
     deploy_refusal(&plat, project_id, &live_dir)
         .await
         .map_err(|e| jkbase_control::api::DeployRefused(format!("{e:#}")))?;
+    // Past the last refusal: this tree is committed, so its inbound mail rules apply from now on
+    // (RCPT and delivery read the committed copy, never `live` itself, which swaps before here).
+    if let Err(e) = crate::mail_inbound_host::commit_inbound_rules(&plat.data_dir, project_id) {
+        warn!(project = %project_id, error = %e,
+            "committing inbound mail rules failed; the previous rules stay in force");
+    }
 
     // A deploy/rollback supersedes any prior snapshot UNCONDITIONALLY — not only when
     // `Hibernated`. A wake consumes its snapshot record before booting (`snapshot_single_use`), so
@@ -162,9 +168,9 @@ pub(crate) async fn handle_deploy(
         .map(|v| v.into_iter().map(|s| (s.key, s.value)).collect())
         .unwrap_or_default();
     // Inbound mail (M4): the key the app checks each delivered message's signature with, when
-    // the (already swapped-in) live tree takes mail. Sticky across deploys; a platform value, so
+    // the live tree (committed above) takes mail. Sticky across deploys; a platform value, so
     // it replaces any tenant secret of the same name.
-    if crate::mail_inbound_host::read_live_inbound(&data_dir, project_id).is_some() {
+    if crate::mail_inbound_host::read_committed_inbound(&data_dir, project_id).is_some() {
         match plat.store.mail_inbound_secret(project_id) {
             Ok(s) => {
                 secrets.insert(

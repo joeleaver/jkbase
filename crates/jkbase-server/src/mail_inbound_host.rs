@@ -1,7 +1,8 @@
 //! The host half of inbound mail (M4, docs/managed-mail-design.md §4(g)): the
-//! [`InboundHost`] the control plane's inbound routes call. It reads a project's live rules from
-//! its deployed `_mail.json` sidecar (host-authored at build, so a tenant can't forge one, and a
-//! rollback rolls the rules back with the code), wakes the app VM through the same seam HTTP
+//! [`InboundHost`] the control plane's inbound routes call. It reads a project's rules from its
+//! committed deployment's `_mail.json` sidecar (host-authored at build, so a tenant can't forge
+//! one; copied at the deploy's commit point, so a refused deploy never applies its rules, and a
+//! rollback rolls them back with the code), wakes the app VM through the same seam HTTP
 //! routing uses, and POSTs the signed message to it on the VM's `:80` — the way a cron fires a
 //! function (`scheduler::fire_schedule`). The app's answer is classified by the control plane.
 
@@ -38,35 +39,75 @@ fn plain_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// `{data_dir}/hosting/{project}/live/_mail.json`, parsed and re-validated.
-pub(crate) fn read_live_inbound(
-    data_dir: &std::path::Path,
-    project_id: &str,
-) -> Option<MailInboundConfig> {
-    if !plain_id(project_id) {
-        return None;
-    }
-    let path = data_dir
-        .join("hosting")
-        .join(project_id)
-        .join("live")
-        .join("_mail.json");
+/// The committed copy of a project's rules: `{data_dir}/hosting/{project}/_mail.committed.json`.
+/// Empty means the committed deployment takes no mail.
+const COMMITTED: &str = "_mail.committed.json";
+
+/// Read at most [`MAX_SIDECAR`] bytes of `path`; `None` if absent, unreadable or over.
+fn read_bounded(path: &std::path::Path) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     std::fs::File::open(path)
         .ok()?
         .take(MAX_SIDECAR + 1)
         .read_to_end(&mut buf)
         .ok()?;
-    if buf.len() as u64 > MAX_SIDECAR {
+    (buf.len() as u64 <= MAX_SIDECAR).then_some(buf)
+}
+
+/// Commit the rules of the deployment `live` now points at, for RCPT and delivery to read.
+///
+/// `live` swaps BEFORE a deploy commits (the control plane undoes it if the deploy is refused),
+/// so rules read straight from `live` would accept mail under a refused deploy's rule that
+/// delivery, reading the restored tree, then drops as "no longer accepted", after the sender had
+/// its 250. The host calls this at the deploy's commit point (past its last refusal), so the
+/// rules apply exactly when the code that serves them does. Atomic (temp + rename).
+pub(crate) fn commit_inbound_rules(
+    data_dir: &std::path::Path,
+    project_id: &str,
+) -> std::io::Result<()> {
+    if !plain_id(project_id) {
+        return Err(std::io::Error::other("not a project id"));
+    }
+    let proj = data_dir.join("hosting").join(project_id);
+    let rules = read_bounded(&proj.join("live").join("_mail.json")).unwrap_or_default();
+    let tmp = proj.join(".mail-committed.tmp");
+    std::fs::write(&tmp, &rules)?;
+    std::fs::rename(&tmp, proj.join(COMMITTED))
+}
+
+/// At boot, nothing is mid-deploy, so `live` is committed: commit it for every project that has
+/// no committed rules yet (projects last deployed before the rules were committed separately).
+pub(crate) fn backfill_committed_rules(data_dir: &std::path::Path) {
+    let Ok(projects) = std::fs::read_dir(data_dir.join("hosting")) else {
+        return;
+    };
+    for p in projects.flatten() {
+        let id = p.file_name().to_string_lossy().into_owned();
+        if !plain_id(&id) || p.path().join(COMMITTED).exists() || !p.path().join("live").exists() {
+            continue;
+        }
+        if let Err(e) = commit_inbound_rules(data_dir, &id) {
+            tracing::error!(project = %id, error = %e, "mail: committing inbound rules failed");
+        }
+    }
+}
+
+/// The committed deployment's `[mail.inbound]`, parsed and re-validated.
+pub(crate) fn read_committed_inbound(
+    data_dir: &std::path::Path,
+    project_id: &str,
+) -> Option<MailInboundConfig> {
+    if !plain_id(project_id) {
         return None;
     }
+    let buf = read_bounded(&data_dir.join("hosting").join(project_id).join(COMMITTED))?;
     MailConfig::from_sidecar(&buf)?.inbound
 }
 
 #[async_trait::async_trait]
 impl InboundHost for ServerInboundHost {
     fn live_inbound(&self, project_id: &str) -> Option<MailInboundConfig> {
-        read_live_inbound(&self.data_dir, project_id)
+        read_committed_inbound(&self.data_dir, project_id)
     }
 
     async fn post_to_app(
@@ -157,28 +198,69 @@ mod tests {
         assert_eq!(&body[..], b"Subject: x\r\n\r\nb\r\n");
     }
 
+    fn commit(dir: &std::path::Path) {
+        commit_inbound_rules(dir, "p1").unwrap();
+    }
+
     #[test]
-    fn reads_only_a_valid_live_sidecar() {
+    fn reads_only_a_valid_committed_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("hosting/p1/live");
         std::fs::create_dir_all(&live).unwrap();
-        assert!(read_live_inbound(dir.path(), "p1").is_none(), "no sidecar");
+        commit(dir.path());
+        assert!(
+            read_committed_inbound(dir.path(), "p1").is_none(),
+            "no sidecar"
+        );
         std::fs::write(
             live.join("_mail.json"),
             r#"{"inbound":{"route":"/_mail/in","recipients":["support"]}}"#,
         )
         .unwrap();
-        let cfg = read_live_inbound(dir.path(), "p1").unwrap();
+        commit(dir.path());
+        let cfg = read_committed_inbound(dir.path(), "p1").unwrap();
         assert!(cfg.accepts("Support"));
-        assert!(read_live_inbound(dir.path(), "../p1").is_none());
+        assert!(read_committed_inbound(dir.path(), "../p1").is_none());
+        assert!(commit_inbound_rules(dir.path(), "../p1").is_err());
         std::fs::write(
             live.join("_mail.json"),
             r#"{"inbound":{"route":"x","recipients":[]}}"#,
         )
         .unwrap();
+        commit(dir.path());
         assert!(
-            read_live_inbound(dir.path(), "p1").is_none(),
+            read_committed_inbound(dir.path(), "p1").is_none(),
             "re-validated"
         );
+    }
+
+    /// M4 review: rules applied as soon as `live` swapped, before the deploy committed, so mail
+    /// accepted under a refused deploy's new rule was dropped at delivery after its 250. Only the
+    /// commit point moves the rules; until then the previous ones answer.
+    #[test]
+    fn a_swapped_but_uncommitted_live_changes_no_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let hosting = dir.path().join("hosting/p1");
+        let (v1, v2) = (hosting.join("v1"), hosting.join("v2"));
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        let rule = |who: &str| format!(r#"{{"inbound":{{"route":"/in","recipients":["{who}"]}}}}"#);
+        std::fs::write(v1.join("_mail.json"), rule("support")).unwrap();
+        std::fs::write(v2.join("_mail.json"), rule("sales")).unwrap();
+        std::os::unix::fs::symlink(&v1, hosting.join("live")).unwrap();
+        // A project last deployed before rules were committed: boot commits what's live.
+        backfill_committed_rules(dir.path());
+        let accepts =
+            |who| read_committed_inbound(dir.path(), "p1").is_some_and(|c| c.accepts(who));
+        assert!(accepts("support"));
+        // The deploy swaps `live` to v2 and is refused: v2's rule never applies.
+        std::fs::remove_file(hosting.join("live")).unwrap();
+        std::os::unix::fs::symlink(&v2, hosting.join("live")).unwrap();
+        assert!(!accepts("sales") && accepts("support"));
+        // A backfill leaves committed rules alone; the commit point moves them.
+        backfill_committed_rules(dir.path());
+        assert!(accepts("support"));
+        commit(dir.path());
+        assert!(accepts("sales") && !accepts("support"));
     }
 }

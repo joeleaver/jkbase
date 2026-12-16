@@ -171,6 +171,8 @@ pub(crate) fn spawn(
             if let Some(cm) = &cert_manager {
                 cm.enable_mx_cert();
             }
+            // Before the edge serves: rules RCPT reads are the committed copies.
+            crate::mail_inbound_host::backfill_committed_rules(data_dir);
             let host = crate::mail_inbound_host::ServerInboundHost {
                 data_dir: data_dir.to_path_buf(),
                 // The APP VM's wake seam, as HTTP routing uses (never the DB reach plane's).
