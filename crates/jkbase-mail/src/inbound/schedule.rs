@@ -10,13 +10,14 @@
 //!   longest ago; within a tenant, its project served longest ago, then that project's
 //!   earliest-due copy. Never spool order: `in_id`s are random, so spool order is a lottery a
 //!   flood of mail always wins.
-//! - **A project rests after a try that held its slot and came to nothing** (the app deferred,
-//!   hung or timed out), as long as the try took: an app that hangs gets its slots at most half
-//!   the time, and its tenant's other projects (and everyone else) the rest.
+//! - **A tenant rests after a try that held its slot and came to nothing** (the app deferred,
+//!   hung or timed out), as long as the try took: the tenant, not the project, so spreading
+//!   mail over many projects that hang doesn't dodge it. A tenant whose apps hang gets its
+//!   slots at most half the time, and everyone else the rest.
 //! - **The server gate.** A fast "can't reach the server" is the server's trouble, not one
 //!   copy's: nothing new starts for [`GATE_BASE`] (doubling to [`GATE_MAX`]), then one probe
 //!   at a time until the server answers. An outage costs one body read per wait, never a spin.
-//!   The project whose try tripped it rests [`SERVER_REST`], so a project that could make the
+//!   The tenant whose try tripped it rests [`SERVER_REST`], so a tenant that could make the
 //!   server fail fast (only a server bug could) trips the gate at most once a minute.
 //!
 //! The bound: one tenant alone can't hold a slot another needs (it never has more than 2 of 8).
@@ -24,7 +25,9 @@
 //! less and starts at the next release, and keeps its 2 slots while its burst lasts; the 8 slots
 //! release at least 8 times per [`super::policy::DELIVER_TIMEOUT`]. A tenant new to the schedule
 //! has used nothing and may go first once; then its slot time counts. Each such tenant needs a
-//! verified mail domain of its own.
+//! verified mail domain of its own. The cost of a fair share is the other way round: a tenant
+//! that has held its two slots a long while (a slow app, a big burst) goes behind tenants that
+//! have used less, for up to about one [`USAGE_HALF_LIFE`] while they keep it busy.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -47,7 +50,7 @@ pub const FAULT_REST: Duration = Duration::from_secs(60);
 /// After the project's try tripped the server gate.
 pub const SERVER_REST: Duration = Duration::from_secs(60);
 /// A "server unavailable" that came back sooner than this was the server's (refused, `5xx`); a
-/// slower one was a hang, which the app may have caused: that one rests the project only.
+/// slower one was a hang, which the app may have caused: that one rests the tenant only.
 pub const FAST_FAIL: Duration = Duration::from_secs(10);
 /// The server gate's first wait, doubling per failed probe to [`GATE_MAX`].
 pub const GATE_BASE: Duration = Duration::from_secs(5);
@@ -104,7 +107,7 @@ pub struct Outcome {
     pub requeue: Option<u64>,
     /// The message is gone: its other queued copies go too.
     pub drop_message: bool,
-    /// The project starts nothing new for this long.
+    /// The tenant starts nothing new for this long.
     pub rest: Duration,
     pub server: Server,
 }
@@ -179,7 +182,7 @@ pub struct Schedule {
     /// Copy in flight → its tenant and when it started.
     pub(super) flight: HashMap<CopyKey, (String, Instant)>,
     pub(super) per_unit: HashMap<String, usize>,
-    /// Project → it starts nothing new before then.
+    /// Tenant → it starts nothing new before then.
     rest: HashMap<String, Instant>,
     gate: Gate,
     /// Unit / project → the turn it was last served on (absent: never, first in line).
@@ -256,7 +259,7 @@ impl Schedule {
             .iter()
             .filter(|(p, q)| {
                 q.due.first().is_some_and(|h| h.0 <= now_unix)
-                    && self.rest.get(*p).is_none_or(|t| *t <= now)
+                    && self.rest.get(&q.unit).is_none_or(|t| *t <= now)
                     && self.per_unit.get(&q.unit).copied().unwrap_or(0) < PER_TENANT
             })
             .map(|(p, q)| {
@@ -339,7 +342,7 @@ impl Schedule {
         }
         if !out.rest.is_zero() {
             let t = now + out.rest;
-            let r = self.rest.entry(key.project.clone()).or_insert(t);
+            let r = self.rest.entry(claim.unit.clone()).or_insert(t);
             *r = (*r).max(t);
         }
         if out.drop_message {
@@ -363,7 +366,7 @@ impl Schedule {
             .filter_map(|(p, q)| {
                 let head = q.due.first()?.0;
                 let mut t = now + Duration::from_secs(head.saturating_sub(now_unix));
-                t = t.max(self.rest.get(p).copied().unwrap_or(t));
+                t = t.max(self.rest.get(&q.unit).copied().unwrap_or(t));
                 Some(gate.map_or(t, |g| t.max(g)))
             })
             .filter(|t| *t > now)

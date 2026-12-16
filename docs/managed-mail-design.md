@@ -782,8 +782,8 @@ differ):**
   time across all messages, at most two for one tenant, a free slot going to the tenant that has held
   slots least (the seconds its tries held them, any outcome, halving every 5 min, plus what it
   holds now; then its least recently served project, then the earliest-due copy), so tenants
-  whose apps answer slowly but fine can't take the releases a quick one needs; a project
-  whose try held its slot and came to nothing rests as long as the try took, so an app that hangs
+  whose apps answer slowly but fine can't take the releases a quick one needs; a tenant
+  whose try held its slot and came to nothing (any of its projects) rests as long as the try took, so an app that hangs
   gets its slots at most half the time and can't delay other tenants' mail. A fast "server
   unavailable" closes a gate (5 s doubling to 60 s, then one probe at a time) instead of
   retrying at once. Each copy is retried apart on 1 min doubling to 1 h, until 3 days after receipt, then reported

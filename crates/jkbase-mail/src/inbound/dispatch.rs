@@ -93,7 +93,7 @@ impl Drop for Slot {
         let out = self.outcome.take().unwrap_or_else(|| {
             if std::thread::panicking() {
                 tracing::error!(in_id = %self.claim.key.in_id, project = %self.claim.key.project,
-                    "inbound: a delivery panicked; the project rests");
+                    "inbound: a delivery panicked; the tenant rests");
                 Outcome::requeue(self.claim.at, FAULT_REST, Server::Silent)
             } else {
                 // Cut on stop: the copy stays spooled as it was.
@@ -339,7 +339,7 @@ impl Dispatcher {
         }
         let (id, p, r) = (&k.in_id, &k.project, &k.recipient);
         let old = c.next_attempt_unix;
-        // `floor`: a fault on our side rests the project however quick it was.
+        // `floor`: a fault on our side rests the tenant however quick it was.
         let (done, server, floor) = match spool.read_body(id).await {
             Ok(body) => {
                 let (done, server) = self.try_copy(&env, c, &body).await;
@@ -380,7 +380,7 @@ impl Dispatcher {
                 }
             },
             // Fast: the server's trouble, so the gate closes and this project steps back.
-            // Slow: a hang the app may have caused, so only the project rests (as long as it
+            // Slow: a hang the app may have caused, so only the tenant rests (as long as it
             // held the slot).
             Done::Unchanged if server == Server::Down && held < FAST_FAIL => {
                 Outcome::requeue(old, rest.max(SERVER_REST), Server::Down)

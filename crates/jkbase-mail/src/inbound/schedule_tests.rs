@@ -124,7 +124,7 @@ fn the_server_gate_lets_one_probe_through() {
     let t2 = t1 + GATE_BASE * 2;
     let probe = s.pick(t2, T0).expect("next probe");
     s.finish(&probe, Outcome::settled(Server::Answered), t2);
-    // Open again: once the projects that met the outage have rested, every slot fills.
+    // Open again: once the tenants that met the outage have rested, every slot fills.
     assert_eq!(drain(&mut s, t2 + SERVER_REST).len(), CONCURRENCY);
 }
 
@@ -202,4 +202,26 @@ fn used_slot_time_decays() {
     let later = u.at + USAGE_HALF_LIFE;
     assert!((u.at(later) - 300.0).abs() < 1e-6);
     assert!(u.at(u.at + USAGE_HALF_LIFE * 12) < 0.2);
+}
+
+/// The rest is the tenant's: a tenant whose app hung can't dodge it by mailing its other
+/// projects, while another tenant goes on.
+#[test]
+fn a_rest_covers_every_project_of_the_tenant() {
+    let now = Instant::now();
+    let mut s = Schedule::default();
+    s.rebuild(spooled(&[("a", "a1")], 1), now);
+    let c = s.pick(now, T0).unwrap();
+    s.finish(
+        &c,
+        Outcome::requeue(T0, Duration::from_secs(60), Server::Answered),
+        now,
+    );
+    s.rebuild(spooled(&[("a", "a1"), ("a", "a2"), ("b", "b1")], 2), now);
+    let started: Vec<String> = drain(&mut s, now)
+        .into_iter()
+        .map(|c| c.key.project)
+        .collect();
+    assert!(started.iter().all(|p| p == "b1"), "{started:?}");
+    assert!(!started.is_empty());
 }
