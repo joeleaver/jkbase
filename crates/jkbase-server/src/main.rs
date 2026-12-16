@@ -36,6 +36,7 @@ mod layer_plan;
 mod log_shipper;
 mod mail_dns_cloudflare;
 mod mail_edge;
+mod mail_edge_stream;
 mod mail_inbound_host;
 mod mail_ses;
 #[cfg(test)]

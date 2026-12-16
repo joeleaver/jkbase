@@ -1,4 +1,6 @@
-//! Closing what the edge passed without ever waiting on it (`crate::mail::attest`).
+//! Closing descriptors a hostile peer may have chosen, without ever waiting on them: what the edge
+//! passes to attestation (`crate::mail::attest`), and the policy socket's streams, which the edge
+//! can queue descriptors on (`jkbase-server`'s `mail_edge`).
 //!
 //! **Why a close can wait.** The final close of a TCP socket with `SO_LINGER` set waits for its
 //! unsent data to go, up to the linger time (`inet_release`; `O_NONBLOCK` doesn't shorten it), and
@@ -30,7 +32,7 @@ pub fn release<T: Send + 'static>(held: T) {
     let (copied_tx, copied_rx) = sync_channel::<bool>(1);
     let (fallback_tx, fallback_rx) = sync_channel::<Option<T>>(1);
     let spawned = std::thread::Builder::new()
-        .name("mail-attest-release".into())
+        .name("fd-release".into())
         .stack_size(64 * 1024)
         .spawn(move || {
             // SAFETY: unshare(CLONE_FILES) gives this thread its own copy of the descriptor table
@@ -48,18 +50,18 @@ pub fn release<T: Send + 'static>(held: T) {
         drop(held);
         let _ = fallback_tx.send(None);
     } else if spawned.is_ok() {
-        tracing::warn!("mail attest: unshare(CLONE_FILES) refused; closing the ordinary way");
+        tracing::warn!("fd release: unshare(CLONE_FILES) refused; closing the ordinary way");
         let _ = fallback_tx.send(Some(held));
     } else {
         // No thread at all (out of threads): nowhere else to close it.
-        tracing::error!("mail attest: can't start a release thread; closing here");
+        tracing::error!("fd release: can't start a release thread; closing here");
         drop(held);
     }
 }
 
 /// `T`, released ([`release`]) rather than closed when dropped: for a descriptor dropped on the
-/// async runtime (the attestation listener, whose backlog may hold connections with descriptors
-/// in flight).
+/// async runtime whose close a peer may control (a stream it can queue descriptors on, a listener
+/// whose backlog holds such streams).
 pub struct Released<T: Send + 'static>(Option<T>);
 
 impl<T: Send + 'static> Released<T> {
@@ -69,6 +71,10 @@ impl<T: Send + 'static> Released<T> {
 
     pub fn get_ref(&self) -> &T {
         self.0.as_ref().expect("present until dropped")
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("present until dropped")
     }
 }
 
