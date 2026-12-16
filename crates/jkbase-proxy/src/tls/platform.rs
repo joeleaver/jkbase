@@ -67,21 +67,29 @@ impl CertManager {
         let have_cached = cert_path.exists() && key_path.exists();
         let fresh = have_cached && !needs_renewal(&cert_path);
         if !fresh {
-            info!("provisioning *.db wildcard certificate via ACME DNS-01");
             // Single-SAN order — its one authorization validates at
             // `_acme-challenge.db.{domain}` (NOT the apex name).
-            let identifiers = [Identifier::Dns(format!("*.db.{}", self.cfg.domain))];
+            let name = format!("*.db.{}", self.cfg.domain);
+            let identifiers = [Identifier::Dns(name.clone())];
             let challenge = format!("_acme-challenge.db.{}", self.cfg.domain);
-            if let Err(e) = self
-                .provision_cert(&identifiers, &challenge, &cert_path, &key_path)
-                .await
-            {
-                if have_cached {
-                    warn!(error = %e, "db wildcard provisioning failed; using existing cert, will retry");
-                } else {
-                    warn!(error = %e, "db wildcard provisioning failed; managed-DB ingress unavailable until it succeeds");
+            // Under the platform-cert backoff (Let's Encrypt's failed-validation limit).
+            let order = async {
+                info!("provisioning *.db wildcard certificate via ACME DNS-01");
+                self.provision_cert(&identifiers, &challenge, &cert_path, &key_path)
+                    .await
+            };
+            match self.platform_order(&name, order).await {
+                Some(Ok(())) => {}
+                Some(Err(e)) if have_cached => {
+                    warn!(error = %e, "db wildcard provisioning failed; using existing cert, will retry (backing off)");
+                }
+                Some(Err(e)) => {
+                    warn!(error = %e, "db wildcard provisioning failed; managed-DB ingress unavailable until it succeeds (backing off)");
                     return;
                 }
+                // Backing off: serve the cached cert if there is one.
+                None if have_cached => {}
+                None => return,
             }
         }
         match read_certified_key(&cert_path, &key_path) {

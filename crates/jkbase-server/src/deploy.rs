@@ -74,6 +74,17 @@ pub(crate) async fn handle_deploy(
     deploy_refusal(&plat, project_id, &live_dir)
         .await
         .map_err(|e| jkbase_control::api::DeployRefused(format!("{e:#}")))?;
+    // Past the last policy refusal: this tree's inbound mail rules apply from now on (RCPT and
+    // delivery read the committed copy, never `live` itself, which swaps before here). The copy
+    // is the deploy's commit point, so its failure is a refusal too: the copy is failure-atomic
+    // (the old rules still answer), the old VM is untouched, and the control plane puts `live`
+    // back, so code, rules and the signing secret (decided below from the copy) stay on one
+    // version. Going ahead would run the new code under the old rules until the next deploy.
+    crate::mail_inbound_host::commit_inbound_rules(&plat.data_dir, project_id).map_err(|e| {
+        jkbase_control::api::DeployRefused(format!(
+            "project {project_id}: committing its inbound mail rules failed ({e}); retry deploy"
+        ))
+    })?;
 
     // A deploy/rollback supersedes any prior snapshot UNCONDITIONALLY — not only when
     // `Hibernated`. A wake consumes its snapshot record before booting (`snapshot_single_use`), so
@@ -162,9 +173,9 @@ pub(crate) async fn handle_deploy(
         .map(|v| v.into_iter().map(|s| (s.key, s.value)).collect())
         .unwrap_or_default();
     // Inbound mail (M4): the key the app checks each delivered message's signature with, when
-    // the (already swapped-in) live tree takes mail. Sticky across deploys; a platform value, so
+    // the live tree (committed above) takes mail. Sticky across deploys; a platform value, so
     // it replaces any tenant secret of the same name.
-    if crate::mail_inbound_host::read_live_inbound(&data_dir, project_id).is_some() {
+    if crate::mail_inbound_host::read_committed_inbound(&data_dir, project_id).is_some() {
         match plat.store.mail_inbound_secret(project_id) {
             Ok(s) => {
                 secrets.insert(
@@ -526,3 +537,7 @@ pub(crate) async fn handle_deploy(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "deploy_tests.rs"]
+mod tests;

@@ -3,9 +3,10 @@
 //! over HTTP/1.1 + JSON on its local Unix socket (`jkbase_common::mail_edge`).
 //!
 //! What the edge does with an answer depends on one distinction, so it is typed: a **final** answer
-//! (a 4xx — 409 "this report can never apply", 400 "malformed") is never retried, while a
-//! **retryable** one (a 5xx, an IO error, a timeout, an unreadable body) keeps the envelope spooled
-//! and tries again later. Getting that backwards either loses mail or retries forever.
+//! (409 "this report can never apply", 400 "malformed", 413 "too large") is never retried, while a
+//! **retryable** one (a 5xx, any other 4xx, an IO error, a timeout, an unreadable body) keeps the
+//! envelope spooled and tries again later. Getting that backwards either loses mail
+//! or retries forever.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -28,7 +29,7 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
-    /// A 4xx: this request will never succeed as sent. Don't retry it.
+    /// 400, 409 or 413: this request will never succeed as sent. Don't retry it.
     #[error("policy server refused the request: HTTP {0}")]
     Final(u16),
     /// A 5xx, an IO error or a timeout: try again later.
@@ -42,13 +43,20 @@ impl PolicyError {
     }
 }
 
+/// The refusals that are about the request itself: 400 malformed, 409 "can never apply", 413 too
+/// large. Only these are final. Any other 4xx is no verdict on the message: 404/405 (a path or
+/// method the server doesn't have) and 415/422 (a body shape it doesn't read) are what an
+/// edge/server version skew mid-upgrade answers, which the upgraded server then takes; the rest
+/// (401, 429, …) the protocol never sends, so they say nothing final either.
+const FINAL_STATUSES: [u16; 3] = [400, 409, 413];
+
 /// Map a response status onto the protocol's semantics (`jkbase_control::mail::edge`): 2xx done,
-/// 4xx final, anything else (5xx, or a status the protocol never sends) retryable — when in doubt,
-/// keep the mail.
+/// [`FINAL_STATUSES`] final, anything else (5xx, any other 4xx, a status the protocol never
+/// sends) retryable — when in doubt, keep the mail.
 pub fn classify(status: StatusCode) -> Result<(), PolicyError> {
     if status.is_success() {
         Ok(())
-    } else if status.is_client_error() {
+    } else if FINAL_STATUSES.contains(&status.as_u16()) {
         Err(PolicyError::Final(status.as_u16()))
     } else {
         Err(PolicyError::Retryable(format!("HTTP {}", status.as_u16())))
@@ -253,10 +261,15 @@ mod tests {
             Err(PolicyError::Final(400))
         ));
         assert!(matches!(
-            classify(S::NOT_FOUND),
-            Err(PolicyError::Final(404))
+            classify(S::PAYLOAD_TOO_LARGE),
+            Err(PolicyError::Final(413))
         ));
         for s in [
+            // Version skew (a path, method or body shape the server doesn't have yet).
+            S::NOT_FOUND,
+            S::METHOD_NOT_ALLOWED,
+            S::UNSUPPORTED_MEDIA_TYPE,
+            S::UNPROCESSABLE_ENTITY,
             S::INTERNAL_SERVER_ERROR,
             S::SERVICE_UNAVAILABLE,
             S::BAD_GATEWAY,

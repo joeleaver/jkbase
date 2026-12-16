@@ -114,7 +114,12 @@ fn classify_service(e: &SendEmailError, status: u16) -> SubmitError {
         E::MailFromDomainNotVerifiedException(_) => {
             SubmitError::Permanent("MailFromDomainNotVerified".into())
         }
-        E::NotFoundException(_) => SubmitError::Permanent("NotFound".into()),
+        // The configuration set or provider tenant we named is missing: ours, not the message's,
+        // so a 202'd message waits (to the 24 h horizon, where it fails visibly) like the platform
+        // faults below. Nothing here re-creates it: the provisioner skips streams it recorded,
+        // and re-creates a tenant only once a pause change finds it gone (`ProviderGone`); a set
+        // deleted by hand needs an operator.
+        E::NotFoundException(_) => SubmitError::Temporary("NotFound".into()),
         E::BadRequestException(_) => SubmitError::Permanent("BadRequest".into()),
         // An error code this SDK doesn't model: judge by code and status.
         _ => classify_unmodelled(e.code(), status),
@@ -203,7 +208,9 @@ impl DeliveryBackend for SesBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_sdk_sesv2::types::error::{MessageRejected, TooManyRequestsException};
+    use aws_sdk_sesv2::types::error::{
+        MessageRejected, NotFoundException, TooManyRequestsException,
+    };
 
     #[test]
     fn credentials_file_format() {
@@ -252,6 +259,12 @@ mod tests {
         assert!(matches!(
             classify_service(&rejected, 400),
             SubmitError::Permanent(c) if c == "MessageRejected"
+        ));
+        // Our configuration set or tenant missing: keep the mail.
+        let missing = SendEmailError::NotFoundException(NotFoundException::builder().build());
+        assert!(matches!(
+            classify_service(&missing, 404),
+            SubmitError::Temporary(c) if c == "NotFound"
         ));
         assert!(matches!(classify_status(503), SubmitError::Temporary(_)));
         assert!(matches!(classify_status(429), SubmitError::Temporary(_)));

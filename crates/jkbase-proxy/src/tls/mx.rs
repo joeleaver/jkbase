@@ -52,14 +52,17 @@ impl CertManager {
             return;
         }
         let host = self.mx_host();
-        info!(host = %host, "provisioning mx certificate via ACME DNS-01");
         let identifiers = [Identifier::Dns(host.clone())];
         let challenge = format!("_acme-challenge.{host}");
-        if let Err(e) = self
-            .provision_cert(&identifiers, &challenge, &cert, &key)
-            .await
-        {
-            warn!(error = %e, "mx certificate provisioning failed; inbound STARTTLS unavailable until it succeeds");
+        // Under the platform-cert backoff: a failing name retried every tick would pass Let's
+        // Encrypt's failed-validation limit and lock the MX cert out.
+        let order = async {
+            info!(host = %host, "provisioning mx certificate via ACME DNS-01");
+            self.provision_cert(&identifiers, &challenge, &cert, &key)
+                .await
+        };
+        if let Some(Err(e)) = self.platform_order(&host, order).await {
+            warn!(error = %e, "mx certificate provisioning failed; inbound STARTTLS unavailable until it succeeds (backing off)");
         }
     }
 
