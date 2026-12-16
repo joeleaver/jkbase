@@ -74,12 +74,17 @@ pub(crate) async fn handle_deploy(
     deploy_refusal(&plat, project_id, &live_dir)
         .await
         .map_err(|e| jkbase_control::api::DeployRefused(format!("{e:#}")))?;
-    // Past the last refusal: this tree is committed, so its inbound mail rules apply from now on
-    // (RCPT and delivery read the committed copy, never `live` itself, which swaps before here).
-    if let Err(e) = crate::mail_inbound_host::commit_inbound_rules(&plat.data_dir, project_id) {
-        warn!(project = %project_id, error = %e,
-            "committing inbound mail rules failed; the previous rules stay in force");
-    }
+    // Past the last policy refusal: this tree's inbound mail rules apply from now on (RCPT and
+    // delivery read the committed copy, never `live` itself, which swaps before here). The copy
+    // is the deploy's commit point, so its failure is a refusal too: the copy is failure-atomic
+    // (the old rules still answer), the old VM is untouched, and the control plane puts `live`
+    // back, so code, rules and the signing secret (decided below from the copy) stay on one
+    // version. Going ahead would run the new code under the old rules until the next deploy.
+    crate::mail_inbound_host::commit_inbound_rules(&plat.data_dir, project_id).map_err(|e| {
+        jkbase_control::api::DeployRefused(format!(
+            "project {project_id}: committing its inbound mail rules failed ({e}); retry deploy"
+        ))
+    })?;
 
     // A deploy/rollback supersedes any prior snapshot UNCONDITIONALLY — not only when
     // `Hibernated`. A wake consumes its snapshot record before booting (`snapshot_single_use`), so
@@ -532,3 +537,7 @@ pub(crate) async fn handle_deploy(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "deploy_tests.rs"]
+mod tests;

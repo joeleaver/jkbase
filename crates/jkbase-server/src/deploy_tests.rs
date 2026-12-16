@@ -1,0 +1,82 @@
+//! [`handle_deploy`]'s refusals against the inbound mail rules it commits: up to the commit point
+//! nothing moves them, and a commit that fails is itself a refusal (the old VM and rules stand).
+
+use super::*;
+use jkbase_control::logstore::LogStore;
+use jkbase_control::store::Store;
+
+const RULE: &str = r#"{"inbound":{"route":"/in","recipients":["support"]}}"#;
+
+/// A platform over a fresh `data_dir` whose project `p1` has committed `support` and whose
+/// `live` is a new tree (still carrying `support` until a test changes it).
+fn setup(dir: &std::path::Path) -> (Arc<Mutex<PlatformState>>, std::path::PathBuf) {
+    let live = dir.join("hosting/p1/live");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("_mail.json"), RULE).unwrap();
+    crate::mail_inbound_host::commit_inbound_rules(dir, "p1").unwrap();
+    let store = Store::open(&dir.join("db.redb")).unwrap();
+    let plat = Arc::new(Mutex::new(PlatformState::for_test(dir, store)));
+    (plat, live)
+}
+
+async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyhow::Error {
+    let logs = dir.join("logs");
+    let shipper = LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json"));
+    handle_deploy("p1", plat, Default::default(), Default::default(), shipper)
+        .await
+        .expect_err("refused before teardown")
+}
+
+fn accepts(dir: &std::path::Path, who: &str) -> bool {
+    crate::mail_inbound_host::read_committed_inbound(dir, "p1").is_some_and(|c| c.accepts(who))
+}
+
+/// Review (PR #173): the copy must sit past the LAST refusal, or a refused deploy's rules answer
+/// RCPT under the old code and delivery drops what they accepted. A tier flip refuses at the
+/// handler's own re-check; the committed rules must not have moved.
+#[tokio::test]
+async fn a_refused_deploy_leaves_the_committed_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plat, live) = setup(dir.path());
+    std::fs::write(
+        live.join("_mail.json"),
+        r#"{"inbound":{"route":"/in","recipients":["sales"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(live.join("_database.json"), r#"{"engine":"rhypedb"}"#).unwrap();
+    plat.lock()
+        .await
+        .store
+        .set_deployed_tier("p1", "dedicated")
+        .unwrap();
+    let e = deploy(dir.path(), plat).await;
+    assert!(
+        e.downcast_ref::<jkbase_control::api::DeployRefused>()
+            .is_some(),
+        "{e:#}"
+    );
+    assert!(accepts(dir.path(), "support") && !accepts(dir.path(), "sales"));
+}
+
+/// Review (PR #173): a failed copy only logged, and the deploy went on to boot the new code
+/// under the old rules (and the old signing-secret decision). It refuses before teardown now:
+/// typed so the control plane restores `live`, and the stale-snapshot clear (the first teardown
+/// step) never ran.
+#[tokio::test]
+async fn a_failed_rules_commit_refuses_before_teardown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plat, live) = setup(dir.path());
+    // Unreadable: a directory where the sidecar should be (EISDIR on read).
+    std::fs::remove_file(live.join("_mail.json")).unwrap();
+    std::fs::create_dir(live.join("_mail.json")).unwrap();
+    let snapshot = dir.path().join("snapshots/p1");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    let e = deploy(dir.path(), plat).await;
+    assert!(
+        e.downcast_ref::<jkbase_control::api::DeployRefused>()
+            .is_some(),
+        "{e:#}"
+    );
+    assert!(snapshot.exists(), "refused before teardown");
+    assert!(accepts(dir.path(), "support"), "the previous rules stand");
+}

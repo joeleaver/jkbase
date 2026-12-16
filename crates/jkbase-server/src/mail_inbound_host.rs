@@ -60,30 +60,60 @@ fn read_bounded(path: &std::path::Path) -> Option<Vec<u8>> {
 /// so rules read straight from `live` would accept mail under a refused deploy's rule that
 /// delivery, reading the restored tree, then drops as "no longer accepted", after the sender had
 /// its 250. The host calls this at the deploy's commit point (past its last refusal), so the
-/// rules apply exactly when the code that serves them does. Atomic (temp + rename).
+/// rules apply exactly when the code that serves them does.
+///
+/// Failure-atomic: an `Err` means the rename never happened, so the previous copy still answers
+/// (the deploy refuses on it, keeping code and rules in step). The rename is the commit; a
+/// directory fsync failing after it is logged, not returned: the new rules already answer, and
+/// were the rename lost to a crash, boot's [`recommit_all_rules`] re-copies from `live`.
 pub(crate) fn commit_inbound_rules(
     data_dir: &std::path::Path,
     project_id: &str,
 ) -> std::io::Result<()> {
+    use std::io::Write;
     if !plain_id(project_id) {
         return Err(std::io::Error::other("not a project id"));
     }
     let proj = data_dir.join("hosting").join(project_id);
-    let rules = read_bounded(&proj.join("live").join("_mail.json")).unwrap_or_default();
+    // Absent means no mail; unreadable or oversized is an error, never silently "no mail" (the
+    // sidecar is host-authored, so over [`MAX_SIDECAR`] is a fault, not a tenant's choice).
+    let rules = match std::fs::File::open(proj.join("live").join("_mail.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+        Ok(f) => {
+            let mut buf = Vec::new();
+            f.take(MAX_SIDECAR + 1).read_to_end(&mut buf)?;
+            if buf.len() as u64 > MAX_SIDECAR {
+                return Err(std::io::Error::other("_mail.json over its size bound"));
+            }
+            buf
+        }
+    };
     let tmp = proj.join(".mail-committed.tmp");
-    std::fs::write(&tmp, &rules)?;
-    std::fs::rename(&tmp, proj.join(COMMITTED))
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(&rules)?;
+    // Data durable before the name points at it: a crash can't leave a renamed, empty copy.
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, proj.join(COMMITTED))?;
+    if let Err(e) = std::fs::File::open(&proj).and_then(|d| d.sync_all()) {
+        tracing::warn!(project = %project_id, error = %e,
+            "mail: committed rules in force but their rename isn't durable; boot re-copies them");
+    }
+    Ok(())
 }
 
-/// At boot, nothing is mid-deploy, so `live` is committed: commit it for every project that has
-/// no committed rules yet (projects last deployed before the rules were committed separately).
-pub(crate) fn backfill_committed_rules(data_dir: &std::path::Path) {
+/// At boot, nothing is mid-deploy (this runs before the control API serves), so every `live` is
+/// committed: re-copy every project's rules from it. Not only projects lacking a copy — a crash
+/// between a deploy's `live` swap and its copy, or a lost rename, would otherwise leave stale
+/// rules in force until the next deploy.
+pub(crate) fn recommit_all_rules(data_dir: &std::path::Path) {
     let Ok(projects) = std::fs::read_dir(data_dir.join("hosting")) else {
         return;
     };
     for p in projects.flatten() {
         let id = p.file_name().to_string_lossy().into_owned();
-        if !plain_id(&id) || p.path().join(COMMITTED).exists() || !p.path().join("live").exists() {
+        if !plain_id(&id) || !p.path().join("live").exists() {
             continue;
         }
         if let Err(e) = commit_inbound_rules(data_dir, &id) {
@@ -249,7 +279,7 @@ mod tests {
         std::fs::write(v2.join("_mail.json"), rule("sales")).unwrap();
         std::os::unix::fs::symlink(&v1, hosting.join("live")).unwrap();
         // A project last deployed before rules were committed: boot commits what's live.
-        backfill_committed_rules(dir.path());
+        recommit_all_rules(dir.path());
         let accepts =
             |who| read_committed_inbound(dir.path(), "p1").is_some_and(|c| c.accepts(who));
         assert!(accepts("support"));
@@ -257,10 +287,45 @@ mod tests {
         std::fs::remove_file(hosting.join("live")).unwrap();
         std::os::unix::fs::symlink(&v2, hosting.join("live")).unwrap();
         assert!(!accepts("sales") && accepts("support"));
-        // A backfill leaves committed rules alone; the commit point moves them.
-        backfill_committed_rules(dir.path());
-        assert!(accepts("support"));
+        // The commit point moves them.
         commit(dir.path());
         assert!(accepts("sales") && !accepts("support"));
+    }
+
+    /// Review: boot only filled MISSING copies, so a crash between a deploy's `live` swap and
+    /// its copy left the old rules answering under the new code until the next deploy. Boot
+    /// (nothing mid-deploy) re-copies every project from `live`.
+    #[test]
+    fn boot_recommits_a_stale_copy_from_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("hosting/p1/live");
+        std::fs::create_dir_all(&live).unwrap();
+        let rule = |who: &str| format!(r#"{{"inbound":{{"route":"/in","recipients":["{who}"]}}}}"#);
+        std::fs::write(live.join("_mail.json"), rule("support")).unwrap();
+        commit(dir.path());
+        // The crash: `live` moved on, the copy never followed.
+        std::fs::write(live.join("_mail.json"), rule("sales")).unwrap();
+        recommit_all_rules(dir.path());
+        let cfg = read_committed_inbound(dir.path(), "p1").unwrap();
+        assert!(cfg.accepts("sales") && !cfg.accepts("support"));
+    }
+
+    /// An unreadable or oversized sidecar fails the commit and leaves the previous copy in
+    /// force, never committing "no mail" in its place.
+    #[test]
+    fn a_failed_commit_keeps_the_previous_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("hosting/p1/live");
+        std::fs::create_dir_all(&live).unwrap();
+        let ok = r#"{"inbound":{"route":"/in","recipients":["support"]}}"#;
+        std::fs::write(live.join("_mail.json"), ok).unwrap();
+        commit(dir.path());
+        std::fs::write(
+            live.join("_mail.json"),
+            vec![b' '; MAX_SIDECAR as usize + 1],
+        )
+        .unwrap();
+        assert!(commit_inbound_rules(dir.path(), "p1").is_err());
+        assert!(read_committed_inbound(dir.path(), "p1").is_some_and(|c| c.accepts("support")));
     }
 }
