@@ -22,7 +22,7 @@ use jkbase_common::mail_marketing::{
 impl Store {
     /// A live confirmation link's token row (sent, unused, unexpired, project still there).
     fn confirm_token_in(
-        txn: &redb::WriteTransaction,
+        txn: &impl ReadTxn,
         token: &str,
         now: u64,
     ) -> Result<Option<(String, ConfirmToken, UnsubState)>> {
@@ -30,7 +30,7 @@ impl Store {
             return Ok(None);
         }
         let hash = sha256_hex(token.as_bytes());
-        let t: ConfirmToken = match txn.open_table(MAIL_CONFIRM_TOKENS)?.get(hash.as_str())? {
+        let t: ConfirmToken = match txn.read_table(MAIL_CONFIRM_TOKENS)?.get(hash.as_str())? {
             Some(v) => decode(v.value())?,
             None => return Ok(None),
         };
@@ -46,7 +46,7 @@ impl Store {
     /// The boxes the confirmation page offers: each unsubscribed scope, and under "all" each
     /// list sent on in the last 90 days that "all" blocks.
     fn confirm_options_in(
-        txn: &redb::WriteTransaction,
+        txn: &impl ReadTxn,
         mail_id: &str,
         st: &UnsubState,
         now: u64,
@@ -66,7 +66,7 @@ impl Store {
             let lo = format!("{mail_id}:");
             let hi = format!("{mail_id};");
             for e in txn
-                .open_table(MAIL_MK_LISTS)?
+                .read_table(MAIL_MK_LISTS)?
                 .range(lo.as_str()..hi.as_str())?
             {
                 let (k, v) = e?;
@@ -101,12 +101,10 @@ impl Store {
             .is_some())
     }
 
-    /// The GET page of a confirmation link. Changes nothing.
+    /// The GET page of a confirmation link. Changes nothing, so it reads on a read transaction
+    /// (see `lookup_unsub_token`).
     pub fn confirm_view(&self, token: &str, now: u64) -> Result<ConfirmView> {
-        if !self.confirm_token_exists(token)? {
-            return Ok(ConfirmView::Invalid);
-        }
-        let txn = self.db.begin_write()?;
+        let txn = self.db.begin_read()?;
         let Some((_, t, st)) = Self::confirm_token_in(&txn, token, now)? else {
             return Ok(ConfirmView::Invalid);
         };

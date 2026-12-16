@@ -14,7 +14,7 @@ use jkbase_common::mail_marketing::{
 const DAY: u64 = 86_400;
 
 /// `sender`, with the marketing stream provisioned as the provision pass leaves it.
-fn mk_sender(store: &Store, p: &str, t: &str, host: &str) -> String {
+pub(super) fn mk_sender(store: &Store, p: &str, t: &str, host: &str) -> String {
     let secret = sender(store, p, t, host);
     let o = store.get_mail_outbound(p).unwrap().unwrap();
     let mut prov = store.get_mail_provisioned(&o.mail_id).unwrap().unwrap();
@@ -51,7 +51,7 @@ fn mail(store: &Store, secret: &str, to: &str, list: &str, now: u64) -> String {
     mail_from(store, secret, "news@a.example.com", to, list, now)
 }
 
-fn mail_from(store: &Store, secret: &str, from: &str, to: &str, list: &str, now: u64) -> String {
+pub(super) fn mail_from(store: &Store, secret: &str, from: &str, to: &str, list: &str, now: u64) -> String {
     let a = ok(authorize_at(
         store,
         &mk_req_from(secret, from, to, list),
@@ -62,7 +62,7 @@ fn mail_from(store: &Store, secret: &str, from: &str, to: &str, list: &str, now:
     token_of(&a)
 }
 
-fn unsub(store: &Store, token: &str, all: bool, now: u64) -> Option<String> {
+pub(super) fn unsub(store: &Store, token: &str, all: bool, now: u64) -> Option<String> {
     match store
         .record_unsubscribe(token, all, UnsubVia::Https, now)
         .unwrap()
@@ -82,7 +82,7 @@ fn gate(store: &Store, secret: &str, to: &str, list: &str, now: u64) -> Option<R
     }
 }
 
-fn lease(store: &Store, now: u64) -> Vec<ConfirmItem> {
+pub(super) fn lease(store: &Store, now: u64) -> Vec<ConfirmItem> {
     store
         .lease_confirmations(
             100,
@@ -96,7 +96,7 @@ fn lease(store: &Store, now: u64) -> Vec<ConfirmItem> {
 }
 
 /// Lease and send every confirmation due at `now`; returns them.
-fn send_confirms(store: &Store, now: u64) -> Vec<ConfirmItem> {
+pub(super) fn send_confirms(store: &Store, now: u64) -> Vec<ConfirmItem> {
     let items = lease(store, now);
     for c in &items {
         let pid = format!("prov-{}", c.conf_id);
@@ -108,11 +108,11 @@ fn send_confirms(store: &Store, now: u64) -> Vec<ConfirmItem> {
     items
 }
 
-fn confirm_token(c: &ConfirmItem) -> String {
+pub(super) fn confirm_token(c: &ConfirmItem) -> String {
     c.link.rsplit('/').next().unwrap().to_string()
 }
 
-fn mail_id(store: &Store, p: &str) -> String {
+pub(super) fn mail_id(store: &Store, p: &str) -> String {
     store.get_mail_outbound(p).unwrap().unwrap().mail_id
 }
 

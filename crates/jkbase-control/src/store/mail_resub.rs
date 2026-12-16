@@ -224,12 +224,16 @@ impl Store {
     }
 
     /// The confirmations due now, at most `max`, leased to the edge for [`CONFIRM_LEASE_SECS`].
+    ///
+    /// Fair across projects: they are served least recently leased first, each first up to an
+    /// equal share of `max`, and only then does the rest go to those with more due. The edge
+    /// leases again at once while a lease comes back full, so mail_id order with no share would
+    /// let one project with a large cap take every lease and starve the projects after it.
     pub fn lease_confirmations(
         &self,
         max: usize,
         ctx: &ConfirmCtx<'_>,
     ) -> Result<Vec<ConfirmItem>> {
-        let now = ctx.now;
         let txn = self.db.begin_write()?;
         let global: GlobalOutbound = match txn.open_table(MAIL_GLOBAL)?.get("outbound")? {
             Some(v) => decode(v.value())?,
@@ -238,142 +242,181 @@ impl Store {
         if global.paused.is_some() {
             return Ok(Vec::new());
         }
-        let projects: Vec<MkState> = txn
+        let mut projects: Vec<MkState> = txn
             .open_table(MAIL_MK_STATE)?
             .iter()?
             .filter_map(|e| e.ok())
             .filter_map(|(_, v)| serde_json::from_slice::<MkState>(v.value()).ok())
             .filter(|m| m.queued > 0)
             .collect();
+        projects.sort_by(|a, b| (a.last_lease_at, &a.mail_id).cmp(&(b.last_lease_at, &b.mail_id)));
         let confirm_domain = platform_confirm_domain(ctx.mail_suffix);
-        let mut items = Vec::new();
-        for mut mk in projects {
+        let share = max.div_ceil(projects.len().max(1)).max(1);
+        let mut items: Vec<ConfirmItem> = Vec::new();
+        let mut more = Vec::new();
+        for (i, mk) in projects.iter_mut().enumerate() {
             if items.len() >= max {
                 break;
             }
-            let o = Self::outbound_bound_in(
-                &txn.open_table(MAIL_OUTBOUND)?,
-                &txn.open_table(PROJECTS)?,
-                &mk.project_id,
+            let limit = (items.len() + share).min(max);
+            if Self::lease_project_in(&txn, mk, limit, ctx, &confirm_domain, &mut items)? {
+                more.push(i);
+            }
+        }
+        for i in more {
+            if items.len() >= max {
+                break;
+            }
+            Self::lease_project_in(
+                &txn,
+                &mut projects[i],
+                max,
+                ctx,
+                &confirm_domain,
+                &mut items,
             )?;
-            let Some(o) = o.filter(|o| {
-                o.mail_id == mk.mail_id && o.approved() && o.pause_for(Stream::Marketing).is_none()
-            }) else {
-                continue;
-            };
-            let ready = txn
-                .open_table(MAIL_PROVISIONED)?
-                .get(mk.mail_id.as_str())?
-                .map(|v| decode::<MailProvisioned>(v.value()))
-                .transpose()?
-                .is_some_and(|p| {
-                    p.streams.contains(&Stream::Marketing)
-                        && p.confirm_identity.as_deref() == Some(confirm_domain.as_str())
-                });
-            if !ready {
-                continue;
-            }
-            mk.prune(now);
-            let used = (mk.conf_sent.len() + mk.leased.len()) as u64;
-            let mut room = mk.cap().saturating_sub(used);
-            let entries: Vec<(String, QueueEntry)> = {
-                let q = txn.open_table(MAIL_RESUB_QUEUE)?;
-                let lo = format!("{}:", mk.mail_id);
-                let hi = format!("{};", mk.mail_id);
-                let mut v = Vec::new();
-                for e in q
-                    .range(lo.as_str()..hi.as_str())?
-                    .take(LEASE_SCAN_PER_PROJECT)
-                {
-                    let (k, val) = e?;
-                    v.push((k.value().to_string(), decode(val.value())?));
-                }
-                v
-            };
-            let tenant = o.provider_tenant(Stream::Marketing);
-            for (key, mut entry) in entries {
-                // Sorted by when each is due: nothing after this one is due either.
-                if room == 0 || items.len() >= max || entry.not_before > now {
-                    break;
-                }
-                if entry
-                    .lease
-                    .as_ref()
-                    .is_some_and(|c| mk.leased.contains_key(c))
-                {
-                    continue;
-                }
-                // An expired lease is void before the entry is leased again: its link never goes
-                // live, and a late report of it is refused, so one address has one live
-                // confirmation at a time (the edge also never submits past its lease).
-                if let Some(old) = entry.lease.take() {
-                    Self::void_confirm_in(&txn, &old, now)?;
-                }
-                let st = Self::get_unsub_in(&txn, &mk.mail_id, &entry.address)?;
-                if !Self::confirm_eligible_in(&txn, &mk.mail_id, &entry.address, st.as_ref(), now)?
-                {
-                    Self::drop_queue_entry_in(&txn, &mut mk, &key, &entry.address)?;
-                    continue;
-                }
-                let st = st.expect("eligible implies a row");
-                if st
-                    .last_confirm_at
-                    .is_some_and(|t| t.saturating_add(CONFIRM_WINDOW_SECS) > now)
-                {
-                    // Can't happen (a window starts only when a confirmation is sent, which ends
-                    // the address's queue entry); waiting is still the safe answer.
-                    continue;
-                }
-                let conf_id = format!("cnf_{}", hex_lower(&random_bytes::<16>()));
-                let token = base32_encode(&random_bytes::<16>());
-                let token_hash = sha256_hex(token.as_bytes());
-                txn.open_table(MAIL_CONFIRM_TOKENS)?.insert(
-                    token_hash.as_str(),
-                    serde_json::to_vec(&ConfirmToken {
-                        mail_id: mk.mail_id.clone(),
-                        project_id: mk.project_id.clone(),
-                        address: entry.address.clone(),
-                        conf_id: conf_id.clone(),
-                        expires: now + CONFIRM_TOKEN_TTL_SECS,
-                        sent: false,
-                        used: false,
-                    })?
-                    .as_slice(),
-                )?;
-                let until = now + CONFIRM_LEASE_SECS;
-                let conf = ConfirmSend {
-                    conf_id: conf_id.clone(),
-                    mail_id: mk.mail_id.clone(),
-                    project_id: mk.project_id.clone(),
-                    address: entry.address.clone(),
-                    queue_key: key.clone(),
-                    token_hash,
-                    created_unix: now,
-                    state: ConfirmState::Leased { until },
-                    outcomes: BTreeSet::new(),
-                };
-                txn.open_table(MAIL_CONFIRMS)?
-                    .insert(conf_id.as_str(), serde_json::to_vec(&conf)?.as_slice())?;
-                entry.lease = Some(conf_id.clone());
-                txn.open_table(MAIL_RESUB_QUEUE)?
-                    .insert(key.as_str(), serde_json::to_vec(&entry)?.as_slice())?;
-                mk.leased.insert(conf_id.clone(), until);
-                room -= 1;
-                items.push(ConfirmItem {
-                    conf_id,
-                    to: entry.address,
-                    from: format!("{CONFIRM_LOCAL}@{confirm_domain}"),
-                    sender_domain: st.sender_domain.clone(),
-                    link: format!("https://{}/c/{token}", ctx.web_host),
-                    provider_tenant: tenant.clone(),
-                    configuration_set: tenant.clone(),
-                    lease_until: Some(until),
-                });
-            }
-            Self::put_mk_in(&txn, &mk)?;
         }
         txn.commit()?;
         Ok(items)
+    }
+
+    /// Lease `mk`'s due confirmations into `items` until it holds `limit`. `true` = stopped at
+    /// `limit` with more of this project's possibly due.
+    fn lease_project_in(
+        txn: &redb::WriteTransaction,
+        mk: &mut MkState,
+        limit: usize,
+        ctx: &ConfirmCtx<'_>,
+        confirm_domain: &str,
+        items: &mut Vec<ConfirmItem>,
+    ) -> Result<bool> {
+        let now = ctx.now;
+        let o = Self::outbound_bound_in(
+            &txn.open_table(MAIL_OUTBOUND)?,
+            &txn.open_table(PROJECTS)?,
+            &mk.project_id,
+        )?;
+        let Some(o) = o.filter(|o| {
+            o.mail_id == mk.mail_id && o.approved() && o.pause_for(Stream::Marketing).is_none()
+        }) else {
+            return Ok(false);
+        };
+        let ready = txn
+            .open_table(MAIL_PROVISIONED)?
+            .get(mk.mail_id.as_str())?
+            .map(|v| decode::<MailProvisioned>(v.value()))
+            .transpose()?
+            .is_some_and(|p| {
+                p.streams.contains(&Stream::Marketing)
+                    && p.confirm_identity.as_deref() == Some(confirm_domain)
+            });
+        if !ready {
+            return Ok(false);
+        }
+        mk.prune(now);
+        let used = (mk.conf_sent.len() + mk.leased.len()) as u64;
+        let mut room = mk.cap().saturating_sub(used);
+        let mut limited = false;
+        let entries: Vec<(String, QueueEntry)> = {
+            let q = txn.open_table(MAIL_RESUB_QUEUE)?;
+            let lo = format!("{}:", mk.mail_id);
+            let hi = format!("{};", mk.mail_id);
+            let mut v = Vec::new();
+            for e in q
+                .range(lo.as_str()..hi.as_str())?
+                .take(LEASE_SCAN_PER_PROJECT)
+            {
+                let (k, val) = e?;
+                v.push((k.value().to_string(), decode(val.value())?));
+            }
+            v
+        };
+        let tenant = o.provider_tenant(Stream::Marketing);
+        for (key, mut entry) in entries {
+            if items.len() >= limit {
+                limited = true;
+                break;
+            }
+            // Sorted by when each is due: nothing after this one is due either.
+            if room == 0 || entry.not_before > now {
+                break;
+            }
+            if entry
+                .lease
+                .as_ref()
+                .is_some_and(|c| mk.leased.contains_key(c))
+            {
+                continue;
+            }
+            // An expired lease is void before the entry is leased again: its link never goes
+            // live, and a late report of it is refused, so one address has one live
+            // confirmation at a time (the edge also never submits past its lease).
+            if let Some(old) = entry.lease.take() {
+                Self::void_confirm_in(txn, &old, now)?;
+            }
+            let st = Self::get_unsub_in(txn, &mk.mail_id, &entry.address)?;
+            if !Self::confirm_eligible_in(txn, &mk.mail_id, &entry.address, st.as_ref(), now)? {
+                Self::drop_queue_entry_in(txn, mk, &key, &entry.address)?;
+                continue;
+            }
+            let st = st.expect("eligible implies a row");
+            if st
+                .last_confirm_at
+                .is_some_and(|t| t.saturating_add(CONFIRM_WINDOW_SECS) > now)
+            {
+                // Can't happen (a window starts only when a confirmation is sent, which ends
+                // the address's queue entry); waiting is still the safe answer.
+                continue;
+            }
+            let conf_id = format!("cnf_{}", hex_lower(&random_bytes::<16>()));
+            let token = base32_encode(&random_bytes::<16>());
+            let token_hash = sha256_hex(token.as_bytes());
+            txn.open_table(MAIL_CONFIRM_TOKENS)?.insert(
+                token_hash.as_str(),
+                serde_json::to_vec(&ConfirmToken {
+                    mail_id: mk.mail_id.clone(),
+                    project_id: mk.project_id.clone(),
+                    address: entry.address.clone(),
+                    conf_id: conf_id.clone(),
+                    expires: now + CONFIRM_TOKEN_TTL_SECS,
+                    sent: false,
+                    used: false,
+                })?
+                .as_slice(),
+            )?;
+            let until = now + CONFIRM_LEASE_SECS;
+            let conf = ConfirmSend {
+                conf_id: conf_id.clone(),
+                mail_id: mk.mail_id.clone(),
+                project_id: mk.project_id.clone(),
+                address: entry.address.clone(),
+                queue_key: key.clone(),
+                token_hash,
+                created_unix: now,
+                state: ConfirmState::Leased { until },
+                outcomes: BTreeSet::new(),
+            };
+            txn.open_table(MAIL_CONFIRMS)?
+                .insert(conf_id.as_str(), serde_json::to_vec(&conf)?.as_slice())?;
+            entry.lease = Some(conf_id.clone());
+            txn.open_table(MAIL_RESUB_QUEUE)?
+                .insert(key.as_str(), serde_json::to_vec(&entry)?.as_slice())?;
+            mk.leased.insert(conf_id.clone(), until);
+            room -= 1;
+            items.push(ConfirmItem {
+                conf_id,
+                to: entry.address,
+                from: format!("{CONFIRM_LOCAL}@{confirm_domain}"),
+                sender_domain: st.sender_domain.clone(),
+                link: format!("https://{}/c/{token}", ctx.web_host),
+                provider_tenant: tenant.clone(),
+                configuration_set: tenant.clone(),
+                lease_until: Some(until),
+            });
+            mk.last_lease_at = now;
+        }
+        Self::put_mk_in(txn, mk)?;
+        Ok(limited)
     }
 
     pub(super) fn get_confirm_in(

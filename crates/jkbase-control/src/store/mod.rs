@@ -44,6 +44,7 @@ mod schedules;
 mod secrets;
 mod tables;
 mod tenants;
+mod txn;
 mod usage;
 
 pub use access_keys::*;
@@ -76,6 +77,7 @@ pub use schedules::*;
 pub use secrets::*;
 pub use usage::*;
 use tables::*;
+use txn::ReadTxn;
 
 #[derive(Clone)]
 pub struct Store {

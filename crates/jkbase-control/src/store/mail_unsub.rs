@@ -188,12 +188,12 @@ pub fn unsub_headers(token: &str, web_host: &str, mailto_suffix: Option<&str>) -
 
 impl Store {
     pub(super) fn get_unsub_in(
-        txn: &redb::WriteTransaction,
+        txn: &impl ReadTxn,
         mail_id: &str,
         folded: &str,
     ) -> Result<Option<UnsubState>> {
         match txn
-            .open_table(MAIL_UNSUB)?
+            .read_table(MAIL_UNSUB)?
             .get(unsub_key(mail_id, folded).as_str())?
         {
             Some(v) => Ok(Some(decode(v.value())?)),
@@ -279,7 +279,7 @@ impl Store {
     /// Resolve a token: well-formed, the row exists, and its MAC verifies under the row's
     /// project key (constant-time).
     pub(super) fn resolve_unsub_token_in(
-        txn: &redb::WriteTransaction,
+        txn: &impl ReadTxn,
         token: &str,
     ) -> Result<Option<(String, UnsubToken)>> {
         if !plausible_unsub_token(token) {
@@ -290,7 +290,7 @@ impl Store {
         };
         let (id, mac) = raw.split_at(16);
         let id_hex = hex_lower(id);
-        let row: UnsubToken = match txn.open_table(MAIL_UNSUB_TOKENS)?.get(id_hex.as_str())? {
+        let row: UnsubToken = match txn.read_table(MAIL_UNSUB_TOKENS)?.get(id_hex.as_str())? {
             Some(v) => decode(v.value())?,
             None => return Ok(None),
         };
@@ -326,13 +326,11 @@ impl Store {
             .is_some())
     }
 
-    /// What a token names, for the GET page. Changes nothing (link scanners prefetch GETs).
+    /// What a token names, for the GET page. Changes nothing (link scanners prefetch GETs), so it
+    /// reads on a read transaction: a tenant fetching its own valid link in a loop never queues
+    /// for the single writer every send and report needs.
     pub fn lookup_unsub_token(&self, token: &str) -> Result<LookupResponse> {
-        if !self.unsub_token_row_exists(token)? {
-            return Ok(LookupResponse::Unknown);
-        }
-        // A write transaction only to share the resolver; dropped, never committed.
-        let txn = self.db.begin_write()?;
+        let txn = self.db.begin_read()?;
         Ok(match Self::resolve_unsub_token_in(&txn, token)? {
             Some((_, row)) => LookupResponse::Found {
                 list: row.list,
