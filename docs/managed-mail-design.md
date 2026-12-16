@@ -928,6 +928,65 @@ concrete, and they are enforced at the gate, not left to the tenant:
   footer (CAN-SPAM) is the tenant's responsibility, and purchased or scraped lists end the project's
   outbound.
 
+**As built in M2b (where this section left a choice, or the build or its adversarial review found
+a gap):**
+
+- **Two tenants per project.** `prj-<mail_id>-tx` and `prj-<mail_id>-mk`, each with a
+  configuration set of the same name. Every identity of the project is associated with both, and a
+  stream counts as provisioned only once all of them are. An M2 row (transactional only) gains its
+  marketing tenant on the next pass, and a failing association holds back only that stream, never
+  the row's pauses or key switches. One identity can join thousands of tenants: SES has no
+  per-resource association quota (a live probe associated one identity with 147 tenants). The real
+  ceiling is 2 tenants and 2 configuration sets per project, about 5,000 projects at default quotas.
+  CreateTenant throttles at roughly 15 to 20 concurrent calls; the provisioner retries on its next
+  pass.
+- **jkbase's confirm identity** is `unsub.<suffix>`. Its DKIM key is kept in the store's global
+  table and generated on first use, with or without a DNS provider. Its records are
+  `jk1._domainkey.unsub.<suffix>` and `bounce.unsub.<suffix>` (MX plus SPF), so its MAIL FROM is
+  `bounce.unsub.<suffix>`. It is associated only with `-mk` tenants and is never deleted by a
+  project's teardown. Mail domains under the mail suffix are refused, so no project can claim it.
+- **Unsubscribe headers.** `List-Unsubscribe: <https://mail.{domain}/u/{token}>` and
+  `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. The tenant's own copies are removed and the
+  body is never touched. The token is base32(16-byte id ‖ first 8 bytes of an HMAC), 39
+  characters, and made-up tokens are rejected on a read transaction. **The mailto address
+  `u-{token}@unsub.<suffix>` and its MX are added only with `--mail-inbound-mx`**, that is once
+  M4's listener receives them. An address nobody reads would lose the unsubscribes of every client
+  that uses it.
+- **Gate and spool.** A marketing send names a `list`, has exactly one recipient, and is refused
+  as `unsubscribed` when the recipient's newest record for that list (or a newer "all") is an
+  unsubscribe. The worker's pre-submit check asks again, so mail already waiting in the spool is
+  dropped once its recipient leaves or is suppressed.
+- **Scopes.** One record per address per scope (`all`, `list:<name>`). A new "unsubscribe from
+  all" counts as already done only if no list exception is newer than the last one, so it always
+  ends older exceptions. Undo works for 10 minutes, needs the page's nonce, and a replayed token
+  can't use it.
+- **Re-subscribe.**
+  - The proof of work asks for 19 bits (up to 23 for a busy source). It is single use and expires
+    after 600 s.
+  - Spent nonces are kept by expiry minute; when the set is full, the oldest are forgotten rather
+    than new answers refused. A replay buys nothing, because the server keeps one pending request
+    per address.
+  - The queue is ordered by when each request comes due, which is max(now, the address's last
+    confirmation + 30 days). Waiting entries therefore never hold back due ones.
+  - Up to max(20, 1% of 30-day reach) confirmations a day are leased to the edge for 900 s. The
+    edge never submits within 120 s of a lease's end.
+  - An expired lease is voided, its link removed, before the entry is leased again.
+  - A bounce on a confirmation blocks the address from confirmations for good; a complaint blocks
+    it for 180 days. The block is platform-wide, so a tenant probing the gate can also learn that
+    an address complained about another project's confirmation, a leak of the same size as the
+    accepted one above.
+- **Events outbox.** `GET /projects/{id}/mail/events?after=` lists deliveries, hard bounces and
+  complaints per stream, plus the unsubscribe lifecycle, with nothing about confirmations. It keeps
+  30 days and at most 10,000 events. Its cursor is a counter the retention sweep never deletes.
+- **Bulk on transactional.** The same body hash to more than 50 recipients in a day flags the
+  project in the admin digest.
+- **Recipient pages** (`/u`, `/u/…/undo`, `/r/{project}`, `/c/{token}`, `/pow.js` on the edge):
+  - Each form body is read within 2 s before the request takes a slot.
+  - The unsubscribe pages have their own pool, so load on the re-subscribe pages can't keep anyone
+    from leaving.
+  - A full re-subscribe queue answers "busy".
+  - The pages send a strict CSP, `frame-ancestors 'none'`, `no-referrer` and `no-store`.
+
 ## 5. Threat model — invariants
 
 - **P0-MAIL-1** No tenant VM can send SMTP to the internet on port 25. Outbound mail from jkbase IPs
@@ -1040,7 +1099,7 @@ per junk connection near zero.
 | M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | **done**: merged in PR #156 (2026-12-15), not deployed; the live SES sandbox send passed through the SQS event path (as built in §4(f)) |
 | M3 | VM submission on `172.16.0.1:587` | PR |
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
-| M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | PR |
+| M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | **done**: PR #160 (2026-12-15), not deployed. The live SES sandbox proof covered the -mk tenant, one-click unsubscribe, the PoW re-subscribe, a confirmation sent on -mk from `unsub.`, and per-stream events (as built in §4(l)). The mailto address and its MX wait for M4 (`--mail-inbound-mx`) |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
 | M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the AWS event path exactly as listed in §4(f) "As built in M2": topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1), queue `jkbase-mail-events` (policy: `sqs:SendMessage` only from the topic via `aws:SourceArn`) with DLQ `jkbase-mail-events-dlq` (`maxReceiveCount` 5), the `jkbase-mail-send` SQS statement, and the unit's `--sqs-queue-url`, plus an alarm on the DLQ's depth, first tenants (Joe's projects, lost-conn) | ops |
 

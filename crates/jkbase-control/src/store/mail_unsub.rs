@@ -512,3 +512,20 @@ impl Store {
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::unsub_headers;
+
+    #[test]
+    fn the_mailto_is_named_only_when_received() {
+        let h = unsub_headers("tok", "mail.x.test", None);
+        assert_eq!(h.list_unsubscribe, "<https://mail.x.test/u/tok>");
+        assert_eq!(h.list_unsubscribe_post, "List-Unsubscribe=One-Click");
+        let h = unsub_headers("tok", "mail.x.test", Some("m.x.test"));
+        assert_eq!(
+            h.list_unsubscribe,
+            "<https://mail.x.test/u/tok>, <mailto:u-tok@unsub.m.x.test>"
+        );
+    }
+}

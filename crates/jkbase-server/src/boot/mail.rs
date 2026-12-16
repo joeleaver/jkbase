@@ -21,6 +21,9 @@ const DEV_FALLBACK_SUFFIX: &str = "m.mail.invalid";
 /// Mail settings from the flags: the record suffix (default `m.{domain}`), the SES region, and,
 /// once one runs, jkbase's inbound MX, where the mailto unsubscribe address's MX points.
 fn settings(args: &Args) -> anyhow::Result<MailSettings> {
+    if args.mail_inbound_mx.as_deref().is_some_and(|m| m.trim().is_empty()) {
+        anyhow::bail!("--mail-inbound-mx must name a host");
+    }
     let with_mx = |s: MailSettings| match &args.mail_inbound_mx {
         Some(mx) => s.with_mx_host(mx),
         None => s,
@@ -170,6 +173,16 @@ mod tests {
         }
         argv.extend_from_slice(extra);
         Args::try_parse_from(argv).unwrap()
+    }
+
+    #[test]
+    fn the_mailto_and_its_mx_need_an_inbound_mx() {
+        let s = prepare(&args(&[])).unwrap();
+        assert!(s.settings.mx_host.is_none() && !s.settings_mailto);
+        let s = prepare(&args(&["--mail-inbound-mx", "mx.jkbase.app"])).unwrap();
+        assert_eq!(s.settings.mx_host.as_deref(), Some("mx.jkbase.app"));
+        assert!(s.settings_mailto);
+        assert!(prepare(&args(&["--mail-inbound-mx", " "])).is_err());
     }
 
     #[test]

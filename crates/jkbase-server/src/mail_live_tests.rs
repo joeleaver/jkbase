@@ -323,26 +323,26 @@ async fn run(
         store.request_mail_outbound(PROJECT, TENANT, "M2 live proof", t0)? == OutboundWrite::Done
     );
 
-    // D11: nothing is published or provisioned before approval.
+    // D11: nothing of the project's is published or provisioned before approval. jkbase's own
+    // confirm identity is: its three records (DKIM, bounce MX + SPF) and its SES identity.
     let lookup = doh();
     let r = run_pass(store, Some(dns), &lookup, settings, now(), 100).await?;
-    ensure!(r.created == 0, "published before approval: {r:?}");
+    ensure!(r.created == 3, "published before approval: {r:?}");
     let p = provision_pass(store, ses, now()).await?;
     ensure!(
-        p.tenants_created == 0 && p.identities_created == 0,
+        p.tenants_created == 0 && p.identities_created == 1,
         "provisioned before approval: {p:?}"
     );
 
     store.approve_mail_outbound(PROJECT, now())?;
     let r = run_pass(store, Some(dns), &lookup, settings, now(), 100).await?;
     eprintln!("-- DNS after approval: {r:?}");
-    // The domain's three, and jkbase's confirm identity's three (M2b).
-    ensure!(r.created >= 6 && r.failed == 0, "DNS publish: {r:?}");
+    ensure!(r.created >= 3 && r.failed == 0, "DNS publish: {r:?}");
     let p = provision_pass(store, ses, now()).await?;
     eprintln!("-- provider after approval: {p:?}");
     ensure!(
-        // -tx and -mk; the project's domain and jkbase's confirm identity.
-        p.failed == 0 && p.tenants_created == 2 && p.identities_created == 2,
+        // -tx and -mk, and the project's domain.
+        p.failed == 0 && p.tenants_created == 2 && p.identities_created == 1,
         "provision: {p:?}"
     );
 
