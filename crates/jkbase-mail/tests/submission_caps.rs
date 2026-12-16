@@ -133,6 +133,39 @@ async fn a_send_pool_slot_is_held_per_transaction() {
     assert_eq!(code, 250, "{text}");
 }
 
+/// A connection dropped in the middle of DATA gives the transaction's slot back, so the tenant's
+/// next session can send.
+#[tokio::test]
+async fn a_send_pool_slot_comes_back_when_data_is_cut_off() {
+    let s = setup_with(8, |st| {
+        st.sends = Pool::new(PoolLimits {
+            client_requests: 1,
+            ..SEND_POOL
+        });
+    })
+    .await;
+    let mut a = from(APP, s.addr).await;
+    a.hello().await;
+    assert_eq!(a.cmd("MAIL FROM:<app@acme.example>").await, 250);
+    assert_eq!(a.cmd("RCPT TO:<bob@example.org>").await, 250);
+    assert_eq!(a.cmd("DATA").await, 354);
+    a.send(b"Subject: half a message\r\n").await;
+    assert_eq!(s.edge.state.sends.requests(), 1);
+    drop(a);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while s.edge.state.sends.requests() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the dropped transaction kept its slot"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut b = from(SIBLING, s.addr).await;
+    b.hello().await;
+    let (code, text) = send(&mut b, &message("receipts@sibling.example", "")).await;
+    assert_eq!(code, 250, "{text}");
+}
+
 /// A VM torn down mid-session and its address given to another project: the session's next
 /// message is refused (it would be charged to the old tenant) and the session closed, with
 /// nothing spooled and the new owner's reservation given back.
