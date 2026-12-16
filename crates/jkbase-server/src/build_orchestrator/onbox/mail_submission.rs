@@ -98,6 +98,7 @@ async fn mail_submission_from_a_real_vm() {
         hostname: "mail.jkbase.test".into(),
         max_connections: 64,
         per_vm: 8,
+        per_tenant: 32,
         drain_grace: Duration::from_secs(1),
     };
     let listener_task = tokio::spawn(submission::run(listener, opts, state, stop_rx));
