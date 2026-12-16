@@ -279,6 +279,12 @@ pub(super) fn validate_manifest(config: &ProjectConfig) -> Result<()> {
             .with_context(|| format!("[l4.{name}] section"))?;
     }
 
+    // Managed mail (M4): a bad route or recipient pattern aborts the deploy rather than going
+    // live as a project that silently takes no mail.
+    if let Some(mail) = &config.mail {
+        mail.validate().context("[mail] section")?;
+    }
+
     // The managed DB is supervised in-VM under the reserved server name `rhypedb` and is
     // loopback-only / NEVER routed. Fence that name from tenant input on both axes,
     // fail-closed at deploy: (1) a tenant server/function/site named `rhypedb` would

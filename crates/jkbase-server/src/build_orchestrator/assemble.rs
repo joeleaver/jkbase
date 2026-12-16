@@ -29,6 +29,9 @@ pub(super) fn render_sidecars(config: &ProjectConfig) -> Result<Vec<(PathBuf, Ve
     // agent_udp_port — those the host allocates at deploy and delivers over the reserved
     // `_l4.json` channel). Its presence drives the host's port allocation + firewall open.
     put("_l4_ports.json", config.l4_json());
+    // Managed mail (M4): the project's `[mail.inbound]` rules, folded. The host reads the LIVE
+    // tree's copy at RCPT time, so the rules move with deploys and rollbacks; never sent to a VM.
+    put("_mail.json", config.mail_json());
 
     // Stamp each function's RESOLVED public-egress policy into its `_functions/{name}.json`
     // sidecar. Precedence (project ceiling × per-function) is collapsed HERE, host-side,

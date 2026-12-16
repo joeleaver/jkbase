@@ -21,6 +21,7 @@ pub(super) struct QuotaSet {
     pub build_vcpus: Option<u32>,
     pub mail_per_day: Option<u64>,
     pub mail_spool_mib: Option<u64>,
+    pub mail_received_per_day: Option<u64>,
 }
 
 impl QuotaSet {
@@ -58,6 +59,9 @@ impl QuotaSet {
         }
         if let Some(mib) = self.mail_spool_mib {
             body.insert("mail_queued_bytes_max".into(), (mib * 1024 * 1024).into());
+        }
+        if let Some(n) = self.mail_received_per_day {
+            body.insert("mail_received_per_day".into(), n.into());
         }
         body
     }
@@ -145,6 +149,10 @@ pub(super) async fn run_quota(
         fmt_bytes(v["mail_queued_bytes_max"].as_u64().unwrap_or(0))
     );
     println!(
+        "  Mail inbound:  {} recipients / day",
+        v["mail_received_per_day"].as_u64().unwrap_or(0)
+    );
+    println!(
         "  Source:        {}",
         if v["overridden"].as_bool().unwrap_or(false) {
             "per-project override"
@@ -185,6 +193,7 @@ fn capped_notes(
             "bandwidth_bytes_per_month" => ("bandwidth cap", fmt_bytes(want), fmt_bytes(have)),
             "mail_queued_bytes_max" => ("mail spool cap", fmt_bytes(want), fmt_bytes(have)),
             "mail_sent_per_day" => ("daily mail ceiling", format!("{want} recipients"), have.to_string()),
+            "mail_received_per_day" => ("daily inbound ceiling", format!("{want} recipients"), have.to_string()),
             _ => (key.as_str(), want.to_string(), have.to_string()),
         };
         notes.push(format!(
@@ -235,6 +244,7 @@ mod tests {
             build_vcpus: Some(0),
             mail_per_day: None,
             mail_spool_mib: None,
+            mail_received_per_day: None,
         };
         let body = set.body();
         assert_eq!(body.len(), 4);
@@ -251,6 +261,7 @@ mod tests {
             build_vcpus: None,
             mail_per_day: None,
             mail_spool_mib: None,
+            mail_received_per_day: None,
         };
         assert!(none.body().is_empty());
         let mail = QuotaSet {
@@ -262,10 +273,12 @@ mod tests {
             build_vcpus: None,
             mail_per_day: Some(5000),
             mail_spool_mib: Some(512),
+            mail_received_per_day: Some(300),
         }
         .body();
         assert_eq!(mail["mail_sent_per_day"], 5000);
         assert_eq!(mail["mail_queued_bytes_max"], 512u64 << 20);
+        assert_eq!(mail["mail_received_per_day"], 300);
     }
 
     #[test]
@@ -279,6 +292,7 @@ mod tests {
             build_vcpus: None,
             mail_per_day: None,
             mail_spool_mib: None,
+            mail_received_per_day: None,
         }
         .body();
         let capped = serde_json::json!({ "build_seconds_per_month": 60000 });

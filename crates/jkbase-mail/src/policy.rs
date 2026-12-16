@@ -94,7 +94,11 @@ impl UdsPolicyClient {
     }
 
     /// POST `body` as JSON to `path`; `Ok((status, body))` for any status the server answered.
-    async fn post(&self, path: &str, body: Vec<u8>) -> Result<(StatusCode, Bytes), PolicyError> {
+    pub(crate) async fn post(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<(StatusCode, Bytes), PolicyError> {
         match tokio::time::timeout(self.timeout, self.post_inner(path, body)).await {
             Ok(r) => r,
             Err(_) => Err(PolicyError::Retryable("timed out".into())),

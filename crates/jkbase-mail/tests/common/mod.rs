@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod events;
+pub mod smtp;
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};

@@ -28,6 +28,7 @@ http-body-util = { workspace = true }
 reqwest = { workspace = true }
 cron = { workspace = true }
 chrono = { workspace = true }
+idna = "1"
 
 [features]
 # Test-only helpers (`DeployLockWitness::standalone`). Enabled by dependents' dev-dependencies

@@ -36,6 +36,7 @@ mod layer_plan;
 mod log_shipper;
 mod mail_dns_cloudflare;
 mod mail_edge;
+mod mail_inbound_host;
 mod mail_ses;
 #[cfg(test)]
 mod mail_live_marketing;
@@ -358,7 +359,7 @@ async fn async_main() -> Result<()> {
 
     // Managed mail: jkbase's own DNS records under `m.{domain}` and the delivery provider made to
     // match the control store, the send-ledger GC, and the mail edge's policy socket.
-    boot::mail::spawn(mail_boot, &state);
+    boot::mail::spawn(mail_boot, &state, &planes, &data_dir, cert_manager.clone());
 
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,

@@ -302,6 +302,15 @@ async fn accept(
                 "this project's outbound queue is full; try again later",
             )
         }
+        Err(SpoolError::HostFull) => {
+            tracing::warn!(send_id = %auth.send_id, "mail spool at the host ceiling");
+            release(&st, &auth.send_id).await;
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "mail is temporarily unavailable; try again",
+            )
+        }
         Err(SpoolError::Io(e)) => {
             tracing::error!(send_id = %auth.send_id, error = %e, "mail spool write failed");
             release(&st, &auth.send_id).await;

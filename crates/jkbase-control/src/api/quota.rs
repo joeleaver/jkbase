@@ -29,6 +29,12 @@ pub struct UsageResponse {
     /// Month-to-date managed-mail bytes handed to the provider (also counted as bandwidth).
     #[serde(default)]
     pub mail_bytes: u64,
+    /// Month-to-date inbound recipients accepted (M4).
+    #[serde(default)]
+    pub mail_received: u64,
+    /// Month-to-date inbound bytes (size × recipients; the TAP meter bills the delivery).
+    #[serde(default)]
+    pub mail_received_bytes: u64,
     pub month_start: u64,
 }
 
@@ -49,6 +55,8 @@ pub struct QuotaResponse {
     pub mail_sent_per_day: u64,
     /// Managed mail: bytes that may sit in the edge's spool for this project at once.
     pub mail_queued_bytes_max: u64,
+    /// Managed mail: inbound recipients accepted per UTC day.
+    pub mail_received_per_day: u64,
     /// True if this project has a per-project override (vs platform defaults).
     pub overridden: bool,
     pub bandwidth_blocked: bool,
@@ -95,6 +103,8 @@ pub struct SetQuotaRequest {
     pub mail_sent_per_day: Option<u64>,
     #[serde(default)]
     pub mail_queued_bytes_max: Option<u64>,
+    #[serde(default)]
+    pub mail_received_per_day: Option<u64>,
 }
 
 impl SetQuotaRequest {
@@ -112,6 +122,7 @@ impl SetQuotaRequest {
             && self.build_vcpus.is_none()
             && self.mail_sent_per_day.is_none()
             && self.mail_queued_bytes_max.is_none()
+            && self.mail_received_per_day.is_none()
     }
 }
 
@@ -210,6 +221,11 @@ pub(super) fn resolve_quota(
             current.mail_queued_bytes_max,
             d.mail_queued_bytes_max,
         ),
+        mail_received_per_day: field(
+            req.mail_received_per_day,
+            current.mail_received_per_day,
+            d.mail_received_per_day,
+        ),
     }
 }
 
@@ -304,6 +320,8 @@ pub(super) async fn get_project_usage(
         warm_seconds: base.warm_seconds.saturating_add(db.warm_seconds),
         mail_sent: base.mail_sent,
         mail_bytes: base.mail_bytes,
+        mail_received: base.mail_received,
+        mail_received_bytes: base.mail_received_bytes,
         month_start,
     })
     .into_response()
@@ -348,6 +366,7 @@ pub(super) async fn get_project_quota(
         build_vcpus: limits.build_vcpus,
         mail_sent_per_day: limits.mail_sent_per_day,
         mail_queued_bytes_max: limits.mail_queued_bytes_max,
+        mail_received_per_day: limits.mail_received_per_day,
         overridden,
         bandwidth_blocked: status
             .as_ref()
@@ -436,6 +455,7 @@ pub(super) async fn set_project_quota(
             build_vcpus: limits.build_vcpus,
             mail_sent_per_day: limits.mail_sent_per_day,
             mail_queued_bytes_max: limits.mail_queued_bytes_max,
+        mail_received_per_day: limits.mail_received_per_day,
             overridden: true,
             bandwidth_blocked: false,
             blocked_reason: None,

@@ -25,6 +25,7 @@ mod acme;
 mod cert_files;
 mod dns_provider;
 mod health;
+mod mx;
 mod platform;
 mod precheck;
 mod resolver;
@@ -134,6 +135,8 @@ pub struct CertManager {
     health_flush: AsyncMutex<()>,
     /// Global budget for tenant-initiated orders.
     tenant_bucket: Mutex<TokenBucket>,
+    /// Keep the `mx.{domain}` cert (a mail edge is configured): [`Self::enable_mx_cert`].
+    mx_enabled: std::sync::atomic::AtomicBool,
 }
 
 impl CertManager {
@@ -167,6 +170,7 @@ impl CertManager {
             health_dirty: std::sync::atomic::AtomicBool::new(false),
             health_flush: AsyncMutex::new(()),
             tenant_bucket: Mutex::new(tenant_bucket),
+            mx_enabled: std::sync::atomic::AtomicBool::new(false),
         });
 
         mgr.ensure_wildcard().await?;

@@ -202,6 +202,17 @@ pub fn generate_l4_transit_secret() -> String {
     )
 }
 
+/// Mint a project's inbound-mail signing secret (M4): the HMAC key the server signs each
+/// delivered message's POST with and the app verifies (`JKBASE_MAIL_SIGNING_SECRET`).
+pub fn generate_mail_signing_secret() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    format!(
+        "jkms_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    )
+}
+
 /// Generate a 32-byte Ed25519 signing seed — the per-project jkbase-Auth PRIVATE key material
 /// (P3). Uses the same `OsRng.fill_bytes` as the rest of the minting family; the seed becomes a
 /// keypair via `jose::SigningKeypair::from_seed` and is stored base64url'd, host-only and never

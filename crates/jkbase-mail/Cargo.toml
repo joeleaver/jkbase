@@ -54,6 +54,17 @@ aws-sdk-sesv2 = { version = "1", default-features = false, features = ["rt-tokio
 # feature set as SES.
 aws-sdk-sqs = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-credential-types = "1"
+# Inbound MX (M4). SMTP command grammar and EHLO replies only: line and DATA framing (strict CRLF,
+# the smuggling rule) are ours, in src/smtp/framing.rs. Stalwart's crates, Apache-2.0 OR MIT.
+smtp-proto = "0.2"
+# SPF, DKIM, DMARC and ARC on inbound mail (design §4(h)). Pure-Rust crypto (no aws-lc build) and
+# its own hickory resolver; no DNS-over-HTTPS. Pinned to 0.13: 0.14 and later need mail-parser 1.x,
+# which needs rustc 1.98, and rust-toolchain.toml pins 1.95.
+mail-auth = { version = "0.13", default-features = false, features = ["rust-crypto", "dns-hickory", "arc"] }
+# STARTTLS on :25 with the `mx.{domain}` certificate the server hands over.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 
 [dev-dependencies]
 # Self-signed RSA certs for the SNS verifier tests.

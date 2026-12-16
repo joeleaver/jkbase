@@ -113,6 +113,10 @@ impl CertManager {
                 if !db_cert_path.exists() || needs_renewal(&db_cert_path) {
                     mgr.ensure_db_wildcard().await;
                 }
+                // The managed-mail MX cert, once a mail edge asked for it.
+                if mgr.mx_cert_due() {
+                    mgr.ensure_mx_cert().await;
+                }
 
                 let (wildcards, custom_hosts): (Vec<String>, Vec<String>) = {
                     let map = mgr.domains.read().await;

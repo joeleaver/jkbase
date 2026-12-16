@@ -20,6 +20,9 @@ use tokio::net::{UnixListener, UnixStream};
 
 /// A slow edge (or a stuck one) can't hold a connection open without sending its headers.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Edge connections served at once. Past it, accepting waits: the edge (one process, a small
+/// client pool) never needs more, and a compromised one can't make this process hold more.
+const MAX_EDGE_CONNECTIONS: usize = 64;
 
 /// Whether a peer with `peer_uid` may talk to the control plane. `None` = the kernel couldn't say,
 /// which is refused like any other mismatch.
@@ -94,7 +97,11 @@ pub(crate) async fn serve(
     router: Router,
     peer_uid: fn(&UnixStream) -> Option<u32>,
 ) {
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_EDGE_CONNECTIONS));
     loop {
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            return;
+        };
         let stream = match listener.accept().await {
             Ok((s, _)) => s,
             Err(e) => {
@@ -112,6 +119,7 @@ pub(crate) async fn serve(
         }
         let router = router.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let svc = hyper::service::service_fn(move |req| {
                 tower::ServiceExt::oneshot(router.clone(), req)
             });

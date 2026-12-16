@@ -12,6 +12,7 @@ mod hosts;
 mod l4_ports;
 mod mail;
 mod mail_events;
+mod mail_inbound;
 mod mail_key_sender;
 mod mail_marketing;
 mod mail_send;

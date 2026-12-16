@@ -1,0 +1,23 @@
+[Unit]
+Description=jkbase inbound MX :25 (socket-activated into jkbase-mail; docs/managed-mail-design.md §4(a))
+# systemd holds :25, not the edge: the edge runs with no capabilities (it can't bind a port below
+# 1024), and the socket outlives the process, so a restart or upgrade never refuses a connection;
+# the kernel queues them in the backlog until the new process accepts (zero-bounce, as the proxy's
+# :80/:443). The edge finds it by FileDescriptorName (src/activation.rs) and refuses to start
+# socket-activated without it.
+#
+# Install (M6; nothing here changes prod, and :25 inbound stays closed in the OVH and host firewalls
+# until then):
+#   install -m 0644 tools/units/jkbase-mail-smtp.socket /etc/systemd/system/
+#   systemctl enable --now jkbase-mail-smtp.socket
+
+[Socket]
+ListenStream=0.0.0.0:25
+FileDescriptorName=mail-smtp
+Service=jkbase-mail.service
+# Bursts from big senders queue here while sessions are admitted.
+Backlog=1024
+NoDelay=yes
+
+[Install]
+WantedBy=sockets.target

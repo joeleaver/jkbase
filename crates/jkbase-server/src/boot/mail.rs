@@ -8,6 +8,7 @@ use crate::mail_ses::SesProvisioner;
 use jkbase_control::api::AppState;
 use jkbase_control::mail::dns::DnsProvider;
 use jkbase_control::mail::edge::{EdgeState, edge_router, ledger_gc_loop};
+use jkbase_control::mail::inbound::{InboundEdge, inbound_router};
 use jkbase_control::mail::edge_marketing::digest_loop;
 use jkbase_control::mail::provision::{LocalProvider, MailProvider, provision_loop};
 use jkbase_control::mail::reconcile::{MailSettings, reconcile_loop};
@@ -128,8 +129,16 @@ pub(crate) fn prepare(args: &Args) -> anyhow::Result<MailBoot> {
 }
 
 /// Spawn the mail loops: the DNS reconciler (without a DNS provider it still garbage-collects and
-/// retires keys), the provider provisioner, the ledger GC, and the edge socket server.
-pub(crate) fn spawn(boot: MailBoot, state: &Arc<AppState>) {
+/// retires keys), the provider provisioner, the ledger GC, and the edge socket server (outbound
+/// policy and, M4, the inbound routes: RCPT decisions, the ledger, delivery into the app VM, and
+/// the `mx.` STARTTLS cert, which only a configured edge makes the cert manager issue).
+pub(crate) fn spawn(
+    boot: MailBoot,
+    state: &Arc<AppState>,
+    planes: &super::Planes,
+    data_dir: &std::path::Path,
+    cert_manager: Option<Arc<jkbase_proxy::tls::CertManager>>,
+) {
     if boot.provider.is_none() {
         tracing::info!("mail DNS reconciler: no provider configured; mail records are not published");
     }
@@ -153,7 +162,23 @@ pub(crate) fn spawn(boot: MailBoot, state: &Arc<AppState>) {
             let edge = EdgeState::new(state.store.clone(), mail.guard.suffix(), mail.provision_kick.clone())
                 .with_web_host(&boot.web_host)
                 .with_mailto(boot.settings_mailto);
-            let router = edge_router(Arc::new(edge));
+            if let Some(cm) = &cert_manager {
+                cm.enable_mx_cert();
+            }
+            let host = crate::mail_inbound_host::ServerInboundHost {
+                data_dir: data_dir.to_path_buf(),
+                // The APP VM's wake seam, as HTTP routing uses (never the DB reach plane's).
+                wake: crate::wake::app_wake_callback(
+                    planes.platform.clone(),
+                    planes.routing.clone(),
+                    planes.domains.clone(),
+                    planes.shipper.clone(),
+                ),
+                app_port: crate::mail_inbound_host::APP_PORT,
+                cert_manager,
+            };
+            let inbound = InboundEdge::new(state.store.clone(), Arc::new(host));
+            let router = edge_router(Arc::new(edge)).merge(inbound_router(Arc::new(inbound)));
             tracing::info!(edge_uid = uid, "mail edge socket: serving");
             tokio::spawn(crate::mail_edge::serve(listener, uid, router, crate::mail_edge::so_peercred_uid));
         }
