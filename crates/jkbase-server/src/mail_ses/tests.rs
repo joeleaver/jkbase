@@ -250,9 +250,16 @@ async fn rotation_switches_the_signing_key() {
     assert!(
         calls[0].starts_with("PutEmailIdentityDkimSigningAttributes example.com EXTERNAL key=jk2:")
     );
-    // The identity must exist: NotFound is an error here.
+    // The identity must exist: NotFound is an error here, and says the identity is gone.
     fake.fail("PutEmailIdentityDkimSigningAttributes", SesError::NotFound);
-    assert!(p.set_signing_key("example.com", &key).await.is_err());
+    let e = p.set_signing_key("example.com", &key).await.unwrap_err();
+    assert!(e.is::<ProviderGone>());
+    fake.fail(
+        "PutEmailIdentityDkimSigningAttributes",
+        SesError::Failed("x".into()),
+    );
+    let e = p.set_signing_key("example.com", &key).await.unwrap_err();
+    assert!(!e.is::<ProviderGone>(), "only a NotFound means gone");
 }
 
 #[tokio::test]
@@ -291,9 +298,16 @@ async fn pause_and_resume_set_the_tenants_customer_managed_status() {
             &format!("UpdateReputationEntityCustomerManagedStatus RESOURCE {arn} ENABLED"),
         ])
     );
-    // A missing tenant can't be paused: that's an error for the next pass to retry.
+    // A missing tenant can't be paused: the error says it is gone, so the pass re-creates it.
     fake.fail("GetTenant", SesError::NotFound);
-    assert!(p.set_paused(T, true).await.is_err());
+    let e = p.set_paused(T, true).await.unwrap_err();
+    assert!(e.is::<ProviderGone>());
+    fake.fail(
+        "UpdateReputationEntityCustomerManagedStatus",
+        SesError::NotFound,
+    );
+    let e = p.set_paused(T, true).await.unwrap_err();
+    assert!(e.is::<ProviderGone>());
 }
 
 #[tokio::test]

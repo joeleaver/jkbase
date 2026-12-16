@@ -45,13 +45,33 @@ pub trait MailProvider: Send + Sync {
     /// `bounce.<domain>` as its MAIL FROM. An identity that already exists (a crash mid-step, or a
     /// domain another project held) is brought to exactly this state, key included.
     async fn ensure_identity(&self, domain: &str, key: &DkimKey) -> Result<()>;
-    /// Switch the identity's signing key (rotation).
+    /// Switch the identity's signing key (rotation). [`ProviderGone`] if the identity is missing.
     async fn set_signing_key(&self, domain: &str, key: &DkimKey) -> Result<()>;
     async fn associate(&self, tenant: &str, domain: &str) -> Result<()>;
     async fn dissociate(&self, tenant: &str, domain: &str) -> Result<()>;
     async fn delete_identity(&self, domain: &str) -> Result<()>;
     /// Pause or resume the tenant's sending at the provider (belt and braces with our own gate).
+    /// [`ProviderGone`] if the tenant is missing.
     async fn set_paused(&self, tenant: &str, paused: bool) -> Result<()>;
+}
+
+/// A provider call found the resource it acts on missing (deleted by hand, or lost at the
+/// provider): what we recorded as existing doesn't. Returned (as the error's source) by
+/// `set_signing_key` for the identity and `set_paused` for the tenant; the pass then drops the
+/// record so it is re-created, instead of retrying against a dead resource forever.
+#[derive(Debug)]
+pub struct ProviderGone;
+
+impl std::fmt::Display for ProviderGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the provider resource is gone")
+    }
+}
+
+impl std::error::Error for ProviderGone {}
+
+fn is_gone(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<ProviderGone>())
 }
 
 /// No provider configured (dev, capture, the on-box e2e): provisioning is recorded as if every
@@ -419,36 +439,47 @@ async fn converge(
     // Wanted identities: create, or switch the signing key.
     for (domain, (dom_id, state)) in &d.domains {
         let key = signing_key_now(state, now);
-        match row.identities.get(*domain) {
-            Some(id) if id.public_spki_b64 == key.public_spki_b64 => continue,
-            Some(_) => {
-                if let Err(e) = provider.set_signing_key(domain, key).await {
+        let mut create = !row.identities.contains_key(*domain);
+        if let Some(id) = row.identities.get(*domain) {
+            if id.public_spki_b64 == key.public_spki_b64 {
+                continue;
+            }
+            match provider.set_signing_key(domain, key).await {
+                Ok(()) => report.keys_switched += 1,
+                // The identity is gone at the provider: forget it and create it afresh (with the
+                // key it should sign with now), rather than retry a switch on nothing forever.
+                Err(e) if is_gone(&e) => {
+                    failed(report, "set_signing_key", domain, e);
+                    row.identities.remove(*domain);
+                    save(store, &row).await?;
+                    create = true;
+                }
+                Err(e) => {
                     failed(report, "set_signing_key", domain, e);
                     continue;
                 }
-                report.keys_switched += 1;
             }
-            None => {
-                if let Err(e) = provider.ensure_identity(domain, key).await {
-                    failed(report, "ensure_identity", domain, e);
-                    continue;
-                }
-                let mut ok = true;
-                for stream in &row.streams {
-                    if let Err(e) = provider
-                        .associate(&provider_tenant_name(&row.mail_id, *stream), domain)
-                        .await
-                    {
-                        failed(report, "associate", domain, e);
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-                report.identities_created += 1;
+        }
+        if create {
+            if let Err(e) = provider.ensure_identity(domain, key).await {
+                failed(report, "ensure_identity", domain, e);
+                continue;
             }
+            let mut ok = true;
+            for stream in &row.streams {
+                if let Err(e) = provider
+                    .associate(&provider_tenant_name(&row.mail_id, *stream), domain)
+                    .await
+                {
+                    failed(report, "associate", domain, e);
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            report.identities_created += 1;
         }
         row.identities.insert(
             domain.to_string(),
@@ -466,9 +497,24 @@ async fn converge(
             continue;
         }
         let tenant = provider_tenant_name(&row.mail_id, *stream);
-        if let Err(e) = provider.set_paused(&tenant, *paused).await {
-            failed(report, "set_paused", &tenant, e);
-            continue;
+        match provider.set_paused(&tenant, *paused).await {
+            Ok(()) => {}
+            // The tenant is gone at the provider: forget the stream, so the next pass re-creates
+            // the tenant (and its set and associations) and then sets its pause.
+            Err(e) if is_gone(&e) => {
+                failed(report, "set_paused", &tenant, e);
+                row.streams.retain(|s| s != stream);
+                row.provider_paused.remove(stream);
+                if *stream == Stream::Marketing {
+                    row.confirm_identity = None;
+                }
+                save(store, &row).await?;
+                continue;
+            }
+            Err(e) => {
+                failed(report, "set_paused", &tenant, e);
+                continue;
+            }
         }
         report.pause_changes += 1;
         row.provider_paused.insert(*stream, *paused);

@@ -15,6 +15,8 @@ struct Recorder {
     calls: Mutex<Vec<String>>,
     /// Calls whose name starts with this fail.
     fail: Mutex<Option<String>>,
+    /// The next call whose name starts with this finds its resource gone ([`ProviderGone`]).
+    gone: Mutex<Option<String>>,
 }
 
 impl Recorder {
@@ -27,6 +29,12 @@ impl Recorder {
         {
             anyhow::bail!("injected");
         }
+        let mut gone = self.gone.lock().unwrap();
+        if gone.as_deref().is_some_and(|g| c.starts_with(g)) {
+            *gone = None;
+            return Err(anyhow::Error::new(ProviderGone).context(c));
+        }
+        drop(gone);
         self.calls.lock().unwrap().push(c);
         Ok(())
     }
@@ -460,5 +468,64 @@ async fn an_m2_row_gains_its_marketing_tenant_without_holding_up_the_rest() {
     );
     let row = store.list_mail_provisioned().unwrap().pop().unwrap();
     assert_eq!(row.streams, vec![Stream::Transactional, Stream::Marketing]);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// M1 review: a NotFound on the key switch or the pause retried forever against the identity or
+/// tenant we'd recorded. Gone means the record goes and the resource is created afresh.
+#[tokio::test]
+async fn a_resource_gone_at_the_provider_is_re_created() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    let dom = approved(&store, "a", "t1", "a.example.com");
+    let (t, m) = (tenant(&store, "a"), mk_tenant(&store, "a"));
+    provision_pass(&store, &rec, 10).await.unwrap();
+    rec.take();
+
+    // The identity vanished: the switch to jk2 finds nothing, so it is re-created with jk2 and
+    // re-joined to both tenants, in the same pass.
+    store
+        .start_dkim_rotation("a", "a.example.com", key(Selector::Jk2, "k2"))
+        .unwrap();
+    store
+        .mark_dkim_pending_visible(&dom, "pub-k2", 100)
+        .unwrap();
+    *rec.gone.lock().unwrap() = Some("set_signing_key".into());
+    let ready = 100 + Store::DKIM_PROMOTE_AFTER_VISIBLE_SECS;
+    let r = provision_pass(&store, &rec, ready).await.unwrap();
+    assert_eq!((r.failed, r.identities_created), (1, 1));
+    assert_eq!(
+        rec.take(),
+        vec![
+            "ensure_identity a.example.com pub-k2".to_string(),
+            format!("associate {t} a.example.com"),
+            format!("associate {m} a.example.com"),
+        ]
+    );
+    assert_eq!(
+        store.provider_signing_key(&dom).unwrap().as_deref(),
+        Some("pub-k2")
+    );
+
+    // The marketing tenant vanished: its pause finds nothing, so the stream is forgotten and the
+    // next pass re-creates the tenant, re-joins the identity, then pauses it.
+    store
+        .pause_mail_outbound("a", Some(Stream::Marketing), "x", ready)
+        .unwrap();
+    *rec.gone.lock().unwrap() = Some(format!("set_paused {m}"));
+    let r = provision_pass(&store, &rec, ready + 1).await.unwrap();
+    assert_eq!(r.failed, 1);
+    let row = store.list_mail_provisioned().unwrap().pop().unwrap();
+    assert_eq!(row.streams, vec![Stream::Transactional]);
+    rec.take();
+    provision_pass(&store, &rec, ready + 2).await.unwrap();
+    let calls = rec.take();
+    assert!(calls.contains(&format!("ensure_tenant {m}")), "{calls:?}");
+    assert!(
+        calls.contains(&format!("associate {m} a.example.com")),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&format!("set_paused {m} true")), "{calls:?}");
+    assert!(provision_pass(&store, &rec, ready + 3).await.unwrap() == ProvisionReport::default());
     let _ = std::fs::remove_file(&path);
 }

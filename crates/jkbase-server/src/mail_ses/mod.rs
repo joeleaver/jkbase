@@ -14,10 +14,10 @@ mod key;
 #[cfg(test)]
 mod tests;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use api::{SdkSes, SesApi, SesError, SesResult};
 use jkbase_control::mail::dkim::DkimKey;
-use jkbase_control::mail::provision::MailProvider;
+use jkbase_control::mail::provision::{MailProvider, ProviderGone};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -142,6 +142,16 @@ fn gone_ok(r: SesResult<()>) -> Result<()> {
     }
 }
 
+/// A `NotFound` on a call that acts on a resource we recorded as existing: [`ProviderGone`], so
+/// the pass drops the record and re-creates the resource.
+fn gone_is_gone(r: SesResult<()>) -> Result<()> {
+    match r {
+        Ok(()) => Ok(()),
+        Err(SesError::NotFound) => Err(ProviderGone.into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[async_trait::async_trait]
 impl MailProvider for SesProvisioner {
     async fn ensure_tenant(&self, tenant: &str) -> Result<()> {
@@ -209,10 +219,11 @@ impl MailProvider for SesProvisioner {
 
     async fn set_signing_key(&self, domain: &str, key: &DkimKey) -> Result<()> {
         let signing = key::byodkim_private_key(key)?;
-        Ok(self
-            .api
-            .put_dkim_signing(domain, key.selector.as_str(), &signing)
-            .await?)
+        gone_is_gone(
+            self.api
+                .put_dkim_signing(domain, key.selector.as_str(), &signing)
+                .await,
+        )
     }
 
     async fn associate(&self, tenant: &str, domain: &str) -> Result<()> {
@@ -239,16 +250,16 @@ impl MailProvider for SesProvisioner {
     /// own status (its auto-pause) is separate; ENABLED never lifts that, and REINSTATED (sending
     /// despite open findings) is never used.
     async fn set_paused(&self, tenant: &str, paused: bool) -> Result<()> {
-        let arn = self
-            .api
-            .get_tenant_arn(tenant)
-            .await
-            .with_context(|| format!("looking up tenant {tenant}"))?;
+        let arn = match self.api.get_tenant_arn(tenant).await {
+            Ok(arn) => arn,
+            Err(SesError::NotFound) => return Err(ProviderGone.into()),
+            Err(e) => return Err(anyhow!(e).context(format!("looking up tenant {tenant}"))),
+        };
         if !self.scope.owns_tenant_arn(&arn, tenant) {
             return Err(anyhow!(
                 "GetTenant returned an ARN outside our account for {tenant}"
             ));
         }
-        Ok(self.api.set_tenant_sending(&arn, !paused).await?)
+        gone_is_gone(self.api.set_tenant_sending(&arn, !paused).await)
     }
 }
