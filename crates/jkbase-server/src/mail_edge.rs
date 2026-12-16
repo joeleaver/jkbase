@@ -8,11 +8,18 @@
 //! and admitting it would make the socket a second door for anything that gets root-adjacent
 //! code execution without becoming the edge. The file is `0660` and owned by the edge uid, in a
 //! directory only we can write; that is defence in depth, the uid check is the boundary.
+//!
+//! **Passed descriptors.** Even the admitted edge is assumed compromised: anything it could attach
+//! (`SCM_RIGHTS`) is read and released off the runtime ([`crate::mail_edge_stream`]), and so is
+//! every connection and the listener itself when closed ([`crate::fd_release`]).
 
+use crate::fd_release::{Released, release};
+use crate::mail_edge_stream::{EdgeStream, refuse_passed_fds};
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
@@ -59,8 +66,9 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 
 /// Bind the socket at `path` in a private directory ([`ensure_private_dir`]): a stale socket
 /// from a previous run is removed (anything else at that path is an operator error, never
-/// deleted), then the file is made `0660`, owned by the edge uid. Called before serving so a
-/// misconfiguration fails boot.
+/// deleted), then the file is made `0660`, owned by the edge uid, and refuses passed descriptors
+/// where the kernel can ([`refuse_passed_fds`]). Called before serving so a misconfiguration fails
+/// boot.
 pub(crate) fn bind(path: &Path, edge_uid: u32) -> Result<UnixListener> {
     let listener = bind_std(path, edge_uid)?;
     listener.set_nonblocking(true)?;
@@ -90,6 +98,11 @@ pub(crate) fn bind_std(path: &Path, edge_uid: u32) -> Result<std::os::unix::net:
     }
     let listener = std::os::unix::net::UnixListener::bind(path)
         .with_context(|| format!("binding mail edge socket {}", path.display()))?;
+    if !refuse_passed_fds(listener.as_raw_fd()).context("SO_PASSRIGHTS on the mail edge socket")? {
+        tracing::info!(
+            "mail edge socket: no SO_PASSRIGHTS on this kernel; passed fds are released"
+        );
+    }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
         .with_context(|| format!("chmod 0660 {}", path.display()))?;
     std::os::unix::fs::lchown(path, Some(edge_uid), None)
@@ -98,19 +111,21 @@ pub(crate) fn bind_std(path: &Path, edge_uid: u32) -> Result<std::os::unix::net:
 }
 
 /// Accept forever, serving `router` to connections whose peer passes [`peer_allowed`].
-/// `peer_uid` reads the peer's uid (`SO_PEERCRED` in production; injectable for tests).
+/// `peer_uid` reads the peer's uid (`SO_PEERCRED` in production; injectable for tests). Every
+/// stream, refused or served, and the listener (its backlog) are [`release`]d, never closed here.
 pub(crate) async fn serve(
     listener: UnixListener,
     edge_uid: u32,
     router: Router,
     peer_uid: fn(&UnixStream) -> Option<u32>,
 ) {
+    let listener = Released::new(listener);
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_EDGE_CONNECTIONS));
     loop {
         let Ok(slot) = slots.clone().acquire_owned().await else {
             return;
         };
-        let stream = match listener.accept().await {
+        let stream = match listener.get_ref().accept().await {
             Ok((s, _)) => s,
             Err(e) => {
                 // EMFILE and friends: back off rather than spin.
@@ -122,7 +137,7 @@ pub(crate) async fn serve(
         let uid = peer_uid(&stream);
         if !peer_allowed(uid, edge_uid) {
             tracing::warn!(peer_uid = ?uid, edge_uid, "mail edge socket: refused a connection from the wrong uid");
-            drop(stream);
+            release(stream);
             continue;
         }
         let router = router.clone();
@@ -134,7 +149,7 @@ pub(crate) async fn serve(
             if let Err(e) = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_READ_TIMEOUT)
-                .serve_connection(TokioIo::new(stream), svc)
+                .serve_connection(TokioIo::new(EdgeStream::new(stream)), svc)
                 .await
                 && !e.is_incomplete_message()
             {
@@ -170,6 +185,10 @@ pub(crate) async fn serve_attest(
 pub(crate) fn so_peercred_uid(stream: &UnixStream) -> Option<u32> {
     stream.peer_cred().ok().map(|c| c.uid())
 }
+
+#[cfg(test)]
+#[path = "mail_edge_fd_tests.rs"]
+mod fd_tests;
 
 #[cfg(test)]
 mod tests {

@@ -25,6 +25,7 @@ mod dns_forwarder;
 mod egress;
 mod egress_peers;
 mod fair_admission;
+mod fd_release;
 mod ha_lease;
 mod ha_placement;
 mod handoff;
@@ -36,6 +37,7 @@ mod layer_plan;
 mod log_shipper;
 mod mail_dns_cloudflare;
 mod mail_edge;
+mod mail_edge_stream;
 mod mail_inbound_host;
 mod mail_ses;
 #[cfg(test)]
