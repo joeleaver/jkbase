@@ -136,6 +136,22 @@ pub(crate) async fn serve(
     }
 }
 
+/// The attestation socket (`jkbase_control::mail::attest`): the same uid gate as [`serve`], the
+/// production listener's rules (`172.16.0.1:587`, peers on the bridge).
+pub(crate) async fn serve_attest(
+    listener: UnixListener,
+    edge_uid: u32,
+    edge: std::sync::Arc<jkbase_control::mail::edge::EdgeState>,
+) {
+    jkbase_control::mail::attest::serve_attest(
+        listener,
+        edge,
+        jkbase_control::mail::peer::PeerRules::submission(),
+        move |s| peer_allowed(so_peercred_uid(s), edge_uid),
+    )
+    .await;
+}
+
 /// The kernel's view of who is on the other end (`SO_PEERCRED`).
 pub(crate) fn so_peercred_uid(stream: &UnixStream) -> Option<u32> {
     stream.peer_cred().ok().map(|c| c.uid())
@@ -195,6 +211,71 @@ mod tests {
             assert_eq!(out.contains("pong"), served, "edge uid {edge_uid}: {out:?}");
             if !served {
                 assert!(out.is_empty(), "dropped before any byte: {out:?}");
+            }
+            task.abort();
+        }
+    }
+
+    /// The attestation socket has the same gate: the edge uid is answered, any other uid's
+    /// connection is dropped before its descriptor is looked at.
+    #[tokio::test]
+    async fn the_attest_socket_admits_only_the_edge_uid() {
+        use std::os::fd::AsRawFd;
+        if me() == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = jkbase_control::store::Store::open(&dir.path().join("c.redb")).unwrap();
+        let edge = std::sync::Arc::new(jkbase_control::mail::edge::EdgeState::new(
+            store,
+            "m.jkbase.test",
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        ));
+        for (edge_uid, served) in [(me(), true), (me() + 1, false)] {
+            let path = dir.path().join(format!("a-{edge_uid}.sock"));
+            let listener = UnixListener::bind(&path).unwrap();
+            let task = tokio::spawn(serve_attest(listener, edge_uid, edge.clone()));
+            let out = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut s = std::os::unix::net::UnixStream::connect(path).unwrap();
+                let f = std::fs::File::open("/dev/null").unwrap();
+                // One byte carrying the descriptor, as the edge sends it.
+                let mut byte = jkbase_common::mail_attest::ATTEST_GATEWAY;
+                let mut iov = libc::iovec {
+                    iov_base: (&raw mut byte).cast(),
+                    iov_len: 1,
+                };
+                let mut cbuf = [0u64; 4];
+                // SAFETY: a one-descriptor SCM_RIGHTS message built with the CMSG macros.
+                unsafe {
+                    let mut msg: libc::msghdr = std::mem::zeroed();
+                    msg.msg_iov = &mut iov;
+                    msg.msg_iovlen = 1;
+                    msg.msg_control = cbuf.as_mut_ptr().cast();
+                    msg.msg_controllen = libc::CMSG_SPACE(4) as _;
+                    let c = libc::CMSG_FIRSTHDR(&msg);
+                    (*c).cmsg_level = libc::SOL_SOCKET;
+                    (*c).cmsg_type = libc::SCM_RIGHTS;
+                    (*c).cmsg_len = libc::CMSG_LEN(4) as _;
+                    libc::CMSG_DATA(c)
+                        .cast::<i32>()
+                        .write_unaligned(f.as_raw_fd());
+                    libc::sendmsg(s.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+                }
+                let mut out = String::new();
+                let _ = s.read_to_string(&mut out);
+                out
+            })
+            .await
+            .unwrap();
+            // Served: /dev/null is no submission connection, so it names nobody.
+            assert_eq!(
+                out.contains("\"unknown\""),
+                served,
+                "edge uid {edge_uid}: {out:?}"
+            );
+            if !served {
+                assert!(out.is_empty(), "dropped unanswered: {out:?}");
             }
             task.abort();
         }

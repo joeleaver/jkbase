@@ -5,12 +5,14 @@ mod common;
 
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use common::gateway::*;
 use common::*;
+use jkbase_common::mail_attest::AttestResponse;
 use jkbase_common::mail_edge::*;
 use jkbase_mail::api::{Pool, PoolLimits, SEND_POOL};
 use jkbase_mail::policy::{PolicyClient, PolicyError};
@@ -18,7 +20,7 @@ use jkbase_mail::policy::{PolicyClient, PolicyError};
 /// A second address with no allocation.
 const STRANGER2: &str = "127.0.0.7";
 
-/// The real client, with gateway lookups for some addresses slowed down (a loaded server).
+/// The real client, with attestations for some addresses slowed down (a loaded server).
 struct SlowGateway {
     inner: Arc<dyn PolicyClient>,
     slow: HashSet<IpAddr>,
@@ -29,11 +31,17 @@ impl PolicyClient for SlowGateway {
     async fn key(&self, k: &str) -> Result<KeyResponse, PolicyError> {
         self.inner.key(k).await
     }
-    async fn gateway(&self, ip: IpAddr) -> Result<KeyResponse, PolicyError> {
-        if self.slow.contains(&ip) {
+    async fn attest(&self, op: u8, sock: BorrowedFd<'_>) -> Result<AttestResponse, PolicyError> {
+        // The peer as the server would read it, from (a copy of) the socket itself.
+        let peer = sock
+            .try_clone_to_owned()
+            .map(std::net::TcpStream::from)
+            .and_then(|s| s.peer_addr())
+            .expect("an accepted TCP socket");
+        if self.slow.contains(&peer.ip()) {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        self.inner.gateway(ip).await
+        self.inner.attest(op, sock).await
     }
     async fn authorize(&self, r: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {
         self.inner.authorize(r).await

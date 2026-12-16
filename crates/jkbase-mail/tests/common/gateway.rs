@@ -56,7 +56,7 @@ pub async fn setup_opts(
     max_connections: usize,
     tune: impl FnOnce(&mut ApiState),
 ) -> Setup {
-    let h = Harness::new().await;
+    let mut h = Harness::new().await;
     let _ = sender(&h.store, "p2", TENANT, "sibling.example", true);
     let other_key = sender(&h.store, "p3", "t2", "other.example", true);
     alloc(&h.store, PROJECT, APP);
@@ -66,6 +66,7 @@ pub async fn setup_opts(
     let edge = h.edge_tuned(h.policy.clone(), None, tune).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    h.serve_attest(addr);
     let (stop, rx) = watch::channel(false);
     let opts = SubmissionOptions {
         hostname: "mail.jkbase.test".into(),

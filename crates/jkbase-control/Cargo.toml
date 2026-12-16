@@ -28,6 +28,8 @@ http-body-util = { workspace = true }
 reqwest = { workspace = true }
 cron = { workspace = true }
 chrono = { workspace = true }
+# Submission peer attestation (`mail::peer`): SCM_RIGHTS, getsockopt, getpeername.
+libc = "0.2"
 
 [features]
 # Test-only helpers (`DeployLockWitness::standalone`). Enabled by dependents' dev-dependencies
@@ -37,3 +39,6 @@ test-support = []
 [dev-dependencies]
 # Paused-clock tests of the mail reconciler loop (`tokio::time::pause`).
 tokio = { workspace = true, features = ["test-util"] }
+# The mail edge router driven in-process (`mail::attest` tests).
+tower = { workspace = true, features = ["util"] }
+tempfile = "3"

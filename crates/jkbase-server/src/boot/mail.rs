@@ -83,11 +83,23 @@ fn mail_provider(args: &Args) -> anyhow::Result<Arc<dyn MailProvider>> {
     }
 }
 
-/// The mail edge socket, bound now (stale socket replaced, 0660, owned by the edge uid) so a bad
+/// The edge's two sockets: the policy protocol, and submission attestation beside it
+/// (`jkbase_common::mail_attest`), both behind the same uid gate.
+struct EdgeSockets {
+    policy: UnixListener,
+    attest: UnixListener,
+    uid: u32,
+}
+
+/// The mail edge sockets, bound now (stale socket replaced, 0660, owned by the edge uid) so a bad
 /// path or uid fails boot. Both flags or neither.
-fn edge_socket(args: &Args) -> anyhow::Result<Option<(UnixListener, u32)>> {
+fn edge_socket(args: &Args) -> anyhow::Result<Option<EdgeSockets>> {
     match (&args.mail_socket, args.mail_edge_uid) {
-        (Some(path), Some(uid)) => Ok(Some((crate::mail_edge::bind(path, uid)?, uid))),
+        (Some(path), Some(uid)) => {
+            let attest = jkbase_common::mail_attest::attest_socket_path(path);
+            let policy = crate::mail_edge::bind(path, uid)?;
+            Ok(Some(EdgeSockets { policy, attest: crate::mail_edge::bind(&attest, uid)?, uid }))
+        }
         (None, None) => Ok(None),
         _ => anyhow::bail!("--mail-socket and --mail-edge-uid must be set together"),
     }
@@ -110,7 +122,7 @@ pub(crate) struct MailBoot {
     pub(crate) settings: MailSettings,
     provider: Option<Arc<dyn DnsProvider>>,
     mail_provider: Arc<dyn MailProvider>,
-    edge: Option<(UnixListener, u32)>,
+    edge: Option<EdgeSockets>,
     /// `mail.{domain}`: the host of the unsubscribe and confirmation links (the proxy forwards it
     /// to the edge).
     web_host: String,
@@ -166,7 +178,7 @@ pub(crate) fn spawn(
     // beside it, from the same `live`).
     crate::mail_inbound_host::recommit_all_rules(data_dir);
     match boot.edge {
-        Some((listener, uid)) => {
+        Some(EdgeSockets { policy: listener, attest, uid }) => {
             let edge = EdgeState::new(state.store.clone(), mail.guard.suffix(), mail.provision_kick.clone())
                 .with_web_host(&boot.web_host)
                 .with_mailto(boot.settings_mailto)
@@ -188,9 +200,12 @@ pub(crate) fn spawn(
                 cert_manager,
             };
             let inbound = InboundEdge::new(state.store.clone(), Arc::new(host), mail.guard.suffix());
-            let router = edge_router(Arc::new(edge)).merge(inbound_router(Arc::new(inbound)));
+            let edge = Arc::new(edge);
+            let router = edge_router(edge.clone()).merge(inbound_router(Arc::new(inbound)));
             tracing::info!(edge_uid = uid, "mail edge socket: serving");
             tokio::spawn(crate::mail_edge::serve(listener, uid, router, crate::mail_edge::so_peercred_uid));
+            // Submission peers (M3): the accepted socket itself, read here, never an address.
+            tokio::spawn(crate::mail_edge::serve_attest(attest, uid, edge));
         }
         None => tracing::info!("mail edge socket: not configured; outbound mail can't be sent"),
     }

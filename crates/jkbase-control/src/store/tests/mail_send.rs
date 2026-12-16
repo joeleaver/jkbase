@@ -77,7 +77,7 @@ pub(super) const WEB_HOST: &str = "mail.jkbase.test";
 pub(super) fn req(secret: &str, from: &str, to: &[&str]) -> AuthorizeRequest {
     AuthorizeRequest {
         key_secret: Some(secret.into()),
-        source_ip: None,
+        gateway_ticket: None,
         stream: Stream::Transactional,
         from: from.into(),
         sender: None,
@@ -98,6 +98,7 @@ pub(super) fn authorize_at(store: &Store, r: &AuthorizeRequest, now: u64) -> Aut
                 web_host: WEB_HOST,
                 mailto: true,
                 host_id: "",
+                gateway: None,
                 burst: &mut |_| true,
             },
         )
@@ -446,6 +447,7 @@ fn burst_is_asked_last_and_a_refusal_reserves_nothing() {
                 web_host: WEB_HOST,
                 mailto: true,
                 host_id: "",
+                gateway: None,
                 burst: &mut deny,
             },
         )
@@ -460,6 +462,7 @@ fn burst_is_asked_last_and_a_refusal_reserves_nothing() {
                 web_host: WEB_HOST,
                 mailto: true,
                 host_id: "",
+                gateway: None,
                 burst: &mut deny,
             },
         )

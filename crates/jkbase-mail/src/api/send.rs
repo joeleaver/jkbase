@@ -190,7 +190,7 @@ async fn accept(
 ) -> Response {
     let sub = Submission {
         key: Some(key.clone()),
-        source_ip: None,
+        gateway_ticket: None,
         stream,
         list,
         msg_id,

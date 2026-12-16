@@ -8,7 +8,7 @@
 //! envelope spooled and tries again later. Getting that backwards either loses mail
 //! or retries forever.
 
-use std::net::IpAddr;
+use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,6 +17,9 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::StatusCode;
 use hyper_util::rt::TokioIo;
+#[cfg(doc)]
+use jkbase_common::mail_attest::{ATTEST_GATEWAY, ATTEST_TICKET};
+use jkbase_common::mail_attest::{AttestResponse, attest_socket_path};
 use jkbase_common::mail_edge::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -67,10 +70,12 @@ pub fn classify(status: StatusCode) -> Result<(), PolicyError> {
 pub trait PolicyClient: Send + Sync {
     /// Whose is this key? Asked before a send's body is read; only `authorize` is the gate.
     async fn key(&self, key_secret: &str) -> Result<KeyResponse, PolicyError>;
-    /// Who submits from this tenant VM address on the host gateway (M3)? Asked before the
-    /// banner; only `authorize` is the gate. A client that can't say refuses everyone.
-    async fn gateway(&self, _source_ip: IpAddr) -> Result<KeyResponse, PolicyError> {
-        Ok(KeyResponse::Unknown)
+    /// Who is connected on this accepted submission socket (M3)? The socket itself goes to the
+    /// server, which reads the peer from it (`jkbase_common::mail_attest`): asked before the
+    /// banner ([`ATTEST_GATEWAY`]) and for each message's `authorize` ticket ([`ATTEST_TICKET`]).
+    /// A client that can't say refuses everyone.
+    async fn attest(&self, _op: u8, _sock: BorrowedFd<'_>) -> Result<AttestResponse, PolicyError> {
+        Ok(AttestResponse::Unknown)
     }
     /// The policy gate and reservation (§4(d)). A refusal is an `Ok`: it's an answer, not a fault.
     async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError>;
@@ -91,13 +96,17 @@ pub trait PolicyClient: Send + Sync {
 /// second at most, and a fresh connection can't be left half-read by an earlier timeout.
 pub struct UdsPolicyClient {
     path: PathBuf,
+    /// The attestation socket beside it ([`attest_socket_path`]).
+    attest_path: PathBuf,
     timeout: Duration,
 }
 
 impl UdsPolicyClient {
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
         Self {
-            path: path.into(),
+            attest_path: attest_socket_path(&path),
+            path,
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -190,11 +199,8 @@ impl PolicyClient for UdsPolicyClient {
         self.call(PATH_KEY, &req).await
     }
 
-    async fn gateway(&self, source_ip: IpAddr) -> Result<KeyResponse, PolicyError> {
-        let req = GatewayRequest {
-            source_ip: source_ip.to_string(),
-        };
-        self.call(PATH_GATEWAY, &req).await
+    async fn attest(&self, op: u8, sock: BorrowedFd<'_>) -> Result<AttestResponse, PolicyError> {
+        crate::attest::attest(&self.attest_path, op, sock, self.timeout).await
     }
 
     async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {
@@ -356,7 +362,7 @@ mod tests {
         let r = c
             .authorize(&AuthorizeRequest {
                 key_secret: Some("k".into()),
-                source_ip: None,
+                gateway_ticket: None,
                 stream: Stream::Transactional,
                 from: "a@b.example".into(),
                 sender: None,

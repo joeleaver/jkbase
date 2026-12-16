@@ -148,6 +148,9 @@ pub struct AuthorizeCtx<'a> {
     /// This host's id: a gateway submission's source address resolves only among this host's VM
     /// allocations ([R3]; empty on single-node, which matches every allocation).
     pub host_id: &'a str,
+    /// A gateway submission's peer, from the server's own ticket book (`crate::mail::attest`):
+    /// the only way a send is named by an address. `None` on an API send.
+    pub gateway: Option<GatewayPeer>,
     /// The in-memory per-minute burst limiter, asked last (so a refusal for any other reason
     /// spends no burst): `true` = room, and the message is counted.
     pub burst: &'a mut dyn FnMut(&str) -> bool,
@@ -164,7 +167,8 @@ impl Store {
         let txn = self.db.begin_write()?;
         // 1. Who: the key, re-bound to the project's current owner; or, on a gateway
         //    submission, the app VM at the source address (with its optional key) (D5).
-        let principal = match Self::send_principal_in(&txn, req, ctx.host_id)? {
+        let principal = match Self::send_principal_in(&txn, req, ctx.gateway.as_ref(), ctx.host_id)?
+        {
             Ok(p) => p,
             Err(refusal) => return Ok(refusal),
         };

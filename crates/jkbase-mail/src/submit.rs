@@ -8,8 +8,6 @@
 //! Callers map the outcome to their protocol (an HTTP status, an SMTP reply), and call this from
 //! a task of its own, so a client that goes away can't cancel a spool write halfway.
 
-use std::net::IpAddr;
-
 use jkbase_common::mail_edge::{
     Authorization, AuthorizeRequest, AuthorizeResponse, Refusal, Stream, UNSUB_HEADER_ROOM,
 };
@@ -24,8 +22,9 @@ use crate::spool::SpoolError;
 pub struct Submission {
     /// The `jkmk_` key (API: required; gateway: the optional `AUTH PLAIN` one).
     pub key: Option<String>,
-    /// A gateway submission's VM address: the server resolves the project from it.
-    pub source_ip: Option<IpAddr>,
+    /// A gateway submission's ticket, from attesting its socket: the server resolves the project
+    /// from the address in its own ticket book.
+    pub gateway_ticket: Option<String>,
     pub stream: Stream,
     pub list: Option<String>,
     /// Our id; also the stamped Message-ID's left half where the tenant gave none.
@@ -68,7 +67,7 @@ pub enum SubmitError {
 pub async fn submit(st: &ApiState, sub: Submission) -> Result<Accepted, SubmitError> {
     let Submission {
         key,
-        source_ip,
+        gateway_ticket,
         stream,
         list,
         msg_id,
@@ -82,7 +81,7 @@ pub async fn submit(st: &ApiState, sub: Submission) -> Result<Accepted, SubmitEr
     let size = prepared.bytes.len() as u64 + if marketing { UNSUB_HEADER_ROOM } else { 0 };
     let areq = AuthorizeRequest {
         key_secret: key,
-        source_ip: source_ip.map(|ip| ip.to_string()),
+        gateway_ticket,
         stream,
         from: prepared.from.clone(),
         sender: prepared.sender.clone(),

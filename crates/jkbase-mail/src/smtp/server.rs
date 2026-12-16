@@ -5,6 +5,7 @@
 
 use std::io::Write as _;
 use std::net::IpAddr;
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,9 +58,10 @@ pub async fn serve<H: Handler>(
                         }
                     };
                     let _ = sock.set_nodelay(true);
+                    let fd = if H::PEER_SOCKET { sock.as_fd().try_clone_to_owned().ok() } else { None };
                     let reader = Reader::new(Box::new(sock), stop.clone(), cfg.drain_grace);
                     let info = SessionInfo { peer: ip, helo: String::new(), tls: false, esmtp: false, authenticated: false };
-                    let s = Session::new(cfg.clone(), handler.clone(), tls.clone(), reader, ticket, info);
+                    let s = Session::new(cfg.clone(), handler.clone(), tls.clone(), reader, ticket, info, fd);
                     sessions.spawn(async move {
                         let end = s.run().await;
                         tracing::debug!(%ip, ?end, "smtp: session ended");

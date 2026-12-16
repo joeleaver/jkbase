@@ -4,11 +4,13 @@
 //! sending/receiving process (`jkbase-mail`) is M2/M4 and never links any of this: it holds no
 //! DNS credential and no DKIM private key (P0-MAIL-8).
 
+pub mod attest;
 pub mod dkim;
 pub mod dns;
 pub mod edge;
 pub mod inbound;
 pub mod edge_marketing;
+pub mod peer;
 pub mod policy;
 pub mod provision;
 pub mod reconcile;
