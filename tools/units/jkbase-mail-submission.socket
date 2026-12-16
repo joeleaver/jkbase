@@ -11,10 +11,13 @@ Description=jkbase mail submission 172.16.0.1:587 for tenant VMs (socket-activat
 # tools/setup-bridge.sh (JKRUNFW ACCEPT from jkbr0, weak-host DROP from anywhere else). This unit's
 # access list is the third: only the runtime bridge's subnet.
 #
-# Install (M6; nothing here changes prod):
+# Install (M6; nothing here changes prod), all in one change: first put `--submission-hostname`
+# and `Sockets=jkbase-mail-submission.socket` into jkbase-mail.service (both are there, commented),
+# then
 #   install -m 0644 tools/units/jkbase-mail-submission.socket /etc/systemd/system/
-#   systemctl enable --now jkbase-mail-submission.socket
-# and add `--submission-hostname` to jkbase-mail.service's ExecStart (it is there, commented).
+#   systemctl daemon-reload && systemctl enable --now jkbase-mail-submission.socket
+#   systemctl restart jkbase-mail
+# Enabling this socket without the flag stops the edge from starting (send and MX with it).
 
 [Socket]
 ListenStream=172.16.0.1:587

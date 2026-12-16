@@ -62,6 +62,10 @@ pub struct MkState {
     /// Next queue sequence number, and entries in the queue.
     pub next_seq: u64,
     pub queued: u64,
+    /// When a confirmation was last leased for this project: leases serve the least recently
+    /// served project first (`Store::lease_confirmations`).
+    #[serde(default)]
+    pub last_lease_at: u64,
 }
 
 impl MkState {
@@ -149,11 +153,8 @@ pub(super) fn keys_with_prefix(
 }
 
 impl Store {
-    pub(super) fn get_mk_in(
-        txn: &redb::WriteTransaction,
-        mail_id: &str,
-    ) -> Result<Option<MkState>> {
-        match txn.open_table(MAIL_MK_STATE)?.get(mail_id)? {
+    pub(super) fn get_mk_in(txn: &impl ReadTxn, mail_id: &str) -> Result<Option<MkState>> {
+        match txn.read_table(MAIL_MK_STATE)?.get(mail_id)? {
             Some(v) => Ok(Some(decode(v.value())?)),
             None => Ok(None),
         }

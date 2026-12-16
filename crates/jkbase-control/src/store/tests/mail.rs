@@ -4,7 +4,7 @@ use super::*;
 use crate::mail::dkim::{DkimKey, Selector};
 
 /// A stand-in key: the store never parses key material, so tests skip RSA generation.
-fn key(selector: Selector, tag: &str) -> DkimKey {
+pub(super) fn key(selector: Selector, tag: &str) -> DkimKey {
     DkimKey {
         selector,
         private_pkcs8_b64: format!("priv-{tag}"),
@@ -14,7 +14,7 @@ fn key(selector: Selector, tag: &str) -> DkimKey {
 }
 
 /// Project `p` of tenant `t`, approved for outbound (D11), with `host` as an Active custom domain.
-fn setup(store: &Store, p: &str, t: &str, host: &str) {
+pub(super) fn setup(store: &Store, p: &str, t: &str, host: &str) {
     if store.get_project(p).unwrap().is_none() {
         project(store, p, t);
         store.request_mail_outbound(p, t, "", 1).unwrap();
@@ -23,14 +23,14 @@ fn setup(store: &Store, p: &str, t: &str, host: &str) {
     assert!(store.claim_domain(&domain(host, p, t, DomainStatus::Active)).unwrap());
 }
 
-fn added(r: MailDomainAdd) -> MailDomain {
+pub(super) fn added(r: MailDomainAdd) -> MailDomain {
     match r {
         MailDomainAdd::Added(md) => md,
         other => panic!("expected Added, got {}", variant(&other)),
     }
 }
 
-fn variant(r: &MailDomainAdd) -> &'static str {
+pub(super) fn variant(r: &MailDomainAdd) -> &'static str {
     match r {
         MailDomainAdd::Added(_) => "Added",
         MailDomainAdd::AlreadyAdded(_) => "AlreadyAdded",
@@ -87,7 +87,7 @@ fn verify_rotate_promote_retire_lifecycle() {
     let (store, path) = tmp_db();
     setup(&store, "a", "t1", "a.example.com");
     let md = added(store.add_mail_domain("a.example.com", "a", "t1", 1).unwrap());
-    assert!(store.list_publishable_mail_domains().unwrap().is_empty(), "pending is never published");
+    assert!(store.list_publishable_mail_domains().unwrap().domains.is_empty(), "pending is never published");
     // Rotation before verify has nothing to rotate.
     assert!(matches!(
         store.start_dkim_rotation("a", "a.example.com", key(Selector::Jk2, "k2")).unwrap(),
@@ -99,7 +99,7 @@ fn verify_rotate_promote_retire_lifecycle() {
     old.dom_id = "dom-00000000000000000000000000000000".into();
     assert!(matches!(store.verify_mail_domain(&old, key(Selector::Jk1, "x"), 5).unwrap(), MailDomainWrite::Stale));
     assert!(matches!(store.verify_mail_domain(&md, key(Selector::Jk1, "k1"), 5).unwrap(), MailDomainWrite::Done));
-    let pubs = store.list_publishable_mail_domains().unwrap();
+    let pubs = store.list_publishable_mail_domains().unwrap().domains;
     assert_eq!(pubs.len(), 1);
     assert_eq!(pubs[0].dkim.as_ref().unwrap().published(), vec![(Selector::Jk1, "pub-k1")]);
 
@@ -153,12 +153,12 @@ fn unbound_rows_are_unpublished_gcd_and_a_takeover_gets_a_fresh_dom_id() {
     setup(&store, "a", "t1", "a.example.com");
     let md = added(store.add_mail_domain("a.example.com", "a", "t1", 1).unwrap());
     store.verify_mail_domain(&md, key(Selector::Jk1, "k1"), 2).unwrap();
-    assert_eq!(store.list_publishable_mail_domains().unwrap().len(), 1);
+    assert_eq!(store.list_publishable_mail_domains().unwrap().domains.len(), 1);
 
     // The custom domain leaves project a (released) and is claimed by tenant t2's project b.
     assert!(store.remove_domain("a.example.com").unwrap());
     assert!(!store.mail_domain_binding_valid(&md).unwrap());
-    assert!(store.list_publishable_mail_domains().unwrap().is_empty(), "unbound is never published");
+    assert!(store.list_publishable_mail_domains().unwrap().domains.is_empty(), "unbound is never published");
     // Still listed (the API shows it as inactive) until GC or a takeover replaces it.
     assert_eq!(store.list_mail_domains("a").unwrap().len(), 1);
     setup(&store, "b", "t2", "a.example.com");
@@ -174,7 +174,7 @@ fn unbound_rows_are_unpublished_gcd_and_a_takeover_gets_a_fresh_dom_id() {
     // GC: drop b's custom domain; the row and its keys go.
     store.verify_mail_domain(&md2, key(Selector::Jk1, "k2"), 4).unwrap();
     store.remove_domain("a.example.com").unwrap();
-    let gone = store.gc_unbound_mail_domains().unwrap();
+    let gone = store.gc_mail_domains(0).unwrap();
     assert_eq!(gone.len(), 1);
     assert!(store.get_mail_domain("a.example.com").unwrap().is_none());
     assert!(store.get_dkim_state(&md2.dom_id).unwrap().is_none());
@@ -194,7 +194,7 @@ fn a_recreated_project_slug_does_not_inherit_mail_state() {
     project(&store, "a", "t2");
     assert!(!store.mail_domain_binding_valid(&md).unwrap());
     assert_eq!(store.mail_key_sender(&secret).unwrap(), None, "the old owner's key");
-    assert!(store.list_publishable_mail_domains().unwrap().is_empty());
+    assert!(store.list_publishable_mail_domains().unwrap().domains.is_empty());
     let _ = std::fs::remove_file(&path);
 }
 
@@ -210,7 +210,7 @@ fn teardown_removes_everything() {
     assert!(matches!(store.create_mail_key("a", "t1", "web").unwrap(), MailKeyCreate::Created(..)));
     assert_eq!(store.delete_all_mail_domains("a").unwrap(), 2);
     assert_eq!(store.delete_all_mail_keys("a").unwrap(), 1);
-    assert!(store.list_publishable_mail_domains().unwrap().is_empty());
+    assert!(store.list_publishable_mail_domains().unwrap().domains.is_empty());
     assert!(store.list_mail_keys("a").unwrap().is_empty());
     let _ = std::fs::remove_file(&path);
 }
@@ -247,14 +247,14 @@ fn nothing_is_published_until_outbound_is_approved() {
     assert!(store.claim_domain(&domain("a.example.com", "a", "t1", DomainStatus::Active)).unwrap());
     let md = added(store.add_mail_domain("a.example.com", "a", "t1", 1).unwrap());
     store.verify_mail_domain(&md, key(Selector::Jk1, "k1"), 2).unwrap();
-    assert!(store.list_publishable_mail_domains().unwrap().is_empty(), "verified but not approved");
+    assert!(store.list_publishable_mail_domains().unwrap().domains.is_empty(), "verified but not approved");
     store.request_mail_outbound("a", "t1", "", 3).unwrap();
-    assert!(store.list_publishable_mail_domains().unwrap().is_empty(), "requested but not approved");
+    assert!(store.list_publishable_mail_domains().unwrap().domains.is_empty(), "requested but not approved");
     store.approve_mail_outbound("a", 4).unwrap();
-    assert_eq!(store.list_publishable_mail_domains().unwrap().len(), 1);
+    assert_eq!(store.list_publishable_mail_domains().unwrap().domains.len(), 1);
     // Losing the approval (teardown) unpublishes at once.
     store.delete_mail_outbound("a").unwrap();
-    assert!(store.list_publishable_mail_domains().unwrap().is_empty());
+    assert!(store.list_publishable_mail_domains().unwrap().domains.is_empty());
     let _ = std::fs::remove_file(&path);
 }
 
@@ -266,11 +266,11 @@ fn rows_a_newer_binary_wrote_are_neither_published_nor_collected() {
     store.verify_mail_domain(&md, key(Selector::Jk1, "k1"), 2).unwrap();
     // A status this binary can't read (a rollback after a newer one wrote it).
     store.save_domain(&domain("a.example.com", "a", "t1", DomainStatus::Unknown)).unwrap();
-    assert!(store.list_publishable_mail_domains().unwrap().is_empty());
-    assert!(store.gc_unbound_mail_domains().unwrap().is_empty());
+    assert!(store.list_publishable_mail_domains().unwrap().domains.is_empty());
+    assert!(store.gc_mail_domains(0).unwrap().is_empty());
     assert!(store.get_dkim_state(&md.dom_id).unwrap().is_some(), "keys survive the rollback");
     // Once it reads Active again, mail resumes under the same dom_id (no tenant DNS change).
     store.save_domain(&domain("a.example.com", "a", "t1", DomainStatus::Active)).unwrap();
-    assert_eq!(store.list_publishable_mail_domains().unwrap()[0].domain.dom_id, md.dom_id);
+    assert_eq!(store.list_publishable_mail_domains().unwrap().domains[0].domain.dom_id, md.dom_id);
     let _ = std::fs::remove_file(&path);
 }

@@ -105,6 +105,8 @@ struct Desired<'a> {
     paused: BTreeMap<Stream, bool>,
     /// jkbase's confirmation identity, once the provider has it (joins the marketing tenant).
     platform: Option<&'a PlatformMailIdentity>,
+    /// Some mail row couldn't be read this pass: remove no identity.
+    hold_removals: bool,
 }
 
 /// The key the provider should sign with now: the pending key once it is promotion-ready (so the
@@ -163,11 +165,21 @@ pub async fn provision_pass(
         Some(p) => Some(p),
         None => None,
     };
+    // A mail row we couldn't read may be a domain some project still wants: remove no identity
+    // this pass (creates, key switches and pauses still run).
+    let hold_removals = publishable.unreadable > 0;
+    if hold_removals {
+        tracing::error!(
+            unreadable = publishable.unreadable,
+            "mail provisioning: unreadable mail rows; holding identity removals this pass"
+        );
+    }
     let desired = build_desired(
         &approved,
-        &publishable,
+        &publishable.domains,
         global.paused.is_some(),
         platform.as_ref(),
+        hold_removals,
     );
     // Domains some approved project wants: an identity is deleted at the provider only if none
     // does (a domain taken over by another project keeps its identity, re-pointed).
@@ -181,7 +193,15 @@ pub async fn provision_pass(
         .iter()
         .filter(|r| !desired.contains_key(r.mail_id.as_str()))
     {
-        teardown(store, provider, row.clone(), &wanted, &mut report).await?;
+        teardown(
+            store,
+            provider,
+            row.clone(),
+            &wanted,
+            hold_removals,
+            &mut report,
+        )
+        .await?;
     }
     // 2. Approved projects.
     for (mail_id, d) in &desired {
@@ -204,6 +224,7 @@ fn build_desired<'a>(
     publishable: &'a [PublishableMailDomain],
     global_paused: bool,
     platform: Option<&'a PlatformMailIdentity>,
+    hold_removals: bool,
 ) -> BTreeMap<&'a str, Desired<'a>> {
     approved
         .iter()
@@ -228,6 +249,7 @@ fn build_desired<'a>(
                     domains,
                     paused,
                     platform,
+                    hold_removals,
                 },
             )
         })
@@ -245,11 +267,11 @@ fn failed(report: &mut ProvisionReport, what: &str, target: &str, e: anyhow::Err
     tracing::error!(error = %e, what, target, "mail provisioning step failed");
 }
 
-async fn remove_identity(
+/// Take `domain` off every one of the row's tenants. `false` = a call failed (logged, counted).
+async fn dissociate_all(
     provider: &dyn MailProvider,
     row: &MailProvisioned,
     domain: &str,
-    wanted: &BTreeSet<&str>,
     report: &mut ProvisionReport,
 ) -> bool {
     for stream in &row.streams {
@@ -258,6 +280,19 @@ async fn remove_identity(
             failed(report, "dissociate", domain, e);
             return false;
         }
+    }
+    true
+}
+
+async fn remove_identity(
+    provider: &dyn MailProvider,
+    row: &MailProvisioned,
+    domain: &str,
+    wanted: &BTreeSet<&str>,
+    report: &mut ProvisionReport,
+) -> bool {
+    if !dissociate_all(provider, row, domain, report).await {
+        return false;
     }
     if !wanted.contains(domain)
         && let Err(e) = provider.delete_identity(domain).await
@@ -274,9 +309,21 @@ async fn teardown(
     provider: &dyn MailProvider,
     mut row: MailProvisioned,
     wanted: &BTreeSet<&str>,
+    hold_removals: bool,
     report: &mut ProvisionReport,
 ) -> Result<()> {
     let domains: Vec<String> = row.identities.keys().cloned().collect();
+    if hold_removals {
+        // `wanted` can't see an unreadable row's domain, which may be another project's live
+        // identity now: this row's tenants let go of every identity, but nothing is deleted, and
+        // the row (identities and tenants) stays for a pass that reads every row to finish.
+        for domain in &domains {
+            if !dissociate_all(provider, &row, domain, report).await {
+                break;
+            }
+        }
+        return Ok(());
+    }
     for domain in domains {
         if !remove_identity(provider, &row, &domain, wanted, report).await {
             return Ok(());
@@ -353,6 +400,7 @@ async fn converge(
     let stale: Vec<String> = row
         .identities
         .iter()
+        .filter(|_| !d.hold_removals)
         .filter(|(domain, id)| {
             d.domains
                 .get(domain.as_str())
@@ -429,7 +477,8 @@ async fn converge(
     Ok(())
 }
 
-/// Run passes forever: immediately, then on each kick or every [`PROVISION_EVERY`]. After a pass
+/// Run passes forever: immediately, then on a kick (at most one per
+/// [`super::reconcile::KICK_MIN_INTERVAL`]) or every [`PROVISION_EVERY`]. After a pass
 /// that switched a signing key, the DNS reconciler is kicked so it promotes without waiting.
 pub async fn provision_loop(
     store: Store,
@@ -438,6 +487,7 @@ pub async fn provision_loop(
     dns_kick: Arc<tokio::sync::Notify>,
 ) {
     loop {
+        let started = tokio::time::Instant::now();
         match provision_pass(&store, provider.as_ref(), crate::auth::timestamp()).await {
             Ok(r) => {
                 if r.keys_switched > 0 {
@@ -449,9 +499,7 @@ pub async fn provision_loop(
             }
             Err(e) => tracing::error!(error = %e, "mail provisioning pass failed"),
         }
-        tokio::select! {
-            _ = kick.notified() => tokio::time::sleep(Duration::from_secs(2)).await,
-            _ = tokio::time::sleep(PROVISION_EVERY) => {}
-        }
+        // Paced like the DNS reconciler: tenant-caused kicks cost one pass per interval.
+        super::reconcile::until_next_pass(&kick, started, PROVISION_EVERY).await;
     }
 }

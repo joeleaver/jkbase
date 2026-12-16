@@ -310,7 +310,7 @@ async fn teardown_removes_everything_but_a_domain_someone_else_now_holds() {
     provision_pass(&store, &rec, 10).await.unwrap();
     // shared.example.com moves to tenant t2's approved project b.
     assert!(store.remove_domain("shared.example.com").unwrap());
-    store.gc_unbound_mail_domains().unwrap();
+    store.gc_mail_domains(0).unwrap();
     approved(&store, "b", "t2", "shared.example.com");
     let tb = tenant(&store, "b");
     rec.take();
@@ -339,6 +339,39 @@ async fn teardown_removes_everything_but_a_domain_someone_else_now_holds() {
         ]
     );
     assert_eq!(store.list_mail_provisioned().unwrap().len(), 1);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// PR #172 review: an unreadable row may be the live domain another project holds, and `wanted`
+/// can't see it. A project losing approval then lets go of its identities but deletes none.
+#[tokio::test]
+async fn teardown_deletes_no_identity_while_a_row_is_unreadable() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    approved(&store, "a", "t1", "shared.example.com");
+    let (ta, ma) = (tenant(&store, "a"), mk_tenant(&store, "a"));
+    provision_pass(&store, &rec, 10).await.unwrap();
+    // shared.example.com moves to t2's project b, whose row then can't be read, as a loses approval.
+    assert!(store.remove_domain("shared.example.com").unwrap());
+    store.gc_mail_domains(0).unwrap();
+    let b_dom = approved(&store, "b", "t2", "shared.example.com");
+    crate::store::test_support::put_raw_mail_rows(&store, "shared.example.com", &b_dom, b"\xff");
+    store.delete_mail_outbound("a").unwrap();
+    rec.take();
+    provision_pass(&store, &rec, 11).await.unwrap();
+    let calls = rec.take();
+    assert!(
+        !calls.iter().any(|c| c.starts_with("delete_identity")),
+        "b may still send from it: {calls:?}"
+    );
+    assert!(calls.contains(&format!("dissociate {ta} shared.example.com")));
+    assert!(calls.contains(&format!("dissociate {ma} shared.example.com")));
+    let rows = store.list_mail_provisioned().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r.identities.contains_key("shared.example.com")),
+        "a's row stays to finish the teardown once every row reads"
+    );
     let _ = std::fs::remove_file(&path);
 }
 

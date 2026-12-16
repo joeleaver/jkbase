@@ -105,16 +105,26 @@ pub enum MailDomainWrite {
     Stale,
     /// A rotation is already in progress (a key pending or retiring).
     Busy,
+    /// The platform's ceiling of published mail domains is reached; nothing written.
+    Full,
 }
 
-/// A verified, still-bound mail domain and its DKIM state: one entry of the publishable set.
-pub struct PublishableMailDomain {
-    pub domain: MailDomain,
-    pub dkim: Option<DkimState>,
-}
-
-fn decode<T: serde::de::DeserializeOwned>(v: &[u8]) -> Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(v: &[u8]) -> Result<T> {
     Ok(serde_json::from_slice(v)?)
+}
+
+const PLATFORM_FULL: &str = "the platform's mail domain capacity is full; contact support";
+
+#[derive(Default)]
+struct MailDomainCounts {
+    for_tenant: usize,
+    publishing: usize,
+}
+
+/// A row this binary can't decode (corrupt, or a shape a newer binary wrote): logged loudly and
+/// skipped by every sweep and count, never garbage-collected, never fatal to anyone else's work.
+pub(super) fn unreadable_row(what: &str, key: &str, e: &anyhow::Error) {
+    tracing::error!(what, key, error = %e, "unreadable mail row skipped (kept as is)");
 }
 
 /// The binding check over already-open tables (works in read and write txns alike).
@@ -130,13 +140,13 @@ pub(super) fn binding_valid_in(
 /// unknown domain kind or status): it is neither published nor garbage-collected, so a rollback
 /// never destroys keys (and forces new tenant CNAMEs) over a status this binary can't read.
 #[derive(Debug, PartialEq, Eq)]
-enum Binding {
+pub(super) enum Binding {
     Bound,
     Unbound,
     Indeterminate,
 }
 
-fn binding_in(
+pub(super) fn binding_in(
     domains: &impl ReadableTable<&'static str, &'static [u8]>,
     projects: &impl ReadableTable<&'static str, &'static [u8]>,
     md: &MailDomain,
@@ -170,9 +180,16 @@ impl Store {
     pub const MAX_MAIL_DOMAINS_PER_PROJECT: usize = 5;
     /// Mail domains per tenant (across projects), so a tenant can't multiply the project cap.
     pub const MAX_MAIL_DOMAINS_PER_TENANT: usize = 10;
-    /// Platform-wide ceiling: a backstop for the DNS zone's record quota (4 records each), so no
-    /// number of free accounts can exhaust the zone the platform's own records live in.
+    /// Platform-wide ceiling on mail domains that publish (Verified, and any status a newer
+    /// binary wrote): a backstop for the DNS zone's record quota (4 records each), so no number of
+    /// free accounts can exhaust the zone the platform's own records live in. Pending rows publish
+    /// nothing, so they don't count; the ceiling is enforced where a row starts publishing
+    /// ([`Self::verify_mail_domain`]), and tenants' pending rows are bounded by the tenant cap and
+    /// [`Self::PENDING_MAIL_DOMAIN_TTL_SECS`] instead.
     pub const MAX_MAIL_DOMAINS_TOTAL: usize = 1000;
+    /// A mail domain never verified is dropped this long after it was added (no key, no record of
+    /// ours, so nothing else to clean up): it would otherwise hold a tenant-cap slot forever.
+    pub const PENDING_MAIL_DOMAIN_TTL_SECS: u64 = 7 * 24 * 3600;
     /// How long a rotated-out DKIM key keeps answering (design §4(c): a week).
     pub const DKIM_RETIRE_GRACE_SECS: u64 = 7 * 24 * 3600;
     /// How long after a new key is first visible at a public resolver before it may sign. Must be
@@ -189,11 +206,36 @@ impl Store {
         Ok(index.range(lo.as_str()..hi.as_str())?.count())
     }
 
+    /// One scan of every mail domain: the tenant's rows (any status: pending ones hold its slots)
+    /// and the rows that publish. A row this binary can't decode is logged and counted as
+    /// publishing (it may), never as the tenant's, and never fails the add or verify.
+    fn mail_domain_counts_in(
+        mail: &impl ReadableTable<&'static str, &'static [u8]>,
+        tenant_id: &str,
+    ) -> Result<MailDomainCounts> {
+        let mut c = MailDomainCounts::default();
+        for entry in mail.iter()? {
+            let (k, v) = entry?;
+            match decode::<MailDomain>(v.value()) {
+                Ok(md) => {
+                    c.for_tenant += usize::from(md.tenant_id == tenant_id);
+                    c.publishing += usize::from(md.status != MailDomainStatus::Pending);
+                }
+                Err(e) => {
+                    unreadable_row("mail domain", k.value(), &e);
+                    c.publishing += 1;
+                }
+            }
+        }
+        Ok(c)
+    }
+
     /// Remove a mail domain row, its index entry and its DKIM state inside `txn`.
-    fn drop_mail_domain_in(txn: &redb::WriteTransaction, md: &MailDomain) -> Result<()> {
+    pub(super) fn drop_mail_domain_in(txn: &redb::WriteTransaction, md: &MailDomain) -> Result<()> {
         txn.open_table(MAIL_DOMAINS)?.remove(md.domain.as_str())?;
         let index_key = format!("{}:{}", md.project_id, md.domain);
-        txn.open_table(MAIL_DOMAINS_BY_PROJECT)?.remove(index_key.as_str())?;
+        txn.open_table(MAIL_DOMAINS_BY_PROJECT)?
+            .remove(index_key.as_str())?;
         txn.open_table(MAIL_DKIM_KEYS)?.remove(md.dom_id.as_str())?;
         Ok(())
     }
@@ -252,25 +294,17 @@ impl Store {
                     Self::MAX_MAIL_DOMAINS_PER_PROJECT
                 )));
             }
-            let mail = txn.open_table(MAIL_DOMAINS)?;
-            let (mut total, mut for_tenant) = (0usize, 0usize);
-            for entry in mail.iter()? {
-                let (_k, v) = entry?;
-                total += 1;
-                if decode::<MailDomain>(v.value())?.tenant_id == tenant_id {
-                    for_tenant += 1;
-                }
-            }
-            if for_tenant >= Self::MAX_MAIL_DOMAINS_PER_TENANT {
+            let counts = Self::mail_domain_counts_in(&txn.open_table(MAIL_DOMAINS)?, tenant_id)?;
+            if counts.for_tenant >= Self::MAX_MAIL_DOMAINS_PER_TENANT {
                 return Ok(MailDomainAdd::LimitReached(format!(
                     "mail domain limit reached ({} per account)",
                     Self::MAX_MAIL_DOMAINS_PER_TENANT
                 )));
             }
-            if total >= Self::MAX_MAIL_DOMAINS_TOTAL {
-                return Ok(MailDomainAdd::LimitReached(
-                    "the platform's mail domain capacity is full; contact support".into(),
-                ));
+            // A pending row publishes nothing; it is held to the ceiling when it verifies. Refuse
+            // here too once full, so a tenant isn't told to publish CNAMEs that can't verify.
+            if counts.publishing >= Self::MAX_MAIL_DOMAINS_TOTAL {
+                return Ok(MailDomainAdd::LimitReached(PLATFORM_FULL.into()));
             }
         }
         {
@@ -294,7 +328,11 @@ impl Store {
 
     /// `domain` as a mail domain of `project_id` — `None` if it isn't one (another project's row is
     /// indistinguishable from no row, so ids can't be probed across tenants).
-    pub fn get_project_mail_domain(&self, project_id: &str, domain: &str) -> Result<Option<MailDomain>> {
+    pub fn get_project_mail_domain(
+        &self,
+        project_id: &str,
+        domain: &str,
+    ) -> Result<Option<MailDomain>> {
         Ok(self
             .get_mail_domain(domain)?
             .filter(|md| md.project_id == project_id))
@@ -338,9 +376,17 @@ impl Store {
     /// Mark `expected` verified and install `key` as its first DKIM key — only if the row is still
     /// exactly `expected` (same `dom_id`, still Pending) and still bound. The key is generated by the
     /// caller outside the txn (RSA keygen is slow), so this is the re-check under the write lock.
-    pub fn verify_mail_domain(&self, expected: &MailDomain, key: DkimKey, now: u64) -> Result<MailDomainWrite> {
+    pub fn verify_mail_domain(
+        &self,
+        expected: &MailDomain,
+        key: DkimKey,
+        now: u64,
+    ) -> Result<MailDomainWrite> {
         let txn = self.db.begin_write()?;
-        let current: Option<MailDomain> = match txn.open_table(MAIL_DOMAINS)?.get(expected.domain.as_str())? {
+        let current: Option<MailDomain> = match txn
+            .open_table(MAIL_DOMAINS)?
+            .get(expected.domain.as_str())?
+        {
             Some(v) => Some(decode(v.value())?),
             None => None,
         };
@@ -352,6 +398,11 @@ impl Store {
         }
         if !binding_valid_in(&txn.open_table(DOMAINS)?, &txn.open_table(PROJECTS)?, &md)? {
             return Ok(MailDomainWrite::NotFound);
+        }
+        if Self::mail_domain_counts_in(&txn.open_table(MAIL_DOMAINS)?, &md.tenant_id)?.publishing
+            >= Self::MAX_MAIL_DOMAINS_TOTAL
+        {
+            return Ok(MailDomainWrite::Full);
         }
         md.status = MailDomainStatus::Verified;
         md.verified_unix = Some(now);
@@ -376,7 +427,12 @@ impl Store {
     /// Begin a rotation: publish `key` at the selector the active key isn't using. Refused while a
     /// rotation is in progress (a key pending, or the other selector still retiring), which also
     /// bounds rotation churn to one per grace week. `key.selector` must be that other selector.
-    pub fn start_dkim_rotation(&self, project_id: &str, domain: &str, key: DkimKey) -> Result<MailDomainWrite> {
+    pub fn start_dkim_rotation(
+        &self,
+        project_id: &str,
+        domain: &str,
+        key: DkimKey,
+    ) -> Result<MailDomainWrite> {
         let txn = self.db.begin_write()?;
         let md: Option<MailDomain> = match txn.open_table(MAIL_DOMAINS)?.get(domain)? {
             Some(v) => Some(decode(v.value())?),
@@ -418,7 +474,12 @@ impl Store {
     /// Record that `dom_id`'s pending key (identified by its public key, so a newer pending key is
     /// never credited with an older one's sighting) is visible at a public resolver. Idempotent:
     /// the first sighting sticks.
-    pub fn mark_dkim_pending_visible(&self, dom_id: &str, public_spki_b64: &str, now: u64) -> Result<bool> {
+    pub fn mark_dkim_pending_visible(
+        &self,
+        dom_id: &str,
+        public_spki_b64: &str,
+        now: u64,
+    ) -> Result<bool> {
         self.update_dkim_state(dom_id, |state| match &mut state.pending {
             Some(p) if p.key.public_spki_b64 == public_spki_b64 && p.visible_since.is_none() => {
                 p.visible_since = Some(now);
@@ -433,7 +494,12 @@ impl Store {
     /// only) for [`Self::DKIM_RETIRE_GRACE_SECS`]. M2: the delivery backend's signing selector is
     /// switched (SES `PutEmailIdentityDkimSigningAttributes`) BEFORE this commits, so the store never
     /// claims a selector the backend isn't using.
-    pub fn promote_dkim_pending(&self, dom_id: &str, public_spki_b64: &str, now: u64) -> Result<bool> {
+    pub fn promote_dkim_pending(
+        &self,
+        dom_id: &str,
+        public_spki_b64: &str,
+        now: u64,
+    ) -> Result<bool> {
         self.update_dkim_state(dom_id, |state| {
             let ready = matches!(&state.pending, Some(p)
                 if p.key.public_spki_b64 == public_spki_b64
@@ -454,31 +520,11 @@ impl Store {
         })
     }
 
-    /// Drop retiring keys whose grace week is over (their records then leave DNS). Returns how many.
-    pub fn retire_expired_dkim(&self, now: u64) -> Result<usize> {
-        let txn = self.db.begin_write()?;
-        let mut n = 0;
-        {
-            let mut keys = txn.open_table(MAIL_DKIM_KEYS)?;
-            let mut due = Vec::new();
-            for entry in keys.iter()? {
-                let (k, v) = entry?;
-                let mut s: DkimState = decode(v.value())?;
-                if s.retiring.as_ref().is_some_and(|r| now >= r.retire_at) {
-                    s.retiring = None;
-                    due.push((k.value().to_string(), s));
-                }
-            }
-            for (k, s) in due {
-                keys.insert(k.as_str(), serde_json::to_vec(&s)?.as_slice())?;
-                n += 1;
-            }
-        }
-        txn.commit()?;
-        Ok(n)
-    }
-
-    fn update_dkim_state(&self, dom_id: &str, f: impl FnOnce(&mut DkimState) -> bool) -> Result<bool> {
+    fn update_dkim_state(
+        &self,
+        dom_id: &str,
+        f: impl FnOnce(&mut DkimState) -> bool,
+    ) -> Result<bool> {
         let txn = self.db.begin_write()?;
         let changed = {
             let mut keys = txn.open_table(MAIL_DKIM_KEYS)?;
@@ -542,62 +588,5 @@ impl Store {
         }
         txn.commit()?;
         Ok(mds.len())
-    }
-
-    /// Garbage-collect mail domains whose binding no longer holds (custom domain removed, taken
-    /// over, project deleted or re-owned). Each is re-checked under the write lock before it goes.
-    pub fn gc_unbound_mail_domains(&self) -> Result<Vec<MailDomain>> {
-        let txn = self.db.begin_write()?;
-        let mut dropped = Vec::new();
-        {
-            let all: Vec<MailDomain> = {
-                let mail = txn.open_table(MAIL_DOMAINS)?;
-                let mut v = Vec::new();
-                for entry in mail.iter()? {
-                    v.push(decode(entry?.1.value())?);
-                }
-                v
-            };
-            for md in all {
-                let binding = binding_in(&txn.open_table(DOMAINS)?, &txn.open_table(PROJECTS)?, &md)?;
-                if binding == Binding::Unbound {
-                    Self::drop_mail_domain_in(&txn, &md)?;
-                    dropped.push(md);
-                }
-            }
-        }
-        txn.commit()?;
-        Ok(dropped)
-    }
-
-    /// Every mail domain whose records belong in DNS now: Verified, still bound, and its project
-    /// approved for outbound (D11: nothing is published for a project an admin hasn't approved),
-    /// with its DKIM state, read in one snapshot. The DNS reconciler's and the provisioner's
-    /// desired sets are built from exactly this.
-    pub fn list_publishable_mail_domains(&self) -> Result<Vec<PublishableMailDomain>> {
-        let txn = self.db.begin_read()?;
-        let mail = txn.open_table(MAIL_DOMAINS)?;
-        let domains = txn.open_table(DOMAINS)?;
-        let projects = txn.open_table(PROJECTS)?;
-        let keys = txn.open_table(MAIL_DKIM_KEYS)?;
-        let outbound = txn.open_table(MAIL_OUTBOUND)?;
-        let mut out = Vec::new();
-        for entry in mail.iter()? {
-            let md: MailDomain = decode(entry?.1.value())?;
-            if md.status != MailDomainStatus::Verified || !binding_valid_in(&domains, &projects, &md)? {
-                continue;
-            }
-            let approved = Self::outbound_bound_in(&outbound, &projects, &md.project_id)?
-                .is_some_and(|o| o.approved() && o.tenant_id == md.tenant_id);
-            if !approved {
-                continue;
-            }
-            let dkim = match keys.get(md.dom_id.as_str())? {
-                Some(v) => Some(decode(v.value())?),
-                None => None,
-            };
-            out.push(PublishableMailDomain { domain: md, dkim });
-        }
-        Ok(out)
     }
 }

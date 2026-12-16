@@ -22,6 +22,35 @@ use std::time::Duration;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 /// After a kick, wait this long so a burst of API calls costs one pass.
 const KICK_DEBOUNCE: Duration = Duration::from_secs(2);
+/// A kicked pass starts no sooner than this after the previous pass started. Kicks come from
+/// tenant API calls (verify, rotate, remove, approval) and each pass lists the whole zone at the
+/// DNS provider, so this is what bounds the provider calls every tenant together can cause: one
+/// pass per interval, however many kick. A per-tenant limiter would add nothing — kicks coalesce
+/// into one pass for everyone, so the platform-wide rate is the one that matters.
+pub const KICK_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// When a pass kicked at `kicked` may start, the previous one having started at `last_start`.
+pub(crate) fn kicked_pass_at(
+    last_start: tokio::time::Instant,
+    kicked: tokio::time::Instant,
+) -> tokio::time::Instant {
+    (kicked + KICK_DEBOUNCE).max(last_start + KICK_MIN_INTERVAL)
+}
+
+/// Wait for the next pass of a loop whose last pass started at `last_start`: `wait` from now, or
+/// sooner on a kick, paced by [`kicked_pass_at`]. Kicks during the wait coalesce into one permit.
+pub(crate) async fn until_next_pass(
+    kick: &tokio::sync::Notify,
+    last_start: tokio::time::Instant,
+    wait: Duration,
+) {
+    tokio::select! {
+        _ = kick.notified() => {
+            tokio::time::sleep_until(kicked_pass_at(last_start, tokio::time::Instant::now())).await
+        }
+        _ = tokio::time::sleep(wait) => {}
+    }
+}
 /// Provider preflight retry backoff (doubling between these bounds).
 const PREFLIGHT_BACKOFF_MIN: Duration = Duration::from_secs(30);
 const PREFLIGHT_BACKOFF_MAX: Duration = Duration::from_secs(600);
@@ -43,6 +72,9 @@ pub struct MailSettings {
     /// jkbase's inbound MX host (`mx.{domain}`), the mailto unsubscribe address's MX target. `None`
     /// publishes no `unsub.` MX (the HTTPS one-click still works).
     pub mx_host: Option<String>,
+    /// The reconciler's delete budget. Held here, not in the loop, so a supervisor restart after a
+    /// panic resumes the window instead of opening a fresh one (restarts would multiply the cap).
+    pub(crate) deletes: Arc<std::sync::Mutex<DeleteWindow>>,
 }
 
 impl MailSettings {
@@ -58,7 +90,19 @@ impl MailSettings {
             provision_kick: Arc::new(tokio::sync::Notify::new()),
             keygen_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             mx_host: None,
+            deletes: Arc::new(std::sync::Mutex::new(DeleteWindow::new(
+                tokio::time::Instant::now(),
+            ))),
         })
+    }
+
+    fn delete_window(&self) -> std::sync::MutexGuard<'_, DeleteWindow> {
+        // Only ever held for arithmetic, never across a call: a poisoned lock's state is sound.
+        self.deletes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn spend_delete(&self) {
+        self.delete_window().record(1);
     }
 
     pub fn with_mx_host(mut self, mx_host: &str) -> Self {
@@ -88,6 +132,8 @@ pub struct PassReport {
     pub promoted: usize,
     /// Promotion-ready keys held until the delivery provider signs with them.
     pub awaiting_provider: usize,
+    /// Mail rows skipped unread (deletes are held while any are).
+    pub unreadable: usize,
 }
 
 /// Whether `name` currently answers a TXT whose logical value is exactly `want` at the resolver
@@ -97,8 +143,9 @@ async fn txt_visible(lookup: &DnsLookup, name: &str, want: &str) -> Result<bool>
     Ok(answers.iter().any(|a| normalize_txt(a) == want))
 }
 
-/// One reconcile pass. Store errors abort the pass (never read as "no domains"); individual provider
-/// operations that fail are logged, counted and retried next pass.
+/// One reconcile pass. Store errors abort the pass (never read as "no domains"); a row that can't be
+/// decoded is skipped (and holds the pass's deletes); individual provider operations that fail are
+/// logged, counted and retried next pass.
 pub async fn run_pass(
     store: &Store,
     provider: Option<&dyn DnsProvider>,
@@ -109,7 +156,7 @@ pub async fn run_pass(
 ) -> Result<PassReport> {
     let mut report = PassReport::default();
     let store_c = store.clone();
-    report.gc_domains = tokio::task::spawn_blocking(move || store_c.gc_unbound_mail_domains())
+    report.gc_domains = tokio::task::spawn_blocking(move || store_c.gc_mail_domains(now))
         .await??
         .len();
     let store_c = store.clone();
@@ -125,8 +172,18 @@ pub async fn run_pass(
     };
     let guard = &settings.guard;
     let store_c = store.clone();
-    let publishable =
+    let set =
         tokio::task::spawn_blocking(move || store_c.list_publishable_mail_domains()).await??;
+    let publishable = set.domains;
+    // A row we couldn't read may own records that look unwanted: create and update, delete nothing.
+    report.unreadable = set.unreadable;
+    let max_deletes = if set.unreadable > 0 {
+        tracing::error!(unreadable = set.unreadable,
+            "mail DNS: unreadable mail rows; holding every delete this pass");
+        0
+    } else {
+        max_deletes
+    };
     let inputs: Vec<DomainDnsInput<'_>> = publishable
         .iter()
         .filter_map(|p| {
@@ -167,7 +224,11 @@ pub async fn run_pass(
                 }
             }
             DnsOp::Delete { id, name } => match guard.check(name) {
-                Ok(_) => provider.delete_record(id).await,
+                Ok(_) => {
+                    // Charged before the call: one made just before a panic still counts.
+                    settings.spend_delete();
+                    provider.delete_record(id).await
+                }
                 Err(e) => Err(e),
             },
         };
@@ -252,7 +313,8 @@ async fn ensure_platform_identity(
 }
 
 /// The reconciler's delete allowance: [`MAX_DELETES_PER_PASS`] per [`SWEEP_EVERY`] of wall-clock
-/// time, shared by every pass in the window.
+/// time, shared by every pass in the window (and every restart of the loop: [`MailSettings`] holds
+/// it). A delete is charged as it is attempted, so a failed or interrupted one still counts.
 pub(crate) struct DeleteWindow {
     start: tokio::time::Instant,
     used: usize,
@@ -291,9 +353,9 @@ pub async fn reconcile_loop(
     let mut ready = false;
     let mut next_preflight = tokio::time::Instant::now();
     let mut preflight_backoff = PREFLIGHT_BACKOFF_MIN;
-    // Deletes are budgeted per SWEEP_EVERY of wall-clock time, not per pass, so tenant-triggered
-    // kicks can't turn a store bug that reads as "no domains" into a fast drain of the zone.
-    let mut deletes = DeleteWindow::new(tokio::time::Instant::now());
+    // Deletes are budgeted per SWEEP_EVERY of wall-clock time, not per pass (and not per run of
+    // this loop: the window lives in `settings`), so tenant-triggered kicks or panic restarts can't
+    // turn a store bug that reads as "no domains" into a fast drain of the zone.
     loop {
         if let Some(p) = provider.as_deref()
             && !ready
@@ -312,12 +374,12 @@ pub async fn reconcile_loop(
                 }
             }
         }
-        let allowance = deletes.allowance(tokio::time::Instant::now());
+        let started = tokio::time::Instant::now();
+        let allowance = settings.delete_window().allowance(started);
         let active = if ready { provider.as_deref() } else { None };
         let now = crate::auth::timestamp();
         match run_pass(&store, active, &lookup, &settings, now, allowance).await {
             Ok(r) => {
-                deletes.record(r.deleted);
                 if r != PassReport::default() {
                     tracing::info!(report = ?r, "mail DNS reconcile pass");
                 }
@@ -329,9 +391,6 @@ pub async fn reconcile_loop(
         } else {
             SWEEP_EVERY
         };
-        tokio::select! {
-            _ = settings.kick.notified() => tokio::time::sleep(KICK_DEBOUNCE).await,
-            _ = tokio::time::sleep(wait) => {}
-        }
+        until_next_pass(&settings.kick, started, wait).await;
     }
 }

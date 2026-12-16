@@ -42,12 +42,7 @@ Type=simple
 # The inbound MX's :25 (M4). Without the socket installed the edge runs send-only: drop
 # `--smtp-hostname` below too, since socket activation with the name but no socket is refused.
 Sockets=jkbase-mail-smtp.socket
-# SMTP submission for tenant VMs on 172.16.0.1:587 (M3), socket-activated because the
-# IPAddressDeny below would refuse every VM on a socket the edge bound itself. Install the socket
-# and add `--submission-hostname` together (M6): the edge refuses to start with a socket it was
-# handed but not told to serve (a VM would wait on it until it gave up), as it refuses the flag
-# without the socket.
-Sockets=jkbase-mail-submission.socket
+# SMTP submission (M3) is off: its `Sockets=` line sits commented beside its flag, below.
 User=jkbase-mail
 Group=jkbase-mail
 DynamicUser=no
@@ -69,7 +64,16 @@ ExecStart=/usr/local/bin/jkbase-mail \
     --smtp-max-connections 500 \
     --smtp-per-ip 10 \
     --smtp-memory-mib 384
-# Submission (M3), turned on in M6 by adding to the line above:
+# SMTP submission for tenant VMs on 172.16.0.1:587 (M3), turned on in M6. It is socket-activated
+# because the IPAddressDeny below would refuse every VM on a socket the edge bound itself. BOTH
+# lines go on together, in the same change that enables jkbase-mail-submission.socket: the edge
+# refuses to start with a socket it was handed but not told to serve (a VM would wait on it until
+# it gave up), and refuses the flag without the socket, and either refusal takes send and the MX
+# down with it. The socket's own `Service=` hands its fd over once it is running even without the
+# line below, so never enable the socket before the flag is here.
+#   1. uncomment, in [Service] (here is fine):
+#Sockets=jkbase-mail-submission.socket
+#   2. add to the ExecStart line above:
 #   --submission-hostname mail.jkbase.app --submission-max-connections 512 --submission-per-vm 8
 # SPF/DKIM/DMARC lookups use the system resolver unless `--dns-server` names one. The host's
 # resolver is jkbase-server's forwarder on 172.16.0.1, which IPAddressDeny below blocks for this

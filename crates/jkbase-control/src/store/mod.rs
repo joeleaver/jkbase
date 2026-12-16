@@ -22,6 +22,7 @@ mod domain_claims;
 mod domains;
 mod hosts;
 mod l4_ports;
+mod mail_domain_sweep;
 mod mail_domains;
 mod mail_events;
 mod mail_inbound;
@@ -44,6 +45,7 @@ mod schedules;
 mod secrets;
 mod tables;
 mod tenants;
+mod txn;
 mod usage;
 mod vm_slots;
 
@@ -57,6 +59,7 @@ pub use domain_claims::*;
 pub use domains::*;
 pub use hosts::*;
 pub use l4_ports::*;
+pub use mail_domain_sweep::*;
 pub use mail_domains::*;
 pub use mail_events::*;
 pub use mail_inbound::*;
@@ -78,6 +81,7 @@ pub use secrets::*;
 pub use usage::*;
 pub use vm_slots::*;
 use tables::*;
+use txn::ReadTxn;
 
 #[derive(Clone)]
 pub struct Store {

@@ -316,6 +316,7 @@ pub(super) async fn verify_mail_domain(
                 state.mail.changed();
                 status = "verified";
             }
+            Ok(MailDomainWrite::Full) => return conflict(platform_full()),
             // A concurrent verify won, or the domain was removed/re-added meanwhile.
             Ok(MailDomainWrite::Stale) => {
                 status = match state.store.get_project_mail_domain(&id, &domain) {
@@ -400,8 +401,14 @@ pub(super) async fn rotate_mail_dkim(
         }
         Ok(MailDomainWrite::Busy | MailDomainWrite::Stale) => rotation_busy(),
         Ok(MailDomainWrite::NotFound) => mail_not_found(&domain),
+        // Rotation never adds a published domain; answered all the same.
+        Ok(MailDomainWrite::Full) => conflict(platform_full()),
         Err(e) => mail_internal(e),
     }
+}
+
+fn platform_full() -> String {
+    "the platform's mail domain capacity is full; contact support".into()
 }
 
 fn rotation_busy() -> Response {

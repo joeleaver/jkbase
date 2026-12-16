@@ -156,6 +156,9 @@ struct FakeDns {
     next: Mutex<u32>,
     /// Preflight fails while set (a provider outage or a bad credential).
     down: Mutex<bool>,
+    /// Deletes made so far, and the one (1-based) that panics just after it is made.
+    deleted: Mutex<usize>,
+    panic_on_delete: Mutex<Option<usize>>,
 }
 
 impl FakeDns {
@@ -201,6 +204,14 @@ impl DnsProvider for FakeDns {
     }
     async fn delete_record(&self, id: &str) -> anyhow::Result<()> {
         self.records.lock().unwrap().retain(|e| e.id != id);
+        let n = {
+            let mut d = self.deleted.lock().unwrap();
+            *d += 1;
+            *d
+        };
+        if *self.panic_on_delete.lock().unwrap() == Some(n) {
+            panic!("injected panic after delete {n}");
+        }
         Ok(())
     }
     async fn preflight(&self) -> anyhow::Result<()> {
@@ -416,4 +427,77 @@ fn deletes_are_budgeted_per_window_not_per_pass() {
     assert_eq!(w.allowance(t0 + std::time::Duration::from_secs(4)), 0);
     // A new window starts after the sweep interval.
     assert_eq!(w.allowance(t0 + std::time::Duration::from_secs(601)), MAX_DELETES_PER_PASS);
+}
+
+/// An unreadable mail row is skipped, not fatal, but it might own records that now look unwanted:
+/// the pass still publishes, and deletes nothing until the row is readable again.
+#[tokio::test]
+async fn an_unreadable_row_holds_deletes_but_not_the_pass() {
+    let (store, path) = tmp_store();
+    let settings = MailSettings::new("m.jkbase.app", "ca-central-1").unwrap();
+    let dns = Arc::new(FakeDns::default());
+    let lookup = lookup(dns.clone(), Arc::new(Mutex::new(false)));
+    let p = Some(dns.as_ref() as &dyn DnsProvider);
+    verified(&store, "a", "a.example.com");
+    run_pass(&store, p, &lookup, &settings, 10, MAX_DELETES_PER_PASS).await.unwrap();
+    let published = dns.len();
+    crate::store::test_support::put_raw_mail_rows(&store, "bad.example.com", "dom-bad", b"\xff");
+    store.remove_mail_domain("a", "a.example.com").unwrap();
+    verified(&store, "a", "b.example.com");
+    let r = run_pass(&store, p, &lookup, &settings, 11, MAX_DELETES_PER_PASS).await.unwrap();
+    assert_eq!((r.created, r.deleted, r.deferred, r.unreadable), (3, 0, 3, 1));
+    assert_eq!(dns.len(), published + 3);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// M1 review: tenant API calls kicked a full zone listing every 2 s. However hard tenants kick,
+/// kicked passes now come at most once per KICK_MIN_INTERVAL, and a kick is still honoured.
+#[tokio::test(start_paused = true)]
+async fn kicked_passes_are_paced() {
+    use std::time::Duration;
+    let kick = Arc::new(tokio::sync::Notify::new());
+    let k = kick.clone();
+    tokio::spawn(async move {
+        loop {
+            k.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let t0 = tokio::time::Instant::now();
+    let window = Duration::from_secs(300);
+    let mut passes = 0u32;
+    while t0.elapsed() < window {
+        passes += 1;
+        until_next_pass(&kick, tokio::time::Instant::now(), SWEEP_EVERY).await;
+    }
+    let paced = (window.as_secs() / KICK_MIN_INTERVAL.as_secs()) as u32;
+    assert_eq!(passes, paced, "one kicked pass per interval, not one per debounce");
+    // A lone kick long after the last pass runs after the debounce only.
+    let last = tokio::time::Instant::now() - Duration::from_secs(600);
+    let kicked = tokio::time::Instant::now();
+    assert_eq!(kicked_pass_at(last, kicked), kicked + Duration::from_secs(2));
+}
+
+/// PR #172 review: the supervisor restarts a panicked loop. The delete window must outlive the
+/// run, deletes made before the panic included, or each restart would open a fresh budget.
+#[tokio::test]
+async fn a_restarted_loop_keeps_its_delete_window() {
+    let (store, path) = tmp_store();
+    let settings = MailSettings::new("m.jkbase.app", "ca-central-1").unwrap();
+    let dns = Arc::new(FakeDns::default());
+    for i in 0..MAX_DELETES_PER_PASS * 2 {
+        dns.add(&format!("jk1.dom-{i:032x}.dkim.m.jkbase.app"), "TXT", "\"v=DKIM1\"");
+    }
+    *dns.panic_on_delete.lock().unwrap() = Some(30);
+    let lookup = lookup(dns.clone(), Arc::new(Mutex::new(false)));
+    let provider: Arc<dyn DnsProvider> = dns.clone();
+    let run = || tokio::spawn(reconcile_loop(store.clone(), Some(provider.clone()), lookup.clone(), settings.clone()));
+    assert!(run().await.unwrap_err().is_panic());
+    let restarted = run();
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(*dns.deleted.lock().unwrap(), MAX_DELETES_PER_PASS, "30 before the panic, 20 after");
+    restarted.abort();
+    let _ = std::fs::remove_file(&path);
 }
