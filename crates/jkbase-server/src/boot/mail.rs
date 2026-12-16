@@ -162,7 +162,8 @@ pub(crate) fn spawn(
     let store = state.store.clone();
     spawn_supervised("mail digest", move || digest_loop(store.clone()));
     // Before the edge (RCPT reads the committed copies) and the control API (a deploy decides
-    // the signing secret from them) serve; nothing is mid-deploy yet.
+    // the signing secret from them) serve: no deploy is in flight (a cold-boot wake may commit
+    // beside it, from the same `live`).
     crate::mail_inbound_host::recommit_all_rules(data_dir);
     match boot.edge {
         Some((listener, uid)) => {
