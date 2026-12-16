@@ -34,6 +34,7 @@ mod managed_db;
 mod managed_db_dedicated;
 mod managed_db_engine;
 mod managed_db_reach;
+mod mail_submission;
 mod pipeline;
 mod readoption;
 mod snapshots;
@@ -117,6 +118,10 @@ enum Workload {
     /// wake-on-WS activity re-stamp seam end-to-end (edge relay + ActivityBody through
     /// the real agent hop + a real microVM). Offline (no deps, no build network).
     WebSocket,
+    /// A Bun app that speaks SMTP submission to the host gateway (`172.16.0.1:587`) for the test:
+    /// `POST /smtp` with a JSON array of command lines plays them one reply at a time and answers
+    /// the replies (M3). Offline (no deps, no build network).
+    SmtpClient,
 }
 
 impl Workload {
@@ -247,6 +252,64 @@ async fn boot_layered_then<T>(
 ) -> T {
     use jkbase_orch::vm::{VmConfig, VmInstance};
 
+    let images = layered_images(fx, store_dir, agent_bin, tag);
+    // Point-to-point tap (clear of jkbuild0's 172.31.x).
+    let tap = format!("jk{tag}");
+    let _ = sh("ip", &["link", "del", &tap]).await;
+    sh("ip", &["tuntap", "add", "dev", &tap, "mode", "tap"])
+        .await
+        .unwrap();
+    sh(
+        "ip",
+        &["addr", "add", &format!("{host_ip}/24"), "dev", &tap],
+    )
+    .await
+    .unwrap();
+    sh("ip", &["link", "set", &tap, "up"]).await.unwrap();
+
+    let config = VmConfig {
+        firecracker_bin: fx.fc_release.join("firecracker-v1.15.1-x86_64"),
+        kernel_path: fx.kernel.clone(),
+        rootfs_path: images.rootfs,
+        metadata_image_path: Some(images.metadata),
+        layer_paths: images.layers,
+        data_disk_path: None,
+        vcpu_count: 2,
+        mem_size_mib: 1024,
+        tap_device: Some(tap.clone()),
+        guest_mac: Some(guest_mac.to_string()),
+        guest_ip: Some(guest_ip.to_string()),
+        gateway_ip: Some(host_ip.to_string()),
+        vsock_cid: None,
+        runtime_cgroup_parent: None,
+    };
+    let runtime_dir = fx.data.join(format!("{tag}-run"));
+    let mut vm = VmInstance::start(tag, &config, &runtime_dir)
+        .await
+        .expect("runtime VM should start");
+
+    let res = probe.await;
+    let _ = vm.stop().await;
+    let _ = sh("ip", &["link", "del", &tap]).await;
+    res
+}
+
+/// The three images a layered runtime VM boots from: its agent rootfs (vda), its metadata image
+/// and its erofs layers.
+struct LayeredImages {
+    rootfs: PathBuf,
+    metadata: PathBuf,
+    layers: Vec<PathBuf>,
+}
+
+/// Resolve `fx`'s layer plan and bake the images a layered runtime VM for it boots from, treating
+/// the staged build as the deployment dir. `tag` namespaces the files.
+fn layered_images(
+    fx: &BuildFixture,
+    store_dir: &Path,
+    agent_bin: &Path,
+    tag: &str,
+) -> LayeredImages {
     // Host glue under test: resolve the layer plan + bake the metadata image,
     // treating the staged build as the deployment dir.
     let plan = crate::layer_plan::compute_layer_plan(&fx.staged, store_dir, false, true)
@@ -314,44 +377,9 @@ async fn boot_layered_then<T>(
             .unwrap();
         rootfs_img
     };
-
-    // Point-to-point tap (clear of jkbuild0's 172.31.x).
-    let tap = format!("jk{tag}");
-    let _ = sh("ip", &["link", "del", &tap]).await;
-    sh("ip", &["tuntap", "add", "dev", &tap, "mode", "tap"])
-        .await
-        .unwrap();
-    sh(
-        "ip",
-        &["addr", "add", &format!("{host_ip}/24"), "dev", &tap],
-    )
-    .await
-    .unwrap();
-    sh("ip", &["link", "set", &tap, "up"]).await.unwrap();
-
-    let config = VmConfig {
-        firecracker_bin: fx.fc_release.join("firecracker-v1.15.1-x86_64"),
-        kernel_path: fx.kernel.clone(),
-        rootfs_path: rootfs_img.clone(),
-        metadata_image_path: Some(meta_img.clone()),
-        layer_paths: plan.layer_paths.clone(),
-        data_disk_path: None,
-        vcpu_count: 2,
-        mem_size_mib: 1024,
-        tap_device: Some(tap.clone()),
-        guest_mac: Some(guest_mac.to_string()),
-        guest_ip: Some(guest_ip.to_string()),
-        gateway_ip: Some(host_ip.to_string()),
-        vsock_cid: None,
-        runtime_cgroup_parent: None,
-    };
-    let runtime_dir = fx.data.join(format!("{tag}-run"));
-    let mut vm = VmInstance::start(tag, &config, &runtime_dir)
-        .await
-        .expect("runtime VM should start");
-
-    let res = probe.await;
-    let _ = vm.stop().await;
-    let _ = sh("ip", &["link", "del", &tap]).await;
-    res
+    LayeredImages {
+        rootfs: rootfs_img,
+        metadata: meta_img,
+        layers: plan.layer_paths,
+    }
 }

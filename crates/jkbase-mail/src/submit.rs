@@ -1,0 +1,192 @@
+//! From a prepared message to the spool (§4(d)), for every way a tenant submits: the HTTP API
+//! (`POST /v1/send`, keyed) and SMTP on the host gateway (`172.16.0.1:587`, source-IP identity,
+//! M3). One copy of the order that matters: the server's `authorize` sees only what the strict
+//! parser read; a marketing message gets jkbase's unsubscribe headers or isn't sent
+//! (P0-MAIL-11); the message is accepted only after the spool's fsyncs (P0-MAIL-5); a reservation
+//! the spool couldn't take goes back.
+//!
+//! Callers map the outcome to their protocol (an HTTP status, an SMTP reply), and call this from
+//! a task of its own, so a client that goes away can't cancel a spool write halfway.
+
+use std::net::IpAddr;
+
+use jkbase_common::mail_edge::{
+    Authorization, AuthorizeRequest, AuthorizeResponse, Refusal, Stream, UNSUB_HEADER_ROOM,
+};
+
+use crate::api::ApiState;
+use crate::message::Prepared;
+use crate::message::unsub::{body_hash, set_unsubscribe};
+use crate::policy::PolicyError;
+use crate::spool::SpoolError;
+
+/// One message to submit, with who sends it.
+pub struct Submission {
+    /// The `jkmk_` key (API: required; gateway: the optional `AUTH PLAIN` one).
+    pub key: Option<String>,
+    /// A gateway submission's VM address: the server resolves the project from it.
+    pub source_ip: Option<IpAddr>,
+    pub stream: Stream,
+    pub list: Option<String>,
+    /// Our id; also the stamped Message-ID's left half where the tenant gave none.
+    pub msg_id: String,
+    pub prepared: Prepared,
+    pub now: u64,
+}
+
+/// Spooled: the server's send id and the message's `Message-ID` (without brackets).
+#[derive(Debug)]
+pub struct Accepted {
+    pub send_id: String,
+    pub project_id: String,
+    pub message_id: String,
+}
+
+#[derive(Debug)]
+pub enum SubmitError {
+    /// The policy gate said no; the message is safe to show the tenant.
+    Refused(Refusal),
+    /// This project's outbound queue is at its ceiling.
+    QueueFull,
+    /// Ours: the server, the spool or the host ceiling. Try again.
+    Unavailable,
+}
+
+pub async fn submit(st: &ApiState, sub: Submission) -> Result<Accepted, SubmitError> {
+    let Submission {
+        key,
+        source_ip,
+        stream,
+        list,
+        msg_id,
+        mut prepared,
+        now,
+    } = sub;
+    // A marketing message grows by jkbase's unsubscribe headers (at most UNSUB_HEADER_ROOM), so
+    // the size the caps judge is the size that will be sent.
+    let marketing = stream == Stream::Marketing;
+    let size = prepared.bytes.len() as u64 + if marketing { UNSUB_HEADER_ROOM } else { 0 };
+    let areq = AuthorizeRequest {
+        key_secret: key,
+        source_ip: source_ip.map(|ip| ip.to_string()),
+        stream,
+        from: prepared.from.clone(),
+        sender: prepared.sender.clone(),
+        recipients: prepared.recipients.clone(),
+        size,
+        list,
+        body_hash: (!marketing).then(|| body_hash(&prepared.bytes)),
+    };
+    let auth: Authorization = match st.policy.authorize(&areq).await {
+        Ok(AuthorizeResponse::Authorized(a)) => a,
+        Ok(AuthorizeResponse::Refused(r)) => return Err(SubmitError::Refused(r)),
+        Err(e) => {
+            tracing::error!(error = %e, "mail authorize failed");
+            return Err(SubmitError::Unavailable);
+        }
+    };
+    // P0-MAIL-11: every marketing message carries jkbase's unsubscribe headers, or isn't sent.
+    if marketing {
+        let with = auth
+            .unsubscribe
+            .as_ref()
+            .and_then(|h| set_unsubscribe(&prepared.bytes, h).filter(|b| b.len() as u64 <= size));
+        let Some(bytes) = with else {
+            tracing::error!(send_id = %auth.send_id, "marketing send authorized without usable unsubscribe headers");
+            release(st, &auth.send_id).await;
+            return Err(SubmitError::Unavailable);
+        };
+        prepared.bytes = bytes;
+    }
+    let message_id = message_id_of(&prepared.bytes).unwrap_or_else(|| msg_id.clone());
+    let res = st
+        .spool
+        .accept(
+            &auth,
+            &msg_id,
+            &prepared.from,
+            &prepared.recipients,
+            prepared.bytes,
+            now,
+        )
+        .await;
+    match res {
+        Ok(()) => {
+            st.wake.notify_one();
+            tracing::info!(send_id = %auth.send_id, project = %auth.project_id, "mail spooled");
+            Ok(Accepted {
+                send_id: auth.send_id,
+                project_id: auth.project_id,
+                message_id,
+            })
+        }
+        Err(e) => {
+            let out = match e {
+                SpoolError::OverCap => SubmitError::QueueFull,
+                SpoolError::HostFull => {
+                    tracing::warn!(send_id = %auth.send_id, "mail spool at the host ceiling");
+                    SubmitError::Unavailable
+                }
+                SpoolError::Io(e) => {
+                    tracing::error!(send_id = %auth.send_id, error = %e, "mail spool write failed");
+                    SubmitError::Unavailable
+                }
+            };
+            release(st, &auth.send_id).await;
+            Err(out)
+        }
+    }
+}
+
+/// Give a reservation back now, or remember to (the worker retries pending releases).
+async fn release(st: &ApiState, send_id: &str) {
+    match st.policy.release(send_id).await {
+        Ok(()) | Err(PolicyError::Final(_)) => {}
+        Err(e) => {
+            tracing::warn!(send_id, error = %e, "mail release deferred");
+            if let Err(e) = st.spool.add_release(send_id).await {
+                // The server's record stays reserved until its own retention ends it.
+                tracing::error!(send_id, error = %e, "mail release could not be recorded");
+            }
+        }
+    }
+}
+
+/// The `Message-ID` value (without brackets) of the normalised message: ours, or the tenant's
+/// own where the raw parser kept a well-formed one.
+pub(crate) fn message_id_of(bytes: &[u8]) -> Option<String> {
+    let head_end = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(bytes.len());
+    let head = std::str::from_utf8(&bytes[..head_end]).ok()?;
+    let mut lines = head.split("\r\n").peekable();
+    while let Some(line) = lines.next() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("message-id") {
+            continue;
+        }
+        let mut v = value.trim().to_string();
+        while let Some(next) = lines.next_if(|l| l.starts_with([' ', '\t'])) {
+            v.push_str(next.trim());
+        }
+        return Some(v.trim_start_matches('<').trim_end_matches('>').to_string());
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_message_id() {
+        let m = b"From: a@b\r\nMessage-ID: <msg_1@b.example>\r\nSubject: x\r\n\r\nMessage-ID: no";
+        assert_eq!(message_id_of(m).as_deref(), Some("msg_1@b.example"));
+        let folded = b"message-id:\r\n <x@y>\r\n\r\n";
+        assert_eq!(message_id_of(folded).as_deref(), Some("x@y"));
+        assert_eq!(message_id_of(b"Subject: x\r\n\r\n"), None);
+    }
+}

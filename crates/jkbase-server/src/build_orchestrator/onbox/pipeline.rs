@@ -80,6 +80,59 @@ name = "api"
                 "{\n  \"name\": \"bunfix\",\n  \"module\": \"server.ts\",\n  \"packageManager\": \"bun@1.3.14\",\n  \"scripts\": { \"start\": \"bun run server.ts\" }\n}\n",
             );
         }
+        // The M3 submission rung: the guest's own SMTP client. Each command is sent once the
+        // previous reply is complete (continuation lines skipped); a 4xx/5xx or the last reply
+        // ends the session. `DATA`'s body is one "command" ending in `\r\n.`.
+        Workload::SmtpClient => {
+            write(
+                src.join("server/server.ts"),
+                r#"import net from "node:net";
+const port = Number(process.env.PORT) || 3000;
+function smtp(cmds) {
+  return new Promise((resolve) => {
+    const out = [];
+    let buf = "", next = 0, done = false;
+    const s = net.connect({ host: "172.16.0.1", port: 587 });
+    const finish = (why) => {
+      if (done) return;
+      done = true;
+      if (why) out.push(why);
+      s.destroy();
+      resolve(out);
+    };
+    s.setTimeout(15000, () => finish("timeout"));
+    s.on("error", (e) => finish("error " + e.message));
+    s.on("close", () => finish());
+    s.on("data", (d) => {
+      buf += d.toString("latin1");
+      let i;
+      while ((i = buf.indexOf("\r\n")) >= 0) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        if (line[3] === "-") continue;
+        out.push(line);
+        if (line[0] === "4" || line[0] === "5" || next >= cmds.length) {
+          s.write("QUIT\r\n");
+          finish();
+          return;
+        }
+        s.write(cmds[next++] + "\r\n");
+      }
+    });
+  });
+}
+Bun.serve({ port, async fetch(req) {
+  if (new URL(req.url).pathname !== "/smtp") return new Response("ok\n");
+  return Response.json(await smtp(await req.json()));
+} });
+console.log("listening on " + port);
+"#,
+            );
+            write(
+                src.join("server/package.json"),
+                "{\n  \"name\": \"bunfix\",\n  \"module\": \"server.ts\",\n  \"packageManager\": \"bun@1.3.14\",\n  \"scripts\": { \"start\": \"bun run server.ts\" }\n}\n",
+            );
+        }
         Workload::OfflineDatabase => {
             write(
                 src.join("server/server.ts"),

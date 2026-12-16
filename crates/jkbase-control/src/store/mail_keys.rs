@@ -123,44 +123,59 @@ impl Store {
         if !key.verify_secret(secret) {
             return Ok(None);
         }
-        let projects = txn.open_table(PROJECTS)?;
-        let owned = match projects.get(key.project_id.as_str())? {
+        let owned = match txn.open_table(PROJECTS)?.get(key.project_id.as_str())? {
             Some(v) => decode::<Project>(v.value())?.tenant_id.as_deref() == Some(&key.tenant_id),
             None => false,
         };
-        if !owned {
-            return Ok(None);
-        }
-        let outbound =
-            Self::outbound_bound_in(&txn.open_table(MAIL_OUTBOUND)?, &projects, &key.project_id)?;
-        let Some(outbound) =
-            outbound.filter(|o| o.approved() && o.tenant_id == key.tenant_id && o.paused.is_none())
-        else {
-            return Ok(None);
-        };
-        if let Some(v) = txn.open_table(MAIL_GLOBAL)?.get("outbound")?
-            && decode::<GlobalOutbound>(v.value())?.paused.is_some()
-        {
-            return Ok(None);
-        }
-        let prov = match txn.open_table(MAIL_PROVISIONED)?.get(outbound.mail_id.as_str())? {
-            Some(v) => decode::<MailProvisioned>(v.value())?,
-            None => return Ok(None),
-        };
-        let ready = prov.project_id == key.project_id
-            && prov.streams.iter().any(|s| outbound.pause_for(*s).is_none());
-        if !ready {
-            return Ok(None);
-        }
-        if let Some(v) = txn.open_table(QUOTA_STATUS)?.get(key.project_id.as_str())?
-            && decode::<QuotaStatus>(v.value())?.bandwidth_blocked
-        {
+        if !owned || !Self::can_send_now_in(&txn, &key.tenant_id, &key.project_id)? {
             return Ok(None);
         }
         Ok(Some(KeySender {
             tenant_id: key.tenant_id,
             project_id: key.project_id,
         }))
+    }
+
+    /// Whether `project_id` (owned by `tenant_id`) can send right now: outbound approved (D11)
+    /// and bound to that tenant, provisioned for a stream that isn't paused, nothing paused for
+    /// the project or platform-wide, and no bandwidth block. Shared by the key and gateway
+    /// admission checks, so a VM's submission is admitted on exactly a key's terms.
+    pub(super) fn can_send_now_in(
+        txn: &redb::ReadTransaction,
+        tenant_id: &str,
+        project_id: &str,
+    ) -> Result<bool> {
+        use super::mail_sends::decode;
+        let outbound = Self::outbound_bound_in(
+            &txn.open_table(MAIL_OUTBOUND)?,
+            &txn.open_table(PROJECTS)?,
+            project_id,
+        )?;
+        let Some(outbound) =
+            outbound.filter(|o| o.approved() && o.tenant_id == tenant_id && o.paused.is_none())
+        else {
+            return Ok(false);
+        };
+        if let Some(v) = txn.open_table(MAIL_GLOBAL)?.get("outbound")?
+            && decode::<GlobalOutbound>(v.value())?.paused.is_some()
+        {
+            return Ok(false);
+        }
+        let prov = match txn.open_table(MAIL_PROVISIONED)?.get(outbound.mail_id.as_str())? {
+            Some(v) => decode::<MailProvisioned>(v.value())?,
+            None => return Ok(false),
+        };
+        let ready = prov.project_id == project_id
+            && prov.streams.iter().any(|s| outbound.pause_for(*s).is_none());
+        if !ready {
+            return Ok(false);
+        }
+        if let Some(v) = txn.open_table(QUOTA_STATUS)?.get(project_id)?
+            && decode::<QuotaStatus>(v.value())?.bandwidth_blocked
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// A project's mail keys (ids, labels, times — there is no secret to leak).

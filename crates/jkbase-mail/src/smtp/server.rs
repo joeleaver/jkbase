@@ -58,7 +58,7 @@ pub async fn serve<H: Handler>(
                     };
                     let _ = sock.set_nodelay(true);
                     let reader = Reader::new(Box::new(sock), stop.clone(), cfg.drain_grace);
-                    let info = SessionInfo { peer: ip, helo: String::new(), tls: false, esmtp: false };
+                    let info = SessionInfo { peer: ip, helo: String::new(), tls: false, esmtp: false, authenticated: false };
                     let s = Session::new(cfg.clone(), handler.clone(), tls.clone(), reader, ticket, info);
                     sessions.spawn(async move {
                         let end = s.run().await;

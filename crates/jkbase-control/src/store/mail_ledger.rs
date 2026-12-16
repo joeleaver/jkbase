@@ -56,11 +56,14 @@ impl Store {
         }
         // A send can wait up to a day: re-ask what the gate asked about the sender. A From domain
         // the project lost (and someone else may now hold), or a revoked key, stops it here
-        // (P0-MAIL-2), instead of trusting that the provider was already re-pointed.
-        let key_live = txn
-            .open_table(MAIL_KEYS_BY_PROJECT)?
-            .get(format!("{}:{}", rec.project_id, rec.key_id).as_str())?
-            .is_some();
+        // (P0-MAIL-2), instead of trusting that the provider was already re-pointed. A gateway
+        // submission without `AUTH` (M3) was authorised on its VM's address and has no key to
+        // revoke; real key ids (`JKMK…`) never equal its marker.
+        let key_live = rec.key_id == super::GATEWAY_KEY_ID
+            || txn
+                .open_table(MAIL_KEYS_BY_PROJECT)?
+                .get(format!("{}:{}", rec.project_id, rec.key_id).as_str())?
+                .is_some();
         if !key_live {
             return Ok(CheckResponse::Drop {
                 reason: "the mail key was revoked".into(),

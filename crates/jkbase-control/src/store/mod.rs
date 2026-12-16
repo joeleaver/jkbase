@@ -25,6 +25,7 @@ mod l4_ports;
 mod mail_domains;
 mod mail_events;
 mod mail_inbound;
+mod mail_gateway;
 mod mail_keys;
 mod mail_ledger;
 mod mail_marketing;
@@ -58,6 +59,7 @@ pub use l4_ports::*;
 pub use mail_domains::*;
 pub use mail_events::*;
 pub use mail_inbound::*;
+pub use mail_gateway::*;
 pub use mail_keys::*;
 pub use mail_marketing::*;
 pub use mail_platform::*;
@@ -167,3 +169,5 @@ impl Store {
 
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;

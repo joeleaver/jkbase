@@ -104,9 +104,11 @@ fn received(
 #[async_trait]
 impl Handler for InboundHandler {
     type Rcpt = Accepted;
+    type Conn = ();
 
     async fn rcpt(
         &self,
+        _conn: &(),
         _info: &SessionInfo,
         _env: &Envelope<Accepted>,
         to: &str,
@@ -153,14 +155,20 @@ impl Handler for InboundHandler {
         }
     }
 
-    fn max_size(&self, env: &Envelope<Accepted>, advertised: u64) -> u64 {
+    fn max_size(&self, _conn: &(), env: &Envelope<Accepted>, advertised: u64) -> u64 {
         env.recipients
             .iter()
             .map(|(_, a)| a.max_size)
             .fold(advertised, u64::min)
     }
 
-    async fn data(&self, info: &SessionInfo, env: Envelope<Accepted>, message: Vec<u8>) -> Reply {
+    async fn data(
+        &self,
+        _conn: &mut (),
+        info: &SessionInfo,
+        env: Envelope<Accepted>,
+        message: Vec<u8>,
+    ) -> Reply {
         if let Err(why) = check_headers(&message) {
             return Reply::new(552, "5.3.4", why);
         }

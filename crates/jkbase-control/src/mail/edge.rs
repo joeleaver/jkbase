@@ -63,6 +63,9 @@ pub struct EdgeState {
     pub web_host: String,
     /// Marketing messages name the mailto unsubscribe address (jkbase's inbound MX receives it).
     pub mailto: bool,
+    /// This host's id: gateway submissions resolve their source address among this host's VM
+    /// allocations only (empty on single-node).
+    pub host_id: String,
     /// Wakes the provisioner when the reputation gate pauses a stream.
     pub provision_kick: Arc<tokio::sync::Notify>,
     pub burst: Mutex<BurstLimiter>,
@@ -77,6 +80,7 @@ impl EdgeState {
             mail_suffix: mail_suffix.to_string(),
             web_host: default_web_host(mail_suffix),
             mailto: false,
+            host_id: String::new(),
             provision_kick,
             burst: Mutex::new(BurstLimiter::default()),
             now: crate::auth::timestamp,
@@ -99,11 +103,17 @@ impl EdgeState {
         self.mailto = mailto;
         self
     }
+
+    pub fn with_host_id(mut self, host_id: &str) -> Self {
+        self.host_id = host_id.to_string();
+        self
+    }
 }
 
 pub fn edge_router(state: Arc<EdgeState>) -> Router {
     Router::new()
         .route(PATH_KEY, post(key))
+        .route(PATH_GATEWAY, post(gateway))
         .route(PATH_AUTHORIZE, post(authorize))
         .route(PATH_RELEASE, post(release))
         .route(PATH_CHECK, post(check))
@@ -154,6 +164,25 @@ async fn key(State(st): State<Arc<EdgeState>>, Json(req): Json<KeyRequest>) -> R
     }
 }
 
+/// [`key`]'s twin for a submission from a tenant VM (M3): one read transaction, nothing counted.
+/// `Known` only for an app VM on this host whose project can send now.
+async fn gateway(State(st): State<Arc<EdgeState>>, Json(req): Json<GatewayRequest>) -> Response {
+    let s = st.clone();
+    match blocking("gateway", move || {
+        s.store.mail_gateway_sender(&req.source_ip, &s.host_id)
+    })
+    .await
+    {
+        Ok(Some(k)) => Json(KeyResponse::Known {
+            tenant_id: k.tenant_id,
+            project_id: k.project_id,
+        })
+        .into_response(),
+        Ok(None) => Json(KeyResponse::Unknown).into_response(),
+        Err(r) => r,
+    }
+}
+
 async fn authorize(
     State(st): State<Arc<EdgeState>>,
     Json(req): Json<AuthorizeRequest>,
@@ -174,6 +203,7 @@ async fn authorize(
                 mail_suffix: &s.mail_suffix,
                 web_host: &s.web_host,
                 mailto: s.mailto,
+                host_id: &s.host_id,
                 burst: &mut burst,
             },
         )

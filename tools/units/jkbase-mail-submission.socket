@@ -1,0 +1,31 @@
+[Unit]
+Description=jkbase mail submission 172.16.0.1:587 for tenant VMs (socket-activated into jkbase-mail; docs/managed-mail-design.md §4(d), D5)
+# systemd holds the port, not the edge, for two reasons. The edge's unit denies it every private
+# range (IPAddressDeny=172.16.0.0/12 and the rest), so a socket it bound itself could never talk
+# to a VM; systemd doesn't apply a service's IP access list to sockets passed in by activation,
+# and applies this unit's instead. And the socket outlives the process, so a restart never
+# refuses an app's submission (the kernel queues it in the backlog). The edge finds it by
+# FileDescriptorName (src/activation.rs) and refuses to start socket-activated without it.
+#
+# Who can submit is decided in the edge (source-IP identity, src/submission/); the firewall half is
+# tools/setup-bridge.sh (JKRUNFW ACCEPT from jkbr0, weak-host DROP from anywhere else). This unit's
+# access list is the third: only the runtime bridge's subnet.
+#
+# Install (M6; nothing here changes prod):
+#   install -m 0644 tools/units/jkbase-mail-submission.socket /etc/systemd/system/
+#   systemctl enable --now jkbase-mail-submission.socket
+# and add `--submission-hostname` to jkbase-mail.service's ExecStart (it is there, commented).
+
+[Socket]
+ListenStream=172.16.0.1:587
+# jkbr0 (and its address) comes up with jkbase.service's setup-bridge.sh, after sockets.target.
+FreeBind=yes
+FileDescriptorName=mail-submission
+Service=jkbase-mail.service
+Backlog=256
+NoDelay=yes
+IPAddressAllow=172.16.0.0/24
+IPAddressDeny=any
+
+[Install]
+WantedBy=sockets.target

@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashSet};
 use jkbase_common::mail_edge::{MAX_MESSAGE_BYTES, MAX_RECIPIENTS, address_domain, fold_address};
 
 use address::{Names, is_dot_atom_text, parse_mailbox};
+pub use raw::Directives;
 
 /// A send as the tenant posted it to `/v1/send`. Unknown fields are refused, so a typo
 /// (`"Bcc"` for `"bcc"`) is an error rather than a silently dropped recipient list.
@@ -94,6 +95,31 @@ pub fn prepare(req: &SendRequest, msg_id: &str, now_unix: u64) -> Result<Prepare
         return Err(MessageError::TooLarge);
     }
     Ok(prepared)
+}
+
+/// Validate and normalise a message submitted over SMTP (DATA, dot-unstuffed, to the RCPT
+/// recipients): the same strict raw parser as `raw` sends, plus the [`Directives`] it carried.
+pub fn prepare_submission(
+    message: &[u8],
+    recipients: &[String],
+    msg_id: &str,
+    now_unix: u64,
+) -> Result<(Prepared, Directives), MessageError> {
+    if !is_dot_atom_text(msg_id) {
+        return Err(invalid("internal: message id is malformed"));
+    }
+    let (prepared, directives) = raw::submission(message, recipients, msg_id, now_unix)?;
+    if prepared.bytes.len() as u64 > MAX_MESSAGE_BYTES {
+        return Err(MessageError::TooLarge);
+    }
+    Ok((prepared, directives))
+}
+
+/// Is `addr` (an SMTP `RCPT TO` path) a recipient a send may have? The check `to` gets.
+pub fn check_recipient(addr: &str) -> Result<(), MessageError> {
+    parse_mailbox(addr, Names::Utf8)
+        .map(drop)
+        .map_err(|e| invalid(format!("RCPT TO: address {}", e.reason())))
 }
 
 /// The Message-ID value we stamp, without angle brackets: `{msg_id}@{from domain}`.

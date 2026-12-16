@@ -1,0 +1,83 @@
+//! Fixtures other crates' tests build a mail sender from (the `test-support` feature; never in a
+//! binary). One copy, so the edge's e2e tests and the on-box VM proofs set a sender up alike.
+
+use jkbase_common::mail_edge::Stream;
+
+use super::*;
+use crate::mail::dkim::{DkimKey, Selector};
+
+/// Project `p` of tenant `t` with a verified mail domain `host` and a mail key; approved and
+/// provisioned for the transactional stream only if `approve`. Returns the key secret.
+pub fn mail_sender(store: &Store, p: &str, t: &str, host: &str, approve: bool, now: u64) -> String {
+    if store.get_project(p).unwrap().is_none() {
+        store
+            .create_project(&Project {
+                id: p.into(),
+                name: p.into(),
+                tenant_id: Some(t.into()),
+                current_version: None,
+                state: ProjectState::Stopped,
+                vm_ip: None,
+                domains: vec![],
+                generation: None,
+            })
+            .unwrap();
+    }
+    assert!(
+        store
+            .claim_domain(&DomainRecord {
+                host: host.into(),
+                project_id: p.into(),
+                tenant_id: t.into(),
+                site: None,
+                kind: DomainKind::Custom,
+                status: DomainStatus::Active,
+                token: "tok".into(),
+                created_at: 0,
+                acme_delegation: None,
+            })
+            .unwrap()
+    );
+    let md = match store.add_mail_domain(host, p, t, now).unwrap() {
+        MailDomainAdd::Added(md) => md,
+        _ => panic!("add mail domain"),
+    };
+    let dkim = DkimKey {
+        selector: Selector::Jk1,
+        private_pkcs8_b64: "priv".into(),
+        public_spki_b64: "pub".into(),
+        created_unix: 1,
+    };
+    assert_eq!(
+        store.verify_mail_domain(&md, dkim, now).unwrap(),
+        MailDomainWrite::Done
+    );
+    if approve {
+        assert_eq!(
+            store.request_mail_outbound(p, t, "receipts", now).unwrap(),
+            OutboundWrite::Done
+        );
+        let _ = store.approve_mail_outbound(p, now).unwrap();
+        let o = store.get_mail_outbound(p).unwrap().unwrap();
+        let mut prov = store
+            .get_mail_provisioned(&o.mail_id)
+            .unwrap()
+            .unwrap_or_default();
+        prov.mail_id = o.mail_id.clone();
+        prov.project_id = p.into();
+        prov.streams = vec![Stream::Transactional];
+        prov.identities.insert(
+            host.into(),
+            ProvisionedIdentity {
+                dom_id: md.dom_id.clone(),
+                selector: Selector::Jk1,
+                public_spki_b64: "pub".into(),
+            },
+        );
+        store.put_mail_provisioned(&prov).unwrap();
+    }
+    match store.create_mail_key(p, t, "k").unwrap() {
+        MailKeyCreate::Created(_, secret) => secret,
+        _ => panic!("mail key"),
+    }
+}

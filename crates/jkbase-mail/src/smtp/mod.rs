@@ -15,8 +15,11 @@
 //!   connections per source address and in all through the admission [`Pool`].
 //! - **Pipelining** (RFC 2920) is allowed with a bounded buffer: the reader only reads when no full
 //!   line is buffered, so a flood of pipelined commands costs at most one line plus one read.
-//! - `8BITMIME` and `SMTPUTF8` on; `CHUNKING`/`BDAT`, `VRFY`, `EXPN` and `AUTH` off. A `BDAT` is
+//! - `8BITMIME` and `SMTPUTF8` on; `CHUNKING`/`BDAT`, `VRFY` and `EXPN` off. A `BDAT` is
 //!   answered and the session closed, since its chunk bytes would otherwise be read as commands.
+//! - `AUTH PLAIN` (RFC 4954, RFC 4616) only where the [`Handler`] offers it (submission, M3): after
+//!   EHLO, outside a transaction, once per session; the decoded response goes to the handler and
+//!   is never logged.
 //! - **STARTTLS** (RFC 3207): anything the client pipelined after `STARTTLS` closes the session
 //!   (the 2011 plaintext command-injection class); the session state resets after the handshake.
 //! - **Drain:** on stop, a session waiting for a command gets `421`; one inside DATA gets
@@ -37,6 +40,8 @@ use async_trait::async_trait;
 
 pub use server::serve;
 pub use tls::TlsSource;
+
+use crate::api::admission::Ticket;
 
 /// The RFC 5321 line limit, CRLF included, for commands and message lines alike.
 pub const MAX_LINE: usize = 1000;
@@ -146,6 +151,24 @@ pub struct SessionInfo {
     pub helo: String,
     pub tls: bool,
     pub esmtp: bool,
+    /// `AUTH` succeeded in this session (reset by STARTTLS, RFC 3207 §4.2).
+    pub authenticated: bool,
+}
+
+/// What [`Handler::connect`] hands the session.
+pub struct Connected<C> {
+    /// The handler's own state for this session, passed to every later call.
+    pub conn: C,
+    /// The admission ticket DATA bytes are charged to, instead of the accept-time one (which still
+    /// holds the connection's slot). The submission listener charges them to the sending tenant
+    /// once it knows it.
+    pub charge: Option<Ticket>,
+}
+
+impl<C> Connected<C> {
+    pub fn new(conn: C) -> Self {
+        Connected { conn, charge: None }
+    }
 }
 
 /// The transaction so far: the reverse-path and the recipients the handler accepted, each with
@@ -163,30 +186,64 @@ pub struct Envelope<R> {
 pub trait Handler: Send + Sync + 'static {
     /// What the handler remembers about each accepted recipient.
     type Rcpt: Send + Sync + 'static;
+    /// What the handler remembers about the session (from [`Handler::connect`]).
+    type Conn: Default + Send + Sync + 'static;
 
     /// A new connection, before the banner. Refuse with a `4xx`/`5xx` to close it there.
-    async fn connect(&self, _peer: IpAddr) -> Result<(), Reply> {
-        Ok(())
+    async fn connect(&self, _peer: IpAddr) -> Result<Connected<Self::Conn>, Reply> {
+        Ok(Connected::new(Self::Conn::default()))
     }
 
-    async fn mail_from(&self, _s: &SessionInfo, _from: &str) -> Result<(), Reply> {
+    /// STARTTLS forgets what the client said in the clear (RFC 3207 §4.2): drop from `conn`
+    /// whatever `auth` put there. What `connect` learned from the peer's address stays.
+    fn forget_auth(&self, _conn: &mut Self::Conn) {}
+
+    /// Whether `AUTH PLAIN` is offered.
+    fn auth_plain(&self) -> bool {
+        false
+    }
+
+    /// An `AUTH PLAIN` response, base64-decoded (`authzid NUL authcid NUL passwd`, RFC 4616).
+    /// `Ok` is `235`. Never log it: it holds a secret.
+    async fn auth(
+        &self,
+        _conn: &mut Self::Conn,
+        _s: &SessionInfo,
+        _response: &[u8],
+    ) -> Result<(), Reply> {
+        Err(Reply::new(502, "5.5.1", "command not implemented"))
+    }
+
+    async fn mail_from(
+        &self,
+        _conn: &mut Self::Conn,
+        _s: &SessionInfo,
+        _from: &str,
+    ) -> Result<(), Reply> {
         Ok(())
     }
 
     /// May `to` be a recipient of this transaction?
     async fn rcpt(
         &self,
+        conn: &Self::Conn,
         s: &SessionInfo,
         txn: &Envelope<Self::Rcpt>,
         to: &str,
     ) -> Result<Self::Rcpt, Reply>;
 
     /// The largest message this transaction takes (at most the advertised `SIZE`).
-    fn max_size(&self, _txn: &Envelope<Self::Rcpt>, advertised: u64) -> u64 {
+    fn max_size(&self, _conn: &Self::Conn, _txn: &Envelope<Self::Rcpt>, advertised: u64) -> u64 {
         advertised
     }
 
     /// The whole message, dot-unstuffed, CRLF line ends. The reply ends the transaction; a
-    /// positive one is a promise (inbound: P0-MAIL-5, only after the message is durable).
-    async fn data(&self, s: &SessionInfo, txn: Envelope<Self::Rcpt>, message: Vec<u8>) -> Reply;
+    /// positive one is a promise (P0-MAIL-5: only after the message is durable).
+    async fn data(
+        &self,
+        conn: &mut Self::Conn,
+        s: &SessionInfo,
+        txn: Envelope<Self::Rcpt>,
+        message: Vec<u8>,
+    ) -> Reply;
 }

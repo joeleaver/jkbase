@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 
 /// The cheap bearer check the edge makes before it reads a send's body ([`KeyRequest`]).
 pub const PATH_KEY: &str = "/v1/key";
+/// Who is submitting from this VM address ([`GatewayRequest`]), asked when a tenant VM connects
+/// to the submission listener on the host gateway (`172.16.0.1:587`, M3), before its banner.
+pub const PATH_GATEWAY: &str = "/v1/gateway";
 pub const PATH_AUTHORIZE: &str = "/v1/authorize";
 pub const PATH_RELEASE: &str = "/v1/release";
 pub const PATH_SUBMITTED: &str = "/v1/submitted";
@@ -103,6 +106,18 @@ pub enum KeyResponse {
     Unknown,
 }
 
+/// Which project, if any, submits from `source_ip` on the host gateway (D5)? The server resolves
+/// the address among this host's VM allocations, the ones the per-TAP ebtables source guard pins
+/// to their VM, so the address can't be forged. Answered with [`KeyResponse`]: `Known` only for a
+/// project's **app VM** (a dedicated DB VM, `<p>.db`, never submits) whose project can send now,
+/// on the same terms as a key. Admission only: [`AuthorizeRequest::source_ip`] is the gate, and
+/// the server resolves the address again there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayRequest {
+    /// The peer address of the submission connection, as the edge accepted it.
+    pub source_ip: String,
+}
+
 /// Ask the server whether a message may be sent, and reserve it against the caps if so.
 ///
 /// Every address here was parsed by the edge's strict parser (one From mailbox, no group syntax,
@@ -110,8 +125,15 @@ pub enum KeyResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorizeRequest {
     /// The presented `jkmk_` secret. The server resolves it with `lookup_mail_key_by_secret` and
-    /// re-binds it to the project's current owner. Never logged on either side.
-    pub key_secret: String,
+    /// re-binds it to the project's current owner. Never logged on either side. Required on an
+    /// API send; on a gateway submission it's the optional `AUTH PLAIN` key, which must then
+    /// belong to the project that [`Self::source_ip`] resolves to (D5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_secret: Option<String>,
+    /// A gateway submission (M3): the tenant VM's address. The server resolves the sending project
+    /// from it (app VMs only, as [`GatewayRequest`]), never from anything else the edge says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
     pub stream: Stream,
     /// The single header From addr-spec (`local@domain`).
     pub from: String,

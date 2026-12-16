@@ -1,7 +1,7 @@
 //! Managed mail (M2): the outbound policy gate and send ledger (design §4(d), §4(f), §4(j)).
 //!
 //! [`Store::authorize_mail_send`] is the whole gate, in one write transaction so no check can be
-//! raced by the write that would have failed it: key → owner re-bind → approval → pauses → stream
+//! raced by the write that would have failed it: key or gateway address (`mail_gateway.rs`) → owner re-bind → approval → pauses → stream
 //! → From/Sender alignment (P0-MAIL-2) → recipients → suppression → size → caps → reservation.
 //! The edge then reports what the provider did (`submitted` / `failed`, or `release` when it
 //! couldn't spool), and every provider event is attributed to a project only through the
@@ -145,6 +145,9 @@ pub struct AuthorizeCtx<'a> {
     /// Whether jkbase's inbound MX receives the mailto unsubscribe address (M4): only then do
     /// marketing messages name it.
     pub mailto: bool,
+    /// This host's id: a gateway submission's source address resolves only among this host's VM
+    /// allocations ([R3]; empty on single-node, which matches every allocation).
+    pub host_id: &'a str,
     /// The in-memory per-minute burst limiter, asked last (so a refusal for any other reason
     /// spends no burst): `true` = room, and the message is counted.
     pub burst: &'a mut dyn FnMut(&str) -> bool,
@@ -159,32 +162,20 @@ impl Store {
     ) -> Result<AuthorizeResponse> {
         let now = ctx.now;
         let txn = self.db.begin_write()?;
-        // 1. The key, re-bound to the project's current owner.
-        let fp = auth::token_fingerprint(&req.key_secret);
-        let key: Option<MailKey> = match txn.open_table(MAIL_KEYS)?.get(fp.as_str())? {
-            Some(v) => Some(decode(v.value())?),
-            None => None,
+        // 1. Who: the key, re-bound to the project's current owner; or, on a gateway
+        //    submission, the app VM at the source address (with its optional key) (D5).
+        let principal = match Self::send_principal_in(&txn, req, ctx.host_id)? {
+            Ok(p) => p,
+            Err(refusal) => return Ok(refusal),
         };
-        let Some(key) = key.filter(|k| k.verify_secret(&req.key_secret)) else {
-            return Ok(refuse(
-                RefusalCode::Unauthorized,
-                "unknown or revoked mail key",
-            ));
-        };
-        if !Self::project_owned_in(&txn, &key.project_id, &key.tenant_id)? {
-            return Ok(refuse(
-                RefusalCode::Unauthorized,
-                "unknown or revoked mail key",
-            ));
-        }
-        let project_id = key.project_id.as_str();
+        let project_id = principal.project_id.as_str();
         // 2. Approval (D11).
         let outbound = Self::outbound_bound_in(
             &txn.open_table(MAIL_OUTBOUND)?,
             &txn.open_table(PROJECTS)?,
             project_id,
         )?;
-        let Some(outbound) = outbound.filter(|o| o.approved() && o.tenant_id == key.tenant_id)
+        let Some(outbound) = outbound.filter(|o| o.approved() && o.tenant_id == principal.tenant_id)
         else {
             return Ok(refuse(
                 RefusalCode::NotApproved,
@@ -357,9 +348,9 @@ impl Store {
         let rec = SendRecord {
             send_id: auth::generate_mail_send_id(),
             project_id: project_id.to_string(),
-            tenant_id: key.tenant_id.clone(),
+            tenant_id: principal.tenant_id.clone(),
             mail_id: outbound.mail_id.clone(),
-            key_id: key.key_id.clone(),
+            key_id: principal.key_id.clone(),
             stream: req.stream,
             list: req.list.clone(),
             from: fold_address(&req.from),

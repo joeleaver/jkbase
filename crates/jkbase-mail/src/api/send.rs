@@ -1,5 +1,5 @@
 //! `POST /v1/send` (§4(d)): bearer key → whose key → body → strict parse → server authorize →
-//! durable spool → `202`.
+//! durable spool → `202` (the last three in [`crate::submit`], shared with SMTP submission).
 //!
 //! The order is the point. A malformed bearer never costs a store lookup. A well-formed one is
 //! looked up ([`super::keygate`]) before a single body byte is read: a key that is unknown, or
@@ -15,19 +15,14 @@ use std::sync::Arc;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use jkbase_common::mail_edge::{
-    Authorization, AuthorizeRequest, AuthorizeResponse, KeyResponse, RefusalCode, Stream,
-    UNSUB_HEADER_ROOM,
-};
+use jkbase_common::mail_edge::{KeyResponse, RefusalCode, Stream};
 use serde_json::json;
 
 use super::admission::{ClientId, Refused};
 use super::body::{read_body, refused};
 use super::{ApiState, MAX_SEND_BODY, error};
-use crate::message::unsub::{body_hash, set_unsubscribe};
 use crate::message::{MessageError, Prepared, SendRequest, prepare};
-use crate::policy::PolicyError;
-use crate::spool::SpoolError;
+use crate::submit::{Submission, SubmitError, submit};
 
 /// `jkmk_` + base64url of 32 bytes is 48 chars; allow headroom, refuse anything absurd.
 const MAX_KEY_LEN: usize = 128;
@@ -39,38 +34,19 @@ fn bearer_key(headers: &HeaderMap) -> Option<String> {
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;
     }
-    let rest = key.strip_prefix("jkmk_")?;
-    let ok = key.len() <= MAX_KEY_LEN
+    is_mail_key(key).then(|| key.to_string())
+}
+
+/// `jkmk_<base64url>`, of a sane length: anything else is never looked up.
+pub(crate) fn is_mail_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("jkmk_") else {
+        return false;
+    };
+    key.len() <= MAX_KEY_LEN
         && !rest.is_empty()
         && rest
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    ok.then(|| key.to_string())
-}
-
-/// The `Message-ID` value (without brackets) of the normalised message: ours, or the tenant's
-/// own where the raw parser kept a well-formed one.
-fn message_id_of(bytes: &[u8]) -> Option<String> {
-    let head_end = bytes
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(bytes.len());
-    let head = std::str::from_utf8(&bytes[..head_end]).ok()?;
-    let mut lines = head.split("\r\n").peekable();
-    while let Some(line) = lines.next() {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if !name.eq_ignore_ascii_case("message-id") {
-            continue;
-        }
-        let mut v = value.trim().to_string();
-        while let Some(next) = lines.next_if(|l| l.starts_with([' ', '\t'])) {
-            v.push_str(next.trim());
-        }
-        return Some(v.trim_start_matches('<').trim_end_matches('>').to_string());
-    }
-    None
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Response {
@@ -209,26 +185,25 @@ async fn accept(
     stream: Stream,
     list: Option<String>,
     msg_id: String,
-    mut prepared: Prepared,
+    prepared: Prepared,
     now: u64,
 ) -> Response {
-    // A marketing message grows by jkbase's unsubscribe headers (at most UNSUB_HEADER_ROOM), so
-    // the size the caps judge is the size that will be sent.
-    let marketing = stream == Stream::Marketing;
-    let size = prepared.bytes.len() as u64 + if marketing { UNSUB_HEADER_ROOM } else { 0 };
-    let areq = AuthorizeRequest {
-        key_secret: key,
+    let sub = Submission {
+        key: Some(key.clone()),
+        source_ip: None,
         stream,
-        from: prepared.from.clone(),
-        sender: prepared.sender.clone(),
-        recipients: prepared.recipients.clone(),
-        size,
         list,
-        body_hash: (!marketing).then(|| body_hash(&prepared.bytes)),
+        msg_id,
+        prepared,
+        now,
     };
-    let auth: Authorization = match st.policy.authorize(&areq).await {
-        Ok(AuthorizeResponse::Authorized(a)) => a,
-        Ok(AuthorizeResponse::Refused(r)) => {
+    match submit(&st, sub).await {
+        Ok(a) => (
+            StatusCode::ACCEPTED,
+            axum::Json(json!({ "id": a.send_id, "message_id": a.message_id })),
+        )
+            .into_response(),
+        Err(SubmitError::Refused(r)) => {
             // The key may not be able to send at all now (a bandwidth block is refused as a
             // rate limit): its next send asks the server again, and gets the 401 before its body
             // if so. A cap that clears in seconds only costs that send a key lookup.
@@ -239,7 +214,7 @@ async fn accept(
                     | RefusalCode::Paused
                     | RefusalCode::RateLimited
             ) {
-                st.known_keys.forget(&areq.key_secret);
+                st.known_keys.forget(&key);
             }
             let status =
                 StatusCode::from_u16(r.code.http_status()).unwrap_or(StatusCode::FORBIDDEN);
@@ -248,92 +223,14 @@ async fn accept(
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_default();
             tracing::info!(code = %code, "mail send refused by policy");
-            return error(status, &code, &r.message);
+            error(status, &code, &r.message)
         }
-        Err(e) => {
-            tracing::error!(error = %e, "mail authorize failed");
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "mail is temporarily unavailable; try again",
-            );
-        }
-    };
-    // P0-MAIL-11: every marketing message carries jkbase's unsubscribe headers, or isn't sent.
-    if marketing {
-        let with = auth
-            .unsubscribe
-            .as_ref()
-            .and_then(|h| set_unsubscribe(&prepared.bytes, h).filter(|b| b.len() as u64 <= size));
-        let Some(bytes) = with else {
-            tracing::error!(send_id = %auth.send_id, "marketing send authorized without usable unsubscribe headers");
-            release(&st, &auth.send_id).await;
-            return unavailable();
-        };
-        prepared.bytes = bytes;
-    }
-    let message_id = message_id_of(&prepared.bytes).unwrap_or_else(|| msg_id.clone());
-    let res = st
-        .spool
-        .accept(
-            &auth,
-            &msg_id,
-            &prepared.from,
-            &prepared.recipients,
-            prepared.bytes,
-            now,
-        )
-        .await;
-    match res {
-        Ok(()) => {
-            st.wake.notify_one();
-            tracing::info!(send_id = %auth.send_id, project = %auth.project_id, "mail spooled");
-            (
-                StatusCode::ACCEPTED,
-                axum::Json(json!({ "id": auth.send_id, "message_id": message_id })),
-            )
-                .into_response()
-        }
-        Err(SpoolError::OverCap) => {
-            release(&st, &auth.send_id).await;
-            error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "queue_full",
-                "this project's outbound queue is full; try again later",
-            )
-        }
-        Err(SpoolError::HostFull) => {
-            tracing::warn!(send_id = %auth.send_id, "mail spool at the host ceiling");
-            release(&st, &auth.send_id).await;
-            error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "mail is temporarily unavailable; try again",
-            )
-        }
-        Err(SpoolError::Io(e)) => {
-            tracing::error!(send_id = %auth.send_id, error = %e, "mail spool write failed");
-            release(&st, &auth.send_id).await;
-            error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "mail is temporarily unavailable; try again",
-            )
-        }
-    }
-}
-
-/// Give a reservation back now, or remember to (the worker retries pending releases).
-async fn release(st: &ApiState, send_id: &str) {
-    match st.policy.release(send_id).await {
-        Ok(()) | Err(PolicyError::Final(_)) => {}
-        Err(e) => {
-            tracing::warn!(send_id, error = %e, "mail release deferred");
-            if let Err(e) = st.spool.add_release(send_id).await {
-                // The server's record stays reserved until its own retention ends it.
-                tracing::error!(send_id, error = %e, "mail release could not be recorded");
-            }
-        }
+        Err(SubmitError::QueueFull) => error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "queue_full",
+            "this project's outbound queue is full; try again later",
+        ),
+        Err(SubmitError::Unavailable) => unavailable(),
     }
 }
 
@@ -369,14 +266,5 @@ mod tests {
         }
         let long = format!("Bearer jkmk_{}", "a".repeat(200));
         assert!(bearer_key(&h(&long)).is_none());
-    }
-
-    #[test]
-    fn finds_the_message_id() {
-        let m = b"From: a@b\r\nMessage-ID: <msg_1@b.example>\r\nSubject: x\r\n\r\nMessage-ID: no";
-        assert_eq!(message_id_of(m).as_deref(), Some("msg_1@b.example"));
-        let folded = b"message-id:\r\n <x@y>\r\n\r\n";
-        assert_eq!(message_id_of(folded).as_deref(), Some("x@y"));
-        assert_eq!(message_id_of(b"Subject: x\r\n\r\n"), None);
     }
 }

@@ -135,15 +135,22 @@ impl Recorder {
 #[async_trait]
 impl Handler for Recorder {
     type Rcpt = ();
+    type Conn = ();
 
-    async fn rcpt(&self, _: &SessionInfo, _: &Envelope<()>, to: &str) -> Result<(), Reply> {
+    async fn rcpt(&self, _: &(), _: &SessionInfo, _: &Envelope<()>, to: &str) -> Result<(), Reply> {
         if to.starts_with("refuse@") {
             return Err(Reply::new(550, "5.1.1", "no such recipient"));
         }
         Ok(())
     }
 
-    async fn data(&self, info: &SessionInfo, env: Envelope<()>, message: Vec<u8>) -> Reply {
+    async fn data(
+        &self,
+        _: &mut (),
+        info: &SessionInfo,
+        env: Envelope<()>,
+        message: Vec<u8>,
+    ) -> Reply {
         self.got.lock().unwrap().push(Got {
             from: env.from,
             to: env.recipients.into_iter().map(|(r, _)| r).collect(),

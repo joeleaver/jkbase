@@ -447,6 +447,78 @@ submitter, nothing queued):
 (throttle, 5xx) → exponential backoff, up to 24 h, then fail with a `failed` event. The spool's
 storage is (D10).
 
+**As built in M3 (submission on `172.16.0.1:587`; where this section and §3 left a choice, or the
+build found a reason to differ):**
+
+- **Where the code is.** `jkbase-mail/src/submission/` is the second `Handler` on M4's core
+  (`mod.rs` the handler, `listener.rs` its limits and accept pool); `src/submit.rs` is the one
+  submit path both it and `POST /v1/send` call (strict parse, `authorize`, spool, wake).
+  Server side: `jkbase-control/src/store/mail_gateway.rs` (the address → app VM → project lookup,
+  moved there from `db_gateway.rs`, which now re-exports it, and the sender `authorize` checks)
+  and the `/v1/gateway` route in `mail/edge.rs`. The core gained what submission needs and the MX
+  doesn't use: per-session handler state (`Handler::Conn`, returned by `connect` with a charge
+  ticket for DATA bytes) and `AUTH PLAIN` (`auth_plain`, `auth`; the MX still answers `AUTH` `502`).
+- **Identity, twice.** At connect the edge asks `/v1/gateway` for the source address; the server
+  names the project only when exactly one allocation on this host holds the address, it is an
+  app VM's, and its project can send now (a stale row beside the live one names nobody). A DB
+  VM (`<p>.db`), an unknown address or a project that can't send gets `554 5.7.1` in the banner and
+  the session closes; a lost socket is `421 4.3.0`. `authorize` then gets the address itself
+  (`source_ip`) and resolves it again: that is the gate, and the edge's own view of who is sending
+  never reaches it. A keyless gateway send is recorded under the key id `smtp` (real ids are
+  `JKMK` + hex, so it can't collide), and the worker's pre-send check counts it live; one sent with
+  `AUTH` names its key and stops if that key is revoked, as an API send does.
+- **`AUTH PLAIN`**, advertised in EHLO, only after EHLO and outside a transaction, once. The
+  password must look like a mail key (`535 5.7.8` otherwise, before any lookup) and must be one of
+  the source project's (another project's, even the same tenant's, is `535`; `authorize` checks it
+  again). The identity is ignored. A lookup error is `454 4.7.0`. No TLS (D5, §3): there is no
+  certificate for `172.16.0.1`, and port isolation means no other VM sees the session.
+- **Stream and list ride in headers**, since SMTP has no other place for them: `Jkbase-Mail-Stream`
+  (`transactional` by default, or `marketing`) and `Jkbase-Mail-List`. Each may appear at most
+  once (two are `554 5.6.0`); both are stripped by the existing `jkbase-*` rule before the provider
+  sees the message. The envelope recipients are the RCPTs (≤ 50, `452 4.5.3` past it); each is
+  checked as a mailbox at RCPT (`553 5.1.3`).
+- **Replies.** `250 2.0.0 queued as <send id> <message id>` only after the spool's fsync
+  (P0-MAIL-5). Refusals map from the gate: not approved, From not allowed, suppressed, unsubscribed
+  `550 5.7.1`; paused, rate-limited, stream unavailable `451 4.7.1`; bad recipients `550 5.1.3`;
+  too large `552 5.3.4`; a bad message `554 5.6.0`; queue full `452 4.3.1`; unavailable `451 4.3.0`.
+- **What a VM can cost.** Per address: 8 sessions (`--submission-per-vm`), 512 in all
+  (`--submission-max-connections`), and one store lookup per connect or `AUTH`, in that address's
+  turn at the key gate the HTTP API uses (rate-limited per source, under the shared lookup cap).
+  Per tenant, once named: each session holds one of the tenant's 16 slots in the API's send pool,
+  and DATA is charged there at twice what is read, so SMTP and HTTP share one per-tenant cap and
+  one memory budget, and a tenant at its cap (`421 4.7.0`) blocks only itself. Parse work takes the
+  API's parse budget once a message is whole; the spool counts against the one host ceiling. 60 s
+  per command and per DATA read, 5 min per DATA, 10 min per session, 50 messages per session.
+- **The socket is systemd's.** `tools/units/jkbase-mail-submission.socket` (`FreeBind`,
+  `IPAddressAllow=172.16.0.0/24`, `IPAddressDeny=any`) passes `mail-submission` to
+  `jkbase-mail.service`. The edge can't bind it itself: its unit's `IPAddressDeny` covers
+  `172.16.0.0/12` and it has no capabilities. A socket unit's access list applies to the
+  connections accepted on it, and the service's list doesn't apply to a passed socket (both
+  checked with a scratch unit on systemd 259). The edge refuses to start with a passed socket it
+  wasn't told to serve, and a socket-activated start with `--submission-hostname` but no socket
+  fails. M3 also moved `Sockets=` into `[Service]`, where systemd reads it; in `[Unit]`, where M4
+  had it, it was ignored with a warning (harmless: a socket whose `Service=` names the unit is
+  passed to it on every start, which the same scratch unit showed).
+- **Firewall.** `JKRUNFW` accepts `172.16.0.1:587` from the bridge, and the weak-host rule drops
+  it from any other interface (`tools/setup-bridge.sh`; `setup-bridge.test.sh` proves a guest
+  connects, an off-bridge source doesn't, and the rule is what stops it).
+- **Proven on-box** (`build_orchestrator/onbox/mail_submission.rs`): a real microVM on `jkbr0`
+  (`setup_tap`: bridge, port isolation, source guard) submits from its own Bun code; the send is
+  its project's and reaches the backend with the directive header stripped; its own key is
+  accepted, another project's refused; the same address as a DB VM's or nobody's is refused at the
+  banner; and the host's own connection to `172.16.0.1:587` is dropped.
+- **Accepted trade-offs.** The server trusts the source address the edge reports, so a
+  compromised edge could now send keyless as any sendable app VM's project (before M3 it could
+  only use keys that passed through it); closing that needs the server to read the peer itself
+  (the accepted fd over `SCM_RIGHTS`). A refusal at connect closes at once, without the linger, so
+  refused VMs can't hold accept slots. A session holds one of its tenant's send-pool slots for its
+  whole life (up to 10 min), so an app that pools many idle SMTP connections can crowd its own
+  tenant's API sends, never another tenant's. A message whose session is cut off by drain while
+  it spools may still be sent, and the client, seeing no `250`, may send it again: delivery is
+  at least once.
+- **Not done in M3:** installing the socket unit and adding the `--submission-*` flags to the
+  unit's `ExecStart` (M6, with the rest of activation); the Stalwart `.mail` VM as a sender (§12).
+
 ### 4(e) The delivery backend
 
 ```rust
@@ -737,7 +809,8 @@ differ):**
 - **Where the code is.** In `jkbase-mail`: `src/smtp/` is the protocol core (`framing.rs` the strict
   line and DATA reader, `session.rs` the state machine, `server.rs` the accept loop and drain,
   `tls.rs` STARTTLS), generic over a `Handler` trait (`rcpt`, `max_size`, `data`, optional
-  `connect` and `mail_from`), so M3's submission listener is a second `Handler` on the same core.
+  `connect` and `mail_from`), so M3's submission listener is a second `Handler` on the same core
+  (which M3 extended: §4(d) "As built in M3").
   `src/inbound/` is the MX's handler, its spool, the dispatcher and the edge-protocol client;
   `src/activation.rs` is the edge's own fd adoption (§4(a)); `src/spool_budget.rs` the host-wide
   ceiling both spools share. Server side: the ledger, RCPT gate and signing secret in
@@ -1190,7 +1263,7 @@ per junk connection near zero.
 | S1 | SES spike: confirm §1.3 and §4(c) assumptions | **done 2026-12-14**, results in §1.3 |
 | M1 | Mail domains, DKIM keys, mail keys, `DnsProvider` + Cloudflare reconciler for `m.jkbase.app` (D7), `jkbase mail domain/key` | PR; as built in §4(c) |
 | M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | **done**: merged in PR #156 (2026-12-15), not deployed; the live SES sandbox send passed through the SQS event path (as built in §4(f)) |
-| M3 | VM submission on `172.16.0.1:587` | PR |
+| M3 | VM submission on `172.16.0.1:587` | **built** in PR #164 (as built in §4(d)); not deployed, the socket unit not installed |
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | **done**: merged in PR #161 (2026-12-15, `07df3f7`), not deployed, `:25` not opened (as built in §4(h)) |
 | M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | **done**: PR #160 (2026-12-15), not deployed. The live SES sandbox proof covered the -mk tenant, one-click unsubscribe, the PoW re-subscribe, a confirmation sent on -mk from `unsub.`, and per-stream events (as built in §4(l)). The mailto address and its MX wait for M4 (`--mail-inbound-mx`) |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
