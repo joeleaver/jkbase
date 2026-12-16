@@ -375,6 +375,7 @@ mod tests {
     fn auth(send_id: &str, max: u64) -> Authorization {
         Authorization {
             send_id: send_id.into(),
+            tenant_id: "t1".into(),
             project_id: "p1".into(),
             provider_tenant: "prj-x-tx".into(),
             configuration_set: "prj-x-tx".into(),

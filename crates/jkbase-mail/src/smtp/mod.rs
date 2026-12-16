@@ -155,22 +155,6 @@ pub struct SessionInfo {
     pub authenticated: bool,
 }
 
-/// What [`Handler::connect`] hands the session.
-pub struct Connected<C> {
-    /// The handler's own state for this session, passed to every later call.
-    pub conn: C,
-    /// The admission ticket DATA bytes are charged to, instead of the accept-time one (which still
-    /// holds the connection's slot). The submission listener charges them to the sending tenant
-    /// once it knows it.
-    pub charge: Option<Ticket>,
-}
-
-impl<C> Connected<C> {
-    pub fn new(conn: C) -> Self {
-        Connected { conn, charge: None }
-    }
-}
-
 /// The transaction so far: the reverse-path and the recipients the handler accepted, each with
 /// what the handler chose to remember about it.
 #[derive(Debug)]
@@ -179,6 +163,10 @@ pub struct Envelope<R> {
     pub from: String,
     pub smtputf8: bool,
     pub recipients: Vec<(String, R)>,
+    /// Where this transaction's DATA bytes are charged, when [`Handler::transaction`] named a
+    /// ticket (else the session's accept-time one). It lives exactly as long as the transaction:
+    /// RSET, EHLO, STARTTLS or the end of DATA drop it.
+    pub charge: Option<Ticket>,
 }
 
 /// The application side of a session. Every method may refuse with a [`Reply`].
@@ -189,9 +177,23 @@ pub trait Handler: Send + Sync + 'static {
     /// What the handler remembers about the session (from [`Handler::connect`]).
     type Conn: Default + Send + Sync + 'static;
 
+    /// A connection just accepted, before it takes an accept slot: `Some` refuses it with that
+    /// reply at once (written without waiting, then closed). For what the handler already knows
+    /// about the address; it must not block.
+    fn screen(&self, _peer: IpAddr) -> Option<Reply> {
+        None
+    }
+
     /// A new connection, before the banner. Refuse with a `4xx`/`5xx` to close it there.
-    async fn connect(&self, _peer: IpAddr) -> Result<Connected<Self::Conn>, Reply> {
-        Ok(Connected::new(Self::Conn::default()))
+    async fn connect(&self, _peer: IpAddr) -> Result<Self::Conn, Reply> {
+        Ok(Self::Conn::default())
+    }
+
+    /// A `MAIL FROM` is opening a transaction: the ticket its DATA is charged to (held until the
+    /// transaction ends; `None` charges the accept-time one). Refuse with a reply to refuse the
+    /// `MAIL`.
+    fn transaction(&self, _conn: &Self::Conn) -> Result<Option<Ticket>, Reply> {
+        Ok(None)
     }
 
     /// STARTTLS forgets what the client said in the clear (RFC 3207 §4.2): drop from `conn`
@@ -238,7 +240,8 @@ pub trait Handler: Send + Sync + 'static {
     }
 
     /// The whole message, dot-unstuffed, CRLF line ends. The reply ends the transaction; a
-    /// positive one is a promise (P0-MAIL-5: only after the message is durable).
+    /// positive one is a promise (P0-MAIL-5: only after the message is durable). A `421` also ends
+    /// the session (RFC 5321 §3.8).
     async fn data(
         &self,
         conn: &mut Self::Conn,

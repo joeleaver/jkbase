@@ -196,6 +196,7 @@ async fn accept(
         msg_id,
         prepared,
         now,
+        sender: None,
     };
     match submit(&st, sub).await {
         Ok(a) => (
@@ -230,7 +231,8 @@ async fn accept(
             "queue_full",
             "this project's outbound queue is full; try again later",
         ),
-        Err(SubmitError::Unavailable) => unavailable(),
+        // Only a caller that names its sender can see it; this one doesn't.
+        Err(SubmitError::Unavailable | SubmitError::SenderChanged) => unavailable(),
     }
 }
 

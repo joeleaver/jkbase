@@ -14,19 +14,8 @@ use axum::http::StatusCode;
 use common::*;
 use jkbase_common::mail_edge::*;
 use jkbase_mail::api::keygate::LOOKUPS_IN_FLIGHT;
-use jkbase_mail::api::{GATE_LIMITS, GateLimits, KeyGate, Pool, PoolLimits};
+use jkbase_mail::api::{ClientId, GATE_LIMITS, GateLimits, KeyGate, Pool, PoolLimits, SEND_POOL};
 use jkbase_mail::policy::{PolicyClient, PolicyError, UdsPolicyClient};
-
-/// A body that records being polled and never ends.
-fn watched_body(polled: Arc<AtomicBool>) -> Body {
-    let s = futures_util::stream::poll_fn(move |_| {
-        polled.store(true, Ordering::SeqCst);
-        std::task::Poll::<Option<Result<bytes::Bytes, std::convert::Infallible>>>::Pending
-    });
-    Body::new(http_body_util::StreamBody::new(
-        futures_util::StreamExt::map(s, |r| r.map(hyper::body::Frame::data)),
-    ))
-}
 
 /// `key`'s send from `ip` is a prompt 401 whose body is never read.
 async fn refused_unread(edge: &Edge, key: &str, ip: &str) {
@@ -242,6 +231,7 @@ async fn many_projects_of_one_tenant_cant_exhaust_the_pool_for_another() {
         client_bytes: 32 << 10,
         client_requests: 4,
         process_bytes: 1 << 20,
+        client_process_bytes: 1 << 20,
     };
     let edge = h
         .edge_tuned(h.policy.clone(), None, |st| st.sends = Pool::new(small))
@@ -295,4 +285,47 @@ async fn many_projects_of_one_tenant_cant_exhaust_the_pool_for_another() {
     assert_eq!(edge.state.sends.requests(), 4);
     send_ok(&edge, &h.secret, &["dave@example.org"]).await;
     bytes.iter().chain(&held).for_each(|t| t.abort());
+}
+
+/// Parse work is the tenant's too: another tenant with its share of the parse budget taken and
+/// more large bodies queued behind it (as many maximal, deeply nested messages would) doesn't
+/// delay this tenant's send. Without a per-tenant share its three bodies would hold the whole
+/// budget, and the send would wait for it ([`jkbase_mail::api::admission::PROCESS_WAIT`]).
+#[tokio::test]
+async fn one_tenants_parse_work_does_not_delay_another_tenants_send() {
+    let h = Harness::new().await;
+    let tuned = PoolLimits {
+        process_bytes: 3 << 20,
+        client_process_bytes: 1 << 20,
+        ..SEND_POOL
+    };
+    let edge = h
+        .edge_tuned(h.policy.clone(), None, |st| st.sends = Pool::new(tuned))
+        .await;
+    let heavy = ClientId::Tenant("t2".into());
+    let tickets: Vec<_> = (0..3)
+        .map(|_| edge.state.sends.enter(heavy.clone()).unwrap())
+        .collect();
+    // One body's parse holds the tenant's share; two more wait for it.
+    let first = tickets[0].process(1 << 20).await.unwrap();
+    // Held (as the join's output) until the send is done, whether they got budget or not.
+    let waiting = futures_util::future::join_all(
+        tickets[1..]
+            .iter()
+            .map(|t| tokio::time::timeout(Duration::from_secs(3), t.process(1 << 20))),
+    );
+    let send = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            send_ok(&edge, &h.secret, &["carol@example.org"]),
+        )
+        .await
+    };
+    let (_, sent) = tokio::join!(waiting, send);
+    assert!(
+        sent.is_ok(),
+        "the send wasn't delayed by the other tenant's parse work"
+    );
+    drop((first, tickets));
 }

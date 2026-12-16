@@ -18,17 +18,28 @@
 //! - Before the project is known, per address: [`SubmissionOptions::per_vm`] sessions
 //!   (accept-time pool, no bytes), one store lookup per session, in that address's
 //!   [`crate::api::keygate`] turn (rate-limited per source, round-robin under the platform-wide
-//!   lookup cap the HTTP API shares). An address the server doesn't name gets `554` and is closed.
-//! - After, per **tenant**: each session holds one of the tenant's [`crate::api::TENANT_REQUESTS`]
-//!   slots in the API's send pool, and its DATA bytes are charged there (twice what is read), so
-//!   SMTP and HTTP share one per-tenant cap and one memory budget ([`crate::api::SEND_BYTES`]),
-//!   and no tenant's sessions can take another's room. Parse work takes the same separate budget
-//!   as the API, only once a message is whole. The spool's host ceiling is the one every spool
-//!   shares ([`crate::spool_budget`]).
+//!   lookup cap the HTTP API shares). An address the server doesn't name gets `554` and is closed,
+//!   and is then turned away at accept, before a slot or a lookup, for [`REFUSED_TTL`]:
+//!   VMs whose projects can't send can't keep the pool busy with lookups that only refuse.
+//! - After, per **tenant**: [`SubmissionOptions::per_tenant`] sessions, however many VMs and
+//!   projects it has, so no tenant's idle sessions can fill the pool. A transaction (`MAIL FROM`
+//!   to the end of DATA, or RSET) holds one of the tenant's [`crate::api::TENANT_REQUESTS`] slots
+//!   in the API's send pool, and its DATA bytes are charged there (twice what is read), so SMTP
+//!   and HTTP share one per-tenant cap and one memory budget ([`crate::api::SEND_BYTES`]), and no
+//!   tenant's sessions can take another's room. Parse work takes the tenant's share of the same
+//!   separate budget as the API, only once a message is whole. The spool's host ceiling is the one
+//!   every spool shares ([`crate::spool_budget`]).
 //! - Slow clients: short command and DATA timeouts and a session deadline
-//!   ([`listener::config`]); a client that only idles holds its slot for at most a minute.
+//!   ([`listener::config`]); a session that only idles holds its accept and tenant slots for at
+//!   most a minute per command (ten minutes in all), and no send-pool slot.
+//!
+//! **The sender is fixed for the session.** Each message is authorized against the address
+//! again, and a message whose address now resolves to another project or tenant (the VM was torn
+//! down and its address reused mid-session) is refused with `421` and the session closed: its
+//! bytes were charged to the old tenant, and the new owner must open its own session.
 
 pub mod listener;
+mod refused;
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -36,13 +47,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jkbase_common::mail_edge::{KeyResponse, MAX_MESSAGE_BYTES, RefusalCode, Stream};
 
-use crate::api::admission::Refused;
-use crate::api::{ApiState, ClientId, is_mail_key};
+use crate::api::admission::{Refused, Ticket};
+use crate::api::{ApiState, ClientId, Pool, PoolLimits, is_mail_key};
 use crate::message::{MessageError, check_recipient, prepare_submission};
-use crate::smtp::{Connected, Envelope, Handler, Reply, SessionInfo};
-use crate::submit::{Submission, SubmitError, submit};
+use crate::smtp::{Envelope, Handler, Reply, SessionInfo};
+use crate::submit::{Sender, Submission, SubmitError, submit};
 
 pub use listener::{SubmissionOptions, run};
+pub use refused::REFUSED_TTL;
+use refused::RefusedCache;
 
 /// The session's sender, once the server has named it.
 #[derive(Default)]
@@ -52,15 +65,31 @@ pub struct Conn {
     /// The `AUTH PLAIN` key, checked to be the project's own; passed to `authorize`, which checks
     /// it again.
     key: Option<String>,
+    /// The session's slot among its tenant's ([`SubmissionOptions::per_tenant`]).
+    _slot: Option<Ticket>,
 }
 
 pub struct SubmissionHandler {
     st: Arc<ApiState>,
+    /// Sessions per tenant once named; counts only.
+    sessions: Arc<Pool>,
+    refused: RefusedCache,
 }
 
 impl SubmissionHandler {
-    pub fn new(st: Arc<ApiState>) -> Self {
-        SubmissionHandler { st }
+    pub fn new(st: Arc<ApiState>, opts: &SubmissionOptions) -> Self {
+        SubmissionHandler {
+            st,
+            sessions: Pool::new(PoolLimits {
+                total_bytes: 0,
+                total_requests: opts.max_connections,
+                client_bytes: 0,
+                client_requests: opts.per_tenant,
+                process_bytes: 0,
+                client_process_bytes: 0,
+            }),
+            refused: RefusedCache::default(),
+        }
     }
 }
 
@@ -77,7 +106,17 @@ impl Handler for SubmissionHandler {
     type Rcpt = ();
     type Conn = Conn;
 
-    async fn connect(&self, peer: IpAddr) -> Result<Connected<Conn>, Reply> {
+    fn screen(&self, peer: IpAddr) -> Option<Reply> {
+        self.refused.holds(peer).then(|| {
+            Reply::new(
+                421,
+                "4.7.1",
+                "this address was refused moments ago; try again later",
+            )
+        })
+    }
+
+    async fn connect(&self, peer: IpAddr) -> Result<Conn, Reply> {
         let turn = match self.st.keys.turn(ClientId::from_ip(peer)).await {
             Ok(t) => t,
             Err(_) => return Err(Reply::new(421, "4.7.0", "too many connections; slow down")),
@@ -90,6 +129,7 @@ impl Handler for SubmissionHandler {
                 project_id,
             }) => (tenant_id, project_id),
             Ok(KeyResponse::Unknown) => {
+                self.refused.remember(peer);
                 return Err(Reply::new(
                     554,
                     "5.7.1",
@@ -106,25 +146,39 @@ impl Handler for SubmissionHandler {
                 ));
             }
         };
-        let charge = match self.st.sends.enter(ClientId::Tenant(tenant_id.clone())) {
+        let slot = match self.sessions.enter(ClientId::Tenant(tenant_id.clone())) {
             Ok(t) => t,
             Err(Refused::Client) => {
                 return Err(Reply::new(
                     421,
                     "4.7.0",
-                    "too many submissions in progress for this account; try again",
+                    "too many sessions open for this account; try again",
                 ));
             }
             Err(Refused::Full) => return Err(busy()),
         };
-        Ok(Connected {
-            conn: Conn {
-                tenant_id,
-                project_id,
-                key: None,
-            },
-            charge: Some(charge),
+        Ok(Conn {
+            tenant_id,
+            project_id,
+            key: None,
+            _slot: Some(slot),
         })
+    }
+
+    fn transaction(&self, conn: &Conn) -> Result<Option<Ticket>, Reply> {
+        match self
+            .st
+            .sends
+            .enter(ClientId::Tenant(conn.tenant_id.clone()))
+        {
+            Ok(t) => Ok(Some(t)),
+            Err(Refused::Client) => Err(Reply::new(
+                451,
+                "4.7.0",
+                "too many submissions in progress for this account; try again",
+            )),
+            Err(Refused::Full) => Err(Reply::new(451, "4.3.2", "too busy; try again later")),
+        }
     }
 
     fn auth_plain(&self) -> bool {
@@ -191,11 +245,19 @@ impl Handler for SubmissionHandler {
         txn: Envelope<()>,
         message: Vec<u8>,
     ) -> Reply {
-        // Parse budget only now that the whole message is here, as the API takes it.
-        let Some(work) = self.st.sends.process(message.len()).await else {
+        let Envelope {
+            recipients, charge, ..
+        } = txn;
+        // Every transaction has one (`transaction` refuses the MAIL otherwise).
+        let Some(charge) = charge else {
+            return unavailable();
+        };
+        // Parse budget only now that the whole message is here, from the tenant's share, as the
+        // API takes it.
+        let Some(work) = charge.process(message.len()).await else {
             return Reply::new(452, "4.3.1", "insufficient resources; try later");
         };
-        let recipients: Vec<String> = txn.recipients.into_iter().map(|(r, _)| r).collect();
+        let recipients: Vec<String> = recipients.into_iter().map(|(r, _)| r).collect();
         let msg_id = format!("msg_{}", crate::random_hex(16));
         let now = crate::now_unix();
         let parsed = prepare_submission(&message, &recipients, &msg_id, now);
@@ -226,13 +288,17 @@ impl Handler for SubmissionHandler {
             msg_id,
             prepared,
             now,
+            sender: Some(Sender {
+                tenant_id: conn.tenant_id.clone(),
+                project_id: conn.project_id.clone(),
+            }),
         };
         // Its own task: a session cut off mid-submit must not cancel a spool write halfway or
-        // strand a reservation. The parse budget goes with it.
+        // strand a reservation. The parse budget and the charge go with it.
         let st = self.st.clone();
         let task = tokio::spawn(async move {
             let r = submit(&st, sub).await;
-            drop(work);
+            drop((work, charge));
             r
         });
         match task.await {
@@ -260,6 +326,13 @@ fn refusal_reply(e: SubmitError) -> Reply {
             );
         }
         SubmitError::Unavailable => return unavailable(),
+        SubmitError::SenderChanged => {
+            return Reply::new(
+                421,
+                "4.7.0",
+                "this address now belongs to another project; reconnect",
+            );
+        }
         SubmitError::Refused(r) => r,
     };
     let (code, status) = match r.code {
@@ -314,5 +387,6 @@ mod tests {
         }
         assert_eq!(refusal_reply(SubmitError::QueueFull).code, 452);
         assert_eq!(refusal_reply(SubmitError::Unavailable).code, 451);
+        assert_eq!(refusal_reply(SubmitError::SenderChanged).code, 421);
     }
 }

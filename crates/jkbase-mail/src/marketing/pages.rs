@@ -33,8 +33,9 @@ use crate::policy::PolicyError;
 /// Largest form body: two short fields and a challenge, or a handful of boxes.
 const MAX_FORM: usize = 4096;
 /// A form body must arrive within this (a one-click body is ~26 bytes). It is read before the
-/// request takes a page slot, so a trickled body holds only its connection (bounded by the
-/// server's connection limit, like a slow head), never a slot.
+/// request takes a page slot, so a trickled body never holds a slot of the page pools; it does
+/// hold a connection of the edge's shared [`crate::api::MAX_CONNECTIONS`], so reads are counted
+/// per source ([`FORM_POOL`]) and one source can't hold most connections with trickled forms.
 const FORM_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Re-subscribe requests waiting to reach the server.
 pub const RESUB_QUEUE: usize = 4096;
@@ -48,7 +49,14 @@ const PAGE_POOL: PoolLimits = PoolLimits {
     client_bytes: 0,
     client_requests: PAGE_SOURCE_REQUESTS,
     process_bytes: 0,
+    client_process_bytes: 0,
 };
+/// Form bodies being read, before the family's page pool is asked: [`PAGE_SOURCE_REQUESTS`] per
+/// source and 1024 in all, per page family like the page pools, so trickled re-subscribe or
+/// confirmation forms can't fill the reads one-click unsubscribes need. A trickled body holds its
+/// connection for up to [`FORM_READ_TIMEOUT`] at the client's pace, so these are the page
+/// connections a client controls; the page pools' slots are held only for the server's answer.
+const FORM_POOL: PoolLimits = PAGE_POOL;
 /// Longest address the form takes (RFC 5321's path limit).
 const MAX_ADDRESS: usize = 254;
 
@@ -60,6 +68,10 @@ pub struct PagesState {
     unsub_pool: Arc<Pool>,
     /// `/r…` and `/c…`: re-subscribe and confirmation.
     pool: Arc<Pool>,
+    /// Unsubscribe form bodies being read, per source ([`FORM_POOL`]).
+    unsub_forms: Arc<Pool>,
+    /// Re-subscribe and confirmation form bodies being read, per source ([`FORM_POOL`]).
+    forms: Arc<Pool>,
     now: fn() -> u64,
 }
 
@@ -82,6 +94,8 @@ impl PagesState {
             resub: tx,
             unsub_pool: Pool::new(PAGE_POOL),
             pool: Pool::new(PAGE_POOL),
+            unsub_forms: Pool::new(FORM_POOL),
+            forms: Pool::new(FORM_POOL),
             now,
         });
         (st, rx)
@@ -212,9 +226,13 @@ fn field<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// The form body, if it arrives in time and fits. A body that isn't urlencoded (RFC 8058 allows
-/// a one-click POST as `multipart/form-data`) reads as no fields.
-async fn form(req: Request) -> Option<Vec<(String, String)>> {
+/// The form body, if `id` isn't already reading its share of `forms` (the page family's form-read
+/// pool) and it arrives in time and
+/// fits (`None` = answer [`busy`]; a source at its share is answered with the body unread). A
+/// body that isn't urlencoded (RFC 8058 allows a one-click POST as `multipart/form-data`) reads
+/// as no fields.
+async fn form(forms: &Arc<Pool>, id: &ClientId, req: Request) -> Option<Vec<(String, String)>> {
+    let _reading = forms.enter(id.clone()).ok()?;
     let urlencoded = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -285,7 +303,7 @@ async fn unsub_post(
     req: Request,
 ) -> Response {
     let id = ClientId::from_headers(req.headers());
-    let Some(pairs) = form(req).await else {
+    let Some(pairs) = form(&st.unsub_forms, &id, req).await else {
         return busy();
     };
     let Some(_slot) = slot(&st.unsub_pool, &id) else {
@@ -342,7 +360,7 @@ async fn undo_post(
     req: Request,
 ) -> Response {
     let id = ClientId::from_headers(req.headers());
-    let Some(pairs) = form(req).await else {
+    let Some(pairs) = form(&st.unsub_forms, &id, req).await else {
         return busy();
     };
     let Some(_slot) = slot(&st.unsub_pool, &id) else {
@@ -432,7 +450,7 @@ async fn resub_post(
     }
     let id = ClientId::from_headers(req.headers());
     let source = source_key(&req);
-    let Some(pairs) = form(req).await else {
+    let Some(pairs) = form(&st.forms, &id, req).await else {
         return busy();
     };
     let Some(_slot) = slot(&st.pool, &id) else {
@@ -542,7 +560,7 @@ async fn confirm_post(
     req: Request,
 ) -> Response {
     let id = ClientId::from_headers(req.headers());
-    let Some(pairs) = form(req).await else {
+    let Some(pairs) = form(&st.forms, &id, req).await else {
         return busy();
     };
     let Some(_slot) = slot(&st.pool, &id) else {

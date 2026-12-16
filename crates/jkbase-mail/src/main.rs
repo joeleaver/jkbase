@@ -112,6 +112,9 @@ struct Args {
     /// Sessions from one VM address at once.
     #[arg(long, default_value_t = 8)]
     submission_per_vm: usize,
+    /// Sessions of one tenant at once, from all its VMs (a sixteenth of the default maximum).
+    #[arg(long, default_value_t = 32)]
+    submission_per_tenant: usize,
     /// On stop, a session inside DATA gets this long to finish before `421`.
     #[arg(long, default_value_t = 20)]
     submission_drain_grace_secs: u64,
@@ -273,6 +276,7 @@ async fn run() -> anyhow::Result<()> {
                 hostname: hostname.clone(),
                 max_connections: args.submission_max_connections,
                 per_vm: args.submission_per_vm,
+                per_tenant: args.submission_per_tenant,
                 drain_grace: Duration::from_secs(args.submission_drain_grace_secs),
             };
             Some(tokio::spawn(submission::run(

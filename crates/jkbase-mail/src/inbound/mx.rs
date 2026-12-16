@@ -65,6 +65,7 @@ pub fn pool(opts: &MxOptions) -> anyhow::Result<Arc<Pool>> {
         client_bytes: (opts.memory_bytes / 8).max(SESSION_BYTES),
         client_requests: opts.per_ip,
         process_bytes: 0,
+        client_process_bytes: 0,
     }))
 }
 

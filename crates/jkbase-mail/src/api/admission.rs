@@ -83,6 +83,8 @@ pub struct PoolLimits {
     pub client_requests: usize,
     /// Bytes of parse work in flight (0: this pool's bodies need none beyond the read).
     pub process_bytes: usize,
+    /// One client's share of `process_bytes`.
+    pub client_process_bytes: usize,
 }
 
 /// Why a request (or its next chunk) was turned away.
@@ -94,10 +96,27 @@ pub enum Refused {
     Full,
 }
 
-#[derive(Default)]
 struct Usage {
     bytes: usize,
     requests: usize,
+    /// This client's share of the parse budget.
+    process: Arc<Semaphore>,
+}
+
+impl Usage {
+    fn new(limits: &PoolLimits) -> Usage {
+        Usage {
+            bytes: 0,
+            requests: 0,
+            process: Arc::new(Semaphore::new(limits.client_process_bytes)),
+        }
+    }
+
+    /// Nothing of this client's is left: no request, no parse work (a [`Work`] can outlive its
+    /// [`Ticket`]; its share must outlive both, or the client's next request would get a fresh one).
+    fn idle(&self, limits: &PoolLimits) -> bool {
+        self.requests == 0 && self.process.available_permits() == limits.client_process_bytes
+    }
 }
 
 #[derive(Default)]
@@ -144,20 +163,6 @@ impl Pool {
         self.state.lock().unwrap().requests
     }
 
-    /// Parse budget for a complete body of `len` bytes: `None` if it isn't free within
-    /// [`PROCESS_WAIT`]. A pool without parse budget hands out an empty permit. Taken only once
-    /// the whole body is here, so a slow client never holds it.
-    pub async fn process(&self, len: usize) -> Option<OwnedSemaphorePermit> {
-        let cap = self.limits.process_bytes;
-        let want = len.saturating_mul(PROCESS_COPIES).min(cap);
-        let want = u32::try_from(want).unwrap_or(u32::MAX);
-        let acquire = self.process.clone().acquire_many_owned(want);
-        tokio::time::timeout(PROCESS_WAIT, acquire)
-            .await
-            .ok()
-            .and_then(Result::ok)
-    }
-
     /// Admit one request from `client`; it holds nothing yet but its request count. Its own cap
     /// is checked first, so a client at its cap is told so (429) even when the pool is full.
     pub fn enter(self: &Arc<Self>, client: ClientId) -> Result<Ticket, Refused> {
@@ -170,7 +175,11 @@ impl Pool {
             return Err(Refused::Full);
         }
         st.requests += 1;
-        st.clients.entry(client.clone()).or_default().requests += 1;
+        let lim = &self.limits;
+        st.clients
+            .entry(client.clone())
+            .or_insert_with(|| Usage::new(lim))
+            .requests += 1;
         Ok(Ticket {
             pool: self.clone(),
             client,
@@ -217,14 +226,64 @@ impl Ticket {
         self.bytes -= n;
     }
 
-    /// Parse budget for a complete body of `len` bytes ([`Pool::process`]).
-    pub async fn process(&self, len: usize) -> Option<OwnedSemaphorePermit> {
-        self.pool.process(len).await
+    /// Parse budget for a complete body of `len` bytes, this client's share first and then the
+    /// pool's: `None` if both aren't free within [`PROCESS_WAIT`]. A pool without parse budget
+    /// hands out an empty one. Take it only once the whole body is here, so a slow client never
+    /// holds it.
+    pub async fn process(&self, len: usize) -> Option<Work> {
+        let lim = self.pool.limits;
+        let share = {
+            let st = self.pool.state.lock().unwrap();
+            st.clients.get(&self.client)?.process.clone()
+        };
+        // The same amount from both: a client never holds more of the pool than its share.
+        let want = len
+            .saturating_mul(PROCESS_COPIES)
+            .min(lim.client_process_bytes)
+            .min(lim.process_bytes);
+        let want = u32::try_from(want).unwrap_or(u32::MAX);
+        let total = self.pool.process.clone();
+        let acquire = async move {
+            let mine = share.acquire_many_owned(want).await.ok()?;
+            let all = total.acquire_many_owned(want).await.ok()?;
+            Some((mine, all))
+        };
+        let (mine, all) = tokio::time::timeout(PROCESS_WAIT, acquire).await.ok()??;
+        Some(Work {
+            permits: Some((mine, all)),
+            pool: self.pool.clone(),
+            client: self.client.clone(),
+        })
+    }
+}
+
+impl fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Ticket({}, {} bytes)", self.client, self.bytes)
+    }
+}
+
+/// Parse budget held for one complete body ([`Ticket::process`]). Dropping it gives it back.
+pub struct Work {
+    permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    pool: Arc<Pool>,
+    client: ClientId,
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        drop(self.permits.take());
+        let lim = self.pool.limits;
+        let mut st = self.pool.state.lock().unwrap();
+        if st.clients.get(&self.client).is_some_and(|u| u.idle(&lim)) {
+            st.clients.remove(&self.client);
+        }
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
+        let lim = self.pool.limits;
         let mut st = self.pool.state.lock().unwrap();
         st.used -= self.bytes;
         st.requests -= 1;
@@ -232,7 +291,7 @@ impl Drop for Ticket {
             Some(u) => {
                 u.bytes -= self.bytes;
                 u.requests -= 1;
-                u.requests == 0
+                u.idle(&lim)
             }
             None => false,
         };
@@ -253,6 +312,7 @@ mod tests {
             client_bytes: 40,
             client_requests: 2,
             process_bytes: 0,
+            client_process_bytes: 0,
         })
     }
 
@@ -282,6 +342,67 @@ mod tests {
         assert_eq!(p.requests(), 5);
         drop((a1, a2, b, c, _e));
         assert_eq!((p.used(), p.requests()), (0, 0));
+        assert!(p.state.lock().unwrap().clients.is_empty());
+    }
+
+    /// One tenant's queue of maximal bodies waits on its own parse share; another tenant's body
+    /// is parsed at once.
+    #[tokio::test]
+    async fn one_tenants_parse_work_leaves_room_for_another() {
+        let p = Pool::new(PoolLimits {
+            total_bytes: 1000,
+            total_requests: 10,
+            client_bytes: 1000,
+            client_requests: 10,
+            process_bytes: 90,
+            client_process_bytes: 30,
+        });
+        let a = ClientId::Tenant("a".into());
+        let a: Vec<_> = (0..3).map(|_| p.enter(a.clone()).unwrap()).collect();
+        // A's first body (10 bytes = 30 of parse work) holds its whole share; two more queue.
+        // Without a per-tenant share the three would fill the pool's 90.
+        let first = a[0].process(10).await.unwrap();
+        let b = p.enter(ClientId::Tenant("b".into())).unwrap();
+        let wait = Duration::from_millis(100);
+        let (a1, a2, b_work) = tokio::join!(
+            tokio::time::timeout(wait, a[1].process(10)),
+            tokio::time::timeout(wait, a[2].process(10)),
+            async {
+                // Let A's two queue first.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::timeout(wait, b.process(10)).await
+            },
+        );
+        assert!(b_work.unwrap().is_some(), "B's body is parsed at once");
+        assert!(
+            a1.is_err() && a2.is_err(),
+            "A's others wait for its own share"
+        );
+        drop(first);
+        let again = tokio::time::timeout(wait, a[1].process(10)).await;
+        assert!(again.unwrap().is_some(), "A's share is back");
+    }
+
+    /// Parse work that outlives its request keeps the client's share charged: its next request
+    /// gets no fresh share.
+    #[tokio::test]
+    async fn parse_work_outliving_its_ticket_still_counts() {
+        let p = Pool::new(PoolLimits {
+            total_bytes: 0,
+            total_requests: 10,
+            client_bytes: 0,
+            client_requests: 10,
+            process_bytes: 90,
+            client_process_bytes: 30,
+        });
+        let a = ClientId::Tenant("a".into());
+        let t = p.enter(a.clone()).unwrap();
+        let work = t.process(10).await.unwrap();
+        drop(t);
+        let t2 = p.enter(a.clone()).unwrap();
+        let wait = tokio::time::timeout(Duration::from_millis(50), t2.process(10)).await;
+        assert!(wait.is_err(), "the share is still held");
+        drop((work, t2));
         assert!(p.state.lock().unwrap().clients.is_empty());
     }
 

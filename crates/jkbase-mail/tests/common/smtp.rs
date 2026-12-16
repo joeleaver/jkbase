@@ -168,6 +168,7 @@ pub fn limits(per_ip: usize) -> PoolLimits {
         client_bytes: 128 << 20,
         client_requests: per_ip,
         process_bytes: 0,
+        client_process_bytes: 0,
     }
 }
 

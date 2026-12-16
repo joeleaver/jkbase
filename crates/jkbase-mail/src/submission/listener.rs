@@ -21,6 +21,8 @@ pub struct SubmissionOptions {
     pub max_connections: usize,
     /// Sessions at once from one VM address (before and after its project is known).
     pub per_vm: usize,
+    /// Sessions at once of one tenant, from all its VMs, once the server has named it.
+    pub per_tenant: usize,
     pub drain_grace: Duration,
 }
 
@@ -48,6 +50,7 @@ pub fn pool(opts: &SubmissionOptions) -> Arc<Pool> {
         client_bytes: 0,
         client_requests: opts.per_vm,
         process_bytes: 0,
+        client_process_bytes: 0,
     })
 }
 
@@ -58,9 +61,9 @@ pub async fn run(
     st: Arc<ApiState>,
     stop: watch::Receiver<bool>,
 ) {
-    let handler = Arc::new(SubmissionHandler::new(st));
+    let handler = Arc::new(SubmissionHandler::new(st, &opts));
     tracing::info!(hostname = %opts.hostname, max_connections = opts.max_connections,
-        per_vm = opts.per_vm, "submission: listening");
+        per_vm = opts.per_vm, per_tenant = opts.per_tenant, "submission: listening");
     smtp::serve(
         listener,
         Arc::new(config(&opts)),
