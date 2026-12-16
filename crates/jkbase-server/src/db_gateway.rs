@@ -370,28 +370,9 @@ impl Gateway {
     }
 }
 
-/// Match a source IP to its owning project among THIS host's allocations — the pinned, unforgeable
-/// identity (the L2 source-guard guarantees `peer_ip` is the slot's own IP). Pure (the store read
-/// is the caller's), so the exact-match + host-filter discipline is unit-testable. An app VM's
-/// alloc carries the BASE project id; a `.db` alloc carries `{base}.db` — but only app VMs run the
-/// loopback proxy, so in practice this resolves to the base id `get_db_splice_secret`/
-/// `wake_db_reach` expect.
-///
-/// [R3] Filters by `host_id` exactly as `next_free_octet` does when ALLOCATING (an empty `host_id`
-/// = single-node / pre-HA = ours), so the `peer_ip → project` map is 1:1 on each host even when HA
-/// (a shared control store) legitimately reuses the same `172.16.0.x` on a different host's island.
-/// Without this, an IP-collision across hosts could resolve a guest to a foreign project.
-pub(crate) fn project_for_ip_in(
-    allocs: &[VmAllocation],
-    peer_ip: IpAddr,
-    host_id: &str,
-) -> Option<String> {
-    let want = peer_ip.to_string();
-    allocs
-        .iter()
-        .find(|a| a.ip == want && (a.host_id.is_empty() || a.host_id == host_id))
-        .map(|a| a.project_id.clone())
-}
+/// The source-IP identity (the per-TAP source guard makes it unforgeable), shared with the mail
+/// edge's gateway submission (M3) and the DNS forwarder: one definition in the control store.
+pub(crate) use jkbase_control::store::project_for_ip_in;
 
 #[cfg(test)]
 mod tests {

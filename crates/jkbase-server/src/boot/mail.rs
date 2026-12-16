@@ -138,6 +138,7 @@ pub(crate) fn spawn(
     planes: &super::Planes,
     data_dir: &std::path::Path,
     cert_manager: Option<Arc<jkbase_proxy::tls::CertManager>>,
+    host_id: &str,
 ) {
     if boot.provider.is_none() {
         tracing::info!("mail DNS reconciler: no provider configured; mail records are not published");
@@ -161,7 +162,9 @@ pub(crate) fn spawn(
         Some((listener, uid)) => {
             let edge = EdgeState::new(state.store.clone(), mail.guard.suffix(), mail.provision_kick.clone())
                 .with_web_host(&boot.web_host)
-                .with_mailto(boot.settings_mailto);
+                .with_mailto(boot.settings_mailto)
+                // Gateway submissions (M3) resolve their source address among this host's VMs.
+                .with_host_id(host_id);
             if let Some(cm) = &cert_manager {
                 cm.enable_mx_cert();
             }

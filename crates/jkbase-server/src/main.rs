@@ -359,7 +359,8 @@ async fn async_main() -> Result<()> {
 
     // Managed mail: jkbase's own DNS records under `m.{domain}` and the delivery provider made to
     // match the control store, the send-ledger GC, and the mail edge's policy socket.
-    boot::mail::spawn(mail_boot, &state, &planes, &data_dir, cert_manager.clone());
+    let host_id = planes.platform.lock().await.host_id.clone();
+    boot::mail::spawn(mail_boot, &state, &planes, &data_dir, cert_manager.clone(), &host_id);
 
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,

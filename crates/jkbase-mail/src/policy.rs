@@ -329,7 +329,8 @@ mod tests {
         assert!(matches!(c.event(&ev).await, Err(PolicyError::Retryable(_))));
         let r = c
             .authorize(&AuthorizeRequest {
-                key_secret: "k".into(),
+                key_secret: Some("k".into()),
+                source_ip: None,
                 stream: Stream::Transactional,
                 from: "a@b.example".into(),
                 sender: None,
