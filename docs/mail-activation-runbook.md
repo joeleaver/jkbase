@@ -172,7 +172,8 @@ stop and get the fix procedure from #170's author before the restart.
 
 **Run this after step 2**, which pulls the new code. It comes first only because step 3 needs the
 binary. `deploy-server.sh` doesn't build or install `jkbase-mail`, so do it by hand, on the commit
-step 2 deployed:
+step 2 deployed. This first time, no edge is running yet, so the order between server and edge
+doesn't matter. On every later upgrade it does (see "After activation").
 ```bash
 cd ~/jkbase && source ~/.cargo/env && source tools/join-ops-cgroup.sh
 cargo build --release -p jkbase-mail 2>&1 | tail -3
@@ -572,9 +573,22 @@ Turn it back on in the reverse order: enable and start the sockets, then the ser
 
 ## After activation
 
-- **Upgrades:** `deploy-server.sh` doesn't rebuild `jkbase-mail`. After a deploy that changes it,
-  re-run step 1 and `sudo systemctl restart jkbase-mail`. The sockets keep :25 and :587, and sessions
-  get the 20 s drain.
+- **Upgrades: the edge first, never the server first.** A new `jkbase-server` with an old edge
+  loses mail. The old edge has already answered `250` to the sender (so the sender won't retry), and
+  then the new server rejects what the old edge hands it (PR #174, edge trust). So upgrade the edge
+  before the server, or both in the same window, edge first. An edge restart kills no builds. The
+  sockets keep :25 and :587 open across it, and sessions get the 20 s drain.
+
+  `deploy-server.sh` doesn't build `jkbase-mail` (card `cmxqd7v9r0004k8f46kc9myfq`), so on prod:
+  ```bash
+  cd ~/jkbase && git pull --ff-only && source ~/.cargo/env && source tools/join-ops-cgroup.sh
+  cargo build --release -p jkbase-mail 2>&1 | tail -3
+  sudo install -m 0755 -o root -g root target/release/jkbase-mail /usr/local/bin/jkbase-mail
+  sudo systemctl restart jkbase-mail && systemctl is-active jkbase-mail
+  ```
+  Then run `./tools/deploy-server.sh ubuntu@54.39.17.150` from Joe's machine. Its `git pull` is
+  then a no-op, so the server is built from the same commit as the edge. Never run the deploy alone
+  on a commit that changes the edge/server protocol.
 - Update §9's M6 row and the Overboard epic, and keep the DLQ alarm's runbook link true.
 - Write the journal entry (it's a first: mail live on jkbase).
 
