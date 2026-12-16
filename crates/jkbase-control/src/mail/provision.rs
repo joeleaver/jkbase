@@ -193,7 +193,15 @@ pub async fn provision_pass(
         .iter()
         .filter(|r| !desired.contains_key(r.mail_id.as_str()))
     {
-        teardown(store, provider, row.clone(), &wanted, &mut report).await?;
+        teardown(
+            store,
+            provider,
+            row.clone(),
+            &wanted,
+            hold_removals,
+            &mut report,
+        )
+        .await?;
     }
     // 2. Approved projects.
     for (mail_id, d) in &desired {
@@ -259,11 +267,11 @@ fn failed(report: &mut ProvisionReport, what: &str, target: &str, e: anyhow::Err
     tracing::error!(error = %e, what, target, "mail provisioning step failed");
 }
 
-async fn remove_identity(
+/// Take `domain` off every one of the row's tenants. `false` = a call failed (logged, counted).
+async fn dissociate_all(
     provider: &dyn MailProvider,
     row: &MailProvisioned,
     domain: &str,
-    wanted: &BTreeSet<&str>,
     report: &mut ProvisionReport,
 ) -> bool {
     for stream in &row.streams {
@@ -272,6 +280,19 @@ async fn remove_identity(
             failed(report, "dissociate", domain, e);
             return false;
         }
+    }
+    true
+}
+
+async fn remove_identity(
+    provider: &dyn MailProvider,
+    row: &MailProvisioned,
+    domain: &str,
+    wanted: &BTreeSet<&str>,
+    report: &mut ProvisionReport,
+) -> bool {
+    if !dissociate_all(provider, row, domain, report).await {
+        return false;
     }
     if !wanted.contains(domain)
         && let Err(e) = provider.delete_identity(domain).await
@@ -288,9 +309,21 @@ async fn teardown(
     provider: &dyn MailProvider,
     mut row: MailProvisioned,
     wanted: &BTreeSet<&str>,
+    hold_removals: bool,
     report: &mut ProvisionReport,
 ) -> Result<()> {
     let domains: Vec<String> = row.identities.keys().cloned().collect();
+    if hold_removals {
+        // `wanted` can't see an unreadable row's domain, which may be another project's live
+        // identity now: this row's tenants let go of every identity, but nothing is deleted, and
+        // the row (identities and tenants) stays for a pass that reads every row to finish.
+        for domain in &domains {
+            if !dissociate_all(provider, &row, domain, report).await {
+                break;
+            }
+        }
+        return Ok(());
+    }
     for domain in domains {
         if !remove_identity(provider, &row, &domain, wanted, report).await {
             return Ok(());
