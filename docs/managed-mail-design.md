@@ -470,21 +470,40 @@ build found a reason to differ):**
   byte, one fd, a JSON answer; the same `SO_PEERCRED` edge-uid gate and 0660 socket as the policy
   socket). The server takes the peer from the fd and closes its copy before any lookup: it must
   be a socket (`fstat`), `AF_INET`/`SOCK_STREAM`/`IPPROTO_TCP`, not a listener, `TCP_INFO`
-  `ESTABLISHED`, in the server's own network namespace (`SO_NETNS_COOKIE`; a kernel without it
-  fails closed), `getsockname` exactly `172.16.0.1:587`, `getpeername` a host of
-  `172.16.0.0/24` (not the network, broadcast or gateway). Anything else names nobody, logged.
-  At connect (`G`) the server names the project only when exactly one allocation on this host
-  holds the address, it is an app VM's, and its project can send now (a stale row beside the live
-  one names nobody). A DB VM (`<p>.db`), an unknown address or a project that can't send gets
-  `554 5.7.1` in the banner and the session closes; a lost socket is `421 4.3.0`. For each message
-  (`T`, right before `authorize`) the socket is attested again and the server answers a ticket:
-  256 random bits, single use, 30 s, held in memory (4096 at most) and bound to the address and the
-  project it then resolved to. A keyless `authorize` must redeem one (`gateway_ticket`; an
-  address field is no longer read), and resolves the address again in its own transaction, which
-  must name the same project: that is the gate. A project the address no longer submits for is
-  `550 5.7.1`. A keyless gateway send is recorded under the key id `smtp` (real ids are
+  `ESTABLISHED`, heard from lately (`TCP_INFO` `tcpi_last_data_recv`, the time since a data
+  segment arrived or the handshake completed, at most 5 s), in the server's own network namespace
+  (`SO_NETNS_COOKIE`; a kernel without it fails closed), `getsockname` exactly `172.16.0.1:587`,
+  `getpeername` a host of `172.16.0.0/24` (not the network, broadcast or gateway). Anything else
+  names nobody, logged. The server names the project only when exactly one allocation on this host
+  holds the address (a stale row beside the live one names nobody), it is an app VM's, and the
+  socket's last data arrived more than 1 s after that allocation took the address
+  (`VmAllocation::allocated_ms`, stamped by `allocate_vm` and every `reassign_vm`; a row from
+  before the stamp reads 0). That is what makes a held socket worthless: a VM's address is freed
+  only after its Firecracker is reaped, so data after the current holder's stamp is the current
+  holder's, and a socket kept from a deleted VM can't be made to receive more (the address's next
+  VM answers its 4-tuple with `RST`). Both ops apply it. At connect (`G`, before the banner: the
+  handshake just completed) the project must also be able to send now. A DB VM (`<p>.db`), an
+  unknown address or a project that can't send gets `554 5.7.1` in the banner and the session
+  closes; a lost socket is `421 4.3.0`. For each message (`T`, as DATA ends: its last segment
+  just arrived, and before the edge waits up to 30 s for parse budget) the socket is attested
+  again and the server answers a ticket: 256 random bits, single use, 90 s, held in memory (4096
+  at most, 32 per address so one live socket can't fill the book every project's sends share) and
+  bound to the address and the allocation it then resolved to (project and `allocated_ms`). A
+  keyless `authorize` must redeem one (`gateway_ticket`; an address field is no longer read), and
+  resolves the address again in its own transaction, which must name the same allocation (the
+  same project allocated anew is another VM): that is the gate. A project the address no longer
+  submits for is `550 5.7.1`. A keyless gateway send is recorded under the key id `smtp` (real ids are
   `JKMK` + hex, so it can't collide), and the worker's pre-send check counts it live; one sent with
   `AUTH` names its key and stops if that key is revoked, as an API send does.
+- **Attestation runs off the runtime.** Closing the server's copy of a passed socket can block for
+  as long as its `SO_LINGER` says (unsent data, the edge's copy closed first: ours is the final
+  close, and `O_NONBLOCK` doesn't shorten it), and so can `recvmsg` and closing the Unix stream
+  (the kernel closes descriptors that didn't fit, or sit unread, in the caller's thread). So every
+  step that holds a passed descriptor runs on 64 dedicated, detached threads; the accept loop takes
+  a worker's slot before it accepts, and a connection past them waits in the listen backlog until
+  the edge's own deadline (`421`). A hostile edge can stall attestation, so mail submission, and
+  nothing else (before, a few dozen such sockets froze every tokio worker: proxy, API, all
+  tenants). The server never sets options on a passed socket; they are the edge's too.
 - **`AUTH PLAIN`**, advertised in EHLO, only after EHLO and outside a transaction, once. The
   password must look like a mail key (`535 5.7.8` otherwise, before any lookup) and must be one of
   the source project's (another project's, even the same tenant's, is `535`; `authorize` checks it
@@ -538,7 +557,8 @@ build found a reason to differ):**
   with the production rules (`PeerRules::submission`); the integration tests run it on loopback.
 - **What attestation closes, and what it rests on.** A compromised edge can no longer send keyless
   as a project with no live connection, nor learn which project an address is (the server answers
-  only for a socket it verified). The server enforces the socket's kind, state, namespace and both
+  only for a socket it verified), nor keep a socket from a deleted VM to speak for whoever gets
+  its address next. The server enforces the socket's kind, state, namespace and both
   addresses itself. It relies on the deployment for the rest, which is what makes such a socket
   unforgeable by the edge: systemd holds `172.16.0.1:587` (no `SO_REUSEPORT`, a port below 1024,
   and the edge has no capabilities, so it can't bind a second listener there); the edge unit's
@@ -900,6 +920,15 @@ differ):**
   4 days with its place still counted: it only lowers that day's cap. **Residual:** a compromised
   edge can still fill a project's cap with mail the project would take, and the size it reports is
   its own (bounded by the cap times 25 MiB); it runs the MX, so it could refuse that mail anyway.
+- **Deploy order: the edge and the server together, from one commit.** A server from this change
+  facing an edge from before it loses mail: that edge doesn't call `reserve`, so its report needs
+  room the server decides afresh, and a `409` there comes after the edge's `250` (accepted, then
+  dropped); and it names submission peers by address, which the server no longer reads, so no
+  keyless submission gets through. The other way round fails
+  only temporarily: a new edge facing an old server gets no `reserve` route (`451`, the sender
+  retries) and no `<policy socket>.attest` socket (`421`). So ship jkbase-server and jkbase-mail in
+  one restart; if they must be staggered, the edge goes first, never the server ahead of an old
+  edge.
 - **Framing.** Lines are ≤ 1000 octets with CRLF, in commands and DATA alike. A bare CR or LF is
   `554 5.6.0`, an overlong line `500 5.5.2`, and both close the session: a sender that frames
   differently from us is exactly the smuggling case, so there's no "repair". DATA is dot-unstuffed
