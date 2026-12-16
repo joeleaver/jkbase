@@ -81,6 +81,12 @@ impl InboundPolicy for Script {
     async fn mx_tls(&self) -> Result<Option<MxTlsResponse>, PolicyError> {
         Ok(None)
     }
+    async fn unsubscribe_mailto(
+        &self,
+        _: &str,
+    ) -> Result<jkbase_common::mail_marketing::UnsubResponse, PolicyError> {
+        unreachable!("the dispatcher never unsubscribes")
+    }
 }
 
 async fn open_spool(dir: &std::path::Path) -> Arc<InboundSpool> {

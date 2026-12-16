@@ -7,6 +7,9 @@
 //! - **DATA** ([`InboundHandler::data`]): header limits, forged `Authentication-Results` out,
 //!   SPF/DKIM/DMARC/ARC ([`auth`]), DMARC reject → `550`, our `Received` and
 //!   `Authentication-Results` on top, then the spool ([`spool`]) fsyncs it and only then `250`.
+//! - **jkbase's own addresses** ([`platform`]): `u-{token}@unsub.{suffix}` and `confirm@` there,
+//!   as the server names them at RCPT. Never in one transaction with a tenant's recipients
+//!   (`452 4.5.3` for the later RCPT), never spooled or authenticated; applied before the `250`.
 //! - **After** ([`dispatch`]): the server records the message (metering, the daily count), then
 //!   each recipient's copy is handed to it to sign and POST into the project's app, with retries
 //!   for three days. Nothing is ever bounced: what's never deliverable is dropped and logged.
@@ -14,6 +17,7 @@
 pub mod auth;
 pub mod dispatch;
 pub mod mx;
+mod platform;
 pub mod policy;
 pub mod schedule;
 pub mod spool;
@@ -21,7 +25,7 @@ pub mod spool;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jkbase_common::mail_inbound::{RcptDefer, RcptReject, RcptResponse, sha256_hex};
+use jkbase_common::mail_inbound::{PlatformRcpt, RcptDefer, RcptReject, RcptResponse, sha256_hex};
 use tokio::sync::Notify;
 
 use self::auth::{Authenticator, Verdict, check_headers, strip_our_results, unfold};
@@ -38,6 +42,37 @@ pub struct Accepted {
     pub tenant: String,
     pub max_size: u64,
     pub queued_bytes_max: u64,
+}
+
+/// An accepted recipient: a tenant's, or one of jkbase's own ([`platform`]). One transaction
+/// holds one kind.
+#[derive(Debug, Clone)]
+pub enum InboundRcpt {
+    Project(Accepted),
+    Platform { action: PlatformRcpt, max_size: u64 },
+}
+
+impl InboundRcpt {
+    fn is_platform(&self) -> bool {
+        matches!(self, InboundRcpt::Platform { .. })
+    }
+
+    fn max_size(&self) -> u64 {
+        match self {
+            InboundRcpt::Project(a) => a.max_size,
+            InboundRcpt::Platform { max_size, .. } => *max_size,
+        }
+    }
+}
+
+/// The later RCPT of a transaction that would mix jkbase's address with a tenant's. `452` (RFC
+/// 5321 §4.5.3.1.10): the sender sends the rest in a transaction of its own.
+fn mixed() -> Reply {
+    Reply::new(
+        452,
+        "4.5.3",
+        "send to this recipient in a separate transaction",
+    )
 }
 
 pub struct InboundHandler {
@@ -103,19 +138,17 @@ fn received(
 
 #[async_trait]
 impl Handler for InboundHandler {
-    type Rcpt = Accepted;
+    type Rcpt = InboundRcpt;
     type Conn = ();
 
     async fn rcpt(
         &self,
         _conn: &(),
         _info: &SessionInfo,
-        _env: &Envelope<Accepted>,
+        env: &Envelope<InboundRcpt>,
         to: &str,
-    ) -> Result<Accepted, Reply> {
-        if self.budget.host_full() {
-            return Err(Reply::new(452, "4.3.1", "insufficient system storage"));
-        }
+    ) -> Result<InboundRcpt, Reply> {
+        let platform_txn = env.recipients.first().map(|(_, r)| r.is_platform());
         let answer = match self.policy.rcpt(to).await {
             Ok(a) => a,
             Err(e) => {
@@ -131,15 +164,28 @@ impl Handler for InboundHandler {
                 tenant,
                 ..
             } => {
+                if platform_txn == Some(true) {
+                    return Err(mixed());
+                }
+                if self.budget.host_full() {
+                    return Err(Reply::new(452, "4.3.1", "insufficient system storage"));
+                }
                 if self.budget.project(&project_id) >= queued_bytes_max {
                     return Err(Reply::new(452, "4.2.2", "mailbox full; try later"));
                 }
-                Ok(Accepted {
+                Ok(InboundRcpt::Project(Accepted {
                     project_id,
                     tenant,
                     max_size,
                     queued_bytes_max,
-                })
+                }))
+            }
+            // Spools nothing, so neither ceiling applies.
+            RcptResponse::Platform { action, max_size } => {
+                if platform_txn == Some(false) {
+                    return Err(mixed());
+                }
+                Ok(InboundRcpt::Platform { action, max_size })
             }
             RcptResponse::Reject { reason } => Err(match reason {
                 RcptReject::UnknownDomain => Reply::new(550, "5.7.1", "relay not permitted"),
@@ -155,10 +201,10 @@ impl Handler for InboundHandler {
         }
     }
 
-    fn max_size(&self, _conn: &(), env: &Envelope<Accepted>, advertised: u64) -> u64 {
+    fn max_size(&self, _conn: &(), env: &Envelope<InboundRcpt>, advertised: u64) -> u64 {
         env.recipients
             .iter()
-            .map(|(_, a)| a.max_size)
+            .map(|(_, r)| r.max_size())
             .fold(advertised, u64::min)
     }
 
@@ -166,9 +212,24 @@ impl Handler for InboundHandler {
         &self,
         _conn: &mut (),
         info: &SessionInfo,
-        env: Envelope<Accepted>,
+        env: Envelope<InboundRcpt>,
         message: Vec<u8>,
     ) -> Reply {
+        let mut recipients: Vec<(String, Accepted)> = Vec::with_capacity(env.recipients.len());
+        let mut platform = Vec::new();
+        for (to, r) in env.recipients {
+            match r {
+                InboundRcpt::Project(a) => recipients.push((to, a)),
+                InboundRcpt::Platform { action, .. } => platform.push(action),
+            }
+        }
+        if !platform.is_empty() {
+            // RCPT kept the kinds apart: this transaction is jkbase's alone, and its message
+            // is never read.
+            drop(message);
+            return platform::apply(&*self.policy, info.peer, platform).await;
+        }
+        let from = env.from;
         if let Err(why) = check_headers(&message) {
             return Reply::new(552, "5.3.4", why);
         }
@@ -178,7 +239,7 @@ impl Handler for InboundHandler {
         drop(message);
         let outcome = self
             .auth
-            .check(info.peer, &info.helo, &env.from, &stripped)
+            .check(info.peer, &info.helo, &from, &stripped)
             .await;
         match outcome.verdict {
             Verdict::Accept => {}
@@ -196,7 +257,7 @@ impl Handler for InboundHandler {
         full.splice(0..0, head.into_bytes());
 
         let mut projects: Vec<(&str, u64)> = Vec::new();
-        for (_, a) in &env.recipients {
+        for (_, a) in &recipients {
             if !projects.iter().any(|(p, _)| *p == a.project_id) {
                 projects.push((&a.project_id, a.queued_bytes_max));
             }
@@ -205,15 +266,14 @@ impl Handler for InboundHandler {
         let received_unix = now.timestamp().max(0) as u64;
         let envelope = InboundEnvelope {
             in_id: in_id.clone(),
-            envelope_from: env.from.clone(),
+            envelope_from: from,
             remote_ip: info.peer.to_string(),
             received_unix,
             auth_results: unfold(&outcome.results),
             size,
             sha256: sha256_hex(&full),
             reported: false,
-            copies: env
-                .recipients
+            copies: recipients
                 .iter()
                 .map(|(to, a)| Copy {
                     project_id: a.project_id.clone(),
@@ -227,7 +287,7 @@ impl Handler for InboundHandler {
         match self.spool.accept(envelope, &projects, full).await {
             Ok(()) => {
                 self.wake.notify_one();
-                tracing::info!(%in_id, peer = %info.peer, size, recipients = env.recipients.len(),
+                tracing::info!(%in_id, peer = %info.peer, size, recipients = recipients.len(),
                     "inbound: accepted");
                 Reply::new(250, "2.0.0", format!("queued as {in_id}"))
             }

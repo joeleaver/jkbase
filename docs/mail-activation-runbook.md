@@ -330,6 +330,12 @@ sudo grep -nE 'UID_HERE|<' /var/jkbase/mail.env && echo 'FIX THE PLACEHOLDERS AB
 printf '[Service]\nEnvironmentFile=/var/jkbase/mail.env\n' | sudo tee /etc/systemd/system/jkbase.service.d/50-mail.conf >/dev/null
 sudo systemctl daemon-reload
 ```
+`JKBASE_MAIL_INBOUND_MX` is the server's `--mail-inbound-mx`. From this restart on, every marketing
+message names `u-{token}@unsub.<SUFFIX>` and the reconciler publishes its MX (checked below), but
+only the MX on `:25` records those unsubscribes. Set it here only because no marketing message goes
+out before step 7, and `:25` answers from step 6.2. If step 6 is put off or undone, send no
+marketing mail until `:25` answers again (or leave this line out and add it, with a restart, once it
+does): with the flag on and the MX down, mailto unsubscribes wait in senders' queues.
 
 4.2 **Restart.** Run step 0.3 again, then follow the `deploy-server.sh` pattern: write the upgrade
 marker so VMs are re-adopted and orphaned build VMs reaped the usual way, then restart:
@@ -407,6 +413,8 @@ Check, from a machine off the box (many home ISPs block outbound 25; a cloud she
 `nc -w5 54.39.17.150 25 </dev/null` shows `220 mx.jkbase.app`. Or use an online SMTP checker
 against `mx.jkbase.app`. Undo: `sudo ufw delete allow in on eno1 to any port 25 proto tcp`, and
 remove the OVH rule.
+This check is the gate for marketing mail (step 4.1, `JKBASE_MAIL_INBOUND_MX`): no marketing send
+before it passes.
 
 ## 7. First outbound (sandbox)
 
@@ -563,7 +571,7 @@ back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 |---|---|---|
 | All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes. |
 | One project | `… jkbase mail outbound pause <project> [--stream marketing]` | Just that project. |
-| Inbound, from outside | `sudo ufw delete allow in on eno1 to any port 25 proto tcp` | New :25 connections from the internet are dropped. Senders retry for days, so nothing is lost. |
+| Inbound, from outside | `sudo ufw delete allow in on eno1 to any port 25 proto tcp` | New :25 connections from the internet are dropped. Senders retry for days, so nothing is lost; mailto unsubscribes wait with them. If :25 stays shut for long, drop `JKBASE_MAIL_INBOUND_MX` (restart) so new marketing mail stops naming the mailto address. |
 | The whole edge | `sudo systemctl stop jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service` | Stop the **sockets too**. A socket left running starts the service again on the next connection. The spool stays in `/var/lib/jkbase-mail/spool`. |
 | Keep it off across reboots | `sudo systemctl disable jkbase-mail.service jkbase-mail-smtp.socket jkbase-mail-submission.socket` | |
 | Server side | remove `50-mail.conf`, `daemon-reload`, restart `jkbase` (step 0.3 first) | No edge socket, no publishing. |

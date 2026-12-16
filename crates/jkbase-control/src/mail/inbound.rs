@@ -65,16 +65,19 @@ pub trait InboundHost: Send + Sync {
 pub struct InboundEdge {
     pub store: Store,
     pub host: Arc<dyn InboundHost>,
+    /// `m.{domain}`: recipients under `unsub.{suffix}` are jkbase's own ([`platform_rcpt`]).
+    pub mail_suffix: String,
     pub deliveries: Semaphore,
     /// The clock (tests pin it).
     pub now: fn() -> u64,
 }
 
 impl InboundEdge {
-    pub fn new(store: Store, host: Arc<dyn InboundHost>) -> Self {
+    pub fn new(store: Store, host: Arc<dyn InboundHost>, mail_suffix: &str) -> Self {
         Self {
             store,
             host,
+            mail_suffix: mail_suffix.to_string(),
             deliveries: Semaphore::new(DELIVER_CONCURRENCY),
             now: crate::auth::timestamp,
         }
@@ -126,9 +129,40 @@ fn clip(reason: &str) -> String {
     r
 }
 
+/// A recipient under `unsub.{suffix}` (§4(l)), or `None` for any other. A mailto unsubscribe is
+/// taken only for a token that verifies now; a made-up one costs a read transaction
+/// ([`Store::lookup_unsub_token`]) and is `550` like any unknown recipient. `unsub.` is under the
+/// reserved suffix, so no tenant's domain can be shadowed here.
+fn platform_rcpt(
+    store: &Store,
+    mail_suffix: &str,
+    recipient: &str,
+) -> anyhow::Result<Option<RcptResponse>> {
+    use jkbase_common::mail_marketing::{LookupResponse, UnsubRcpt, classify_unsub_rcpt};
+    let platform = |action| RcptResponse::Platform {
+        action,
+        max_size: MAX_PLATFORM_MESSAGE_BYTES,
+    };
+    let unknown = RcptResponse::Reject {
+        reason: RcptReject::UnknownRecipient,
+    };
+    Ok(Some(match classify_unsub_rcpt(recipient, mail_suffix) {
+        UnsubRcpt::NotOurs => return Ok(None),
+        UnsubRcpt::Discard => platform(PlatformRcpt::Discard),
+        UnsubRcpt::Reject => unknown,
+        UnsubRcpt::Token(token) => match store.lookup_unsub_token(&token)? {
+            LookupResponse::Found { .. } => platform(PlatformRcpt::Unsubscribe { token }),
+            LookupResponse::Unknown => unknown,
+        },
+    }))
+}
+
 async fn rcpt(State(st): State<Arc<InboundEdge>>, Json(req): Json<RcptRequest>) -> Response {
     let s = st.clone();
     let res = blocking("rcpt", move || {
+        if let Some(r) = platform_rcpt(&s.store, &s.mail_suffix, &req.recipient)? {
+            return Ok(r);
+        }
         s.store
             .mail_inbound_rcpt(&req.recipient, (s.now)(), &|p| s.host.live_inbound(p))
     })

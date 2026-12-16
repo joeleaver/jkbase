@@ -126,7 +126,11 @@ impl Mx {
         let host = Arc::new(StubHost::default());
         let sock = dir.path().join("edge.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let router = inbound_router(Arc::new(InboundEdge::new(store.clone(), host.clone())));
+        let router = inbound_router(Arc::new(InboundEdge::new(
+            store.clone(),
+            host.clone(),
+            common::SUFFIX,
+        )));
         let edge = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let policy: Arc<dyn InboundPolicy> = Arc::new(UdsInboundPolicy::new(&sock));
         let budget = SpoolBudget::new(host_max);

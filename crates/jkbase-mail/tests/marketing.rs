@@ -10,6 +10,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::marketing::*;
 use common::*;
 use http_body_util::BodyExt;
 use jkbase_common::mail_edge::Stream;
@@ -21,17 +22,6 @@ use jkbase_mail::marketing::pow::{PowGate, solve};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tower::ServiceExt as _;
-
-const CONFIRM_DOMAIN: &str = "unsub.m.jkbase.test";
-
-/// Provision the harness project's marketing stream, with jkbase's confirm identity on it.
-fn marketing_ready(h: &Harness) {
-    let o = h.store.get_mail_outbound(PROJECT).unwrap().unwrap();
-    let mut prov = h.store.get_mail_provisioned(&o.mail_id).unwrap().unwrap();
-    prov.streams.push(Stream::Marketing);
-    prov.confirm_identity = Some(CONFIRM_DOMAIN.into());
-    h.store.put_mail_provisioned(&prov).unwrap();
-}
 
 struct Pages {
     app: Router,
@@ -76,45 +66,6 @@ async fn page(app: &Router, method: &str, path: &str, form: Option<&str>) -> (St
     }
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     (status, String::from_utf8(bytes.to_vec()).unwrap())
-}
-
-fn marketing_body(to: &str, list: &str) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "from": "Acme <news@acme.example>",
-        "to": [to],
-        "subject": "December news",
-        "text": "Hello.",
-        "stream": "marketing",
-        "list": list,
-    }))
-    .unwrap()
-}
-
-/// A marketing send; `(status, error code)`.
-async fn send_marketing(edge: &Edge, secret: &str, to: &str, list: &str) -> (StatusCode, String) {
-    let (s, v) = post(
-        &edge.app,
-        "/v1/send",
-        Some(secret),
-        marketing_body(to, list),
-    )
-    .await;
-    (s, v["code"].as_str().unwrap_or_default().to_string())
-}
-
-/// The unsubscribe token in the `List-Unsubscribe` of a captured message to `rcpt`.
-fn token_of(edge: &Edge, rcpt: &str) -> String {
-    let got = edge.capture.captured();
-    let m = got
-        .iter()
-        .rfind(|c| c.recipients.iter().any(|r| r.eq_ignore_ascii_case(rcpt)))
-        .expect("a captured message to the recipient");
-    let raw = String::from_utf8_lossy(&m.raw).to_string();
-    let start = raw
-        .find("https://mail.jkbase.test/u/")
-        .expect("unsubscribe link")
-        + 27;
-    raw[start..start + 39].to_string()
 }
 
 fn between<'a>(s: &'a str, a: &str, b: &str) -> &'a str {
