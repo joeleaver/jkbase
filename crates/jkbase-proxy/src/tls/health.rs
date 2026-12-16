@@ -1,9 +1,11 @@
 //! Tenant-cert issuance health: per-host dedupe / backoff / give-up / budget blocks
 //! (persisted), and the global token bucket for tenant-initiated orders.
 
-use super::CertManager;
+use super::{CertManager, unix_now};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 
 /// Tenant certs (custom + wildcard) back off exponentially from here (doubling per
@@ -178,20 +180,59 @@ pub(super) fn load_health(path: &Path) -> IssueHealthBook {
         .unwrap_or_default()
 }
 
+/// Run a PLATFORM cert order (`mx.`, `*.db`) under the same per-host backoff tenant certs use,
+/// keyed `platform:<name>` so no tenant host can share (or reset) its entry. Let's Encrypt allows
+/// 5 failed validations per hostname per hour; a retry every reconcile tick (5 min) would pass that
+/// and lock the name out, while the doubling backoff makes at most 4 attempts in the first hour.
+/// Platform orders never give up (no strikes) and never draw on the tenant budgets. `None` = not
+/// due (backing off, or an order already in flight).
+pub(super) async fn platform_order(
+    book: &Mutex<IssueHealthBook>,
+    dirty: &AtomicBool,
+    key: &str,
+    now: impl Fn() -> u64,
+    order: impl Future<Output = anyhow::Result<()>>,
+) -> Option<anyhow::Result<()>> {
+    let key = format!("platform:{key}");
+    if !book.lock().unwrap().begin(&key, now()) {
+        return None;
+    }
+    dirty.store(true, Ordering::Release);
+    let outcome = order.await;
+    {
+        let mut b = book.lock().unwrap();
+        match &outcome {
+            Ok(()) => b.succeed(&key),
+            Err(_) => {
+                b.fail(&key, now(), false);
+            }
+        }
+    }
+    dirty.store(true, Ordering::Release);
+    Some(outcome)
+}
+
 impl CertManager {
+    /// [`platform_order`] on this manager's book.
+    pub(super) async fn platform_order(
+        &self,
+        name: &str,
+        order: impl Future<Output = anyhow::Result<()>>,
+    ) -> Option<anyhow::Result<()>> {
+        platform_order(&self.health, &self.health_dirty, name, unix_now, order).await
+    }
+
     /// Mutate the issue-health book in memory; [`Self::flush_health`] persists it (once
     /// per reconcile tick / explicit request, off the lock, async I/O).
     pub(super) fn with_health<R>(&self, f: impl FnOnce(&mut IssueHealthBook) -> R) -> R {
         let out = f(&mut self.health.lock().unwrap());
-        self.health_dirty
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.health_dirty.store(true, Ordering::Release);
         out
     }
 
     /// Persist the issue-health book if it changed (best-effort, atomic replace). A crash
     /// loses at most the last tick's changes, which the order budgets still bound.
     pub(super) async fn flush_health(&self) {
-        use std::sync::atomic::Ordering;
         let _flushing = self.health_flush.lock().await;
         if !self.health_dirty.swap(false, Ordering::AcqRel) {
             return;
@@ -380,6 +421,38 @@ mod tests {
             serde_json::from_str(r#"{"x.example.com":{"failures":3,"next_attempt":5,"gave_up":false,"blocked_until":null}}"#)
                 .unwrap();
         assert_eq!(old.0["x.example.com"].strikes, 0);
+    }
+
+    /// M4 review: a failing platform cert (`mx.`, `*.db`) retried every 5-min reconcile tick
+    /// would make 12 failed validations an hour, past Let's Encrypt's 5 per hostname, and
+    /// lock the MX cert out. Under the backoff it makes 4, and a success clears it.
+    #[tokio::test]
+    async fn a_failing_platform_cert_stays_under_five_attempts_an_hour() {
+        let book = Mutex::new(IssueHealthBook::default());
+        let dirty = AtomicBool::new(false);
+        let attempts = std::cell::Cell::new(0u32);
+        let t0 = 1_000_000u64;
+        for tick in 0..12u64 {
+            let now = t0 + tick * 5 * 60;
+            let r = platform_order(&book, &dirty, "mx.jkbase.app", || now, async {
+                attempts.set(attempts.get() + 1);
+                Err(anyhow::anyhow!("validation failed"))
+            })
+            .await;
+            assert!(r.is_none_or(|r| r.is_err()));
+        }
+        assert_eq!(attempts.get(), 4, "attempts at 0, 5, 15 and 35 min");
+        assert!(dirty.load(Ordering::Acquire), "the backoff persists");
+        // Never a give-up, and keyed apart from any tenant host of the same name.
+        {
+            let b = book.lock().unwrap();
+            assert!(b.stopped("platform:mx.jkbase.app", t0).is_none());
+            assert!(b.due("mx.jkbase.app", t0));
+        }
+        let later = t0 + 24 * 3600;
+        let ok = platform_order(&book, &dirty, "mx.jkbase.app", || later, async { Ok(()) }).await;
+        assert!(matches!(ok, Some(Ok(()))));
+        assert!(book.lock().unwrap().due("platform:mx.jkbase.app", later));
     }
 
     /// Review (TLS M1): an order finishing after its host was removed must free the
