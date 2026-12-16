@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Acceptable use policy -- jkbase</title>
+<meta name="description" content="What you may and may not do on jkbase, including the rules for sending email.">
+<style>
+*, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+:root {
+  --bg: #0a0a0b;
+  --border: #222228;
+  --text: #e8e8ed;
+  --text-dim: #8888a0;
+  --text-muted: #55556a;
+  --accent: #38bdf8;
+  --mono: "SF Mono", "Cascadia Code", "Fira Code", "JetBrains Mono", ui-monospace, "Menlo", "Consolas", "DejaVu Sans Mono", monospace;
+}
+html { font-size: 16px; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+body { font-family: var(--mono); background: var(--bg); color: var(--text); line-height: 1.7; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { color: #7dd3fc; }
+.wrapper { max-width: 46rem; margin: 0 auto; padding: 0 2rem; }
+nav { padding: 2rem 0; border-bottom: 1px solid var(--border); }
+nav a { color: var(--text); font-weight: 600; }
+nav a span { color: var(--text-muted); }
+main { padding: 3rem 0 4rem; }
+h1 { font-size: 1.6rem; letter-spacing: -0.02em; margin-bottom: 0.4rem; }
+.updated { color: var(--text-muted); font-size: 0.8rem; margin-bottom: 2.5rem; }
+h2 { font-size: 1.05rem; margin: 2.5rem 0 0.8rem; }
+p, li { color: var(--text-dim); font-size: 0.88rem; }
+p { margin-bottom: 0.9rem; }
+ul { margin: 0 0 0.9rem 1.2rem; }
+li { margin-bottom: 0.45rem; }
+strong { color: var(--text); font-weight: 600; }
+footer { border-top: 1px solid var(--border); padding: 2rem 0; font-size: 0.78rem; color: var(--text-muted); }
+@media (max-width: 768px) { .wrapper { padding: 0 1.25rem; } }
+</style>
+</head>
+<body>
+<div class="wrapper">
+
+  <nav><a href="/">jkbase<span>.app</span></a></nav>
+
+  <main>
+    <h1>Acceptable use policy</h1>
+    <p class="updated">Last updated: 15 December 2026</p>
+
+    <p>This policy covers everything you run on jkbase: sites, apps, functions, databases, object
+    storage, UDP services and email. It applies to every account and every project. If you let
+    other people use what you host, you are responsible for what they do with it too.</p>
+
+    <h2>Everywhere on jkbase</h2>
+    <p>You may not use jkbase to:</p>
+    <ul>
+      <li>break the law, or host or send content that is illegal where you or your users are;</li>
+      <li>host or spread malware, run phishing or impersonate anyone else;</li>
+      <li>attack, scan or probe systems you don't own or have permission to test, including denial-of-service attacks;</li>
+      <li>try to get around the isolation between projects, or reach another customer's data, VMs or traffic;</li>
+      <li>get around quotas, rate limits or pauses, for example by spreading one workload across several projects or accounts;</li>
+      <li>store or process protected health information. jkbase does not sign business associate agreements.</li>
+    </ul>
+
+    <h2>Sending email</h2>
+    <p>Sending is off for every project until we approve it. Once it is on:</p>
+    <ul>
+      <li><strong>Only from your own domains.</strong> You may send only from domains you own and have verified with jkbase.</li>
+      <li><strong>Only to people who asked.</strong> Transactional mail, such as sign-up confirmations, password resets and receipts, must relate to something the recipient did or an account they hold with you. Newsletters and other marketing mail need the recipient's opt-in to you, the sender. Opting in to someone else doesn't count.</li>
+      <li><strong>No bought or harvested lists.</strong> Purchased, rented, shared, scraped or appended lists are forbidden, and so are cold or bulk mail.</li>
+      <li><strong>Be honest.</strong> Your From address, subject line and content must not mislead the recipient about who you are or what the message is.</li>
+      <li><strong>Identify yourself in marketing mail.</strong> Include your name and a valid physical postal address. jkbase adds the unsubscribe link and handles unsubscribes for you. Don't hide, break or work around it.</li>
+      <li><strong>Keep bounces and complaints low.</strong> We pause a project's mail stream automatically when its hard-bounce rate passes 3% or its complaint rate passes 0.08% over seven days. Addresses that bounce or complain are suppressed, and mail to them is refused.</li>
+    </ul>
+
+    <h2>What we do about a violation</h2>
+    <p>We may remove content, pause a project's email, or suspend a project or account. Where needed
+    to protect other customers or our infrastructure, we do this without notice. Using a purchased or
+    scraped list ends a project's ability to send email for good. We may report illegal activity to
+    the authorities.</p>
+
+    <h2>Reporting abuse</h2>
+    <p>To report spam, phishing or other abuse coming from jkbase, email
+    <a href="mailto:joe.leaver@lbmepublishing.com">joe.leaver@lbmepublishing.com</a>. Include the
+    message headers, or the URL or IP address involved.</p>
+
+    <h2>Changes</h2>
+    <p>We may update this policy. The date at the top shows when it last changed.</p>
+  </main>
+
+  <footer>jkbase -- <a href="/">home</a></footer>
+
+</div>
+</body>
+</html>
