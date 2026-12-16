@@ -2,6 +2,7 @@
 //! reputation gate. Pure functions over plain numbers, so every threshold is unit-tested apart
 //! from the store that feeds them.
 
+use jkbase_common::mail_address::canonical_address;
 use jkbase_common::mail_edge::address_domain;
 
 /// Default daily send cap once a project is approved (D11a), counted per recipient. Admin-raised
@@ -97,16 +98,11 @@ pub fn gate_verdict(c: GateCounts) -> GateVerdict {
     GateVerdict::Clean
 }
 
-/// A plausible envelope addr-spec, re-checked on the server rather than trusting the edge's parser:
-/// ASCII, no whitespace or control characters, no angle brackets, exactly one `@` with both sides
-/// non-empty, bounded (RFC 5321: 64 + 1 + 255).
-pub fn plausible_address(addr: &str) -> bool {
-    addr.len() <= 320
-        && addr.is_ascii()
-        && !addr
-            .bytes()
-            .any(|b| b <= b' ' || b == 0x7f || b == b'<' || b == b'>' || b == b',')
-        && matches!(addr.split_once('@'), Some((l, d)) if !l.is_empty() && !d.is_empty() && !d.contains('@'))
+/// An outbound envelope address in its canonical form ([`canonical_address`]), re-derived on the
+/// server rather than trusting the edge's parser; `None` refuses it. ASCII only: the provider
+/// takes no SMTPUTF8 local parts (a U-label domain is fine, it canonicalises to A-labels).
+pub fn outbound_address(addr: &str) -> Option<String> {
+    canonical_address(addr).filter(|a| a.is_ascii())
 }
 
 #[cfg(test)]
@@ -185,12 +181,36 @@ mod tests {
     }
 
     #[test]
-    fn plausible_address_rejects_shapes_policy_relies_on() {
-        assert!(plausible_address("a@b.example"));
+    fn outbound_address_is_canonical_and_ascii() {
+        assert_eq!(
+            outbound_address("A@B.example").as_deref(),
+            Some("a@b.example")
+        );
+        assert_eq!(
+            outbound_address("\"a\"@b.example").as_deref(),
+            Some("a@b.example")
+        );
+        assert_eq!(
+            outbound_address("a@bücher.de").as_deref(),
+            Some("a@xn--bcher-kva.de")
+        );
         for bad in [
-            "", "a", "@b", "a@", "a@b@c", "a b@c", "<a@b>", "a@b,c@d", "a\r@b", "ü@b",
+            "",
+            "a",
+            "@b",
+            "a@",
+            "a@b@c",
+            "a b@c",
+            "<a@b>",
+            "a@b,c@d",
+            "a\r@b",
+            "ü@b.example",
+            // The server refuses these itself, whatever the edge let through.
+            "a@b.example.",
+            "\"a b\"@b.example",
+            "a@b",
         ] {
-            assert!(!plausible_address(bad), "{bad:?}");
+            assert_eq!(outbound_address(bad), None, "{bad:?}");
         }
     }
 }

@@ -11,6 +11,7 @@ mod domains;
 mod hosts;
 mod l4_ports;
 mod mail;
+mod mail_address;
 mod mail_domain_sweep;
 mod mail_events;
 mod mail_gateway;

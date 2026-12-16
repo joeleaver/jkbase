@@ -6,9 +6,11 @@
 //! mail client) could read as a *different* address than ours is refused rather than normalised:
 //! the From policy checks must be the only From anyone downstream can see.
 
-/// A parsed mailbox. `addr` is the addr-spec exactly as written (quoted local parts keep their
-/// quotes); `name` is the display name as text (quoted-string unescaped, phrase words joined by
-/// one space), never consulted for policy.
+use jkbase_common::mail_address::canonical_address;
+
+/// A parsed mailbox. `addr` is the addr-spec as written, but a quoted local part unquoted (only a
+/// dot-atom one is admitted); `name` is the display name as text (quoted-string unescaped, phrase
+/// words joined by one space), never consulted for policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Mailbox {
     pub name: Option<String>,
@@ -235,8 +237,11 @@ fn parse_quoted(b: &[u8], start: usize, names: Names) -> Option<(String, usize)>
     None
 }
 
-/// `local@domain`, ASCII only. Local part: dot-atom or quoted-string, 1–64 octets. Domain: dot-atom
-/// of LDH labels, ≥2 labels, each 1–63, total ≤253, no edge hyphens (no domain literals).
+/// `local@domain`, ASCII only. Local part: dot-atom, or a quoted-string whose content is a dot-atom
+/// (returned unquoted: the same mailbox, in the one form suppression and events compare), 1–64
+/// octets; any other quoted local part is refused. Domain: dot-atom of LDH labels, ≥2 labels,
+/// each 1–63, total ≤253, no edge hyphens (no domain literals). The result always has a
+/// [`canonical_address`] (the server re-derives it; this keeps the spelling's case).
 pub(super) fn parse_addr_spec(s: &str) -> Result<String, AddrError> {
     if !s.is_ascii() {
         return Err(AddrError::NonAscii);
@@ -245,15 +250,12 @@ pub(super) fn parse_addr_spec(s: &str) -> Result<String, AddrError> {
     if b.is_empty() {
         return Err(AddrError::Empty);
     }
-    let at = if b[0] == b'"' {
+    let (unquoted, at) = if b[0] == b'"' {
         let (text, end) = parse_quoted(b, 0, Names::AsciiOnly).ok_or(AddrError::BadLocal)?;
-        if text.is_empty() {
+        if !is_dot_atom(text.as_bytes()) || b.get(end) != Some(&b'@') {
             return Err(AddrError::BadLocal);
         }
-        if b.get(end) != Some(&b'@') {
-            return Err(AddrError::BadLocal);
-        }
-        end
+        (Some(text), end)
     } else {
         let at = s.find('@').ok_or(AddrError::Malformed)?;
         if !is_dot_atom(&b[..at]) {
@@ -263,9 +265,9 @@ pub(super) fn parse_addr_spec(s: &str) -> Result<String, AddrError> {
                 AddrError::BadLocal
             });
         }
-        at
+        (None, at)
     };
-    let local = &s[..at];
+    let local = unquoted.as_deref().unwrap_or(&s[..at]);
     if local.len() > MAX_LOCAL {
         return Err(AddrError::BadLocal);
     }
@@ -281,7 +283,13 @@ pub(super) fn parse_addr_spec(s: &str) -> Result<String, AddrError> {
     if !is_ldh_domain(domain) {
         return Err(AddrError::BadDomain);
     }
-    Ok(s.to_string())
+    let addr = format!("{local}@{domain}");
+    // LDH still admits names IDNA refuses (`ab--c.example`, a bad `xn--` label), which the server
+    // would refuse at authorize: refuse them here, with the reason.
+    if canonical_address(&addr).is_none() {
+        return Err(AddrError::BadDomain);
+    }
+    Ok(addr)
 }
 
 fn is_dot_atom(b: &[u8]) -> bool {

@@ -20,7 +20,8 @@ pub mod unsub;
 
 use std::collections::{BTreeMap, HashSet};
 
-use jkbase_common::mail_edge::{MAX_MESSAGE_BYTES, MAX_RECIPIENTS, address_domain, fold_address};
+use jkbase_common::mail_address::canonical_address;
+use jkbase_common::mail_edge::{MAX_MESSAGE_BYTES, MAX_RECIPIENTS, address_domain};
 
 use address::{Names, is_dot_atom_text, parse_mailbox};
 pub use raw::Directives;
@@ -65,7 +66,7 @@ pub struct Prepared {
     pub from: String,
     /// The Sender addr-spec, if the message has one.
     pub sender: Option<String>,
-    /// Envelope recipients, deduplicated by [`fold_address`] (first spelling kept), in order.
+    /// Envelope recipients, deduplicated by [`canonical_address`] (first spelling kept), in order.
     pub recipients: Vec<String>,
 }
 
@@ -142,13 +143,14 @@ fn parse_recipient_list(
         .collect()
 }
 
-/// Envelope recipients: dedup by [`fold_address`] keeping the first spelling and the order, then
-/// enforce 1..=[`MAX_RECIPIENTS`].
+/// Envelope recipients: dedup by [`canonical_address`] keeping the first spelling and the order,
+/// then enforce 1..=[`MAX_RECIPIENTS`]. Every parsed address has a canonical form.
 fn envelope<'a>(addrs: impl IntoIterator<Item = &'a str>) -> Result<Vec<String>, MessageError> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for a in addrs {
-        if seen.insert(fold_address(a)) {
+        let key = canonical_address(a).ok_or_else(|| invalid("a recipient has no valid form"))?;
+        if seen.insert(key) {
             out.push(a.to_string());
         }
     }

@@ -12,9 +12,8 @@ use super::mail_sends::decode;
 use super::mail_unsub::{UnsubState, scope_of_key};
 use super::*;
 use crate::mail::policy::day_of;
-use jkbase_common::mail_edge::{
-    EventOutcome, ProviderEvent, ProviderEventKind, Stream, fold_address,
-};
+use jkbase_common::mail_address::canonical_address;
+use jkbase_common::mail_edge::{EventOutcome, ProviderEvent, ProviderEventKind, Stream};
 use jkbase_common::mail_marketing::{
     ConfirmApplied, ConfirmView, Scope, ScopeOption, plausible_confirm_token,
 };
@@ -188,7 +187,9 @@ impl Store {
                 });
             }
         };
-        let ours = recipients.iter().any(|r| fold_address(r) == c.address);
+        let ours = recipients
+            .iter()
+            .any(|r| canonical_address(r).is_some_and(|r| r == c.address));
         if !ours || !c.outcomes.insert(tag.to_string()) {
             txn.commit()?;
             return Ok(EventApplied {

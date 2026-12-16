@@ -76,10 +76,12 @@ fn rcpt_gate_decisions() {
         r => panic!("{r:?}"),
     }
     assert!(matches!(
-        rcpt(&store, "team-eu@acme.test.", cfg.clone()),
+        rcpt(&store, "team-eu@acme.test", cfg.clone()),
         RcptResponse::Accept { .. }
     ));
     for (addr, want) in [
+        // No trailing dot: the one canonical form has none.
+        ("team-eu@acme.test.", RcptReject::BadAddress),
         ("billing@acme.test", RcptReject::UnknownRecipient),
         ("support@other.test", RcptReject::UnknownDomain),
         ("\"sup port\"@acme.test", RcptReject::BadAddress),
@@ -277,4 +279,41 @@ fn gc_drops_old_rows_and_days() {
     // One row plus its day counter.
     assert_eq!(store.gc_mail_inbound(later).unwrap(), 2);
     assert!(store.list_mail_inbound("p1", 10).unwrap().is_empty());
+}
+
+/// One mailbox is one row however it is spelled: a U-label and its A-label (and case) are the
+/// same recipient, delivered and counted once.
+#[test]
+fn ledger_rows_are_keyed_by_the_canonical_recipient() {
+    let (store, _p) = tmp_db();
+    receiver(&store, "p1", "t1", "xn--bcher-kva.de");
+    let r = report(
+        "in_0b",
+        "p1",
+        &[
+            "info@bücher.de",
+            "INFO@xn--bcher-kva.de",
+            "\"info\"@BÜCHER.de",
+        ],
+    );
+    assert!(store.record_mail_inbound_accepted(&r, NOW).unwrap());
+    assert_eq!(store.mail_received_today("p1", NOW).unwrap(), 1);
+    assert_eq!(store.list_mail_inbound("p1", 10).unwrap().len(), 1);
+    assert!(
+        store
+            .get_mail_inbound("in_0b", "p1", "info@xn--bcher-kva.de")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .settle_mail_inbound(
+                "in_0b",
+                "p1",
+                "Info@Bücher.de",
+                InboundState::Delivered { at: NOW }
+            )
+            .unwrap(),
+        InboundSettle::Applied
+    );
 }
