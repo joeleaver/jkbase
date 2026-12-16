@@ -32,7 +32,7 @@ pub fn alloc(store: &Store, vm_id: &str, ip: &str) {
             mac: "AA:FC:00:00:00:02".into(),
             host_id: String::new(),
             placement_epoch: 0,
-            allocated_ms: 0,
+            held_since: None,
         })
         .unwrap();
 }

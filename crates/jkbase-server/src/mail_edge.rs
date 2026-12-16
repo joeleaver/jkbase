@@ -62,6 +62,14 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// deleted), then the file is made `0660`, owned by the edge uid. Called before serving so a
 /// misconfiguration fails boot.
 pub(crate) fn bind(path: &Path, edge_uid: u32) -> Result<UnixListener> {
+    let listener = bind_std(path, edge_uid)?;
+    listener.set_nonblocking(true)?;
+    Ok(UnixListener::from_std(listener)?)
+}
+
+/// [`bind`], unregistered: the attestation socket's, which accepts without the runtime ever owning
+/// a connection (`jkbase_control::mail::attest`).
+pub(crate) fn bind_std(path: &Path, edge_uid: u32) -> Result<std::os::unix::net::UnixListener> {
     if edge_uid == 0 {
         bail!("--mail-edge-uid must be the jkbase-mail user, never root");
     }
@@ -80,7 +88,7 @@ pub(crate) fn bind(path: &Path, edge_uid: u32) -> Result<UnixListener> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
     }
-    let listener = UnixListener::bind(path)
+    let listener = std::os::unix::net::UnixListener::bind(path)
         .with_context(|| format!("binding mail edge socket {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
         .with_context(|| format!("chmod 0660 {}", path.display()))?;
@@ -139,7 +147,7 @@ pub(crate) async fn serve(
 /// The attestation socket (`jkbase_control::mail::attest`): the same uid gate as [`serve`], the
 /// production listener's rules (`172.16.0.1:587`, peers on the bridge).
 pub(crate) async fn serve_attest(
-    listener: UnixListener,
+    listener: std::os::unix::net::UnixListener,
     edge_uid: u32,
     edge: std::sync::Arc<jkbase_control::mail::edge::EdgeState>,
 ) {
@@ -147,7 +155,13 @@ pub(crate) async fn serve_attest(
         listener,
         edge,
         jkbase_control::mail::peer::PeerRules::submission(),
-        move |s| peer_allowed(so_peercred_uid(s), edge_uid),
+        move |s| {
+            use std::os::fd::AsFd;
+            peer_allowed(
+                jkbase_control::mail::peer::unix_peer_uid(s.as_fd()),
+                edge_uid,
+            )
+        },
     )
     .await;
 }
@@ -233,7 +247,7 @@ mod tests {
         ));
         for (edge_uid, served) in [(me(), true), (me() + 1, false)] {
             let path = dir.path().join(format!("a-{edge_uid}.sock"));
-            let listener = UnixListener::bind(&path).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
             let task = tokio::spawn(serve_attest(listener, edge_uid, edge.clone()));
             let out = tokio::task::spawn_blocking(move || {
                 use std::io::Read;

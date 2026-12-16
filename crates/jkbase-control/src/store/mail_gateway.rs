@@ -9,7 +9,7 @@
 //! attestation (admission before the banner, and each message's ticket), and `send_principal_in`
 //! inside `authorize_mail_send`'s transaction, which resolves the address again (a VM can be
 //! replaced and its address reused between the two) and must name the ticket's **allocation**:
-//! the same project, holding the address since the same moment (`VmAllocation::allocated_ms`), so
+//! the same project, holding the address since the same moment (`VmAllocation::held_since`), so
 //! a ticket outlives neither the VM nor the address it was issued for, even if the same project
 //! takes the address again. Only a project's **app VM** submits: a dedicated DB
 //! VM's allocation (`<p>.db`) and any other rendered sibling id are refused, since only a real
@@ -41,12 +41,12 @@ pub struct GatewayPeer {
 }
 
 /// Whose app VM holds an address on this host: the project, and since when its allocation has held
-/// the address (`VmAllocation::allocated_ms`), which tells one holding from the next.
+/// the address (`VmAllocation::held_since`), which tells one holding from the next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayOwner {
     pub tenant_id: String,
     pub project_id: String,
-    pub allocated_ms: u64,
+    pub held_since: Option<crate::host_clock::HeldSince>,
 }
 
 /// Whose app VM holds `ip` on this host, if any.
@@ -78,7 +78,7 @@ fn gateway_owner_in(
     Ok(tenant.map(|tenant_id| GatewayOwner {
         tenant_id,
         project_id: alloc.project_id.clone(),
-        allocated_ms: alloc.allocated_ms,
+        held_since: alloc.held_since.clone(),
     }))
 }
 

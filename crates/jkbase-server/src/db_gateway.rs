@@ -400,7 +400,7 @@ mod tests {
             mac: "AA:FC:00:00:00:02".to_string(),
             host_id: host_id.to_string(),
             placement_epoch: 0,
-            allocated_ms: 0,
+            held_since: None,
         }
     }
 

@@ -121,7 +121,16 @@ pub(crate) async fn cleanup_orphans(platform: &Arc<Mutex<PlatformState>>) {
                 ip = %alloc.ip,
                 "cleaning up orphaned allocation"
             );
-            let _ = teardown_tap(&alloc.tap_device).await;
+            // Free the address only once its guest is cut off the bridge: nothing proved its
+            // Firecracker gone (it just doesn't answer :80), and the next holder's identity
+            // (mail attestation, `jkbase_control::mail::attest`) counts on no frame from this
+            // guest arriving after the slot is handed out. A TAP that won't go keeps the slot
+            // for the next start.
+            if let Err(e) = teardown_tap(&alloc.tap_device).await {
+                warn!(project = %alloc.project_id, tap = %alloc.tap_device, error = %e,
+                      "orphaned allocation's TAP won't go; keeping its slot");
+                continue;
+            }
             let _ = plat.store.remove_vm_allocation(&alloc.project_id);
         }
     }
@@ -162,7 +171,7 @@ mod tests {
             mac: "06:00:ac:10:00:09".into(),
             host_id: host.into(),
             placement_epoch: 0,
-            allocated_ms: 0,
+            held_since: None,
         }
     }
 

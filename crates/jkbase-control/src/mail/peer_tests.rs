@@ -228,12 +228,47 @@ fn recv_takes_the_op_and_every_descriptor() {
     let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
     let f = std::fs::File::open("/dev/null").unwrap();
     send_with_fds(a.as_raw_fd(), b'T', &[f.as_raw_fd(), f.as_raw_fd()]);
-    let (op, fds) = recv_with_fds(b.as_raw_fd()).unwrap().unwrap();
-    assert_eq!((op, fds.len()), (b'T', 2));
-    // Too many for the buffer: refused, and the kernel closed what didn't fit.
-    let many: Vec<RawFd> = (0..MAX_FDS + 2).map(|_| f.as_raw_fd()).collect();
+    let mut fds = Vec::new();
+    assert_eq!(recv_with_fds(b.as_raw_fd(), &mut fds).unwrap(), Some(b'T'));
+    assert_eq!(fds.len(), 2);
+    // Many more than one: all handed to the caller (which closes them where it chooses), none
+    // closed by the kernel for want of room.
+    let many: Vec<RawFd> = (0..12).map(|_| f.as_raw_fd()).collect();
     send_with_fds(a.as_raw_fd(), b'T', &many);
-    assert!(recv_with_fds(b.as_raw_fd()).is_err());
+    let mut fds = Vec::new();
+    assert_eq!(recv_with_fds(b.as_raw_fd(), &mut fds).unwrap(), Some(b'T'));
+    assert_eq!(fds.len(), 12);
     drop(a);
-    assert!(recv_with_fds(b.as_raw_fd()).unwrap().is_none(), "EOF");
+    assert_eq!(
+        recv_with_fds(b.as_raw_fd(), &mut Vec::new()).unwrap(),
+        None,
+        "EOF"
+    );
+}
+
+/// When the socket last heard from its peer is read off the monotonic clock with `TCP_INFO`:
+/// between a reading taken before and one after, whatever the wall clock says.
+#[test]
+fn the_arrival_is_on_the_monotonic_clock() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let SocketAddr::V4(listen) = l.local_addr().unwrap() else {
+        panic!("v4")
+    };
+    let rules = PeerRules {
+        listen,
+        peers: (Ipv4Addr::new(127, 0, 0, 0), 8),
+        fresh: FRESH,
+    };
+    let (accepted, mut client) = connect_from(&l, Ipv4Addr::new(127, 0, 0, 7));
+    let before = crate::host_clock::mono_ms();
+    std::io::Write::write_all(&mut client, b"EHLO vm\r\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let after = crate::host_clock::mono_ms();
+    let p = verify_peer(accepted.as_fd(), &rules).unwrap();
+    // One jiffy (at most 10 ms) of slack either side.
+    assert!(
+        p.heard_ms + 10 >= before && p.heard_ms <= after,
+        "{before} <= {} <= {after}",
+        p.heard_ms
+    );
 }

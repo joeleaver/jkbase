@@ -16,7 +16,7 @@ fn alloc(store: &Store, vm_id: &str, ip: &str, host_id: &str) {
             mac: "AA:FC:00:00:00:02".into(),
             host_id: host_id.into(),
             placement_epoch: 0,
-            allocated_ms: 0,
+            held_since: None,
         })
         .unwrap();
 }
@@ -42,7 +42,7 @@ fn gw_as(ip: &str, key: Option<&str>, tenant: &str, project: &str) -> Gw {
             owner: GatewayOwner {
                 tenant_id: tenant.into(),
                 project_id: project.into(),
-                allocated_ms: 0,
+                held_since: None,
             },
         }),
     }
@@ -258,11 +258,15 @@ fn a_peer_attested_for_an_earlier_allocation_sends_as_nobody() {
         mac: "AA:FC:00:00:00:02".into(),
         host_id: String::new(),
         placement_epoch: 1,
-        allocated_ms: ms,
+        held_since: Some(crate::host_clock::HeldSince {
+            host_id: "h".into(),
+            boot_id: "b".into(),
+            mono_ms: ms,
+        }),
     };
     store.save_vm_allocation(&held(1_000)).unwrap();
     let mut r = gw("172.16.0.8", None);
-    r.peer.as_mut().unwrap().owner.allocated_ms = 1_000;
+    r.peer.as_mut().unwrap().owner.held_since = held(1_000).held_since;
     assert_eq!(ok(authorize_on(&store, &r, "h")).project_id, "a");
     store.remove_vm_allocation("a").unwrap();
     store.save_vm_allocation(&held(2_000)).unwrap();

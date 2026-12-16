@@ -238,7 +238,7 @@ impl Harness {
             fresh: jkbase_control::mail::peer::FRESH,
         };
         let path = attest_socket_path(&self.sock);
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         self.attest = Some(tokio::spawn(serve_attest(
             listener,
             self.state.clone(),

@@ -2,6 +2,7 @@
 //! `authorize` accepts as a gateway sender: only a ticket from the book, once.
 
 use super::*;
+use crate::host_clock::HeldSince;
 use crate::mail::edge::edge_router;
 use crate::mail::peer::tests::send_with_fds;
 use crate::store::test_support::mail_sender;
@@ -24,10 +25,17 @@ const VM: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 7);
 
 /// `vm_id` holds `ip`, allocated a minute ago (long before any test connection).
 fn alloc(store: &Store, vm_id: &str, ip: Ipv4Addr) {
-    alloc_at(store, vm_id, ip, crate::auth::timestamp_ms() - 60_000);
+    alloc_at(store, vm_id, ip, stamp(60_000));
 }
 
-fn alloc_at(store: &Store, vm_id: &str, ip: Ipv4Addr, allocated_ms: u64) {
+/// This host's clock (host id `""`, as the fixture's edge state), `ago_ms` ago.
+fn stamp(ago_ms: u64) -> Option<HeldSince> {
+    let mut s = HeldSince::now("");
+    s.mono_ms = s.mono_ms.saturating_sub(ago_ms);
+    Some(s)
+}
+
+fn alloc_at(store: &Store, vm_id: &str, ip: Ipv4Addr, held_since: Option<HeldSince>) {
     store
         .save_vm_allocation(&VmAllocation {
             project_id: vm_id.into(),
@@ -36,7 +44,7 @@ fn alloc_at(store: &Store, vm_id: &str, ip: Ipv4Addr, allocated_ms: u64) {
             mac: "AA:FC:00:00:00:02".into(),
             host_id: String::new(),
             placement_epoch: 0,
-            allocated_ms,
+            held_since,
         })
         .unwrap();
 }
@@ -83,7 +91,7 @@ fn fixture_with(fresh: Duration, workers: usize) -> Fixture {
         fresh,
     };
     let attest = dir.path().join("edge.sock.attest");
-    let ul = UnixListener::bind(&attest).unwrap();
+    let ul = std::os::unix::net::UnixListener::bind(&attest).unwrap();
     let server = tokio::spawn(serve_attest_on(ul, st.clone(), rules, |_| true, workers));
     Fixture {
         _dir: dir,
@@ -252,7 +260,7 @@ async fn a_ticket_dies_with_the_allocation_it_named() {
     let (accepted, _client) = dial(&f.listener, VM);
     let t = ticket_of(ask(&f.attest, ATTEST_TICKET, accepted.as_raw_fd()).await);
     f.store.remove_vm_allocation("a").unwrap();
-    alloc_at(&f.store, "a", VM, crate::auth::timestamp_ms() - 30_000);
+    alloc_at(&f.store, "a", VM, stamp(30_000));
     assert_eq!(
         refused(authorize(&f.st, send(Some(&t))).await),
         RefusalCode::Unauthorized
@@ -287,7 +295,7 @@ async fn a_socket_that_heard_only_from_the_previous_holder_names_nobody() {
     client.write_all(b"EHLO vm\r\n").unwrap();
     std::thread::sleep(Duration::from_millis(20));
     f.store.remove_vm_allocation("a").unwrap();
-    alloc_at(&f.store, "b", VM, crate::auth::timestamp_ms());
+    alloc_at(&f.store, "b", VM, stamp(0));
     for op in [ATTEST_GATEWAY, ATTEST_TICKET] {
         assert_eq!(
             ask(&f.attest, op, accepted.as_raw_fd()).await,
@@ -300,17 +308,61 @@ async fn a_socket_that_heard_only_from_the_previous_holder_names_nobody() {
 
 #[test]
 fn only_data_after_the_allocation_is_the_holders() {
-    let now = 1_000_000;
-    // Allocated a minute ago, heard from 2 s ago: the holder's.
-    assert!(heard_since(now - 60_000, now, 2_000));
+    let since = 1_000_000;
+    // Allocated a minute before the data: the holder's.
+    assert!(heard_since(since, since + 60_000));
     // Heard from before (or within the slack of) the allocation: the previous holder's.
-    assert!(!heard_since(now - 1_000, now, 2_000));
-    assert!(!heard_since(now - 2_500, now, 2_000));
-    assert!(!heard_since(now, now, 0));
-    // A clock stepped back past the allocation refuses.
-    assert!(!heard_since(now + 5_000, now, 0));
-    // A row from before the stamp has held its address all along.
-    assert!(heard_since(0, now, 2_000));
+    assert!(!heard_since(since, since + HANDOVER_SLACK_MS));
+    assert!(!heard_since(since, since - 2_500));
+    // An earlier boot (0): anything this boot heard, past the first slack.
+    assert!(heard_since(0, 5_000));
+}
+
+/// Another host's stamp (an HA move the leader wrote) can't be placed on this clock: the address
+/// names nobody, though the socket is fresh and the row is the only one.
+#[tokio::test]
+async fn a_stamp_from_another_hosts_clock_names_nobody() {
+    let f = fixture();
+    let mut other = HeldSince::now("leader");
+    other.mono_ms = other.mono_ms.saturating_sub(60_000);
+    f.store.remove_vm_allocation("a").unwrap();
+    alloc_at(&f.store, "a", VM, Some(other));
+    let (accepted, _client) = dial(&f.listener, VM);
+    assert_eq!(
+        ask(&f.attest, ATTEST_TICKET, accepted.as_raw_fd()).await,
+        AttestResponse::Unknown
+    );
+    // A row from before stamps: held since before this server started, so a fresh socket names it.
+    f.store.remove_vm_allocation("a").unwrap();
+    alloc_at(&f.store, "a", VM, None);
+    tokio::time::sleep(Duration::from_millis(HANDOVER_SLACK_MS + 100)).await;
+    let (accepted, _client) = dial(&f.listener, VM);
+    ticket_of(ask(&f.attest, ATTEST_TICKET, accepted.as_raw_fd()).await);
+}
+
+/// Old data can't be made fresh by a clock step: the allocation is stamped by `allocate_vm` itself
+/// after the data arrived, and both sides read the monotonic clock (on the wall clock, a step
+/// forward between the two made the data look newer than the allocation).
+#[tokio::test]
+async fn data_from_before_a_real_allocation_names_nobody() {
+    let f = fixture();
+    let (accepted, mut client) = dial(&f.listener, VM);
+    client.write_all(b"EHLO vm\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    f.store.remove_vm_allocation("a").unwrap();
+    let slot = |o: u8| {
+        (
+            format!("tap{o}"),
+            VM.to_string(),
+            "AA:FC:00:00:00:02".to_string(),
+        )
+    };
+    let (b, created) = f.store.allocate_vm("b", "", &slot).unwrap();
+    assert!(created && b.ip == VM.to_string());
+    assert_eq!(
+        ask(&f.attest, ATTEST_TICKET, accepted.as_raw_fd()).await,
+        AttestResponse::Unknown
+    );
 }
 
 #[test]
@@ -320,7 +372,7 @@ fn tickets_are_single_use_and_expire() {
         owner: GatewayOwner {
             tenant_id: "t1".into(),
             project_id: "a".into(),
-            allocated_ms: 0,
+            held_since: None,
         },
     };
     let mut book = TicketBook::default();
@@ -358,7 +410,7 @@ fn one_address_holds_only_its_share_of_tickets() {
         owner: GatewayOwner {
             tenant_id: "t1".into(),
             project_id: "a".into(),
-            allocated_ms: 0,
+            held_since: None,
         },
     };
     let other = Ipv4Addr::new(127, 0, 0, 8);

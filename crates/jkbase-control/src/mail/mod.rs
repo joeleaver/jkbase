@@ -14,6 +14,7 @@ pub mod peer;
 pub mod policy;
 pub mod provision;
 pub mod reconcile;
+pub mod release;
 
 #[cfg(test)]
 mod tests;

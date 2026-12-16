@@ -74,7 +74,7 @@ async fn mail_submission_from_a_real_vm() {
                 mac: mac.clone(),
                 host_id: String::new(),
                 placement_epoch: 0,
-                allocated_ms: 0,
+                held_since: None,
             })
             .unwrap()
     };
@@ -93,9 +93,10 @@ async fn mail_submission_from_a_real_vm() {
     });
     // Attestation with the production rules: the peer is read from the accepted socket, which
     // must be on 172.16.0.1:587 from a bridge address.
-    let attest_uds =
-        tokio::net::UnixListener::bind(jkbase_common::mail_attest::attest_socket_path(&sock))
-            .unwrap();
+    let attest_uds = std::os::unix::net::UnixListener::bind(
+        jkbase_common::mail_attest::attest_socket_path(&sock),
+    )
+    .unwrap();
     let attest_server = tokio::spawn(serve_attest(
         attest_uds,
         edge,

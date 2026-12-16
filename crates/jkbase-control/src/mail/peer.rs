@@ -19,6 +19,12 @@
 //! deliver anything (the new holder answers it with `RST`), so the attestation also checks that
 //! the data arrived after the current holder took the address (`crate::mail::attest`).
 //!
+//! **When it arrived** ([`Peer::heard_ms`]) is read in the same breath as `TCP_INFO`: the host's
+//! monotonic clock (`crate::host_clock`, the one TCP's jiffies run on) just before the
+//! `getsockopt`, less `tcpi_last_data_recv`. Anything that delays the read (a busy socket lock, a
+//! preempted thread) makes the data look older, never newer; nothing the edge controls (closing
+//! our copy, the answer) runs in between.
+//!
 //! **What it relies on the deployment for**: that only a real VM can be the remote end of such a
 //! socket. A host process can't make one without binding `172.16.0.1:587`, which systemd holds
 //! (no `SO_REUSEPORT`) and which is below 1024 (the edge has no capabilities); the edge's
@@ -58,9 +64,12 @@ pub const FRESH: Duration = Duration::from_secs(5);
 pub struct Peer {
     /// The VM address: the remote end.
     pub ip: Ipv4Addr,
-    /// How long ago the socket last received data (or completed its handshake), ms; within
-    /// [`PeerRules::fresh`].
+    /// How long before the read the socket last received data (or completed its handshake), ms;
+    /// within [`PeerRules::fresh`].
     pub idle_ms: u32,
+    /// When that was, `CLOCK_MONOTONIC` ms (`crate::host_clock`): at or before the real arrival,
+    /// to within the kernel's jiffy.
+    pub heard_ms: u64,
 }
 
 impl PeerRules {
@@ -178,6 +187,8 @@ pub fn verify_peer(fd: BorrowedFd<'_>, rules: &PeerRules) -> Result<Peer, NotAPe
     if int_opt(raw, libc::SOL_SOCKET, libc::SO_ACCEPTCONN)? != 0 {
         return Err(NotAPeer::Listener);
     }
+    // The clock first, then the socket: a delay between them only ages the data.
+    let read_at = crate::host_clock::mono_ms();
     let info: libc::tcp_info = getsockopt(raw, libc::IPPROTO_TCP, libc::TCP_INFO)?;
     if info.tcpi_state != TCP_ESTABLISHED {
         return Err(NotAPeer::NotEstablished);
@@ -197,29 +208,33 @@ pub fn verify_peer(fd: BorrowedFd<'_>, rules: &PeerRules) -> Result<Peer, NotAPe
     if !rules.peer_ok(peer) {
         return Err(NotAPeer::WrongPeer);
     }
-    Ok(Peer { ip: peer, idle_ms })
+    Ok(Peer {
+        ip: peer,
+        idle_ms,
+        heard_ms: read_at.saturating_sub(u64::from(idle_ms)),
+    })
 }
 
-/// Descriptors one message may carry before we call it malformed (more is refused, all closed).
-const MAX_FDS: usize = 4;
+/// `SCM_MAX_FD`: the most descriptors one message can carry. The control buffer holds that many,
+/// so the kernel never truncates it (and so never closes what didn't fit in our thread).
+const MAX_FDS: usize = 253;
 
-/// One `recvmsg` on a Unix stream: the op byte and the descriptors it carried, each owned (so
-/// every one is closed when dropped, the wanted one included). `Ok(None)` = EOF. A truncated
-/// control message is an error: the kernel closed what didn't fit, and the sender sent too much.
-/// Blocks as `sock` does. **Call it off the async runtime**: the final close of a descriptor the
-/// sender passed (here, for one that didn't fit, or later when one is dropped) runs in the caller's
-/// thread and can block for as long as the sender's `SO_LINGER` says (`crate::mail::attest`).
-pub fn recv_with_fds(sock: RawFd) -> io::Result<Option<(u8, Vec<OwnedFd>)>> {
+/// One `recvmsg` on a Unix stream: the op byte (`Ok(None)` = EOF), every descriptor it carried
+/// pushed onto `into`, owned, in every case, error included, so the caller decides where they are
+/// closed. **The caller must close them off the async runtime, without waiting** (the final close
+/// of a socket the sender passed can block for as long as its `SO_LINGER` says:
+/// `crate::mail::release`). Blocks as `sock` does. A truncated control message is an error.
+pub fn recv_with_fds(sock: RawFd, into: &mut Vec<OwnedFd>) -> io::Result<Option<u8>> {
     let mut byte = 0u8;
     let mut iov = libc::iovec {
         iov_base: (&raw mut byte).cast(),
         iov_len: 1,
     };
     // u64-aligned control buffer, room for MAX_FDS descriptors.
-    let mut cbuf = [0u64; 8];
+    let mut cbuf = [0u64; 130];
     // SAFETY: CMSG_SPACE is a pure size computation.
     let space = unsafe { libc::CMSG_SPACE((MAX_FDS * size_of::<RawFd>()) as u32) } as usize;
-    debug_assert!(space <= size_of::<[u64; 8]>());
+    debug_assert!(space <= size_of::<[u64; 130]>());
     // SAFETY: msghdr is plain data; zeroed is its "nothing set" state.
     let mut msg: libc::msghdr = unsafe { zeroed() };
     msg.msg_iov = &mut iov;
@@ -231,7 +246,6 @@ pub fn recv_with_fds(sock: RawFd) -> io::Result<Option<(u8, Vec<OwnedFd>)>> {
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut fds = Vec::new();
     // SAFETY: walking the control buffer the kernel filled, with the libc CMSG macros; each
     // SCM_RIGHTS payload is an array of descriptors now ours.
     unsafe {
@@ -241,7 +255,7 @@ pub fn recv_with_fds(sock: RawFd) -> io::Result<Option<(u8, Vec<OwnedFd>)>> {
                 let data = libc::CMSG_DATA(c).cast::<RawFd>();
                 let len = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
                 for i in 0..len / size_of::<RawFd>() {
-                    fds.push(OwnedFd::from_raw_fd(data.add(i).read_unaligned()));
+                    into.push(OwnedFd::from_raw_fd(data.add(i).read_unaligned()));
                 }
             }
             c = libc::CMSG_NXTHDR(&msg, c);
@@ -253,10 +267,14 @@ pub fn recv_with_fds(sock: RawFd) -> io::Result<Option<(u8, Vec<OwnedFd>)>> {
             "control message truncated",
         ));
     }
-    if n == 0 {
-        return Ok(None);
-    }
-    Ok(Some((byte, fds)))
+    Ok((n > 0).then_some(byte))
+}
+
+/// The uid on the other end of a Unix stream (`SO_PEERCRED`), or `None` if the kernel won't say.
+pub fn unix_peer_uid(sock: BorrowedFd<'_>) -> Option<u32> {
+    getsockopt::<libc::ucred>(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED)
+        .ok()
+        .map(|c| c.uid)
 }
 
 #[cfg(test)]

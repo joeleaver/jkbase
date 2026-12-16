@@ -151,7 +151,7 @@ async fn managed_db_dedicated_leg_e2e() {
             mac: guest_mac.to_string(),
             host_id: String::new(),
             placement_epoch: 0,
-            allocated_ms: 0,
+            held_since: None,
         })
         .unwrap();
     gw_store.set_db_splice_secret("ded", splice_secret).unwrap();
@@ -394,7 +394,7 @@ async fn managed_db_dedicated_leg_fullstack_e2e() {
             mac: "AA:FC:00:00:16:02".to_string(),
             host_id: String::new(),
             placement_epoch: 0,
-            allocated_ms: 0,
+            held_since: None,
         })
         .unwrap();
     gw_store.set_db_splice_secret("ded", splice_secret).unwrap();
