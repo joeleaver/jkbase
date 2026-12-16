@@ -102,7 +102,8 @@ pub(super) fn prepare(
     let to = parse_recipient_list("to", &req.to)?;
     let recipients = envelope(to.iter().map(|m| m.addr.as_str()))?;
     let msg = decode(raw_b64)?;
-    let (prepared, _) = normalise(&msg, recipients, msg_id, now_unix)?;
+    // The API's stream and list are its own fields: our header fields are only stripped here.
+    let (prepared, _) = normalise(&msg, recipients, msg_id, now_unix, false)?;
     Ok(prepared)
 }
 
@@ -128,7 +129,7 @@ pub(super) fn submission(
     }
     let to = parse_recipient_list("RCPT TO", rcpts)?;
     let recipients = envelope(to.iter().map(|m| m.addr.as_str()))?;
-    normalise(msg, recipients, msg_id, now_unix)
+    normalise(msg, recipients, msg_id, now_unix, true)
 }
 
 fn normalise(
@@ -136,11 +137,16 @@ fn normalise(
     recipients: Vec<String>,
     msg_id: &str,
     now_unix: u64,
+    read_directives: bool,
 ) -> Result<(Prepared, Directives), MessageError> {
     let (fields, body) = split_headers(msg)?;
-    let directives = Directives {
-        stream: directive("Jkbase-Mail-Stream", &fields)?,
-        list: directive("Jkbase-Mail-List", &fields)?,
+    let directives = if read_directives {
+        Directives {
+            stream: directive("Jkbase-Mail-Stream", &fields)?,
+            list: directive("Jkbase-Mail-List", &fields)?,
+        }
+    } else {
+        Directives::default()
     };
 
     let from = single("From", &fields)?.ok_or_else(|| invalid("raw: no From header"))?;

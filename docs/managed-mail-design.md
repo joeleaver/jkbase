@@ -507,6 +507,15 @@ build found a reason to differ):**
   its project's and reaches the backend with the directive header stripped; its own key is
   accepted, another project's refused; the same address as a DB VM's or nobody's is refused at the
   banner; and the host's own connection to `172.16.0.1:587` is dropped.
+- **Accepted trade-offs.** The server trusts the source address the edge reports, so a
+  compromised edge could now send keyless as any sendable app VM's project (before M3 it could
+  only use keys that passed through it); closing that needs the server to read the peer itself
+  (the accepted fd over `SCM_RIGHTS`). A refusal at connect closes at once, without the linger, so
+  refused VMs can't hold accept slots. A session holds one of its tenant's send-pool slots for its
+  whole life (up to 10 min), so an app that pools many idle SMTP connections can crowd its own
+  tenant's API sends, never another tenant's. A message whose session is cut off by drain while
+  it spools may still be sent, and the client, seeing no `250`, may send it again: delivery is
+  at least once.
 - **Not done in M3:** installing the socket unit and adding the `--submission-*` flags to the
   unit's `ExecStart` (M6, with the rest of activation); the Stalwart `.mail` VM as a sender (§12).
 

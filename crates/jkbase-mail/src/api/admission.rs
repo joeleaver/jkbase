@@ -144,8 +144,6 @@ impl Pool {
         self.state.lock().unwrap().requests
     }
 
-    /// Admit one request from `client`; it holds nothing yet but its request count. Its own cap
-    /// is checked first, so a client at its cap is told so (429) even when the pool is full.
     /// Parse budget for a complete body of `len` bytes: `None` if it isn't free within
     /// [`PROCESS_WAIT`]. A pool without parse budget hands out an empty permit. Taken only once
     /// the whole body is here, so a slow client never holds it.
@@ -160,6 +158,8 @@ impl Pool {
             .and_then(Result::ok)
     }
 
+    /// Admit one request from `client`; it holds nothing yet but its request count. Its own cap
+    /// is checked first, so a client at its cap is told so (429) even when the pool is full.
     pub fn enter(self: &Arc<Self>, client: ClientId) -> Result<Ticket, Refused> {
         let mut st = self.state.lock().unwrap();
         let mine = st.clients.get(&client).map_or(0, |u| u.requests);

@@ -341,3 +341,15 @@ async fn data_is_charged_to_the_tenant() {
     assert_eq!(code, 452);
     assert_eq!(s.edge.state.sends.used(), 0, "charge returned");
 }
+
+/// A refused message leaves the session open, and its DATA charge goes back while it is.
+#[tokio::test]
+async fn a_refused_message_returns_its_charge() {
+    let s = setup().await;
+    let mut c = from(APP, s.addr).await;
+    c.hello().await;
+    let (code, _) = send(&mut c, "Subject: no From here\r\n\r\nbody\r\n").await;
+    assert_eq!(code, 554);
+    assert_eq!(s.edge.state.sends.used(), 0, "charge returned");
+    assert_eq!(c.cmd("NOOP").await, 250, "the session is still open");
+}

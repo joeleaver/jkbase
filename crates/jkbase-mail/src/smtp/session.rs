@@ -21,6 +21,11 @@ pub(crate) enum End {
     Closed,
     /// We closed it after a reply (a framing violation, a limit, a timeout, stop).
     Dropped(&'static str),
+    /// The handler refused the peer before the banner. Closed at once, without the linger: the
+    /// peer has been sent nothing it could be mid-way through answering, and a refused address
+    /// must not keep its accept slot for the linger's 2 s (a crowd of refused VMs reconnecting
+    /// would otherwise hold every slot).
+    Refused,
 }
 
 pub(crate) struct Session<H: Handler> {
@@ -110,7 +115,7 @@ impl<H: Handler> Session<H> {
             }
             Err(r) => {
                 self.reply(&r).await;
-                return End::Dropped("refused at connect");
+                return End::Refused;
             }
         }
         let banner = Reply::new(220, "", format!("{} ESMTP", self.cfg.hostname));
@@ -330,6 +335,7 @@ impl<H: Handler> Session<H> {
                 self.greeted = false;
                 self.txn = None;
                 self.info.authenticated = false;
+                self.conn = H::Conn::default();
                 self.info.helo.clear();
                 Step::Raw(Vec::new())
             }
