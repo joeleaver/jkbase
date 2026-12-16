@@ -30,6 +30,9 @@ use super::edge::MAX_EDGE_BODY;
 pub const DELIVER_CONCURRENCY: usize = 8;
 /// How long a delivery waits for a slot before telling the edge to retry.
 const DELIVER_SLOT_WAIT: Duration = Duration::from_secs(5);
+/// How long a deliver's body may take to arrive: 25 MiB over a local socket takes well under
+/// a second, so this only ever cuts a stalled (or hostile) edge.
+const DELIVER_BODY_READ: Duration = Duration::from_secs(30);
 /// Longest stored failure reason.
 const MAX_REASON: usize = 200;
 
@@ -210,8 +213,16 @@ async fn deliver(State(st): State<Arc<InboundEdge>>, req: axum::extract::Request
     else {
         return retry("busy");
     };
-    let Ok(body) = axum::body::to_bytes(req.into_body(), MAX_DELIVER_BODY).await else {
-        return StatusCode::BAD_REQUEST.into_response();
+    // Bounded in time too, so a slow upload can't sit on a slot.
+    let body = match tokio::time::timeout(
+        DELIVER_BODY_READ,
+        axum::body::to_bytes(req.into_body(), MAX_DELIVER_BODY),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => return retry("body read timed out"),
     };
     let Some((meta, message)) = split_body(&body) else {
         return StatusCode::BAD_REQUEST.into_response();

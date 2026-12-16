@@ -106,6 +106,15 @@ fn authserv_id(value: &[u8]) -> String {
     out.trim_matches('"').trim_end_matches('.').to_string()
 }
 
+/// Whether a DMARC result that couldn't finish (DNS trouble) should defer: only when it could
+/// have rejected, i.e. the record is unknown or says `p=reject`, and no trusted seal overrides
+/// it. A known `p=none` or `p=quarantine` accepts, as a definite fail would.
+fn defers(dmarc: &mail_auth::DmarcOutput, trusted_arc: bool) -> bool {
+    matches!(dmarc.result(), DmarcResult::TempError(_))
+        && !trusted_arc
+        && (dmarc.dmarc_record().is_none() || dmarc.policy() == Policy::Reject)
+}
+
 /// The one author domain (lowercase, no trailing dot) of a message with exactly one `From`
 /// field whose mailboxes all share a domain; `None` otherwise.
 pub fn author_domain(msg: &AuthenticatedMessage<'_>) -> Option<String> {
@@ -119,10 +128,9 @@ pub fn author_domain(msg: &AuthenticatedMessage<'_>) -> Option<String> {
     }
     let mut domain: Option<String> = None;
     for addr in &msg.from {
-        let d = addr
-            .rsplit_once('@')?
-            .1
-            .trim_end_matches('.')
+        // As an A-label, the form mail-auth compares in: `bücher.example` and its
+        // `xn--bcher-kva.example` are one domain, not two.
+        let d = mail_auth::common::to_a_label(addr.rsplit_once('@')?.1.trim_end_matches('.'))
             .to_ascii_lowercase();
         if d.is_empty() || domain.as_ref().is_some_and(|x| *x != d) {
             return None;
@@ -266,9 +274,8 @@ impl MailAuthenticator {
             .with_dmarc_result(&dmarc);
         let verdict = if dmarc_rejects(dmarc.policy(), &dmarc.result(), trusted_arc) {
             Verdict::Reject("rejected by the sender domain's DMARC policy")
-        } else if matches!(dmarc.result(), DmarcResult::TempError(_)) {
-            // The policy isn't known, so neither is whether it says reject.
-            Verdict::Defer("the sender domain's DMARC record could not be read; try later")
+        } else if defers(&dmarc, trusted_arc) {
+            Verdict::Defer("the sender domain's DMARC check could not finish; try later")
         } else {
             Verdict::Accept
         };
@@ -339,6 +346,12 @@ mod tests {
             Some("bank.example"),
             "two mailboxes, one domain"
         );
+        assert_eq!(
+            one("From: a@bücher.example, b@xn--bcher-kva.example\r\n\r\nb\r\n".as_bytes())
+                .as_deref(),
+            Some("xn--bcher-kva.example"),
+            "a U-label and its A-label are one domain"
+        );
         for bad in [
             &b"From: ceo@bank.example\r\nFrom: x@evil.example\r\n\r\nb\r\n"[..],
             b"From: ceo@bank.example\r\nfrom: ceo@bank.example\r\n\r\nb\r\n",
@@ -400,6 +413,27 @@ mod tests {
             !dmarc_rejects(Policy::Reject, &temp, false),
             "DNS trouble never rejects"
         );
+    }
+
+    #[test]
+    fn dns_trouble_defers_only_where_it_could_reject() {
+        use mail_auth::common::parse::TxtRecordParser;
+        let temp = || DmarcResult::TempError(mail_auth::Error::Io("dns".into()));
+        let unknown = mail_auth::DmarcOutput::default().with_dkim_result(temp());
+        assert!(
+            defers(&unknown, false),
+            "no record read: it might say reject"
+        );
+        assert!(
+            !defers(&unknown, true),
+            "a trusted seal overrides reject anyway"
+        );
+        let none = mail_auth::dmarc::Dmarc::parse(b"v=DMARC1; p=none").unwrap();
+        let known = mail_auth::DmarcOutput::default()
+            .with_dkim_result(temp())
+            .with_record(std::sync::Arc::new(none));
+        assert!(!defers(&known, false), "a known p=none accepts");
+        assert!(!defers(&mail_auth::DmarcOutput::default(), false));
     }
 
     #[test]
