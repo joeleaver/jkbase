@@ -15,10 +15,9 @@
 //! The spool holds what the server authorized and nothing it didn't: the tenancy fields come from
 //! the [`Authorization`], never the message.
 
-use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use bytes::Bytes;
@@ -26,6 +25,8 @@ use jkbase_common::mail_edge::Authorization;
 use jkbase_substrate::redb_control::RedbControlStore;
 use jkbase_substrate::{ControlStore, Guard, SubstrateError, Write};
 use serde::{Deserialize, Serialize};
+
+use crate::spool_budget::{Over, SpoolBudget};
 
 const ENVELOPES: &str = "env";
 /// Send ids whose reservation must still be released (body orphaned by a crash, or a failed
@@ -68,6 +69,9 @@ pub enum SpoolError {
     /// Accepting would take the project past its queued-bytes ceiling.
     #[error("the project's mail queue is full")]
     OverCap,
+    /// The host-wide spool ceiling (§4(b)): nobody's mail fits until some drains.
+    #[error("the host's mail spool is full")]
+    HostFull,
     #[error("spool write failed: {0}")]
     Io(String),
 }
@@ -75,9 +79,10 @@ pub enum SpoolError {
 pub struct Spool {
     store: RedbControlStore,
     bodies: PathBuf,
-    /// Bytes spooled per project, the ceiling's ledger. Rebuilt from the envelopes at open; an
-    /// accept reserves here *before* it writes, so two concurrent accepts can't both squeeze in.
-    queued: Mutex<HashMap<String, u64>>,
+    /// Bytes spooled per project and host-wide (shared with the inbound spool), the ceilings'
+    /// ledger. Rebuilt from the envelopes at open; an accept reserves here *before* it writes, so
+    /// two concurrent accepts can't both squeeze in.
+    budget: Arc<SpoolBudget>,
 }
 
 /// A send id becomes a file name: allow only what the server mints.
@@ -100,6 +105,14 @@ fn fsync_dir(dir: &Path) -> std::io::Result<()> {
 impl Spool {
     /// Open (creating) the spool in `dir`, sweep crash leftovers, and rebuild the ledger.
     pub async fn open(dir: impl AsRef<Path>) -> anyhow::Result<Spool> {
+        Self::open_with_budget(dir, SpoolBudget::unlimited()).await
+    }
+
+    /// [`Spool::open`], counting into a `budget` shared with the inbound spool.
+    pub async fn open_with_budget(
+        dir: impl AsRef<Path>,
+        budget: Arc<SpoolBudget>,
+    ) -> anyhow::Result<Spool> {
         let dir = dir.as_ref();
         let bodies = dir.join(BODIES);
         std::fs::create_dir_all(&bodies)
@@ -109,14 +122,11 @@ impl Spool {
         let spool = Spool {
             store,
             bodies,
-            queued: Mutex::new(HashMap::new()),
+            budget,
         };
-        let envelopes = spool.all().await?;
-        let mut queued = HashMap::new();
-        for e in &envelopes {
-            *queued.entry(e.project_id.clone()).or_insert(0) += e.size;
+        for e in spool.all().await? {
+            spool.budget.restore(e.size, e.size, &[&e.project_id]);
         }
-        *spool.queued.lock().unwrap() = queued;
         spool.sweep().await?;
         Ok(spool)
     }
@@ -168,13 +178,13 @@ impl Spool {
             return Err(SpoolError::Io("server minted an unusable send id".into()));
         }
         let size = body.len() as u64;
+        match self
+            .budget
+            .reserve(size, size, &[(&auth.project_id, auth.queued_bytes_max)])
         {
-            let mut q = self.queued.lock().unwrap();
-            let cur = q.entry(auth.project_id.clone()).or_insert(0);
-            if cur.saturating_add(size) > auth.queued_bytes_max {
-                return Err(SpoolError::OverCap);
-            }
-            *cur += size;
+            Ok(()) => {}
+            Err(Over::Host) => return Err(SpoolError::HostFull),
+            Err(Over::Project(_)) => return Err(SpoolError::OverCap),
         }
         let env = Envelope {
             send_id: auth.send_id.clone(),
@@ -244,23 +254,12 @@ impl Spool {
     }
 
     fn unreserve(&self, project_id: &str, size: u64) {
-        let mut q = self.queued.lock().unwrap();
-        if let Some(cur) = q.get_mut(project_id) {
-            *cur = cur.saturating_sub(size);
-            if *cur == 0 {
-                q.remove(project_id);
-            }
-        }
+        self.budget.release(size, size, &[project_id]);
     }
 
-    /// Bytes spooled for `project_id`.
+    /// Bytes spooled for `project_id` (outbound and inbound: the ledger is shared).
     pub fn queued_bytes(&self, project_id: &str) -> u64 {
-        self.queued
-            .lock()
-            .unwrap()
-            .get(project_id)
-            .copied()
-            .unwrap_or(0)
+        self.budget.project(project_id)
     }
 
     /// Every envelope, in send-id order.

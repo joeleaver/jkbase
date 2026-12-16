@@ -53,8 +53,15 @@ impl ClientId {
             .and_then(|v| v.trim().parse::<IpAddr>().ok());
         match ip {
             None => ClientId::Unknown,
-            Some(IpAddr::V4(v4)) => ClientId::Addr(IpAddr::V4(v4)),
-            Some(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(ip) => ClientId::from_ip(ip),
+        }
+    }
+
+    /// A peer address, IPv6 masked to its /64 and IPv4-mapped IPv6 as IPv4.
+    pub fn from_ip(ip: IpAddr) -> ClientId {
+        match ip {
+            IpAddr::V4(v4) => ClientId::Addr(IpAddr::V4(v4)),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
                 Some(v4) => ClientId::Addr(IpAddr::V4(v4)),
                 None => {
                     let s = v6.segments();
@@ -183,6 +190,17 @@ impl Ticket {
         }
         self.bytes += n;
         Ok(())
+    }
+
+    /// Give back `n` of this ticket's bytes (an SMTP session keeps its ticket across messages).
+    pub fn release(&mut self, n: usize) {
+        let n = n.min(self.bytes);
+        let mut st = self.pool.state.lock().unwrap();
+        st.used -= n;
+        if let Some(u) = st.clients.get_mut(&self.client) {
+            u.bytes -= n;
+        }
+        self.bytes -= n;
     }
 
     /// Parse budget for a complete body of `len` bytes: `None` if it isn't free within

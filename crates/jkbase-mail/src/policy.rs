@@ -94,7 +94,11 @@ impl UdsPolicyClient {
     }
 
     /// POST `body` as JSON to `path`; `Ok((status, body))` for any status the server answered.
-    async fn post(&self, path: &str, body: Vec<u8>) -> Result<(StatusCode, Bytes), PolicyError> {
+    pub(crate) async fn post(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<(StatusCode, Bytes), PolicyError> {
         match tokio::time::timeout(self.timeout, self.post_inner(path, body)).await {
             Ok(r) => r,
             Err(_) => Err(PolicyError::Retryable("timed out".into())),
@@ -138,7 +142,7 @@ impl UdsPolicyClient {
     }
 
     /// A call whose 200 carries a JSON answer.
-    async fn call<Req: Serialize + Sync, Resp: DeserializeOwned>(
+    pub(crate) async fn call<Req: Serialize + Sync, Resp: DeserializeOwned>(
         &self,
         path: &str,
         req: &Req,
@@ -152,7 +156,7 @@ impl UdsPolicyClient {
     }
 
     /// A report whose answer is the status alone.
-    async fn report<Req: Serialize + Sync>(
+    pub(crate) async fn report<Req: Serialize + Sync>(
         &self,
         path: &str,
         req: &Req,

@@ -60,7 +60,7 @@ pub use body::{BODY_GRACE, BODY_READ_TIMEOUT, MIN_BODY_RATE};
 pub use keygate::{GATE_LIMITS, GateLimits, KeyCache, KeyGate};
 pub use serve::{
     CONN_BUF_BYTES, FD_HEADROOM, HEADER_READ_TIMEOUT, MAX_CONNECTIONS, MIN_OPEN_FILES,
-    check_open_files, serve,
+    check_open_files, check_open_files_for, serve,
 };
 
 /// Largest `/v1/send` body. A 10 MiB message (D9) base64-encoded in `raw` is ~13.4 MiB, plus the

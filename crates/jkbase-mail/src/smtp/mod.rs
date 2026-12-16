@@ -1,0 +1,191 @@
+//! A strict SMTP server core (design §4(b), P0-MAIL-4), shared by inbound MX (`:25`, M4) and VM
+//! submission (`172.16.0.1:587`, M3).
+//!
+//! The protocol rules live here; what to do with a sender, a recipient and a message is the
+//! [`Handler`]'s. `smtp-proto` parses command lines and writes the EHLO reply; everything below
+//! the command grammar is ours:
+//!
+//! - **Framing** ([`framing`]): strict CRLF everywhere. A bare LF or bare CR in a command or in
+//!   DATA ends the session; end of data is only `<CRLF>.<CRLF>`. This is the SMTP-smuggling rule
+//!   (the 2023 Postfix/Exim/Sendmail class): no other byte sequence ends a message, so no hidden
+//!   second message can ride inside one.
+//! - **Limits:** lines ≤ 1000 octets with the CRLF (RFC 5321 §4.5.3.1); the message size is
+//!   enforced while DATA streams (`552` and close at the cap, not after reading it all); at most
+//!   [`SmtpConfig::max_recipients`] RCPT; command, DATA and whole-session deadlines; bytes and
+//!   connections per source address and in all through the admission [`Pool`].
+//! - **Pipelining** (RFC 2920) is allowed with a bounded buffer: the reader only reads when no full
+//!   line is buffered, so a flood of pipelined commands costs at most one line plus one read.
+//! - `8BITMIME` and `SMTPUTF8` on; `CHUNKING`/`BDAT`, `VRFY`, `EXPN` and `AUTH` off. A `BDAT` is
+//!   answered and the session closed, since its chunk bytes would otherwise be read as commands.
+//! - **STARTTLS** (RFC 3207): anything the client pipelined after `STARTTLS` closes the session
+//!   (the 2011 plaintext command-injection class); the session state resets after the handshake.
+//! - **Drain:** on stop, a session waiting for a command gets `421`; one inside DATA gets
+//!   [`SmtpConfig::drain_grace`] to finish (its message is then handled normally), then `421`.
+//!
+//! [`Pool`]: crate::api::admission::Pool
+
+pub mod framing;
+pub mod server;
+mod session;
+pub mod tls;
+
+use std::fmt;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use async_trait::async_trait;
+
+pub use server::serve;
+pub use tls::TlsSource;
+
+/// The RFC 5321 line limit, CRLF included, for commands and message lines alike.
+pub const MAX_LINE: usize = 1000;
+
+/// One server's protocol settings.
+#[derive(Clone, Debug)]
+pub struct SmtpConfig {
+    /// Our name in the banner, EHLO and `Received:` (`mx.{domain}`).
+    pub hostname: String,
+    /// The `SIZE` we advertise; a [`Handler`] may lower it per transaction.
+    pub max_message: u64,
+    pub max_recipients: usize,
+    /// Messages one session may send before it's told to reconnect.
+    pub max_messages: usize,
+    /// Rejected commands one session may make before it's dropped.
+    pub max_errors: usize,
+    /// Commands one session may make in all (a NOOP loop holds a slot forever otherwise).
+    pub max_commands: usize,
+    /// Waiting for the next command (RFC 5321 §4.5.3.2 suggests 5 minutes).
+    pub command_timeout: Duration,
+    /// Waiting for the next DATA bytes.
+    pub data_timeout: Duration,
+    /// One message's whole DATA phase.
+    pub data_deadline: Duration,
+    /// One connection, start to end.
+    pub session_deadline: Duration,
+    /// STARTTLS handshake.
+    pub tls_timeout: Duration,
+    /// After stop: how long a session already in DATA may take to finish.
+    pub drain_grace: Duration,
+}
+
+impl SmtpConfig {
+    pub fn new(hostname: impl Into<String>, max_message: u64) -> SmtpConfig {
+        SmtpConfig {
+            hostname: hostname.into(),
+            max_message,
+            max_recipients: 100,
+            max_messages: 50,
+            max_errors: 10,
+            max_commands: 1000,
+            command_timeout: Duration::from_secs(300),
+            data_timeout: Duration::from_secs(180),
+            data_deadline: Duration::from_secs(600),
+            session_deadline: Duration::from_secs(1800),
+            tls_timeout: Duration::from_secs(30),
+            drain_grace: Duration::from_secs(20),
+        }
+    }
+}
+
+/// One reply line: `code`, enhanced status code (RFC 3463) and text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub code: u16,
+    pub status: String,
+    pub text: String,
+}
+
+impl Reply {
+    pub fn new(code: u16, status: &str, text: impl Into<String>) -> Reply {
+        Reply {
+            code,
+            status: status.into(),
+            text: text.into(),
+        }
+    }
+
+    /// The wire form, `CRLF`-terminated. The text is ours, but anything that isn't printable ASCII
+    /// is replaced so a reply can never carry a line break.
+    pub fn wire(&self) -> Vec<u8> {
+        let text: String = self
+            .text
+            .chars()
+            .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+            .collect();
+        if self.status.is_empty() {
+            format!("{} {}\r\n", self.code, text).into_bytes()
+        } else {
+            format!("{} {} {}\r\n", self.code, self.status, text).into_bytes()
+        }
+    }
+
+    /// Drop the enhanced code: the banner, `354` and the HELO reply carry none (RFC 2034 §3).
+    pub fn without_status(mut self) -> Reply {
+        self.status.clear();
+        self
+    }
+
+    pub fn is_positive(&self) -> bool {
+        (200..400).contains(&self.code)
+    }
+}
+
+impl fmt::Display for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} {}", self.code, self.status, self.text)
+    }
+}
+
+/// What a handler is told about the session.
+#[derive(Clone, Debug)]
+pub struct SessionInfo {
+    pub peer: IpAddr,
+    /// The EHLO/HELO name as given (syntax-checked by the parser, not verified).
+    pub helo: String,
+    pub tls: bool,
+    pub esmtp: bool,
+}
+
+/// The transaction so far: the reverse-path and the recipients the handler accepted, each with
+/// what the handler chose to remember about it.
+#[derive(Debug)]
+pub struct Envelope<R> {
+    /// `""` for the null reverse-path.
+    pub from: String,
+    pub smtputf8: bool,
+    pub recipients: Vec<(String, R)>,
+}
+
+/// The application side of a session. Every method may refuse with a [`Reply`].
+#[async_trait]
+pub trait Handler: Send + Sync + 'static {
+    /// What the handler remembers about each accepted recipient.
+    type Rcpt: Send + Sync + 'static;
+
+    /// A new connection, before the banner. Refuse with a `4xx`/`5xx` to close it there.
+    async fn connect(&self, _peer: IpAddr) -> Result<(), Reply> {
+        Ok(())
+    }
+
+    async fn mail_from(&self, _s: &SessionInfo, _from: &str) -> Result<(), Reply> {
+        Ok(())
+    }
+
+    /// May `to` be a recipient of this transaction?
+    async fn rcpt(
+        &self,
+        s: &SessionInfo,
+        txn: &Envelope<Self::Rcpt>,
+        to: &str,
+    ) -> Result<Self::Rcpt, Reply>;
+
+    /// The largest message this transaction takes (at most the advertised `SIZE`).
+    fn max_size(&self, _txn: &Envelope<Self::Rcpt>, advertised: u64) -> u64 {
+        advertised
+    }
+
+    /// The whole message, dot-unstuffed, CRLF line ends. The reply ends the transaction; a
+    /// positive one is a promise (inbound: P0-MAIL-5, only after the message is durable).
+    async fn data(&self, s: &SessionInfo, txn: Envelope<Self::Rcpt>, message: Vec<u8>) -> Reply;
+}

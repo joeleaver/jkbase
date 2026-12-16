@@ -6,14 +6,24 @@
 //! over the local socket ([`policy`]); this process parses strictly ([`message`]), spools durably
 //! before it answers `202` ([`spool`], P0-MAIL-5), hands messages to the [`backend`], and
 //! authenticates provider events before reporting them ([`sns`], P0-MAIL-9).
+//!
+//! Inbound (M4): the `:25` MX ([`smtp`], socket-activated through [`activation`]) takes mail for
+//! tenant domains, decides recipients at RCPT time over the same socket, authenticates it
+//! (SPF/DKIM/DMARC/ARC), spools it durably before `250` and hands each recipient's copy to the
+//! server, which signs it and POSTs it into the project's app ([`inbound`]). Both spools count
+//! against one host-wide ceiling ([`spool_budget`]).
 
+pub mod activation;
 pub mod api;
 pub mod backend;
 pub mod events;
+pub mod inbound;
 pub mod message;
 pub mod policy;
+pub mod smtp;
 pub mod sns;
 pub mod spool;
+pub mod spool_budget;
 pub mod worker;
 
 /// `n` random bytes from the OS, as lowercase hex: message ids and capture ids.

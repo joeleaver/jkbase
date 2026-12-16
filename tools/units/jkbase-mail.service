@@ -6,8 +6,11 @@ Description=jkbase managed mail edge (sandboxed; docs/managed-mail-design.md §3
 # jkbase-server owns, which admits only this unit's uid (SO_PEERCRED). The server creates the
 # socket, so start after it; Wants (not Requires) so a server restart doesn't bounce the edge:
 # spooled mail waits, and the edge's socket client reconnects.
-After=network-online.target jkbase.service
+After=network-online.target jkbase.service jkbase-mail-smtp.socket
 Wants=network-online.target jkbase.service
+# The inbound MX's :25 (M4). Without the socket installed the edge runs send-only: drop
+# `--smtp-hostname` below too, since socket activation with the name but no socket is refused.
+Sockets=jkbase-mail-smtp.socket
 
 # Install (not done by provision.sh or deploy-server.sh yet; nothing here changes prod):
 #   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin jkbase-mail
@@ -52,26 +55,38 @@ ExecStart=/usr/local/bin/jkbase-mail \
     --ses-credentials-file ${CREDENTIALS_DIRECTORY}/ses-send \
     --ses-region ca-central-1 \
     --sqs-queue-url https://sqs.ca-central-1.amazonaws.com/315720995216/jkbase-mail-events \
-    --sns-topic-arn arn:aws:sns:ca-central-1:315720995216:jkbase-mail-events
+    --sns-topic-arn arn:aws:sns:ca-central-1:315720995216:jkbase-mail-events \
+    --spool-max-mib 4096 \
+    --smtp-hostname mx.jkbase.app \
+    --smtp-max-connections 500 \
+    --smtp-per-ip 10 \
+    --smtp-memory-mib 384
+# SPF/DKIM/DMARC lookups use the system resolver unless `--dns-server` names one. The host's
+# resolver is jkbase-server's forwarder on 172.16.0.1, which IPAddressDeny below blocks for this
+# unit: choosing the edge's resolver is part of turning the MX on (M6).
 Restart=on-failure
 RestartSec=2
 # Give an in-flight send time to finish and be reported; the spool keeps the rest (P0-MAIL-5), and
 # an SES event not yet deleted comes back from the queue.
-TimeoutStopSec=30
+# SMTP sessions inside DATA get 20 s to finish (--smtp-drain-grace-secs) and 5 more to close.
+TimeoutStopSec=40
 
 # --- Resources ---
 # Bodies in flight are capped in the edge (byte pools reserved as data arrives, under 1 GiB in all;
 # src/api/mod.rs); this is the backstop, so a bug OOMs the edge, never a tenant VM or
 # jkbase-server. The edge also keeps its trusted SNS signing certs in the spool dir
 # (sns-certs.json), so a restart doesn't start with a cold cert cache.
-MemoryMax=2G
+# SMTP sessions hold at most --smtp-memory-mib of message data between them (each reserves twice
+# what it reads, for the rewritten copy; src/smtp/session.rs).
+MemoryMax=3G
 TasksMax=512
-# Every connection slot (4096) is a socket, plus spool files, the server socket and SES/SQS. The
-# edge refuses to start below 5120 (MIN_OPEN_FILES); systemd's default soft limit is 1024.
+# Every connection slot (4096 HTTP + 500 SMTP) is a socket, plus spool files, the server socket and
+# SES/SQS. The edge refuses to start below 5120 + its SMTP slots (MIN_OPEN_FILES); systemd's
+# default soft limit is 1024.
 LimitNOFILE=16384
 
 # --- Network ---
-# The edge talks to SES, SQS and the SNS cert host over the internet and to the server over a Unix socket. It never
+# The edge talks to SES, SQS, the SNS cert host and senders' DNS over the internet and to the server over a Unix socket. It never
 # needs the tenant bridges or private ranges: a compromised edge mustn't reach a VM's :80 behind
 # the proxy's back. Loopback stays open (its listener is there; the proxy connects to it).
 IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10

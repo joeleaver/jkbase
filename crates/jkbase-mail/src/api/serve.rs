@@ -38,6 +38,12 @@ pub const MIN_OPEN_FILES: u64 = MAX_CONNECTIONS as u64 + FD_HEADROOM;
 /// Refuse to run with a soft open-file limit below [`MIN_OPEN_FILES`] (systemd's default soft
 /// limit is 1024, and Rust doesn't raise it).
 pub fn check_open_files() -> anyhow::Result<u64> {
+    check_open_files_for(0)
+}
+
+/// [`check_open_files`] with `extra` more sockets to come (the MX's connection slots).
+pub fn check_open_files_for(extra: u64) -> anyhow::Result<u64> {
+    let need = MIN_OPEN_FILES + extra;
     let mut lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -50,9 +56,9 @@ pub fn check_open_files() -> anyhow::Result<u64> {
         );
     }
     let cur = lim.rlim_cur;
-    if cur < MIN_OPEN_FILES {
+    if cur < need {
         anyhow::bail!(
-            "open-file limit is {cur}, below the {MIN_OPEN_FILES} the edge's connection slots \
+            "open-file limit is {cur}, below the {need} the edge's connection slots \
              need: set LimitNOFILE (the unit sets 16384)"
         );
     }

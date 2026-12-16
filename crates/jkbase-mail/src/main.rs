@@ -2,22 +2,30 @@
 //! API on loopback (behind `jkbase-proxy`, which terminates TLS for `mail.{domain}`), runs the
 //! delivery worker over the durable spool, and pulls SES events from its SQS queue. Every policy
 //! decision is asked of `jkbase-server` over `--policy-socket`.
+//!
+//! With `--smtp-hostname` it is also the inbound MX (M4): `:25` comes from systemd
+//! (`jkbase-mail-smtp.socket`, so a restart never refuses a connection) or, for tests and
+//! development, from `--smtp-listen`.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::{Parser, ValueEnum};
+use jkbase_mail::activation;
 use jkbase_mail::api::{self, ApiState};
 use jkbase_mail::backend::DeliveryBackend;
 use jkbase_mail::backend::capture::CaptureBackend;
 use jkbase_mail::backend::ses::{SesBackend, load_credentials};
 use jkbase_mail::events::{Poller, SqsQueue};
+use jkbase_mail::inbound::mx::{self, MxOptions};
+use jkbase_mail::inbound::policy::UdsInboundPolicy;
 use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
 use jkbase_mail::sns::{HttpsCertFetcher, SnsConfig, SnsVerifier};
 use jkbase_mail::spool::Spool;
+use jkbase_mail::spool_budget::SpoolBudget;
 use jkbase_mail::worker::Worker;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -57,13 +65,49 @@ struct Args {
     /// The one SNS topic whose events are accepted (P0-MAIL-9).
     #[arg(long, requires = "sqs_queue_url")]
     sns_topic_arn: Option<String>,
+    /// Both spools together (inbound and outbound) may hold this much; past it, sends get `503`
+    /// and SMTP `452`.
+    #[arg(long, default_value_t = 4096)]
+    spool_max_mib: u64,
+    /// Run the inbound MX as `mx.{domain}` (this name). Without it there is no SMTP.
+    #[arg(long)]
+    smtp_hostname: Option<String>,
+    /// Bind `:25` here instead of taking systemd's socket (development and tests).
+    #[arg(long, requires = "smtp_hostname")]
+    smtp_listen: Option<SocketAddr>,
+    #[arg(long, default_value_t = 500)]
+    smtp_max_connections: usize,
+    /// Sessions from one address at once (IPv6 by /64).
+    #[arg(long, default_value_t = 10)]
+    smtp_per_ip: usize,
+    /// Message bytes all SMTP sessions may hold in memory together.
+    #[arg(long, default_value_t = 384)]
+    smtp_memory_mib: usize,
+    /// On stop, a session inside DATA gets this long to finish before `421`.
+    #[arg(long, default_value_t = 20)]
+    smtp_drain_grace_secs: u64,
+    /// An ARC sealer (`d=`) whose passing chain overrides a DMARC reject. Repeatable.
+    #[arg(long)]
+    arc_trusted_sealer: Vec<String>,
+    /// A DNS resolver for SPF/DKIM/DMARC. Repeatable; none: the system's.
+    #[arg(long)]
+    dns_server: Vec<IpAddr>,
 }
 
 /// How long a stopping poller may take to finish the message it's reporting.
 const POLLER_STOP_GRACE: Duration = Duration::from_secs(10);
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Before any thread exists: it reads and clears the LISTEN_* environment.
+    activation::init();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building the runtime")?
+        .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -74,7 +118,16 @@ async fn main() -> anyhow::Result<()> {
     if !args.listen.ip().is_loopback() {
         bail!("--listen must be a loopback address: TLS and routing are the proxy's");
     }
-    let open_files = api::check_open_files()?;
+    let smtp_slots = if args.smtp_hostname.is_some() {
+        args.smtp_max_connections as u64
+    } else {
+        0
+    };
+    let open_files = api::check_open_files_for(smtp_slots)?;
+    let smtp_listener = match &args.smtp_hostname {
+        None => None,
+        Some(_) => Some(smtp_listener(args.smtp_listen).await?),
+    };
 
     let backend: Arc<dyn DeliveryBackend> = match args.backend {
         BackendKind::Ses => {
@@ -92,7 +145,8 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(CaptureBackend::new(dir).context("creating --capture-dir")?)
         }
     };
-    let spool = Arc::new(Spool::open(&args.spool_dir).await?);
+    let budget = SpoolBudget::new(args.spool_max_mib.saturating_mul(1 << 20));
+    let spool = Arc::new(Spool::open_with_budget(&args.spool_dir, budget.clone()).await?);
     let policy = Arc::new(UdsPolicyClient::new(&args.policy_socket));
     let poller = match (&args.sqs_queue_url, &args.sns_topic_arn) {
         (Some(url), Some(arn)) => {
@@ -126,6 +180,24 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(listen = %args.listen, backend = ?args.backend, open_files, "jkbase-mail up");
 
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let mut mx = match (smtp_listener, &args.smtp_hostname) {
+        (Some(l), Some(hostname)) => {
+            let opts = MxOptions {
+                hostname: hostname.clone(),
+                // Beside the outbound spool's files, in the one writable tree.
+                spool_dir: args.spool_dir.join("inbound"),
+                max_connections: args.smtp_max_connections,
+                per_ip: args.smtp_per_ip,
+                memory_bytes: args.smtp_memory_mib.saturating_mul(1 << 20),
+                drain_grace: Duration::from_secs(args.smtp_drain_grace_secs),
+                trusted_sealers: args.arc_trusted_sealer.clone(),
+                dns_servers: args.dns_server.clone(),
+            };
+            let policy = Arc::new(UdsInboundPolicy::new(&args.policy_socket));
+            Some(tokio::spawn(mx::run(l, opts, policy, budget, stop.clone())))
+        }
+        _ => None,
+    };
     let mut events = poller.map(|p| tokio::spawn(p.run(stop)));
     let worker = tokio::spawn(worker.run());
     let events_ended = async {
@@ -134,8 +206,18 @@ async fn main() -> anyhow::Result<()> {
             None => std::future::pending().await,
         }
     };
+    let mx_ended = async {
+        match mx.as_mut() {
+            Some(h) => h.await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         r = api::serve(listener, api::router(state)) => r.context("mail api")?,
+        r = mx_ended => {
+            r.context("mx")??;
+            bail!("mx stopped");
+        }
         r = worker => r.context("mail worker")?,
         r = events_ended => {
             r.context("SES event poller")?;
@@ -144,7 +226,15 @@ async fn main() -> anyhow::Result<()> {
         _ = shutdown() => tracing::info!("jkbase-mail stopping"),
     }
     // Let the poller finish the message it's on; anything unfinished comes back from the queue.
+    // SMTP sessions drain: idle ones get `421` now, ones inside DATA get the grace first.
     let _ = stop_tx.send(true);
+    if let Some(h) = mx {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "mx stopped with an error"),
+            Err(e) => tracing::warn!(error = %e, "mx task failed"),
+        }
+    }
     if let Some(h) = events
         && tokio::time::timeout(POLLER_STOP_GRACE, h).await.is_err()
     {
@@ -162,4 +252,18 @@ async fn shutdown() {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
     }
+}
+
+/// `:25`: systemd's socket when socket-activated (it must then be there: binding our own would
+/// fail on the port systemd holds, or worse, succeed on a stale one), else `--smtp-listen`.
+async fn smtp_listener(listen: Option<SocketAddr>) -> anyhow::Result<tokio::net::TcpListener> {
+    if activation::activated() {
+        let l = activation::take_listener("mail-smtp")
+            .context("socket-activated without the `mail-smtp` socket (jkbase-mail-smtp.socket)")?;
+        return Ok(tokio::net::TcpListener::from_std(l)?);
+    }
+    let addr = listen.context("--smtp-hostname needs --smtp-listen when not socket-activated")?;
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding {addr}"))
 }
