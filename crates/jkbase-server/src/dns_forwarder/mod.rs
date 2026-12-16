@@ -51,9 +51,9 @@
 //! * Response cache keyed on the RAW wire question bytes (lowercased) — never a lossy dotted string,
 //!   so a label containing a dot cannot collide with a multi-label name (anti cross-tenant poison).
 
-use jkbase_control::store::{Store, VmAllocation};
 use crate::db_gateway::{IpRateLimiter, project_for_ip_in};
 use jkbase_common::config::DB_GATEWAY_IP;
+use jkbase_control::store::{Store, VmAllocation};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,6 +63,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
+
+mod upstream;
+mod wire;
+use upstream::*;
+use wire::*;
 
 /// Standard DNS port. Matches the guest side (`RUNTIME_RESOLV_CONF`, `function_egress::RESOLVER_PORT`).
 const DNS_PORT: u16 = 53;
@@ -102,11 +107,6 @@ const BIND_RETRY_BUDGET: Duration = Duration::from_secs(15);
 const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// Fallback upstream when `/etc/resolv.conf` yields no usable nameserver — systemd-resolved's stub.
 const FALLBACK_UPSTREAM: &str = "127.0.0.53:53";
-/// Response-cache bounds. The upstream (`127.0.0.53`) is itself a caching resolver over loopback, so
-/// this is a marginal latency win; kept small + conservative.
-const CACHE_MAX_ENTRIES: usize = 4096;
-const CACHE_MIN_TTL: Duration = Duration::from_secs(1);
-const CACHE_MAX_TTL: Duration = Duration::from_secs(3600);
 /// Aggregate-stats log cadence.
 const STATS_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -123,16 +123,6 @@ impl DnsPolicy {
     fn for_project(_project: Option<&str>) -> Self {
         DnsPolicy::Allow
     }
-}
-
-/// A parsed DNS question: the lowercased dotted name (for logging), the type/class, and `end` —
-/// the byte offset just past the question (`QNAME`+`QTYPE`+`QCLASS`), used to slice the RAW wire
-/// question for the collision-free cache key.
-struct Question {
-    name: String,
-    qtype: u16,
-    qclass: u16,
-    end: usize,
 }
 
 /// Entry point: bind the bridge gateway `172.16.0.1:53` (UDP + TCP) and serve forever, forwarding to
@@ -417,23 +407,6 @@ impl Forwarder {
     }
 }
 
-/// Relay one query to the upstream over UDP via a fresh ephemeral socket (upstream is loopback, so
-/// this is cheap and isolates transaction-id demux). Returns the response bytes verbatim.
-async fn upstream_udp(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
-    // Bind unspecified so the OS picks the right source for either a loopback or a real upstream.
-    let up = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
-    up.connect(upstream).await.ok()?; // connected → only replies from `upstream` are received
-    up.send(query).await.ok()?;
-    let mut rbuf = vec![0u8; MAX_UDP];
-    match tokio::time::timeout(UPSTREAM_TIMEOUT, up.recv(&mut rbuf)).await {
-        Ok(Ok(m)) if m >= DNS_HDR_LEN => {
-            rbuf.truncate(m);
-            Some(rbuf)
-        }
-        _ => None,
-    }
-}
-
 // ── TCP ───────────────────────────────────────────────────────────────────────────────────────
 
 async fn serve_tcp(fw: Arc<Forwarder>, ip: String, port: u16) {
@@ -512,7 +485,8 @@ impl Forwarder {
                 return Ok(());
             }
             let question = self.accept_query(&msg);
-            if question.is_none() && (msg[2] & 0x80 != 0 || u16::from_be_bytes([msg[4], msg[5]]) != 1)
+            if question.is_none()
+                && (msg[2] & 0x80 != 0 || u16::from_be_bytes([msg[4], msg[5]]) != 1)
             {
                 return Ok(()); // response or multi-question over TCP → drop the connection
             }
@@ -558,26 +532,6 @@ async fn write_tcp_msg(guest: &mut TcpStream, msg: &[u8]) -> std::io::Result<()>
     guest.write_all(msg).await
 }
 
-/// Relay one query to the upstream over TCP (used for the guest's TCP fallback on truncation).
-async fn upstream_tcp(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
-    let fut = async {
-        let mut up = TcpStream::connect(upstream).await?;
-        let lenb = (query.len() as u16).to_be_bytes();
-        up.write_all(&lenb).await?;
-        up.write_all(query).await?;
-        let mut rlen = [0u8; 2];
-        up.read_exact(&mut rlen).await?;
-        let rl = u16::from_be_bytes(rlen) as usize;
-        let mut resp = vec![0u8; rl];
-        up.read_exact(&mut resp).await?;
-        Ok::<Vec<u8>, std::io::Error>(resp)
-    };
-    match tokio::time::timeout(UPSTREAM_TIMEOUT, fut).await {
-        Ok(Ok(resp)) if resp.len() >= DNS_HDR_LEN => Some(resp),
-        _ => None,
-    }
-}
-
 // ── bind helpers ────────────────────────────────────────────────────────────────────────────────
 
 async fn bind_udp_retry(ip: &str, port: u16) -> Option<UdpSocket> {
@@ -614,491 +568,5 @@ async fn bind_tcp_retry(ip: &str, port: u16) -> Option<TcpListener> {
     }
 }
 
-// ── query parsing + upstream discovery ────────────────────────────────────────────────────────
-
-/// Bounds-checked, read-only walk of the single question. Rejects a name > 255 B, any label > 63 B,
-/// and a compression pointer in the question (questions must not use compression). Never follows a
-/// pointer, so it cannot loop. `name` is the lowercased dotted form (for logging ONLY — the cache
-/// keys on the raw wire bytes via `end`, so a label that itself contains a `.` cannot collide).
-fn parse_question(msg: &[u8]) -> Option<Question> {
-    if msg.len() < DNS_HDR_LEN {
-        return None;
-    }
-    let mut i = DNS_HDR_LEN;
-    let mut name = String::new();
-    loop {
-        let len = *msg.get(i)? as usize;
-        if len == 0 {
-            i += 1;
-            break;
-        }
-        if len >= 0xC0 {
-            return None; // compression pointer — illegal in a question
-        }
-        if len > 63 {
-            return None; // label too long
-        }
-        i += 1;
-        let end = i.checked_add(len)?;
-        if end > msg.len() {
-            return None;
-        }
-        if !name.is_empty() {
-            name.push('.');
-        }
-        for &b in &msg[i..end] {
-            name.push((b as char).to_ascii_lowercase());
-        }
-        i = end;
-        if name.len() > 255 {
-            return None;
-        }
-    }
-    let qtype = u16::from_be_bytes([*msg.get(i)?, *msg.get(i + 1)?]);
-    let qclass = u16::from_be_bytes([*msg.get(i + 2)?, *msg.get(i + 3)?]);
-    Some(Question {
-        name,
-        qtype,
-        qclass,
-        end: i + 4,
-    })
-}
-
-/// The collision-free cache key: the RAW wire question bytes (`QNAME`+`QTYPE`+`QCLASS`), ASCII-
-/// lowercased for DNS's case-insensitivity. Two distinct wire questions always differ here (a label
-/// containing a `.` byte can't collide with a multi-label name — the bug a dotted string would have).
-fn qkey(msg: &[u8], q_end: usize) -> Vec<u8> {
-    let mut k = msg[DNS_HDR_LEN..q_end.min(msg.len())].to_vec();
-    k.make_ascii_lowercase();
-    k
-}
-
-/// Build the bytes to send for a cache hit: the cached response with (a) the live transaction id
-/// grafted in, and (b) the echoed question section rewritten to the REQUESTER's exact question bytes
-/// (case fidelity — closes 0x20 case-verification, which a lowercased-key cache would otherwise
-/// break). The question lengths match because the cache key matched (same lowercased question bytes).
-fn serve_from_cache(cached: &[u8], query: &[u8], q_end: usize) -> Vec<u8> {
-    let mut out = cached.to_vec();
-    if out.len() >= 2 {
-        out[0] = query[0];
-        out[1] = query[1];
-    }
-    if q_end <= query.len() && out.len() >= q_end {
-        out[DNS_HDR_LEN..q_end].copy_from_slice(&query[DNS_HDR_LEN..q_end]);
-    }
-    out
-}
-
-/// The upstream resolver: the first usable `nameserver` in `/etc/resolv.conf` that is not our own
-/// bind IP (loop guard) and not IPv6 (v4-only posture), else `127.0.0.53:53`.
-fn discover_upstream() -> SocketAddr {
-    let self_ip: IpAddr = DB_GATEWAY_IP.parse().expect("DB_GATEWAY_IP is a valid IP");
-    let content = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    upstream_from_resolv(&content, self_ip)
-        .unwrap_or_else(|| FALLBACK_UPSTREAM.parse().expect("FALLBACK_UPSTREAM is a valid addr"))
-}
-
-fn upstream_from_resolv(content: &str, self_ip: IpAddr) -> Option<SocketAddr> {
-    for line in content.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("nameserver") else {
-            continue;
-        };
-        let Ok(ip) = rest.trim().parse::<IpAddr>() else {
-            continue;
-        };
-        if ip == self_ip || ip.is_ipv6() {
-            continue;
-        }
-        return Some(SocketAddr::new(ip, DNS_PORT));
-    }
-    None
-}
-
-// ── response cache ──────────────────────────────────────────────────────────────────────────────
-
-type CacheKey = Vec<u8>; // lowercased raw wire question bytes (QNAME+QTYPE+QCLASS)
-type CacheVal = (Arc<Vec<u8>>, Instant); // (raw response bytes, expiry)
-
-/// Small bounded response cache. Only successful (NOERROR/NXDOMAIN), non-truncated answers are
-/// cached; the TTL is the min RR TTL (clamped). The key is the raw wire question (collision-free);
-/// on a full cache the nearest-to-expiry entry is evicted so one tenant can't permanently starve it.
-struct DnsCache {
-    map: Mutex<HashMap<CacheKey, CacheVal>>,
-}
-
-impl DnsCache {
-    fn new() -> Self {
-        Self {
-            map: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let mut m = self.map.lock().unwrap();
-        if let Some((bytes, exp)) = m.get(key) {
-            if Instant::now() < *exp {
-                return Some(bytes.as_ref().clone());
-            }
-            m.remove(key);
-        }
-        None
-    }
-
-    fn maybe_insert(&self, key: CacheKey, resp: &[u8]) {
-        if resp.len() < DNS_HDR_LEN {
-            return;
-        }
-        if resp[2] & 0x02 != 0 {
-            return; // TC=1 truncated — never cache a partial answer
-        }
-        let rcode = resp[3] & 0x0f;
-        if rcode != 0 && rcode != 3 {
-            return; // only NOERROR / NXDOMAIN
-        }
-        let Some(ttl) = min_ttl(resp) else {
-            return; // unparseable → fail open (don't cache)
-        };
-        let ttl = ttl.clamp(CACHE_MIN_TTL, CACHE_MAX_TTL);
-        let mut m = self.map.lock().unwrap();
-        if m.len() >= CACHE_MAX_ENTRIES && !m.contains_key(&key) {
-            let now = Instant::now();
-            m.retain(|_, (_, exp)| *exp > now);
-            if m.len() >= CACHE_MAX_ENTRIES {
-                // Evict the nearest-to-expiry live entry rather than skip, so a tenant filling the
-                // cache with long-TTL entries can't permanently deny caching to everyone else.
-                if let Some(k) = m
-                    .iter()
-                    .min_by_key(|(_, (_, exp))| *exp)
-                    .map(|(k, _)| k.clone())
-                {
-                    m.remove(&k);
-                } else {
-                    return;
-                }
-            }
-        }
-        m.insert(key, (Arc::new(resp.to_vec()), Instant::now() + ttl));
-    }
-}
-
-/// The minimum RR TTL across a response's answer/authority/additional sections (skipping the EDNS
-/// OPT pseudo-record, whose "TTL" is flags, not a lifetime). `None` on a parse error (fail open).
-/// An answer with no cacheable RRs (e.g. a bare NXDOMAIN without an SOA) floors to `CACHE_MIN_TTL`.
-fn min_ttl(resp: &[u8]) -> Option<Duration> {
-    use hickory_proto::op::Message;
-    use hickory_proto::rr::RecordType;
-    let msg = Message::from_vec(resp).ok()?;
-    let mut min: Option<u32> = None;
-    for r in msg
-        .answers()
-        .iter()
-        .chain(msg.name_servers())
-        .chain(msg.additionals())
-    {
-        if r.record_type() == RecordType::OPT {
-            continue;
-        }
-        let t = r.ttl();
-        min = Some(min.map_or(t, |m| m.min(t)));
-    }
-    Some(min.map_or(CACHE_MIN_TTL, |t| Duration::from_secs(u64::from(t))))
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Build a minimal DNS query datagram for `name` (A/IN), id `0xABCD`. Splits on `.` into labels.
-    fn query(name: &str) -> Vec<u8> {
-        let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-        for label in name.split('.') {
-            q.push(label.len() as u8);
-            q.extend_from_slice(label.as_bytes());
-        }
-        q.push(0);
-        q.extend_from_slice(&[0, 1, 0, 1]); // QTYPE=A, QCLASS=IN
-        q
-    }
-
-    /// Build a query whose QNAME is a SINGLE label with the given raw bytes (which may contain a
-    /// `.`), to exercise the cache-key collision case.
-    fn query_single_label(label: &[u8]) -> Vec<u8> {
-        let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-        q.push(label.len() as u8);
-        q.extend_from_slice(label);
-        q.push(0);
-        q.extend_from_slice(&[0, 1, 0, 1]);
-        q
-    }
-
-    /// Build a minimal A response: echo the query's id + question, one A RR with the given ttl.
-    fn a_response(q: &[u8], ip: [u8; 4], ttl: u32, rcode: u8, tc: bool) -> Vec<u8> {
-        let mut i = 12usize;
-        while q[i] != 0 {
-            i += 1 + q[i] as usize;
-        }
-        let q_end = i + 1 + 4;
-        let mut r = Vec::new();
-        r.extend_from_slice(&q[0..2]); // id
-        r.push(0x84 | (if tc { 0x02 } else { 0 })); // QR=1, AA=1, TC?
-        r.push(rcode);
-        r.extend_from_slice(&[0, 1]); // QDCOUNT
-        r.extend_from_slice(&[0, 1]); // ANCOUNT
-        r.extend_from_slice(&[0, 0, 0, 0]); // NS, AR
-        r.extend_from_slice(&q[12..q_end]); // question (echoed)
-        r.extend_from_slice(&[0xc0, 0x0c]); // name ptr
-        r.extend_from_slice(&[0, 1, 0, 1]); // TYPE=A CLASS=IN
-        r.extend_from_slice(&ttl.to_be_bytes());
-        r.extend_from_slice(&[0, 4]); // RDLENGTH
-        r.extend_from_slice(&ip);
-        r
-    }
-
-    fn parse(q: &[u8]) -> Question {
-        parse_question(q).unwrap()
-    }
-
-    #[test]
-    fn parse_question_basic() {
-        let p = parse(&query("example.com"));
-        assert_eq!(p.name, "example.com");
-        assert_eq!(p.qtype, 1);
-        assert_eq!(p.qclass, 1);
-        assert_eq!(p.end, query("example.com").len());
-    }
-
-    #[test]
-    fn parse_question_lowercases() {
-        assert_eq!(parse(&query("EXample.COM")).name, "example.com");
-    }
-
-    #[test]
-    fn parse_question_rejects_truncated() {
-        let q = query("example.com");
-        assert!(parse_question(&q[..q.len() - 2]).is_none());
-        assert!(parse_question(&q[..15]).is_none());
-        assert!(parse_question(&[0u8; 8]).is_none());
-    }
-
-    #[test]
-    fn parse_question_rejects_compression_pointer() {
-        let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-        q.extend_from_slice(&[0xC0, 0x0C]);
-        q.extend_from_slice(&[0, 1, 0, 1]);
-        assert!(parse_question(&q).is_none());
-    }
-
-    #[test]
-    fn parse_question_rejects_oversized_label() {
-        let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-        q.push(64);
-        q.extend_from_slice(&[b'a'; 64]);
-        q.push(0);
-        q.extend_from_slice(&[0, 1, 0, 1]);
-        assert!(parse_question(&q).is_none());
-    }
-
-    #[test]
-    fn src_in_prefix_only_bridge_v4() {
-        let p = [172, 16, 0];
-        assert!(src_in_prefix("172.16.0.2".parse().unwrap(), p));
-        assert!(src_in_prefix("172.16.0.254".parse().unwrap(), p));
-        assert!(!src_in_prefix("172.16.1.2".parse().unwrap(), p));
-        assert!(!src_in_prefix("10.0.0.1".parse().unwrap(), p));
-        assert!(!src_in_prefix("127.0.0.1".parse().unwrap(), p));
-        assert!(!src_in_prefix("::1".parse().unwrap(), p));
-        // A different bind prefix serves a different /24.
-        assert!(src_in_prefix("10.77.0.5".parse().unwrap(), [10, 77, 0]));
-    }
-
-    #[test]
-    fn upstream_discovery_skips_self_and_v6_falls_back() {
-        let self_ip: IpAddr = "172.16.0.1".parse().unwrap();
-        let c = "nameserver 172.16.0.1\nnameserver ::1\nnameserver 127.0.0.53\n";
-        assert_eq!(
-            upstream_from_resolv(c, self_ip).unwrap(),
-            "127.0.0.53:53".parse().unwrap()
-        );
-        assert_eq!(
-            upstream_from_resolv("nameserver 10.0.0.53\n", self_ip).unwrap(),
-            "10.0.0.53:53".parse().unwrap()
-        );
-        assert!(upstream_from_resolv("# empty\nnameserver 172.16.0.1\n", self_ip).is_none());
-    }
-
-    #[test]
-    fn cache_key_is_collision_free_across_dot_boundary() {
-        // Two DIFFERENT wire questions that a naive dotted-string key would collide: the multi-label
-        // name a.b vs a single label whose bytes are "a.b". Their qnames stringify identically...
-        let q_multi = query("a.b");
-        let q_single = query_single_label(b"a.b");
-        assert_eq!(parse(&q_multi).name, parse(&q_single).name); // both "a.b" as a string
-        // ...but the raw-wire cache keys MUST differ (else cross-tenant cache poisoning).
-        let k_multi = qkey(&q_multi, parse(&q_multi).end);
-        let k_single = qkey(&q_single, parse(&q_single).end);
-        assert_ne!(k_multi, k_single);
-    }
-
-    #[test]
-    fn cache_roundtrips_and_serve_rewrites_question_and_id() {
-        let q = query("cache.test");
-        let resp = a_response(&q, [93, 184, 216, 34], 30, 0, false);
-        let cache = DnsCache::new();
-        let key = qkey(&q, parse(&q).end);
-        assert!(cache.get(&key).is_none());
-        cache.maybe_insert(key.clone(), &resp);
-        let cached = cache.get(&key).expect("cached");
-        // A new query for the same name but different id + case: the served bytes must carry the new
-        // id and echo the requester's exact (upper-case) question.
-        let q2 = {
-            let mut v = query("CACHE.test");
-            v[0] = 0x11;
-            v[1] = 0x22;
-            v
-        };
-        let out = serve_from_cache(&cached, &q2, parse(&q2).end);
-        assert_eq!(&out[0..2], &[0x11, 0x22]); // grafted id
-        let q2end = parse(&q2).end;
-        assert_eq!(&out[12..q2end], &q2[12..q2end]); // question rewritten to requester's exact bytes
-        assert_eq!(&out[out.len() - 4..], &[93, 184, 216, 34]); // answer preserved
-    }
-
-    #[test]
-    fn cache_refuses_truncated_and_servfail() {
-        let q = query("bad.test");
-        let cache = DnsCache::new();
-        let key = qkey(&q, parse(&q).end);
-        cache.maybe_insert(key.clone(), &a_response(&q, [1, 2, 3, 4], 30, 0, true)); // TC=1
-        assert!(cache.get(&key).is_none());
-        cache.maybe_insert(key.clone(), &a_response(&q, [1, 2, 3, 4], 30, 2, false)); // SERVFAIL
-        assert!(cache.get(&key).is_none());
-    }
-
-    #[tokio::test]
-    async fn upstream_udp_relays_verbatim() {
-        let up = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let up_addr = up.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut b = vec![0u8; MAX_UDP];
-            let (n, peer) = up.recv_from(&mut b).await.unwrap();
-            let resp = a_response(&b[..n], [203, 0, 113, 5], 42, 0, false);
-            up.send_to(&resp, peer).await.unwrap();
-        });
-        let q = query("relay.test");
-        let resp = upstream_udp(up_addr, &q).await.expect("relayed");
-        assert_eq!(&resp[0..2], &q[0..2]);
-        assert_eq!(resp[2] & 0x80, 0x80);
-        assert_eq!(&resp[resp.len() - 4..], &[203, 0, 113, 5]);
-    }
-
-    #[tokio::test]
-    async fn upstream_udp_times_out_on_silent_upstream() {
-        let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        assert!(upstream_udp(dead, &query("timeout.test")).await.is_none());
-    }
-
-    /// On-box e2e: the REAL forwarder resolving a REAL guest's query. A veth pair puts a "guest" in
-    /// its own netns (10.77.0.2, ingress on a real veth with an in-`/24` source, exactly like a VM on
-    /// the bridge); the forwarder binds 10.77.0.1:53 and relays to the host's own resolver. We drive
-    /// it two ways: `dig` straight at the forwarder (bind + src-fence + relay), and glibc `getent`
-    /// through a netns `resolv.conf` — the EXACT `getaddrinfo` path TeamSpeak stalled on with
-    /// EAI_AGAIN. 10.77.0.0/24 (not 172.16.0.0/24) so it never fights the box's systemd-resolved.
-    /// Run: `sudo -E env JKB_ONBOX_DNS=1 cargo test -p jkbase-server dns_forwarder_on_box_e2e -- --ignored --nocapture`
-    #[tokio::test]
-    #[ignore = "on-box dns e2e: needs root + ip/netns/dig/getent + a working host resolver; set JKB_ONBOX_DNS=1"]
-    async fn dns_forwarder_on_box_e2e() {
-        use tokio::process::Command;
-        if std::env::var("JKB_ONBOX_DNS").is_err() {
-            eprintln!("skip: set JKB_ONBOX_DNS=1 (needs root; creates a netns + veth)");
-            return;
-        }
-        async fn run(cmd: &str, args: &[&str]) -> (bool, String) {
-            match Command::new(cmd).args(args).output().await {
-                Ok(o) => (
-                    o.status.success(),
-                    String::from_utf8_lossy(&o.stdout).into_owned(),
-                ),
-                Err(e) => (false, e.to_string()),
-            }
-        }
-
-        let (ns, veth_h, veth_g) = ("jkdnsg", "jkdns-h", "jkdns-g");
-        let (host_ip, guest_ip) = ("10.77.0.1", "10.77.0.2");
-
-        // Clean any leftovers, then build the topology.
-        let _ = run("ip", &["netns", "del", ns]).await;
-        let _ = run("ip", &["link", "del", veth_h]).await;
-        run("ip", &["netns", "add", ns]).await;
-        run(
-            "ip",
-            &["link", "add", veth_h, "type", "veth", "peer", "name", veth_g],
-        )
-        .await;
-        run("ip", &["link", "set", veth_g, "netns", ns]).await;
-        run("ip", &["addr", "add", &format!("{host_ip}/24"), "dev", veth_h]).await;
-        run("ip", &["link", "set", veth_h, "up"]).await;
-        run(
-            "ip",
-            &["-n", ns, "addr", "add", &format!("{guest_ip}/24"), "dev", veth_g],
-        )
-        .await;
-        run("ip", &["-n", ns, "link", "set", veth_g, "up"]).await;
-        run("ip", &["-n", ns, "link", "set", "lo", "up"]).await;
-
-        // netns resolv.conf → the forwarder, so glibc getaddrinfo (the TS3 path) uses it.
-        let _ = std::fs::create_dir_all(format!("/etc/netns/{ns}"));
-        let _ = std::fs::write(
-            format!("/etc/netns/{ns}/resolv.conf"),
-            format!("nameserver {host_ip}\noptions timeout:2 attempts:2\n"),
-        );
-
-        // The real forwarder: bind 10.77.0.1:53, relay to the host's own resolver (127.0.0.53).
-        let store =
-            Store::open(&std::env::temp_dir().join("jkdns-e2e.redb")).expect("open store");
-        let _ = store.save_vm_allocation(&jkbase_control::store::VmAllocation {
-            project_id: "dnse2e".into(),
-            ip: guest_ip.into(),
-            tap_device: veth_g.into(),
-            mac: "AA:FC:00:00:77:02".into(),
-            host_id: String::new(),
-            placement_epoch: 0,
-        });
-        let upstream = discover_upstream();
-        eprintln!("forwarder upstream = {upstream}");
-        let fw = tokio::spawn(serve_on(store, String::new(), host_ip, 53, upstream));
-        tokio::time::sleep(Duration::from_millis(800)).await; // let both listeners bind
-
-        // (1) dig straight at the forwarder — proves bind + src-fence + relay.
-        let (_dig_ok, dig_out) = run(
-            "ip",
-            &[
-                "netns", "exec", ns, "dig", &format!("@{host_ip}"), "example.com", "A", "+short",
-                "+time=3", "+tries=2",
-            ],
-        )
-        .await;
-        // (2) glibc getaddrinfo via the netns resolv.conf — the exact TS3 EAI_AGAIN path.
-        let (ge_ok, ge_out) =
-            run("ip", &["netns", "exec", ns, "getent", "hosts", "example.com"]).await;
-
-        // Teardown BEFORE asserting so cleanup always runs.
-        fw.abort();
-        let _ = std::fs::remove_file(format!("/etc/netns/{ns}/resolv.conf"));
-        let _ = std::fs::remove_dir(format!("/etc/netns/{ns}"));
-        let _ = run("ip", &["netns", "del", ns]).await;
-        let _ = run("ip", &["link", "del", veth_h]).await;
-
-        eprintln!("dig +short:\n{dig_out}\ngetent hosts: ok={ge_ok} {ge_out}");
-        let is_ipv4 =
-            |l: &str| l.split('.').filter(|o| o.parse::<u8>().is_ok()).count() == 4 && !l.is_empty();
-        assert!(
-            dig_out.lines().map(str::trim).any(is_ipv4),
-            "forwarder did not resolve example.com via dig: {dig_out:?}"
-        );
-        assert!(
-            ge_ok && !ge_out.trim().is_empty(),
-            "glibc getaddrinfo failed through the forwarder: ok={ge_ok} out={ge_out:?}"
-        );
-    }
-}
+mod tests;
