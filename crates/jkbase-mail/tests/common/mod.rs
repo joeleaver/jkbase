@@ -310,6 +310,17 @@ pub fn post_from(
     })
 }
 
+/// A body that records being polled and never ends.
+pub fn watched_body(polled: Arc<std::sync::atomic::AtomicBool>) -> Body {
+    let s = futures_util::stream::poll_fn(move |_| {
+        polled.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::task::Poll::<Option<Result<bytes::Bytes, std::convert::Infallible>>>::Pending
+    });
+    Body::new(http_body_util::StreamBody::new(
+        futures_util::StreamExt::map(s, |r| r.map(hyper::body::Frame::data)),
+    ))
+}
+
 /// A body that sends `sent` bytes and then nothing, never ending: a slow or stalled client.
 pub fn stalled_body(sent: usize) -> Body {
     use futures_util::StreamExt as _;

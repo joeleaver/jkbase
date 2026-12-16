@@ -236,16 +236,16 @@ impl Ticket {
             let st = self.pool.state.lock().unwrap();
             st.clients.get(&self.client)?.process.clone()
         };
-        let need = len.saturating_mul(PROCESS_COPIES);
-        let permits = |cap: usize| u32::try_from(need.min(cap)).unwrap_or(u32::MAX);
-        let (mine, all) = (
-            permits(lim.client_process_bytes),
-            permits(lim.process_bytes),
-        );
+        // The same amount from both: a client never holds more of the pool than its share.
+        let want = len
+            .saturating_mul(PROCESS_COPIES)
+            .min(lim.client_process_bytes)
+            .min(lim.process_bytes);
+        let want = u32::try_from(want).unwrap_or(u32::MAX);
         let total = self.pool.process.clone();
         let acquire = async move {
-            let mine = share.acquire_many_owned(mine).await.ok()?;
-            let all = total.acquire_many_owned(all).await.ok()?;
+            let mine = share.acquire_many_owned(want).await.ok()?;
+            let all = total.acquire_many_owned(want).await.ok()?;
             Some((mine, all))
         };
         let (mine, all) = tokio::time::timeout(PROCESS_WAIT, acquire).await.ok()??;
