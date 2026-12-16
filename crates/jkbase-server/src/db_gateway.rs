@@ -466,6 +466,29 @@ mod tests {
         );
     }
 
+    /// What the gateway hands a splice secret to: the sole allocation on this host claiming the
+    /// source address. A stale row beside the live one (or any duplicate) must reach NO project's
+    /// database, never whichever row sorts first.
+    #[test]
+    fn gateway_identity_refuses_an_address_two_allocations_claim() {
+        let path = std::env::temp_dir().join(format!("jkdbgw-sole-{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        for a in [
+            alloc_on("victim", "172.16.0.2", "h"),
+            alloc_on("attacker", "172.16.0.2", "h"),
+            alloc_on("solo", "172.16.0.3", "h"),
+            alloc_on("peer", "172.16.0.3", "elsewhere"),
+        ] {
+            store.save_vm_allocation(&a).unwrap();
+        }
+        let peer = |ip: &str| project_for_peer(&store, ip.parse().unwrap(), "h");
+        assert_eq!(peer("172.16.0.2"), None, "a shared address names nobody");
+        assert_eq!(peer("172.16.0.3").as_deref(), Some("solo"));
+        assert_eq!(peer("172.16.0.4"), None);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn ip_rate_limiter_throttles_a_flood_and_refills() {
         let lim = IpRateLimiter::new(10.0, 3.0); // 10/s steady, burst 3

@@ -2,6 +2,54 @@
 
 use super::*;
 
+/// A temp control store holding `rows` as `(vm_id, ip, host_id)` allocations, written as-is.
+fn store_with(tag: &str, rows: &[(&str, &str, &str)]) -> (Store, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!("jkdns-attr-{tag}-{}.redb", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let store = Store::open(&path).unwrap();
+    for (vm_id, ip, host_id) in rows {
+        store
+            .save_vm_allocation(&VmAllocation {
+                project_id: (*vm_id).into(),
+                ip: (*ip).into(),
+                tap_device: "tap0".into(),
+                mac: "AA:FC:00:00:00:02".into(),
+                host_id: (*host_id).into(),
+                placement_epoch: 1,
+            })
+            .unwrap();
+    }
+    (store, path)
+}
+
+/// Query attribution follows the shared source-address rule: the sole allocation on this host
+/// claiming the address, and nobody when a stale row sits beside the live one.
+#[test]
+fn attribution_names_the_sole_claimant_and_nobody_for_a_shared_address() {
+    let (store, path) = store_with(
+        "sole",
+        &[
+            ("live", "172.16.0.2", "h"),
+            ("stale", "172.16.0.3", "h"),
+            ("other", "172.16.0.3", "h"),
+            ("peer", "172.16.0.2", "elsewhere"),
+        ],
+    );
+    let fw = Forwarder::new(
+        store,
+        "h".into(),
+        "127.0.0.1:53".parse().unwrap(),
+        "172.16.0.1",
+    );
+    assert_eq!(
+        fw.project_for("172.16.0.2".parse().unwrap()).as_deref(),
+        Some("live")
+    );
+    assert_eq!(fw.project_for("172.16.0.3".parse().unwrap()), None);
+    assert_eq!(fw.project_for("172.16.0.9".parse().unwrap()), None);
+    let _ = std::fs::remove_file(path);
+}
+
 /// Build a minimal DNS query datagram for `name` (A/IN), id `0xABCD`. Splits on `.` into labels.
 fn query(name: &str) -> Vec<u8> {
     let mut q = vec![0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
