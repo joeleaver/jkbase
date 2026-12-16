@@ -257,7 +257,7 @@ impl Schedule {
         let (_, _, project) = self
             .queues
             .iter()
-            .filter(|(p, q)| {
+            .filter(|(_, q)| {
                 q.due.first().is_some_and(|h| h.0 <= now_unix)
                     && self.rest.get(&q.unit).is_none_or(|t| *t <= now)
                     && self.per_unit.get(&q.unit).copied().unwrap_or(0) < PER_TENANT
@@ -363,7 +363,7 @@ impl Schedule {
         let gate = self.gate.until.filter(|_| self.gate.strikes > 0);
         self.queues
             .iter()
-            .filter_map(|(p, q)| {
+            .filter_map(|(_, q)| {
                 let head = q.due.first()?.0;
                 let mut t = now + Duration::from_secs(head.saturating_sub(now_unix));
                 t = t.max(self.rest.get(&q.unit).copied().unwrap_or(t));
