@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod events;
+pub mod gateway;
 pub mod marketing;
 pub mod smtp;
 

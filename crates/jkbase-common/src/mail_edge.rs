@@ -165,6 +165,9 @@ pub const UNSUB_HEADER_ROOM: u64 = 512;
 pub struct Authorization {
     /// Server-minted id for this reservation; every later report names it.
     pub send_id: String,
+    /// Who the send is charged to, as the gate resolved it (a gateway submission's edge checks
+    /// it is the session's sender).
+    pub tenant_id: String,
     pub project_id: String,
     /// Provider tenant and configuration-set name (`prj-<mail-id>-tx`).
     pub provider_tenant: String,

@@ -242,6 +242,7 @@ async fn many_projects_of_one_tenant_cant_exhaust_the_pool_for_another() {
         client_bytes: 32 << 10,
         client_requests: 4,
         process_bytes: 1 << 20,
+        client_process_bytes: 1 << 20,
     };
     let edge = h
         .edge_tuned(h.policy.clone(), None, |st| st.sends = Pool::new(small))

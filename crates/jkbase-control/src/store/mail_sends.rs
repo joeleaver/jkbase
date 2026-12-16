@@ -396,6 +396,7 @@ impl Store {
         let tenant = outbound.provider_tenant(req.stream);
         Ok(AuthorizeResponse::Authorized(Authorization {
             send_id: rec.send_id,
+            tenant_id: principal.tenant_id.clone(),
             project_id: project_id.to_string(),
             configuration_set: tenant.clone(),
             provider_tenant: tenant,

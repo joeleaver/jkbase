@@ -32,6 +32,16 @@ pub struct Submission {
     pub msg_id: String,
     pub prepared: Prepared,
     pub now: u64,
+    /// Who the caller already charged for this message (a gateway session's sender, named at
+    /// connect): one the gate now resolves differently is refused, not spooled.
+    pub sender: Option<Sender>,
+}
+
+/// A sender as the edge charged it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sender {
+    pub tenant_id: String,
+    pub project_id: String,
 }
 
 /// Spooled: the server's send id and the message's `Message-ID` (without brackets).
@@ -50,6 +60,9 @@ pub enum SubmitError {
     QueueFull,
     /// Ours: the server, the spool or the host ceiling. Try again.
     Unavailable,
+    /// The gate resolved the source to another sender than [`Submission::sender`] (the address
+    /// was reused mid-session). Its reservation went back; nothing was spooled.
+    SenderChanged,
 }
 
 pub async fn submit(st: &ApiState, sub: Submission) -> Result<Accepted, SubmitError> {
@@ -61,6 +74,7 @@ pub async fn submit(st: &ApiState, sub: Submission) -> Result<Accepted, SubmitEr
         msg_id,
         mut prepared,
         now,
+        sender,
     } = sub;
     // A marketing message grows by jkbase's unsubscribe headers (at most UNSUB_HEADER_ROOM), so
     // the size the caps judge is the size that will be sent.
@@ -85,6 +99,15 @@ pub async fn submit(st: &ApiState, sub: Submission) -> Result<Accepted, SubmitEr
             return Err(SubmitError::Unavailable);
         }
     };
+    // The bytes were charged to the caller's sender: a message the gate now gives to someone else
+    // goes back, so it is neither charged to the wrong tenant nor sent.
+    if let Some(s) = sender
+        && (s.tenant_id != auth.tenant_id || s.project_id != auth.project_id)
+    {
+        tracing::warn!(send_id = %auth.send_id, "submission: sender changed mid-session");
+        release(st, &auth.send_id).await;
+        return Err(SubmitError::SenderChanged);
+    }
     // P0-MAIL-11: every marketing message carries jkbase's unsubscribe headers, or isn't sent.
     if marketing {
         let with = auth

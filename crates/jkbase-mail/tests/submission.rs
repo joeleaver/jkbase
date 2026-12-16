@@ -5,107 +5,10 @@
 
 mod common;
 
-use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
-
-use base64::Engine as _;
-use common::smtp::Client;
+use common::gateway::*;
 use common::*;
 use jkbase_control::store::*;
-use jkbase_mail::api::{ApiState, Pool, PoolLimits, SEND_POOL};
-use jkbase_mail::submission::{self, SubmissionOptions};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::watch;
-
-/// The harness project's app VM, its dedicated DB VM, an address with no allocation, and the app
-/// VMs of a second project of the same tenant and of a project of another tenant.
-const APP: &str = "127.0.0.2";
-const DB: &str = "127.0.0.3";
-const STRANGER: &str = "127.0.0.4";
-const SIBLING: &str = "127.0.0.5";
-const OTHER: &str = "127.0.0.6";
-
-fn alloc(store: &Store, vm_id: &str, ip: &str) {
-    store
-        .save_vm_allocation(&VmAllocation {
-            project_id: vm_id.into(),
-            ip: ip.into(),
-            tap_device: format!("tap-{vm_id}"),
-            mac: "AA:FC:00:00:00:02".into(),
-            host_id: String::new(),
-            placement_epoch: 0,
-        })
-        .unwrap();
-}
-
-struct Setup {
-    h: Harness,
-    edge: Edge,
-    addr: SocketAddr,
-    /// The other tenant's key (for `AUTH` from the wrong VM).
-    other_key: String,
-    _stop: watch::Sender<bool>,
-}
-
-async fn setup_with(per_vm: usize, tune: impl FnOnce(&mut ApiState)) -> Setup {
-    let h = Harness::new().await;
-    let _ = sender(&h.store, "p2", TENANT, "sibling.example", true);
-    let other_key = sender(&h.store, "p3", "t2", "other.example", true);
-    alloc(&h.store, PROJECT, APP);
-    alloc(&h.store, &format!("{PROJECT}.db"), DB);
-    alloc(&h.store, "p2", SIBLING);
-    alloc(&h.store, "p3", OTHER);
-    let edge = h.edge_tuned(h.policy.clone(), None, tune).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, rx) = watch::channel(false);
-    let opts = SubmissionOptions {
-        hostname: "mail.jkbase.test".into(),
-        max_connections: 64,
-        per_vm,
-        drain_grace: Duration::from_secs(1),
-    };
-    tokio::spawn(submission::run(listener, opts, edge.state.clone(), rx));
-    Setup {
-        h,
-        edge,
-        addr,
-        other_key,
-        _stop: stop,
-    }
-}
-
-async fn setup() -> Setup {
-    setup_with(8, |_| {}).await
-}
-
-/// A connection from `from`, as a VM at that address would make it.
-async fn from(src: &str, to: SocketAddr) -> Client<TcpStream> {
-    let s = TcpSocket::new_v4().unwrap();
-    s.bind(SocketAddr::new(src.parse::<IpAddr>().unwrap(), 0))
-        .unwrap();
-    Client::new(s.connect(to).await.unwrap())
-}
-
-fn plain(user: &str, pass: &str) -> String {
-    base64::engine::general_purpose::STANDARD.encode(format!("\0{user}\0{pass}"))
-}
-
-/// MAIL, RCPT, DATA and the message: the final reply.
-async fn send(c: &mut Client<TcpStream>, message: &str) -> (u16, String) {
-    assert_eq!(c.cmd("MAIL FROM:<app@acme.example>").await, 250);
-    assert_eq!(c.cmd("RCPT TO:<bob@example.org>").await, 250);
-    assert_eq!(c.cmd("DATA").await, 354);
-    c.send(format!("{message}.\r\n").as_bytes()).await;
-    c.reply().await.expect("closed")
-}
-
-fn message(from: &str, extra: &str) -> String {
-    format!(
-        "From: Acme <{from}>\r\nTo: bob@example.org\r\nSubject: Your receipt\r\n{extra}\r\n\
-         Thanks for your order.\r\n"
-    )
-}
+use jkbase_mail::api::{Pool, PoolLimits, SEND_POOL};
 
 /// The app VM submits with no AUTH: queued as its project, normalised by the one strict parser
 /// (provider-control and our own fields stripped), and captured as the project's tenant.
@@ -290,17 +193,11 @@ async fn sessions_per_vm_are_bounded() {
     assert_eq!(c.code().await, 220);
 }
 
-/// Sessions and their DATA are the tenant's, in the API's send pool: a tenant at its cap can't
-/// open more from any of its projects' VMs, and another tenant still can.
+/// Sessions are counted per tenant once named: a tenant at its cap can't open more from any of
+/// its projects' VMs, and another tenant still can.
 #[tokio::test]
 async fn a_tenant_at_its_cap_starves_nobody_else() {
-    let s = setup_with(8, |st| {
-        st.sends = Pool::new(PoolLimits {
-            client_requests: 1,
-            ..SEND_POOL
-        });
-    })
-    .await;
+    let s = setup_opts(8, 1, MAX_CONNECTIONS, |_| {}).await;
     let mut first = from(APP, s.addr).await;
     assert_eq!(first.code().await, 220);
     let mut sibling = from(SIBLING, s.addr).await;
@@ -354,16 +251,18 @@ async fn a_refused_message_returns_its_charge() {
     assert_eq!(c.cmd("NOOP").await, 250, "the session is still open");
 }
 
-/// A refusal before the banner frees the address's accept slot at once: an address refused and
-/// reconnecting straight away is refused for what it is, not for a slot its last try still holds.
+/// A refusal before the banner frees its accept slot at once: with room for one session in all,
+/// a refused address held open doesn't keep the next one out.
 #[tokio::test]
 async fn a_refused_address_does_not_keep_its_slot() {
-    let s = setup_with(1, |_| {}).await;
+    let s = setup_opts(1, 32, 1, |_| {}).await;
     // Each refused client keeps its end open, as one holding the slot on purpose would.
     let mut held = Vec::new();
-    for _ in 0..3 {
-        let mut c = from(STRANGER, s.addr).await;
-        assert_eq!(c.code().await, 554);
+    for src in [STRANGER, DB] {
+        let mut c = from(src, s.addr).await;
+        assert_eq!(c.code().await, 554, "{src}");
         held.push(c);
     }
+    let mut c = from(APP, s.addr).await;
+    assert_eq!(c.code().await, 220);
 }

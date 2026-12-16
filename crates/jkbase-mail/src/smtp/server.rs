@@ -39,19 +39,19 @@ pub async fn serve<H: Handler>(
             a = listener.accept() => match a {
                 Ok((sock, addr)) => {
                     let ip = canonical(addr.ip());
+                    if let Some(r) = handler.screen(ip) {
+                        refuse_now(sock, &r.wire());
+                        tracing::debug!(%ip, code = r.code, "smtp: connection screened out");
+                        continue;
+                    }
                     let ticket = match pool.enter(ClientId::from_ip(ip)) {
                         Ok(t) => t,
                         Err(why) => {
-                            // Best effort and never waiting: a refused flood mustn't hold tasks.
                             let msg: &[u8] = match why {
                                 Refused::Client => b"421 4.7.0 too many connections from your address\r\n",
                                 Refused::Full => b"421 4.3.2 too busy; try again later\r\n",
                             };
-                            // tokio's `try_write` would see no readiness yet on a fresh socket;
-                            // the std socket's write lands in the empty send buffer at once.
-                            if let Ok(s) = sock.into_std() {
-                                let _ = (&s).write(msg);
-                            }
+                            refuse_now(sock, msg);
                             tracing::debug!(%ip, ?why, "smtp: connection refused");
                             continue;
                         }
@@ -87,6 +87,15 @@ pub async fn serve<H: Handler>(
     if drained.is_err() {
         tracing::warn!(left = sessions.len(), "smtp: drain timed out; closing");
         sessions.abort_all();
+    }
+}
+
+/// Answer a connection turned away at accept and close it. Best effort and never waiting: a
+/// refused flood mustn't hold tasks. tokio's `try_write` would see no readiness yet on a fresh
+/// socket; the std socket's write lands in the empty send buffer at once.
+fn refuse_now(sock: tokio::net::TcpStream, msg: &[u8]) {
+    if let Ok(s) = sock.into_std() {
+        let _ = (&s).write(msg);
     }
 }
 

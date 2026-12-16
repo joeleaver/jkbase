@@ -33,10 +33,9 @@ pub(crate) struct Session<H: Handler> {
     handler: Arc<H>,
     tls: Option<Arc<TlsSource>>,
     reader: Reader,
-    /// The accept-time ticket: holds the connection's slot.
+    /// The accept-time ticket: holds the connection's slot (and DATA bytes, for a transaction
+    /// with no charge of its own, [`Envelope::charge`]).
     ticket: Ticket,
-    /// Where DATA bytes are charged, when the handler named one at connect.
-    charge: Option<Ticket>,
     conn: H::Conn,
     info: SessionInfo,
     greeted: bool,
@@ -74,7 +73,6 @@ impl<H: Handler> Session<H> {
             tls,
             reader,
             ticket,
-            charge: None,
             conn: H::Conn::default(),
             info,
             greeted: false,
@@ -109,10 +107,7 @@ impl<H: Handler> Session<H> {
 
     async fn converse(&mut self) -> End {
         match self.handler.connect(self.info.peer).await {
-            Ok(c) => {
-                self.conn = c.conn;
-                self.charge = c.charge;
-            }
+            Ok(c) => self.conn = c,
             Err(r) => {
                 self.reply(&r).await;
                 return End::Refused;
@@ -139,6 +134,11 @@ impl<H: Handler> Session<H> {
             }
             let step = self.command(&line).await;
             match step {
+                // RFC 5321 §3.8: a 421 closes the transmission channel.
+                Step::Reply(r) if r.code == 421 => {
+                    self.reply(&r).await;
+                    return End::Dropped("421");
+                }
                 Step::Reply(r) => {
                     if !r.is_positive() {
                         self.errors += 1;
@@ -229,6 +229,10 @@ impl<H: Handler> Session<H> {
                 if !smtputf8 && !from.address.is_ascii() {
                     return Step::Reply(Reply::new(553, "5.6.7", "SMTPUTF8 needed"));
                 }
+                let charge = match self.handler.transaction(&self.conn) {
+                    Ok(c) => c,
+                    Err(r) => return Step::Reply(r),
+                };
                 if let Err(r) = self
                     .handler
                     .mail_from(&mut self.conn, &self.info, &from.address)
@@ -240,6 +244,7 @@ impl<H: Handler> Session<H> {
                     from: from.address,
                     smtputf8,
                     recipients: Vec::new(),
+                    charge,
                 });
                 Step::Reply(Reply::new(250, "2.1.0", "OK"))
             }
@@ -390,7 +395,11 @@ impl<H: Handler> Session<H> {
             return Step::Close(Reply::new(421, "4.4.2", "write failed"), "write");
         }
         let deadline = self.deadline.min(Instant::now() + self.cfg.data_deadline);
-        let ticket = self.charge.as_mut().unwrap_or(&mut self.ticket);
+        // The transaction's own charge goes to the handler with it (and is dropped, bytes and
+        // all, when the handler is done); the accept-time ticket gives back what it held here.
+        let txn = self.txn.as_mut().expect("checked above");
+        let own = txn.charge.is_some();
+        let ticket = txn.charge.as_mut().unwrap_or(&mut self.ticket);
         let mut held = 0usize;
         let read = self
             .reader
@@ -429,10 +438,9 @@ impl<H: Handler> Session<H> {
                 }
             }
         };
-        self.charge
-            .as_mut()
-            .unwrap_or(&mut self.ticket)
-            .release(held);
+        if !own {
+            self.ticket.release(held);
+        }
         step
     }
 
