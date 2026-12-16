@@ -894,7 +894,8 @@ differ):**
   beside the live tree (host-authored, re-validated on read), so a rollback rolls the rules back
   with the code, and RCPT reads them on every call. RCPT and delivery read the host's committed
   copy (`hosting/{p}/_mail.committed.json`, written at the deploy's commit point, past its last
-  refusal; boot backfills it from `live`), never `live` itself: `live` swaps before a deploy
+  refusal, fsynced, a failed copy refusing the deploy; boot re-copies every project's from
+  `live`), never `live` itself: `live` swaps before a deploy
   commits, so a refused deploy's rule would accept mail that delivery then dropped. A deploy injects `JKBASE_MAIL_SIGNING_SECRET`
   only when the tree takes mail; the server refuses to sign before the secret exists. The MX
   record is in the tenant record list (above). `[mail.events]` is parsed and refused at deploy
