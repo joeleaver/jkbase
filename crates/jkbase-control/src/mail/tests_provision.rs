@@ -4,8 +4,8 @@
 use super::dkim::{DkimKey, Selector};
 use super::provision::*;
 use crate::store::{
-    DomainKind, DomainRecord, DomainStatus, MailDomainAdd, OutboundWrite, Project, ProjectState,
-    Store,
+    DomainKind, DomainRecord, DomainStatus, MailDomainAdd, OutboundWrite, PlatformMailIdentity,
+    Project, ProjectState, Store,
 };
 use jkbase_common::mail_edge::Stream;
 use std::sync::Mutex;
@@ -70,11 +70,18 @@ fn key(selector: Selector, tag: &str) -> DkimKey {
 }
 
 fn tmp() -> (Store, std::path::PathBuf) {
+    // A counter too: two tests starting in the same nanosecond (seen under a loaded CI box) would
+    // otherwise share a file and fail on its lock.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("jkbase-provision-test-{nanos}.redb"));
+    let path = std::env::temp_dir().join(format!(
+        "jkbase-provision-test-{}-{nanos}-{n}.redb",
+        std::process::id()
+    ));
     (Store::open(&path).unwrap(), path)
 }
 
@@ -124,11 +131,20 @@ fn approved(store: &Store, p: &str, t: &str, host: &str) -> String {
 }
 
 fn tenant(store: &Store, p: &str) -> String {
+    stream_tenant(store, p, Stream::Transactional)
+}
+
+/// The project's marketing tenant (`prj-…-mk`, M2b): provisioned beside the transactional one.
+fn mk_tenant(store: &Store, p: &str) -> String {
+    stream_tenant(store, p, Stream::Marketing)
+}
+
+fn stream_tenant(store: &Store, p: &str, s: Stream) -> String {
     store
         .get_mail_outbound(p)
         .unwrap()
         .unwrap()
-        .provider_tenant(Stream::Transactional)
+        .provider_tenant(s)
 }
 
 #[tokio::test]
@@ -137,21 +153,25 @@ async fn approval_provisions_once_and_converges() {
     let rec = Recorder::default();
     approved(&store, "a", "t1", "a.example.com");
     let t = tenant(&store, "a");
+    let m = mk_tenant(&store, "a");
     provision_pass(&store, &rec, 10).await.unwrap();
     assert_eq!(
         rec.take(),
         vec![
             format!("ensure_tenant {t}"),
+            format!("ensure_tenant {m}"),
             "ensure_identity a.example.com pub-a.example.com".to_string(),
             format!("associate {t} a.example.com"),
+            format!("associate {m} a.example.com"),
             format!("set_paused {t} false"),
+            format!("set_paused {m} false"),
         ]
     );
     let row = store
         .get_mail_provisioned(&store.get_mail_outbound("a").unwrap().unwrap().mail_id)
         .unwrap()
         .unwrap();
-    assert_eq!(row.streams, vec![Stream::Transactional]);
+    assert_eq!(row.streams, vec![Stream::Transactional, Stream::Marketing]);
     assert!(row.identities.contains_key("a.example.com"));
     // Nothing changed: nothing called.
     let r = provision_pass(&store, &rec, 11).await.unwrap();
@@ -189,13 +209,19 @@ async fn pauses_reach_the_provider() {
     store.unpause_mail_outbound("a", None, 13).unwrap();
     store.set_global_mail_pause(true, "", 13).unwrap();
     provision_pass(&store, &rec, 14).await.unwrap();
-    assert!(
-        rec.take().is_empty(),
-        "still paused, by the global switch now"
-    );
+    // The transactional tenant stays paused (by the global switch now); the marketing one,
+    // untouched by the stream pause, is paused by it too.
+    let m = mk_tenant(&store, "a");
+    assert_eq!(rec.take(), vec![format!("set_paused {m} true")]);
     store.set_global_mail_pause(false, "", 15).unwrap();
     provision_pass(&store, &rec, 16).await.unwrap();
-    assert_eq!(rec.take(), vec![format!("set_paused {t} false")]);
+    assert_eq!(
+        rec.take(),
+        vec![
+            format!("set_paused {t} false"),
+            format!("set_paused {m} false")
+        ]
+    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -215,12 +241,14 @@ async fn a_failed_step_resumes_where_it_stopped() {
     );
     *rec.fail.lock().unwrap() = None;
     rec.take();
+    let m = mk_tenant(&store, "a");
     provision_pass(&store, &rec, 11).await.unwrap();
     assert_eq!(
         rec.take(),
         vec![
             "ensure_identity a.example.com pub-a.example.com".to_string(),
-            format!("associate {t} a.example.com")
+            format!("associate {t} a.example.com"),
+            format!("associate {m} a.example.com"),
         ]
     );
     let _ = std::fs::remove_file(&path);
@@ -278,6 +306,7 @@ async fn teardown_removes_everything_but_a_domain_someone_else_now_holds() {
     approved(&store, "a", "t1", "a.example.com");
     approved(&store, "a", "t1", "shared.example.com");
     let ta = tenant(&store, "a");
+    let ma = mk_tenant(&store, "a");
     provision_pass(&store, &rec, 10).await.unwrap();
     // shared.example.com moves to tenant t2's approved project b.
     assert!(store.remove_domain("shared.example.com").unwrap());
@@ -303,10 +332,100 @@ async fn teardown_removes_everything_but_a_domain_someone_else_now_holds() {
         calls,
         vec![
             format!("dissociate {ta} a.example.com"),
+            format!("dissociate {ma} a.example.com"),
             "delete_identity a.example.com".to_string(),
             format!("delete_tenant {ta}"),
+            format!("delete_tenant {ma}"),
         ]
     );
     assert_eq!(store.list_mail_provisioned().unwrap().len(), 1);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn the_confirm_identity_is_registered_once_and_joins_only_marketing_tenants() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    store
+        .put_platform_mail_identity_if_absent(PlatformMailIdentity {
+            domain: "unsub.m.jkbase.app".into(),
+            key: key(Selector::Jk1, "unsub"),
+            provider_ready: false,
+        })
+        .unwrap();
+    approved(&store, "a", "t1", "a.example.com");
+    let (t, m) = (tenant(&store, "a"), mk_tenant(&store, "a"));
+    provision_pass(&store, &rec, 10).await.unwrap();
+    let calls = rec.take();
+    assert_eq!(
+        calls[0], "ensure_identity unsub.m.jkbase.app pub-unsub",
+        "{calls:?}"
+    );
+    assert!(calls.contains(&format!("associate {m} unsub.m.jkbase.app")));
+    assert!(!calls.contains(&format!("associate {t} unsub.m.jkbase.app")));
+    assert!(
+        store
+            .get_platform_mail_identity()
+            .unwrap()
+            .unwrap()
+            .provider_ready
+    );
+    let row = store.list_mail_provisioned().unwrap().pop().unwrap();
+    assert_eq!(row.confirm_identity.as_deref(), Some("unsub.m.jkbase.app"));
+    // Converged: neither the identity nor the association is redone.
+    provision_pass(&store, &rec, 11).await.unwrap();
+    assert!(rec.take().is_empty());
+    // Teardown never deletes jkbase's own identity.
+    store.delete_mail_outbound("a").unwrap();
+    provision_pass(&store, &rec, 12).await.unwrap();
+    let calls = rec.take();
+    assert!(
+        !calls.iter().any(|c| c.contains("delete_identity unsub.")),
+        "{calls:?}"
+    );
+    assert!(store.get_platform_mail_identity().unwrap().is_some());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn an_m2_row_gains_its_marketing_tenant_without_holding_up_the_rest() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    approved(&store, "a", "t1", "a.example.com");
+    let (t, m) = (tenant(&store, "a"), mk_tenant(&store, "a"));
+    provision_pass(&store, &rec, 10).await.unwrap();
+    rec.take();
+    // The row as M2 left it: the transactional tenant and its identity, no marketing stream.
+    let mut row = store.list_mail_provisioned().unwrap().pop().unwrap();
+    row.streams = vec![Stream::Transactional];
+    row.provider_paused.remove(&Stream::Marketing);
+    row.confirm_identity = None;
+    store.put_mail_provisioned(&row).unwrap();
+
+    // Associating the old identity with the new tenant fails: that stream waits for the next
+    // pass, and the row's other work (here a pause) still reaches the provider.
+    *rec.fail.lock().unwrap() = Some(format!("associate {m}"));
+    store
+        .pause_mail_outbound("a", Some(Stream::Transactional), "", 11)
+        .unwrap();
+    let r = provision_pass(&store, &rec, 11).await.unwrap();
+    assert_eq!(r.failed, 1, "{r:?}");
+    let calls = rec.take();
+    assert!(calls.contains(&format!("ensure_tenant {m}")), "{calls:?}");
+    assert!(calls.contains(&format!("set_paused {t} true")), "{calls:?}");
+    let row = store.list_mail_provisioned().unwrap().pop().unwrap();
+    assert_eq!(row.streams, vec![Stream::Transactional]);
+
+    // Next pass: every existing identity joins the marketing tenant before it counts as there.
+    *rec.fail.lock().unwrap() = None;
+    let r = provision_pass(&store, &rec, 12).await.unwrap();
+    assert_eq!(r.failed, 0, "{r:?}");
+    let calls = rec.take();
+    assert!(
+        calls.contains(&format!("associate {m} a.example.com")),
+        "{calls:?}"
+    );
+    let row = store.list_mail_provisioned().unwrap().pop().unwrap();
+    assert_eq!(row.streams, vec![Stream::Transactional, Stream::Marketing]);
     let _ = std::fs::remove_file(&path);
 }

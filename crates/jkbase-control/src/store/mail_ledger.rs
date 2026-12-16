@@ -1,0 +1,278 @@
+//! Managed mail (M2): the send ledger's readers and teardown: the worker's pre-submit re-check,
+//! the owner's delivery log, dropping a project's sends, and the retention sweep (design §4(d),
+//! §4(j)).
+
+use super::mail_events::SNS_SEEN_RETENTION_SECS;
+use super::mail_sends::{SendRecord, SendState, decode, pause_message};
+use super::*;
+use crate::mail::policy::{self, GATE_WINDOW_DAYS, day_of};
+
+/// Day rows are kept for the gate's window plus today.
+const DAY_RETENTION_DAYS: u64 = GATE_WINDOW_DAYS + 1;
+use jkbase_common::mail_edge::CheckResponse;
+
+impl Store {
+    /// The worker's pre-submit question: may this spooled send go now? A pause holds it (it
+    /// still expires at the edge's retry horizon); a send whose project or approval is gone, or
+    /// that is already settled, is dropped.
+    pub fn check_mail_send(&self, send_id: &str, mail_suffix: &str) -> Result<CheckResponse> {
+        // A write transaction only to share the gate's readers; it is dropped, never committed.
+        let txn = self.db.begin_write()?;
+        let Some(rec) = Self::get_send_in(&txn, send_id)? else {
+            return Ok(CheckResponse::Drop {
+                reason: "unknown send".into(),
+            });
+        };
+        if rec.state != SendState::Authorized {
+            return Ok(CheckResponse::Drop {
+                reason: "send already settled".into(),
+            });
+        }
+        let o = Self::outbound_bound_in(
+            &txn.open_table(MAIL_OUTBOUND)?,
+            &txn.open_table(PROJECTS)?,
+            &rec.project_id,
+        )?;
+        let Some(o) =
+            o.filter(|o| o.approved() && o.mail_id == rec.mail_id && o.tenant_id == rec.tenant_id)
+        else {
+            return Ok(CheckResponse::Drop {
+                reason: "outbound no longer approved".into(),
+            });
+        };
+        let global: GlobalOutbound = match txn.open_table(MAIL_GLOBAL)?.get("outbound")? {
+            Some(v) => decode(v.value())?,
+            None => GlobalOutbound::default(),
+        };
+        if global.paused.is_some() {
+            return Ok(CheckResponse::Hold {
+                reason: "paused platform-wide".into(),
+            });
+        }
+        if let Some(p) = o.pause_for(rec.stream) {
+            return Ok(CheckResponse::Hold {
+                reason: pause_message(rec.stream, p),
+            });
+        }
+        // A send can wait up to a day: re-ask what the gate asked about the sender. A From domain
+        // the project lost (and someone else may now hold), or a revoked key, stops it here
+        // (P0-MAIL-2), instead of trusting that the provider was already re-pointed.
+        let key_live = txn
+            .open_table(MAIL_KEYS_BY_PROJECT)?
+            .get(format!("{}:{}", rec.project_id, rec.key_id).as_str())?
+            .is_some();
+        if !key_live {
+            return Ok(CheckResponse::Drop {
+                reason: "the mail key was revoked".into(),
+            });
+        }
+        let provisioned: Option<MailProvisioned> = match txn
+            .open_table(MAIL_PROVISIONED)?
+            .get(rec.mail_id.as_str())?
+        {
+            Some(v) => Some(decode(v.value())?),
+            None => None,
+        };
+        let verified = match provisioned
+            .filter(|p| p.project_id == rec.project_id && p.streams.contains(&rec.stream))
+        {
+            Some(p) => Self::sendable_domains_in(&txn, &rec.project_id, &p)?,
+            None => Vec::new(),
+        };
+        let senders = std::iter::once(rec.from.as_str()).chain(rec.sender.as_deref());
+        for addr in senders {
+            if policy::sending_domain(addr, &verified, mail_suffix).is_none() {
+                return Ok(CheckResponse::Drop {
+                    reason: "the From domain is no longer this project's".into(),
+                });
+            }
+        }
+        // A marketing send has one recipient, who may have left (or bounced) since the gate: an
+        // unsubscribe must stop mail already waiting in the spool too (P0-MAIL-11).
+        if let (Some(list), [rcpt]) = (rec.list.as_deref(), &rec.recipients[..]) {
+            if let Some(what) = Self::unsub_blocks_in(&txn, &rec.mail_id, rcpt, list)? {
+                return Ok(CheckResponse::Drop {
+                    reason: format!("the recipient unsubscribed from {what}"),
+                });
+            }
+            let suppressed = txn
+                .open_table(MAIL_SUPPRESSION)?
+                .get(suppression_key(&rec.mail_id, rcpt).as_str())?
+                .is_some();
+            if suppressed {
+                return Ok(CheckResponse::Drop {
+                    reason: "the recipient is on the suppression list".into(),
+                });
+            }
+        }
+        Ok(CheckResponse::Proceed)
+    }
+
+    /// The owner's delivery log, newest first (envelope metadata only).
+    pub fn list_mail_sends(
+        &self,
+        project_id: &str,
+        limit: usize,
+        failed_only: bool,
+    ) -> Result<Vec<SendRecord>> {
+        let txn = self.db.begin_read()?;
+        let index = txn.open_table(MAIL_SENDS_BY_PROJECT)?;
+        let sends = txn.open_table(MAIL_SENDS)?;
+        let lo = format!("{project_id}:");
+        let hi = format!("{project_id};");
+        let mut out = Vec::new();
+        for entry in index.range(lo.as_str()..hi.as_str())?.rev() {
+            let (_k, v) = entry?;
+            let id = String::from_utf8_lossy(v.value()).into_owned();
+            let Some(row) = sends.get(id.as_str())? else {
+                continue;
+            };
+            let rec: SendRecord = decode(row.value())?;
+            if rec.project_id != project_id
+                || (failed_only && !matches!(rec.state, SendState::Failed { .. }))
+            {
+                continue;
+            }
+            out.push(rec);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Drop every send of a project (teardown), with their provider-id entries.
+    pub(super) fn drop_sends_for_project_in(
+        txn: &redb::WriteTransaction,
+        project_id: &str,
+    ) -> Result<()> {
+        let lo = format!("{project_id}:");
+        let hi = format!("{project_id};");
+        let keys: Vec<(String, String)> = txn
+            .open_table(MAIL_SENDS_BY_PROJECT)?
+            .range(lo.as_str()..hi.as_str())?
+            .filter_map(|e| e.ok())
+            .map(|(k, v)| {
+                (
+                    k.value().to_string(),
+                    String::from_utf8_lossy(v.value()).into_owned(),
+                )
+            })
+            .collect();
+        for (k, id) in keys {
+            Self::drop_send_in(txn, &id)?;
+            txn.open_table(MAIL_SENDS_BY_PROJECT)?.remove(k.as_str())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn drop_send_in(txn: &redb::WriteTransaction, send_id: &str) -> Result<()> {
+        let removed: Option<SendRecord> = match txn.open_table(MAIL_SENDS)?.remove(send_id)? {
+            Some(v) => Some(decode(v.value())?),
+            None => None,
+        };
+        if let Some(SendRecord {
+            state:
+                SendState::Submitted {
+                    provider_message_id,
+                    ..
+                },
+            ..
+        }) = removed
+        {
+            txn.open_table(MAIL_PROVIDER_IDS)?
+                .remove(provider_message_id.as_str())?;
+        }
+        Ok(())
+    }
+
+    /// Retention sweep (§4(j)): sends past 30 days, day rows past the gate window, notification
+    /// ids past their horizon, suppressions of `mail_id`s no outbound row holds any more, and the
+    /// marketing tables' own retention (`mail_marketing.rs`).
+    /// Returns the number of rows removed.
+    pub fn gc_mail_ledger(&self, now: u64) -> Result<usize> {
+        let txn = self.db.begin_write()?;
+        let mut removed = 0usize;
+        // Sends, through the per-project index (ordered by creation time within a project).
+        let cutoff = now.saturating_sub(SEND_RETENTION_SECS);
+        let stale: Vec<(String, String)> = txn
+            .open_table(MAIL_SENDS_BY_PROJECT)?
+            .iter()?
+            .filter_map(|e| e.ok())
+            .filter(|(k, _)| {
+                let k = k.value();
+                let created = k.rsplit(':').nth(1).and_then(|c| c.parse::<u64>().ok());
+                created.is_some_and(|c| c < cutoff)
+            })
+            .map(|(k, v)| {
+                (
+                    k.value().to_string(),
+                    String::from_utf8_lossy(v.value()).into_owned(),
+                )
+            })
+            .collect();
+        for (k, id) in stale {
+            Self::drop_send_in(&txn, &id)?;
+            txn.open_table(MAIL_SENDS_BY_PROJECT)?.remove(k.as_str())?;
+            removed += 1;
+        }
+        // Day rows.
+        let oldest_day = day_of(now).saturating_sub(DAY_RETENTION_DAYS);
+        let stale: Vec<String> = txn
+            .open_table(MAIL_DAILY)?
+            .iter()?
+            .filter_map(|e| e.ok())
+            .map(|(k, _)| k.value().to_string())
+            .filter(|k| {
+                k.rsplit(':')
+                    .next()
+                    .and_then(|d| d.parse::<u64>().ok())
+                    .is_none_or(|d| d < oldest_day)
+            })
+            .collect();
+        for k in stale {
+            txn.open_table(MAIL_DAILY)?.remove(k.as_str())?;
+            removed += 1;
+        }
+        // Notification ids.
+        let seen_cutoff = now.saturating_sub(SNS_SEEN_RETENTION_SECS);
+        let stale: Vec<String> = txn
+            .open_table(MAIL_SNS_SEEN)?
+            .iter()?
+            .filter_map(|e| e.ok())
+            .filter(|(_, v)| {
+                v.value()
+                    .try_into()
+                    .map(u64::from_le_bytes)
+                    .map_or(true, |t| t < seen_cutoff)
+            })
+            .map(|(k, _)| k.value().to_string())
+            .collect();
+        for k in stale {
+            txn.open_table(MAIL_SNS_SEEN)?.remove(k.as_str())?;
+            removed += 1;
+        }
+        // Suppressions of a mail_id nobody holds (project deleted while a teardown step failed).
+        let live: std::collections::BTreeSet<String> = txn
+            .open_table(MAIL_OUTBOUND)?
+            .iter()?
+            .filter_map(|e| e.ok())
+            .filter_map(|(_, v)| decode::<MailOutbound>(v.value()).ok())
+            .map(|o| o.mail_id)
+            .collect();
+        let orphans: Vec<String> = txn
+            .open_table(MAIL_SUPPRESSION)?
+            .iter()?
+            .filter_map(|e| e.ok())
+            .map(|(k, _)| k.value().to_string())
+            .filter(|k| k.split_once(':').is_none_or(|(id, _)| !live.contains(id)))
+            .collect();
+        for k in orphans {
+            txn.open_table(MAIL_SUPPRESSION)?.remove(k.as_str())?;
+            removed += 1;
+        }
+        removed += Self::gc_marketing_in(&txn, now)?;
+        txn.commit()?;
+        Ok(removed)
+    }
+}

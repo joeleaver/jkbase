@@ -138,7 +138,7 @@ impl UdsPolicyClient {
     }
 
     /// A call whose 200 carries a JSON answer.
-    async fn call<Req: Serialize + Sync, Resp: DeserializeOwned>(
+    pub(crate) async fn call<Req: Serialize + Sync, Resp: DeserializeOwned>(
         &self,
         path: &str,
         req: &Req,
@@ -152,7 +152,7 @@ impl UdsPolicyClient {
     }
 
     /// A report whose answer is the status alone.
-    async fn report<Req: Serialize + Sync>(
+    pub(crate) async fn report<Req: Serialize + Sync>(
         &self,
         path: &str,
         req: &Req,
@@ -331,6 +331,8 @@ mod tests {
                 sender: None,
                 recipients: vec!["c@d.example".into()],
                 size: 1,
+                list: None,
+                body_hash: None,
             })
             .await
             .unwrap();

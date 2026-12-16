@@ -16,6 +16,7 @@ mod raw;
 mod tests;
 #[cfg(test)]
 mod tests_raw;
+pub mod unsub;
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -46,6 +47,9 @@ pub struct SendRequest {
     pub headers: BTreeMap<String, String>,
     /// Carried through; the caller validates it.
     pub stream: Option<String>,
+    /// The marketing list (required on `stream: "marketing"`); carried through, the server
+    /// validates it.
+    pub list: Option<String>,
     /// Base64 RFC 5322 message. Exclusive with from/cc/bcc/reply_to/subject/text/html/headers.
     pub raw: Option<String>,
 }

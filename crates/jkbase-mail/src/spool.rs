@@ -380,6 +380,7 @@ mod tests {
             provider_tenant: "prj-x-tx".into(),
             configuration_set: "prj-x-tx".into(),
             queued_bytes_max: max,
+            unsubscribe: None,
         }
     }
 

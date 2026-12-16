@@ -11,12 +11,14 @@
 //! times), kept 30 days (§4(j)). Counters and suppression are keyed by the outbound `mail_id`, so a
 //! project re-created under the same slug inherits none of them.
 
+use super::mail_unsub::unsub_headers;
 use super::*;
 use crate::mail::policy::{self, day_of};
 use jkbase_common::mail_edge::{
-    Authorization, AuthorizeRequest, AuthorizeResponse, CheckResponse, MAX_MESSAGE_BYTES,
+    Authorization, AuthorizeRequest, AuthorizeResponse, MAX_MESSAGE_BYTES,
     MAX_RECIPIENTS, Refusal, RefusalCode, Stream, fold_address,
 };
+use jkbase_common::mail_marketing::{MAX_LIST_LEN, valid_list};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How long a send record (envelope metadata) is kept (§4(j)).
@@ -49,6 +51,9 @@ pub struct SendRecord {
     pub mail_id: String,
     pub key_id: String,
     pub stream: Stream,
+    /// The marketing list (`None` on the transactional stream).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<String>,
     pub from: String,
     /// The `Sender` the gate allowed, if any; re-checked with `from` before every attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +83,14 @@ pub struct StreamDay {
     pub sent: u64,
     pub hard_bounces: u64,
     pub complaints: u64,
+    /// jkbase's re-subscribe confirmations on this project's marketing tenant (§4(l)): counted by
+    /// the gate, never shown to the owner.
+    #[serde(default)]
+    pub conf_sent: u64,
+    #[serde(default)]
+    pub conf_hard_bounces: u64,
+    #[serde(default)]
+    pub conf_complaints: u64,
 }
 
 /// One project's (by `mail_id`) day: what is reserved against the daily cap, and per-stream counts
@@ -127,6 +140,11 @@ pub struct AuthorizeCtx<'a> {
     pub now: u64,
     /// jkbase's own mail zone (`m.{domain}`): never a From domain.
     pub mail_suffix: &'a str,
+    /// The edge's web host (`mail.{domain}`): marketing messages' one-click unsubscribe link.
+    pub web_host: &'a str,
+    /// Whether jkbase's inbound MX receives the mailto unsubscribe address (M4): only then do
+    /// marketing messages name it.
+    pub mailto: bool,
     /// The in-memory per-minute burst limiter, asked last (so a refusal for any other reason
     /// spends no burst): `true` = room, and the message is counted.
     pub burst: &'a mut dyn FnMut(&str) -> bool,
@@ -187,12 +205,26 @@ impl Store {
         if let Some(p) = outbound.pause_for(req.stream) {
             return Ok(refuse(RefusalCode::Paused, pause_message(req.stream, p)));
         }
-        // 4. Only the transactional stream exists until M2b.
-        if req.stream != Stream::Transactional {
-            return Ok(refuse(
-                RefusalCode::StreamUnavailable,
-                "the marketing stream is not available yet",
-            ));
+        // 4. The stream's shape (§4(l)): a marketing message names its list and goes to exactly
+        //    one recipient (its unsubscribe link is that recipient's); a transactional one has no
+        //    list.
+        match (req.stream, req.list.as_deref()) {
+            (Stream::Transactional, None) => {}
+            (Stream::Transactional, Some(_)) => {
+                return Ok(refuse(
+                    RefusalCode::BadList,
+                    "`list` is only for the marketing stream",
+                ));
+            }
+            (Stream::Marketing, Some(l)) if valid_list(l) => {}
+            (Stream::Marketing, _) => {
+                return Ok(refuse(
+                    RefusalCode::BadList,
+                    format!(
+                        "a marketing message needs a `list`: 1 to {MAX_LIST_LEN} of a-z, 0-9, '-', '_'"
+                    ),
+                ));
+            }
         }
         // 5. From (and Sender) within a verified, still-bound mail domain whose provider identity
         //    exists (P0-MAIL-2). This check is the only barrier between projects' domains.
@@ -234,6 +266,12 @@ impl Store {
                 format!("a message needs 1 to {MAX_RECIPIENTS} recipients"),
             ));
         }
+        if req.stream == Stream::Marketing && recipients.len() != 1 {
+            return Ok(refuse(
+                RefusalCode::BadRecipients,
+                "a marketing message goes to exactly one recipient",
+            ));
+        }
         if let Some(bad) = recipients.iter().find(|r| !policy::plausible_address(r)) {
             return Ok(refuse(
                 RefusalCode::BadRecipients,
@@ -254,6 +292,16 @@ impl Store {
                     ));
                 }
             }
+        }
+        // 6b. The recipient's unsubscribes (P0-MAIL-11): checked on every marketing send.
+        if let Some(list) = req.list.as_deref()
+            && let Some(what) =
+                Self::unsub_blocks_in(&txn, &outbound.mail_id, &recipients[0], list)?
+        {
+            return Ok(refuse(
+                RefusalCode::Unsubscribed,
+                format!("'{}' unsubscribed from {what}", recipients[0]),
+            ));
         }
         // 7. Size (D9).
         if req.size == 0 || req.size > MAX_MESSAGE_BYTES {
@@ -313,6 +361,7 @@ impl Store {
             mail_id: outbound.mail_id.clone(),
             key_id: key.key_id.clone(),
             stream: req.stream,
+            list: req.list.clone(),
             from: fold_address(&req.from),
             sender: req.sender.as_deref().map(fold_address),
             recipients,
@@ -326,6 +375,32 @@ impl Store {
             index_key(project_id, now, &rec.send_id).as_str(),
             rec.send_id.as_bytes(),
         )?;
+        // The unsubscribe link (marketing), or the bulk-on-transactional count.
+        let from_domain = rec.from.rsplit_once('@').map(|(_, d)| d.to_string());
+        let unsubscribe = match req.list.as_deref() {
+            Some(list) => {
+                let mk = Self::mk_or_create_in(&txn, &outbound.mail_id, project_id)?;
+                let token = Self::mint_unsub_token_in(
+                    &txn,
+                    &mk,
+                    list,
+                    &rec.recipients[0],
+                    from_domain.as_deref().unwrap_or_default(),
+                    now,
+                )?;
+                Some(unsub_headers(
+                    &token,
+                    ctx.web_host,
+                    ctx.mailto.then_some(ctx.mail_suffix),
+                ))
+            }
+            None => {
+                if let Some(hash) = req.body_hash.as_deref() {
+                    Self::count_tx_body_in(&txn, &outbound.mail_id, project_id, hash, n, now)?;
+                }
+                None
+            }
+        };
         txn.commit()?;
         let tenant = outbound.provider_tenant(req.stream);
         Ok(AuthorizeResponse::Authorized(Authorization {
@@ -334,12 +409,13 @@ impl Store {
             configuration_set: tenant.clone(),
             provider_tenant: tenant,
             queued_bytes_max: quota.mail_queued_bytes_max,
+            unsubscribe,
         }))
     }
 
     /// The mail domains `project_id` may send from now: verified, still bound, and registered
     /// with the provider (in `provisioned`).
-    fn sendable_domains_in(
+    pub(super) fn sendable_domains_in(
         txn: &redb::WriteTransaction,
         project_id: &str,
         provisioned: &MailProvisioned,
@@ -487,6 +563,18 @@ impl Store {
             provider_message_id: provider_message_id.to_string(),
             at: now,
         };
+        if let Some(list) = rec.list.as_deref() {
+            let domain = rec.from.rsplit_once('@').map_or("", |(_, d)| d);
+            Self::record_marketing_sent_in(
+                &txn,
+                &rec.mail_id,
+                &rec.project_id,
+                list,
+                &rec.recipients,
+                domain,
+                now,
+            )?;
+        }
         Self::put_send_in(&txn, &rec)?;
         txn.commit()?;
         Ok(ReportOutcome::Applied)
@@ -509,165 +597,9 @@ impl Store {
         daily.insert(dk.as_str(), serde_json::to_vec(&d)?.as_slice())?;
         Ok(())
     }
-
-    /// The worker's pre-submit question: may this spooled send go now? A pause holds it (it
-    /// still expires at the edge's retry horizon); a send whose project or approval is gone, or
-    /// that is already settled, is dropped.
-    pub fn check_mail_send(&self, send_id: &str, mail_suffix: &str) -> Result<CheckResponse> {
-        // A write transaction only to share the gate's readers; it is dropped, never committed.
-        let txn = self.db.begin_write()?;
-        let Some(rec) = Self::get_send_in(&txn, send_id)? else {
-            return Ok(CheckResponse::Drop {
-                reason: "unknown send".into(),
-            });
-        };
-        if rec.state != SendState::Authorized {
-            return Ok(CheckResponse::Drop {
-                reason: "send already settled".into(),
-            });
-        }
-        let o = Self::outbound_bound_in(
-            &txn.open_table(MAIL_OUTBOUND)?,
-            &txn.open_table(PROJECTS)?,
-            &rec.project_id,
-        )?;
-        let Some(o) =
-            o.filter(|o| o.approved() && o.mail_id == rec.mail_id && o.tenant_id == rec.tenant_id)
-        else {
-            return Ok(CheckResponse::Drop {
-                reason: "outbound no longer approved".into(),
-            });
-        };
-        let global: GlobalOutbound = match txn.open_table(MAIL_GLOBAL)?.get("outbound")? {
-            Some(v) => decode(v.value())?,
-            None => GlobalOutbound::default(),
-        };
-        if global.paused.is_some() {
-            return Ok(CheckResponse::Hold {
-                reason: "paused platform-wide".into(),
-            });
-        }
-        if let Some(p) = o.pause_for(rec.stream) {
-            return Ok(CheckResponse::Hold {
-                reason: pause_message(rec.stream, p),
-            });
-        }
-        // A send can wait up to a day: re-ask what the gate asked about the sender. A From domain
-        // the project lost (and someone else may now hold), or a revoked key, stops it here
-        // (P0-MAIL-2), instead of trusting that the provider was already re-pointed.
-        let key_live = txn
-            .open_table(MAIL_KEYS_BY_PROJECT)?
-            .get(format!("{}:{}", rec.project_id, rec.key_id).as_str())?
-            .is_some();
-        if !key_live {
-            return Ok(CheckResponse::Drop {
-                reason: "the mail key was revoked".into(),
-            });
-        }
-        let provisioned: Option<MailProvisioned> = match txn
-            .open_table(MAIL_PROVISIONED)?
-            .get(rec.mail_id.as_str())?
-        {
-            Some(v) => Some(decode(v.value())?),
-            None => None,
-        };
-        let verified = match provisioned
-            .filter(|p| p.project_id == rec.project_id && p.streams.contains(&rec.stream))
-        {
-            Some(p) => Self::sendable_domains_in(&txn, &rec.project_id, &p)?,
-            None => Vec::new(),
-        };
-        let senders = std::iter::once(rec.from.as_str()).chain(rec.sender.as_deref());
-        for addr in senders {
-            if policy::sending_domain(addr, &verified, mail_suffix).is_none() {
-                return Ok(CheckResponse::Drop {
-                    reason: "the From domain is no longer this project's".into(),
-                });
-            }
-        }
-        Ok(CheckResponse::Proceed)
-    }
-
-    /// The owner's delivery log, newest first (envelope metadata only).
-    pub fn list_mail_sends(
-        &self,
-        project_id: &str,
-        limit: usize,
-        failed_only: bool,
-    ) -> Result<Vec<SendRecord>> {
-        let txn = self.db.begin_read()?;
-        let index = txn.open_table(MAIL_SENDS_BY_PROJECT)?;
-        let sends = txn.open_table(MAIL_SENDS)?;
-        let lo = format!("{project_id}:");
-        let hi = format!("{project_id};");
-        let mut out = Vec::new();
-        for entry in index.range(lo.as_str()..hi.as_str())?.rev() {
-            let (_k, v) = entry?;
-            let id = String::from_utf8_lossy(v.value()).into_owned();
-            let Some(row) = sends.get(id.as_str())? else {
-                continue;
-            };
-            let rec: SendRecord = decode(row.value())?;
-            if rec.project_id != project_id
-                || (failed_only && !matches!(rec.state, SendState::Failed { .. }))
-            {
-                continue;
-            }
-            out.push(rec);
-            if out.len() >= limit {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    /// Drop every send of a project (teardown), with their provider-id entries.
-    pub(super) fn drop_sends_for_project_in(
-        txn: &redb::WriteTransaction,
-        project_id: &str,
-    ) -> Result<()> {
-        let lo = format!("{project_id}:");
-        let hi = format!("{project_id};");
-        let keys: Vec<(String, String)> = txn
-            .open_table(MAIL_SENDS_BY_PROJECT)?
-            .range(lo.as_str()..hi.as_str())?
-            .filter_map(|e| e.ok())
-            .map(|(k, v)| {
-                (
-                    k.value().to_string(),
-                    String::from_utf8_lossy(v.value()).into_owned(),
-                )
-            })
-            .collect();
-        for (k, id) in keys {
-            Self::drop_send_in(txn, &id)?;
-            txn.open_table(MAIL_SENDS_BY_PROJECT)?.remove(k.as_str())?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn drop_send_in(txn: &redb::WriteTransaction, send_id: &str) -> Result<()> {
-        let removed: Option<SendRecord> = match txn.open_table(MAIL_SENDS)?.remove(send_id)? {
-            Some(v) => Some(decode(v.value())?),
-            None => None,
-        };
-        if let Some(SendRecord {
-            state:
-                SendState::Submitted {
-                    provider_message_id,
-                    ..
-                },
-            ..
-        }) = removed
-        {
-            txn.open_table(MAIL_PROVIDER_IDS)?
-                .remove(provider_message_id.as_str())?;
-        }
-        Ok(())
-    }
 }
 
-pub(super) fn pause_message(stream: Stream, p: &Pause) -> String {
+pub(crate) fn pause_message(stream: Stream, p: &Pause) -> String {
     match p.cause {
         PauseCause::Admin => "outbound mail is paused for this project by the operator".to_string(),
         PauseCause::GateBounces => format!(
