@@ -444,7 +444,8 @@ async fn converge(
     Ok(())
 }
 
-/// Run passes forever: immediately, then on each kick or every [`PROVISION_EVERY`]. After a pass
+/// Run passes forever: immediately, then on a kick (at most one per
+/// [`super::reconcile::KICK_MIN_INTERVAL`]) or every [`PROVISION_EVERY`]. After a pass
 /// that switched a signing key, the DNS reconciler is kicked so it promotes without waiting.
 pub async fn provision_loop(
     store: Store,
@@ -453,6 +454,7 @@ pub async fn provision_loop(
     dns_kick: Arc<tokio::sync::Notify>,
 ) {
     loop {
+        let started = tokio::time::Instant::now();
         match provision_pass(&store, provider.as_ref(), crate::auth::timestamp()).await {
             Ok(r) => {
                 if r.keys_switched > 0 {
@@ -464,9 +466,7 @@ pub async fn provision_loop(
             }
             Err(e) => tracing::error!(error = %e, "mail provisioning pass failed"),
         }
-        tokio::select! {
-            _ = kick.notified() => tokio::time::sleep(Duration::from_secs(2)).await,
-            _ = tokio::time::sleep(PROVISION_EVERY) => {}
-        }
+        // Paced like the DNS reconciler: tenant-caused kicks cost one pass per interval.
+        super::reconcile::until_next_pass(&kick, started, PROVISION_EVERY).await;
     }
 }

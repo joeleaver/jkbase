@@ -22,6 +22,35 @@ use std::time::Duration;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 /// After a kick, wait this long so a burst of API calls costs one pass.
 const KICK_DEBOUNCE: Duration = Duration::from_secs(2);
+/// A kicked pass starts no sooner than this after the previous pass started. Kicks come from
+/// tenant API calls (verify, rotate, remove, approval) and each pass lists the whole zone at the
+/// DNS provider, so this is what bounds the provider calls every tenant together can cause: one
+/// pass per interval, however many kick. A per-tenant limiter would add nothing — kicks coalesce
+/// into one pass for everyone, so the platform-wide rate is the one that matters.
+pub const KICK_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// When a pass kicked at `kicked` may start, the previous one having started at `last_start`.
+pub(crate) fn kicked_pass_at(
+    last_start: tokio::time::Instant,
+    kicked: tokio::time::Instant,
+) -> tokio::time::Instant {
+    (kicked + KICK_DEBOUNCE).max(last_start + KICK_MIN_INTERVAL)
+}
+
+/// Wait for the next pass of a loop whose last pass started at `last_start`: `wait` from now, or
+/// sooner on a kick, paced by [`kicked_pass_at`]. Kicks during the wait coalesce into one permit.
+pub(crate) async fn until_next_pass(
+    kick: &tokio::sync::Notify,
+    last_start: tokio::time::Instant,
+    wait: Duration,
+) {
+    tokio::select! {
+        _ = kick.notified() => {
+            tokio::time::sleep_until(kicked_pass_at(last_start, tokio::time::Instant::now())).await
+        }
+        _ = tokio::time::sleep(wait) => {}
+    }
+}
 /// Provider preflight retry backoff (doubling between these bounds).
 const PREFLIGHT_BACKOFF_MIN: Duration = Duration::from_secs(30);
 const PREFLIGHT_BACKOFF_MAX: Duration = Duration::from_secs(600);
@@ -325,7 +354,8 @@ pub async fn reconcile_loop(
                 }
             }
         }
-        let allowance = deletes.allowance(tokio::time::Instant::now());
+        let started = tokio::time::Instant::now();
+        let allowance = deletes.allowance(started);
         let active = if ready { provider.as_deref() } else { None };
         let now = crate::auth::timestamp();
         match run_pass(&store, active, &lookup, &settings, now, allowance).await {
@@ -342,9 +372,6 @@ pub async fn reconcile_loop(
         } else {
             SWEEP_EVERY
         };
-        tokio::select! {
-            _ = settings.kick.notified() => tokio::time::sleep(KICK_DEBOUNCE).await,
-            _ = tokio::time::sleep(wait) => {}
-        }
+        until_next_pass(&settings.kick, started, wait).await;
     }
 }

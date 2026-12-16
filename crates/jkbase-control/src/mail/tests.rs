@@ -438,3 +438,31 @@ async fn an_unreadable_row_holds_deletes_but_not_the_pass() {
     assert_eq!(dns.len(), published + 3);
     let _ = std::fs::remove_file(&path);
 }
+
+/// M1 review: tenant API calls kicked a full zone listing every 2 s. However hard tenants kick,
+/// kicked passes now come at most once per KICK_MIN_INTERVAL, and a kick is still honoured.
+#[tokio::test(start_paused = true)]
+async fn kicked_passes_are_paced() {
+    use std::time::Duration;
+    let kick = Arc::new(tokio::sync::Notify::new());
+    let k = kick.clone();
+    tokio::spawn(async move {
+        loop {
+            k.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let t0 = tokio::time::Instant::now();
+    let window = Duration::from_secs(300);
+    let mut passes = 0u32;
+    while t0.elapsed() < window {
+        passes += 1;
+        until_next_pass(&kick, tokio::time::Instant::now(), SWEEP_EVERY).await;
+    }
+    let paced = (window.as_secs() / KICK_MIN_INTERVAL.as_secs()) as u32;
+    assert_eq!(passes, paced, "one kicked pass per interval, not one per debounce");
+    // A lone kick long after the last pass runs after the debounce only.
+    let last = tokio::time::Instant::now() - Duration::from_secs(600);
+    let kicked = tokio::time::Instant::now();
+    assert_eq!(kicked_pass_at(last, kicked), kicked + Duration::from_secs(2));
+}
