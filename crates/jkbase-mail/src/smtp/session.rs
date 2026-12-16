@@ -335,7 +335,7 @@ impl<H: Handler> Session<H> {
                 self.greeted = false;
                 self.txn = None;
                 self.info.authenticated = false;
-                self.conn = H::Conn::default();
+                self.handler.forget_auth(&mut self.conn);
                 self.info.helo.clear();
                 Step::Raw(Vec::new())
             }

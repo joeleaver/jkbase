@@ -353,3 +353,17 @@ async fn a_refused_message_returns_its_charge() {
     assert_eq!(s.edge.state.sends.used(), 0, "charge returned");
     assert_eq!(c.cmd("NOOP").await, 250, "the session is still open");
 }
+
+/// A refusal before the banner frees the address's accept slot at once: an address refused and
+/// reconnecting straight away is refused for what it is, not for a slot its last try still holds.
+#[tokio::test]
+async fn a_refused_address_does_not_keep_its_slot() {
+    let s = setup_with(1, |_| {}).await;
+    // Each refused client keeps its end open, as one holding the slot on purpose would.
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let mut c = from(STRANGER, s.addr).await;
+        assert_eq!(c.code().await, 554);
+        held.push(c);
+    }
+}

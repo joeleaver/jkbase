@@ -351,3 +351,39 @@ fn raw_too_large() {
         Err(MessageError::TooLarge)
     ));
 }
+
+const HEAD: &str = "From: Acme <noreply@acme.example>\r\nTo: a@x.example\r\nSubject: hi\r\n";
+
+fn submitted(extra: &str) -> Result<(Prepared, Directives), MessageError> {
+    let m = msg(&format!("{HEAD}{extra}"));
+    prepare_submission(m.as_bytes(), &["rcpt@x.example".to_string()], MID, NOW)
+}
+
+/// SMTP: our directive fields name stream and list, trimmed, and never reach the provider.
+#[test]
+fn submission_reads_and_strips_directives() {
+    let (p, d) =
+        submitted("Jkbase-Mail-Stream:  marketing \r\njkbase-mail-list: news\r\n").unwrap();
+    assert_eq!(d.stream.as_deref(), Some("marketing"));
+    assert_eq!(d.list.as_deref(), Some("news"));
+    assert!(!out(&p).to_ascii_lowercase().contains("jkbase-mail"));
+    assert_eq!(submitted("").unwrap().1, Directives::default());
+}
+
+/// SMTP: a directive given twice is refused, not resolved either way.
+#[test]
+fn submission_refuses_a_twice_given_directive() {
+    let r = submitted("Jkbase-Mail-Stream: transactional\r\nJkbase-Mail-Stream: marketing\r\n");
+    assert!(matches!(r, Err(MessageError::Invalid(_))), "{r:?}");
+}
+
+/// The API names stream and list in its own fields: in a raw send our header fields are only
+/// stripped, however many there are.
+#[test]
+fn api_raw_only_strips_directives() {
+    let m = msg(&format!(
+        "{HEAD}Jkbase-Mail-Stream: a\r\nJkbase-Mail-Stream: b\r\n"
+    ));
+    let p = ok(&m);
+    assert!(!out(&p).to_ascii_lowercase().contains("jkbase-mail"));
+}

@@ -131,6 +131,10 @@ impl Handler for SubmissionHandler {
         true
     }
 
+    fn forget_auth(&self, conn: &mut Conn) {
+        conn.key = None;
+    }
+
     async fn auth(&self, conn: &mut Conn, s: &SessionInfo, response: &[u8]) -> Result<(), Reply> {
         let bad = || Reply::new(535, "5.7.8", "authentication credentials invalid");
         // RFC 4616: authzid NUL authcid NUL passwd. The user name is free; the password is the key.

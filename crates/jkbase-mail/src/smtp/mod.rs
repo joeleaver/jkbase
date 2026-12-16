@@ -194,6 +194,10 @@ pub trait Handler: Send + Sync + 'static {
         Ok(Connected::new(Self::Conn::default()))
     }
 
+    /// STARTTLS forgets what the client said in the clear (RFC 3207 §4.2): drop from `conn`
+    /// whatever `auth` put there. What `connect` learned from the peer's address stays.
+    fn forget_auth(&self, _conn: &mut Self::Conn) {}
+
     /// Whether `AUTH PLAIN` is offered.
     fn auth_plain(&self) -> bool {
         false
