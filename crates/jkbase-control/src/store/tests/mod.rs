@@ -22,6 +22,7 @@ mod quota;
 mod schedules;
 mod secrets;
 mod usage;
+mod vm_slots;
 
 fn tmp_db() -> (Store, std::path::PathBuf) {
     // A counter too: two tests starting in the same nanosecond would share a file and its lock.

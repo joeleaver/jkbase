@@ -3,6 +3,7 @@
 //! run.
 
 use crate::platform::PlatformState;
+use crate::tap::slot_identity;
 use jkbase_control::store::{HostRecord, Project, ProjectState, Store, VmAllocation};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -231,19 +232,23 @@ pub(crate) async fn reconcile_loop(
             DEAD_HOST_THRESHOLD.as_secs(),
         );
         for (pid, new_host) in &reassignments {
-            match plat.store.get_vm_allocation(pid) {
-                Ok(Some(mut alloc)) => {
-                    let from = alloc.host_id.clone();
-                    alloc.host_id = new_host.clone();
-                    alloc.placement_epoch = alloc.placement_epoch.saturating_add(1);
-                    if let Err(e) = plat.store.save_vm_allocation(&alloc) {
-                        warn!(project = %pid, error = %e, "reconcile: failed to persist reassignment");
-                    } else {
-                        info!(project = %pid, from = %from, to = %new_host,
-                              epoch = alloc.placement_epoch, "reconcile: reassigned to a live host");
-                    }
+            // Owner + epoch move in one store transaction that also re-slots the VM if its address
+            // is already held on the new host's island (two rows must never claim one address).
+            let from = allocs
+                .iter()
+                .find(|a| &a.project_id == pid)
+                .map(|a| a.host_id.clone());
+            match plat.store.reassign_vm(pid, new_host, &slot_identity) {
+                Ok(Some(alloc)) => {
+                    info!(project = %pid, from = ?from, to = %new_host, ip = %alloc.ip,
+                          epoch = alloc.placement_epoch, "reconcile: reassigned to a live host");
                 }
-                _ => warn!(project = %pid, "reconcile: orphan has no allocation to reassign"),
+                Ok(None) => {
+                    warn!(project = %pid, "reconcile: orphan has no allocation to reassign")
+                }
+                Err(e) => {
+                    warn!(project = %pid, error = %e, "reconcile: failed to persist reassignment")
+                }
             }
         }
         let unplaced = plan.orphaned.len() - reassignments.len();

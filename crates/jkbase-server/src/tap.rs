@@ -61,7 +61,7 @@ pub(crate) async fn setup_tap(tap_name: &str) -> Result<()> {
     // source IP, poisoning per-project egress attribution + the bandwidth meter (and any
     // future `-s`-scoped rule). Mirrors the build bridge's JKBUILD_SG. Fail-closed, to
     // match the port-isolation posture above. {ip,mac} derive from the TAP name via the
-    // same deterministic octet map as allocate_ip, so setup_tap needs no new args.
+    // same deterministic octet map as allocate_vm, so setup_tap needs no new args.
     if let Some((ip, mac)) = tap_identity(tap_name) {
         install_tap_source_guard(tap_name, &ip, &mac)
             .await
@@ -107,7 +107,7 @@ pub(crate) async fn run_cmd(cmd: &str, args: &[&str]) -> Result<()> {
 pub(crate) const RUNTIME_SOURCE_GUARD_CHAIN: &str = "JKRUN_SG";
 
 /// The deterministic identity of a runtime VM slot, keyed by its last IP octet (2..=254).
-/// `PlatformState::allocate_ip` and `tap_identity` BOTH go through this single formula, so
+/// `PlatformState::allocate_vm` and `tap_identity` BOTH go through this single formula, so
 /// the L2 source-guard can never pin a different {ip,mac} than the VM was actually given.
 pub(crate) fn slot_identity(octet: u8) -> (String, String, String) {
     (
@@ -236,7 +236,7 @@ mod source_guard_tests {
     #[test]
     fn tap_identity_inverts_slot_identity_over_all_octets() {
         // The two octet maps live ~1900 lines apart; this binds them so the source-guard
-        // can never pin a different {ip,mac} than allocate_ip handed the VM.
+        // can never pin a different {ip,mac} than allocate_vm handed the VM.
         for octet in 2u8..=254 {
             let (tap, ip, mac) = slot_identity(octet);
             assert_eq!(

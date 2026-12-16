@@ -1,0 +1,199 @@
+//! VM address slots: allocation never gives two live allocations one address on a host, and a
+//! source address that several allocations claim names nobody.
+
+use super::*;
+use std::net::IpAddr;
+use std::sync::{Arc, Barrier};
+
+/// The host's slot map (`jkbase-server`'s `tap::slot_identity`).
+fn slot(octet: u8) -> (String, String, String) {
+    (
+        format!("tap{}", octet - 2),
+        format!("172.16.0.{octet}"),
+        format!("AA:FC:00:00:00:{octet:02X}"),
+    )
+}
+
+/// A row written as-is (old data, a peer host's VM), bypassing allocation.
+fn row(store: &Store, vm_id: &str, octet: u8, host_id: &str) {
+    let (tap_device, ip, mac) = slot(octet);
+    store
+        .save_vm_allocation(&VmAllocation {
+            project_id: vm_id.into(),
+            ip,
+            tap_device,
+            mac,
+            host_id: host_id.into(),
+            placement_epoch: 1,
+        })
+        .unwrap();
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+#[test]
+fn concurrent_allocations_never_share_an_address() {
+    // Many deploys at once, app and `.db` VMs alike, all released by one barrier so their
+    // allocations overlap. Listing then saving in separate transactions handed several of them the
+    // same octet; choosing and writing in one transaction can't.
+    let (store, path) = tmp_db();
+    const N: usize = 48;
+    let barrier = Arc::new(Barrier::new(N));
+    let handles: Vec<_> = (0..N)
+        .map(|i| {
+            let (store, barrier) = (store.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                let id = if i % 2 == 0 {
+                    format!("p{i}")
+                } else {
+                    format!("p{}.db", i - 1)
+                };
+                barrier.wait();
+                store.allocate_vm(&id, "h", &slot).unwrap()
+            })
+        })
+        .collect();
+    let allocs: Vec<VmAllocation> = handles
+        .into_iter()
+        .map(|h| {
+            let (a, created) = h.join().unwrap();
+            assert!(created);
+            a
+        })
+        .collect();
+    let ips: std::collections::HashSet<_> = allocs.iter().map(|a| a.ip.as_str()).collect();
+    let taps: std::collections::HashSet<_> = allocs.iter().map(|a| a.tap_device.as_str()).collect();
+    assert_eq!(ips.len(), N, "two VMs were given one address");
+    assert_eq!(taps.len(), N, "two VMs were given one TAP");
+    assert_eq!(store.list_vm_allocations().unwrap().len(), N);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn allocation_reuses_a_row_and_is_scoped_per_host_island() {
+    let (store, path) = tmp_db();
+    row(&store, "p1", 2, "me");
+    row(&store, "p2", 3, "me");
+    row(&store, "peer1", 2, "peer"); // a peer reuses .2 on ITS island: ignored for us
+    row(&store, "peer2", 4, "peer");
+    row(&store, "legacy", 5, ""); // empty host_id = every island's
+
+    // me: own {2,3} + legacy {5}; the peer's {2,4} don't count → .4.
+    let (a, created) = store.allocate_vm("new", "me", &slot).unwrap();
+    assert!(created);
+    assert_eq!(
+        (a.ip.as_str(), a.tap_device.as_str()),
+        ("172.16.0.4", "tap2")
+    );
+    assert_eq!((a.host_id.as_str(), a.placement_epoch), ("me", 1));
+    // peer: own {2,4} + legacy {5} → .3.
+    let (b, _) = store.allocate_vm("newpeer", "peer", &slot).unwrap();
+    assert_eq!(b.ip, "172.16.0.3");
+
+    // A redeploy keeps its row verbatim, whichever host asks.
+    let (again, created) = store.allocate_vm("p1", "peer", &slot).unwrap();
+    assert!(!created);
+    assert_eq!(
+        (again.ip.as_str(), again.host_id.as_str()),
+        ("172.16.0.2", "me")
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_full_island_refuses_and_writes_nothing() {
+    let (store, path) = tmp_db();
+    for o in 2..=254u8 {
+        row(&store, &format!("p{o}"), o, "h");
+    }
+    assert!(store.allocate_vm("late", "h", &slot).is_err());
+    assert!(store.get_vm_allocation("late").unwrap().is_none());
+    // Another host's island is untouched by ours.
+    assert_eq!(
+        store.allocate_vm("late", "other", &slot).unwrap().0.ip,
+        "172.16.0.2"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn reassignment_keeps_a_free_slot_and_moves_off_a_taken_one() {
+    let (store, path) = tmp_db();
+    row(&store, "keep", 7, "dead");
+    row(&store, "clash", 2, "dead");
+    row(&store, "live", 2, "alive"); // holds .2 on the destination island
+
+    // .7 is free on `alive`: same slot, new owner, epoch bumped.
+    let k = store.reassign_vm("keep", "alive", &slot).unwrap().unwrap();
+    assert_eq!((k.ip.as_str(), k.host_id.as_str()), ("172.16.0.7", "alive"));
+    assert_eq!(k.placement_epoch, 2);
+
+    // .2 is `live`'s on `alive`: the moved VM takes the lowest free slot there instead.
+    let c = store.reassign_vm("clash", "alive", &slot).unwrap().unwrap();
+    assert_eq!(
+        (c.ip.as_str(), c.tap_device.as_str(), c.mac.as_str()),
+        ("172.16.0.3", "tap1", "AA:FC:00:00:00:03")
+    );
+    assert_eq!(store.get_vm_allocation("clash").unwrap().unwrap().ip, c.ip);
+    assert_eq!(
+        project_for_ip_in(
+            &store.list_vm_allocations().unwrap(),
+            ip("172.16.0.2"),
+            "alive"
+        )
+        .as_deref(),
+        Some("live"),
+        "the move must not make .2 ambiguous on the new host"
+    );
+
+    assert!(
+        store
+            .reassign_vm("nobody", "alive", &slot)
+            .unwrap()
+            .is_none()
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn reassignment_onto_a_full_island_writes_nothing() {
+    let (store, path) = tmp_db();
+    for o in 2..=254u8 {
+        row(&store, &format!("p{o}"), o, "full");
+    }
+    row(&store, "orphan", 9, "dead");
+    assert!(store.reassign_vm("orphan", "full", &slot).is_err());
+    let a = store.get_vm_allocation("orphan").unwrap().unwrap();
+    assert_eq!((a.host_id.as_str(), a.placement_epoch), ("dead", 1));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn an_address_two_allocations_claim_names_nobody() {
+    let (store, path) = tmp_db();
+    row(&store, "a", 2, "h");
+    row(&store, "b", 3, "h");
+    row(&store, "far", 3, "other"); // another host's island: not a second claim here
+    let allocs = store.list_vm_allocations().unwrap();
+    assert_eq!(
+        project_for_ip_in(&allocs, ip("172.16.0.2"), "h").as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        project_for_ip_in(&allocs, ip("172.16.0.3"), "h").as_deref(),
+        Some("b")
+    );
+
+    // A stale row (a torn-down VM's, left beside the live one) or a duplicate from before
+    // allocation was atomic: the address names neither, never whichever row sorts first.
+    row(&store, "stale", 2, "h");
+    row(&store, "legacy", 3, "");
+    let allocs = store.list_vm_allocations().unwrap();
+    assert_eq!(project_for_ip_in(&allocs, ip("172.16.0.2"), "h"), None);
+    assert_eq!(project_for_ip_in(&allocs, ip("172.16.0.3"), "h"), None);
+    // On `other` the legacy row (every island's) now shares .3 with `far` too.
+    assert_eq!(project_for_ip_in(&allocs, ip("172.16.0.3"), "other"), None);
+    let _ = std::fs::remove_file(path);
+}

@@ -13,7 +13,7 @@
 //!    13 hibernated tenants their snapshots). The kept TAP needs nothing here: the wake's
 //!    `setup_tap` recreates it if a reboot removed it and re-asserts isolation + the L2 guard.
 //!
-//! Keeping the record also keeps the slot reserved: `allocate_ip` picks from the free octets
+//! Keeping the record also keeps the slot reserved: `Store::allocate_vm` picks from the free slots
 //! of the store's allocations, so a kept IP can never be handed to another project.
 //!
 //! Anything else carries no state the next wake needs (it cold-boots and allocates afresh), so

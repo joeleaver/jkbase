@@ -11,7 +11,7 @@ use jkbase_common::config::{L4Proto, PlatformEgress};
 use jkbase_control::store::{PortAllocation, Store, VmAllocation};
 use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::{DataDiskProvider, FenceToken, Lease};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -203,15 +203,12 @@ impl PlatformState {
         self.is_leader.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn allocate_ip(&self) -> Result<(String, String, String)> {
-        let existing = self.store.list_vm_allocations()?;
-        match next_free_octet(&existing, &self.host_id) {
-            Some(octet) => {
-                let (tap, ip, mac) = slot_identity(octet);
-                Ok((ip, tap, mac))
-            }
-            None => anyhow::bail!("no available IP addresses in this host's 172.16.0.0/24 island"),
-        }
+    /// The VM allocation for `vm_id` (a project, or its `{id}.db` sibling), created on this host
+    /// if it has none: the slot is chosen and recorded in one store transaction
+    /// ([`Store::allocate_vm`]), so no concurrent deploy can take the same address. Returns it and
+    /// whether it was created now.
+    pub(crate) fn allocate_vm(&self, vm_id: &str) -> Result<(VmAllocation, bool)> {
+        self.store.allocate_vm(vm_id, &self.host_id, &slot_identity)
     }
 
     /// Allocate (or reuse) the public `external_port` + in-VM `agent_udp_port` for a
@@ -323,21 +320,6 @@ impl PlatformState {
     }
 }
 
-/// HA P4 — the next free last-octet in THIS host's `172.16.0.0/24` island, considering
-/// only allocations owned by `host_id` (empty host_id = single-node / pre-placement =
-/// ours). Each host runs the same /24 on its own L2 bridge, so a peer's IPs are on a
-/// separate segment — they neither collide with ours nor count against our range. This
-/// also removes the cross-host uniqueness race on the shared control store (each host
-/// allocates independently). `None` when the island is full.
-pub(crate) fn next_free_octet(allocations: &[VmAllocation], host_id: &str) -> Option<u8> {
-    let used: HashSet<u8> = allocations
-        .iter()
-        .filter(|a| a.host_id.is_empty() || a.host_id == host_id)
-        .filter_map(|a| a.ip.split('.').next_back()?.parse::<u8>().ok())
-        .collect();
-    (2..=254u8).find(|o| !used.contains(o))
-}
-
 /// Current unix time in whole seconds (0 on a pre-epoch clock — never panics).
 pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -349,7 +331,6 @@ pub(crate) fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jkbase_control::store::VmAllocation;
 
     /// Exactly the two lock-dropping transitions gate a supersede; settled states don't.
     #[test]
@@ -408,33 +389,5 @@ mod tests {
         assert!(inc.is_current("r", minted));
         inc.commit("r");
         assert!(!inc.is_current("r", minted));
-    }
-
-    #[test]
-    fn next_free_octet_is_scoped_per_host_island() {
-        // HA P4: each host's /24 is its own L2 island, so only OUR allocations (and legacy
-        // empty-host_id ones) constrain the next octet; a peer reusing the same octets on
-        // its own segment must not block us or exhaust our range.
-        let a = |pid: &str, ip: &str, host: &str| VmAllocation {
-            project_id: pid.into(),
-            ip: ip.into(),
-            tap_device: "t".into(),
-            mac: "AA".into(),
-            host_id: host.into(),
-            placement_epoch: 1,
-        };
-        let allocs = vec![
-            a("p1", "172.16.0.2", "me"),
-            a("p2", "172.16.0.3", "me"),
-            a("peer1", "172.16.0.2", "peer"), // peer reuses .2 on ITS island — ignored for us
-            a("peer2", "172.16.0.4", "peer"), // peer's .4 — ignored for us
-            a("legacy", "172.16.0.5", ""),    // empty host_id = ours
-        ];
-        // me: own {2,3} + legacy {5}; peer's {2,4} ignored → next free = 4.
-        assert_eq!(next_free_octet(&allocs, "me"), Some(4));
-        // peer: own {2,4} + legacy {5} → next free = 3.
-        assert_eq!(next_free_octet(&allocs, "peer"), Some(3));
-        // Empty pool starts at .2.
-        assert_eq!(next_free_octet(&[], "me"), Some(2));
     }
 }

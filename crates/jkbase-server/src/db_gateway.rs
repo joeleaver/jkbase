@@ -120,7 +120,7 @@ struct Gateway {
     wake: WakeCallback,
     registry: Arc<DbRelayRegistry>,
     /// This host's `host_id` — the gateway resolves `peer_ip → project` only among THIS host's
-    /// allocations. IP allocation is per-host-island (`next_free_octet` filters by host), so under
+    /// allocations. IP allocation is per-host-island (`Store::allocate_vm` filters by host), so under
     /// HA (a shared control store) two hosts legitimately reuse the same `172.16.0.x`; without this
     /// filter the gateway could map a guest's IP to a DIFFERENT host's project → cross-tenant DB
     /// reach ([R3]). Single-host: the store is local so this is a no-op, but it makes the 1:1
@@ -139,7 +139,12 @@ struct Gateway {
 /// console still work — and is logged, never fatal. Bound to `172.16.0.1` specifically (NOT
 /// `0.0.0.0`), so the gateway is off the public interface; `JKRUNFW` opens the two ports to the
 /// bridge, and the per-connection source-IP auth does the rest.
-pub async fn serve(store: Store, wake: WakeCallback, registry: Arc<DbRelayRegistry>, host_id: String) {
+pub async fn serve(
+    store: Store,
+    wake: WakeCallback,
+    registry: Arc<DbRelayRegistry>,
+    host_id: String,
+) {
     use jkbase_common::config::{DB_GATEWAY_HTTP_PORT, DB_GATEWAY_IP, DB_GATEWAY_WIRE_PORT};
     serve_on(
         store,
@@ -317,11 +322,8 @@ impl Gateway {
         Ok(())
     }
 
-    /// The project owning `peer_ip`, per the (source-guard-pinned) allocation table. `O(n)` over
-    /// the VM allocations — fine per-connection (a small table; the tenant's HTTP client keeps the
-    /// connection alive, and the native wire is one long-lived connection).
     fn project_for_ip(&self, peer_ip: IpAddr) -> Option<String> {
-        project_for_ip_in(&self.store.list_vm_allocations().ok()?, peer_ip, &self.host_id)
+        project_for_peer(&self.store, peer_ip, &self.host_id)
     }
 
     /// HTTP/1.1 `Upgrade` to `<vm_ip>:80/_jkbase/db` presenting the splice secret + the rhypedb
@@ -373,6 +375,14 @@ impl Gateway {
 /// The source-IP identity (the per-TAP source guard makes it unforgeable), shared with the mail
 /// edge's gateway submission (M3) and the DNS forwarder: one definition in the control store.
 pub(crate) use jkbase_control::store::project_for_ip_in;
+
+/// The project owning `peer_ip`, per the (source-guard-pinned) allocation table: the SOLE
+/// allocation on this host claiming it, so an address two rows claim reaches no project's splice
+/// secret. `O(n)` over the VM allocations — fine per-connection (a small table; the tenant's HTTP
+/// client keeps the connection alive, and the native wire is one long-lived connection).
+fn project_for_peer(store: &Store, peer_ip: IpAddr, host_id: &str) -> Option<String> {
+    project_for_ip_in(&store.list_vm_allocations().ok()?, peer_ip, host_id)
+}
 
 #[cfg(test)]
 mod tests {
@@ -454,6 +464,29 @@ mod tests {
             project_for_ip_in(&legacy, "172.16.0.6".parse().unwrap(), "hostZ").as_deref(),
             Some("legacy")
         );
+    }
+
+    /// What the gateway hands a splice secret to: the sole allocation on this host claiming the
+    /// source address. A stale row beside the live one (or any duplicate) must reach NO project's
+    /// database, never whichever row sorts first.
+    #[test]
+    fn gateway_identity_refuses_an_address_two_allocations_claim() {
+        let path = std::env::temp_dir().join(format!("jkdbgw-sole-{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        for a in [
+            alloc_on("victim", "172.16.0.2", "h"),
+            alloc_on("attacker", "172.16.0.2", "h"),
+            alloc_on("solo", "172.16.0.3", "h"),
+            alloc_on("peer", "172.16.0.3", "elsewhere"),
+        ] {
+            store.save_vm_allocation(&a).unwrap();
+        }
+        let peer = |ip: &str| project_for_peer(&store, ip.parse().unwrap(), "h");
+        assert_eq!(peer("172.16.0.2"), None, "a shared address names nobody");
+        assert_eq!(peer("172.16.0.3").as_deref(), Some("solo"));
+        assert_eq!(peer("172.16.0.4"), None);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
