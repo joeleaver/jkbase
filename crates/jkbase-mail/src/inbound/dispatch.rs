@@ -379,7 +379,7 @@ impl Dispatcher {
                     Outcome::requeue(old, rest.max(FAULT_REST), server)
                 }
             },
-            // Fast: the server's trouble, so the gate closes and this project steps back.
+            // Fast: the server's trouble, so the gate closes and this tenant steps back.
             // Slow: a hang the app may have caused, so only the tenant rests (as long as it
             // held the slot).
             Done::Unchanged if server == Server::Down && held < FAST_FAIL => {

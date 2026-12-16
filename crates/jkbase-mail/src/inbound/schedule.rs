@@ -13,7 +13,9 @@
 //! - **A tenant rests after a try that held its slot and came to nothing** (the app deferred,
 //!   hung or timed out), as long as the try took: the tenant, not the project, so spreading
 //!   mail over many projects that hang doesn't dodge it. A tenant whose apps hang gets its
-//!   slots at most half the time, and everyone else the rest.
+//!   slots at most half the time, and everyone else the rest. The cost: a sender who mails one
+//!   project something its app is slow on rests the tenant's other projects too (at most
+//!   [`REST_MAX`] a try, the tenant still running half the time): a delay, never a loss.
 //! - **The server gate.** A fast "can't reach the server" is the server's trouble, not one
 //!   copy's: nothing new starts for [`GATE_BASE`] (doubling to [`GATE_MAX`]), then one probe
 //!   at a time until the server answers. An outage costs one body read per wait, never a spin.
@@ -44,10 +46,10 @@ pub const PER_TENANT: usize = 2;
 const REST_MIN: Duration = Duration::from_secs(1);
 /// Longest rest for a slow try (a try is cut at the client's timeout anyway).
 const REST_MAX: Duration = Duration::from_secs(120);
-/// After a fault on our side (spool unreadable, a panic): the project waits this long, so a
+/// After a fault on our side (spool unreadable, a panic): the tenant waits this long, so a
 /// fault that repeats can't spin.
 pub const FAULT_REST: Duration = Duration::from_secs(60);
-/// After the project's try tripped the server gate.
+/// After the tenant's try tripped the server gate.
 pub const SERVER_REST: Duration = Duration::from_secs(60);
 /// A "server unavailable" that came back sooner than this was the server's (refused, `5xx`); a
 /// slower one was a hang, which the app may have caused: that one rests the tenant only.
