@@ -362,8 +362,8 @@ impl Schedule {
     pub fn next_start(&self, now: Instant, now_unix: u64) -> Option<Instant> {
         let gate = self.gate.until.filter(|_| self.gate.strikes > 0);
         self.queues
-            .iter()
-            .filter_map(|(_, q)| {
+            .values()
+            .filter_map(|q| {
                 let head = q.due.first()?.0;
                 let mut t = now + Duration::from_secs(head.saturating_sub(now_unix));
                 t = t.max(self.rest.get(&q.unit).copied().unwrap_or(t));
