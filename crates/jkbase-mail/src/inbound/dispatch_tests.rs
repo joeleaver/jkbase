@@ -5,7 +5,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use jkbase_common::mail_inbound::{MxTlsResponse, RcptResponse};
+use jkbase_common::mail_inbound::{
+    InboundReserveRequest, InboundReserveResponse, MxTlsResponse, RcptResponse,
+};
 
 use super::super::schedule::FAULT_REST;
 use super::*;
@@ -43,6 +45,15 @@ impl Script {
 #[async_trait]
 impl InboundPolicy for Script {
     async fn rcpt(&self, _: &str) -> Result<RcptResponse, PolicyError> {
+        unreachable!()
+    }
+    async fn reserve(
+        &self,
+        _: &InboundReserveRequest,
+    ) -> Result<InboundReserveResponse, PolicyError> {
+        unreachable!()
+    }
+    async fn release(&self, _: &str) -> Result<(), PolicyError> {
         unreachable!()
     }
     async fn accepted(&self, _: &AcceptedReport) -> Result<(), PolicyError> {

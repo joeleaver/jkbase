@@ -228,6 +228,7 @@ async fn hibernated_vm_restores_after_restart_onbox() {
             mac: "06:00:ac:10:00:fa".into(),
             host_id: String::new(),
             placement_epoch: 0,
+            held_since: None,
         };
         store.save_vm_allocation(&ghost).unwrap();
         drop(store);

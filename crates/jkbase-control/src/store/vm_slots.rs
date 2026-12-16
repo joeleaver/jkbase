@@ -21,6 +21,7 @@
 //! bridge, so two hosts reuse `172.16.0.x` legitimately.
 
 use super::*;
+use crate::host_clock::HeldSince;
 use std::net::IpAddr;
 
 /// A slot's `(tap, ip, mac)` for a last octet. The caller's (the host owns TAP naming); it must be
@@ -41,6 +42,16 @@ pub fn project_for_ip_in(
     peer_ip: IpAddr,
     host_id: &str,
 ) -> Option<String> {
+    alloc_for_ip_in(allocs, peer_ip, host_id).map(|a| a.project_id.clone())
+}
+
+/// The allocation [`project_for_ip_in`] names, whole: for a caller that also needs when it took
+/// the address (`held_since`).
+pub fn alloc_for_ip_in<'a>(
+    allocs: &'a [VmAllocation],
+    peer_ip: IpAddr,
+    host_id: &str,
+) -> Option<&'a VmAllocation> {
     let want = peer_ip.to_string();
     let mut claims = allocs
         .iter()
@@ -48,7 +59,7 @@ pub fn project_for_ip_in(
     let owner = claims.next()?;
     // A second claimant (a stale row beside the live one, or a duplicate from before allocation was
     // atomic) means the address can't say who is speaking: name nobody.
-    claims.next().is_none().then(|| owner.project_id.clone())
+    claims.next().is_none().then_some(owner)
 }
 
 /// A free slot on `host_id`'s island among `others` (rows other than the one being placed): the
@@ -88,7 +99,8 @@ fn island_full(host_id: &str) -> anyhow::Error {
 impl Store {
     /// The VM allocation for `vm_id` (a project id, or a sibling such as `{id}.db`), creating it on
     /// `host_id` if it has none. Returns it and whether it was created here. An existing row is
-    /// returned verbatim (a redeploy keeps its address). Choosing the slot and writing the row share
+    /// returned verbatim (a redeploy keeps its address). `host_id` is the caller's own host: the
+    /// stamp ([`VmAllocation::held_since`]) is read off its clock. Choosing the slot and writing the row share
     /// one write transaction, so no concurrent allocation can take the same address.
     pub fn allocate_vm(
         &self,
@@ -114,6 +126,7 @@ impl Store {
                 // reassigns on host death. On a single node this is the one live host.
                 host_id: host_id.to_string(),
                 placement_epoch: 1,
+                held_since: Some(HeldSince::now(host_id)),
             };
             table.insert(vm_id, serde_json::to_vec(&alloc)?.as_slice())?;
             alloc
@@ -126,11 +139,14 @@ impl Store {
     /// unless another allocation on `new_host`'s island holds that address or TAP; then it takes a
     /// free slot there (it boots fresh on the new host, which reads the address from this row).
     /// `Ok(None)` if `vm_id` has no allocation; an error, writing nothing, if the island is full.
-    /// One write transaction, like [`Store::allocate_vm`].
+    /// One write transaction, like [`Store::allocate_vm`]. `here` is the caller's own host (the
+    /// leader's, often not `new_host`): the stamp is its clock's, which `new_host` can't place, so
+    /// mail attestation there refuses the address until it is allocated anew (`host_clock`).
     pub fn reassign_vm(
         &self,
         vm_id: &str,
         new_host: &str,
+        here: &str,
         slot: SlotIdentity,
     ) -> Result<Option<VmAllocation>> {
         let txn = self.db.begin_write()?;
@@ -143,6 +159,9 @@ impl Store {
             let others = rows_except(&table, vm_id)?;
             alloc.host_id = new_host.to_string();
             alloc.placement_epoch = alloc.placement_epoch.saturating_add(1);
+            // On `new_host`'s island the address is new to this row (another VM may have held it
+            // there), whether or not the slot changes.
+            alloc.held_since = Some(HeldSince::now(here));
             let clash = others
                 .iter()
                 .filter(|a| on_island(a, new_host))

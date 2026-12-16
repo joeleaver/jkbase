@@ -2,7 +2,9 @@
 
 use super::*;
 use base64::Engine as _;
+use jkbase_control::mail::attest::serve_attest;
 use jkbase_control::mail::edge::{EdgeState, edge_router};
+use jkbase_control::mail::peer::PeerRules;
 use jkbase_control::store::test_support::mail_sender;
 use jkbase_control::store::{GATEWAY_KEY_ID, SendState, VmAllocation};
 use jkbase_mail::api::ApiState;
@@ -27,7 +29,9 @@ const SLOT: u8 = 202;
 /// control store over its socket, the spool, the worker and a capture backend. Proves:
 ///
 /// - the VM submits with no credentials and the send is its project's, under the gateway key,
-///   with our directive header stripped before the provider sees it;
+///   with our directive header stripped before the provider sees it; the server named the
+///   project from the accepted socket itself (attestation with the production rules: local end
+///   `172.16.0.1:587`, peer on the bridge), never from an address the edge reported;
 /// - `AUTH PLAIN` with the project's own key is accepted, a key of another project refused;
 /// - the same address is refused once it is a DB VM's (`<p>.db`) or nobody's;
 /// - a connection reaching `172.16.0.1:587` from off the bridge (here: the host's own loopback)
@@ -70,6 +74,8 @@ async fn mail_submission_from_a_real_vm() {
                 mac: mac.clone(),
                 host_id: String::new(),
                 placement_epoch: 0,
+                // Allocated now, before the VM boots, as a deploy does.
+                held_since: Some(jkbase_control::host_clock::HeldSince::now("")),
             })
             .unwrap()
     };
@@ -82,9 +88,22 @@ async fn mail_submission_from_a_real_vm() {
         Arc::new(tokio::sync::Notify::new()),
     ));
     let uds = tokio::net::UnixListener::bind(&sock).unwrap();
+    let router = edge_router(edge.clone());
     let policy_server = tokio::spawn(async move {
-        axum::serve(uds, edge_router(edge)).await.unwrap();
+        axum::serve(uds, router).await.unwrap();
     });
+    // Attestation with the production rules: the peer is read from the accepted socket, which
+    // must be on 172.16.0.1:587 from a bridge address.
+    let attest_uds = std::os::unix::net::UnixListener::bind(
+        jkbase_common::mail_attest::attest_socket_path(&sock),
+    )
+    .unwrap();
+    let attest_server = tokio::spawn(serve_attest(
+        attest_uds,
+        edge,
+        PeerRules::submission(),
+        |_| true,
+    ));
     let policy = Arc::new(UdsPolicyClient::new(&sock));
     let spool = Arc::new(Spool::open(dir.join("spool")).await.unwrap());
     let capture = Arc::new(CaptureBackend::new(dir.join("capture")).unwrap());
@@ -243,6 +262,7 @@ async fn mail_submission_from_a_real_vm() {
     let _ = stop.send(true);
     let _ = listener_task.await;
     policy_server.abort();
+    attest_server.abort();
     let _ = std::fs::remove_dir_all(&fx.staged);
     if let Err(p) = res {
         std::panic::resume_unwind(p);

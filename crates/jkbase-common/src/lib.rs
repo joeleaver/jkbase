@@ -9,6 +9,8 @@ pub mod egress;
 pub mod l4_transit;
 pub mod layers;
 pub mod logs;
+/// Submission peer attestation (M3): the accepted socket over `SCM_RIGHTS`, never an address.
+pub mod mail_attest;
 /// The `jkbase-mail` ⇄ `jkbase-server` local-socket protocol (managed mail, M2).
 pub mod mail_edge;
 /// The canonical form of a mail address (suppression, events, inbound rows, dedup).

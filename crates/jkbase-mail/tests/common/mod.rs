@@ -17,9 +17,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine as _;
 use http_body_util::BodyExt;
+use jkbase_common::mail_attest::attest_socket_path;
 use jkbase_common::mail_edge::Stream;
+use jkbase_control::mail::attest::serve_attest;
 use jkbase_control::mail::dkim::{DkimKey, Selector};
 use jkbase_control::mail::edge::{EdgeState, edge_router};
+use jkbase_control::mail::peer::PeerRules;
 use jkbase_control::store::*;
 use jkbase_mail::api::{self, ApiState};
 use jkbase_mail::backend::DeliveryBackend;
@@ -181,12 +184,17 @@ pub struct Harness {
     pub sock: PathBuf,
     pub secret: String,
     pub policy: Arc<UdsPolicyClient>,
+    pub state: Arc<EdgeState>,
     server: tokio::task::JoinHandle<()>,
+    attest: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Harness {
     fn drop(&mut self) {
         self.server.abort();
+        if let Some(a) = &self.attest {
+            a.abort();
+        }
     }
 }
 
@@ -201,8 +209,9 @@ impl Harness {
                 .with_mailto(true),
         );
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let router = edge_router(state.clone());
         let server = tokio::spawn(async move {
-            axum::serve(listener, edge_router(state)).await.unwrap();
+            axum::serve(listener, router).await.unwrap();
         });
         let policy = Arc::new(UdsPolicyClient::new(&sock));
         Harness {
@@ -211,8 +220,31 @@ impl Harness {
             sock,
             secret,
             policy,
+            state,
             server,
+            attest: None,
         }
+    }
+
+    /// Serve submission attestation (the real server side) for a submission listener on `listen`,
+    /// loopback standing in for the bridge: peers anywhere in `127.0.0.0/8` but `listen`'s own.
+    pub fn serve_attest(&mut self, listen: std::net::SocketAddr) {
+        let std::net::SocketAddr::V4(listen) = listen else {
+            panic!("v4 listener")
+        };
+        let rules = PeerRules {
+            listen,
+            peers: (std::net::Ipv4Addr::new(127, 0, 0, 0), 8),
+            fresh: jkbase_control::mail::peer::FRESH,
+        };
+        let path = attest_socket_path(&self.sock);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        self.attest = Some(tokio::spawn(serve_attest(
+            listener,
+            self.state.clone(),
+            rules,
+            |_| true,
+        )));
     }
 
     pub fn spool_dir(&self) -> PathBuf {

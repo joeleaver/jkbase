@@ -1,5 +1,6 @@
 //! One SMTP session: the command state machine over a strict [`Reader`].
 
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -40,6 +41,8 @@ pub(crate) struct Session<H: Handler> {
     ticket: Ticket,
     conn: H::Conn,
     info: SessionInfo,
+    /// The accepted socket for [`Handler::connect`], when the handler asks for it.
+    sock: Option<OwnedFd>,
     greeted: bool,
     txn: Option<Envelope<H::Rcpt>>,
     errors: usize,
@@ -67,6 +70,7 @@ impl<H: Handler> Session<H> {
         reader: Reader,
         ticket: Ticket,
         info: SessionInfo,
+        sock: Option<OwnedFd>,
     ) -> Self {
         let deadline = Instant::now() + cfg.session_deadline;
         Session {
@@ -77,6 +81,7 @@ impl<H: Handler> Session<H> {
             ticket,
             conn: H::Conn::default(),
             info,
+            sock,
             greeted: false,
             txn: None,
             errors: 0,
@@ -108,7 +113,7 @@ impl<H: Handler> Session<H> {
     }
 
     async fn converse(&mut self) -> End {
-        match self.handler.connect(self.info.peer).await {
+        match self.handler.connect(self.info.peer, self.sock.take()).await {
             Ok(c) => self.conn = c,
             Err(r) => {
                 self.reply(&r).await;

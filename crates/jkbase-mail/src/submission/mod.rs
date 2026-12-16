@@ -6,7 +6,9 @@
 //! address, so a VM can't submit as another; the server resolves the address among this host's
 //! app-VM allocations (a dedicated DB VM, `<p>.db`, is refused) and answers only for a project
 //! that can send now. It does so twice: at connect (admission, below) and again at `authorize`,
-//! which is the gate. The edge never decides who a sender is.
+//! which is the gate. The edge never decides who a sender is, and never names an address: it
+//! hands the server the accepted socket itself ([`crate::attest`]), which the server reads the
+//! peer from, at connect and again for each message's single-use `authorize` ticket.
 //!
 //! **`AUTH PLAIN` is optional but checked** (D5): apps whose libraries insist on auth still work,
 //! and the password must be a mail key of the source VM's own project, so a key from project A
@@ -42,9 +44,11 @@ pub mod listener;
 mod refused;
 
 use std::net::IpAddr;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use jkbase_common::mail_attest::{ATTEST_GATEWAY, ATTEST_TICKET, AttestResponse};
 use jkbase_common::mail_edge::{KeyResponse, MAX_MESSAGE_BYTES, RefusalCode, Stream};
 
 use crate::api::admission::{Refused, Ticket};
@@ -67,6 +71,8 @@ pub struct Conn {
     key: Option<String>,
     /// The session's slot among its tenant's ([`SubmissionOptions::per_tenant`]).
     _slot: Option<Ticket>,
+    /// The accepted socket (a duplicate), attested again for each message's ticket.
+    sock: Option<OwnedFd>,
 }
 
 pub struct SubmissionHandler {
@@ -116,19 +122,30 @@ impl Handler for SubmissionHandler {
         })
     }
 
-    async fn connect(&self, peer: IpAddr) -> Result<Conn, Reply> {
+    const PEER_SOCKET: bool = true;
+
+    async fn connect(&self, peer: IpAddr, sock: Option<OwnedFd>) -> Result<Conn, Reply> {
+        let Some(sock) = sock else {
+            tracing::warn!("submission: no socket to attest");
+            return Err(Reply::new(
+                421,
+                "4.3.0",
+                "mail is temporarily unavailable; try again",
+            ));
+        };
         let turn = match self.st.keys.turn(ClientId::from_ip(peer)).await {
             Ok(t) => t,
             Err(_) => return Err(Reply::new(421, "4.7.0", "too many connections; slow down")),
         };
-        let answer = self.st.policy.gateway(peer).await;
+        let answer = self.st.policy.attest(ATTEST_GATEWAY, sock.as_fd()).await;
         drop(turn);
         let (tenant_id, project_id) = match answer {
-            Ok(KeyResponse::Known {
+            Ok(AttestResponse::Known {
                 tenant_id,
                 project_id,
+                ..
             }) => (tenant_id, project_id),
-            Ok(KeyResponse::Unknown) => {
+            Ok(AttestResponse::Unknown) => {
                 self.refused.remember(peer);
                 return Err(Reply::new(
                     554,
@@ -137,8 +154,10 @@ impl Handler for SubmissionHandler {
                      while the project can send (approved, not paused, within its bandwidth)",
                 ));
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "submission: gateway lookup failed");
+            Ok(AttestResponse::Unavailable) | Err(_) => {
+                if let Err(e) = &answer {
+                    tracing::warn!(error = %e, "submission: attestation failed");
+                }
                 return Err(Reply::new(
                     421,
                     "4.3.0",
@@ -162,6 +181,7 @@ impl Handler for SubmissionHandler {
             project_id,
             key: None,
             _slot: Some(slot),
+            sock: Some(sock),
         })
     }
 
@@ -241,10 +261,17 @@ impl Handler for SubmissionHandler {
     async fn data(
         &self,
         conn: &mut Conn,
-        s: &SessionInfo,
+        _s: &SessionInfo,
         txn: Envelope<()>,
         message: Vec<u8>,
     ) -> Reply {
+        // This message's ticket, first: the server attests only a socket that heard from its
+        // peer seconds ago (the body's last segment, now), and names the project the address has
+        // now. The ticket outlives the wait for parse budget below.
+        let ticket = match self.attest_ticket(conn).await {
+            Ok(t) => t,
+            Err(r) => return r,
+        };
         let Envelope {
             recipients, charge, ..
         } = txn;
@@ -282,7 +309,7 @@ impl Handler for SubmissionHandler {
         };
         let sub = Submission {
             key: conn.key.clone(),
-            source_ip: Some(s.peer),
+            gateway_ticket: Some(ticket),
             stream,
             list: directives.list,
             msg_id,
@@ -309,6 +336,37 @@ impl Handler for SubmissionHandler {
             ),
             Ok(Err(e)) => refusal_reply(e),
             Err(_) => unavailable(),
+        }
+    }
+}
+
+impl SubmissionHandler {
+    async fn attest_ticket(&self, conn: &Conn) -> Result<String, Reply> {
+        let Some(sock) = conn.sock.as_ref() else {
+            return Err(unavailable());
+        };
+        match self.st.policy.attest(ATTEST_TICKET, sock.as_fd()).await {
+            Ok(AttestResponse::Known {
+                tenant_id,
+                project_id,
+                ticket: Some(t),
+            }) if tenant_id == conn.tenant_id && project_id == conn.project_id => Ok(t),
+            Ok(AttestResponse::Known {
+                ticket: Some(_), ..
+            })
+            // The address changed hands mid-session (or left): transient, and a 421 closes the
+            // session (the module doc's "the sender is fixed for the session"); the new owner,
+            // if any, opens its own.
+            | Ok(AttestResponse::Unknown) => Err(Reply::new(
+                421,
+                "4.7.0",
+                "this address no longer submits for the project it connected as; reconnect",
+            )),
+            Ok(_) => Err(unavailable()),
+            Err(e) => {
+                tracing::warn!(error = %e, "submission: attestation failed");
+                Err(unavailable())
+            }
         }
     }
 }

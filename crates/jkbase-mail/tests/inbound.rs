@@ -443,6 +443,46 @@ async fn the_host_spool_ceiling_defers() {
     assert_eq!((code, &text[..5]), (452, "4.3.1"));
 }
 
+/// RCPT only reads the daily count; the place is taken at the end of DATA, before `250`. Two
+/// sessions both past RCPT with room for one: one `250`, one `452`, one message spooled, counted
+/// once when it's reported.
+#[tokio::test]
+async fn the_daily_cap_holds_across_parallel_sessions() {
+    let mx = Mx::new(1 << 30).await;
+    let mut q = mx.store.get_quota(common::PROJECT).unwrap();
+    q.mail_received_per_day = 1;
+    mx.store.set_quota(common::PROJECT, &q).unwrap();
+    let (mut a, mut b) = (mx.client().await, mx.client().await);
+    for c in [&mut a, &mut b] {
+        assert_eq!(c.cmd("MAIL FROM:<alice@sender.example>").await, 250);
+        assert_eq!(c.cmd("RCPT TO:<support@acme.example>").await, 250);
+        assert_eq!(c.cmd("DATA").await, 354);
+    }
+    a.send(b"Subject: one\r\n\r\nb\r\n.\r\n").await;
+    assert_eq!(a.code().await, 250);
+    b.send(b"Subject: two\r\n\r\nb\r\n.\r\n").await;
+    let (code, text) = b.reply().await.unwrap();
+    assert_eq!((code, &text[..5]), (452, "4.2.2"), "{text}");
+    assert_eq!(mx.spool.all().await.unwrap().len(), 1);
+    let now = jkbase_mail::now_unix();
+    assert_eq!(
+        mx.store.mail_received_today(common::PROJECT, now).unwrap(),
+        1
+    );
+    mx.dispatcher().settle().await;
+    assert_eq!(
+        mx.store.mail_received_today(common::PROJECT, now).unwrap(),
+        1
+    );
+    assert_eq!(
+        mx.store
+            .list_mail_inbound(common::PROJECT, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 /// The edge never has more deliveries open than the server has slots, so the server's slots
 /// never decide whose mail goes next: the edge's fair schedule does.
 const _: () = assert!(

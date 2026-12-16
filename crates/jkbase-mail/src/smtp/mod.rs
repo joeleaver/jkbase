@@ -34,6 +34,7 @@ pub mod tls;
 
 use std::fmt;
 use std::net::IpAddr;
+use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -184,8 +185,14 @@ pub trait Handler: Send + Sync + 'static {
         None
     }
 
-    /// A new connection, before the banner. Refuse with a `4xx`/`5xx` to close it there.
-    async fn connect(&self, _peer: IpAddr) -> Result<Self::Conn, Reply> {
+    /// Whether [`Handler::connect`] is handed the accepted socket (a duplicate descriptor, which
+    /// the handler may keep for the session): only submission needs it, to attest its peer.
+    const PEER_SOCKET: bool = false;
+
+    /// A new connection, before the banner. Refuse with a `4xx`/`5xx` to close it there. `sock`
+    /// is the accepted socket when [`Handler::PEER_SOCKET`] asks for it (and it could be
+    /// duplicated).
+    async fn connect(&self, _peer: IpAddr, _sock: Option<OwnedFd>) -> Result<Self::Conn, Reply> {
         Ok(Self::Conn::default())
     }
 

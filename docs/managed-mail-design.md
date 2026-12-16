@@ -460,19 +460,66 @@ build found a reason to differ):**
   (`mod.rs` the handler, `listener.rs` its limits and accept pool); `src/submit.rs` is the one
   submit path both it and `POST /v1/send` call (strict parse, `authorize`, spool, wake).
   Server side: `jkbase-control/src/store/mail_gateway.rs` (the address → app VM → project lookup,
-  moved there from `db_gateway.rs`, which now re-exports it, and the sender `authorize` checks)
-  and the `/v1/gateway` route in `mail/edge.rs`. The core gained what submission needs and the MX
+  moved there from `db_gateway.rs`, which now re-exports it, and the sender `authorize` checks),
+  `mail/peer.rs` (what a submission socket must be) and `mail/attest.rs` (the attestation socket
+  and its tickets); the edge's half is `jkbase-mail/src/attest.rs`. The core gained what submission needs and the MX
   doesn't use: per-session handler state (`Handler::Conn`, returned by `connect` with a charge
   ticket for DATA bytes) and `AUTH PLAIN` (`auth_plain`, `auth`; the MX still answers `AUTH` `502`).
-- **Identity, twice.** At connect the edge asks `/v1/gateway` for the source address; the server
-  names the project only when exactly one allocation on this host holds the address, it is an
-  app VM's, and its project can send now (a stale row beside the live one names nobody). A DB
-  VM (`<p>.db`), an unknown address or a project that can't send gets `554 5.7.1` in the banner and
-  the session closes; a lost socket is `421 4.3.0`. `authorize` then gets the address itself
-  (`source_ip`) and resolves it again: that is the gate, and the edge's own view of who is sending
-  never reaches it. A keyless gateway send is recorded under the key id `smtp` (real ids are
+- **Identity, twice, read from the socket.** The edge never names an address. It passes the
+  accepted socket itself to jkbase-server over `SCM_RIGHTS`, on `<policy socket>.attest` (one op
+  byte, one fd, a JSON answer; the same `SO_PEERCRED` edge-uid gate and 0660 socket as the policy
+  socket). The server takes the peer from the fd: it must be a socket (`fstat`), `AF_INET`/`SOCK_STREAM`/`IPPROTO_TCP`, not a listener, `TCP_INFO`
+  `ESTABLISHED`, heard from lately (`TCP_INFO` `tcpi_last_data_recv`, the time since a data
+  segment arrived or the handshake completed, at most 5 s), in the server's own network namespace
+  (`SO_NETNS_COOKIE`; a kernel without it fails closed), `getsockname` exactly `172.16.0.1:587`,
+  `getpeername` a host of `172.16.0.0/24` (not the network, broadcast or gateway). Anything else
+  names nobody, logged. The server names the project only when exactly one allocation on this host
+  holds the address (a stale row beside the live one names nobody), it is an app VM's, and the
+  socket's last data arrived more than 1 s after that allocation took the address. Both times are
+  the host's `CLOCK_MONOTONIC` (`jkbase-control/src/host_clock.rs`), the clock TCP's jiffies run
+  on, which no wall-clock or NTP step moves: the arrival is read just before the `TCP_INFO`
+  `getsockopt`, less `tcpi_last_data_recv` (so any delay only ages the data, and nothing the edge
+  controls, such as the close of our copy, sits in between); the allocation's
+  `VmAllocation::held_since` is stamped by `allocate_vm` and every `reassign_vm` with the writing
+  host's id, boot id and monotonic ms. A stamp from this boot compares directly (a restart keeps the
+  clock); one from an earlier boot of this host holds from 0 (every VM of that boot died with it);
+  a row from before stamps holds from when the server started; one written on another host's clock
+  (an HA move, stamped by the leader) names nobody until the address is allocated anew. That is
+  what makes a held socket worthless: an address is freed only once its guest can't send
+  (teardown reaps its Firecracker first; boot's orphan reaping deletes its TAP first, and keeps
+  the slot if the TAP won't go), so data after the current holder's stamp is the current holder's,
+  and a socket kept from a deleted VM can't be made to receive more (the address's next VM
+  answers its 4-tuple with `RST`). Recording the allocation each connection was first attested
+  under adds nothing: the edge chooses when to first ask, so the same arrival check is what
+  refuses a kept socket then. Both ops apply it. At connect (`G`, before the banner: the
+  handshake just completed) the project must also be able to send now. A DB VM (`<p>.db`), an
+  unknown address or a project that can't send gets `554 5.7.1` in the banner and the session
+  closes; a lost socket is `421 4.3.0`. For each message (`T`, as DATA ends: its last segment
+  just arrived, and before the edge waits up to 30 s for parse budget) the socket is attested
+  again and the server answers a ticket: 256 random bits, single use, 90 s, held in memory (4096
+  at most, 32 per address so one live socket can't fill the book every project's sends share) and
+  bound to the address and the allocation it then resolved to (project and `held_since`). A
+  keyless `authorize` must redeem one (`gateway_ticket`; an address field is no longer read), and
+  resolves the address again in its own transaction, which must name the same allocation (the
+  same project allocated anew is another VM): that is the gate. A project the address no longer
+  submits for is `550 5.7.1`. A keyless gateway send is recorded under the key id `smtp` (real ids are
   `JKMK` + hex, so it can't collide), and the worker's pre-send check counts it live; one sent with
   `AUTH` names its key and stops if that key is revoked, as an API send does.
+- **Attestation runs off the runtime and never waits on a close.** Closing the server's copy of a
+  passed socket can block for as long as its `SO_LINGER` says (unsent data, the edge's copy closed
+  first: ours is the final close, `O_NONBLOCK` doesn't shorten it, and a peer advertising a zero
+  window makes it the whole linger, possibly unbounded), and so can closing the Unix stream (the
+  kernel closes descriptors sitting unread in it in the caller's thread). So reading a passed
+  descriptor runs on 64 dedicated, detached threads, and every descriptor a connection brought
+  (the passed sockets, the stream, the listener itself) is closed by `mail/release.rs`: a
+  short-lived thread takes its own copy of the descriptor table (`unshare(CLONE_FILES)`), the
+  worker closes its copies (not the final ones), and the thread exits; the kernel never lingers a
+  close made by an exiting task, and the socket finishes its FIN as an orphan. So a hostile
+  edge's lingering closes pin neither the runtime nor a worker, and attestation keeps answering
+  everyone else. The control buffer takes `SCM_MAX_FD` descriptors, so the kernel never truncates
+  it and closes the excess in our thread. The listener is a `std` one watched by the runtime, so
+  an accepted connection is never registered there and no error path closes one on it. The
+  server never sets options on a passed socket; they are the edge's too.
 - **`AUTH PLAIN`**, advertised in EHLO, only after EHLO and outside a transaction, once. The
   password must look like a mail key (`535 5.7.8` otherwise, before any lookup) and must be one of
   the source project's (another project's, even the same tenant's, is `535`; `authorize` checks it
@@ -522,11 +569,22 @@ build found a reason to differ):**
   (`setup_tap`: bridge, port isolation, source guard) submits from its own Bun code; the send is
   its project's and reaches the backend with the directive header stripped; its own key is
   accepted, another project's refused; the same address as a DB VM's or nobody's is refused at the
-  banner; and the host's own connection to `172.16.0.1:587` is dropped.
-- **Accepted trade-offs.** The server trusts the source address the edge reports, so a
-  compromised edge could now send keyless as any sendable app VM's project (before M3 it could
-  only use keys that passed through it); closing that needs the server to read the peer itself
-  (the accepted fd over `SCM_RIGHTS`). A refusal at connect closes at once, without the linger, so
+  banner; and the host's own connection to `172.16.0.1:587` is dropped. The attestation there runs
+  with the production rules (`PeerRules::submission`); the integration tests run it on loopback.
+- **What attestation closes, and what it rests on.** A compromised edge can no longer send keyless
+  as a project with no live connection, nor learn which project an address is (the server answers
+  only for a socket it verified), nor keep a socket from a deleted VM to speak for whoever gets
+  its address next. The server enforces the socket's kind, state, namespace and both
+  addresses itself. It relies on the deployment for the rest, which is what makes such a socket
+  unforgeable by the edge: systemd holds `172.16.0.1:587` (no `SO_REUSEPORT`, a port below 1024,
+  and the edge has no capabilities, so it can't bind a second listener there); the edge unit's
+  `IPAddressDeny` (`172.16.0.0/12`) and `RestrictNamespaces=yes` keep it from dialing a VM or
+  building a namespace with its own `172.16.0.1`; the weak-host rule drops `:587` from anything
+  but the bridge, so a host process's `IP_FREEBIND` connection never gets an accepted socket; the
+  per-TAP source guard pins each VM to its address. **Residual:** the edge still holds every live
+  session's plaintext (it can rewrite a message a VM submits, as that VM, while it is connected)
+  and an SES send credential of its own.
+- **Accepted trade-offs.** A refusal at connect closes at once, without the linger, so
   refused VMs can't hold accept slots. A project approved or unpaused within 10 s of a refusal
   waits out the rest of that window. A message whose session is cut off by drain while
   it spools may still be sent, and the client, seeing no `250`, may send it again: delivery is
@@ -854,15 +912,39 @@ differ):**
   (which M3 extended: §4(d) "As built in M3").
   `src/inbound/` is the MX's handler, its spool, the dispatcher and the edge-protocol client;
   `src/activation.rs` is the edge's own fd adoption (§4(a)); `src/spool_budget.rs` the host-wide
-  ceiling both spools share. Server side: the ledger, RCPT gate and signing secret in
-  `jkbase-control` (`store/mail_inbound.rs`, `mail/inbound.rs`), the app POST and the `mx.` cert in
+  ceiling both spools share. Server side: the ledger and signing secret in
+  `jkbase-control` (`store/mail_inbound.rs`, `mail/inbound.rs`), the recipient decision and the
+  daily cap (`store/mail_inbound_gate.rs`), the app POST and the `mx.` cert in
   `jkbase-server` (`mail_inbound_host.rs`, `boot/mail.rs`), the wire types and HMAC in
   `jkbase-common::mail_inbound`.
 - **The decision stays on the server.** The edge asks over the mail-edge socket: `rcpt` (accept
-  with the project and its limits, `550` reject, `452` defer), `accepted` (after `250`: the ledger
-  rows, metering and the daily count, idempotent), `deliver` (the server checks the body's hash,
+  with the project and its limits, `550` reject, `452` defer), `reserve` (end of DATA, before the
+  spool and `250`), `release`, `accepted` (after `250`: the ledger rows and metering, idempotent),
+  `deliver` (the server checks the body's hash,
   signs from its own ledger row, never from what the edge claims, and POSTs), `failed`, and
   `mx-tls`. A lost socket at RCPT is `451`, never an accept.
+- **The daily cap is counted before `250`.** RCPT only reads the count. `reserve` decides every
+  recipient again (binding, live rules, bandwidth block) and counts it, all or none, in one write
+  transaction, keyed per `(in_id, project, recipient)`: parallel sessions serialize there, so none
+  is answered `250` past the cap (`452 4.2.2`; one taken at RCPT and not now is `452 4.3.0`; a lost
+  answer `451`, after a best-effort `release`). A spool failure releases. The report consumes
+  reserved places; a recipient it names without one (an edge that skipped `reserve`) is decided in
+  full and needs room, else the report is refused whole (`409`): a report can't count, meter or log
+  mail the server wouldn't take. The ledger's `envelope_from` (null, or ≤ 256 bytes with an `@`, no
+  control characters or angle brackets) and `remote_ip` (an IP, stored canonical) are checked, not
+  trusted. A reservation never consumed nor released (the edge died between) is dropped after
+  4 days with its place still counted: it only lowers that day's cap. **Residual:** a compromised
+  edge can still fill a project's cap with mail the project would take, and the size it reports is
+  its own (bounded by the cap times 25 MiB); it runs the MX, so it could refuse that mail anyway.
+- **Deploy order: the edge and the server together, from one commit.** A server from this change
+  facing an edge from before it loses mail: that edge doesn't call `reserve`, so its report needs
+  room the server decides afresh, and a `409` there comes after the edge's `250` (accepted, then
+  dropped); and it names submission peers by address, which the server no longer reads, so no
+  keyless submission gets through. The other way round fails
+  only temporarily: a new edge facing an old server gets no `reserve` route (`451`, the sender
+  retries) and no `<policy socket>.attest` socket (`421`). So ship jkbase-server and jkbase-mail in
+  one restart; if they must be staggered, the edge goes first, never the server ahead of an old
+  edge.
 - **Framing.** Lines are ≤ 1000 octets with CRLF, in commands and DATA alike. A bare CR or LF is
   `554 5.6.0`, an overlong line `500 5.5.2`, and both close the session: a sender that frames
   differently from us is exactly the smuggling case, so there's no "repair". DATA is dot-unstuffed
@@ -893,7 +975,7 @@ differ):**
   project has a copy waiting. A body without an envelope at start was never answered `250` and is
   deleted.
 - **Dispatch.** A message is reported before any copy goes out; `409` there (a domain changed hands
-  since RCPT) drops it; any other refusal leaves it to be reported again. Copies go eight at a
+  since it was reserved) drops it; any other refusal leaves it to be reported again. Copies go eight at a
   time across all messages, at most two for one tenant, a free slot going to the tenant that has held
   slots least (the seconds its tries held them, any outcome, halving every 5 min, plus what it
   holds now; then its least recently served project, then the earliest-due copy), so tenants

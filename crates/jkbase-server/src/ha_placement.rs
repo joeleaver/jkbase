@@ -238,7 +238,7 @@ pub(crate) async fn reconcile_loop(
                 .iter()
                 .find(|a| &a.project_id == pid)
                 .map(|a| a.host_id.clone());
-            match plat.store.reassign_vm(pid, new_host, &slot_identity) {
+            match plat.store.reassign_vm(pid, new_host, &plat.host_id, &slot_identity) {
                 Ok(Some(alloc)) => {
                     info!(project = %pid, from = ?from, to = %new_host, ip = %alloc.ip,
                           epoch = alloc.placement_epoch, "reconcile: reassigned to a live host");
@@ -340,6 +340,7 @@ mod tests {
             mac: "AA".into(),
             host_id: host.into(),
             placement_epoch: 1,
+            held_since: None,
         }
     }
 
@@ -446,6 +447,7 @@ mod tests {
             mac: "AA".into(),
             host_id: host.into(),
             placement_epoch: 1,
+            held_since: None,
         };
         let host = |id: &str, hb: u64| HostRecord {
             host_id: id.into(),

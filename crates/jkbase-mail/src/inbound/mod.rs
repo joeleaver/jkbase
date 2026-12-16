@@ -6,7 +6,9 @@
 //!   backscatter). The host and project spool ceilings answer `452` here too.
 //! - **DATA** ([`InboundHandler::data`]): header limits, forged `Authentication-Results` out,
 //!   SPF/DKIM/DMARC/ARC ([`auth`]), DMARC reject → `550`, our `Received` and
-//!   `Authentication-Results` on top, then the spool ([`spool`]) fsyncs it and only then `250`.
+//!   `Authentication-Results` on top. Then the server reserves each recipient's place in its
+//!   project's daily cap (RCPT only read the count, so parallel sessions can't overshoot it),
+//!   the spool ([`spool`]) fsyncs it and only then `250`. A spool failure gives the places back.
 //! - **jkbase's own addresses** ([`platform`]): `u-{token}@unsub.{suffix}` and `confirm@` there,
 //!   as the server names them at RCPT. Never in one transaction with a tenant's recipients
 //!   (`452 4.5.3` for the later RCPT), never spooled or authenticated; applied before the `250`.
@@ -25,7 +27,10 @@ pub mod spool;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jkbase_common::mail_inbound::{PlatformRcpt, RcptDefer, RcptReject, RcptResponse, sha256_hex};
+use jkbase_common::mail_inbound::{
+    AcceptedRecipient, InboundReserveRequest, InboundReserveResponse, PlatformRcpt, RcptDefer,
+    RcptReject, RcptResponse, sha256_hex, valid_envelope_from,
+};
 use tokio::sync::Notify;
 
 use self::auth::{Authenticator, Verdict, check_headers, strip_our_results, unfold};
@@ -102,6 +107,44 @@ impl InboundHandler {
             spool,
             budget,
             wake,
+        }
+    }
+}
+
+impl InboundHandler {
+    /// The cap is counted here, before `250`, or not at all.
+    async fn reserve(&self, in_id: &str, recipients: &[(String, Accepted)]) -> Result<(), Reply> {
+        let req = InboundReserveRequest {
+            in_id: in_id.to_string(),
+            recipients: recipients
+                .iter()
+                .map(|(to, a)| AcceptedRecipient {
+                    project_id: a.project_id.clone(),
+                    recipient: to.clone(),
+                })
+                .collect(),
+        };
+        match self.policy.reserve(&req).await {
+            Ok(InboundReserveResponse::Reserved) => Ok(()),
+            Ok(InboundReserveResponse::Defer {
+                reason: RcptDefer::DailyCap,
+            }) => Err(Reply::new(452, "4.2.2", "recipient over quota; try later")),
+            Ok(InboundReserveResponse::Defer {
+                reason: RcptDefer::Unavailable,
+            }) => Err(Reply::new(452, "4.3.0", "recipient unavailable; try later")),
+            Err(e) => {
+                tracing::warn!(error = %e, "inbound: reserve failed");
+                // The server may have reserved and lost the answer.
+                self.release(in_id).await;
+                Err(Reply::new(451, "4.3.0", "temporary failure; try again"))
+            }
+        }
+    }
+
+    /// Best effort: a place not given back only lowers that day's cap.
+    async fn release(&self, in_id: &str) {
+        if let Err(e) = self.policy.release(in_id).await {
+            tracing::warn!(error = %e, %in_id, "inbound: release failed");
         }
     }
 }
@@ -233,6 +276,10 @@ impl Handler for InboundHandler {
         if let Err(why) = check_headers(&message) {
             return Reply::new(552, "5.3.4", why);
         }
+        // What the ledger and the app's header take (the server checks it again).
+        if !valid_envelope_from(&from) {
+            return Reply::new(553, "5.1.7", "bad sender address");
+        }
         // The session reserved twice the message for this: the stripped copy is made while the
         // received one is alive, then the received one goes.
         let stripped = strip_our_results(&message, &self.hostname);
@@ -284,7 +331,14 @@ impl Handler for InboundHandler {
                 })
                 .collect(),
         };
-        match self.spool.accept(envelope, &projects, full).await {
+        if let Err(r) = self.reserve(&in_id, &recipients).await {
+            return r;
+        }
+        let accepted = self.spool.accept(envelope, &projects, full).await;
+        if accepted.is_err() {
+            self.release(&in_id).await;
+        }
+        match accepted {
             Ok(()) => {
                 self.wake.notify_one();
                 tracing::info!(%in_id, peer = %info.peer, size, recipients = recipients.len(),

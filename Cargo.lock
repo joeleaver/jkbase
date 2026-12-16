@@ -2550,6 +2550,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "libc",
  "redb",
  "reqwest",
  "rsa",
@@ -2557,7 +2558,9 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "tempfile",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
 ]

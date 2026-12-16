@@ -1,5 +1,7 @@
 //! M3 gateway submission (D5): a tenant VM is identified by its source address, among this host's
 //! VM allocations; only a project's app VM sends, and a key given with `AUTH` must be its own.
+//! The address reaches the gate only as an attested [`GatewayPeer`] (`mail::attest`, which has its
+//! own tests); here it is handed in directly, with the project the attestation named.
 
 use super::mail_send::{NOW, SUFFIX, WEB_HOST, ok, req, sender};
 use super::*;
@@ -14,27 +16,49 @@ fn alloc(store: &Store, vm_id: &str, ip: &str, host_id: &str) {
             mac: "AA:FC:00:00:00:02".into(),
             host_id: host_id.into(),
             placement_epoch: 0,
+            held_since: None,
         })
         .unwrap();
 }
 
-fn gw(ip: &str, key: Option<&str>) -> AuthorizeRequest {
-    let mut r = req("unused", "hi@a.example.com", &["x@d.example"]);
-    r.key_secret = key.map(str::to_owned);
-    r.source_ip = Some(ip.into());
-    r
+/// A gateway send and the peer its ticket attested.
+struct Gw {
+    req: AuthorizeRequest,
+    peer: Option<GatewayPeer>,
 }
 
-fn authorize_on(store: &Store, r: &AuthorizeRequest, host_id: &str) -> AuthorizeResponse {
+/// From `ip`, attested as project `a` of `t1`.
+fn gw(ip: &str, key: Option<&str>) -> Gw {
+    gw_as(ip, key, "t1", "a")
+}
+
+fn gw_as(ip: &str, key: Option<&str>, tenant: &str, project: &str) -> Gw {
+    let mut r = req("unused", "hi@a.example.com", &["x@d.example"]);
+    r.key_secret = key.map(str::to_owned);
+    Gw {
+        req: r,
+        peer: Some(GatewayPeer {
+            ip: ip.parse().unwrap(),
+            owner: GatewayOwner {
+                tenant_id: tenant.into(),
+                project_id: project.into(),
+                held_since: None,
+            },
+        }),
+    }
+}
+
+fn authorize_on(store: &Store, r: &Gw, host_id: &str) -> AuthorizeResponse {
     store
         .authorize_mail_send(
-            r,
+            &r.req,
             AuthorizeCtx {
                 now: NOW,
                 mail_suffix: SUFFIX,
                 web_host: WEB_HOST,
                 mailto: true,
                 host_id,
+                gateway: r.peer.clone(),
                 burst: &mut |_| true,
             },
         )
@@ -50,7 +74,7 @@ fn refused(r: AuthorizeResponse) -> RefusalCode {
 
 fn who(store: &Store, ip: &str, host_id: &str) -> Option<(String, String)> {
     store
-        .mail_gateway_sender(ip, host_id)
+        .mail_gateway_sender(ip.parse().unwrap(), host_id)
         .unwrap()
         .map(|k| (k.tenant_id, k.project_id))
 }
@@ -66,7 +90,6 @@ fn an_app_vm_submits_as_its_project_and_nothing_else_does() {
     assert_eq!(who(&store, "172.16.0.2", "h"), known);
     assert_eq!(who(&store, "172.16.0.3", "h"), None, "the .db VM");
     assert_eq!(who(&store, "172.16.0.9", "h"), None, "no allocation");
-    assert_eq!(who(&store, "not-an-ip", "h"), None);
 
     let auth = ok(authorize_on(&store, &gw("172.16.0.2", None), "h"));
     assert_eq!(auth.project_id, "a");
@@ -96,7 +119,7 @@ fn an_app_vm_submits_as_its_project_and_nothing_else_does() {
     );
     // Neither a key nor an address: nothing to send as.
     let mut none = gw("172.16.0.2", None);
-    none.source_ip = None;
+    none.peer = None;
     assert_eq!(
         refused(authorize_on(&store, &none, "h")),
         RefusalCode::Unauthorized
@@ -113,18 +136,18 @@ fn a_key_must_be_the_vms_own_project() {
     let a = sender(&store, "a", "t1", "a.example.com");
     let _b = sender(&store, "b", "t1", "b.example.com");
     alloc(&store, "b", "172.16.0.4", "");
-    let mut r = gw("172.16.0.4", Some(&a));
+    let mut r = gw_as("172.16.0.4", Some(&a), "t1", "b");
     assert_eq!(
         refused(authorize_on(&store, &r, "h")),
         RefusalCode::Unauthorized
     );
     // Without the key, B's VM sends as B, and B may not use A's domain.
-    r.key_secret = None;
+    r.req.key_secret = None;
     assert_eq!(
         refused(authorize_on(&store, &r, "h")),
         RefusalCode::FromNotAllowed
     );
-    r.from = "hi@b.example.com".into();
+    r.req.from = "hi@b.example.com".into();
     assert_eq!(ok(authorize_on(&store, &r, "h")).project_id, "b");
     drop(store);
     let _ = std::fs::remove_file(path);
@@ -194,6 +217,61 @@ fn an_address_two_rows_claim_names_nobody() {
     assert_eq!(who(&store, "172.16.0.7", "h"), None);
     assert_eq!(
         refused(authorize_on(&store, &gw("172.16.0.7", None), "h")),
+        RefusalCode::Unauthorized
+    );
+    drop(store);
+    let _ = std::fs::remove_file(path);
+}
+
+/// The attestation named `a`; by the time the send is authorized the address is `b`'s (a VM
+/// replaced, its address reused). `b` didn't connect, so nobody sends.
+#[test]
+fn a_peer_attested_for_another_project_sends_as_nobody() {
+    let (store, path) = tmp_db();
+    let _a = sender(&store, "a", "t1", "a.example.com");
+    let _b = sender(&store, "b", "t2", "b.example.com");
+    alloc(&store, "b", "172.16.0.8", "");
+    let mut r = gw("172.16.0.8", None);
+    r.req.from = "hi@b.example.com".into();
+    assert_eq!(
+        refused(authorize_on(&store, &r, "h")),
+        RefusalCode::Unauthorized
+    );
+    let mut r = gw_as("172.16.0.8", None, "t2", "b");
+    r.req.from = "hi@b.example.com".into();
+    assert_eq!(ok(authorize_on(&store, &r, "h")).project_id, "b");
+    drop(store);
+    let _ = std::fs::remove_file(path);
+}
+
+/// A ticket names one holding of the address, not just a project: once the project's allocation
+/// is made anew (deleted and recreated, or moved), the VM that connected is gone, and a ticket from
+/// its socket sends as nobody, even though the same project holds the address again.
+#[test]
+fn a_peer_attested_for_an_earlier_allocation_sends_as_nobody() {
+    let (store, path) = tmp_db();
+    let _a = sender(&store, "a", "t1", "a.example.com");
+    let held = |ms| VmAllocation {
+        project_id: "a".into(),
+        ip: "172.16.0.8".into(),
+        tap_device: "tap0".into(),
+        mac: "AA:FC:00:00:00:02".into(),
+        host_id: String::new(),
+        placement_epoch: 1,
+        held_since: Some(crate::host_clock::HeldSince {
+            host_id: "h".into(),
+            boot_id: "b".into(),
+            mono_ms: ms,
+        }),
+    };
+    store.save_vm_allocation(&held(1_000)).unwrap();
+    let mut r = gw("172.16.0.8", None);
+    r.peer.as_mut().unwrap().owner.held_since = held(1_000).held_since;
+    assert_eq!(ok(authorize_on(&store, &r, "h")).project_id, "a");
+    store.remove_vm_allocation("a").unwrap();
+    store.save_vm_allocation(&held(2_000)).unwrap();
+    assert_eq!(
+        refused(authorize_on(&store, &r, "h")),
         RefusalCode::Unauthorized
     );
     drop(store);

@@ -63,12 +63,14 @@ pub struct EdgeState {
     pub web_host: String,
     /// Marketing messages name the mailto unsubscribe address (jkbase's inbound MX receives it).
     pub mailto: bool,
-    /// This host's id: gateway submissions resolve their source address among this host's VM
+    /// This host's id: gateway submissions resolve their attested address among this host's VM
     /// allocations only (empty on single-node).
     pub host_id: String,
     /// Wakes the provisioner when the reputation gate pauses a stream.
     pub provision_kick: Arc<tokio::sync::Notify>,
     pub burst: Mutex<BurstLimiter>,
+    /// Gateway submission tickets (`super::attest`): what a keyless send presents at `authorize`.
+    pub tickets: Mutex<super::attest::TicketBook>,
     /// The clock (tests pin it).
     pub now: fn() -> u64,
 }
@@ -83,6 +85,7 @@ impl EdgeState {
             host_id: String::new(),
             provision_kick,
             burst: Mutex::new(BurstLimiter::default()),
+            tickets: Mutex::new(Default::default()),
             now: crate::auth::timestamp,
         }
     }
@@ -113,7 +116,6 @@ impl EdgeState {
 pub fn edge_router(state: Arc<EdgeState>) -> Router {
     Router::new()
         .route(PATH_KEY, post(key))
-        .route(PATH_GATEWAY, post(gateway))
         .route(PATH_AUTHORIZE, post(authorize))
         .route(PATH_RELEASE, post(release))
         .route(PATH_CHECK, post(check))
@@ -164,29 +166,32 @@ async fn key(State(st): State<Arc<EdgeState>>, Json(req): Json<KeyRequest>) -> R
     }
 }
 
-/// [`key`]'s twin for a submission from a tenant VM (M3): one read transaction, nothing counted.
-/// `Known` only for an app VM on this host whose project can send now.
-async fn gateway(State(st): State<Arc<EdgeState>>, Json(req): Json<GatewayRequest>) -> Response {
-    let s = st.clone();
-    match blocking("gateway", move || {
-        s.store.mail_gateway_sender(&req.source_ip, &s.host_id)
-    })
-    .await
-    {
-        Ok(Some(k)) => Json(KeyResponse::Known {
-            tenant_id: k.tenant_id,
-            project_id: k.project_id,
-        })
-        .into_response(),
-        Ok(None) => Json(KeyResponse::Unknown).into_response(),
-        Err(r) => r,
-    }
-}
-
 async fn authorize(
     State(st): State<Arc<EdgeState>>,
     Json(req): Json<AuthorizeRequest>,
 ) -> Response {
+    // A gateway send: the peer comes from our own ticket book, taken out first so a ticket is
+    // used once whatever the gate says. The edge has no other way to name an address.
+    let gateway = match req.gateway_ticket.as_deref() {
+        None => None,
+        Some(t) => {
+            let peer = st
+                .tickets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .redeem(t, (st.now)());
+            match peer {
+                Some(p) => Some(p),
+                None => {
+                    return Json(AuthorizeResponse::Refused(Refusal {
+                        code: RefusalCode::Unauthorized,
+                        message: "the submission's attestation is unknown, used or expired".into(),
+                    }))
+                    .into_response();
+                }
+            }
+        }
+    };
     let s = st.clone();
     let res = blocking("authorize", move || {
         let now = (s.now)();
@@ -204,6 +209,7 @@ async fn authorize(
                 web_host: &s.web_host,
                 mailto: s.mailto,
                 host_id: &s.host_id,
+                gateway,
                 burst: &mut burst,
             },
         )

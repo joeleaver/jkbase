@@ -75,6 +75,8 @@ pub(crate) async fn setup_tap(tap_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Delete `tap_name`. `Ok` once it is gone (or never was): from then on nothing its guest sends
+/// reaches the bridge, whatever its Firecracker does.
 pub(crate) async fn teardown_tap(tap_name: &str) -> Result<()> {
     let exists = tokio::process::Command::new("ip")
         .args(["link", "show", tap_name])
