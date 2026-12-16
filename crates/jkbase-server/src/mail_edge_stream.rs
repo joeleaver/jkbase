@@ -14,7 +14,8 @@
 //! protocol never carries descriptors, so any is hostile. The stream itself is [`Released`] on
 //! drop, so the queue purge of its final close runs off the runtime too. The listener refuses
 //! descriptors outright with `SO_PASSRIGHTS=0` where the kernel has it (6.16+; prod's 6.8 does
-//! not, hence the rest).
+//! not, hence the rest). Out-of-band bytes are read inline ([`EdgeStream::new`]), so their
+//! descriptors take the same path.
 //!
 //! Residual: past `RLIMIT_NOFILE` the kernel can't install what we were passed and closes the
 //! overflow in our thread (still `MSG_CTRUNC`); nothing short of not reading avoids that.
@@ -39,8 +40,29 @@ const CONTROL_WORDS: usize = (SCM_MAX_FD * size_of::<RawFd>()) / 8 + 32;
 pub(crate) struct EdgeStream(Released<UnixStream>);
 
 impl EdgeStream {
-    pub(crate) fn new(stream: UnixStream) -> Self {
-        EdgeStream(Released::new(stream))
+    /// Wrap an accepted connection, before its first read. `SO_OOBINLINE` first: without it a
+    /// read reaching an out-of-band byte (`MSG_OOB`, `CONFIG_AF_UNIX_OOB`, on in Ubuntu's 6.8)
+    /// frees that skb, and the descriptors attached to it, in our thread, with no control message
+    /// and no `MSG_CTRUNC` to show for it. Inline, the byte and its `SCM_RIGHTS` arrive like any
+    /// other and are refused below. Accepted sockets don't inherit the flag, hence per stream.
+    /// On failure the stream is released and the connection refused.
+    pub(crate) fn new(stream: UnixStream) -> io::Result<Self> {
+        let stream = Released::new(stream);
+        let on: libc::c_int = 1;
+        // SAFETY: setsockopt with a correctly sized int on a socket we own.
+        let rc = unsafe {
+            libc::setsockopt(
+                stream.get_ref().as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_OOBINLINE,
+                (&raw const on).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(EdgeStream(stream))
     }
 }
 

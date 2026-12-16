@@ -141,6 +141,13 @@ pub(crate) async fn serve(
             continue;
         }
         let router = router.clone();
+        let stream = match EdgeStream::new(stream) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "mail edge socket: refused a connection (SO_OOBINLINE)");
+                continue;
+            }
+        };
         tokio::spawn(async move {
             let _slot = slot;
             let svc = hyper::service::service_fn(move |req| {
@@ -149,7 +156,7 @@ pub(crate) async fn serve(
             if let Err(e) = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_READ_TIMEOUT)
-                .serve_connection(TokioIo::new(EdgeStream::new(stream)), svc)
+                .serve_connection(TokioIo::new(stream), svc)
                 .await
                 && !e.is_incomplete_message()
             {

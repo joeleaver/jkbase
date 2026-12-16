@@ -52,8 +52,8 @@ fn lingering(l: &TcpListener) -> (TcpStream, TcpStream) {
     (accepted, client)
 }
 
-/// `bytes` with `fds` attached, as a hostile edge sends them.
-fn send_with_fds(sock: RawFd, bytes: &[u8], fds: &[RawFd]) -> isize {
+/// `bytes` with `fds` attached, as a hostile edge sends them (`flags`: `MSG_OOB` or 0).
+fn send_with_fds(sock: RawFd, bytes: &[u8], fds: &[RawFd], flags: libc::c_int) -> isize {
     let mut iov = libc::iovec {
         iov_base: bytes.as_ptr() as *mut _,
         iov_len: bytes.len(),
@@ -72,16 +72,21 @@ fn send_with_fds(sock: RawFd, bytes: &[u8], fds: &[RawFd]) -> isize {
         (*c).cmsg_type = libc::SCM_RIGHTS;
         (*c).cmsg_len = libc::CMSG_LEN(len as u32) as _;
         std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast::<RawFd>(), fds.len());
-        libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL)
+        libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL | flags)
     }
 }
 
 /// The hostile edge's move: pass a lingering socket with `bytes`, then close its own copy. The
 /// returned client end must stay open (it is the peer that never reads).
 fn pass_lingering(sock: RawFd, bytes: &[u8]) -> TcpStream {
+    pass_lingering_with(sock, bytes, 0)
+}
+
+/// [`pass_lingering`] with `sendmsg` flags (`MSG_OOB`: the descriptor rides the out-of-band byte).
+fn pass_lingering_with(sock: RawFd, bytes: &[u8], flags: libc::c_int) -> TcpStream {
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let (accepted, client) = lingering(&tcp);
-    assert!(send_with_fds(sock, bytes, &[accepted.as_raw_fd()]) > 0);
+    assert!(send_with_fds(sock, bytes, &[accepted.as_raw_fd()], flags) > 0);
     drop(accepted);
     client
 }
@@ -185,7 +190,7 @@ async fn reading_a_passed_descriptor_refuses_without_closing_it_here() {
     use tokio::io::AsyncReadExt;
     let (ours, theirs) = UnixStream::pair().unwrap();
     let _peer = pass_lingering(theirs.as_raw_fd(), b"hello");
-    let mut edge = EdgeStream::new(ours);
+    let mut edge = EdgeStream::new(ours).unwrap();
     let start = Instant::now();
     let err = edge.read(&mut [0u8; 64]).await.unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
@@ -201,7 +206,7 @@ async fn reading_a_passed_descriptor_refuses_without_closing_it_here() {
 async fn closing_with_a_descriptor_unread_does_not_wait_on_it() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let _peer = pass_lingering(theirs.as_raw_fd(), b"later");
-    let edge = EdgeStream::new(ours);
+    let edge = EdgeStream::new(ours).unwrap();
     let start = Instant::now();
     drop(edge);
     assert!(
@@ -231,7 +236,7 @@ async fn bind_refuses_passed_fds_where_the_kernel_can() {
     let s = std::os::unix::net::UnixStream::connect(&path).unwrap();
     let devnull = std::fs::File::open("/dev/null").unwrap();
     assert_eq!(
-        send_with_fds(s.as_raw_fd(), b"x", &[devnull.as_raw_fd()]),
+        send_with_fds(s.as_raw_fd(), b"x", &[devnull.as_raw_fd()], 0),
         -1
     );
     assert_eq!(
@@ -239,4 +244,49 @@ async fn bind_refuses_passed_fds_where_the_kernel_can() {
         Some(libc::EPERM)
     );
     drop(listener);
+}
+
+/// Whether this kernel takes `MSG_OOB` on a Unix stream (`CONFIG_AF_UNIX_OOB`; Ubuntu's is on).
+fn unix_oob_supported() -> bool {
+    let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+    // SAFETY: send of one byte from a live buffer on a socket we own.
+    unsafe { libc::send(a.as_raw_fd(), b"o".as_ptr().cast(), 1, libc::MSG_OOB) == 1 }
+}
+
+/// A descriptor on an out-of-band byte. Without `SO_OOBINLINE` a plain `recvmsg` reaching it
+/// frees that skb, and the lingering socket on it, in our thread, delivering no control message:
+/// the read waited out the linger. Inline, it is refused like any other.
+#[tokio::test(flavor = "current_thread")]
+async fn a_descriptor_on_an_out_of_band_byte_is_refused_not_closed_here() {
+    use tokio::io::AsyncReadExt;
+    if !unix_oob_supported() {
+        eprintln!("skip: no MSG_OOB on Unix sockets in this kernel");
+        return;
+    }
+    for lead in [&b""[..], b"x"] {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        if !lead.is_empty() {
+            // SAFETY: send from a live buffer on a socket we own.
+            let n = unsafe { libc::send(theirs.as_raw_fd(), lead.as_ptr().cast(), lead.len(), 0) };
+            assert_eq!(n, lead.len() as isize);
+        }
+        let _peer = pass_lingering_with(theirs.as_raw_fd(), b"o", libc::MSG_OOB);
+        let mut edge = EdgeStream::new(ours).unwrap();
+        let start = Instant::now();
+        let mut buf = [0u8; 64];
+        // Bounded: unfixed, the kernel drops the byte silently and the read would wait forever.
+        let mut res = tokio::time::timeout(2 * LINGER, edge.read(&mut buf)).await;
+        // The ordinary lead byte may come first; the next read must then refuse.
+        if matches!(res, Ok(Ok(n)) if n > 0) {
+            res = tokio::time::timeout(2 * LINGER, edge.read(&mut buf)).await;
+        }
+        let took = start.elapsed();
+        let res = res.unwrap_or_else(|_| panic!("lead {lead:?}: no refusal after {took:?}"));
+        assert_eq!(
+            res.map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "lead {lead:?}"
+        );
+        assert!(took < LINGER / 3, "lead {lead:?}: read took {took:?}");
+    }
 }
