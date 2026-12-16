@@ -12,6 +12,7 @@ use common::events::*;
 use common::*;
 use jkbase_mail::events::{
     CHUNK, EventQueue, HOLD_MAX, IN_HAND_SECS, PassStats, Poller, QueueMessage, RENEW_AFTER,
+    RETRY_PAUSE_MAX, retry_wait,
 };
 use jkbase_mail::policy::PolicyClient;
 use serde_json::{Value, json};
@@ -218,6 +219,9 @@ async fn transient_failure_holds_without_spending_receives() {
     assert!(h.store.list_mail_suppressions(PROJECT).unwrap().is_empty());
 
     flaky.set_down(false);
+    // Each failure backs that message off (`retry_wait`); once its wait is over it is applied.
+    assert_eq!(poller.pass().await.unwrap(), stats(0, 0, 0, 0));
+    elapse(&edge.events, &poller, RETRY_PAUSE_MAX);
     assert_eq!(poller.pass().await.unwrap(), stats(0, 1, 0, 0));
     assert_eq!(poller.holding(), 0);
     assert_eq!(edge.events.deleted(), vec![q]);
@@ -245,7 +249,8 @@ async fn a_held_event_does_not_block_the_queue() {
     let q_fine = edge
         .events
         .push(String::from_utf8(sns_notification("n-fine", &complaint(&fine))).unwrap());
-    assert_eq!(poller.pass().await.unwrap(), stats(1, 1, 1, 0));
+    // The stuck one is backed off, not asked again at once; the new one is applied.
+    assert_eq!(poller.pass().await.unwrap(), stats(1, 1, 0, 0));
     assert_eq!(edge.events.deleted(), vec![q_fine]);
     assert_eq!(edge.events.ids(), vec![q_stuck]);
     assert_eq!(poller.holding(), 1);
@@ -283,6 +288,7 @@ async fn stuck_events_do_not_starve_the_rest_in_hand() {
     // The server is back, except for the stuck project's events.
     flaky.set_down(false);
     for _ in 0..3 {
+        elapse(&edge.events, &poller, RETRY_PAUSE_MAX);
         poller.pass().await.unwrap();
     }
     assert_eq!(edge.events.deleted(), vec![q]);
@@ -311,6 +317,7 @@ async fn a_down_server_is_probed_one_chunk_a_round() {
         received += poller.pass().await.unwrap().received;
     }
     assert_eq!(poller.holding(), n);
+    elapse(&edge.events, &poller, RETRY_PAUSE_MAX);
     let before = flaky.events();
     let st = poller.pass().await.unwrap();
     assert_eq!(st, stats(0, 0, n, 0));
@@ -375,6 +382,7 @@ async fn a_long_round_renews_between_chunks() {
     while poller.holding() < n {
         poller.pass().await.unwrap();
     }
+    elapse(&edge.events, &poller, RETRY_PAUSE_MAX);
     // Every handling now takes 3 s (a chunk ~30 s), and the first of each chunk gets an answer
     // (unmatched: in hand, not a failure), so the round doesn't stop early: 10 chunks, ~300 s,
     // a whole visibility.
@@ -491,4 +499,59 @@ async fn poller_stops_cleanly() {
         .await
         .expect("poller didn't stop")
         .unwrap();
+}
+
+/// A server that answers its health check but fails one project's events isn't asked about them
+/// again every round: each failure backs the message off (`retry_wait`, doubling to
+/// [`RETRY_PAUSE_MAX`]), while the rest of the queue is received as before. Without the back-off
+/// the poller, which doesn't pause between rounds while our side is up, asked again at once.
+#[tokio::test]
+async fn a_failing_event_is_backed_off_while_the_server_answers() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    let flaky = Flaky::new(h.policy.clone(), false, Some("p-stuck".into()));
+    let poller = Poller::new(edge.events.clone(), Arc::new(verifier()), flaky.clone());
+    edge.events
+        .push(String::from_utf8(sns_notification("n-stuck", &complaint("p-stuck"))).unwrap());
+    assert_eq!(poller.pass().await.unwrap(), stats(1, 0, 1, 0));
+    let first = flaky.events();
+    for failures in 1..=8u32 {
+        let asked = first + failures as usize - 1;
+        // Not before its wait: rounds in a row don't ask again.
+        for _ in 0..3 {
+            assert_eq!(poller.pass().await.unwrap(), stats(0, 0, 0, 0));
+        }
+        assert_eq!(flaky.events(), asked, "asked again within its wait");
+        // Due by the doubled step (2 s after the first failure, …, 60 s), and not a fixed wait.
+        let step = Duration::from_secs(1 << failures.min(6)).min(RETRY_PAUSE_MAX);
+        assert!(retry_wait(failures) <= step);
+        elapse(&edge.events, &poller, step);
+        assert_eq!(poller.pass().await.unwrap(), stats(0, 0, 1, 0));
+        assert_eq!(flaky.events(), asked + 1);
+    }
+    assert_eq!(poller.holding(), 1);
+}
+
+#[test]
+fn retry_wait_doubles_to_the_cap() {
+    let s = Duration::from_secs;
+    assert!(retry_wait(1) >= s(1) && retry_wait(1) <= s(2));
+    assert!(retry_wait(3) >= s(4) && retry_wait(3) <= s(8));
+    for f in [6, 9, u32::MAX] {
+        assert!(retry_wait(f) >= RETRY_PAUSE_MAX / 2 && retry_wait(f) <= RETRY_PAUSE_MAX);
+    }
+}
+
+/// The server remembers an applied notification longer than the edge accepts one, so a replay the
+/// edge still takes is a duplicate; and the window covers both queues' retention back to back (a
+/// redrive on the dead-letter queue's last day, then the events queue's whole retention).
+#[test]
+fn the_replay_memory_outlasts_the_freshness_window() {
+    use jkbase_control::store::SNS_SEEN_RETENTION_SECS;
+    use jkbase_mail::sns::{DEAD_LETTER_RETENTION_SECS, EVENTS_QUEUE_RETENTION_SECS, MAX_AGE_SECS};
+    const {
+        assert!(EVENTS_QUEUE_RETENTION_SECS == 14 * 86_400, "SQS's longest");
+        assert!(MAX_AGE_SECS >= DEAD_LETTER_RETENTION_SECS + EVENTS_QUEUE_RETENTION_SECS);
+        assert!(SNS_SEEN_RETENTION_SECS as i64 > MAX_AGE_SECS + jkbase_mail::sns::MAX_SKEW_SECS);
+    }
 }

@@ -56,7 +56,7 @@ pub(super) struct Held {
 }
 
 /// What in hand is due by `now`, round-robin by key: one of each key in turn, keys ordered by
-/// their longest-waiting message, each key's own least recently tried first. So a chunk holds up
+/// their longest-due message, each key's own longest-due first (due: its last try plus its wait). So a chunk holds up
 /// to [`CHUNK`](super::CHUNK) projects, and however many one project has stuck, another's held
 /// event is in the first chunk that reaches its key.
 pub(super) fn round_robin(held: &HashMap<String, Held>, now: Instant) -> Vec<String> {

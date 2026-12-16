@@ -124,6 +124,13 @@ pub fn unmatched_wait(answers: u32) -> Option<Duration> {
     }
 }
 
+/// How long a message that failed for our own reasons `failures` times waits before it is tried
+/// again: [`pause`]'s doubling, per message. The count lives as long as the message is in hand (an
+/// answer in between doesn't reset it), so a message that keeps failing stays at the long wait.
+pub fn retry_wait(failures: u32) -> Duration {
+    pause(failures)
+}
+
 /// The pause after `failures` failed rounds in a row: half of the doubled step plus a random half.
 fn pause(failures: u32) -> Duration {
     let step = Duration::from_secs(1u64 << failures.clamp(1, 6)).min(RETRY_PAUSE_MAX);
@@ -434,7 +441,10 @@ impl Poller {
                     tracing::warn!(sqs_id = %m.id, receives = m.receive_count, key = ?h.key, error = %why, "SES event deferred; held");
                     h.failures += 1;
                     h.failed_at = Some(at);
-                    h.not_before = at;
+                    // Backed off per message, so a server that answers its health check but fails
+                    // these events isn't asked again for them every round (`run` pauses only when
+                    // our side is down for everyone); the rest of the queue still flows.
+                    h.not_before = at + retry_wait(h.failures);
                     keep.push(h);
                 }
                 Outcome::Poison(why) => {

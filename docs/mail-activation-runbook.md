@@ -53,7 +53,8 @@ Needs **Joe's yes**; an agent then runs it:
 - Each `jkbase` restart (steps 2 and 4).
 - Opening :25 in ufw (step 6.2).
 - Approving the test project for sending (step 7.4).
-- Creating the SNS topic, subscription and alarm(s) (step 10). These are new AWS resources.
+- Raising the events queue's retention to 14 days (step 3.5). This changes an existing AWS resource.
+- Creating the SNS topic, subscription and both alarms (step 10). These are new AWS resources.
 - Verifying a personal address as an SES identity, if he wants a real-inbox test before
   production access (step 7.7). This is also a new AWS resource.
 
@@ -97,7 +98,8 @@ AWS (account 315720995216, `ca-central-1`), all as §4(f) "As built in M2" lists
 - SNS topic `jkbase-mail-events`. `SignatureVersion` 2. The policy allows only `ses.amazonaws.com`
   to publish, with `aws:SourceAccount` = ours. One confirmed `sqs` subscription to the events
   queue. It is the only SNS topic in the region.
-- SQS `jkbase-mail-events`. SSE-SQS, 4-day retention, 60 s visibility, 20 s wait. The policy allows
+- SQS `jkbase-mail-events`. SSE-SQS, **4-day retention** (PR #166 needs 14: step 3.5), 60 s
+  visibility, 20 s wait. The policy allows
   only `sqs:SendMessage` from SNS with `aws:SourceArn` = the topic. Redrive goes to the DLQ at
   `maxReceiveCount` 5. Depth 0.
 - SQS `jkbase-mail-events-dlq`. 14-day retention. The policy denies other accounts. Redrive is
@@ -264,6 +266,18 @@ systemd-analyze verify /etc/systemd/system/jkbase-mail.service /etc/systemd/syst
 Before writing it, diff it against the `ExecStart` in `tools/units/jkbase-mail.service` on the day.
 If the unit's flags changed, carry the change over. Check: `systemd-analyze verify` prints no errors
 for these units. Undo: remove the four files, then `daemon-reload`.
+
+3.5 **Events queue retention: 4 → 14 days (Joe's yes).** Since PR #166 the edge's freshness window
+and the server's replay memory assume 14 days (`sns::EVENTS_QUEUE_RETENTION_SECS`, §4(f)). The
+retention is the longest server outage that loses no unreceived event. Use the AWS MCP `run_script`:
+```python
+await call_boto3(service_name="sqs", operation_name="SetQueueAttributes", region_name="ca-central-1",
+    params={"QueueUrl": "https://sqs.ca-central-1.amazonaws.com/315720995216/jkbase-mail-events",
+            "Attributes": {"MessageRetentionPeriod": "1209600"}})
+```
+Check: `GetQueueAttributes` shows `MessageRetentionPeriod` `1209600`. (The change can take up to
+15 minutes to apply everywhere.) Undo: set it back to `345600`, but the edge built from #166 expects
+14 days, so don't run it at 4.
 
 ## 4. Turn the server's mail side on (restart 2 of 2: Joe's yes)
 
@@ -458,7 +472,7 @@ Check:
 
 Nothing here exists yet. There are three new resources, all in `ca-central-1`: an SNS topic for ops
 alarms, an e-mail subscription to it (Joe clicks the confirmation link AWS sends), and the alarm. A
-second alarm is optional. Cost: about $0.10/month per alarm. E-mail notifications are within the
+second alarm (10.3) is also required. Cost: about $0.10/month per alarm. E-mail notifications are within the
 SNS free tier.
 
 10.1 **Topic and subscription** (AWS MCP `run_script`; replace the address):
@@ -497,20 +511,20 @@ confirmed after Joe clicks the link.
 message arrives, it can take up to about 15 minutes for the metric to resume, so the alarm fires
 within about 20 minutes, not 5.
 
-10.3 **Optional second alarm: events not being consumed.** The events queue keeps messages 4 days.
-If the edge is down longer, events are lost (card `cmxpb6d3w000tk9f4wp9khf02`). This alarm warns
-well before that. Use the same shape with:
+10.3 **Second alarm: events not being consumed** (required since PR #166, §9 M6). The events queue
+keeps messages 14 days (step 3.5). If our side is down longer, unreceived events are lost. This alarm
+pages long before that. Use the same shape as 10.2 with:
 ```json
 { "AlarmName": "jkbase-mail-events-backlog-old",
-  "AlarmDescription": "The oldest SES event in jkbase-mail-events is over 6 h old: the mail edge isn't consuming (retention is 4 days).",
+  "AlarmDescription": "The oldest SES event in jkbase-mail-events is over 1 day old: the mail edge or server isn't consuming (retention is 14 days).",
   "MetricName": "ApproximateAgeOfOldestMessage",
   "Dimensions": [{ "Name": "QueueName", "Value": "jkbase-mail-events" }],
-  "Threshold": 21600, "Period": 300, "EvaluationPeriods": 3, "DatapointsToAlarm": 3 }
+  "Threshold": 86400, "Period": 300, "EvaluationPeriods": 3, "DatapointsToAlarm": 3 }
 ```
-Note that an event the edge *holds* for our own outage (§4(f): up to 11 h per receive) also ages, so
-6 h fires during a long server outage. That is the point.
+An event the edge *holds* through our own outage (§4(f): up to 11 h per receive) also ages, so the
+alarm fires during a server outage of more than a day. That is the point.
 
-Check: `DescribeAlarms` shows the alarm(s) in `OK` (or `INSUFFICIENT_DATA` at first).
+Check: `DescribeAlarms` shows both alarms in `OK` (or `INSUFFICIENT_DATA` at first).
 `SetAlarmState` to `ALARM` with reason "test" sends Joe one e-mail, and the next evaluation puts it
 back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 

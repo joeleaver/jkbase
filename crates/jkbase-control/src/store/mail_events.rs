@@ -7,9 +7,7 @@
 //! (kind, recipient) counts once per send, and the notification id is recorded in the same commit
 //! that applies the event, so an SNS retry after a crash still lands and a replay changes nothing.
 
-use super::mail_sends::{
-    MailDay, SendState, StreamDay, day_key, decode, suppression_key,
-};
+use super::mail_sends::{MailDay, SendState, StreamDay, day_key, decode, suppression_key};
 use super::*;
 use crate::mail::policy::{self, GATE_WINDOW_DAYS, GateCounts, GateVerdict, day_of};
 use jkbase_common::mail_edge::{
@@ -17,9 +15,9 @@ use jkbase_common::mail_edge::{
 };
 
 /// How long an applied notification id is remembered: a day past the edge's freshness window
-/// (`jkbase_mail::sns::MAX_AGE_SECS`, 18 days, so a replay the edge still accepts is recognised);
+/// (`jkbase_mail::sns::MAX_AGE_SECS`, 28 days, so a replay the edge still accepts is recognised);
 /// the per-send outcome set makes a later replay harmless anyway.
-pub const SNS_SEEN_RETENTION_SECS: u64 = 19 * 86_400;
+pub const SNS_SEEN_RETENTION_SECS: u64 = 29 * 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
