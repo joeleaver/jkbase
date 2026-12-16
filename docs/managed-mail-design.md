@@ -375,8 +375,8 @@ checks the selector.
   `promote_dkim_pending` commits, so the store never names a selector SES isn't using.
 - **Private keys** are stored as PKCS#8 DER (base64), host-only; they leave only for the delivery
   backend in M2 (P0-MAIL-8). The API never returns them.
-- **The inbound MX line isn't printed yet.** Publishing it today would send a tenant's existing mail
-  to a host that doesn't accept it; M4 adds it to the record list.
+- **The inbound MX line** (`MX 10 mx.{domain}`) is in the record list since M4, marked not
+  required and "only with [mail.inbound]": a tenant who publishes it moves their domain's mail here.
 - **Reserved labels `m`, `mail`, `mx`.** Once records exist under `m.jkbase.app`, `m` is an empty
   non-terminal and the `*.jkbase.app` wildcard no longer covers it, so a project named `m` would
   stop resolving. None of the three can be a project subdomain.
@@ -731,6 +731,79 @@ VM.
 - Content scoring: later, open source (rspamd with its Bayesian classifier, sandboxed), §10. For
   mailboxes, Stalwart's own filter runs per project (§12).
 
+**As built in M4 (§4(a), (b), (g), (h); where they left a choice, or the build found a reason to
+differ):**
+
+- **Where the code is.** In `jkbase-mail`: `src/smtp/` is the protocol core (`framing.rs` the strict
+  line and DATA reader, `session.rs` the state machine, `server.rs` the accept loop and drain,
+  `tls.rs` STARTTLS), generic over a `Handler` trait (`rcpt`, `max_size`, `data`, optional
+  `connect` and `mail_from`), so M3's submission listener is a second `Handler` on the same core.
+  `src/inbound/` is the MX's handler, its spool, the dispatcher and the edge-protocol client;
+  `src/activation.rs` is the edge's own fd adoption (§4(a)); `src/spool_budget.rs` the host-wide
+  ceiling both spools share. Server side: the ledger, RCPT gate and signing secret in
+  `jkbase-control` (`store/mail_inbound.rs`, `mail/inbound.rs`), the app POST and the `mx.` cert in
+  `jkbase-server` (`mail_inbound_host.rs`, `boot/mail.rs`), the wire types and HMAC in
+  `jkbase-common::mail_inbound`.
+- **The decision stays on the server.** The edge asks over the mail-edge socket: `rcpt` (accept
+  with the project and its limits, `550` reject, `452` defer), `accepted` (after `250`: the ledger
+  rows, metering and the daily count, idempotent), `deliver` (the server checks the body's hash,
+  signs from its own ledger row, never from what the edge claims, and POSTs), `failed`, and
+  `mx-tls`. A lost socket at RCPT is `451`, never an accept.
+- **Framing.** Lines are ≤ 1000 octets with CRLF, in commands and DATA alike. A bare CR or LF is
+  `554 5.6.0`, an overlong line `500 5.5.2`, and both close the session: a sender that frames
+  differently from us is exactly the smuggling case, so there's no "repair". DATA is dot-unstuffed
+  as it streams and cut off past the limit with `552`, whatever `SIZE` claimed. Closing after a
+  final reply lingers (FIN, then up to 2 s / 1 MiB of input discarded): closing with unread input
+  sends RST, which can destroy the `552` and make the sender retry for days.
+- **Limits** (`SmtpConfig`, `jkbase-mail` flags): 100 recipients (`452 4.5.3` past it), 50 messages
+  and 1000 commands per session, 10 rejected commands, 5 min per command, 3 min per DATA read and
+  10 min per DATA, 30 min per session, 30 s for the TLS handshake. 500 sessions, 10 per address
+  (IPv6 by /64), 384 MiB of message data in memory in all and an eighth of it per address; a
+  session reserves twice what it reads, for the rewritten copy. Header block ≤ 256 KiB and ≤ 1000
+  fields, else `552 5.3.4`. Both spools together ≤ 4 GiB (`--spool-max-mib`): at the ceiling RCPT
+  gets `452 4.3.1` and a send `503`.
+- **Commands.** `PIPELINING`, `SIZE`, `8BITMIME`, `SMTPUTF8`, `ENHANCEDSTATUSCODES`, and
+  `STARTTLS` while a certificate is installed. `VRFY` is `252`; `EXPN`, `AUTH`, `HELP`, `ETRN` are
+  `502`; `BDAT` is `502` and closes (its chunk follows the command and would be read as commands);
+  `BODY=BINARYMIME` is `555`. A non-ASCII address without `SMTPUTF8` is `553 5.6.7`. Bytes
+  pipelined after `STARTTLS` close the session (they came in the clear), and TLS forgets the HELO
+  and any transaction.
+- **The `mx.` certificate.** Not the platform wildcard: the server issues `mx.{domain}` by DNS-01
+  on its own and hands that one chain and key to the edge (`mx-tls`, refreshed hourly), so a
+  compromised edge can't impersonate any other `*.{domain}` name. Until it exists STARTTLS isn't
+  offered.
+- **Spool.** `{spool-dir}/inbound`: one body per message and an envelope row listing a copy per
+  recipient, written body → fsync → rename → directory fsync → envelope commit → `250`. The host
+  ceiling counts a body once; each project's `mail_queued_bytes` counts it in full while that
+  project has a copy waiting. A body without an envelope at start was never answered `250` and is
+  deleted.
+- **Dispatch.** A message is reported before any copy goes out; `409` there (a domain changed hands
+  since RCPT) drops it. Copies go four at a time, retried apart on 1 min doubling to 1 h, until 3
+  days after receipt, then reported failed and dropped. A server that can't be reached counts no
+  attempt. Nothing is ever bounced.
+- **Differs from §4(g): the server POSTs to the app VM itself, not through `jkbase-proxy`.** It
+  wakes the VM through the same seam HTTP routing uses and POSTs to the agent on `:80` with an
+  explicit `Host` (the VM's address), the way a cron fires a function. The proxy would add nothing
+  here (no TLS, no tenant routing to do) and would put a public-facing hop in an internal path.
+- **The rules come from the deployed tree.** The build writes `[mail.inbound]` as `_mail.json`
+  beside the live tree (host-authored, re-validated on read), so a rollback rolls the rules back
+  with the code, and RCPT reads them on every call. A deploy injects `JKBASE_MAIL_SIGNING_SECRET`
+  only when the tree takes mail; the server refuses to sign before the secret exists. The MX
+  record is in the tenant record list (above). `[mail.events]` is parsed and refused at deploy
+  until it's delivered.
+- **Authentication.** `mail-auth` **0.13**, not the current 0.17: 0.14 and later need mail-parser
+  1.x, which needs rustc 1.98, and the workspace pins 1.95. `Authentication-Results` is ours,
+  folded, with control characters replaced; `Jkbase-Mail-Auth` is its one-line form. DMARC rejects
+  only on a definite `p=reject` fail, never on a DNS error, and not when the newest ARC seal
+  validates and its `d=` is one of `--arc-trusted-sealer`. The whole check is bounded at 30 s.
+- **Drain.** On stop the edge closes its copy of the listener (systemd keeps `:25` and its
+  backlog), tells idle sessions `421 4.3.2` at once, lets a session inside DATA finish for
+  `--smtp-drain-grace-secs` (20 s) and then `421`s it too; the unit's stop timeout is 40 s.
+- **Not done in M4:** the edge's resolver (the host's is jkbase-server's forwarder on
+  `172.16.0.1`, which the edge's `IPAddressDeny` blocks; choosing one is M6), the socket unit's
+  install and `:25` in the firewalls (M6), a tenant-facing inbound log (`jkbase mail log` covers
+  outbound), and signing-secret rotation.
+
 ### 4(i) Metering & quota
 
 New hourly-bucket usage fields with `QuotaLimits` entries (`jkbase-control/src/store/quota.rs:47`)
@@ -1039,7 +1112,7 @@ per junk connection near zero.
 | M1 | Mail domains, DKIM keys, mail keys, `DnsProvider` + Cloudflare reconciler for `m.jkbase.app` (D7), `jkbase mail domain/key` | PR; as built in §4(c) |
 | M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | **done**: merged in PR #156 (2026-12-15), not deployed; the live SES sandbox send passed through the SQS event path (as built in §4(f)) |
 | M3 | VM submission on `172.16.0.1:587` | PR |
-| M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | PR |
+| M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | **built** in this PR (as built in §4(h)); not deployed, `:25` not opened |
 | M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | PR |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
 | M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the AWS event path exactly as listed in §4(f) "As built in M2": topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1), queue `jkbase-mail-events` (policy: `sqs:SendMessage` only from the topic via `aws:SourceArn`) with DLQ `jkbase-mail-events-dlq` (`maxReceiveCount` 5), the `jkbase-mail-send` SQS statement, and the unit's `--sqs-queue-url`, plus an alarm on the DLQ's depth, first tenants (Joe's projects, lost-conn) | ops |
