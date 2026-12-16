@@ -7,6 +7,8 @@ use smtp_proto::{AUTH_PLAIN, MAIL_BODY_BINARYMIME, MAIL_SMTPUTF8, Request};
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
+use jkbase_common::mail_address::canonical_address;
+
 use super::framing::{DataError, FrameError, Phase, Reader};
 use super::{Envelope, Handler, Reply, SessionInfo, SmtpConfig, TlsSource};
 use crate::api::admission::Ticket;
@@ -351,11 +353,7 @@ impl<H: Handler> Session<H> {
         if !txn.smtputf8 && !to.is_ascii() {
             return Step::Reply(Reply::new(553, "5.6.7", "SMTPUTF8 needed"));
         }
-        if txn
-            .recipients
-            .iter()
-            .any(|(r, _)| r.eq_ignore_ascii_case(&to))
-        {
+        if already_recipient(txn, &to) {
             return Step::Reply(Reply::new(250, "2.1.5", "OK (duplicate)"));
         }
         if txn.recipients.len() >= self.cfg.max_recipients {
@@ -520,5 +518,22 @@ fn parse_error(e: smtp_proto::Error) -> Reply {
         E::NeedsMoreData { .. } | E::ResponseTooLong | E::InvalidResponse { .. } => {
             Reply::new(500, "5.5.2", "syntax error")
         }
+    }
+}
+
+/// Whether `to` names a mailbox already in the transaction, compared in canonical form: `A@X.example`
+/// after `a@x.example`, or `a@bücher.de` after `a@xn--bcher-kva.de`, is the same mailbox, not a
+/// second copy to deliver and count. An address with no canonical form (the handler refuses
+/// those) falls back to a case-insensitive match.
+fn already_recipient<R>(txn: &Envelope<R>, to: &str) -> bool {
+    match canonical_address(to) {
+        Some(c) => txn
+            .recipients
+            .iter()
+            .any(|(r, _)| canonical_address(r).is_some_and(|r| r == c)),
+        None => txn
+            .recipients
+            .iter()
+            .any(|(r, _)| r.eq_ignore_ascii_case(to)),
     }
 }

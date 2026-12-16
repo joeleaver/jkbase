@@ -10,9 +10,8 @@
 use super::mail_sends::{MailDay, SendState, StreamDay, day_key, decode, suppression_key};
 use super::*;
 use crate::mail::policy::{self, GATE_WINDOW_DAYS, GateCounts, GateVerdict, day_of};
-use jkbase_common::mail_edge::{
-    EventOutcome, ProviderEvent, ProviderEventKind, Stream, fold_address,
-};
+use jkbase_common::mail_address::canonical_address;
+use jkbase_common::mail_edge::{EventOutcome, ProviderEvent, ProviderEventKind, Stream};
 
 /// How long an applied notification id is remembered: a day past the edge's freshness window
 /// (`jkbase_mail::sns::MAX_AGE_SECS`, 28 days, so a replay the edge still accepts is recognised);
@@ -130,7 +129,10 @@ impl Store {
         };
         let mut counted = 0u64;
         for r in recipients {
-            let r = fold_address(r);
+            // The provider's spelling, canonicalised as the send's recipients were.
+            let Some(r) = canonical_address(r) else {
+                continue;
+            };
             if !rec.recipients.contains(&r) || !rec.outcomes.insert(format!("{tag}:{r}")) {
                 continue;
             }
@@ -314,10 +316,13 @@ impl Store {
         let Some(o) = self.get_mail_outbound(project_id)? else {
             return Ok(false);
         };
+        let Some(address) = canonical_address(address) else {
+            return Ok(false);
+        };
         let txn = self.db.begin_write()?;
         let existed = txn
             .open_table(MAIL_SUPPRESSION)?
-            .remove(suppression_key(&o.mail_id, &fold_address(address)).as_str())?
+            .remove(suppression_key(&o.mail_id, &address).as_str())?
             .is_some();
         txn.commit()?;
         Ok(existed)

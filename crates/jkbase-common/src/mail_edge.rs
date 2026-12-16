@@ -329,13 +329,6 @@ pub struct EventResponse {
     pub outcome: EventOutcome,
 }
 
-/// Case-fold an addr-spec for suppression and dedup: the domain is case-insensitive (RFC 5321
-/// §2.4) and providers treat local parts case-insensitively in practice, so the safe direction —
-/// a suppression can't be dodged by re-casing — is to fold both.
-pub fn fold_address(addr: &str) -> String {
-    addr.trim().to_ascii_lowercase()
-}
-
 /// The domain of an addr-spec (after the last `@`), lowercased. `None` if there is no `@`.
 pub fn address_domain(addr: &str) -> Option<String> {
     let (_, d) = addr.rsplit_once('@')?;
@@ -377,7 +370,6 @@ mod tests {
 
     #[test]
     fn address_helpers() {
-        assert_eq!(fold_address(" A@Example.COM "), "a@example.com");
         assert_eq!(
             address_domain("x@Mail.Acme.Example").as_deref(),
             Some("mail.acme.example")

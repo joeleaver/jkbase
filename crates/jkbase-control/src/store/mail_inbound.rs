@@ -14,7 +14,7 @@ use super::mail_sends::decode;
 use super::*;
 use crate::mail::policy::day_of;
 use jkbase_common::config::MailInboundConfig;
-use jkbase_common::mail_edge::fold_address;
+use jkbase_common::mail_address::canonical_address;
 use jkbase_common::mail_inbound::{
     AcceptedReport, MAX_INBOUND_MESSAGE_BYTES, RcptDefer, RcptReject, RcptResponse,
 };
@@ -67,8 +67,11 @@ pub enum InboundSettle {
     Unknown,
 }
 
-fn row_key(in_id: &str, project_id: &str, recipient: &str) -> String {
-    format!("{in_id}|{project_id}|{}", fold_address(recipient))
+/// One row per (message, project, mailbox): the recipient in its canonical form, so `a@bücher.de`
+/// and `a@xn--bcher-kva.de` are one row, counted once. `None`: no such mailbox (no row has it).
+fn row_key(in_id: &str, project_id: &str, recipient: &str) -> Option<String> {
+    let r = canonical_address(recipient)?;
+    Some(format!("{in_id}|{project_id}|{r}"))
 }
 
 fn index_key(project_id: &str, created: u64, row: &str) -> String {
@@ -83,22 +86,14 @@ fn valid_in_id(id: &str) -> bool {
     id.starts_with("in_") && id.len() <= MAX_IN_ID && id[3..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Split an addr-spec into (local part, canonical domain). A quoted local part, an empty part, or
-/// a domain that isn't a hostname is refused. The domain is lowercased and IDNA-mapped to
-/// A-labels, the form mail domains are stored in.
+/// Split an addr-spec into the (local part, domain) of its canonical form ([`canonical_address`]:
+/// the domain in A-labels, the form mail domains are stored in). An address with no canonical
+/// form (a quoted local part that isn't a dot-atom, a trailing dot, a domain that isn't a
+/// hostname) is refused.
 pub fn split_recipient(addr: &str) -> Option<(String, String)> {
-    let (local, domain) = addr.rsplit_once('@')?;
-    if local.is_empty()
-        || local.starts_with('"')
-        || !local.chars().all(jkbase_common::config::is_local_char)
-    {
-        return None;
-    }
-    let domain = idna::domain_to_ascii_strict(domain.strip_suffix('.').unwrap_or(domain)).ok()?;
-    if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
-        return None;
-    }
-    Some((local.to_string(), domain))
+    let canonical = canonical_address(addr)?;
+    let (local, domain) = canonical.rsplit_once('@')?;
+    Some((local.to_string(), domain.to_string()))
 }
 
 fn reject(reason: RcptReject) -> RcptResponse {
@@ -189,7 +184,10 @@ impl Store {
             let mut index = txn.open_table(MAIL_INBOUND_BY_PROJECT)?;
             let mut fresh: BTreeMap<&str, u64> = BTreeMap::new();
             for a in &r.recipients {
-                let key = row_key(&r.in_id, &a.project_id, &a.recipient);
+                // Checked canonical by `split_recipient` above.
+                let Some(key) = row_key(&r.in_id, &a.project_id, &a.recipient) else {
+                    return Ok(false);
+                };
                 if rows.get(key.as_str())?.is_some() {
                     continue;
                 }
@@ -238,9 +236,12 @@ impl Store {
         project_id: &str,
         recipient: &str,
     ) -> Result<Option<InboundRecord>> {
+        let Some(key) = row_key(in_id, project_id, recipient) else {
+            return Ok(None);
+        };
         let txn = self.db.begin_read()?;
         let t = txn.open_table(MAIL_INBOUND)?;
-        match t.get(row_key(in_id, project_id, recipient).as_str())? {
+        match t.get(key.as_str())? {
             Some(v) => Ok(Some(decode(v.value())?)),
             None => Ok(None),
         }
@@ -254,10 +255,12 @@ impl Store {
         recipient: &str,
         state: InboundState,
     ) -> Result<InboundSettle> {
+        let Some(key) = row_key(in_id, project_id, recipient) else {
+            return Ok(InboundSettle::Unknown);
+        };
         let txn = self.db.begin_write()?;
         let out = {
             let mut t = txn.open_table(MAIL_INBOUND)?;
-            let key = row_key(in_id, project_id, recipient);
             let existing = t.get(key.as_str())?.map(|v| v.value().to_vec());
             match existing {
                 None => InboundSettle::Unknown,

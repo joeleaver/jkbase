@@ -15,8 +15,8 @@ use super::mail_unsub::unsub_headers;
 use super::*;
 use crate::mail::policy::{self, day_of};
 use jkbase_common::mail_edge::{
-    Authorization, AuthorizeRequest, AuthorizeResponse, MAX_MESSAGE_BYTES,
-    MAX_RECIPIENTS, Refusal, RefusalCode, Stream, fold_address,
+    Authorization, AuthorizeRequest, AuthorizeResponse, MAX_MESSAGE_BYTES, MAX_RECIPIENTS, Refusal,
+    RefusalCode, Stream,
 };
 use jkbase_common::mail_marketing::{MAX_LIST_LEN, valid_list};
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,20 +235,39 @@ impl Store {
             ));
         };
         let verified = Self::sendable_domains_in(&txn, project_id, &provisioned)?;
-        let mut senders = vec![req.from.as_str()];
-        senders.extend(req.sender.as_deref());
-        for addr in senders {
-            if !policy::plausible_address(addr)
-                || policy::sending_domain(addr, &verified, ctx.mail_suffix).is_none()
-            {
+        let aligned = |addr: &str| {
+            policy::outbound_address(addr)
+                .filter(|a| policy::sending_domain(a, &verified, ctx.mail_suffix).is_some())
+        };
+        let not_ours = |addr: &str| {
+            refuse(
+                RefusalCode::FromNotAllowed,
+                format!("'{addr}' is not on one of this project's verified mail domains"),
+            )
+        };
+        let Some(from) = aligned(&req.from) else {
+            return Ok(not_ours(&req.from));
+        };
+        let sender = match req.sender.as_deref() {
+            None => None,
+            Some(s) => match aligned(s) {
+                Some(a) => Some(a),
+                None => return Ok(not_ours(s)),
+            },
+        };
+        // 6. Recipients: 1..=50, canonical (re-derived here, never trusted from the edge: every
+        //    suppression, unsubscribe and event match is keyed by it), deduplicated, none
+        //    suppressed.
+        let mut recipients = Vec::with_capacity(req.recipients.len());
+        for r in &req.recipients {
+            let Some(c) = policy::outbound_address(r) else {
                 return Ok(refuse(
-                    RefusalCode::FromNotAllowed,
-                    format!("'{addr}' is not on one of this project's verified mail domains"),
+                    RefusalCode::BadRecipients,
+                    format!("'{r}' is not a valid address"),
                 ));
-            }
+            };
+            recipients.push(c);
         }
-        // 6. Recipients: 1..=50, plausible, deduplicated, none suppressed.
-        let mut recipients: Vec<String> = req.recipients.iter().map(|r| fold_address(r)).collect();
         recipients.sort();
         recipients.dedup();
         if recipients.is_empty() || recipients.len() > MAX_RECIPIENTS {
@@ -261,12 +280,6 @@ impl Store {
             return Ok(refuse(
                 RefusalCode::BadRecipients,
                 "a marketing message goes to exactly one recipient",
-            ));
-        }
-        if let Some(bad) = recipients.iter().find(|r| !policy::plausible_address(r)) {
-            return Ok(refuse(
-                RefusalCode::BadRecipients,
-                format!("'{bad}' is not a valid address"),
             ));
         }
         {
@@ -353,8 +366,8 @@ impl Store {
             key_id: principal.key_id.clone(),
             stream: req.stream,
             list: req.list.clone(),
-            from: fold_address(&req.from),
-            sender: req.sender.as_deref().map(fold_address),
+            from,
+            sender,
             recipients,
             size: req.size,
             created_unix: now,

@@ -91,6 +91,14 @@ async fn pipelined_transaction_is_answered_in_order_and_unstuffed() {
     assert_eq!(c.code().await, 250);
     assert_eq!(rec.messages()[1].to, ["x@y.example"]);
     assert_eq!(rec.messages()[1].from, "");
+    // One mailbox in another spelling (U-label for its A-label) is a duplicate too: one copy.
+    assert_eq!(c.cmd("MAIL FROM:<> SMTPUTF8").await, 250);
+    assert_eq!(c.cmd("RCPT TO:<a@xn--bcher-kva.example>").await, 250);
+    assert_eq!(c.cmd("RCPT TO:<A@bücher.example>").await, 250);
+    assert_eq!(c.cmd("DATA").await, 354);
+    c.send(b"c\r\n.\r\n").await;
+    assert_eq!(c.code().await, 250);
+    assert_eq!(rec.messages()[2].to, ["a@xn--bcher-kva.example"]);
 }
 
 /// Every way of ending DATA other than `CRLF . CRLF` that some receiver somewhere treats as the

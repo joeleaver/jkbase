@@ -249,7 +249,6 @@ pub(super) async fn remove_mail_suppression(
     if !owns_project(&state, &tenant, &id) {
         return project_not_found(&id);
     }
-    let address = jkbase_common::mail_edge::fold_address(&address);
     match state.store.remove_mail_suppression(&id, &address) {
         Ok(true) => {
             info!(project = %id, "mail suppression lifted");

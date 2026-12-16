@@ -56,7 +56,9 @@ fn mailbox_accepts_the_plain_shapes() {
     assert_eq!(mb("<a@b.example>").unwrap(), "a@b.example");
     assert_eq!(mb("Acme Inc. <a@b.example>").unwrap(), "a@b.example");
     assert_eq!(mb("\"Acme, <Inc>\" <a@b.example>").unwrap(), "a@b.example");
-    assert_eq!(mb("\"a b\"@b.example").unwrap(), "\"a b\"@b.example");
+    // A quoted dot-atom is that dot-atom: one spelling for suppression and events to compare.
+    assert_eq!(mb("\"A.b\"@b.example").unwrap(), "A.b@b.example");
+    assert_eq!(mb("Name <\"a\"@b.example>").unwrap(), "a@b.example");
     assert_eq!(
         mb("=?utf-8?q?Caf=C3=A9?= <a@b.example>").unwrap(),
         "a@b.example"
@@ -110,6 +112,14 @@ fn mailbox_refusals() {
         ("a..b@b.example", BadLocal),
         (".a@b.example", BadLocal),
         ("\"\"@b.example", BadLocal),
+        // Quoted content that isn't a dot-atom has no canonical form to compare.
+        ("\"a b\"@b.example", BadLocal),
+        ("\"a..b\"@b.example", BadLocal),
+        ("\"a@c\"@b.example", BadLocal),
+        ("a@b.example.", BadDomain),
+        // LDH, but not a hostname IDNA (and so the server) accepts.
+        ("a@ab--c.example", BadDomain),
+        ("a@xn--zz.example", BadDomain),
         ("a@b@c.example", BadDomain),
         ("a@localhost", BadDomain),
         ("a@-b.example", BadDomain),
@@ -305,7 +315,10 @@ fn json_bcc_is_envelope_only() {
 fn json_recipients_dedup_and_cap() {
     let r = with(|m| {
         m.insert("to".into(), json!(["A@X.example", "Other <a@x.EXAMPLE>"]));
-        m.insert("bcc".into(), json!(["a@x.example", "b@x.example"]));
+        m.insert(
+            "bcc".into(),
+            json!(["a@x.example", "b@x.example", "\"a\"@x.example"]),
+        );
     });
     assert_eq!(
         prepare(&r, MID, NOW).unwrap().recipients,

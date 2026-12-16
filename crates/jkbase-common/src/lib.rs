@@ -11,6 +11,8 @@ pub mod layers;
 pub mod logs;
 /// The `jkbase-mail` ⇄ `jkbase-server` local-socket protocol (managed mail, M2).
 pub mod mail_edge;
+/// The canonical form of a mail address (suppression, events, inbound rows, dedup).
+pub mod mail_address;
 /// Inbound mail (M4): the MX's edge ⇄ server calls and the app's signed POST.
 pub mod mail_inbound;
 pub mod mail_marketing;

@@ -27,7 +27,7 @@ use super::mail_sends::{ReportOutcome, decode, suppression_key};
 use super::mail_unsub::{UnsubState, unsub_key};
 use super::*;
 use crate::mail::policy::{self, day_of};
-use jkbase_common::mail_edge::{Stream, fold_address};
+use jkbase_common::mail_edge::Stream;
 use jkbase_common::mail_marketing::{CONFIRM_LOCAL, ConfirmItem, base32_encode};
 use std::collections::BTreeSet;
 
@@ -156,10 +156,9 @@ impl Store {
 
     /// The form's request. Never says what happened; malformed input is just ignored.
     pub fn queue_resub_request(&self, project_id: &str, address: &str, now: u64) -> Result<()> {
-        let folded = fold_address(address);
-        if !policy::plausible_address(&folded) {
+        let Some(folded) = policy::outbound_address(address) else {
             return Ok(());
-        }
+        };
         let txn = self.db.begin_write()?;
         let Some(o) = txn
             .open_table(MAIL_OUTBOUND)?
