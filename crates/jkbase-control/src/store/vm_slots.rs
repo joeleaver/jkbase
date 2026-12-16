@@ -41,6 +41,16 @@ pub fn project_for_ip_in(
     peer_ip: IpAddr,
     host_id: &str,
 ) -> Option<String> {
+    alloc_for_ip_in(allocs, peer_ip, host_id).map(|a| a.project_id.clone())
+}
+
+/// The allocation [`project_for_ip_in`] names, whole: for a caller that also needs when it took
+/// the address (`allocated_ms`).
+pub fn alloc_for_ip_in<'a>(
+    allocs: &'a [VmAllocation],
+    peer_ip: IpAddr,
+    host_id: &str,
+) -> Option<&'a VmAllocation> {
     let want = peer_ip.to_string();
     let mut claims = allocs
         .iter()
@@ -48,7 +58,7 @@ pub fn project_for_ip_in(
     let owner = claims.next()?;
     // A second claimant (a stale row beside the live one, or a duplicate from before allocation was
     // atomic) means the address can't say who is speaking: name nobody.
-    claims.next().is_none().then(|| owner.project_id.clone())
+    claims.next().is_none().then_some(owner)
 }
 
 /// A free slot on `host_id`'s island among `others` (rows other than the one being placed): the
@@ -114,6 +124,7 @@ impl Store {
                 // reassigns on host death. On a single node this is the one live host.
                 host_id: host_id.to_string(),
                 placement_epoch: 1,
+                allocated_ms: crate::auth::timestamp_ms(),
             };
             table.insert(vm_id, serde_json::to_vec(&alloc)?.as_slice())?;
             alloc
@@ -143,6 +154,9 @@ impl Store {
             let others = rows_except(&table, vm_id)?;
             alloc.host_id = new_host.to_string();
             alloc.placement_epoch = alloc.placement_epoch.saturating_add(1);
+            // On `new_host`'s island the address is new to this row (another VM may have held it
+            // there), whether or not the slot changes.
+            alloc.allocated_ms = crate::auth::timestamp_ms();
             let clash = others
                 .iter()
                 .filter(|a| on_island(a, new_host))

@@ -16,6 +16,7 @@ fn alloc(store: &Store, vm_id: &str, ip: &str, host_id: &str) {
             mac: "AA:FC:00:00:00:02".into(),
             host_id: host_id.into(),
             placement_epoch: 0,
+            allocated_ms: 0,
         })
         .unwrap();
 }
@@ -38,8 +39,11 @@ fn gw_as(ip: &str, key: Option<&str>, tenant: &str, project: &str) -> Gw {
         req: r,
         peer: Some(GatewayPeer {
             ip: ip.parse().unwrap(),
-            tenant_id: tenant.into(),
-            project_id: project.into(),
+            owner: GatewayOwner {
+                tenant_id: tenant.into(),
+                project_id: project.into(),
+                allocated_ms: 0,
+            },
         }),
     }
 }
@@ -233,15 +237,39 @@ fn a_peer_attested_for_another_project_sends_as_nobody() {
         refused(authorize_on(&store, &r, "h")),
         RefusalCode::Unauthorized
     );
-    let r = Gw {
-        peer: Some(GatewayPeer {
-            tenant_id: "t2".into(),
-            project_id: "b".into(),
-            ..r.peer.unwrap()
-        }),
-        ..r
-    };
+    let mut r = gw_as("172.16.0.8", None, "t2", "b");
+    r.req.from = "hi@b.example.com".into();
     assert_eq!(ok(authorize_on(&store, &r, "h")).project_id, "b");
+    drop(store);
+    let _ = std::fs::remove_file(path);
+}
+
+/// A ticket names one holding of the address, not just a project: once the project's allocation
+/// is made anew (deleted and recreated, or moved), the VM that connected is gone, and a ticket from
+/// its socket sends as nobody, even though the same project holds the address again.
+#[test]
+fn a_peer_attested_for_an_earlier_allocation_sends_as_nobody() {
+    let (store, path) = tmp_db();
+    let _a = sender(&store, "a", "t1", "a.example.com");
+    let held = |ms| VmAllocation {
+        project_id: "a".into(),
+        ip: "172.16.0.8".into(),
+        tap_device: "tap0".into(),
+        mac: "AA:FC:00:00:00:02".into(),
+        host_id: String::new(),
+        placement_epoch: 1,
+        allocated_ms: ms,
+    };
+    store.save_vm_allocation(&held(1_000)).unwrap();
+    let mut r = gw("172.16.0.8", None);
+    r.peer.as_mut().unwrap().owner.allocated_ms = 1_000;
+    assert_eq!(ok(authorize_on(&store, &r, "h")).project_id, "a");
+    store.remove_vm_allocation("a").unwrap();
+    store.save_vm_allocation(&held(2_000)).unwrap();
+    assert_eq!(
+        refused(authorize_on(&store, &r, "h")),
+        RefusalCode::Unauthorized
+    );
     drop(store);
     let _ = std::fs::remove_file(path);
 }

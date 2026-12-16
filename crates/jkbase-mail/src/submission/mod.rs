@@ -265,6 +265,13 @@ impl Handler for SubmissionHandler {
         txn: Envelope<()>,
         message: Vec<u8>,
     ) -> Reply {
+        // This message's ticket, first: the server attests only a socket that heard from its
+        // peer seconds ago (the body's last segment, now), and names the project the address has
+        // now. The ticket outlives the wait for parse budget below.
+        let ticket = match self.attest_ticket(conn).await {
+            Ok(t) => t,
+            Err(r) => return r,
+        };
         let Envelope {
             recipients, charge, ..
         } = txn;
@@ -299,12 +306,6 @@ impl Handler for SubmissionHandler {
                     );
                 }
             },
-        };
-        // This message's ticket: the server attests the socket again, so the send is backed by a
-        // connection live now, and the ticket names the project the address has now.
-        let ticket = match self.attest_ticket(conn).await {
-            Ok(t) => t,
-            Err(r) => return r,
         };
         let sub = Submission {
             key: conn.key.clone(),

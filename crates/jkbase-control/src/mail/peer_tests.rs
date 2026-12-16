@@ -12,6 +12,7 @@ fn rules_for(l: &TcpListener) -> PeerRules {
     PeerRules {
         listen,
         peers: (Ipv4Addr::new(127, 0, 0, 0), 8),
+        fresh: FRESH,
     }
 }
 
@@ -53,10 +54,74 @@ fn an_accepted_connection_names_its_peer() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let rules = rules_for(&l);
     let (accepted, _client) = connect_from(&l, Ipv4Addr::new(127, 0, 0, 7));
+    let peer = verify_peer(accepted.as_fd(), &rules).unwrap();
+    assert_eq!(peer.ip, Ipv4Addr::new(127, 0, 0, 7));
+    // Just accepted: the handshake is what it last heard.
+    assert!(peer.idle_ms < 1000, "{peer:?}");
+}
+
+/// `tcpi_last_data_recv` counts from the last data received, or the handshake: a connection silent
+/// past `fresh` is refused, and data from its peer makes it fresh again.
+#[test]
+fn a_silent_connection_is_refused_until_its_peer_speaks() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rules = PeerRules {
+        fresh: Duration::from_millis(300),
+        ..rules_for(&l)
+    };
+    let (accepted, mut client) = connect_from(&l, Ipv4Addr::new(127, 0, 0, 7));
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(verify_peer(accepted.as_fd(), &rules), Err(NotAPeer::Idle));
+    std::io::Write::write_all(&mut client, b"EHLO vm\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let peer = verify_peer(accepted.as_fd(), &rules).unwrap();
+    assert!(peer.idle_ms < 300, "{peer:?}");
+}
+
+/// A live submission-shaped connection made in another network namespace (where `172.16.0.1`
+/// could be anyone's) is refused, though it passes every other check. Needs `CAP_SYS_ADMIN` for
+/// `unshare(CLONE_NEWNET)`: root, or unprivileged in a user namespace:
+///   unshare -rn <jkbase-control test binary> --ignored another_namespace
+#[test]
+#[ignore]
+fn a_connection_in_another_namespace_is_refused() {
+    let (accepted, client, listen) = std::thread::spawn(|| {
+        // SAFETY: unshare/socket/ioctl on this thread only; fd closed; ifreq correctly sized.
+        unsafe {
+            assert_eq!(
+                libc::unshare(libc::CLONE_NEWNET),
+                0,
+                "unshare(CLONE_NEWNET)"
+            );
+            // A fresh netns has lo DOWN; bring it up (SIOCGIFFLAGS / SIOCSIFFLAGS).
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+            let mut req = [0u8; 40];
+            req[..2].copy_from_slice(b"lo");
+            assert_eq!(
+                libc::ioctl(fd, libc::SIOCGIFFLAGS as _, req.as_mut_ptr()),
+                0
+            );
+            let flags = i16::from_ne_bytes([req[16], req[17]]) | libc::IFF_UP as i16;
+            req[16..18].copy_from_slice(&flags.to_ne_bytes());
+            assert_eq!(
+                libc::ioctl(fd, libc::SIOCSIFFLAGS as _, req.as_mut_ptr()),
+                0
+            );
+            libc::close(fd);
+        }
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (accepted, client) = connect_from(&l, Ipv4Addr::new(127, 0, 0, 7));
+        (accepted, client, rules_for(&l))
+    })
+    .join()
+    .unwrap();
+    // This thread is still in the original namespace: the rules name the other one's listener
+    // exactly, so only the namespace check stands between it and an attestation.
     assert_eq!(
-        verify_peer(accepted.as_fd(), &rules),
-        Ok(Ipv4Addr::new(127, 0, 0, 7))
+        verify_peer(accepted.as_fd(), &listen),
+        Err(NotAPeer::OtherNamespace)
     );
+    drop(client);
 }
 
 /// The checks the server makes itself: each refuses a descriptor a compromised edge could pass.

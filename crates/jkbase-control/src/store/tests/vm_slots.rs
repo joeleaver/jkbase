@@ -25,6 +25,7 @@ fn row(store: &Store, vm_id: &str, octet: u8, host_id: &str) {
             mac,
             host_id: host_id.into(),
             placement_epoch: 1,
+            allocated_ms: 0,
         })
         .unwrap();
 }
@@ -81,8 +82,11 @@ fn allocation_reuses_a_row_and_is_scoped_per_host_island() {
     row(&store, "legacy", 5, ""); // empty host_id = every island's
 
     // me: own {2,3} + legacy {5}; the peer's {2,4} don't count → .4.
+    let before = crate::auth::timestamp_ms();
     let (a, created) = store.allocate_vm("new", "me", &slot).unwrap();
     assert!(created);
+    // Stamped with when it took the address (mail attestation tells holdings apart by it).
+    assert!(a.allocated_ms >= before && a.allocated_ms <= crate::auth::timestamp_ms());
     assert_eq!(
         (a.ip.as_str(), a.tap_device.as_str()),
         ("172.16.0.4", "tap2")
@@ -96,8 +100,12 @@ fn allocation_reuses_a_row_and_is_scoped_per_host_island() {
     let (again, created) = store.allocate_vm("p1", "peer", &slot).unwrap();
     assert!(!created);
     assert_eq!(
-        (again.ip.as_str(), again.host_id.as_str()),
-        ("172.16.0.2", "me")
+        (
+            again.ip.as_str(),
+            again.host_id.as_str(),
+            again.allocated_ms
+        ),
+        ("172.16.0.2", "me", 0)
     );
     let _ = std::fs::remove_file(path);
 }
@@ -129,6 +137,8 @@ fn reassignment_keeps_a_free_slot_and_moves_off_a_taken_one() {
     let k = store.reassign_vm("keep", "alive", &slot).unwrap().unwrap();
     assert_eq!((k.ip.as_str(), k.host_id.as_str()), ("172.16.0.7", "alive"));
     assert_eq!(k.placement_epoch, 2);
+    // A new holding of the address on `alive`'s island, slot kept or not: stamped anew.
+    assert!(k.allocated_ms > 0);
 
     // .2 is `live`'s on `alive`: the moved VM takes the lowest free slot there instead.
     let c = store.reassign_vm("clash", "alive", &slot).unwrap().unwrap();

@@ -74,6 +74,7 @@ async fn mail_submission_from_a_real_vm() {
                 mac: mac.clone(),
                 host_id: String::new(),
                 placement_epoch: 0,
+                allocated_ms: 0,
             })
             .unwrap()
     };

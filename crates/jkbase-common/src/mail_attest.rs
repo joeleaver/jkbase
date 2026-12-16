@@ -11,8 +11,9 @@
 //!
 //! **Why a ticket.** A gateway send's `authorize` carries no address: it carries a ticket the
 //! server minted for an attested socket ([`ATTEST_TICKET`]), single-use and short-lived, bound to
-//! the address and to the project it named then. The edge asks for one per message, so every
-//! keyless send is backed by a connection that was live at that moment.
+//! the address and to the allocation that held it then. The edge asks for one per message, as
+//! its body ends, so every keyless send is backed by a connection that had just heard from the
+//! address's current holder.
 
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -24,8 +25,11 @@ pub const ATTEST_GATEWAY: u8 = b'G';
 pub const ATTEST_TICKET: u8 = b'T';
 /// Largest answer the server writes.
 pub const MAX_ATTEST_RESPONSE: usize = 1024;
-/// How long a ticket lives: the edge asks for one right before `authorize`.
-pub const TICKET_TTL_SECS: u64 = 30;
+/// How long a ticket lives. The edge asks for one as the body ends (the server only attests a
+/// socket that heard from its peer within seconds), before it waits up to 30 s for parse budget
+/// and then calls `authorize`. A longer life costs nothing: a ticket is single-use and dies with
+/// the allocation it names.
+pub const TICKET_TTL_SECS: u64 = 90;
 
 /// The submission listener's address: the bridge gateway (`tools/units/jkbase-mail-submission
 /// .socket`). An attested socket's local end must be exactly this.

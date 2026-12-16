@@ -340,6 +340,7 @@ mod tests {
             mac: "AA".into(),
             host_id: host.into(),
             placement_epoch: 1,
+            allocated_ms: 0,
         }
     }
 
@@ -446,6 +447,7 @@ mod tests {
             mac: "AA".into(),
             host_id: host.into(),
             placement_epoch: 1,
+            allocated_ms: 0,
         };
         let host = |id: &str, hb: u64| HostRecord {
             host_id: id.into(),

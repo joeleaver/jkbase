@@ -8,7 +8,10 @@
 //! Both questions are answered here and nowhere else: [`Store::mail_gateway_sender`] for the
 //! attestation (admission before the banner, and each message's ticket), and `send_principal_in`
 //! inside `authorize_mail_send`'s transaction, which resolves the address again (a VM can be
-//! replaced and its address reused between the two) and must name the ticket's project. Only a project's **app VM** submits: a dedicated DB
+//! replaced and its address reused between the two) and must name the ticket's **allocation**:
+//! the same project, holding the address since the same moment (`VmAllocation::allocated_ms`), so
+//! a ticket outlives neither the VM nor the address it was issued for, even if the same project
+//! takes the address again. Only a project's **app VM** submits: a dedicated DB
 //! VM's allocation (`<p>.db`) and any other rendered sibling id are refused, since only a real
 //! project id (`[a-z0-9-]`, never a `.`) resolves.
 
@@ -30,21 +33,29 @@ fn is_app_vm_id(id: &str) -> bool {
 }
 
 /// A submission peer the server attested itself: the address read from the accepted socket, and
-/// the project it named then. Only `crate::mail::attest` makes one, from its ticket book.
+/// the allocation that held it then. Only `crate::mail::attest` makes one, from its ticket book.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayPeer {
     pub ip: IpAddr,
-    pub tenant_id: String,
-    pub project_id: String,
+    pub owner: GatewayOwner,
 }
 
-/// The `(tenant, project)` whose app VM holds `ip` on this host, if any.
+/// Whose app VM holds an address on this host: the project, and since when its allocation has held
+/// the address (`VmAllocation::allocated_ms`), which tells one holding from the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayOwner {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub allocated_ms: u64,
+}
+
+/// Whose app VM holds `ip` on this host, if any.
 fn gateway_owner_in(
     allocs: &impl ReadableTable<&'static str, &'static [u8]>,
     projects: &impl ReadableTable<&'static str, &'static [u8]>,
     ip: IpAddr,
     host_id: &str,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<GatewayOwner>> {
     // The shared source-address rule ([`project_for_ip_in`]): every allocation on this host holding
     // the address, not the first. A stale row beside the live one (a crash between free and reuse)
     // would otherwise pick whichever sorts first; mail spends a tenant's reputation and caps, so an
@@ -54,17 +65,21 @@ fn gateway_owner_in(
         let (_k, v) = entry?;
         rows.push(decode::<VmAllocation>(v.value())?);
     }
-    let Some(project_id) = project_for_ip_in(&rows, ip, host_id) else {
+    let Some(alloc) = alloc_for_ip_in(&rows, ip, host_id) else {
         return Ok(None);
     };
-    if !is_app_vm_id(&project_id) {
+    if !is_app_vm_id(&alloc.project_id) {
         return Ok(None);
     }
-    let Some(p) = projects.get(project_id.as_str())? else {
+    let Some(p) = projects.get(alloc.project_id.as_str())? else {
         return Ok(None);
     };
     let tenant = decode::<Project>(p.value())?.tenant_id;
-    Ok(tenant.map(|t| (t, project_id)))
+    Ok(tenant.map(|tenant_id| GatewayOwner {
+        tenant_id,
+        project_id: alloc.project_id.clone(),
+        allocated_ms: alloc.allocated_ms,
+    }))
 }
 
 /// Who an authorized send is for: the ledger's tenant, project and key id.
@@ -87,14 +102,14 @@ impl Store {
     /// blocked for bandwidth (the terms [`Store::mail_key_sender`] gives a key). One read
     /// transaction. `ip` must be one the server read from the socket (`crate::mail::attest`).
     /// Only admission: `authorize_mail_send` resolves the address again.
-    pub fn mail_gateway_sender(&self, ip: IpAddr, host_id: &str) -> Result<Option<KeySender>> {
+    pub fn mail_gateway_sender(&self, ip: IpAddr, host_id: &str) -> Result<Option<GatewayOwner>> {
         self.gateway_lookup(ip, host_id, true)
     }
 
     /// Whose app VM holds `ip` on this host, sendable or not: what a message's ticket names, so
     /// that `authorize` can say why a project can't send (paused, not approved) rather than
     /// refusing it as nobody.
-    pub fn mail_gateway_owner(&self, ip: IpAddr, host_id: &str) -> Result<Option<KeySender>> {
+    pub fn mail_gateway_owner(&self, ip: IpAddr, host_id: &str) -> Result<Option<GatewayOwner>> {
         self.gateway_lookup(ip, host_id, false)
     }
 
@@ -103,7 +118,7 @@ impl Store {
         ip: IpAddr,
         host_id: &str,
         sendable: bool,
-    ) -> Result<Option<KeySender>> {
+    ) -> Result<Option<GatewayOwner>> {
         let txn = self.db.begin_read()?;
         let owner = gateway_owner_in(
             &txn.open_table(VM_ALLOCATIONS)?,
@@ -111,16 +126,13 @@ impl Store {
             ip,
             host_id,
         )?;
-        let Some((tenant_id, project_id)) = owner else {
+        let Some(owner) = owner else {
             return Ok(None);
         };
-        if sendable && !Self::can_send_now_in(&txn, &tenant_id, &project_id)? {
+        if sendable && !Self::can_send_now_in(&txn, &owner.tenant_id, &owner.project_id)? {
             return Ok(None);
         }
-        Ok(Some(KeySender {
-            tenant_id,
-            project_id,
-        }))
+        Ok(Some(owner))
     }
 
     /// The gate's step 1: the sender, from the key (API) or the attested peer (gateway, where a
@@ -166,19 +178,23 @@ impl Store {
             peer.ip,
             host_id,
         )?;
-        let Some((tenant_id, project_id)) = owner else {
+        let Some(owner) = owner else {
             return Ok(Err(unauthorized(
                 "mail submission is open only to a project's app VM",
             )));
         };
-        // The address changed hands since the attestation: whoever holds it now didn't connect.
-        if (tenant_id.as_str(), project_id.as_str())
-            != (peer.tenant_id.as_str(), peer.project_id.as_str())
-        {
+        // The address changed hands since the attestation (another project, or the same one
+        // allocated anew): whoever holds it now didn't connect.
+        if owner != peer.owner {
             return Ok(Err(unauthorized(
                 "this VM's address changed hands during the session; reconnect",
             )));
         }
+        let GatewayOwner {
+            tenant_id,
+            project_id,
+            ..
+        } = owner;
         let key_id = match key {
             None => GATEWAY_KEY_ID.to_string(),
             Some(k) if k.project_id == project_id && k.tenant_id == tenant_id => k.key_id,

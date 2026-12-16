@@ -91,6 +91,13 @@ pub struct VmAllocation {
     /// single-node / pre-HA records.
     #[serde(default)]
     pub placement_epoch: u64,
+    /// When this row took its address on its island (unix ms): [`Store::allocate_vm`] and every
+    /// [`Store::reassign_vm`] stamp it. The address's identity over time, for services that take a
+    /// source address as a VM's word: mail attestation binds its tickets to it and refuses a
+    /// socket that last heard from the address before it (`crate::mail::attest`), since that was
+    /// the previous holder. 0 = a row from before the stamp (held since before this binary ran).
+    #[serde(default)]
+    pub allocated_ms: u64,
 }
 
 fn default_state() -> ProjectState {

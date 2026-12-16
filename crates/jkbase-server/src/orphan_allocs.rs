@@ -162,6 +162,7 @@ mod tests {
             mac: "06:00:ac:10:00:09".into(),
             host_id: host.into(),
             placement_epoch: 0,
+            allocated_ms: 0,
         }
     }
 

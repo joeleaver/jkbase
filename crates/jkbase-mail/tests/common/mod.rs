@@ -235,6 +235,7 @@ impl Harness {
         let rules = PeerRules {
             listen,
             peers: (std::net::Ipv4Addr::new(127, 0, 0, 0), 8),
+            fresh: jkbase_control::mail::peer::FRESH,
         };
         let path = attest_socket_path(&self.sock);
         let listener = tokio::net::UnixListener::bind(&path).unwrap();

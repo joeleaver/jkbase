@@ -14,11 +14,20 @@ use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tower::ServiceExt;
+
+#[path = "attest_worker_tests.rs"]
+mod worker;
 
 const VM: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 7);
 
+/// `vm_id` holds `ip`, allocated a minute ago (long before any test connection).
 fn alloc(store: &Store, vm_id: &str, ip: Ipv4Addr) {
+    alloc_at(store, vm_id, ip, crate::auth::timestamp_ms() - 60_000);
+}
+
+fn alloc_at(store: &Store, vm_id: &str, ip: Ipv4Addr, allocated_ms: u64) {
     store
         .save_vm_allocation(&VmAllocation {
             project_id: vm_id.into(),
@@ -27,6 +36,7 @@ fn alloc(store: &Store, vm_id: &str, ip: Ipv4Addr) {
             mac: "AA:FC:00:00:00:02".into(),
             host_id: String::new(),
             placement_epoch: 0,
+            allocated_ms,
         })
         .unwrap();
 }
@@ -47,6 +57,11 @@ impl Drop for Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(crate::mail::peer::FRESH, ATTEST_WORKERS)
+}
+
+/// A fixture whose sockets must have heard from their peer within `fresh`, served by `workers`.
+fn fixture_with(fresh: Duration, workers: usize) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("control.redb")).unwrap();
     let now = crate::auth::timestamp();
@@ -65,10 +80,11 @@ fn fixture() -> Fixture {
     let rules = PeerRules {
         listen,
         peers: (Ipv4Addr::new(127, 0, 0, 0), 8),
+        fresh,
     };
     let attest = dir.path().join("edge.sock.attest");
     let ul = UnixListener::bind(&attest).unwrap();
-    let server = tokio::spawn(serve_attest(ul, st.clone(), rules, |_| true));
+    let server = tokio::spawn(serve_attest_on(ul, st.clone(), rules, |_| true, workers));
     Fixture {
         _dir: dir,
         store,
@@ -228,12 +244,84 @@ async fn a_ticket_is_bound_to_the_project_it_named() {
     );
 }
 
+/// The ticket names one holding of the address: `a` deleted and allocated anew on the same
+/// address is a different VM, which didn't connect.
+#[tokio::test]
+async fn a_ticket_dies_with_the_allocation_it_named() {
+    let f = fixture();
+    let (accepted, _client) = dial(&f.listener, VM);
+    let t = ticket_of(ask(&f.attest, ATTEST_TICKET, accepted.as_raw_fd()).await);
+    f.store.remove_vm_allocation("a").unwrap();
+    alloc_at(&f.store, "a", VM, crate::auth::timestamp_ms() - 30_000);
+    assert_eq!(
+        refused(authorize(&f.st, send(Some(&t))).await),
+        RefusalCode::Unauthorized
+    );
+}
+
+/// A socket kept open but silent (its VM may be gone, its address another's) names nobody, for
+/// either op; once its peer speaks it is attested again.
+#[tokio::test]
+async fn a_socket_that_has_not_heard_from_its_peer_lately_names_nobody() {
+    let f = fixture_with(Duration::from_millis(300), ATTEST_WORKERS);
+    let (accepted, mut client) = dial(&f.listener, VM);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    for op in [ATTEST_GATEWAY, ATTEST_TICKET] {
+        assert_eq!(
+            ask(&f.attest, op, accepted.as_raw_fd()).await,
+            AttestResponse::Unknown,
+            "op {op}"
+        );
+    }
+    client.write_all(b"EHLO vm\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    ticket_of(ask(&f.attest, ATTEST_TICKET, accepted.as_raw_fd()).await);
+}
+
+/// The address changed hands after the socket last heard from it: what it heard was the previous
+/// holder, so the new one (`b`) is not named, for either op, though the socket is fresh.
+#[tokio::test]
+async fn a_socket_that_heard_only_from_the_previous_holder_names_nobody() {
+    let f = fixture();
+    let (accepted, mut client) = dial(&f.listener, VM);
+    client.write_all(b"EHLO vm\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    f.store.remove_vm_allocation("a").unwrap();
+    alloc_at(&f.store, "b", VM, crate::auth::timestamp_ms());
+    for op in [ATTEST_GATEWAY, ATTEST_TICKET] {
+        assert_eq!(
+            ask(&f.attest, op, accepted.as_raw_fd()).await,
+            AttestResponse::Unknown,
+            "op {op}"
+        );
+    }
+    assert!(f.st.tickets.lock().unwrap().tickets.is_empty());
+}
+
+#[test]
+fn only_data_after_the_allocation_is_the_holders() {
+    let now = 1_000_000;
+    // Allocated a minute ago, heard from 2 s ago: the holder's.
+    assert!(heard_since(now - 60_000, now, 2_000));
+    // Heard from before (or within the slack of) the allocation: the previous holder's.
+    assert!(!heard_since(now - 1_000, now, 2_000));
+    assert!(!heard_since(now - 2_500, now, 2_000));
+    assert!(!heard_since(now, now, 0));
+    // A clock stepped back past the allocation refuses.
+    assert!(!heard_since(now + 5_000, now, 0));
+    // A row from before the stamp has held its address all along.
+    assert!(heard_since(0, now, 2_000));
+}
+
 #[test]
 fn tickets_are_single_use_and_expire() {
     let peer = GatewayPeer {
         ip: IpAddr::V4(VM),
-        tenant_id: "t1".into(),
-        project_id: "a".into(),
+        owner: GatewayOwner {
+            tenant_id: "t1".into(),
+            project_id: "a".into(),
+            allocated_ms: 0,
+        },
     };
     let mut book = TicketBook::default();
     let t = book.issue(peer.clone(), 100).unwrap();
@@ -242,8 +330,14 @@ fn tickets_are_single_use_and_expire() {
     assert_eq!(book.redeem(&t, 101), None, "used");
     let t = book.issue(peer.clone(), 100).unwrap();
     assert_eq!(book.redeem(&t, 100 + TICKET_TTL_SECS), None, "expired");
-    for _ in 0..MAX_TICKETS {
-        book.issue(peer.clone(), 200).unwrap();
+    let at = |i: usize| GatewayPeer {
+        ip: IpAddr::V4(Ipv4Addr::from(
+            0x0a00_0000 + i as u32 / MAX_TICKETS_PER_PEER as u32,
+        )),
+        ..peer.clone()
+    };
+    for i in 0..MAX_TICKETS {
+        book.issue(at(i), 200).unwrap();
     }
     assert!(
         book.issue(peer.clone(), 200).is_none(),
@@ -252,5 +346,32 @@ fn tickets_are_single_use_and_expire() {
     assert!(
         book.issue(peer, 200 + TICKET_TTL_SECS).is_some(),
         "expired ones make room"
+    );
+}
+
+/// One address can't take the whole book: past its share it is refused, while another address
+/// still gets tickets, and a redeemed one gives its slot back.
+#[test]
+fn one_address_holds_only_its_share_of_tickets() {
+    let peer = |ip: Ipv4Addr| GatewayPeer {
+        ip: IpAddr::V4(ip),
+        owner: GatewayOwner {
+            tenant_id: "t1".into(),
+            project_id: "a".into(),
+            allocated_ms: 0,
+        },
+    };
+    let other = Ipv4Addr::new(127, 0, 0, 8);
+    let mut book = TicketBook::default();
+    let held: Vec<String> = (0..MAX_TICKETS_PER_PEER)
+        .map(|_| book.issue(peer(VM), 100).unwrap())
+        .collect();
+    assert!(book.issue(peer(VM), 100).is_none(), "its share is full");
+    assert!(book.issue(peer(other), 100).is_some(), "others are not");
+    assert!(book.redeem(&held[0], 101).is_some());
+    assert!(book.issue(peer(VM), 101).is_some(), "a used one makes room");
+    assert!(
+        book.issue(peer(VM), 100 + TICKET_TTL_SECS).is_some(),
+        "so do expired ones"
     );
 }

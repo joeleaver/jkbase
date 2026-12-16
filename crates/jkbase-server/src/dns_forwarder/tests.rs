@@ -16,6 +16,7 @@ fn store_with(tag: &str, rows: &[(&str, &str, &str)]) -> (Store, std::path::Path
                 mac: "AA:FC:00:00:00:02".into(),
                 host_id: (*host_id).into(),
                 placement_epoch: 1,
+                allocated_ms: 0,
             })
             .unwrap();
     }
@@ -317,6 +318,7 @@ async fn dns_forwarder_on_box_e2e() {
         mac: "AA:FC:00:00:77:02".into(),
         host_id: String::new(),
         placement_epoch: 0,
+        allocated_ms: 0,
     });
     let upstream = discover_upstream();
     eprintln!("forwarder upstream = {upstream}");
