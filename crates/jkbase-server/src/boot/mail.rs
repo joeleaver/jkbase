@@ -2,6 +2,7 @@
 //! `m.{domain}` (M1, docs/managed-mail-design.md §4(c), D7), the provider provisioner (M2, §4(e)),
 //! the send-ledger GC, and the mail edge's policy socket (§3, D4).
 
+use super::supervise::spawn_supervised;
 use crate::cli::Args;
 use crate::mail_dns_cloudflare::CloudflareDns;
 use crate::mail_ses::SesProvisioner;
@@ -144,20 +145,22 @@ pub(crate) fn spawn(
         tracing::info!("mail DNS reconciler: no provider configured; mail records are not published");
     }
     let mail = &state.mail;
-    tokio::spawn(reconcile_loop(
-        state.store.clone(),
-        boot.provider,
-        state.dns_lookup.clone(),
-        mail.clone(),
-    ));
-    tokio::spawn(provision_loop(
-        state.store.clone(),
-        boot.mail_provider,
-        mail.provision_kick.clone(),
-        mail.kick.clone(),
-    ));
-    tokio::spawn(ledger_gc_loop(state.store.clone()));
-    tokio::spawn(digest_loop(state.store.clone()));
+    // Supervised: a panic in a pass restarts the loop (logged loudly) instead of silently ending
+    // DNS publishing, provisioning, ledger GC or the digest for the life of the process.
+    let (store, provider, lookup, settings) =
+        (state.store.clone(), boot.provider, state.dns_lookup.clone(), mail.clone());
+    spawn_supervised("mail dns reconcile", move || {
+        reconcile_loop(store.clone(), provider.clone(), lookup.clone(), settings.clone())
+    });
+    let (store, provider) = (state.store.clone(), boot.mail_provider);
+    let (kick, dns_kick) = (mail.provision_kick.clone(), mail.kick.clone());
+    spawn_supervised("mail provision", move || {
+        provision_loop(store.clone(), provider.clone(), kick.clone(), dns_kick.clone())
+    });
+    let store = state.store.clone();
+    spawn_supervised("mail ledger gc", move || ledger_gc_loop(store.clone()));
+    let store = state.store.clone();
+    spawn_supervised("mail digest", move || digest_loop(store.clone()));
     match boot.edge {
         Some((listener, uid)) => {
             let edge = EdgeState::new(state.store.clone(), mail.guard.suffix(), mail.provision_kick.clone())
