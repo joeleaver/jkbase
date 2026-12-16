@@ -71,15 +71,26 @@ pub(crate) fn commit_inbound_rules(
     project_id: &str,
 ) -> std::io::Result<()> {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     if !plain_id(project_id) {
         return Err(std::io::Error::other("not a project id"));
     }
     let proj = data_dir.join("hosting").join(project_id);
     // Absent means no mail; unreadable or oversized is an error, never silently "no mail" (the
     // sidecar is host-authored, so over [`MAX_SIDECAR`] is a fault, not a tenant's choice).
-    let rules = match std::fs::File::open(proj.join("live").join("_mail.json")) {
+    // `live` itself is the deploy's symlink; the sidecar under it must be a regular file, never
+    // followed (the build writes it and `link_tree` refuses tenant `_` entries; this holds even
+    // if that ever slips).
+    let sidecar = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(proj.join("live").join("_mail.json"));
+    let rules = match sidecar {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
+        Ok(f) if !f.metadata()?.is_file() => {
+            return Err(std::io::Error::other("_mail.json is not a regular file"));
+        }
         Ok(f) => {
             let mut buf = Vec::new();
             f.take(MAX_SIDECAR + 1).read_to_end(&mut buf)?;
@@ -89,13 +100,28 @@ pub(crate) fn commit_inbound_rules(
             buf
         }
     };
-    let tmp = proj.join(".mail-committed.tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(&rules)?;
-    // Data durable before the name points at it: a crash can't leave a renamed, empty copy.
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, proj.join(COMMITTED))?;
+    // A temp name per writer: boot's re-copy and a cold-boot wake's commit can overlap (the proxy
+    // serves before mail boots), and a shared name would let one truncate the other's file
+    // mid-write. Both copy the same `live`, so whichever rename lands last is right.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = proj.join(format!(".mail-committed.{}.{n}.tmp", std::process::id()));
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(&rules)?;
+        // Data durable before the name points at it: a crash can't leave a renamed, empty copy.
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, proj.join(COMMITTED))
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Err(e) = std::fs::File::open(&proj).and_then(|d| d.sync_all()) {
         tracing::warn!(project = %project_id, error = %e,
             "mail: committed rules in force but their rename isn't durable; boot re-copies them");
@@ -103,8 +129,9 @@ pub(crate) fn commit_inbound_rules(
     Ok(())
 }
 
-/// At boot, nothing is mid-deploy (this runs before the control API serves), so every `live` is
-/// committed: re-copy every project's rules from it. Not only projects lacking a copy — a crash
+/// At boot, no deploy is in flight (this runs before the control API serves; a cold-boot wake
+/// may commit beside it, from the same `live`), so every `live` is committed: re-copy every
+/// project's rules from it. Leftover temp copies of a crashed writer are removed. Not only projects lacking a copy — a crash
 /// between a deploy's `live` swap and its copy, or a lost rename, would otherwise leave stale
 /// rules in force until the next deploy.
 pub(crate) fn recommit_all_rules(data_dir: &std::path::Path) {
@@ -113,11 +140,33 @@ pub(crate) fn recommit_all_rules(data_dir: &std::path::Path) {
     };
     for p in projects.flatten() {
         let id = p.file_name().to_string_lossy().into_owned();
-        if !plain_id(&id) || !p.path().join("live").exists() {
+        if !plain_id(&id) {
+            continue;
+        }
+        remove_stale_temps(&p.path());
+        if !p.path().join("live").exists() {
             continue;
         }
         if let Err(e) = commit_inbound_rules(data_dir, &id) {
             tracing::error!(project = %id, error = %e, "mail: committing inbound rules failed");
+        }
+    }
+}
+
+/// Remove temp copies left by a writer that crashed before its rename (names from an earlier
+/// process only: this process's writers may be mid-copy).
+fn remove_stale_temps(proj: &std::path::Path) {
+    let ours = format!(".mail-committed.{}.", std::process::id());
+    let Ok(entries) = std::fs::read_dir(proj) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".mail-committed.")
+            && name.ends_with(".tmp")
+            && !name.starts_with(&ours)
+        {
+            let _ = std::fs::remove_file(e.path());
         }
     }
 }
@@ -327,5 +376,55 @@ mod tests {
         .unwrap();
         assert!(commit_inbound_rules(dir.path(), "p1").is_err());
         assert!(read_committed_inbound(dir.path(), "p1").is_some_and(|c| c.accepts("support")));
+    }
+
+    /// Boot's re-copy and a cold-boot wake's commit can overlap: each writer has its own temp
+    /// name, so neither truncates or renames away the other's copy (a shared name failed with
+    /// ENOENT when the other's rename took it first).
+    #[test]
+    fn overlapping_commits_each_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("hosting/p1/live");
+        std::fs::create_dir_all(&live).unwrap();
+        let ok = r#"{"inbound":{"route":"/in","recipients":["support"]}}"#;
+        std::fs::write(live.join("_mail.json"), ok).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        commit_inbound_rules(dir.path(), "p1").unwrap();
+                        let cfg = read_committed_inbound(dir.path(), "p1");
+                        assert!(cfg.is_some_and(|c| c.accepts("support")), "a torn copy");
+                    }
+                });
+            }
+        });
+    }
+
+    /// The sidecar is never followed through a symlink, and a crashed writer's temp copy is
+    /// cleaned at boot.
+    #[test]
+    fn a_symlinked_sidecar_is_refused_and_stale_temps_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("hosting/p1");
+        let live = proj.join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let ok = r#"{"inbound":{"route":"/in","recipients":["support"]}}"#;
+        std::fs::write(live.join("_mail.json"), ok).unwrap();
+        commit(dir.path());
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::write(
+            &elsewhere,
+            r#"{"inbound":{"route":"/in","recipients":["sales"]}}"#,
+        )
+        .unwrap();
+        std::fs::remove_file(live.join("_mail.json")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, live.join("_mail.json")).unwrap();
+        assert!(commit_inbound_rules(dir.path(), "p1").is_err());
+        assert!(read_committed_inbound(dir.path(), "p1").is_some_and(|c| c.accepts("support")));
+        let stale = proj.join(".mail-committed.1.0.tmp");
+        std::fs::write(&stale, b"half").unwrap();
+        recommit_all_rules(dir.path());
+        assert!(!stale.exists(), "a crashed writer's temp copy stays");
     }
 }
