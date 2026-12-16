@@ -692,7 +692,9 @@ better one):**
   - SQS queue `jkbase-mail-events`. SSE-SQS, **14-day retention** (`MessageRetentionPeriod`
     `1209600`, SQS's longest), 60 s visibility, 20 s long-poll. It was created with 4 days; raising
     it is an M6 step. What a whole outage of our side leaves unreceived waits here, so the
-    retention is the longest server outage that loses no event; an alarm on the queue's
+    retention is the longest server outage that loses no unreceived event (what was received
+    reaches the dead-letter queue after ~55 h and must be redriven within 14 days of its first
+    enqueue, which the DLQ-depth alarm is for); an alarm on the queue's
     `ApproximateAgeOfOldestMessage` (say past 1 day) pages well before it. The edge's freshness
     window and the server's replay memory are sized from it (`sns::EVENTS_QUEUE_RETENTION_SECS`).
     Its policy allows only `sqs:SendMessage` from `sns.amazonaws.com` with `aws:SourceArn` equal

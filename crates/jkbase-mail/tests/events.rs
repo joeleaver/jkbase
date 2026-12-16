@@ -522,8 +522,10 @@ async fn a_failing_event_is_backed_off_while_the_server_answers() {
             assert_eq!(poller.pass().await.unwrap(), stats(0, 0, 0, 0));
         }
         assert_eq!(flaky.events(), asked, "asked again within its wait");
-        assert!(retry_wait(failures) <= RETRY_PAUSE_MAX);
-        elapse(&edge.events, &poller, RETRY_PAUSE_MAX);
+        // Due by the doubled step (2 s after the first failure, …, 60 s), and not a fixed wait.
+        let step = Duration::from_secs(1 << failures.min(6)).min(RETRY_PAUSE_MAX);
+        assert!(retry_wait(failures) <= step);
+        elapse(&edge.events, &poller, step);
         assert_eq!(poller.pass().await.unwrap(), stats(0, 0, 1, 0));
         assert_eq!(flaky.events(), asked + 1);
     }

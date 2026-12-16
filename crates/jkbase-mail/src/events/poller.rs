@@ -124,8 +124,9 @@ pub fn unmatched_wait(answers: u32) -> Option<Duration> {
     }
 }
 
-/// How long a message that failed for our own reasons `failures` times in this hold waits before
-/// it is tried again: [`pause`]'s doubling, per message.
+/// How long a message that failed for our own reasons `failures` times waits before it is tried
+/// again: [`pause`]'s doubling, per message. The count lives as long as the message is in hand (an
+/// answer in between doesn't reset it), so a message that keeps failing stays at the long wait.
 pub fn retry_wait(failures: u32) -> Duration {
     pause(failures)
 }
