@@ -17,7 +17,6 @@ use crate::tap::setup_tap;
 use crate::vm_runtime::{register_active_routes, write_handoff_record};
 use crate::{handoff, layer_plan, vm_identity};
 use anyhow::{Context, Result};
-use jkbase_control::store::VmAllocation;
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use jkbase_proxy::DomainMap;
 use std::collections::HashSet;
@@ -119,25 +118,14 @@ pub(crate) async fn handle_deploy(
         anyhow::bail!("no deployed content for project {project_id}");
     }
 
-    let alloc = match plat.store.get_vm_allocation(project_id)? {
-        Some(existing) => {
-            info!(project = %project_id, ip = %existing.ip, "reusing persisted IP");
-            existing
+    // Reuse the persisted slot, or choose + record one in a single store transaction (HA P3: the
+    // host that first deploys a project owns it; the leader reassigns on host death).
+    let alloc = match plat.allocate_vm(project_id)? {
+        (alloc, false) => {
+            info!(project = %project_id, ip = %alloc.ip, "reusing persisted IP");
+            alloc
         }
-        None => {
-            let (ip, tap, mac) = plat.allocate_ip()?;
-            let alloc = VmAllocation {
-                project_id: project_id.to_string(),
-                ip,
-                tap_device: tap,
-                mac,
-                // HA P3: the host that first deploys a project owns it (initial placement);
-                // the leader reassigns on host death (reconcile_loop). On a single node this
-                // is the one live host, so ownership is a no-op for routing.
-                host_id: plat.host_id.clone(),
-                placement_epoch: 1,
-            };
-            plat.store.save_vm_allocation(&alloc)?;
+        (alloc, true) => {
             info!(project = %project_id, ip = %alloc.ip, "allocated new IP");
             alloc
         }

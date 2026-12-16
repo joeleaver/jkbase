@@ -120,7 +120,7 @@ struct Gateway {
     wake: WakeCallback,
     registry: Arc<DbRelayRegistry>,
     /// This host's `host_id` — the gateway resolves `peer_ip → project` only among THIS host's
-    /// allocations. IP allocation is per-host-island (`next_free_octet` filters by host), so under
+    /// allocations. IP allocation is per-host-island (`Store::allocate_vm` filters by host), so under
     /// HA (a shared control store) two hosts legitimately reuse the same `172.16.0.x`; without this
     /// filter the gateway could map a guest's IP to a DIFFERENT host's project → cross-tenant DB
     /// reach ([R3]). Single-host: the store is local so this is a no-op, but it makes the 1:1
@@ -139,7 +139,12 @@ struct Gateway {
 /// console still work — and is logged, never fatal. Bound to `172.16.0.1` specifically (NOT
 /// `0.0.0.0`), so the gateway is off the public interface; `JKRUNFW` opens the two ports to the
 /// bridge, and the per-connection source-IP auth does the rest.
-pub async fn serve(store: Store, wake: WakeCallback, registry: Arc<DbRelayRegistry>, host_id: String) {
+pub async fn serve(
+    store: Store,
+    wake: WakeCallback,
+    registry: Arc<DbRelayRegistry>,
+    host_id: String,
+) {
     use jkbase_common::config::{DB_GATEWAY_HTTP_PORT, DB_GATEWAY_IP, DB_GATEWAY_WIRE_PORT};
     serve_on(
         store,
@@ -317,11 +322,8 @@ impl Gateway {
         Ok(())
     }
 
-    /// The project owning `peer_ip`, per the (source-guard-pinned) allocation table. `O(n)` over
-    /// the VM allocations — fine per-connection (a small table; the tenant's HTTP client keeps the
-    /// connection alive, and the native wire is one long-lived connection).
     fn project_for_ip(&self, peer_ip: IpAddr) -> Option<String> {
-        project_for_ip_in(&self.store.list_vm_allocations().ok()?, peer_ip, &self.host_id)
+        project_for_peer(&self.store, peer_ip, &self.host_id)
     }
 
     /// HTTP/1.1 `Upgrade` to `<vm_ip>:80/_jkbase/db` presenting the splice secret + the rhypedb
@@ -373,6 +375,14 @@ impl Gateway {
 /// The source-IP identity (the per-TAP source guard makes it unforgeable), shared with the mail
 /// edge's gateway submission (M3) and the DNS forwarder: one definition in the control store.
 pub(crate) use jkbase_control::store::project_for_ip_in;
+
+/// The project owning `peer_ip`, per the (source-guard-pinned) allocation table: the SOLE
+/// allocation on this host claiming it, so an address two rows claim reaches no project's splice
+/// secret. `O(n)` over the VM allocations — fine per-connection (a small table; the tenant's HTTP
+/// client keeps the connection alive, and the native wire is one long-lived connection).
+fn project_for_peer(store: &Store, peer_ip: IpAddr, host_id: &str) -> Option<String> {
+    project_for_ip_in(&store.list_vm_allocations().ok()?, peer_ip, host_id)
+}
 
 #[cfg(test)]
 mod tests {

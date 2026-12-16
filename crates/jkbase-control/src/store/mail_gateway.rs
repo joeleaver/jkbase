@@ -17,27 +17,6 @@ use std::net::IpAddr;
 /// The `key_id` a gateway submission without `AUTH` records in the send ledger (it has no key).
 pub const GATEWAY_KEY_ID: &str = "smtp";
 
-/// Match a source IP to its owning VM among THIS host's allocations: the pinned, unforgeable
-/// identity (the L2 source guard guarantees `peer_ip` is the slot's own IP). Pure (the store read
-/// is the caller's), so the exact-match + host-filter discipline is unit-testable. An app VM's
-/// allocation carries the BASE project id; a `.db` one carries `{base}.db`.
-///
-/// [R3] Filters by `host_id` exactly as `next_free_octet` does when ALLOCATING (an empty `host_id`
-/// = single-node / pre-HA = ours), so the `peer_ip → project` map is 1:1 on each host even when HA
-/// (a shared control store) legitimately reuses the same `172.16.0.x` on a different host's island.
-/// Without this, an IP-collision across hosts could resolve a guest to a foreign project.
-pub fn project_for_ip_in(
-    allocs: &[VmAllocation],
-    peer_ip: IpAddr,
-    host_id: &str,
-) -> Option<String> {
-    let want = peer_ip.to_string();
-    allocs
-        .iter()
-        .find(|a| a.ip == want && (a.host_id.is_empty() || a.host_id == host_id))
-        .map(|a| a.project_id.clone())
-}
-
 /// A real project id: what an app VM's allocation carries. A rendered sibling id (`<p>.db`) has
 /// a `.`, which no project id may contain, so it never passes.
 fn is_app_vm_id(id: &str) -> bool {
@@ -57,29 +36,26 @@ fn gateway_owner_in(
     let Ok(ip) = source_ip.parse::<IpAddr>() else {
         return Ok(None);
     };
-    // Every allocation on this host holding the address, not the first: a stale row beside the
-    // live one (a crash between free and reuse) would otherwise pick whichever sorts first. Mail
-    // spends a tenant's reputation and caps, so an address two rows claim names nobody.
-    let want = ip.to_string();
-    let mut owners = Vec::new();
+    // The shared source-address rule ([`project_for_ip_in`]): every allocation on this host holding
+    // the address, not the first. A stale row beside the live one (a crash between free and reuse)
+    // would otherwise pick whichever sorts first; mail spends a tenant's reputation and caps, so an
+    // address two rows claim names nobody.
+    let mut rows = Vec::new();
     for entry in allocs.iter()? {
         let (_k, v) = entry?;
-        let a = decode::<VmAllocation>(v.value())?;
-        if a.ip == want && (a.host_id.is_empty() || a.host_id == host_id) {
-            owners.push(a.project_id);
-        }
+        rows.push(decode::<VmAllocation>(v.value())?);
     }
-    let [project_id] = owners.as_slice() else {
+    let Some(project_id) = project_for_ip_in(&rows, ip, host_id) else {
         return Ok(None);
     };
-    if !is_app_vm_id(project_id) {
+    if !is_app_vm_id(&project_id) {
         return Ok(None);
     }
     let Some(p) = projects.get(project_id.as_str())? else {
         return Ok(None);
     };
     let tenant = decode::<Project>(p.value())?.tenant_id;
-    Ok(tenant.map(|t| (t, project_id.clone())))
+    Ok(tenant.map(|t| (t, project_id)))
 }
 
 /// Who an authorized send is for: the ledger's tenant, project and key id.

@@ -9,7 +9,6 @@ use crate::tap::setup_tap;
 use crate::vm_runtime::write_handoff_record;
 use crate::{handoff, layer_plan, vm_identity};
 use anyhow::{Context, Result};
-use jkbase_control::store::VmAllocation;
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,23 +103,10 @@ pub(crate) async fn boot_db_vm(
         }
 
         // Allocate (or reuse) the DB VM's own IP under the `{id}.db` allocation row — a 2nd octet.
-        let alloc = match plat.store.get_vm_allocation(&db_id)? {
-            Some(existing) => existing,
-            None => {
-                let (ip, tap, mac) = plat.allocate_ip()?;
-                let a = VmAllocation {
-                    project_id: db_id.clone(),
-                    ip,
-                    tap_device: tap,
-                    mac,
-                    host_id: plat.host_id.clone(),
-                    placement_epoch: 1,
-                };
-                plat.store.save_vm_allocation(&a)?;
-                info!(project = %project_id, db_vm = %db_id, ip = %a.ip, "allocated DB VM IP");
-                a
-            }
-        };
+        let (alloc, created) = plat.allocate_vm(&db_id)?;
+        if created {
+            info!(project = %project_id, db_vm = %db_id, ip = %alloc.ip, "allocated DB VM IP");
+        }
         let disk_budget = DiskBudget::of(&plat, project_id);
         (
             disk_budget,

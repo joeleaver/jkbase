@@ -45,6 +45,7 @@ mod secrets;
 mod tables;
 mod tenants;
 mod usage;
+mod vm_slots;
 
 pub use access_keys::*;
 pub use auth_keys::*;
@@ -75,6 +76,7 @@ pub use repo_triggers::*;
 pub use schedules::*;
 pub use secrets::*;
 pub use usage::*;
+pub use vm_slots::*;
 use tables::*;
 
 #[derive(Clone)]
