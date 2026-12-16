@@ -115,7 +115,7 @@ pub(super) fn hex_lower(bytes: &[u8]) -> String {
 }
 
 pub(super) fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())
@@ -149,7 +149,10 @@ pub(super) fn keys_with_prefix(
 }
 
 impl Store {
-    pub(super) fn get_mk_in(txn: &redb::WriteTransaction, mail_id: &str) -> Result<Option<MkState>> {
+    pub(super) fn get_mk_in(
+        txn: &redb::WriteTransaction,
+        mail_id: &str,
+    ) -> Result<Option<MkState>> {
         match txn.open_table(MAIL_MK_STATE)?.get(mail_id)? {
             Some(v) => Ok(Some(decode(v.value())?)),
             None => Ok(None),
@@ -198,7 +201,10 @@ impl Store {
         let day = day_of(now);
         let key = format!("{mail_id}:{day:010}:{}", hash.to_ascii_lowercase());
         let mut counts = txn.open_table(MAIL_BODY_COUNTS)?;
-        let before = counts.get(key.as_str())?.and_then(|v| u64_le(v.value())).unwrap_or(0);
+        let before = counts
+            .get(key.as_str())?
+            .and_then(|v| u64_le(v.value()))
+            .unwrap_or(0);
         let after = before.saturating_add(n);
         counts.insert(key.as_str(), after.to_le_bytes().as_slice())?;
         drop(counts);
@@ -244,9 +250,10 @@ impl Store {
             };
             let lo = format!("{}:", mk.mail_id);
             let hi = format!("{};", mk.mail_id);
+            // The head is the entry due earliest: how long it has been due is how far behind.
             if let Some(first) = queue.range(lo.as_str()..hi.as_str())?.next() {
                 let q: QueueEntry = decode(first?.1.value())?;
-                let age = now.saturating_sub(q.requested_at);
+                let age = now.saturating_sub(q.not_before.max(q.requested_at));
                 if age > QUEUE_DIGEST_AGE_SECS {
                     entry.queue_behind_secs = Some(age);
                 }
@@ -262,7 +269,10 @@ impl Store {
         for day in [today.saturating_sub(1), today] {
             let lo = format!("{day:010}:");
             let hi = format!("{day:010};");
-            for e in txn.open_table(MAIL_ADMIN_FLAGS)?.range(lo.as_str()..hi.as_str())? {
+            for e in txn
+                .open_table(MAIL_ADMIN_FLAGS)?
+                .range(lo.as_str()..hi.as_str())?
+            {
                 let (k, v) = e?;
                 let flag: AdminFlag = decode(v.value())?;
                 let mail_id = k.value().split(':').nth(1).unwrap_or_default().to_string();
@@ -383,11 +393,17 @@ impl Store {
         })?;
         let yesterday = day_of(now).saturating_sub(1);
         removed += sweep(txn, MAIL_BODY_COUNTS, |k, _| {
-            k.split(':').nth(1).and_then(|d| d.parse::<u64>().ok()).is_none_or(|d| d < yesterday)
+            k.split(':')
+                .nth(1)
+                .and_then(|d| d.parse::<u64>().ok())
+                .is_none_or(|d| d < yesterday)
         })?;
         let flag_day = day_of(now).saturating_sub(7);
         removed += sweep(txn, MAIL_ADMIN_FLAGS, |k, _| {
-            k.split(':').next().and_then(|d| d.parse::<u64>().ok()).is_none_or(|d| d < flag_day)
+            k.split(':')
+                .next()
+                .and_then(|d| d.parse::<u64>().ok())
+                .is_none_or(|d| d < flag_day)
         })?;
         // Expired confirmation blocks.
         removed += sweep(txn, MAIL_CONF_BLOCK, |_, v| {
@@ -401,8 +417,9 @@ impl Store {
             .map(|(k, _)| k.value().to_string())
             .collect();
         removed += sweep(txn, MAIL_CONFIRM_TOKENS, |_, v| {
-            serde_json::from_slice::<ConfirmToken>(v)
-                .map_or(true, |t| t.used || t.expires <= now || !live.contains(&t.mail_id))
+            serde_json::from_slice::<ConfirmToken>(v).map_or(true, |t| {
+                t.used || t.expires <= now || !live.contains(&t.mail_id)
+            })
         })?;
         // Unsubscribe tokens no send has refreshed in a year (the record they made stays).
         let idle = now.saturating_sub(TOKEN_IDLE_SECS);
@@ -421,7 +438,8 @@ impl Store {
         };
         for (id, index_key) in stale {
             txn.open_table(MAIL_UNSUB_TOKENS)?.remove(id.as_str())?;
-            txn.open_table(MAIL_UNSUB_TOKEN_INDEX)?.remove(index_key.as_str())?;
+            txn.open_table(MAIL_UNSUB_TOKEN_INDEX)?
+                .remove(index_key.as_str())?;
             removed += 1;
         }
         // The confirmation ledger, with its provider-id entries.
@@ -435,7 +453,11 @@ impl Store {
             .collect();
         for c in stale {
             txn.open_table(MAIL_CONFIRMS)?.remove(c.conf_id.as_str())?;
-            if let ConfirmState::Submitted { provider_message_id, .. } = &c.state {
+            if let ConfirmState::Submitted {
+                provider_message_id,
+                ..
+            } = &c.state
+            {
                 txn.open_table(MAIL_CONF_PROVIDER_IDS)?
                     .remove(provider_message_id.as_str())?;
             }

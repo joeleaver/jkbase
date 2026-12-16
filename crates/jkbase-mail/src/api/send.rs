@@ -17,12 +17,14 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use jkbase_common::mail_edge::{
     Authorization, AuthorizeRequest, AuthorizeResponse, KeyResponse, RefusalCode, Stream,
+    UNSUB_HEADER_ROOM,
 };
 use serde_json::json;
 
 use super::admission::{ClientId, Refused};
 use super::body::{read_body, refused};
 use super::{ApiState, MAX_SEND_BODY, error};
+use crate::message::unsub::{body_hash, set_unsubscribe};
 use crate::message::{MessageError, Prepared, SendRequest, prepare};
 use crate::policy::PolicyError;
 use crate::spool::SpoolError;
@@ -127,6 +129,7 @@ pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Respo
             }
         },
     };
+    let list = sr.list.clone();
     let msg_id = format!("msg_{}", crate::random_hex(16));
     let now = crate::now_unix();
     let prepared = match prepare(&sr, &msg_id, now) {
@@ -147,7 +150,7 @@ pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Respo
     // this handler) must not cancel a spool write halfway, or strand a reservation.
     // The reservations go with it: the body's copies live until the spool write is done.
     let task = tokio::spawn(async move {
-        let r = accept(st, key, stream, msg_id, prepared, now).await;
+        let r = accept(st, key, stream, list, msg_id, prepared, now).await;
         drop((work, ticket));
         r
     });
@@ -204,17 +207,24 @@ async fn accept(
     st: Arc<ApiState>,
     key: String,
     stream: Stream,
+    list: Option<String>,
     msg_id: String,
-    prepared: Prepared,
+    mut prepared: Prepared,
     now: u64,
 ) -> Response {
+    // A marketing message grows by jkbase's unsubscribe headers (at most UNSUB_HEADER_ROOM), so
+    // the size the caps judge is the size that will be sent.
+    let marketing = stream == Stream::Marketing;
+    let size = prepared.bytes.len() as u64 + if marketing { UNSUB_HEADER_ROOM } else { 0 };
     let areq = AuthorizeRequest {
         key_secret: key,
         stream,
         from: prepared.from.clone(),
         sender: prepared.sender.clone(),
         recipients: prepared.recipients.clone(),
-        size: prepared.bytes.len() as u64,
+        size,
+        list,
+        body_hash: (!marketing).then(|| body_hash(&prepared.bytes)),
     };
     let auth: Authorization = match st.policy.authorize(&areq).await {
         Ok(AuthorizeResponse::Authorized(a)) => a,
@@ -249,6 +259,19 @@ async fn accept(
             );
         }
     };
+    // P0-MAIL-11: every marketing message carries jkbase's unsubscribe headers, or isn't sent.
+    if marketing {
+        let with = auth
+            .unsubscribe
+            .as_ref()
+            .and_then(|h| set_unsubscribe(&prepared.bytes, h).filter(|b| b.len() as u64 <= size));
+        let Some(bytes) = with else {
+            tracing::error!(send_id = %auth.send_id, "marketing send authorized without usable unsubscribe headers");
+            release(&st, &auth.send_id).await;
+            return unavailable();
+        };
+        prepared.bytes = bytes;
+    }
     let message_id = message_id_of(&prepared.bytes).unwrap_or_else(|| msg_id.clone());
     let res = st
         .spool

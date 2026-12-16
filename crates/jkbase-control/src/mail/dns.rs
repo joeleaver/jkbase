@@ -200,6 +200,11 @@ impl MailDnsGuard {
     pub fn unsub_name(&self) -> String {
         format!("unsub.{}", self.suffix)
     }
+
+    /// `<selector>._domainkey.unsub.<suffix>`: the confirmation identity's DKIM key.
+    pub fn platform_dkim_name(&self, selector: Selector) -> String {
+        format!("{selector}._domainkey.{}", self.unsub_name())
+    }
 }
 
 /// jkbase's confirmation identity's records (§4(l)): its DKIM key, its MAIL FROM (as a tenant
@@ -214,7 +219,7 @@ pub fn platform_records(
     let bounce = format!("bounce.{unsub}");
     let mut out = vec![
         DnsRecord {
-            name: format!("{}._domainkey.{unsub}", dkim.0),
+            name: guard.platform_dkim_name(dkim.0),
             rtype: RecordType::Txt,
             content: txt_wire_content(&dkim_txt_value(dkim.1)),
             priority: None,

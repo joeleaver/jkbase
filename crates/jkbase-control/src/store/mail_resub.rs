@@ -6,8 +6,9 @@
 //! only if it has an unsubscribe in that project, isn't suppressed there, and isn't blocked from
 //! confirmations; one entry per address, so a repeat keeps its place.
 //!
-//! **Serving** ([`Store::lease_confirmations`]) walks each project's FIFO: eligibility is checked
-//! again, an address inside its 30-day window waits (keeping its place), and at most
+//! **Serving** ([`Store::lease_confirmations`]) walks each project's queue, ordered by when each
+//! entry is due (a repeat request inside the address's 30-day window is due when the window
+//! ends, so it never holds back the requests behind it): eligibility is checked again, and at most
 //! max(20, 1% of 30-day marketing reach) confirmations go out in any 24 hours. Nothing is served
 //! while the project's marketing stream (or all outbound) is paused. A confirmation uses up the
 //! address's window only when the provider accepted it.
@@ -15,33 +16,35 @@
 //! **Invisible to the tenant.** Confirmations have their own ledger ([`ConfirmSend`]) and
 //! provider-id map, never `MAIL_SENDS`: no log line, no metering, no daily cap, no suppression,
 //! no tenant event. Their bounces and complaints count only in the project's marketing gate
-//! (in fields the owner's view leaves out), and block further confirmations to that address.
+//! (in fields the owner's view leaves out), and block further confirmations to that address
+//! (`mail_confirm`, with the link itself).
 
 use super::mail_marketing::{
-    CONFIRM_COMPLAINT_BLOCK_SECS, CONFIRM_LEASE_SECS, CONFIRM_TOKEN_TTL_SECS, CONFIRM_WINDOW_SECS,
-    LISTS_SHOWN_SECS, MkState, hex_lower, random_bytes, sha256_hex, u64_le,
+    CONFIRM_LEASE_SECS, CONFIRM_TOKEN_TTL_SECS, CONFIRM_WINDOW_SECS, MkState, hex_lower,
+    random_bytes, sha256_hex,
 };
 use super::mail_sends::{ReportOutcome, decode, suppression_key};
-use super::mail_unsub::{UnsubState, scope_of_key, unsub_key};
+use super::mail_unsub::{UnsubState, unsub_key};
 use super::*;
 use crate::mail::policy::{self, day_of};
-use jkbase_common::mail_edge::{
-    EventOutcome, ProviderEvent, ProviderEventKind, Stream, fold_address,
-};
-use jkbase_common::mail_marketing::{
-    CONFIRM_LOCAL, ConfirmApplied, ConfirmItem, ConfirmView, Scope, ScopeOption, base32_encode,
-    plausible_confirm_token,
-};
+use jkbase_common::mail_edge::{Stream, fold_address};
+use jkbase_common::mail_marketing::{CONFIRM_LOCAL, ConfirmItem, base32_encode};
 use std::collections::BTreeSet;
 
 /// Queue entries a lease pass looks at per project.
 const LEASE_SCAN_PER_PROJECT: usize = 256;
 
-/// One re-subscribe request waiting its turn.
+/// One re-subscribe request waiting its turn. The queue is ordered by [`Self::not_before`], then
+/// by arrival, so a request still inside its address's 30-day window sorts after every request
+/// that is due now: it can never sit at the head and hold back the requests behind it (a tenant
+/// submitting its recently confirmed unsubscribers would otherwise fill every lease scan).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub address: String,
     pub requested_at: u64,
+    /// When it may be sent: the request's time, or the end of the address's 30-day window.
+    #[serde(default)]
+    pub not_before: u64,
     /// The confirmation currently out for it (until its lease expires).
     #[serde(default)]
     pub lease: Option<String>,
@@ -50,9 +53,16 @@ pub struct QueueEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ConfirmState {
-    Leased { until: u64 },
-    Submitted { provider_message_id: String, at: u64 },
-    Failed { at: u64 },
+    Leased {
+        until: u64,
+    },
+    Submitted {
+        provider_message_id: String,
+        at: u64,
+    },
+    Failed {
+        at: u64,
+    },
 }
 
 /// One of jkbase's confirmations.
@@ -110,8 +120,8 @@ pub struct ConfirmCtx<'a> {
     pub web_host: &'a str,
 }
 
-fn queue_key(mail_id: &str, seq: u64) -> String {
-    format!("{mail_id}:{seq:020}")
+fn queue_key(mail_id: &str, not_before: u64, seq: u64) -> String {
+    format!("{mail_id}:{not_before:020}:{seq:020}")
 }
 
 impl Store {
@@ -177,13 +187,19 @@ impl Store {
         let seq = mk.next_seq;
         mk.next_seq += 1;
         mk.queued += 1;
+        let window_end = st
+            .as_ref()
+            .and_then(|s| s.last_confirm_at)
+            .map_or(0, |t| t.saturating_add(CONFIRM_WINDOW_SECS));
+        let not_before = now.max(window_end);
         let entry = QueueEntry {
             address: folded,
             requested_at: now,
+            not_before,
             lease: None,
         };
         txn.open_table(MAIL_RESUB_QUEUE)?.insert(
-            queue_key(&o.mail_id, seq).as_str(),
+            queue_key(&o.mail_id, not_before, seq).as_str(),
             serde_json::to_vec(&entry)?.as_slice(),
         )?;
         txn.open_table(MAIL_RESUB_PENDING)?
@@ -208,7 +224,11 @@ impl Store {
     }
 
     /// The confirmations due now, at most `max`, leased to the edge for [`CONFIRM_LEASE_SECS`].
-    pub fn lease_confirmations(&self, max: usize, ctx: &ConfirmCtx<'_>) -> Result<Vec<ConfirmItem>> {
+    pub fn lease_confirmations(
+        &self,
+        max: usize,
+        ctx: &ConfirmCtx<'_>,
+    ) -> Result<Vec<ConfirmItem>> {
         let now = ctx.now;
         let txn = self.db.begin_write()?;
         let global: GlobalOutbound = match txn.open_table(MAIL_GLOBAL)?.get("outbound")? {
@@ -261,7 +281,10 @@ impl Store {
                 let lo = format!("{}:", mk.mail_id);
                 let hi = format!("{};", mk.mail_id);
                 let mut v = Vec::new();
-                for e in q.range(lo.as_str()..hi.as_str())?.take(LEASE_SCAN_PER_PROJECT) {
+                for e in q
+                    .range(lo.as_str()..hi.as_str())?
+                    .take(LEASE_SCAN_PER_PROJECT)
+                {
                     let (k, val) = e?;
                     v.push((k.value().to_string(), decode(val.value())?));
                 }
@@ -269,14 +292,20 @@ impl Store {
             };
             let tenant = o.provider_tenant(Stream::Marketing);
             for (key, mut entry) in entries {
-                if room == 0 || items.len() >= max {
+                // Sorted by when each is due: nothing after this one is due either.
+                if room == 0 || items.len() >= max || entry.not_before > now {
                     break;
                 }
-                if entry.lease.as_ref().is_some_and(|c| mk.leased.contains_key(c)) {
+                if entry
+                    .lease
+                    .as_ref()
+                    .is_some_and(|c| mk.leased.contains_key(c))
+                {
                     continue;
                 }
                 let st = Self::get_unsub_in(&txn, &mk.mail_id, &entry.address)?;
-                if !Self::confirm_eligible_in(&txn, &mk.mail_id, &entry.address, st.as_ref(), now)? {
+                if !Self::confirm_eligible_in(&txn, &mk.mail_id, &entry.address, st.as_ref(), now)?
+                {
                     Self::drop_queue_entry_in(&txn, &mut mk, &key, &entry.address)?;
                     continue;
                 }
@@ -285,7 +314,9 @@ impl Store {
                     .last_confirm_at
                     .is_some_and(|t| t.saturating_add(CONFIRM_WINDOW_SECS) > now)
                 {
-                    continue; // inside the address's window: waits, keeping its place
+                    // Can't happen (a window starts only when a confirmation is sent, which ends
+                    // the address's queue entry); waiting is still the safe answer.
+                    continue;
                 }
                 let conf_id = format!("cnf_{}", hex_lower(&random_bytes::<16>()));
                 let token = base32_encode(&random_bytes::<16>());
@@ -338,14 +369,17 @@ impl Store {
         Ok(items)
     }
 
-    fn get_confirm_in(txn: &redb::WriteTransaction, conf_id: &str) -> Result<Option<ConfirmSend>> {
+    pub(super) fn get_confirm_in(
+        txn: &redb::WriteTransaction,
+        conf_id: &str,
+    ) -> Result<Option<ConfirmSend>> {
         match txn.open_table(MAIL_CONFIRMS)?.get(conf_id)? {
             Some(v) => Ok(Some(decode(v.value())?)),
             None => Ok(None),
         }
     }
 
-    fn put_confirm_in(txn: &redb::WriteTransaction, c: &ConfirmSend) -> Result<()> {
+    pub(super) fn put_confirm_in(txn: &redb::WriteTransaction, c: &ConfirmSend) -> Result<()> {
         txn.open_table(MAIL_CONFIRMS)?
             .insert(c.conf_id.as_str(), serde_json::to_vec(c)?.as_slice())?;
         Ok(())
@@ -368,7 +402,10 @@ impl Store {
         };
         match &c.state {
             ConfirmState::Leased { .. } => {}
-            ConfirmState::Submitted { provider_message_id: p, .. } if p == provider_message_id => {
+            ConfirmState::Submitted {
+                provider_message_id: p,
+                ..
+            } if p == provider_message_id => {
                 return Ok(ReportOutcome::AlreadyDone);
             }
             _ => return Ok(ReportOutcome::Rejected),
@@ -376,7 +413,10 @@ impl Store {
         {
             let mut ids = txn.open_table(MAIL_CONF_PROVIDER_IDS)?;
             if ids.get(provider_message_id)?.is_some()
-                || txn.open_table(MAIL_PROVIDER_IDS)?.get(provider_message_id)?.is_some()
+                || txn
+                    .open_table(MAIL_PROVIDER_IDS)?
+                    .get(provider_message_id)?
+                    .is_some()
             {
                 return Ok(ReportOutcome::Rejected);
             }
@@ -424,7 +464,12 @@ impl Store {
 
     /// The edge couldn't send a leased confirmation. Transient: the entry keeps its place and is
     /// served again; permanent: the request is dropped. Either way its link never goes live.
-    pub fn confirm_failed(&self, conf_id: &str, permanent: bool, now: u64) -> Result<ReportOutcome> {
+    pub fn confirm_failed(
+        &self,
+        conf_id: &str,
+        permanent: bool,
+        now: u64,
+    ) -> Result<ReportOutcome> {
         let txn = self.db.begin_write()?;
         let Some(mut c) = Self::get_confirm_in(&txn, conf_id)? else {
             return Ok(ReportOutcome::Rejected);
@@ -436,7 +481,8 @@ impl Store {
         }
         c.state = ConfirmState::Failed { at: now };
         Self::put_confirm_in(&txn, &c)?;
-        txn.open_table(MAIL_CONFIRM_TOKENS)?.remove(c.token_hash.as_str())?;
+        txn.open_table(MAIL_CONFIRM_TOKENS)?
+            .remove(c.token_hash.as_str())?;
         if let Some(mut mk) = Self::get_mk_in(&txn, &c.mail_id)? {
             mk.leased.remove(conf_id);
             let entry: Option<QueueEntry> = txn
@@ -457,177 +503,5 @@ impl Store {
         }
         txn.commit()?;
         Ok(ReportOutcome::Applied)
-    }
-
-    /// A live confirmation link's token row (sent, unused, unexpired, project still there).
-    fn confirm_token_in(
-        txn: &redb::WriteTransaction,
-        token: &str,
-        now: u64,
-    ) -> Result<Option<(String, ConfirmToken, UnsubState)>> {
-        if !plausible_confirm_token(token) {
-            return Ok(None);
-        }
-        let hash = sha256_hex(token.as_bytes());
-        let t: ConfirmToken = match txn.open_table(MAIL_CONFIRM_TOKENS)?.get(hash.as_str())? {
-            Some(v) => decode(v.value())?,
-            None => return Ok(None),
-        };
-        if !t.sent || t.used || t.expires <= now || Self::get_mk_in(txn, &t.mail_id)?.is_none() {
-            return Ok(None);
-        }
-        let Some(st) = Self::get_unsub_in(txn, &t.mail_id, &t.address)? else {
-            return Ok(None);
-        };
-        Ok(Some((hash, t, st)))
-    }
-
-    /// The boxes the confirmation page offers: each unsubscribed scope, and under "all" each
-    /// list sent on in the last 90 days that "all" blocks.
-    fn confirm_options_in(
-        txn: &redb::WriteTransaction,
-        mail_id: &str,
-        st: &UnsubState,
-        now: u64,
-    ) -> Result<Vec<ScopeOption>> {
-        let mut out: Vec<ScopeOption> = st
-            .scopes
-            .iter()
-            .filter(|(_, r)| r.unsub)
-            .filter_map(|(k, _)| scope_of_key(k))
-            .map(|scope| ScopeOption { scope, exception: false })
-            .collect();
-        if st.scopes.get("all").is_some_and(|r| r.unsub) {
-            let from = now.saturating_sub(LISTS_SHOWN_SECS);
-            let lo = format!("{mail_id}:");
-            let hi = format!("{mail_id};");
-            for e in txn.open_table(MAIL_MK_LISTS)?.range(lo.as_str()..hi.as_str())? {
-                let (k, v) = e?;
-                let list = k.value()[lo.len()..].to_string();
-                let recent = u64_le(v.value()).is_some_and(|t| t >= from);
-                let own = st.scopes.get(&format!("list:{list}")).is_some_and(|r| r.unsub);
-                if recent && !own && st.blocks(&list) {
-                    out.push(ScopeOption { scope: Scope::List(list), exception: true });
-                }
-            }
-        }
-        out.sort_by(|a, b| a.scope.cmp(&b.scope));
-        Ok(out)
-    }
-
-    /// The GET page of a confirmation link. Changes nothing.
-    pub fn confirm_view(&self, token: &str, now: u64) -> Result<ConfirmView> {
-        let txn = self.db.begin_write()?;
-        let Some((_, t, st)) = Self::confirm_token_in(&txn, token, now)? else {
-            return Ok(ConfirmView::Invalid);
-        };
-        let options = Self::confirm_options_in(&txn, &t.mail_id, &st, now)?;
-        Ok(ConfirmView::Valid {
-            sender_domain: st.sender_domain,
-            options,
-        })
-    }
-
-    /// Lift the ticked scopes (only those the page offered) and spend the link.
-    pub fn confirm_apply(&self, token: &str, lift: &[Scope], now: u64) -> Result<ConfirmApplied> {
-        let txn = self.db.begin_write()?;
-        let Some((hash, mut t, mut st)) = Self::confirm_token_in(&txn, token, now)? else {
-            return Ok(ConfirmApplied::Invalid);
-        };
-        let offered = Self::confirm_options_in(&txn, &t.mail_id, &st, now)?;
-        let mut lifted = Vec::new();
-        for o in &offered {
-            if !lift.contains(&o.scope) || lifted.contains(&o.scope) {
-                continue;
-            }
-            let key = match &o.scope {
-                Scope::All => "all".to_string(),
-                Scope::List(l) => format!("list:{l}"),
-            };
-            st.record(key, false, now);
-            lifted.push(o.scope.clone());
-        }
-        t.used = true;
-        txn.open_table(MAIL_CONFIRM_TOKENS)?
-            .insert(hash.as_str(), serde_json::to_vec(&t)?.as_slice())?;
-        Self::put_unsub_in(&txn, &t.mail_id, &st)?;
-        if !lifted.is_empty() {
-            Self::push_tenant_event_in(
-                &txn,
-                &t.mail_id,
-                TenantMailEvent::unsubscribe(
-                    TenantEventKind::Resubscribed,
-                    &t.address,
-                    lifted.clone(),
-                    None,
-                    now,
-                ),
-            )?;
-        }
-        txn.commit()?;
-        Ok(ConfirmApplied::Applied { lifted })
-    }
-
-    /// A provider event for one of jkbase's confirmations (called from `apply_mail_event` with the
-    /// notification already marked seen in `txn`). Counts only in the project's marketing gate,
-    /// blocks confirmations to the address, and reaches no tenant surface. Commits `txn`.
-    pub(super) fn apply_confirm_event_in(
-        txn: redb::WriteTransaction,
-        conf_id: &str,
-        ev: &ProviderEvent,
-        now: u64,
-    ) -> Result<EventApplied> {
-        let Some(mut c) = Self::get_confirm_in(&txn, conf_id)? else {
-            txn.commit()?;
-            return Ok(EventApplied { outcome: EventOutcome::Applied, paused: None });
-        };
-        let (tag, recipients): (&str, &[String]) = match &ev.kind {
-            ProviderEventKind::Bounce { permanent: true, recipients } => ("bounce", recipients),
-            ProviderEventKind::Complaint { recipients } => ("complaint", recipients),
-            _ => {
-                txn.commit()?;
-                return Ok(EventApplied { outcome: EventOutcome::Applied, paused: None });
-            }
-        };
-        let ours = recipients.iter().any(|r| fold_address(r) == c.address);
-        if !ours || !c.outcomes.insert(tag.to_string()) {
-            txn.commit()?;
-            return Ok(EventApplied { outcome: EventOutcome::Applied, paused: None });
-        }
-        let block = if tag == "bounce" {
-            ConfirmBlock { until: u64::MAX, reason: ConfirmBlockReason::HardBounce }
-        } else {
-            ConfirmBlock {
-                until: now + CONFIRM_COMPLAINT_BLOCK_SECS,
-                reason: ConfirmBlockReason::Complaint,
-            }
-        };
-        {
-            let mut blocks = txn.open_table(MAIL_CONF_BLOCK)?;
-            let existing: Option<ConfirmBlock> = match blocks.get(c.address.as_str())? {
-                Some(v) => Some(decode(v.value())?),
-                None => None,
-            };
-            if existing.is_none_or(|e| e.until < block.until) {
-                blocks.insert(c.address.as_str(), serde_json::to_vec(&block)?.as_slice())?;
-            }
-        }
-        let hard = tag == "bounce";
-        Self::bump_day_in(&txn, &c.mail_id, day_of(now), Stream::Marketing, |s| {
-            if hard {
-                s.conf_hard_bounces += 1;
-            } else {
-                s.conf_complaints += 1;
-            }
-        })?;
-        if !hard && let Some(mut mk) = Self::get_mk_in(&txn, &c.mail_id)? {
-            mk.conf_complaints.push(now);
-            Self::put_mk_in(&txn, &mk)?;
-        }
-        Self::put_confirm_in(&txn, &c)?;
-        let paused = Self::run_gate_in(&txn, &c.mail_id, &c.project_id, Stream::Marketing, now)?
-            .then(|| (c.project_id.clone(), Stream::Marketing));
-        txn.commit()?;
-        Ok(EventApplied { outcome: EventOutcome::Applied, paused })
     }
 }

@@ -71,6 +71,9 @@ pub(super) fn provision(store: &Store, p: &str, host: &str, dom_id: &str) {
     store.put_mail_provisioned(&prov).unwrap();
 }
 
+/// The pages' host the harness's unsubscribe links name.
+pub(super) const WEB_HOST: &str = "mail.jkbase.test";
+
 pub(super) fn req(secret: &str, from: &str, to: &[&str]) -> AuthorizeRequest {
     AuthorizeRequest {
         key_secret: secret.into(),
@@ -79,6 +82,8 @@ pub(super) fn req(secret: &str, from: &str, to: &[&str]) -> AuthorizeRequest {
         sender: None,
         recipients: to.iter().map(|s| s.to_string()).collect(),
         size: 1000,
+        list: None,
+        body_hash: None,
     }
 }
 
@@ -89,6 +94,7 @@ pub(super) fn authorize_at(store: &Store, r: &AuthorizeRequest, now: u64) -> Aut
             AuthorizeCtx {
                 now,
                 mail_suffix: SUFFIX,
+                web_host: WEB_HOST,
                 burst: &mut |_| true,
             },
         )
@@ -306,7 +312,25 @@ fn recipients_size_and_stream_are_checked() {
     assert_eq!(code(authorize(&store, &big)), RefusalCode::TooLarge);
     let mut mk = req(&a, "hi@a.example.com", &["x@d.example"]);
     mk.stream = Stream::Marketing;
-    assert_eq!(code(authorize(&store, &mk)), RefusalCode::StreamUnavailable);
+    assert_eq!(
+        code(authorize(&store, &mk)),
+        RefusalCode::BadList,
+        "marketing names its list"
+    );
+    mk.list = Some("news".into());
+    // Provisioned right after approval (both streams): until then, "not ready yet".
+    assert_eq!(
+        code(authorize(&store, &mk)),
+        RefusalCode::NotApproved,
+        "not provisioned"
+    );
+    let mut tx = req(&a, "hi@a.example.com", &["x@d.example"]);
+    tx.list = Some("news".into());
+    assert_eq!(
+        code(authorize(&store, &tx)),
+        RefusalCode::BadList,
+        "lists are marketing's"
+    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -416,6 +440,7 @@ fn burst_is_asked_last_and_a_refusal_reserves_nothing() {
             AuthorizeCtx {
                 now: NOW,
                 mail_suffix: SUFFIX,
+                web_host: WEB_HOST,
                 burst: &mut deny,
             },
         )
@@ -427,6 +452,7 @@ fn burst_is_asked_last_and_a_refusal_reserves_nothing() {
             AuthorizeCtx {
                 now: NOW,
                 mail_suffix: SUFFIX,
+                web_host: WEB_HOST,
                 burst: &mut deny,
             },
         )

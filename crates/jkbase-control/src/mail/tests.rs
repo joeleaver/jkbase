@@ -15,12 +15,16 @@ fn guard() -> MailDnsGuard {
 }
 
 #[test]
-fn guard_accepts_only_the_two_owned_shapes() {
+fn guard_accepts_only_the_owned_shapes() {
     let g = guard();
     let ok = [
         format!("jk1.{DOM}.dkim.m.jkbase.app"),
         format!("JK2.{}.DKIM.M.JKBASE.APP.", DOM.to_uppercase()),
         format!("{DOM}.bounce.m.jkbase.app"),
+        // jkbase's own (M2b): the unsubscribe MX and the confirm identity's DKIM and bounce.
+        "unsub.m.jkbase.app".into(),
+        "jk1._domainkey.unsub.m.jkbase.app".into(),
+        "bounce.unsub.m.jkbase.app".into(),
     ];
     for n in &ok {
         assert!(g.classify(n).is_some(), "{n}");
@@ -29,7 +33,11 @@ fn guard_accepts_only_the_two_owned_shapes() {
         "jkbase.app".to_string(),
         "api.jkbase.app".into(),
         "m.jkbase.app".into(),
-        "unsub.m.jkbase.app".into(),
+        "x.unsub.m.jkbase.app".into(),
+        "unsub.m.jkbase.app.evil.com".into(),
+        "jk3._domainkey.unsub.m.jkbase.app".into(),
+        "x.bounce.unsub.m.jkbase.app".into(),
+        "_domainkey.unsub.m.jkbase.app".into(),
         format!("jk1.{DOM}.dkim.evilm.jkbase.app"),
         format!("jk1.{DOM}.dkim.m.jkbase.app.evil.com"),
         format!("jk3.{DOM}.dkim.m.jkbase.app"),
@@ -284,7 +292,11 @@ async fn passes_publish_heal_rotate_and_unpublish() {
         async move { run_pass(&store, Some(dns.as_ref() as &dyn DnsProvider), &lookup, &settings, now, MAX_DELETES_PER_PASS).await.unwrap() }
     };
 
-    // Unverified domains publish nothing.
+    // Unverified domains publish nothing; jkbase's own confirm identity (M2b) is published once,
+    // whatever the projects: its DKIM key, and its bounce MX and SPF.
+    let r = pass(10).await;
+    assert_eq!((r.created, r.updated, r.deleted, r.failed), (3, 0, 0, 0));
+    assert!(!dns.at(&g.platform_dkim_name(Selector::Jk1)).is_empty());
     assert_eq!(pass(10).await, PassReport::default());
 
     let dom = verified(&store, "a", "a.example.com");
@@ -333,8 +345,10 @@ async fn passes_publish_heal_rotate_and_unpublish() {
     let r = pass(t + Store::DKIM_RETIRE_GRACE_SECS + 1).await;
     assert_eq!(r.deleted, 3);
     let left: Vec<String> = dns.records.lock().unwrap().iter().map(|e| e.id.clone()).collect();
-    assert_eq!(left, vec![plat, look]);
-    assert_eq!(dns.len(), 2);
+    // What stays: the platform's own record, the look-alike, and jkbase's confirm identity.
+    assert_eq!(left[..2], [plat, look]);
+    assert_eq!(dns.len(), 5);
+    assert_eq!(dns.at(&g.platform_dkim_name(Selector::Jk1)).len(), 1);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -380,12 +394,12 @@ async fn the_loop_waits_out_a_provider_outage() {
     tokio::time::advance(std::time::Duration::from_secs(31)).await;
     tokio::time::resume();
     for _ in 0..50 {
-        if dns.len() == 3 {
+        if dns.len() == 6 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(dns.len(), 3, "published once the provider is back");
+    assert_eq!(dns.len(), 6, "published once the provider is back (3 platform, 3 domain)");
     task.abort();
     let _ = std::fs::remove_file(&path);
 }

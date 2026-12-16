@@ -120,15 +120,39 @@ impl UnsubState {
         }
     }
 
+    /// Whether "all" is unsubscribed with no exception under it: a new "all" would change nothing.
+    /// With an exception standing, a new "all" is newer than it and ends it.
+    pub fn all_in_force(&self) -> bool {
+        match self.scopes.get(ALL_KEY) {
+            Some(a) if a.unsub => !self
+                .scopes
+                .iter()
+                .any(|(k, r)| k != ALL_KEY && !r.unsub && r.seq > a.seq),
+            _ => false,
+        }
+    }
+
     /// Whether anything is unsubscribed (what a confirmation could lift).
     pub fn has_unsub(&self) -> bool {
         self.scopes.values().any(|r| r.unsub)
     }
 
-    pub(super) fn record(&mut self, scope: String, unsub: bool, now: u64) -> (u64, Option<ScopeRecord>) {
+    pub(super) fn record(
+        &mut self,
+        scope: String,
+        unsub: bool,
+        now: u64,
+    ) -> (u64, Option<ScopeRecord>) {
         self.next_seq += 1;
         let seq = self.next_seq;
-        let prev = self.scopes.insert(scope, ScopeRecord { unsub, seq, at: now });
+        let prev = self.scopes.insert(
+            scope,
+            ScopeRecord {
+                unsub,
+                seq,
+                at: now,
+            },
+        );
         (seq, prev)
     }
 }
@@ -164,7 +188,10 @@ impl Store {
         mail_id: &str,
         folded: &str,
     ) -> Result<Option<UnsubState>> {
-        match txn.open_table(MAIL_UNSUB)?.get(unsub_key(mail_id, folded).as_str())? {
+        match txn
+            .open_table(MAIL_UNSUB)?
+            .get(unsub_key(mail_id, folded).as_str())?
+        {
             Some(v) => Ok(Some(decode(v.value())?)),
             None => Ok(None),
         }
@@ -197,7 +224,11 @@ impl Store {
         }
         let all = st.scopes.get(ALL_KEY).is_some_and(|r| r.unsub)
             && !st.scopes.get(&list_key(list)).is_some_and(|r| r.unsub);
-        Ok(Some(if all { "all of this project's marketing" } else { "this list" }))
+        Ok(Some(if all {
+            "all of this project's marketing"
+        } else {
+            "this list"
+        }))
     }
 
     /// The token for a marketing send to `folded` on `list`, minted at the gate (the row exists
@@ -274,8 +305,28 @@ impl Store {
         Ok(Some((id_hex, row)))
     }
 
+    /// Whether a token could be one of ours at all: well-formed and naming a stored row. A read
+    /// transaction, so a flood of made-up tokens from the public pages never queues for the
+    /// store's single writer; only a token that passes goes on to the full check.
+    fn unsub_token_row_exists(&self, token: &str) -> Result<bool> {
+        if !plausible_unsub_token(token) {
+            return Ok(false);
+        }
+        let Some(raw) = base32_decode(token) else {
+            return Ok(false);
+        };
+        let txn = self.db.begin_read()?;
+        Ok(txn
+            .open_table(MAIL_UNSUB_TOKENS)?
+            .get(hex_lower(&raw[..16]).as_str())?
+            .is_some())
+    }
+
     /// What a token names, for the GET page. Changes nothing (link scanners prefetch GETs).
     pub fn lookup_unsub_token(&self, token: &str) -> Result<LookupResponse> {
+        if !self.unsub_token_row_exists(token)? {
+            return Ok(LookupResponse::Unknown);
+        }
         // A write transaction only to share the resolver; dropped, never committed.
         let txn = self.db.begin_write()?;
         Ok(match Self::resolve_unsub_token_in(&txn, token)? {
@@ -295,22 +346,28 @@ impl Store {
         via: UnsubVia,
         now: u64,
     ) -> Result<UnsubResponse> {
+        if !self.unsub_token_row_exists(token)? {
+            return Ok(UnsubResponse::Unknown);
+        }
         let txn = self.db.begin_write()?;
         let Some((token_id, row)) = Self::resolve_unsub_token_in(&txn, token)? else {
             return Ok(UnsubResponse::Unknown);
         };
-        let mut st = Self::get_unsub_in(&txn, &row.mail_id, &row.address)?.unwrap_or_else(|| {
-            UnsubState {
+        let mut st =
+            Self::get_unsub_in(&txn, &row.mail_id, &row.address)?.unwrap_or_else(|| UnsubState {
                 address: row.address.clone(),
                 sender_domain: row.sender_domain.clone(),
                 ..Default::default()
-            }
-        });
+            });
         // Every request voids the outstanding Undo, whether or not it changes anything.
         st.undo = None;
-        let scope = if all { Scope::All } else { Scope::List(row.list.clone()) };
+        let scope = if all {
+            Scope::All
+        } else {
+            Scope::List(row.list.clone())
+        };
         let already = match &scope {
-            Scope::All => st.scopes.get(ALL_KEY).is_some_and(|r| r.unsub),
+            Scope::All => st.all_in_force(),
             Scope::List(l) => st.blocks(l),
         };
         let mut undo = None;
@@ -354,6 +411,9 @@ impl Store {
     /// Revert the record the HTTPS POST that returned `nonce` created. Single use; only within
     /// 10 minutes; only while that record is still the newest for its scope.
     pub fn undo_unsubscribe(&self, token: &str, nonce: &str, now: u64) -> Result<bool> {
+        if !self.unsub_token_row_exists(token)? {
+            return Ok(false);
+        }
         let txn = self.db.begin_write()?;
         let Some((token_id, row)) = Self::resolve_unsub_token_in(&txn, token)? else {
             return Ok(false);
@@ -366,7 +426,10 @@ impl Store {
         };
         // A wrong nonce leaves the slot alone: guessing can't burn the recipient's Undo.
         if slot.token_id != token_id
-            || !constant_time_eq(slot.nonce_hash.as_bytes(), sha256_hex(nonce.as_bytes()).as_bytes())
+            || !constant_time_eq(
+                slot.nonce_hash.as_bytes(),
+                sha256_hex(nonce.as_bytes()).as_bytes(),
+            )
         {
             return Ok(false);
         }

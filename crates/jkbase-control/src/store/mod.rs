@@ -28,6 +28,7 @@ mod mail_keys;
 mod mail_ledger;
 mod mail_marketing;
 mod mail_platform;
+mod mail_confirm;
 mod mail_resub;
 mod mail_tenant_events;
 mod mail_unsub;
