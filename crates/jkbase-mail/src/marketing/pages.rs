@@ -51,8 +51,9 @@ const PAGE_POOL: PoolLimits = PoolLimits {
     process_bytes: 0,
     client_process_bytes: 0,
 };
-/// Form bodies being read, before either page pool is asked: [`PAGE_SOURCE_REQUESTS`] per source
-/// and 1024 in all. A trickled body holds its connection for up to [`FORM_READ_TIMEOUT`] at the
+/// Form bodies being read, before the family's page pool is asked: [`PAGE_SOURCE_REQUESTS`] per
+/// source and 1024 in all, per page family like the page pools, so trickled re-subscribe or
+/// confirmation forms can't fill the reads one-click unsubscribes need. A trickled body holds its connection for up to [`FORM_READ_TIMEOUT`] at the
 /// client's pace, so these are the page connections a client controls; the page pools' slots are
 /// held only for the server's answer.
 const FORM_POOL: PoolLimits = PAGE_POOL;
@@ -67,7 +68,9 @@ pub struct PagesState {
     unsub_pool: Arc<Pool>,
     /// `/r…` and `/c…`: re-subscribe and confirmation.
     pool: Arc<Pool>,
-    /// Form bodies being read, per source ([`FORM_POOL`]).
+    /// Unsubscribe form bodies being read, per source ([`FORM_POOL`]).
+    unsub_forms: Arc<Pool>,
+    /// Re-subscribe and confirmation form bodies being read, per source ([`FORM_POOL`]).
     forms: Arc<Pool>,
     now: fn() -> u64,
 }
@@ -91,6 +94,7 @@ impl PagesState {
             resub: tx,
             unsub_pool: Pool::new(PAGE_POOL),
             pool: Pool::new(PAGE_POOL),
+            unsub_forms: Pool::new(FORM_POOL),
             forms: Pool::new(FORM_POOL),
             now,
         });
@@ -222,12 +226,13 @@ fn field<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// The form body, if `id` isn't already reading its share of forms and it arrives in time and
+/// The form body, if `id` isn't already reading its share of `forms` (the page family's form-read
+/// pool) and it arrives in time and
 /// fits (`None` = answer [`busy`]; a source at its share is answered with the body unread). A
 /// body that isn't urlencoded (RFC 8058 allows a one-click POST as `multipart/form-data`) reads
 /// as no fields.
-async fn form(st: &PagesState, id: &ClientId, req: Request) -> Option<Vec<(String, String)>> {
-    let _reading = st.forms.enter(id.clone()).ok()?;
+async fn form(forms: &Arc<Pool>, id: &ClientId, req: Request) -> Option<Vec<(String, String)>> {
+    let _reading = forms.enter(id.clone()).ok()?;
     let urlencoded = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -298,7 +303,7 @@ async fn unsub_post(
     req: Request,
 ) -> Response {
     let id = ClientId::from_headers(req.headers());
-    let Some(pairs) = form(&st, &id, req).await else {
+    let Some(pairs) = form(&st.unsub_forms, &id, req).await else {
         return busy();
     };
     let Some(_slot) = slot(&st.unsub_pool, &id) else {
@@ -355,7 +360,7 @@ async fn undo_post(
     req: Request,
 ) -> Response {
     let id = ClientId::from_headers(req.headers());
-    let Some(pairs) = form(&st, &id, req).await else {
+    let Some(pairs) = form(&st.unsub_forms, &id, req).await else {
         return busy();
     };
     let Some(_slot) = slot(&st.unsub_pool, &id) else {
@@ -445,7 +450,7 @@ async fn resub_post(
     }
     let id = ClientId::from_headers(req.headers());
     let source = source_key(&req);
-    let Some(pairs) = form(&st, &id, req).await else {
+    let Some(pairs) = form(&st.forms, &id, req).await else {
         return busy();
     };
     let Some(_slot) = slot(&st.pool, &id) else {
@@ -555,7 +560,7 @@ async fn confirm_post(
     req: Request,
 ) -> Response {
     let id = ClientId::from_headers(req.headers());
-    let Some(pairs) = form(&st, &id, req).await else {
+    let Some(pairs) = form(&st.forms, &id, req).await else {
         return busy();
     };
     let Some(_slot) = slot(&st.pool, &id) else {

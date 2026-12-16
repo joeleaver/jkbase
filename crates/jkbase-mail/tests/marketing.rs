@@ -442,3 +442,47 @@ async fn form_reads_are_counted_per_source_before_reading() {
     assert_ne!(other.await.unwrap(), StatusCode::TOO_MANY_REQUESTS);
     held.iter().for_each(|t| t.abort());
 }
+
+/// Form reads are counted per page family: sources holding every re-subscribe form read with
+/// trickled bodies leave the one-click unsubscribe's reads free, so a recipient can still leave.
+#[tokio::test]
+async fn trickled_resubscribe_forms_leave_unsubscribe_reads_free() {
+    let h = Harness::new().await;
+    let p = pages(&h);
+    let post = |uri: String, ip: String, body: Body| {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("x-real-ip", ip)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .unwrap();
+        let app = p.app.clone();
+        tokio::spawn(async move { app.oneshot(req).await.unwrap().status() })
+    };
+    // 64 sources at their share of 16 fill the family's 1024 reads.
+    let held: Vec<_> = (1..=64)
+        .flat_map(|n| (0..pages::PAGE_SOURCE_REQUESTS).map(move |_| n))
+        .map(|n| {
+            post(
+                format!("/r/{PROJECT}"),
+                format!("198.18.0.{n}"),
+                stalled_body(0),
+            )
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let blocked = post(
+        format!("/r/{PROJECT}"),
+        "203.0.113.51".into(),
+        Body::from("address=x"),
+    );
+    assert_eq!(blocked.await.unwrap(), StatusCode::TOO_MANY_REQUESTS);
+    let leave = post(
+        format!("/u/{}", "a".repeat(39)),
+        "203.0.113.50".into(),
+        Body::from("List-Unsubscribe=One-Click"),
+    );
+    assert_ne!(leave.await.unwrap(), StatusCode::TOO_MANY_REQUESTS);
+    held.iter().for_each(|t| t.abort());
+}
