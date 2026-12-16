@@ -176,7 +176,9 @@ async fn a_send_pool_slot_comes_back_when_data_is_cut_off() {
 
 /// A VM torn down mid-session and its address given to another project: the session's next
 /// message is refused (it would be charged to the old tenant) and the session closed, with
-/// nothing spooled and the new owner's reservation given back.
+/// nothing spooled and nothing reserved for the new owner. The re-attestation for the message's
+/// ticket refuses it, before `authorize`; `submit`'s own give-back on a changed sender is the
+/// second line behind it.
 #[tokio::test]
 async fn a_message_after_the_address_changes_owner_is_refused() {
     let s = setup().await;
@@ -202,7 +204,7 @@ async fn a_message_after_the_address_changes_owner_is_refused() {
             .mail_window_counts(&o.mail_id, Stream::Transactional, now())
             .unwrap()
             .1;
-    assert_eq!(reserved, 0, "the new owner's reservation went back");
+    assert_eq!(reserved, 0, "nothing was reserved for the new owner");
     // The new owner submits in a session of its own.
     let mut fresh = from(APP, s.addr).await;
     fresh.hello().await;
