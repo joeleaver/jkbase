@@ -417,3 +417,24 @@ fn deletes_are_budgeted_per_window_not_per_pass() {
     // A new window starts after the sweep interval.
     assert_eq!(w.allowance(t0 + std::time::Duration::from_secs(601)), MAX_DELETES_PER_PASS);
 }
+
+/// An unreadable mail row is skipped, not fatal, but it might own records that now look unwanted:
+/// the pass still publishes, and deletes nothing until the row is readable again.
+#[tokio::test]
+async fn an_unreadable_row_holds_deletes_but_not_the_pass() {
+    let (store, path) = tmp_store();
+    let settings = MailSettings::new("m.jkbase.app", "ca-central-1").unwrap();
+    let dns = Arc::new(FakeDns::default());
+    let lookup = lookup(dns.clone(), Arc::new(Mutex::new(false)));
+    let p = Some(dns.as_ref() as &dyn DnsProvider);
+    verified(&store, "a", "a.example.com");
+    run_pass(&store, p, &lookup, &settings, 10, MAX_DELETES_PER_PASS).await.unwrap();
+    let published = dns.len();
+    crate::store::test_support::put_raw_mail_rows(&store, "bad.example.com", "dom-bad", b"\xff");
+    store.remove_mail_domain("a", "a.example.com").unwrap();
+    verified(&store, "a", "b.example.com");
+    let r = run_pass(&store, p, &lookup, &settings, 11, MAX_DELETES_PER_PASS).await.unwrap();
+    assert_eq!((r.created, r.deleted, r.deferred, r.unreadable), (3, 0, 3, 1));
+    assert_eq!(dns.len(), published + 3);
+    let _ = std::fs::remove_file(&path);
+}

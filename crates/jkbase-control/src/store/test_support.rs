@@ -81,3 +81,18 @@ pub fn mail_sender(store: &Store, p: &str, t: &str, host: &str, approve: bool, n
         _ => panic!("mail key"),
     }
 }
+
+/// Store `bytes` as the raw mail domain row `domain` / DKIM state `dom_id`: a row this binary can't
+/// decode (corruption, or a shape a newer binary wrote), for the tests that every sweep skips it.
+pub fn put_raw_mail_rows(store: &Store, domain: &str, dom_id: &str, bytes: &[u8]) {
+    let txn = store.db.begin_write().unwrap();
+    txn.open_table(MAIL_DOMAINS)
+        .unwrap()
+        .insert(domain, bytes)
+        .unwrap();
+    txn.open_table(MAIL_DKIM_KEYS)
+        .unwrap()
+        .insert(dom_id, bytes)
+        .unwrap();
+    txn.commit().unwrap();
+}

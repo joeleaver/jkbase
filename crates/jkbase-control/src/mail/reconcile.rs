@@ -88,6 +88,8 @@ pub struct PassReport {
     pub promoted: usize,
     /// Promotion-ready keys held until the delivery provider signs with them.
     pub awaiting_provider: usize,
+    /// Mail rows skipped unread (deletes are held while any are).
+    pub unreadable: usize,
 }
 
 /// Whether `name` currently answers a TXT whose logical value is exactly `want` at the resolver
@@ -97,8 +99,9 @@ async fn txt_visible(lookup: &DnsLookup, name: &str, want: &str) -> Result<bool>
     Ok(answers.iter().any(|a| normalize_txt(a) == want))
 }
 
-/// One reconcile pass. Store errors abort the pass (never read as "no domains"); individual provider
-/// operations that fail are logged, counted and retried next pass.
+/// One reconcile pass. Store errors abort the pass (never read as "no domains"); a row that can't be
+/// decoded is skipped (and holds the pass's deletes); individual provider operations that fail are
+/// logged, counted and retried next pass.
 pub async fn run_pass(
     store: &Store,
     provider: Option<&dyn DnsProvider>,
@@ -109,7 +112,7 @@ pub async fn run_pass(
 ) -> Result<PassReport> {
     let mut report = PassReport::default();
     let store_c = store.clone();
-    report.gc_domains = tokio::task::spawn_blocking(move || store_c.gc_unbound_mail_domains())
+    report.gc_domains = tokio::task::spawn_blocking(move || store_c.gc_mail_domains(now))
         .await??
         .len();
     let store_c = store.clone();
@@ -125,8 +128,18 @@ pub async fn run_pass(
     };
     let guard = &settings.guard;
     let store_c = store.clone();
-    let publishable =
+    let set =
         tokio::task::spawn_blocking(move || store_c.list_publishable_mail_domains()).await??;
+    let publishable = set.domains;
+    // A row we couldn't read may own records that look unwanted: create and update, delete nothing.
+    report.unreadable = set.unreadable;
+    let max_deletes = if set.unreadable > 0 {
+        tracing::error!(unreadable = set.unreadable,
+            "mail DNS: unreadable mail rows; holding every delete this pass");
+        0
+    } else {
+        max_deletes
+    };
     let inputs: Vec<DomainDnsInput<'_>> = publishable
         .iter()
         .filter_map(|p| {

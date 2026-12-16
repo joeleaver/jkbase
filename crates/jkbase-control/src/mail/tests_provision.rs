@@ -310,7 +310,7 @@ async fn teardown_removes_everything_but_a_domain_someone_else_now_holds() {
     provision_pass(&store, &rec, 10).await.unwrap();
     // shared.example.com moves to tenant t2's approved project b.
     assert!(store.remove_domain("shared.example.com").unwrap());
-    store.gc_unbound_mail_domains().unwrap();
+    store.gc_mail_domains(0).unwrap();
     approved(&store, "b", "t2", "shared.example.com");
     let tb = tenant(&store, "b");
     rec.take();

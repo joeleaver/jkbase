@@ -105,6 +105,8 @@ struct Desired<'a> {
     paused: BTreeMap<Stream, bool>,
     /// jkbase's confirmation identity, once the provider has it (joins the marketing tenant).
     platform: Option<&'a PlatformMailIdentity>,
+    /// Some mail row couldn't be read this pass: remove no identity.
+    hold_removals: bool,
 }
 
 /// The key the provider should sign with now: the pending key once it is promotion-ready (so the
@@ -163,11 +165,21 @@ pub async fn provision_pass(
         Some(p) => Some(p),
         None => None,
     };
+    // A mail row we couldn't read may be a domain some project still wants: remove no identity
+    // this pass (creates, key switches and pauses still run).
+    let hold_removals = publishable.unreadable > 0;
+    if hold_removals {
+        tracing::error!(
+            unreadable = publishable.unreadable,
+            "mail provisioning: unreadable mail rows; holding identity removals this pass"
+        );
+    }
     let desired = build_desired(
         &approved,
-        &publishable,
+        &publishable.domains,
         global.paused.is_some(),
         platform.as_ref(),
+        hold_removals,
     );
     // Domains some approved project wants: an identity is deleted at the provider only if none
     // does (a domain taken over by another project keeps its identity, re-pointed).
@@ -204,6 +216,7 @@ fn build_desired<'a>(
     publishable: &'a [PublishableMailDomain],
     global_paused: bool,
     platform: Option<&'a PlatformMailIdentity>,
+    hold_removals: bool,
 ) -> BTreeMap<&'a str, Desired<'a>> {
     approved
         .iter()
@@ -228,6 +241,7 @@ fn build_desired<'a>(
                     domains,
                     paused,
                     platform,
+                    hold_removals,
                 },
             )
         })
@@ -353,6 +367,7 @@ async fn converge(
     let stale: Vec<String> = row
         .identities
         .iter()
+        .filter(|_| !d.hold_removals)
         .filter(|(domain, id)| {
             d.domains
                 .get(domain.as_str())
