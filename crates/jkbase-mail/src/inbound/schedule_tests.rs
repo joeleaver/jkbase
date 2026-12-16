@@ -143,3 +143,63 @@ fn a_dropped_message_leaves_the_queue() {
     assert_eq!(s.queued(), 0);
     assert!(s.flight.is_empty() && s.per_unit.is_empty());
 }
+
+/// Tenants whose apps take a minute and then answer fine earn no rest; they must still not
+/// starve a tenant whose app answers at once. Ranked by slot time, its burst of 20 goes through
+/// at the first releases; ranked by turns it got about one release in five (over a minute).
+#[test]
+fn slow_successes_cant_starve_a_quick_burst() {
+    let t0 = Instant::now();
+    let mut s = Schedule::default();
+    let hostile: Vec<(String, String)> = (0..4)
+        .map(|i| (format!("h{i}"), format!("hp{i}")))
+        .collect();
+    let refs: Vec<(&str, &str)> = hostile
+        .iter()
+        .map(|(t, p)| (t.as_str(), p.as_str()))
+        .collect();
+    // The hostile tenants have been at it a while: every slot held, releases staggered.
+    s.rebuild(spooled(&refs, 200), t0);
+    let mut flight: Vec<(Instant, Claim)> = drain(&mut s, t0)
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| (t0 + Duration::from_millis(7_500 * (i as u64 + 1)), c))
+        .collect();
+    assert_eq!(flight.len(), CONCURRENCY);
+    let mut copies = spooled(&refs, 200);
+    copies.extend(spooled(&[("v", "victim")], 20));
+    s.rebuild(copies, t0);
+    let (mut done, mut now) = (0, t0);
+    while done < 20 && now < t0 + Duration::from_secs(600) {
+        flight.sort_by_key(|(end, _)| *end);
+        let (end, claim) = flight.remove(0);
+        now = end;
+        if claim.key.project == "victim" {
+            done += 1;
+        }
+        s.finish(&claim, Outcome::settled(Server::Answered), now);
+        for c in std::iter::from_fn(|| s.pick(now, T0)) {
+            let took = if c.key.project == "victim" {
+                100
+            } else {
+                60_000
+            };
+            flight.push((now + Duration::from_millis(took), c));
+        }
+    }
+    assert_eq!(done, 20);
+    let took = now - t0;
+    assert!(took < Duration::from_secs(20), "the burst took {took:?}");
+}
+
+/// Slot time fades: a tenant that held slots an hour ago is no longer behind one that didn't.
+#[test]
+fn used_slot_time_decays() {
+    let u = Usage {
+        secs: 600.0,
+        at: Instant::now(),
+    };
+    let later = u.at + USAGE_HALF_LIFE;
+    assert!((u.at(later) - 300.0).abs() < 1e-6);
+    assert!(u.at(u.at + USAGE_HALF_LIFE * 12) < 0.2);
+}

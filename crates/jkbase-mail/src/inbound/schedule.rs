@@ -3,9 +3,13 @@
 //! Every tenant is hostile, so the schedule is built so that one can't delay another's mail:
 //! - **A tenant holds at most [`PER_TENANT`] of the [`CONCURRENCY`] slots**, however many projects
 //!   it has (a copy with no recorded tenant stands for its project alone).
-//! - **Least recently served first.** A free slot goes to the tenant served longest ago, then,
-//!   within it, to its project served longest ago, then to that project's earliest-due copy. Never
-//!   spool order: `in_id`s are random, so spool order is a lottery a flood of mail always wins.
+//! - **Least slot time first.** A free slot goes to the tenant that has held slots least: the
+//!   seconds its tries held them, decaying by half every [`USAGE_HALF_LIFE`], plus what it holds
+//!   now. Counting turns instead let tenants whose apps answer slowly but fine (no rest earned)
+//!   take four releases in five from one whose app answers at once. Ties go to the tenant served
+//!   longest ago; within a tenant, its project served longest ago, then that project's
+//!   earliest-due copy. Never spool order: `in_id`s are random, so spool order is a lottery a
+//!   flood of mail always wins.
 //! - **A project rests after a try that held its slot and came to nothing** (the app deferred,
 //!   hung or timed out), as long as the try took: an app that hangs gets its slots at most half
 //!   the time, and its tenant's other projects (and everyone else) the rest.
@@ -16,9 +20,11 @@
 //!   server fail fast (only a server bug could) trips the gate at most once a minute.
 //!
 //! The bound: one tenant alone can't hold a slot another needs (it never has more than 2 of 8).
-//! When `H` tenants together fill every slot, a due copy of a tenant served less recently than
-//! them starts at the next release; in any case within `H + 1` releases, and with every slot held
-//! by an app that hangs, the 8 slots release at least 8 times per [`super::policy::DELIVER_TIMEOUT`].
+//! When tenants whose tries take long fill every slot, a tenant whose tries are quick has used
+//! less and starts at the next release, and keeps its 2 slots while its burst lasts; the 8 slots
+//! release at least 8 times per [`super::policy::DELIVER_TIMEOUT`]. A tenant new to the schedule
+//! has used nothing and may go first once; then its slot time counts. Each such tenant needs a
+//! verified mail domain of its own.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -46,6 +52,11 @@ pub const FAST_FAIL: Duration = Duration::from_secs(10);
 /// The server gate's first wait, doubling per failed probe to [`GATE_MAX`].
 pub const GATE_BASE: Duration = Duration::from_secs(5);
 pub const GATE_MAX: Duration = Duration::from_secs(60);
+/// Slot time a tenant used halves over this: long enough that a burst of slow tries keeps
+/// counting against it for minutes, short enough that a busy hour is soon forgiven.
+pub const USAGE_HALF_LIFE: Duration = Duration::from_secs(300);
+/// Below this (slot-seconds) a tenant's usage is forgotten.
+const USAGE_FORGET: f64 = 0.01;
 
 /// One copy: message, project, recipient.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -71,6 +82,8 @@ pub struct Claim {
     pub unit: String,
     /// Its due time when queued: what it goes back with if the try comes to nothing.
     pub at: u64,
+    /// When it took its slot: the slot time its tenant is charged.
+    pub started: Instant,
 }
 
 /// What a try said about the server.
@@ -146,10 +159,25 @@ struct Gate {
     probe: Option<CopyKey>,
 }
 
+/// A tenant's decaying slot time: `secs` as of `at`.
+#[derive(Clone, Copy)]
+struct Usage {
+    secs: f64,
+    at: Instant,
+}
+
+impl Usage {
+    fn at(&self, now: Instant) -> f64 {
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        self.secs * 0.5f64.powf(dt / USAGE_HALF_LIFE.as_secs_f64())
+    }
+}
+
 #[derive(Default)]
 pub struct Schedule {
     queues: HashMap<String, Queue>,
-    pub(super) flight: HashSet<CopyKey>,
+    /// Copy in flight → its tenant and when it started.
+    pub(super) flight: HashMap<CopyKey, (String, Instant)>,
     pub(super) per_unit: HashMap<String, usize>,
     /// Project → it starts nothing new before then.
     rest: HashMap<String, Instant>,
@@ -158,6 +186,8 @@ pub struct Schedule {
     served_unit: HashMap<String, u64>,
     served_project: HashMap<String, u64>,
     turn: u64,
+    /// Tenant → slot time used by settled tries.
+    usage: HashMap<String, Usage>,
 }
 
 impl Schedule {
@@ -166,7 +196,7 @@ impl Schedule {
     pub fn rebuild(&mut self, copies: Vec<(CopyKey, String, u64)>, now: Instant) {
         self.queues.clear();
         for (key, unit, at) in copies {
-            if !self.flight.contains(&key) {
+            if !self.flight.contains_key(&key) {
                 self.insert(key, unit, at);
             }
         }
@@ -175,7 +205,7 @@ impl Schedule {
             .queues
             .keys()
             .map(String::as_str)
-            .chain(self.flight.iter().map(|k| k.project.as_str()))
+            .chain(self.flight.keys().map(|k| k.project.as_str()))
             .collect();
         let units: HashSet<&str> = self
             .queues
@@ -186,6 +216,20 @@ impl Schedule {
         self.served_project
             .retain(|p, _| projects.contains(p.as_str()));
         self.served_unit.retain(|u, _| units.contains(u.as_str()));
+        self.usage
+            .retain(|u, use_| units.contains(u.as_str()) || use_.at(now) >= USAGE_FORGET);
+    }
+
+    /// A tenant's slot time as of `now`: settled tries, decayed, plus what it holds now.
+    fn load(&self, unit: &str, now: Instant) -> f64 {
+        let settled = self.usage.get(unit).map_or(0.0, |u| u.at(now));
+        let holding: f64 = self
+            .flight
+            .values()
+            .filter(|(u, _)| u == unit)
+            .map(|(_, t)| now.saturating_duration_since(*t).as_secs_f64())
+            .sum();
+        settled + holding
     }
 
     fn insert(&mut self, key: CopyKey, unit: String, at: u64) {
@@ -216,10 +260,18 @@ impl Schedule {
                     && self.per_unit.get(&q.unit).copied().unwrap_or(0) < PER_TENANT
             })
             .map(|(p, q)| {
-                let u = self.served_unit.get(&q.unit).copied().unwrap_or(0);
-                (u, self.served_project.get(p).copied().unwrap_or(0), p)
+                (
+                    self.load(&q.unit, now),
+                    self.served_unit.get(&q.unit).copied().unwrap_or(0),
+                    self.served_project.get(p).copied().unwrap_or(0),
+                    p,
+                )
             })
-            .min()?;
+            .min_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| (a.1, a.2, a.3).cmp(&(b.1, b.2, b.3)))
+            })
+            .map(|(_, u, pr, p)| (u, pr, p))?;
         let project = project.clone();
         let q = self.queues.get_mut(&project).expect("picked from the map");
         let (at, in_id, recipient) = q.due.pop_first().expect("has a head");
@@ -236,20 +288,35 @@ impl Schedule {
             project,
             recipient,
         };
-        self.flight.insert(key.clone());
+        self.flight.insert(key.clone(), (unit.clone(), now));
         *self.per_unit.entry(unit.clone()).or_default() += 1;
         if gated {
             self.gate.probe = Some(key.clone());
         }
-        Some(Claim { key, unit, at })
+        Some(Claim {
+            key,
+            unit,
+            at,
+            started: now,
+        })
     }
 
     /// A claimed copy is done with its slot.
     pub fn finish(&mut self, claim: &Claim, out: Outcome, now: Instant) {
         let key = &claim.key;
-        if !self.flight.remove(key) {
+        if self.flight.remove(key).is_none() {
             return;
         }
+        // Charged whatever the outcome: a slow success holds a slot as long as a slow failure.
+        let held = now.saturating_duration_since(claim.started).as_secs_f64();
+        let used = self.usage.get(&claim.unit).map_or(0.0, |u| u.at(now)) + held;
+        self.usage.insert(
+            claim.unit.clone(),
+            Usage {
+                secs: used,
+                at: now,
+            },
+        );
         if let Some(n) = self.per_unit.get_mut(&claim.unit) {
             *n -= 1;
             if *n == 0 {

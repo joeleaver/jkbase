@@ -151,12 +151,10 @@ impl Dispatcher {
                 last_scan = Instant::now();
                 rescan_at = last_scan + IDLE;
             }
-            self.fill();
-            let now = Instant::now();
+            let (_, start) = self.fill();
             if let Some(t) = self.report_due() {
                 rescan_at = rescan_at.min(t.max(last_scan + MIN_RESCAN));
             }
-            let start = lock(&self.inner.sched).next_start(now, now_unix());
             let deadline = start.map_or(rescan_at, |t| t.min(rescan_at));
             tokio::select! {
                 _ = self.inner.wake.notified() => {
@@ -176,7 +174,7 @@ impl Dispatcher {
     /// not started could start.
     pub async fn pass(&self) -> Option<u64> {
         self.scan().await;
-        self.fill();
+        let _ = self.fill();
         self.next_due()
     }
 
@@ -186,7 +184,7 @@ impl Dispatcher {
     pub async fn settle(&self) -> Option<u64> {
         loop {
             self.scan().await;
-            let started = self.fill();
+            let (started, _) = self.fill();
             self.idle().await;
             if started == 0 {
                 return self.next_due();
@@ -285,13 +283,16 @@ impl Dispatcher {
         lock(&self.inner.sched).rebuild(copies, Instant::now());
     }
 
-    /// Start every copy the schedule allows now. Returns how many.
-    fn fill(&self) -> usize {
+    /// Start every copy the schedule allows now. Returns how many, and when the next could
+    /// start: read under the same lock and clock as the picks, so a rest or due time ending
+    /// between the two can't be missed until the next rescan.
+    fn fill(&self) -> (usize, Option<Instant>) {
         self.reap();
         let (now, now_u) = (Instant::now(), now_unix());
-        let claims: Vec<Claim> = {
+        let (claims, next): (Vec<Claim>, _) = {
             let mut s = lock(&self.inner.sched);
-            std::iter::from_fn(|| s.pick(now, now_u)).collect()
+            let claims = std::iter::from_fn(|| s.pick(now, now_u)).collect();
+            (claims, s.next_start(now, now_u))
         };
         let n = claims.len();
         let mut tasks = lock(&self.inner.tasks);
@@ -304,7 +305,7 @@ impl Dispatcher {
             let me = self.clone();
             tasks.spawn(async move { me.one(slot).await });
         }
-        n
+        (n, next)
     }
 
     /// Try one copy and settle it in the spool; the slot goes back when `slot` drops.
