@@ -6,7 +6,7 @@
 //! → `/v1/send` on the real edge → `SesBackend` (the send-only IAM user) → mailbox-simulator
 //! delivery, bounce and complaint → SNS → the events queue → the edge's own `Poller` over
 //! `SqsQueue` (the send-only IAM user again) with the real SNS signature check → the store's gate counters and suppression list → provider pause
-//! and unpause → teardown.
+//! and unpause → the marketing stream (`mail_live_marketing`) → teardown.
 //!
 //! Teardown runs whatever happened: approval is withdrawn and the provisioner deletes what it made,
 //! the reconciler unpublishes, and the tenant CNAMEs are deleted. The test's own reads (identity
@@ -45,7 +45,7 @@ use crate::mail_dns_cloudflare::CloudflareDns;
 use crate::mail_ses::SesProvisioner;
 
 const REGION: &str = "ca-central-1";
-const PROJECT: &str = "m2live";
+pub(super) const PROJECT: &str = "m2live";
 const TENANT: &str = "t-m2live";
 const SIM: [&str; 3] = [
     "success@simulator.amazonses.com",
@@ -57,7 +57,7 @@ fn env(k: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| panic!("{k} is required"))
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     jkbase_mail::now_unix()
 }
 
@@ -119,7 +119,12 @@ impl TenantDns {
 }
 
 /// Poll `f` every `every` until it returns `Some`, or fail after `limit`.
-async fn until<T, F, Fut>(what: &str, limit: Duration, every: Duration, mut f: F) -> Result<T>
+pub(super) async fn until<T, F, Fut>(
+    what: &str,
+    limit: Duration,
+    every: Duration,
+    mut f: F,
+) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Option<T>>>,
@@ -217,6 +222,21 @@ async fn live_ses_sandbox_round_trip() {
         }
     }
     tenant_dns.delete_all().await;
+    // jkbase's own confirm identity outlives every project by design; the proof removes it.
+    let unsub = settings.guard.unsub_name();
+    if let Err(e) =
+        jkbase_control::mail::provision::MailProvider::delete_identity(&ses, &unsub).await
+    {
+        eprintln!("!! confirm identity teardown failed: {e:#}");
+    }
+    for rec in jkbase_control::mail::dns::DnsProvider::list_records(&dns)
+        .await
+        .unwrap_or_default()
+    {
+        if let Err(e) = jkbase_control::mail::dns::DnsProvider::delete_record(&dns, &rec.id).await {
+            eprintln!("!! platform record {} teardown failed: {e:#}", rec.name);
+        }
+    }
     let left = jkbase_control::mail::dns::DnsProvider::list_records(&dns)
         .await
         .unwrap();
@@ -229,6 +249,11 @@ async fn live_ses_sandbox_round_trip() {
         &["sesv2", "get-email-identity", "--email-identity", &host],
     );
     assert!(ident.is_err(), "SES identity {host} still exists");
+    let ident = aws(
+        &profile,
+        &["sesv2", "get-email-identity", "--email-identity", &unsub],
+    );
+    assert!(ident.is_err(), "SES identity {unsub} still exists");
     result.unwrap();
 }
 
@@ -311,40 +336,38 @@ async fn run(
     store.approve_mail_outbound(PROJECT, now())?;
     let r = run_pass(store, Some(dns), &lookup, settings, now(), 100).await?;
     eprintln!("-- DNS after approval: {r:?}");
-    ensure!(r.created >= 3 && r.failed == 0, "DNS publish: {r:?}");
+    // The domain's three, and jkbase's confirm identity's three (M2b).
+    ensure!(r.created >= 6 && r.failed == 0, "DNS publish: {r:?}");
     let p = provision_pass(store, ses, now()).await?;
     eprintln!("-- provider after approval: {p:?}");
     ensure!(
-        p.failed == 0 && p.tenants_created == 1 && p.identities_created == 1,
+        // -tx and -mk; the project's domain and jkbase's confirm identity.
+        p.failed == 0 && p.tenants_created == 2 && p.identities_created == 2,
         "provision: {p:?}"
     );
 
-    // SES checks the BYODKIM key and the MAIL FROM MX through the tenant's CNAMEs into our zone.
+    // SES checks the BYODKIM key and the MAIL FROM MX through the tenant's CNAMEs into our zone;
+    // jkbase's confirm identity, through the records under the suffix itself.
+    let unsub = settings.guard.unsub_name();
+    for name in [host, unsub.as_str()] {
+        identity_verified(profile, name).await?;
+    }
+    // The confirm identity joins the -mk tenant once SES has it (a pass after verification).
+    let mail_id = store
+        .get_mail_outbound(PROJECT)?
+        .context("outbound")?
+        .mail_id;
     until(
-        "SES verifies the identity",
-        Duration::from_secs(1200),
-        Duration::from_secs(20),
+        "the confirm identity is on the -mk tenant",
+        Duration::from_secs(300),
+        Duration::from_secs(10),
         || async {
-            let v = aws(
-                profile,
-                &["sesv2", "get-email-identity", "--email-identity", host],
-            )?;
-            let dkim = v["DkimAttributes"]["Status"].as_str().unwrap_or("");
-            let from = v["MailFromAttributes"]["MailFromDomainStatus"]
-                .as_str()
-                .unwrap_or("");
-            eprintln!(
-                "   identity: sending={} dkim={dkim} mail_from={from}",
-                v["VerifiedForSendingStatus"]
-            );
-            ensure!(
-                dkim != "FAILED" && from != "FAILED",
-                "SES verification FAILED: dkim={dkim} mail_from={from}"
-            );
-            Ok(
-                (v["VerifiedForSendingStatus"] == true && dkim == "SUCCESS" && from == "SUCCESS")
-                    .then_some(()),
-            )
+            let p = provision_pass(store, ses, now()).await?;
+            ensure!(p.failed == 0, "provision: {p:?}");
+            let row = store.get_mail_provisioned(&mail_id)?;
+            Ok(row
+                .filter(|r| r.confirm_identity.as_deref() == Some(unsub.as_str()))
+                .map(|_| ()))
         },
     )
     .await?;
@@ -364,7 +387,8 @@ async fn run(
         load_credentials(Path::new(&env("JKBASE_MAIL_LIVE_SES_SEND")))?,
         REGION,
     ));
-    let worker = Worker::new(spool.clone(), policy.clone(), backend);
+    let recording = super::mail_live_marketing::Recording::new(backend);
+    let worker = Worker::new(spool.clone(), policy.clone(), recording.clone());
     let sns = SnsVerifier::new(
         SnsConfig {
             region: REGION.into(),
@@ -388,12 +412,26 @@ async fn run(
         &env("JKBASE_MAIL_LIVE_QUEUE"),
     )?;
     let poller = Poller::new(Arc::new(queue), Arc::new(sns), policy.clone());
-    let outcome = edge_round_trip(store, &app, &worker, &poller, &secret, host).await;
+    let mut outcome = edge_round_trip(store, &app, &worker, &poller, &secret, host).await;
+    if outcome.is_ok() {
+        let mk = super::mail_live_marketing::marketing_round_trip(
+            store,
+            &app,
+            &worker,
+            &poller,
+            policy.clone(),
+            recording,
+            &secret,
+            host,
+            &unsub,
+        );
+        outcome = mk.await;
+    }
     server.abort();
     outcome
 }
 
-async fn post(
+pub(super) async fn post(
     app: &axum::Router,
     path: &str,
     bearer: Option<&str>,
@@ -509,16 +547,49 @@ async fn edge_round_trip(
     let p = provision_pass(store, &ses_from_env()?, now()).await?;
     eprintln!("-- pause: {p:?}");
     ensure!(
-        p.failed == 0 && p.pause_changes == 1,
+        // Both of the project's tenants.
+        p.failed == 0 && p.pause_changes == 2,
         "provider pause: {p:?}"
     );
     store.unpause_mail_outbound(PROJECT, None, now())?;
     let p = provision_pass(store, &ses_from_env()?, now()).await?;
     ensure!(
-        p.failed == 0 && p.pause_changes == 1,
+        p.failed == 0 && p.pause_changes == 2,
         "provider unpause: {p:?}"
     );
     Ok(())
+}
+
+/// Wait until SES reports `name` verified: DKIM, MAIL FROM, and sending.
+async fn identity_verified(profile: &str, name: &str) -> Result<()> {
+    until(
+        &format!("SES verifies {name}"),
+        Duration::from_secs(1200),
+        Duration::from_secs(20),
+        || async {
+            let v = aws(
+                profile,
+                &["sesv2", "get-email-identity", "--email-identity", name],
+            )?;
+            let dkim = v["DkimAttributes"]["Status"].as_str().unwrap_or("");
+            let from = v["MailFromAttributes"]["MailFromDomainStatus"]
+                .as_str()
+                .unwrap_or("");
+            eprintln!(
+                "   {name}: sending={} dkim={dkim} mail_from={from}",
+                v["VerifiedForSendingStatus"]
+            );
+            ensure!(
+                dkim != "FAILED" && from != "FAILED",
+                "SES verification FAILED for {name}: dkim={dkim} mail_from={from}"
+            );
+            Ok(
+                (v["VerifiedForSendingStatus"] == true && dkim == "SUCCESS" && from == "SUCCESS")
+                    .then_some(()),
+            )
+        },
+    )
+    .await
 }
 
 fn ses_from_env() -> Result<SesProvisioner> {

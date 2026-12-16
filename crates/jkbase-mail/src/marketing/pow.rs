@@ -13,8 +13,16 @@
 //! [`SOURCE_WINDOW`] gets one more bit per doubling, up to [`MAX_BITS`] (16× the work), so users
 //! behind one CGNAT address pay seconds, not a lockout. A restart forgets the key: challenges
 //! issued before it fail, and the page simply hands out a new one.
+//!
+//! **Neither table can be filled into a refusal.** The puzzle is plain SHA-256, so a GPU solves
+//! 2^18 of them in seconds: the spent-nonce memory is bounded, and when it is full the oldest
+//! spent nonces are forgotten rather than new answers refused. A forgotten nonce can be answered
+//! again within its TTL, which buys nothing: the server keeps one pending request per address and
+//! one confirmation per 30 days, so a replay is the request it already has. Likewise a source the
+//! tracker has no room for is asked the base difficulty (it could have come from a fresh /64
+//! anyway), never [`MAX_BITS`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 use hmac::{Hmac, Mac};
@@ -30,11 +38,14 @@ pub const FREE_ISSUES: u32 = 8;
 pub const SOURCE_WINDOW: u64 = 600;
 /// How long a challenge may be answered.
 pub const CHALLENGE_TTL: u64 = 600;
-/// Spent nonces remembered at once. Each entry costs its spender a solved puzzle, so filling this
-/// takes 2^18 seconds of work inside one TTL; past it a solution is refused as busy.
+/// Spent nonces remembered at once (~16 B each, plus the set's overhead: a few MiB). Past it the
+/// oldest are forgotten (see the module doc), so this bounds memory, not answers.
 const USED_MAX: usize = 1 << 18;
-/// Sources tracked at once. Past it an unseen source is asked for [`MAX_BITS`] (still answered).
+/// Sources tracked at once. Past it an unseen source is asked the base difficulty, untracked.
 const SOURCES_MAX: usize = 1 << 16;
+/// Spent nonces are grouped by the minute their challenge expires, so the oldest are dropped
+/// together.
+const USED_BUCKET: u64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PowError {
@@ -50,15 +61,47 @@ pub enum PowError {
     /// Not enough zero bits: no work, or work for another address.
     #[error("answer does not solve the challenge")]
     Unsolved,
-    #[error("too many answers at once")]
-    Busy,
+}
+
+/// Spent nonces, grouped by expiry minute: [`Spent::spend`] never refuses for room.
+#[derive(Default)]
+struct Spent {
+    by_expiry: BTreeMap<u64, HashSet<[u8; 16]>>,
+    len: usize,
+}
+
+impl Spent {
+    /// `false` = already spent (and remembered).
+    fn spend(&mut self, id: [u8; 16], expires: u64, now: u64) -> bool {
+        if self.by_expiry.values().any(|b| b.contains(&id)) {
+            return false;
+        }
+        // Drop expired minutes, then, if still full, the oldest ones until there is room.
+        while let Some((&k, _)) = self.by_expiry.first_key_value() {
+            let expired = (k + 1) * USED_BUCKET <= now;
+            if !expired && self.len < USED_MAX {
+                break;
+            }
+            let (_, b) = self.by_expiry.pop_first().expect("a first entry");
+            self.len -= b.len();
+        }
+        if self
+            .by_expiry
+            .entry(expires / USED_BUCKET)
+            .or_default()
+            .insert(id)
+        {
+            self.len += 1;
+        }
+        true
+    }
 }
 
 pub struct PowGate {
     key: [u8; 32],
     base: u8,
     max: u8,
-    used: Mutex<HashMap<[u8; 16], u64>>,
+    used: Mutex<Spent>,
     sources: Mutex<HashMap<String, (u64, u32)>>,
 }
 
@@ -109,7 +152,7 @@ impl PowGate {
         if s.len() >= SOURCES_MAX && !s.contains_key(source) {
             s.retain(|_, (start, _)| now.saturating_sub(*start) < SOURCE_WINDOW);
             if s.len() >= SOURCES_MAX {
-                return self.max;
+                return self.base;
             }
         }
         let e = s.entry(source.to_string()).or_insert((now, 0));
@@ -171,16 +214,9 @@ impl PowGate {
                 .map_err(|_| PowError::Malformed)?;
         }
         let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        if used.contains_key(&id) {
+        if !used.spend(id, issued + CHALLENGE_TTL + 5, now) {
             return Err(PowError::Reused);
         }
-        if used.len() >= USED_MAX {
-            used.retain(|_, exp| *exp > now);
-            if used.len() >= USED_MAX {
-                return Err(PowError::Busy);
-            }
-        }
-        used.insert(id, issued + CHALLENGE_TTL + 5);
         Ok(())
     }
 }
@@ -327,5 +363,30 @@ mod tests {
             bits(&g.issue("p", "addr:198.51.100.7", 5000 + SOURCE_WINDOW)),
             BASE_BITS
         );
+    }
+
+    #[test]
+    fn a_full_spent_set_forgets_the_oldest_and_never_refuses() {
+        let mut sp = Spent::default();
+        let now = 1_000_000;
+        for i in 0..USED_MAX as u32 {
+            let mut id = [0u8; 16];
+            id[..4].copy_from_slice(&i.to_le_bytes());
+            // The first half expires a minute before the second.
+            let exp = now + 600 + if i < (USED_MAX / 2) as u32 { 0 } else { 60 };
+            assert!(sp.spend(id, exp, now));
+        }
+        assert_eq!(sp.len, USED_MAX);
+        let fresh = [0xff; 16];
+        assert!(sp.spend(fresh, now + 700, now), "full is never a refusal");
+        assert!(!sp.spend(fresh, now + 700, now), "still single use");
+        // The oldest minute went; the newer one is still remembered.
+        let mut newest = [0u8; 16];
+        newest[..4].copy_from_slice(&(USED_MAX as u32 - 1).to_le_bytes());
+        assert!(!sp.spend(newest, now + 660, now));
+        assert!(sp.len <= USED_MAX);
+        // Expired minutes are dropped whole.
+        assert!(sp.spend([1; 16], now + 2000, now + 1000));
+        assert_eq!(sp.len, 1);
     }
 }

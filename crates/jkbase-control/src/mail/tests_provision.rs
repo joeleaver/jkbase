@@ -386,3 +386,46 @@ async fn the_confirm_identity_is_registered_once_and_joins_only_marketing_tenant
     assert!(store.get_platform_mail_identity().unwrap().is_some());
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn an_m2_row_gains_its_marketing_tenant_without_holding_up_the_rest() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    approved(&store, "a", "t1", "a.example.com");
+    let (t, m) = (tenant(&store, "a"), mk_tenant(&store, "a"));
+    provision_pass(&store, &rec, 10).await.unwrap();
+    rec.take();
+    // The row as M2 left it: the transactional tenant and its identity, no marketing stream.
+    let mut row = store.list_mail_provisioned().unwrap().pop().unwrap();
+    row.streams = vec![Stream::Transactional];
+    row.provider_paused.remove(&Stream::Marketing);
+    row.confirm_identity = None;
+    store.put_mail_provisioned(&row).unwrap();
+
+    // Associating the old identity with the new tenant fails: that stream waits for the next
+    // pass, and the row's other work (here a pause) still reaches the provider.
+    *rec.fail.lock().unwrap() = Some(format!("associate {m}"));
+    store
+        .pause_mail_outbound("a", Some(Stream::Transactional), "", 11)
+        .unwrap();
+    let r = provision_pass(&store, &rec, 11).await.unwrap();
+    assert_eq!(r.failed, 1, "{r:?}");
+    let calls = rec.take();
+    assert!(calls.contains(&format!("ensure_tenant {m}")), "{calls:?}");
+    assert!(calls.contains(&format!("set_paused {t} true")), "{calls:?}");
+    let row = store.list_mail_provisioned().unwrap().pop().unwrap();
+    assert_eq!(row.streams, vec![Stream::Transactional]);
+
+    // Next pass: every existing identity joins the marketing tenant before it counts as there.
+    *rec.fail.lock().unwrap() = None;
+    let r = provision_pass(&store, &rec, 12).await.unwrap();
+    assert_eq!(r.failed, 0, "{r:?}");
+    let calls = rec.take();
+    assert!(
+        calls.contains(&format!("associate {m} a.example.com")),
+        "{calls:?}"
+    );
+    let row = store.list_mail_provisioned().unwrap().pop().unwrap();
+    assert_eq!(row.streams, vec![Stream::Transactional, Stream::Marketing]);
+    let _ = std::fs::remove_file(&path);
+}

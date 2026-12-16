@@ -172,12 +172,16 @@ fn mac8(key_hex: &str, id: &[u8]) -> Option<[u8; 8]> {
     Some(out)
 }
 
-/// The headers a marketing message carries (P0-MAIL-11).
-pub fn unsub_headers(token: &str, web_host: &str, mail_suffix: &str) -> UnsubHeaders {
+/// The headers a marketing message carries (P0-MAIL-11). The mailto address is named only when
+/// `mailto_suffix` is given, which is when jkbase's inbound MX receives it: an address nobody
+/// reads would lose the unsubscribes of every client that uses it.
+pub fn unsub_headers(token: &str, web_host: &str, mailto_suffix: Option<&str>) -> UnsubHeaders {
+    let https = format!("<https://{web_host}/u/{token}>");
     UnsubHeaders {
-        list_unsubscribe: format!(
-            "<https://{web_host}/u/{token}>, <mailto:{MAILTO_PREFIX}{token}@unsub.{mail_suffix}>"
-        ),
+        list_unsubscribe: match mailto_suffix {
+            Some(s) => format!("{https}, <mailto:{MAILTO_PREFIX}{token}@unsub.{s}>"),
+            None => https,
+        },
         list_unsubscribe_post: "List-Unsubscribe=One-Click".to_string(),
     }
 }
@@ -472,7 +476,6 @@ impl Store {
         now: u64,
     ) -> Result<()> {
         let mut mk = Self::mk_or_create_in(txn, mail_id, project_id)?;
-        let window = now.saturating_sub(super::mail_marketing::REACH_WINDOW_SECS);
         for r in recipients {
             let key = unsub_key(mail_id, r);
             let prev = txn
@@ -480,12 +483,11 @@ impl Store {
                 .get(key.as_str())?
                 .and_then(|v| u64_le(v.value()));
             match prev {
+                // Still counted: the sweep subtracts an address only when it removes its row,
+                // and moving the row to `now` here means it never will for the old time.
                 Some(t) => {
                     txn.open_table(MAIL_MK_REACH_BY_TIME)?
                         .remove(format!("{t:020}:{key}").as_str())?;
-                    if t < window {
-                        mk.reach_30d += 1;
-                    }
                 }
                 None => mk.reach_30d += 1,
             }

@@ -18,15 +18,18 @@ use tokio::net::UnixListener;
 /// records then point at a reserved-TLD name nobody can mistake for a real one.
 const DEV_FALLBACK_SUFFIX: &str = "m.mail.invalid";
 
-/// Mail settings from the flags: the record suffix (default `m.{domain}`), the SES region, and
-/// jkbase's inbound MX (`mx.{domain}`), where the mailto unsubscribe address's MX points.
+/// Mail settings from the flags: the record suffix (default `m.{domain}`), the SES region, and,
+/// once one runs, jkbase's inbound MX, where the mailto unsubscribe address's MX points.
 fn settings(args: &Args) -> anyhow::Result<MailSettings> {
-    let mx = format!("mx.{}", args.domain);
+    let with_mx = |s: MailSettings| match &args.mail_inbound_mx {
+        Some(mx) => s.with_mx_host(mx),
+        None => s,
+    };
     if let Some(suffix) = &args.mail_dns_suffix {
-        return Ok(MailSettings::new(suffix, &args.mail_ses_region)?.with_mx_host(&mx));
+        return Ok(with_mx(MailSettings::new(suffix, &args.mail_ses_region)?));
     }
     match MailSettings::new(&format!("m.{}", args.domain), &args.mail_ses_region) {
-        Ok(s) => Ok(s.with_mx_host(&mx)),
+        Ok(s) => Ok(with_mx(s)),
         // A bare dev domain (`--domain localhost`) has no usable `m.` suffix. Without mail DNS
         // configured that only affects the records mail commands print, so boot as before.
         Err(e) if args.mail_dns_zone_id.is_none() && args.mail_dns_token_file.is_none() => {
@@ -106,6 +109,8 @@ pub(crate) struct MailBoot {
     /// `mail.{domain}`: the host of the unsubscribe and confirmation links (the proxy forwards it
     /// to the edge).
     web_host: String,
+    /// `--mail-inbound-mx` is set: marketing mail names the mailto address.
+    settings_mailto: bool,
 }
 
 pub(crate) fn prepare(args: &Args) -> anyhow::Result<MailBoot> {
@@ -115,7 +120,8 @@ pub(crate) fn prepare(args: &Args) -> anyhow::Result<MailBoot> {
     edge_http_addr(args)?;
     let edge = edge_socket(args)?;
     let web_host = format!("mail.{}", args.domain);
-    Ok(MailBoot { settings, provider, mail_provider, edge, web_host })
+    let settings_mailto = args.mail_inbound_mx.is_some();
+    Ok(MailBoot { settings, provider, mail_provider, edge, web_host, settings_mailto })
 }
 
 /// Spawn the mail loops: the DNS reconciler (without a DNS provider it still garbage-collects and
@@ -142,7 +148,8 @@ pub(crate) fn spawn(boot: MailBoot, state: &Arc<AppState>) {
     match boot.edge {
         Some((listener, uid)) => {
             let edge = EdgeState::new(state.store.clone(), mail.guard.suffix(), mail.provision_kick.clone())
-                .with_web_host(&boot.web_host);
+                .with_web_host(&boot.web_host)
+                .with_mailto(boot.settings_mailto);
             let router = edge_router(Arc::new(edge));
             tracing::info!(edge_uid = uid, "mail edge socket: serving");
             tokio::spawn(crate::mail_edge::serve(listener, uid, router, crate::mail_edge::so_peercred_uid));

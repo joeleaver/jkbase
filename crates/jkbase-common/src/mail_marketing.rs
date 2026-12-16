@@ -261,6 +261,10 @@ pub struct ConfirmItem {
     /// The project's own marketing tenant (`prj-<mail-id>-mk`).
     pub provider_tenant: String,
     pub configuration_set: String,
+    /// When the lease ends (unix seconds). The edge doesn't hand the message to the provider
+    /// after this, since the server may lease it again then; `None` from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

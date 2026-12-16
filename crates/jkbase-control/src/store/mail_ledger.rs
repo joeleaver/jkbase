@@ -87,6 +87,24 @@ impl Store {
                 });
             }
         }
+        // A marketing send has one recipient, who may have left (or bounced) since the gate: an
+        // unsubscribe must stop mail already waiting in the spool too (P0-MAIL-11).
+        if let (Some(list), [rcpt]) = (rec.list.as_deref(), &rec.recipients[..]) {
+            if let Some(what) = Self::unsub_blocks_in(&txn, &rec.mail_id, rcpt, list)? {
+                return Ok(CheckResponse::Drop {
+                    reason: format!("the recipient unsubscribed from {what}"),
+                });
+            }
+            let suppressed = txn
+                .open_table(MAIL_SUPPRESSION)?
+                .get(suppression_key(&rec.mail_id, rcpt).as_str())?
+                .is_some();
+            if suppressed {
+                return Ok(CheckResponse::Drop {
+                    reason: "the recipient is on the suppression list".into(),
+                });
+            }
+        }
         Ok(CheckResponse::Proceed)
     }
 

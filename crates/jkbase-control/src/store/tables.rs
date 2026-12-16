@@ -208,6 +208,10 @@ pub(super) const MAIL_ADMIN_FLAGS: TableDefinition<&str, &[u8]> = TableDefinitio
 /// [`super::TenantMailEvent`]. Never holds anything about a confirmation.
 pub(super) const MAIL_TENANT_EVENTS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("mail_tenant_events");
+/// The last event sequence number handed out per `mail_id` (u64 LE). Kept apart from the events
+/// so the retention sweep emptying a quiet project never resets its cursor.
+pub(super) const MAIL_TENANT_EVENT_SEQ: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_tenant_event_seq");
 /// Cluster fleet membership (HA), one row per `jkbase-server` host instance, keyed
 /// by `host_id`. The leader's placement + dead-host detection (P3) read this; at HA
 /// P0 it is schema only — CRUD + tests, no loop touches it yet.

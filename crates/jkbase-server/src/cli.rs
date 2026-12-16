@@ -246,6 +246,12 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_DNS_TOKEN_FILE")]
     pub(crate) mail_dns_token_file: Option<PathBuf>,
 
+    /// jkbase's inbound MX host (M4). Set, marketing mail names the mailto unsubscribe address
+    /// `u-…@unsub.{suffix}` and its MX record points here; unset (until the listener runs), the
+    /// one-click HTTPS link is the only unsubscribe, so no address goes unread.
+    #[arg(long, env = "JKBASE_MAIL_INBOUND_MX")]
+    pub(crate) mail_inbound_mx: Option<String>,
+
     /// SES region (bounce domains' feedback MX).
     #[arg(long, env = "JKBASE_MAIL_SES_REGION", default_value = "ca-central-1")]
     pub(crate) mail_ses_region: String,

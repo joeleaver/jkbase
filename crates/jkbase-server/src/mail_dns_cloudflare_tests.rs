@@ -108,7 +108,7 @@ fn txt(name: &str) -> DnsRecord {
 async fn listing_returns_only_guarded_names() {
     let (dns, _) = fake(vec![
         rec("a", "api.jkbase.app", "A", "1.2.3.4"),
-        rec("b", "unsub.m.jkbase.app", "MX", "x"),
+        rec("b", "other.m.jkbase.app", "MX", "x"),
         rec("c", &format!("{DOM}.bounce.m.jkbase.app"), "TXT", "\"v=spf1\""),
         rec("d", &format!("jk1.{DOM}.dkim.evilm.jkbase.app"), "TXT", "x"),
     ])
@@ -126,7 +126,7 @@ async fn writes_outside_the_fence_never_reach_cloudflare() {
     ])
     .await;
     // Create at a platform name, a look-alike, and a name merely under m.
-    for name in ["api.jkbase.app", "x.evilm.jkbase.app", "unsub.m.jkbase.app"] {
+    for name in ["api.jkbase.app", "x.evilm.jkbase.app", "other.m.jkbase.app"] {
         assert!(dns.create_record(&txt(name)).await.is_err(), "{name}");
     }
     // Update/delete a platform record by id, even with an in-fence new name.

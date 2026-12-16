@@ -303,6 +303,12 @@ impl Store {
                 {
                     continue;
                 }
+                // An expired lease is void before the entry is leased again: its link never goes
+                // live, and a late report of it is refused, so one address has one live
+                // confirmation at a time (the edge also never submits past its lease).
+                if let Some(old) = entry.lease.take() {
+                    Self::void_confirm_in(&txn, &old, now)?;
+                }
                 let st = Self::get_unsub_in(&txn, &mk.mail_id, &entry.address)?;
                 if !Self::confirm_eligible_in(&txn, &mk.mail_id, &entry.address, st.as_ref(), now)?
                 {
@@ -361,6 +367,7 @@ impl Store {
                     link: format!("https://{}/c/{token}", ctx.web_host),
                     provider_tenant: tenant.clone(),
                     configuration_set: tenant.clone(),
+                    lease_until: Some(until),
                 });
             }
             Self::put_mk_in(&txn, &mk)?;
@@ -377,6 +384,20 @@ impl Store {
             Some(v) => Ok(Some(decode(v.value())?)),
             None => Ok(None),
         }
+    }
+
+    /// A lease that ran out: [`ConfirmState::Failed`], its link removed.
+    fn void_confirm_in(txn: &redb::WriteTransaction, conf_id: &str, now: u64) -> Result<()> {
+        let Some(mut c) = Self::get_confirm_in(txn, conf_id)? else {
+            return Ok(());
+        };
+        if !matches!(c.state, ConfirmState::Leased { .. }) {
+            return Ok(());
+        }
+        c.state = ConfirmState::Failed { at: now };
+        txn.open_table(MAIL_CONFIRM_TOKENS)?
+            .remove(c.token_hash.as_str())?;
+        Self::put_confirm_in(txn, &c)
     }
 
     pub(super) fn put_confirm_in(txn: &redb::WriteTransaction, c: &ConfirmSend) -> Result<()> {

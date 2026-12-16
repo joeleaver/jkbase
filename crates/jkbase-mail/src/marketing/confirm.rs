@@ -10,8 +10,11 @@
 //! sender domain and the link. It never goes through the send gate and never counts against the
 //! project's send cap.
 //!
-//! A lease the worker doesn't report on in time (a crash between submit and report) is handed out
-//! again, so a confirmation can, rarely, be sent twice; it is never lost.
+//! The worker never submits past its lease ([`LEASE_MARGIN`] before it ends), and retries a
+//! failed report a few times (the report is idempotent). The server voids an expired lease before
+//! handing the entry out again, so its link never goes live. Only a crash between submit and
+//! report can still, rarely, send a confirmation twice (the second link is the live one); one is
+//! never lost.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +31,10 @@ use crate::backend::{DeliveryBackend, Submission, SubmitError};
 
 /// How often the worker asks for due confirmations.
 pub const CONFIRM_POLL: Duration = Duration::from_secs(60);
+/// Not submitted this close to its lease's end.
+pub const LEASE_MARGIN: u64 = 120;
+/// Tries at reporting a submitted confirmation, a second apart.
+const REPORT_TRIES: u32 = 4;
 /// Confirmations asked for per lease.
 const LEASE_MAX: u32 = 20;
 
@@ -88,6 +95,14 @@ impl ConfirmWorker {
     }
 
     async fn send_one(&self, item: &ConfirmItem, now: u64) -> bool {
+        if item
+            .lease_until
+            .is_some_and(|u| now.saturating_add(LEASE_MARGIN) >= u)
+        {
+            // The server will lease it again; sending now could make two.
+            tracing::warn!(conf_id = %item.conf_id, "confirmation lease too close to its end; left");
+            return false;
+        }
         let Some(raw) = build(item, now) else {
             tracing::error!(conf_id = %item.conf_id, "confirmation could not be built");
             self.failed(&item.conf_id, true).await;
@@ -108,9 +123,15 @@ impl ConfirmWorker {
                     conf_id: item.conf_id.clone(),
                     provider_message_id,
                 };
-                if let Err(e) = self.client.confirm_submitted(&r).await {
-                    // The lease runs out and the confirmation may be sent again (see the module).
-                    tracing::warn!(conf_id = %item.conf_id, error = %e, "confirmation report failed");
+                for n in 1..=REPORT_TRIES {
+                    match self.client.confirm_submitted(&r).await {
+                        Ok(_) => break,
+                        Err(e) if n == REPORT_TRIES => {
+                            // The lease runs out and is voided (see the module).
+                            tracing::warn!(conf_id = %item.conf_id, error = %e, "confirmation report failed");
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                    }
                 }
                 true
             }

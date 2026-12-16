@@ -148,6 +148,7 @@ impl Store {
         let _ = txn.open_table(MAIL_BODY_COUNTS)?;
         let _ = txn.open_table(MAIL_ADMIN_FLAGS)?;
         let _ = txn.open_table(MAIL_TENANT_EVENTS)?;
+        let _ = txn.open_table(MAIL_TENANT_EVENT_SEQ)?;
         let backfilled = projects::backfill_generations(&txn)?;
         txn.commit()?;
         if backfilled > 0 {

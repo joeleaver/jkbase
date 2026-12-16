@@ -116,6 +116,10 @@ pub async fn run_pass(
     report.retired_keys =
         tokio::task::spawn_blocking(move || store_c.retire_expired_dkim(now)).await??;
 
+    // jkbase's confirmation identity exists whether or not records are published here (dev, the
+    // on-box e2e, a host whose mail DNS is managed elsewhere): the provisioner registers it and
+    // confirmations lease only once it has.
+    let platform = ensure_platform_identity(store, settings, now).await?;
     let Some(provider) = provider else {
         return Ok(report);
     };
@@ -133,7 +137,6 @@ pub async fn run_pass(
         })
         .collect();
     let mut desired = desired_records(guard, &settings.ses_region, &inputs);
-    let platform = ensure_platform_identity(store, settings, now).await?;
     desired.extend(platform_records(
         guard,
         &settings.ses_region,

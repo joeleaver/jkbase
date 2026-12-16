@@ -314,19 +314,21 @@ async fn converge(
     // Tenants first: identities are associated with them. A stream added to a project that already
     // has identities (M2b's marketing tenant) gets every one of them before it counts as there, so
     // a send on it never names an identity its tenant lacks.
-    for stream in PROVISIONED_STREAMS {
+    // A stream that fails here stays unrecorded and is retried next pass; the rest of the row's
+    // work (pauses, key switches on the streams it has) still runs.
+    'streams: for stream in PROVISIONED_STREAMS {
         if row.streams.contains(&stream) {
             continue;
         }
         let tenant = provider_tenant_name(&row.mail_id, stream);
         if let Err(e) = provider.ensure_tenant(&tenant).await {
             failed(report, "ensure_tenant", &tenant, e);
-            return Ok(());
+            continue;
         }
         for domain in row.identities.keys() {
             if let Err(e) = provider.associate(&tenant, domain).await {
                 failed(report, "associate", domain, e);
-                return Ok(());
+                continue 'streams;
             }
         }
         report.tenants_created += 1;

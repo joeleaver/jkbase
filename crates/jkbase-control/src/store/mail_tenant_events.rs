@@ -87,11 +87,23 @@ impl Store {
         let mut t = txn.open_table(MAIL_TENANT_EVENTS)?;
         let lo = format!("{mail_id}:");
         let hi = format!("{mail_id};");
-        let last = match t.range(lo.as_str()..hi.as_str())?.next_back() {
+        // The cursor only moves forward: the counter outlives the retention sweep (the newest
+        // row covers rows written before the counter existed).
+        let mut seqs = txn.open_table(MAIL_TENANT_EVENT_SEQ)?;
+        let counted = match seqs.get(mail_id)? {
+            Some(v) => u64::from_le_bytes(
+                v.value()
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("bad event seq"))?,
+            ),
+            None => 0,
+        };
+        let newest = match t.range(lo.as_str()..hi.as_str())?.next_back() {
             Some(e) => decode::<TenantMailEvent>(e?.1.value())?.seq,
             None => 0,
         };
-        ev.seq = last + 1;
+        ev.seq = counted.max(newest) + 1;
+        seqs.insert(mail_id, ev.seq.to_le_bytes().as_slice())?;
         t.insert(
             event_key(mail_id, ev.seq).as_str(),
             serde_json::to_vec(&ev)?.as_slice(),

@@ -331,6 +331,7 @@ impl Store {
         for k in keys_with_prefix(&events, mail_id)? {
             events.remove(k.as_str())?;
         }
+        txn.open_table(MAIL_TENANT_EVENT_SEQ)?.remove(mail_id)?;
         Ok(())
     }
 
@@ -338,14 +339,12 @@ impl Store {
     pub(super) fn gc_marketing_in(txn: &redb::WriteTransaction, now: u64) -> Result<usize> {
         let mut removed = 0usize;
         // Marketing state of a `mail_id` no outbound row holds (a project deleted, or its slug's
-        // stale row replaced, while a step failed): dropped whole.
-        let held: std::collections::BTreeSet<String> = txn
-            .open_table(MAIL_OUTBOUND)?
-            .iter()?
-            .filter_map(|e| e.ok())
-            .filter_map(|(_, v)| serde_json::from_slice::<MailOutbound>(v.value()).ok())
-            .map(|o| o.mail_id)
-            .collect();
+        // stale row replaced, while a step failed): dropped whole. Fail closed: a row that can't
+        // be read is an error, never "no project holds this", which would wipe its unsubscribes.
+        let mut held = std::collections::BTreeSet::new();
+        for e in txn.open_table(MAIL_OUTBOUND)?.iter()? {
+            held.insert(decode::<MailOutbound>(e?.1.value())?.mail_id);
+        }
         let orphans: Vec<String> = txn
             .open_table(MAIL_MK_STATE)?
             .iter()?

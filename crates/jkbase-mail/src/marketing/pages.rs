@@ -32,12 +32,16 @@ use crate::policy::PolicyError;
 
 /// Largest form body: two short fields and a challenge, or a handful of boxes.
 const MAX_FORM: usize = 4096;
-/// A form body must arrive within this.
-const FORM_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A form body must arrive within this (a one-click body is ~26 bytes). It is read before the
+/// request takes a page slot, so a trickled body holds only its connection (bounded by the
+/// server's connection limit, like a slow head), never a slot.
+const FORM_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Re-subscribe requests waiting to reach the server.
 pub const RESUB_QUEUE: usize = 4096;
 /// Page requests in progress from one source address (IPv6 by /64).
 pub const PAGE_SOURCE_REQUESTS: usize = 16;
+/// Pools are per page family: the unsubscribe pages (RFC 8058 one-click, Undo) have their own, so
+/// load on the re-subscribe and confirmation pages can never keep a recipient from leaving.
 const PAGE_POOL: PoolLimits = PoolLimits {
     total_bytes: 0,
     total_requests: 1024,
@@ -52,6 +56,9 @@ pub struct PagesState {
     pub client: Arc<dyn MarketingClient>,
     pub pow: PowGate,
     resub: mpsc::Sender<ResubRequest>,
+    /// `/u…`: unsubscribe and Undo.
+    unsub_pool: Arc<Pool>,
+    /// `/r…` and `/c…`: re-subscribe and confirmation.
     pool: Arc<Pool>,
     now: fn() -> u64,
 }
@@ -73,6 +80,7 @@ impl PagesState {
             client,
             pow,
             resub: tx,
+            unsub_pool: Pool::new(PAGE_POOL),
             pool: Pool::new(PAGE_POOL),
             now,
         });
@@ -171,8 +179,11 @@ pub(crate) fn form_pairs(body: &[u8]) -> Vec<(String, String)> {
             match s[i] {
                 b'+' => out.push(b' '),
                 b'%' if i + 2 < s.len() => {
-                    let h = std::str::from_utf8(&s[i + 1..i + 3]).ok()?;
-                    out.push(u8::from_str_radix(h, 16).ok()?);
+                    let h = &s[i + 1..i + 3];
+                    if !h.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    out.push(u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()?);
                     i += 2;
                 }
                 b'%' => return None,
@@ -226,9 +237,9 @@ async fn form(req: Request) -> Option<Vec<(String, String)>> {
     })
 }
 
-/// A page-request slot for the caller's address; `None` = answer [`busy`].
-fn slot(st: &PagesState, req: &Request) -> Option<crate::api::admission::Ticket> {
-    st.pool.enter(ClientId::from_headers(req.headers())).ok()
+/// A page-request slot in `pool` for the caller's address; `None` = answer [`busy`].
+fn slot(pool: &Arc<Pool>, id: &ClientId) -> Option<crate::api::admission::Ticket> {
+    pool.enter(id.clone()).ok()
 }
 
 fn list_label(list: &str) -> String {
@@ -240,7 +251,7 @@ async fn unsub_page(
     Path(token): Path<String>,
     req: Request,
 ) -> Response {
-    let Some(_slot) = slot(&st, &req) else {
+    let Some(_slot) = slot(&st.unsub_pool, &ClientId::from_headers(req.headers())) else {
         return busy();
     };
     if !plausible_unsub_token(&token) {
@@ -273,10 +284,11 @@ async fn unsub_post(
     Path(token): Path<String>,
     req: Request,
 ) -> Response {
-    let Some(_slot) = slot(&st, &req) else {
+    let id = ClientId::from_headers(req.headers());
+    let Some(pairs) = form(req).await else {
         return busy();
     };
-    let Some(pairs) = form(req).await else {
+    let Some(_slot) = slot(&st.unsub_pool, &id) else {
         return busy();
     };
     if !plausible_unsub_token(&token) {
@@ -329,10 +341,11 @@ async fn undo_post(
     Path(token): Path<String>,
     req: Request,
 ) -> Response {
-    let Some(_slot) = slot(&st, &req) else {
+    let id = ClientId::from_headers(req.headers());
+    let Some(pairs) = form(req).await else {
         return busy();
     };
-    let Some(pairs) = form(req).await else {
+    let Some(_slot) = slot(&st.unsub_pool, &id) else {
         return busy();
     };
     let nonce = field(&pairs, "nonce").unwrap_or_default();
@@ -393,7 +406,7 @@ async fn resub_page(
     Path(project): Path<String>,
     req: Request,
 ) -> Response {
-    let Some(_slot) = slot(&st, &req) else {
+    let Some(_slot) = slot(&st.pool, &ClientId::from_headers(req.headers())) else {
         return busy();
     };
     if !plausible_project(&project) {
@@ -414,14 +427,15 @@ async fn resub_post(
     Path(project): Path<String>,
     req: Request,
 ) -> Response {
-    let Some(_slot) = slot(&st, &req) else {
-        return busy();
-    };
     if !plausible_project(&project) {
         return invalid_link();
     }
+    let id = ClientId::from_headers(req.headers());
     let source = source_key(&req);
     let Some(pairs) = form(req).await else {
+        return busy();
+    };
+    let Some(_slot) = slot(&st.pool, &id) else {
         return busy();
     };
     let address = trim_address(field(&pairs, "address").unwrap_or_default());
@@ -449,8 +463,13 @@ async fn resub_post(
             project_id: project,
             address: address.to_string(),
         };
-        if st.resub.send(r).await.is_err() {
-            tracing::error!("re-subscribe queue closed");
+        // Never wait for room while holding a slot: a full queue is load, answered as such.
+        match st.resub.try_send(r) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => return busy(),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::error!("re-subscribe queue closed");
+            }
         }
     }
     html(StatusCode::OK, page("Check your email", RESUB_DONE, false))
@@ -484,7 +503,7 @@ async fn confirm_page(
     Path(token): Path<String>,
     req: Request,
 ) -> Response {
-    let Some(_slot) = slot(&st, &req) else {
+    let Some(_slot) = slot(&st.pool, &ClientId::from_headers(req.headers())) else {
         return busy();
     };
     if !plausible_confirm_token(&token) {
@@ -522,10 +541,11 @@ async fn confirm_post(
     Path(token): Path<String>,
     req: Request,
 ) -> Response {
-    let Some(_slot) = slot(&st, &req) else {
+    let id = ClientId::from_headers(req.headers());
+    let Some(pairs) = form(req).await else {
         return busy();
     };
-    let Some(pairs) = form(req).await else {
+    let Some(_slot) = slot(&st.pool, &id) else {
         return busy();
     };
     if !plausible_confirm_token(&token) {

@@ -142,6 +142,9 @@ pub struct AuthorizeCtx<'a> {
     pub mail_suffix: &'a str,
     /// The edge's web host (`mail.{domain}`): marketing messages' one-click unsubscribe link.
     pub web_host: &'a str,
+    /// Whether jkbase's inbound MX receives the mailto unsubscribe address (M4): only then do
+    /// marketing messages name it.
+    pub mailto: bool,
     /// The in-memory per-minute burst limiter, asked last (so a refusal for any other reason
     /// spends no burst): `true` = room, and the message is counted.
     pub burst: &'a mut dyn FnMut(&str) -> bool,
@@ -385,7 +388,11 @@ impl Store {
                     from_domain.as_deref().unwrap_or_default(),
                     now,
                 )?;
-                Some(unsub_headers(&token, ctx.web_host, ctx.mail_suffix))
+                Some(unsub_headers(
+                    &token,
+                    ctx.web_host,
+                    ctx.mailto.then_some(ctx.mail_suffix),
+                ))
             }
             None => {
                 if let Some(hash) = req.body_hash.as_deref() {

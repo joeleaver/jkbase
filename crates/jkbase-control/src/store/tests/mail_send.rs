@@ -95,6 +95,7 @@ pub(super) fn authorize_at(store: &Store, r: &AuthorizeRequest, now: u64) -> Aut
                 now,
                 mail_suffix: SUFFIX,
                 web_host: WEB_HOST,
+                mailto: true,
                 burst: &mut |_| true,
             },
         )
@@ -441,6 +442,7 @@ fn burst_is_asked_last_and_a_refusal_reserves_nothing() {
                 now: NOW,
                 mail_suffix: SUFFIX,
                 web_host: WEB_HOST,
+                mailto: true,
                 burst: &mut deny,
             },
         )
@@ -453,6 +455,7 @@ fn burst_is_asked_last_and_a_refusal_reserves_nothing() {
                 now: NOW,
                 mail_suffix: SUFFIX,
                 web_host: WEB_HOST,
+                mailto: true,
                 burst: &mut deny,
             },
         )

@@ -61,6 +61,8 @@ pub struct EdgeState {
     pub mail_suffix: String,
     /// The edge's web host (`mail.{domain}`): unsubscribe and confirmation links.
     pub web_host: String,
+    /// Marketing messages name the mailto unsubscribe address (jkbase's inbound MX receives it).
+    pub mailto: bool,
     /// Wakes the provisioner when the reputation gate pauses a stream.
     pub provision_kick: Arc<tokio::sync::Notify>,
     pub burst: Mutex<BurstLimiter>,
@@ -74,6 +76,7 @@ impl EdgeState {
             store,
             mail_suffix: mail_suffix.to_string(),
             web_host: default_web_host(mail_suffix),
+            mailto: false,
             provision_kick,
             burst: Mutex::new(BurstLimiter::default()),
             now: crate::auth::timestamp,
@@ -89,6 +92,11 @@ fn default_web_host(mail_suffix: &str) -> String {
 impl EdgeState {
     pub fn with_web_host(mut self, web_host: &str) -> Self {
         self.web_host = web_host.to_string();
+        self
+    }
+
+    pub fn with_mailto(mut self, mailto: bool) -> Self {
+        self.mailto = mailto;
         self
     }
 }
@@ -165,6 +173,7 @@ async fn authorize(
                 now,
                 mail_suffix: &s.mail_suffix,
                 web_host: &s.web_host,
+                mailto: s.mailto,
                 burst: &mut burst,
             },
         )

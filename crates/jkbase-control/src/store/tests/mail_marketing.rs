@@ -5,7 +5,7 @@
 use super::mail_send::*;
 use super::*;
 use jkbase_common::mail_edge::{
-    Authorization, AuthorizeRequest, ProviderEventKind, RefusalCode, Stream,
+    Authorization, AuthorizeRequest, CheckResponse, ProviderEventKind, RefusalCode, Stream,
 };
 use jkbase_common::mail_marketing::{
     ConfirmApplied, ConfirmItem, ConfirmView, LookupResponse, Scope, UnsubResponse, UnsubVia,
@@ -488,6 +488,129 @@ fn a_re_created_project_sees_none_of_the_old_events() {
     assert_eq!(
         store.lookup_unsub_token(&tok).unwrap(),
         LookupResponse::Unknown
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn an_unsubscribe_stops_a_send_already_in_the_spool() {
+    let (store, path) = tmp_db();
+    let a = mk_sender(&store, "a", "t1", "a.example.com");
+    let tok = mail(&store, &a, "u@d.example", "news", NOW);
+    // Authorized (spooled, not yet sent), then the recipient leaves from an earlier message.
+    let held = ok(authorize_at(
+        &store,
+        &mk_req(&a, "u@d.example", "news"),
+        NOW + 1,
+    ));
+    let other = ok(authorize_at(
+        &store,
+        &mk_req(&a, "u@d.example", "offers"),
+        NOW + 1,
+    ));
+    assert_eq!(
+        store.check_mail_send(&held.send_id, SUFFIX).unwrap(),
+        CheckResponse::Proceed
+    );
+    unsub(&store, &tok, false, NOW + 2);
+    assert!(matches!(
+        store.check_mail_send(&held.send_id, SUFFIX).unwrap(),
+        CheckResponse::Drop { .. }
+    ));
+    // Only the list it left.
+    assert_eq!(
+        store.check_mail_send(&other.send_id, SUFFIX).unwrap(),
+        CheckResponse::Proceed
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn the_event_cursor_survives_a_quiet_month() {
+    let (store, path) = tmp_db();
+    let a = mk_sender(&store, "a", "t1", "a.example.com");
+    let m = mail_id(&store, "a");
+    let tok = mail(&store, &a, "u1@d.example", "news", NOW);
+    unsub(&store, &tok, false, NOW);
+    let first = store.list_tenant_mail_events(&m, 0, 100).unwrap();
+    let last = first.last().unwrap().seq;
+    // Thirty quiet days: the sweep empties the outbox.
+    let later = NOW + 31 * DAY;
+    store.gc_mail_ledger(later).unwrap();
+    assert!(
+        store
+            .list_tenant_mail_events(&m, 0, 100)
+            .unwrap()
+            .is_empty()
+    );
+    let tok = mail(&store, &a, "u2@d.example", "news", later);
+    unsub(&store, &tok, false, later + 1);
+    let next = store.list_tenant_mail_events(&m, last, 100).unwrap();
+    assert_eq!(
+        next.len(),
+        1,
+        "a consumer resuming after {last} sees the new event"
+    );
+    assert!(next[0].seq > last);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn reach_counts_an_address_once_across_its_window() {
+    let (store, path) = tmp_db();
+    let a = mk_sender(&store, "a", "t1", "a.example.com");
+    let m = mail_id(&store, "a");
+    let reach = |store: &Store| {
+        let txn = store.db.begin_write().unwrap();
+        Store::get_mk_in(&txn, &m).unwrap().unwrap().reach_30d
+    };
+    mail(&store, &a, "u@d.example", "news", NOW);
+    // Mailed again after 30 days, before the sweep ran: still one address.
+    mail(&store, &a, "u@d.example", "news", NOW + 31 * DAY);
+    assert_eq!(reach(&store), 1);
+    store.gc_mail_ledger(NOW + 31 * DAY + 1).unwrap();
+    assert_eq!(
+        reach(&store),
+        1,
+        "its row moved to the new send; the sweep keeps it"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn an_expired_lease_is_void_before_the_entry_is_leased_again() {
+    let (store, path) = tmp_db();
+    let a = mk_sender(&store, "a", "t1", "a.example.com");
+    let tok = mail(&store, &a, "u@d.example", "news", NOW);
+    unsub(&store, &tok, false, NOW);
+    store
+        .queue_resub_request("a", "u@d.example", NOW + 1)
+        .unwrap();
+    let first = lease(&store, NOW + 2);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].lease_until, Some(NOW + 2 + CONFIRM_LEASE_SECS));
+    // Nothing reported in time: the entry is leased again, and the old lease is gone for good.
+    let again = lease(&store, NOW + 3 + CONFIRM_LEASE_SECS);
+    assert_eq!(again.len(), 1);
+    assert_ne!(again[0].conf_id, first[0].conf_id);
+    assert_eq!(
+        store
+            .confirm_submitted(&first[0].conf_id, "prov-late", NOW + 4 + CONFIRM_LEASE_SECS)
+            .unwrap(),
+        ReportOutcome::Rejected,
+        "a late report of the void lease starts no window"
+    );
+    assert_eq!(
+        store
+            .confirm_view(&confirm_token(&first[0]), NOW + 5)
+            .unwrap(),
+        ConfirmView::Invalid
+    );
+    assert_eq!(
+        store
+            .confirm_submitted(&again[0].conf_id, "prov-2", NOW + 4 + CONFIRM_LEASE_SECS)
+            .unwrap(),
+        ReportOutcome::Applied
     );
     let _ = std::fs::remove_file(&path);
 }
