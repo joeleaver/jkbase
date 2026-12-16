@@ -920,6 +920,19 @@ differ):**
 - **Drain.** On stop the edge closes its copy of the listener (systemd keeps `:25` and its
   backlog), tells idle sessions `421 4.3.2` at once, lets a session inside DATA finish for
   `--smtp-drain-grace-secs` (20 s) and then `421`s it too; the unit's stop timeout is 40 s.
+- **jkbase's own addresses** (`src/inbound/platform.rs`; the mailto unsubscribe of §4(l)). The
+  server classifies `unsub.<suffix>` recipients at RCPT, since only it knows the suffix, and
+  answers a `platform` variant carrying the token it verified, so the edge routes on nothing it
+  parsed. `u-{token}@` is taken only for a token whose row exists and whose MAC verifies; a
+  made-up one is `550 5.1.1` after one read transaction, as is any other local part there;
+  `confirm@` (auto-replies to confirmations) is taken and discarded unread. Such a transaction
+  never holds a tenant's recipient: whichever kind comes second gets `452 4.5.3`, so the sender
+  sends it apart. It is capped at 64 KiB, skips SPF/DKIM/DMARC, the spool ceilings, the spool,
+  metering and the ledger, and before the `250` records each distinct token once
+  (idempotently) on the server; a server error or a lost socket is `451`, so a well-formed
+  unsubscribe is retried, never bounced. A hostile sender gets nothing new from it: the MX's
+  per-address session, recipient and rejected-command limits apply, and a token it holds can do
+  no more than the one-click POST already can.
 - **Not done in M4:** the edge's resolver (the host's is jkbase-server's forwarder on
   `172.16.0.1`, which the edge's `IPAddressDeny` blocks; choosing one is M6), the socket unit's
   install and `:25` in the firewalls (M6), a tenant-facing inbound log (`jkbase mail log` covers
@@ -1146,7 +1159,9 @@ a gap):**
   GETs read on a read transaction even for a valid token; only a real change takes the writer. **The mailto address
   `u-{token}@unsub.<suffix>` and its MX are added only with `--mail-inbound-mx`**, that is once
   M4's listener receives them. An address nobody reads would lose the unsubscribes of every client
-  that uses it.
+  that uses it. The MX receives it as one of jkbase's own addresses (§4(h) "As built in M4"): the
+  message records the token's list unsubscribe (`/v1/unsub/mailto`, no Undo, as RFC 8058 needs
+  none) before the `250`.
 - **Gate and spool.** A marketing send names a `list`, has exactly one recipient, and is refused
   as `unsubscribed` when the recipient's newest record for that list (or a newer "all") is an
   unsubscribe. The worker's pre-submit check asks again, so mail already waiting in the spool is
@@ -1296,9 +1311,9 @@ per junk connection near zero.
 | M2 | `jkbase-mail` process + unit, local-socket protocol, HTTP send API, policy, spool, `DeliveryBackend` + `SesBackend` + `CaptureBackend`, SNS events, suppression, reputation gate, approval flow, metering | **done**: merged in PR #156 (2026-12-15), not deployed; the live SES sandbox send passed through the SQS event path (as built in §4(f)) |
 | M3 | VM submission on `172.16.0.1:587` | **built** in PR #164 (as built in §4(d)); not deployed, the socket unit not installed |
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | **done**: merged in PR #161 (2026-12-15, `07df3f7`), not deployed, `:25` not opened (as built in §4(h)) |
-| M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | **done**: PR #160 (2026-12-15), not deployed. The live SES sandbox proof covered the -mk tenant, one-click unsubscribe, the PoW re-subscribe, a confirmation sent on -mk from `unsub.`, and per-stream events (as built in §4(l)). The mailto address and its MX wait for M4 (`--mail-inbound-mx`) |
+| M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | **done**: PR #160 (2026-12-15), not deployed. The live SES sandbox proof covered the -mk tenant, one-click unsubscribe, the PoW re-subscribe, a confirmation sent on -mk from `unsub.`, and per-stream events (as built in §4(l)). The mailto address and its MX wait for M4 (`--mail-inbound-mx`); the MX receives the mailto unsubscribe since PR "mailto unsubscribe" (§4(h) "As built in M4") |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
-| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the AWS event path exactly as listed in §4(f) "As built in M2": topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1), queue `jkbase-mail-events` (policy: `sqs:SendMessage` only from the topic via `aws:SourceArn`) with 14-day retention (raise it from the 4 it was created with) and DLQ `jkbase-mail-events-dlq` (`maxReceiveCount` 5), the `jkbase-mail-send` SQS statement, and the unit's `--sqs-queue-url`, plus alarms on the DLQ's depth and on the events queue's `ApproximateAgeOfOldestMessage`, first tenants (Joe's projects, lost-conn). Steps, checks and undo: `docs/mail-activation-runbook.md` | ops |
+| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the AWS event path exactly as listed in §4(f) "As built in M2": topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1), queue `jkbase-mail-events` (policy: `sqs:SendMessage` only from the topic via `aws:SourceArn`) with 14-day retention (raise it from the 4 it was created with) and DLQ `jkbase-mail-events-dlq` (`maxReceiveCount` 5), the `jkbase-mail-send` SQS statement, and the unit's `--sqs-queue-url`, plus alarms on the DLQ's depth and on the events queue's `ApproximateAgeOfOldestMessage`, first tenants (Joe's projects, lost-conn). Turn on `--mail-inbound-mx` only once the MX is up and reachable on `:25`: from then on every marketing message names `u-{token}@unsub.<suffix>` and the reconciler publishes its MX, and the MX records those unsubscribes; with the flag on and the MX down, mailto unsubscribes wait in senders' queues. Steps, checks and undo: `docs/mail-activation-runbook.md` | ops |
 
 M1 → M2 → M3 are sequential; M2b follows M2. M4 depends only on M1 and can run beside M2.
 Phase 2 (mailboxes) is outlined in §12 and starts after M6.

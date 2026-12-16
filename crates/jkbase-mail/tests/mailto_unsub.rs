@@ -103,20 +103,23 @@ impl Mx {
         let edge = h.edge().await;
         let fail_mailto = Arc::new(AtomicBool::new(false));
         let fail = fail_mailto.clone();
-        let state = EdgeState::new(h.store.clone(), SUFFIX, Arc::new(Notify::new())).with_mailto(true);
+        let state =
+            EdgeState::new(h.store.clone(), SUFFIX, Arc::new(Notify::new())).with_mailto(true);
         let inbound = InboundEdge::new(h.store.clone(), Arc::new(StubHost), SUFFIX);
         let router = edge_router(Arc::new(state))
             .merge(inbound_router(Arc::new(inbound)))
-            .layer(middleware::from_fn(move |req: Request<Body>, next: Next| {
-                let fail = fail.load(Ordering::SeqCst) && req.uri().path() == PATH_UNSUB_MAILTO;
-                async move {
-                    if fail {
-                        StatusCode::SERVICE_UNAVAILABLE.into_response()
-                    } else {
-                        next.run(req).await
+            .layer(middleware::from_fn(
+                move |req: Request<Body>, next: Next| {
+                    let fail = fail.load(Ordering::SeqCst) && req.uri().path() == PATH_UNSUB_MAILTO;
+                    async move {
+                        if fail {
+                            StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        } else {
+                            next.run(req).await
+                        }
                     }
-                }
-            }));
+                },
+            ));
         let sock = h.dir.path().join("mx-edge.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -135,7 +138,13 @@ impl Mx {
             budget,
             Arc::new(Notify::new()),
         ));
-        let srv = start(SmtpConfig::new(MX, MAX_INBOUND_MESSAGE_BYTES), handler, None, limits(10)).await;
+        let srv = start(
+            SmtpConfig::new(MX, MAX_INBOUND_MESSAGE_BYTES),
+            handler,
+            None,
+            limits(10),
+        )
+        .await;
         Mx {
             h,
             edge,
@@ -180,7 +189,10 @@ impl Mx {
 
     /// Nothing went into the tenant spool.
     async fn spool_empty(&self) {
-        assert!(self.spool.all().await.unwrap().is_empty(), "nothing spooled");
+        assert!(
+            self.spool.all().await.unwrap().is_empty(),
+            "nothing spooled"
+        );
     }
 }
 
@@ -217,7 +229,10 @@ async fn an_emailed_mailto_unsubscribe_is_recorded() {
     assert_eq!(data(&mut c, UNSUB_MAIL).await, 250);
 
     assert!(mx.unsubscribed("carol@example.org", "news").await);
-    assert!(!mx.unsubscribed("carol@example.org", "offers").await, "that list only");
+    assert!(
+        !mx.unsubscribed("carol@example.org", "offers").await,
+        "that list only"
+    );
     assert_eq!(mx.unsubscribe_events(), 1);
     // A client that sends it again changes nothing.
     assert_eq!(c.cmd("MAIL FROM:<>").await, 250);
@@ -262,8 +277,14 @@ async fn unsubscribe_and_tenant_recipients_dont_mix() {
 
     assert_eq!(c.cmd("MAIL FROM:<erin@example.org>").await, 250);
     assert_eq!(rcpt(&mut c, &mailto).await.0, 250);
-    assert_eq!(rcpt(&mut c, &format!("confirm@{CONFIRM_DOMAIN}")).await.0, 250);
-    assert_eq!(rcpt(&mut c, &format!("support@{HOST}")).await, (452, "4.5.3".into()));
+    assert_eq!(
+        rcpt(&mut c, &format!("confirm@{CONFIRM_DOMAIN}")).await.0,
+        250
+    );
+    assert_eq!(
+        rcpt(&mut c, &format!("support@{HOST}")).await,
+        (452, "4.5.3".into())
+    );
     assert_eq!(data(&mut c, UNSUB_MAIL).await, 250);
     assert!(mx.unsubscribed("erin@example.org", "news").await);
     mx.spool_empty().await;
@@ -285,17 +306,28 @@ async fn forged_tokens_are_refused_and_confirm_is_discarded() {
 
     let mut c = mx.client().await;
     assert_eq!(c.cmd("MAIL FROM:<mallory@example.net>").await, 250);
-    for to in [made_up, altered, format!("postmaster@{domain}"), format!("u-short@{domain}")] {
+    for to in [
+        made_up,
+        altered,
+        format!("postmaster@{domain}"),
+        format!("u-short@{domain}"),
+    ] {
         assert_eq!(rcpt(&mut c, &to).await, (550, "5.1.1".into()), "{to}");
     }
     assert_eq!(rcpt(&mut c, &format!("confirm@{domain}")).await.0, 250);
-    assert_eq!(data(&mut c, "Subject: Out of office\r\n\r\naway").await, 250);
+    assert_eq!(
+        data(&mut c, "Subject: Out of office\r\n\r\naway").await,
+        250
+    );
     assert!(!mx.unsubscribed("frank@example.org", "news").await);
     assert_eq!(mx.unsubscribe_events(), 0);
 
     assert_eq!(c.cmd("MAIL FROM:<frank@example.org>").await, 250);
     assert_eq!(rcpt(&mut c, &mailto).await.0, 250);
-    let big = format!("Subject: x\r\n\r\n{}", format!("{}\r\n", "a".repeat(998)).repeat(70));
+    let big = format!(
+        "Subject: x\r\n\r\n{}",
+        format!("{}\r\n", "a".repeat(998)).repeat(70)
+    );
     assert_eq!(data(&mut c, &big).await, 552);
     assert!(!mx.unsubscribed("frank@example.org", "news").await);
     assert_eq!(mx.auth.0.load(Ordering::SeqCst), 0);

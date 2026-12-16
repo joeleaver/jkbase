@@ -9,6 +9,9 @@ use async_trait::async_trait;
 use hyper::StatusCode;
 use jkbase_common::mail_inbound::*;
 
+use jkbase_common::mail_marketing::UnsubResponse;
+
+use crate::marketing::MarketingClient;
 use crate::policy::{PolicyError, UdsPolicyClient, classify};
 
 /// A delivery waits on the server waking the app VM (a cold boot is seconds) and on the app's
@@ -32,6 +35,8 @@ pub trait InboundPolicy: Send + Sync {
     async fn failed(&self, report: &InboundFailedReport) -> Result<(), PolicyError>;
     /// The `mx.{domain}` certificate, or `None` while there isn't one.
     async fn mx_tls(&self) -> Result<Option<MxTlsResponse>, PolicyError>;
+    /// A message reached `u-{token}@unsub.…` ([`PlatformRcpt::Unsubscribe`]): record it.
+    async fn unsubscribe_mailto(&self, token: &str) -> Result<UnsubResponse, PolicyError>;
 }
 
 pub struct UdsInboundPolicy {
@@ -98,5 +103,9 @@ impl InboundPolicy for UdsInboundPolicy {
         serde_json::from_slice(&body)
             .map(Some)
             .map_err(|_| PolicyError::Retryable("mx-tls: unreadable answer".into()))
+    }
+
+    async fn unsubscribe_mailto(&self, token: &str) -> Result<UnsubResponse, PolicyError> {
+        MarketingClient::unsubscribe_mailto(&self.short, token).await
     }
 }

@@ -82,7 +82,28 @@ pub enum RcptResponse {
     Reject { reason: RcptReject },
     /// `452`: try later (daily cap, project can't run now).
     Defer { reason: RcptDefer },
+    /// jkbase's own address under `unsub.{suffix}` (§4(l)): accept, for no project. The message
+    /// is never spooled, authenticated or delivered; only `action` happens, before the `250`.
+    Platform {
+        action: PlatformRcpt,
+        /// Largest message taken ([`MAX_PLATFORM_MESSAGE_BYTES`]).
+        max_size: u64,
+    },
 }
+
+/// What a message to one of jkbase's own addresses does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlatformRcpt {
+    /// `u-{token}@`: record the unsubscribe ([`crate::mail_marketing::PATH_UNSUB_MAILTO`]) with
+    /// this token, which the server verified at RCPT. The edge parses nothing out of the address.
+    Unsubscribe { token: String },
+    /// `confirm@`: auto-replies and bounces to jkbase's confirmations. Taken and discarded unread.
+    Discard,
+}
+
+/// A mailto unsubscribe is a few lines; nothing to jkbase's own addresses needs more.
+pub const MAX_PLATFORM_MESSAGE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -383,6 +404,16 @@ mod tests {
         let j = serde_json::to_value(&r).unwrap();
         assert_eq!(j["result"], "reject");
         assert_eq!(j["reason"], "unknown_domain");
+        let p = RcptResponse::Platform {
+            action: PlatformRcpt::Unsubscribe { token: "t".into() },
+            max_size: MAX_PLATFORM_MESSAGE_BYTES,
+        };
+        let j = serde_json::to_value(&p).unwrap();
+        assert_eq!(
+            (&j["result"], &j["action"]["kind"]),
+            (&"platform".into(), &"unsubscribe".into())
+        );
+        assert_eq!(serde_json::from_value::<RcptResponse>(j).unwrap(), p);
         let d = serde_json::to_value(DeliverResponse::Retry { reason: "x".into() }).unwrap();
         assert_eq!(d["outcome"], "retry");
     }

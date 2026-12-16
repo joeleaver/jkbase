@@ -13,6 +13,7 @@ use axum::http::{Request, StatusCode};
 use common::marketing::*;
 use common::*;
 use http_body_util::BodyExt;
+use jkbase_common::mail_edge::Stream;
 use jkbase_common::mail_marketing::ResubRequest;
 use jkbase_mail::marketing::MarketingClient;
 use jkbase_mail::marketing::confirm::ConfirmWorker;
