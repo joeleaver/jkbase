@@ -147,6 +147,7 @@ impl Store {
             domain,
             max_size: MAX_INBOUND_MESSAGE_BYTES,
             queued_bytes_max: quota.mail_queued_bytes_max,
+            tenant: md.tenant_id,
         })
     }
 

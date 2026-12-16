@@ -438,3 +438,10 @@ async fn the_host_spool_ceiling_defers() {
     let (code, text) = c.reply().await.unwrap();
     assert_eq!((code, &text[..5]), (452, "4.3.1"));
 }
+
+/// The edge never has more deliveries open than the server has slots, so the server's slots
+/// never decide whose mail goes next: the edge's fair schedule does.
+const _: () = assert!(
+    jkbase_mail::inbound::dispatch::CONCURRENCY
+        <= jkbase_control::mail::inbound::DELIVER_CONCURRENCY
+);

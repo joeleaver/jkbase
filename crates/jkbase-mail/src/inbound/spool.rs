@@ -32,6 +32,10 @@ const MAX_IN_ID: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Copy {
     pub project_id: String,
+    /// The project's owner when RCPT accepted it: the dispatcher's fairness key, nothing more.
+    /// `""` in a row from before it was recorded (the project then stands alone).
+    #[serde(default)]
+    pub tenant: String,
     /// As received in RCPT TO.
     pub recipient: String,
     pub attempts: u32,
@@ -390,6 +394,7 @@ mod tests {
                 .iter()
                 .map(|(p, r)| Copy {
                     project_id: (*p).into(),
+                    tenant: String::new(),
                     recipient: (*r).into(),
                     attempts: 0,
                     next_attempt_unix: 1,

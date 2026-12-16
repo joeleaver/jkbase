@@ -64,10 +64,14 @@ fn rcpt_gate_decisions() {
 
     match rcpt(&store, "Support@ACME.test", cfg.clone()) {
         RcptResponse::Accept {
-            project_id, domain, ..
+            project_id,
+            domain,
+            tenant,
+            ..
         } => {
             assert_eq!(project_id, "p1");
             assert_eq!(domain, "acme.test");
+            assert_eq!(tenant, "t1", "the edge's fairness key is the owner");
         }
         r => panic!("{r:?}"),
     }

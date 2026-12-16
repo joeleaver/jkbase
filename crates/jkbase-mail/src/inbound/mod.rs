@@ -15,6 +15,7 @@ pub mod auth;
 pub mod dispatch;
 pub mod mx;
 pub mod policy;
+pub mod schedule;
 pub mod spool;
 
 use std::sync::Arc;
@@ -33,6 +34,8 @@ use crate::spool_budget::SpoolBudget;
 #[derive(Debug, Clone)]
 pub struct Accepted {
     pub project_id: String,
+    /// The project's owner, as the server named it (`""` from an older server).
+    pub tenant: String,
     pub max_size: u64,
     pub queued_bytes_max: u64,
 }
@@ -123,6 +126,7 @@ impl Handler for InboundHandler {
                 project_id,
                 max_size,
                 queued_bytes_max,
+                tenant,
                 ..
             } => {
                 if self.budget.project(&project_id) >= queued_bytes_max {
@@ -130,6 +134,7 @@ impl Handler for InboundHandler {
                 }
                 Ok(Accepted {
                     project_id,
+                    tenant,
                     max_size,
                     queued_bytes_max,
                 })
@@ -204,6 +209,7 @@ impl Handler for InboundHandler {
                 .iter()
                 .map(|(to, a)| Copy {
                     project_id: a.project_id.clone(),
+                    tenant: a.tenant.clone(),
                     recipient: to.clone(),
                     attempts: 0,
                     next_attempt_unix: received_unix,

@@ -779,8 +779,12 @@ differ):**
   deleted.
 - **Dispatch.** A message is reported before any copy goes out; `409` there (a domain changed hands
   since RCPT) drops it; any other refusal leaves it to be reported again. Copies go eight at a
-  time across all messages and two for one project, so an app that hangs slows only its own
-  mail; each is retried apart on 1 min doubling to 1 h, until 3 days after receipt, then reported
+  time across all messages, at most two for one tenant, a free slot going to the tenant served
+  longest ago (then its least recently served project, then the earliest-due copy); a project
+  whose try held its slot and came to nothing rests as long as the try took, so an app that hangs
+  gets its slots at most half the time and can't delay other tenants' mail. A fast "server
+  unavailable" closes a gate (5 s doubling to 60 s, then one probe at a time) instead of
+  retrying at once. Each copy is retried apart on 1 min doubling to 1 h, until 3 days after receipt, then reported
   failed and dropped. A message whose body is gone is dropped. A server that can't be reached counts no
   attempt. Nothing is ever bounced.
 - **Differs from §4(g): the server POSTs to the app VM itself, not through `jkbase-proxy`.** It

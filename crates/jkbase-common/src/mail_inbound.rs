@@ -73,6 +73,10 @@ pub enum RcptResponse {
         max_size: u64,
         /// The project's spool ceiling (inbound and outbound together, `mail_queued_bytes`).
         queued_bytes_max: u64,
+        /// The project's owner: the edge's delivery-fairness key (one tenant's apps can't take
+        /// another's delivery slots), never an authority. `""` from an older server.
+        #[serde(default)]
+        tenant: String,
     },
     /// `550`: never accepted (unknown domain, local part not in the rules, inbound off).
     Reject { reason: RcptReject },
@@ -186,12 +190,15 @@ pub struct SignedFields<'a> {
     pub body_sha256: &'a str,
 }
 
-/// A header value for `s`: printable ASCII (space included) as is, `%` and every other byte of
-/// its UTF-8 as `%XX`. Plain addresses come out unchanged.
+/// A header value for `s`: printable ASCII (inner spaces included) as is, `%`, a leading or
+/// trailing space and every other byte of its UTF-8 as `%XX`. Plain addresses come out unchanged.
 pub fn header_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if (0x20..0x7f).contains(&b) && b != b'%' {
+    let last = s.len().saturating_sub(1);
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        // An edge space too: HTTP stacks trim a header value, which would break the signature.
+        let edge_space = b == b' ' && (i == 0 || i == last);
+        if (0x20..0x7f).contains(&b) && b != b'%' && !edge_space {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -318,6 +325,8 @@ mod tests {
         }
         assert_eq!(header_value("support@acme.example"), "support@acme.example");
         assert_eq!(header_value("ü@x"), "%C3%BC@x");
+        assert_eq!(header_value(" a b "), "%20a b%20");
+        assert_eq!(decode_header_value("%20a b%20").as_deref(), Some(" a b "));
         assert_eq!(decode_header_value("%zz"), None);
         assert_eq!(decode_header_value("%C3"), None, "not UTF-8");
         let f = |from| SignedFields {
