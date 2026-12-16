@@ -974,9 +974,7 @@ a gap):**
   - A bounce on a confirmation blocks the address from confirmations for good; a complaint blocks
     it for 180 days. The block is platform-wide, so a tenant probing the gate can also learn that
     an address complained about another project's confirmation, a leak of the same size as the
-    accepted one above. Joe accepted it on 2026-12-15 (D16): a complaint about jkbase's own
-    confirmation is about jkbase's reputation, and a per-project block would let a hostile tenant
-    keep confirming to an address that already complained.
+    accepted one above. Joe accepted it on 2026-12-15 (D16).
 - **Events outbox.** `GET /projects/{id}/mail/events?after=` lists deliveries, hard bounces and
   complaints per stream, plus the unsubscribe lifecycle, with nothing about confirmations. It keeps
   30 days and at most 10,000 events. Its cursor is a counter the retention sweep never deletes.
