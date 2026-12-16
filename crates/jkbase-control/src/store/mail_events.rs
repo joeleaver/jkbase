@@ -316,7 +316,8 @@ impl Store {
         let Some(o) = self.get_mail_outbound(project_id)? else {
             return Ok(false);
         };
-        let Some(address) = canonical_address(address) else {
+        // Typed by the owner: surrounding blanks aren't part of the address.
+        let Some(address) = canonical_address(address.trim()) else {
             return Ok(false);
         };
         let txn = self.db.begin_write()?;

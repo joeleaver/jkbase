@@ -156,7 +156,8 @@ impl Store {
 
     /// The form's request. Never says what happened; malformed input is just ignored.
     pub fn queue_resub_request(&self, project_id: &str, address: &str, now: u64) -> Result<()> {
-        let Some(folded) = policy::outbound_address(address) else {
+        // Typed into a form: surrounding blanks aren't part of the address.
+        let Some(folded) = policy::outbound_address(address.trim()) else {
             return Ok(());
         };
         let txn = self.db.begin_write()?;
