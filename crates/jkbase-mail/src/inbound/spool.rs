@@ -95,6 +95,9 @@ pub struct InboundSpool {
     store: RedbControlStore,
     bodies: PathBuf,
     budget: Arc<SpoolBudget>,
+    /// Envelope changes are read-modify-write of the stored row under this lock, so copies of
+    /// one message settled at the same time can't write each other's state back.
+    writes: tokio::sync::Mutex<()>,
 }
 
 impl InboundSpool {
@@ -111,6 +114,7 @@ impl InboundSpool {
             store,
             bodies,
             budget,
+            writes: tokio::sync::Mutex::new(()),
         };
         let rows = spool.store.scan_prefix(ENVELOPES, b"").await?;
         let live: BTreeSet<String> = rows
@@ -226,8 +230,29 @@ impl InboundSpool {
         tokio::fs::read(self.body_path(in_id)).await
     }
 
-    /// Overwrite an existing envelope (reported, a copy's schedule).
+    /// The envelope as stored now.
+    pub async fn get(&self, in_id: &str) -> Result<Option<InboundEnvelope>, InboundSpoolError> {
+        let Some(v) = self
+            .store
+            .get(ENVELOPES, in_id.as_bytes())
+            .await
+            .map_err(sub)?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&v)
+            .map(Some)
+            .map_err(|e| InboundSpoolError::Io(format!("unreadable envelope: {e}")))
+    }
+
+    /// Overwrite an existing envelope as given (tests and tools; the dispatcher changes one
+    /// field at a time with the methods below).
     pub async fn update(&self, env: &InboundEnvelope) -> Result<(), InboundSpoolError> {
+        let _w = self.writes.lock().await;
+        self.put_existing(env).await
+    }
+
+    async fn put_existing(&self, env: &InboundEnvelope) -> Result<(), InboundSpoolError> {
         self.store
             .transact(
                 vec![Guard::Present {
@@ -240,59 +265,94 @@ impl InboundSpool {
             .map_err(sub)
     }
 
-    /// One copy is settled (delivered, failed for good, or dropped): remove it, give its project
-    /// its bytes back if it has no other copy, and remove the message once no copy is left.
-    /// Returns the envelope as it now stands (`None` once removed).
-    pub async fn finish_copy(
+    /// The server has the message.
+    pub async fn mark_reported(&self, in_id: &str) -> Result<(), InboundSpoolError> {
+        let _w = self.writes.lock().await;
+        let Some(mut env) = self.get(in_id).await? else {
+            return Ok(());
+        };
+        env.reported = true;
+        self.put_existing(&env).await
+    }
+
+    /// One more failed try for a copy: next due at `at`.
+    pub async fn reschedule_copy(
         &self,
-        env: &InboundEnvelope,
+        in_id: &str,
         project_id: &str,
         recipient: &str,
-    ) -> Result<Option<InboundEnvelope>, InboundSpoolError> {
+        at: u64,
+    ) -> Result<(), InboundSpoolError> {
+        let _w = self.writes.lock().await;
+        let Some(mut env) = self.get(in_id).await? else {
+            return Ok(());
+        };
+        let Some(c) = env
+            .copies
+            .iter_mut()
+            .find(|c| c.project_id == project_id && c.recipient == recipient)
+        else {
+            return Ok(());
+        };
+        c.attempts = c.attempts.saturating_add(1);
+        c.next_attempt_unix = at;
+        self.put_existing(&env).await
+    }
+
+    /// One copy is settled (delivered, failed for good, or dropped): remove it, give its project
+    /// its bytes back if it has no other copy, and remove the message once no copy is left.
+    pub async fn finish_copy(
+        &self,
+        in_id: &str,
+        project_id: &str,
+        recipient: &str,
+    ) -> Result<(), InboundSpoolError> {
+        let _w = self.writes.lock().await;
+        let Some(env) = self.get(in_id).await? else {
+            return Ok(());
+        };
         let mut next = env.clone();
         next.copies
             .retain(|c| !(c.project_id == project_id && c.recipient == recipient));
         if next.copies.len() == env.copies.len() {
-            return Ok(Some(next));
+            return Ok(());
         }
         let project_done = !next.copies.iter().any(|c| c.project_id == project_id);
         if next.copies.is_empty() {
-            self.store
-                .transact(
-                    vec![],
-                    vec![Write::Delete {
-                        table: ENVELOPES.into(),
-                        key: Bytes::from(env.in_id.clone()),
-                    }],
-                )
-                .await
-                .map_err(sub)?;
+            self.delete_row(in_id).await?;
             self.budget.release(env.size, env.size, &[project_id]);
-            self.remove_body(&env.in_id).await?;
-            return Ok(None);
+            return self.remove_body(in_id).await;
         }
-        self.update(&next).await?;
+        self.put_existing(&next).await?;
         if project_done {
             self.budget.release(0, env.size, &[project_id]);
         }
-        Ok(Some(next))
+        Ok(())
     }
 
-    /// Drop the whole message (the server refused its report): every copy at once.
-    pub async fn drop_message(&self, env: &InboundEnvelope) -> Result<(), InboundSpoolError> {
+    /// Drop the whole message: every copy at once.
+    pub async fn drop_message(&self, in_id: &str) -> Result<(), InboundSpoolError> {
+        let _w = self.writes.lock().await;
+        let Some(env) = self.get(in_id).await? else {
+            return Ok(());
+        };
+        self.delete_row(in_id).await?;
+        let projects: Vec<&str> = env.projects().into_iter().collect();
+        self.budget.release(env.size, env.size, &projects);
+        self.remove_body(in_id).await
+    }
+
+    async fn delete_row(&self, in_id: &str) -> Result<(), InboundSpoolError> {
         self.store
             .transact(
                 vec![],
                 vec![Write::Delete {
                     table: ENVELOPES.into(),
-                    key: Bytes::from(env.in_id.clone()),
+                    key: Bytes::from(in_id.to_string()),
                 }],
             )
             .await
-            .map_err(sub)?;
-        let projects: Vec<&str> = env.projects().into_iter().collect();
-        self.budget.release(env.size, env.size, &projects);
-        self.remove_body(&env.in_id).await
+            .map_err(sub)
     }
 
     async fn remove_body(&self, in_id: &str) -> Result<(), InboundSpoolError> {
@@ -364,11 +424,20 @@ mod tests {
         assert_eq!(s.all().await.unwrap(), vec![e.clone()]);
         assert_eq!((budget.total(), budget.project("p1")), (10, 10));
 
-        let e = s.finish_copy(&e, "p1", "a@x").await.unwrap().unwrap();
+        s.finish_copy("in_0a", "p1", "a@x").await.unwrap();
         assert_eq!(budget.project("p1"), 10, "p1 still has b@x waiting");
-        let e = s.finish_copy(&e, "p1", "b@x").await.unwrap().unwrap();
+        s.finish_copy("in_0a", "p1", "a@x").await.unwrap();
+        assert_eq!(budget.project("p1"), 10, "settling twice changes nothing");
+        s.reschedule_copy("in_0a", "p2", "c@y", 99).await.unwrap();
+        s.finish_copy("in_0a", "p1", "b@x").await.unwrap();
         assert_eq!((budget.total(), budget.project("p1")), (10, 0));
-        assert!(s.finish_copy(&e, "p2", "c@y").await.unwrap().is_none());
+        let left = s.get("in_0a").await.unwrap().unwrap();
+        assert_eq!(left.copies.len(), 1);
+        assert_eq!(
+            (left.copies[0].attempts, left.copies[0].next_attempt_unix),
+            (1, 99)
+        );
+        s.finish_copy("in_0a", "p2", "c@y").await.unwrap();
         assert_eq!((budget.total(), budget.project("p2")), (0, 0));
         assert!(s.all().await.unwrap().is_empty());
         assert!(s.read_body("in_0a").await.is_err());
@@ -431,7 +500,7 @@ mod tests {
         s.accept(e.clone(), &[("p1", 100), ("p2", 100)], vec![0; 7])
             .await
             .unwrap();
-        s.drop_message(&e).await.unwrap();
+        s.drop_message(&e.in_id).await.unwrap();
         assert_eq!(
             (budget.total(), budget.project("p1"), budget.project("p2")),
             (0, 0, 0)

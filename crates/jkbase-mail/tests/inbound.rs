@@ -17,7 +17,7 @@ use jkbase_common::mail_inbound::*;
 use jkbase_control::mail::inbound::{AppOutcome, InboundEdge, InboundHost, inbound_router};
 use jkbase_control::store::{InboundState, Store};
 use jkbase_mail::inbound::InboundHandler;
-use jkbase_mail::inbound::auth::{AuthOutcome, Authenticator};
+use jkbase_mail::inbound::auth::{AuthOutcome, Authenticator, Verdict};
 use jkbase_mail::inbound::dispatch::Dispatcher;
 use jkbase_mail::inbound::policy::{InboundPolicy, UdsInboundPolicy};
 use jkbase_mail::inbound::spool::InboundSpool;
@@ -86,12 +86,17 @@ struct StubAuth;
 #[async_trait]
 impl Authenticator for StubAuth {
     async fn check(&self, _: IpAddr, _: &str, from: &str, message: &[u8]) -> AuthOutcome {
-        let reject = message
-            .windows(22)
-            .any(|w| w == b"X-Test: dmarc-reject\r\n");
+        let has = |m: &[u8]| message.windows(m.len()).any(|w| w == m);
+        let verdict = if has(b"X-Test: dmarc-reject\r\n") {
+            Verdict::Reject("rejected by the sender domain's DMARC policy")
+        } else if has(b"X-Test: auth-timeout\r\n") {
+            Verdict::Defer("sender authentication timed out; try later")
+        } else {
+            Verdict::Accept
+        };
         AuthOutcome {
             results: format!("{MX};\r\n\tspf=pass smtp.mailfrom={from}"),
-            reject,
+            verdict,
         }
     }
 }
@@ -257,7 +262,7 @@ async fn accepted_mail_survives_a_restart_and_is_delivered_signed() {
     );
 
     let d = Dispatcher::new(spool.clone(), policy, Arc::new(Notify::new()));
-    assert_eq!(d.pass().await, None, "nothing left to do");
+    assert_eq!(d.settle().await, None, "nothing left to do");
     assert!(spool.all().await.unwrap().is_empty());
     assert_eq!(budget.total(), 0);
 
@@ -347,7 +352,7 @@ async fn each_recipient_gets_its_own_copy_and_retries_on_its_own() {
     assert_eq!(code, 250, "{text}");
     let id = in_id(&text);
     let d = mx.dispatcher();
-    let next = d.pass().await.expect("one copy waits");
+    let next = d.settle().await.expect("one copy waits");
     assert!(next > jkbase_mail::now_unix(), "backoff");
     let envs = mx.spool.all().await.unwrap();
     assert_eq!(envs[0].copies.len(), 1, "the delivered copy is gone");
@@ -368,7 +373,7 @@ async fn each_recipient_gets_its_own_copy_and_retries_on_its_own() {
     e.copies[0].next_attempt_unix = 0;
     mx.spool.update(&e).await.unwrap();
     mx.host.answers.lock().unwrap().push_back(422);
-    assert_eq!(d.pass().await, None);
+    assert_eq!(d.settle().await, None);
     assert!(mx.spool.all().await.unwrap().is_empty());
     assert!(matches!(row(waiting), InboundState::Failed { .. }));
     assert_eq!(mx.budget.total(), 0);
@@ -387,7 +392,16 @@ async fn dmarc_reject_is_refused_at_data() {
     assert_eq!((code, &text[..5]), (550, "5.7.1"));
     assert!(mx.spool.all().await.unwrap().is_empty());
     assert!(mx.posts().is_empty());
-    assert_eq!(mx.dispatcher().pass().await, None);
+    assert_eq!(mx.dispatcher().settle().await, None);
+    // An authentication that can't finish defers: nothing spooled, the sender retries.
+    let (code, text) = send(
+        &mut c,
+        &["support@acme.example"],
+        "X-Test: auth-timeout\r\nSubject: slow\r\n\r\nb",
+    )
+    .await;
+    assert_eq!((code, &text[..5]), (451, "4.7.0"));
+    assert!(mx.spool.all().await.unwrap().is_empty());
 }
 
 #[tokio::test]

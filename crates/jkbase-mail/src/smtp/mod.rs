@@ -77,7 +77,8 @@ impl SmtpConfig {
             max_recipients: 100,
             max_messages: 50,
             max_errors: 10,
-            max_commands: 1000,
+            // Room for every message at its recipient cap, plus HELO/MAIL/DATA/RSET each.
+            max_commands: 50 * (100 + 4) + 10,
             command_timeout: Duration::from_secs(300),
             data_timeout: Duration::from_secs(180),
             data_deadline: Duration::from_secs(600),

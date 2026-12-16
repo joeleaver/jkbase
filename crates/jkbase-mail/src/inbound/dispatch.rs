@@ -3,28 +3,36 @@
 //! A message is reported (`/v1/inbound/accepted`, idempotent) before any copy goes out, so the
 //! server meters and counts it once whatever happens later. A `409` there means the server won't
 //! take it (a recipient's domain changed hands between RCPT and now): the whole message is
-//! dropped. Then each copy that is due is handed over (`/v1/inbound/deliver`), a few at a time:
+//! dropped. Then each copy that is due is handed over (`/v1/inbound/deliver`), [`CONCURRENCY`] at
+//! a time across all messages and [`PER_PROJECT`] for one project, so a slow app delays only
+//! its own mail:
 //! delivered or never deliverable → the copy is done; retry → backoff, until the copy has been
 //! waiting [`INBOUND_RETRY_WINDOW_SECS`], when it's reported failed and dropped. Nothing bounces.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::StreamExt as _;
 use jkbase_common::mail_inbound::{
     AcceptedRecipient, AcceptedReport, DeliverMeta, DeliverResponse, INBOUND_RETRY_WINDOW_SECS,
     InboundFailedReport,
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::JoinSet;
 
 use super::policy::InboundPolicy;
 use super::spool::{Copy, InboundEnvelope, InboundSpool};
 use crate::now_unix;
 use crate::policy::PolicyError;
 
-/// Copies handed over at once. Each holds its message in memory and a server slot.
-const CONCURRENCY: usize = 4;
-/// With nothing due, look again this often (a wake comes sooner on each accept).
+/// Copies handed over at once, across every message. Each holds its message in memory and a
+/// server slot.
+const CONCURRENCY: usize = 8;
+/// Of those, at most this many for one project: an app that hangs (or a sender filling one
+/// project's queue) slows that project only, never the others' mail.
+const PER_PROJECT: usize = 2;
+/// With nothing due, look again this often (a wake comes sooner on each accept and each
+/// settled copy).
 const IDLE: Duration = Duration::from_secs(30);
 
 /// Seconds to wait after the `attempts`-th failed try: 1 min doubling, capped at 1 h.
@@ -32,10 +40,27 @@ pub fn backoff(attempts: u32) -> u64 {
     60u64.saturating_mul(1 << attempts.min(6)).min(3600)
 }
 
+/// Clones share one dispatcher.
+#[derive(Clone)]
 pub struct Dispatcher {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     spool: Arc<InboundSpool>,
     policy: Arc<dyn InboundPolicy>,
     wake: Arc<Notify>,
+    slots: Arc<Semaphore>,
+    flight: Mutex<Flight>,
+    tasks: Mutex<JoinSet<()>>,
+    /// Signalled whenever a copy settles.
+    settled: Notify,
+}
+
+#[derive(Default)]
+struct Flight {
+    copies: HashSet<(String, String, String)>,
+    per_project: HashMap<String, usize>,
 }
 
 /// What one copy's try came to.
@@ -46,6 +71,8 @@ enum Done {
     Later(u64),
     /// The server can't be reached: leave the copy as it is for the next pass.
     Unchanged,
+    /// The body is gone (it can't be delivered, ever): drop the message.
+    Lost,
 }
 
 impl Dispatcher {
@@ -55,52 +82,175 @@ impl Dispatcher {
         wake: Arc<Notify>,
     ) -> Self {
         Self {
-            spool,
-            policy,
-            wake,
+            inner: Arc::new(Inner {
+                spool,
+                policy,
+                wake,
+                slots: Arc::new(Semaphore::new(CONCURRENCY)),
+                flight: Mutex::new(Flight::default()),
+                tasks: Mutex::new(JoinSet::new()),
+                settled: Notify::new(),
+            }),
         }
     }
 
+    /// Until `stop`; copies in flight are then cut (each stays spooled and is tried again).
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
         loop {
             if *stop.borrow() {
-                return;
+                break;
             }
             let next = self.pass().await;
             let wait = next.map_or(IDLE, |t| {
                 Duration::from_secs(t.saturating_sub(now_unix()).max(1)).min(IDLE)
             });
             tokio::select! {
-                _ = self.wake.notified() => {}
+                _ = self.inner.wake.notified() => {}
                 _ = tokio::time::sleep(wait) => {}
                 _ = stop.changed() => {}
             }
         }
+        self.inner.tasks.lock().unwrap().abort_all();
     }
 
-    /// One pass over the spool. Returns the earliest time a copy is due next.
+    /// One pass over the spool: report what the server doesn't have yet, and start every due
+    /// copy that a slot (overall and for its project) allows. It doesn't wait for them: each
+    /// wakes the loop when it settles. Returns the earliest time a copy not started is due.
     pub async fn pass(&self) -> Option<u64> {
-        let all = match self.spool.all().await {
+        self.pass_counted().await.0
+    }
+
+    /// Pass, wait for what it started, again, until a pass starts nothing; then the earliest
+    /// time a copy is due. For tests and tools: `run` never waits on a slow app.
+    pub async fn settle(&self) -> Option<u64> {
+        loop {
+            let (next, started) = self.pass_counted().await;
+            self.idle().await;
+            if started == 0 {
+                return next;
+            }
+        }
+    }
+
+    /// Until no copy is in flight.
+    pub async fn idle(&self) {
+        loop {
+            let settled = self.inner.settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            if self.inner.flight.lock().unwrap().copies.is_empty() {
+                return;
+            }
+            settled.await;
+        }
+    }
+
+    async fn pass_counted(&self) -> (Option<u64>, usize) {
+        let inner = &self.inner;
+        {
+            let mut tasks = inner.tasks.lock().unwrap();
+            while tasks.try_join_next().is_some() {}
+        }
+        let all = match inner.spool.all().await {
             Ok(a) => a,
             Err(e) => {
                 tracing::error!(error = %e, "inbound dispatch: reading the spool failed");
-                return None;
+                return (None, 0);
             }
         };
         let mut next: Option<u64> = None;
+        let mut soon = |t: u64| next = Some(next.map_or(t, |n: u64| n.min(t)));
+        let mut started = 0;
         for env in all {
             let Some(env) = self.report(env).await else {
                 continue;
             };
             if !env.reported {
-                next = Some(next.map_or(now_unix() + 60, |n| n.min(now_unix() + 60)));
+                soon(now_unix() + 60);
                 continue;
             }
-            if let Some(t) = self.deliver_due(env).await {
-                next = Some(next.map_or(t, |n| n.min(t)));
+            let env = Arc::new(env);
+            let now = now_unix();
+            for c in &env.copies {
+                if c.next_attempt_unix > now {
+                    soon(c.next_attempt_unix);
+                    continue;
+                }
+                // Busy (overall or for its project): the copy that settles wakes the next pass.
+                let key = (env.in_id.clone(), c.project_id.clone(), c.recipient.clone());
+                let Some(permit) = self.claim(&key) else {
+                    continue;
+                };
+                started += 1;
+                let me = self.clone();
+                let (env, c) = (env.clone(), c.clone());
+                inner
+                    .tasks
+                    .lock()
+                    .unwrap()
+                    .spawn(async move { me.one(env, c, key, permit).await });
             }
         }
-        next
+        (next, started)
+    }
+
+    /// A slot for this copy, or `None` while it's in flight or the slots are taken.
+    fn claim(&self, key: &(String, String, String)) -> Option<OwnedSemaphorePermit> {
+        let mut f = self.inner.flight.lock().unwrap();
+        if f.copies.contains(key) || f.per_project.get(&key.1).copied().unwrap_or(0) >= PER_PROJECT
+        {
+            return None;
+        }
+        let permit = self.inner.slots.clone().try_acquire_owned().ok()?;
+        f.copies.insert(key.clone());
+        *f.per_project.entry(key.1.clone()).or_default() += 1;
+        Some(permit)
+    }
+
+    /// Try one copy, settle it in the spool, give its slot back.
+    async fn one(
+        self,
+        env: Arc<InboundEnvelope>,
+        c: Copy,
+        key: (String, String, String),
+        permit: OwnedSemaphorePermit,
+    ) {
+        let inner = &self.inner;
+        let done = match inner.spool.read_body(&env.in_id).await {
+            Ok(body) => self.try_copy(&env, &c, &body).await,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Done::Lost,
+            Err(e) => {
+                tracing::error!(in_id = %env.in_id, error = %e, "inbound: body unreadable");
+                self.after_retry(&env, &c, format!("body unreadable: {e}"))
+                    .await
+            }
+        };
+        let (id, p, r) = (&env.in_id, &c.project_id, &c.recipient);
+        let settled = match done {
+            Done::Finish => inner.spool.finish_copy(id, p, r).await,
+            Done::Later(at) => inner.spool.reschedule_copy(id, p, r, at).await,
+            Done::Unchanged => Ok(()),
+            Done::Lost => {
+                tracing::error!(in_id = %id, "inbound: body missing; message dropped");
+                inner.spool.drop_message(id).await
+            }
+        };
+        if let Err(e) = settled {
+            tracing::error!(in_id = %id, error = %e, "inbound: settling a copy failed");
+        }
+        drop(permit);
+        {
+            let mut f = inner.flight.lock().unwrap();
+            f.copies.remove(&key);
+            if let Some(n) = f.per_project.get_mut(&key.1) {
+                *n -= 1;
+                if *n == 0 {
+                    f.per_project.remove(&key.1);
+                }
+            }
+        }
+        inner.settled.notify_waiters();
+        inner.wake.notify_one();
     }
 
     /// Make sure the server has the message. `None`: it's gone (refused and dropped).
@@ -123,18 +273,20 @@ impl Dispatcher {
                 .collect(),
             received_unix: env.received_unix,
         };
-        match self.policy.accepted(&report).await {
+        match self.inner.policy.accepted(&report).await {
             Ok(()) => {
-                env.reported = true;
-                if let Err(e) = self.spool.update(&env).await {
-                    tracing::error!(in_id = %env.in_id, error = %e, "inbound: marking reported failed");
-                    env.reported = false;
+                match self.inner.spool.mark_reported(&env.in_id).await {
+                    Ok(()) => env.reported = true,
+                    Err(e) => {
+                        tracing::error!(in_id = %env.in_id, error = %e, "inbound: marking reported failed")
+                    }
                 }
                 Some(env)
             }
-            Err(PolicyError::Final(code)) => {
-                tracing::warn!(in_id = %env.in_id, code, "inbound: server refused the message; dropped");
-                if let Err(e) = self.spool.drop_message(&env).await {
+            // The one refusal that means "not this message": a recipient's domain changed hands.
+            Err(PolicyError::Final(409)) => {
+                tracing::warn!(in_id = %env.in_id, "inbound: server refused the message; dropped");
+                if let Err(e) = self.inner.spool.drop_message(&env.in_id).await {
                     tracing::error!(in_id = %env.in_id, error = %e, "inbound: drop failed");
                 }
                 None
@@ -144,88 +296,6 @@ impl Dispatcher {
                 Some(env)
             }
         }
-    }
-
-    /// Hand over every due copy of one message. Returns when the earliest left is due.
-    async fn deliver_due(&self, env: InboundEnvelope) -> Option<u64> {
-        let now = now_unix();
-        let due: Vec<Copy> = env
-            .copies
-            .iter()
-            .filter(|c| c.next_attempt_unix <= now)
-            .cloned()
-            .collect();
-        let mut later: Option<u64> = env
-            .copies
-            .iter()
-            .filter(|c| c.next_attempt_unix > now)
-            .map(|c| c.next_attempt_unix)
-            .min();
-        if due.is_empty() {
-            return later;
-        }
-        let body = match self.spool.read_body(&env.in_id).await {
-            Ok(b) => Arc::new(b),
-            Err(e) => {
-                tracing::error!(in_id = %env.in_id, error = %e, "inbound: body unreadable");
-                return Some(now + 60);
-            }
-        };
-        let env_ref = &env;
-        let results: Vec<(Copy, Done)> = futures_util::stream::iter(due)
-            .map(|c| {
-                let body = body.clone();
-                async move {
-                    let d = self.try_copy(env_ref, &c, &body).await;
-                    (c, d)
-                }
-            })
-            .buffer_unordered(CONCURRENCY)
-            .collect()
-            .await;
-        // Apply the outcomes one after another to the envelope as it stands.
-        let mut cur = Some(env.clone());
-        for (c, d) in results {
-            let Some(e) = cur.take() else { break };
-            cur = match d {
-                Done::Finish => match self
-                    .spool
-                    .finish_copy(&e, &c.project_id, &c.recipient)
-                    .await
-                {
-                    Ok(n) => n,
-                    Err(err) => {
-                        tracing::error!(in_id = %e.in_id, error = %err, "inbound: settling a copy failed");
-                        Some(e)
-                    }
-                },
-                Done::Later(at) => {
-                    let mut n = e.clone();
-                    if let Some(x) = n
-                        .copies
-                        .iter_mut()
-                        .find(|x| x.project_id == c.project_id && x.recipient == c.recipient)
-                    {
-                        x.attempts = x.attempts.saturating_add(1);
-                        x.next_attempt_unix = at;
-                    }
-                    later = Some(later.map_or(at, |l| l.min(at)));
-                    match self.spool.update(&n).await {
-                        Ok(()) => Some(n),
-                        Err(err) => {
-                            tracing::error!(in_id = %e.in_id, error = %err, "inbound: rescheduling failed");
-                            Some(e)
-                        }
-                    }
-                }
-                Done::Unchanged => {
-                    let at = now + 60;
-                    later = Some(later.map_or(at, |l| l.min(at)));
-                    Some(e)
-                }
-            };
-        }
-        later
     }
 
     async fn try_copy(&self, env: &InboundEnvelope, c: &Copy, body: &[u8]) -> Done {
@@ -238,7 +308,7 @@ impl Dispatcher {
             remote_ip: env.remote_ip.clone(),
             body_sha256: env.sha256.clone(),
         };
-        let reason = match self.policy.deliver(&meta, body).await {
+        let reason = match self.inner.policy.deliver(&meta, body).await {
             Ok(DeliverResponse::Delivered) => {
                 tracing::info!(in_id = %env.in_id, project = %c.project_id, "inbound: delivered");
                 return Done::Finish;
@@ -261,6 +331,11 @@ impl Dispatcher {
                 return Done::Unchanged;
             }
         };
+        self.after_retry(env, c, reason).await
+    }
+
+    /// A try that may succeed later: back off, or past the window report it failed and drop it.
+    async fn after_retry(&self, env: &InboundEnvelope, c: &Copy, reason: String) -> Done {
         let now = now_unix();
         if now >= env.received_unix + INBOUND_RETRY_WINDOW_SECS {
             let report = InboundFailedReport {
@@ -269,7 +344,7 @@ impl Dispatcher {
                 recipient: c.recipient.clone(),
                 reason: "retry window expired".into(),
             };
-            return match self.policy.failed(&report).await {
+            return match self.inner.policy.failed(&report).await {
                 Ok(()) | Err(PolicyError::Final(_)) => {
                     tracing::warn!(in_id = %env.in_id, project = %c.project_id, %reason,
                         "inbound: retry window expired; dropped");
@@ -285,15 +360,5 @@ impl Dispatcher {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::backoff;
-
-    #[test]
-    fn backoff_doubles_to_an_hour() {
-        assert_eq!(backoff(0), 60);
-        assert_eq!(backoff(1), 120);
-        assert_eq!(backoff(5), 1920);
-        assert_eq!(backoff(6), 3600);
-        assert_eq!(backoff(40), 3600);
-    }
-}
+#[path = "dispatch_tests.rs"]
+mod tests;

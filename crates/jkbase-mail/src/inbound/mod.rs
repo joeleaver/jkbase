@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use jkbase_common::mail_inbound::{RcptDefer, RcptReject, RcptResponse, sha256_hex};
 use tokio::sync::Notify;
 
-use self::auth::{Authenticator, check_headers, strip_our_results, unfold};
+use self::auth::{Authenticator, Verdict, check_headers, strip_our_results, unfold};
 use self::policy::InboundPolicy;
 use self::spool::{Copy, InboundEnvelope, InboundSpool, InboundSpoolError, new_in_id};
 use crate::smtp::{Envelope, Handler, Reply, SessionInfo};
@@ -87,9 +87,13 @@ fn received(
         (true, false) => "ESMTP",
         (false, _) => "SMTP",
     };
+    // RFC 5321 §4.1.3 address literals.
+    let ip = match info.peer {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("IPv6:{v6}"),
+    };
     format!(
         "Received: from {helo} ([{ip}])\r\n\tby {by} with {with} id {in_id};\r\n\t{date}\r\n",
-        ip = info.peer,
         date = now.to_rfc2822(),
     )
 }
@@ -163,8 +167,10 @@ impl Handler for InboundHandler {
             .auth
             .check(info.peer, &info.helo, &env.from, &stripped)
             .await;
-        if outcome.reject {
-            return Reply::new(550, "5.7.1", "rejected by the sender domain's DMARC policy");
+        match outcome.verdict {
+            Verdict::Accept => {}
+            Verdict::Reject(why) => return Reply::new(550, "5.7.1", why),
+            Verdict::Defer(why) => return Reply::new(451, "4.7.0", why),
         }
         let in_id = new_in_id();
         let now = chrono::Utc::now();

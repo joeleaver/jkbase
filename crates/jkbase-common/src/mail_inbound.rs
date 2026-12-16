@@ -17,7 +17,10 @@
 //! SHA-256 — keyed with the project's secret, which its app reads from [`SIGNING_SECRET_ENV`].
 //! The app checks it with [`verify`] (or the SDK's helper) and refuses a timestamp more than
 //! [`MAX_SIGNATURE_AGE_SECS`] old, so a forged or replayed POST from the internet to the same path
-//! is rejected.
+//! is rejected. Header values are printable ASCII only: anything else in an address or the auth
+//! results (SMTPUTF8 mail) is sent as [`header_value`] percent-encodes it, and the signature
+//! covers the values exactly as sent, so the app checks them before decoding
+//! ([`decode_header_value`]). Raw UTF-8 in a header reads differently in every HTTP stack.
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -183,8 +186,41 @@ pub struct SignedFields<'a> {
     pub body_sha256: &'a str,
 }
 
-/// The string the signature covers: a version tag and the fields, one per line. `None` if any
-/// field holds a CR or LF (it couldn't be a header, and could shift the fields).
+/// A header value for `s`: printable ASCII (space included) as is, `%` and every other byte of
+/// its UTF-8 as `%XX`. Plain addresses come out unchanged.
+pub fn header_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if (0x20..0x7f).contains(&b) && b != b'%' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The value [`header_value`] encoded; `None` if it isn't one (a stray `%`, bad UTF-8).
+pub fn decode_header_value(v: &str) -> Option<String> {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The string the signature covers: a version tag and the fields, one per line. `None` unless
+/// every field is printable ASCII (a header value as [`header_value`] makes it): a CR or LF
+/// could shift the fields, and other bytes can't be a header the app reads as we signed it.
 pub fn canonical(f: &SignedFields<'_>) -> Option<String> {
     let ts = f.timestamp.to_string();
     let parts = [
@@ -197,7 +233,10 @@ pub fn canonical(f: &SignedFields<'_>) -> Option<String> {
         f.remote_ip,
         f.body_sha256,
     ];
-    if parts.iter().any(|p| p.contains(['\r', '\n'])) {
+    if parts
+        .iter()
+        .any(|p| !p.bytes().all(|b| (0x20..0x7f).contains(&b)))
+    {
         return None;
     }
     Some(parts.join("\n"))
@@ -262,6 +301,37 @@ mod tests {
             remote_ip: "192.0.2.1",
             body_sha256: sha,
         }
+    }
+
+    #[test]
+    fn header_values_are_printable_ascii_and_round_trip() {
+        for s in [
+            "support@acme.example",
+            "ünï@exämple.de",
+            "a%b@x",
+            "a\x7f@x",
+            "q\"x y\"@x",
+        ] {
+            let v = header_value(s);
+            assert!(v.bytes().all(|b| (0x20..0x7f).contains(&b)), "{v}");
+            assert_eq!(decode_header_value(&v).as_deref(), Some(s));
+        }
+        assert_eq!(header_value("support@acme.example"), "support@acme.example");
+        assert_eq!(header_value("ü@x"), "%C3%BC@x");
+        assert_eq!(decode_header_value("%zz"), None);
+        assert_eq!(decode_header_value("%C3"), None, "not UTF-8");
+        let f = |from| SignedFields {
+            id: "in_00",
+            timestamp: 1,
+            envelope_from: from,
+            recipient: "a@x",
+            auth_results: "mx; none",
+            remote_ip: "192.0.2.1",
+            body_sha256: "00",
+        };
+        assert!(canonical(&f("ü@x")).is_none(), "raw UTF-8 is never signed");
+        assert!(canonical(&f("a\x7f@x")).is_none());
+        assert!(canonical(&f(&header_value("ü@x"))).is_some());
     }
 
     #[test]

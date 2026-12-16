@@ -778,8 +778,10 @@ differ):**
   project has a copy waiting. A body without an envelope at start was never answered `250` and is
   deleted.
 - **Dispatch.** A message is reported before any copy goes out; `409` there (a domain changed hands
-  since RCPT) drops it. Copies go four at a time, retried apart on 1 min doubling to 1 h, until 3
-  days after receipt, then reported failed and dropped. A server that can't be reached counts no
+  since RCPT) drops it; any other refusal leaves it to be reported again. Copies go eight at a
+  time across all messages and two for one project, so an app that hangs slows only its own
+  mail; each is retried apart on 1 min doubling to 1 h, until 3 days after receipt, then reported
+  failed and dropped. A message whose body is gone is dropped. A server that can't be reached counts no
   attempt. Nothing is ever bounced.
 - **Differs from §4(g): the server POSTs to the app VM itself, not through `jkbase-proxy`.** It
   wakes the VM through the same seam HTTP routing uses and POSTs to the agent on `:80` with an
@@ -793,9 +795,21 @@ differ):**
   until it's delivered.
 - **Authentication.** `mail-auth` **0.13**, not the current 0.17: 0.14 and later need mail-parser
   1.x, which needs rustc 1.98, and the workspace pins 1.95. `Authentication-Results` is ours,
-  folded, with control characters replaced; `Jkbase-Mail-Auth` is its one-line form. DMARC rejects
-  only on a definite `p=reject` fail, never on a DNS error, and not when the newest ARC seal
-  validates and its `d=` is one of `--arc-trusted-sealer`. The whole check is bounded at 30 s.
+  folded, with control characters replaced; `Jkbase-Mail-Auth` is its one-line form. A message
+  needs exactly one `From` field naming one domain (`550` otherwise): DMARC exempts any other
+  shape, which would let `From: ceo@bank` ride beside a second author past the bank's
+  `p=reject`. DMARC rejects on a definite `p=reject` fail, unless the newest ARC seal validates
+  and its `d=` is one of `--arc-trusted-sealer`. The whole check is bounded at 30 s, and at most
+  8 DKIM signatures and 10 ARC sets are verified; a check that can't finish (the bound, or the
+  DMARC record's lookup failing) is `451`, so slowing the lookups down never turns a reject
+  into an accept.
+- **The app's headers are printable ASCII.** Addresses and auth results outside it (SMTPUTF8
+  mail) are percent-encoded (`header_value`; `%` itself too), and the signature covers the values
+  as sent: raw UTF-8 in an HTTP header reads differently in every stack, so an app's check would
+  fail and the copy be lost. The app decodes after verifying.
+- **Bounded on the server.** A deliver takes its slot (8 at once) before its body is read, and
+  the mail-edge socket serves at most 64 connections, so the edge can't make jkbase-server hold
+  more than a few messages in memory.
 - **Drain.** On stop the edge closes its copy of the listener (systemd keeps `:25` and its
   backlog), tells idle sessions `421 4.3.2` at once, lets a session inside DATA finish for
   `--smtp-drain-grace-secs` (20 s) and then `421`s it too; the unit's stop timeout is 40 s.

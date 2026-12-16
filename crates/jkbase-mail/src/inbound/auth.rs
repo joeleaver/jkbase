@@ -7,6 +7,11 @@
 //!   (P0-MAIL-4): DKIM and ARC need the header fields and a canonical body hash, nothing more.
 //! - [`dmarc_rejects`]: DMARC `p=reject` failing → `550` at end of DATA, unless an ARC chain that
 //!   validates was last sealed by a sealer we trust (a mailing list or forwarder we name).
+//! - [`author_domain`]: exactly one `From` field naming one domain, else `550`. DMARC exempts a
+//!   message without a single author domain (RFC 7489 §6.6.1), so letting one through would
+//!   let a sender put `From: ceo@bank` beside a second `From` and skip the bank's `p=reject`.
+//! - A check that can't finish (the time bound, or the DMARC record's lookup failing) is `451`:
+//!   a sender who can slow the lookups down must not turn a `p=reject` into an accept.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -24,8 +29,23 @@ pub const MAX_HEADER_BYTES: usize = 256 * 1024;
 pub const MAX_HEADER_FIELDS: usize = 1000;
 /// Capacity [`strip_our_results`] leaves for the fields prepended to its output.
 pub const PREPEND_ROOM: usize = 16 * 1024;
-/// All of SPF, DKIM, ARC and DMARC for one message. Past it, what isn't known is `temperror`.
+/// All of SPF, DKIM, ARC and DMARC for one message. Past it the message is deferred (`451`).
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// `DKIM-Signature` fields verified (the newest first is the order they appear in); the rest
+/// are ignored, so one message can't make us look up a thousand keys.
+pub const MAX_DKIM_SIGNATURES: usize = 8;
+/// ARC sets beyond this aren't verified at all (no override, `arc=none`): each set costs lookups.
+pub const MAX_ARC_SETS: usize = 10;
+
+/// What happens to the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Accept,
+    /// `550 5.7.1` with this text.
+    Reject(&'static str),
+    /// `451 4.7.0` with this text: the sender tries again later.
+    Defer(&'static str),
+}
 
 /// What authentication concluded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,8 +53,7 @@ pub struct AuthOutcome {
     /// The `Authentication-Results` value (after `Authentication-Results: `), folded with
     /// `CRLF TAB` between results. [`unfold`] gives the one-line form.
     pub results: String,
-    /// DMARC says reject and nothing overrides it.
-    pub reject: bool,
+    pub verdict: Verdict,
 }
 
 #[async_trait]
@@ -83,7 +102,34 @@ fn authserv_id(value: &[u8]) -> String {
             _ => out.push(b as char),
         }
     }
-    out
+    // A quoted-string or a trailing root dot is the same id to a reader that normalises it.
+    out.trim_matches('"').trim_end_matches('.').to_string()
+}
+
+/// The one author domain (lowercase, no trailing dot) of a message with exactly one `From`
+/// field whose mailboxes all share a domain; `None` otherwise.
+pub fn author_domain(msg: &AuthenticatedMessage<'_>) -> Option<String> {
+    let fields = msg
+        .headers
+        .iter()
+        .filter(|(name, _)| name.trim_ascii().eq_ignore_ascii_case(b"From"))
+        .count();
+    if fields != 1 {
+        return None;
+    }
+    let mut domain: Option<String> = None;
+    for addr in &msg.from {
+        let d = addr
+            .rsplit_once('@')?
+            .1
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if d.is_empty() || domain.as_ref().is_some_and(|x| *x != d) {
+            return None;
+        }
+        domain = Some(d);
+    }
+    domain
 }
 
 /// Remove every `Authentication-Results` field whose authserv-id is `ours` (case-insensitive),
@@ -179,12 +225,22 @@ impl MailAuthenticator {
 
     async fn verify(&self, ip: IpAddr, helo: &str, mail_from: &str, raw: &[u8]) -> AuthOutcome {
         let host = self.hostname.as_str();
-        let Some(msg) = AuthenticatedMessage::parse(raw) else {
-            return AuthOutcome {
-                results: format!("{host}; none"),
-                reject: false,
-            };
+        let no_author = |results| AuthOutcome {
+            results,
+            verdict: Verdict::Reject("message must have one From field with one domain"),
         };
+        let Some(mut msg) = AuthenticatedMessage::parse(raw) else {
+            return no_author(format!("{host}; none"));
+        };
+        if author_domain(&msg).is_none() {
+            return no_author(format!("{host}; dmarc=permerror (author)"));
+        }
+        msg.dkim_headers.truncate(MAX_DKIM_SIGNATURES);
+        if msg.as_headers.len() > MAX_ARC_SETS {
+            msg.ams_headers.clear();
+            msg.as_headers.clear();
+            msg.aar_headers.clear();
+        }
         let dkim = self.inner.verify_dkim(&msg).await;
         let arc = self.inner.verify_arc(&msg).await;
         let spf = self
@@ -208,9 +264,17 @@ impl MailAuthenticator {
             .with_spf_mailfrom_result(&spf, ip, mail_from, helo)
             .with_arc_result(&arc, ip)
             .with_dmarc_result(&dmarc);
+        let verdict = if dmarc_rejects(dmarc.policy(), &dmarc.result(), trusted_arc) {
+            Verdict::Reject("rejected by the sender domain's DMARC policy")
+        } else if matches!(dmarc.result(), DmarcResult::TempError(_)) {
+            // The policy isn't known, so neither is whether it says reject.
+            Verdict::Defer("the sender domain's DMARC record could not be read; try later")
+        } else {
+            Verdict::Accept
+        };
         AuthOutcome {
             results: sanitize(&ar.to_string(), true),
-            reject: dmarc_rejects(dmarc.policy(), &dmarc.result(), trusted_arc),
+            verdict,
         }
     }
 }
@@ -222,7 +286,7 @@ impl Authenticator for MailAuthenticator {
             Ok(o) => o,
             Err(_) => AuthOutcome {
                 results: format!("{}; auth=temperror (timeout)", self.hostname),
-                reject: false,
+                verdict: Verdict::Defer("sender authentication timed out; try later"),
             },
         }
     }
@@ -253,6 +317,37 @@ mod tests {
              \r\n\
              Authentication-Results: mx.jkbase.example; in the body stays\r\n"
         );
+    }
+
+    #[test]
+    fn a_quoted_or_rooted_id_is_ours_too() {
+        let m = b"Authentication-Results: \"mx.jkbase.example\"; dkim=pass\r\n\
+            Authentication-Results: mx.jkbase.example.; dkim=pass\r\n\
+            Subject: s\r\n\r\nb\r\n";
+        assert_eq!(strip_our_results(m, OURS), b"Subject: s\r\n\r\nb\r\n");
+    }
+
+    #[test]
+    fn one_from_field_with_one_domain() {
+        let one = |raw: &[u8]| author_domain(&AuthenticatedMessage::parse(raw).unwrap());
+        assert_eq!(
+            one(b"From: A <a@Bank.example.>\r\nSubject: s\r\n\r\nb\r\n").as_deref(),
+            Some("bank.example")
+        );
+        assert_eq!(
+            one(b"From: a@bank.example, b@BANK.example\r\n\r\nb\r\n").as_deref(),
+            Some("bank.example"),
+            "two mailboxes, one domain"
+        );
+        for bad in [
+            &b"From: ceo@bank.example\r\nFrom: x@evil.example\r\n\r\nb\r\n"[..],
+            b"From: ceo@bank.example\r\nfrom: ceo@bank.example\r\n\r\nb\r\n",
+            b"From: ceo@bank.example, x@evil.example\r\n\r\nb\r\n",
+            b"Subject: no author\r\n\r\nb\r\n",
+            b"From: undisclosed\r\n\r\nb\r\n",
+        ] {
+            assert_eq!(one(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
     }
 
     #[test]

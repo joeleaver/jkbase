@@ -60,7 +60,7 @@ fn parse_env() -> Activation {
     // Arm CLOEXEC on the whole inherited range UNCONDITIONALLY — even if LISTEN_PID mismatches,
     // any fds present at 3.. are ours to NOT leak into a child.
     if let Some(n) = count.as_deref().and_then(|c| c.parse::<RawFd>().ok()) {
-        for i in 0..n {
+        for i in 0..n.clamp(0, MAX_LISTEN_FDS) {
             arm_cloexec(SD_LISTEN_FDS_START + i);
         }
     }
@@ -98,13 +98,19 @@ fn parse_env() -> Activation {
 /// socket-activated (caller binds); `Some(map)` ⇒ activated (caller fails closed on a missing
 /// name). A `FileDescriptorName=` repeated across units drops ALL its entries (fail closed); a
 /// name absent from `LISTEN_FDNAMES` (fewer names than fds) is skipped.
+/// More inherited fds than any unit of ours passes; bounds the loops over `LISTEN_FDS`.
+const MAX_LISTEN_FDS: RawFd = 64;
+
 fn resolve_fd_names(
     pid: Option<&str>,
     count: Option<&str>,
     names: Option<&str>,
     my_pid: u32,
 ) -> Option<HashMap<String, RawFd>> {
-    let count: RawFd = count.and_then(|c| c.parse().ok()).filter(|&n| n > 0)?;
+    let count: RawFd = count
+        .and_then(|c| c.parse::<RawFd>().ok())
+        .filter(|&n| n > 0)?
+        .min(MAX_LISTEN_FDS);
     match pid.and_then(|p| p.parse::<u32>().ok()) {
         Some(p) if p == my_pid => {}
         _ => return None, // not the pid systemd targeted (or unset) → leaked into us

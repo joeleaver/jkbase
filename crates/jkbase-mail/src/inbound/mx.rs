@@ -45,16 +45,27 @@ pub struct MxOptions {
     pub dns_servers: Vec<IpAddr>,
 }
 
-/// The session memory pool: [`MxOptions::memory_bytes`] in all, an eighth per address, so one
-/// sender can't starve the rest. A session reserves twice what it reads (see the session).
-pub fn pool(opts: &MxOptions) -> Arc<Pool> {
-    Pool::new(PoolLimits {
+/// What one session can hold at most: twice the largest message (a session reserves twice what
+/// it reads, see the session), in the pool's 64 KiB steps.
+const SESSION_BYTES: usize = 2 * (MAX_INBOUND_MESSAGE_BYTES as usize + 64 * 1024);
+
+/// The session memory pool: [`MxOptions::memory_bytes`] in all, an eighth per address so one
+/// sender can't starve the rest, but never less than one largest message per address: below
+/// that, a message the `SIZE` we advertise allows would get `452` forever, and its sender would
+/// retry for days before bouncing it.
+pub fn pool(opts: &MxOptions) -> anyhow::Result<Arc<Pool>> {
+    anyhow::ensure!(
+        opts.memory_bytes >= SESSION_BYTES,
+        "--smtp-memory-mib must hold one largest message twice ({} MiB)",
+        SESSION_BYTES.div_ceil(1 << 20)
+    );
+    Ok(Pool::new(PoolLimits {
         total_bytes: opts.memory_bytes,
         total_requests: opts.max_connections,
-        client_bytes: opts.memory_bytes / 8,
+        client_bytes: (opts.memory_bytes / 8).max(SESSION_BYTES),
         client_requests: opts.per_ip,
         process_bytes: 0,
-    })
+    }))
 }
 
 pub fn authenticator(opts: &MxOptions) -> anyhow::Result<MailAuthenticator> {
@@ -125,6 +136,7 @@ pub async fn run(
     budget: Arc<SpoolBudget>,
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    let pool = pool(&opts)?;
     let spool = Arc::new(
         InboundSpool::open(&opts.spool_dir, budget.clone())
             .await
@@ -147,17 +159,44 @@ pub async fn run(
     let dispatcher = tokio::spawn(Dispatcher::new(spool, policy, wake).run(stop.clone()));
     tracing::info!(hostname = %opts.hostname, max_connections = opts.max_connections,
         "mx: listening");
-    smtp::serve(
-        listener,
-        Arc::new(cfg),
-        handler,
-        Some(tls),
-        pool(&opts),
-        stop,
-    )
-    .await;
-    // A delivery in flight is safe to cut: its copy stays spooled and is tried again.
+    smtp::serve(listener, Arc::new(cfg), handler, Some(tls), pool, stop).await;
+    // `stop` is set: the dispatcher cuts its deliveries in flight (each copy stays spooled and
+    // is tried again) and returns.
     refresher.abort();
-    dispatcher.abort();
+    let _ = dispatcher.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(memory_mib: usize) -> MxOptions {
+        MxOptions {
+            hostname: "mx.test".into(),
+            spool_dir: PathBuf::new(),
+            max_connections: 500,
+            per_ip: 10,
+            memory_bytes: memory_mib << 20,
+            drain_grace: Duration::from_secs(20),
+            trusted_sealers: vec![],
+            dns_servers: vec![],
+        }
+    }
+
+    /// One sender alone can always hold a largest message twice over (the session's charge),
+    /// with the defaults and with a pool too small to give an eighth that much.
+    #[test]
+    fn one_address_can_hold_the_largest_message() {
+        for mib in [384, 64] {
+            let pool = pool(&opts(mib)).unwrap();
+            let mut t = pool
+                .enter(crate::api::ClientId::from_ip("192.0.2.1".parse().unwrap()))
+                .unwrap();
+            for _ in 0..(SESSION_BYTES / (64 * 1024)) {
+                t.reserve(64 * 1024).unwrap();
+            }
+        }
+        assert!(pool(&opts(32)).is_err(), "too small to take one message");
+    }
 }

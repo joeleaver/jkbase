@@ -203,13 +203,27 @@ fn split_body(body: &Bytes) -> Option<(DeliverMeta, Bytes)> {
     Some((meta, body.slice(nl + 1..)))
 }
 
-async fn deliver(State(st): State<Arc<InboundEdge>>, body: Bytes) -> Response {
+async fn deliver(State(st): State<Arc<InboundEdge>>, req: axum::extract::Request) -> Response {
+    // The slot comes before the body: a body is up to 25 MiB, and only the slots' holders may
+    // have one in memory, however many connections the edge opens.
+    let Ok(Ok(_permit)) = tokio::time::timeout(DELIVER_SLOT_WAIT, st.deliveries.acquire()).await
+    else {
+        return retry("busy");
+    };
+    let Ok(body) = axum::body::to_bytes(req.into_body(), MAX_DELIVER_BODY).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let Some((meta, message)) = split_body(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if message.len() as u64 > MAX_INBOUND_MESSAGE_BYTES || sha256_hex(&message) != meta.body_sha256
-    {
+    if message.len() as u64 > MAX_INBOUND_MESSAGE_BYTES {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    let (m, sha) = (message.clone(), meta.body_sha256.clone());
+    match tokio::task::spawn_blocking(move || sha256_hex(&m) == sha).await {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => return retry("hash task failed"),
     }
     let s = st.clone();
     let m = meta.clone();
@@ -228,17 +242,21 @@ async fn deliver(State(st): State<Arc<InboundEdge>>, body: Bytes) -> Response {
             remote_ip,
         } => (route, secret, envelope_from, recipient, remote_ip),
     };
-    let Ok(Ok(_permit)) = tokio::time::timeout(DELIVER_SLOT_WAIT, st.deliveries.acquire()).await
-    else {
-        return retry("busy");
-    };
     let timestamp = (st.now)();
+    // Exactly the header values sent (printable ASCII), so the app's check sees what we signed.
+    let (envelope_from, recipient, auth_results, remote_ip, in_id) = (
+        header_value(&envelope_from),
+        header_value(&recipient),
+        header_value(&meta.auth_results),
+        header_value(&remote_ip),
+        header_value(&meta.in_id),
+    );
     let fields = SignedFields {
-        id: &meta.in_id,
+        id: &in_id,
         timestamp,
         envelope_from: &envelope_from,
         recipient: &recipient,
-        auth_results: &meta.auth_results,
+        auth_results: &auth_results,
         remote_ip: &remote_ip,
         body_sha256: &meta.body_sha256,
     };
@@ -247,11 +265,11 @@ async fn deliver(State(st): State<Arc<InboundEdge>>, body: Bytes) -> Response {
     };
     let headers = vec![
         ("content-type", "message/rfc822".to_string()),
-        (HDR_FROM, envelope_from.clone()),
-        (HDR_TO, recipient.clone()),
-        (HDR_ID, meta.in_id.clone()),
-        (HDR_AUTH, meta.auth_results.clone()),
-        (HDR_REMOTE_IP, remote_ip.clone()),
+        (HDR_FROM, envelope_from),
+        (HDR_TO, recipient),
+        (HDR_ID, in_id),
+        (HDR_AUTH, auth_results),
+        (HDR_REMOTE_IP, remote_ip),
         (HDR_TIMESTAMP, timestamp.to_string()),
         (HDR_SIGNATURE, signature),
     ];
@@ -363,7 +381,12 @@ fn prepare(st: &InboundEdge, meta: &DeliverMeta) -> anyhow::Result<Option<Prepar
         return gone("bad recipient");
     };
     let owner = match st.store.get_mail_domain(&domain)? {
-        Some(md) if st.store.mail_domain_binding_valid(&md)? => md.project_id,
+        Some(md)
+            if md.status != crate::store::MailDomainStatus::Unknown
+                && st.store.mail_domain_binding_valid(&md)? =>
+        {
+            md.project_id
+        }
         _ => String::new(),
     };
     if owner != row.project_id {

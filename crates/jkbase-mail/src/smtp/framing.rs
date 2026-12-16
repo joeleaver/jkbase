@@ -130,14 +130,19 @@ impl Reader {
         *self.stop.borrow()
     }
 
-    /// Read one line (without its CRLF), waiting at most `idle` for each read and never past
-    /// `deadline`.
+    /// Read one line (without its CRLF), never past `deadline`. A command line gets `idle` in
+    /// all, so it can't be trickled in a byte per read; a DATA line gets `idle` per read (a
+    /// long message's deadline is the DATA deadline the caller passes).
     pub async fn line(
         &mut self,
         phase: Phase,
         idle: Duration,
         deadline: Instant,
     ) -> Result<BytesMut, FrameError> {
+        let deadline = match phase {
+            Phase::Command => deadline.min(Instant::now() + idle),
+            Phase::Data => deadline,
+        };
         loop {
             if let Some(line) = take_line(&mut self.buf)? {
                 return Ok(line);
@@ -231,6 +236,8 @@ impl Reader {
                     return Err(DataError::NoMemory);
                 }
                 reserved += step;
+                // Keep the allocation to what's charged (growth by doubling would overshoot it).
+                msg.reserve_exact(reserved - msg.len());
             }
             msg.extend_from_slice(body);
             msg.extend_from_slice(b"\r\n");
