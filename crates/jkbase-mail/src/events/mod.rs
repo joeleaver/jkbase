@@ -29,7 +29,12 @@
 //! hidden, renewing its visibility before every step, and tries it again (a failure every round,
 //! an unmatched one after its wait). SQS lets one receive stay in flight 12 h, so a message is
 //! held up to [`HOLD_MAX`] per receive: five receives ride out ~55 h of outage before the
-//! dead-letter queue, inside the queue's 4-day retention. The unmatched grace counts the
+//! dead-letter queue. What a whole outage leaves unreceived waits in the queue for its retention
+//! ([`crate::sns::EVENTS_QUEUE_RETENTION_SECS`], 14 days, SQS's longest): an outage of our side
+//! longer than that loses it, so the queue's age alarm must page well before (§4(f) of the design).
+//! A message that keeps failing for our own reasons is backed off on its own
+//! ([`retry_wait`]), so a server that answers but fails some events isn't asked about them every
+//! round. The unmatched grace counts the
 //! server's answers, not receives, so receives spent elsewhere (an edge restart) never cut it
 //! short; a restart, or parking, only starts the count again.
 //!
@@ -40,8 +45,8 @@
 //! Only when our side looks down for everyone (two projects failing, nothing answered) does the
 //! receive stop at a full hand, so a whole outage spends nothing ([`Poller`] says how).
 //!
-//! The freshness window ([`crate::sns::MAX_AGE_SECS`]) covers the dead-letter queue's 14 days
-//! plus the events queue's 4 after a redrive back to it, so a redriven event is applied however
+//! The freshness window ([`crate::sns::MAX_AGE_SECS`], 28 days) covers the dead-letter queue's 14
+//! days plus the events queue's 14 after a redrive back to it, so a redriven event is applied however
 //! late. What remains: each edge restart during an outage spends a receive on what it had in hand.
 
 mod memory;
@@ -61,7 +66,7 @@ use crate::sns::{SnsVerifier, parse_ses_event};
 pub use memory::MemoryQueue;
 pub use poller::{
     CHUNK, HANDLE_TIMEOUT, HELD_MAX, HOLD_MAX, MUTATE_MAX, PassStats, Poller, RECEIVE_MAX,
-    RENEW_AFTER, RETRY_PAUSE_MAX, RETRY_ROUND_MAX, unmatched_wait,
+    RENEW_AFTER, RETRY_PAUSE_MAX, RETRY_ROUND_MAX, retry_wait, unmatched_wait,
 };
 
 /// How long a received message stays hidden at a time while the poller holds it: set on the
