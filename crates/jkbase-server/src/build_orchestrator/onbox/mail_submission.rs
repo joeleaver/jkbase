@@ -74,7 +74,8 @@ async fn mail_submission_from_a_real_vm() {
                 mac: mac.clone(),
                 host_id: String::new(),
                 placement_epoch: 0,
-                held_since: None,
+                // Allocated now, before the VM boots, as a deploy does.
+                held_since: Some(jkbase_control::host_clock::HeldSince::now("")),
             })
             .unwrap()
     };

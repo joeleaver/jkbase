@@ -32,7 +32,11 @@ pub fn alloc(store: &Store, vm_id: &str, ip: &str) {
             mac: "AA:FC:00:00:00:02".into(),
             host_id: String::new(),
             placement_epoch: 0,
-            held_since: None,
+            // Took the address a minute before any test connection (this host's clock).
+            held_since: Some(jkbase_control::host_clock::HeldSince {
+                mono_ms: jkbase_control::host_clock::mono_ms().saturating_sub(60_000),
+                ..jkbase_control::host_clock::HeldSince::now("")
+            }),
         })
         .unwrap();
 }

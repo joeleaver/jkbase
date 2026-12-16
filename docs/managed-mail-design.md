@@ -468,42 +468,58 @@ build found a reason to differ):**
 - **Identity, twice, read from the socket.** The edge never names an address. It passes the
   accepted socket itself to jkbase-server over `SCM_RIGHTS`, on `<policy socket>.attest` (one op
   byte, one fd, a JSON answer; the same `SO_PEERCRED` edge-uid gate and 0660 socket as the policy
-  socket). The server takes the peer from the fd and closes its copy before any lookup: it must
-  be a socket (`fstat`), `AF_INET`/`SOCK_STREAM`/`IPPROTO_TCP`, not a listener, `TCP_INFO`
+  socket). The server takes the peer from the fd: it must be a socket (`fstat`), `AF_INET`/`SOCK_STREAM`/`IPPROTO_TCP`, not a listener, `TCP_INFO`
   `ESTABLISHED`, heard from lately (`TCP_INFO` `tcpi_last_data_recv`, the time since a data
   segment arrived or the handshake completed, at most 5 s), in the server's own network namespace
   (`SO_NETNS_COOKIE`; a kernel without it fails closed), `getsockname` exactly `172.16.0.1:587`,
   `getpeername` a host of `172.16.0.0/24` (not the network, broadcast or gateway). Anything else
   names nobody, logged. The server names the project only when exactly one allocation on this host
   holds the address (a stale row beside the live one names nobody), it is an app VM's, and the
-  socket's last data arrived more than 1 s after that allocation took the address
-  (`VmAllocation::allocated_ms`, stamped by `allocate_vm` and every `reassign_vm`; a row from
-  before the stamp reads 0). That is what makes a held socket worthless: a VM's address is freed
-  only after its Firecracker is reaped, so data after the current holder's stamp is the current
-  holder's, and a socket kept from a deleted VM can't be made to receive more (the address's next
-  VM answers its 4-tuple with `RST`). Both ops apply it. At connect (`G`, before the banner: the
+  socket's last data arrived more than 1 s after that allocation took the address. Both times are
+  the host's `CLOCK_MONOTONIC` (`jkbase-control/src/host_clock.rs`), the clock TCP's jiffies run
+  on, which no wall-clock or NTP step moves: the arrival is read just before the `TCP_INFO`
+  `getsockopt`, less `tcpi_last_data_recv` (so any delay only ages the data, and nothing the edge
+  controls, such as the close of our copy, sits in between); the allocation's
+  `VmAllocation::held_since` is stamped by `allocate_vm` and every `reassign_vm` with the writing
+  host's id, boot id and monotonic ms. A stamp from this boot compares directly (a restart keeps the
+  clock); one from an earlier boot of this host holds from 0 (every VM of that boot died with it);
+  a row from before stamps holds from when the server started; one written on another host's clock
+  (an HA move, stamped by the leader) names nobody until the address is allocated anew. That is
+  what makes a held socket worthless: an address is freed only once its guest can't send
+  (teardown reaps its Firecracker first; boot's orphan reaping deletes its TAP first, and keeps
+  the slot if the TAP won't go), so data after the current holder's stamp is the current holder's,
+  and a socket kept from a deleted VM can't be made to receive more (the address's next VM
+  answers its 4-tuple with `RST`). Recording the allocation each connection was first attested
+  under adds nothing: the edge chooses when to first ask, so the same arrival check is what
+  refuses a kept socket then. Both ops apply it. At connect (`G`, before the banner: the
   handshake just completed) the project must also be able to send now. A DB VM (`<p>.db`), an
   unknown address or a project that can't send gets `554 5.7.1` in the banner and the session
   closes; a lost socket is `421 4.3.0`. For each message (`T`, as DATA ends: its last segment
   just arrived, and before the edge waits up to 30 s for parse budget) the socket is attested
   again and the server answers a ticket: 256 random bits, single use, 90 s, held in memory (4096
   at most, 32 per address so one live socket can't fill the book every project's sends share) and
-  bound to the address and the allocation it then resolved to (project and `allocated_ms`). A
+  bound to the address and the allocation it then resolved to (project and `held_since`). A
   keyless `authorize` must redeem one (`gateway_ticket`; an address field is no longer read), and
   resolves the address again in its own transaction, which must name the same allocation (the
   same project allocated anew is another VM): that is the gate. A project the address no longer
   submits for is `550 5.7.1`. A keyless gateway send is recorded under the key id `smtp` (real ids are
   `JKMK` + hex, so it can't collide), and the worker's pre-send check counts it live; one sent with
   `AUTH` names its key and stops if that key is revoked, as an API send does.
-- **Attestation runs off the runtime.** Closing the server's copy of a passed socket can block for
-  as long as its `SO_LINGER` says (unsent data, the edge's copy closed first: ours is the final
-  close, and `O_NONBLOCK` doesn't shorten it), and so can `recvmsg` and closing the Unix stream
-  (the kernel closes descriptors that didn't fit, or sit unread, in the caller's thread). So every
-  step that holds a passed descriptor runs on 64 dedicated, detached threads; the accept loop takes
-  a worker's slot before it accepts, and a connection past them waits in the listen backlog until
-  the edge's own deadline (`421`). A hostile edge can stall attestation, so mail submission, and
-  nothing else (before, a few dozen such sockets froze every tokio worker: proxy, API, all
-  tenants). The server never sets options on a passed socket; they are the edge's too.
+- **Attestation runs off the runtime and never waits on a close.** Closing the server's copy of a
+  passed socket can block for as long as its `SO_LINGER` says (unsent data, the edge's copy closed
+  first: ours is the final close, `O_NONBLOCK` doesn't shorten it, and a peer advertising a zero
+  window makes it the whole linger, possibly unbounded), and so can closing the Unix stream (the
+  kernel closes descriptors sitting unread in it in the caller's thread). So reading a passed
+  descriptor runs on 64 dedicated, detached threads, and every descriptor a connection brought
+  (the passed sockets, the stream, the listener itself) is closed by `mail/release.rs`: a
+  short-lived thread takes its own copy of the descriptor table (`unshare(CLONE_FILES)`), the
+  worker closes its copies (not the final ones), and the thread exits; the kernel never lingers a
+  close made by an exiting task, and the socket finishes its FIN as an orphan. So a hostile
+  edge's lingering closes pin neither the runtime nor a worker, and attestation keeps answering
+  everyone else. The control buffer takes `SCM_MAX_FD` descriptors, so the kernel never truncates
+  it and closes the excess in our thread. The listener is a `std` one watched by the runtime, so
+  an accepted connection is never registered there and no error path closes one on it. The
+  server never sets options on a passed socket; they are the edge's too.
 - **`AUTH PLAIN`**, advertised in EHLO, only after EHLO and outside a transaction, once. The
   password must look like a mail key (`535 5.7.8` otherwise, before any lookup) and must be one of
   the source project's (another project's, even the same tenant's, is `535`; `authorize` checks it
