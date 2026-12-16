@@ -34,8 +34,10 @@
 //! all takes some 1536 addresses (or IPv6 /64s; a known limit) sending without pause. Memory:
 //! bodies 512 MiB + parse work 256 MiB + hyper buffers 4096 × 32 KiB = 128 MiB, plus what the
 //! kernel buffers for connections that aren't being read (a loopback socket's receive buffer
-//! stays at `tcp_rmem`'s default, 128 KiB, unless it is read: 4096 × 128 KiB = 512 MiB at worst):
-//! under 1.5 GiB, inside the unit's `MemoryMax=2G`.
+//! stays at `tcp_rmem`'s default, 128 KiB, unless it is read: 4096 × 128 KiB = 512 MiB at worst),
+//! plus the SES event poller's hand (`events::HELD_MAX` + a batch, 1010 SNS envelopes of at most
+//! 256 KiB: ~253 MiB): under 1.75 GiB, inside the unit's `MemoryMax=3G`, which also covers the
+//! SMTP sessions' own `--smtp-memory-mib`.
 
 pub mod admission;
 mod body;

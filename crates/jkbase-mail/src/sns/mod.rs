@@ -32,7 +32,9 @@ use sha2::Sha256;
 use certs::{CachedCert, CertStore};
 
 pub use certs::{FETCHED_MAX, TRUSTED_MAX};
-pub use checks::{MAX_AGE_SECS, MAX_SKEW_SECS};
+pub use checks::{
+    DEAD_LETTER_RETENTION_SECS, EVENTS_QUEUE_RETENTION_SECS, MAX_AGE_SECS, MAX_SKEW_SECS,
+};
 pub use fetch::{CertFetcher, HttpsCertFetcher, MAX_CERT_BYTES};
 pub use ses::{MAX_EVENT_RECIPIENTS, SES_TOPIC_VALIDATED, parse_ses_event};
 

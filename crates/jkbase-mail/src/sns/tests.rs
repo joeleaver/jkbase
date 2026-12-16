@@ -231,10 +231,12 @@ async fn hostile_cert_urls_are_never_fetched() {
 async fn stale_and_future_timestamps() {
     let (v, _) = verifier();
     for (ts, ok) in [
-        // The dead-letter queue's 14 days plus the events queue's 4, to the second.
-        ("2026-11-27T10:00:00.000Z", true),
+        // The dead-letter queue's 14 days plus the events queue's 14, to the second.
+        ("2026-11-17T10:00:00.000Z", true),
+        // Past the old 4-day events queue's window (18 days), still inside: redriven late.
+        ("2026-11-20T10:00:00.000Z", true),
         ("2026-12-15T11:00:00.000Z", true),
-        ("2026-11-27T09:59:59.000Z", false),
+        ("2026-11-17T09:59:59.000Z", false),
         ("2026-12-15T11:00:01.000Z", false),
         ("2025-12-15T10:00:00.000Z", false),
     ] {

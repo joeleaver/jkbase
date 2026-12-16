@@ -674,7 +674,9 @@ better one):**
   project within 512 MiB, read as they arrive, and a body must stay ahead of a minimum rate (10 s
   grace, then 8 KiB/s; 120 s in all), so holding memory costs the holder bandwidth. Parse work
   (~3 more copies) has its own 256 MiB budget, taken once the whole body is in. With hyper's
-  per-connection buffers (1024 × 128 KiB) that's under 1 GiB, inside `MemoryMax=2G`.
+  per-connection buffers (1024 × 128 KiB) that's under 1 GiB; with the kernel's unread socket
+  buffers, the SMTP sessions' own budget and the event poller's hand (1010 SNS envelopes, ~253
+  MiB) it stays inside `MemoryMax=3G` (`api/mod.rs` has the sum).
 - **SNS signing certs:** one becomes *trusted* only when a body for our topic verifies under it;
   trusted certs (4) are never evicted by fetched-but-unverified ones (a separate bounded cache)
   and are kept in the spool dir so a restart doesn't start cold. Fetches are single-flight per
@@ -687,7 +689,12 @@ better one):**
 - **AWS resources (account 315720995216, `ca-central-1`; created 2026-12-15, Joe-approved).**
   - SNS topic `jkbase-mail-events`. Only `ses.amazonaws.com` may publish to it, and only with
     `aws:SourceAccount` set to our account. It signs with `SignatureVersion=2`.
-  - SQS queue `jkbase-mail-events`. SSE-SQS, 4-day retention, 60 s visibility, 20 s long-poll.
+  - SQS queue `jkbase-mail-events`. SSE-SQS, **14-day retention** (`MessageRetentionPeriod`
+    `1209600`, SQS's longest), 60 s visibility, 20 s long-poll. It was created with 4 days; raising
+    it is an M6 step. What a whole outage of our side leaves unreceived waits here, so the
+    retention is the longest server outage that loses no event; an alarm on the queue's
+    `ApproximateAgeOfOldestMessage` (say past 1 day) pages well before it. The edge's freshness
+    window and the server's replay memory are sized from it (`sns::EVENTS_QUEUE_RETENTION_SECS`).
     Its policy allows only `sqs:SendMessage` from `sns.amazonaws.com` with `aws:SourceArn` equal
     to the topic. It is subscribed to the topic with raw delivery off, so the SNS envelope and
     its signature survive.
@@ -739,9 +746,12 @@ better one):**
   about again after 30 s, then 2 min, and dropped with a warning on the server's third such
   answer. The grace counts answers, not receives, so receives spent by restarts never cut it short
   (a restart, or parking, starts the count again).
-- **Freshness is 18 days**: the dead-letter queue's 14 plus the events queue's 4 after a redrive
-  back to it, so a late redrive is still applied. The server remembers applied SNS ids for 19
+- **Freshness is 28 days**: the dead-letter queue's 14 plus the events queue's 14 after a redrive
+  back to it, so a late redrive is still applied. The server remembers applied SNS ids for 29
   days, so a replay inside the window is still a duplicate.
+- **A failing event backs off on its own** (doubling from 1 s to 60 s per message), so a server
+  that answers its health check but fails some events isn't asked about them every round, while
+  the rest of the queue is received as before.
 - **A refusal of jkbase's own request** (stale key, clock skew, IAM) keeps the mail until the 24 h
   horizon; only a message-specific SES error fails it at once.
 - **Spooled mail is re-checked against its sender before every attempt:** a From domain the
@@ -1267,7 +1277,7 @@ per junk connection near zero.
 | M4 | Inbound MX: socket-activated `:25`, SMTP-in, `mail-auth`, recipient rules, inbound spool, signed dispatch, `[mail.*]` config | **done**: merged in PR #161 (2026-12-15, `07df3f7`), not deployed, `:25` not opened (as built in §4(h)) |
 | M2b | Marketing stream (§4(l)): `stream`/`list` fields, second SES tenant + configuration set, per-stream gate, unsubscribe endpoint + mailto (`unsub.m.` MX), Undo nonce, recipient-started re-subscribe page + jkbase-sent confirmation (per-project queue and cap; first check SES lets one identity join thousands of tenants), per-list unsubscribe store with "all" exceptions, gate check, events | **done**: PR #160 (2026-12-15), not deployed. The live SES sandbox proof covered the -mk tenant, one-click unsubscribe, the PoW re-subscribe, a confirmation sent on -mk from `unsub.`, and per-stream events (as built in §4(l)). The mailto address and its MX wait for M4 (`--mail-inbound-mx`) |
 | M5 | Console Mail tab, JS SDK, docs page | PR |
-| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the AWS event path exactly as listed in §4(f) "As built in M2": topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1), queue `jkbase-mail-events` (policy: `sqs:SendMessage` only from the topic via `aws:SourceArn`) with DLQ `jkbase-mail-events-dlq` (`maxReceiveCount` 5), the `jkbase-mail-send` SQS statement, and the unit's `--sqs-queue-url`, plus an alarm on the DLQ's depth, first tenants (Joe's projects, lost-conn) | ops |
+| M6 | Prod activation: SES production access (with this doc's §4(f) as the abuse statement), OVH firewall `:25` inbound, the zone-scoped Cloudflare token, DNS (`mx` A record), the AWS event path exactly as listed in §4(f) "As built in M2": topic `jkbase-mail-events` with `SignatureVersion=2` (the edge refuses v1), queue `jkbase-mail-events` (policy: `sqs:SendMessage` only from the topic via `aws:SourceArn`) with 14-day retention (raise it from the 4 it was created with) and DLQ `jkbase-mail-events-dlq` (`maxReceiveCount` 5), the `jkbase-mail-send` SQS statement, and the unit's `--sqs-queue-url`, plus alarms on the DLQ's depth and on the events queue's `ApproximateAgeOfOldestMessage`, first tenants (Joe's projects, lost-conn) | ops |
 
 M1 → M2 → M3 are sequential; M2b follows M2. M4 depends only on M1 and can run beside M2.
 Phase 2 (mailboxes) is outlined in §12 and starts after M6.
