@@ -53,9 +53,9 @@ const PAGE_POOL: PoolLimits = PoolLimits {
 };
 /// Form bodies being read, before the family's page pool is asked: [`PAGE_SOURCE_REQUESTS`] per
 /// source and 1024 in all, per page family like the page pools, so trickled re-subscribe or
-/// confirmation forms can't fill the reads one-click unsubscribes need. A trickled body holds its connection for up to [`FORM_READ_TIMEOUT`] at the
-/// client's pace, so these are the page connections a client controls; the page pools' slots are
-/// held only for the server's answer.
+/// confirmation forms can't fill the reads one-click unsubscribes need. A trickled body holds its
+/// connection for up to [`FORM_READ_TIMEOUT`] at the client's pace, so these are the page
+/// connections a client controls; the page pools' slots are held only for the server's answer.
 const FORM_POOL: PoolLimits = PAGE_POOL;
 /// Longest address the form takes (RFC 5321's path limit).
 const MAX_ADDRESS: usize = 254;
