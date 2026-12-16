@@ -660,6 +660,13 @@ better one):**
   approval → global/project/stream pause → stream → provisioned → From/Sender alignment → recipients
   → suppression → size → bandwidth block → daily cap → burst → reservation. A refusal reserves
   nothing. Failed and released sends return their reservation.
+- **One canonical form per address** (`jkbase_common::mail_address::canonical_address`), re-derived
+  by the server (never trusted from the edge) wherever an address is keyed or compared: send
+  records, suppression and unsubscribe keys, provider-event matching, the inbound ledger and the
+  RCPT duplicate check. Local part: a dot-atom, ASCII-lowercased; a quoted dot-atom is unquoted,
+  any other quoted local part refused. Domain: lowercase IDNA A-labels, ≥ 2 labels, no trailing
+  dot. Outbound also requires ASCII (no SMTPUTF8 local parts). The edge's parser admits only
+  addresses that have one, and sends the quoted dot-atom unquoted.
 - **Pauses stop spooled mail too.** The edge asks `/v1/check` before every submission attempt: a
   pause holds the message (it still expires at 24 h), a lost approval or project drops it.
 - **Delivery is at-least-once.** SES has no idempotency key: a crash after SES accepted but before
@@ -978,7 +985,7 @@ concrete, and they are enforced at the gate, not left to the tenant:
     checks that SES's BYODKIM signature includes `List-Unsubscribe` and `List-Unsubscribe-Post`.
 - **Per-project unsubscribe list, enforced.** A `marketing` send to an address that unsubscribed from
   that list, or from all of the project's marketing, is dropped at the gate with an event, as a
-  suppression is. Addresses match case-folded. **The tenant can't undo it, start a re-subscribe, or
+  suppression is. Addresses match in canonical form (§4(d) "As built in M2"). **The tenant can't undo it, start a re-subscribe, or
   see anything that completes one.** There is no tenant `resubscribe` call. Assume every
   unsubscribe token can leak to the tenant (ARF complaints and some auto-replies carry full
   headers), so a token can unsubscribe but never re-subscribe. Two ways back, both run by jkbase:
