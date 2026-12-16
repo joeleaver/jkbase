@@ -51,13 +51,11 @@ const PAGE_POOL: PoolLimits = PoolLimits {
     process_bytes: 0,
     client_process_bytes: 0,
 };
-/// Form bodies being read from one source address, before either page pool is asked: counts
-/// only, no total (the edge's connection cap bounds them). One source holds at most this many
-/// connections reading forms plus [`PAGE_SOURCE_REQUESTS`] in each page pool.
-const FORM_POOL: PoolLimits = PoolLimits {
-    total_requests: usize::MAX,
-    ..PAGE_POOL
-};
+/// Form bodies being read, before either page pool is asked: [`PAGE_SOURCE_REQUESTS`] per source
+/// and 1024 in all. A trickled body holds its connection for up to [`FORM_READ_TIMEOUT`] at the
+/// client's pace, so these are the page connections a client controls; the page pools' slots are
+/// held only for the server's answer.
+const FORM_POOL: PoolLimits = PAGE_POOL;
 /// Longest address the form takes (RFC 5321's path limit).
 const MAX_ADDRESS: usize = 254;
 

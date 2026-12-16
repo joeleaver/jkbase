@@ -31,16 +31,19 @@
 //! **The arithmetic.** Bytes: a tenant at its cap holds 32 MiB (two largest bodies) of 512 MiB,
 //! so filling the pool takes 16 approved tenants acting together; 4 at their cap leave 384 MiB
 //! (25 largest bodies) for everyone else. Parse work: a tenant holds at most 48 MiB of 256 MiB,
-//! so delaying everyone's parse takes 5 approved tenants acting together. Connections ([`MAX_CONNECTIONS`], 4096): sending
-//! tenants together hold at most 1024 (64 tenants at their 16), leaving 3072 that only
-//! pre-key requests can take, at most 2 waiting ones per source for at most 5 s each: holding them
-//! all takes some 1536 addresses (or IPv6 /64s; a known limit) sending without pause. Memory:
-//! bodies 512 MiB + parse work 256 MiB + hyper buffers 4096 × 32 KiB = 128 MiB, plus what the
-//! kernel buffers for connections that aren't being read (a loopback socket's receive buffer
-//! stays at `tcp_rmem`'s default, 128 KiB, unless it is read: 4096 × 128 KiB = 512 MiB at worst),
-//! plus the SES event poller's hand (`events::HELD_MAX` + a batch, 1010 SNS envelopes of at most
-//! 256 KiB: ~253 MiB): under 1.75 GiB, inside the unit's `MemoryMax=3G`, which also covers the
-//! SMTP sessions' own `--smtp-memory-mib`.
+//! so delaying everyone's parse takes 5 approved tenants acting together. Connections
+//! ([`MAX_CONNECTIONS`], 4096, shared with the recipient pages): sending tenants together hold at
+//! most 1024 (64 tenants at their 16), and the pages' form reads, the only page connections held
+//! at the client's pace, 2048 (1024 per page family, 16 per source, 2 s each, counted before the
+//! read); the 1024 left are for pre-key requests (at most 2 waiting per source for at most 5 s
+//! each) and pages waiting on the server. Holding those takes some 512 addresses (or IPv6 /64s;
+//! a known limit) sending without pause. Memory: bodies 512 MiB + parse work 256 MiB + hyper
+//! buffers 4096 × 32 KiB = 128 MiB, plus what the kernel buffers for connections that aren't
+//! being read (a loopback socket's receive buffer stays at `tcp_rmem`'s default, 128 KiB, unless
+//! it is read: 4096 × 128 KiB = 512 MiB at worst), plus the SES event poller's hand
+//! (`events::HELD_MAX` + a batch, 1010 SNS envelopes of at most 256 KiB: ~253 MiB): under
+//! 1.75 GiB, inside the unit's `MemoryMax=3G`, which also covers the SMTP sessions' own
+//! `--smtp-memory-mib`.
 
 pub mod admission;
 mod body;

@@ -19,8 +19,9 @@ use tokio::sync::Semaphore;
 /// A request head must arrive within this.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connections served at once; past this, accepts wait. Sending tenants can hold at most a
-/// quarter ([`super::SEND_REQUESTS`]); the rest are for requests whose key isn't known yet, which
-/// each hold a slot for at most a lookup's wait (see the [`super`] module's arithmetic).
+/// quarter ([`super::SEND_REQUESTS`]) and the recipient pages' form reads another; the rest are
+/// for requests whose key isn't known yet, which each hold a slot for at most a lookup's wait,
+/// and pages waiting on the server (see the [`super`] module's arithmetic).
 pub const MAX_CONNECTIONS: usize = 4096;
 /// hyper's read buffer per connection (its default is ~400 KiB). A body chunk is in this buffer
 /// before the handler can reserve it, so this bounds what a connection costs outside the pools:

@@ -490,11 +490,21 @@ build found a reason to differ):**
 - **What a VM can cost.** Per address: 8 sessions (`--submission-per-vm`), 512 in all
   (`--submission-max-connections`), and one store lookup per connect or `AUTH`, in that address's
   turn at the key gate the HTTP API uses (rate-limited per source, under the shared lookup cap).
-  Per tenant, once named: each session holds one of the tenant's 16 slots in the API's send pool,
-  and DATA is charged there at twice what is read, so SMTP and HTTP share one per-tenant cap and
-  one memory budget, and a tenant at its cap (`421 4.7.0`) blocks only itself. Parse work takes the
-  API's parse budget once a message is whole; the spool counts against the one host ceiling. 60 s
-  per command and per DATA read, 5 min per DATA, 10 min per session, 50 messages per session.
+  An address the server names nobody for is then turned away at accept (`421 4.7.1`), before a
+  slot or a lookup, for 10 s: VMs whose projects can't send can't keep the pool busy with lookups
+  that only refuse. Per tenant, once named: 32 sessions (`--submission-per-tenant`) from all its
+  VMs, so no tenant's idle sessions fill the pool (`421 4.7.0` at its cap). A transaction (MAIL
+  FROM to the end of DATA, or RSET) holds one of the tenant's 16 slots in the API's send pool
+  (`451 4.7.0` at MAIL when they are taken), and DATA is charged there at twice what is read, so
+  SMTP and HTTP share one per-tenant cap and one memory budget, and a tenant at its cap blocks only
+  itself. Parse work takes the tenant's share of the API's parse budget once a message is whole;
+  the spool counts against the one host ceiling. 60 s per command and per DATA read, 5 min per
+  DATA, 10 min per session, 50 messages per session.
+- **The sender is fixed for the session.** `authorize` resolves the address again per message
+  and now answers the tenant with the project; a message whose address resolves to another
+  project or tenant (the VM torn down and its address reused mid-session) has its reservation
+  given back and is refused with `421 4.7.0`, and the session closes. Any `421` from the handler
+  closes the session (RFC 5321 §3.8).
 - **The socket is systemd's.** `tools/units/jkbase-mail-submission.socket` (`FreeBind`,
   `IPAddressAllow=172.16.0.0/24`, `IPAddressDeny=any`) passes `mail-submission` to
   `jkbase-mail.service`. The edge can't bind it itself: its unit's `IPAddressDeny` covers
@@ -517,9 +527,8 @@ build found a reason to differ):**
   compromised edge could now send keyless as any sendable app VM's project (before M3 it could
   only use keys that passed through it); closing that needs the server to read the peer itself
   (the accepted fd over `SCM_RIGHTS`). A refusal at connect closes at once, without the linger, so
-  refused VMs can't hold accept slots. A session holds one of its tenant's send-pool slots for its
-  whole life (up to 10 min), so an app that pools many idle SMTP connections can crowd its own
-  tenant's API sends, never another tenant's. A message whose session is cut off by drain while
+  refused VMs can't hold accept slots. A project approved or unpaused within 10 s of a refusal
+  waits out the rest of that window. A message whose session is cut off by drain while
   it spools may still be sent, and the client, seeing no `250`, may send it again: delivery is
   at least once.
 - **Not done in M3:** installing the socket unit and adding the `--submission-*` flags to the
@@ -684,7 +693,9 @@ better one):**
 - **Bytes are only held for a known key, charged to its project:** 48 MiB and 32 requests per
   project within 512 MiB, read as they arrive, and a body must stay ahead of a minimum rate (10 s
   grace, then 8 KiB/s; 120 s in all), so holding memory costs the holder bandwidth. Parse work
-  (~3 more copies) has its own 256 MiB budget, taken once the whole body is in. With hyper's
+  (~3 more copies) has its own 256 MiB budget, taken once the whole body is in, of which a
+  tenant holds at most 48 MiB (one largest body's parse), so its queue of maximal, deeply nested
+  bodies waits on its own share and never delays another tenant's send. With hyper's
   per-connection buffers (1024 × 128 KiB) that's under 1 GiB; with the kernel's unread socket
   buffers, the SMTP sessions' own budget and the event poller's hand (1010 SNS envelopes, ~253
   MiB) it stays inside `MemoryMax=3G` (`api/mod.rs` has the sum).
@@ -1193,7 +1204,9 @@ a gap):**
 - **Bulk on transactional.** The same body hash to more than 50 recipients in a day flags the
   project in the admin digest.
 - **Recipient pages** (`/u`, `/u/…/undo`, `/r/{project}`, `/c/{token}`, `/pow.js` on the edge):
-  - Each form body is read within 2 s before the request takes a slot.
+  - Each form body is read within 2 s before the request takes a slot, and form reads are
+    counted before the read: 16 per source, 1024 in all, so trickled forms can't hold most of the
+    edge's 4096 connections and stall every tenant's `/v1/send`.
   - The unsubscribe pages have their own pool, so load on the re-subscribe pages can't keep anyone
     from leaving.
   - A full re-subscribe queue answers "busy".

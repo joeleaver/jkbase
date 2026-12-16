@@ -19,7 +19,7 @@
 //!   (accept-time pool, no bytes), one store lookup per session, in that address's
 //!   [`crate::api::keygate`] turn (rate-limited per source, round-robin under the platform-wide
 //!   lookup cap the HTTP API shares). An address the server doesn't name gets `554` and is closed,
-//!   and is then turned away at accept, before a slot or a lookup, for [`refused::REFUSED_TTL`]:
+//!   and is then turned away at accept, before a slot or a lookup, for [`REFUSED_TTL`]:
 //!   VMs whose projects can't send can't keep the pool busy with lookups that only refuse.
 //! - After, per **tenant**: [`SubmissionOptions::per_tenant`] sessions, however many VMs and
 //!   projects it has, so no tenant's idle sessions can fill the pool. A transaction (`MAIL FROM`
