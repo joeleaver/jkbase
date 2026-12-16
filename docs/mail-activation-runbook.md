@@ -114,7 +114,7 @@ AWS (account 315720995216, `ca-central-1`), all as §4(f) "As built in M2" lists
   Production access was DENIED (above).
 - CloudWatch: no alarms in the region.
 
-## 0. Pre-checks (every time, right before step 2 and again before step 4)
+## 0. Pre-checks (right before step 2, and 0.1–0.3 again before step 4)
 
 All commands on prod: `ssh ubuntu@54.39.17.150`.
 
@@ -139,6 +139,34 @@ Check: both `0`. If not, wait for the build to finish. Also tell the re-ofscp pe
 restart (they build often).
 
 0.4 **Disk:** `df -h /` has room for a release build (it had 3.2 T free).
+
+0.5 **No VM address claimed twice** (before step 2 only). Since PR #170, a source address that
+more than one VM allocation claims names nobody (`project_for_ip_in`). After the restart, that VM's
+DNS and mail lookups stop. Find and resolve any duplicate before deploying.
+
+The authoritative answer is in the store's VM allocations (`Store::list_vm_allocations`), but the
+running server holds `/var/jkbase/jkbase.redb` exclusively, and no read-only tool reads it yet. Until
+one exists, check what is on disk. A slot's identity is fixed by its octet (`tapN` =
+`172.16.0.(N+2)`, `tap.rs`), so every running VM's `handoff.json` and every hibernated VM's
+snapshot names its address:
+```bash
+sudo python3 - <<'EOF'
+import json, glob, re, collections, subprocess
+seen = collections.defaultdict(set)
+for f in glob.glob("/var/jkbase/run/*/handoff.json"):
+    for ip in set(re.findall(r"172\.16\.0\.\d+", json.dumps(json.load(open(f))))):
+        seen[ip].add(f.split("/")[4])
+for f in glob.glob("/var/jkbase/snapshots/*/*/snapshot"):
+    out = subprocess.run(["grep", "-aoE", "tap[0-9]+", f], capture_output=True, text=True).stdout.split()
+    for t in set(out):
+        seen["172.16.0.%d" % (int(t[3:]) + 2)].add(f.split("/")[4])
+print(len(seen), "addresses;", {ip: sorted(p) for ip, p in seen.items() if len(p) > 1} or "none shared")
+EOF
+```
+Check: `none shared`. On 2026-12-16 it printed `26 addresses; none shared` (14 running VMs and 12
+snapshots). This check can't see a stale row that has no VM behind it
+(the case #170 names). If anything is shared, or once a store reader exists and shows a duplicate,
+stop and get the fix procedure from #170's author before the restart.
 
 ## 1. Build and install the `jkbase-mail` binary
 
