@@ -8,7 +8,7 @@
 //! that applies the event, so an SNS retry after a crash still lands and a replay changes nothing.
 
 use super::mail_sends::{
-    MailDay, SendRecord, SendState, StreamDay, day_key, decode, suppression_key,
+    MailDay, SendState, StreamDay, day_key, decode, suppression_key,
 };
 use super::*;
 use crate::mail::policy::{self, GATE_WINDOW_DAYS, GateCounts, GateVerdict, day_of};
@@ -20,8 +20,6 @@ use jkbase_common::mail_edge::{
 /// (`jkbase_mail::sns::MAX_AGE_SECS`, 18 days, so a replay the edge still accepts is recognised);
 /// the per-send outcome set makes a later replay harmless anyway.
 pub const SNS_SEEN_RETENTION_SECS: u64 = 19 * 86_400;
-/// Day rows are kept for the gate's window plus today.
-const DAY_RETENTION_DAYS: u64 = GATE_WINDOW_DAYS + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,7 +92,17 @@ impl Store {
             .get(ev.provider_message_id.as_str())?
             .map(|v| String::from_utf8_lossy(v.value()).into_owned());
         let Some(send_id) = send_id else {
-            return applied(EventOutcome::Unknown);
+            // One of jkbase's re-subscribe confirmations? Those never reach a tenant surface.
+            let conf_id = txn
+                .open_table(MAIL_CONF_PROVIDER_IDS)?
+                .get(ev.provider_message_id.as_str())?
+                .map(|v| String::from_utf8_lossy(v.value()).into_owned());
+            let Some(conf_id) = conf_id else {
+                return applied(EventOutcome::Unknown);
+            };
+            txn.open_table(MAIL_SNS_SEEN)?
+                .insert(ev.notification_id.as_str(), now.to_le_bytes().as_slice())?;
+            return Self::apply_confirm_event_in(txn, &conf_id, ev, now);
         };
         let Some(mut rec) = Self::get_send_in(&txn, &send_id)? else {
             return applied(EventOutcome::Unknown);
@@ -129,6 +137,26 @@ impl Store {
                 continue;
             }
             counted += 1;
+            let kind = match tag {
+                "delivery" => TenantEventKind::Delivered,
+                "bounce" => TenantEventKind::Bounced,
+                _ => TenantEventKind::Complained,
+            };
+            Self::push_tenant_event_in(
+                &txn,
+                &rec.mail_id,
+                TenantMailEvent {
+                    seq: 0,
+                    at: now,
+                    kind,
+                    stream: rec.stream,
+                    address: r.clone(),
+                    send_id: Some(rec.send_id.clone()),
+                    list: rec.list.clone(),
+                    scopes: Vec::new(),
+                    via: None,
+                },
+            )?;
             if let Some(reason) = reason {
                 let key = suppression_key(&rec.mail_id, &r);
                 let mut table = txn.open_table(MAIL_SUPPRESSION)?;
@@ -153,7 +181,7 @@ impl Store {
                     s.complaints += counted;
                 }
             })?;
-            if Self::run_gate_in(&txn, &rec, now)? {
+            if Self::run_gate_in(&txn, &rec.mail_id, &rec.project_id, rec.stream, now)? {
                 paused = Some((rec.project_id.clone(), rec.stream));
             }
         }
@@ -165,11 +193,13 @@ impl Store {
         })
     }
 
-    /// The rolling 7-day counts of one (mail_id, stream).
+    /// The rolling 7-day counts of one (mail_id, stream). `with_confirms` adds jkbase's
+    /// re-subscribe confirmations (the gate counts them; the owner's view never shows them).
     fn window_counts_in(
         daily: &impl ReadableTable<&'static str, &'static [u8]>,
         mail_id: &str,
         stream: Stream,
+        with_confirms: bool,
         now: u64,
     ) -> Result<GateCounts> {
         let today = day_of(now);
@@ -181,17 +211,33 @@ impl Store {
                 c.sent += s.sent;
                 c.hard_bounces += s.hard_bounces;
                 c.complaints += s.complaints;
+                if with_confirms {
+                    c.sent += s.conf_sent;
+                    c.hard_bounces += s.conf_hard_bounces;
+                    c.complaints += s.conf_complaints;
+                }
             }
         }
         Ok(c)
     }
 
-    /// Pause the send's stream if its window crossed a threshold. Only the project the send
-    /// belongs to, and only while it still holds the same `mail_id` (a re-created slug's new
-    /// approval is never paused by the old one's events). Returns whether it paused just now.
-    fn run_gate_in(txn: &redb::WriteTransaction, rec: &SendRecord, now: u64) -> Result<bool> {
-        let c =
-            Self::window_counts_in(&txn.open_table(MAIL_DAILY)?, &rec.mail_id, rec.stream, now)?;
+    /// Pause `stream` of `project_id` if its window crossed a threshold. Only while the project
+    /// still holds `mail_id` (a re-created slug's new approval is never paused by the old one's
+    /// events). Returns whether it paused just now.
+    ///
+    /// The pause note gives the owner's own counts (never the confirmations'); if those alone are
+    /// clean it says only that complaints on re-subscribe confirmations were included (§4(l)).
+    pub(super) fn run_gate_in(
+        txn: &redb::WriteTransaction,
+        mail_id: &str,
+        project_id: &str,
+        stream: Stream,
+        now: u64,
+    ) -> Result<bool> {
+        let daily = txn.open_table(MAIL_DAILY)?;
+        let c = Self::window_counts_in(&daily, mail_id, stream, true, now)?;
+        let own = Self::window_counts_in(&daily, mail_id, stream, false, now)?;
+        drop(daily);
         let cause = match policy::gate_verdict(c) {
             GateVerdict::Clean => return Ok(false),
             GateVerdict::Bounces => PauseCause::GateBounces,
@@ -200,20 +246,23 @@ impl Store {
         let o = Self::outbound_bound_in(
             &txn.open_table(MAIL_OUTBOUND)?,
             &txn.open_table(PROJECTS)?,
-            &rec.project_id,
+            project_id,
         )?;
-        let Some(mut o) = o.filter(|o| o.mail_id == rec.mail_id) else {
+        let Some(mut o) = o.filter(|o| o.mail_id == mail_id) else {
             return Ok(false);
         };
-        if o.stream_paused.contains_key(&rec.stream) {
+        if o.stream_paused.contains_key(&stream) {
             return Ok(false);
         }
-        let note = format!(
+        let mut note = format!(
             "7-day: {} sent, {} hard bounces, {} complaints",
-            c.sent, c.hard_bounces, c.complaints
+            own.sent, own.hard_bounces, own.complaints
         );
+        if policy::gate_verdict(own) == GateVerdict::Clean {
+            note.push_str("; includes complaints on re-subscribe confirmations");
+        }
         o.stream_paused.insert(
-            rec.stream,
+            stream,
             Pause {
                 cause,
                 at: now,
@@ -222,7 +271,7 @@ impl Store {
         );
         o.warmup_start = now;
         txn.open_table(MAIL_OUTBOUND)?
-            .insert(rec.project_id.as_str(), serde_json::to_vec(&o)?.as_slice())?;
+            .insert(project_id, serde_json::to_vec(&o)?.as_slice())?;
         Ok(true)
     }
 
@@ -235,7 +284,7 @@ impl Store {
     ) -> Result<(GateCounts, u64)> {
         let txn = self.db.begin_read()?;
         let daily = txn.open_table(MAIL_DAILY)?;
-        let c = Self::window_counts_in(&daily, mail_id, stream, now)?;
+        let c = Self::window_counts_in(&daily, mail_id, stream, false, now)?;
         let reserved = match daily.get(day_key(mail_id, day_of(now)).as_str())? {
             Some(v) => decode::<MailDay>(v.value())?.reserved,
             None => 0,
@@ -289,93 +338,5 @@ impl Store {
             table.remove(k.as_str())?;
         }
         Ok(())
-    }
-
-    /// Retention sweep (§4(j)): sends past 30 days, day rows past the gate window, notification
-    /// ids past their horizon, and suppressions of `mail_id`s no outbound row holds any more.
-    /// Returns the number of rows removed.
-    pub fn gc_mail_ledger(&self, now: u64) -> Result<usize> {
-        let txn = self.db.begin_write()?;
-        let mut removed = 0usize;
-        // Sends, through the per-project index (ordered by creation time within a project).
-        let cutoff = now.saturating_sub(SEND_RETENTION_SECS);
-        let stale: Vec<(String, String)> = txn
-            .open_table(MAIL_SENDS_BY_PROJECT)?
-            .iter()?
-            .filter_map(|e| e.ok())
-            .filter(|(k, _)| {
-                let k = k.value();
-                let created = k.rsplit(':').nth(1).and_then(|c| c.parse::<u64>().ok());
-                created.is_some_and(|c| c < cutoff)
-            })
-            .map(|(k, v)| {
-                (
-                    k.value().to_string(),
-                    String::from_utf8_lossy(v.value()).into_owned(),
-                )
-            })
-            .collect();
-        for (k, id) in stale {
-            Self::drop_send_in(&txn, &id)?;
-            txn.open_table(MAIL_SENDS_BY_PROJECT)?.remove(k.as_str())?;
-            removed += 1;
-        }
-        // Day rows.
-        let oldest_day = day_of(now).saturating_sub(DAY_RETENTION_DAYS);
-        let stale: Vec<String> = txn
-            .open_table(MAIL_DAILY)?
-            .iter()?
-            .filter_map(|e| e.ok())
-            .map(|(k, _)| k.value().to_string())
-            .filter(|k| {
-                k.rsplit(':')
-                    .next()
-                    .and_then(|d| d.parse::<u64>().ok())
-                    .is_none_or(|d| d < oldest_day)
-            })
-            .collect();
-        for k in stale {
-            txn.open_table(MAIL_DAILY)?.remove(k.as_str())?;
-            removed += 1;
-        }
-        // Notification ids.
-        let seen_cutoff = now.saturating_sub(SNS_SEEN_RETENTION_SECS);
-        let stale: Vec<String> = txn
-            .open_table(MAIL_SNS_SEEN)?
-            .iter()?
-            .filter_map(|e| e.ok())
-            .filter(|(_, v)| {
-                v.value()
-                    .try_into()
-                    .map(u64::from_le_bytes)
-                    .map_or(true, |t| t < seen_cutoff)
-            })
-            .map(|(k, _)| k.value().to_string())
-            .collect();
-        for k in stale {
-            txn.open_table(MAIL_SNS_SEEN)?.remove(k.as_str())?;
-            removed += 1;
-        }
-        // Suppressions of a mail_id nobody holds (project deleted while a teardown step failed).
-        let live: std::collections::BTreeSet<String> = txn
-            .open_table(MAIL_OUTBOUND)?
-            .iter()?
-            .filter_map(|e| e.ok())
-            .filter_map(|(_, v)| decode::<MailOutbound>(v.value()).ok())
-            .map(|o| o.mail_id)
-            .collect();
-        let orphans: Vec<String> = txn
-            .open_table(MAIL_SUPPRESSION)?
-            .iter()?
-            .filter_map(|e| e.ok())
-            .map(|(k, _)| k.value().to_string())
-            .filter(|k| k.split_once(':').is_none_or(|(id, _)| !live.contains(id)))
-            .collect();
-        for k in orphans {
-            txn.open_table(MAIL_SUPPRESSION)?.remove(k.as_str())?;
-            removed += 1;
-        }
-        txn.commit()?;
-        Ok(removed)
     }
 }

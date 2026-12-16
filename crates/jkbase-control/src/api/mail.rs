@@ -204,7 +204,11 @@ pub(super) async fn add_mail_domain(
     let pd = jkbase_common::routing::normalize_host(&state.platform_domain);
     // Belt and braces: a platform name is never a Custom domain, but a mail domain under the
     // platform's own zone (above all under `m.`) must be impossible even if that ever changed.
-    if domain.is_empty() || domain == pd || domain.ends_with(&format!(".{pd}")) {
+    // jkbase's own mail zone too, wherever `--mail-dns-suffix` puts it: `unsub.{suffix}` is the
+    // shared confirmation identity, which no project's teardown may ever delete.
+    let ms = state.mail.guard.suffix();
+    let under = |zone: &str| domain == zone || domain.ends_with(&format!(".{zone}"));
+    if domain.is_empty() || under(&pd) || under(ms) {
         return bad_request(format!("'{domain}' can't be a mail domain"));
     }
     match state.store.add_mail_domain(&domain, &id, &tenant.id, auth::timestamp()) {

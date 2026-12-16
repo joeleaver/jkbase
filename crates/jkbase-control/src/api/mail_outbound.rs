@@ -178,6 +178,8 @@ pub struct LogEntry {
     pub send_id: String,
     pub key_id: String,
     pub stream: Stream,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list: Option<String>,
     pub from: String,
     pub recipients: Vec<String>,
     pub size: u64,
@@ -194,6 +196,7 @@ impl From<SendRecord> for LogEntry {
             send_id: r.send_id,
             key_id: r.key_id,
             stream: r.stream,
+            list: r.list,
             from: r.from,
             recipients: r.recipients,
             size: r.size,

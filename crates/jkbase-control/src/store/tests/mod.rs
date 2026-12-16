@@ -14,6 +14,7 @@ mod mail;
 mod mail_events;
 mod mail_inbound;
 mod mail_key_sender;
+mod mail_marketing;
 mod mail_send;
 mod projects;
 mod quota;
@@ -22,11 +23,17 @@ mod secrets;
 mod usage;
 
 fn tmp_db() -> (Store, std::path::PathBuf) {
+    // A counter too: two tests starting in the same nanosecond would share a file and its lock.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("jkbase-store-test-{nanos}.redb"));
+    let path = std::env::temp_dir().join(format!(
+        "jkbase-store-test-{}-{nanos}-{n}.redb",
+        std::process::id()
+    ));
     (Store::open(&path).unwrap(), path)
 }
 

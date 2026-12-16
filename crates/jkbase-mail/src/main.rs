@@ -22,6 +22,9 @@ use jkbase_mail::backend::ses::{SesBackend, load_credentials};
 use jkbase_mail::events::{Poller, SqsQueue};
 use jkbase_mail::inbound::mx::{self, MxOptions};
 use jkbase_mail::inbound::policy::UdsInboundPolicy;
+use jkbase_mail::marketing::MarketingClient;
+use jkbase_mail::marketing::confirm::ConfirmWorker;
+use jkbase_mail::marketing::pages::{self, PagesState, forward_resubscribes};
 use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
 use jkbase_mail::sns::{HttpsCertFetcher, SnsConfig, SnsVerifier};
 use jkbase_mail::spool::Spool;
@@ -172,6 +175,9 @@ async fn run() -> anyhow::Result<()> {
             None
         }
     };
+    let marketing: Arc<dyn MarketingClient> = policy.clone();
+    let (pages, resubs) = PagesState::new(marketing.clone());
+    let confirms = ConfirmWorker::new(marketing.clone(), backend.clone());
     let worker = Worker::new(spool.clone(), policy.clone(), backend);
     let state = Arc::new(ApiState::new(policy, spool, worker.wake_handle()));
     let listener = tokio::net::TcpListener::bind(args.listen)
@@ -200,6 +206,11 @@ async fn run() -> anyhow::Result<()> {
     };
     let mut events = poller.map(|p| tokio::spawn(p.run(stop)));
     let worker = tokio::spawn(worker.run());
+    // Both end only with the process; neither holds anything a restart loses (the server keeps
+    // the queue and the leases).
+    tokio::spawn(forward_resubscribes(marketing, resubs));
+    tokio::spawn(confirms.run());
+    let app = api::router(state).merge(pages::router(pages));
     let events_ended = async {
         match events.as_mut() {
             Some(h) => h.await,
@@ -213,7 +224,7 @@ async fn run() -> anyhow::Result<()> {
         }
     };
     tokio::select! {
-        r = api::serve(listener, api::router(state)) => r.context("mail api")?,
+        r = api::serve(listener, app) => r.context("mail api")?,
         r = mx_ended => {
             r.context("mx")??;
             bail!("mx stopped");

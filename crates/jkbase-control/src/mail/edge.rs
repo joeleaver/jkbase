@@ -59,6 +59,10 @@ pub struct EdgeState {
     pub store: Store,
     /// jkbase's own mail zone (never a From domain).
     pub mail_suffix: String,
+    /// The edge's web host (`mail.{domain}`): unsubscribe and confirmation links.
+    pub web_host: String,
+    /// Marketing messages name the mailto unsubscribe address (jkbase's inbound MX receives it).
+    pub mailto: bool,
     /// Wakes the provisioner when the reputation gate pauses a stream.
     pub provision_kick: Arc<tokio::sync::Notify>,
     pub burst: Mutex<BurstLimiter>,
@@ -71,10 +75,29 @@ impl EdgeState {
         Self {
             store,
             mail_suffix: mail_suffix.to_string(),
+            web_host: default_web_host(mail_suffix),
+            mailto: false,
             provision_kick,
             burst: Mutex::new(BurstLimiter::default()),
             now: crate::auth::timestamp,
         }
+    }
+}
+
+/// `m.{domain}` → `mail.{domain}`, the host the proxy forwards to the edge.
+fn default_web_host(mail_suffix: &str) -> String {
+    format!("mail.{}", mail_suffix.strip_prefix("m.").unwrap_or(mail_suffix))
+}
+
+impl EdgeState {
+    pub fn with_web_host(mut self, web_host: &str) -> Self {
+        self.web_host = web_host.to_string();
+        self
+    }
+
+    pub fn with_mailto(mut self, mailto: bool) -> Self {
+        self.mailto = mailto;
+        self
     }
 }
 
@@ -88,6 +111,7 @@ pub fn edge_router(state: Arc<EdgeState>) -> Router {
         .route(PATH_FAILED, post(failed))
         .route(PATH_EVENT, post(event))
         .route(PATH_HEALTH, post(health))
+        .merge(super::edge_marketing::marketing_routes())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_EDGE_BODY))
         .with_state(state)
 }
@@ -97,7 +121,7 @@ fn store_error(what: &str, e: anyhow::Error) -> Response {
     StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     what: &'static str,
     f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
@@ -108,7 +132,7 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
-fn report(outcome: ReportOutcome) -> Response {
+pub(super) fn report(outcome: ReportOutcome) -> Response {
     match outcome {
         ReportOutcome::Applied | ReportOutcome::AlreadyDone => StatusCode::OK.into_response(),
         ReportOutcome::Rejected => StatusCode::CONFLICT.into_response(),
@@ -148,6 +172,8 @@ async fn authorize(
             AuthorizeCtx {
                 now,
                 mail_suffix: &s.mail_suffix,
+                web_host: &s.web_host,
+                mailto: s.mailto,
                 burst: &mut burst,
             },
         )

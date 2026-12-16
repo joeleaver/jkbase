@@ -335,6 +335,8 @@ mod tests {
                 sender: None,
                 recipients: vec!["c@d.example".into()],
                 size: 1,
+                list: None,
+                body_hash: None,
             })
             .await
             .unwrap();

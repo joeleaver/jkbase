@@ -246,11 +246,10 @@ impl Harness {
         let store = Store::open(&dir.path().join("control.redb")).unwrap();
         let secret = sender(&store, PROJECT, TENANT, HOST, true);
         let sock = dir.path().join("edge.sock");
-        let state = Arc::new(EdgeState::new(
-            store.clone(),
-            SUFFIX,
-            Arc::new(tokio::sync::Notify::new()),
-        ));
+        let state = Arc::new(
+            EdgeState::new(store.clone(), SUFFIX, Arc::new(tokio::sync::Notify::new()))
+                .with_mailto(true),
+        );
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let server = tokio::spawn(async move {
             axum::serve(listener, edge_router(state)).await.unwrap();
