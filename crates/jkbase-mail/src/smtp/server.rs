@@ -3,6 +3,7 @@
 //! listener (systemd's socket keeps the backlog for the next process), and sessions wind down by
 //! the rules in [`super::framing`] — idle ones get `421` at once, ones inside DATA get the grace.
 
+use std::io::Write as _;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,12 +42,16 @@ pub async fn serve<H: Handler>(
                     let ticket = match pool.enter(ClientId::from_ip(ip)) {
                         Ok(t) => t,
                         Err(why) => {
-                            // Best effort, never waiting: a refused flood mustn't hold tasks.
+                            // Best effort and never waiting: a refused flood mustn't hold tasks.
                             let msg: &[u8] = match why {
                                 Refused::Client => b"421 4.7.0 too many connections from your address\r\n",
                                 Refused::Full => b"421 4.3.2 too busy; try again later\r\n",
                             };
-                            let _ = sock.try_write(msg);
+                            // tokio's `try_write` would see no readiness yet on a fresh socket;
+                            // the std socket's write lands in the empty send buffer at once.
+                            if let Ok(s) = sock.into_std() {
+                                let _ = (&s).write(msg);
+                            }
                             tracing::debug!(%ip, ?why, "smtp: connection refused");
                             continue;
                         }

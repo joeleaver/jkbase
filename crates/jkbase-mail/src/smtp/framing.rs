@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -101,6 +101,28 @@ impl Reader {
 
     pub fn set_io(&mut self, io: Box<dyn Io>) {
         self.io = io;
+    }
+
+    /// Close after a final reply without destroying it. Closing a socket with unread input makes
+    /// the kernel send RST, which can discard our reply before the peer reads it: a sender that
+    /// sees a reset instead of `552` retries the same message for days. So send FIN, then read
+    /// and discard what's still coming, briefly and boundedly.
+    pub async fn linger(&mut self) {
+        const MAX: usize = 1 << 20;
+        const TIME: Duration = Duration::from_secs(2);
+        let io = &mut self.io;
+        let _ = tokio::time::timeout(TIME, async {
+            let _ = io.shutdown().await;
+            let mut scratch = [0u8; 8192];
+            let mut seen = 0;
+            while seen < MAX {
+                match io.read(&mut scratch).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen += n,
+                }
+            }
+        })
+        .await;
     }
 
     /// Stop was signalled (whether or not a read has seen it yet).

@@ -88,6 +88,14 @@ impl<H: Handler> Session<H> {
     }
 
     pub(crate) async fn run(mut self) -> End {
+        let end = self.converse().await;
+        if matches!(end, End::Dropped(_)) {
+            self.reader.linger().await;
+        }
+        end
+    }
+
+    async fn converse(&mut self) -> End {
         if let Err(r) = self.handler.connect(self.info.peer).await {
             self.reply(&r).await;
             return End::Dropped("refused at connect");
