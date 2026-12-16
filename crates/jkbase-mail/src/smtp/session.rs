@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use smtp_proto::{MAIL_BODY_BINARYMIME, MAIL_SMTPUTF8, Request};
+use base64::Engine as _;
+use smtp_proto::{AUTH_PLAIN, MAIL_BODY_BINARYMIME, MAIL_SMTPUTF8, Request};
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
@@ -27,7 +28,11 @@ pub(crate) struct Session<H: Handler> {
     handler: Arc<H>,
     tls: Option<Arc<TlsSource>>,
     reader: Reader,
+    /// The accept-time ticket: holds the connection's slot.
     ticket: Ticket,
+    /// Where DATA bytes are charged, when the handler named one at connect.
+    charge: Option<Ticket>,
+    conn: H::Conn,
     info: SessionInfo,
     greeted: bool,
     txn: Option<Envelope<H::Rcpt>>,
@@ -64,6 +69,8 @@ impl<H: Handler> Session<H> {
             tls,
             reader,
             ticket,
+            charge: None,
+            conn: H::Conn::default(),
             info,
             greeted: false,
             txn: None,
@@ -96,9 +103,15 @@ impl<H: Handler> Session<H> {
     }
 
     async fn converse(&mut self) -> End {
-        if let Err(r) = self.handler.connect(self.info.peer).await {
-            self.reply(&r).await;
-            return End::Dropped("refused at connect");
+        match self.handler.connect(self.info.peer).await {
+            Ok(c) => {
+                self.conn = c.conn;
+                self.charge = c.charge;
+            }
+            Err(r) => {
+                self.reply(&r).await;
+                return End::Dropped("refused at connect");
+            }
         }
         let banner = Reply::new(220, "", format!("{} ESMTP", self.cfg.hostname));
         if !self.reply(&banner).await {
@@ -211,7 +224,11 @@ impl<H: Handler> Session<H> {
                 if !smtputf8 && !from.address.is_ascii() {
                     return Step::Reply(Reply::new(553, "5.6.7", "SMTPUTF8 needed"));
                 }
-                if let Err(r) = self.handler.mail_from(&self.info, &from.address).await {
+                if let Err(r) = self
+                    .handler
+                    .mail_from(&mut self.conn, &self.info, &from.address)
+                    .await
+                {
                     return Step::Reply(r);
                 }
                 self.txn = Some(Envelope {
@@ -223,6 +240,10 @@ impl<H: Handler> Session<H> {
             }
             Request::Rcpt { to } => self.rcpt(to.address).await,
             Request::Data => self.data().await,
+            Request::Auth {
+                mechanism,
+                initial_response,
+            } => self.auth(mechanism, initial_response).await,
             Request::Rset => {
                 self.txn = None;
                 Step::Reply(Reply::new(250, "2.0.0", "OK"))
@@ -237,7 +258,6 @@ impl<H: Handler> Session<H> {
             }
             Request::Expn { .. }
             | Request::Help { .. }
-            | Request::Auth { .. }
             | Request::Etrn { .. }
             | Request::Atrn { .. }
             | Request::Burl { .. }
@@ -265,6 +285,9 @@ impl<H: Handler> Session<H> {
         ];
         if !self.info.tls && self.tls.as_ref().is_some_and(|t| t.available()) {
             caps.push("STARTTLS".into());
+        }
+        if self.handler.auth_plain() {
+            caps.push("AUTH PLAIN".into());
         }
         let mut out = format!("250-{name}\r\n");
         for (i, c) in caps.iter().enumerate() {
@@ -306,6 +329,7 @@ impl<H: Handler> Session<H> {
                 // RFC 3207 §4.2: forget everything learned before TLS.
                 self.greeted = false;
                 self.txn = None;
+                self.info.authenticated = false;
                 self.info.helo.clear();
                 Step::Raw(Vec::new())
             }
@@ -331,7 +355,7 @@ impl<H: Handler> Session<H> {
         if txn.recipients.len() >= self.cfg.max_recipients {
             return Step::Reply(Reply::new(452, "4.5.3", "too many recipients"));
         }
-        match self.handler.rcpt(&self.info, txn, &to).await {
+        match self.handler.rcpt(&self.conn, &self.info, txn, &to).await {
             Ok(r) => {
                 if let Some(t) = self.txn.as_mut() {
                     t.recipients.push((to, r));
@@ -351,7 +375,7 @@ impl<H: Handler> Session<H> {
         }
         let max = self
             .handler
-            .max_size(txn, self.cfg.max_message)
+            .max_size(&self.conn, txn, self.cfg.max_message)
             .min(self.cfg.max_message);
         if !self
             .reply(&Reply::new(354, "", "end data with <CR><LF>.<CR><LF>").without_status())
@@ -360,7 +384,7 @@ impl<H: Handler> Session<H> {
             return Step::Close(Reply::new(421, "4.4.2", "write failed"), "write");
         }
         let deadline = self.deadline.min(Instant::now() + self.cfg.data_deadline);
-        let ticket = &mut self.ticket;
+        let ticket = self.charge.as_mut().unwrap_or(&mut self.ticket);
         let mut held = 0usize;
         let read = self
             .reader
@@ -378,7 +402,11 @@ impl<H: Handler> Session<H> {
         let step = match read {
             Ok(message) => {
                 self.messages += 1;
-                Step::Reply(self.handler.data(&self.info, txn, message).await)
+                Step::Reply(
+                    self.handler
+                        .data(&mut self.conn, &self.info, txn, message)
+                        .await,
+                )
             }
             Err(DataError::TooBig) => {
                 Step::Close(Reply::new(552, "5.3.4", "message too big"), "too big")
@@ -395,8 +423,74 @@ impl<H: Handler> Session<H> {
                 }
             }
         };
-        self.ticket.release(held);
+        self.charge
+            .as_mut()
+            .unwrap_or(&mut self.ticket)
+            .release(held);
         step
+    }
+
+    /// `AUTH PLAIN` (RFC 4954 §4, RFC 4616), where the handler offers it.
+    async fn auth(&mut self, mechanism: u64, initial: String) -> Step {
+        if !self.handler.auth_plain() {
+            return Step::Reply(Reply::new(502, "5.5.1", "command not implemented"));
+        }
+        if !self.greeted || !self.info.esmtp {
+            return Step::Reply(Reply::new(503, "5.5.1", "EHLO first"));
+        }
+        if self.info.authenticated {
+            return Step::Reply(Reply::new(503, "5.5.1", "already authenticated"));
+        }
+        if self.txn.is_some() {
+            return Step::Reply(Reply::new(
+                503,
+                "5.5.1",
+                "AUTH not allowed during a transaction",
+            ));
+        }
+        if mechanism != AUTH_PLAIN {
+            return Step::Reply(Reply::new(504, "5.5.4", "only PLAIN is offered"));
+        }
+        let encoded = if initial.is_empty() {
+            // No initial response: ask for it (an empty challenge) and read one line.
+            if !self.reply(&Reply::new(334, "", "").without_status()).await {
+                return Step::Ended("closed");
+            }
+            match self
+                .reader
+                .line(Phase::Command, self.cfg.command_timeout, self.deadline)
+                .await
+            {
+                Ok(l) => l.to_vec(),
+                Err(e) => {
+                    return match self.frame_end(e).await {
+                        End::Dropped(w) => Step::Ended(w),
+                        _ => Step::Ended("closed"),
+                    };
+                }
+            }
+        } else {
+            initial.into_bytes()
+        };
+        if encoded == b"*" {
+            return Step::Reply(Reply::new(501, "5.7.0", "authentication cancelled"));
+        }
+        // "=" is an empty response (RFC 4954 §4); PLAIN never has one.
+        let decoded = match base64::engine::general_purpose::STANDARD.decode(&encoded) {
+            Ok(d) if encoded != b"=" => d,
+            _ => return Step::Reply(Reply::new(501, "5.5.2", "bad base64")),
+        };
+        match self
+            .handler
+            .auth(&mut self.conn, &self.info, &decoded)
+            .await
+        {
+            Ok(()) => {
+                self.info.authenticated = true;
+                Step::Reply(Reply::new(235, "2.7.0", "authenticated"))
+            }
+            Err(r) => Step::Reply(r),
+        }
     }
 }
 

@@ -146,6 +146,20 @@ impl Pool {
 
     /// Admit one request from `client`; it holds nothing yet but its request count. Its own cap
     /// is checked first, so a client at its cap is told so (429) even when the pool is full.
+    /// Parse budget for a complete body of `len` bytes: `None` if it isn't free within
+    /// [`PROCESS_WAIT`]. A pool without parse budget hands out an empty permit. Taken only once
+    /// the whole body is here, so a slow client never holds it.
+    pub async fn process(&self, len: usize) -> Option<OwnedSemaphorePermit> {
+        let cap = self.limits.process_bytes;
+        let want = len.saturating_mul(PROCESS_COPIES).min(cap);
+        let want = u32::try_from(want).unwrap_or(u32::MAX);
+        let acquire = self.process.clone().acquire_many_owned(want);
+        tokio::time::timeout(PROCESS_WAIT, acquire)
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+
     pub fn enter(self: &Arc<Self>, client: ClientId) -> Result<Ticket, Refused> {
         let mut st = self.state.lock().unwrap();
         let mine = st.clients.get(&client).map_or(0, |u| u.requests);
@@ -203,17 +217,9 @@ impl Ticket {
         self.bytes -= n;
     }
 
-    /// Parse budget for a complete body of `len` bytes: `None` if it isn't free within
-    /// [`PROCESS_WAIT`]. A pool without parse budget hands out an empty permit.
+    /// Parse budget for a complete body of `len` bytes ([`Pool::process`]).
     pub async fn process(&self, len: usize) -> Option<OwnedSemaphorePermit> {
-        let cap = self.pool.limits.process_bytes;
-        let want = len.saturating_mul(PROCESS_COPIES).min(cap);
-        let want = u32::try_from(want).unwrap_or(u32::MAX);
-        let acquire = self.pool.process.clone().acquire_many_owned(want);
-        tokio::time::timeout(PROCESS_WAIT, acquire)
-            .await
-            .ok()
-            .and_then(Result::ok)
+        self.pool.process(len).await
     }
 }
 

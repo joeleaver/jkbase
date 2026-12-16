@@ -34,13 +34,19 @@ fn bearer_key(headers: &HeaderMap) -> Option<String> {
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;
     }
-    let rest = key.strip_prefix("jkmk_")?;
-    let ok = key.len() <= MAX_KEY_LEN
+    is_mail_key(key).then(|| key.to_string())
+}
+
+/// `jkmk_<base64url>`, of a sane length: anything else is never looked up.
+pub(crate) fn is_mail_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("jkmk_") else {
+        return false;
+    };
+    key.len() <= MAX_KEY_LEN
         && !rest.is_empty()
         && rest
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    ok.then(|| key.to_string())
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 pub(super) async fn send(State(st): State<Arc<ApiState>>, req: Request) -> Response {

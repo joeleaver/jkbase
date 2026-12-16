@@ -37,7 +37,7 @@
 //! secret + the DB port) → splice. Registering under the BASE project keeps BOTH VMs warm while a
 //! (possibly byte-silent subscription) relay is live — the idle loop reads the same `conn_count`.
 
-use jkbase_control::store::{Store, VmAllocation};
+use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::{WakeCallback, WakeError};
 use std::collections::HashMap;
@@ -377,6 +377,7 @@ pub(crate) use jkbase_control::store::project_for_ip_in;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jkbase_control::store::VmAllocation;
 
     fn alloc(project_id: &str, ip: &str) -> VmAllocation {
         alloc_on(project_id, ip, "")

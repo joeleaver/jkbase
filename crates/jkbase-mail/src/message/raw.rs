@@ -101,9 +101,47 @@ pub(super) fn prepare(
     }
     let to = parse_recipient_list("to", &req.to)?;
     let recipients = envelope(to.iter().map(|m| m.addr.as_str()))?;
-
     let msg = decode(raw_b64)?;
-    let (fields, body) = split_headers(&msg)?;
+    let (prepared, _) = normalise(&msg, recipients, msg_id, now_unix)?;
+    Ok(prepared)
+}
+
+/// What an SMTP submission says about itself in our own header fields (stripped like every
+/// `Jkbase-*` field before anything is sent): `Jkbase-Mail-Stream` (§4(l)) and
+/// `Jkbase-Mail-List`, the API's `stream` and `list`. Each at most once; values unparsed here.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Directives {
+    pub stream: Option<String>,
+    pub list: Option<String>,
+}
+
+/// A message as SMTP DATA delivered it (dot-unstuffed, CRLF), to the envelope's `recipients`:
+/// the same strict parse and normalisation as an API raw send.
+pub(super) fn submission(
+    msg: &[u8],
+    rcpts: &[String],
+    msg_id: &str,
+    now_unix: u64,
+) -> Result<(Prepared, Directives), MessageError> {
+    if msg.len() as u64 > MAX_MESSAGE_BYTES {
+        return Err(MessageError::TooLarge);
+    }
+    let to = parse_recipient_list("RCPT TO", rcpts)?;
+    let recipients = envelope(to.iter().map(|m| m.addr.as_str()))?;
+    normalise(msg, recipients, msg_id, now_unix)
+}
+
+fn normalise(
+    msg: &[u8],
+    recipients: Vec<String>,
+    msg_id: &str,
+    now_unix: u64,
+) -> Result<(Prepared, Directives), MessageError> {
+    let (fields, body) = split_headers(msg)?;
+    let directives = Directives {
+        stream: directive("Jkbase-Mail-Stream", &fields)?,
+        list: directive("Jkbase-Mail-List", &fields)?,
+    };
 
     let from = single("From", &fields)?.ok_or_else(|| invalid("raw: no From header"))?;
     let sender = single("Sender", &fields)?;
@@ -132,12 +170,29 @@ pub(super) fn prepare(
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body);
 
-    Ok(Prepared {
+    let prepared = Prepared {
         bytes: out,
         from,
         sender,
         recipients,
-    })
+    };
+    Ok((prepared, directives))
+}
+
+/// The trimmed value of the one `name` field, if present. Two are refused: which one counts
+/// would be a guess.
+fn directive(name: &str, fields: &[Field]) -> Result<Option<String>, MessageError> {
+    let mut found = fields.iter().filter(|f| f.is(name));
+    let Some(f) = found.next() else {
+        return Ok(None);
+    };
+    if found.next().is_some() {
+        return Err(invalid(format!("raw: more than one {name} header")));
+    }
+    let v = f.unfolded();
+    let v =
+        std::str::from_utf8(&v).map_err(|_| invalid(format!("raw: {name} is not valid UTF-8")))?;
+    Ok(Some(v.trim_matches([' ', '\t']).to_string()))
 }
 
 /// Base64 (standard alphabet, padded) with surrounding whitespace tolerated. The size is bounded

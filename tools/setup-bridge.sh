@@ -123,7 +123,8 @@ fi
 # from resolved is at the bottom of this script.
 # Host-service isolation. A dedicated JKRUNFW INPUT chain (flushed + rebuilt each run, so
 # idempotent) gates EVERYTHING arriving from the runtime bridge to the host. A guest may
-# reach ONLY: the gateway DNS forwarder (${GW_IP}:53) and the public reverse proxy
+# reach ONLY: the gateway DNS forwarder (${GW_IP}:53), the DB gateway (${GW_IP}:4230,4231), mail
+# submission (${GW_IP}:587), and the public reverse proxy
 # (${PUB_IP}:80,443 — its own object store via storage.{domain}, its api, its own sites).
 # Every other guest→host destination is DROPped — the control API (:9090, now also
 # loopback-bound), the object-store backend (:9091, loopback-bound), the gateway on any
@@ -164,6 +165,18 @@ for dnsproto in udp tcp; do
         iptables -w -I INPUT 1 ! -i "$BRIDGE" -d "$GW_IP" -p "$dnsproto" --dport 53 -j DROP
     fi
 done
+# Managed mail M3 (docs/managed-mail-design.md §3, §4(d), D5): SMTP submission on ${GW_IP}:587.
+# jkbase-mail identifies the sending project by the source IP, which the per-TAP ebtables source
+# guard makes unforgeable, and refuses any address that isn't an app VM of a project that can send.
+# systemd holds the socket (tools/units/jkbase-mail-submission.socket).
+iptables -w -A JKRUNFW -d "$GW_IP" -p tcp --dport 587 -j ACCEPT
+# Weak-host DROP ([R1]), as for 4230/4231 and :53: the listener binds ${GW_IP}, a bridge address,
+# so an off-bridge packet to it would otherwise reach INPUT past the `-i jkbr0`-scoped JKRUNFW. An
+# off-bridge source matches no allocation and is refused in-process too; this is the firewall
+# half. Inserted at INPUT head.
+if ! iptables -w -C INPUT ! -i "$BRIDGE" -d "$GW_IP" -p tcp --dport 587 -j DROP 2>/dev/null; then
+    iptables -w -I INPUT 1 ! -i "$BRIDGE" -d "$GW_IP" -p tcp --dport 587 -j DROP
+fi
 if [ -n "${PUB_IPS// /}" ]; then
     for pub in $PUB_IPS; do
         iptables -w -A JKRUNFW -d "$pub" -p tcp -m multiport --dports 80,443 -j ACCEPT

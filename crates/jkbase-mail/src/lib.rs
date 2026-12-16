@@ -25,6 +25,7 @@ pub mod smtp;
 pub mod sns;
 pub mod spool;
 pub mod spool_budget;
+pub mod submission;
 pub mod submit;
 pub mod worker;
 

@@ -58,6 +58,7 @@ use crate::spool::Spool;
 pub use admission::{ClientId, Pool, PoolLimits};
 pub use body::{BODY_GRACE, BODY_READ_TIMEOUT, MIN_BODY_RATE};
 pub use keygate::{GATE_LIMITS, GateLimits, KeyCache, KeyGate};
+pub(crate) use send::is_mail_key;
 pub use serve::{
     CONN_BUF_BYTES, FD_HEADROOM, HEADER_READ_TIMEOUT, MAX_CONNECTIONS, MIN_OPEN_FILES,
     check_open_files, check_open_files_for, serve,

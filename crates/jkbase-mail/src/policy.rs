@@ -7,6 +7,7 @@
 //! **retryable** one (a 5xx, an IO error, a timeout, an unreadable body) keeps the envelope spooled
 //! and tries again later. Getting that backwards either loses mail or retries forever.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -58,6 +59,11 @@ pub fn classify(status: StatusCode) -> Result<(), PolicyError> {
 pub trait PolicyClient: Send + Sync {
     /// Whose is this key? Asked before a send's body is read; only `authorize` is the gate.
     async fn key(&self, key_secret: &str) -> Result<KeyResponse, PolicyError>;
+    /// Who submits from this tenant VM address on the host gateway (M3)? Asked before the
+    /// banner; only `authorize` is the gate. A client that can't say refuses everyone.
+    async fn gateway(&self, _source_ip: IpAddr) -> Result<KeyResponse, PolicyError> {
+        Ok(KeyResponse::Unknown)
+    }
     /// The policy gate and reservation (§4(d)). A refusal is an `Ok`: it's an answer, not a fault.
     async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError>;
     /// Give back a reservation the edge couldn't spool.
@@ -174,6 +180,13 @@ impl PolicyClient for UdsPolicyClient {
             key_secret: key_secret.into(),
         };
         self.call(PATH_KEY, &req).await
+    }
+
+    async fn gateway(&self, source_ip: IpAddr) -> Result<KeyResponse, PolicyError> {
+        let req = GatewayRequest {
+            source_ip: source_ip.to_string(),
+        };
+        self.call(PATH_GATEWAY, &req).await
     }
 
     async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {

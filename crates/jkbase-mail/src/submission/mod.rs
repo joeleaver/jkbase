@@ -1,0 +1,314 @@
+//! SMTP submission on the host gateway, `172.16.0.1:587` (§4(d), D5, M3): for apps inside jkbase
+//! that already speak SMTP. A second [`Handler`] on the M4 protocol core; what it accepts goes
+//! through [`crate::submit`], the same strict parse, policy gate and spool as `POST /v1/send`.
+//!
+//! **Identity is the source address.** The per-TAP ebtables source guard pins each VM to its own
+//! address, so a VM can't submit as another; the server resolves the address among this host's
+//! app-VM allocations (a dedicated DB VM, `<p>.db`, is refused) and answers only for a project
+//! that can send now. It does so twice: at connect (admission, below) and again at `authorize`,
+//! which is the gate. The edge never decides who a sender is.
+//!
+//! **`AUTH PLAIN` is optional but checked** (D5): apps whose libraries insist on auth still work,
+//! and the password must be a mail key of the source VM's own project, so a key from project A
+//! can't send as B even from inside B's VM. No TLS: there is no certificate for `172.16.0.1`, and
+//! the bridge's per-TAP port isolation means no other VM sees the session. The key is never
+//! logged.
+//!
+//! **What a VM can cost** (every tenant hostile):
+//! - Before the project is known, per address: [`SubmissionOptions::per_vm`] sessions
+//!   (accept-time pool, no bytes), one store lookup per session, in that address's
+//!   [`crate::api::keygate`] turn (rate-limited per source, round-robin under the platform-wide
+//!   lookup cap the HTTP API shares). An address the server doesn't name gets `554` and is closed.
+//! - After, per **tenant**: each session holds one of the tenant's [`crate::api::TENANT_REQUESTS`]
+//!   slots in the API's send pool, and its DATA bytes are charged there (twice what is read), so
+//!   SMTP and HTTP share one per-tenant cap and one memory budget ([`crate::api::SEND_BYTES`]),
+//!   and no tenant's sessions can take another's room. Parse work takes the same separate budget
+//!   as the API, only once a message is whole. The spool's host ceiling is the one every spool
+//!   shares ([`crate::spool_budget`]).
+//! - Slow clients: short command and DATA timeouts and a session deadline
+//!   ([`listener::config`]); a client that only idles holds its slot for at most a minute.
+
+pub mod listener;
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use jkbase_common::mail_edge::{KeyResponse, MAX_MESSAGE_BYTES, RefusalCode, Stream};
+
+use crate::api::admission::Refused;
+use crate::api::{ApiState, ClientId, is_mail_key};
+use crate::message::{MessageError, check_recipient, prepare_submission};
+use crate::smtp::{Connected, Envelope, Handler, Reply, SessionInfo};
+use crate::submit::{Submission, SubmitError, submit};
+
+pub use listener::{SubmissionOptions, run};
+
+/// The session's sender, once the server has named it.
+#[derive(Default)]
+pub struct Conn {
+    tenant_id: String,
+    project_id: String,
+    /// The `AUTH PLAIN` key, checked to be the project's own; passed to `authorize`, which checks
+    /// it again.
+    key: Option<String>,
+}
+
+pub struct SubmissionHandler {
+    st: Arc<ApiState>,
+}
+
+impl SubmissionHandler {
+    pub fn new(st: Arc<ApiState>) -> Self {
+        SubmissionHandler { st }
+    }
+}
+
+fn busy() -> Reply {
+    Reply::new(421, "4.3.2", "too busy; try again later")
+}
+
+fn unavailable() -> Reply {
+    Reply::new(451, "4.3.0", "mail is temporarily unavailable; try again")
+}
+
+#[async_trait]
+impl Handler for SubmissionHandler {
+    type Rcpt = ();
+    type Conn = Conn;
+
+    async fn connect(&self, peer: IpAddr) -> Result<Connected<Conn>, Reply> {
+        let turn = match self.st.keys.turn(ClientId::from_ip(peer)).await {
+            Ok(t) => t,
+            Err(_) => return Err(Reply::new(421, "4.7.0", "too many connections; slow down")),
+        };
+        let answer = self.st.policy.gateway(peer).await;
+        drop(turn);
+        let (tenant_id, project_id) = match answer {
+            Ok(KeyResponse::Known {
+                tenant_id,
+                project_id,
+            }) => (tenant_id, project_id),
+            Ok(KeyResponse::Unknown) => {
+                return Err(Reply::new(
+                    554,
+                    "5.7.1",
+                    "this address may not submit mail: only a project's app VMs may, and only \
+                     while the project can send (approved, not paused, within its bandwidth)",
+                ));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "submission: gateway lookup failed");
+                return Err(Reply::new(
+                    421,
+                    "4.3.0",
+                    "mail is temporarily unavailable; try again",
+                ));
+            }
+        };
+        let charge = match self.st.sends.enter(ClientId::Tenant(tenant_id.clone())) {
+            Ok(t) => t,
+            Err(Refused::Client) => {
+                return Err(Reply::new(
+                    421,
+                    "4.7.0",
+                    "too many submissions in progress for this account; try again",
+                ));
+            }
+            Err(Refused::Full) => return Err(busy()),
+        };
+        Ok(Connected {
+            conn: Conn {
+                tenant_id,
+                project_id,
+                key: None,
+            },
+            charge: Some(charge),
+        })
+    }
+
+    fn auth_plain(&self) -> bool {
+        true
+    }
+
+    async fn auth(&self, conn: &mut Conn, s: &SessionInfo, response: &[u8]) -> Result<(), Reply> {
+        let bad = || Reply::new(535, "5.7.8", "authentication credentials invalid");
+        // RFC 4616: authzid NUL authcid NUL passwd. The user name is free; the password is the key.
+        let mut parts = response.split(|&b| b == 0);
+        let (Some(_authzid), Some(_authcid), Some(passwd), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(Reply::new(501, "5.5.2", "malformed PLAIN response"));
+        };
+        let Some(key) = std::str::from_utf8(passwd).ok().filter(|k| is_mail_key(k)) else {
+            return Err(bad());
+        };
+        // A lookup per attempt, in this address's turn: guessing keys is as slow as the gate's
+        // per-source rate, and the session's error limit closes it after a few.
+        let Ok(turn) = self.st.keys.turn(ClientId::from_ip(s.peer)).await else {
+            return Err(Reply::new(454, "4.7.0", "temporary authentication failure"));
+        };
+        let answer = self.st.policy.key(key).await;
+        drop(turn);
+        match answer {
+            Ok(KeyResponse::Known {
+                tenant_id,
+                project_id,
+            }) if tenant_id == conn.tenant_id && project_id == conn.project_id => {
+                conn.key = Some(key.to_string());
+                Ok(())
+            }
+            Ok(_) => Err(bad()),
+            Err(e) => {
+                tracing::warn!(error = %e, "submission: key lookup failed");
+                Err(Reply::new(454, "4.7.0", "temporary authentication failure"))
+            }
+        }
+    }
+
+    async fn rcpt(
+        &self,
+        _conn: &Conn,
+        _s: &SessionInfo,
+        _txn: &Envelope<()>,
+        to: &str,
+    ) -> Result<(), Reply> {
+        check_recipient(to).map_err(|e| Reply::new(553, "5.1.3", e.to_string()))
+    }
+
+    fn max_size(&self, _conn: &Conn, _txn: &Envelope<()>, advertised: u64) -> u64 {
+        advertised.min(MAX_MESSAGE_BYTES)
+    }
+
+    async fn data(
+        &self,
+        conn: &mut Conn,
+        s: &SessionInfo,
+        txn: Envelope<()>,
+        message: Vec<u8>,
+    ) -> Reply {
+        // Parse budget only now that the whole message is here, as the API takes it.
+        let Some(work) = self.st.sends.process(message.len()).await else {
+            return Reply::new(452, "4.3.1", "insufficient resources; try later");
+        };
+        let recipients: Vec<String> = txn.recipients.into_iter().map(|(r, _)| r).collect();
+        let msg_id = format!("msg_{}", crate::random_hex(16));
+        let now = crate::now_unix();
+        let parsed = prepare_submission(&message, &recipients, &msg_id, now);
+        drop(message);
+        let (prepared, directives) = match parsed {
+            Ok(p) => p,
+            Err(MessageError::TooLarge) => return Reply::new(552, "5.3.4", "message too big"),
+            Err(e @ MessageError::Invalid(_)) => return Reply::new(554, "5.6.0", e.to_string()),
+        };
+        let stream = match directives.stream.as_deref() {
+            None => Stream::Transactional,
+            Some(v) => match Stream::parse(v) {
+                Some(s) => s,
+                None => {
+                    return Reply::new(
+                        554,
+                        "5.6.0",
+                        "Jkbase-Mail-Stream must be \"transactional\" or \"marketing\"",
+                    );
+                }
+            },
+        };
+        let sub = Submission {
+            key: conn.key.clone(),
+            source_ip: Some(s.peer),
+            stream,
+            list: directives.list,
+            msg_id,
+            prepared,
+            now,
+        };
+        // Its own task: a session cut off mid-submit must not cancel a spool write halfway or
+        // strand a reservation. The parse budget goes with it.
+        let st = self.st.clone();
+        let task = tokio::spawn(async move {
+            let r = submit(&st, sub).await;
+            drop(work);
+            r
+        });
+        match task.await {
+            Ok(Ok(a)) => Reply::new(
+                250,
+                "2.0.0",
+                format!("queued as {} <{}>", a.send_id, a.message_id),
+            ),
+            Ok(Err(e)) => refusal_reply(e),
+            Err(_) => unavailable(),
+        }
+    }
+}
+
+/// A refused submission as an SMTP reply: `5xx` for what retrying won't change, `4xx` for what
+/// may clear (a pause, a cap, a full queue, our own trouble). The text is the gate's, written for
+/// the tenant.
+fn refusal_reply(e: SubmitError) -> Reply {
+    let r = match e {
+        SubmitError::QueueFull => {
+            return Reply::new(
+                452,
+                "4.3.1",
+                "this project's outbound queue is full; try later",
+            );
+        }
+        SubmitError::Unavailable => return unavailable(),
+        SubmitError::Refused(r) => r,
+    };
+    let (code, status) = match r.code {
+        RefusalCode::Unauthorized | RefusalCode::NotApproved | RefusalCode::FromNotAllowed => {
+            (550, "5.7.1")
+        }
+        RefusalCode::Suppressed | RefusalCode::Unsubscribed => (550, "5.7.1"),
+        RefusalCode::Paused | RefusalCode::RateLimited | RefusalCode::StreamUnavailable => {
+            (451, "4.7.1")
+        }
+        RefusalCode::BadRecipients => (550, "5.1.3"),
+        RefusalCode::TooLarge => (552, "5.3.4"),
+        RefusalCode::BadList => (554, "5.7.0"),
+    };
+    Reply::new(code, status, r.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jkbase_common::mail_edge::Refusal;
+
+    fn refused(code: RefusalCode) -> u16 {
+        refusal_reply(SubmitError::Refused(Refusal {
+            code,
+            message: "m".into(),
+        }))
+        .code
+    }
+
+    /// What may clear later is a 4xx (the app's SMTP library retries), what won't a 5xx.
+    #[test]
+    fn transient_refusals_are_4xx() {
+        for c in [
+            RefusalCode::Paused,
+            RefusalCode::RateLimited,
+            RefusalCode::StreamUnavailable,
+        ] {
+            assert_eq!(refused(c) / 100, 4, "{c:?}");
+        }
+        for c in [
+            RefusalCode::Unauthorized,
+            RefusalCode::NotApproved,
+            RefusalCode::FromNotAllowed,
+            RefusalCode::Suppressed,
+            RefusalCode::BadRecipients,
+            RefusalCode::TooLarge,
+            RefusalCode::Unsubscribed,
+            RefusalCode::BadList,
+        ] {
+            assert_eq!(refused(c) / 100, 5, "{c:?}");
+        }
+        assert_eq!(refusal_reply(SubmitError::QueueFull).code, 452);
+        assert_eq!(refusal_reply(SubmitError::Unavailable).code, 451);
+    }
+}

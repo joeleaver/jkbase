@@ -6,6 +6,10 @@
 //! With `--smtp-hostname` it is also the inbound MX (M4): `:25` comes from systemd
 //! (`jkbase-mail-smtp.socket`, so a restart never refuses a connection) or, for tests and
 //! development, from `--smtp-listen`.
+//!
+//! With `--submission-hostname` it also takes SMTP submission from tenant VMs on the host gateway
+//! (M3): `172.16.0.1:587` from systemd (`jkbase-mail-submission.socket`; the unit's own
+//! `IPAddressDeny` would refuse those peers on a socket it bound itself) or `--submission-listen`.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -29,6 +33,7 @@ use jkbase_mail::policy::{PolicyClient, UdsPolicyClient};
 use jkbase_mail::sns::{HttpsCertFetcher, SnsConfig, SnsVerifier};
 use jkbase_mail::spool::Spool;
 use jkbase_mail::spool_budget::SpoolBudget;
+use jkbase_mail::submission::{self, SubmissionOptions};
 use jkbase_mail::worker::Worker;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -95,6 +100,21 @@ struct Args {
     /// A DNS resolver for SPF/DKIM/DMARC. Repeatable; none: the system's.
     #[arg(long)]
     dns_server: Vec<IpAddr>,
+    /// Take SMTP submission from tenant VMs, as this name (banner and EHLO). Without it there is
+    /// no submission listener.
+    #[arg(long)]
+    submission_hostname: Option<String>,
+    /// Bind submission here instead of taking systemd's socket (development and tests).
+    #[arg(long, requires = "submission_hostname")]
+    submission_listen: Option<SocketAddr>,
+    #[arg(long, default_value_t = 512)]
+    submission_max_connections: usize,
+    /// Sessions from one VM address at once.
+    #[arg(long, default_value_t = 8)]
+    submission_per_vm: usize,
+    /// On stop, a session inside DATA gets this long to finish before `421`.
+    #[arg(long, default_value_t = 20)]
+    submission_drain_grace_secs: u64,
 }
 
 /// How long a stopping poller may take to finish the message it's reporting.
@@ -126,10 +146,53 @@ async fn run() -> anyhow::Result<()> {
     } else {
         0
     };
-    let open_files = api::check_open_files_for(smtp_slots)?;
+    let submission_slots = if args.submission_hostname.is_some() {
+        args.submission_max_connections as u64
+    } else {
+        0
+    };
+    let open_files = api::check_open_files_for(smtp_slots + submission_slots)?;
+    // A socket systemd hands us must be served: one nobody accepts on queues its clients until
+    // they give up, which looks like a hung mail server to them and like nothing at all here.
+    if activation::activated() {
+        for (name, flag, on) in [
+            ("mail-smtp", "--smtp-hostname", args.smtp_hostname.is_some()),
+            (
+                "mail-submission",
+                "--submission-hostname",
+                args.submission_hostname.is_some(),
+            ),
+        ] {
+            if !on && activation::take_listener(name).is_some() {
+                bail!(
+                    "systemd passed the `{name}` socket but {flag} is not set: serve it or drop it"
+                );
+            }
+        }
+    }
     let smtp_listener = match &args.smtp_hostname {
         None => None,
-        Some(_) => Some(smtp_listener(args.smtp_listen).await?),
+        Some(_) => Some(
+            listener(
+                "mail-smtp",
+                "jkbase-mail-smtp.socket",
+                "--smtp",
+                args.smtp_listen,
+            )
+            .await?,
+        ),
+    };
+    let submission_listener = match &args.submission_hostname {
+        None => None,
+        Some(_) => Some(
+            listener(
+                "mail-submission",
+                "jkbase-mail-submission.socket",
+                "--submission",
+                args.submission_listen,
+            )
+            .await?,
+        ),
     };
 
     let backend: Arc<dyn DeliveryBackend> = match args.backend {
@@ -204,6 +267,23 @@ async fn run() -> anyhow::Result<()> {
         }
         _ => None,
     };
+    let mut submission = match (submission_listener, &args.submission_hostname) {
+        (Some(l), Some(hostname)) => {
+            let opts = SubmissionOptions {
+                hostname: hostname.clone(),
+                max_connections: args.submission_max_connections,
+                per_vm: args.submission_per_vm,
+                drain_grace: Duration::from_secs(args.submission_drain_grace_secs),
+            };
+            Some(tokio::spawn(submission::run(
+                l,
+                opts,
+                state.clone(),
+                stop.clone(),
+            )))
+        }
+        _ => None,
+    };
     let mut events = poller.map(|p| tokio::spawn(p.run(stop)));
     let worker = tokio::spawn(worker.run());
     // Both end only with the process; neither holds anything a restart loses (the server keeps
@@ -223,11 +303,21 @@ async fn run() -> anyhow::Result<()> {
             None => std::future::pending().await,
         }
     };
+    let submission_ended = async {
+        match submission.as_mut() {
+            Some(h) => h.await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         r = api::serve(listener, app) => r.context("mail api")?,
         r = mx_ended => {
             r.context("mx")??;
             bail!("mx stopped");
+        }
+        r = submission_ended => {
+            r.context("submission")?;
+            bail!("submission stopped");
         }
         r = worker => r.context("mail worker")?,
         r = events_ended => {
@@ -245,6 +335,11 @@ async fn run() -> anyhow::Result<()> {
             Ok(Err(e)) => tracing::warn!(error = %e, "mx stopped with an error"),
             Err(e) => tracing::warn!(error = %e, "mx task failed"),
         }
+    }
+    if let Some(h) = submission
+        && let Err(e) = h.await
+    {
+        tracing::warn!(error = %e, "submission task failed");
     }
     if let Some(h) = events
         && tokio::time::timeout(POLLER_STOP_GRACE, h).await.is_err()
@@ -265,15 +360,22 @@ async fn shutdown() {
     }
 }
 
-/// `:25`: systemd's socket when socket-activated (it must then be there: binding our own would
-/// fail on the port systemd holds, or worse, succeed on a stale one), else `--smtp-listen`.
-async fn smtp_listener(listen: Option<SocketAddr>) -> anyhow::Result<tokio::net::TcpListener> {
+/// An SMTP port: systemd's socket `name` when socket-activated (it must then be there: binding our
+/// own would fail on the port systemd holds, or worse, succeed on a stale one), else `listen`.
+async fn listener(
+    name: &str,
+    unit: &str,
+    flag: &str,
+    listen: Option<SocketAddr>,
+) -> anyhow::Result<tokio::net::TcpListener> {
     if activation::activated() {
-        let l = activation::take_listener("mail-smtp")
-            .context("socket-activated without the `mail-smtp` socket (jkbase-mail-smtp.socket)")?;
+        let l = activation::take_listener(name)
+            .with_context(|| format!("socket-activated without the `{name}` socket ({unit})"))?;
         return Ok(tokio::net::TcpListener::from_std(l)?);
     }
-    let addr = listen.context("--smtp-hostname needs --smtp-listen when not socket-activated")?;
+    let addr = listen.with_context(|| {
+        format!("{flag}-hostname needs {flag}-listen when not socket-activated")
+    })?;
     tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))

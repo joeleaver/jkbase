@@ -6,11 +6,8 @@ Description=jkbase managed mail edge (sandboxed; docs/managed-mail-design.md §3
 # jkbase-server owns, which admits only this unit's uid (SO_PEERCRED). The server creates the
 # socket, so start after it; Wants (not Requires) so a server restart doesn't bounce the edge:
 # spooled mail waits, and the edge's socket client reconnects.
-After=network-online.target jkbase.service jkbase-mail-smtp.socket
+After=network-online.target jkbase.service jkbase-mail-smtp.socket jkbase-mail-submission.socket
 Wants=network-online.target jkbase.service
-# The inbound MX's :25 (M4). Without the socket installed the edge runs send-only: drop
-# `--smtp-hostname` below too, since socket activation with the name but no socket is refused.
-Sockets=jkbase-mail-smtp.socket
 
 # Install (not done by provision.sh or deploy-server.sh yet; nothing here changes prod):
 #   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin jkbase-mail
@@ -40,6 +37,17 @@ Sockets=jkbase-mail-smtp.socket
 
 [Service]
 Type=simple
+# The sockets this service inherits. Their names differ from the service's, so they are listed,
+# and here in [Service]: systemd ignores the key in [Unit].
+# The inbound MX's :25 (M4). Without the socket installed the edge runs send-only: drop
+# `--smtp-hostname` below too, since socket activation with the name but no socket is refused.
+Sockets=jkbase-mail-smtp.socket
+# SMTP submission for tenant VMs on 172.16.0.1:587 (M3), socket-activated because the
+# IPAddressDeny below would refuse every VM on a socket the edge bound itself. Install the socket
+# and add `--submission-hostname` together (M6): the edge refuses to start with a socket it was
+# handed but not told to serve (a VM would wait on it until it gave up), as it refuses the flag
+# without the socket.
+Sockets=jkbase-mail-submission.socket
 User=jkbase-mail
 Group=jkbase-mail
 DynamicUser=no
@@ -61,6 +69,8 @@ ExecStart=/usr/local/bin/jkbase-mail \
     --smtp-max-connections 500 \
     --smtp-per-ip 10 \
     --smtp-memory-mib 384
+# Submission (M3), turned on in M6 by adding to the line above:
+#   --submission-hostname mail.jkbase.app --submission-max-connections 512 --submission-per-vm 8
 # SPF/DKIM/DMARC lookups use the system resolver unless `--dns-server` names one. The host's
 # resolver is jkbase-server's forwarder on 172.16.0.1, which IPAddressDeny below blocks for this
 # unit: choosing the edge's resolver is part of turning the MX on (M6).
@@ -68,7 +78,8 @@ Restart=on-failure
 RestartSec=2
 # Give an in-flight send time to finish and be reported; the spool keeps the rest (P0-MAIL-5), and
 # an SES event not yet deleted comes back from the queue.
-# SMTP sessions inside DATA get 20 s to finish (--smtp-drain-grace-secs) and 5 more to close.
+# SMTP sessions inside DATA get 20 s to finish (--smtp-drain-grace-secs, and
+# --submission-drain-grace-secs) and 5 more to close.
 TimeoutStopSec=40
 
 # --- Resources ---
@@ -77,12 +88,13 @@ TimeoutStopSec=40
 # jkbase-server. The edge also keeps its trusted SNS signing certs in the spool dir
 # (sns-certs.json), so a restart doesn't start with a cold cert cache.
 # SMTP sessions hold at most --smtp-memory-mib of message data between them (each reserves twice
-# what it reads, for the rewritten copy; src/smtp/session.rs).
+# what it reads, for the rewritten copy; src/smtp/session.rs). Submission sessions hold none of
+# their own: their DATA is charged to the sending tenant in the API's send pool, inside its bound.
 MemoryMax=3G
 TasksMax=512
-# Every connection slot (4096 HTTP + 500 SMTP) is a socket, plus spool files, the server socket and
-# SES/SQS. The edge refuses to start below 5120 + its SMTP slots (MIN_OPEN_FILES); systemd's
-# default soft limit is 1024.
+# Every connection slot (4096 HTTP + 500 SMTP + 512 submission) is a socket, plus spool files, the
+# server socket and SES/SQS. The edge refuses to start below 5120 + its SMTP and submission slots
+# (MIN_OPEN_FILES); systemd's default soft limit is 1024.
 LimitNOFILE=16384
 
 # --- Network ---

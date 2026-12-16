@@ -3,7 +3,7 @@
 
 use super::mail_send::{NOW, SUFFIX, WEB_HOST, ok, req, sender};
 use super::*;
-use jkbase_common::mail_edge::{AuthorizeRequest, AuthorizeResponse, RefusalCode};
+use jkbase_common::mail_edge::{AuthorizeRequest, AuthorizeResponse, CheckResponse, RefusalCode};
 
 fn alloc(store: &Store, vm_id: &str, ip: &str, host_id: &str) {
     store
@@ -147,6 +147,35 @@ fn the_address_resolves_on_this_host_and_only_while_sendable() {
     );
     store.pause_mail_outbound("a", None, "abuse", NOW).unwrap();
     assert_eq!(who(&store, "172.16.0.5", "hostX"), None, "paused");
+    drop(store);
+    let _ = std::fs::remove_file(path);
+}
+
+/// The worker's pre-submit check: a keyless gateway send has no key to revoke and proceeds; one
+/// sent with `AUTH` stops when that key is revoked, as an API send does.
+#[test]
+fn a_spooled_gateway_send_proceeds_unless_its_auth_key_goes() {
+    let (store, path) = tmp_db();
+    let a = sender(&store, "a", "t1", "a.example.com");
+    alloc(&store, "a", "172.16.0.2", "");
+    let keyless = ok(authorize_on(&store, &gw("172.16.0.2", None), "h")).send_id;
+    let keyed = ok(authorize_on(&store, &gw("172.16.0.2", Some(&a)), "h")).send_id;
+    for id in [&keyless, &keyed] {
+        assert_eq!(
+            store.check_mail_send(id, SUFFIX).unwrap(),
+            CheckResponse::Proceed
+        );
+    }
+    let key_id = store.list_mail_keys("a").unwrap()[0].key_id.clone();
+    assert!(store.delete_mail_key("a", &key_id).unwrap());
+    assert_eq!(
+        store.check_mail_send(&keyless, SUFFIX).unwrap(),
+        CheckResponse::Proceed
+    );
+    assert!(matches!(
+        store.check_mail_send(&keyed, SUFFIX).unwrap(),
+        CheckResponse::Drop { .. }
+    ));
     drop(store);
     let _ = std::fs::remove_file(path);
 }
