@@ -1205,10 +1205,10 @@ a gap):**
   project in the admin digest.
 - **Recipient pages** (`/u`, `/u/…/undo`, `/r/{project}`, `/c/{token}`, `/pow.js` on the edge):
   - Each form body is read within 2 s before the request takes a slot, and form reads are
-    counted before the read: 16 per source, 1024 in all, so trickled forms can't hold most of the
-    edge's 4096 connections and stall every tenant's `/v1/send`.
-  - The unsubscribe pages have their own pool, so load on the re-subscribe pages can't keep anyone
-    from leaving.
+    counted before the read: 16 per source, 1024 per page family, so trickled forms can't hold
+    most of the edge's 4096 connections and stall every tenant's `/v1/send`.
+  - The unsubscribe pages have their own pools (form reads and page slots), so load on the
+    re-subscribe and confirmation pages can't keep anyone from leaving.
   - A full re-subscribe queue answers "busy".
   - The pages send a strict CSP, `frame-ancestors 'none'`, `no-referrer` and `no-store`.
 
