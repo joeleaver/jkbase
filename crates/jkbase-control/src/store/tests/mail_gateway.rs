@@ -179,3 +179,23 @@ fn a_spooled_gateway_send_proceeds_unless_its_auth_key_goes() {
     drop(store);
     let _ = std::fs::remove_file(path);
 }
+
+/// An address two allocations on this host claim (a stale row beside the live one) names
+/// nobody, whichever row would sort first; another host's row for it doesn't count.
+#[test]
+fn an_address_two_rows_claim_names_nobody() {
+    let (store, path) = tmp_db();
+    let _a = sender(&store, "a", "t1", "a.example.com");
+    let _b = sender(&store, "b", "t2", "b.example.com");
+    alloc(&store, "a", "172.16.0.7", "h");
+    alloc(&store, "b", "172.16.0.7", "other");
+    assert_eq!(who(&store, "172.16.0.7", "h").unwrap().1, "a");
+    alloc(&store, "b", "172.16.0.7", "");
+    assert_eq!(who(&store, "172.16.0.7", "h"), None);
+    assert_eq!(
+        refused(authorize_on(&store, &gw("172.16.0.7", None), "h")),
+        RefusalCode::Unauthorized
+    );
+    drop(store);
+    let _ = std::fs::remove_file(path);
+}

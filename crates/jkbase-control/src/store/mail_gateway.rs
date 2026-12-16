@@ -57,19 +57,29 @@ fn gateway_owner_in(
     let Ok(ip) = source_ip.parse::<IpAddr>() else {
         return Ok(None);
     };
-    let mut rows = Vec::new();
+    // Every allocation on this host holding the address, not the first: a stale row beside the
+    // live one (a crash between free and reuse) would otherwise pick whichever sorts first. Mail
+    // spends a tenant's reputation and caps, so an address two rows claim names nobody.
+    let want = ip.to_string();
+    let mut owners = Vec::new();
     for entry in allocs.iter()? {
         let (_k, v) = entry?;
-        rows.push(decode::<VmAllocation>(v.value())?);
+        let a = decode::<VmAllocation>(v.value())?;
+        if a.ip == want && (a.host_id.is_empty() || a.host_id == host_id) {
+            owners.push(a.project_id);
+        }
     }
-    let Some(project_id) = project_for_ip_in(&rows, ip, host_id).filter(|p| is_app_vm_id(p)) else {
+    let [project_id] = owners.as_slice() else {
         return Ok(None);
     };
+    if !is_app_vm_id(project_id) {
+        return Ok(None);
+    }
     let Some(p) = projects.get(project_id.as_str())? else {
         return Ok(None);
     };
     let tenant = decode::<Project>(p.value())?.tenant_id;
-    Ok(tenant.map(|t| (t, project_id)))
+    Ok(tenant.map(|t| (t, project_id.clone())))
 }
 
 /// Who an authorized send is for: the ledger's tenant, project and key id.

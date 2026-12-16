@@ -42,9 +42,7 @@ async fn mail_submission_from_a_real_vm() {
     use jkbase_orch::vm::{VmConfig, VmInstance};
 
     if !bridge_has_submission().await {
-        eprintln!(
-            "skip: jkbr0/JKRUNFW lack the :587 rule — run sudo tools/setup-bridge.sh"
-        );
+        eprintln!("skip: jkbr0/JKRUNFW lack the :587 rule — run sudo tools/setup-bridge.sh");
         return;
     }
     let Some(fx) = bun_pipeline_build(PROJECT, 1, Workload::SmtpClient).await else {
@@ -148,7 +146,8 @@ async fn mail_submission_from_a_real_vm() {
                     .json()
                     .await
                     .expect("replies");
-                eprintln!("[mailsub] {cmds:?}\n  -> {r:?}");
+                // The commands carry the test keys: log the replies only.
+                eprintln!("[mailsub] -> {r:?}");
                 r
             }
         };
@@ -206,7 +205,8 @@ async fn mail_submission_from_a_real_vm() {
         let r = smtp(send(Some(plain(&foreign_key)))).await;
         assert!(r.last().unwrap().starts_with("535 "), "{r:?}");
 
-        // 4. The same address as a DB VM's; 5. as nobody's.
+        // 4. The same address as a DB VM's (the app VM gone, the slot reused); 5. as nobody's.
+        assert!(store.remove_vm_allocation(PROJECT).unwrap());
         alloc(&format!("{PROJECT}.db"));
         let r = smtp(send(None)).await;
         assert!(
