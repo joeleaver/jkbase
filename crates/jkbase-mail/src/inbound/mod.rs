@@ -148,14 +148,6 @@ impl Handler for InboundHandler {
         env: &Envelope<InboundRcpt>,
         to: &str,
     ) -> Result<InboundRcpt, Reply> {
-        // jkbase's address named again in this transaction: the same answer, without asking.
-        if let Some((_, r)) = env
-            .recipients
-            .iter()
-            .find(|(a, r)| r.is_platform() && a.eq_ignore_ascii_case(to))
-        {
-            return Ok(r.clone());
-        }
         let platform_txn = env.recipients.first().map(|(_, r)| r.is_platform());
         let answer = match self.policy.rcpt(to).await {
             Ok(a) => a,

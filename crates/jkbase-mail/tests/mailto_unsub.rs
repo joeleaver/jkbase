@@ -224,7 +224,8 @@ async fn an_emailed_mailto_unsubscribe_is_recorded() {
     let mut c = mx.client().await;
     assert_eq!(c.cmd("MAIL FROM:<carol@example.org>").await, 250);
     assert_eq!(rcpt(&mut c, &mailto).await.0, 250);
-    // The same address again, in another case: one unsubscribe, not two.
+    // The same address again, in another case: the session answers it as a duplicate, so one
+    // unsubscribe, not two.
     assert_eq!(rcpt(&mut c, &mailto.to_ascii_uppercase()).await.0, 250);
     assert_eq!(data(&mut c, UNSUB_MAIL).await, 250);
 
