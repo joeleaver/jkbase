@@ -974,7 +974,7 @@ a gap):**
   - A bounce on a confirmation blocks the address from confirmations for good; a complaint blocks
     it for 180 days. The block is platform-wide, so a tenant probing the gate can also learn that
     an address complained about another project's confirmation, a leak of the same size as the
-    accepted one above.
+    accepted one above. Joe accepted it on 2026-12-15 (D16).
 - **Events outbox.** `GET /projects/{id}/mail/events?after=` lists deliveries, hard bounces and
   complaints per stream, plus the unsubscribe lifecycle, with nothing about confirmations. It keeps
   30 days and at most 10,000 events. Its cursor is a counter the retention sweep never deletes.
@@ -1135,7 +1135,7 @@ Phase 2 (mailboxes) is outlined in §12 and starts after M6.
 | D13 | Inbound retry window to a down app: 3 days | **Yes** |
 | D14 | DNSBL for inbound | **None.** Open-source content filtering (rspamd's Bayesian classifier, Stalwart's filter) later. |
 | D15 | PHI | **No BAA, now or planned.** The ToS excludes PHI; not aimed at Apex. |
-| D16 | How an unsubscribed recipient gets back on a list | **Capped confirmations** (§4(l)): recipient-started form with a proof-of-work challenge; only addresses the project mailed; one per address per 30 days; sent on the project's own marketing SES tenant and counted in its own gate (no shared tenant or breaker); per-project cap max(20, 1% of 30-day marketing reach), requests queued, never dropped. |
+| D16 | How an unsubscribed recipient gets back on a list | **Capped confirmations** (§4(l)): recipient-started form with a proof-of-work challenge; only addresses the project mailed; one per address per 30 days; sent on the project's own marketing SES tenant and counted in its own gate (no shared tenant or breaker); per-project cap max(20, 1% of 30-day marketing reach), requests queued, never dropped. A bounce or complaint on a confirmation blocks the address from confirmations platform-wide; the resulting leak (a tenant can infer the address complained about another project's confirmation) accepted 2026-12-15, beside the gate-outcome probe. |
 
 
 ## 12. Phase 2: mailboxes (outline, not yet designed in detail)
