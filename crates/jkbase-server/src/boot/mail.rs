@@ -155,6 +155,7 @@ pub(crate) fn spawn(
                     planes.domains.clone(),
                     planes.shipper.clone(),
                 ),
+                app_port: crate::mail_inbound_host::APP_PORT,
                 cert_manager,
             };
             let inbound = InboundEdge::new(state.store.clone(), Arc::new(host));

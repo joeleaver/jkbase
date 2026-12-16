@@ -19,9 +19,14 @@ const POST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Largest `_mail.json` read (50 patterns of 64 bytes and a route fit in a few KiB).
 const MAX_SIDECAR: u64 = 64 * 1024;
 
+/// Where the agent serves HTTP in every app VM.
+pub(crate) const APP_PORT: u16 = 80;
+
 pub(crate) struct ServerInboundHost {
     pub(crate) data_dir: PathBuf,
     pub(crate) wake: WakeCallback,
+    /// [`APP_PORT`]; a test points it at its own listener.
+    pub(crate) app_port: u16,
     pub(crate) cert_manager: Option<Arc<CertManager>>,
 }
 
@@ -75,13 +80,18 @@ impl InboundHost for ServerInboundHost {
             let ip = (self.wake)(project_id.to_string())
                 .await
                 .map_err(|e| anyhow::anyhow!("wake failed: {e:?}"))?;
-            let stream = tokio::net::TcpStream::connect(format!("{ip}:80")).await?;
+            let port = self.app_port;
+            let stream = tokio::net::TcpStream::connect(format!("{ip}:{port}")).await?;
             let io = hyper_util::rt::TokioIo::new(stream);
             let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
             tokio::spawn(conn);
+            // Origin-form target and an explicit Host: this low-level client adds none, the agent
+            // passes headers through as they are, and an HTTP/1.1 request without Host is a 400
+            // to strict servers (Node's among them), which would fail every copy for good.
             let mut req = hyper::Request::builder()
                 .method(hyper::Method::POST)
-                .uri(format!("http://{ip}:80{route}"))
+                .uri(route)
+                .header(hyper::header::HOST, format!("{ip}:{port}"))
                 .header("x-jkbase-trigger", "mail")
                 .header("content-length", body.len());
             for (k, v) in headers {
@@ -106,6 +116,46 @@ impl InboundHost for ServerInboundHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The POST an app sees: origin-form path, a Host, the signed headers and the raw message.
+    #[tokio::test]
+    async fn posts_to_the_app_with_a_host_header() {
+        use axum::extract::Request;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(move |req: Request| {
+            let tx = tx.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                tx.send((parts, body)).unwrap();
+                axum::http::StatusCode::ACCEPTED
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = ServerInboundHost {
+            data_dir: PathBuf::new(),
+            wake: Arc::new(|_| Box::pin(async { Ok("127.0.0.1".to_string()) })),
+            app_port: port,
+            cert_manager: None,
+        };
+        let out = host
+            .post_to_app(
+                "p1",
+                "/_mail/in",
+                vec![("jkbase-mail-id", "in_00".into())],
+                hyper::body::Bytes::from_static(b"Subject: x\r\n\r\nb\r\n"),
+            )
+            .await;
+        assert_eq!(out, AppOutcome::Status(202));
+        let (parts, body) = rx.recv().await.unwrap();
+        assert_eq!(parts.uri, "/_mail/in");
+        assert_eq!(parts.headers["host"], format!("127.0.0.1:{port}"));
+        assert_eq!(parts.headers["jkbase-mail-id"], "in_00");
+        assert_eq!(parts.headers["x-jkbase-trigger"], "mail");
+        assert_eq!(&body[..], b"Subject: x\r\n\r\nb\r\n");
+    }
 
     #[test]
     fn reads_only_a_valid_live_sidecar() {
