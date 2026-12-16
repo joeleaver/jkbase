@@ -643,7 +643,9 @@ better one):**
   verified domain with MAIL FROM `bounce.<domain>` (the private key sent as base64 PKCS#1 DER),
   association, and the provider pause mirrored from ours. Each step is recorded as it succeeds, so a
   failed call resumes next pass; an identity a domain's new owner still uses is dissociated, not
-  deleted. An identity is recorded (and so sendable) only once it is associated.
+  deleted. An identity is recorded (and so sendable) only once it is associated. A provider
+  NotFound on a key switch or a pause (the identity or tenant gone at SES) drops what was recorded,
+  so the next pass re-creates it rather than retry against nothing.
 - **D11 gates DNS too:** records are published only for approved projects, and losing approval
   unpublishes at once.
 - **Rotation switches the provider first.** Once a pending key has been visible a negative-cache
@@ -662,6 +664,9 @@ better one):**
   nothing. Failed and released sends return their reservation.
 - **Pauses stop spooled mail too.** The edge asks `/v1/check` before every submission attempt: a
   pause holds the message (it still expires at 24 h), a lost approval or project drops it.
+- **A NotFound from SendEmail is temporary**: our configuration set or tenant mid re-create is a
+  platform fault, not the sender's. A 4xx from our own server other than 400/409/413 (a 404 or
+  405 from version skew) is retried, never a silent drop.
 - **Delivery is at-least-once.** SES has no idempotency key: a crash after SES accepted but before
   the edge recorded the id can resend. The `Message-ID` (from the From domain) is stable, so
   recipients' clients dedupe. Once the id is recorded only the report is retried.
@@ -862,7 +867,8 @@ differ):**
 - **The `mx.` certificate.** Not the platform wildcard: the server issues `mx.{domain}` by DNS-01
   on its own and hands that one chain and key to the edge (`mx-tls`, refreshed hourly), so a
   compromised edge can't impersonate any other `*.{domain}` name. Until it exists STARTTLS isn't
-  offered.
+  offered. A failed order backs off (5 min doubling to 24 h, the tenant-wildcard book; the `*.db`
+  wildcard likewise), staying under Let's Encrypt's 5 failed validations per hostname per hour.
 - **Spool.** `{spool-dir}/inbound`: one body per message and an envelope row listing a copy per
   recipient, written body → fsync → rename → directory fsync → envelope commit → `250`. The host
   ceiling counts a body once; each project's `mail_queued_bytes` counts it in full while that
@@ -886,7 +892,10 @@ differ):**
   here (no TLS, no tenant routing to do) and would put a public-facing hop in an internal path.
 - **The rules come from the deployed tree.** The build writes `[mail.inbound]` as `_mail.json`
   beside the live tree (host-authored, re-validated on read), so a rollback rolls the rules back
-  with the code, and RCPT reads them on every call. A deploy injects `JKBASE_MAIL_SIGNING_SECRET`
+  with the code, and RCPT reads them on every call. RCPT and delivery read the host's committed
+  copy (`hosting/{p}/_mail.committed.json`, written at the deploy's commit point, past its last
+  refusal; boot backfills it from `live`), never `live` itself: `live` swaps before a deploy
+  commits, so a refused deploy's rule would accept mail that delivery then dropped. A deploy injects `JKBASE_MAIL_SIGNING_SECRET`
   only when the tree takes mail; the server refuses to sign before the secret exists. The MX
   record is in the tenant record list (above). `[mail.events]` is parsed and refused at deploy
   until it's delivered.
