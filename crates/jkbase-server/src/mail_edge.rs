@@ -11,14 +11,14 @@
 //!
 //! **Passed descriptors.** Even the admitted edge is assumed compromised: anything it could attach
 //! (`SCM_RIGHTS`) is read and released off the runtime ([`crate::mail_edge_stream`]), and so is
-//! every connection and the listener itself when closed ([`crate::fd_release`]).
+//! every connection and the listener itself when closed ([`jkbase_control::mail::release`]).
 
-use crate::fd_release::{Released, release};
 use crate::mail_edge_stream::{EdgeStream, refuse_passed_fds};
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use jkbase_control::mail::release::{Released, release};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;

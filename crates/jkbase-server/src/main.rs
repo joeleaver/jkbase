@@ -25,7 +25,6 @@ mod dns_forwarder;
 mod egress;
 mod egress_peers;
 mod fair_admission;
-mod fd_release;
 mod ha_lease;
 mod ha_placement;
 mod handoff;

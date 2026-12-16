@@ -20,7 +20,7 @@
 //! Residual: past `RLIMIT_NOFILE` the kernel can't install what we were passed and closes the
 //! overflow in our thread (still `MSG_CTRUNC`); nothing short of not reading avoids that.
 
-use crate::fd_release::{Released, release};
+use jkbase_control::mail::release::{Released, release};
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
