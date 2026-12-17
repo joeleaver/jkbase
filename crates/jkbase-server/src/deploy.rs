@@ -32,6 +32,7 @@ pub(crate) async fn handle_deploy(
     routing: jkbase_proxy::RoutingTable,
     domain_map: DomainMap,
     shipper: Arc<LogShipper>,
+    commit: jkbase_control::api::DeployCommit,
 ) -> Result<()> {
     // Wait out any in-flight wake/hibernate before touching the disk: those drop the
     // platform lock during the slow VM op while still holding the data-disk lease, so
@@ -85,6 +86,11 @@ pub(crate) async fn handle_deploy(
             "project {project_id}: committing its inbound mail rules failed ({e}); retry deploy"
         ))
     })?;
+    // THE COMMIT POINT: past the last refusal, and the old VM is torn down next. The control
+    // plane records the deployment the project now serves (the proxy's version table); from
+    // here on nothing returns `DeployRefused`, and a failure below (e.g. the new VM not
+    // booting) leaves both `live` and that record on the new version.
+    commit.commit();
 
     // A deploy/rollback supersedes any prior snapshot UNCONDITIONALLY — not only when
     // `Hibernated`. A wake consumes its snapshot record before booting (`snapshot_single_use`), so

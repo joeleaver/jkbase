@@ -183,6 +183,14 @@ async fn async_main() -> Result<()> {
     );
     let auth_join = boot::services::spawn_auth(&args, &store, auth_shutdown.clone());
     let routing_table = new_routing_table();
+    // Which deployment each project serves (static edge, Part A): rebuilt from the store here,
+    // then updated by the control plane at each commit point. Nothing reads it yet; the proxy
+    // will. A store error leaves it empty: every project takes the VM path, as today.
+    let served_deployments = jkbase_control::api::ServedDeployments::default();
+    match jkbase_control::api::rebuild_served_deployments(&store, &served_deployments) {
+        Ok(n) => info!(projects = n, "served-deployment table rebuilt"),
+        Err(e) => tracing::error!(error = %e, "served-deployment table not rebuilt; left empty"),
+    }
     let domain_map: DomainMap = new_domain_map();
     let activity_tracker: ActivityTracker = Arc::new(RwLock::new(HashMap::new()));
 
@@ -241,6 +249,7 @@ async fn async_main() -> Result<()> {
         platform_egress,
         is_leader: is_leader.clone(),
         layer_caches: Some(layer_caches.clone()),
+        served_deployments: served_deployments.clone(),
     }));
 
     boot::ha::spawn_cluster_loops(
@@ -272,6 +281,7 @@ async fn async_main() -> Result<()> {
         shipper: log_shipper.clone(),
     };
     boot::control::wire_lifecycle_callbacks(&mut state, &planes);
+    state.served_deployments = served_deployments;
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
     state.project_gates = project_gates;
