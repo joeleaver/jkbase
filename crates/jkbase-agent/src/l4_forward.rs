@@ -1271,14 +1271,24 @@ mod tests {
         // joins worth doing.
         drop(first);
         drop(second);
-        let third = connect_loopback(Ipv4Addr::LOCALHOST, guest_port, flow_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            third.local_addr().unwrap().port(),
-            p1,
-            "with its own port free, a flow must derive the SAME tuple again"
-        );
+        // Retried, because a child that a parallel test is spawning holds a copy of every open fd
+        // between fork and exec, which can keep `first`'s socket bound just past its drop.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let third = connect_loopback(Ipv4Addr::LOCALHOST, guest_port, flow_id)
+                .await
+                .unwrap();
+            let p3 = third.local_addr().unwrap().port();
+            if p3 == p1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "with its own port free, a flow must derive the SAME tuple again: {p3} != {p1}"
+            );
+            drop(third);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// The fallback band must not walk back onto the services range. `ip_local_port_range =

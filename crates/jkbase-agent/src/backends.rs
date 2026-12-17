@@ -326,7 +326,7 @@ pub(crate) async fn invoke_function(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container_supervisor::test_support::{alive_child, free_port};
+    use crate::container_supervisor::test_support::{alive_child, free_port, until_refused};
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use std::time::{Duration, Instant};
@@ -504,7 +504,8 @@ mod tests {
         {
             let _l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
             assert_eq!(r.settled().await, Phase::Ready);
-        } // listener closed: the port now refuses
+        }
+        until_refused(port).await;
         let agent = agent_in_front_of(port, r).await;
         let (status, retry, body, took) = get(agent).await;
         assert_eq!((status, body.as_str()), (502, "server not available"));
