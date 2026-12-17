@@ -230,7 +230,8 @@ Any of three ways, and they can be mixed. Every one counts against the storage q
 3. **From the app**, at run time, with the S3 API and an access key, as Playweft's store server does today.
 
 A static site's own build output, such as Playweft's engine, isn't in this list. Part A serves it, compressed,
-from jkbase. Moving it to the CDN means building it into a bucket instead, through ways 1 or 2.
+from jkbase. Only buckets go on the CDN, never site files (decided 2026-12-17). To put a site's
+large file there, build it into a bucket through ways 1 or 2 and load it from the files address.
 
 The CLI shows the result: `jkbase storage public` lists the public prefixes and their addresses, and
 `jkbase cdn` shows whether the CDN is on, its usage this month and the budget.
