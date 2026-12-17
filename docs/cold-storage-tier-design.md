@@ -375,7 +375,7 @@ only on our server.
 ## Order of work
 
 1. **Trial** (after Joe turns on Object Storage in the OVH account): measure speed from the
-   server, a server, a restore, object lock on Infrequent Access in Toronto, extending a lock, and an add-and-read-only
+   server, a restore, object lock on Infrequent Access in Toronto, extending a lock, and an add-and-read-only
    credential. Synthetic data only.
 2. **Backups off the server**, one copy: the encrypting wrapper, keys and recovery key, databases, object indexes and control
    store, the off-host pruning job, then mail. One full restore by hand. *This unblocks real mail.* Customers' ordinary files follow on
