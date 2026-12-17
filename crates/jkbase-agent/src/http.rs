@@ -26,11 +26,9 @@ pub(crate) async fn handle_request(
 ) -> Result<Response<AgentBody>, hyper::Error> {
     let path = req.uri().path().to_string();
 
-    // [R3] Control endpoints are for the HOST (reached over the VM's eth0), never the
-    // in-VM tenant app. Drop any `/_jkbase/*` that arrived on guest loopback — defense in
-    // depth atop each endpoint's own auth (the `/_jkbase/db` splice secret). 404 (not 403)
-    // so a probing tenant can't even confirm the endpoint exists.
-    if on_loopback && path.starts_with("/_jkbase/") {
+    // [R3] Control endpoints are for the HOST (reached over the VM's eth0), never the in-VM
+    // tenant app nor the public. See [`control_request_refused`].
+    if control_request_refused(&path, on_loopback, req.headers()) {
         return Ok(box_full(not_found_response()));
     }
 
@@ -173,6 +171,34 @@ pub(crate) async fn handle_request(
     static_server::handle_static(&state.serve_dir, req)
         .await
         .map(box_full)
+}
+
+/// Whether a `/_jkbase/*` request must be refused (404, not 403, so a prober can't even confirm
+/// the endpoint exists) before any control handler runs. Two fences, each defense in depth atop
+/// the other and atop each endpoint's own auth (the `/_jkbase/db*` splice secret):
+///
+/// - **guest loopback** — the in-VM tenant app, which must never drive its own agent;
+/// - **edge-forwarded** — a request bearing any of [`jkbase_common::EDGE_STAMPED_HEADERS`],
+///   which the public proxy stamps on everything it forwards and no host→agent caller sends.
+///   The proxy already refuses the whole namespace; this closes it again here should the two
+///   ever disagree on what a path means. Edge-forwarded and host calls both arrive over eth0
+///   from the host's bridge address, so only the stamp tells them apart.
+///
+/// Anything else under `/_jkbase/` that is not a control endpoint (a tenant's own
+/// `[mail.inbound] route = "/_jkbase/mail"`, which the host POSTs to directly) falls through to
+/// the tenant routes as before.
+pub(crate) fn control_request_refused(
+    path: &str,
+    on_loopback: bool,
+    headers: &hyper::HeaderMap,
+) -> bool {
+    if !path.starts_with("/_jkbase/") {
+        return false;
+    }
+    on_loopback
+        || jkbase_common::EDGE_STAMPED_HEADERS
+            .iter()
+            .any(|h| headers.contains_key(*h))
 }
 
 pub(crate) async fn health_response(state: &AgentState) -> Response<Full<Bytes>> {
@@ -393,6 +419,110 @@ mod tests {
         let no_admin = serve_agent_with(&dir, Some("s3cret"), None, false).await;
         assert_eq!(db_call(no_admin, "POST", p, Some("s3cret")).await, 404);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `method uri` with `headers`, sent as the host's callers send it → status.
+    async fn call(addr: SocketAddr, method: &str, uri: &str, headers: &[(&str, &str)]) -> u16 {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = sender
+            .send_request(req.body(http_body_util::Empty::<Bytes>::new()).unwrap())
+            .await
+            .unwrap();
+        resp.status().as_u16()
+    }
+
+    /// The host's callers (log shipper, liveness/protocol probes, watchdog) reach the control
+    /// endpoints over eth0 exactly as they send them — absolute-form URI, no edge stamp — while
+    /// the same request carrying any header the public proxy stamps is refused before a handler
+    /// runs, and guest loopback is refused outright.
+    #[tokio::test]
+    async fn control_endpoints_answer_the_host_and_refuse_edge_and_loopback() {
+        let dir = std::env::temp_dir().join(format!("jkagent-ctl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = serve_agent_with(&dir, None, None, false).await;
+        let base = format!("http://{host}");
+
+        for path in [
+            "/_jkbase/health",
+            "/_jkbase/logs?since=0",
+            "/_jkbase/logs?limit=5",
+        ] {
+            assert_eq!(
+                call(host, "GET", &format!("{base}{path}"), &[]).await,
+                200,
+                "{path}"
+            );
+            assert_eq!(
+                call(host, "GET", path, &[("host", "jkbase")]).await,
+                200,
+                "{path}"
+            );
+        }
+        // The watchdog's raw HTTP/1.0 probe, byte for byte.
+        let mut s = tokio::net::TcpStream::connect(host).await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        s.write_all(b"GET /_jkbase/health HTTP/1.0\r\nHost: jkbase\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        s.read_to_end(&mut head).await.unwrap();
+        assert!(
+            head.starts_with(b"HTTP/1.0 200"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+
+        for stamp in jkbase_common::EDGE_STAMPED_HEADERS {
+            for (method, path) in [
+                ("GET", "/_jkbase/health"),
+                ("GET", "/_jkbase/logs?since=0"),
+                ("POST", "/_jkbase/sync"),
+                ("POST", "/_jkbase/resync-clock"),
+                ("POST", "/_jkbase/db/query"),
+            ] {
+                let uri = format!("{base}{path}");
+                let st = call(host, method, &uri, &[(stamp, "203.0.113.7")]).await;
+                assert_eq!(st, 404, "{stamp} on {path}");
+            }
+        }
+
+        let tenant = serve_agent_with(&dir, None, None, true).await;
+        assert_eq!(
+            call(tenant, "GET", "/_jkbase/logs", &[("host", "x")]).await,
+            404
+        );
+        assert_eq!(
+            call(tenant, "GET", "/_jkbase/health", &[("host", "x")]).await,
+            404
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fence touches only the control namespace: tenant paths pass whatever their
+    /// headers, and a host POST to a tenant's own `/_jkbase/mail` route (unstamped, eth0)
+    /// still falls through to the tenant routes.
+    #[test]
+    fn the_fence_is_scoped_to_the_control_namespace() {
+        let mut stamped = hyper::HeaderMap::new();
+        stamped.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        let none = hyper::HeaderMap::new();
+        assert!(!control_request_refused("/", false, &stamped));
+        assert!(!control_request_refused(
+            "/api/_jkbase/logs",
+            false,
+            &stamped
+        ));
+        assert!(!control_request_refused("/_jkbase/mail", false, &none));
+        assert!(control_request_refused("/_jkbase/mail", false, &stamped));
+        assert!(control_request_refused("/_jkbase/mail", true, &none));
     }
 
     /// End to end through the real handler: the Playweft layout — a domain-bound SPA at

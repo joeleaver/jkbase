@@ -157,3 +157,17 @@ mod tests {
         assert!(matches!(probe("127.0.0.1", port).await, ProbeOutcome::BadAnswer(_)));
     }
 }
+
+#[cfg(test)]
+mod host_shape_tests {
+    use crate::agent_client::tests::{assert_host_shaped, recording_agent};
+
+    #[tokio::test]
+    async fn the_watchdog_probe_reaches_health_directly_unstamped() {
+        let (addr, seen) = recording_agent().await;
+        let sa: std::net::SocketAddr = addr.parse().unwrap();
+        let out = super::probe(&sa.ip().to_string(), sa.port()).await;
+        assert!(matches!(out, super::ProbeOutcome::Healthy), "{out}");
+        assert_host_shaped(&seen.lock().unwrap(), &["/_jkbase/health"]);
+    }
+}

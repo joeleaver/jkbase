@@ -7,6 +7,7 @@ pub mod l4_plane;
 pub mod tls;
 
 mod body;
+mod control_path;
 mod forward;
 mod headers;
 mod host;
@@ -15,7 +16,9 @@ mod listen;
 mod tests;
 
 use body::{ProxyBody, full_body};
-use forward::{bad_gateway, forward_request, forward_to_api, not_found, payment_required};
+use forward::{
+    bad_gateway, forward_request, forward_to_api, not_found, not_found_plain, payment_required,
+};
 pub use headers::ClientInfo;
 use host::{extract_subdomain, is_platform_host, request_hostname, resolve_domain};
 use listen::{serve_http, serve_http_redirect, serve_https};
@@ -381,6 +384,13 @@ async fn proxy_request(
                 Ok(bad_gateway())
             }
         };
+    }
+
+    // The platform's `/_jkbase/` control namespace is host→VM only: refuse it on EVERY tenant
+    // host (project, custom, wildcard, and unknown alike) before resolving, stamping activity
+    // or waking anything. 404, not 403, so a prober learns nothing. See `control_path`.
+    if control_path::is_platform_control_path(req.uri().path()) {
+        return Ok(not_found_plain());
     }
 
     // Host-key: bare apex/www both resolve to the "www" landing project.
