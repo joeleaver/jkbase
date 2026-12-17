@@ -225,10 +225,16 @@ Any of three ways, and they can be mixed. Every one counts against the storage q
      didn't put there.
    - **Before the switch-over** jkbase works out the bytes to be added and reserves them in the storage quota.
      If they don't fit, the deploy is refused and nothing has been written.
-   - **The copy runs after the commit point,** so a refused deploy writes nothing. It sends only files whose
-     content changed, and never deletes; old files are removed with the CLI (way 2). Each file appears as it
-     lands, so files should carry a content hash in their name, and the page that loads them should ship with
-     the same deploy. If the copy fails partway, it is retried, and the deploy output says what is missing.
+   - **New files are written before the switch-over; replacements after it.** A file whose name doesn't
+     exist yet in the bucket is written first, so the new page never asks for a file that isn't there. If
+     the deploy is then refused, those new files are deleted again. A file that replaces an existing one is
+     written only after the commit point, so a refused deploy never changes what visitors already get.
+     Files should carry a content hash in their name, so nearly every file is new and nothing is replaced.
+   - Only changed content is sent, and nothing is ever deleted except a refused deploy's new files. Old files
+     are removed with the CLI (way 2).
+   - The copy holds the project's deploy lock until it finishes, so the next deploy or a rollback waits for
+     it. If the server restarts during the copy, the deploy is marked incomplete and the next deploy finishes
+     the job. The storage reservation is released when the copy ends either way.
    - The source is the deploy's own upload, on the host, so this works for `jkbase deploy` and for git-push
      deploys alike. It writes through the object-store service, into the project's own buckets only, and only
      under `to`. It refuses symlinks and anything outside the folder, as Part A's file opening does. These
@@ -261,6 +267,8 @@ again, deploy.
   key the store will look up, after decoding.
 - A key that isn't public answers 404, the same as a missing key, so the files address can't reveal which
   private keys exist. Requests with a query string are refused, so it can't be used to dodge caches.
+- Requests are rate-limited per project, and 404s count toward that limit. A flood of random names costs
+  almost no bytes, so neither budget would stop it.
 - **The address is under `jkbase.app`:** `<project>.files.jkbase.app`, covered by one wildcard certificate,
   `*.files.jkbase.app`, issued the way wildcard domains already are. No new domain is needed. `files` joins the
   reserved names (`RESERVED_LABELS` in `jkbase-control/src/store/domains.rs`), so no project can take
@@ -315,7 +323,8 @@ This is useful without any CDN: the links are stable, so browsers can cache them
 - The origin request carries a secret header, one per zone, so origin can tell a CDN fetch from a visitor and
   which project's zone sent it, whatever `Host` says. CDN fetches don't count against the project's bandwidth
   quota (see "Paying for CDN traffic").
-- **Origin Shield is required,** and the zone ignores query strings in its cache key, as origin refuses them.
+- **Origin Shield is required,** and the zone strips query strings before caching or forwarding, since origin
+  refuses them.
   Otherwise each new query string, or each purge, would pull the whole file from us again across many
   locations.
 - No cookies in either direction, only GET and HEAD, and errors aren't cached. Origin sends
