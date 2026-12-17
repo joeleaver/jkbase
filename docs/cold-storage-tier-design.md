@@ -26,7 +26,7 @@ is billed for at least 30 days.
 | 10 TB | **$41** | $83 |
 | 100 TB | **$414** | $828 |
 
-(Dollars per month, backup-like use; see [Costs](#what-it-costs).)
+(Dollars per month, backup-like use; see [Costs](#what-it-costs). Checking backups weekly adds about $0.50 per TB.)
 
 **The risk that remains is the account.** If OVH closed or suspended ours, the server and every copy would go
 together. Joe accepts that for now. It matters more once strangers' files are stored, because their content is the likeliest
@@ -67,7 +67,8 @@ currencies are converted at the Bank of Canada's 2026-12-16 rates (USD/CAD 1.447
 | Average stored piece | 64 MB | 64 MB | 4 MB |
 
 "Backup" is a full copy every night, kept 30 days. "Deleted young" matters because several providers bill a minimum time. "Sync" assumes our own cache
-does not absorb any reads, which is the pessimistic case.
+does not absorb any reads, which is the pessimistic case. The tables below assume 2% of backups are read back. Checking one nightly copy a week
+reads about 14%, which adds about $0.50 per TB at OVH and nothing at MEGA or B2.
 
 ### Hosted storage, one copy, per month
 
@@ -106,8 +107,8 @@ about $830 is AWS egress.
   copy for months after it is deleted. (Scaleway Glacier looks cheaper, but I haven't checked its minimum.)
 - **On OVH, data deleted before day 16 is cheaper in Standard.** Infrequent Access is billed for 30 days whatever
   happens. Today's database backups keep the newest 14 (`DB_BACKUP_KEEP`), so a nightly backup would
-  live 14 days and be billed for 30. **Keep 30 days instead:** it costs the same. The last good backup stays
-  however old it is (see [Pruning](#pruning)).
+  live 14 days and be billed for 30. **Keep 30 days instead:** it costs the same. The last good copy stays
+  however old it is (see [The life of a copy](#the-life-of-a-copy)).
 - **Infrequent Access beats OVH Standard until about 86% of the stored data is read each month**
   (before early-deletion charges). The sync app should stay under that once recent files are cached.
 - **Below about 2.3 TB, B2 is cheaper than MEGA's €15 base.** Above that MEGA is cheaper, by about $27 a
@@ -197,49 +198,101 @@ reads from remote storage in order to run.
 `S3CompatBlobStore` already streams whole files to any S3 endpoint. Two wrappers go around it:
 
 - `EncryptedBlobStore` compresses, then encrypts per project. Remote names are random, with no
-  project id or database name in them.
-- `MirroredBlobStore` writes to a list of providers: **one today**, more later. A backup counts as done only when
-  every one of them has it, and each failing side is retried and reported separately. It isn't needed until the second copy.
+  project id or database name in them. No name is used twice, except the control store's, which must be findable: each of its copies is a new version.
+- `MirroredBlobStore` writes to a list of providers: **one today**, more later. A copy counts as sent only when
+  every one of them has it, and each failing side is retried and reported separately. It isn't needed until the second provider.
 
-Below, "every copy" means every provider configured at the time.
+Below, "every copy" means every provider configured at the time. The backup buckets are separate from the customer tier's.
 
-What must be backed up, or a restore of the host isn't possible:
+#### What is backed up
 
-1. managed databases (today's tars, which currently sit on the same disks as the databases);
-2. mail, from its tree snapshot and then the body files it names (managed-mail design, §12.1.1);
-3. tenant data disks (Step 3 of the scale-out design);
-4. **customers' ordinary files**, the object-store segments on our own disk. A segment never changes once written,
-   so each is copied once, soon after upload, and its backup is removed 30 days after the customer deletes it;
-5. **each project's object index**, after the segments it names. Without the index no segment can be
-   matched to a file, so losing it loses every object even with every copy intact;
-6. **the control store**, including the encryption keys (see below). Remote names
-   are random and the catalogue of backups lives here, so it goes last in each round, after the
-   backups it lists, and under a fixed, findable name.
+Each thing we back up is an **item** with its own random id. One backup of it is a **copy**: a list of remote files.
 
-The index and the control store are copied hourly when changed. Locking every hourly copy for 30 days would keep up to
-720 of each, so hourly copies use OVH Standard (no minimum) with a 2-day lock, and one a day
-goes to Infrequent Access with the 30-day lock.
+| Item | One copy is | Made |
+|---|---|---|
+| A managed database | one file (today's tars, which sit on the same disks as the databases) | nightly |
+| A project's mail | its tree snapshot, plus the message bodies it names (managed-mail design, §12.1.1) | nightly |
+| A tenant data disk | one snapshot (Step 3 of the scale-out design) | nightly |
+| **A project's ordinary files** | its object index, plus the segments on our own disk that it names | nightly, and the index hourly when changed |
+| **The control store** | one file, with the wrapped keys and the catalogue of backups, under a fixed, findable name | nightly, and hourly when changed |
 
-**Protection against a break-in or our own bug:** the Toronto bucket uses object lock in **Compliance mode** for
-30 days, the same as we keep backups, so even the host's own credentials can't delete a recent one. (Governance
-mode can be bypassed by a credential with that permission.) It costs almost nothing, because the 30 days are billed anyway. It needs versioning, so pruning
-must delete each version by its id. Locked copies can't be cleaned up early, so on-demand backups need a daily
-limit per tenant, or a hostile one could fill the bucket. The host's credential should only be able to add and read files.
-An intruder could still add a newer, bad version under the same name, so a restore must be able to pick an older one.
+- **Segments and message bodies never change once written, so each is sent once**, soon after it arrives. Later copies just
+  name it again. An unchanged item gets a new copy that names the same files, with nothing uploaded.
+- **The index copy names only what is already in Toronto.** For each file that is the newest version that has arrived
+  there, which may be older than the live one. Files with no version there yet are listed apart, as not backed up. The index
+  therefore has to remember, per file, which version was last sent. Without an index no segment can be matched to a file.
+- **Order in each round:** files first, then a small **copy record** listing them, then the control store last. A copy without a record doesn't exist.
+  Before writing a record, the host checks the bucket's listing and sends again anything missing.
 
-<a id="pruning"></a>**Pruning and lock renewal** run off the host, with their own credential, as a small scheduled job. Where it
-runs is settled in step 2 of the order of work. Its rules:
+#### The life of a copy
 
-- Delete only what is past its retention and unlocked.
-- **Never delete the newest complete backup of anything**, or the newest one that passed a restore check, whatever its age.
-  A database whose backups have failed for a month, or an idle project, keeps its last good copy. Today's code
-  has this property because it counts complete backups and ignores their age (`prune_db_backups`).
-- Extend the lock on those kept backups, and on segments still in use, before it runs out. Otherwise they would be
-  the easiest ones to destroy.
-- Alert when a backup that should have been made is more than two days old, and when this job itself hasn't run.
+Two jobs share the work. **The host** can only add and read. **The keeper** is a small daily job on another machine that the host can't reach.
+It alone can extend locks and delete, and it alone decides what goes.
 
-**A backup isn't real until it has been restored.** A monthly job restores one random backup from
-every copy and checks it. Mail's go-live needs one full restore done by hand first.
+1. **Sent.** The bucket locks every new file for 30 days in **Compliance mode**: nobody can shorten that, not even
+   the account's own credentials. (Governance mode can be bypassed.) The host isn't allowed to choose lock dates.
+2. **Good.** The keeper downloads the copy, decrypts it and opens it: a database must open, a disk must pass a file-system check, an index or
+   mail tree must parse and everything it names must be there. Until then a copy is "unchecked", and nothing relies on it.
+   Tenants wrote these bytes, so they are only opened inside a throwaway microVM.
+3. **Kept.** A copy is kept for 30 days after its upload. **The newest good copy of each item is kept however old it is**, or the
+   newest copy if none has ever passed. So backups that fail, stop or turn out bad never push out the last good one. (Today's
+   `prune_db_backups` also ignores age, but it counts backups nobody has checked.) Each day the keeper
+   extends the lock on the record and every file a kept copy names, to the day that copy may go. For the newest good copy that is always 30 days ahead.
+4. **Retired.** When a project, database or disk is deleted, the host writes a **retire note** for the item. Missing copies never
+   mean "deleted"; only a note does. Extension stops at once, and 30 days later every copy goes, the last good one included.
+5. **Gone.** The keeper deletes a file when its lock has run out and no kept copy names it. It deletes each version by its id. Because a
+   segment lives exactly as long as the copies that name it, an old index can always be restored with its files.
+
+A deleted file or mailbox needs no note: the next good copy no longer names it, and the older ones are gone 30 days later.
+
+**Hourly copies** of indexes and the control store go to a second bucket, in OVH Standard (no minimum), with a 2-day lock. The keeper deletes
+them after that, so there are at most about 72 of each, not 720. The nightly ones are in Infrequent Access and follow the rules above.
+
+**How often things are checked.** Indexes and the control store: every nightly copy. Segments and message bodies: once on arrival, then once a year.
+Databases, disks and mail trees: the first copy, then one a week, because each check reads the whole copy back. If one fails, the keeper alerts and tries
+the newest copy again the next day. So the newest good copy of a healthy item is at most about a week old. Weekly checks cost about $0.59 a month per TB of nightly copies kept.
+The keeper alerts when an item has no new copy for two days, or no good one for ten.
+**A check isn't a restore:** mail's go-live still needs one full restore done by hand, using only the recovery key, and we repeat that twice a year.
+
+#### What the keeper sees, and what it trusts
+
+- **From OVH, which the host can't fake:** random names, version ids, sizes, upload times and lock dates.
+- **From the host, encrypted to the keeper's own key:** copy records and retire notes. A record holds the item's random id, its
+  kind, and each file's name, version id, size, checksum and the key for that one file. No project, database or customer names.
+- **Its own notes:** what passed, and when. If it loses them, it deletes nothing until every item has been checked again.
+
+The per-file keys mean a break-in at the keeper could read backups. That is the price of checks the host can't fake.
+
+**If someone breaks into the host,** they can add bad copies and false notes, but can't delete anything. What the keeper does:
+
+- Bad newer copies fail the check, so the good one stays. A second version under a used name replaces nothing, because records name exact versions.
+  A restore can always pick an older control-store version by its upload date. The control store can't be retired.
+- A lie must be kept up for 30 days to have any effect. If a later good copy names a file again, it stays. If copies still arrive for a retired item, that item is held and we are alerted.
+- **Large losses wait for Joe.** Each day the keeper adds up what is due to go with nothing matching in the newest good copy: retired items,
+  files no longer named, and the shrinkage of a database, mail tree or disk. If that passes 10% of all items or all bytes over 30 days, those
+  things are held and stay locked until he says yes. He hears on the day the limit is crossed, up to 30 days before they are due.
+- One switch stops all deletion while we investigate. Locks keep being extended.
+
+**What is left:** only the host knows what customers really deleted. Someone who stays unnoticed for over 30 days, and
+removes little enough or damages data in ways that still open normally, can outlast the good copies. They could also upload
+junk that stays locked, and billed, for 30 days; the keeper alerts on unusual growth. Promising to erase deleted data within 30 days makes the first risk unavoidable.
+
+The host and the keeper watch each other. The keeper reports to the host what passed and what went, so the catalogue stays true, and the host alerts
+if no report comes for three days. If the keeper is down, nothing is deleted, and the newest good copies have up to 30 days before their locks run out.
+
+#### A limit on files that keep changing
+
+A tenant who overwrites files all day would fill Toronto with locked versions. Each tenant may therefore have at most **twice its storage quota**
+in Toronto in ordinary files and message bodies, counting everything not yet deleted there. That is room for all its data plus a full turnover every month.
+At a 100 GB quota the worst case is 200 GB: $0.81 a month to keep, and at most that again to check.
+
+- Files are sent oldest change first, and only the version that is current when its turn comes. Ten overwrites in a minute are usually one upload.
+- **At the limit, uploads to us still work, but new versions wait to be sent.** The last version that reached Toronto stays, and keeps
+  its lock, until a newer one arrives. Waiting files go as older versions expire, within 30 days. Mail can't leave messages out, so its whole copy
+  waits and the last good one stays.
+- **Nobody finds out too late.** The tenant sees the files that aren't backed up in the console and CLI, and gets an email. We get an alert at 80% and at the limit.
+
+Databases, mail trees and disks are limited another way: one copy a night, plus one on demand per tenant per day. Deleting and recreating them doesn't reset that.
 
 ### Customer objects: `SegmentStore`
 
@@ -258,6 +311,8 @@ This is Step 2 of the scale-out design, plus a notion of tier:
   from the local file also avoids OVH's read fee.
 - If the mover falls behind, a per-project cap on waiting bytes refuses new slow uploads with a
   retryable error. Otherwise an outage at a provider would fill our disk.
+- The slow tier's own copies are not backups: the mover can delete them, and they aren't locked. An ordinary file that moves to slow leaves
+  the backups like a deleted one, over 30 days.
 - Reads go to Beauharnois, and to the second copy if that fails. Every byte passes through our server, so its network
   link and disks are shared with everything else. The mover and cache run at idle disk priority.
 - Any other S3 provider is a config change. **Replacing** one is a re-copy from the other: about
@@ -319,6 +374,8 @@ directory, so the index keeps a running total per tier, updated in the same tran
   per-tenant limit that outlives its projects, our worst case is that limit times the price, per account. Sign-up
   limits have to bound the number of accounts. This needs a per-tenant ledger of early deletions (size, write
   time), because the project's own totals go when the project does.
+- **The same ledger holds each tenant's bytes in the backup bucket**: ordinary files and message bodies, until the keeper reports them gone.
+  That gives the limit of [twice the storage quota](#a-limit-on-files-that-keep-changing). It only delays backups. It is never billed to the customer and never refuses an upload.
 - **Reads are metered as bytes fetched from the provider**, not bytes sent to the client. Otherwise many
   tiny ranged reads would cost us more than we count. Past a monthly cap, reads are refused until it
   resets, the same way the bandwidth quota works.
@@ -327,7 +384,7 @@ directory, so the index keeps a running total per tier, updated in the same tran
 
 ## Deletion
 
-- Deleting an object removes it from the index at once, and the existing sweeper then deletes the
+- Deleting a slow object removes it from the index at once, and the existing sweeper then deletes the
   segment in every copy. A row stays in `garbage` until **all** confirm, so a provider outage can't leak bytes.
 - **Deleting a project must not lose that list.** `garbage` lives in the project's index, which project deletion
   removes along with its directory. So first every remote segment id (live, pending and garbage) moves
@@ -335,9 +392,13 @@ directory, so the index keeps a running total per tier, updated in the same tran
   project's mover stops first, or an upload in flight could land after its delete. The boot-time clean-up of
   unregistered projects and the purge that runs when a project is created must do the same. If the handover fails, they keep the directory. Without this we would pay for unreadable bytes forever.
 - If MEGA is ever used, it removes deleted files at its next purge, not at once. What remains is ciphertext.
-- Deleting a project also destroys its data key, which makes every remaining remote copy unreadable.
-  The key survives in control-store backups, and the project's own locked backups survive too, until they expire.
-  The privacy text should say "gone within about 30 days".
+- **Backups follow their own rule.** Deleting a project writes a retire note for each of its items: databases, mail, disks and files. Dropping
+  one database or disk writes one for that item, while the project carries on. The notes wait in the same deletion queue until Toronto has
+  them, so an outage can't lose one. The item's backup job stops first. A deleted file or mailbox simply isn't in the next copy.
+- Deleting a project also destroys its data key on the host. Copies of the key survive in control-store backups and copy records, and the
+  project's own locked backups survive too, until they all expire.
+- The privacy text should say "gone within about 30 days". Two things can make it longer, and both alert us: a deletion held by
+  the 10% limit, and a single file or mailbox whose project's backups have been failing, because the last good copy still holds it.
 
 ## Abuse
 
@@ -357,35 +418,37 @@ it. Encryption means they can't scan the content, but complaints about a link st
 
 ## If something goes wrong
 
-| | Backups now (one copy, Toronto) | Customer slow objects (two copies) |
-|---|---|---|
-| OVH loses Beauharnois | Restore from Toronto to a new server | Served from Toronto once a server is rebuilt |
-| OVH loses Toronto | **No backup until re-made**, but live data is intact | Served from Beauharnois. Re-copy, $4/TB |
-| OVH closes the account | **Lost, with the server** (accepted for now) | **Lost**, unless a second company holds a copy |
-| Our server is broken into | Locked backups survive 30 days | Attacker can delete objects. **Not protected** |
-| The OVH account login is stolen | Object lock stops file deletion, but closing the account is untested. Use two-factor login | **Not protected** |
-| A bug deletes segments | Locked backups survive | **Not protected**, so deletion code needs the strictest review |
-| The index is lost | – | Restore the index backup. Objects written since it are lost. Objects moved since it are still on local disk |
+| | Databases, mail, disks (backup in Toronto) | Ordinary files (backup in Toronto) | Customer slow objects (two copies) |
+|---|---|---|---|
+| OVH loses Beauharnois | Restore the newest good copy to a new server. A day's changes are lost, or a few more if the last copies were bad | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | Served from Toronto once a server is rebuilt |
+| OVH loses Toronto | **No backup until re-made**, but live data is intact | The same | Served from Beauharnois. Re-copy, $4/TB |
+| OVH closes the account | **Lost, with the server** (accepted for now) | **Lost** (accepted for now) | **Lost**, unless a second company holds a copy |
+| Our server is broken into | The last good copy from before the break-in survives about 30 days even if every note and later copy is false, and large losses wait for Joe | The same | Attacker can delete objects. **Not protected** |
+| The keeper is broken into | Backups can be read. Each newest good copy stays locked for about 30 days; after that they could be deleted | The same | Not affected |
+| The OVH account login is stolen | Object lock stops file deletion, but closing the account is untested. Use two-factor login | The same | **Not protected** |
+| A bug deletes data on the host | Restore a copy from the last 30 days | Restore the segments from Toronto within 30 days | **Not protected**, so deletion code needs the strictest review |
+| Backups fail for weeks | The last good copy stays, and we are alerted after two days | The same. Files sent since aren't in any good index | – |
+| A tenant hits the overwrite limit | Mail copies wait; the last good one stays | New versions wait; the last one sent stays | Counts toward their slow quota instead |
+| The index is lost | – | Restore the newest hourly copy. Files written since it are lost | Restore the index backup. Objects written since it are lost. Objects moved since it are still on local disk |
 
 With only one copy of customer objects, losing that one site would lose them.
 
-That is why index backups run hourly when the index has changed. Until a new file's segment has been copied to Toronto, it exists
-only on our server.
+Until a new file's segment has reached Toronto and an index copy names it, it exists only on our server. That is why indexes are copied hourly.
 
 ## Order of work
 
 1. **Trial** (after Joe turns on Object Storage in the OVH account): measure speed from the
-   server, a restore, object lock on Infrequent Access in Toronto, extending a lock, and an add-and-read-only
-   credential. Synthetic data only.
-2. **Backups off the server**, one copy: the encrypting wrapper, keys and recovery key, databases, object indexes and control
-   store, the off-host pruning job, then mail. One full restore by hand. *This unblocks real mail.* Customers' ordinary files follow on
-   the same path; until then they have no backup, as today.
+   server and a restore. Test object lock on Infrequent Access in Toronto, a bucket's default lock, extending locks on many files a day,
+   and a credential that can add and read but not delete or choose a lock date. Synthetic data only.
+2. **Backups off the server**, one copy: the encrypting wrapper, keys and recovery key, copy records, **the keeper with its checks**, databases and the control
+   store, then mail. One full restore by hand. *This unblocks real mail.* Then **ordinary files together with their indexes**, the overwrite limit
+   and its ledger. Until that lands, customers' files have no backup, as today. The keeper deletes nothing until its rules have been tested against false notes and bad copies.
 3. **Customer slow tier**: `RemoteSegments`, tiers in the index, mover, metering, quota, console and CLI,
    terms. Private first, then public.
 4. **Tenant data-disk backups**, on the same path as step 2.
 5. **Sync app**: its own design.
 
-Steps 2 and 3 change the host's security boundary, so each gets the usual adversarial review.
+Steps 2 to 4 change the host's security boundary, so each gets the usual adversarial review.
 
 ## Decisions for Joe
 
@@ -396,16 +459,22 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
 1. **The account.** Will you turn on Object Storage in a separate OVH project and make a bucket in Toronto?
 2. **The recovery key.** Where will you keep the two offline copies?
 3. **Keep backups 30 days** instead of the newest 14? Recommended; OVH charges the same.
+4. **Where the keeper runs.** It needs a machine outside OVH production that can run microVMs, and it will hold a key that opens backups. Your dev machine is
+   the simplest start and costs nothing. But it can also reach production, so one break-in there would touch both. A separate machine is safer.
+5. **The 10% limit.** Are you willing to be asked before larger deletions go through? Without it, an intruder unnoticed for a month could have everything erased.
 
 **Can wait for the customer tier**
 
-4. **The customer price.** Is $12/TB right? Two copies cost $8.12 to $10.15.
-5. **A copy outside OVH** before strangers' files arrive, or only separate OVH accounts?
-6. **Abuse.** Signed links only and small default quotas at first?
+6. **The customer price.** Is $12/TB right? Two copies cost $8.12 to $10.15.
+7. **A copy outside OVH** before strangers' files arrive, or only separate OVH accounts?
+8. **Abuse.** Signed links only and small default quotas at first?
 
 ## Not verified
 
 - Real speed from our server to OVH storage, in either region. Nothing was tested.
+- That OVH can give the host a credential that adds and reads but can't delete or set lock dates, and that a bucket's default lock
+  covers Infrequent Access. The backup design depends on both.
+- That 10%, twice the quota and weekly checks are the right numbers. They are starting points, to adjust from real use.
 - That Toronto costs the same as Beauharnois. OVH's price page shows one price for single-site regions and no regional differences.
 - The price of MEGA's smaller plan (up to 750 GB), which might lower the starting cost. Its rate limits, and whether its
   access policies can express "add but never delete".
@@ -413,7 +482,7 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
 - The price of OVH's larger Backup Storage, Hetzner's server auction, and Scaleway's terms.
 - How fast storage will grow. On 2026-12-17 the server held about 43 GB worth backing up: 19 GB of database backups
   (up to 14 nights), 14 GB of data disks and 10 GB of customer objects. One copy costs about $0.20 a month. Thirty
-  nightly full copies of the databases and data disks would be roughly 485 GB, about $2 a month.
+  nightly full copies of the databases and data disks would be roughly 485 GB, about $2 a month, plus about $0.30 for weekly checks.
 
 ## Sources
 
