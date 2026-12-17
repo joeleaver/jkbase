@@ -135,11 +135,15 @@ struct Tracked<R> {
 
 impl<R: Read> Read for Tracked<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.inner.read(buf).inspect_err(|e| {
-            if self.failed.is_none() && e.kind() != std::io::ErrorKind::Interrupted {
-                self.failed = Some(std::io::Error::new(e.kind(), e.to_string()));
+        match self.inner.read(buf) {
+            Err(e) if self.failed.is_none() && e.kind() != std::io::ErrorKind::Interrupted => {
+                // Keep the original (errno, source chain); age gets a stand-in of the same kind.
+                let kind = e.kind();
+                self.failed = Some(e);
+                Err(std::io::Error::new(kind, "source failed"))
             }
-        })
+            other => other,
+        }
     }
 }
 

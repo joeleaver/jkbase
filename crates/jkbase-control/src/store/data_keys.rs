@@ -7,9 +7,11 @@
 //! or onto a later project that reuses the slug, fails to unwrap.
 //!
 //! **Every call names the incarnation** (P0-KEY-2). A caller passes the project generation of
-//! the data it is about to seal, read when it took that data; a key is handed out only for
-//! that generation. So a backup that snapshots project A, races A's deletion and B's
-//! re-registration of the slug, can never seal A's data under B's key.
+//! the data it is about to seal; a key is handed out only while the project is registered
+//! under that generation and the key row belongs to it. The caller must read the generation
+//! **before** taking the data (a snapshot, a tar) and pass that value — never one read after:
+//! snapshot A, A deleted, B registers the slug, a late read yields B's generation and would
+//! seal A's data under B's key. Read before, and the store refuses instead.
 //!
 //! **No key is used before it is safe** (P0-KEY-1). A new key is [`DataKeyState::Pending`]
 //! until a control-store backup that holds its row is confirmed in every off-host copy; only
@@ -129,6 +131,15 @@ impl Store {
         host: &HostKey,
     ) -> Result<DataKeyState> {
         let txn = self.db.begin_read()?;
+        // A project deleted (or re-registered) since the caller read `generation` gets no key,
+        // even in the window before teardown removes its row.
+        let registered = match txn.open_table(PROJECTS)?.get(project_id)? {
+            Some(data) => serde_json::from_slice::<Project>(data.value())?.generation,
+            None => None,
+        };
+        if registered.as_deref() != Some(generation) {
+            return Err(other_incarnation(project_id));
+        }
         let table = txn.open_table(PROJECT_DATA_KEYS)?;
         let Some(v) = table.get(project_id)? else {
             return Ok(DataKeyState::Missing);

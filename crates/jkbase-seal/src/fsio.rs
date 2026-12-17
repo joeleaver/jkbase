@@ -5,7 +5,8 @@
 //!   so a symlink swapped in between a check and a read can't redirect us.
 //! - New files are written to a private (0600 / 0400) sibling temp file, fsynced, then
 //!   `link(2)`ed into place — which, unlike `rename`, refuses to replace an existing file — and
-//!   the directory is fsynced. A crash leaves at most a stray `.…-<random>` temp file, never a
+//!   the directory is fsynced. So the destination directory must support hard links (any
+//!   ordinary Linux filesystem; not vfat/exFAT or some FUSE/network mounts). A crash leaves at most a stray `.…-<random>` temp file, never a
 //!   half-written destination that blocks every retry.
 
 use crate::{ObjectId, Result, SealError};
@@ -25,7 +26,8 @@ pub(crate) fn read_private_file(path: &Path) -> Result<Zeroizing<String>> {
     };
     let f = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        // O_NONBLOCK: a FIFO planted at the path must not hang us before the type check.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| match e.raw_os_error() {
             Some(libc::ELOOP) => unsafe_file("a symlink (refused)".into()),
@@ -57,12 +59,10 @@ pub(crate) fn read_private_file(path: &Path) -> Result<Zeroizing<String>> {
     Ok(text)
 }
 
-fn temp_sibling(dst: &Path, what: &str) -> PathBuf {
-    dst.with_file_name(format!(
-        ".{}.{what}-{}",
-        dst.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
-        ObjectId::random()
-    ))
+/// A random hidden name beside `dst`, independent of `dst`'s own (so any valid `dst` name
+/// works, however long).
+fn temp_sibling(dst: &Path) -> PathBuf {
+    dst.with_file_name(format!(".jkseal-{}.tmp", ObjectId::random()))
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
@@ -76,13 +76,14 @@ fn sync_parent(path: &Path) -> Result<()> {
 
 /// Write a new file at `dst` with `mode`, through `fill`. `dst` appears only once `fill`
 /// succeeded and the data is on disk, and never replaces an existing file (`AlreadyExists`).
-/// On any error nothing is left at `dst` and the temp file is removed.
+/// On any error nothing this call made is left at `dst`, and the temp file is removed (if even
+/// that fails, the error says so: the temp file then holds the data, at `mode`).
 pub(crate) fn write_new<T>(
     dst: &Path,
     mode: u32,
     fill: impl FnOnce(&mut BufWriter<File>) -> Result<T>,
 ) -> Result<T> {
-    let tmp = temp_sibling(dst, "writing");
+    let tmp = temp_sibling(dst);
     let f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -93,12 +94,33 @@ pub(crate) fn write_new<T>(
     let done = fill(&mut w).and_then(|out| {
         w.flush()?;
         w.get_ref().sync_all()?;
-        std::fs::hard_link(&tmp, dst)?;
+        std::fs::hard_link(&tmp, dst).map_err(|e| match e.raw_os_error() {
+            Some(libc::EPERM | libc::EOPNOTSUPP) => SealError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{}: the filesystem must support hard links: {e}",
+                    dst.display()
+                ),
+            )),
+            _ => SealError::Io(e),
+        })?;
         Ok(out)
     });
-    let _ = std::fs::remove_file(&tmp);
+    let removed = std::fs::remove_file(&tmp);
     let out = done?;
-    sync_parent(dst)?;
+    // From here `dst` is ours: on any failure, take it away again before reporting.
+    let finished = removed
+        .map_err(|e| {
+            SealError::Io(std::io::Error::new(
+                e.kind(),
+                format!("could not remove temp file {}: {e}", tmp.display()),
+            ))
+        })
+        .and_then(|()| sync_parent(dst));
+    if let Err(e) = finished {
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
     Ok(out)
 }
 
@@ -149,7 +171,19 @@ mod tests {
         ));
         assert!(matches!(
             read_private_file(dir.path()),
-            Err(SealError::UnsafeKeyFile { .. }) | Err(SealError::Io(_))
+            Err(SealError::UnsafeKeyFile { .. })
         ));
+        // A FIFO neither hangs nor passes.
+        let fifo = dir.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            read_private_file(&fifo),
+            Err(SealError::UnsafeKeyFile { .. })
+        ));
+        // A destination name near NAME_MAX still works.
+        let long = dir.path().join("x".repeat(250));
+        write_new(&long, 0o600, |w| Ok(w.write_all(b"ok")?)).unwrap();
     }
 }

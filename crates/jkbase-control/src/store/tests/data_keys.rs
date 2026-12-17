@@ -97,10 +97,12 @@ fn a_recreated_slug_never_gets_or_confirms_the_old_incarnations_key() {
     else {
         panic!()
     };
-    // The project is deleted and the slug re-registered while a backup was in flight.
+    // The project is deleted and the slug re-registered while a backup was in flight. Once
+    // the project row is gone, even its own key is no longer handed out.
+    assert!(store.delete_project("alpha").unwrap());
+    assert!(store.project_data_key("alpha", &old_gen, &host).is_err());
     store.delete_project_data_key("alpha").unwrap();
     store.delete_project_data_key("alpha").unwrap(); // idempotent
-    assert!(store.delete_project("alpha").unwrap());
     let new_gen = project(&store, "alpha");
     assert_ne!(old_gen, new_gen);
 
@@ -200,4 +202,32 @@ fn a_row_copied_onto_another_project_does_not_unwrap() {
     txn.commit().unwrap();
     assert!(store.project_data_key("beta", &ga, &host).is_err());
     assert!(store.recover_project_data_key("beta", &recovery).is_err());
+}
+
+#[test]
+fn a_key_row_from_another_incarnation_is_refused_not_reused() {
+    // Teardown always deletes the row; if some future path skipped that, the leftover row
+    // must fail loudly rather than be handed to (or block silently) the new incarnation.
+    let (store, _p) = tmp_db();
+    let (host, recovery) = (HostKey::generate(), Identity::generate());
+    let g = project(&store, "alpha");
+    store
+        .ensure_project_data_key("alpha", &g, &host, &recovery.to_public())
+        .unwrap();
+    let txn = store.db.begin_write().unwrap();
+    {
+        let mut t = txn.open_table(PROJECT_DATA_KEYS).unwrap();
+        let mut row: StoredDataKey =
+            serde_json::from_slice(t.get("alpha").unwrap().unwrap().value()).unwrap();
+        row.project_generation = "an-older-incarnation".into();
+        t.insert("alpha", serde_json::to_vec(&row).unwrap().as_slice())
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    assert!(store.project_data_key("alpha", &g, &host).is_err());
+    assert!(
+        store
+            .ensure_project_data_key("alpha", &g, &host, &recovery.to_public())
+            .is_err()
+    );
 }

@@ -118,7 +118,10 @@ pub fn open_span(
     // Sized from the bytes actually handed over, never from the span's (public) claims.
     let mut out = Vec::with_capacity(bytes.len());
     for (i, sealed) in bytes.chunks(SEALED_CHUNK as usize).enumerate() {
-        let index = span.first_chunk + i as u64;
+        let index = span
+            .first_chunk
+            .checked_add(i as u64)
+            .ok_or_else(|| SealError::Range("chunk index overflows".into()))?;
         out.extend_from_slice(&open_chunk(&c, &aad, index, index == last_chunk, sealed)?);
     }
     let (s, t) = (span.skip as usize, span.take as usize);
