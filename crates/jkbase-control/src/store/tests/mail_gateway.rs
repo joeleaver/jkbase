@@ -184,17 +184,17 @@ fn a_spooled_gateway_send_proceeds_unless_its_auth_key_goes() {
     let keyless = ok(authorize_on(&store, &gw("172.16.0.2", None), "h")).send_id;
     let keyed = ok(authorize_on(&store, &gw("172.16.0.2", Some(&a)), "h")).send_id;
     for id in [&keyless, &keyed] {
-        assert_eq!(
+        assert!(matches!(
             store.check_mail_send(id, SUFFIX).unwrap(),
-            CheckResponse::Proceed
-        );
+            CheckResponse::Proceed { .. }
+        ));
     }
     let key_id = store.list_mail_keys("a").unwrap()[0].key_id.clone();
     assert!(store.delete_mail_key("a", &key_id).unwrap());
-    assert_eq!(
+    assert!(matches!(
         store.check_mail_send(&keyless, SUFFIX).unwrap(),
-        CheckResponse::Proceed
-    );
+        CheckResponse::Proceed { .. }
+    ));
     assert!(matches!(
         store.check_mail_send(&keyed, SUFFIX).unwrap(),
         CheckResponse::Drop { .. }

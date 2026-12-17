@@ -14,11 +14,14 @@ use jkbase_common::mail_edge::CheckResponse;
 impl Store {
     /// The worker's pre-submit question: may this spooled send go now? A pause holds it (it
     /// still expires at the edge's retry horizon); a send whose project or approval is gone, or
-    /// that is already settled, is dropped.
+    /// that is already settled, is dropped. Recipients suppressed since it was authorized are
+    /// taken off it, in the same commit as their reservation: what the edge is told to submit,
+    /// what `submitted` meters and what events may match are then one set, even if a suppression
+    /// is lifted or added before the report.
     pub fn check_mail_send(&self, send_id: &str, mail_suffix: &str) -> Result<CheckResponse> {
-        // A write transaction only to share the gate's readers; it is dropped, never committed.
+        // A write transaction to share the gate's readers; committed only to drop recipients.
         let txn = self.db.begin_write()?;
-        let Some(rec) = Self::get_send_in(&txn, send_id)? else {
+        let Some(mut rec) = Self::get_send_in(&txn, send_id)? else {
             return Ok(CheckResponse::Drop {
                 reason: "unknown send".into(),
             });
@@ -90,25 +93,41 @@ impl Store {
                 });
             }
         }
-        // A marketing send has one recipient, who may have left (or bounced) since the gate: an
-        // unsubscribe must stop mail already waiting in the spool too (P0-MAIL-11).
-        if let (Some(list), [rcpt]) = (rec.list.as_deref(), &rec.recipients[..]) {
-            if let Some(what) = Self::unsub_blocks_in(&txn, &rec.mail_id, rcpt, list)? {
-                return Ok(CheckResponse::Drop {
-                    reason: format!("the recipient unsubscribed from {what}"),
-                });
-            }
-            let suppressed = txn
-                .open_table(MAIL_SUPPRESSION)?
-                .get(suppression_key(&rec.mail_id, rcpt).as_str())?
-                .is_some();
-            if suppressed {
-                return Ok(CheckResponse::Drop {
-                    reason: "the recipient is on the suppression list".into(),
-                });
+        // A marketing send has one recipient, who may have left since the gate: an unsubscribe must
+        // stop mail already waiting in the spool too (P0-MAIL-11).
+        if let (Some(list), [rcpt]) = (rec.list.as_deref(), &rec.recipients[..])
+            && let Some(what) = Self::unsub_blocks_in(&txn, &rec.mail_id, rcpt, list)?
+        {
+            return Ok(CheckResponse::Drop {
+                reason: format!("the recipient unsubscribed from {what}"),
+            });
+        }
+        // Either stream: a recipient who bounced or complained since the gate is not mailed, and
+        // the rest still are (decided 2026-12-17).
+        let (mut keep, mut gone) = (Vec::new(), Vec::new());
+        {
+            let suppression = txn.open_table(MAIL_SUPPRESSION)?;
+            for r in std::mem::take(&mut rec.recipients) {
+                let key = suppression_key(&rec.mail_id, &r);
+                let hit = suppression.get(key.as_str())?.is_some();
+                if hit { &mut gone } else { &mut keep }.push(r);
             }
         }
-        Ok(CheckResponse::Proceed)
+        rec.recipients = keep;
+        if !gone.is_empty() {
+            Self::unreserve_in(&txn, &rec, gone.len() as u64)?;
+            rec.suppressed.append(&mut gone);
+            Self::put_send_in(&txn, &rec)?;
+            txn.commit()?;
+        }
+        if rec.recipients.is_empty() {
+            return Ok(CheckResponse::Drop {
+                reason: "every recipient is on the suppression list".into(),
+            });
+        }
+        Ok(CheckResponse::Proceed {
+            recipients: rec.recipients,
+        })
     }
 
     /// The owner's delivery log, newest first (envelope metadata only).

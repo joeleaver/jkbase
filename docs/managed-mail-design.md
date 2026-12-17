@@ -738,6 +738,12 @@ better one):**
   addresses that have one, and sends the quoted dot-atom unquoted.
 - **Pauses stop spooled mail too.** The edge asks `/v1/check` before every submission attempt: a
   pause holds the message (it still expires at 24 h), a lost approval or project drops it.
+- **A recipient suppressed while a message waits is dropped from it** (both streams; decided
+  2026-12-17), and the others still get it. The server takes them off the send record at
+  `/v1/check`, returns their share of the daily cap, and answers with the recipients left; the edge
+  submits to exactly those, or retries later if they don't match its own envelope. Lifting the
+  suppression doesn't put them back. If nobody is left the send fails. They are listed as
+  `suppressed` in the mail log, and the message's own `To`/`Cc` headers still name them.
 - **A NotFound from SendEmail is temporary**: our configuration set or tenant mid re-create is a
   platform fault, not the sender's. A 4xx from our own server other than 400/409/413 (a 404 or
   405 from version skew) is retried, never a silent drop.

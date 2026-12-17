@@ -487,10 +487,10 @@ fn pauses_stop_new_sends_and_spooled_ones() {
     let a = sender(&store, "a", "t1", "a.example.com");
     let r = req(&a, "hi@a.example.com", &["x@d.example"]);
     let queued = ok(authorize(&store, &r)).send_id;
-    assert_eq!(
+    assert!(matches!(
         store.check_mail_send(&queued, SUFFIX).unwrap(),
-        CheckResponse::Proceed
-    );
+        CheckResponse::Proceed { .. }
+    ));
     store.set_global_mail_pause(true, "incident", NOW).unwrap();
     assert_eq!(code(authorize(&store, &r)), RefusalCode::Paused);
     assert!(matches!(
@@ -520,10 +520,10 @@ fn pauses_stop_new_sends_and_spooled_ones() {
         store.unpause_mail_outbound("a", None, NOW).unwrap(),
         OutboundWrite::Unchanged
     );
-    assert_eq!(
+    assert!(matches!(
         store.check_mail_send(&queued, SUFFIX).unwrap(),
-        CheckResponse::Proceed
-    );
+        CheckResponse::Proceed { .. }
+    ));
     // A settled send, or one whose project lost its approval, is dropped.
     store.submitted_mail_send(&queued, "p1", NOW).unwrap();
     assert!(matches!(
@@ -616,10 +616,10 @@ fn a_spooled_send_stops_when_its_domain_or_key_goes() {
     let a = sender(&store, "a", "t1", "a.example.com");
     let r = req(&a, "hi@a.example.com", &["x@d.example"]);
     let queued = ok(authorize(&store, &r)).send_id;
-    assert_eq!(
+    assert!(matches!(
         store.check_mail_send(&queued, SUFFIX).unwrap(),
-        CheckResponse::Proceed
-    );
+        CheckResponse::Proceed { .. }
+    ));
     // The project gives up the From domain while the send waits: it must not go out.
     assert!(store.remove_mail_domain("a", "a.example.com").unwrap());
     assert!(matches!(
@@ -667,4 +667,78 @@ impl Store {
             .unwrap();
         txn.commit().unwrap();
     }
+}
+
+/// A recipient suppressed while the send waits in the spool is taken off it for good; the rest
+/// still go, and the cap, metering and events count only them.
+#[test]
+fn recipients_suppressed_while_queued_are_dropped() {
+    let (store, path) = tmp_db();
+    let a = sender(&store, "a", "t1", "a.example.com");
+    let mail_id = store.get_mail_outbound("a").unwrap().unwrap().mail_id;
+    let reserved = || {
+        let w = store.mail_window_counts(&mail_id, Stream::Transactional, NOW);
+        w.unwrap().1
+    };
+    let to = ["x@d.example", "y@d.example", "z@d.example"];
+    let id = ok(authorize(&store, &req(&a, "hi@a.example.com", &to))).send_id;
+    let proceed = |r: &[&str]| CheckResponse::Proceed {
+        recipients: r.iter().map(|s| s.to_string()).collect(),
+    };
+    let check = |id: &str| store.check_mail_send(id, SUFFIX).unwrap();
+    assert_eq!(check(&id), proceed(&to));
+    assert_eq!(reserved(), 3);
+
+    store.put_test_suppression("a", "x@d.example", SuppressionReason::HardBounce);
+    store.put_test_suppression("a", "z@d.example", SuppressionReason::Complaint);
+    // Asked twice (a retry, or an edge restart): the same answer, the reservation returned once.
+    for _ in 0..2 {
+        assert_eq!(check(&id), proceed(&["y@d.example"]));
+        assert_eq!(reserved(), 1);
+    }
+    // Lifting it later doesn't put the recipient back on a send already cut down.
+    let lifted = store.lift_mail_suppression("a", "x@d.example", LiftBy::Owner);
+    assert!(matches!(lifted.unwrap(), SuppressionLift::Lifted(_)));
+    assert_eq!(check(&id), proceed(&["y@d.example"]));
+
+    store.submitted_mail_send(&id, "p1", NOW).unwrap();
+    let mtd = store.sum_month_to_date("a", 0).unwrap();
+    assert_eq!((mtd.mail_sent, mtd.mail_bytes), (1, 1000));
+    let rec = store.get_mail_send(&id).unwrap().unwrap();
+    assert_eq!(rec.recipients, ["y@d.example"]);
+    assert_eq!(rec.suppressed, ["x@d.example", "z@d.example"]);
+
+    // Nobody left: dropped, with the whole reservation returned exactly once.
+    let id = ok(authorize(
+        &store,
+        &req(&a, "hi@a.example.com", &["v@d.example", "w@d.example"]),
+    ))
+    .send_id;
+    assert_eq!(reserved(), 3);
+    store.put_test_suppression("a", "v@d.example", SuppressionReason::HardBounce);
+    store.put_test_suppression("a", "w@d.example", SuppressionReason::HardBounce);
+    for _ in 0..2 {
+        assert!(matches!(check(&id), CheckResponse::Drop { .. }));
+    }
+    store.fail_mail_send(&id, "dropped", NOW).unwrap();
+    assert_eq!(reserved(), 1);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A paused send keeps its recipients: they are judged when it may actually go.
+#[test]
+fn a_held_send_is_not_cut_down() {
+    let (store, path) = tmp_db();
+    let a = sender(&store, "a", "t1", "a.example.com");
+    let r = req(&a, "hi@a.example.com", &["x@d.example", "y@d.example"]);
+    let id = ok(authorize(&store, &r)).send_id;
+    store.put_test_suppression("a", "x@d.example", SuppressionReason::HardBounce);
+    store.pause_mail_outbound("a", None, "abuse", NOW).unwrap();
+    assert!(matches!(
+        store.check_mail_send(&id, SUFFIX).unwrap(),
+        CheckResponse::Hold { .. }
+    ));
+    let rec = store.get_mail_send(&id).unwrap().unwrap();
+    assert_eq!((rec.recipients.len(), rec.suppressed.len()), (2, 0));
+    let _ = std::fs::remove_file(&path);
 }

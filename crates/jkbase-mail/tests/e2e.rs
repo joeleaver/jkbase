@@ -315,6 +315,44 @@ async fn pause_holds_spooled_mail() {
     assert!(matches!(state(&h.store, &id), SendState::Submitted { .. }));
 }
 
+/// A recipient who hard-bounces while a send waits isn't mailed; the others are, spelled as sent.
+#[tokio::test]
+async fn a_recipient_suppressed_while_queued_is_not_mailed() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    let first = send_ok(&edge, &h.secret, &["gone@example.org"]).await;
+    edge.worker.tick(now()).await.unwrap();
+    let provider_id = edge.capture.captured()[0].provider_id.clone();
+
+    let to = ["Ann@Example.org", "Gone@example.org", "bob@example.org"];
+    let id = send_ok(&edge, &h.secret, &to).await;
+    let bounce = ProviderEvent {
+        notification_id: "n1".into(),
+        provider_message_id: provider_id,
+        kind: ProviderEventKind::Bounce {
+            permanent: true,
+            recipients: vec!["gone@example.org".into()],
+        },
+        timestamp: now(),
+    };
+    h.store.apply_mail_event(&bounce, now()).unwrap();
+
+    edge.worker.tick(now()).await.unwrap();
+    let sent = edge.capture.captured();
+    assert_eq!(sent.len(), 2);
+    let mut got = sent[1].recipients.clone();
+    got.sort();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(
+        got[0].starts_with("Ann@") && got[1].starts_with("bob@"),
+        "{got:?}"
+    );
+    let rec = send_record(&h.store, &id);
+    assert!(matches!(rec.state, SendState::Submitted { .. }));
+    assert_eq!(rec.suppressed, ["gone@example.org"]);
+    assert_ne!(first, id);
+}
+
 /// (d) A hold still expires at the horizon.
 #[tokio::test]
 async fn held_mail_expires_at_the_horizon() {

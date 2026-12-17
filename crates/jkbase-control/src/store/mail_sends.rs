@@ -60,6 +60,10 @@ pub struct SendRecord {
     pub sender: Option<String>,
     /// Envelope recipients, case-folded and deduplicated.
     pub recipients: Vec<String>,
+    /// Recipients taken off `recipients` because they were suppressed while the send waited in
+    /// the spool ([`Store::check_mail_send`]). Never sent to, metered, or put back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<String>,
     pub size: u64,
     pub created_unix: u64,
     #[serde(flatten)]
@@ -373,6 +377,7 @@ impl Store {
             from,
             sender,
             recipients,
+            suppressed: Vec::new(),
             size: req.size,
             created_unix: now,
             state: SendState::Authorized,
@@ -510,6 +515,19 @@ impl Store {
             }
             _ => return Ok(ReportOutcome::Rejected),
         }
+        Self::unreserve_in(&txn, &rec, rec.reserved())?;
+        rec.state = to;
+        Self::put_send_in(&txn, &rec)?;
+        txn.commit()?;
+        Ok(ReportOutcome::Applied)
+    }
+
+    /// Return `n` recipients of `rec`'s reservation to the day it was made on.
+    pub(super) fn unreserve_in(
+        txn: &redb::WriteTransaction,
+        rec: &SendRecord,
+        n: u64,
+    ) -> Result<()> {
         let dk = day_key(&rec.mail_id, day_of(rec.created_unix));
         let mut daily = txn.open_table(MAIL_DAILY)?;
         let day: Option<MailDay> = match daily.get(dk.as_str())? {
@@ -517,14 +535,10 @@ impl Store {
             None => None,
         };
         if let Some(mut day) = day {
-            day.reserved = day.reserved.saturating_sub(rec.reserved());
+            day.reserved = day.reserved.saturating_sub(n);
             daily.insert(dk.as_str(), serde_json::to_vec(&day)?.as_slice())?;
         }
-        drop(daily);
-        rec.state = to;
-        Self::put_send_in(&txn, &rec)?;
-        txn.commit()?;
-        Ok(ReportOutcome::Applied)
+        Ok(())
     }
 
     /// The provider accepted the send: record its message id (the only way events find their

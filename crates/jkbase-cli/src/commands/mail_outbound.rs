@@ -386,14 +386,17 @@ pub(super) async fn run_log(
             r["state"].as_str().unwrap_or(""),
             r["from"].as_str().unwrap_or(""),
         );
-        let outcomes: Vec<&str> = r["outcomes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let strings = |field: &str| -> Vec<&str> {
+            let list = r[field].as_array().into_iter().flatten();
+            list.filter_map(Value::as_str).collect()
+        };
+        let outcomes = strings("outcomes");
         if !outcomes.is_empty() {
             println!("      {}", outcomes.join(", "));
+        }
+        let suppressed = strings("suppressed");
+        if !suppressed.is_empty() {
+            println!("      not sent (suppressed): {}", suppressed.join(", "));
         }
     }
     Ok(())
