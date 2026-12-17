@@ -4,14 +4,15 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use common::*;
 use jkbase_control::store::{SendState, Store};
 use jkbase_mail::backend::capture::{CaptureBackend, Captured, Fail};
 use jkbase_mail::backend::{DeliveryBackend, Submission, SubmitError};
-use jkbase_mail::worker::{BACKOFF_BASE_SECS, COPIES_PER_TURN, HOLD_SECS, HORIZON_SECS};
+use jkbase_mail::worker::{BACKOFF_BASE_SECS, COPIES_PER_TURN, HOLD_SECS, HORIZON_SECS, Worker};
 use serde_json::json;
 
 /// Who got a copy, in order. Panics if any submission went to more than one person.
@@ -193,4 +194,75 @@ async fn a_long_list_is_sent_in_turns() {
     let got = edge.capture.captured();
     assert_eq!((got.len(), distinct(&sent_to(&got))), (n, n));
     assert_eq!(send_record(&h.store, &id).sent.len(), n);
+}
+
+/// When each copy is slow, a message's turn ends early; `run` comes straight back to it instead of
+/// waiting for its next poll.
+#[tokio::test]
+async fn a_slow_turn_ends_early_and_resumes_at_once() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    let to: Vec<String> = (0..30).map(|i| format!("u{i}@example.org")).collect();
+    let to: Vec<&str> = to.iter().map(String::as_str).collect();
+    let id = send_ok(&edge, &h.secret, &to).await;
+    let worker = Worker::new(edge.spool.clone(), h.policy.clone(), edge.capture.clone())
+        .with_turn_max(Duration::ZERO);
+    let stats = worker.tick(now()).await.unwrap();
+    assert_eq!((stats.unfinished, edge.capture.captured().len()), (1, 1));
+    // 29 turns are left: at one a second that's half a minute.
+    let running = tokio::spawn(worker.clone().run());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while send_record(&h.store, &id).state == SendState::Authorized {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("waited for the poll between turns");
+    worker.stop();
+    running.await.unwrap();
+    assert_eq!(edge.capture.captured().len(), 30);
+}
+
+/// Told to stop while its first copy is with the provider.
+struct StopsMidCopy {
+    inner: Arc<CaptureBackend>,
+    worker: OnceLock<Worker>,
+}
+
+#[async_trait]
+impl DeliveryBackend for StopsMidCopy {
+    async fn submit(&self, s: &Submission<'_>) -> Result<String, SubmitError> {
+        self.worker.get().unwrap().stop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.inner.submit(s).await
+    }
+}
+
+/// Stopping finishes the copy in hand, starts no other, and leaves the rest to the next process.
+#[tokio::test]
+async fn stopping_finishes_the_copy_in_hand() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    let id = send_ok(&edge, &h.secret, &["a@example.org", "b@example.org"]).await;
+    let backend = Arc::new(StopsMidCopy {
+        inner: edge.capture.clone(),
+        worker: OnceLock::new(),
+    });
+    let worker = Worker::new(edge.spool.clone(), h.policy.clone(), backend.clone());
+    assert!(backend.worker.set(worker.clone()).is_ok());
+    tokio::time::timeout(Duration::from_secs(15), worker.run())
+        .await
+        .expect("run didn't return");
+    assert_eq!(sent_to(&edge.capture.captured()), ["a@example.org"]);
+    let rec = send_record(&h.store, &id);
+    assert_eq!(
+        rec.sent["a@example.org"],
+        edge.capture.captured()[0].provider_id
+    );
+
+    edge.worker.tick(now() + 1).await.unwrap();
+    assert_eq!(
+        sent_to(&edge.capture.captured()),
+        ["a@example.org", "b@example.org"]
+    );
 }

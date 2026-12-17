@@ -6,8 +6,10 @@
 //! blamed. The copies are the same bytes, so `To`/`Cc` still name everybody.
 //!
 //! Delivery is at-least-once. SES has no idempotency key, and it replaces our `Message-ID` on
-//! every submission, so nobody downstream can spot a repeat either: a crash between the provider's
-//! accept and the envelope recording it sends that one recipient a second copy. What the worker
+//! every submission, so nobody downstream can spot a repeat either. That one recipient gets a
+//! second copy if the process dies between the provider's accept and the envelope recording it, or
+//! if the accept's answer is lost (a timeout, a dropped connection) and the copy is retried. An
+//! ordinary stop doesn't cause one: [`Worker::stop`] lets the copy in hand finish. What the worker
 //! guarantees instead:
 //! - once a provider id is recorded in the envelope, that copy is **never resubmitted**; only the
 //!   `submitted` report is retried, and no other copy goes before the server has it;
@@ -19,12 +21,14 @@
 //!   retried. A 4xx (409: "this can never apply") is final.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jkbase_common::mail_address::canonical_address;
 use jkbase_common::mail_edge::CheckResponse;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::backend::{DeliveryBackend, Submission, SubmitError};
 use crate::policy::{PolicyClient, PolicyError};
@@ -44,6 +48,9 @@ pub const DEFAULT_CONCURRENCY: usize = 8;
 /// Copies of one message sent before it goes back in the queue, so a message to many recipients
 /// can't hold up everybody else's mail.
 pub const COPIES_PER_TURN: usize = 10;
+/// And no new copy of it starts this long into its turn, for when the provider is slow: new mail
+/// waits for the turns in progress.
+pub const TURN_MAX: Duration = Duration::from_secs(10);
 /// With nothing to wake it, the loop looks for due work this often.
 const POLL: Duration = Duration::from_secs(1);
 
@@ -78,6 +85,8 @@ struct Inner {
     policy: Arc<dyn PolicyClient>,
     backend: Arc<dyn DeliveryBackend>,
     concurrency: usize,
+    turn_max: Duration,
+    stopping: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -105,18 +114,35 @@ impl Worker {
                 policy,
                 backend,
                 concurrency: DEFAULT_CONCURRENCY,
+                turn_max: TURN_MAX,
+                stopping: AtomicBool::new(false),
             }),
             wake: Arc::new(Notify::new()),
         }
+    }
+
+    /// Another [`TURN_MAX`]. Before the worker is cloned or run.
+    pub fn with_turn_max(mut self, turn_max: Duration) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("worker not shared yet")
+            .turn_max = turn_max;
+        self
+    }
+
+    /// Start no more copies, and have [`Worker::run`] return once those in hand are sent and
+    /// recorded. What's left stays in the spool for the next process.
+    pub fn stop(&self) {
+        self.inner.stopping.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
     }
 
     pub fn wake_handle(&self) -> Arc<Notify> {
         self.wake.clone()
     }
 
-    /// Run forever on the wall clock.
+    /// Run on the wall clock until [`Worker::stop`].
     pub async fn run(self) {
-        loop {
+        while !self.inner.stopping() {
             match self.tick(crate::now_unix()).await {
                 Ok(stats) if stats.unfinished > 0 => continue,
                 Ok(_) => {}
@@ -142,6 +168,9 @@ impl Worker {
         for env in due {
             let inner = self.inner.clone();
             let permit = sem.clone().acquire_owned().await.expect("semaphore open");
+            if self.inner.stopping() {
+                break;
+            }
             set.spawn(async move {
                 let _permit = permit;
                 inner.process(env, now).await
@@ -179,6 +208,10 @@ impl Worker {
 }
 
 impl Inner {
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
     /// One turn of one envelope: finish any unreported outcome, then send up to
     /// [`COPIES_PER_TURN`] copies.
     async fn process(&self, env: Envelope, now: u64) -> Outcome {
@@ -188,15 +221,21 @@ impl Inner {
     }
 
     /// `Err` ends the turn early; it isn't a fault.
-    async fn turn(&self, mut env: Envelope, now: u64) -> Result<Outcome, Outcome> {
+    async fn turn(&self, mut env: Envelope, tick: u64) -> Result<Outcome, Outcome> {
+        let started = Instant::now();
+        // A turn can take a while: each copy is judged and scheduled at its own time.
+        let clock = || tick.saturating_add(started.elapsed().as_secs());
+        let mut now = tick;
         if let Some(r) = env.pending.take() {
             env = self.report(env, r, now).await?;
         }
         let mut body = None;
-        for _ in 0..COPIES_PER_TURN {
-            if env.recipients.is_empty() {
+        for n in 0..COPIES_PER_TURN {
+            let over = n > 0 && started.elapsed() >= self.turn_max;
+            if env.recipients.is_empty() || over || self.stopping() {
                 break;
             }
+            now = clock();
             if now >= env.created_unix.saturating_add(HORIZON_SECS) {
                 return self.fail_rest(env, "expired", now).await;
             }
@@ -276,6 +315,7 @@ impl Inner {
             provider_tenant: &env.provider_tenant,
             configuration_set: &env.configuration_set,
         };
+        let asked = Instant::now();
         let outcome = match self.backend.submit(&sub).await {
             Ok(id) => {
                 tracing::info!(send_id = %env.send_id, provider_id = %id, "mail submitted");
@@ -296,7 +336,9 @@ impl Inner {
                 // Next time start with somebody else, in case it's this recipient's copy that
                 // keeps failing.
                 env.recipients.rotate_left(1);
-                let next = schedule(&env, now, backoff(env.attempts));
+                // From when it failed: a timeout can take longer than the first backoff.
+                let failed = now.saturating_add(asked.elapsed().as_secs());
+                let next = schedule(&env, failed, backoff(env.attempts));
                 tracing::warn!(send_id = %env.send_id, %code, attempts = env.attempts,
                     "mail submit failed temporarily");
                 return Err(self.defer(env, next).await);
@@ -335,7 +377,8 @@ impl Inner {
             Ok(()) => {}
             // The server will never record it: for `failed`, it's already settled; for
             // `submitted`, the send is gone or the provider id is a duplicate. Retrying can't
-            // change that, and resubmitting would double-send.
+            // change that, and resubmitting would double-send. (With a duplicate, which SES
+            // never issues, the server's record goes on waiting for this copy: accepted.)
             Err(PolicyError::Final(status)) => {
                 if matches!(r, Report::Submitted { .. }) {
                     tracing::error!(send_id = %id, status, "mail submitted report refused");

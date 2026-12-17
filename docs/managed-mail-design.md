@@ -744,7 +744,7 @@ better one):**
   (`sent`) or why theirs didn't go (`unsent`), an event counts only for the recipient its id was
   recorded for, and each copy is metered and refunded by itself. The send is `submitted` once every
   copy is settled and at least one went. SES bills and rate-limits by recipient either way. A
-  message sends at most 10 copies before it goes back in the queue, so a long recipient list
+  message sends at most 10 copies, or for 10 s, before it goes back in the queue, so a long list
   doesn't hold up other mail. This is for the transactional stream (marketing already has one
   recipient per send); §12.2 has the mailbox question.
 - **"Not spam" isn't a complaint.** SES delivers some feedback reports as complaints in which nobody
@@ -764,7 +764,8 @@ better one):**
   platform fault, not the sender's. A 4xx from our own server other than 400/409/413 (a 404 or
   405 from version skew) is retried, never a silent drop.
 - **Delivery is at-least-once.** SES has no idempotency key: a crash after SES accepted but before
-  the edge recorded the id can send that one recipient a second copy. Nothing downstream can spot
+  the edge recorded the id, or an accept whose answer was lost, can send that one recipient a
+  second copy (an ordinary stop finishes the copies in hand first). Nothing downstream can spot
   it: SES replaces the `Message-ID` and `Date` we stamp with its own on every submission. Once the
   id is recorded only the report is retried, and no other copy goes until it lands.
 - **The spool** keeps envelopes in `RedbControlStore` and bodies as fsync'd files (temp, fsync,
