@@ -188,7 +188,8 @@ deploy that ships Part A ships that too, and needs Joe's yes.
 
 ### What a tenant writes
 
-Both settings live in `jkbase.toml` and take effect at the deploy's commit point, never earlier, so a refused
+Putting files on the CDN takes three steps: put the files in a bucket, mark where they are public, and switch
+the CDN on. Two settings in `jkbase.toml` do the last two. They live in `jkbase.toml` and take effect at the deploy's commit point, never earlier, so a refused
 deploy changes nothing:
 
 ```toml
@@ -207,11 +208,38 @@ A file at `releases/game-1/engine.wasm` in bucket `pw-assets` is then at
 without the CDN, so switching it on or off needs no change in the app. The CDN starts working once the project
 has a CDN budget (see "Paying for CDN traffic"). Until then, jkbase keeps serving the files itself.
 
+### How files get into the bucket
+
+Any of three ways, and they can be mixed. Every one counts against the storage quota, as uploads do today.
+
+1. **With the deploy**, for files that sit in the project folder, such as a game's prebuilt assets:
+
+   ```toml
+   [[storage.upload]]
+   from = "games/"                  # folder in the project, as deployed
+   to = "pw-assets/releases/"       # bucket and prefix
+   ```
+
+   jkbase copies the folder into the bucket during the deploy, on the host, from the deploy's own upload, so
+   it works for `jkbase deploy` and for git-push deploys alike. It sends only files whose content changed, and
+   it never deletes. Removing old files is done with the CLI (way 2), so a deploy can't wipe what an app
+   stored. The files become visible at the commit point. The copy refuses symlinks and anything outside the
+   folder, as Part A's file opening does, and writes only under `to`. These files don't go into the VM.
+2. **With the CLI**, by hand or from CI: `jkbase storage cp ./games pw-assets/releases/`, plus `ls` and `rm`.
+   These commands are new. The CLI has no file commands today, only the console and the S3 API.
+3. **From the app**, at run time, with the S3 API and an access key, as Playweft's store server does today.
+
+A static site's own build output, such as Playweft's engine, isn't in this list. Part A serves it, compressed,
+from jkbase. Moving it to the CDN means building it into a bucket instead, through ways 1 or 2.
+
 The CLI shows the result: `jkbase storage public` lists the public prefixes and their addresses, and
 `jkbase cdn` shows whether the CDN is on, its usage this month and the budget.
 
-**A rollback can narrow what is public, never widen it.** After a rollback, a prefix stays public only if both
-the current version and the older one publish it. So rolling back undoes an accidental publish, but rolling
+**A rollback can narrow what is public, never widen it.** The public set in force is stored on its own, written
+at each deploy's commit point. After a rollback, a prefix stays public only if it is public **right now** and
+the older version also lists it. The older version's list is used only to remove prefixes. Repeated rollbacks
+can therefore never bring back a prefix made private in between. Neither can a refused deploy, whose list
+never takes effect. So rolling back undoes an accidental publish, but rolling
 back to a version that published a whole bucket doesn't also publish private files uploaded since. To widen
 again, deploy.
 
@@ -247,20 +275,21 @@ This is useful without any CDN: the links are stable, so browsers can cache them
 - jkbase creates the project's zone, with our files host as its origin. Zone names are random, which
   makes them hard to guess but not secret: a tenant domain's CNAME shows its zone's name to anyone. It then repoints the project's name
   under `files.jkbase.app` to the zone, a single DNS record in the zone jkbase already manages.
-- **Which tenant domains work with the CDN:** a subdomain such as `assets.playweft.com` works anywhere, with a
-  CNAME record to the zone. A bare domain such as `playweft.com` can't have a CNAME, and the CDN offers no fixed
-  IP address for an A record. It works only where the tenant's DNS provider offers CNAME flattening or an ALIAS
-  record (Cloudflare does), or with the CDN's own DNS. Check flattening on the trial zone. Since this is a
-  files address, a subdomain is the normal choice anyway.
+- **Tenant domains on the CDN must be subdomains,** such as `assets.playweft.com`, with a CNAME record to the
+  zone. Bare domains are refused (decided 2026-12-17). They would need CNAME flattening, which hides the
+  zone's name in public DNS, so jkbase couldn't check what the record points at.
 - A tenant domain is repointed by the tenant. `jkbase cdn` shows the target and waits until the record is right.
 - Switching off points the name back at jkbase, and visitors may see the provider's error until DNS catches up.
   Running out of budget does not switch it back by itself (see "Paying for CDN traffic").
 - **Order on teardown** (switching off, project delete, abuse takedown): first point the DNS name back at jkbase
-  or delete the record, and withdraw a tenant domain from the zone; only then delete the zone. A record left
-  pointing at a deleted zone is how subdomains get taken over. - **A tenant domain's zone is kept, disabled, while their record still points at it.** We can't delete their
+  or delete the record; only then delete the zone. A record left pointing at a deleted zone is how subdomains
+  get taken over.
+- **A tenant domain's zone is kept, disabled, while their record still points at it.** We can't delete their
   record, and a deleted zone's name could be registered by someone else, who would then serve pages on the
-  tenant's domain. jkbase checks the record daily and deletes the zone once it no longer points there. A
-  disabled zone serves nothing and costs nothing. The domain is removed from jkbase's routing at once, and the
+  tenant's domain. The hostname stays attached to the disabled zone, so no one else can attach it. jkbase
+  checks the record daily and deletes the zone only once the name has a record that points elsewhere, or none
+  at all. A disabled zone serves nothing, and the provider charges no fee per zone. Until it is deleted, a new
+  project may be unable to take that domain onto its own CDN zone. That blocks it, but exposes nothing. The domain is removed from jkbase's routing at once, and the
   owner is told to delete the record.
 
 ### The CDN
@@ -358,7 +387,7 @@ Build this only if DevelUp, or another app, carries game files through its own s
 | 3 | Compression job and content-hash `ETag` | Card `cmrcm5ses0003k4f3gkh49x7b` |
 | 4 | Header settings per site | Card `cmr2j82ne00l3k4f31g1sivl7` |
 | 5 | Count `storage.` downloads, shown but not enforced | |
-| 6 | Public files: `[storage.public]`, `*.files.jkbase.app`, tenant domains | |
+| 6 | Public files: `[storage.public]`, `[[storage.upload]]`, CLI `storage cp/ls/rm`, `*.files.jkbase.app`, tenant domains | |
 | 7 | Trial zone, then `CdnProvider` and usage counting | After 5 and 6 |
 | 8 | Send-object header | Only if needed |
 
