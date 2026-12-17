@@ -301,7 +301,9 @@ decides only what strangers may read. A new path must be one of the two kinds: i
 asks the map on every request, or it needs the owner's authority.
 
 **When the map changes.** It takes effect at the deploy's commit point, never earlier, so a refused deploy never
-changes it. The map in force is stored on its own (this is the stored public set, now holding every class),
+changes it. The deploy copy runs before that point, under the map still in force, so it refuses to write any key
+whose class is wider now than under the new map (for example, public now and signed after the deploy). Such a
+deploy fails with a message: deploy the narrower map first, then the files. The map in force is stored on its own (this is the stored public set, now holding every class),
 written at each commit point.
 
 **A rollback can narrow the map, never widen it.** After a rollback, a key keeps its class only if the map in
@@ -367,6 +369,10 @@ lists, because a key has one class.
   strings. So the signature travels in the query string only where query strings are allowed.
 - A valid link is not enough on its own: the signed address also asks the map on every request, so a link to a
   key that has left the signed class stops working at once.
+- **The signed text must be unambiguous.** If the provider's format joins path and expiry with no separator, a
+  visitor could move digits from the end of a path into the expiry, turning a link to `build-12` into a link to
+  `build-1` that never expires. The trial zone confirms the exact format. If it has no separator, the link API
+  signs only keys whose last character isn't a digit, and origin refuses any expiry more than 7 days ahead.
 - The format is the CDN provider's own (Bunny's token authentication, its HMAC-SHA256 method), so the CDN edge
   can check it. jkbase's own origin checks the same format with the same key, so a link works whether or not
   the CDN is on, and through any switch between them.
@@ -483,6 +489,8 @@ usage. Charging for it is left to whatever billing comes later.
   that, because prices differ about sixfold between regions. Keep the records as long as billing needs them.
 - **The zone's own monthly cap** is the backstop if polling fails or lags. It is set to the budget, and changed
   when the budget changes. Confirm on the trial zone how the cap counts and when it resets.
+- **A disabled zone keeps no cache.** Before any zone is enabled again (after a new budget, or a tenant's domain
+  returning), its whole cache is purged, as classes may have changed while it was off.
 - **When the budget runs out,** the zone is disabled. The address can be pointed back at jkbase, but only
   explicitly, after which the bytes count against the bandwidth quota. It never happens silently.
 - **Origin fetches** (the CDN filling its cache from us) are counted by origin, per zone, and **count against
@@ -504,6 +512,10 @@ For a file that needs a permission check, or must come from the app's own addres
 answers with no body and a header naming an object, `x-jkbase-send-object: <bucket>/<key>`. The proxy drops
 the header and streams that object with the app's other headers.
 
+- **Opt-in per route.** The header is honoured only on responses from a route marked
+  `send_object = ["<bucket>/<prefix>/"]` in `jkbase.toml`, and only for keys under those prefixes. On every other
+  response it is removed and ignored. Otherwise an app that passes another server's headers through, such as an
+  image or CORS proxy, would let a stranger name any private key.
 - Only the project's own buckets, resolved by the host from the VM that answered, never from the header.
 - It acts with the owner's authority, like a SigV4 request, so it may send a key of any class. The app is the
   permission check.
