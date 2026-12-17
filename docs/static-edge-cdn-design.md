@@ -1,0 +1,316 @@
+# Serving static files and large files without the VM
+
+> Status: **proposal, nothing built**. Written 2026-12-17 from `main` at `0074de6`. Production runs
+> `a01cca6`, which serves static files the same way. Decisions still open are in "Decisions for Joe".
+
+## Goals
+
+Joe's list, 2026-12-17:
+
+1. No cold start for a static page or file.
+2. Traffic spikes don't take a site, or its neighbours, down.
+3. A build running in the background doesn't slow visitors down.
+4. Large files work well: games and game assets for Playweft and DevelUp.
+
+Not goals here: caching what a tenant's server or function answers, serving HTML from many regions, and
+surviving the loss of the host. The last belongs to the HA arc.
+
+## What happens today
+
+- A request for any file goes proxy → project VM → `jkbase-agent`, which reads the file inside the VM
+  (`crates/jkbase-agent/src/static_server/`). A sleeping project is woken first.
+- The agent reads the **whole file into guest memory** before the first byte leaves. Range requests read
+  only their slice.
+- It sends `ETag`, `Last-Modified`, `Cache-Control` and handles ranges and 304s. Nothing is compressed.
+- The edge speaks HTTP/1.1 only, so a browser opens about six connections per host.
+- The files a VM serves are also ordinary files on the host: the live version's tree,
+  `hosting/<project>/live/` (the staged root, or `_site_<name>/` per site).
+- Bandwidth is metered on the VM's TAP device. The object store (`storage.`) runs in the server process,
+  so **its downloads are not counted** against the bandwidth cap.
+- The object store has no public reads. Every GET needs a key or a signed link.
+
+Measured from the dev box on 2026-12-17, a few requests each, so examples rather than statistics:
+
+| Request | Result |
+|---|---|
+| `playweft.jkbase.app/play/`, first try | 7.0 s to first byte. Probably a wake, not confirmed in the logs |
+| The same page, next two tries | 0.40 s and 0.24 s |
+| Playweft's game engine (38.0 MB `.wasm`) | 2.4 s to first byte, 4.3 s in total, sent uncompressed |
+
+From production logs, 2026-12-14 to 17: of 1,920 wakes from snapshot, 146 took 3 s or more and the worst
+took 24 s. How many of those wakes were for static files has not been measured.
+
+### How the large files travel
+
+- **Playweft, engine:** a static site file. Its name carries a content hash, so repeat visits are free.
+- **Playweft, game assets:** objects in our store, keyed `projects/{id}/{content hash}`. The page asks
+  `pw-store` for a link, which is signed for 15 minutes. Every link is different, so no shared cache could
+  ever reuse a download. Playweft keeps its own copy in the browser. One game's first visit is about 143 MB
+  (Overboard card `cmrcm5ses0003k4f3gkh49x7b`).
+- **DevelUp:** it hosts other people's browser games under `*.develup.stream`, sending COOP/COEP headers
+  where a game needs them. **How it stores and sends game files is not known here.** Part C depends on it.
+
+## The plan in one paragraph
+
+**Part A:** the proxy serves static sites itself from the host's copy, compressed, without touching the VM.
+That covers goals 1–3 for every tenant with no change on their side. **Part B:** a tenant can mark stored
+files public, at stable addresses, and a CDN can sit in front of them. That covers goal 4. **Part C:** an
+app can tell the proxy "send this stored file", so it can check permission and set headers without carrying
+the bytes. Build A first. B needs A's byte counting. C waits for DevelUp's answer.
+
+## Part A: the proxy serves static sites
+
+### Choosing who answers
+
+The deployed tree holds the routing tables the agent uses (`_routes.json`, `_sites.json`). The **whole
+decision** moves to a shared crate, so proxy and agent cannot disagree: the selection code in
+`jkbase-agent/src/routing.rs`, the route loop and `/functions` handling in `http.rs`, and the file rules in
+`static_server/`. Then, per request:
+
+- `/_jkbase/*`, an upgrade, or a method other than GET and HEAD → VM.
+- The deeper prefix wins, and a tie goes to the route, as today. So with a server at `/` and a site at
+  `/games`, `/games/x` is static and everything else goes to the VM. `/functions/{name}` counts as a route at
+  `/functions`.
+- If a server route wins, the VM answers even when that server is not running. The agent may then fall
+  through to the site, and only it can know that.
+- Anything the proxy will not resolve with certainty (a symlink, an unusual path) → VM.
+- Otherwise the proxy answers: the file, a 304, a range, a folder redirect, the SPA page or a 404.
+
+So the VM stays a correct fallback for everything, and the feature can be switched off at any time.
+
+### Which version
+
+The proxy must not follow `live`. A deploy repoints `live` *before* the old VM stops, and a refused deploy
+points it back. The proxy would briefly serve new pages against the old server, or pages from a deploy that
+never happened. Instead:
+
+- An in-memory table maps project → served deployment. It changes at the deploy's **commit point**: once the
+  deploy can no longer be refused and undone, when the old VM is torn down. If the new VM then fails to boot,
+  `live` and the table both stay on the new version, as they do today.
+- The store must persist that entry itself: deployment ID, version and activation time, written at the commit
+  point by deploys **and rollbacks**. Boot rebuilds the table from it. Today's records aren't enough: the current
+  version is written before the deploy can still be refused, and a rollback leaves no activation time.
+- Each activation gets a **deployment ID that is never reused**, and cache keys contain it. Version numbers
+  are not enough: deleting a project clears its version counter and frees its name, so the next owner's
+  version 1 would match the old owner's cached files.
+- Deploy and rollback then need no purge. Deleting a project removes its table entry, cached files and
+  compressed copies before its name can be claimed again.
+- No entry means no static answer from the proxy. Suspended, deleted and needs-redeploy projects have no
+  entry and take today's path.
+- Pruning an old version while a file is being sent is safe: the open file stays readable.
+
+### Opening tenant files on the host
+
+This is the new security boundary. Today a malicious tree is read inside the tenant's own VM; now a host
+process with far more access opens it. A raw `POST /deploy` upload can contain symlinks with any target.
+
+- `_sites.json` and `_routes.json` are **tenant input**, because the same upload can supply them. A site named
+  `/../../victim/…` would otherwise point the site's directory at another tenant. Accept a name only if it is
+  one plain path component, and limit file size and entry counts. On any doubt, use the VM.
+- Open the deployment's directory from the version table, then the site's directory beneath it, then each
+  file beneath that. Use `openat2` every time, with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+  RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`, plus `O_NONBLOCK`.
+  Then `fstat` the open file: regular files only. No path is checked and then reopened.
+- At the staged root, refuse any first component starting with `_`. Those are platform files, and
+  `_servers/*.json` holds environment values from the build. (Project secrets are added only to the
+  per-VM image, not to this tree.)
+- Site files are opaque bytes; nothing parses them.
+- `x-jkbase-site` stays proxy-only. The proxy picks the site from the domain table.
+
+### Reading without stalling
+
+- Stream in chunks; never hold a whole large file.
+- Keep small, popular files in a **bounded memory cache**, with a limit per project so one tenant cannot push
+  out the rest. This is what protects visitors from builds: builds are already capped at 60 MiB/s and 120
+  operations a second (`build-io-priority-design.md`), but the hard disks still queue, and the kernel's own
+  file cache can be emptied by a build.
+- Limit concurrent file reads, in total and per project, and answer 503 past that. Use a separate thread
+  pool, so a slow disk cannot hold up API or proxy work.
+- Large files still come from the hard disks on a cache miss. Part B is what takes that load away.
+
+### Compression
+
+- Compress once per content, after the deploy goes live, as a low-priority host job in the ops cgroup.
+  Until it finishes, visitors get the uncompressed file. A deploy never waits for it.
+- Store results by the SHA-256 of the original, so an unchanged file is not compressed again.
+  Keep them per project: sharing across tenants would reveal whether another tenant has the same file.
+- Limit the stored copies per project and delete a copy once no kept version uses it. Count only the live
+  version's copies as storage, since older versions aren't counted today, and drop copies rather than refuse a
+  tenant's upload because of them.
+- Brotli and gzip, for text, `.wasm`, `.json`, `.svg` and similar. Skip files that don't shrink. Limit CPU
+  time, memory and file size per project, so a deploy cannot buy unlimited work.
+- The compressor handles hostile bytes, so it runs as a child process with no network and a memory limit.
+- Send `Vary: Accept-Encoding` and a separate `ETag` per encoding. Ranges use the uncompressed file, and
+  `If-Range` must be honoured (nothing handles it today). Otherwise a resumed download could join a
+  compressed first half to an uncompressed second half.
+
+On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB with Brotli.
+
+### Headers
+
+- `ETag` becomes the content hash. Until the hash is known, use deployment ID, size and path. Today's form,
+  modification time plus size, is safe only because copying into the VM image resets the time. The host's
+  copy keeps the time from the tenant's upload, and a reproducible build repeats it, so browsers would keep an
+  old page.
+- `Last-Modified` is the activation time, for the same reason. After a rollback, the file's own older time
+  would give visitors a wrong 304.
+- Long caching misses a common case. `is_fingerprinted` only recognises hexadecimal hashes, but Vite's
+  default names look like `index-mHonsunU.js`, so they get one hour. Guessing at such names would risk
+  pinning a hand-named file for a year, so a site should declare it. Use the planned header settings (card
+  `cmr2j82ne00l3k4f31g1sivl7`), which also brings COOP/COEP.
+
+### Metering, quota and waking
+
+- Count the bytes sent, after compression, per project, and add them to the same monthly bandwidth total.
+  The existing total also includes bytes going in, so the page's request bytes are counted too.
+- A project over its cap gets the same 402 it gets today, from the proxy.
+- Count `storage.` downloads too, except those from the platform's own VMs, which already cross the VM's
+  network device and would count twice. **This is a change for tenants**: show the number first, and enforce it
+  only after Joe has seen what it does to existing projects.
+- A static-only project no longer needs waking at all. Later, it may not need a VM.
+- For a project that also has servers, an HTML page starts the wake in the background while the proxy
+  answers at once, so the page's first API call finds the VM up or nearly up. Images and scripts don't. The
+  existing wake limits apply.
+- A request the proxy serves keeps a **running** VM awake, as it does today, so a VM doesn't go to sleep under
+  someone using the site.
+
+### Rollout
+
+1. **Compare mode:** for a sample of requests to a running VM, the VM answers and the proxy works out its own
+   answer. Differences in status, headers or content hash are logged, apart from the headers changed on purpose
+   (`ETag`, `Last-Modified`, encoding).
+2. On for Joe's own projects, then for everyone, behind a server flag. Off restores today's path.
+
+Production carries a hotfix of an older version, and `main` also holds mail work that isn't deployed. So the
+deploy that ships Part A ships that too, and needs Joe's yes.
+
+## Part B: public files and the CDN
+
+### Public files
+
+- A bucket gets a public-read setting for key prefixes, for example `releases/`. The default stays private.
+  Only single-object GET and HEAD are public, never listing.
+- Address: `https://<project>.<files domain>/<bucket>/<key>`. It should be **a separate domain**, not
+  `jkbase.app`. Tenants will publish HTML and scripts there, and an abuse report or browser blocklist
+  entry should not touch the platform's own domain. One hostname per project keeps tenants apart in the browser,
+  and the domain must be on the Public Suffix List, or one project could set cookies for its neighbours.
+- The owner sets `Cache-Control` per object, as the store already supports. Without one, use a short lifetime.
+- Files are streamed by the object-store service. No VM is involved. Byte counting, quota and the
+  concurrent read limits from Part A apply.
+- `Access-Control-Allow-Origin: *`, no credentials, and `Cross-Origin-Resource-Policy: cross-origin`, so a
+  game on another host, including a COEP one, can load them.
+
+This is useful without any CDN: the links are stable, so browsers can cache them.
+
+### The CDN
+
+- **Opt-in per project.** Only the files address goes through it. Sites, APIs and logins never do.
+- **One CDN zone per project**, created through the provider's API. A shared cache between tenants then
+  doesn't exist, traffic is reported per project, and one project can be cut off alone.
+- The origin request carries a secret header, so origin can tell a CDN fetch from a visitor and not bill both.
+- No cookies in either direction, only GET and HEAD, and errors aren't cached. Origin sends
+  `private, no-store` on anything that isn't a public file.
+- Overwriting, deleting or un-publishing a file purges it. A project delete or an abuse takedown removes the
+  zone. Files named by content hash never need a purge for being overwritten. Nothing can recall a copy already in a browser.
+- A `CdnProvider` trait (create zone, set cap, purge, read usage, remove) keeps the provider swappable. With
+  none configured, the files address is served by us directly.
+- The provider key can create and delete zones, so it stays on the host and never reaches a VM. Card
+  `cmxqd7xyp0005k8f47cr68lwx` comes first.
+
+### Provider
+
+List prices, read on the providers' own pages on 2026-12-17:
+
+| | Price per GB | Fit |
+|---|---|---|
+| **Bunny, standard** | $0.01 North America and Europe, $0.03 Asia and Oceania, $0.045 South America, $0.06 Middle East and Africa | **Recommended.** No request fees, $1 monthly minimum, monthly cap per zone, purge by address, prefix or tag |
+| **Bunny, volume** | $0.005 for the first 500 TB | 10 locations rather than 119. Worth testing for big game files |
+| **Cloudflare** | Not stated on the pages read | Below Enterprise, its terms allow it to limit accounts serving video or a disproportionate share of large files. That is exactly this use |
+| **CloudFront** | 1 TB a month free, then $0.085 in North America and Europe | Workable, at 8.5 times Bunny's price |
+
+At Bunny's North America and Europe price, a 143 MB first visit costs about $0.0014, so 10,000 first visits
+(1.43 TB) cost about $14. A project using the whole default quota of 100 GiB costs about $1, or about
+$6.44 if every visitor were in the dearest region. That quota is also only about 750 such first visits, so a
+popular game needs a raised one.
+
+Check on a trial zone before building on it:
+
+- Whether the cache key includes the query string. Bunny's own pages disagree.
+- Whether `private` and `no-store` are honoured, and whether `.wasm` arrives with Brotli intact.
+- How late the usage figures are, and how exactly the monthly cap cuts off.
+- How files of several hundred MB and range requests behave on a cache miss.
+- Whether the terms allow reselling to our tenants and distributing games. Not found in the docs.
+- Account limits: 500 zones and 10 hostnames per zone by default, raised on request.
+
+### Counting and capping CDN traffic
+
+- Poll each zone's usage and add it to the project's monthly bandwidth.
+- Set the zone's own monthly cap as a backstop if polling fails or lags: what the zone has **already sent this
+  month plus** what is left of the quota. The remainder alone would stop a project at half its quota. Confirm
+  on the trial zone that the cap counts this way.
+- Over quota, the zone is disabled. It must not fall back to serving from our host.
+
+### What Playweft would change
+
+- Publish a released game's assets under a public prefix and load them by stable address. Drafts keep their
+  signed links, because they are private.
+- Optionally move the engine there too, through its build's `public_url`.
+
+## Part C: the app decides, the proxy sends
+
+For a file that needs a permission check, or must come from the app's own address with its own headers. The app
+answers with no body and a header naming an object, `x-jkbase-send-object: <bucket>/<key>`. The proxy drops
+the header and streams that object with the app's other headers.
+
+- Only the project's own buckets, resolved by the host from the VM that answered, never from the header.
+- The header is removed from every tenant response, so it never reaches a visitor.
+- Ranges and conditional requests are handled by the proxy against the object. Bytes are counted once.
+- The VM must still be awake to answer, but it no longer carries the file.
+
+Build this only if DevelUp, or another app, carries game files through its own server.
+
+## What this does not fix
+
+- **Loss of the host.** A CDN may go on serving files it holds, but that isn't a promise.
+- **Distance for HTML and APIs.** Those still come from one place.
+- **Slow first downloads from hard disks.** The next server should have SSDs.
+- **HTTP/1.1.** Adding HTTP/2 at our edge would help pages with many small files. It is separate work,
+  because WebSocket upgrades and the database protocol share that listener.
+- **A second host.** It will need its own copy of each live tree. The HA arc has to include that.
+
+## Work, in order
+
+| # | Piece | Replaces or uses |
+|---|---|---|
+| 1 | Shared routing and file rules; version table; proxy serving with compare mode; metering | Makes card `cmv9sks500002k8f2vrg9kms0` (agent streaming) matter only for the fallback |
+| 2 | Memory cache, read limits, background wake | |
+| 3 | Compression job and content-hash `ETag` | Card `cmrcm5ses0003k4f3gkh49x7b` |
+| 4 | Header settings per site | Card `cmr2j82ne00l3k4f31g1sivl7` |
+| 5 | Count `storage.` downloads, shown but not enforced | |
+| 6 | Public files on their own domain | |
+| 7 | Trial zone, then `CdnProvider` and usage counting | After 5 and 6 |
+| 8 | Send-object header | Only if needed |
+
+Every piece except 4 touches the tenant boundary, shared resources or quotas, so each of those
+gets the adversarial review `CLAUDE.md` asks for.
+
+## Decisions for Joe
+
+| # | Question | Recommendation |
+|---|---|---|
+| 1 | How is CDN traffic paid for? | Count it in the project's bandwidth quota; charge only for a raised quota |
+| 2 | May the CDN company see public files? They pass through it unencrypted | Yes, as it is opt-in and public files only |
+| 3 | Which domain for public files? | A separate one. `jkhost.app` exists, but it is planned for mail DNS, and a blocklisting would hurt mail too. Prefer a new domain |
+| 4 | Start counting storage downloads against the quota? | Show the number for a month, then decide |
+| 5 | How does DevelUp store and send game files? | Decides whether Part C is built |
+
+## Sources
+
+[Bunny pricing](https://bunny.net/pricing/cdn/) ·
+[Bunny limits](https://bunny.net/docs/cdn/limits.md) ·
+[Bunny network limits](https://bunny.net/docs/cdn/performance/network-limits.md) ·
+[Bunny purge](https://bunny.net/docs/cdn/purge-cache.md) ·
+[Bunny caching](https://bunny.net/docs/cdn/smart-cache.md) ·
+[Bunny cache key](https://bunny.net/docs/cdn/vary-cache.md) ·
+[Cloudflare terms](https://www.cloudflare.com/service-specific-terms-application-services/) ·
+[CloudFront pricing](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/)
