@@ -8,7 +8,9 @@
 //!
 //! - [`tables`] parses `_routes.json` / `_sites.json` as TENANT input (a raw deploy upload can
 //!   supply both): bounded size and entry counts, and a site name must be one plain path
-//!   component before it ever names a directory.
+//!   component before it ever names a directory. Deploy intake refuses a tree those rules
+//!   refuse, and [`Tables::parse`] reports a refusal rather than an empty table; the in-VM
+//!   agent alone parses as leniently as it always has (`parse_*_in_vm`).
 //! - [`Tables::decide`] picks the answerer for a [`Request`]: the deeper prefix wins between a
 //!   route and a site, a tie goes to the route, `/functions/{name}` counts as a route at
 //!   `/functions`.

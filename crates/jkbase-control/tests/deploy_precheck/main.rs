@@ -6,7 +6,11 @@
 //!   1. the precheck sees the NEW deployment dir, not `live`;
 //!   2. a refused deploy is a 409, `live` + `current_version` + history are untouched, the
 //!      refused tree is removed, and the deploy callback (VM teardown/boot) never runs;
-//!   3. a refused rollback likewise leaves `live` + `current_version` on the current version.
+//!   3. a refused rollback likewise leaves `live` + `current_version` on the current version;
+//!   4. an upload whose routing tables the strict parsers refuse is refused the same way
+//!      ([`routing_tables`]).
+
+mod routing_tables;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

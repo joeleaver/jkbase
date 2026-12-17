@@ -2,11 +2,17 @@
 //! table) and `_sites.json` (the static sites) — parsed as TENANT input.
 //!
 //! The server writes both from a validated `jkbase.toml`, but a raw `POST /deploy` upload can
-//! supply its own, and the host proxy will open site directories by these names. So a whole
-//! table is refused ([`TableError`]) when it is too large, has too many entries, or names a
-//! site that is not one plain path component: a site named `../../victim/…` would otherwise
-//! point the site's directory at another tenant. A refused table is "no table", exactly as an
-//! unparseable one always was; the proxy treats it as doubt and leaves the request to the VM.
+//! supply its own, and the host proxy will open site directories by these names. So the strict
+//! parsers ([`parse_sites`], [`parse_routes`], [`Tables::parse`]) refuse a whole table
+//! ([`TableError`]) when it is too large, has too many entries, or names a site that is not one
+//! plain path component: a site named `../../victim/…` would otherwise point the site's
+//! directory at another tenant. Deploy intake runs the same parsers, so a tree they refuse
+//! never goes live; a refused table is never "no table" — [`Tables::parse`] returns the
+//! refusal, and an edge caller leaves every request of that deployment to the VM.
+//!
+//! The in-VM agent instead parses with [`parse_sites_in_vm`] / [`parse_routes_in_vm`]: exactly
+//! as lenient as it was before these limits existed, so a deployment that went live before
+//! intake enforced them keeps serving after the agent upgrades.
 
 use std::collections::HashMap;
 
@@ -60,8 +66,8 @@ pub enum TableError {
     TooLarge,
     /// Not the table's JSON shape.
     Malformed,
-    /// Over [`MAX_SITES`] / [`MAX_ROUTES`].
-    TooManyEntries,
+    /// Over [`MAX_SITES`] / [`MAX_ROUTES`]: `found` entries, `max` allowed.
+    TooManyEntries { found: usize, max: usize },
     /// A site name that is not one plain path component.
     BadSiteName(String),
 }
@@ -71,8 +77,13 @@ impl std::fmt::Display for TableError {
         match self {
             Self::TooLarge => write!(f, "larger than {MAX_TABLE_BYTES} bytes"),
             Self::Malformed => write!(f, "not valid table JSON"),
-            Self::TooManyEntries => write!(f, "too many entries"),
-            Self::BadSiteName(n) => write!(f, "invalid site name {n:?}"),
+            Self::TooManyEntries { found, max } => {
+                write!(f, "{found} entries, more than the {max} allowed")
+            }
+            Self::BadSiteName(n) => write!(
+                f,
+                "invalid site name {n:?}: must be 1-{MAX_SITE_NAME} chars of [A-Za-z0-9_-]"
+            ),
         }
     }
 }
@@ -94,43 +105,79 @@ pub fn site_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Parse `_sites.json`. Order doesn't matter: [`crate::select_site`] picks the longest
-/// matching prefix itself.
+/// Parse `_sites.json` strictly: the intake and host-edge rules. Order doesn't matter:
+/// [`crate::select_site`] picks the longest matching prefix itself.
 pub fn parse_sites(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
     if bytes.len() > MAX_TABLE_BYTES {
         return Err(TableError::TooLarge);
     }
-    let sites: Vec<jkbase_common::config::ResolvedSite> =
-        serde_json::from_slice(bytes).map_err(|_| TableError::Malformed)?;
+    let sites = sites_json(bytes)?;
     if sites.len() > MAX_SITES {
-        return Err(TableError::TooManyEntries);
+        return Err(TableError::TooManyEntries {
+            found: sites.len(),
+            max: MAX_SITES,
+        });
     }
-    sites
-        .into_iter()
-        .map(|s| {
-            if !site_name_ok(&s.name) {
-                return Err(TableError::BadSiteName(s.name));
-            }
-            Ok(SiteEntry {
-                name: s.name,
-                prefix: s.prefix,
-                spa: s.spa,
-                domain: s.domain,
-            })
-        })
-        .collect()
+    if let Some(bad) = sites.iter().find(|s| !site_name_ok(&s.name)) {
+        return Err(TableError::BadSiteName(bad.name.clone()));
+    }
+    Ok(sites)
 }
 
-/// Parse `_routes.json`, most specific prefix first.
+/// Parse `_sites.json` as the in-VM agent always has: no size or count limit, and any site
+/// name. Only malformed JSON is refused.
+///
+/// Inside the VM the tables, the site directories and the agent reading them all belong to the
+/// one tenant whose deployment this is (a raw upload writes all of them), so a name that is not
+/// one plain component can only reach that tenant's own guest filesystem — never the host's or
+/// another tenant's. The strict rules exist for the HOST, which never uses this parser.
+pub fn parse_sites_in_vm(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
+    sites_json(bytes)
+}
+
+fn sites_json(bytes: &[u8]) -> Result<Vec<SiteEntry>, TableError> {
+    let sites: Vec<jkbase_common::config::ResolvedSite> =
+        serde_json::from_slice(bytes).map_err(|_| TableError::Malformed)?;
+    Ok(sites
+        .into_iter()
+        .map(|s| SiteEntry {
+            name: s.name,
+            prefix: s.prefix,
+            spa: s.spa,
+            domain: s.domain,
+        })
+        .collect())
+}
+
+/// Parse `_routes.json` strictly (the intake and host-edge rules), most specific prefix first.
 pub fn parse_routes(bytes: &[u8]) -> Result<Vec<RouteEntry>, TableError> {
     if bytes.len() > MAX_TABLE_BYTES {
         return Err(TableError::TooLarge);
     }
-    let routes: HashMap<String, jkbase_common::config::RouteTarget> =
-        serde_json::from_slice(bytes).map_err(|_| TableError::Malformed)?;
+    let routes = routes_json(bytes)?;
+    // Counted as written, before unknown kinds are dropped.
     if routes.len() > MAX_ROUTES {
-        return Err(TableError::TooManyEntries);
+        return Err(TableError::TooManyEntries {
+            found: routes.len(),
+            max: MAX_ROUTES,
+        });
     }
+    Ok(typed_routes(routes))
+}
+
+/// Parse `_routes.json` as the in-VM agent always has: no size or count limit (see
+/// [`parse_sites_in_vm`]). Only malformed JSON is refused.
+pub fn parse_routes_in_vm(bytes: &[u8]) -> Result<Vec<RouteEntry>, TableError> {
+    routes_json(bytes).map(typed_routes)
+}
+
+fn routes_json(
+    bytes: &[u8],
+) -> Result<HashMap<String, jkbase_common::config::RouteTarget>, TableError> {
+    serde_json::from_slice(bytes).map_err(|_| TableError::Malformed)
+}
+
+fn typed_routes(routes: HashMap<String, jkbase_common::config::RouteTarget>) -> Vec<RouteEntry> {
     let mut routes: Vec<RouteEntry> = routes
         .into_iter()
         .filter_map(|(prefix, target)| {
@@ -157,7 +204,7 @@ pub fn parse_routes(bytes: &[u8]) -> Result<Vec<RouteEntry>, TableError> {
         let len = |r: &RouteEntry| r.prefix.trim_end_matches('*').len();
         len(b).cmp(&len(a)).then_with(|| a.prefix.cmp(&b.prefix))
     });
-    Ok(routes)
+    routes
 }
 
 /// A deployment's routing tables: routes most specific first, and its static sites.
@@ -165,6 +212,20 @@ pub fn parse_routes(bytes: &[u8]) -> Result<Vec<RouteEntry>, TableError> {
 pub struct Tables {
     pub routes: Vec<RouteEntry>,
     pub sites: Vec<SiteEntry>,
+}
+
+impl Tables {
+    /// Both tables, strictly — `None` for a table the deployment does not have.
+    ///
+    /// `Err` is a REFUSED deployment, not an empty one: deploy intake refuses it outright, and
+    /// a host-edge caller must leave every request of that deployment to the VM (whose agent
+    /// still routes it, see [`parse_sites_in_vm`]). Treating it as empty would 404 every site.
+    pub fn parse(routes: Option<&[u8]>, sites: Option<&[u8]>) -> Result<Self, TableError> {
+        Ok(Self {
+            routes: routes.map(parse_routes).transpose()?.unwrap_or_default(),
+            sites: sites.map(parse_sites).transpose()?.unwrap_or_default(),
+        })
+    }
 }
 
 #[cfg(test)]

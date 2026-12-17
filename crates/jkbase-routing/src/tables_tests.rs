@@ -133,7 +133,13 @@ fn oversized_or_crowded_tables_are_refused() {
         })
         .collect();
     let json = serde_json::to_vec(&sites).unwrap();
-    assert_eq!(parse_sites(&json), Err(TableError::TooManyEntries));
+    assert_eq!(
+        parse_sites(&json),
+        Err(TableError::TooManyEntries {
+            found: MAX_SITES + 1,
+            max: MAX_SITES
+        })
+    );
 
     let routes: serde_json::Map<_, _> = (0..=MAX_ROUTES)
         .map(|i| {
@@ -144,7 +150,13 @@ fn oversized_or_crowded_tables_are_refused() {
         })
         .collect();
     let json = serde_json::to_vec(&routes).unwrap();
-    assert_eq!(parse_routes(&json), Err(TableError::TooManyEntries));
+    assert_eq!(
+        parse_routes(&json),
+        Err(TableError::TooManyEntries {
+            found: MAX_ROUTES + 1,
+            max: MAX_ROUTES
+        })
+    );
 
     // At the limit is fine.
     let at_limit: Vec<_> = sites[..MAX_SITES].to_vec();
@@ -169,4 +181,60 @@ fn malformed_tables_are_refused() {
     ] {
         assert_eq!(parse_routes(bad), Err(TableError::Malformed), "{bad:?}");
     }
+}
+
+/// What the strict rules refuse, the in-VM parsers still accept exactly as the agent did
+/// before the rules existed — so a deployment already live keeps serving every site.
+#[test]
+fn the_in_vm_parsers_accept_what_went_live_before_the_limits() {
+    let sites: Vec<_> = (0..=MAX_SITES)
+        .map(|i| {
+            let (name, prefix) = (format!("docs.v{i}"), format!("/s{i}"));
+            serde_json::json!({"name": name, "public": ".", "spa": false, "prefix": prefix})
+        })
+        .collect();
+    let mut json = serde_json::to_vec(&sites).unwrap();
+    // Padding past the byte limit too.
+    json.extend(std::iter::repeat_n(b' ', MAX_TABLE_BYTES));
+    assert!(parse_sites(&json).is_err());
+    let parsed = parse_sites_in_vm(&json).unwrap();
+    assert_eq!(parsed.len(), MAX_SITES + 1);
+    assert_eq!(parsed[0].dir_name(), "_site_docs.v0");
+
+    let routes: serde_json::Map<_, _> = (0..=MAX_ROUTES)
+        .map(|i| {
+            (
+                format!("/r{i}"),
+                serde_json::json!({"service": "server", "name": "web"}),
+            )
+        })
+        .collect();
+    let json = serde_json::to_vec(&routes).unwrap();
+    assert!(parse_routes(&json).is_err());
+    assert_eq!(parse_routes_in_vm(&json).unwrap().len(), MAX_ROUTES + 1);
+
+    // Malformed is still malformed.
+    assert_eq!(parse_sites_in_vm(b"{}"), Err(TableError::Malformed));
+    assert_eq!(parse_routes_in_vm(b"[]"), Err(TableError::Malformed));
+}
+
+/// `Tables::parse` reports a refusal as a refusal — an edge caller must never read it as a
+/// deployment with no sites.
+#[test]
+fn a_refused_table_is_not_an_empty_one() {
+    let routes = br#"{"/api": {"service":"server","name":"api"}}"#;
+    let ok = br#"[{"name":"www","public":".","spa":false,"prefix":"/"}]"#;
+    let bad = br#"[{"name":"docs.v2","public":".","spa":false,"prefix":"/"}]"#;
+    let t = Tables::parse(Some(routes), Some(ok)).unwrap();
+    assert_eq!((t.routes.len(), t.sites.len()), (1, 1));
+    let t = Tables::parse(None, None).unwrap();
+    assert!(t.routes.is_empty() && t.sites.is_empty());
+    assert_eq!(
+        Tables::parse(Some(routes), Some(bad)).unwrap_err(),
+        TableError::BadSiteName("docs.v2".into())
+    );
+    assert_eq!(
+        Tables::parse(Some(b"[]"), Some(ok)).unwrap_err(),
+        TableError::Malformed
+    );
 }

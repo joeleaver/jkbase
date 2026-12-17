@@ -91,6 +91,52 @@ pub(super) fn validate_deployment_tree(dir: &std::path::Path) -> anyhow::Result<
     Ok(())
 }
 
+/// Refuse an uploaded tree whose `_sites.json` / `_routes.json` the strict routing parsers
+/// (`jkbase_routing::tables`) refuse: too large, too many entries, or a site name that is not
+/// one plain component. A manifest build is held to the same rules by `validate_manifest`; a
+/// raw upload writes these tables itself, so they are checked here, before the tree goes live.
+/// Without this such a deploy would be accepted and then serve nothing from any host-side
+/// reader of the tables. Only new uploads are checked: a tree already live (rollback, schema
+/// push) keeps serving, since the in-VM agent parses these tables as leniently as it always has.
+///
+/// Opened `O_NOFOLLOW`: this runs before [`validate_deployment_tree`], and a refusal echoes a
+/// site name, so a symlinked table must never be read through (it could name another tenant's);
+/// it is left to that check, which refuses it.
+pub(super) fn validate_routing_tables(dir: &std::path::Path) -> anyhow::Result<()> {
+    use jkbase_routing::tables::{MAX_TABLE_BYTES, TableError, parse_routes, parse_sites};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fn check(
+        dir: &std::path::Path,
+        file: &str,
+        parse: fn(&[u8]) -> Result<(), TableError>,
+    ) -> anyhow::Result<()> {
+        let refuse = |why: String| DeployRefused(format!("{file} refused: {why}"));
+        let f = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join(file))
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // A symlink (ELOOP under O_NOFOLLOW) is never read: activation's
+            // `validate_deployment_tree` refuses every `_`-prefixed symlink.
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(()),
+            Err(_) => return Err(refuse("not a regular file".into()).into()),
+        };
+        if !f.metadata()?.is_file() {
+            return Err(refuse("not a regular file".into()).into());
+        }
+        // One byte past the limit, so an oversized table is refused without reading it all.
+        let mut bytes = Vec::new();
+        f.take(MAX_TABLE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        parse(&bytes).map_err(|e| refuse(e.to_string()).into())
+    }
+    check(dir, "_sites.json", |b| parse_sites(b).map(drop))?;
+    check(dir, "_routes.json", |b| parse_routes(b).map(drop))
+}
+
 /// Unpack each `_servers/<name>.tar.gz` into `_servers/<name>/`. `<name>` is tenant-chosen, so it
 /// must be a plain server name: `_servers/...tar.gz` would otherwise extract into `_servers/..`
 /// (the deployment ROOT) and plant symlinked sidecars after [`validate_deployment_tree`] ran.
@@ -224,6 +270,10 @@ pub(super) async fn do_deploy(state: &AppState, project: &mut Project, tarball: 
     let tar = flate2::read::GzDecoder::new(tarball);
     let mut archive = tar::Archive::new(tar);
     archive.unpack(&staged)?;
+    if let Err(e) = validate_routing_tables(&staged) {
+        let _ = tokio::fs::remove_dir_all(&staged).await;
+        return Err(e);
+    }
 
     activate_deployment(state, project, &staged)
         .await
