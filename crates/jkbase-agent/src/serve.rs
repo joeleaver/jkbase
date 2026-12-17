@@ -14,7 +14,8 @@ use crate::http::handle_request;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, warn};
@@ -34,7 +35,7 @@ static ACCEPT_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 
 /// Hand every accepted connection to `on_conn`; no accept error ends the loop.
 async fn accept_loop(listener: TcpListener, mut on_conn: impl FnMut(TcpStream)) -> ! {
-    let mut errors = ErrorLog::default();
+    let mut errors = ErrorLog::new("accept failed; retrying");
     loop {
         match listener.accept().await {
             Ok((stream, _peer)) => on_conn(stream),
@@ -49,18 +50,17 @@ async fn accept_loop(listener: TcpListener, mut on_conn: impl FnMut(TcpStream)) 
 
 /// Serve one connection's HTTP/1 requests on its own task.
 fn serve(stream: TcpStream, state: Arc<AgentState>) {
-    // Which interface accepted this connection: the host reaches the agent over the VM's
-    // eth0 (dest = guest_ip), the in-VM tenant app over loopback. Used to fence
-    // `/_jkbase/*` control endpoints off guest loopback ([R3]). Unknown ⇒ not-loopback
-    // (allow) so a local_addr glitch can't break host health checks — the /_jkbase/db
-    // splice secret is the real gate regardless.
-    let on_loopback = stream
-        .local_addr()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or(false);
+    // Whether the connection comes from inside this guest (the tenant app) rather than the
+    // host, which reaches the agent over eth0 from the bridge gateway. Fences the `/_jkbase/*`
+    // control endpoints off the tenant ([R3]). Unknown ⇒ from the guest (refuse): failing closed
+    // costs at most a host call on a socket that is already broken.
+    let from_guest = match (stream.local_addr(), stream.peer_addr()) {
+        (Ok(local), Ok(peer)) => from_inside_guest(local.ip(), peer.ip()),
+        _ => true,
+    };
     tokio::spawn(async move {
         let io = TokioIo::new(stream);
-        let svc = service_fn(move |req| handle_request(state.clone(), req, on_loopback));
+        let svc = service_fn(move |req| handle_request(state.clone(), req, from_guest));
         // with_upgrades(): required to proxy WebSockets through to the container.
         if let Err(e) = http1::Builder::new()
             .serve_connection(io, svc)
@@ -80,14 +80,70 @@ fn serve(stream: TcpStream, state: Arc<AgentState>) {
     });
 }
 
-/// Rate limiter for accept-error lines.
-#[derive(Default)]
+/// A connection originates inside this guest when it arrived on loopback or its peer is one of
+/// the guest's OWN addresses: a tenant process dialing the VM's eth0 address (or the L4 flow
+/// alias on `lo`, or any address it added) is accepted on a non-loopback address, so the
+/// accepting side alone can't tell it from the host. An address is the guest's own iff a socket
+/// can bind it — exact for every address the kernel owns, with no list to keep current. (A guest
+/// root that turns on `ip_nonlocal_bind` only refuses its own agent to the host: fail-closed.)
+///
+/// Holds against tenant code WITHOUT `CAP_NET_ADMIN` only. With it, a tenant can put a foreign
+/// address beyond a veth in its own netns (or drop an address between connect and accept) and
+/// pass as the host; such a tenant can also ptrace PID 1, so no in-guest fence stops it. The
+/// load-bearing gates stay outside the guest's reach: the proxy's refusal, the edge-stamp fence,
+/// and the `/_jkbase/db*` splice secret.
+///
+/// Not "peer == the bridge gateway": a guest root can alias the gateway address onto `lo` and
+/// dial out from it, and the host side of a tap is topology, not something the agent should pin.
+pub(crate) fn from_inside_guest(local: IpAddr, peer: IpAddr) -> bool {
+    local.is_loopback() || peer.is_loopback() || peer == local || peer_is_own(peer, bind_probe)
+}
+
+/// Whether `probe` says `peer` is one of this guest's addresses. Only EADDRNOTAVAIL proves it
+/// isn't: every other failure (EMFILE/ENFILE/ENOBUFS/ENOMEM — all of which the tenant can
+/// induce by holding connections or pressuring memory) proves nothing, so it counts as own
+/// (fail-closed: the host's call is refused until the shortage passes, never the reverse).
+fn peer_is_own(peer: IpAddr, probe: impl FnOnce(IpAddr) -> std::io::Result<()>) -> bool {
+    match probe(peer) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(libc::EADDRNOTAVAIL) => false,
+        Err(e) => {
+            PROBE_ERRORS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record(&e, Instant::now());
+            true
+        }
+    }
+}
+
+/// Bind a throwaway UDP socket to `ip` (port 0: no port is taken, no packet is sent).
+fn bind_probe(ip: IpAddr) -> std::io::Result<()> {
+    std::net::UdpSocket::bind((ip, 0)).map(drop)
+}
+
+/// Rate limiter for own-address probe failures, process-wide (connections are served on many
+/// tasks; the log is the console).
+static PROBE_ERRORS: Mutex<ErrorLog> = Mutex::new(ErrorLog::new(
+    "own-address probe failed; treating the peer as inside the guest",
+));
+
+/// Rate limiter for a recurring error line.
 struct ErrorLog {
+    what: &'static str,
     last: Option<Instant>,
     suppressed: u64,
 }
 
 impl ErrorLog {
+    const fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            last: None,
+            suppressed: 0,
+        }
+    }
+
     /// Log `e` unless a line went out less than [`ACCEPT_LOG_EVERY`] ago. Returns whether it
     /// logged.
     fn record(&mut self, e: &std::io::Error, now: Instant) -> bool {
@@ -95,7 +151,7 @@ impl ErrorLog {
             self.suppressed += 1;
             return false;
         }
-        warn!(error = %e, suppressed = self.suppressed, "accept failed; retrying");
+        warn!(error = %e, suppressed = self.suppressed, "{}", self.what);
         self.last = Some(now);
         self.suppressed = 0;
         true
@@ -106,11 +162,98 @@ impl ErrorLog {
 mod tests {
     use super::*;
 
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// Every IPv4 address on this test host's interfaces except loopback: stand-ins for the VM's
+    /// eth0 address.
+    fn own_non_loopback_v4() -> Vec<IpAddr> {
+        let mut out = Vec::new();
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: getifaddrs fills `head` with a list we only read, then free exactly once.
+        unsafe {
+            assert_eq!(libc::getifaddrs(&mut head), 0, "getifaddrs");
+            let mut cur = head;
+            while !cur.is_null() {
+                let a = (*cur).ifa_addr;
+                if !a.is_null() && i32::from((*a).sa_family) == libc::AF_INET {
+                    let sin = &*(a as *const libc::sockaddr_in);
+                    let v4 = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if !v4.is_loopback() {
+                        out.push(IpAddr::V4(v4));
+                    }
+                }
+                cur = (*cur).ifa_next;
+            }
+            libc::freeifaddrs(head);
+        }
+        out
+    }
+
+    #[test]
+    fn loopback_or_self_dial_is_from_the_guest() {
+        let lo = ip("127.0.0.1");
+        let local = ip("192.0.2.5");
+        assert!(from_inside_guest(lo, lo));
+        assert!(
+            from_inside_guest(lo, ip("192.0.2.77")),
+            "accepted on loopback"
+        );
+        assert!(from_inside_guest(local, lo), "peer on loopback");
+        assert!(
+            from_inside_guest(local, local),
+            "peer is the accepting address"
+        );
+    }
+
+    #[test]
+    fn a_foreign_peer_is_not_from_the_guest() {
+        // TEST-NET-1: never an address of the test host, so the real bind fails EADDRNOTAVAIL.
+        assert!(!from_inside_guest(ip("192.0.2.5"), ip("192.0.2.77")));
+    }
+
+    #[test]
+    fn a_peer_on_one_of_the_guests_own_addresses_is_from_the_guest() {
+        // The real probe on an address the kernel owns (127/8 is all local on Linux; the
+        // loopback short-circuit is bypassed by asking `peer_is_own` directly).
+        assert!(peer_is_own(ip("127.0.0.2"), bind_probe));
+        assert!(!peer_is_own(ip("192.0.2.77"), bind_probe));
+        // And through `from_inside_guest`, for each interface address this host has (the VM's
+        // eth0 case: a tenant dialing its own address, accepted on another).
+        for own in own_non_loopback_v4() {
+            assert!(from_inside_guest(ip("192.0.2.5"), own), "own address {own}");
+        }
+    }
+
+    #[test]
+    fn only_eaddrnotavail_proves_a_peer_foreign() {
+        let peer = ip("172.16.0.1");
+        let err = |code| move |_| Err(std::io::Error::from_raw_os_error(code));
+        assert!(!peer_is_own(peer, err(libc::EADDRNOTAVAIL)));
+        // Shortages a tenant can cause say nothing about the peer: they must not read as host.
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EACCES,
+        ] {
+            assert!(
+                peer_is_own(peer, err(code)),
+                "errno {code} must fail closed"
+            );
+        }
+        let no_errno = |_| Err(std::io::Error::other("no errno"));
+        assert!(peer_is_own(peer, no_errno));
+        assert!(peer_is_own(peer, |_| Ok(())));
+    }
+
     #[test]
     fn accept_errors_are_rate_limited() {
         let e = std::io::Error::from_raw_os_error(libc::EMFILE);
         let t0 = Instant::now();
-        let mut log = ErrorLog::default();
+        let mut log = ErrorLog::new("test");
         assert!(log.record(&e, t0));
         assert!(!log.record(&e, t0 + Duration::from_secs(1)));
         assert!(!log.record(&e, t0 + Duration::from_secs(9)));

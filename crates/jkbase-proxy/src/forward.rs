@@ -36,6 +36,15 @@ pub(crate) fn not_found(project_id: &str) -> Response<ProxyBody> {
         .unwrap()
 }
 
+/// A bare 404 that names nothing — for paths the edge refuses outright.
+pub(crate) fn not_found_plain() -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header("Content-Type", "text/plain")
+        .body(full_body("not found"))
+        .unwrap()
+}
+
 /// Drive the backend client connection. When the request may upgrade, the
 /// connection future must run `with_upgrades()` so the raw stream can be
 /// reclaimed from the 101 response; otherwise the plain future is fine.

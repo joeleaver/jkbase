@@ -13,6 +13,8 @@
 #   - mail submission (M3): guest → gateway 172.16.0.1:587 connects; another gateway port doesn't;
 #     the same address from OFF the bridge (the uplink, weak-host model) is dropped, and is
 #     reachable once that DROP is removed (so the check can fail)
+#   - VM ↔ VM: a guest that routes a neighbour via the gateway can't get the host to forward a
+#     packet back onto the bridge; without the DROP it can (so the check can fail)
 #   - re-running the script adds no duplicate rules (it runs on every server start)
 #
 # Needs root (or passwordless sudo), iproute2, iptables and python3.
@@ -26,14 +28,15 @@ fi
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="$HERE/setup-bridge.sh"
 TAG="jkbt$$"
-HOST="${TAG}h" INET="${TAG}i" GUEST="${TAG}g"
+HOST="${TAG}h" INET="${TAG}i" GUEST="${TAG}g" PEER="${TAG}p"
 INET_IP=203.0.113.10   # TEST-NET-3: a "public" address no real host will answer for
 HOST_UP_IP=203.0.113.1
 GUEST_IP=172.16.0.50
+PEER_IP=172.16.0.51    # another tenant's VM on the same bridge
 FAILS=0
 
 cleanup() {
-    for ns in "$HOST" "$INET" "$GUEST"; do
+    for ns in "$HOST" "$INET" "$GUEST" "$PEER"; do
         ip netns pids "$ns" 2>/dev/null | xargs -r kill 2>/dev/null || true
         ip netns del "$ns" 2>/dev/null || true
     done
@@ -43,7 +46,7 @@ trap cleanup EXIT
 pass() { echo "ok   - $1"; }
 fail() { echo "FAIL - $1"; FAILS=$((FAILS + 1)); }
 
-for ns in "$HOST" "$INET" "$GUEST"; do ip netns add "$ns"; ip -n "$ns" link set lo up; done
+for ns in "$HOST" "$INET" "$GUEST" "$PEER"; do ip netns add "$ns"; ip -n "$ns" link set lo up; done
 
 # host ↔ inet: the host's uplink, with its default route pointing at "the internet".
 ip link add "${TAG}u0" netns "$HOST" type veth peer name "${TAG}u1" netns "$INET"
@@ -64,6 +67,18 @@ ip -n "$HOST" link set "${TAG}g0" master jkbr0 up
 ip -n "$GUEST" addr add "$GUEST_IP/24" dev "${TAG}g1"
 ip -n "$GUEST" link set "${TAG}g1" up
 ip -n "$GUEST" route add default via 172.16.0.1
+# A second tenant VM. Both TAP-side ports are isolated, as tap.rs makes every runtime TAP; the
+# first guest (root in its VM, so free to) routes the peer's address via the gateway — the one
+# way around isolation, through the host's forwarding.
+ip link add "${TAG}p0" netns "$HOST" type veth peer name "${TAG}p1" netns "$PEER"
+ip -n "$HOST" link set "${TAG}p0" master jkbr0 up
+ip -n "$PEER" addr add "$PEER_IP/24" dev "${TAG}p1"
+ip -n "$PEER" link set "${TAG}p1" up
+ip -n "$PEER" route add default via 172.16.0.1
+for port in "${TAG}g0" "${TAG}p0"; do
+    ip -n "$HOST" link set dev "$port" type bridge_slave isolated on
+done
+ip -n "$GUEST" route add "$PEER_IP/32" via 172.16.0.1
 
 # "Internet" listeners: accept and close. One process, three ports.
 ip netns exec "$INET" python3 -c '
@@ -122,6 +137,31 @@ r=$(probe 172.16.0.1 587 "$INET")
 [ "$r" = connected ] && pass "off-bridge :587 connects without the weak-host DROP" || fail "off-bridge :587 without the DROP: expected connected, got $r"
 ip netns exec "$HOST" iptables -w -I INPUT 1 "${weak[@]:1}"
 
+# VM ↔ VM via the host. Isolation alone already stops a TCP session (the peer's reply can't cross
+# back), so count what ARRIVES: a one-way UDP datagram to the peer's :80.
+peer_hears() {
+    ip netns exec "$PEER" python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 80)); s.settimeout(2)
+try: s.recvfrom(64); print("heard")
+except socket.timeout: print("silent")
+' &
+    local pid=$!
+    sleep 0.3
+    ip netns exec "$GUEST" python3 -c '
+import socket, sys
+socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", (sys.argv[1], 80))
+' "$PEER_IP"
+    wait "$pid"
+}
+r=$(peer_hears)
+[ "$r" = silent ] && pass "guest → peer VM via the gateway is dropped" || fail "guest → peer VM via the gateway: expected silent, got $r"
+vmvm=(FORWARD -i jkbr0 -o jkbr0 -j DROP)
+ip netns exec "$HOST" iptables -w -D "${vmvm[@]}"
+r=$(peer_hears)
+[ "$r" = heard ] && pass "guest → peer VM arrives without the DROP" || fail "guest → peer VM without the DROP: expected heard, got $r"
+ip netns exec "$HOST" iptables -w -I FORWARD 1 "${vmvm[@]:1}"
+
 # Idempotence: the script runs as ExecStartPre on every start.
 before=$(ip netns exec "$HOST" iptables -S | sort)
 ip netns exec "$HOST" "$SCRIPT" >/dev/null
@@ -129,6 +169,8 @@ after=$(ip netns exec "$HOST" iptables -S | sort)
 [ "$before" = "$after" ] && pass "re-run adds no rules" || fail "re-run changed the ruleset: $(diff <(echo "$before") <(echo "$after") | tr '\n' ' ')"
 n=$(ip netns exec "$HOST" iptables -S FORWARD | grep -c -- '--dport 25' || true)
 [ "$n" = 1 ] && pass "exactly one :25 rule" || fail "expected one :25 rule, found $n"
+n=$(ip netns exec "$HOST" iptables -S FORWARD | grep -c -- '-i jkbr0 -o jkbr0 -j DROP' || true)
+[ "$n" = 1 ] && pass "exactly one VM ↔ VM DROP" || fail "expected one VM ↔ VM DROP, found $n"
 n=$(ip netns exec "$HOST" iptables -S INPUT | grep -c -- '--dport 587 -j DROP' || true)
 [ "$n" = 1 ] && pass "exactly one :587 weak-host DROP" || fail "expected one :587 DROP, found $n"
 n=$(ip netns exec "$HOST" iptables -S JKRUNFW | grep -c -- '--dport 587 -j ACCEPT' || true)
