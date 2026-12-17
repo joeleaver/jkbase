@@ -565,12 +565,12 @@ gets the adversarial review `CLAUDE.md` asks for.
 | 6 | May the CDN carry private files through signed links? | **Decided (2026-12-17):** yes, under `[storage.signed]` |
 
 ## Sources
-- Bunny token authentication: https://docs.bunny.net/cdn/security/token-authentication/advanced
 
 [Bunny pricing](https://bunny.net/pricing/cdn/) ·
 [Bunny limits](https://bunny.net/docs/cdn/limits.md) ·
 [Bunny network limits](https://bunny.net/docs/cdn/performance/network-limits.md) ·
 [Bunny purge](https://bunny.net/docs/cdn/purge-cache.md) ·
+[Bunny token authentication](https://docs.bunny.net/cdn/security/token-authentication/advanced) ·
 [Bunny caching](https://bunny.net/docs/cdn/smart-cache.md) ·
 [Bunny cache key](https://bunny.net/docs/cdn/vary-cache.md) ·
 [Cloudflare terms](https://www.cloudflare.com/service-specific-terms-application-services/) ·
