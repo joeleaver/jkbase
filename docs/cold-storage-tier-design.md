@@ -269,13 +269,14 @@ The per-file keys mean a break-in at the keeper could read backups. That is the 
   A restore can always pick an older control-store version by its upload date. The control store can't be retired.
 - A lie must be kept up for 30 days to have any effect. If a later good copy names a file again, it stays. If copies still arrive for a retired item, that item is held and we are alerted.
 - **Large losses wait for Joe.** Each day the keeper adds up what is due to go with nothing matching in the newest good copy: retired items,
-  files no longer named, and the shrinkage of a database, mail tree or disk. If that passes 10% of all items or all bytes over 30 days, those
-  things are held and stay locked until he says yes. He hears on the day the limit is crossed, up to 30 days before they are due.
+  files no longer named, and the shrinkage of a database, mail tree or disk. If that passes 10% of the items or bytes
+  **that good copies held 30 days ago**, those things are held and stay locked until he says yes. Newer items and bytes don't count, so
+  adding junk can't make a real loss look small. If items or bytes more than double within 30 days, every deletion is held too. He hears on the day the limit is crossed, up to 30 days before they are due.
 - One switch stops all deletion while we investigate. Locks keep being extended.
 
 **What is left:** only the host knows what customers really deleted. Someone who stays unnoticed for over 30 days, and
 removes little enough or damages data in ways that still open normally, can outlast the good copies. They could also upload
-junk that stays locked, and billed, for 30 days; the keeper alerts on unusual growth. Promising to erase deleted data within 30 days makes the first risk unavoidable.
+junk that stays locked, and billed, for 30 days; the keeper alerts on unusual growth well before the doubling that holds deletions. Promising to erase deleted data within 30 days makes the first risk unavoidable.
 
 The host and the keeper watch each other. The keeper reports to the host what passed and what went, so the catalogue stays true, and the host alerts
 if no report comes for three days. If the keeper is down, nothing is deleted, and the newest good copies have up to 30 days before their locks run out.
@@ -283,7 +284,8 @@ if no report comes for three days. If the keeper is down, nothing is deleted, an
 #### A limit on files that keep changing
 
 A tenant who overwrites files all day would fill Toronto with locked versions. Each tenant may therefore have at most **twice its storage quota**
-in Toronto in ordinary files and message bodies, counting everything not yet deleted there. That is room for all its data plus a full turnover every month.
+in Toronto in ordinary files and message bodies, counting everything not yet deleted there, and at most twice its object-count quota in files,
+so endless tiny overwrites are limited too. That is room for all its data plus a full turnover every month.
 At a 100 GB quota the worst case is 200 GB: $0.81 a month to keep, and at most that again to check.
 
 - Files are sent oldest change first, and only the version that is current when its turn comes. Ten overwrites in a minute are usually one upload.
@@ -293,6 +295,7 @@ At a 100 GB quota the worst case is 200 GB: $0.81 a month to keep, and at most t
 - **Nobody finds out too late.** The tenant sees the files that aren't backed up in the console and CLI, and gets an email. We get an alert at 80% and at the limit.
 
 Databases, mail trees and disks are limited another way: one copy a night, plus one on demand per tenant per day. Deleting and recreating them doesn't reset that.
+The nightly copies alone come to about 31 full copies: a 100 GB database costs up to about $13 a month to back up, which database and disk prices must cover.
 
 ### Customer objects: `SegmentStore`
 
@@ -397,8 +400,9 @@ directory, so the index keeps a running total per tier, updated in the same tran
   them, so an outage can't lose one. The item's backup job stops first. A deleted file or mailbox simply isn't in the next copy.
 - Deleting a project also destroys its data key on the host. Copies of the key survive in control-store backups and copy records, and the
   project's own locked backups survive too, until they all expire.
-- The privacy text should say "gone within about 30 days". Two things can make it longer, and both alert us: a deletion held by
-  the 10% limit, and a single file or mailbox whose project's backups have been failing, because the last good copy still holds it.
+- The privacy text should say "gone within about 30 days", and **"about five weeks" for a deleted mailbox** or anything else inside a
+  database, disk or mail tree, because those are checked weekly and the last good copy may hold it until the next check. Three things can make it
+  longer, and all alert us: a deletion the keeper is holding, backups that keep failing, and mail waiting at the overwrite limit.
 
 ## Abuse
 
@@ -420,7 +424,7 @@ it. Encryption means they can't scan the content, but complaints about a link st
 
 | | Databases, mail, disks (backup in Toronto) | Ordinary files (backup in Toronto) | Customer slow objects (two copies) |
 |---|---|---|---|
-| OVH loses Beauharnois | Restore the newest good copy to a new server. A day's changes are lost, or a few more if the last copies were bad | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | Served from Toronto once a server is rebuilt |
+| OVH loses Beauharnois | Check the newest copy and restore it to a new server: about a day's changes are lost. If it is bad, try the one before. The newest one already checked can be a week old | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | Served from Toronto once a server is rebuilt |
 | OVH loses Toronto | **No backup until re-made**, but live data is intact | The same | Served from Beauharnois. Re-copy, $4/TB |
 | OVH closes the account | **Lost, with the server** (accepted for now) | **Lost** (accepted for now) | **Lost**, unless a second company holds a copy |
 | Our server is broken into | The last good copy from before the break-in survives about 30 days even if every note and later copy is false, and large losses wait for Joe | The same | Attacker can delete objects. **Not protected** |
