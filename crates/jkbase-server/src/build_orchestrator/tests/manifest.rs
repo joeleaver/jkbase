@@ -14,6 +14,22 @@ fn validate_rejects_unsafe_site_name() {
 }
 
 #[test]
+fn validate_manifest_refuses_a_bad_slow_table() {
+    let ok: ProjectConfig =
+        toml::from_str("[storage.slow]\narchive = [\"\"]\npw-assets = [\"raw/\"]\n").unwrap();
+    validate_manifest(&ok).unwrap();
+    for bad in [
+        "[storage.slow]\nBAD = [\"\"]\n",
+        "[storage.slow]\narchive = [\"raw\"]\n",
+        "[storage.slow]\narchive = []\n",
+    ] {
+        let cfg: ProjectConfig = toml::from_str(bad).unwrap();
+        let err = format!("{:#}", validate_manifest(&cfg).unwrap_err());
+        assert!(err.contains("[storage"), "{bad:?} got: {err}");
+    }
+}
+
+#[test]
 fn validate_rejects_empty_egress_allowlist() {
     let fn_empty: ProjectConfig =
         toml::from_str("[functions.api]\nsource = \"api\"\negress = []\n").unwrap();

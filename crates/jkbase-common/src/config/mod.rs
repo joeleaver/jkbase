@@ -9,6 +9,7 @@ mod l4;
 mod mail;
 mod server;
 mod site;
+mod storage;
 
 pub use database::{DatabaseConfig, DatabaseEngine, DatabaseTier};
 pub use facts::{
@@ -20,6 +21,10 @@ pub use l4::{L4PortConfig, L4Proto};
 pub use mail::{MailConfig, MailEventsConfig, MailInboundConfig, fold_local, is_local_char};
 pub use server::{Builder, HealthCheckConfig, ServerConfig, VolumeConfig, rel_within};
 pub use site::{HostingConfig, ResolvedSite, SiteBuild, SiteConfig};
+pub use storage::{
+    MAX_SLOW_BUCKETS, MAX_SLOW_PREFIXES, MAX_SLOW_PREFIXES_PER_BUCKET, SlowSet, StorageConfig,
+    is_valid_bucket_name, overlaps, refuse_slow_overlap, validate_slow_table,
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -60,6 +65,10 @@ pub struct ProjectConfig {
     /// `[mail.*]` — managed mail for the app: `[mail.inbound]` delivers mail sent to the
     /// project's mail domains as a signed POST (docs/managed-mail-design.md §4(g)).
     pub mail: Option<MailConfig>,
+    /// `[storage.*]` — how the project's buckets are kept: `[storage.slow]` names the key
+    /// prefixes whose new writes go to the slow tier (docs/cold-storage-tier-design.md). Takes
+    /// effect at the deploy's commit point, through the `_slow.json` sidecar.
+    pub storage: Option<StorageConfig>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -278,6 +287,12 @@ impl ProjectConfig {
     /// the rules back). `None` when there's no `[mail.inbound]`.
     pub fn mail_json(&self) -> Option<String> {
         self.mail.as_ref()?.sidecar_json()
+    }
+
+    /// `_slow.json` sidecar: the validated `[storage.slow]` table as a [`SlowSet`]. Copied into
+    /// the control store when the deploy commits; `None` (no sidecar) means nothing is slow.
+    pub fn slow_json(&self) -> Option<String> {
+        self.storage.as_ref()?.slow_json()
     }
 
     pub fn l4_json(&self) -> Option<String> {
