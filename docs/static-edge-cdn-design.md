@@ -437,7 +437,8 @@ fallback = "web"                 # required: the server that answers what the bu
   server. That server decides what to answer, so drafts, search or a 404 page keep working. The agent never
   reads the bucket: for a bucket site, it sends everything to `fallback`. That is also what happens with the
   feature switched off, or after a rollback to a version without this site, so the site stays up either way.
-  This is why `fallback` is required.
+  This is why `fallback` is required. A deploy whose `fallback` names no server is refused. If that server
+  isn't running, the agent answers 503 rather than falling through to static files.
 - The bucket is looked up only in the project's own object-store root, as in Part B. The prefix must end in
   `/`, so `site/public/` can't also serve `site/public-drafts/`.
 - Routes still win by depth, as in Part A: `/admin` goes straight to the server without a bucket lookup.
@@ -454,7 +455,8 @@ The app writes them through the S3 API with an access key (Part B, way 3), as so
 ferropress that is ferropress work: a storage backend that writes the rendered output, by URL path, into the
 bucket, and deletes pages that are unpublished. Its media can go into a `[storage.public]` prefix in the same
 way, and onto the CDN through Part B, at a subdomain such as `cdn.joeleaver.com`. Drafts and previews must never
-be written under the served prefix, since everything there is public.
+be written under the served prefix, since everything there is public. Since readers no longer wake the VM,
+ferropress's scheduled posts need a timer that wakes it when one is due, not the next reader.
 
 ### Freshness
 
