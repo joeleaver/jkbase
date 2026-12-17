@@ -1,0 +1,131 @@
+use super::error::{ObjectError, Result};
+use crate::index::{Index, SegRef};
+use crate::segments::{FileIdent, SegmentStore, file_ident};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+/// In-process read pins: segment id → number of live [`ObjectBody`]s reading it. Reclaim
+/// skips a pinned segment (it stays garbage; the next sweep retries). The pin is taken
+/// and then re-validated against the index (see [`ObjectStore::get_object`]), so a
+/// segment is either pinned before it can be retired, or the reader sees the newer
+/// manifest instead.
+#[derive(Default)]
+pub(super) struct Pins(Mutex<HashMap<String, usize>>);
+
+impl Pins {
+    pub(super) fn is_pinned(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id)
+    }
+}
+
+/// Held only for its `Drop`, which releases the pins.
+pub(super) struct PinGuard(#[allow(dead_code)] Arc<PinSet>);
+
+struct PinSet {
+    shared: Arc<Shared>,
+    ids: Vec<String>,
+}
+
+impl PinGuard {
+    pub(super) fn new(shared: &Arc<Shared>, segments: &[SegRef]) -> Self {
+        let ids: Vec<String> = segments.iter().map(|s| s.id.clone()).collect();
+        let mut pins = shared.pins.0.lock().unwrap_or_else(|p| p.into_inner());
+        for id in &ids {
+            *pins.entry(id.clone()).or_default() += 1;
+        }
+        drop(pins);
+        PinGuard(Arc::new(PinSet {
+            shared: shared.clone(),
+            ids,
+        }))
+    }
+}
+
+impl Drop for PinSet {
+    fn drop(&mut self) {
+        let mut pins = self.shared.pins.0.lock().unwrap_or_else(|p| p.into_inner());
+        for id in &self.ids {
+            if let Some(n) = pins.get_mut(id) {
+                *n -= 1;
+                if *n == 0 {
+                    pins.remove(id);
+                }
+            }
+        }
+    }
+}
+
+/// One open store per root per process: the index file is exclusively locked while open,
+/// and two handles on one root would be two views of the truth. Each root has its own
+/// slot, so opening (or migrating) one project's store never waits on another's; the
+/// map lock is only held to find the slot. Entries are weak, so a store closes once
+/// nothing uses it.
+type Slot = Arc<Mutex<Weak<Shared>>>;
+pub(super) static OPEN: LazyLock<Mutex<HashMap<PathBuf, Slot>>> = LazyLock::new(Default::default);
+
+pub(super) struct Shared {
+    pub(super) index: Index,
+    pub(super) segments: Arc<dyn SegmentStore>,
+    pub(super) pins: Pins,
+    pub(super) list_permits: tokio::sync::Semaphore,
+    /// Index writes queue here, in async land, one at a time per project (redb has a
+    /// single writer anyway). Without it a flood of writes would park a blocking-pool
+    /// thread each on this project's write lock and starve every other project's work.
+    pub(super) write_permit: tokio::sync::Semaphore,
+    pub(super) index_path: PathBuf,
+    /// Identity of the index file this handle opened — see [`ObjectStore::is_current`].
+    pub(super) ident: FileIdent,
+}
+
+impl Shared {
+    pub(super) fn is_current(&self) -> bool {
+        file_ident(&self.index_path).is_ok_and(|id| id == self.ident)
+    }
+
+    /// Run `f` against the index on the blocking pool.
+    pub(super) async fn ix<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&Index) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let inner = self.clone();
+        tokio::task::spawn_blocking(move || f(&inner.index))
+            .await
+            .map_err(|e| ObjectError::Io(std::io::Error::other(e)))?
+    }
+
+    /// [`ix`](Self::ix) for a write transaction: queued behind this project's
+    /// `write_permit`.
+    pub(super) async fn ixw<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&Index) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        // Never closed, so this only ever waits.
+        let _permit = self.write_permit.acquire().await;
+        self.ix(f).await
+    }
+
+    /// Delete the bytes of retired segments no reader holds, then forget them. Best
+    /// effort: what fails or is pinned stays garbage for the sweeper.
+    pub(super) async fn reclaim(self: &Arc<Self>, ids: Vec<String>) -> Result<usize> {
+        let mut n = 0;
+        // Forgotten in chunks, so a big reclaim (an aborted 10 000-part upload) commits as
+        // it goes rather than in one transaction at the end.
+        for chunk in ids.chunks(1_000) {
+            let mut gone = Vec::with_capacity(chunk.len());
+            for id in chunk {
+                if !self.pins.is_pinned(id) && self.segments.delete(id).await.is_ok() {
+                    gone.push(id.clone());
+                }
+            }
+            n += gone.len();
+            if !gone.is_empty() {
+                self.ixw(move |ix| ix.forget_segments(&gone)).await?;
+            }
+        }
+        Ok(n)
+    }
+}
