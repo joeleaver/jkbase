@@ -95,8 +95,8 @@ about $830 is AWS egress.
 
 ### What the numbers say
 
-- **The "cheap" archive classes lose on nightly backups.** Their 90 to 180-day minimums bill each nightly
-  copy for months after it is deleted.
+- **OVH Cold Archive and AWS Glacier lose on nightly backups.** Their 90 to 180-day minimums bill each nightly
+  copy for months after it is deleted. (Scaleway Glacier looks cheaper, but I haven't checked its minimum.)
 - **On OVH, data deleted before day 16 is cheaper in Standard.** Infrequent Access is billed for 30 days whatever
   happens. Today's database backups keep the newest 14 (`DB_BACKUP_KEEP`), so a nightly backup would
   live 14 days and be billed for 30. **Keep 30 days instead:** it costs the same at OVH, and about
@@ -205,7 +205,8 @@ What must be backed up, or a restore of the host isn't possible:
    it loses every object even with both copies intact;
 5. **the control store**, including the encryption keys (see below), hourly when changed. Remote names
    are random and the catalogue of backups lives here, so it goes last in each round, after the
-   backups it lists, and under a fixed, findable name.
+   backups it lists, and under a fixed, findable name. The newest backup of an index or of the control
+   store is never pruned, however old, because an idle project won't have made a newer one.
 
 **Protection against a break-in or our own bug:** the OVH backup bucket uses object lock in
 **Compliance mode** for 30 days, so even the host's own credentials can't delete a recent backup. (Governance
@@ -231,7 +232,7 @@ This is Step 2 of the scale-out design, plus a notion of tier:
   to OVH and MEGA, and checks sizes and checksums. It records a `pending` row *before* the first remote
   byte, so a crash leaves something to sweep. It switches the manifest only if the object hasn't changed
   meanwhile, so it can't undo a customer's overwrite. The local copy is freed only after **an index
-  backup that includes the move** is at both providers. The customer's object is never "in the slow tier" with fewer than two copies. Copying to MEGA
+  backup that includes the move**, and the control-store backup that lists it, are at both providers. The customer's object is never "in the slow tier" with fewer than two copies. Copying to MEGA
   from the local file also avoids OVH's read fee.
 - If the mover falls behind, a per-project cap on waiting bytes refuses new slow uploads with a
   retryable error. Otherwise an outage at either provider would fill our disk.
@@ -293,7 +294,8 @@ directory, so the index keeps a running total per tier, updated in the same tran
 - **The quota and that 30-day tail belong to the tenant, not only the project.** Otherwise a tenant could fill a
   project, delete it, create another and repeat, and each round would cost us 30 days of storage. With a
   per-tenant limit that outlives its projects, our worst case is that limit times the price, per account. Sign-up
-  limits have to bound the number of accounts.
+  limits have to bound the number of accounts. This needs a per-tenant ledger of early deletions (size, write
+  time), because the project's own totals go when the project does.
 - **Reads are metered as bytes fetched from the provider**, not bytes sent to the client. Otherwise many
   tiny ranged reads would cost us more than we count. Past a monthly cap, reads are refused until it
   resets, the same way the bandwidth quota works.
@@ -306,8 +308,9 @@ directory, so the index keeps a running total per tier, updated in the same tran
   segment at both providers. A row stays in `garbage` until **both** confirm, so a provider outage can't leak bytes.
 - **Deleting a project must not lose that list.** `garbage` lives in the project's index, which project deletion
   removes along with its directory. So first every remote segment id (live, pending and garbage) moves
-  to a host-level deletion queue that outlives the project, and only then is the directory removed. The boot-time
-  clean-up of unregistered projects must do the same. Without this we would pay for unreadable bytes forever.
+  to a deletion queue in the control store that outlives the project, and only then is the directory removed. The
+  project's mover stops first, or an upload in flight could land after its delete. The boot-time clean-up of
+  unregistered projects and the purge that runs when a project is created must do the same. If the handover fails, they keep the directory. Without this we would pay for unreadable bytes forever.
 - MEGA removes deleted files at its next purge, not at once. What remains is ciphertext.
 - Deleting a project also destroys its data key, which makes every remaining remote copy unreadable.
   The key survives in control-store backups, and the project's own locked backups survive too, until each reaches 30 days.
