@@ -8,18 +8,19 @@
 
 use crate::record::{self, CopyRecord, FileRef, FileRole, RetireNote};
 use crate::{Error, Result, names};
-use jkbase_s3::{PutResult, S3Client, StorageClass, VersionKind};
+use jkbase_s3::{PutResult, S3Client, StorageClass};
 use jkbase_seal::{
     DataKey, Encoding, Identity, ObjectId, ObjectKey, Recipient, SealedInfo, envelope,
 };
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 /// zstd level for whole-file backups: database tars and indexes compress well at 3, and
 /// higher levels cost CPU the host's tenants need more.
 const ZSTD_LEVEL: i32 = 3;
+/// `HEAD`s in flight while checking a record's files before it is written.
+const PRESENCE_CHECKS: usize = 16;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -101,23 +102,26 @@ impl Sender {
         })
     }
 
-    /// The files of `files` the provider doesn't hold at exactly the named version and size —
-    /// checked from one listing of the objects prefix before a record is written. Empty means
-    /// the record may go.
+    /// The files of `files` the provider doesn't hold at exactly the named version and size,
+    /// checked by a `HEAD` of each named version (a few at a time) before a record is written:
+    /// cost follows the record, not the bucket. Empty means the record may go.
     pub async fn check_present<'a>(&self, files: &'a [FileRef]) -> Result<Vec<&'a FileRef>> {
-        let listed: HashMap<(String, String), u64> = self
-            .s3
-            .list_versions(names::OBJECTS)
-            .await?
-            .into_iter()
-            .filter(|v| v.kind == VersionKind::Object)
-            .map(|v| ((v.key, v.version_id), v.size))
-            .collect();
-        Ok(files
-            .iter()
-            .filter(|f| {
-                listed.get(&(names::object(&f.id), f.version_id.clone())) != Some(&f.sealed_size)
+        use futures_util::{StreamExt, TryStreamExt};
+        let found: Vec<(&FileRef, bool)> = futures_util::stream::iter(files)
+            .map(|f| async move {
+                let head = self
+                    .s3
+                    .head(&names::object(&f.id), Some(&f.version_id))
+                    .await?;
+                Ok::<_, Error>((f, head.is_some_and(|h| h.size == f.sealed_size)))
             })
+            .buffer_unordered(PRESENCE_CHECKS)
+            .try_collect()
+            .await?;
+        Ok(found
+            .into_iter()
+            .filter(|(_, ok)| !ok)
+            .map(|(f, _)| f)
             .collect())
     }
 
@@ -165,13 +169,8 @@ pub async fn fetch_file(s3: &S3Client, f: &FileRef, work_dir: &Path, dst: &Path)
     let name = names::object(&f.id);
     let scratch = tempfile::TempDir::new_in(work_dir)?;
     let sealed = scratch.path().join("sealed");
-    let got = s3.get_to_file(&name, &f.version_id, &sealed).await?;
-    if got != f.sealed_size {
-        return Err(Error::Mismatch {
-            name,
-            why: format!("{got} bytes, record says {}", f.sealed_size),
-        });
-    }
+    s3.get_to_file(&name, &f.version_id, &sealed, f.sealed_size)
+        .await?;
     let (f, work, dst) = (f.clone(), work_dir.to_path_buf(), dst.to_path_buf());
     blocking(move || {
         open_local(&f, &sealed, &work, &dst)?;
@@ -181,18 +180,20 @@ pub async fn fetch_file(s3: &S3Client, f: &FileRef, work_dir: &Path, dst: &Path)
     .await
 }
 
-/// Download and open the control store's version `version_id` (a hand restore picks one by
-/// upload date from the listing) with the recovery or keeper identity, into `dst`.
+/// Download and open the control store's version `version_id` of `size` bytes (a hand
+/// restore picks one by upload date from the listing, which gives both) with the recovery or
+/// keeper identity, into `dst`.
 pub async fn fetch_control_store(
     s3: &S3Client,
     version_id: &str,
+    size: u64,
     identity: Identity,
     work_dir: &Path,
     dst: &Path,
 ) -> Result<()> {
     let scratch = tempfile::TempDir::new_in(work_dir)?;
     let sealed = scratch.path().join("sealed");
-    s3.get_to_file(names::CONTROL_STORE, version_id, &sealed)
+    s3.get_to_file(names::CONTROL_STORE, version_id, &sealed, size)
         .await?;
     let (work, dst) = (work_dir.to_path_buf(), dst.to_path_buf());
     blocking(move || {
