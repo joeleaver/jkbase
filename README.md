@@ -220,6 +220,10 @@ server named `api` is reached by whatever paths/hosts you route to it.
 > prefix = "/games"
 > ```
 
+> Paths under `/_jkbase` are reserved for the platform: from the internet they always answer
+> `404 Not Found`, on every host, whatever your routes say. The platform itself still reaches
+> them inside your VM — that is how `[mail.inbound] route = "/_jkbase/mail"` gets your mail.
+
 **Bring your own Dockerfile** (the escape hatch). The platform builds it *server-side* with
 [buildah](https://buildah.io/) — still no Docker on your machine — and runs the resulting image as
 a self-contained server. Omit `language` (the image brings its own runtime — setting both is
