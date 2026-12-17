@@ -391,8 +391,9 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
   access policies can express "add but never delete".
 - Which OVH price book and entity applies to our account, and whether OVH allows a second account.
 - The price of OVH's larger Backup Storage, Hetzner's server auction, and Scaleway's terms.
-- How much we'd store at first. The whole server held 163 GB on 2026-10-23, but 30 nightly full copies of
-  anything add up. The starting cost assumes 1 TB or less.
+- How fast storage will grow. On 2026-12-17 the server held about 43 GB worth backing up: 19 GB of database backups
+  (up to 14 nights), 14 GB of data disks and 10 GB of customer objects. One copy costs about $0.20 a month. Thirty
+  nightly full copies of the databases and data disks would be roughly 485 GB, about $2 a month.
 
 ## Sources
 
