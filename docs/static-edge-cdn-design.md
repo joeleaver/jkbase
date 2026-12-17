@@ -222,21 +222,19 @@ Any of three ways, and they can be mixed. Every one counts against the storage q
    to = "pw-assets/releases/"       # bucket and prefix
    ```
 
-   - **The `to` prefix belongs to the deploy.** The copy replaces whatever is there under the same name, so an
-     app must not store its own files under it. `jkbase deploy` warns when the prefix holds objects the deploy
-     didn't put there.
-   - **Before the switch-over** jkbase works out the bytes to be added and reserves them in the storage quota.
-     If they don't fit, the deploy is refused and nothing has been written.
-   - **New files are written before the switch-over; replacements after it.** A file whose name doesn't
-     exist yet in the bucket is written first, so the new page never asks for a file that isn't there. If
-     the deploy is then refused, those new files are deleted again. A file that replaces an existing one is
-     written only after the commit point, so a refused deploy never changes what visitors already get.
-     Files should carry a content hash in their name, so nearly every file is new and nothing is replaced.
-   - Only changed content is sent, and nothing is ever deleted except a refused deploy's new files. Old files
-     are removed with the CLI (way 2).
-   - The copy holds the project's deploy lock until it finishes, so the next deploy or a rollback waits for
-     it. If the server restarts during the copy, the deploy is marked incomplete and the next deploy finishes
-     the job. The storage reservation is released when the copy ends either way.
+   - **The copy only adds files; it never replaces or deletes one.** A file whose name already exists in the
+     bucket with the same content is skipped. One with the same name and different content refuses the
+     deploy, before anything changes: to change a file, give it a new name. Files should therefore carry a
+     content hash in their name, which also lets browsers and the CDN keep them forever. So the copy can
+     never change what visitors already get, and never overwrite a file an app or the CLI stored.
+   - **It runs before the switch-over, inside the deploy,** under the project's deploy lock, with the bytes
+     reserved in the storage quota first. If they don't fit, the deploy is refused before anything is written.
+     So the new page never asks for a file that isn't there yet, and a restart needs no catch-up: the deploy
+     simply didn't happen.
+   - A deploy refused after the copy, or cut short by a restart, leaves its new files in the bucket. Nothing
+     links to them, and they count as storage until removed. jkbase doesn't delete them itself, because it
+     can't tell them apart from a file an app wrote under the same name meanwhile. The deploy output lists
+     them, and `jkbase storage rm` removes them. Old files are removed the same way.
    - The source is the deploy's own upload, on the host, so this works for `jkbase deploy` and for git-push
      deploys alike. It writes through the object-store service, into the project's own buckets only, and only
      under `to`. It refuses symlinks and anything outside the folder, as Part A's file opening does. These
