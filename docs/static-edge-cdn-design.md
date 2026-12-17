@@ -197,7 +197,8 @@ the CDN on. Two settings in `jkbase.toml` do the last two. They take effect at t
 earlier, so a refused deploy doesn't change them:
 
 ```toml
-# Public files: these key prefixes may be read by anyone. Everything else stays private.
+# Public files: keys under these prefixes may be read by anyone, unless a deeper prefix says otherwise.
+# Everything else stays private. See "Who may read a stored file".
 [storage.public]
 pw-assets = ["releases/"]
 
@@ -265,23 +266,60 @@ large file there, build it into a bucket through ways 1 or 2 and load it from th
 The CLI shows the result: `jkbase storage public` lists the public prefixes and their addresses, and
 `jkbase cdn` shows whether the CDN is on, its usage this month and the budget.
 
-**A rollback can narrow what is public, never widen it.** The public set in force is stored on its own, written
-at each deploy's commit point. After a rollback, a prefix stays public only if it is public **right now** and
-the older version also lists it. The older version's list is used only to remove prefixes. Repeated rollbacks
-can therefore never bring back a prefix made private in between. Neither can a refused deploy, whose list
-never takes effect. So rolling back undoes an accidental publish, but rolling
-back to a version that published a whole bucket doesn't also publish private files uploaded since. To widen
-again, deploy.
+### Who may read a stored file
+
+Many paths reach the same stored file, and a check that one of them forgets is a leak. So one place decides
+how each stored key may be read: the project's **access map**. Every path that serves a stored file asks it, and
+none keeps a list of its own.
+
+- The map takes a bucket and prefix to **exactly one class**: `public`, `signed`, `site <name>` or `private`. A
+  deploy builds it from `[storage.public]`, `[storage.signed]`, `[storage.private]` and the bucket of every
+  bucket-served site (Part D). A prefix named twice, anywhere in these, refuses the deploy. That is the map's
+  only check.
+- A key's class is the class of the **longest** prefix that matches it, as the deeper route wins in Part A. With
+  no match it is private. So every key has one class, and nesting is safe: with `releases/` public and
+  `releases/beta/` signed, `releases/beta/x` is signed and nothing else. `[storage.private]` makes holes, so
+  `[""]` public with `drafts/` private keeps drafts private.
+- Buckets are looked up only in the project's own object-store root, so one project can never publish another's
+  bucket. A prefix ends in `/`; the whole bucket is `""`, written out. The match is made on the exact key the
+  store will look up, after decoding.
+
+Each anonymous path serves **one class only**, and answers any other key as a missing one:
+
+| Path | Serves |
+|---|---|
+| The files address, `<project>.files.jkbase.app`, and its CDN zone | `public` |
+| The signed address, `<project>.signed.jkbase.app`, and its CDN zone | `signed`, with a valid link |
+| A bucket-served site (Part D) | `site <that name>`. Anything else goes to its `fallback` server |
+
+A tenant domain for an address serves the same class as the address. Switching the CDN on or off changes which
+machine answers an address, never which class it serves, so it can't open or close a key.
+
+Every other path acts with the owner's authority, and the map doesn't limit it: SigV4 and presigned requests to
+`storage.`, the deploy copy, and Part C's send-object, which only the project's own VM can ask for. The map
+decides only what strangers may read. A new path must be one of the two kinds: it serves exactly one class and
+asks the map on every request, or it needs the owner's authority.
+
+**When the map changes.** It takes effect at the deploy's commit point, never earlier, so a refused deploy never
+changes it. The map in force is stored on its own (this is the stored public set, now holding every class),
+written at each commit point.
+
+**A rollback can narrow the map, never widen it.** After a rollback, a key keeps its class only if the map in
+force **right now** and the older version's map both give it that class. Otherwise it becomes private. The
+older map is used only to take classes away. Repeated rollbacks can therefore never bring back a class removed
+in between, and a key can never move from signed to public. So rolling back undoes an accidental publish, but
+rolling back to a version that published a whole bucket doesn't also publish private files uploaded since. To
+widen again, deploy.
+
+**A key that changes class** is purged, by prefix, from the CDN zone of its old class, and dropped from the
+memory cache (Parts A and D). Its old address stops answering at once, since each request asks the map. Until
+the purge lands, the edge may still serve its copy, as with any un-publish.
 
 ### Public files
 
-- Bucket names in `[storage.public]` are looked up only in the project's own object-store root, as every
-  object-store request is today. One project can never publish another's bucket.
-- Only single-object GET and HEAD are public, never listing, and only under the listed prefixes. A prefix must
-  end in `/`; an empty prefix (the whole bucket) needs an explicit `[""]`. The prefix is checked on the exact
-  key the store will look up, after decoding.
-- A key that isn't public answers 404, the same as a missing key, so the files address can't reveal which
-  private keys exist. Requests with a query string are refused, so it can't be used to dodge caches.
+- Only single-object GET and HEAD, never listing, and only for keys the access map calls public.
+- Any other key answers 404, the same as a missing key, so the files address can't reveal which other keys
+  exist. Requests with a query string are refused, so it can't be used to dodge caches.
 - Requests are rate-limited per project, and 404s count toward that limit. A flood of random names costs
   almost no bytes, so neither budget would stop it.
 - **The address is under `jkbase.app`:** `<project>.files.jkbase.app`, covered by one wildcard certificate,
@@ -316,22 +354,19 @@ for them), never at the public files address. With the CDN, they get **their own
 one. Token checking is a setting for a whole zone, so one zone can't check links on signed files and leave public
 files open. `signed` joins the reserved names, and one more wildcard certificate covers `*.signed.jkbase.app`.
 
-**Which keys are signed.**
-- `[storage.signed]` lists prefixes as `[storage.public]` does, with the same rules: own root only, a prefix
-  ends in `/`, it is checked on the decoded key, it takes effect at the commit point, and a rollback can narrow it
-  but never widen it.
-- **No key may be both public and signed.** Public here means `[storage.public]` and the prefix of every
-  bucket-served site (Part D). A deploy is refused if any of those is a prefix of a signed one, or the other way
-  round. So public `[""]` with any signed prefix is refused.
-- The public address answers 404 for every signed key, and the signed address answers 404 for every key that
-  isn't signed. Both check on every request.
+**Which keys are signed.** Those the access map calls signed, and only those. `[storage.signed]` lists prefixes
+as `[storage.public]` does. A signed key is never also public or part of a site, whatever else the project
+lists, because a key has one class.
 
 **One link format, checked the same way everywhere.**
 - A link is the file's address plus two query parameters: an expiry, and an HMAC-SHA256 over the path and the
   expiry. The signed path is the exact path as sent, and the link API only signs keys whose path needs no
   normalising: no `.` or `..` segments, no `//`, and no encoded `/`, `\` or `%`. The signed address refuses any
-  request with these, so the edge and origin can't read one link as two different keys. The signed address accepts exactly those two parameters and refuses any other; the public address
-  still refuses all query strings.
+  request with these, so the edge and origin can't read one link as two different keys. The signed address
+  accepts exactly those two parameters and refuses any other; the public address still refuses all query
+  strings. So the signature travels in the query string only where query strings are allowed.
+- A valid link is not enough on its own: the signed address also asks the map on every request, so a link to a
+  key that has left the signed class stops working at once.
 - The format is the CDN provider's own (Bunny's token authentication, its HMAC-SHA256 method), so the CDN edge
   can check it. jkbase's own origin checks the same format with the same key, so a link works whether or not
   the CDN is on, and through any switch between them.
@@ -340,8 +375,8 @@ files open. `signed` joins the reserved names, and one more wildcard certificate
   the CDN is switched on, jkbase sets the zone's token key to it. If the provider can't take a chosen key, the
   project's key is replaced by the zone's at switch-on, which ends links already handed out (said at switch-on).
   It stays the project's key after switch-off, so links keep working.
-- The link API is a new object-store call that only a key for that bucket may make. It refuses a key outside a
-  signed prefix. The lifetime is capped at 7 days, and defaults to 1 hour.
+- The link API is a new object-store call that only a key for that bucket may make. It refuses any key the
+  access map doesn't call signed. The lifetime is capped at 7 days, and defaults to 1 hour.
 
 **Origin with the CDN on.** A fetch from the signed zone carries that zone's origin secret, and origin answers it
 only for signed keys. Origin serves that zone only once jkbase has read the zone's settings back from the
@@ -357,7 +392,7 @@ The signature is left out of the cache key, so every visitor's link hits the sam
   visitor's IP is optional, as mobile visitors change addresses.
 - A link names the key, not its content. Overwriting the file changes what the link fetches; name files by
   content hash where that matters.
-- Deleting a file, or un-signing its prefix, purges it from the CDN and ends its links.
+- Deleting a file, or moving it out of the signed class, purges it from the CDN and ends its links.
 - `jkbase storage rotate-signing-key` ends every link at once.
 - Signed files pass through the CDN company unencrypted, as public files do.
 
@@ -402,7 +437,7 @@ Bytes are counted as for public files: by us without the CDN, against the CDN bu
   locations.
 - No cookies in either direction, only GET and HEAD, and errors aren't cached. Origin sends
   `private, no-store` on anything that isn't a public or signed file.
-- Overwriting, deleting or un-publishing a file purges it. A project delete or an abuse takedown removes the
+- Overwriting or deleting a file, or changing its class, purges it. A project delete or an abuse takedown removes the
   zone. Files named by content hash never need a purge for being overwritten. Nothing can recall a copy already in a browser.
 - A `CdnProvider` trait (create zone, set cap, purge, read usage, remove) keeps the provider swappable. With
   none configured, the files address is served by us directly.
@@ -470,6 +505,8 @@ answers with no body and a header naming an object, `x-jkbase-send-object: <buck
 the header and streams that object with the app's other headers.
 
 - Only the project's own buckets, resolved by the host from the VM that answered, never from the header.
+- It acts with the owner's authority, like a SigV4 request, so it may send a key of any class. The app is the
+  permission check.
 - The header is removed from every tenant response, so it never reaches a visitor.
 - Ranges and conditional requests are handled by the proxy against the object. Bytes are counted once.
 - The VM must still be awake to answer, but it no longer carries the file.
@@ -502,21 +539,23 @@ fallback = "web"                 # required: the server that answers what the bu
   `/feed.xml/`, as the static server does today. A key is decoded once and must stay under the prefix.
 - **Found:** the proxy sends it, with the object's own `Content-Type`, `Cache-Control` and `ETag`, compressed
   as in Part A. No VM is involved.
-- **Not found:** the request goes to the VM, waking it if needed, and the agent hands it to the `fallback`
+- **Not found,** or a key the access map doesn't give this site: the request goes to the VM, waking it if needed, and the agent hands it to the `fallback`
   server. That server decides what to answer, so drafts, search or a 404 page keep working. The agent never
   reads the bucket: for a bucket site, it sends everything to `fallback`. That is also what happens with the
   feature switched off, or after a rollback to a version without this site, so the site stays up either way.
   This is why `fallback` is required. A deploy whose `fallback` names no server is refused. If that server
   isn't running, the agent answers 503 rather than falling through to static files.
-- The bucket is looked up only in the project's own object-store root, as in Part B. The prefix must end in
-  `/`, so `site/public/` can't also serve `site/public-drafts/`.
+- The site's bucket and prefix are an entry in the access map (Part B), with the class `site pages`. So they
+  follow its rules: own root only, the prefix ends in `/` (`site/public/` can't also serve
+  `site/public-drafts/`), the class takes effect at the commit point, and a rollback can narrow it, never widen
+  it. A deeper entry, such as a signed `site/public/members/`, takes those keys out of the site.
 - Routes still win by depth, as in Part A: `/admin` goes straight to the server without a bucket lookup.
   Methods other than GET and HEAD, and upgrades, always go to the VM.
 - **A page served from the bucket never wakes the VM and doesn't keep it awake.** Part A's background wake for
   HTML pages and its activity stamp don't apply here. Otherwise every reader would wake ferropress, and steady
   traffic would keep it running.
-- Everything under the prefix is public. A bucket-served prefix follows the same rule as `[storage.public]`:
-  it takes effect at the deploy's commit point, and a rollback can narrow it, never widen it.
+- Everything of the site's class is public, but only on the site's hosts. The files and signed addresses
+  never serve it.
 
 ### How pages get there
 
@@ -524,7 +563,7 @@ The app writes them through the S3 API with an access key (Part B, way 3), as so
 ferropress that is ferropress work: a storage backend that writes the rendered output, by URL path, into the
 bucket, and deletes pages that are unpublished. Its media can go into a `[storage.public]` prefix in the same
 way, and onto the CDN through Part B, at a subdomain such as `cdn.joeleaver.com`. Drafts and previews must never
-be written under the served prefix, since everything there is public. Since readers no longer wake the VM,
+be written under the served prefix unless a deeper entry makes them private, since the site's class is public. Since readers no longer wake the VM,
 ferropress's scheduled posts need a timer that wakes it when one is due, not the next reader.
 
 ### Freshness
@@ -571,7 +610,7 @@ ferropress's scheduled posts need a timer that wakes it when one is due, not the
 | 3 | Compression job and content-hash `ETag` | Card `cmrcm5ses0003k4f3gkh49x7b` |
 | 4 | Header settings per site | Card `cmr2j82ne00l3k4f31g1sivl7` |
 | 5 | Count `storage.` downloads: shown for a month, then enforced | |
-| 6 | Public and signed files: `[storage.public]`, `[storage.signed]`, `[[storage.upload]]`, CLI `storage cp/ls/rm`, `*.files.jkbase.app`, tenant domains | |
+| 6 | Access map; public and signed files: `[storage.public]`, `[storage.private]`, `[storage.signed]`, `[[storage.upload]]`, CLI `storage cp/ls/rm`, `*.files.jkbase.app`, tenant domains | |
 | 7 | Trial zone, then `CdnProvider` and usage counting | After 5 and 6 |
 | 8 | Send-object header | Only if needed |
 | 9 | Bucket-served sites (`[sites.x] bucket`, `fallback`) | After 1, 2 and 6. Needs a ferropress storage backend |
