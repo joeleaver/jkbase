@@ -34,15 +34,19 @@ impl QuotaSet {
     /// them onto the project's current values (an omitted cap is preserved, never zeroed).
     /// Sending a full body with defaulted-to-0 caps used to silently zero an untouched cap
     /// under --admin-token (the clamp that would have masked it is skipped for admins).
-    fn body(&self) -> serde_json::Map<String, serde_json::Value> {
+    /// Errs on a GiB flag that isn't a finite size in `0..=MAX_GIB` (see [`gib_bytes`]).
+    fn body(&self) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
         let mut body = serde_json::Map::new();
         if let Some(g) = self.storage_gib {
-            body.insert("storage_bytes_max".into(), ((g * GIB) as u64).into());
+            body.insert(
+                "storage_bytes_max".into(),
+                gib_bytes("--set-storage-gib", g)?.into(),
+            );
         }
         if let Some(g) = self.bandwidth_gib {
             body.insert(
                 "bandwidth_bytes_per_month".into(),
-                ((g * GIB) as u64).into(),
+                gib_bytes("--set-bandwidth-gib", g)?.into(),
             );
         }
         if let Some(m) = self.build_minutes {
@@ -69,16 +73,36 @@ impl QuotaSet {
             body.insert("mail_received_per_day".into(), n.into());
         }
         if let Some(g) = self.slow_storage_gib {
-            body.insert("slow_storage_bytes_max".into(), ((g * GIB) as u64).into());
+            body.insert(
+                "slow_storage_bytes_max".into(),
+                gib_bytes("--set-slow-storage-gib", g)?.into(),
+            );
         }
         if let Some(g) = self.slow_read_gib_per_month {
             body.insert(
                 "slow_read_bytes_per_month".into(),
-                ((g * GIB) as u64).into(),
+                gib_bytes("--set-slow-read-gib-per-month", g)?.into(),
             );
         }
-        body
+        Ok(body)
     }
+}
+
+/// The largest GiB value a quota flag takes: 1 PiB. Far above any real grant, and it keeps the
+/// byte count well inside `u64`.
+const MAX_GIB: f64 = 1024.0 * 1024.0;
+
+/// `gib` GiB in bytes. A float-to-int cast saturates (NaN and negatives to 0, huge values to
+/// `u64::MAX`), which would silently zero a cap or make it unlimited, so anything that isn't a
+/// finite size in `0..=MAX_GIB` is an error naming the flag.
+fn gib_bytes(flag: &str, gib: f64) -> anyhow::Result<u64> {
+    if !gib.is_finite() || gib < 0.0 {
+        anyhow::bail!("{flag} must be a finite, non-negative number of GiB (got {gib})");
+    }
+    if gib > MAX_GIB {
+        anyhow::bail!("{flag} must be at most {MAX_GIB} GiB (1 PiB) (got {gib})");
+    }
+    Ok((gib * GIB) as u64)
 }
 
 pub(super) async fn run_quota(
@@ -93,7 +117,7 @@ pub(super) async fn run_quota(
     let client = crate::credentials::authenticated_client(&token);
     let url = format!("{api}/projects/{project_id}/quota");
 
-    let body = set.body();
+    let body = set.body()?;
     if !body.is_empty() {
         let mut post = client.post(&url).json(&serde_json::Value::Object(body.clone()));
         if let Some(tok) = &admin_token {
@@ -273,20 +297,21 @@ mod tests {
             build_vcpus: Some(0),
             ..Default::default()
         };
-        let body = set.body();
+        let body = set.body().unwrap();
         assert_eq!(body.len(), 4);
         assert_eq!(body["build_seconds_per_month"], 180000);
         assert_eq!(body["build_mem_mib"], 8192);
         assert_eq!(body["build_timeout_secs"], 3600);
         assert_eq!(body["build_vcpus"], 0, "0 is sent: it clears the override");
-        assert!(QuotaSet::default().body().is_empty());
+        assert!(QuotaSet::default().body().unwrap().is_empty());
         let mail = QuotaSet {
             mail_per_day: Some(5000),
             mail_spool_mib: Some(512),
             mail_received_per_day: Some(300),
             ..Default::default()
         }
-        .body();
+        .body()
+        .unwrap();
         assert_eq!(mail["mail_sent_per_day"], 5000);
         assert_eq!(mail["mail_queued_bytes_max"], 512u64 << 20);
         assert_eq!(mail["mail_received_per_day"], 300);
@@ -299,7 +324,8 @@ mod tests {
             slow_read_gib_per_month: Some(0.5),
             ..Default::default()
         }
-        .body();
+        .body()
+        .unwrap();
         assert_eq!(body.len(), 2);
         assert_eq!(body["slow_storage_bytes_max"], 2u64 << 30);
         assert_eq!(body["slow_read_bytes_per_month"], 1u64 << 29);
@@ -307,7 +333,8 @@ mod tests {
             slow_storage_gib: Some(0.0),
             ..Default::default()
         }
-        .body();
+        .body()
+        .unwrap();
         assert_eq!(
             off["slow_storage_bytes_max"], 0,
             "0 is sent: it turns the tier off"
@@ -317,12 +344,60 @@ mod tests {
     }
 
     #[test]
+    fn gib_flags_refuse_values_a_cast_would_saturate() {
+        let flags: [fn(f64) -> QuotaSet; 4] = [
+            |g| QuotaSet {
+                storage_gib: Some(g),
+                ..Default::default()
+            },
+            |g| QuotaSet {
+                bandwidth_gib: Some(g),
+                ..Default::default()
+            },
+            |g| QuotaSet {
+                slow_storage_gib: Some(g),
+                ..Default::default()
+            },
+            |g| QuotaSet {
+                slow_read_gib_per_month: Some(g),
+                ..Default::default()
+            },
+        ];
+        let bad = [
+            -1.0,
+            -0.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e30,
+            MAX_GIB + 1.0,
+        ];
+        for set in flags {
+            for g in bad {
+                let err = set(g).body().unwrap_err().to_string();
+                assert!(err.contains("--set-"), "names the flag: {err}");
+            }
+            for g in [0.0, 0.5, MAX_GIB] {
+                assert!(set(g).body().is_ok(), "{g}");
+            }
+        }
+        assert_eq!(gib_bytes("f", MAX_GIB).unwrap(), 1u64 << 50);
+        let nan = gib_bytes("f", f64::NAN).unwrap_err().to_string();
+        assert!(nan.contains("finite"), "{nan}");
+        let neg = gib_bytes("f", -1.0).unwrap_err().to_string();
+        assert!(neg.contains("non-negative"), "{neg}");
+        let huge = gib_bytes("f", 1e30).unwrap_err().to_string();
+        assert!(huge.contains("at most"), "{huge}");
+    }
+
+    #[test]
     fn a_capped_set_is_reported_not_silent() {
         let sent = QuotaSet {
             build_minutes: Some(3000.0),
             ..Default::default()
         }
-        .body();
+        .body()
+        .unwrap();
         let capped = serde_json::json!({ "build_seconds_per_month": 60000 });
         let notes = capped_notes(&sent, &capped);
         assert_eq!(notes.len(), 1);
