@@ -25,7 +25,7 @@ Use **two rented copies at two companies**, both encrypted by us before they lea
 then a closed account or a lost data centre takes the only copy with it. Our live server is already
 at OVH, so an OVH-only backup shares an account, and possibly a site, with what it protects. Two
 copies here cost slightly more than one at Backblaze B2 ($69.50 for 10 TB), and less than one copy
-in Cloudflare R2 ($150) or S3 Standard ($222).
+in Cloudflare R2 ($151) or S3 Standard ($223).
 
 **One tier serves all three uses.** Backups, the customer tier and the future sync app can all sit
 on it, because it answers in milliseconds. The sync app also needs a cache of recently used files
@@ -54,12 +54,12 @@ currencies are converted at the Bank of Canada's 2026-12-16 rates (USD/CAD 1.447
 
 | Per month, as a share of what is stored | Backup | Archive | Sync |
 |---|---|---|---|
-| New data written | 30% | 5% | 15% |
+| New data written | 100% | 5% | 15% |
 | Read back | 2% | 1% | 50% |
-| Deleted young | 30%, aged 35 days | none | 10%, aged 10 days |
+| Deleted young | 100%, aged 30 days | none | 10%, aged 10 days |
 | Average stored piece | 64 MB | 64 MB | 4 MB |
 
-"Deleted young" matters because several providers bill a minimum time. "Sync" assumes our own cache
+"Backup" is a full copy every night, kept 30 days. "Deleted young" matters because several providers bill a minimum time. "Sync" assumes our own cache
 does not absorb any reads, which is the pessimistic case.
 
 ### Hosted storage, one copy, per month
@@ -75,17 +75,17 @@ does not absorb any reads, which is the pessimistic case.
 | Backblaze B2 | 7 / 70 / 695 | 7 / 70 / 695 | 7 / 70 / 695 | none |
 | Storj Standard | 7 / 71 / 714 | 7 / 71 / 707 | 11 / 110 / 1,097 | 30 days |
 | Scaleway One Zone | 9 / 87 / 878 | 9 / 86 / 868 | 13 / 138 / 1,391 | not checked |
-| Wasabi | 12 / 124 / 1,238 | 8 / 80 / 799 | 10 / 101 / 1,012 | 90 days |
-| Cloudflare R2 Standard | 15 / 150 / 1,502 | 15 / 150 / 1,500 | 15 / 152 / 1,521 | none |
-| AWS S3 Standard | 21 / 222 / 2,303 | 21 / 214 / 2,217 | 55 / 627 / 6,167 | none |
+| Wasabi | 24 / 240 / 2,397 | 8 / 80 / 799 | 10 / 101 / 1,012 | 90 days |
+| Cloudflare R2 Standard | 15 / 151 / 1,507 | 15 / 150 / 1,500 | 15 / 152 / 1,521 | none |
+| AWS S3 Standard | 22 / 223 / 2,309 | 21 / 214 / 2,217 | 55 / 627 / 6,167 | none |
 | *Hours to answer:* | | | | |
-| OVH Cold Archive (Paris) | 5 / 48 / 476 | 2 / 20 / 197 | unsuitable | 180 days |
+| OVH Cold Archive (Paris) | 11 / 113 / 1,128 | 2 / 20 / 197 | unsuitable | 180 days |
 | Scaleway Glacier | 3 / 30 / 303 | 3 / 28 / 282 | unsuitable | not checked |
-| AWS Glacier Deep Archive | 3 / 37 / 447 | 1 / 12 / 192 | unsuitable | 180 days |
+| AWS Glacier Deep Archive | 7 / 75 / 829 | 1 / 12 / 192 | unsuitable | 180 days |
 
 Cloudflare's price goes up to $0.0185/GB-month for new subscriptions on 2027-01-01, and for existing
 ones on 2027-03-15, which makes R2 about 23% dearer than shown. AWS Glacier Instant Retrieval costs
-about $72 for 10 TB of backups, plus $0.03/GB to read and normal AWS egress.
+about $128 for 10 TB of backups, including its 90-day minimum, reads and egress.
 
 ### Getting everything back
 
@@ -95,6 +95,8 @@ about $830 is AWS egress.
 
 ### What the numbers say
 
+- **The "cheap" archive classes lose on nightly backups.** Their 90 to 180-day minimums bill each nightly
+  copy for months after it is deleted.
 - **On OVH, data deleted before day 16 is cheaper in Standard.** Infrequent Access is billed for 30 days whatever
   happens. Today's database backups keep the newest 14 (`DB_BACKUP_KEEP`), so a nightly backup would
   live 14 days and be billed for 30. **Keep 30 days instead:** it costs the same at OVH, and about
@@ -153,7 +155,7 @@ can't be deleted) as unsupported**. The OVH copy has to provide that protection.
 
 | | Why not first |
 |---|---|
-| **Backblaze B2** | The fallback for the second copy: no minimums, free egress to 3×, a 30-day period to fix a breach, a reseller programme. About 65% dearer than MEGA at 10 TB. |
+| **Backblaze B2** | The fallback for the second copy: no minimums, free egress to 3×, a reseller programme, and usually 30 days to fix a breach, though it may suspend at once over illegal or banned files. About 65% dearer than MEGA at 10 TB. |
 | **Hetzner Storage Box** | Cheapest of all at about $2.17/TB, and reselling is allowed. But no S3, 10 connections, one machine per box ("not mirrored onto other servers"), and across the Atlantic. Saves about $20 a month at 10 TB and $160 at 100 TB, so worth another look at that size. |
 | **Hetzner Object Storage** | Dearer than OVH, Europe only, 64 KB minimum object. |
 | **iDrive e2** | Terms forbid reselling outside a separate programme. |
@@ -201,11 +203,16 @@ What must be backed up, or a restore of the host isn't possible:
 3. tenant data disks (Step 3 of the scale-out design);
 4. **each project's object index.** Once bytes are remote, the index is the only map to them. Losing
    it loses every object even with both copies intact;
-5. **the control store**, including the encryption keys (see below).
+5. **the control store**, including the encryption keys (see below), hourly when changed. Remote names
+   are random and the catalogue of backups lives here, so it goes last in each round, after the
+   backups it lists, and under a fixed, findable name.
 
-**Protection against a break-in or our own bug:** the OVH backup bucket uses object lock for 30 days,
-so even the host's own credentials can't delete a recent backup. This is nearly free, because the
-30 days are billed anyway. The host's MEGA credential should only be able to add files; pruning uses
+**Protection against a break-in or our own bug:** the OVH backup bucket uses object lock in
+**Compliance mode** for 30 days, so even the host's own credentials can't delete a recent backup. (Governance
+mode can be bypassed by a credential with that permission.) This is nearly free, because the
+30 days are billed anyway. Object lock requires versioning, so pruning must delete each version by its id. Locked
+copies can't be cleaned up early, so on-demand backups need a daily limit per tenant, or a hostile one could
+fill the bucket. The host's MEGA credential should only be able to add files; pruning uses
 another credential kept off the host.
 
 **A backup isn't real until it has been restored.** A monthly job restores one random backup from
@@ -221,8 +228,10 @@ This is Step 2 of the scale-out design, plus a notion of tier:
   rows gain the tier and the write time. Segments are immutable, so moving an object means copying
   it and switching its manifest in one index transaction.
 - **An upload always lands on local disk first.** A background mover encrypts the segment, writes it
-  to OVH and MEGA, reads back sizes and checksums, then switches the manifest and frees the local
-  copy. The customer's object is never "in the slow tier" with fewer than two copies. Copying to MEGA
+  to OVH and MEGA, and checks sizes and checksums. It records a `pending` row *before* the first remote
+  byte, so a crash leaves something to sweep. It switches the manifest only if the object hasn't changed
+  meanwhile, so it can't undo a customer's overwrite. The local copy is freed only after **an index
+  backup that includes the move** is at both providers. The customer's object is never "in the slow tier" with fewer than two copies. Copying to MEGA
   from the local file also avoids OVH's read fee.
 - If the mover falls behind, a per-project cap on waiting bytes refuses new slow uploads with a
   retryable error. Otherwise an outage at either provider would fill our disk.
@@ -260,11 +269,14 @@ across projects, because that would let one tenant test whether another holds a 
   random id. Data is sealed in fixed-size chunks (64 KiB), so a ranged read fetches only the chunks it needs.
 - The segment id, chunk number and "last chunk" mark are authenticated. A provider can't swap, reorder
   or cut short data without the read failing. A failed check is an error and tries the other copy, never returns bad bytes.
-- Project keys are stored in the control store, wrapped by a host master key held in a separate
-  root-only file. The control store has no encryption of its own today, so this is new work.
-- **If the host dies, the keys must not die with it.** Otherwise every backup is unreadable. The control-store
-  backup is encrypted to a recovery key whose private half is never on the server. Joe keeps it offline, in two places.
-  Losing both the host and that key loses everything.
+- Each project key is stored in the control store **wrapped twice**: by a host key in a separate root-only file, for daily
+  use, and to a **recovery key** whose private half is never on the server. Joe keeps that half offline, in two places.
+  The control store has no encryption of its own today, so this is new work.
+- **If the host dies, the keys must not die with it.** The host key file dies with the host. The control-store
+  backup is itself encrypted to the recovery key, so that key alone opens the backup and every project key in it.
+  Losing both the host and the recovery key loses everything.
+- **No key is used before it is safe.** A new project key must be confirmed in off-host storage at both providers
+  before it encrypts anything we send away. Otherwise a host that died an hour later would leave two unreadable copies.
 - We hold the keys, so this protects against the providers, not against us. Customers who want secrecy
   from jkbase must encrypt before uploading.
 
@@ -277,8 +289,11 @@ directory, so the index keeps a running total per tier, updated in the same tran
   limit on our own disk.
 - **Early deletion counts.** A hostile tenant who overwrites the same file all month stores almost
   nothing but makes us pay 30 days for every version. At a full 1 Gbps that is 324 TB, about $1,300 a
-  month. So a deleted slow object keeps counting toward both the quota and the bill until day 30. Our worst case is then the quota
-  times the price.
+  month. So a deleted slow object keeps counting toward both the quota and the bill until day 30.
+- **The quota and that 30-day tail belong to the tenant, not only the project.** Otherwise a tenant could fill a
+  project, delete it, create another and repeat, and each round would cost us 30 days of storage. With a
+  per-tenant limit that outlives its projects, our worst case is that limit times the price, per account. Sign-up
+  limits have to bound the number of accounts.
 - **Reads are metered as bytes fetched from the provider**, not bytes sent to the client. Otherwise many
   tiny ranged reads would cost us more than we count. Past a monthly cap, reads are refused until it
   resets, the same way the bandwidth quota works.
@@ -289,6 +304,10 @@ directory, so the index keeps a running total per tier, updated in the same tran
 
 - Deleting an object removes it from the index at once, and the existing sweeper then deletes the
   segment at both providers. A row stays in `garbage` until **both** confirm, so a provider outage can't leak bytes.
+- **Deleting a project must not lose that list.** `garbage` lives in the project's index, which project deletion
+  removes along with its directory. So first every remote segment id (live, pending and garbage) moves
+  to a host-level deletion queue that outlives the project, and only then is the directory removed. The boot-time
+  clean-up of unregistered projects must do the same. Without this we would pay for unreadable bytes forever.
 - MEGA removes deleted files at its next purge, not at once. What remains is ciphertext.
 - Deleting a project also destroys its data key, which makes every remaining remote copy unreadable.
   The key survives in control-store backups, and the project's own locked backups survive too, until each reaches 30 days.
@@ -319,7 +338,7 @@ it. Encryption means they can't scan the content, but complaints about a link st
 | MEGA loses data or closes the account | Live data and OVH copy remain. Re-copy to B2 | Served from OVH. Re-copy to B2, $4/TB |
 | Our server is broken into | The locked OVH copy survives 30 days | Attacker can delete objects. **Not protected** |
 | A bug deletes segments | Locked copy survives | **Not protected**, so deletion code needs the strictest review |
-| The index is lost | – | Restore the index backup. Objects written since it are lost |
+| The index is lost | – | Restore the index backup. Objects written since it are lost. Objects moved since it are still on local disk |
 
 Index backups should therefore run hourly for projects whose index changed.
 
@@ -353,11 +372,12 @@ Steps 2 and 3 change the host's security boundary, so each gets the usual advers
 ## Not verified
 
 - Real speed from our server to either provider. Nothing was tested, since no account exists.
-- MEGA's prices for plans below 3 TB, which might lower the starting cost. Its rate limits, and whether its
+- The price of MEGA's smaller plan (up to 750 GB), which might lower the starting cost. Its rate limits, and whether its
   access policies can express "add but never delete".
 - Which OVH price book and entity applies to our account, and whether OVH allows a second account.
 - The price of OVH's larger Backup Storage, Hetzner's server auction, and Scaleway's terms.
-- How much data we hold today, so the starting cost assumes 1 TB or less.
+- How much we'd store at first. The whole server held 163 GB on 2026-10-23, but 30 nightly full copies of
+  anything add up. The starting cost assumes 1 TB or less.
 
 ## Sources
 
