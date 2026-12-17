@@ -304,7 +304,7 @@ pub(super) async fn run_build_job(
     };
 
     let activate_start = std::time::Instant::now();
-    match activate_deployment(&state, &mut project, &staged).await {
+    match activate_deployment(&state, &mut project, &staged, ActivationKind::Deploy).await {
         Ok(Activated {
             version,
             layer_cache_note,

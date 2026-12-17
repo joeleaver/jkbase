@@ -291,8 +291,12 @@ impl ProjectConfig {
 
     /// `_slow.json` sidecar: the validated `[storage.slow]` table as a [`SlowSet`]. Copied into
     /// the control store when the deploy commits; `None` (no sidecar) means nothing is slow.
-    pub fn slow_json(&self) -> Option<String> {
-        self.storage.as_ref()?.slow_json()
+    /// An invalid table is an error (see [`StorageConfig::slow_json`]).
+    pub fn slow_json(&self) -> Result<Option<String>> {
+        match &self.storage {
+            Some(s) => s.slow_json(),
+            None => Ok(None),
+        }
     }
 
     pub fn l4_json(&self) -> Option<String> {

@@ -56,12 +56,14 @@ impl StorageConfig {
     }
 
     /// The `_slow.json` sidecar, or `None` when no prefix is slow (no sidecar = nothing slow).
-    pub fn slow_json(&self) -> Option<String> {
+    /// Re-validates rather than trusting that [`Self::validate`] ran: an invalid table is an
+    /// error, never a silently dropped sidecar (which would read as "nothing is slow").
+    pub fn slow_json(&self) -> Result<Option<String>> {
         if self.slow.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let set = SlowSet::new(self.slow.clone()).ok()?;
-        serde_json::to_string_pretty(&set).ok()
+        let set = SlowSet::new(self.slow.clone())?;
+        Ok(Some(serde_json::to_string_pretty(&set)?))
     }
 }
 
@@ -335,10 +337,15 @@ mod tests {
         let cfg = StorageConfig {
             slow: table(&[("pw-assets", &["raw/"])]),
         };
-        let json = cfg.slow_json().unwrap();
+        let json = cfg.slow_json().unwrap().unwrap();
         let set = SlowSet::from_sidecar(json.as_bytes()).unwrap();
         assert!(set.is_slow("pw-assets", "raw/a"));
-        assert!(StorageConfig::default().slow_json().is_none());
+        assert!(StorageConfig::default().slow_json().unwrap().is_none());
+        // An invalid table is an error, not a dropped sidecar.
+        let bad = StorageConfig {
+            slow: table(&[("BAD", &["raw/"])]),
+        };
+        assert!(bad.slow_json().is_err());
         // A hand-made sidecar is held to the same rules, and to the same shape.
         assert!(SlowSet::from_sidecar(br#"{"buckets":{"BAD":[""]}}"#).is_err());
         assert!(SlowSet::from_sidecar(br#"{"buckets":{},"extra":1}"#).is_err());

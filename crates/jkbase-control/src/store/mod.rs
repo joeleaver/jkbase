@@ -89,6 +89,7 @@ pub use schedules::*;
 pub use secrets::*;
 pub use served_deployments::*;
 pub use slow_ledger::*;
+pub use slow_set::SlowSetRow;
 pub use usage::*;
 pub use vm_slots::*;
 use tables::*;
@@ -97,6 +98,10 @@ use txn::ReadTxn;
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Database>,
+    /// Test-only: makes the next slow-set writes fail, to prove the deploy's commit point
+    /// undoes itself when the store refuses the write ([`Store::fail_slow_set_writes`]).
+    #[cfg(any(test, feature = "test-support"))]
+    slow_set_write_fault: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Store {
@@ -188,7 +193,11 @@ impl Store {
             tracing::info!(count = backfilled, "minted generations for legacy project rows");
         }
 
-        Ok(Store { db: Arc::new(db) })
+        Ok(Store {
+            db: Arc::new(db),
+            #[cfg(any(test, feature = "test-support"))]
+            slow_set_write_fault: Default::default(),
+        })
     }
 }
 

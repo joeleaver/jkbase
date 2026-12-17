@@ -101,8 +101,9 @@ pub(super) async fn do_rollback(
     precheck_deployment(state, &project.id, deploy_path).await?;
 
     let proj_dir = state.deploy_dir.join(&project.id);
-    // `false`: a rollback leaves deploy-only state alone — schedules and the committed slow set.
-    let mut before = PreActivation::capture(state, project, &proj_dir.join("live"), false).await?;
+    // A rollback leaves deploy-only state alone — schedules and the committed slow set.
+    let mut before =
+        PreActivation::capture(state, project, &proj_dir.join("live"), false, false).await?;
     // Withdrawn before `live` moves, recorded again at the commit point (see `served.rs`).
     before.withdraw_served(state, &project.id)?;
     if let Err(e) = swap_live(&proj_dir, deploy_path).await {

@@ -6,12 +6,15 @@
 //! The build-VM size and length (`--set-build-mem-mib`, `--set-build-timeout`,
 //! `--set-build-vcpus`) are operator-only — they spend shared-host build capacity — so a
 //! tenant attempt is refused by the server, and the server's reason is printed rather than
-//! a bare status.
+//! a bare status. The slow storage tier's limits (`--set-slow-storage-gib`,
+//! `--set-slow-read-gib-per-month`) are operator-only for the same reason: they spend our
+//! provider bill.
 
 use super::resolve_project_id;
 use super::usage::{GIB, fmt_bytes};
 
 /// The caps a `jkbase quota` invocation asked to set. Only the passed ones are sent.
+#[derive(Default)]
 pub(super) struct QuotaSet {
     pub storage_gib: Option<f64>,
     pub bandwidth_gib: Option<f64>,
@@ -22,6 +25,8 @@ pub(super) struct QuotaSet {
     pub mail_per_day: Option<u64>,
     pub mail_spool_mib: Option<u64>,
     pub mail_received_per_day: Option<u64>,
+    pub slow_storage_gib: Option<f64>,
+    pub slow_read_gib_per_month: Option<f64>,
 }
 
 impl QuotaSet {
@@ -62,6 +67,15 @@ impl QuotaSet {
         }
         if let Some(n) = self.mail_received_per_day {
             body.insert("mail_received_per_day".into(), n.into());
+        }
+        if let Some(g) = self.slow_storage_gib {
+            body.insert("slow_storage_bytes_max".into(), ((g * GIB) as u64).into());
+        }
+        if let Some(g) = self.slow_read_gib_per_month {
+            body.insert(
+                "slow_read_bytes_per_month".into(),
+                ((g * GIB) as u64).into(),
+            );
         }
         body
     }
@@ -153,6 +167,14 @@ pub(super) async fn run_quota(
         v["mail_received_per_day"].as_u64().unwrap_or(0)
     );
     println!(
+        "  Slow storage:  {}",
+        slow_storage_line(v["slow_storage_bytes_max"].as_u64().unwrap_or(0))
+    );
+    println!(
+        "  Slow reads:    {} / month",
+        fmt_bytes(v["slow_read_bytes_per_month"].as_u64().unwrap_or(0))
+    );
+    println!(
         "  Source:        {}",
         if v["overridden"].as_bool().unwrap_or(false) {
             "per-project override"
@@ -204,6 +226,15 @@ fn capped_notes(
     notes
 }
 
+/// The slow-tier cap; `0` (or absent, from a server predating it) means the tier is off.
+fn slow_storage_line(bytes: u64) -> String {
+    if bytes == 0 {
+        "off (the platform operator enables it)".into()
+    } else {
+        fmt_bytes(bytes)
+    }
+}
+
 /// `build_mem_mib` is `null` (or absent, from a server predating it) when the project uses
 /// the server's default build-VM size, which the control API doesn't know.
 fn build_mem_line(v: &serde_json::Value) -> String {
@@ -236,15 +267,11 @@ mod tests {
     #[test]
     fn body_carries_only_the_passed_caps() {
         let set = QuotaSet {
-            storage_gib: None,
-            bandwidth_gib: None,
             build_minutes: Some(3000.0),
             build_mem_mib: Some(8192),
             build_timeout_secs: Some(3600),
             build_vcpus: Some(0),
-            mail_per_day: None,
-            mail_spool_mib: None,
-            mail_received_per_day: None,
+            ..Default::default()
         };
         let body = set.body();
         assert_eq!(body.len(), 4);
@@ -252,28 +279,12 @@ mod tests {
         assert_eq!(body["build_mem_mib"], 8192);
         assert_eq!(body["build_timeout_secs"], 3600);
         assert_eq!(body["build_vcpus"], 0, "0 is sent: it clears the override");
-        let none = QuotaSet {
-            storage_gib: None,
-            bandwidth_gib: None,
-            build_minutes: None,
-            build_mem_mib: None,
-            build_timeout_secs: None,
-            build_vcpus: None,
-            mail_per_day: None,
-            mail_spool_mib: None,
-            mail_received_per_day: None,
-        };
-        assert!(none.body().is_empty());
+        assert!(QuotaSet::default().body().is_empty());
         let mail = QuotaSet {
-            storage_gib: None,
-            bandwidth_gib: None,
-            build_minutes: None,
-            build_mem_mib: None,
-            build_timeout_secs: None,
-            build_vcpus: None,
             mail_per_day: Some(5000),
             mail_spool_mib: Some(512),
             mail_received_per_day: Some(300),
+            ..Default::default()
         }
         .body();
         assert_eq!(mail["mail_sent_per_day"], 5000);
@@ -282,17 +293,34 @@ mod tests {
     }
 
     #[test]
+    fn slow_tier_caps_are_sent_in_bytes_and_shown_as_off_at_zero() {
+        let body = QuotaSet {
+            slow_storage_gib: Some(2.0),
+            slow_read_gib_per_month: Some(0.5),
+            ..Default::default()
+        }
+        .body();
+        assert_eq!(body.len(), 2);
+        assert_eq!(body["slow_storage_bytes_max"], 2u64 << 30);
+        assert_eq!(body["slow_read_bytes_per_month"], 1u64 << 29);
+        let off = QuotaSet {
+            slow_storage_gib: Some(0.0),
+            ..Default::default()
+        }
+        .body();
+        assert_eq!(
+            off["slow_storage_bytes_max"], 0,
+            "0 is sent: it turns the tier off"
+        );
+        assert!(slow_storage_line(0).starts_with("off"));
+        assert_eq!(slow_storage_line(2 << 30), fmt_bytes(2 << 30));
+    }
+
+    #[test]
     fn a_capped_set_is_reported_not_silent() {
         let sent = QuotaSet {
-            storage_gib: None,
-            bandwidth_gib: None,
             build_minutes: Some(3000.0),
-            build_mem_mib: None,
-            build_timeout_secs: None,
-            build_vcpus: None,
-            mail_per_day: None,
-            mail_spool_mib: None,
-            mail_received_per_day: None,
+            ..Default::default()
         }
         .body();
         let capped = serde_json::json!({ "build_seconds_per_month": 60000 });

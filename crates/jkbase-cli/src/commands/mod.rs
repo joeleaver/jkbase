@@ -96,7 +96,7 @@ pub enum Command {
     },
     /// Show or set per-project resource quotas. Set values are capped at the platform
     /// default, or at the project's current cap where an operator granted more; build
-    /// memory is operator-only.
+    /// memory and the slow storage tier are operator-only.
     Quota {
         /// Project name (inferred from jkbase.toml if not specified)
         #[arg(long)]
@@ -136,6 +136,14 @@ pub enum Command {
         /// answers 452 and senders retry the next day.
         #[arg(long)]
         set_mail_received_per_day: Option<u64>,
+        /// Set how much this project may keep in the slow storage tier, in GiB (platform
+        /// operator only). `0` turns the slow tier off for the project (the default).
+        #[arg(long)]
+        set_slow_storage_gib: Option<f64>,
+        /// Set how much this project may read from the slow tier per month, in GiB of bytes
+        /// fetched from the provider (platform operator only).
+        #[arg(long)]
+        set_slow_read_gib_per_month: Option<f64>,
         /// Platform-operator admin token. With a valid token the server allows
         /// raising limits above the platform defaults (operator-only; ignored by a
         /// server started without --admin-token). Falls back to $JKBASE_ADMIN_TOKEN.
@@ -258,6 +266,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             set_mail_per_day,
             set_mail_spool_mib,
             set_mail_received_per_day,
+            set_slow_storage_gib,
+            set_slow_read_gib_per_month,
             admin_token,
             api,
         } => {
@@ -271,6 +281,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 mail_per_day: set_mail_per_day,
                 mail_spool_mib: set_mail_spool_mib,
                 mail_received_per_day: set_mail_received_per_day,
+                slow_storage_gib: set_slow_storage_gib,
+                slow_read_gib_per_month: set_slow_read_gib_per_month,
             };
             quota::run_quota(project, set, admin_token, api).await
         }
