@@ -3,6 +3,7 @@ use crate::jose::{self, Claims, VerifyOptions};
 
 mod access_keys;
 mod auth_keys;
+mod data_keys;
 mod db_access;
 mod db_backups;
 mod deployments;

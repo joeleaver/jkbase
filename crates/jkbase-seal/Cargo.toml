@@ -1,0 +1,27 @@
+[package]
+name = "jkbase-seal"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+# Encryption for everything jkbase sends off the host (backups now, the customer slow tier
+# next): the chunked seal format, per-project data keys, and their two wrappings (the
+# root-only host key, and the offline recovery key). Leaf crate: no jkbase deps, no async,
+# so the backup path, the keeper and the hand-restore tool all share one implementation.
+# Design: docs/cold-storage-tier-design.md, "Encryption and keys".
+[dependencies]
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = { workspace = true }
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = { version = "1", features = ["zeroize_derive"] }
+base64 = { workspace = true }
+thiserror = { workspace = true }
+libc = "0.2"
+# The recovery and keeper keys are age post-quantum keys (https://age-encryption.org/v1,
+# ML-KEM-768 + X25519), so a hand restore can also be checked with the stock `age` CLI.
+# `legacy` (classic X25519 and passphrase-era formats) is off: nothing here needs it.
+age = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
