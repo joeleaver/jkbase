@@ -248,8 +248,12 @@ async fn check(State(st): State<Arc<EdgeState>>, Json(req): Json<CheckRequest>) 
 async fn submitted(State(st): State<Arc<EdgeState>>, Json(req): Json<SubmittedReport>) -> Response {
     let s = st.clone();
     let res = blocking("submitted", move || {
-        s.store
-            .submitted_mail_send(&req.send_id, &req.provider_message_id, (s.now)())
+        s.store.submitted_mail_send(
+            &req.send_id,
+            &req.recipient,
+            &req.provider_message_id,
+            (s.now)(),
+        )
     })
     .await;
     match res {
@@ -261,7 +265,12 @@ async fn submitted(State(st): State<Arc<EdgeState>>, Json(req): Json<SubmittedRe
 async fn failed(State(st): State<Arc<EdgeState>>, Json(req): Json<FailedReport>) -> Response {
     let s = st.clone();
     match blocking("failed", move || {
-        s.store.fail_mail_send(&req.send_id, &req.reason, (s.now)())
+        s.store.fail_mail_send(
+            &req.send_id,
+            req.recipient.as_deref(),
+            &req.reason,
+            (s.now)(),
+        )
     })
     .await
     {

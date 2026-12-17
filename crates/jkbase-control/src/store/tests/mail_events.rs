@@ -1,6 +1,7 @@
 //! M2 provider events: attribution through the provider id (P0-MAIL-9), suppression, the
 //! reputation gate (§4(f)) and the retention sweep (§4(j)).
 
+use super::mail_copies::submit_each;
 use super::mail_send::*;
 use super::*;
 use jkbase_common::mail_edge::{EventOutcome, ProviderEventKind, RefusalCode, Stream};
@@ -15,7 +16,9 @@ fn events_attribute_through_the_provider_id_and_count_once() {
         &req(&a, "hi@a.example.com", &["x@d.example", "y@d.example"]),
     ))
     .send_id;
-    store.submitted_mail_send(&s, "prov-a", NOW).unwrap();
+    for (to, id) in [("x@d.example", "prov-a"), ("y@d.example", "prov-y")] {
+        store.submitted_mail_send(&s, to, id, NOW).unwrap();
+    }
     let bounce = |n: &str, who: &[&str]| {
         event(
             n,
@@ -100,7 +103,7 @@ fn events_attribute_through_the_provider_id_and_count_once() {
         .apply_mail_event(
             &event(
                 "n4",
-                "prov-a",
+                "prov-y",
                 ProviderEventKind::Bounce {
                     permanent: false,
                     recipients: vec!["y@d.example".into()],
@@ -126,9 +129,7 @@ fn the_gate_pauses_only_the_stream_and_restarts_warmup() {
     let mut provider_ids = Vec::new();
     for i in 0..2 {
         let s = ok(authorize(&store, &req(&a, "hi@a.example.com", &fifty))).send_id;
-        store
-            .submitted_mail_send(&s, &format!("prov-{i}"), NOW)
-            .unwrap();
+        submit_each(&store, &s, &format!("prov-{i}"));
         provider_ids.push(format!("prov-{i}"));
     }
     // 3 of 100 hard-bounce: at the threshold, not over it.
@@ -138,7 +139,7 @@ fn the_gate_pauses_only_the_stream_and_restarts_warmup() {
     {
         let ev = event(
             &format!("b{n}"),
-            "prov-0",
+            &format!("prov-0:{who}"),
             ProviderEventKind::Bounce {
                 permanent: true,
                 recipients: vec![who.to_string()],
@@ -148,7 +149,7 @@ fn the_gate_pauses_only_the_stream_and_restarts_warmup() {
     }
     let ev = event(
         "b3",
-        "prov-1",
+        "prov-1:u3@d.example",
         ProviderEventKind::Bounce {
             permanent: true,
             recipients: vec!["u3@d.example".into()],
@@ -210,7 +211,9 @@ fn retention_sweep_drops_old_rows() {
         &req(&a, "hi@a.example.com", &["x@d.example"]),
     ))
     .send_id;
-    store.submitted_mail_send(&s, "prov-old", NOW).unwrap();
+    store
+        .submitted_mail_send(&s, "x@d.example", "prov-old", NOW)
+        .unwrap();
     store
         .apply_mail_event(
             &event(
@@ -271,7 +274,9 @@ fn an_event_before_submitted_is_not_marked_seen() {
         store.apply_mail_event(&ev, NOW).unwrap().outcome,
         EventOutcome::Unknown
     );
-    store.submitted_mail_send(&s, "prov-early", NOW).unwrap();
+    store
+        .submitted_mail_send(&s, "x@d.example", "prov-early", NOW)
+        .unwrap();
     assert_eq!(
         store.apply_mail_event(&ev, NOW).unwrap().outcome,
         EventOutcome::Applied
@@ -293,7 +298,7 @@ fn only_an_admin_lifts_a_complaint() {
     let to = ["x@d.example", "y@d.example"];
     for prov in ["prov-1", "prov-2"] {
         let s = ok(authorize(&store, &req(&a, "hi@a.example.com", &to))).send_id;
-        store.submitted_mail_send(&s, prov, NOW).unwrap();
+        submit_each(&store, &s, prov);
     }
     let bounce = |n: &str, prov: &str, who: &str| {
         let recipients = vec![who.to_string()];
@@ -301,12 +306,16 @@ fn only_an_admin_lifts_a_complaint() {
             permanent: true,
             recipients,
         };
-        store.apply_mail_event(&event(n, prov, kind), NOW).unwrap();
+        store
+            .apply_mail_event(&event(n, &format!("{prov}:{who}"), kind), NOW)
+            .unwrap();
     };
     let complain = |n: &str, prov: &str, who: &str| {
         let recipients = vec![who.to_string()];
         let kind = ProviderEventKind::Complaint { recipients };
-        store.apply_mail_event(&event(n, prov, kind), NOW).unwrap();
+        store
+            .apply_mail_event(&event(n, &format!("{prov}:{who}"), kind), NOW)
+            .unwrap();
     };
     let lift = |who: &str, by| store.lift_mail_suppression("a", who, by).unwrap();
     let refused = |who: &str| {

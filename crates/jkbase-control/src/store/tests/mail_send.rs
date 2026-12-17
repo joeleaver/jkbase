@@ -365,7 +365,9 @@ fn daily_cap_counts_recipients_and_release_returns_them() {
         ReportOutcome::AlreadyDone
     );
     assert_eq!(
-        store.submitted_mail_send(&ids[0], "p0", NOW).unwrap(),
+        store
+            .submitted_mail_send(&ids[0], fifty[0], "p0", NOW)
+            .unwrap(),
         ReportOutcome::Rejected
     );
     ok(authorize(&store, &req(&a, "hi@a.example.com", &fifty)));
@@ -377,7 +379,7 @@ fn daily_cap_counts_recipients_and_release_returns_them() {
         RefusalCode::RateLimited
     );
     assert_eq!(
-        store.fail_mail_send(&ids[1], "expired", NOW).unwrap(),
+        store.fail_mail_send(&ids[1], None, "expired", NOW).unwrap(),
         ReportOutcome::Applied
     );
     ok(authorize(
@@ -525,7 +527,9 @@ fn pauses_stop_new_sends_and_spooled_ones() {
         CheckResponse::Proceed { .. }
     ));
     // A settled send, or one whose project lost its approval, is dropped.
-    store.submitted_mail_send(&queued, "p1", NOW).unwrap();
+    store
+        .submitted_mail_send(&queued, "x@d.example", "p1", NOW)
+        .unwrap();
     assert!(matches!(
         store.check_mail_send(&queued, SUFFIX).unwrap(),
         CheckResponse::Drop { .. }
@@ -536,49 +540,6 @@ fn pauses_stop_new_sends_and_spooled_ones() {
         store.check_mail_send(&other, SUFFIX).unwrap(),
         CheckResponse::Drop { .. }
     ));
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
-fn submitted_meters_once_and_provider_ids_are_unique() {
-    let (store, path) = tmp_db();
-    let a = sender(&store, "a", "t1", "a.example.com");
-    let s1 = ok(authorize(
-        &store,
-        &req(&a, "hi@a.example.com", &["x@d.example", "y@d.example"]),
-    ))
-    .send_id;
-    let s2 = ok(authorize(
-        &store,
-        &req(&a, "hi@a.example.com", &["z@d.example"]),
-    ))
-    .send_id;
-    assert_eq!(
-        store.submitted_mail_send(&s1, "prov-1", NOW).unwrap(),
-        ReportOutcome::Applied
-    );
-    assert_eq!(
-        store.submitted_mail_send(&s1, "prov-1", NOW).unwrap(),
-        ReportOutcome::AlreadyDone
-    );
-    assert_eq!(
-        store.submitted_mail_send(&s1, "prov-2", NOW).unwrap(),
-        ReportOutcome::Rejected
-    );
-    // Another send can't claim an id already recorded (it would re-attribute events).
-    assert_eq!(
-        store.submitted_mail_send(&s2, "prov-1", NOW).unwrap(),
-        ReportOutcome::Rejected
-    );
-    assert_eq!(
-        store.fail_mail_send(&s1, "late", NOW).unwrap(),
-        ReportOutcome::Rejected
-    );
-    let mtd = store.sum_month_to_date("a", 0).unwrap();
-    assert_eq!((mtd.mail_sent, mtd.mail_bytes), (2, 2000));
-    let log = store.list_mail_sends("a", 10, false).unwrap();
-    assert_eq!(log.len(), 2);
-    assert!(store.list_mail_sends("a", 10, true).unwrap().is_empty());
     let _ = std::fs::remove_file(&path);
 }
 

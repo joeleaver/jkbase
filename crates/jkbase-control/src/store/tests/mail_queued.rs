@@ -38,13 +38,15 @@ fn recipients_suppressed_while_queued_are_dropped() {
     assert!(matches!(lifted.unwrap(), SuppressionLift::Lifted(_)));
     assert_eq!(check(&id), proceed(&["y@d.example"]));
 
-    store.submitted_mail_send(&id, "p1", NOW).unwrap();
+    store
+        .submitted_mail_send(&id, "y@d.example", "p1", NOW)
+        .unwrap();
     let mtd = store.sum_month_to_date("a", 0).unwrap();
     assert_eq!((mtd.mail_sent, mtd.mail_bytes), (1, 1000));
     let rec = store.get_mail_send(&id).unwrap().unwrap();
     assert_eq!(rec.recipients, ["y@d.example"]);
     assert_eq!(rec.suppressed, ["x@d.example", "z@d.example"]);
-    // Nor can an event for this message name somebody it didn't go to.
+    // Nor can an event for this copy name somebody it didn't go to.
     let bounce = ProviderEvent {
         notification_id: "n1".into(),
         provider_message_id: "p1".into(),
@@ -71,7 +73,7 @@ fn recipients_suppressed_while_queued_are_dropped() {
     for _ in 0..2 {
         assert!(matches!(check(&id), CheckResponse::Drop { .. }));
     }
-    store.fail_mail_send(&id, "dropped", NOW).unwrap();
+    store.fail_mail_send(&id, None, "dropped", NOW).unwrap();
     assert_eq!(reserved(), 1);
     let _ = std::fs::remove_file(&path);
 }

@@ -375,10 +375,7 @@ pub(super) async fn run_log(
     }
     for r in &rows {
         let to = r["recipients"].as_array().map(|a| a.len()).unwrap_or(0);
-        let detail = r["reason"]
-            .as_str()
-            .or(r["provider_message_id"].as_str())
-            .unwrap_or("");
+        let detail = r["reason"].as_str().unwrap_or("");
         println!(
             "  {}  {}  {:<9}  from {}  to {to}  {detail}",
             r["created_unix"].as_u64().unwrap_or(0),
@@ -397,6 +394,9 @@ pub(super) async fn run_log(
         let suppressed = strings("suppressed");
         if !suppressed.is_empty() {
             println!("      not sent (suppressed): {}", suppressed.join(", "));
+        }
+        for (to, why) in r["unsent"].as_object().into_iter().flatten() {
+            println!("      not sent: {to} ({})", why.as_str().unwrap_or(""));
         }
     }
     Ok(())

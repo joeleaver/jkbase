@@ -81,10 +81,22 @@ pub trait PolicyClient: Send + Sync {
     async fn authorize(&self, req: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError>;
     /// Give back a reservation the edge couldn't spool.
     async fn release(&self, send_id: &str) -> Result<(), PolicyError>;
-    /// May this spooled send go now?
+    /// May this spooled send's next copy go now, and to whom?
     async fn check(&self, send_id: &str) -> Result<CheckResponse, PolicyError>;
-    async fn submitted(&self, send_id: &str, provider_message_id: &str) -> Result<(), PolicyError>;
-    async fn failed(&self, send_id: &str, reason: &str) -> Result<(), PolicyError>;
+    /// The provider accepted `recipient`'s copy under this id.
+    async fn submitted(
+        &self,
+        send_id: &str,
+        recipient: &str,
+        provider_message_id: &str,
+    ) -> Result<(), PolicyError>;
+    /// `recipient`'s copy will never go; `None` for every copy still to be sent.
+    async fn failed(
+        &self,
+        send_id: &str,
+        recipient: Option<&str>,
+        reason: &str,
+    ) -> Result<(), PolicyError>;
     /// One authenticated provider event.
     async fn event(&self, ev: &ProviderEvent) -> Result<EventOutcome, PolicyError>;
     /// Whether the server answers and its store takes a write: how the event poller tells an
@@ -221,17 +233,29 @@ impl PolicyClient for UdsPolicyClient {
         self.call(PATH_CHECK, &req).await
     }
 
-    async fn submitted(&self, send_id: &str, provider_message_id: &str) -> Result<(), PolicyError> {
+    async fn submitted(
+        &self,
+        send_id: &str,
+        recipient: &str,
+        provider_message_id: &str,
+    ) -> Result<(), PolicyError> {
         let req = SubmittedReport {
             send_id: send_id.into(),
+            recipient: recipient.into(),
             provider_message_id: provider_message_id.into(),
         };
         self.report(PATH_SUBMITTED, &req).await
     }
 
-    async fn failed(&self, send_id: &str, reason: &str) -> Result<(), PolicyError> {
+    async fn failed(
+        &self,
+        send_id: &str,
+        recipient: Option<&str>,
+        reason: &str,
+    ) -> Result<(), PolicyError> {
         let req = FailedReport {
             send_id: send_id.into(),
+            recipient: recipient.map(Into::into),
             reason: reason.into(),
         };
         self.report(PATH_FAILED, &req).await
@@ -338,10 +362,10 @@ mod tests {
         let c = UdsPolicyClient::new(&sock).with_timeout(Duration::from_millis(500));
         assert!(matches!(c.release("s").await, Err(PolicyError::Final(409))));
         assert!(matches!(
-            c.failed("s", "x").await,
+            c.failed("s", None, "x").await,
             Err(PolicyError::Retryable(_))
         ));
-        assert!(c.submitted("s", "p").await.is_ok());
+        assert!(c.submitted("s", "r@x.example", "p").await.is_ok());
         assert_eq!(
             c.key("jkmk_known").await.unwrap(),
             KeyResponse::Known {

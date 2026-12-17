@@ -1,16 +1,22 @@
-//! The delivery worker (§4(d) "Queue"): due envelopes → server check → backend → report.
+//! The delivery worker (§4(d) "Queue"): due envelopes → server check → backend → report, one copy
+//! per recipient.
 //!
-//! Delivery is at-least-once. SES has no idempotency key, so a crash between the provider's accept
-//! and the envelope recording it resends once; the stable `Message-ID` lets receivers dedupe. What
-//! the worker guarantees instead:
-//! - once a provider id is recorded in the envelope, the message is **never resubmitted**; only
-//!   the `submitted` report is retried until the server has it;
-//! - a pause (admin, gate, global) holds mail already spooled, because every attempt asks `check`
+//! One copy each, because SES reports a complaint against everyone the message went to at the
+//! complainer's domain: with one recipient per provider id, only the person who complained can be
+//! blamed. The copies are the same bytes, so `To`/`Cc` still name everybody.
+//!
+//! Delivery is at-least-once. SES has no idempotency key, and it replaces our `Message-ID` on
+//! every submission, so nobody downstream can spot a repeat either: a crash between the provider's
+//! accept and the envelope recording it sends that one recipient a second copy. What the worker
+//! guarantees instead:
+//! - once a provider id is recorded in the envelope, that copy is **never resubmitted**; only the
+//!   `submitted` report is retried, and no other copy goes before the server has it;
+//! - a pause (admin, gate, global) holds mail already spooled, because every copy asks `check`
 //!   first;
-//! - nothing waits forever: a message not handed off within [`HORIZON_SECS`] of its creation is
-//!   reported `failed "expired"`;
+//! - nothing waits forever: a copy not handed off within [`HORIZON_SECS`] of the message's
+//!   creation is reported `failed "expired"`;
 //! - a server that is down or answers 5xx never costs mail: the envelope stays and the report is
-//!   retried. A 4xx (409: "this can never apply") is final, and the envelope goes.
+//!   retried. A 4xx (409: "this can never apply") is final.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +28,7 @@ use tokio::task::JoinSet;
 
 use crate::backend::{DeliveryBackend, Submission, SubmitError};
 use crate::policy::{PolicyClient, PolicyError};
-use crate::spool::{Envelope, Spool};
+use crate::spool::{Envelope, Report, Spool};
 
 /// First retry delay after a temporary provider failure; doubles per attempt.
 pub const BACKOFF_BASE_SECS: u64 = 30;
@@ -35,6 +41,9 @@ pub const HOLD_SECS: u64 = 300;
 pub const SERVER_RETRY_SECS: u64 = 30;
 /// Submissions in flight at once.
 pub const DEFAULT_CONCURRENCY: usize = 8;
+/// Copies of one message sent before it goes back in the queue, so a message to many recipients
+/// can't hold up everybody else's mail.
+pub const COPIES_PER_TURN: usize = 10;
 /// With nothing to wake it, the loop looks for due work this often.
 const POLL: Duration = Duration::from_secs(1);
 
@@ -59,6 +68,8 @@ pub struct TickStats {
     pub settled: usize,
     /// Envelopes kept for a later attempt.
     pub deferred: usize,
+    /// Envelopes that used up their turn with copies still to send, due again at once.
+    pub unfinished: usize,
     pub releases: usize,
 }
 
@@ -79,6 +90,7 @@ pub struct Worker {
 enum Outcome {
     Settled,
     Deferred,
+    Unfinished,
 }
 
 impl Worker {
@@ -105,8 +117,10 @@ impl Worker {
     /// Run forever on the wall clock.
     pub async fn run(self) {
         loop {
-            if let Err(e) = self.tick(crate::now_unix()).await {
-                tracing::error!(error = %e, "mail worker: spool read failed");
+            match self.tick(crate::now_unix()).await {
+                Ok(stats) if stats.unfinished > 0 => continue,
+                Ok(_) => {}
+                Err(e) => tracing::error!(error = %e, "mail worker: spool read failed"),
             }
             tokio::select! {
                 _ = self.wake.notified() => {}
@@ -137,6 +151,7 @@ impl Worker {
             match r {
                 Ok(Outcome::Settled) => stats.settled += 1,
                 Ok(Outcome::Deferred) => stats.deferred += 1,
+                Ok(Outcome::Unfinished) => stats.unfinished += 1,
                 Err(e) => {
                     tracing::error!(error = %e, "mail worker task panicked");
                     stats.deferred += 1;
@@ -164,116 +179,187 @@ impl Worker {
 }
 
 impl Inner {
-    async fn process(&self, mut env: Envelope, now: u64) -> Outcome {
-        if let Some(id) = env.submitted.clone() {
-            return self.report_submitted(env, &id, now).await;
+    /// One turn of one envelope: finish any unreported outcome, then send up to
+    /// [`COPIES_PER_TURN`] copies.
+    async fn process(&self, env: Envelope, now: u64) -> Outcome {
+        match self.turn(env, now).await {
+            Ok(outcome) | Err(outcome) => outcome,
         }
-        if let Some(reason) = env.failed.clone() {
-            return self.report_failed(env, &reason, now).await;
+    }
+
+    /// `Err` ends the turn early; it isn't a fault.
+    async fn turn(&self, mut env: Envelope, now: u64) -> Result<Outcome, Outcome> {
+        if let Some(r) = env.pending.take() {
+            env = self.report(env, r, now).await?;
         }
-        if now >= env.created_unix.saturating_add(HORIZON_SECS) {
-            return self.report_failed(env, "expired", now).await;
-        }
-        let recipients = match self.policy.check(&env.send_id).await {
-            Ok(CheckResponse::Proceed { recipients }) => {
-                match allowed(&env.recipients, &recipients) {
-                    Some(r) => r,
-                    None => {
-                        tracing::error!(send_id = %env.send_id,
-                            "mail check named recipients this send doesn't have; not sending");
-                        let next = schedule(&env, now, SERVER_RETRY_SECS);
-                        return self.defer(env, next).await;
+        let mut body = None;
+        for _ in 0..COPIES_PER_TURN {
+            if env.recipients.is_empty() {
+                break;
+            }
+            if now >= env.created_unix.saturating_add(HORIZON_SECS) {
+                return self.fail_rest(env, "expired", now).await;
+            }
+            env = self.check(env, now).await?;
+            let body = match &body {
+                Some(b) => b,
+                None => match self.spool.read_body(&env.send_id).await {
+                    Ok(b) => body.insert(b),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        tracing::error!(send_id = %env.send_id, "mail body missing from the spool");
+                        return self.fail_rest(env, "spool_body_lost", now).await;
                     }
+                    Err(e) => {
+                        tracing::error!(send_id = %env.send_id, error = %e, "mail body unreadable");
+                        let next = schedule(&env, now, SERVER_RETRY_SECS);
+                        return Err(self.defer(env, next).await);
+                    }
+                },
+            };
+            env = self.send_next(env, body, now).await?;
+        }
+        Ok(if env.recipients.is_empty() {
+            self.settle(env).await
+        } else {
+            self.defer(env, now).await;
+            Outcome::Unfinished
+        })
+    }
+
+    /// May the next copy go? Leaves `env.recipients` as those the server still allows.
+    async fn check(&self, mut env: Envelope, now: u64) -> Result<Envelope, Outcome> {
+        let delay = match self.policy.check(&env.send_id).await {
+            Ok(CheckResponse::Proceed { recipients }) => {
+                let allowed = allowed(&env.recipients, &recipients);
+                if !allowed.is_empty() {
+                    env.recipients = allowed;
+                    return Ok(env);
                 }
+                tracing::error!(send_id = %env.send_id,
+                    "mail check named only recipients this send doesn't have; not sending");
+                SERVER_RETRY_SECS
             }
             Ok(CheckResponse::Hold { reason }) => {
                 tracing::info!(send_id = %env.send_id, %reason, "mail held");
-                let next = schedule(&env, now, HOLD_SECS);
-                return self.defer(env, next).await;
+                HOLD_SECS
             }
             Ok(CheckResponse::Drop { reason }) => {
                 tracing::info!(send_id = %env.send_id, %reason, "mail dropped by the server");
-                return self.report_failed(env, "dropped", now).await;
+                return Err(match self.fail_rest(env, "dropped", now).await {
+                    Ok(o) | Err(o) => o,
+                });
             }
             Err(e) => {
                 // A 4xx here is a protocol fault, not a verdict: keep the mail; the horizon
                 // still ends it.
                 tracing::warn!(send_id = %env.send_id, error = %e, "mail check failed");
-                let next = schedule(&env, now, SERVER_RETRY_SECS);
-                return self.defer(env, next).await;
+                SERVER_RETRY_SECS
             }
         };
-        let body = match self.spool.read_body(&env.send_id).await {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::error!(send_id = %env.send_id, "mail body missing from the spool");
-                return self.report_failed(env, "spool_body_lost", now).await;
-            }
-            Err(e) => {
-                tracing::error!(send_id = %env.send_id, error = %e, "mail body unreadable");
-                let next = schedule(&env, now, SERVER_RETRY_SECS);
-                return self.defer(env, next).await;
-            }
-        };
+        let next = schedule(&env, now, delay);
+        Err(self.defer(env, next).await)
+    }
+
+    /// Submit the first recipient's copy and report what became of it.
+    async fn send_next(
+        &self,
+        mut env: Envelope,
+        body: &[u8],
+        now: u64,
+    ) -> Result<Envelope, Outcome> {
+        let recipient = env.recipients[0].clone();
         let sub = Submission {
             msg_id: &env.msg_id,
-            raw: &body,
+            raw: body,
             from: &env.from,
-            recipients: &recipients,
+            recipients: std::slice::from_ref(&recipient),
             provider_tenant: &env.provider_tenant,
             configuration_set: &env.configuration_set,
         };
-        match self.backend.submit(&sub).await {
+        let outcome = match self.backend.submit(&sub).await {
             Ok(id) => {
-                // Record the id before reporting: from here on this message is never resubmitted.
-                env.submitted = Some(id.clone());
+                tracing::info!(send_id = %env.send_id, provider_id = %id, "mail submitted");
+                let r = Report::Submitted {
+                    recipient,
+                    provider_message_id: id,
+                };
+                // Record the id before reporting: from here on this copy is never resubmitted.
+                env.pending = Some(r.clone());
                 if let Err(e) = self.spool.update(&env).await {
                     tracing::error!(send_id = %env.send_id, error = %e,
                         "mail: couldn't record the provider id; a crash now would resend");
                 }
-                tracing::info!(send_id = %env.send_id, provider_id = %id, "mail submitted");
-                self.report_submitted(env, &id, now).await
+                r
             }
             Err(SubmitError::Temporary(code)) => {
                 env.attempts = env.attempts.saturating_add(1);
+                // Next time start with somebody else, in case it's this recipient's copy that
+                // keeps failing.
+                env.recipients.rotate_left(1);
                 let next = schedule(&env, now, backoff(env.attempts));
                 tracing::warn!(send_id = %env.send_id, %code, attempts = env.attempts,
                     "mail submit failed temporarily");
-                self.defer(env, next).await
+                return Err(self.defer(env, next).await);
             }
             Err(SubmitError::Permanent(code)) => {
                 tracing::warn!(send_id = %env.send_id, %code, "mail refused by the provider");
-                self.report_failed(env, &code, now).await
+                Report::Refused {
+                    recipient,
+                    reason: code,
+                }
             }
-        }
+        };
+        env.attempts = 0;
+        self.report(env, outcome, now).await
     }
 
-    async fn report_submitted(&self, env: Envelope, id: &str, now: u64) -> Outcome {
-        match self.policy.submitted(&env.send_id, id).await {
-            Ok(()) => self.settle(env).await,
+    /// Tell the server `r`, and take the copies it settles off the envelope. `Err` when the server
+    /// couldn't be told: `r` stays in the envelope and nothing more is sent until it lands.
+    async fn report(&self, mut env: Envelope, r: Report, now: u64) -> Result<Envelope, Outcome> {
+        let id = env.send_id.as_str();
+        let (recipient, told) = match &r {
+            Report::Submitted {
+                recipient,
+                provider_message_id,
+            } => {
+                let told = self.policy.submitted(id, recipient, provider_message_id);
+                (Some(recipient), told.await)
+            }
+            Report::Refused { recipient, reason } => {
+                let told = self.policy.failed(id, Some(recipient), reason);
+                (Some(recipient), told.await)
+            }
+            Report::Failed { reason } => (None, self.policy.failed(id, None, reason).await),
+        };
+        match told {
+            Ok(()) => {}
+            // The server will never record it: for `failed`, it's already settled; for
+            // `submitted`, the send is gone or the provider id is a duplicate. Retrying can't
+            // change that, and resubmitting would double-send.
             Err(PolicyError::Final(status)) => {
-                // The server will never record it (settled meanwhile, or a duplicate provider
-                // id). Retrying can't change that, and resubmitting would double-send.
-                tracing::error!(send_id = %env.send_id, status, "mail submitted report refused");
-                self.settle(env).await
+                if matches!(r, Report::Submitted { .. }) {
+                    tracing::error!(send_id = %id, status, "mail submitted report refused");
+                }
             }
             Err(e) => {
-                tracing::warn!(send_id = %env.send_id, error = %e, "mail submitted report deferred");
-                self.defer(env, now + SERVER_RETRY_SECS).await
+                tracing::warn!(send_id = %id, error = %e, "mail report deferred");
+                env.pending = Some(r);
+                return Err(self.defer(env, now + SERVER_RETRY_SECS).await);
             }
         }
+        match recipient {
+            Some(to) => env.recipients.retain(|r| r != to),
+            None => env.recipients.clear(),
+        }
+        env.pending = None;
+        Ok(env)
     }
 
-    async fn report_failed(&self, mut env: Envelope, reason: &str, now: u64) -> Outcome {
-        match self.policy.failed(&env.send_id, reason).await {
-            // 409: already settled (e.g. the server dropped it). Either way it's over.
-            Ok(()) | Err(PolicyError::Final(_)) => self.settle(env).await,
-            Err(e) => {
-                tracing::warn!(send_id = %env.send_id, error = %e, "mail failed report deferred");
-                env.failed = Some(reason.to_owned());
-                self.defer(env, now + SERVER_RETRY_SECS).await
-            }
-        }
+    /// No copy still waiting will ever go.
+    async fn fail_rest(&self, env: Envelope, why: &str, now: u64) -> Result<Outcome, Outcome> {
+        let r = Report::Failed { reason: why.into() };
+        let env = self.report(env, r, now).await?;
+        Ok(self.settle(env).await)
     }
 
     async fn settle(&self, env: Envelope) -> Outcome {
@@ -296,16 +382,14 @@ impl Inner {
     }
 }
 
-/// The spooled recipients the server still allows, in the sender's own spelling. `None` unless
-/// they are exactly the server's (canonical) set, and at least one: the server meters that set, and
-/// with no explicit recipient the provider would read them from the headers.
-fn allowed(spooled: &[String], server: &[String]) -> Option<Vec<String>> {
-    let keep: Vec<String> = spooled
+/// The spooled recipients the server still allows, in the sender's own spelling. Only ever fewer
+/// than the envelope holds: a copy already settled here isn't sent again whatever the server says.
+fn allowed(spooled: &[String], server: &[String]) -> Vec<String> {
+    spooled
         .iter()
         .filter(|r| canonical_address(r).is_some_and(|c| server.contains(&c)))
         .cloned()
-        .collect();
-    (!keep.is_empty() && keep.len() == server.len()).then_some(keep)
+        .collect()
 }
 
 #[cfg(test)]
@@ -325,8 +409,7 @@ mod tests {
             created_unix: created,
             attempts: 0,
             next_attempt_unix: created,
-            submitted: None,
-            failed: None,
+            pending: None,
         }
     }
 
@@ -339,16 +422,16 @@ mod tests {
     }
 
     #[test]
-    fn only_the_servers_exact_set_is_submitted() {
+    fn only_recipients_both_sides_still_have_are_sent_to() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let spooled = v(&["Ann@Ex.example", "bob@ex.example"]);
         let both = v(&["ann@ex.example", "bob@ex.example"]);
-        assert_eq!(allowed(&spooled, &both), Some(spooled.clone()));
-        assert_eq!(allowed(&spooled, &both[..1]), Some(v(&["Ann@Ex.example"])));
-        assert_eq!(allowed(&spooled, &[]), None);
-        assert_eq!(allowed(&spooled, &v(&["eve@ex.example"])), None);
+        assert_eq!(allowed(&spooled, &both), spooled);
+        assert_eq!(allowed(&spooled, &both[..1]), v(&["Ann@Ex.example"]));
+        assert!(allowed(&spooled, &[]).is_empty());
+        assert!(allowed(&spooled, &v(&["eve@ex.example"])).is_empty());
         let extra = v(&["ann@ex.example", "eve@ex.example"]);
-        assert_eq!(allowed(&spooled, &extra), None);
+        assert_eq!(allowed(&spooled, &extra), v(&["Ann@Ex.example"]));
     }
 
     #[test]

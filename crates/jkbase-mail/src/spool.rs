@@ -47,21 +47,34 @@ pub struct Envelope {
     pub msg_id: String,
     /// The header From addr-spec (the provider's FromEmailAddress).
     pub from: String,
+    /// Whose copy is still to be sent or reported, in the sender's spelling. One leaves the list
+    /// once the server has recorded what became of their copy.
     pub recipients: Vec<String>,
     /// Body bytes, counted against the project's queued-bytes ceiling.
     pub size: u64,
     pub created_unix: u64,
-    /// Submission attempts the provider refused temporarily (drives the backoff).
+    /// Temporary provider failures since it last took or refused a copy (drives the backoff).
     pub attempts: u32,
     pub next_attempt_unix: u64,
-    /// The provider accepted it with this id but the server hasn't recorded that yet: only the
-    /// report is retried, never the submission.
+    /// What became of a copy (or of all that were left) that the server hasn't recorded yet. Only
+    /// the report is retried, and nothing else is sent before it lands.
     #[serde(default)]
-    pub submitted: Option<String>,
-    /// It will never be sent, for this content-free reason, but the server hasn't recorded that
-    /// yet: only the report is retried.
-    #[serde(default)]
-    pub failed: Option<String>,
+    pub pending: Option<Report>,
+}
+
+/// An outcome to report to the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "report", rename_all = "snake_case")]
+pub enum Report {
+    /// The provider accepted this recipient's copy.
+    Submitted {
+        recipient: String,
+        provider_message_id: String,
+    },
+    /// The provider refused this recipient's copy for good, for this content-free reason.
+    Refused { recipient: String, reason: String },
+    /// No copy still waiting will ever go.
+    Failed { reason: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -198,8 +211,7 @@ impl Spool {
             created_unix: now,
             attempts: 0,
             next_attempt_unix: now,
-            submitted: None,
-            failed: None,
+            pending: None,
         };
         let res = self.write_new(&env, body).await;
         if res.is_err() {

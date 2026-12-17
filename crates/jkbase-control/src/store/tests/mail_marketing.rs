@@ -58,7 +58,7 @@ pub(super) fn mail_from(store: &Store, secret: &str, from: &str, to: &str, list:
         now,
     ));
     let pid = format!("prov-{}", a.send_id);
-    store.submitted_mail_send(&a.send_id, &pid, now).unwrap();
+    store.submitted_mail_send(&a.send_id, to, &pid, now).unwrap();
     token_of(&a)
 }
 

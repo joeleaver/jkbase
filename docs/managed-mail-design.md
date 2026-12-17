@@ -736,20 +736,37 @@ better one):**
   any other quoted local part refused. Domain: lowercase IDNA A-labels, ≥ 2 labels, no trailing
   dot. Outbound also requires ASCII (no SMTPUTF8 local parts). The edge's parser admits only
   addresses that have one, and sends the quoted dot-atom unquoted.
-- **Pauses stop spooled mail too.** The edge asks `/v1/check` before every submission attempt: a
+- **One copy per recipient** (decided 2026-12-17). SES's complaint event lists *everyone* the
+  message went to at the complainer's domain, not who complained, so one submission to several
+  people meant one person's complaint suppressed, and counted against the gate, all of them. Now a
+  message is spooled once and submitted separately to each recipient; every copy has the same
+  bytes, so `To`/`Cc` still name everybody. The send record keeps a provider id per recipient
+  (`sent`) or why theirs didn't go (`unsent`), an event counts only for the recipient its id was
+  recorded for, and each copy is metered and refunded by itself. The send is `submitted` once every
+  copy is settled and at least one went. SES bills and rate-limits by recipient either way. A
+  message sends at most 10 copies before it goes back in the queue, so a long recipient list
+  doesn't hold up other mail. This is for the transactional stream (marketing already has one
+  recipient per send); §12.2 has the mailbox question.
+- **"Not spam" isn't a complaint.** SES delivers some feedback reports as complaints in which nobody
+  complained: `complaintFeedbackType` `not-spam` (a recipient taking a message *out* of spam) and
+  `auth-failure` (a receiver's authentication report). The edge drops both. Any other type, or no
+  type, counts.
+- **Pauses stop spooled mail too.** The edge asks `/v1/check` before every copy: a
   pause holds the message (it still expires at 24 h), a lost approval or project drops it.
 - **A recipient suppressed while a message waits is dropped from it** (both streams; decided
   2026-12-17), and the others still get it. The server takes them off the send record at
   `/v1/check`, returns their share of the daily cap, and answers with the recipients left; the edge
-  submits to exactly those, or retries later if they don't match its own envelope. Lifting the
-  suppression doesn't put them back. If nobody is left the send fails. They are listed as
+  submits only to those of them it hasn't settled itself. Lifting the
+  suppression doesn't put them back. If nobody is left the send ends (failed, if no copy had
+  gone). They are listed as
   `suppressed` in the mail log, and the message's own `To`/`Cc` headers still name them.
 - **A NotFound from SendEmail is temporary**: our configuration set or tenant mid re-create is a
   platform fault, not the sender's. A 4xx from our own server other than 400/409/413 (a 404 or
   405 from version skew) is retried, never a silent drop.
 - **Delivery is at-least-once.** SES has no idempotency key: a crash after SES accepted but before
-  the edge recorded the id can resend. The `Message-ID` (from the From domain) is stable, so
-  recipients' clients dedupe. Once the id is recorded only the report is retried.
+  the edge recorded the id can send that one recipient a second copy. Nothing downstream can spot
+  it: SES replaces the `Message-ID` and `Date` we stamp with its own on every submission. Once the
+  id is recorded only the report is retried, and no other copy goes until it lands.
 - **The spool** keeps envelopes in `RedbControlStore` and bodies as fsync'd files (temp, fsync,
   rename, fsync dir) before `202`; `LocalFsBlobStore` wasn't used because it doesn't fsync the
   directory after its rename. The per-project queued-bytes cap is reserved before any write.
@@ -1493,7 +1510,17 @@ aliases, quotas, the filter, JMAP) and its memory footprint per idle instance.
   third kind of sender (today only app VMs are; §4(a) refuses others). Per-mailbox caps can't rest
   on source IP alone, since every mailbox shares the VM's address, and the VM is tenant-controlled.
   So jkbase enforces the per-project caps itself, and per-mailbox limits are Stalwart's, defence in
-  depth only. Forwarding and auto-replies would relay inbound spam out through SES. Phase 2 needs
+  depth only. Two things must be settled before SES carries mailbox mail:
+  - **Complaints.** One copy per recipient (§4(f)) is right for transactional mail, not
+    necessarily here: a person writing to six colleagues is one message, and blocking their future
+    mail to an address because of one report is worse than in bulk mail. Suggested for `personal`:
+    one submission to everyone, and a complaint that could be any of several people counts once and
+    suppresses nobody. The stream needs its own suppression and gate rules.
+  - **`Message-ID`.** SES replaces it, so the copy in the user's Sent folder has a different id
+    from the one recipients get and reply to, which breaks threading by `In-Reply-To`. Either the
+    Sent copy takes SES's id after submission, or `personal` mail goes out another way.
+
+  Forwarding and auto-replies would relay inbound spam out through SES. Phase 2 needs
   SRS and ARC for forwards, caps on both, and no forwarding of mail that failed DMARC.
 - **Spam:** Stalwart's built-in filter (including its Bayesian classifier, trained per mailbox by
   moving mail to Junk) runs on the LMTP path. This is the open-source filtering D14 points to.
