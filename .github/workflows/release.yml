@@ -5,7 +5,7 @@ name: Release CLI
 # workspace version (Cargo.toml `[workspace.package] version`), which is also what the server
 # advertises at `GET /cli`; so tag + publish BEFORE deploying a server that advertises it.
 # Pull requests touching the CLI build the Linux and Windows targets (no release) so a break shows
-# before merge. macOS runs for releases only: its runners are scarce enough that PRs sat unmerged
+# before merge. macOS runs for tags and manual runs only: its runners are scarce enough that PRs sat unmerged
 # waiting for one. Start this workflow by hand on main before tagging to run all of it without
 # releasing anything.
 on:
@@ -152,9 +152,9 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cli-v')
     needs: [build, install-sh, install-ps1]
     runs-on: ubuntu-24.04
-    # Holds the CLI_SIGNING_KEY secret. The environment admits only `cli-v*` tags AND needs a
-    # maintainer's approval per run: a tag runs the workflow file AT that tag, so the tag pattern
-    # alone wouldn't stop someone with push rights. Setup + rotation: docs/cli-release-signing.md.
+    # Holds the CLI_SIGNING_KEY secret. The environment admits only `cli-v*` tags. A tag runs the
+    # workflow file AT that tag, so anyone with push rights can reach the key: an accepted trust
+    # decision. That, setup and rotation: docs/cli-release-signing.md.
     environment: cli-release
     permissions:
       contents: write
