@@ -186,14 +186,43 @@ deploy that ships Part A ships that too, and needs Joe's yes.
 
 ## Part B: public files and the CDN
 
+### What a tenant writes
+
+Both settings live in `jkbase.toml`, so they ship and roll back with the deploy:
+
+```toml
+# Public files: these key prefixes may be read by anyone. Everything else stays private.
+[storage.public]
+pw-assets = ["releases/"]
+
+# Optional: put the public files behind a CDN. Without this block they are served by jkbase directly.
+[cdn]
+enabled = true
+domain = "assets.playweft.com"   # optional; the default is playweft.files.jkbase.app
+```
+
+A file at `releases/game-1/engine.wasm` in bucket `pw-assets` is then at
+`https://playweft.files.jkbase.app/pw-assets/releases/game-1/engine.wasm`. That address stays the same with or
+without the CDN, so switching it on or off needs no change in the app. The CDN starts working once the project
+has a CDN budget (see "Paying for CDN traffic"). Until then, jkbase keeps serving the files itself.
+
+The CLI shows the result: `jkbase storage public` lists the public prefixes and their addresses, and
+`jkbase cdn` shows whether the CDN is on, its usage this month and the budget.
+
 ### Public files
 
-- A bucket gets a public-read setting for key prefixes, for example `releases/`. The default stays private.
-  Only single-object GET and HEAD are public, never listing.
-- Address: `https://<project>.<files domain>/<bucket>/<key>`. It should be **a separate domain**, not
-  `jkbase.app`. Tenants will publish HTML and scripts there, and an abuse report or browser blocklist
-  entry should not touch the platform's own domain. One hostname per project keeps tenants apart in the browser,
-  and the domain must be on the Public Suffix List, or one project could set cookies for its neighbours.
+- Only single-object GET and HEAD are public, never listing, and only under the listed prefixes. A prefix must
+  end in `/`; an empty prefix (the whole bucket) needs an explicit `[""]`.
+- **The address is under `jkbase.app`:** `<project>.files.jkbase.app`, covered by one wildcard certificate,
+  `*.files.jkbase.app`, issued the way wildcard domains already are. No new domain is needed. Tenants' sites
+  already publish HTML under `jkbase.app`, so a files subdomain adds no new kind of exposure.
+- **A tenant's own domain** works as it does for sites: the owner adds a record, jkbase checks it, and only then
+  serves it. Without the CDN it points at jkbase; with it, at the project's CDN zone, which gets its own
+  certificate for that name.
+- One hostname per project keeps projects apart in the browser.
+- Every file there is sent with `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`. An
+  uploaded HTML or SVG file then can't run script under `jkbase.app` or set cookies for it. Pages belong on the
+  project's site; the files host serves only data.
 - The owner sets `Cache-Control` per object, as the store already supports. Without one, use a short lifetime.
 - Files are streamed by the object-store service. No VM is involved. Byte counting, quota and the
   concurrent read limits from Part A apply.
@@ -201,6 +230,14 @@ deploy that ships Part A ships that too, and needs Joe's yes.
   game on another host, including a COEP one, can load them.
 
 This is useful without any CDN: the links are stable, so browsers can cache them.
+
+### Switching the CDN on
+
+- jkbase creates the project's zone, with our files host as its origin. It then repoints the project's name
+  under `files.jkbase.app` to the zone, a single DNS record in the zone jkbase already manages.
+- A tenant domain is repointed by the tenant. `jkbase cdn` shows the target and waits until the record is right.
+- Switching off points the name back at jkbase, and visitors may see the provider's error until DNS catches up.
+  Running out of budget does not switch it back by itself (see "Paying for CDN traffic").
 
 ### The CDN
 
@@ -254,8 +291,8 @@ usage. Charging for it is left to whatever billing comes later.
   that, because prices differ about sixfold between regions. Keep the records as long as billing needs them.
 - **The zone's own monthly cap** is the backstop if polling fails or lags. It is set to the budget, and changed
   when the budget changes. Confirm on the trial zone how the cap counts and when it resets.
-- **When the budget runs out,** the zone is disabled and visitors get the provider's error. It must not fall back to
-  serving from our host, or the bytes would quietly move onto the bandwidth quota.
+- **When the budget runs out,** the zone is disabled. The address can be pointed back at jkbase, but only
+  explicitly, after which the bytes count against the bandwidth quota. It never happens silently.
 - **Origin fetches** (the CDN filling its cache from us) are recorded as the platform's cost, not the tenant's.
   With Origin Shield they are small.
 - **Shown to the owner:** usage this month, the budget, and an estimated cost at list price.
@@ -297,7 +334,7 @@ Build this only if DevelUp, or another app, carries game files through its own s
 | 3 | Compression job and content-hash `ETag` | Card `cmrcm5ses0003k4f3gkh49x7b` |
 | 4 | Header settings per site | Card `cmr2j82ne00l3k4f31g1sivl7` |
 | 5 | Count `storage.` downloads, shown but not enforced | |
-| 6 | Public files on their own domain | |
+| 6 | Public files: `[storage.public]`, `*.files.jkbase.app`, tenant domains | |
 | 7 | Trial zone, then `CdnProvider` and usage counting | After 5 and 6 |
 | 8 | Send-object header | Only if needed |
 
@@ -310,7 +347,7 @@ gets the adversarial review `CLAUDE.md` asks for.
 |---|---|---|
 | 1 | How is CDN traffic paid for? | **Decided:** billed separately, with its own monthly budget per project. Price and invoicing come with billing |
 | 2 | May the CDN company see public files? They pass through it unencrypted | Yes, as it is opt-in and public files only |
-| 3 | Which domain for public files? | A separate one. `jkhost.app` exists, but it is planned for mail DNS, and a blocklisting would hurt mail too. Prefer a new domain |
+| 3 | Which domain for public files? | No new domain (Joe's preference): `<project>.files.jkbase.app`, or the tenant's own |
 | 4 | Start counting storage downloads against the quota? | Show the number for a month, then decide |
 | 5 | How does DevelUp store and send game files? | Decides whether Part C is built |
 
