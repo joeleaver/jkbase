@@ -207,7 +207,8 @@ This is useful without any CDN: the links are stable, so browsers can cache them
 - **Opt-in per project.** Only the files address goes through it. Sites, APIs and logins never do.
 - **One CDN zone per project**, created through the provider's API. A shared cache between tenants then
   doesn't exist, traffic is reported per project, and one project can be cut off alone.
-- The origin request carries a secret header, so origin can tell a CDN fetch from a visitor and not bill both.
+- The origin request carries a secret header, so origin can tell a CDN fetch from a visitor. CDN fetches don't
+  count against the project's bandwidth quota (see "Paying for CDN traffic").
 - No cookies in either direction, only GET and HEAD, and errors aren't cached. Origin sends
   `private, no-store` on anything that isn't a public file.
 - Overwriting, deleting or un-publishing a file purges it. A project delete or an abuse takedown removes the
@@ -229,9 +230,7 @@ List prices, read on the providers' own pages on 2026-12-17:
 | **CloudFront** | 1 TB a month free, then $0.085 in North America and Europe | Workable, at 8.5 times Bunny's price |
 
 At Bunny's North America and Europe price, a 143 MB first visit costs about $0.0014, so 10,000 first visits
-(1.43 TB) cost about $14. A project using the whole default quota of 100 GiB costs about $1, or about
-$6.44 if every visitor were in the dearest region. That quota is also only about 750 such first visits, so a
-popular game needs a raised one.
+(1.43 TB) cost about $14. 100 GiB costs about $1, or about $6.44 if every visitor were in the dearest region.
 
 Check on a trial zone before building on it:
 
@@ -242,13 +241,24 @@ Check on a trial zone before building on it:
 - Whether the terms allow reselling to our tenants and distributing games. Not found in the docs.
 - Account limits: 500 zones and 10 hostnames per zone by default, raised on request.
 
-### Counting and capping CDN traffic
+### Paying for CDN traffic
 
-- Poll each zone's usage and add it to the project's monthly bandwidth.
-- Set the zone's own monthly cap as a backstop if polling fails or lags: what the zone has **already sent this
-  month plus** what is left of the quota. The remainder alone would stop a project at half its quota. Confirm
-  on the trial zone that the cap counts this way.
-- Over quota, the zone is disabled. It must not fall back to serving from our host.
+Decided by Joe, 2026-12-17: **CDN traffic is billed separately**, not taken from the project's bandwidth quota.
+The quota keeps covering what our host sends. jkbase has no billing system yet, so this design records and caps
+usage. Charging for it is left to whatever billing comes later.
+
+- **A CDN budget per project:** a monthly limit in GB, apart from the bandwidth quota. It starts at zero, so the
+  CDN can't be switched on until a budget is set. Who may set it, the platform admin or the owner, is decided
+  with billing.
+- **Metering:** poll each zone's usage and record it per project and month, by region if the provider reports
+  that, because prices differ about sixfold between regions. Keep the records as long as billing needs them.
+- **The zone's own monthly cap** is the backstop if polling fails or lags. It is set to the budget, and changed
+  when the budget changes. Confirm on the trial zone how the cap counts and when it resets.
+- **When the budget runs out,** the zone is disabled and visitors get the provider's error. It must not fall back to
+  serving from our host, or the bytes would quietly move onto the bandwidth quota.
+- **Origin fetches** (the CDN filling its cache from us) are recorded as the platform's cost, not the tenant's.
+  With Origin Shield they are small.
+- **Shown to the owner:** usage this month, the budget, and an estimated cost at list price.
 
 ### What Playweft would change
 
@@ -298,7 +308,7 @@ gets the adversarial review `CLAUDE.md` asks for.
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | How is CDN traffic paid for? | Count it in the project's bandwidth quota; charge only for a raised quota |
+| 1 | How is CDN traffic paid for? | **Decided:** billed separately, with its own monthly budget per project. Price and invoicing come with billing |
 | 2 | May the CDN company see public files? They pass through it unencrypted | Yes, as it is opt-in and public files only |
 | 3 | Which domain for public files? | A separate one. `jkhost.app` exists, but it is planned for mail DNS, and a blocklisting would hurt mail too. Prefer a new domain |
 | 4 | Start counting storage downloads against the quota? | Show the number for a month, then decide |
