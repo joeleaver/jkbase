@@ -309,34 +309,55 @@ This is useful without any CDN: the links are stable, so browsers can cache them
 
 For files that only some visitors may fetch: paid downloads, games for logged-in players, builds for testers.
 The app decides who may have a file, asks jkbase for a link, and hands that link to the visitor. The visitor then
-fetches the bytes from the files address or the CDN, never through the app.
+fetches the bytes from jkbase or the CDN, never through the app.
 
-- `[storage.signed]` lists prefixes the same way as `[storage.public]`, with the same rules: own root only, a
-  prefix ends in `/`, it is checked on the decoded key, it takes effect at the commit point, and a rollback can
-  narrow it but never widen it. A prefix can't be both public and signed.
-- The app gets a link from the object-store service: a new call that only a key for that bucket may make, given
-  the bucket, key and lifetime. The lifetime is capped at 7 days, and defaults to 1 hour.
-- **Without the CDN,** jkbase signs and checks the link itself, on the files address: an HMAC over the project,
-  bucket, key and expiry, with a key per project kept on the host. A link for one file can't fetch another, and
-  a link from one project means nothing in another.
-- **With the CDN,** the link uses the provider's own signing (Bunny's token authentication, its SHA-256 method),
-  so the CDN checks it at the edge. The signing key is per zone, set by jkbase, and never leaves the host. The
-  link is for one file only, not a whole folder.
-- **Origin still checks.** A CDN fetch for a signed key must carry the zone's origin secret, and origin answers
-  it only for keys under a signed prefix. A visitor reaching origin directly needs a valid jkbase signature.
-  Without one, the answer is 404, the same as a missing key.
-- **What the signature doesn't change:** the cached copy. The signature is left out of the cache key, so every
-  visitor's link hits the same copy. That must be confirmed on the trial zone; if Bunny keeps it in the key,
-  signed files are not cached at the edge and gain nothing from the CDN.
-- **Limits, said plainly to tenants:**
-  - Anyone holding a link can share it until it expires. Short lifetimes are the only defence. Binding a link
-    to the visitor's IP is optional, as mobile visitors change addresses.
-  - Un-publishing a file, or deleting it, purges it from the CDN. Links already handed out stop working then.
-  - Changing the signing key (`jkbase storage rotate-signing-key`) ends every link at once.
-  - Signed files pass through the CDN company unencrypted, as public files do.
-- Signed files get the same headers as public ones, except `Cache-Control: private` toward browsers, so a shared
-  computer doesn't keep them.
-- Bytes are counted as for public files: by us without the CDN, against the CDN budget with it.
+**Their own address.** Signed files are served only at `<project>.signed.jkbase.app` (or a tenant subdomain set
+for them), never at the public files address. With the CDN, they get **their own zone**, apart from the public
+one. Token checking is a setting for a whole zone, so one zone can't check links on signed files and leave public
+files open. `signed` joins the reserved names, and one more wildcard certificate covers `*.signed.jkbase.app`.
+
+**Which keys are signed.**
+- `[storage.signed]` lists prefixes as `[storage.public]` does, with the same rules: own root only, a prefix
+  ends in `/`, it is checked on the decoded key, it takes effect at the commit point, and a rollback can narrow it
+  but never widen it.
+- **No key may match both lists.** A deploy is refused if any public prefix is a prefix of a signed one, or the
+  other way round. So public `[""]` with any signed prefix is refused.
+- The public address answers 404 for every signed key, and the signed address answers 404 for every key that
+  isn't signed. Both check on every request.
+
+**One link format, checked the same way everywhere.**
+- A link is the file's address plus two query parameters: an expiry, and an HMAC-SHA256 over the path and the
+  expiry. The signed address accepts exactly those two parameters and refuses any other; the public address
+  still refuses all query strings.
+- The format is the CDN provider's own (Bunny's token authentication, its HMAC-SHA256 method), so the CDN edge
+  can check it. jkbase's own origin checks the same format with the same key, so a link works whether or not
+  the CDN is on, and through any switch between them.
+- **The key is per project.** It is made when the project is made and destroyed when it is deleted, so a later
+  project with the same name never accepts an old link. It never leaves the host and never reaches a VM. When
+  the CDN is switched on, jkbase sets the zone's token key to it. If the provider can't take a chosen key, the
+  project's key is replaced by the zone's at switch-on, which ends links already handed out (said at switch-on).
+- The link API is a new object-store call that only a key for that bucket may make. It refuses a key outside a
+  signed prefix. The lifetime is capped at 7 days, and defaults to 1 hour.
+
+**Origin with the CDN on.** A fetch from the signed zone carries that zone's origin secret, and origin answers it
+only for signed keys. Origin serves that zone only once jkbase has read the zone's settings back from the
+provider and seen token checking on; it reads them again daily, and stops serving the zone if they have changed.
+A visitor reaching origin directly needs a valid link, as without the CDN.
+
+**Caching.** Toward browsers, signed files get `Cache-Control: private`. Toward the CDN, origin sends a header
+the zone uses for its own cache time (on Bunny, the edge-only `CDN-Cache-Control`), so the edge still caches.
+The signature is left out of the cache key, so every visitor's link hits the same cached copy.
+
+**Limits, said plainly to tenants:**
+- Anyone holding a link can share it until it expires. Short lifetimes are the defence. Binding a link to the
+  visitor's IP is optional, as mobile visitors change addresses.
+- A link names the key, not its content. Overwriting the file changes what the link fetches; name files by
+  content hash where that matters.
+- Deleting a file, or un-signing its prefix, purges it from the CDN and ends its links.
+- `jkbase storage rotate-signing-key` ends every link at once.
+- Signed files pass through the CDN company unencrypted, as public files do.
+
+Bytes are counted as for public files: by us without the CDN, against the CDN budget with it.
 
 ### Switching the CDN on
 
@@ -401,8 +422,9 @@ At Bunny's North America and Europe price, a 143 MB first visit costs about $0.0
 Check on a trial zone before building on it:
 
 - Whether the cache key includes the query string. Bunny's own pages disagree.
-- Whether the signature of a signed link is left out of the cache key, and which signing method Bunny
-  currently checks. Its own pages describe two different SHA-256 formulas.
+- For signed files: whether the signature is left out of the cache key, which signing method Bunny checks (its
+  pages describe two SHA-256 formulas), whether a zone's token key can be set through the API, and whether
+  `CDN-Cache-Control` lets the edge cache a file the browser gets as `private`.
 - Whether `private` and `no-store` are honoured, and whether `.wasm` arrives with Brotli intact.
 - How late the usage figures are, and how exactly the monthly cap cuts off.
 - How files of several hundred MB and range requests behave on a cache miss.
