@@ -1,28 +1,22 @@
 //! The in-VM static file server: a site's (or the image root's) files over HTTP, for an
-//! untrusted client. `request_path` turns the URI path into a path under the root;
-//! `policy` decides headers from the resolved name.
+//! untrusted client. `jkbase_routing::StaticWalk` decides which paths to look at and what
+//! the answer is; this module resolves each path on disk and builds the response. `policy`
+//! decides headers from the resolved name.
 
 mod policy;
-mod request_path;
 
 use anyhow::Result;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::HeaderValue;
 use hyper::{HeaderMap, Request, Response, StatusCode, Uri};
-use policy::{
-    RangeOutcome, cache_control, guess_mime, has_asset_extension, not_modified, parse_range,
-};
-use request_path::{PathError, SitePath};
+use jkbase_routing::{Found, StaticAnswer, StaticWalk, Step, folder_location};
+use policy::{RangeOutcome, cache_control, guess_mime, not_modified, parse_range};
 use std::fs::Metadata;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
-/// A folder's index document, tried in this order — the root included. `.htm` and
-/// `.shtml` are what legacy (Apache-era) sites use.
-const INDEX_FILES: [&str; 3] = ["index.html", "index.htm", "index.shtml"];
 
 /// The conditional / range request headers a static GET honors. Cloned out of the
 /// request so it can cross the `serve_static` / SPA-fallback boundary cheaply.
@@ -80,68 +74,48 @@ async fn serve_static(
     block_internal: bool,
     conds: &ReqConds,
 ) -> Result<Response<Full<Bytes>>, hyper::Error> {
-    // Decode before anything touches the filesystem. A dot segment is refused outright;
-    // a malformed path never reaches the filesystem, but on an SPA site it may still be
-    // a client route (`/tag/100%`, which browsers send unescaped), so it gets the app.
-    let parsed = SitePath::parse(path);
-    if parsed == Err(PathError::DotSegment) {
-        return Ok(not_found());
-    }
     let Ok(root) = tokio::fs::canonicalize(root).await else {
         return Ok(not_found());
     };
-    // Whether the CLIENT asked for a folder (`/sub/`). Taken from the client's path, not
-    // the in-site one: a mounted site's own root arrives here as `""` from `/play`. An
-    // empty client path (authority-form) names the root itself.
-    let dir_form = client.path().is_empty() || client.path().ends_with('/');
-
-    if let Ok(site_path) = &parsed {
-        match locate(&root, &site_path.under(&root), block_internal).await {
-            // `file/` is not the file (Apache/nginx 404 it too): fall through.
-            Some(Located::File(file, meta)) if !dir_form => {
-                return Ok(serve_file(&file, &meta, conds).await);
-            }
-            Some(Located::Dir(dir)) => {
-                if let Some((index, meta)) = find_index(&root, &dir, block_internal).await {
-                    // `/sub` → `/sub/`, so the index's relative links resolve inside it.
-                    if !dir_form {
-                        return Ok(redirect_to_folder(client));
+    let (mut walk, mut step) = StaticWalk::new(path, client.path(), spa);
+    // The file the last probe found; every answer that serves a file names that probe.
+    let mut last_file: Option<(PathBuf, Metadata)> = None;
+    let answer = loop {
+        match step {
+            Step::Probe(site_path) => {
+                let found = match locate(&root, &site_path.under(&root), block_internal).await {
+                    Some(Located::File(file, meta)) => {
+                        last_file = Some((file, meta));
+                        Found::File
                     }
-                    return Ok(serve_file(&index, &meta, conds).await);
-                }
+                    Some(Located::Dir) => Found::Dir,
+                    None => Found::Missing,
+                };
+                step = walk.found(found);
             }
-            _ => {}
+            Step::Answer(answer) => break answer,
         }
-    }
-
-    // SPA fallback serves the root index for a route-like path so client-side routing
-    // resolves. A missing path that LOOKS like a build asset (`.wasm`/`.js`/`.css`/…,
-    // judged on the DECODED name so `app%2Ejs` counts) 404s instead: serving HTML in its
-    // place would let a client holding a stale index.html (old asset hash) fetch HTML as
-    // wasm/js and break `instantiate`. The fallback is a fresh document, so
-    // conditional/range headers meant for the missing asset don't apply — serve it whole.
-    let looks_like_asset = match &parsed {
-        Ok(site_path) => site_path
-            .last()
-            .is_some_and(|name| has_asset_extension(Path::new(name))),
-        Err(_) => has_asset_extension(Path::new(path)),
     };
-    if spa
-        && !looks_like_asset
-        && let Some((index, meta)) = find_index(&root, &root, block_internal).await
-    {
-        return Ok(serve_file(&index, &meta, &ReqConds::default()).await);
-    }
-    Ok(match parsed {
-        Ok(_) => not_found(),
-        Err(_) => plain(StatusCode::BAD_REQUEST),
+    Ok(match (answer, &last_file) {
+        (StaticAnswer::File(_) | StaticAnswer::FolderIndex(_), Some((file, meta))) => {
+            serve_file(file, meta, conds).await
+        }
+        (StaticAnswer::SpaIndex(_), Some((file, meta))) => {
+            serve_file(file, meta, &ReqConds::default()).await
+        }
+        (StaticAnswer::FolderRedirect, _) => redirect_to_folder(client),
+        (StaticAnswer::BadRequest, _) => plain(StatusCode::BAD_REQUEST),
+        // `NotFound`; and `Vm`, which only a probe answered `Found::Unsure` can produce — this
+        // resolver is never unsure; and a file answer with no file found, which the walk never
+        // gives.
+        _ => not_found(),
     })
 }
 
 /// What a request path resolved to, after every check: a canonical path inside the root.
 enum Located {
     File(PathBuf, Metadata),
-    Dir(PathBuf),
+    Dir,
 }
 
 /// Resolve `path` under the canonical `root`: follow symlinks, then refuse anything that
@@ -163,36 +137,16 @@ async fn locate(root: &Path, path: &Path, block_internal: bool) -> Option<Locate
     if meta.is_file() {
         Some(Located::File(canonical, meta))
     } else if meta.is_dir() {
-        Some(Located::Dir(canonical))
+        Some(Located::Dir)
     } else {
         None
     }
 }
 
-/// The first of [`INDEX_FILES`] in `dir` that resolves to a servable file.
-async fn find_index(root: &Path, dir: &Path, block_internal: bool) -> Option<(PathBuf, Metadata)> {
-    for name in INDEX_FILES {
-        if let Some(Located::File(file, meta)) = locate(root, &dir.join(name), block_internal).await
-        {
-            return Some((file, meta));
-        }
-    }
-    None
-}
-
-/// 301 to the folder form of the client's own URL, query kept. The `Location` is the
-/// relative reference `./<last segment>/`, copied still-encoded from the request: it
-/// resolves against the URL the client actually used, so a site's mount prefix (and any
-/// path the proxy saw) is kept without the server reconstructing it, and a `./` relative
-/// path can't name another scheme or host — no open redirect.
+/// 301 to the folder form of the client's own URL, query kept ([`folder_location`]).
 fn redirect_to_folder(client: &Uri) -> Response<Full<Bytes>> {
-    let last = client.path().rsplit('/').next().unwrap_or_default();
-    let mut location = format!("./{last}/");
-    if let Some(q) = client.query() {
-        location.push('?');
-        location.push_str(q);
-    }
-    let Ok(location) = HeaderValue::from_str(&location) else {
+    let Ok(location) = HeaderValue::from_str(&folder_location(client.path(), client.query()))
+    else {
         return not_found();
     };
     Response::builder()
