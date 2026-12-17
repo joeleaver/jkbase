@@ -151,18 +151,31 @@ fn control_store_opens_with_either_key_only() {
     assert!(!dst.exists());
 }
 
-/// The plaintext lands beside `dst`, not in the download scratch, so a restore across
-/// filesystems (scratch on tmpfs, `dst` on disk) links rather than failing with EXDEV.
+/// The plaintext lands beside `dst`, never in the download scratch, so a restore across
+/// filesystems (scratch on tmpfs, `dst` on disk) links rather than failing with EXDEV. The
+/// scratch is made read-only, so any write there fails the open.
 #[test]
 fn the_plaintext_is_written_beside_its_destination() {
+    use std::os::unix::fs::PermissionsExt;
     let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (tmp, f) = sealed(work.path(), &sample(1000), Encoding::Zstd);
-    let before = std::fs::read_dir(work.path()).unwrap().count();
-    let dst = out.path().join("db.tar");
-    open_local(&f, tmp.path(), &dst).unwrap();
-    assert_eq!(std::fs::read(&dst).unwrap(), sample(1000));
-    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), before);
-    assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 1);
+    let keeper = Identity::generate();
+    let src = work.path().join("control.redb");
+    std::fs::write(&src, sample(5000)).unwrap();
+    let cs = seal_control_store_local(&[&keeper.to_public()], &src, work.path()).unwrap();
+    let mode = |m| std::fs::set_permissions(work.path(), std::fs::Permissions::from_mode(m));
+    mode(0o500).unwrap();
+    let file = open_local(&f, tmp.path(), &out.path().join("db.tar"));
+    let store = open_control_store_local(&keeper, cs.path(), 1 << 20, &out.path().join("cs"));
+    mode(0o700).unwrap();
+    file.unwrap();
+    store.unwrap();
+    assert_eq!(
+        std::fs::read(out.path().join("db.tar")).unwrap(),
+        sample(1000)
+    );
+    assert_eq!(std::fs::read(out.path().join("cs")).unwrap(), sample(5000));
+    assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 2);
 }
 
 /// A tiny zstd stream that inflates enormously stops at the record's size, having written

@@ -279,7 +279,8 @@ fn temp_beside(dst: &Path) -> Result<tempfile::NamedTempFile> {
 }
 
 /// Sync `out`, link it at `dst` (never replacing a file) and sync the directory, so a
-/// restore reported done survives a crash.
+/// restore reported done survives a crash. If only the directory sync fails, `dst` exists
+/// (fully checked) yet this errs: a retry then meets "exists", which is the safe outcome.
 fn land(out: tempfile::NamedTempFile, dst: &Path) -> Result<()> {
     out.as_file().sync_all()?;
     out.persist_noclobber(dst).map_err(|e| Error::Io(e.error))?;
