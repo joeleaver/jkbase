@@ -203,8 +203,6 @@ pub async fn relay_bidirectional_hooked<A, B>(
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let RelayHooks {
         cancel,
         on_activity,
@@ -215,7 +213,7 @@ pub async fn relay_bidirectional_hooked<A, B>(
     let activity = Arc::new(tokio::sync::Notify::new());
 
     // Wrap `on_activity` in a shared throttle so a busy relay stamps at most once per
-    // ACTIVITY_STAMP_INTERVAL (the first byte stamps immediately). Cloned into both pumps.
+    // ACTIVITY_STAMP_INTERVAL (the first byte stamps immediately). Shared by both pumps.
     let stamp: Option<Arc<dyn Fn() + Send + Sync>> = on_activity.map(|cb| {
         let last: Arc<std::sync::Mutex<Option<Instant>>> = Arc::new(std::sync::Mutex::new(None));
         let f: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -232,52 +230,17 @@ pub async fn relay_bidirectional_hooked<A, B>(
         f
     });
 
-    let to_backend = {
+    let signal = {
         let activity = activity.clone();
-        let stamp = stamp.clone();
-        async move {
-            let mut buf = [0u8; 8192];
-            loop {
-                match client_rd.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if backend_wr.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                        activity.notify_one();
-                        if let Some(s) = &stamp {
-                            s();
-                        }
-                    }
-                }
+        move || {
+            activity.notify_one();
+            if let Some(s) = &stamp {
+                s();
             }
-            // Propagate the half-close so the other side sees EOF.
-            let _ = backend_wr.shutdown().await;
         }
     };
-
-    let to_client = {
-        let activity = activity.clone();
-        let stamp = stamp.clone();
-        async move {
-            let mut buf = [0u8; 8192];
-            loop {
-                match backend_rd.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if client_wr.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                        activity.notify_one();
-                        if let Some(s) = &stamp {
-                            s();
-                        }
-                    }
-                }
-            }
-            let _ = client_wr.shutdown().await;
-        }
-    };
+    let to_backend = pump(&mut client_rd, &mut backend_wr, &signal);
+    let to_client = pump(&mut backend_rd, &mut client_wr, &signal);
 
     // The idle watchdog: resets whenever either pump signals traffic, and fires only
     // after a full idle window with no activity.
@@ -304,6 +267,36 @@ pub async fn relay_bidirectional_hooked<A, B>(
         _ = idle => info!("upgrade relay idle timeout; closing"),
         _ = cancelled => info!("relay force-closed (drain or revocation)"),
     }
+}
+
+/// One direction of the relay: copy `rd` to `wr` until EOF or error, calling `on_bytes`
+/// per chunk delivered, then propagate the half-close so the other side sees EOF.
+///
+/// The flush is load-bearing. `write_all` returning only means `wr` ACCEPTED the bytes:
+/// with the TCP send buffer full, tokio-rustls reports success while the ciphertext is
+/// still queued inside rustls, and only a later write or a flush pushes it out. Going back
+/// to `read` without one strands the tail of a large message for as long as the source
+/// stays quiet. On an unbuffered or fully drained stream the flush costs next to nothing.
+async fn pump<R, W>(rd: &mut R, wr: &mut W, on_bytes: &impl Fn())
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buf = [0u8; 8192];
+    loop {
+        match rd.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if wr.write_all(&buf[..n]).await.is_err() || wr.flush().await.is_err() {
+                    break;
+                }
+                on_bytes();
+            }
+        }
+    }
+    let _ = wr.shutdown().await;
 }
 
 /// Outcome of attempting to relay a backend's `101 Switching Protocols`.
