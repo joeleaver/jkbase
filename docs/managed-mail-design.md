@@ -1069,7 +1069,8 @@ ToS excludes PHI (D15); this retention rule is about minimising what jkbase hold
 - **Lifting a suppression** (decided 2026-12-17): an owner may lift a hard bounce (a typo or a full
   mailbox gets fixed), never a complaint, which is the recipient saying no. A platform admin may
   lift either. A complaint about an address already suppressed for a bounce takes the row over, so
-  the owner can't lift it as a bounce.
+  the owner can't lift it as a bounce. Suppressions are per project: the complaint was about that
+  project's mail, and another project sends only with its own approval.
 - Console: a Mail tab (domains with DNS-record status, keys, recent log, suppression list).
 - SDK: `sdk/js` grows `sendMail()` and `verifyInboundSignature()`, zero dependencies like the rest.
 - Docs page with the DNS records and a full worked example.

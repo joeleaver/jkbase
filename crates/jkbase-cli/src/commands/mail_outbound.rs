@@ -287,7 +287,7 @@ pub(super) async fn run_outbound(cmd: OutboundCommand) -> anyhow::Result<()> {
 /// `{api}/projects/{project}/mail/suppressions/{address}`, the address escaped as one segment.
 fn suppression_url(api: &str, project: &str, address: &str) -> anyhow::Result<reqwest::Url> {
     let addr = address.trim();
-    if addr.is_empty() || addr.contains('/') || addr.chars().any(char::is_control) {
+    if addr.is_empty() || addr.chars().any(char::is_control) {
         anyhow::bail!("'{address}' is not an address");
     }
     let mut url = reqwest::Url::parse(&format!("{api}/projects/{project}/mail/suppressions/"))?;
@@ -397,4 +397,21 @@ pub(super) async fn run_log(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::suppression_url;
+
+    /// `/`, `?` and `#` are legal in a local part: they stay inside the address's one segment.
+    #[test]
+    fn a_suppression_url_keeps_the_address_in_one_segment() {
+        let url = |a| suppression_url("https://api.x", "shop", a).map(String::from);
+        assert_eq!(
+            url(" a/b?c#d@x.example ").unwrap(),
+            "https://api.x/projects/shop/mail/suppressions/a%2Fb%3Fc%23d@x.example"
+        );
+        assert!(url("  ").is_err());
+        assert!(url("a\nb@x.example").is_err());
+    }
 }

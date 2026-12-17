@@ -274,8 +274,8 @@ pub(super) async fn remove_mail_suppression(
         Ok(SuppressionLift::AdminOnly) => (
             StatusCode::FORBIDDEN,
             Json(ErrorResponse {
-                error: "this recipient reported your mail as spam; only a platform operator can \
-                        lift that"
+                error: "this address wasn't suppressed for a bounce (most likely its owner \
+                        reported your mail as spam); only a platform operator can lift that"
                     .into(),
             }),
         )

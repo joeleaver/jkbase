@@ -251,3 +251,48 @@ async fn owners_lift_bounces_and_admins_lift_complaints() {
     assert!(st.store.list_mail_suppressions("a").unwrap().is_empty());
     assert_eq!(lift(admin()).await.0, StatusCode::NOT_FOUND);
 }
+
+/// Through the real router: the lift route needs a login and the admin token, and an address with
+/// an escaped `/` arrives whole.
+#[tokio::test]
+async fn the_lift_route_is_wired_and_takes_an_escaped_address() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let st = state("lift-route");
+    json(request_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()), note("")).await)
+        .await;
+    let Extension(t1) = tenant("t1");
+    st.store.create_tenant(&t1).unwrap();
+    let token = crate::auth::generate_token();
+    st.store
+        .save_api_token(&crate::auth::ApiToken {
+            id: "tok".into(),
+            tenant_id: t1.id.clone(),
+            name: "test".into(),
+            token_hash: crate::auth::hash_token(&token).unwrap(),
+            created_at: 0,
+        })
+        .unwrap();
+    st.store
+        .put_test_suppression("a", "x/y@d.example", SuppressionReason::Complaint);
+
+    let app = router(st.clone(), "jkbase.test".into());
+    let call = async |auth: Option<&str>, admin: bool| {
+        let mut r = Request::post("/projects/a/mail/suppressions/x%2Fy@d.example/lift");
+        if let Some(t) = auth {
+            r = r.header("authorization", format!("Bearer {t}"));
+        }
+        if admin {
+            r = r.header("x-admin-token", "adm");
+        }
+        let req = r.body(Body::empty()).unwrap();
+        json(app.clone().oneshot(req).await.unwrap()).await.0
+    };
+    assert_eq!(call(None, true).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(Some(&token), false).await, StatusCode::NOT_FOUND);
+    assert_eq!(st.store.list_mail_suppressions("a").unwrap().len(), 1);
+    assert_eq!(call(Some(&token), true).await, StatusCode::OK);
+    assert!(st.store.list_mail_suppressions("a").unwrap().is_empty());
+}
