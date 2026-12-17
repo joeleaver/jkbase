@@ -106,6 +106,7 @@ fn approved(store: &Store, p: &str, t: &str, host: &str) -> String {
                 vm_ip: None,
                 domains: vec![],
                 generation: None,
+                offsite_backup: false,
             })
             .unwrap();
         store.request_mail_outbound(p, t, "", 1).unwrap();

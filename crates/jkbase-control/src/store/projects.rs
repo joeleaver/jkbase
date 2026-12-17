@@ -71,6 +71,11 @@ pub struct Project {
     /// binary ignores the key (its rewrite drops it → re-minted here → caches go cold: safe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    /// The tenant opted in (billed) to off-host backups of what isn't always backed up: today,
+    /// server apps' data disks. Managed databases, the control store and the local object
+    /// store are backed up regardless. Platform-admin set only ([`Store::set_project_offsite_backup`]).
+    #[serde(default)]
+    pub offsite_backup: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +253,23 @@ impl Store {
         Ok(())
     }
 
+    /// Set the off-host backup opt-in ([`Project::offsite_backup`]) on the row as stored, in
+    /// one write transaction (never from a cached copy). `false` if the project doesn't exist.
+    pub fn set_project_offsite_backup(&self, id: &str, enabled: bool) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(PROJECTS)?;
+            let mut row = match table.get(id)? {
+                Some(data) => serde_json::from_slice::<Project>(data.value())?,
+                None => return Ok(false),
+            };
+            row.offsite_backup = enabled;
+            table.insert(id, serde_json::to_vec(&row)?.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(true)
+    }
+
     /// The project's current generation (see [`Project::generation`]), or `None` if it doesn't
     /// exist. A read txn in the common case; a row without one (written behind `open`'s
     /// backfill) gets one minted in a write txn that re-reads first, so concurrent first
@@ -343,6 +365,9 @@ impl Store {
             let mut table = txn.open_table(PROJECTS)?;
             table.remove(id)?.is_some()
         };
+        if existed {
+            backup_catalogue::retire_in(&txn, id, None)?;
+        }
         txn.commit()?;
         Ok(existed)
     }

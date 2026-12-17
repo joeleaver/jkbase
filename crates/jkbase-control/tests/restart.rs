@@ -70,6 +70,7 @@ async fn spawn(tag: &str, project_state: ProjectState, current_version: Option<u
             vm_ip: None,
             domains: vec![],
             generation: None,
+            offsite_backup: false,
         })
         .unwrap();
 

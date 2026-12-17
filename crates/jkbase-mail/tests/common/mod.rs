@@ -73,6 +73,7 @@ fn project(store: &Store, id: &str, tenant: &str) {
             vm_ip: None,
             domains: vec![],
             generation: None,
+            offsite_backup: false,
         })
         .unwrap();
 }

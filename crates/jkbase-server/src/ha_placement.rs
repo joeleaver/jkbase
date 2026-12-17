@@ -439,6 +439,7 @@ mod tests {
             vm_ip: None,
             domains: vec![],
             generation: None,
+            offsite_backup: false,
         };
         let alloc = |pid: &str, host: &str| VmAllocation {
             project_id: pid.into(),

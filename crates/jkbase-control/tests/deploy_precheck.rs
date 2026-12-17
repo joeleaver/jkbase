@@ -75,6 +75,7 @@ async fn spawn(tag: &str) -> Harness {
             vm_ip: None,
             domains: vec![],
             generation: None,
+            offsite_backup: false,
         })
         .unwrap();
 

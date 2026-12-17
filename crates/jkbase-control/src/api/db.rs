@@ -94,6 +94,16 @@ pub(super) async fn drop_dedicated_db(
         )
         .into_response(),
         Ok(outcome) => {
+            // The database is gone: its off-host copies are retired (a retire note goes out on
+            // the backup job's next pass). A later database of this project is a new item.
+            if outcome == DbDropOutcome::Dropped
+                && let Err(e) = state
+                    .store
+                    .retire_backup_items(&id, Some(jkbase_backup::ItemKind::Database))
+            {
+                tracing::error!(project_id = %id, error = %e,
+                    "dropped database's backup item could not be retired; its copies stay kept");
+            }
             if matches!(state.store.get_deployed_tier(&id), Ok(Some(t)) if t == "dedicated") {
                 let _ = state.store.delete_deployed_tier(&id);
             }

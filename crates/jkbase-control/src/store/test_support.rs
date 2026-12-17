@@ -20,6 +20,7 @@ pub fn mail_sender(store: &Store, p: &str, t: &str, host: &str, approve: bool, n
                 vm_ip: None,
                 domains: vec![],
                 generation: None,
+                offsite_backup: false,
             })
             .unwrap();
     }

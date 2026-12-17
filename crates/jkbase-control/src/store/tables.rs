@@ -257,3 +257,114 @@ pub(super) const PROJECT_TOMBSTONES: TableDefinition<&str, &[u8]> = TableDefinit
 /// `jkbase_seal::wrap`). Deleted with the project. Its rows reach Virginia in every
 /// control-store backup, which is what lets a key be marked confirmed (see `data_keys`).
 pub(super) const PROJECT_DATA_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("project_data_keys");
+
+// -- Off-host backups (docs/cold-storage-tier-design.md, "Backups"). The catalogue OUTLIVES the
+// project: retired items stay so a restore and the keeper's report can still find their copies.
+// Items carry the project generation, so a recreated slug never matches an old item.
+/// Backed-up things, item id (hex `jkbase_backup::ItemId`) → [`super::BackupItem`].
+pub(super) const BACKUP_ITEMS: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_items");
+/// `{project_id}:{item}` → item: retire by project in O(items of that project).
+pub(super) const BACKUP_ITEMS_BY_PROJECT: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("backup_items_by_project");
+/// Copies sent, `{item}:{taken_unix:020}:{record name}` → [`super::BackupCopy`].
+pub(super) const BACKUP_COPIES: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_copies");
+/// Retired items whose retire note is not yet off-host, item → empty. The backup job drains it.
+pub(super) const BACKUP_RETIRE_PENDING: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("backup_retire_pending");
+/// The backup job's own clocks (`control_store_sent_unix`), name → unix seconds.
+pub(super) const BACKUP_STATE: TableDefinition<&str, u64> = TableDefinition::new("backup_state");
+/// Per-project highest object-index sequence the keeper confirmed off-host, `project_id` → seq.
+/// Only ever raised (max). Deleted with the project.
+pub(super) const INDEX_BACKUP_CONFIRMED: TableDefinition<&str, u64> =
+    TableDefinition::new("index_backup_confirmed");
+
+/// Every `&str → &[u8]` table. [`super::Store::open`] creates them all and
+/// [`super::Store::snapshot_to`] copies them all: a table missing here is neither, and a snapshot
+/// of a store holding one it doesn't know fails rather than leave it out of a backup.
+pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
+    PROJECTS,
+    VM_ALLOCATIONS,
+    TENANTS,
+    API_TOKENS,
+    SECRETS,
+    SNAPSHOTS,
+    DEPLOYMENTS,
+    BUILDS,
+    DOMAINS,
+    WILDCARD_DOMAINS,
+    PLATFORM_SECRETS,
+    TENANT_ACME_ORDERS,
+    SCHEDULES,
+    USAGE,
+    QUOTAS,
+    QUOTA_STATUS,
+    TENANT_QUOTAS,
+    L4_EGRESS_LIMITS,
+    REPO_TRIGGERS,
+    ACCESS_KEYS,
+    ACCESS_KEYS_BY_PROJECT,
+    DB_ACCESS_KEYS,
+    DB_ACCESS_KEYS_BY_PROJECT,
+    DB_SPLICE,
+    L4_TRANSIT,
+    DB_ADMIN_TOKEN,
+    DB_DEPLOYED_TIER,
+    DB_BACKUPS,
+    DB_BACKUPS_BY_PROJECT,
+    AUTH_SIGNING_KEYS,
+    AUTH_ISSUER_KEYS,
+    AUTH_ISSUER_KEYS_BY_PROJECT,
+    MAIL_DOMAINS,
+    MAIL_DOMAINS_BY_PROJECT,
+    MAIL_DKIM_KEYS,
+    MAIL_KEYS,
+    MAIL_KEYS_BY_PROJECT,
+    MAIL_OUTBOUND,
+    MAIL_GLOBAL,
+    MAIL_PROVISIONED,
+    MAIL_SENDS,
+    MAIL_SENDS_BY_PROJECT,
+    MAIL_PROVIDER_IDS,
+    MAIL_DAILY,
+    MAIL_SUPPRESSION,
+    MAIL_SNS_SEEN,
+    MAIL_INBOUND,
+    MAIL_INBOUND_BY_PROJECT,
+    MAIL_INBOUND_DAILY,
+    MAIL_INBOUND_RESERVED,
+    MAIL_INBOUND_SECRETS,
+    MAIL_MK_STATE,
+    MAIL_UNSUB_TOKENS,
+    MAIL_UNSUB_TOKEN_INDEX,
+    MAIL_UNSUB,
+    MAIL_MK_LISTS,
+    MAIL_MK_REACH,
+    MAIL_MK_REACH_BY_TIME,
+    MAIL_RESUB_QUEUE,
+    MAIL_RESUB_PENDING,
+    MAIL_CONFIRMS,
+    MAIL_CONF_PROVIDER_IDS,
+    MAIL_CONFIRM_TOKENS,
+    MAIL_CONF_BLOCK,
+    MAIL_BODY_COUNTS,
+    MAIL_ADMIN_FLAGS,
+    MAIL_TENANT_EVENTS,
+    MAIL_TENANT_EVENT_SEQ,
+    HOSTS,
+    PORT_ALLOCATIONS,
+    PORT_QUARANTINE,
+    PROJECT_TOMBSTONES,
+    PROJECT_DATA_KEYS,
+    BACKUP_ITEMS,
+    BACKUP_ITEMS_BY_PROJECT,
+    BACKUP_COPIES,
+    BACKUP_RETIRE_PENDING,
+];
+
+/// Every `&str → u64` table (see [`BYTES_TABLES`]).
+pub(super) const U64_TABLES: &[TableDefinition<&str, u64>] = &[
+    CLAIM_GENERATIONS,
+    DEPLOY_VERSION_HWM,
+    BACKUP_STATE,
+    INDEX_BACKUP_CONFIRMED,
+];

@@ -182,6 +182,7 @@ async fn hibernated_vm_restores_after_restart_onbox() {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
+            offsite_backup: false,
         })
         .unwrap();
     let routing: jkbase_proxy::RoutingTable = Default::default();

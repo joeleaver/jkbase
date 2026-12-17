@@ -51,6 +51,9 @@ impl Store {
                 tombs.insert(id, serde_json::to_vec(&tomb)?.as_slice())?;
             }
         }
+        // In the transaction that removes the row, so no backup item outlives it un-retired
+        // and none can be made for it after (P0-CAT-1).
+        backup_catalogue::retire_in(&txn, id, None)?;
         txn.commit()?;
         Ok(Some(project))
     }
