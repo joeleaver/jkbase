@@ -210,9 +210,10 @@ has a CDN budget (see "Paying for CDN traffic"). Until then, jkbase keeps servin
 The CLI shows the result: `jkbase storage public` lists the public prefixes and their addresses, and
 `jkbase cdn` shows whether the CDN is on, its usage this month and the budget.
 
-**A rollback never widens what is public.** The public prefixes in force stay as they are when an older
-version is rolled back to. Otherwise a rollback to a version that published a whole bucket would also publish
-private files uploaded since. To widen them again, deploy. Narrowing takes effect at once, on every path.
+**A rollback can narrow what is public, never widen it.** After a rollback, a prefix stays public only if both
+the current version and the older one publish it. So rolling back undoes an accidental publish, but rolling
+back to a version that published a whole bucket doesn't also publish private files uploaded since. To widen
+again, deploy.
 
 ### Public files
 
@@ -243,8 +244,8 @@ This is useful without any CDN: the links are stable, so browsers can cache them
 
 ### Switching the CDN on
 
-- jkbase creates the project's zone, with our files host as its origin. Zone names are random and never
-  reused, so a deleted zone's name can't be claimed by someone else and pointed at. It then repoints the project's name
+- jkbase creates the project's zone, with our files host as its origin. Zone names are random, which
+  makes them hard to guess but not secret: a tenant domain's CNAME shows its zone's name to anyone. It then repoints the project's name
   under `files.jkbase.app` to the zone, a single DNS record in the zone jkbase already manages.
 - **Which tenant domains work with the CDN:** a subdomain such as `assets.playweft.com` works anywhere, with a
   CNAME record to the zone. A bare domain such as `playweft.com` can't have a CNAME, and the CDN offers no fixed
@@ -256,8 +257,11 @@ This is useful without any CDN: the links are stable, so browsers can cache them
   Running out of budget does not switch it back by itself (see "Paying for CDN traffic").
 - **Order on teardown** (switching off, project delete, abuse takedown): first point the DNS name back at jkbase
   or delete the record, and withdraw a tenant domain from the zone; only then delete the zone. A record left
-  pointing at a deleted zone is how subdomains get taken over. For a tenant domain we don't control DNS, so the
-  domain is also removed from jkbase's routing, and the CLI tells the owner to delete their record.
+  pointing at a deleted zone is how subdomains get taken over. - **A tenant domain's zone is kept, disabled, while their record still points at it.** We can't delete their
+  record, and a deleted zone's name could be registered by someone else, who would then serve pages on the
+  tenant's domain. jkbase checks the record daily and deletes the zone once it no longer points there. A
+  disabled zone serves nothing and costs nothing. The domain is removed from jkbase's routing at once, and the
+  owner is told to delete the record.
 
 ### The CDN
 
