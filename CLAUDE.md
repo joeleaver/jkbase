@@ -82,7 +82,8 @@ cd sdk/js && node --test objectstore.test.mjs
 Users install prebuilt binaries (`sites/www/install.sh` / `install.ps1`, served from jkbase.app) and
 update with `jkbase upgrade`; both pull GitHub Releases tagged `cli-v<version>`. The CLI and
 `jkbase-common` share `[workspace.package] version`, which the server advertises at `GET /cli`. To
-release: bump that version, merge, push tag `cli-v<version>` on main (`.github/workflows/release.yml`
+release: bump that version, merge, run the "Release CLI" workflow by hand on main (PRs build only
+Linux and Windows; macOS runs there and on the tag), push tag `cli-v<version>` on main (`.github/workflows/release.yml`
 builds linux/macOS/windows, signs `SHA256SUMS` in the `cli-release` environment and publishes),
 and only then deploy the server — otherwise it advertises
 a release that doesn't exist yet. Bump `MIN_CLI_VERSION` (`jkbase-common/src/cli_version.rs`) only

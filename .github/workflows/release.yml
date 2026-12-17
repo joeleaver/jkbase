@@ -4,10 +4,14 @@ name: Release CLI
 # `install.sh` / `install.ps1` (sites/www) and `jkbase upgrade` download. The tag must equal the
 # workspace version (Cargo.toml `[workspace.package] version`), which is also what the server
 # advertises at `GET /cli`; so tag + publish BEFORE deploying a server that advertises it.
-# Pull requests touching the CLI build every target (no release) so a break shows before merge.
+# Pull requests touching the CLI build the Linux and Windows targets (no release) so a break shows
+# before merge. macOS runs for tags and manual runs only: its runners are scarce enough that PRs sat unmerged
+# waiting for one. Start this workflow by hand on main before tagging to run all of it without
+# releasing anything.
 on:
   push:
     tags: ["cli-v*"]
+  workflow_dispatch:
   pull_request:
     paths:
       - "crates/jkbase-cli/**"
@@ -30,6 +34,9 @@ jobs:
   # version, or `jkbase upgrade` would install a binary reporting a different one (and refuse it).
   version:
     runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.matrix.outputs.targets }}
+      sh_os: ${{ steps.matrix.outputs.sh_os }}
     steps:
       - uses: actions/checkout@v5
       - name: Tag matches the workspace version
@@ -39,6 +46,23 @@ jobs:
           have="$(cargo pkgid -p jkbase-cli | sed 's/.*[#@]//')"
           [ -n "$have" ] && [ "$want" = "$have" ] \
             || { echo "::error::tag $GITHUB_REF_NAME != workspace version '$have'"; exit 1; }
+      # What `build` and `install-sh` run on: everything, minus macOS on a pull request.
+      - name: Pick the platforms
+        id: matrix
+        run: |
+          all='[
+            {"target":"x86_64-unknown-linux-musl","os":"ubuntu-24.04","musl":true},
+            {"target":"aarch64-unknown-linux-musl","os":"ubuntu-24.04-arm","musl":true},
+            {"target":"aarch64-apple-darwin","os":"macos-latest"},
+            {"target":"x86_64-apple-darwin","os":"macos-latest"},
+            {"target":"x86_64-pc-windows-msvc","os":"windows-latest","exe":".exe"}
+          ]'
+          sh='["ubuntu-24.04","macos-latest"]'
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            all="$(jq 'map(select(.os != "macos-latest"))' <<<"$all")"
+            sh="$(jq 'map(select(. != "macos-latest"))' <<<"$sh")"
+          fi
+          { echo "targets=$(jq -c . <<<"$all")"; echo "sh_os=$(jq -c . <<<"$sh")"; } | tee -a "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.target }})
@@ -47,12 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, musl: true }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, musl: true }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest, exe: .exe }
+        include: ${{ fromJSON(needs.version.outputs.targets) }}
     defaults:
       run:
         shell: bash
@@ -103,10 +122,11 @@ jobs:
   # The install scripts' signature checks, against a fake release signed with throwaway keys.
   install-sh:
     name: install.sh (${{ matrix.os }})
+    needs: version
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: ${{ fromJSON(needs.version.outputs.sh_os) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -129,12 +149,12 @@ jobs:
           ./sites/www/tests/install_ps1_test.ps1 -Exe (Resolve-Path dist/jkbase.exe).Path
 
   release:
-    if: startsWith(github.ref, 'refs/tags/cli-v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cli-v')
     needs: [build, install-sh, install-ps1]
     runs-on: ubuntu-24.04
-    # Holds the CLI_SIGNING_KEY secret. The environment admits only `cli-v*` tags AND needs a
-    # maintainer's approval per run: a tag runs the workflow file AT that tag, so the tag pattern
-    # alone wouldn't stop someone with push rights. Setup + rotation: docs/cli-release-signing.md.
+    # Holds the CLI_SIGNING_KEY secret. The environment admits only `cli-v*` tags. A tag runs the
+    # workflow file AT that tag, so anyone with push rights can reach the key: an accepted trust
+    # decision. That, setup and rotation: docs/cli-release-signing.md.
     environment: cli-release
     permissions:
       contents: write
@@ -145,6 +165,14 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      # The target list is computed, so check it here: never publish a release missing a platform.
+      - name: Every target is present
+        run: |
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+                   aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc; do
+            [ -s "dist/jkbase-$t.tar.gz" ] || { echo "::error::no build for $t"; exit 1; }
+          done
 
       # The version line is inside the signed bytes, so an older signed release served in place
       # of a newer one is detectable (installers compare it; `sha256sum -c` skips `#` lines).
