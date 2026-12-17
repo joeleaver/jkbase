@@ -22,7 +22,7 @@
 //! An object that can't be migrated (a corrupt sidecar — already unreadable through the
 //! API) is never deleted: its bucket's leftovers move to `.unmigrated/`.
 
-use crate::index::{Index, LAYOUT_V2, ObjectRow, PartRow, SegRef};
+use crate::index::{Index, LAYOUT, LAYOUT_V2, ObjectRow, PartRow, SegRef};
 use crate::segments::{LocalSegments, sync_dir_blocking};
 use crate::store::{
     ObjectError, ObjectMeta, UploadInfo, new_id, now_secs, validate_bucket, validate_key,
@@ -58,7 +58,7 @@ pub(crate) fn needs_migration(root: &Path, index: &Index) -> Result<bool> {
     Ok(false)
 }
 
-/// Migrate every layout-1 bucket under `root`, then stamp layout 2.
+/// Migrate every layout-1 bucket under `root`, then stamp the current layout.
 pub(crate) fn migrate(root: &Path, index: &Index, segs: &LocalSegments) -> Result<()> {
     let mut moved = 0usize;
     // Finish what an interrupted run already hid, before hiding anything new: a plain
@@ -74,7 +74,7 @@ pub(crate) fn migrate(root: &Path, index: &Index, segs: &LocalSegments) -> Resul
         moved += migrate_bucket(root, &bucket, &hidden, index, segs)?;
     }
     let _ = std::fs::remove_dir(root.join(".cors")); // only once every sidecar moved
-    index.set_layout(LAYOUT_V2)?;
+    index.set_layout(LAYOUT)?;
     if moved > 0 {
         tracing::info!(root = %root.display(), moved, "object-store: migrated layout-1 objects into the index");
     }
@@ -146,10 +146,7 @@ fn migrate_bucket(
                     size: *size,
                     ..meta.clone()
                 },
-                segments: vec![SegRef {
-                    id: id.clone(),
-                    size: *size,
-                }],
+                segments: vec![SegRef::local(id.clone(), *size)],
             });
         }
         for fan in &fans {

@@ -32,6 +32,12 @@ pub enum ObjectError {
     /// A part other than the last is under S3's 5 MiB minimum.
     #[error("part {0} is smaller than the 5 MiB minimum for all but the last part")]
     EntityTooSmall(u32),
+    /// `x-amz-storage-class` names a class jkbase doesn't offer.
+    #[error("invalid storage class: {0}")]
+    InvalidStorageClass(String),
+    /// The object's bytes are in the slow tier and this store has no remote reader.
+    #[error("the object is in slow storage, which is not available right now")]
+    SlowTierUnavailable,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

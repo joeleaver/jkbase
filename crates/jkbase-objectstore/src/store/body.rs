@@ -1,4 +1,5 @@
 use super::shared::PinGuard;
+use super::tier_types::RemoteReader;
 use crate::index::SegRef;
 use crate::segments::{ByteStream, SegmentStore};
 use futures_util::{StreamExt, TryStreamExt};
@@ -11,12 +12,16 @@ use std::sync::Arc;
 pub struct ObjectBody {
     pub(super) segments: Vec<SegRef>,
     pub(super) store: Arc<dyn SegmentStore>,
+    /// Present whenever a segment is remote ([`ObjectStore::get_object`] refuses
+    /// otherwise).
+    pub(super) remote: Option<Arc<dyn RemoteReader>>,
     pub(super) pin: PinGuard,
 }
 
 impl ObjectBody {
-    /// Stream bytes `[start, start + len)` of the object. The caller bounds the range by
-    /// the object's size (it has already promised the client a Content-Length).
+    /// Stream bytes `[start, start + len)` of the object, each segment from its tier. The
+    /// caller bounds the range by the object's size (it has already promised the client a
+    /// Content-Length).
     pub fn stream(self, start: u64, len: u64) -> ByteStream {
         let end = start.saturating_add(len);
         let mut plan = Vec::new();
@@ -24,19 +29,27 @@ impl ObjectBody {
         for s in self.segments {
             let (lo, hi) = (start.max(pos), end.min(pos + s.size));
             if lo < hi {
-                plan.push((s.id, lo - pos, hi - lo));
+                plan.push((s.clone(), lo - pos, hi - lo));
             }
             pos += s.size;
         }
-        let (store, pin) = (self.store, self.pin);
+        let (store, remote, pin) = (self.store, self.remote, self.pin);
         Box::pin(
             futures_util::stream::iter(plan)
-                .then(move |(id, offset, n)| {
+                .then(move |(seg, offset, n): (SegRef, u64, u64)| {
                     // The closure owns `pin`, and the stream owns the closure: the
                     // segments stay pinned until the body is dropped.
                     let _ = &pin;
-                    let store = store.clone();
-                    async move { store.read(&id, offset, n).await }
+                    let (store, remote) = (store.clone(), remote.clone());
+                    async move {
+                        match (&seg.remote, remote) {
+                            (None, _) => store.read(&seg.id, offset, n).await,
+                            (Some(p), Some(r)) => r.read(&seg.id, p, offset, n).await,
+                            (Some(_), None) => Err(std::io::Error::other(
+                                "remote segment with no remote reader",
+                            )),
+                        }
+                    }
                 })
                 .try_flatten(),
         )

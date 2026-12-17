@@ -14,6 +14,26 @@ impl ObjectStore {
         content_type: &str,
         cache_control: Option<&str>,
     ) -> Result<String> {
+        self.create_multipart_with(
+            bucket,
+            key,
+            content_type,
+            cache_control,
+            StorageClass::Standard,
+        )
+        .await
+    }
+
+    /// [`create_multipart`](Self::create_multipart) in `storage_class`, which the
+    /// completed object takes.
+    pub async fn create_multipart_with(
+        &self,
+        bucket: &str,
+        key: &str,
+        content_type: &str,
+        cache_control: Option<&str>,
+        storage_class: StorageClass,
+    ) -> Result<String> {
         validate_key(key)?;
         validate_bucket(bucket)?;
         let upload_id = new_id();
@@ -22,6 +42,7 @@ impl ObjectStore {
             content_type: content_type.to_string(),
             initiated: now_secs(),
             cache_control: cache_control.map(str::to_string),
+            storage_class,
         };
         let (bucket, uid) = (bucket.to_string(), upload_id.clone());
         self.inner

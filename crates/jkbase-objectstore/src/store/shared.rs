@@ -1,9 +1,10 @@
 use super::error::{ObjectError, Result};
-use crate::index::{Index, SegRef};
+use super::tier_types::OpenOptions;
+use crate::index::{Index, Retired, SegRef};
 use crate::segments::{FileIdent, SegmentStore, file_ident};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 /// In-process read pins: segment id → number of live [`ObjectBody`]s reading it. Reclaim
 /// skips a pinned segment (it stays garbage; the next sweep retries). The pin is taken
@@ -79,6 +80,8 @@ pub(super) struct Shared {
     pub(super) index_path: PathBuf,
     /// Identity of the index file this handle opened — see [`ObjectStore::is_current`].
     pub(super) ident: FileIdent,
+    /// The server's slow-tier seams, shared by every handle on this root.
+    pub(super) tier: RwLock<OpenOptions>,
 }
 
 impl Shared {
@@ -108,9 +111,32 @@ impl Shared {
         self.ix(f).await
     }
 
-    /// Delete the bytes of retired segments no reader holds, then forget them. Best
-    /// effort: what fails or is pinned stays garbage for the sweeper.
-    pub(super) async fn reclaim(self: &Arc<Self>, ids: Vec<String>) -> Result<usize> {
+    pub(super) fn tier(&self) -> OpenOptions {
+        self.tier.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Install the options an open was given; `None` keeps what is installed.
+    pub(super) fn set_tier(&self, opts: OpenOptions) {
+        let mut t = self.tier.write().unwrap_or_else(|p| p.into_inner());
+        if opts.remote_reader.is_some() {
+            t.remote_reader = opts.remote_reader;
+        }
+        if opts.on_remote_retired.is_some() {
+            t.on_remote_retired = opts.on_remote_retired;
+        }
+    }
+
+    /// Hand remote segments a commit retired to the server's hook, then delete the bytes
+    /// of retired local segments no reader holds and forget them. Best effort: what
+    /// fails or is pinned stays garbage for the sweeper (remote garbage stays in the index
+    /// whether or not a hook is installed).
+    pub(super) async fn reclaim(self: &Arc<Self>, retired: Retired) -> Result<usize> {
+        if !retired.remote.is_empty()
+            && let Some(hook) = self.tier().on_remote_retired
+        {
+            hook(&retired.remote);
+        }
+        let ids = retired.local;
         let mut n = 0;
         // Forgotten in chunks, so a big reclaim (an aborted 10 000-part upload) commits as
         // it goes rather than in one transaction at the end.
