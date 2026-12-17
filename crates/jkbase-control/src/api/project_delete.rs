@@ -106,7 +106,7 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
 /// Everything else the control plane keeps per id: stored data (object-store root, managed-DB
 /// backups, git bare repo, logs, build + deployment records) and bookkeeping (schedules,
 /// metering, quota override + enforcement, admin-granted L4 egress override, DB tier, deploy
-/// version high-water mark, served deployment, L4 port rows + transit secret).
+/// version high-water mark, served deployment, L4 port rows + transit secret, slow set).
 async fn purge_data(state: &AppState, id: &str, f: &mut Failures) {
     let s = &state.store;
     let dd = data_dir(state);
@@ -145,6 +145,9 @@ async fn purge_data(state: &AppState, id: &str, f: &mut Failures) {
         Err(e) => f.note::<(), _>("schedules", Err(e)),
     }
     f.note("usage", s.purge_usage(id));
+    // The committed slow set (config, so a recreated slug starts with none). The early-deletion
+    // ledger and the remote-delete queue are NOT per-project state: they outlive the project.
+    f.note("slow set", s.delete_project_slow_set(id));
     f.note("quota override", s.remove_quota(id));
     f.note("quota status", s.remove_quota_status(id));
     // An admin-granted L4 egress override would otherwise hand a raised aggregate to the next

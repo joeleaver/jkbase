@@ -101,6 +101,18 @@ pub struct QuotaLimits {
     /// it RCPT answers 452, so the sender retries tomorrow; nothing is accepted then dropped.
     #[serde(default = "default_mail_received_per_day")]
     pub mail_received_per_day: u64,
+    /// Slow storage tier: bytes this project may hold there, early-deleted bytes still inside
+    /// their 30-day minimum included. `0` (the default) = the slow tier is off for the project:
+    /// it is granted per project by the platform admin only, both because the bytes cost us at a
+    /// provider and because a fresh project must not get a fresh slow allowance (the delete-and-
+    /// recreate loop the early-deletion ledger exists for).
+    #[serde(default)]
+    pub slow_storage_bytes_max: u64,
+    /// Slow storage tier: bytes per UTC month this project may fetch from the provider (provider
+    /// bytes, not client bytes). Past it, slow reads are refused until the month resets. `0` (the
+    /// default) = none. Admin-only, like `slow_storage_bytes_max`.
+    #[serde(default)]
+    pub slow_read_bytes_per_month: u64,
 }
 
 /// Smallest build-VM RAM an override may set: below this the build kernel + jkbuild +
@@ -177,6 +189,8 @@ pub const DEFAULT_QUOTA: QuotaLimits = QuotaLimits {
     mail_sent_per_day: DEFAULT_MAIL_SENT_PER_DAY,
     mail_queued_bytes_max: DEFAULT_MAIL_QUEUED_BYTES_MAX,
     mail_received_per_day: DEFAULT_MAIL_RECEIVED_PER_DAY,
+    slow_storage_bytes_max: 0,
+    slow_read_bytes_per_month: 0,
 };
 
 /// Enforcement state for a project. Source of truth for the wake gate, so a

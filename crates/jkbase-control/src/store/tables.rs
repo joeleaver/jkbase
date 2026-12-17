@@ -264,3 +264,27 @@ pub(super) const PROJECT_TOMBSTONES: TableDefinition<&str, &[u8]> = TableDefinit
 /// `jkbase_seal::wrap`). Deleted with the project. Its rows reach Virginia in every
 /// control-store backup, which is what lets a key be marked confirmed (see `data_keys`).
 pub(super) const PROJECT_DATA_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("project_data_keys");
+
+// -- Slow storage tier (docs/cold-storage-tier-design.md) --
+
+/// Each project's COMMITTED slow set, `project_id` → [`jkbase_common::config::SlowSet`] JSON.
+/// Written only at a deploy's commit point (and put back by a refused deploy's undo); a
+/// rollback never touches it. Kept out of the deployment tree so it doesn't follow `live`.
+/// Absent = nothing slow. Purged on teardown.
+pub(super) const SLOW_SETS: TableDefinition<&str, &[u8]> = TableDefinition::new("slow_sets");
+/// Early-deletion ledger, `{owner}\0{write_day:010}\0{project_id}` → [`super::LedgerRow`]: slow
+/// bytes deleted before their 30-day minimum, still counted until write time + 30 days. Keyed by
+/// OWNER (the tenant, see [`super::ledger_owner`]) so it outlives the project. Never purged with
+/// a project; rows leave only by expiry.
+pub(super) const SLOW_LEDGER: TableDefinition<&str, &[u8]> = TableDefinition::new("slow_ledger");
+/// Segments already counted in [`SLOW_LEDGER`], `{owner}\0{segment_id}` → expiry (unix secs):
+/// what makes a retried record a no-op. Pruned at expiry, when a replay is a no-op anyway.
+pub(super) const SLOW_LEDGER_SEEN: TableDefinition<&str, u64> = TableDefinition::new("slow_ledger_seen");
+/// Remote objects to delete, `{target}\0{object}` → [`super::RemoteDelete`]. Outlives projects:
+/// a deleted project's remote segments are handed over here before its directory goes.
+pub(super) const REMOTE_DELETE_QUEUE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("remote_delete_queue");
+/// The queue's claim order, `{target}\0{due:020}\0{object}` → empty. Exactly one row per
+/// [`REMOTE_DELETE_QUEUE`] row, its `due` mirrored, written in the same transaction.
+pub(super) const REMOTE_DELETE_DUE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("remote_delete_due");
