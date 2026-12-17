@@ -174,7 +174,7 @@ ssh-keygen -Y verify -f crates/jkbase-cli/release-keys/allowed_signers \
   - the scripts embedding the same keys;
   - `upgrade`'s signed-digest path, including the version binding.
 - `sh sites/www/tests/install_sh_test.sh` runs `install.sh` against a fake signed release, in CI on
-  Linux and macOS. On top of the signature cases it covers rollback, a missing version line, a
+  Linux, and on macOS for releases. On top of the signature cases it covers rollback, a missing version line, a
   binary version mismatch, an unreachable `/cli`, missing or too-old `ssh-keygen`, and the
   `wget` path.
 - `sites/www/tests/install_ps1_test.ps1 -Exe <jkbase.exe>` runs the same cases for `install.ps1`
