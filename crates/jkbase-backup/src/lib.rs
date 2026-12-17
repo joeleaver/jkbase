@@ -10,6 +10,7 @@
 //! What to back up, when, and the keeper's rules live with their callers; this crate is the
 //! format both sides (and a hand restore) agree on.
 
+mod digest_io;
 mod error;
 pub mod names;
 pub mod record;

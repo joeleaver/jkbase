@@ -49,8 +49,12 @@ pub enum FileRole {
     Part,
 }
 
-/// One remote file, exactly: an object version, and how to open it.
+/// One remote file, exactly: an object version, and how to open it. Three layers, each
+/// checked: the sealed bytes (`sealed_*`, checkable without the key), the bytes inside the
+/// seal (`inner_size`), and the data they decode to (`data_*`, which bounds decompression:
+/// a hostile record can't make a fetch write more than it names).
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileRef {
     /// The file's random id; its remote name is [`crate::names::object`] of it, and it is the
     /// HKDF input of its key.
@@ -64,9 +68,13 @@ pub struct FileRef {
     pub sealed_sha256: String,
     /// Bytes inside the seal (for `Zstd`, the compressed size): exactly what `sealed_size`
     /// implies, stored so a reader needn't recompute it.
-    pub plain_size: u64,
+    pub inner_size: u64,
     #[serde(with = "crate::serde_hex::encoding")]
     pub encoding: Encoding,
+    /// The file's own bytes once opened and decoded: a fetch writes no more than this, and
+    /// must end at exactly this with this SHA-256 (hex).
+    pub data_size: u64,
+    pub data_sha256: String,
     /// The key for this file only. Secret: only ever inside an envelope.
     #[serde(with = "crate::serde_hex::object_key")]
     pub key: ObjectKey,
@@ -84,7 +92,9 @@ impl std::fmt::Debug for FileRef {
 }
 
 /// One copy of one item: the files that make it up. A copy without a record doesn't exist.
+/// Unknown fields are refused, so one envelope can't read as both a record and a note.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CopyRecord {
     pub format: u32,
     pub item: ItemId,
@@ -97,6 +107,7 @@ pub struct CopyRecord {
 /// "This item was deleted": the only thing that ends a copy's keeping early. Missing copies
 /// never mean deleted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetireNote {
     pub format: u32,
     pub item: ItemId,
@@ -114,16 +125,14 @@ impl CopyRecord {
         }
     }
 
-    /// The record's `Main` file. Every valid record has exactly one.
-    pub fn main(&self) -> &FileRef {
-        self.files
-            .iter()
-            .find(|f| f.role == FileRole::Main)
-            .expect("validated records have a main file")
+    /// The record's `Main` file (every validated record has exactly one).
+    pub fn main(&self) -> Option<&FileRef> {
+        self.files.iter().find(|f| f.role == FileRole::Main)
     }
 
     /// Refuse a record no honest server writes: wrong format, no files, not exactly one main
-    /// file, a file named twice, an empty or "null" version id, or a size no sealed file has.
+    /// file, parts on a kind that has none, a file named twice, a version id that isn't
+    /// plain printable ASCII (or is "null"), malformed hashes, or sizes that disagree.
     pub fn validate(&self) -> Result<()> {
         let bad = |m: &str| Err(Error::BadRecord(m.into()));
         if self.format != FORMAT {
@@ -141,24 +150,30 @@ impl CopyRecord {
         {
             return bad("record must have exactly one main file");
         }
+        // A database or disk copy is one file; only indexes and mail trees name parts.
+        if matches!(self.kind, ItemKind::Database | ItemKind::Disk) && self.files.len() != 1 {
+            return bad("this kind of copy is a single file");
+        }
         let mut seen = HashSet::with_capacity(self.files.len());
         for f in &self.files {
             if !seen.insert(f.id) {
                 return bad("a file is named twice");
             }
-            if f.version_id.is_empty() || f.version_id == "null" || f.version_id.len() > 1024 {
+            if f.version_id.is_empty()
+                || f.version_id == "null"
+                || f.version_id.len() > 1024
+                || !f.version_id.bytes().all(|b| b.is_ascii_graphic())
+            {
                 return bad("bad version id");
             }
-            if f.sealed_sha256.len() != 64
-                || !f
-                    .sealed_sha256
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            {
-                return bad("bad sealed sha256");
+            if !is_sha256_hex(&f.sealed_sha256) || !is_sha256_hex(&f.data_sha256) {
+                return bad("bad sha256");
             }
-            if jkbase_seal::plain_len(f.sealed_size).ok() != Some(f.plain_size) {
-                return bad("sealed and plain sizes disagree");
+            if jkbase_seal::plain_len(f.sealed_size).ok() != Some(f.inner_size) {
+                return bad("sealed and inner sizes disagree");
+            }
+            if f.encoding == Encoding::None && f.data_size != f.inner_size {
+                return bad("an uncompressed file's data size must equal its inner size");
             }
         }
         Ok(())
@@ -173,6 +188,10 @@ impl RetireNote {
             retired_unix,
         }
     }
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn seal_json<T: Serialize>(recipients: &[&Recipient], v: &T) -> Result<Vec<u8>> {
@@ -202,6 +221,9 @@ pub fn open_record(identity: &Identity, sealed: &[u8]) -> Result<CopyRecord> {
 }
 
 pub fn seal_retire_note(recipients: &[&Recipient], n: &RetireNote) -> Result<Vec<u8>> {
+    if n.format != FORMAT {
+        return Err(Error::BadRecord("unknown retire-note format".into()));
+    }
     seal_json(recipients, n)
 }
 

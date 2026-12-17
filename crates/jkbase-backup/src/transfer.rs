@@ -6,6 +6,7 @@
 //! record will name — the record, then the control store last. A copy without a record
 //! doesn't exist, so a crash anywhere leaves at worst unnamed files the keeper deletes.
 
+use crate::digest_io::{CappedWriter, HashingReader};
 use crate::record::{self, CopyRecord, FileRef, FileRole, RetireNote};
 use crate::{Error, Result, names};
 use jkbase_s3::{PutResult, S3Client, StorageClass};
@@ -81,7 +82,8 @@ impl Sender {
         let id = ObjectId::random();
         let key = data_key.object_key(&id);
         let (src, work, k) = (src.to_path_buf(), self.work_dir.clone(), key.clone());
-        let (tmp, info) = blocking(move || seal_local(&k, &id, encoding, &src, &work)).await?;
+        let (tmp, sealed) = blocking(move || seal_local(&k, &id, encoding, &src, &work)).await?;
+        let info = &sealed.info;
         let name = names::object(&id);
         let put = self.s3.put_file(&name, tmp.path(), self.class).await?;
         if put.size != info.sealed_len {
@@ -96,8 +98,10 @@ impl Sender {
             role,
             sealed_size: info.sealed_len,
             sealed_sha256: hex(&info.sealed_sha256),
-            plain_size: info.plain_len,
+            inner_size: info.plain_len,
             encoding,
+            data_size: sealed.data_len,
+            data_sha256: hex(&sealed.data_sha256),
             key,
         })
     }
@@ -128,7 +132,13 @@ impl Sender {
     /// Write a copy record under a fresh name. Call only once [`Sender::check_present`] came
     /// back empty for its files.
     pub async fn send_record(&self, r: &CopyRecord) -> Result<(String, PutResult)> {
-        let body = record::seal_record(&self.recipients(), r)?;
+        // A big index's record runs to many MiB of JSON + age: off the async threads.
+        let (recipients, r) = (self.recipients.clone(), r.clone());
+        let body = blocking(move || {
+            let refs: Vec<&Recipient> = recipients.iter().collect();
+            record::seal_record(&refs, &r)
+        })
+        .await?;
         let name = names::new_record();
         let put = self.s3.put_bytes(&name, body.into(), self.class).await?;
         Ok((name, put))
@@ -163,17 +173,22 @@ impl Sender {
 }
 
 /// Download one file of a record, check it is exactly what the record says (size, SHA-256),
-/// open it with the record's key and, for `Zstd`, decompress it. The plaintext appears at
-/// `dst` (mode 0600, never replacing a file) only once all of that passed.
+/// open it with the record's key and, for `Zstd`, decompress it, never writing more than the
+/// record's `data_size`. The plaintext appears at `dst` (mode 0600, never replacing a file,
+/// directory synced) only once all of that passed and the data's SHA-256 matched.
+///
+/// The sealed download goes to `work_dir`; the plaintext is written beside `dst`, so the two
+/// may be on different filesystems. Dropping the future doesn't stop an open already running:
+/// `dst` may still appear, but only ever fully checked.
 pub async fn fetch_file(s3: &S3Client, f: &FileRef, work_dir: &Path, dst: &Path) -> Result<()> {
     let name = names::object(&f.id);
     let scratch = tempfile::TempDir::new_in(work_dir)?;
     let sealed = scratch.path().join("sealed");
     s3.get_to_file(&name, &f.version_id, &sealed, f.sealed_size)
         .await?;
-    let (f, work, dst) = (f.clone(), work_dir.to_path_buf(), dst.to_path_buf());
+    let (f, dst) = (f.clone(), dst.to_path_buf());
     blocking(move || {
-        open_local(&f, &sealed, &work, &dst)?;
+        open_local(&f, &sealed, &dst)?;
         drop(scratch);
         Ok(())
     })
@@ -182,11 +197,13 @@ pub async fn fetch_file(s3: &S3Client, f: &FileRef, work_dir: &Path, dst: &Path)
 
 /// Download and open the control store's version `version_id` of `size` bytes (a hand
 /// restore picks one by upload date from the listing, which gives both) with the recovery or
-/// keeper identity, into `dst`.
+/// keeper identity, into `dst` (as for [`fetch_file`]). Nothing records its opened size, so
+/// the caller bounds it: `max_size` is the most the opened store may be.
 pub async fn fetch_control_store(
     s3: &S3Client,
     version_id: &str,
     size: u64,
+    max_size: u64,
     identity: Identity,
     work_dir: &Path,
     dst: &Path,
@@ -195,9 +212,9 @@ pub async fn fetch_control_store(
     let sealed = scratch.path().join("sealed");
     s3.get_to_file(names::CONTROL_STORE, version_id, &sealed, size)
         .await?;
-    let (work, dst) = (work_dir.to_path_buf(), dst.to_path_buf());
+    let dst = dst.to_path_buf();
     blocking(move || {
-        open_control_store_local(&identity, &sealed, &work, &dst)?;
+        open_control_store_local(&identity, &sealed, max_size, &dst)?;
         drop(scratch);
         Ok(())
     })
@@ -215,6 +232,13 @@ pub async fn fetch_envelope(s3: &S3Client, name: &str, version_id: &str) -> Resu
 
 // The local halves of sending and fetching: no network, so they are tested on their own.
 
+/// What sealing one file produced: the seal's own facts and the data's, read in one pass.
+pub(crate) struct Sealed {
+    pub(crate) info: SealedInfo,
+    pub(crate) data_len: u64,
+    pub(crate) data_sha256: [u8; 32],
+}
+
 /// Seal (zstd first, for `Zstd`) `src` into a 0600 temp file in `work`.
 pub(crate) fn seal_local(
     key: &ObjectKey,
@@ -222,25 +246,51 @@ pub(crate) fn seal_local(
     encoding: Encoding,
     src: &Path,
     work: &Path,
-) -> Result<(tempfile::NamedTempFile, SealedInfo)> {
+) -> Result<(tempfile::NamedTempFile, Sealed)> {
     let mut tmp = tempfile::NamedTempFile::new_in(work)?;
-    let input = BufReader::new(std::fs::File::open(src)?);
+    let mut input = HashingReader::new(BufReader::new(std::fs::File::open(src)?));
     let mut out = BufWriter::new(tmp.as_file_mut());
     let info = match encoding {
-        Encoding::None => jkbase_seal::seal(key, id, encoding, input, &mut out)?,
+        Encoding::None => jkbase_seal::seal(key, id, encoding, &mut input, &mut out)?,
         Encoding::Zstd => {
-            let z = zstd::stream::read::Encoder::new(input, ZSTD_LEVEL)?;
+            let z = zstd::stream::read::Encoder::new(&mut input, ZSTD_LEVEL)?;
             jkbase_seal::seal(key, id, encoding, z, &mut out)?
         }
     };
     out.flush()?;
     drop(out);
-    Ok((tmp, info))
+    let (data_len, data_sha256) = input.finish();
+    Ok((
+        tmp,
+        Sealed {
+            info,
+            data_len,
+            data_sha256,
+        },
+    ))
+}
+
+/// A 0600 temp file beside `dst`, so persisting it is a same-filesystem link.
+fn temp_beside(dst: &Path) -> Result<tempfile::NamedTempFile> {
+    let dir = dst.parent().filter(|p| !p.as_os_str().is_empty());
+    Ok(tempfile::NamedTempFile::new_in(
+        dir.unwrap_or(Path::new(".")),
+    )?)
+}
+
+/// Sync `out`, link it at `dst` (never replacing a file) and sync the directory, so a
+/// restore reported done survives a crash.
+fn land(out: tempfile::NamedTempFile, dst: &Path) -> Result<()> {
+    out.as_file().sync_all()?;
+    out.persist_noclobber(dst).map_err(|e| Error::Io(e.error))?;
+    let dir = dst.parent().filter(|p| !p.as_os_str().is_empty());
+    std::fs::File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
+    Ok(())
 }
 
 /// Check a downloaded file against its record (SHA-256), open it, decompress if `Zstd`, and
 /// only then put the plaintext at `dst` (0600, never replacing a file).
-pub(crate) fn open_local(f: &FileRef, sealed: &Path, work: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn open_local(f: &FileRef, sealed: &Path, dst: &Path) -> Result<()> {
     let mismatch = |why: &str| Error::Mismatch {
         name: names::object(&f.id),
         why: why.into(),
@@ -250,28 +300,29 @@ pub(crate) fn open_local(f: &FileRef, sealed: &Path, work: &Path, dst: &Path) ->
     if hex(&h.finalize()) != f.sealed_sha256 {
         return Err(mismatch("sha256 differs from the record"));
     }
-    let mut out = tempfile::NamedTempFile::new_in(work)?;
+    let mut out = temp_beside(dst)?;
     let input = BufReader::new(std::fs::File::open(sealed)?);
-    let (enc, inner) = match f.encoding {
+    let capped = CappedWriter::new(BufWriter::new(out.as_file_mut()), f.data_size);
+    let ((enc, inner), (len, sha)) = match f.encoding {
         Encoding::None => {
-            let mut w = BufWriter::new(out.as_file_mut());
+            let mut w = capped;
             let r = jkbase_seal::open(&f.key, &f.id, input, &mut w)?;
-            w.flush()?;
-            r
+            (r, w.finish()?)
         }
         Encoding::Zstd => {
-            let mut w = zstd::stream::write::Decoder::new(BufWriter::new(out.as_file_mut()))?;
+            let mut w = zstd::stream::write::Decoder::new(capped)?;
             let r = jkbase_seal::open(&f.key, &f.id, input, &mut w)?;
             w.flush()?;
-            r
+            (r, w.into_inner().finish()?)
         }
     };
-    if enc != f.encoding || inner != f.plain_size {
+    if enc != f.encoding || inner != f.inner_size {
         return Err(mismatch("opened, but not as the record describes"));
     }
-    out.as_file().sync_all()?;
-    out.persist_noclobber(dst).map_err(|e| Error::Io(e.error))?;
-    Ok(())
+    if len != f.data_size || hex(&sha) != f.data_sha256 {
+        return Err(mismatch("data differs from the record"));
+    }
+    land(out, dst)
 }
 
 /// zstd, then an age envelope to `recipients`, into a 0600 temp file in `work`.
@@ -293,18 +344,18 @@ pub(crate) fn seal_control_store_local(
 pub(crate) fn open_control_store_local(
     identity: &Identity,
     sealed: &Path,
-    work: &Path,
+    max_size: u64,
     dst: &Path,
 ) -> Result<()> {
-    let mut out = tempfile::NamedTempFile::new_in(work)?;
+    let mut out = temp_beside(dst)?;
     {
-        let mut w = zstd::stream::write::Decoder::new(BufWriter::new(out.as_file_mut()))?;
+        let capped = CappedWriter::new(BufWriter::new(out.as_file_mut()), max_size);
+        let mut w = zstd::stream::write::Decoder::new(capped)?;
         envelope::open_stream(identity, std::fs::File::open(sealed)?, &mut w)?;
         w.flush()?;
+        w.into_inner().finish()?;
     }
-    out.as_file().sync_all()?;
-    out.persist_noclobber(dst).map_err(|e| Error::Io(e.error))?;
-    Ok(())
+    land(out, dst)
 }
 
 #[cfg(test)]

@@ -84,7 +84,7 @@ async fn a_copy_comes_back_with_only_the_recovery_key() {
         1
     );
 
-    let r = CopyRecord::new(ItemId::random(), ItemKind::Database, 1_800_000_000, files);
+    let r = CopyRecord::new(ItemId::random(), ItemKind::Files, 1_800_000_000, files);
     let (rec_name, rec_put) = sender.send_record(&r).await.unwrap();
 
     std::fs::write(dir.path().join("control"), b"made-up control store").unwrap();
@@ -108,8 +108,16 @@ async fn a_copy_comes_back_with_only_the_recovery_key() {
         assert!(&std::fs::read(&dst).unwrap() == want);
     }
     let dst = dir.path().join("control-restored");
-    fetch_control_store(&s3, &cs.version_id, cs.size, recovery, dir.path(), &dst)
-        .await
-        .unwrap();
+    fetch_control_store(
+        &s3,
+        &cs.version_id,
+        cs.size,
+        1 << 20,
+        recovery,
+        dir.path(),
+        &dst,
+    )
+    .await
+    .unwrap();
     assert_eq!(std::fs::read(&dst).unwrap(), b"made-up control store");
 }
