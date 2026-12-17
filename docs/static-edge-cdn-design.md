@@ -246,6 +246,11 @@ This is useful without any CDN: the links are stable, so browsers can cache them
 - jkbase creates the project's zone, with our files host as its origin. Zone names are random and never
   reused, so a deleted zone's name can't be claimed by someone else and pointed at. It then repoints the project's name
   under `files.jkbase.app` to the zone, a single DNS record in the zone jkbase already manages.
+- **Which tenant domains work with the CDN:** a subdomain such as `assets.playweft.com` works anywhere, with a
+  CNAME record to the zone. A bare domain such as `playweft.com` can't have a CNAME, and the CDN offers no fixed
+  IP address for an A record. It works only where the tenant's DNS provider offers CNAME flattening or an ALIAS
+  record (Cloudflare does), or with the CDN's own DNS. Check flattening on the trial zone. Since this is a
+  files address, a subdomain is the normal choice anyway.
 - A tenant domain is repointed by the tenant. `jkbase cdn` shows the target and waits until the record is right.
 - Switching off points the name back at jkbase, and visitors may see the provider's error until DNS catches up.
   Running out of budget does not switch it back by itself (see "Paying for CDN traffic").
