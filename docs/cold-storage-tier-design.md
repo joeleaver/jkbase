@@ -1,13 +1,13 @@
 # Slow storage tier: where cheap bytes live, and how jkbase fronts them
 
-Status: **proposal, nothing built, no account opened.** Waiting on the decisions in
+Status: **proposal, nothing built.** A storage trial ran in OVH Virginia on 2026-12-17 ([results](#trial-results)). Waiting on the decisions in
 [Decisions](#decisions-for-joe). All prices were read from the providers' own pages or price APIs on
 2026-12-17 and exclude tax. They will drift, so check them again before signing up.
 
 ## Decided
 
 Joe, 2026-12-17: **one remote copy is fine for now. Customer prices, when we get there, assume at least two.
-Having everything at OVH is acceptable.**
+Having everything at OVH is acceptable. Backups go to OVH Virginia.**
 
 ## Recommendation
 
@@ -15,9 +15,11 @@ Having everything at OVH is acceptable.**
 **$4.06 per TB per month** with no base fee, and reads start in milliseconds. Reading data back costs $4.06 per TB, and every object
 is billed for at least 30 days.
 
-- **Now: one copy of our backups, in OVH Toronto.** The server is in OVH Beauharnois, near Montreal, so a fire or flood at
-  one site can't take both the data and its backup. Toronto has the same class, and OVH lists one price for all single-site regions.
-- **Later, when customers store files: two copies**, the working one at Beauharnois next to the server and the second in Toronto.
+- **Now: one copy of our backups, in OVH Virginia.** The server is in OVH Beauharnois, near Montreal, so a fire or flood at
+  one site can't take both the data and its backup. Our OVH account is a US one, which offers Virginia and Oregon but not Toronto or Beauharnois. OVH's US price page lists
+  the same price.
+- **Later, when customers store files: two copies**, the working one in Virginia, about 14 ms from the server, and the second in Oregon, about 62 ms.
+- If the server itself ever moves to Virginia, backups must go to Oregon instead, so one site can't take both.
 
 | Stored | Now: one copy | Later: two copies |
 |---|---|---|
@@ -123,19 +125,19 @@ about $830 is AWS egress.
 Our server's address is in OVH's Beauharnois data centre. OVH offers, with the prices from its
 international price book:
 
-| | $/GiB-month | About per TB | Reads | At Beauharnois? |
+| | $/GiB-month | About per TB | Reads | On our US account? |
 |---|---|---|---|---|
-| Standard, 1 site | 0.00811 | $7.55 | free | yes, and Toronto |
-| **Infrequent Access, 1 site** | 0.00436 | **$4.06** | $4.06/TB | **yes, and Toronto** |
+| Standard, 1 site | 0.00811 | $7.55 | free | yes, Virginia and Oregon |
+| **Infrequent Access, 1 site** | 0.00436 | **$4.06** | $4.06/TB | **yes, Virginia** (tested); Oregon not tested |
 | Active Archive, 3 sites | 0.00532 | $4.96 | $19.74/TB | no (Paris, Milan) |
 | Cold Archive (tape, 4 sites) | 0.00197 | $1.84 | $9.89/TB, up to 48 h | no (Paris) |
 | Backup Storage | 500 GB included with a dedicated server | – | FTP, NFS or CIFS | same account |
 
-- The Canadian price book is a little lower: CA$0.00584/GiB, about US$3.76/TB for Infrequent Access.
+- The Canadian price book is a little lower: CA$0.00584/GiB, about US$3.76/TB for Infrequent Access, but our account is in the US one.
   Which one applies depends on the OVH account.
 - **Durability:** data is erasure-coded across servers, but **inside one data centre**. OVH says
   losing that data centre can lose the data. Its terms make the customer responsible for keeping
-  copies "geographically distant and outside the Services". Toronto is far enough away, but still inside OVH's services, so it meets only the first half.
+  copies "geographically distant and outside the Services". Virginia is far enough away, but still inside OVH's services, so it meets only the first half.
 - **Account closure:** content is deleted irreversibly when a service ends. A suspension alone
   doesn't delete it. Suspension can be immediate for illegal content or a third-party complaint,
   which is the main risk of storing customers' files in the account that runs production.
@@ -218,7 +220,7 @@ Each thing we back up is an **item** with its own random id. One backup of it is
 
 - **Segments and message bodies never change once written, so each is sent once**, soon after it arrives. Later copies just
   name it again. An unchanged item gets a new copy that names the same files, with nothing uploaded.
-- **The index copy names only what is already in Toronto.** For each file that is the newest version that has arrived
+- **The index copy names only what is already in Virginia.** For each file that is the newest version that has arrived
   there, which may be older than the live one. Files with no version there yet are listed apart, as not backed up. The index
   therefore has to remember, per file, which version was last sent. Without an index no segment can be matched to a file.
 - **Order in each round:** files first, then a small **copy record** listing them, then the control store last. A copy without a record doesn't exist.
@@ -283,13 +285,13 @@ if no report comes for three days. If the keeper is down, nothing is deleted, an
 
 #### A limit on files that keep changing
 
-A tenant who overwrites files all day would fill Toronto with locked versions. Each tenant may therefore have at most **twice its storage quota**
-in Toronto in ordinary files and message bodies, counting everything not yet deleted there, and at most twice its object-count quota in files,
+A tenant who overwrites files all day would fill Virginia with locked versions. Each tenant may therefore have at most **twice its storage quota**
+in Virginia in ordinary files and message bodies, counting everything not yet deleted there, and at most twice its object-count quota in files,
 so endless tiny overwrites are limited too. That is room for all its data plus a full turnover every month.
 At a 100 GB quota the worst case is 200 GB: $0.81 a month to keep, and at most that again to check.
 
 - Files are sent oldest change first, and only the version that is current when its turn comes. Ten overwrites in a minute are usually one upload.
-- **At the limit, uploads to us still work, but new versions wait to be sent.** The last version that reached Toronto stays, and keeps
+- **At the limit, uploads to us still work, but new versions wait to be sent.** The last version that reached Virginia stays, and keeps
   its lock, until a newer one arrives. Waiting files go as older versions expire, within 30 days. Mail can't leave messages out, so its whole copy
   waits and the last good one stays.
 - **Nobody finds out too late.** The tenant sees the files that aren't backed up in the console and CLI, and gets an email. We get an alert at 80% and at the limit.
@@ -316,7 +318,7 @@ This is Step 2 of the scale-out design, plus a notion of tier:
   retryable error. Otherwise an outage at a provider would fill our disk.
 - The slow tier's own copies are not backups: the mover can delete them, and they aren't locked. An ordinary file that moves to slow leaves
   the backups like a deleted one, over 30 days.
-- Reads go to Beauharnois, and to the second copy if that fails. Every byte passes through our server, so its network
+- Reads go to Virginia, and to the second copy in Oregon if that fails. Every byte passes through our server, so its network
   link and disks are shared with everything else. The mover and cache run at idle disk priority.
 - Any other S3 provider is a config change. **Replacing** one is a re-copy from the other: about
   $4/TB to read it out of OVH.
@@ -396,7 +398,7 @@ directory, so the index keeps a running total per tier, updated in the same tran
   unregistered projects and the purge that runs when a project is created must do the same. If the handover fails, they keep the directory. Without this we would pay for unreadable bytes forever.
 - If MEGA is ever used, it removes deleted files at its next purge, not at once. What remains is ciphertext.
 - **Backups follow their own rule.** Deleting a project writes a retire note for each of its items: databases, mail, disks and files. Dropping
-  one database or disk writes one for that item, while the project carries on. The notes wait in the same deletion queue until Toronto has
+  one database or disk writes one for that item, while the project carries on. The notes wait in the same deletion queue until Virginia has
   them, so an outage can't lose one. The item's backup job stops first. A deleted file or mailbox simply isn't in the next copy.
 - Deleting a project also destroys its data key on the host. Copies of the key survive in control-store backups and copy records, and the
   project's own locked backups survive too, until they all expire.
@@ -422,28 +424,42 @@ it. Encryption means they can't scan the content, but complaints about a link st
 
 ## If something goes wrong
 
-| | Databases, mail, disks (backup in Toronto) | Ordinary files (backup in Toronto) | Customer slow objects (two copies) |
+| | Databases, mail, disks (backup in Virginia) | Ordinary files (backup in Virginia) | Customer slow objects (two copies) |
 |---|---|---|---|
-| OVH loses Beauharnois | Check the newest copy and restore it to a new server: about a day's changes are lost. If it is bad, try the one before. The newest one already checked can be a week old | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | Served from Toronto once a server is rebuilt |
-| OVH loses Toronto | **No backup until re-made**, but live data is intact | The same | Served from Beauharnois. Re-copy, $4/TB |
+| OVH loses Beauharnois | Check the newest copy and restore it to a new server: about a day's changes are lost. If it is bad, try the one before. The newest one already checked can be a week old | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | Both copies are safe. Served once a server is rebuilt |
+| OVH loses Virginia | **No backup until re-made**, but live data is intact | The same | Served from Oregon. Re-copy, $4/TB |
 | OVH closes the account | **Lost, with the server** (accepted for now) | **Lost** (accepted for now) | **Lost**, unless a second company holds a copy |
 | Our server is broken into | The last good copy from before the break-in survives about 30 days even if every note and later copy is false, and large losses wait for Joe | The same | Attacker can delete objects. **Not protected** |
 | The keeper is broken into | Backups can be read. Each newest good copy stays locked for about 30 days; after that they could be deleted | The same | Not affected |
 | The OVH account login is stolen | Object lock stops file deletion, but closing the account is untested. Use two-factor login | The same | **Not protected** |
-| A bug deletes data on the host | Restore a copy from the last 30 days | Restore the segments from Toronto within 30 days | **Not protected**, so deletion code needs the strictest review |
+| A bug deletes data on the host | Restore a copy from the last 30 days | Restore the segments from Virginia within 30 days | **Not protected**, so deletion code needs the strictest review |
 | Backups fail for weeks | The last good copy stays, and we are alerted after two days | The same. Files sent since aren't in any good index | – |
 | A tenant hits the overwrite limit | Mail copies wait; the last good one stays | New versions wait; the last one sent stays | Counts toward their slow quota instead |
 | The index is lost | – | Restore the newest hourly copy. Files written since it are lost | Restore the index backup. Objects written since it are lost. Objects moved since it are still on local disk |
 
 With only one copy of customer objects, losing that one site would lose them.
 
-Until a new file's segment has reached Toronto and an index copy names it, it exists only on our server. That is why indexes are copied hourly.
+Until a new file's segment has reached Virginia and an index copy names it, it exists only on our server. That is why indexes are copied hourly.
+
+## Trial results
+
+OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
+
+- **Compliance lock works.** A locked version couldn't be deleted or have its lock shortened, and the lock could be extended.
+  A bucket's default lock was applied to new files.
+- **An add-and-read-only key works.** It couldn't delete a version, hide one behind a delete marker, or change the bucket's
+  lock. By default it **could** set lock dates, so it needs an explicit Deny on `s3:PutObjectRetention` and
+  `s3:PutObjectLegalHold`. Without it, an intruder could lock junk for years at our cost.
+- **OVH rejects `s3:GetObjectVersion` in a policy.** `s3:GetObject` was enough to read a version by its id.
+- **Policy changes take minutes to apply.** One took 30 seconds, another between 3 and 6 minutes. Every new key must be tested before it is trusted.
+- **The bucket owner's key can delete the host's files but can't read them or extend their locks by default.** With an explicit
+  policy on the bucket it could do both, and still couldn't shorten a lock. The keeper needs that policy.
+- **Speed from our server:** 54 MB/s up and 61 MB/s down, with one 256 MB file each way in OVH Standard.
 
 ## Order of work
 
-1. **Trial** (after Joe turns on Object Storage in the OVH account): measure speed from the
-   server and a restore. Test object lock on Infrequent Access in Toronto, a bucket's default lock, extending locks on many files a day,
-   and a credential that can add and read but not delete or choose a lock date. Synthetic data only.
+1. **Trial: mostly done** ([results](#trial-results)). Left: extending locks on many files a day, and a restore of a real-sized
+   encrypted backup. Synthetic data only.
 2. **Backups off the server**, one copy: the encrypting wrapper, keys and recovery key, copy records, **the keeper with its checks**, databases and the control
    store, then mail. One full restore by hand. *This unblocks real mail.* Then **ordinary files together with their indexes**, the overwrite limit
    and its ledger. Until that lands, customers' files have no backup, as today. The keeper deletes nothing until its rules have been tested against false notes and bad copies.
@@ -460,7 +476,7 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
 
 **Needed to start backups**
 
-1. **The account.** Will you turn on Object Storage in a separate OVH project and make a bucket in Toronto?
+1. **The account.** Done: OVH project and API key, Virginia.
 2. **The recovery key.** Where will you keep the two offline copies?
 3. **Keep backups 30 days** instead of the newest 14? Recommended; OVH charges the same.
 4. **Where the keeper runs.** It needs a machine outside OVH production that can run microVMs, and it will hold a key that opens backups. Your dev machine is
@@ -475,14 +491,14 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
 
 ## Not verified
 
-- Real speed from our server to OVH storage, in either region. Nothing was tested.
+- OVH US's own contract terms on reselling, suspension and account closure. The terms quoted above are from OVH's international site.
+- Infrequent Access in Oregon.
 - That OVH can give the host a credential that adds and reads but can't delete or set lock dates, and that a bucket's default lock
   covers Infrequent Access. The backup design depends on both.
 - That 10%, twice the quota and weekly checks are the right numbers. They are starting points, to adjust from real use.
-- That Toronto costs the same as Beauharnois. OVH's price page shows one price for single-site regions and no regional differences.
 - The price of MEGA's smaller plan (up to 750 GB), which might lower the starting cost. Its rate limits, and whether its
   access policies can express "add but never delete".
-- Which OVH price book and entity applies to our account, and whether OVH allows a second account.
+- Whether the server is on the same OVH account as the storage, and whether OVH allows a second account.
 - The price of OVH's larger Backup Storage, Hetzner's server auction, and Scaleway's terms.
 - How fast storage will grow. On 2026-12-17 the server held about 43 GB worth backing up: 19 GB of database backups
   (up to 14 nights), 14 GB of data disks and 10 GB of customer objects. One copy costs about $0.20 a month. Thirty
