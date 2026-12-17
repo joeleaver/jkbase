@@ -189,8 +189,8 @@ deploy that ships Part A ships that too, and needs Joe's yes.
 ### What a tenant writes
 
 Putting files on the CDN takes three steps: put the files in a bucket, mark where they are public, and switch
-the CDN on. Two settings in `jkbase.toml` do the last two. They live in `jkbase.toml` and take effect at the deploy's commit point, never earlier, so a refused
-deploy changes nothing:
+the CDN on. Two settings in `jkbase.toml` do the last two. They take effect at the deploy's commit point, never
+earlier, so a refused deploy doesn't change them:
 
 ```toml
 # Public files: these key prefixes may be read by anyone. Everything else stays private.
@@ -220,11 +220,19 @@ Any of three ways, and they can be mixed. Every one counts against the storage q
    to = "pw-assets/releases/"       # bucket and prefix
    ```
 
-   jkbase copies the folder into the bucket during the deploy, on the host, from the deploy's own upload, so
-   it works for `jkbase deploy` and for git-push deploys alike. It sends only files whose content changed, and
-   it never deletes. Removing old files is done with the CLI (way 2), so a deploy can't wipe what an app
-   stored. The files become visible at the commit point. The copy refuses symlinks and anything outside the
-   folder, as Part A's file opening does, and writes only under `to`. These files don't go into the VM.
+   - **The `to` prefix belongs to the deploy.** The copy replaces whatever is there under the same name, so an
+     app must not store its own files under it. `jkbase deploy` warns when the prefix holds objects the deploy
+     didn't put there.
+   - **Before the switch-over** jkbase works out the bytes to be added and reserves them in the storage quota.
+     If they don't fit, the deploy is refused and nothing has been written.
+   - **The copy runs after the commit point,** so a refused deploy writes nothing. It sends only files whose
+     content changed, and never deletes; old files are removed with the CLI (way 2). Each file appears as it
+     lands, so files should carry a content hash in their name, and the page that loads them should ship with
+     the same deploy. If the copy fails partway, it is retried, and the deploy output says what is missing.
+   - The source is the deploy's own upload, on the host, so this works for `jkbase deploy` and for git-push
+     deploys alike. It writes through the object-store service, into the project's own buckets only, and only
+     under `to`. It refuses symlinks and anything outside the folder, as Part A's file opening does. These
+     files don't go into the VM.
 2. **With the CLI**, by hand or from CI: `jkbase storage cp ./games pw-assets/releases/`, plus `ls` and `rm`.
    These commands are new. The CLI has no file commands today, only the console and the S3 API.
 3. **From the app**, at run time, with the S3 API and an access key, as Playweft's store server does today.
@@ -249,7 +257,10 @@ again, deploy.
 - Bucket names in `[storage.public]` are looked up only in the project's own object-store root, as every
   object-store request is today. One project can never publish another's bucket.
 - Only single-object GET and HEAD are public, never listing, and only under the listed prefixes. A prefix must
-  end in `/`; an empty prefix (the whole bucket) needs an explicit `[""]`.
+  end in `/`; an empty prefix (the whole bucket) needs an explicit `[""]`. The prefix is checked on the exact
+  key the store will look up, after decoding.
+- A key that isn't public answers 404, the same as a missing key, so the files address can't reveal which
+  private keys exist. Requests with a query string are refused, so it can't be used to dodge caches.
 - **The address is under `jkbase.app`:** `<project>.files.jkbase.app`, covered by one wildcard certificate,
   `*.files.jkbase.app`, issued the way wildcard domains already are. No new domain is needed. `files` joins the
   reserved names (`RESERVED_LABELS` in `jkbase-control/src/store/domains.rs`), so no project can take
@@ -282,6 +293,9 @@ This is useful without any CDN: the links are stable, so browsers can cache them
 - A tenant domain is repointed by the tenant. `jkbase cdn` shows the target and waits until the record is right.
 - Switching off points the name back at jkbase, and visitors may see the provider's error until DNS catches up.
   Running out of budget does not switch it back by itself (see "Paying for CDN traffic").
+- A rollback doesn't change CDN settings, just as it can't widen public prefixes. Only a deploy switches the
+  CDN on or off. Otherwise rolling back past the version that added `[cdn]` would delete the zone, and the
+  tenant would have to change their CNAME again.
 - **Order on teardown** (switching off, project delete, abuse takedown): first point the DNS name back at jkbase
   or delete the record; only then delete the zone. A record left pointing at a deleted zone is how subdomains
   get taken over.
@@ -298,8 +312,12 @@ This is useful without any CDN: the links are stable, so browsers can cache them
 - **Opt-in per project.** Only the files address goes through it. Sites, APIs and logins never do.
 - **One CDN zone per project**, created through the provider's API. A shared cache between tenants then
   doesn't exist, traffic is reported per project, and one project can be cut off alone.
-- The origin request carries a secret header, so origin can tell a CDN fetch from a visitor. CDN fetches don't
-  count against the project's bandwidth quota (see "Paying for CDN traffic").
+- The origin request carries a secret header, one per zone, so origin can tell a CDN fetch from a visitor and
+  which project's zone sent it, whatever `Host` says. CDN fetches don't count against the project's bandwidth
+  quota (see "Paying for CDN traffic").
+- **Origin Shield is required,** and the zone ignores query strings in its cache key, as origin refuses them.
+  Otherwise each new query string, or each purge, would pull the whole file from us again across many
+  locations.
 - No cookies in either direction, only GET and HEAD, and errors aren't cached. Origin sends
   `private, no-store` on anything that isn't a public file.
 - Overwriting, deleting or un-publishing a file purges it. A project delete or an abuse takedown removes the
@@ -339,16 +357,18 @@ The quota keeps covering what our host sends. jkbase has no billing system yet, 
 usage. Charging for it is left to whatever billing comes later.
 
 - **A CDN budget per project:** a monthly limit in GB, apart from the bandwidth quota. It starts at zero, so the
-  CDN can't be switched on until a budget is set. Who may set it, the platform admin or the owner, is decided
-  with billing.
+  CDN can't be switched on until a budget is set. Until billing exists, only the platform admin sets it;
+  otherwise an owner could run up the provider's bill without limit.
 - **Metering:** poll each zone's usage and record it per project and month, by region if the provider reports
   that, because prices differ about sixfold between regions. Keep the records as long as billing needs them.
 - **The zone's own monthly cap** is the backstop if polling fails or lags. It is set to the budget, and changed
   when the budget changes. Confirm on the trial zone how the cap counts and when it resets.
 - **When the budget runs out,** the zone is disabled. The address can be pointed back at jkbase, but only
   explicitly, after which the bytes count against the bandwidth quota. It never happens silently.
-- **Origin fetches** (the CDN filling its cache from us) are recorded as the platform's cost, not the tenant's.
-  With Origin Shield they are small.
+- **Origin fetches** (the CDN filling its cache from us) are counted by origin, per zone, and **count against
+  the CDN budget** too. That stops anyone draining our uplink with requests that each cost almost nothing at
+  the edge, such as one-byte ranges that force a whole-file fetch, or a tenant overwriting a large file in a
+  loop.
 - **Shown to the owner:** usage this month, the budget, and an estimated cost at list price.
 
 ### What Playweft would change
