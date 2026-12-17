@@ -1,0 +1,21 @@
+[package]
+name = "jkbase-backup"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+# The off-host backup format and its transport: copy records, retire notes and remote names
+# (what the server writes, the keeper checks and a hand restore reads), plus sending and
+# fetching sealed files over jkbase-s3. Design: docs/cold-storage-tier-design.md.
+[dependencies]
+jkbase-seal = { workspace = true }
+jkbase-s3 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+zstd = "0.13"
+tokio = { workspace = true }
+zeroize = "1"
+tempfile = "3"
+

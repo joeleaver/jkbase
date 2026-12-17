@@ -18,6 +18,7 @@ members = [
     "crates/jkbase-mail",
     "crates/jkbase-seal",
     "crates/jkbase-s3",
+    "crates/jkbase-backup",
 ]
 
 # Shared package metadata; crates opt in with `license.workspace = true`.
@@ -38,6 +39,7 @@ jkbase-orch = { path = "crates/jkbase-orch" }
 jkbase-substrate = { path = "crates/jkbase-substrate" }
 jkbase-seal = { path = "crates/jkbase-seal" }
 jkbase-s3 = { path = "crates/jkbase-s3" }
+jkbase-backup = { path = "crates/jkbase-backup" }
 jkbase-objectstore = { path = "crates/jkbase-objectstore" }
 jkbuild-types = { path = "crates/jkbuild-types" }
 jkbuild = { path = "crates/jkbuild" }
