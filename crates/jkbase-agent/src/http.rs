@@ -22,13 +22,13 @@ use tracing::{error, info};
 pub(crate) async fn handle_request(
     state: Arc<AgentState>,
     req: Request<hyper::body::Incoming>,
-    on_loopback: bool,
+    from_guest: bool,
 ) -> Result<Response<AgentBody>, hyper::Error> {
     let path = req.uri().path().to_string();
 
     // [R3] Control endpoints are for the HOST (reached over the VM's eth0), never the in-VM
     // tenant app nor the public. See [`control_request_refused`].
-    if control_request_refused(&path, on_loopback, req.headers()) {
+    if control_request_refused(&path, from_guest, req.headers()) {
         return Ok(box_full(not_found_response()));
     }
 
@@ -177,7 +177,8 @@ pub(crate) async fn handle_request(
 /// the endpoint exists) before any control handler runs. Two fences, each defense in depth atop
 /// the other and atop each endpoint's own auth (the `/_jkbase/db*` splice secret):
 ///
-/// - **guest loopback** — the in-VM tenant app, which must never drive its own agent;
+/// - **from inside the guest** — the in-VM tenant app, over loopback or its own eth0 address
+///   (see `serve::from_inside_guest`), which must never drive its own agent;
 /// - **edge-forwarded** — a request bearing any of [`jkbase_common::EDGE_STAMPED_HEADERS`],
 ///   which the public proxy stamps on everything it forwards and no host→agent caller sends.
 ///   The proxy already refuses the whole namespace; this closes it again here should the two
@@ -189,13 +190,13 @@ pub(crate) async fn handle_request(
 /// the tenant routes as before.
 pub(crate) fn control_request_refused(
     path: &str,
-    on_loopback: bool,
+    from_guest: bool,
     headers: &hyper::HeaderMap,
 ) -> bool {
     if !path.starts_with("/_jkbase/") {
         return false;
     }
-    on_loopback
+    from_guest
         || jkbase_common::EDGE_STAMPED_HEADERS
             .iter()
             .any(|h| headers.contains_key(*h))
@@ -308,12 +309,12 @@ mod tests {
     }
 
     /// [`serve_agent`] with the host-only DB secrets baked and the arrival plane chosen
-    /// (`on_loopback == false` ⇒ as if the request came in over eth0 from the host).
+    /// (`from_guest == false` ⇒ as if the request came in over eth0 from the host).
     async fn serve_agent_with(
         serve_dir: &Path,
         db_splice_secret: Option<&str>,
         db_admin_token: Option<&str>,
-        on_loopback: bool,
+        from_guest: bool,
     ) -> SocketAddr {
         let log_sink = Arc::new(LogSink::new());
         let egress = function_egress::EgressContext::new(
@@ -343,8 +344,7 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 let state = state.clone();
                 tokio::spawn(async move {
-                    let svc =
-                        service_fn(move |req| handle_request(state.clone(), req, on_loopback));
+                    let svc = service_fn(move |req| handle_request(state.clone(), req, from_guest));
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), svc)
                         .await;

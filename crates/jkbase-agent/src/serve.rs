@@ -49,18 +49,18 @@ async fn accept_loop(listener: TcpListener, mut on_conn: impl FnMut(TcpStream)) 
 
 /// Serve one connection's HTTP/1 requests on its own task.
 fn serve(stream: TcpStream, state: Arc<AgentState>) {
-    // Which interface accepted this connection: the host reaches the agent over the VM's
-    // eth0 (dest = guest_ip), the in-VM tenant app over loopback. Used to fence
-    // `/_jkbase/*` control endpoints off guest loopback ([R3]). Unknown ⇒ not-loopback
-    // (allow) so a local_addr glitch can't break host health checks — the /_jkbase/db
-    // splice secret is the real gate regardless.
-    let on_loopback = stream
-        .local_addr()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or(false);
+    // Whether the connection comes from inside this guest (the tenant app) rather than the
+    // host, which reaches the agent over eth0 from the bridge gateway. Fences the `/_jkbase/*`
+    // control endpoints off the tenant ([R3]). Unknown ⇒ not from the guest (allow) so a
+    // socket-address glitch can't break host health checks — the proxy's own refusal and the
+    // edge-stamp fence still stand, and the /_jkbase/db splice secret is the real gate there.
+    let from_guest = match (stream.local_addr(), stream.peer_addr()) {
+        (Ok(local), Ok(peer)) => from_inside_guest(local.ip(), peer.ip()),
+        _ => false,
+    };
     tokio::spawn(async move {
         let io = TokioIo::new(stream);
-        let svc = service_fn(move |req| handle_request(state.clone(), req, on_loopback));
+        let svc = service_fn(move |req| handle_request(state.clone(), req, from_guest));
         // with_upgrades(): required to proxy WebSockets through to the container.
         if let Err(e) = http1::Builder::new()
             .serve_connection(io, svc)
@@ -78,6 +78,19 @@ fn serve(stream: TcpStream, state: Arc<AgentState>) {
             }
         }
     });
+}
+
+/// A connection originates inside this guest when it arrived on loopback or its peer is one of
+/// the guest's OWN addresses: a tenant process dialing the VM's eth0 address (or the L4 flow
+/// alias on `lo`, or any address it added) is accepted on a non-loopback address, so the
+/// accepting side alone can't tell it from the host. An address is the guest's own iff a socket
+/// can bind it — exact for every address the kernel owns, with no list to keep current. (A guest
+/// root that turns on `ip_nonlocal_bind` only refuses its own agent to the host: fail-closed.)
+pub(crate) fn from_inside_guest(local: std::net::IpAddr, peer: std::net::IpAddr) -> bool {
+    local.is_loopback()
+        || peer.is_loopback()
+        || peer == local
+        || std::net::UdpSocket::bind((peer, 0)).is_ok()
 }
 
 /// Rate limiter for accept-error lines.
@@ -105,6 +118,30 @@ impl ErrorLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_from_the_guests_own_address_is_from_the_guest() {
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        // This test host's own non-loopback address stands in for the VM's eth0 address.
+        let own = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| s.connect("192.0.2.1:9").map(|_| s))
+            .and_then(|s| s.local_addr())
+            .map(|a| a.ip())
+            .ok()
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+        assert!(from_inside_guest(lo, lo));
+        if let Some(own) = own {
+            assert!(
+                from_inside_guest(own, own),
+                "app dialing its own eth0 address"
+            );
+            assert!(from_inside_guest(own, lo));
+        }
+        // The host's bridge gateway (and any foreign peer) is not one of the guest's addresses.
+        let gw: std::net::IpAddr = "192.0.2.77".parse().unwrap();
+        let local = own.unwrap_or_else(|| "172.16.0.50".parse().unwrap());
+        assert!(!from_inside_guest(local, gw));
+    }
 
     #[test]
     fn accept_errors_are_rate_limited() {
