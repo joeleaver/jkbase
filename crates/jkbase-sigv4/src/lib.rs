@@ -804,5 +804,30 @@ mod cross_vector {
              SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
              Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
         );
+        // No extras: identical to the minimal signer (pinned above by its own vectors).
+        let a = sign_header(
+            "GET",
+            "h",
+            "/b/k",
+            &[],
+            "UNSIGNED-PAYLOAD",
+            "A",
+            "S",
+            "r",
+            7,
+        );
+        let b = sign_header_with(
+            "GET",
+            "h",
+            "/b/k",
+            &[],
+            "UNSIGNED-PAYLOAD",
+            &[],
+            "A",
+            "S",
+            "r",
+            7,
+        );
+        assert_eq!(a, b);
     }
 }

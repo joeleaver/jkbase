@@ -100,7 +100,7 @@ pub(crate) fn version_of(h: &HeaderMap) -> Result<String> {
 
 /// A file's size and modification time, to notice it changing under an upload.
 pub(crate) struct Stamp {
-    len: u64,
+    pub(crate) len: u64,
     modified: Option<std::time::SystemTime>,
 }
 
@@ -184,7 +184,8 @@ impl S3Client {
         let stamp = Stamp::of(path).await?;
         let size = stamp.len;
         if size > self.multipart_above {
-            return self.put_file_multipart(key, path, size, class).await;
+            // The same stamp: a file that changes from here on is caught before completion.
+            return self.put_file_multipart(key, path, stamp, class).await;
         }
         let d = digest_file(path, 0, size).await?;
         let resp = self

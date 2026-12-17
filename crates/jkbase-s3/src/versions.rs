@@ -150,28 +150,40 @@ impl S3Client {
     }
 }
 
+/// Longest marker accepted: S3 keys are at most 1 KiB, and version ids are far shorter.
+const MAX_MARKER: usize = 1024;
+/// Most pages that may continue within one key (a million pages of versions of one object
+/// is not a real bucket).
+const MAX_PAGES_PER_KEY: usize = 1_000_000;
+
 /// Listing progress. S3 lists in key order, so the key marker may never go back, and within
 /// one key no version marker may come twice: a provider that cycles its markers is caught
-/// instead of looping (and growing) until `MAX_PAGES`.
+/// instead of looping until `MAX_PAGES`. Markers are length-capped and only their hashes are
+/// kept, so what a hostile provider can make this hold is bounded.
 #[derive(Default)]
 struct Walk {
     marker: Option<Marker>,
-    seen_for_key: std::collections::HashSet<String>,
+    seen_for_key: std::collections::HashSet<[u8; 32]>,
 }
 
 impl Walk {
     fn advance(&mut self, next: Marker) -> Result<()> {
+        use sha2::{Digest, Sha256};
         let stuck = || Error::Protocol("version listing did not advance".into());
+        if next.0.len() > MAX_MARKER || next.1.len() > MAX_MARKER {
+            return Err(Error::Protocol("version listing marker too long".into()));
+        }
+        let seen: [u8; 32] = Sha256::digest(next.1.as_bytes()).into();
         match &self.marker {
             Some((k, _)) if next.0 < *k => return Err(stuck()),
             Some((k, _)) if next.0 == *k => {
-                if !self.seen_for_key.insert(next.1.clone()) {
+                if self.seen_for_key.len() >= MAX_PAGES_PER_KEY || !self.seen_for_key.insert(seen) {
                     return Err(stuck());
                 }
             }
             _ => {
                 self.seen_for_key.clear();
-                self.seen_for_key.insert(next.1.clone());
+                self.seen_for_key.insert(seen);
             }
         }
         self.marker = Some(next);
@@ -237,5 +249,9 @@ mod tests {
         let mut w = Walk::default();
         w.advance(m("k", "")).unwrap();
         assert!(w.advance(m("k", "")).is_err(), "repeated itself");
+        let mut w = Walk::default();
+        assert!(w.advance(m(&"k".repeat(1025), "v")).is_err());
+        assert!(w.advance(m("k", &"v".repeat(1025))).is_err());
+        w.advance(m(&"k".repeat(1024), &"v".repeat(1024))).unwrap();
     }
 }
