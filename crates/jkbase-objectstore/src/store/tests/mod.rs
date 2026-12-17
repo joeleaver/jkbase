@@ -14,6 +14,7 @@ mod listing;
 mod migration;
 mod multipart;
 mod tier;
+mod tier_guards;
 mod tier_moves;
 mod tier_totals;
 
@@ -137,6 +138,7 @@ pub(super) fn copies_for(id: &str) -> Vec<RemoteCopy> {
         .map(|t| RemoteCopy {
             target: t.to_string(),
             object_id: format!("{id}-{t}"),
+            version_id: format!("v-{id}-{t}"),
             sealed_len: 0,
         })
         .collect()
@@ -210,7 +212,8 @@ pub(super) async fn move_object(
 
 /// The running totals and move queue equal what a full recount derives.
 pub(super) fn assert_totals_exact(s: &ObjectStore) {
-    let (totals, queue) = s.inner.index.recount_tiers().unwrap();
-    assert_eq!(s.inner.index.tier_usage().unwrap(), totals);
-    assert_eq!(s.inner.index.move_queue().unwrap(), queue);
+    let d = s.inner.index.recount_tiers().unwrap();
+    assert_eq!(s.inner.index.tier_usage().unwrap(), d.totals);
+    assert_eq!(s.inner.index.move_queue().unwrap(), d.queue);
+    assert_eq!(s.inner.index.remote_live().unwrap(), d.remote_live);
 }

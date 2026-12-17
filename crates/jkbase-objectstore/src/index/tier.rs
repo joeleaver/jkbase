@@ -1,4 +1,4 @@
-//! Per-tier totals and the move queue. Both are derived from the live objects and kept in
+//! Per-tier totals, the move queue and the set of live remote ids. All are derived from the live objects and kept in
 //! step with them in the same transaction — [`replace_object`] is the one place a live
 //! object's row changes — so quota and billing read counters and the mover reads a queue,
 //! never a scan of the index or a LIST at a provider.
@@ -63,9 +63,20 @@ impl Index {
     /// The totals and move queue as a full recount would rebuild them, read without
     /// changing anything — what the running values must always equal.
     #[cfg(test)]
-    pub fn recount_tiers(&self) -> Result<(TierUsage, Queue)> {
+    pub fn recount_tiers(&self) -> Result<Derived> {
         let r = self.db.begin_read()?;
         recount(&r.open_table(OBJECTS)?, &r.open_table(MANIFESTS)?)
+    }
+
+    /// The live remote ids as stored.
+    #[cfg(test)]
+    pub fn remote_live(&self) -> Result<Vec<String>> {
+        let r = self.db.begin_read()?;
+        let mut out = Vec::new();
+        for item in r.open_table(REMOTE_LIVE)?.iter()? {
+            out.push(item?.0.value().to_string());
+        }
+        Ok(out)
     }
 
     /// The move queue's rows as stored.
@@ -100,6 +111,7 @@ impl Index {
                 m.remove(k)?;
             }
             w.open_table(TO_MOVE)?.retain(|_, _| false)?;
+            w.open_table(REMOTE_LIVE)?.retain(|_, _| false)?;
             Ok(())
         })
     }
@@ -107,9 +119,9 @@ impl Index {
 
 /// The one place a live object's row changes: set (or with `None`, remove) the object at
 /// `k`, moving the tier totals by the difference and queueing or dequeuing it for the
-/// mover. Returns the segments the old manifest named, for the caller to retire (or, for a
+/// mover and keeping [`REMOTE_LIVE`]. Returns the segments the old manifest named, for the caller to retire (or, for a
 /// move, to hold until a backup). The caller must not hold `objects`, `manifests`,
-/// `to_move` or `meta` open.
+/// `to_move`, `remote_live` or `meta` open.
 pub(super) fn replace_object(
     w: &WriteTransaction,
     k: &[u8],
@@ -149,36 +161,62 @@ pub(super) fn replace_object(
         }
     }
     drop(queue);
+    let mut live = w.open_table(REMOTE_LIVE)?;
+    for s in old.iter().flatten().filter(|s| s.remote.is_some()) {
+        live.remove(s.id.as_str())?;
+    }
+    for s in new.into_iter().flat_map(|(_, segs)| segs) {
+        if s.remote.is_some() {
+            live.insert(s.id.as_str(), ())?;
+        }
+    }
+    drop(live);
     write_totals(w, &totals)?;
     Ok(old.unwrap_or_default())
 }
 
 /// On open: an index without the totals marker (written before the slow tier) gets its
-/// totals and move queue from one pass over the live objects, in the open transaction.
+/// totals, move queue and live remote ids from one pass over the live objects, in the open transaction.
 pub(super) fn ensure_totals(w: &WriteTransaction) -> Result<()> {
     if w.open_table(META)?.get(TOTALS_MARKER)?.is_some() {
         return Ok(());
     }
-    let (totals, queue) = recount(&w.open_table(OBJECTS)?, &w.open_table(MANIFESTS)?)?;
+    let d = recount(&w.open_table(OBJECTS)?, &w.open_table(MANIFESTS)?)?;
     let mut t = w.open_table(TO_MOVE)?;
     t.retain(|_, _| false)?;
-    for (k, local) in queue {
+    for (k, local) in d.queue {
         t.insert(k.as_slice(), json(&local).as_slice())?;
     }
     drop(t);
-    write_totals(w, &totals)?;
+    let mut live = w.open_table(REMOTE_LIVE)?;
+    live.retain(|_, _| false)?;
+    for id in &d.remote_live {
+        live.insert(id.as_str(), ())?;
+    }
+    drop(live);
+    write_totals(w, &d.totals)?;
     w.open_table(META)?.insert(TOTALS_MARKER, 1)?;
     Ok(())
 }
 
-type Queue = Vec<(Vec<u8>, Vec<SegRef>)>;
+pub(crate) type Queue = Vec<(Vec<u8>, Vec<SegRef>)>;
+
+/// Everything derived from the live objects, as one recount builds it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Derived {
+    pub totals: TierUsage,
+    pub queue: Queue,
+    /// Sorted, as the table iterates.
+    pub remote_live: Vec<String>,
+}
 
 fn recount(
     objects: &impl ReadableTable<&'static [u8], &'static [u8]>,
     manifests: &impl ReadableTable<&'static [u8], &'static [u8]>,
-) -> Result<(TierUsage, Queue)> {
+) -> Result<Derived> {
     let mut totals = TierUsage::default();
     let mut queue = Vec::new();
+    let mut remote_live = Vec::new();
     for item in manifests.iter()? {
         let (k, v) = item?;
         let Some(segments) = segments_of(v.value()) else {
@@ -190,8 +228,20 @@ fn recount(
         if let Some(local) = queue_entry(class, &segments) {
             queue.push((k.value().to_vec(), local));
         }
+        remote_live.extend(
+            segments
+                .into_iter()
+                .filter(|s| s.remote.is_some())
+                .map(|s| s.id),
+        );
     }
-    Ok((totals, queue))
+    remote_live.sort_unstable();
+    remote_live.dedup();
+    Ok(Derived {
+        totals,
+        queue,
+        remote_live,
+    })
 }
 
 pub(super) fn segments_of(manifest: &[u8]) -> Option<Vec<SegRef>> {

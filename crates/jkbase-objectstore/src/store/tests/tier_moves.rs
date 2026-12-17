@@ -15,7 +15,7 @@ async fn swap_holds_local_bytes_until_a_later_backup() {
     put_class(&s, "bkt", "k", b"0123456789", StorageClass::StandardIa).await;
     let before = s.head_object("bkt", "k").await.unwrap();
     let local_seg = row(&s, "bkt", "k").segments[0].id.clone();
-    let swapped_at = now_secs();
+    let before_swap = s.index_seq().await.unwrap();
     assert_eq!(
         move_object(&s, &remote, "bkt", "k").await,
         SwapOutcome::Swapped
@@ -39,48 +39,63 @@ async fn swap_holds_local_bytes_until_a_later_backup() {
     assert!(due(&s).is_empty(), "awaiting a backup is not garbage");
     assert!(local(&dir).exists(&local_seg));
 
-    assert_eq!(
-        s.release_local_after(swapped_at.saturating_sub(1))
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(s.release_local_after(before_swap).await.unwrap(), 0);
     assert_eq!(
         s.inner.index.awaiting_backup().unwrap(),
         std::slice::from_ref(&local_seg)
     );
-    assert_eq!(s.release_local_after(now_secs() + 1).await.unwrap(), 1);
+    let after_swap = s.index_seq().await.unwrap();
+    assert_eq!(after_swap, before_swap + 1);
+    assert_eq!(s.release_local_after(after_swap).await.unwrap(), 1);
     assert!(!local(&dir).exists(&local_seg));
     assert!(s.inner.index.awaiting_backup().unwrap().is_empty());
     assert_totals_exact(&s);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A backup taken in the swap's own second may have been read before the swap committed,
-/// so it doesn't release; one a second later does.
+/// Release follows the index's swap order, never a clock: a swap made with the clock
+/// stepped far back (or forward) is held by every backup sequence number read before it,
+/// and freed by the first read after it.
 #[tokio::test]
-async fn a_backup_in_the_swap_second_does_not_release() {
-    let dir = root("tier-swap-sec");
+async fn a_clock_step_cannot_free_a_segment_a_backup_needs() {
+    let dir = root("tier-swap-seq");
     let s = ObjectStore::open(&dir).unwrap();
     s.create_bucket("bkt").await.unwrap();
-    put_class(&s, "bkt", "k", b"x", StorageClass::StandardIa).await;
-    let seg = row(&s, "bkt", "k").segments[0].clone();
-    let id = new_segment_id();
     let ix = &s.inner.index;
-    ix.add_remote_pending(&id, 1, &copies_for(&id), 100)
-        .unwrap();
-    let outcome = ix
-        .swap_to_remote(
-            "bkt",
-            "k",
-            std::slice::from_ref(&seg.id),
-            &[remote_ref(&id, 1, 100)],
-            500,
-        )
-        .unwrap();
-    assert_eq!(outcome, SwapOutcome::Swapped);
-    assert!(ix.release_local_after(500, 600).unwrap().local.is_empty());
-    assert_eq!(ix.release_local_after(501, 600).unwrap().local, [seg.id]);
+    let mut segs = Vec::new();
+    // A first swap at a sane time, then one with the clock stepped back to 1970.
+    for (key, now) in [("a", 1_000_000u64), ("b", 1)] {
+        put_class(&s, "bkt", key, b"x", StorageClass::StandardIa).await;
+        let seg = row(&s, "bkt", key).segments[0].clone();
+        let id = new_segment_id();
+        ix.add_remote_pending(&id, 1, &copies_for(&id), now)
+            .unwrap();
+        let before = ix.index_seq().unwrap();
+        let outcome = ix
+            .swap_to_remote(
+                "bkt",
+                key,
+                std::slice::from_ref(&seg.id),
+                &[remote_ref(&id, 1, now)],
+                now,
+            )
+            .unwrap();
+        assert_eq!(outcome, SwapOutcome::Swapped);
+        assert_eq!(ix.index_seq().unwrap(), before + 1);
+        segs.push((before, seg.id));
+    }
+    let [(seq_a, seg_a), (seq_b, seg_b)] = <[_; 2]>::try_from(segs).unwrap();
+    // A backup read before swap "a" frees nothing, however old swap "b"'s clock says it is.
+    assert!(
+        ix.release_local_after(seq_a, u64::MAX)
+            .unwrap()
+            .local
+            .is_empty()
+    );
+    // One read between the swaps frees "a" only.
+    assert_eq!(ix.release_local_after(seq_b, 2).unwrap().local, [seg_a]);
+    assert_eq!(ix.awaiting_backup().unwrap(), std::slice::from_ref(&seg_b));
+    assert_eq!(ix.release_local_after(seq_b + 1, 2).unwrap().local, [seg_b]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

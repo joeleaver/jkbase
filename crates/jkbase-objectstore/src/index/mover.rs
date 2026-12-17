@@ -9,7 +9,10 @@
 //!    delete in between wins, and the copies become garbage instead.
 //! 3. The local segments it displaced are not garbage yet — every index backup taken
 //!    before the swap still points at them — so they wait in `local_awaiting_backup` until
-//!    [`Index::release_local_after`] learns of a backup taken after the swap.
+//!    [`Index::release_local_after`] learns of a backup taken after the swap. "After" is
+//!    the index's own swap sequence number, never a clock: a wall clock stepped back
+//!    would make a backup taken before a swap look newer than it, and free local bytes
+//!    the only off-host copy of the index still needs.
 
 use super::*;
 use crate::store::SwapOutcome;
@@ -17,9 +20,14 @@ use crate::store::SwapOutcome;
 /// Awaiting rows released per transaction; the caller loops until fewer come back.
 pub(crate) const RELEASE_BATCH: usize = 10_000;
 
+/// `meta` key: the sequence number of the last swap. Only ever grows.
+const SWAP_SEQ: &str = "tier.swap_seq";
+
 impl Index {
     /// Record that remote segment `id` (plaintext `size` bytes) is about to be written to
-    /// `copies`. Must commit before any byte reaches a target.
+    /// `copies`. Must commit before any byte reaches a target. The caller must finish (or
+    /// abandon) the copy well within [`PENDING_ORPHAN_AGE`]: past it the remote sweep
+    /// takes the row for a dead mover's and deletes the copies.
     pub fn add_remote_pending(
         &self,
         id: &str,
@@ -32,10 +40,14 @@ impl Index {
         check_copies(copies)?;
         self.write(|w| {
             // Ids are minted unique; a repeat is a mover bug that would let one row's
-            // deletion take another's bytes.
+            // deletion take another's bytes, so every table that names a segment is
+            // checked. A live local id is in none of them: the store checks its file.
             let clash = w.open_table(REMOTE_PENDING)?.get(id)?.is_some()
                 || w.open_table(REMOTE_GARBAGE)?.get(id)?.is_some()
-                || w.open_table(PENDING)?.get(id)?.is_some();
+                || w.open_table(REMOTE_LIVE)?.get(id)?.is_some()
+                || w.open_table(PENDING)?.get(id)?.is_some()
+                || w.open_table(GARBAGE)?.get(id)?.is_some()
+                || w.open_table(AWAITING_BACKUP)?.get(id)?.is_some();
             if clash {
                 return Err(ObjectError::InvalidArgument(format!(
                     "segment id {id} is already in use"
@@ -82,26 +94,40 @@ impl Index {
             check_refs(&old, new_refs)?;
             take_remote_pending(w, new_refs)?;
             let displaced = replace_object(w, &k, Some((&meta, new_refs)))?;
+            let seq = {
+                let mut m = w.open_table(META)?;
+                let seq = m.get(SWAP_SEQ)?.map_or(0, |v| v.value()) + 1;
+                m.insert(SWAP_SEQ, seq)?;
+                seq
+            };
             let mut awaiting = w.open_table(AWAITING_BACKUP)?;
             for s in displaced {
-                awaiting.insert(s.id.as_str(), now)?;
+                awaiting.insert(s.id.as_str(), seq)?;
             }
             Ok(SwapOutcome::Swapped)
         })
     }
 
-    /// Up to [`RELEASE_BATCH`] local segments a move displaced before `backup_taken_at`
-    /// become garbage: an index backup taken at that time no longer references them. A
-    /// swap in the same second as the backup is kept — the backup may have been read
-    /// before the swap committed. Returns what was retired; fewer than the batch means
-    /// none are left.
-    pub fn release_local_after(&self, backup_taken_at: u64, now: u64) -> Result<Retired> {
+    /// The sequence number of the last committed swap (0 before any). A backup reads it
+    /// before, or in the same read transaction as, its snapshot of the index: every swap
+    /// numbered at or below it is then in the snapshot.
+    pub fn index_seq(&self) -> Result<u64> {
+        let r = self.db.begin_read()?;
+        Ok(r.open_table(META)?.get(SWAP_SEQ)?.map_or(0, |v| v.value()))
+    }
+
+    /// Up to [`RELEASE_BATCH`] local segments displaced by swaps numbered at or below
+    /// `backup_seq` (an [`index_seq`](Self::index_seq) read for a backup now off-host)
+    /// become garbage: that backup no longer references them. A swap that committed
+    /// after the read has a higher number and is kept. Returns what was retired; fewer
+    /// than the batch means none are left.
+    pub fn release_local_after(&self, backup_seq: u64, now: u64) -> Result<Retired> {
         self.write(|w| {
             let mut awaiting = w.open_table(AWAITING_BACKUP)?;
             let mut due = Vec::new();
             for item in awaiting.iter()? {
                 let (id, swapped) = item?;
-                if swapped.value() < backup_taken_at {
+                if swapped.value() <= backup_seq {
                     due.push(id.value().to_string());
                     if due.len() == RELEASE_BATCH {
                         break;
@@ -189,10 +215,12 @@ fn check_copies(copies: &[RemoteCopy]) -> Result<()> {
     targets.dedup();
     let blank = copies
         .iter()
-        .any(|c| c.target.is_empty() || c.object_id.is_empty());
+        .any(|c| c.target.is_empty() || c.object_id.is_empty() || c.version_id.is_empty());
     if copies.is_empty() || blank || targets.len() != copies.len() {
         return Err(ObjectError::InvalidArgument(
-            "remote copies must be non-empty, named, and at distinct targets".into(),
+            "remote copies must be non-empty, fully named (target, object, version), and at \
+             distinct targets"
+                .into(),
         ));
     }
     Ok(())

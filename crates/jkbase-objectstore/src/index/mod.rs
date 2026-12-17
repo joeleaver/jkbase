@@ -79,10 +79,14 @@ const REMOTE_PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("remot
 /// remote segment id → [`RemoteGarbageRow`]. Apart from `garbage`, whose `u64` value can't
 /// be retyped in place, and because remote rows need the copies to delete.
 const REMOTE_GARBAGE: TableDefinition<&str, &[u8]> = TableDefinition::new("remote_garbage");
-/// local segment id → unix secs a move replaced it. Not garbage yet: the index backups
-/// taken before the swap still name it, so it is freed only once one taken after is
-/// off-host ([`Index::release_local_after`]).
+/// local segment id → the index sequence number of the swap that replaced it (never a
+/// clock reading). Not garbage yet: the index backups taken before the swap still name
+/// it, so it is freed only once one taken after is off-host
+/// ([`Index::release_local_after`]).
 const AWAITING_BACKUP: TableDefinition<&str, u64> = TableDefinition::new("local_awaiting_backup");
+/// Every remote segment id a live manifest names, kept by [`replace_object`] beside the
+/// totals, so refusing a reused id needs no scan of the manifests.
+const REMOTE_LIVE: TableDefinition<&str, ()> = TableDefinition::new("remote_live");
 /// `bucket \0 key` → the local [`SegRef`]s of a slow-class object still on local disk:
 /// the mover's queue, kept in step with every manifest change.
 const TO_MOVE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("to_move");
@@ -119,8 +123,19 @@ const SWEEP_PART_ROWS: usize = 20;
 /// thousands of project stores open.
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 
-/// The index layout this binary writes. The legacy directory layout is 1.
+/// The first index layout; the legacy directory layout is 1 (see `legacy`).
 pub(crate) const LAYOUT_V2: u64 = 2;
+/// Layout 2 plus the slow tier: storage classes, remote segments, the tier totals and the
+/// tables below `meta`. ROLL-FORWARD ONLY. A layout-2 binary reopening a layout-3 index
+/// does not refuse it (it only checks `< 2`, for migration): it ignores the new tables,
+/// so it would read a remote segment as a missing local file, retire one into local
+/// `garbage` (its remote copies then leak, never deleted), and leave the totals stale
+/// with their marker still set, so a later roll-forward would not recount them. Any
+/// rollback must therefore restore an index backup from before the upgrade.
+pub(crate) const LAYOUT_V3: u64 = 3;
+/// The layout this binary writes, and the newest it will open: [`Index::open`] refuses
+/// a newer one, so the next bump can't be silently misread by this binary.
+pub(crate) const LAYOUT: u64 = LAYOUT_V3;
 
 #[derive(Serialize, Deserialize, Default)]
 struct BucketRow {
@@ -246,8 +261,20 @@ impl Index {
             w.open_table(REMOTE_GARBAGE)?;
             w.open_table(AWAITING_BACKUP)?;
             w.open_table(TO_MOVE)?;
+            w.open_table(REMOTE_LIVE)?;
+        }
+        let layout = w.open_table(META)?.get("layout")?.map(|v| v.value());
+        if let Some(v) = layout.filter(|&v| v > LAYOUT) {
+            return Err(ObjectError::Io(std::io::Error::other(format!(
+                "index {} has layout {v}, newer than this binary's {LAYOUT}: refusing to open",
+                path.display()
+            ))));
         }
         tier::ensure_totals(&w)?;
+        // A layout-1 root (no stamp) is stamped by its migration, which must still run.
+        if layout == Some(LAYOUT_V2) {
+            w.open_table(META)?.insert("layout", LAYOUT)?;
+        }
         w.commit()?;
         Ok(Self { db })
     }

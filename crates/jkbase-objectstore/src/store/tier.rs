@@ -48,13 +48,22 @@ impl ObjectStore {
     }
 
     /// Record remote segment `id` (from [`new_segment_id`]) as being written to `copies`.
-    /// Must return before the first byte reaches any target.
+    /// Must return before the first byte reaches any target. The caller must bound the
+    /// copy well under [`PENDING_ORPHAN_AGE`](crate::index::PENDING_ORPHAN_AGE): past it
+    /// the remote sweep treats the row as a dead mover's and deletes the copies. An id
+    /// already naming any segment, local or remote, is refused.
     pub async fn add_remote_pending(
         &self,
         id: &str,
         size: u64,
         copies: &[RemoteCopy],
     ) -> Result<()> {
+        // A live local segment is in no index table but its manifest; its bytes name it.
+        if self.inner.segments.contains(id).await? {
+            return Err(ObjectError::InvalidArgument(format!(
+                "segment id {id} is already in use"
+            )));
+        }
         let (id, copies) = (id.to_string(), copies.to_vec());
         self.inner
             .ixw(move |ix| ix.add_remote_pending(&id, size, &copies, now_secs()))
@@ -87,15 +96,24 @@ impl ObjectStore {
             .await
     }
 
-    /// An index backup taken at `backup_taken_at` (unix secs) is off-host: the local
-    /// segments moves displaced before then are freed (unless a GET still reads them, in
-    /// which case the sweeper frees them later). Returns how many were deleted now.
-    pub async fn release_local_after(&self, backup_taken_at: u64) -> Result<usize> {
+    /// The index's swap sequence number. An index backup reads it before (or with) its
+    /// snapshot and, once the snapshot is off-host, passes it to
+    /// [`release_local_after`](Self::release_local_after).
+    pub async fn index_seq(&self) -> Result<u64> {
+        self.inner.ix(|ix| ix.index_seq()).await
+    }
+
+    /// An index backup whose snapshot followed [`index_seq`](Self::index_seq) =
+    /// `backup_seq` is off-host: the local segments displaced by swaps numbered at or
+    /// below it are freed (unless a GET still reads them, in which case the sweeper frees
+    /// them later). A sequence number, not a time: no clock step can free a segment a
+    /// backup still needs. Returns how many were deleted now.
+    pub async fn release_local_after(&self, backup_seq: u64) -> Result<usize> {
         let mut n = 0;
         loop {
             let retired = self
                 .inner
-                .ixw(move |ix| ix.release_local_after(backup_taken_at, now_secs()))
+                .ixw(move |ix| ix.release_local_after(backup_seq, now_secs()))
                 .await?;
             let more = retired.len() == crate::index::RELEASE_BATCH;
             n += self.inner.reclaim(retired).await?;
@@ -107,16 +125,12 @@ impl ObjectStore {
 
     /// Up to `limit` remote segments to delete at their listed targets (stale remote
     /// pending first becomes garbage). A segment a GET in this process is still streaming
-    /// is held back until a later call.
+    /// is held back until a later call, without taking a place in `limit`.
     pub async fn claim_remote_due(&self, limit: usize) -> Result<Vec<RemoteGarbage>> {
-        let due = self
-            .inner
-            .ixw(move |ix| ix.claim_remote_due(now_secs(), limit))
-            .await?;
-        Ok(due
-            .into_iter()
-            .filter(|g| !self.inner.pins.is_pinned(&g.id))
-            .collect())
+        let inner = self.inner.clone();
+        self.inner
+            .ixw(move |ix| ix.claim_remote_due(now_secs(), limit, &|id| inner.pins.is_pinned(id)))
+            .await
     }
 
     /// `target` deleted its copy of `id`; the row goes once every copy has. Returns

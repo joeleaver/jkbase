@@ -27,6 +27,9 @@ pub struct RemoteCopy {
     pub target: String,
     /// The object's name at that target (the per-copy encryption object id, hex).
     pub object_id: String,
+    /// The provider's version of that object. Targets are versioned buckets, where only a
+    /// delete naming the version removes the bytes (a plain delete just hides them).
+    pub version_id: String,
     /// Ciphertext bytes stored there; the segment's own size is the plaintext's.
     pub sealed_len: u64,
 }

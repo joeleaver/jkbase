@@ -74,12 +74,16 @@ async fn running_totals_match_a_recount_after_churn() {
                 }
             }
             _ => {
-                s.release_local_after(now_secs() + 1).await.unwrap();
+                s.release_local_after(s.index_seq().await.unwrap())
+                    .await
+                    .unwrap();
             }
         }
-        let (totals, queue) = s.inner.index.recount_tiers().unwrap();
-        assert_eq!(s.tier_usage().await.unwrap(), totals, "step {step}");
-        assert_eq!(s.inner.index.move_queue().unwrap(), queue, "step {step}");
+        let d = s.inner.index.recount_tiers().unwrap();
+        assert_eq!(s.tier_usage().await.unwrap(), d.totals, "step {step}");
+        assert_eq!(s.inner.index.move_queue().unwrap(), d.queue, "step {step}");
+        let live = s.inner.index.remote_live().unwrap();
+        assert_eq!(live, d.remote_live, "step {step}");
     }
     // The churn reached every state the totals track.
     let t = s.tier_usage().await.unwrap();
@@ -91,7 +95,7 @@ async fn running_totals_match_a_recount_after_churn() {
 }
 
 /// An index written before the slow tier has no totals: the first open counts them once,
-/// in one pass, and rebuilds the move queue; later opens trust the running values.
+/// in one pass, and rebuilds the move queue and live remote ids; later opens trust the running values.
 #[tokio::test]
 async fn an_existing_index_is_recounted_once_on_open() {
     let dir = root("tier-recount");
@@ -104,6 +108,8 @@ async fn an_existing_index_is_recounted_once_on_open() {
     move_object(&s, &remote, "bkt", "m").await;
     let want = s.tier_usage().await.unwrap();
     let queue = s.inner.index.move_queue().unwrap();
+    let live = s.inner.index.remote_live().unwrap();
+    assert_eq!(live.len(), 1);
     assert_eq!(
         want,
         TierUsage {
@@ -116,11 +122,13 @@ async fn an_existing_index_is_recounted_once_on_open() {
     );
     s.inner.index.forget_tier_totals().unwrap();
     assert_eq!(s.tier_usage().await.unwrap(), TierUsage::default());
+    assert!(s.inner.index.remote_live().unwrap().is_empty());
     drop(s);
 
     let s = ObjectStore::open(&dir).unwrap();
     assert_eq!(s.tier_usage().await.unwrap(), want);
     assert_eq!(s.inner.index.move_queue().unwrap(), queue);
+    assert_eq!(s.inner.index.remote_live().unwrap(), live);
     assert_totals_exact(&s);
     let _ = std::fs::remove_dir_all(&dir);
 }

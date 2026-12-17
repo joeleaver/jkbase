@@ -46,24 +46,43 @@ impl Index {
     /// Up to `limit` remote garbage rows with the copies still to delete, after first
     /// retiring remote pending rows old enough that their mover is certainly dead — in
     /// this transaction, before any copy is deleted, so a mover that turns out to be alive
-    /// fails its swap instead of referencing copies being deleted.
-    pub fn claim_remote_due(&self, now: u64, limit: usize) -> Result<Vec<RemoteGarbage>> {
+    /// fails its swap instead of referencing copies being deleted. Rows `held` names (a
+    /// GET still streaming them) are passed over and don't count toward `limit`, so held
+    /// rows at the front can't starve the ones behind them.
+    pub fn claim_remote_due(
+        &self,
+        now: u64,
+        limit: usize,
+        held: &dyn Fn(&str) -> bool,
+    ) -> Result<Vec<RemoteGarbage>> {
         self.write(|w| {
             let mut stale = Vec::new();
             for item in w.open_table(REMOTE_PENDING)?.iter()? {
                 let (id, v) = item?;
-                let since =
-                    serde_json::from_slice::<RemotePendingRow>(v.value()).map_or(0, |r| r.since);
-                if since.saturating_add(PENDING_ORPHAN_AGE) <= now {
-                    stale.push(id.value().to_string());
+                match serde_json::from_slice::<RemotePendingRow>(v.value()) {
+                    Ok(r) if r.since.saturating_add(PENDING_ORPHAN_AGE) <= now => {
+                        stale.push(id.value().to_string())
+                    }
+                    Ok(_) => {}
+                    // Can't name its copies, so it can't become garbage; left (and reported)
+                    // rather than failing the claim and stalling every other row behind it.
+                    Err(e) => {
+                        tracing::warn!(id = id.value(), error = %e, "unreadable remote pending row")
+                    }
                 }
             }
             for id in &stale {
                 discard_remote_pending_in(w, id, now)?;
             }
             let mut out = Vec::new();
-            for item in w.open_table(REMOTE_GARBAGE)?.iter()?.take(limit) {
+            for item in w.open_table(REMOTE_GARBAGE)?.iter()? {
+                if out.len() == limit {
+                    break;
+                }
                 let (id, v) = item?;
+                if held(id.value()) {
+                    continue;
+                }
                 match serde_json::from_slice::<RemoteGarbageRow>(v.value()) {
                     Ok(row) => out.push(row.into_garbage(id.value().to_string())),
                     // Can't name its copies; never written by this code (rows are JSON we
@@ -110,13 +129,18 @@ impl Index {
     /// is left to delete, for the project-delete path to queue somewhere that outlives
     /// the project's directory before removing it. Staged parts are never remote (a part
     /// lands local and is only moved once it belongs to a completed object), and local
-    /// segments awaiting a backup are local, so neither appears.
+    /// segments awaiting a backup are local, so neither appears. A row that doesn't parse
+    /// fails the whole listing: its remote bytes can't be named, and a partial list would
+    /// let the caller delete the directory that is their only record.
     pub fn all_remote_ids(&self) -> Result<Vec<RemoteRecord>> {
         let r = self.db.begin_read()?;
         let mut out = Vec::new();
+        let corrupt = |what: &str| ObjectError::CorruptMeta(what.to_string());
         for item in r.open_table(MANIFESTS)?.iter()? {
-            let (_, v) = item?;
-            for s in segments_of(v.value()).unwrap_or_default() {
+            let (k, v) = item?;
+            let segments = segments_of(v.value())
+                .ok_or_else(|| corrupt(&String::from_utf8_lossy(k.value())))?;
+            for s in segments {
                 if let Some(p) = s.remote {
                     out.push(RemoteRecord {
                         id: s.id,
@@ -130,28 +154,28 @@ impl Index {
         }
         for item in r.open_table(REMOTE_PENDING)?.iter()? {
             let (id, v) = item?;
-            if let Ok(row) = serde_json::from_slice::<RemotePendingRow>(v.value()) {
-                out.push(RemoteRecord {
-                    id: id.value().to_string(),
-                    size: row.size,
-                    written: row.since,
-                    state: RemoteState::Pending,
-                    copies: row.copies,
-                });
-            }
+            let row = serde_json::from_slice::<RemotePendingRow>(v.value())
+                .map_err(|_| corrupt(id.value()))?;
+            out.push(RemoteRecord {
+                id: id.value().to_string(),
+                size: row.size,
+                written: row.since,
+                state: RemoteState::Pending,
+                copies: row.copies,
+            });
         }
         for item in r.open_table(REMOTE_GARBAGE)?.iter()? {
             let (id, v) = item?;
-            if let Ok(row) = serde_json::from_slice::<RemoteGarbageRow>(v.value()) {
-                let g = row.into_garbage(id.value().to_string());
-                out.push(RemoteRecord {
-                    id: g.id,
-                    size: g.size,
-                    written: g.written,
-                    state: RemoteState::Garbage,
-                    copies: g.copies,
-                });
-            }
+            let row = serde_json::from_slice::<RemoteGarbageRow>(v.value())
+                .map_err(|_| corrupt(id.value()))?;
+            let g = row.into_garbage(id.value().to_string());
+            out.push(RemoteRecord {
+                id: g.id,
+                size: g.size,
+                written: g.written,
+                state: RemoteState::Garbage,
+                copies: g.copies,
+            });
         }
         Ok(out)
     }
@@ -166,8 +190,34 @@ impl Index {
         }
         Ok(out)
     }
+
+    /// Store `raw` as `id`'s row in `table` (`remote_pending`, `remote_garbage` or
+    /// `manifests`, the last keyed `bkt\0<id>`), as corruption would leave it.
+    #[cfg(test)]
+    pub fn put_raw_remote_row(&self, table: &str, id: &str, raw: &[u8]) -> Result<()> {
+        self.write(|w| {
+            match table {
+                "remote_pending" => {
+                    w.open_table(REMOTE_PENDING)?.insert(id, raw)?;
+                }
+                "remote_garbage" => {
+                    w.open_table(REMOTE_GARBAGE)?.insert(id, raw)?;
+                }
+                "manifests" => {
+                    let k = obj_key("bkt", id);
+                    w.open_table(MANIFESTS)?.insert(k.as_slice(), raw)?;
+                }
+                _ => unreachable!("no table {table}"),
+            }
+            Ok(())
+        })
+    }
 }
 
+/// Record `g` as remote garbage. A row already there is refused, never replaced: its
+/// copies (and the deletes already confirmed) would be forgotten and their bytes leak.
+/// Every path hands an id here at most once (ids are unique and leave the table they
+/// came from in the same transaction), so a clash is a bug, failed loudly.
 pub(super) fn add_remote_garbage(w: &WriteTransaction, g: &RemoteGarbage) -> Result<()> {
     let row = RemoteGarbageRow {
         size: g.size,
@@ -176,8 +226,14 @@ pub(super) fn add_remote_garbage(w: &WriteTransaction, g: &RemoteGarbage) -> Res
         copies: g.copies.clone(),
         done: Vec::new(),
     };
-    w.open_table(REMOTE_GARBAGE)?
-        .insert(g.id.as_str(), json(&row).as_slice())?;
+    let mut t = w.open_table(REMOTE_GARBAGE)?;
+    if t.get(g.id.as_str())?.is_some() {
+        return Err(ObjectError::Io(std::io::Error::other(format!(
+            "remote segment {} is already garbage",
+            g.id
+        ))));
+    }
+    t.insert(g.id.as_str(), json(&row).as_slice())?;
     Ok(())
 }
 

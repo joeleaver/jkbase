@@ -35,6 +35,8 @@ pub trait SegmentStore: Send + Sync {
     async fn read(&self, id: &str, offset: u64, len: u64) -> io::Result<ByteStream>;
     /// Remove `id`. Idempotent.
     async fn delete(&self, id: &str) -> io::Result<()>;
+    /// Whether `id` holds committed bytes. An id the backend can't name holds none.
+    async fn contains(&self, id: &str) -> io::Result<bool>;
     /// Adopt an existing local file as segment `id` (legacy-layout migration). The
     /// default streams it through [`create`](Self::create); a local backend links it.
     async fn import_file(&self, id: &str, src: &Path) -> io::Result<()> {
@@ -158,6 +160,13 @@ impl SegmentStore for LocalSegments {
             Ok(()) => sync_dir(path.parent().expect("segment paths have a fan directory")).await,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
+        }
+    }
+
+    async fn contains(&self, id: &str) -> io::Result<bool> {
+        match self.path(id) {
+            Ok(p) => tokio::fs::try_exists(p).await,
+            Err(_) => Ok(false),
         }
     }
 
