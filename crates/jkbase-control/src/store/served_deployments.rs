@@ -2,19 +2,51 @@
 //! project, written at an activation's commit point and read back at boot into the proxy's
 //! in-memory table ([`ServedDeployments`](jkbase_common::served_deployment::ServedDeployments)).
 //!
-//! Absent for any project that must take the VM path: never committed, needs-redeploy
-//! ([`Store::update_project`] drops it in the same transaction that writes that state) and
-//! deleted ([`Store::tombstone_project`] drops it in the transaction that frees the row).
+//! INVARIANT: a row, if present, names the version `live` points to. The control plane removes
+//! the row before it swaps `live` (and so before `current_version` moves), and writes the new
+//! one only at the commit point; the store backs that up by accepting a row only for the
+//! project's stored `current_version` while it is Active or Hibernated, by dropping it in any
+//! [`Store::update_project`] that leaves it behind, and by pruning at boot
+//! ([`Store::prune_stale_served_deployments`]). Absent (take the VM path) for any project that
+//! never committed, is between a swap and its commit point, needs redeploy, or was deleted
+//! ([`Store::tombstone_project`] drops it in the transaction that frees the row).
 
 use super::*;
 pub use jkbase_common::served_deployment::ServedDeployment;
 
+/// Why [`Store::put_served_deployment`] refused: the project's row no longer serves the entry's
+/// version (its `current_version` moved, or it is not Active/Hibernated). Carried inside the
+/// `anyhow::Error`; nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotServing {
+    pub id: String,
+    pub version: u64,
+}
+
+impl std::fmt::Display for NotServing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "project '{}' does not serve v{}; served deployment not recorded",
+            self.id, self.version
+        )
+    }
+}
+
+impl std::error::Error for NotServing {}
+
+/// Whether a stored row may stand beside `project`'s stored state.
+pub(super) fn serves(project: &Project, entry: &ServedDeployment) -> bool {
+    matches!(
+        project.state,
+        ProjectState::Active | ProjectState::Hibernated
+    ) && project.current_version == Some(entry.version)
+}
+
 impl Store {
-    /// Record that `project` (the incarnation its `generation` names) now serves `version`: a
-    /// fresh, never-reused deployment id and the activation time. The caller is at the commit
-    /// point. Refused ([`ProjectWriteConflict`]) when the row is gone or is another incarnation
-    /// (deleted and re-registered meanwhile), checked in the same transaction as the write, so
-    /// an entry can never land for a project whose delete has committed.
+    /// Record that `project` now serves `version`: a fresh, never-reused deployment id and the
+    /// activation time. The caller is at the commit point. Refused as
+    /// [`put_served_deployment`](Self::put_served_deployment) refuses.
     pub fn record_served_deployment(
         &self,
         project: &Project,
@@ -25,25 +57,40 @@ impl Store {
             version,
             activated_at: auth::timestamp(),
         };
+        self.put_served_deployment(project, &entry)?;
+        Ok(entry)
+    }
+
+    /// Write `entry` as `project`'s served deployment (a fresh one, or the one a refused
+    /// activation withdrew, put back). Refused, in the same transaction as the write, when the
+    /// row is gone or is another incarnation ([`ProjectWriteConflict`]: so an entry can never
+    /// land for a project whose delete has committed), or when the stored row does not serve
+    /// `entry.version` ([`NotServing`]: so an entry never names a version `current_version`, and
+    /// with it `live`, has moved off).
+    pub fn put_served_deployment(&self, project: &Project, entry: &ServedDeployment) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
             let projects = txn.open_table(PROJECTS)?;
             let stored = match projects.get(project.id.as_str())? {
-                Some(data) => serde_json::from_slice::<Project>(data.value())?.generation,
+                Some(data) => serde_json::from_slice::<Project>(data.value())?,
                 None => {
                     let id = project.id.clone();
                     return Err(ProjectWriteConflict::Deleted { id }.into());
                 }
             };
-            if stored != project.generation {
+            if stored.generation != project.generation {
                 let id = project.id.clone();
                 return Err(ProjectWriteConflict::Superseded { id }.into());
             }
+            if !serves(&stored, entry) {
+                let (id, version) = (project.id.clone(), entry.version);
+                return Err(NotServing { id, version }.into());
+            }
             let mut table = txn.open_table(SERVED_DEPLOYMENTS)?;
-            table.insert(project.id.as_str(), serde_json::to_vec(&entry)?.as_slice())?;
+            table.insert(project.id.as_str(), serde_json::to_vec(entry)?.as_slice())?;
         }
         txn.commit()?;
-        Ok(entry)
+        Ok(())
     }
 
     pub fn get_served_deployment(&self, project_id: &str) -> Result<Option<ServedDeployment>> {
@@ -55,8 +102,7 @@ impl Store {
         }
     }
 
-    /// Every stored entry, for the boot rebuild of the proxy's table. An undecodable row is
-    /// skipped (logged): its project takes the VM path until its next activation.
+    /// Every stored entry. An undecodable row is skipped (logged).
     pub fn list_served_deployments(&self) -> Result<Vec<(String, ServedDeployment)>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(SERVED_DEPLOYMENTS)?;
@@ -72,13 +118,48 @@ impl Store {
         Ok(out)
     }
 
-    pub fn remove_served_deployment(&self, project_id: &str) -> Result<bool> {
+    /// The boot read of the proxy's table: in one write transaction, DELETE every row whose
+    /// project is gone, is not Active or Hibernated, or has moved `current_version` off the
+    /// row's version (an older store, or any path that left one behind), and every undecodable
+    /// row; return the rest. Deleted rather than skipped, so no later read can revive one.
+    pub fn prune_stale_served_deployments(&self) -> Result<Vec<(String, ServedDeployment)>> {
         let txn = self.db.begin_write()?;
-        let existed = {
+        let mut kept = Vec::new();
+        {
+            let projects = txn.open_table(PROJECTS)?;
             let mut table = txn.open_table(SERVED_DEPLOYMENTS)?;
-            table.remove(project_id)?.is_some()
+            let mut stale = Vec::new();
+            for row in table.iter()? {
+                let (key, value) = row?;
+                let id = key.value().to_string();
+                let entry = serde_json::from_slice::<ServedDeployment>(value.value()).ok();
+                let project = projects
+                    .get(id.as_str())?
+                    .and_then(|d| serde_json::from_slice::<Project>(d.value()).ok());
+                match (entry, project) {
+                    (Some(e), Some(p)) if serves(&p, &e) => kept.push((id, e)),
+                    _ => stale.push(id),
+                }
+            }
+            for id in &stale {
+                tracing::warn!(project_id = %id,
+                    "stale served-deployment row dropped at boot; the project takes the VM path");
+                table.remove(id.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(kept)
+    }
+
+    /// Remove `project_id`'s row, returning it (`None` if there was none).
+    pub fn remove_served_deployment(&self, project_id: &str) -> Result<Option<ServedDeployment>> {
+        let txn = self.db.begin_write()?;
+        let removed = {
+            let mut table = txn.open_table(SERVED_DEPLOYMENTS)?;
+            let old = table.remove(project_id)?;
+            old.and_then(|v| serde_json::from_slice(v.value()).ok())
         };
         txn.commit()?;
-        Ok(existed)
+        Ok(removed)
     }
 }

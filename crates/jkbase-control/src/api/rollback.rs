@@ -101,8 +101,13 @@ pub(super) async fn do_rollback(
     precheck_deployment(state, &project.id, deploy_path).await?;
 
     let proj_dir = state.deploy_dir.join(&project.id);
-    let before = PreActivation::capture(state, project, &proj_dir.join("live"), false).await;
-    swap_live(&proj_dir, deploy_path).await?;
+    let mut before = PreActivation::capture(state, project, &proj_dir.join("live"), false).await;
+    // Withdrawn before `live` moves, recorded again at the commit point (see `served.rs`).
+    before.withdraw_served(state, &project.id)?;
+    if let Err(e) = swap_live(&proj_dir, deploy_path).await {
+        before.reinstate_served(state, project);
+        return Err(e.into());
+    }
 
     project.current_version = Some(target);
     project.state = crate::store::ProjectState::Active;

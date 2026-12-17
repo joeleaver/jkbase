@@ -7,7 +7,11 @@
 //!   3. a rollback writes, with a fresh deployment id;
 //!   4. a new VM that fails to boot after the commit keeps the entry on the new version;
 //!   5. delete drops the entry, and the slug's next owner gets a fresh id (its versions restart);
-//!   6. after a restart, the table is rebuilt from the store.
+//!   6. after a restart, the table is rebuilt from the store;
+//!   7. from the `live` swap to the commit point there is no entry, so a restart there rebuilds
+//!      none for the version `live` left, and a refusal puts the withdrawn entry back;
+//!   8. a callback that never fires its handle commits when it returns (unless refused);
+//!   9. a refusal after the commit point leaves the activation, and its entry, standing.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -31,6 +35,10 @@ const REFUSE: &str = "REFUSE";
 const CB_REFUSE: &str = "CB_REFUSE";
 /// Marker making the fake deploy callback fail past its commit point (the new VM doesn't boot).
 const CB_FAIL: &str = "CB_FAIL";
+/// Marker making the fake deploy callback drop its handle without firing it.
+const CB_NO_COMMIT: &str = "CB_NO_COMMIT";
+/// Marker making the fake deploy callback refuse AFTER its commit point (a contract breach).
+const CB_REFUSE_AFTER: &str = "CB_REFUSE_AFTER";
 
 /// What the fake deploy callback saw in the store around its commit point.
 #[derive(Debug, Clone)]
@@ -38,6 +46,10 @@ struct Observed {
     version: u64,
     /// The stored entry just before `commit()`.
     before: Option<ServedDeployment>,
+    /// The table's entry just before `commit()`.
+    table_before: Option<ServedDeployment>,
+    /// What a restart just before `commit()` would rebuild for the project.
+    rebuilt_before: Option<ServedDeployment>,
     /// The stored entry once `commit()` had been acted on, still inside the callback (before
     /// "boot").
     at_commit: Option<ServedDeployment>,
@@ -94,7 +106,7 @@ fn app(
         LogStore::new(base.join("logs")),
         deploy_dir.clone(),
     );
-    state.served_deployments = table;
+    state.served_deployments = table.clone();
     state.deploy_precheck_callback = Some(Box::new(|_id: String, dir: PathBuf| {
         Box::pin(async move {
             if dir.join(REFUSE).exists() {
@@ -109,12 +121,24 @@ fn app(
         move |id: String, version: u64, commit: DeployCommit| {
             let live = deploy_dir.join(&id).join("live");
             let store = store.clone();
+            let table = table.clone();
             let obs = obs.clone();
             Box::pin(async move {
                 if live.join(CB_REFUSE).exists() {
                     return Err(DeployRefused("owner host changed (test)".to_string()).into());
                 }
+                if live.join(CB_NO_COMMIT).exists() {
+                    drop(commit);
+                    if live.join(CB_FAIL).exists() {
+                        anyhow::bail!("VM failed to boot (test)");
+                    }
+                    return Ok(());
+                }
                 let before = store.get_served_deployment(&id).unwrap();
+                let table_before = table.get(&id);
+                let restarted = ServedDeployments::default();
+                rebuild_served_deployments(&store, &restarted).unwrap();
+                let rebuilt_before = restarted.get(&id);
                 commit.commit();
                 // The control plane records the entry while this callback is still running.
                 let at_commit = tokio::time::timeout(Duration::from_secs(5), async {
@@ -134,8 +158,13 @@ fn app(
                 obs.lock().unwrap().push(Observed {
                     version,
                     before,
+                    table_before,
+                    rebuilt_before,
                     at_commit,
                 });
+                if live.join(CB_REFUSE_AFTER).exists() {
+                    return Err(DeployRefused("refused after commit (test)".to_string()).into());
+                }
                 if live.join(CB_FAIL).exists() {
                     anyhow::bail!("VM failed to boot (test)");
                 }
@@ -301,13 +330,14 @@ async fn a_committed_deploy_writes_at_the_commit_point() {
     assert_eq!(v2.version, 2);
     assert_ne!(v2.deployment_id, v1.deployment_id);
 
-    // Written while the callback ran: absent / on v1 just before `commit()`, on the new
-    // version right after it, before the (fake) boot finished.
+    // Written while the callback ran: absent just before `commit()` (v1's entry was withdrawn
+    // before `live` moved to v2), on the new version right after it, before the (fake) boot
+    // finished.
     let seen = h.observed();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].before, None);
     assert_eq!(seen[0].at_commit, Some(v1.clone()));
-    assert_eq!(seen[1].before, Some(v1));
+    assert_eq!(seen[1].before, None, "withdrawn before the swap");
     assert_eq!(seen[1].at_commit, Some(v2));
 }
 
@@ -424,4 +454,90 @@ async fn after_a_restart_the_table_is_rebuilt_from_the_store() {
     assert_eq!(store.get_served_deployment("app").unwrap(), None);
     assert_eq!(rebuild_served_deployments(&store, &table).unwrap(), 0);
     assert_eq!(table.get("app"), None);
+}
+
+/// Review (PR #191): the swap and `current_version = N` land before the commit point, and the
+/// callback may wait ~80 s there. An entry still on N-1 through that window would be rebuilt by
+/// a restart beside a `live` on N. It is withdrawn before the swap; a refusal puts it back.
+#[tokio::test]
+async fn between_the_swap_and_the_commit_point_there_is_no_entry() {
+    let h = spawn("window");
+    assert_eq!(h.deploy(&[("index.html", "v1")]).await, StatusCode::OK);
+    let v1 = h.served().unwrap();
+    assert_eq!(h.deploy(&[("index.html", "v2")]).await, StatusCode::OK);
+    let seen = h.observed().pop().unwrap();
+    assert_eq!(seen.version, 2);
+    assert_eq!(seen.before, None, "store: withdrawn before the swap");
+    assert_eq!(seen.table_before, None, "table: withdrawn with it");
+    assert_eq!(
+        seen.rebuilt_before, None,
+        "a restart in the window rebuilds nothing"
+    );
+
+    // Same for a rollback.
+    assert_eq!(h.rollback(1).await, StatusCode::OK);
+    let seen = h.observed().pop().unwrap();
+    assert_eq!(
+        (seen.version, seen.before, seen.table_before),
+        (1, None, None)
+    );
+    assert_eq!(seen.rebuilt_before, None);
+    let back = h.served().unwrap();
+    assert_ne!(back.deployment_id, v1.deployment_id);
+
+    // A refusal before the commit point restores `live`, then the withdrawn entry, unchanged.
+    assert_eq!(
+        h.deploy(&[("index.html", "v3"), (CB_REFUSE, "")]).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.served(), Some(back.clone()));
+    let project = h.store.get_project("app").unwrap().unwrap();
+    assert_eq!(project.current_version, Some(back.version), "as `live`");
+}
+
+/// The fallback: a callback that never fires its handle has committed when it returns `Ok` or
+/// any error but a refusal (it is past teardown), so the entry is written then.
+#[tokio::test]
+async fn a_callback_that_never_fires_the_handle_commits_on_return() {
+    let h = spawn("no-commit");
+    assert_eq!(
+        h.deploy(&[("index.html", "v1"), (CB_NO_COMMIT, "")]).await,
+        StatusCode::OK
+    );
+    assert_eq!(h.served().expect("committed on Ok").version, 1);
+
+    assert_eq!(
+        h.deploy(&[("index.html", "v2"), (CB_NO_COMMIT, ""), (CB_FAIL, "")])
+            .await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        h.served()
+            .expect("committed on a non-refusal error")
+            .version,
+        2,
+        "on the new version, as `live` is"
+    );
+    assert!(h.observed().is_empty(), "the handle never fired");
+}
+
+/// A refusal after the commit point breaks the callback's contract; the activation stands (the
+/// old VM may be gone), so `live`, `current_version` and the entry all stay on the new version.
+#[tokio::test]
+async fn a_refusal_after_the_commit_point_leaves_the_activation_standing() {
+    let h = spawn("refuse-after");
+    assert_eq!(h.deploy(&[("index.html", "v1")]).await, StatusCode::OK);
+    let v1 = h.served().unwrap();
+    assert_eq!(
+        h.deploy(&[("index.html", "v2"), (CB_REFUSE_AFTER, "")])
+            .await,
+        StatusCode::CONFLICT
+    );
+    let after = h.served().expect("committed");
+    assert_eq!(after.version, 2);
+    assert_ne!(after.deployment_id, v1.deployment_id);
+    let project = h.store.get_project("app").unwrap().unwrap();
+    assert_eq!(project.current_version, Some(2));
+    let live = std::fs::read_link(h.base.join("data/hosting/app/live")).unwrap();
+    assert!(live.ends_with("v2"), "{}", live.display());
 }

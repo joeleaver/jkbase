@@ -223,8 +223,9 @@ impl Store {
     /// (wake, hibernate and the boot reconcile all read, then write) that lands after tenant A
     /// deletes the slug and B re-registers it would keep B's generation but restore A's
     /// `tenant_id` — handing A the slug — and one landing after a plain delete would resurrect
-    /// the row. Callers drop a refused write; they never recreate the project. Writing
-    /// [`ProjectState::NeedsRedeploy`] also drops the project's served deployment.
+    /// the row. Callers drop a refused write; they never recreate the project. A write the
+    /// project's served deployment no longer matches (needs-redeploy, or a moved
+    /// `current_version`) drops it too; the caller resyncs the in-memory table.
     pub fn update_project(&self, project: &Project) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
@@ -245,11 +246,18 @@ impl Store {
             let data = serde_json::to_vec(project)?;
             table.insert(project.id.as_str(), data.as_slice())?;
         }
-        // A project that can't wake serves nothing: its served deployment goes with the state
-        // change, in this transaction, so no reader sees needs-redeploy beside an entry.
-        if project.state == ProjectState::NeedsRedeploy {
-            txn.open_table(SERVED_DEPLOYMENTS)?
-                .remove(project.id.as_str())?;
+        // A served deployment the new row no longer serves (needs-redeploy, or `current_version`
+        // moved) goes in this transaction, so no reader sees the two disagree.
+        {
+            let mut served = txn.open_table(SERVED_DEPLOYMENTS)?;
+            let stale = match served.get(project.id.as_str())? {
+                Some(v) => serde_json::from_slice::<ServedDeployment>(v.value())
+                    .map_or(true, |e| !served_deployments::serves(project, &e)),
+                None => false,
+            };
+            if stale {
+                served.remove(project.id.as_str())?;
+            }
         }
         txn.commit()?;
         Ok(())

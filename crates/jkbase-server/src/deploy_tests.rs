@@ -19,11 +19,14 @@ fn setup(dir: &std::path::Path) -> (Arc<Mutex<PlatformState>>, std::path::PathBu
     (plat, live)
 }
 
+/// Run a deploy that must be refused, and check the refusal came BEFORE the commit point: a
+/// handle committed and then a refusal would have the control plane record the new version as
+/// served while it puts `live` back on the old one.
 async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyhow::Error {
     let logs = dir.join("logs");
     let shipper = LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json"));
-    let commit = jkbase_control::api::DeployCommit::unobserved();
-    handle_deploy(
+    let (commit, mut committed) = jkbase_control::api::DeployCommit::channel();
+    let e = handle_deploy(
         "p1",
         plat,
         Default::default(),
@@ -32,7 +35,12 @@ async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyho
         commit,
     )
     .await
-    .expect_err("refused before teardown")
+    .expect_err("refused before teardown");
+    assert!(
+        committed.try_recv().is_err(),
+        "committed before a refusal ({e:#}): `commit.commit()` must follow the last refusal"
+    );
+    e
 }
 
 fn accepts(dir: &std::path::Path, who: &str) -> bool {
