@@ -418,7 +418,7 @@ files from the deploy, so every page view still wakes the VM, and Part B's files
 ```toml
 [sites.pages]
 bucket = "site/public/"          # bucket and prefix holding the rendered site
-fallback = "web"                 # optional: a server that answers what the bucket doesn't have
+fallback = "web"                 # required: the server that answers what the bucket doesn't have
 
 [routes]
 "/admin" = { service = "server", name = "web" }
@@ -431,11 +431,18 @@ fallback = "web"                 # optional: a server that answers what the buck
   `/feed.xml/`, as the static server does today. A key is decoded once and must stay under the prefix.
 - **Found:** the proxy sends it, with the object's own `Content-Type`, `Cache-Control` and `ETag`, compressed
   as in Part A. No VM is involved.
-- **Not found:** with `fallback`, the request goes to that server, waking it if needed. It decides what to
-  answer, so drafts, search or a 404 page keep working. Without `fallback`, `404.html` from the prefix, or a
-  plain 404.
+- **Not found:** the request goes to the VM, waking it if needed, and the agent hands it to the `fallback`
+  server. That server decides what to answer, so drafts, search or a 404 page keep working. The agent never
+  reads the bucket: for a bucket site, it sends everything to `fallback`. That is also what happens with the
+  feature switched off, or after a rollback to a version without this site, so the site stays up either way.
+  This is why `fallback` is required.
+- The bucket is looked up only in the project's own object-store root, as in Part B. The prefix must end in
+  `/`, so `site/public/` can't also serve `site/public-drafts/`.
 - Routes still win by depth, as in Part A: `/admin` goes straight to the server without a bucket lookup.
   Methods other than GET and HEAD, and upgrades, always go to the VM.
+- **A page served from the bucket never wakes the VM and doesn't keep it awake.** Part A's background wake for
+  HTML pages and its activity stamp don't apply here. Otherwise every reader would wake ferropress, and steady
+  traffic would keep it running.
 - Everything under the prefix is public. A bucket-served prefix follows the same rule as `[storage.public]`:
   it takes effect at the deploy's commit point, and a rollback can narrow it, never widen it.
 
@@ -450,7 +457,12 @@ be written under the served prefix, since everything there is public.
 ### Freshness
 
 - The object store runs in the same process as the proxy, so a write or delete clears that page from the memory
-  cache at once. Visitors see a new page as soon as the app has written it.
+  cache at once. Visitors see a new page as soon as the app has written it. Each cache entry carries the
+  object's version number, and the clear raises it, so a read that was already in flight can't put the old
+  page back.
+- Compression runs in the background after each write, keyed by the SHA-256 recorded on write, with the same
+  per-project CPU limits as Part A. Until it finishes, the page goes out uncompressed. An app rewriting the
+  same page in a loop gets compressed copies only as often as those limits allow.
 - `Cache-Control` is the app's choice per object. With none, HTML gets `no-cache`, so browsers check the
   `ETag` each time, and other files get one hour, as sites do today.
 
@@ -458,8 +470,7 @@ be written under the served prefix, since everything there is public.
 
 - Bytes count against the bandwidth quota, as in Part A. Storage counts as it does for any bucket.
 - The concurrent read limits, memory cache limits and request rate limits of Parts A and B apply.
-- With the feature off, everything goes to `fallback`, which serves from its own copy as today. Without a
-  `fallback`, the site is down while the feature is off, so it can only be declared once the feature is live.
+- With the feature off, everything goes to `fallback`, which serves from its own copy as today.
 
 ### What it doesn't do
 
