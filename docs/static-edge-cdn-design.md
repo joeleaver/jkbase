@@ -320,14 +320,17 @@ files open. `signed` joins the reserved names, and one more wildcard certificate
 - `[storage.signed]` lists prefixes as `[storage.public]` does, with the same rules: own root only, a prefix
   ends in `/`, it is checked on the decoded key, it takes effect at the commit point, and a rollback can narrow it
   but never widen it.
-- **No key may match both lists.** A deploy is refused if any public prefix is a prefix of a signed one, or the
-  other way round. So public `[""]` with any signed prefix is refused.
+- **No key may be both public and signed.** Public here means `[storage.public]` and the prefix of every
+  bucket-served site (Part D). A deploy is refused if any of those is a prefix of a signed one, or the other way
+  round. So public `[""]` with any signed prefix is refused.
 - The public address answers 404 for every signed key, and the signed address answers 404 for every key that
   isn't signed. Both check on every request.
 
 **One link format, checked the same way everywhere.**
 - A link is the file's address plus two query parameters: an expiry, and an HMAC-SHA256 over the path and the
-  expiry. The signed address accepts exactly those two parameters and refuses any other; the public address
+  expiry. The signed path is the exact path as sent, and the link API only signs keys whose path needs no
+  normalising: no `.` or `..` segments, no `//`, and no encoded `/`, `\` or `%`. The signed address refuses any
+  request with these, so the edge and origin can't read one link as two different keys. The signed address accepts exactly those two parameters and refuses any other; the public address
   still refuses all query strings.
 - The format is the CDN provider's own (Bunny's token authentication, its HMAC-SHA256 method), so the CDN edge
   can check it. jkbase's own origin checks the same format with the same key, so a link works whether or not
@@ -336,6 +339,7 @@ files open. `signed` joins the reserved names, and one more wildcard certificate
   project with the same name never accepts an old link. It never leaves the host and never reaches a VM. When
   the CDN is switched on, jkbase sets the zone's token key to it. If the provider can't take a chosen key, the
   project's key is replaced by the zone's at switch-on, which ends links already handed out (said at switch-on).
+  It stays the project's key after switch-off, so links keep working.
 - The link API is a new object-store call that only a key for that bucket may make. It refuses a key outside a
   signed prefix. The lifetime is capped at 7 days, and defaults to 1 hour.
 
