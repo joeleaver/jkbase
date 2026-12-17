@@ -27,6 +27,7 @@ mod projects;
 mod quota;
 mod schedules;
 mod secrets;
+mod served_deployments;
 mod usage;
 mod vm_slots;
 

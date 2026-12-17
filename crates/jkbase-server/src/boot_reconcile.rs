@@ -371,9 +371,7 @@ pub(crate) async fn backfill_domains(platform: &Arc<Mutex<PlatformState>>, domai
                             project = %project.id,
                             "registered project has no deployable artifacts (content + snapshot gone) — marking needs-redeploy"
                         );
-                        let mut p = project.clone();
-                        p.state = ProjectState::NeedsRedeploy;
-                        let _ = plat.store.update_project(&p);
+                        plat.mark_needs_redeploy(&mut project.clone());
                         // Drop the dangling snapshot pointer so nothing tries to restore it.
                         let _ = plat.store.remove_snapshot_meta(&project.id);
                     } else {

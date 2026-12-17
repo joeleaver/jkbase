@@ -3,8 +3,15 @@
 
 use super::*;
 
+/// Boot the project's runtime on the tree just swapped live: called with
+/// `(project_id, version, commit)` by deploy, build, rollback and restart. The callback calls
+/// [`DeployCommit::commit`] at the deploy's commit point (past its last refusal, as it starts
+/// tearing down the old VM), and may return [`DeployRefused`] only before that. See
+/// [`DeployCommit`] for what each outcome means.
 pub type DeployCallback = Box<
-    dyn Fn(String, u64) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync,
+    dyn Fn(String, u64, DeployCommit) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
+        + Send
+        + Sync,
 >;
 
 /// Server-side refusal checks for a deployment tree that is about to go live: called with
@@ -277,6 +284,10 @@ pub struct AppState {
     pub log_store: LogStore,
     pub deploy_dir: PathBuf,
     pub deploy_callback: Option<DeployCallback>,
+    /// The proxy's version table: which deployment each project serves, updated at each
+    /// activation's commit point and on delete/needs-redeploy. The server rebuilds it from the
+    /// store at boot ([`rebuild_served_deployments`]) and shares this handle with the proxy.
+    pub served_deployments: ServedDeployments,
     /// Refusal checks run against the NEW deployment dir before the `live` swap. `None` ⇒ no
     /// server-side policy (tests without an orchestrator).
     pub deploy_precheck_callback: Option<DeployPrecheckCallback>,
@@ -359,6 +370,7 @@ impl AppState {
             log_store,
             deploy_dir,
             deploy_callback: None,
+            served_deployments: ServedDeployments::default(),
             deploy_precheck_callback: None,
             teardown_callback: None,
             build_callback: None,
