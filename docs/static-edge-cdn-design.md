@@ -515,7 +515,7 @@ gets the adversarial review `CLAUDE.md` asks for.
 | # | Question | Recommendation |
 |---|---|---|
 | 1 | How is CDN traffic paid for? | **Decided:** billed separately, with its own monthly budget per project. Price and invoicing come with billing |
-| 2 | May the CDN company see public files? They pass through it unencrypted | Yes, as it is opt-in and public files only |
+| 2 | May the CDN company see public files? They pass through it unencrypted | **Decided (2026-12-17):** yes, as it is opt-in and public files only |
 | 3 | Which domain for public files? | No new domain (Joe's preference): `<project>.files.jkbase.app`, or the tenant's own |
 | 4 | Start counting storage downloads against the quota? | Show the number for a month, then decide |
 | 5 | How does DevelUp store and send game files? | Decides whether Part C is built |
