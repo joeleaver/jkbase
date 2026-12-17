@@ -25,7 +25,8 @@ pub struct ProjectTombstone {
 }
 
 impl Store {
-    /// Atomically remove `id`'s project row and leave a tombstone in its place. `None` (and
+    /// Atomically remove `id`'s project row (and its served deployment) and leave a tombstone in
+    /// its place. `None` (and
     /// nothing written) if the project doesn't exist. A tombstone already present (an earlier
     /// delete's cleanup still pending) is kept as is.
     pub fn tombstone_project(&self, id: &str) -> Result<Option<Project>> {
@@ -51,6 +52,9 @@ impl Store {
                 tombs.insert(id, serde_json::to_vec(&tomb)?.as_slice())?;
             }
         }
+        // The served deployment goes with the row: the deleted incarnation serves nothing from
+        // here on, and nothing of it is left for whoever registers the id next.
+        txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;
         txn.commit()?;
         Ok(Some(project))
     }

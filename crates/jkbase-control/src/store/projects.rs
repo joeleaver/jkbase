@@ -106,7 +106,7 @@ fn default_state() -> ProjectState {
 }
 
 /// A fresh project generation: 128 random bits, hex.
-fn mint_generation() -> String {
+pub(super) fn mint_generation() -> String {
     use argon2::password_hash::rand_core::{OsRng, RngCore};
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
@@ -223,7 +223,8 @@ impl Store {
     /// (wake, hibernate and the boot reconcile all read, then write) that lands after tenant A
     /// deletes the slug and B re-registers it would keep B's generation but restore A's
     /// `tenant_id` — handing A the slug — and one landing after a plain delete would resurrect
-    /// the row. Callers drop a refused write; they never recreate the project.
+    /// the row. Callers drop a refused write; they never recreate the project. Writing
+    /// [`ProjectState::NeedsRedeploy`] also drops the project's served deployment.
     pub fn update_project(&self, project: &Project) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
@@ -243,6 +244,12 @@ impl Store {
             }
             let data = serde_json::to_vec(project)?;
             table.insert(project.id.as_str(), data.as_slice())?;
+        }
+        // A project that can't wake serves nothing: its served deployment goes with the state
+        // change, in this transaction, so no reader sees needs-redeploy beside an entry.
+        if project.state == ProjectState::NeedsRedeploy {
+            txn.open_table(SERVED_DEPLOYMENTS)?
+                .remove(project.id.as_str())?;
         }
         txn.commit()?;
         Ok(())
@@ -343,6 +350,7 @@ impl Store {
             let mut table = txn.open_table(PROJECTS)?;
             table.remove(id)?.is_some()
         };
+        txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;
         txn.commit()?;
         Ok(existed)
     }

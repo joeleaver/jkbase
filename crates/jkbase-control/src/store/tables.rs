@@ -101,6 +101,13 @@ pub(super) const DB_DEPLOYED_TIER: TableDefinition<&str, &[u8]> = TableDefinitio
 /// handed out again — a snapshot or wake stamped with it can't be mistaken for a later deploy's.
 /// Purged on teardown.
 pub(super) const DEPLOY_VERSION_HWM: TableDefinition<&str, u64> = TableDefinition::new("deploy_version_hwm");
+/// The deployment each project SERVES (`project_id` → JSON
+/// [`jkbase_common::served_deployment::ServedDeployment`]): written at an activation's commit
+/// point (deploy or rollback), never before, and absent for a needs-redeploy or deleted project.
+/// The proxy's version table is rebuilt from it at boot. Removed in the same transaction that
+/// tombstones the project, so no entry outlives its incarnation.
+pub(super) const SERVED_DEPLOYMENTS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("served_deployments");
 /// Per-project managed-DB **backup catalog** (primary, key = `backup_id`) + its
 /// per-project index (`"{project_id}:{backup_id}"` → `backup_id`), mirroring the
 /// [`DB_ACCESS_KEYS`] primary+index split so list/teardown stay O(backups-for-this-project)
