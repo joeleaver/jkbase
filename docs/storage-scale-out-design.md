@@ -174,6 +174,8 @@ likely sit on the `object_store` crate for remote), but not the trait.
   transactionally (old local segment → `garbage`). Local disk becomes a cache, then nothing.
 - Choose the provider on egress price first (every GET flows through us), then storage price,
   then region. Verify prices at decision time.
+  **Proposed:** [cold-storage-tier-design.md](cold-storage-tier-design.md) compares the providers
+  and adds a per-object slow tier, quota and a second copy to this step.
 - Billing switches from `dir_bytes` to index-summed bytes (local disk no longer reflects usage).
 
 ### Step 3 — data-disk durability via the blob tier
