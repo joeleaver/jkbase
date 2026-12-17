@@ -24,7 +24,7 @@ pub(super) fn mk_sender(store: &Store, p: &str, t: &str, host: &str) -> String {
     secret
 }
 
-fn mk_req(secret: &str, to: &str, list: &str) -> AuthorizeRequest {
+pub(super) fn mk_req(secret: &str, to: &str, list: &str) -> AuthorizeRequest {
     mk_req_from(secret, "news@a.example.com", to, list)
 }
 
