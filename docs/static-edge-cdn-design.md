@@ -188,7 +188,8 @@ deploy that ships Part A ships that too, and needs Joe's yes.
 
 ### What a tenant writes
 
-Both settings live in `jkbase.toml`, so they ship and roll back with the deploy:
+Both settings live in `jkbase.toml` and take effect at the deploy's commit point, never earlier, so a refused
+deploy changes nothing:
 
 ```toml
 # Public files: these key prefixes may be read by anyone. Everything else stays private.
@@ -209,12 +210,20 @@ has a CDN budget (see "Paying for CDN traffic"). Until then, jkbase keeps servin
 The CLI shows the result: `jkbase storage public` lists the public prefixes and their addresses, and
 `jkbase cdn` shows whether the CDN is on, its usage this month and the budget.
 
+**A rollback never widens what is public.** The public prefixes in force stay as they are when an older
+version is rolled back to. Otherwise a rollback to a version that published a whole bucket would also publish
+private files uploaded since. To widen them again, deploy. Narrowing takes effect at once, on every path.
+
 ### Public files
 
+- Bucket names in `[storage.public]` are looked up only in the project's own object-store root, as every
+  object-store request is today. One project can never publish another's bucket.
 - Only single-object GET and HEAD are public, never listing, and only under the listed prefixes. A prefix must
   end in `/`; an empty prefix (the whole bucket) needs an explicit `[""]`.
 - **The address is under `jkbase.app`:** `<project>.files.jkbase.app`, covered by one wildcard certificate,
-  `*.files.jkbase.app`, issued the way wildcard domains already are. No new domain is needed. Tenants' sites
+  `*.files.jkbase.app`, issued the way wildcard domains already are. No new domain is needed. `files` joins the
+  reserved names (`RESERVED_LABELS` in `jkbase-control/src/store/domains.rs`), so no project can take
+  `files.jkbase.app`; on 2026-12-17 nothing used it. Tenants' sites
   already publish HTML under `jkbase.app`, so a files subdomain adds no new kind of exposure.
 - **A tenant's own domain** works as it does for sites: the owner adds a record, jkbase checks it, and only then
   serves it. Without the CDN it points at jkbase; with it, at the project's CDN zone, which gets its own
@@ -222,7 +231,8 @@ The CLI shows the result: `jkbase storage public` lists the public prefixes and 
 - One hostname per project keeps projects apart in the browser.
 - Every file there is sent with `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`. An
   uploaded HTML or SVG file then can't run script under `jkbase.app` or set cookies for it. Pages belong on the
-  project's site; the files host serves only data.
+  project's site; the files host serves only data. The CDN zone must pass these headers through unchanged, and
+  sets them itself as well, so they hold even if origin is misconfigured.
 - The owner sets `Cache-Control` per object, as the store already supports. Without one, use a short lifetime.
 - Files are streamed by the object-store service. No VM is involved. Byte counting, quota and the
   concurrent read limits from Part A apply.
@@ -233,11 +243,16 @@ This is useful without any CDN: the links are stable, so browsers can cache them
 
 ### Switching the CDN on
 
-- jkbase creates the project's zone, with our files host as its origin. It then repoints the project's name
+- jkbase creates the project's zone, with our files host as its origin. Zone names are random and never
+  reused, so a deleted zone's name can't be claimed by someone else and pointed at. It then repoints the project's name
   under `files.jkbase.app` to the zone, a single DNS record in the zone jkbase already manages.
 - A tenant domain is repointed by the tenant. `jkbase cdn` shows the target and waits until the record is right.
 - Switching off points the name back at jkbase, and visitors may see the provider's error until DNS catches up.
   Running out of budget does not switch it back by itself (see "Paying for CDN traffic").
+- **Order on teardown** (switching off, project delete, abuse takedown): first point the DNS name back at jkbase
+  or delete the record, and withdraw a tenant domain from the zone; only then delete the zone. A record left
+  pointing at a deleted zone is how subdomains get taken over. For a tenant domain we don't control DNS, so the
+  domain is also removed from jkbase's routing, and the CLI tells the owner to delete their record.
 
 ### The CDN
 
