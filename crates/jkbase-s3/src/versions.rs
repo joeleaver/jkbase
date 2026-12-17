@@ -152,9 +152,9 @@ impl S3Client {
 
 /// Longest marker accepted: S3 keys are at most 1 KiB, and version ids are far shorter.
 const MAX_MARKER: usize = 1024;
-/// Most pages that may continue within one key (a million pages of versions of one object
-/// is not a real bucket).
-const MAX_PAGES_PER_KEY: usize = 1_000_000;
+/// Most pages that may continue within one key: 100k pages is 100M versions of one object,
+/// no real bucket, and bounds the walk's remembered markers to ~6 MiB of hashes.
+const MAX_PAGES_PER_KEY: usize = 100_000;
 
 /// Listing progress. S3 lists in key order, so the key marker may never go back, and within
 /// one key no version marker may come twice: a provider that cycles its markers is caught
