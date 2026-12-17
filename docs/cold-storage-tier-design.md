@@ -12,7 +12,7 @@ Having everything at OVH is acceptable. Backups go to OVH Virginia.**
 ## Recommendation
 
 **Everything at OVH, in its Infrequent Access class**, encrypted by us before it leaves the host. It costs about
-**$4.06 per TB per month** with no base fee, and reads start in milliseconds. Reading data back costs $4.06 per TB, and every object
+**$4.06 per TB per month** with no base fee, and small reads usually start in 0.1 to 0.2 seconds. Reading data back costs $4.06 per TB, and every object
 is billed for at least 30 days.
 
 - **Now: one copy of our backups, in OVH Virginia.** The server is in OVH Beauharnois, near Montreal, so a fire or flood at
@@ -37,7 +37,7 @@ Backblaze B2 ($6.95 per TB, Toronto, can lock files) and MEGA S4 ($16 base, then
 and adding one is configuration plus a one-time copy.
 
 **One tier serves all three uses.** Backups, the customer tier and the future sync app can all sit
-on it, because it answers in milliseconds. The sync app also needs a cache of recently used files
+on it, because it answers in well under a second, usually. The sync app also needs a cache of recently used files
 on our own disk. Tape-style archives (OVH Cold Archive, Glacier Deep Archive) are cheaper per TB but
 take hours to answer, so only a separate, later "archive" product could use them.
 
@@ -134,14 +134,13 @@ international price book:
 | Backup Storage | 500 GB included with a dedicated server | – | FTP, NFS or CIFS | same account |
 
 - The Canadian price book is a little lower: CA$0.00584/GiB, about US$3.76/TB for Infrequent Access, but our account is in the US one.
-  Which one applies depends on the OVH account.
 - **Durability:** data is erasure-coded across servers, but **inside one data centre**. OVH says
   losing that data centre can lose the data. Its terms make the customer responsible for keeping
   copies "geographically distant and outside the Services". Virginia is far enough away, but still inside OVH's services, so it meets only the first half.
 - **Account closure:** content is deleted irreversibly when a service ends. A suspension alone
   doesn't delete it. Suspension can be immediate for illegal content or a third-party complaint,
   which is the main risk of storing customers' files in the account that runs production.
-- **Reselling:** allowed. The terms cover using the service on behalf of third parties, provided we
+- **Reselling:** allowed by OVH's international terms; OVH US's own terms still have to be read. The terms cover using the service on behalf of third parties, provided we
   pass OVH's conditions on to them and have them accept those. Our own terms must do that.
 - **Limits:** 300 writes/s and 900 reads/s per bucket by default, so we spread segments over several buckets.
 - **The free 500 GB Backup Storage** could hold an early copy, but it has the same account and
@@ -272,12 +271,12 @@ The per-file keys mean a break-in at the keeper could read backups. That is the 
 - A lie must be kept up for 30 days to have any effect. If a later good copy names a file again, it stays. If copies still arrive for a retired item, that item is held and we are alerted.
 - **Large losses wait for Joe.** Each day the keeper adds up what is due to go with nothing matching in the newest good copy: retired items,
   files no longer named, and the shrinkage of a database, mail tree or disk. If that passes 10% of the items or bytes
-  **that good copies held 30 days ago**, those things are held and stay locked until he says yes. Newer items and bytes don't count, so
+  **in the newest good copy of each item as of 30 days ago**, those things are held and stay locked until he says yes. Newer items and bytes don't count, so
   adding junk can't make a real loss look small. If items or bytes more than double within 30 days, every deletion is held too. He hears on the day the limit is crossed, up to 30 days before they are due.
 - One switch stops all deletion while we investigate. Locks keep being extended.
 
 **What is left:** only the host knows what customers really deleted. Someone who stays unnoticed for over 30 days, and
-removes little enough or damages data in ways that still open normally, can outlast the good copies. They could also upload
+removes little enough, inflates the totals slowly over several months, or damages data in ways that still open normally, can outlast the good copies. They could also upload
 junk that stays locked, and billed, for 30 days; the keeper alerts on unusual growth well before the doubling that holds deletions. Promising to erase deleted data within 30 days makes the first risk unavoidable.
 
 The host and the keeper watch each other. The keeper reports to the host what passed and what went, so the catalogue stays true, and the host alerts
@@ -297,7 +296,7 @@ At a 100 GB quota the worst case is 200 GB: $0.81 a month to keep, and at most t
 - **Nobody finds out too late.** The tenant sees the files that aren't backed up in the console and CLI, and gets an email. We get an alert at 80% and at the limit.
 
 Databases, mail trees and disks are limited another way: one copy a night, plus one on demand per tenant per day. Deleting and recreating them doesn't reset that.
-The nightly copies alone come to about 31 full copies: a 100 GB database costs up to about $13 a month to back up, which database and disk prices must cover.
+The nightly copies alone come to about 31 full copies: a 100 GB database costs up to about $13 a month to keep, plus weekly checks and any on-demand copies, which database and disk prices must cover.
 
 ### Customer objects: `SegmentStore`
 
@@ -335,7 +334,7 @@ across projects, because that would let one tenant test whether another holds a 
   `x-amz-storage-class: STANDARD_IA`, so existing S3 tools work. A bucket can also default to slow, or
   move objects there after N days. Both are in the console and CLI.
 - **How slow:** usually a fraction of a second longer to the first byte, then normal speed. No "restore
-  request" and no waiting hours. This is an expectation to measure in the trial, not a promise yet.
+  request" and no waiting hours. In the trial small reads usually started in 0.1 to 0.2 seconds, with one at 0.6. It isn't a promise.
 - **Moving back** is a button or a copy onto itself. The S3 copy operation doesn't exist in our store
   yet, so it has to be added.
 - **Price, proposed: $0.012 per GB-month ($12/TB)**, 30-day minimum per object, with monthly
@@ -426,7 +425,7 @@ it. Encryption means they can't scan the content, but complaints about a link st
 
 | | Databases, mail, disks (backup in Virginia) | Ordinary files (backup in Virginia) | Customer slow objects (two copies) |
 |---|---|---|---|
-| OVH loses Beauharnois | Check the newest copy and restore it to a new server: about a day's changes are lost. If it is bad, try the one before. The newest one already checked can be a week old | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | Both copies are safe. Served once a server is rebuilt |
+| OVH loses Beauharnois | Check the newest copy and restore it to a new server: about a day's changes are lost. If it is bad, try the one before. The newest one already checked can be a week old | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | Both copies are safe. Served once a server is rebuilt and the index restored; objects written since that index backup are lost |
 | OVH loses Virginia | **No backup until re-made**, but live data is intact | The same | Served from Oregon. Re-copy, $4/TB |
 | OVH closes the account | **Lost, with the server** (accepted for now) | **Lost** (accepted for now) | **Lost**, unless a second company holds a copy |
 | Our server is broken into | The last good copy from before the break-in survives about 30 days even if every note and later copy is false, and large losses wait for Joe | The same | Attacker can delete objects. **Not protected** |
@@ -450,11 +449,16 @@ OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
 - **An add-and-read-only key works.** It couldn't delete a version, hide one behind a delete marker, or change the bucket's
   lock. By default it **could** set lock dates, so it needs an explicit Deny on `s3:PutObjectRetention` and
   `s3:PutObjectLegalHold`. Without it, an intruder could lock junk for years at our cost.
+  With the Deny settled, the key could still upload in Infrequent Access, the bucket's default lock applied, and neither the host's key nor the owner's could delete the file.
 - **OVH rejects `s3:GetObjectVersion` in a policy.** `s3:GetObject` was enough to read a version by its id.
-- **Policy changes take minutes to apply.** One took 30 seconds, another between 3 and 6 minutes. Every new key must be tested before it is trusted.
+- **Policy changes take minutes to apply.** One took 30 seconds, another between 3 and 6 minutes.
+  Old and new rules can alternate meanwhile: uploads were refused now and then for about 3 minutes. The host must retry, and every new key must be tested before it is trusted.
 - **The bucket owner's key can delete the host's files but can't read them or extend their locks by default.** With an explicit
   policy on the bucket it could do both, and still couldn't shorten a lock. The keeper needs that policy.
-- **Speed from our server:** 54 MB/s up and 61 MB/s down, with one 256 MB file each way in OVH Standard.
+- **Speed from our server:** 54 MB/s up and 61 MB/s down, with one 256 MB file each way in OVH Standard. That one read
+  took 2 seconds to start.
+- **Small reads from our server, Infrequent Access:** 12 reads of 64 KB started in 0.12 s (median, slowest 0.6 s); 12 reads of 1 MB from inside a
+  64 MB file in 0.16 s (slowest 0.23 s). Each used a new connection. A few dozen reads in one minute say nothing about busy hours.
 
 ## Order of work
 
@@ -493,8 +497,6 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
 
 - OVH US's own contract terms on reselling, suspension and account closure. The terms quoted above are from OVH's international site.
 - Infrequent Access in Oregon.
-- That OVH can give the host a credential that adds and reads but can't delete or set lock dates, and that a bucket's default lock
-  covers Infrequent Access. The backup design depends on both.
 - That 10%, twice the quota and weekly checks are the right numbers. They are starting points, to adjust from real use.
 - The price of MEGA's smaller plan (up to 750 GB), which might lower the starting cost. Its rate limits, and whether its
   access policies can express "add but never delete".
