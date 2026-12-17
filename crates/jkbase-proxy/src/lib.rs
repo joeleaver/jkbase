@@ -6,6 +6,8 @@ pub mod l4_ingress;
 pub mod l4_plane;
 pub mod tls;
 
+mod control_path;
+
 use anyhow::Result;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::{Body, Bytes, Frame, SizeHint};
@@ -668,6 +670,13 @@ async fn proxy_request(
         };
     }
 
+    // The platform's `/_jkbase/` control namespace is host→VM only: refuse it on EVERY tenant
+    // host (project, custom, wildcard, and unknown alike) before resolving, stamping activity
+    // or waking anything. 404, not 403, so a prober learns nothing. See `control_path`.
+    if control_path::is_platform_control_path(req.uri().path()) {
+        return Ok(not_found_plain());
+    }
+
     // Host-key: bare apex/www both resolve to the "www" landing project.
     let host_key = match subdomain.as_deref() {
         None | Some("www") => "www".to_string(),
@@ -776,6 +785,15 @@ fn bad_gateway() -> Response<ProxyBody> {
         .status(StatusCode::BAD_GATEWAY)
         .header("Content-Type", "text/plain")
         .body(full_body("bad gateway"))
+        .unwrap()
+}
+
+/// A bare 404 that names nothing — for paths the edge refuses outright.
+fn not_found_plain() -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header("Content-Type", "text/plain")
+        .body(full_body("not found"))
         .unwrap()
 }
 
