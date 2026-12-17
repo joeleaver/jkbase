@@ -14,7 +14,7 @@ mod listing;
 mod tests;
 mod util;
 
-use crate::{ObjectBody, ObjectError, ObjectMeta, ObjectStore};
+use crate::{ObjectBody, ObjectError, ObjectMeta, ObjectStore, PutOptions, StorageClass};
 use axum::{
     Router,
     body::Body,
@@ -87,22 +87,21 @@ async fn put_dispatch(
             Err(e) => s3_error(e),
         };
     }
-    // Plain object put — stream the body straight to disk, never buffered.
-    let content_type = content_type_of(&headers);
-    let cache_control = cache_control_of(&headers);
+    // Plain object put — stream the body straight to disk, never buffered. (UploadPart
+    // ignores the class header, as S3 does: the upload's class was set at initiate.)
+    let storage_class = match storage_class_of(&headers) {
+        Ok(c) => c,
+        Err(e) => return s3_error(e),
+    };
+    let opts = PutOptions {
+        content_type: content_type_of(&headers),
+        cache_control: cache_control_of(&headers),
+        expected_sha256: sha256,
+        declared_len: declared,
+        storage_class,
+    };
     let reader = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
-    match store
-        .put_object_capped(
-            &bucket,
-            &key,
-            reader,
-            &content_type,
-            cache_control.as_deref(),
-            sha256.as_deref(),
-            declared,
-        )
-        .await
-    {
+    match store.put_object_with(&bucket, &key, reader, opts).await {
         Ok(meta) => ([(header::ETAG, quoted(&meta.etag))], StatusCode::OK).into_response(),
         Err(e) => s3_error(e),
     }
@@ -198,8 +197,18 @@ async fn post_dispatch(
     if q.contains_key("uploads") {
         let content_type = content_type_of(&headers);
         let cache_control = cache_control_of(&headers);
+        let storage_class = match storage_class_of(&headers) {
+            Ok(c) => c,
+            Err(e) => return s3_error(e),
+        };
         return match store
-            .create_multipart(&bucket, &key, &content_type, cache_control.as_deref())
+            .create_multipart_with(
+                &bucket,
+                &key,
+                &content_type,
+                cache_control.as_deref(),
+                storage_class,
+            )
             .await
         {
             Ok(uid) => xml_ok(format!(

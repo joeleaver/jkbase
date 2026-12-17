@@ -13,30 +13,48 @@
 //! than [`PENDING_ORPHAN_AGE`] is a write that crashed before committing. Every mutation
 //! returns the ids it retired.
 //!
+//! The slow tier adds a second lifecycle for remote segments, which the server's mover
+//! writes and deletes (see `mover` and `remote_gc`): `remote_pending` (recorded before the
+//! first remote byte) → referenced by a manifest → `remote_garbage` until every copy is
+//! confirmed deleted. The local segments a move replaces wait in `local_awaiting_backup`
+//! until an index backup that includes the move is off-host, then become garbage.
+//!
 //! Every function here is blocking; the store calls them on the blocking pool. Values are
 //! JSON so a field added later reads back from an older row (`#[serde(default)]`).
 //!
 //! Split by responsibility: `buckets` (bucket rows + CORS), `gc` (pending/garbage segment
 //! lifecycle), `objects` (object rows and manifests), `list` (ListObjectsV2 scans),
-//! `multipart` (uploads and parts), `keys` (row-key encodings and small codecs).
+//! `multipart` (uploads and parts), `keys` (row-key encodings and small codecs),
+//! `tier` (per-tier totals and the move queue, kept in step with every manifest),
+//! `mover` (remote pending, the swap, release after backup), `remote_gc` (remote garbage
+//! and the project-delete handover).
 
 mod buckets;
 mod gc;
 mod keys;
 mod list;
+mod mover;
 mod multipart;
 mod objects;
+mod remote_gc;
+mod tier;
 
 use crate::cors::CorsConfig;
-use crate::store::{ListV2Page, MultipartUpload, ObjectError, ObjectMeta, UploadInfo};
+use crate::store::{
+    ListV2Page, MoveJob, MultipartUpload, ObjectError, ObjectMeta, RemoteCopy, RemoteGarbage,
+    RemotePlacement, StorageClass, TierUsage, UploadInfo,
+};
 use md5::{Digest, Md5};
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use gc::retire_manifest;
+use gc::{retire_local, retire_segments};
 use keys::*;
+pub(crate) use mover::RELEASE_BATCH;
+use remote_gc::RemotePendingRow;
+use tier::{replace_object, segments_of};
 
 type Result<T> = std::result::Result<T, ObjectError>;
 
@@ -56,6 +74,18 @@ const PENDING: TableDefinition<&str, u64> = TableDefinition::new("pending");
 /// segment id → unix secs it became unreachable.
 const GARBAGE: TableDefinition<&str, u64> = TableDefinition::new("garbage");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// remote segment id → [`RemotePendingRow`]: copies being written by the mover.
+const REMOTE_PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("remote_pending");
+/// remote segment id → [`RemoteGarbageRow`]. Apart from `garbage`, whose `u64` value can't
+/// be retyped in place, and because remote rows need the copies to delete.
+const REMOTE_GARBAGE: TableDefinition<&str, &[u8]> = TableDefinition::new("remote_garbage");
+/// local segment id → unix secs a move replaced it. Not garbage yet: the index backups
+/// taken before the swap still name it, so it is freed only once one taken after is
+/// off-host ([`Index::release_local_after`]).
+const AWAITING_BACKUP: TableDefinition<&str, u64> = TableDefinition::new("local_awaiting_backup");
+/// `bucket \0 key` → the local [`SegRef`]s of a slow-class object still on local disk:
+/// the mover's queue, kept in step with every manifest change.
+const TO_MOVE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("to_move");
 
 /// A pending segment this old is a write whose process died before committing. Must
 /// exceed the longest a write can legitimately run (the 6 h upload ceiling plus idle
@@ -99,11 +129,25 @@ struct BucketRow {
     cors: Option<CorsConfig>,
 }
 
-/// One segment of an object, in object order.
+/// One segment of an object, in object order. Local unless `remote` says where its copies
+/// are; a local row serializes exactly as before the slow tier existed.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SegRef {
+pub struct SegRef {
     pub id: String,
+    /// Plaintext bytes.
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemotePlacement>,
+}
+
+impl SegRef {
+    pub fn local(id: impl Into<String>, size: u64) -> Self {
+        SegRef {
+            id: id.into(),
+            size,
+            remote: None,
+        }
+    }
 }
 
 /// An object as the store sees it: its metadata plus its segment manifest.
@@ -121,8 +165,26 @@ pub(crate) struct PartRow {
     pub md5: String,
 }
 
-/// Segment ids a mutation made unreachable.
-pub(crate) type Retired = Vec<String>;
+/// What a mutation made unreachable: local segment ids (now in `garbage`, deletable at
+/// once) and remote segments (now in `remote_garbage`, for the server to delete).
+#[derive(Default, Debug)]
+pub(crate) struct Retired {
+    pub local: Vec<String>,
+    pub remote: Vec<RemoteGarbage>,
+}
+
+impl Retired {
+    pub fn local(ids: Vec<String>) -> Self {
+        Retired {
+            local: ids,
+            remote: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.local.len() + self.remote.len()
+    }
+}
 
 pub(crate) struct Index {
     db: Database,
@@ -180,7 +242,12 @@ impl Index {
             w.open_table(PENDING)?;
             w.open_table(GARBAGE)?;
             w.open_table(META)?;
+            w.open_table(REMOTE_PENDING)?;
+            w.open_table(REMOTE_GARBAGE)?;
+            w.open_table(AWAITING_BACKUP)?;
+            w.open_table(TO_MOVE)?;
         }
+        tier::ensure_totals(&w)?;
         w.commit()?;
         Ok(Self { db })
     }

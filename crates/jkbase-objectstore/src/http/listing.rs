@@ -106,13 +106,7 @@ pub(super) async fn list_objects(
                     ));
                 }
                 for m in page.objects {
-                    x.push_str(&format!(
-                        "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
-                        xml_escape(&m.key),
-                        iso8601(m.last_modified),
-                        xml_escape(&quoted(&m.etag)),
-                        m.size,
-                    ));
+                    x.push_str(&contents_xml(&m));
                 }
                 for p in page.common_prefixes {
                     x.push_str(&format!(
@@ -163,13 +157,7 @@ pub(super) async fn list_objects(
                 x.push_str(&format!("<StartAfter>{}</StartAfter>", xml_escape(sa)));
             }
             for m in page.objects {
-                x.push_str(&format!(
-                    "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
-                    xml_escape(&m.key),
-                    iso8601(m.last_modified),
-                    xml_escape(&quoted(&m.etag)),
-                    m.size,
-                ));
+                x.push_str(&contents_xml(&m));
             }
             x.push_str("</ListBucketResult>");
             xml_ok(x)

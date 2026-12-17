@@ -10,8 +10,10 @@ use tower::ServiceExt; // oneshot
 static TMP: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn store() -> (Arc<ObjectStore>, std::path::PathBuf) {
+    // The pid keeps concurrent test runs on one machine out of each other's roots.
     let dir = std::env::temp_dir().join(format!(
-        "jkb-objhttp-{}",
+        "jkb-objhttp-{}-{}",
+        std::process::id(),
         TMP.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -38,3 +40,4 @@ pub(super) fn between(s: &str, start: &str, end: &str) -> String {
 mod listing;
 mod multipart;
 mod objects;
+mod storage_class;

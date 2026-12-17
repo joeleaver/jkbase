@@ -13,6 +13,9 @@ pub(crate) struct UploadInfo {
     /// `Cache-Control` captured at initiate, applied to the completed object.
     #[serde(default)]
     pub cache_control: Option<String>,
+    /// Captured at initiate, applied to the completed object.
+    #[serde(default, skip_serializing_if = "StorageClass::is_standard")]
+    pub storage_class: StorageClass,
 }
 
 /// Metadata for a stored object (mirrors the S3 fields the API exposes).
@@ -30,6 +33,70 @@ pub struct ObjectMeta {
     /// rows written before this field existed still deserialize (as `None`).
     #[serde(default)]
     pub cache_control: Option<String>,
+    /// Which tier the bytes belong in. Omitted from the row when standard, so rows
+    /// written before the field existed and standard rows written now are the same bytes.
+    #[serde(default, skip_serializing_if = "StorageClass::is_standard")]
+    pub storage_class: StorageClass,
+}
+
+/// An object's storage class, by its S3 name. `StandardIa` is jkbase's slow tier: bytes
+/// land on local disk and a background mover takes them to the remote copies.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StorageClass {
+    #[default]
+    Standard,
+    StandardIa,
+}
+
+impl StorageClass {
+    /// The S3 name (`x-amz-storage-class`, `<StorageClass>`).
+    pub fn as_s3(self) -> &'static str {
+        match self {
+            StorageClass::Standard => "STANDARD",
+            StorageClass::StandardIa => "STANDARD_IA",
+        }
+    }
+
+    /// Parse an S3 name. Only the classes jkbase offers: any other (GLACIER,
+    /// ONEZONE_IA, …) is refused rather than silently stored as something else.
+    pub fn from_s3(s: &str) -> Option<Self> {
+        match s {
+            "STANDARD" => Some(StorageClass::Standard),
+            "STANDARD_IA" => Some(StorageClass::StandardIa),
+            _ => None,
+        }
+    }
+
+    pub fn is_standard(&self) -> bool {
+        *self == StorageClass::Standard
+    }
+}
+
+/// Everything about a single PUT but its body, for [`ObjectStore::put_object_with`](super::ObjectStore::put_object_with).
+#[derive(Debug, Clone)]
+pub struct PutOptions {
+    pub content_type: String,
+    pub cache_control: Option<String>,
+    /// SHA-256 (hex) the body must hash to; `None` for unsigned or streaming payloads.
+    pub expected_sha256: Option<String>,
+    /// The declared Content-Length, which sizes the upload deadline.
+    pub declared_len: Option<u64>,
+    /// Set by the S3 header, or forced by the embedding server (a project's slow
+    /// prefixes).
+    pub storage_class: StorageClass,
+}
+
+impl Default for PutOptions {
+    fn default() -> Self {
+        Self {
+            content_type: "application/octet-stream".into(),
+            cache_control: None,
+            expected_sha256: None,
+            declared_len: None,
+            storage_class: StorageClass::Standard,
+        }
+    }
 }
 
 /// Result page from `list_objects`. Holds the current page plus pagination

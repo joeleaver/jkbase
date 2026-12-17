@@ -18,6 +18,8 @@ mod pending;
 mod shared;
 #[cfg(test)]
 mod tests;
+mod tier;
+mod tier_types;
 mod types;
 mod upload;
 mod validate;
@@ -25,12 +27,23 @@ mod validate;
 pub use body::ObjectBody;
 pub use error::ObjectError;
 pub(crate) use ids::{new_id, now_secs};
+pub use tier_types::{
+    MoveJob, OpenOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
+    RemoteRetiredHook, RemoteState, SwapOutcome, TierUsage,
+};
 pub(crate) use types::UploadInfo;
-pub use types::{ListPage, ListV2Page, MultipartUpload, ObjectMeta};
+pub use types::{ListPage, ListV2Page, MultipartUpload, ObjectMeta, PutOptions, StorageClass};
+
+/// A fresh segment id, for the mover to name a remote segment before its first byte (the
+/// id is bound into the copies' encryption). Unique on this host; never derived from
+/// content or tenant input.
+pub fn new_segment_id() -> String {
+    new_id()
+}
 pub(crate) use validate::{validate_bucket, validate_key};
 
 use crate::cors::CorsConfig;
-use crate::index::{Index, ObjectRow, PartRow, SegRef};
+use crate::index::{Index, ObjectRow, PartRow, Retired, SegRef};
 use crate::segments::{LocalSegments, file_ident};
 use error::Result;
 use ids::hex;
@@ -69,6 +82,13 @@ impl ObjectStore {
     /// layout-1 content found there. Blocking — call it off the async workers; cheap
     /// once a root has been migrated.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(root, OpenOptions::default())
+    }
+
+    /// [`open`](Self::open), installing the server's slow-tier seams. One store per root
+    /// per process: what `opts` sets applies to every handle on the root, and a `None`
+    /// keeps what an earlier open installed.
+    pub fn open_with(root: impl AsRef<Path>, opts: OpenOptions) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let slot = {
             let mut open = OPEN.lock().unwrap_or_else(|p| p.into_inner());
@@ -82,6 +102,7 @@ impl ObjectStore {
         if let Some(inner) = slot.upgrade()
             && inner.is_current()
         {
+            inner.set_tier(opts);
             return Ok(Self { inner });
         }
         std::fs::create_dir_all(&root)?;
@@ -100,7 +121,9 @@ impl ObjectStore {
             write_permit: tokio::sync::Semaphore::new(1),
             index_path,
             ident,
+            tier: Default::default(),
         });
+        inner.set_tier(opts);
         *slot = Arc::downgrade(&inner);
         Ok(Self { inner })
     }
@@ -232,7 +255,7 @@ impl ObjectStore {
     async fn commit_with<T: Send + 'static>(
         &self,
         pending: PendingSegment,
-        f: impl FnOnce(&Index) -> Result<(T, Vec<String>)> + Send + 'static,
+        f: impl FnOnce(&Index) -> Result<(T, Retired)> + Send + 'static,
     ) -> Result<T> {
         match self.inner.ixw(f).await {
             Ok((v, retired)) => {
@@ -255,7 +278,7 @@ impl ObjectStore {
             .inner
             .ixw(|ix| ix.claim_due(now_secs(), SWEEP_BATCH))
             .await?;
-        self.inner.reclaim(due).await
+        self.inner.reclaim(Retired::local(due)).await
     }
 
     // ---- objects ----------------------------------------------------------
@@ -302,31 +325,54 @@ impl ObjectStore {
         &self,
         bucket: &str,
         key: &str,
-        mut reader: R,
+        reader: R,
         content_type: &str,
         cache_control: Option<&str>,
         expected_sha256: Option<&str>,
         declared_len: Option<u64>,
     ) -> Result<ObjectMeta> {
+        let opts = PutOptions {
+            content_type: content_type.to_string(),
+            cache_control: cache_control.map(str::to_string),
+            expected_sha256: expected_sha256.map(str::to_string),
+            declared_len,
+            storage_class: StorageClass::Standard,
+        };
+        self.put_object_with(bucket, key, reader, opts).await
+    }
+
+    /// The general single PUT: [`put_object_capped`](Self::put_object_capped) plus the
+    /// storage class, which the S3 router takes from `x-amz-storage-class` and the
+    /// embedding server may force (a project's slow prefixes). Bytes always land local;
+    /// a slow-class object is queued for the mover in the commit that makes it visible.
+    pub async fn put_object_with<R: AsyncRead + Unpin>(
+        &self,
+        bucket: &str,
+        key: &str,
+        mut reader: R,
+        opts: PutOptions,
+    ) -> Result<ObjectMeta> {
         validate_key(key)?;
         validate_bucket(bucket)?;
         self.require_bucket(bucket).await?;
         let (pending, size, md5) = self
-            .write_segment(&mut reader, expected_sha256, declared_len)
+            .write_segment(
+                &mut reader,
+                opts.expected_sha256.as_deref(),
+                opts.declared_len,
+            )
             .await?;
         let row = ObjectRow {
             meta: ObjectMeta {
                 key: key.to_string(),
                 size,
                 etag: hex(&md5),
-                content_type: content_type.to_string(),
+                content_type: opts.content_type,
                 last_modified: now_secs(),
-                cache_control: cache_control.map(str::to_string),
+                cache_control: opts.cache_control,
+                storage_class: opts.storage_class,
             },
-            segments: vec![SegRef {
-                id: pending.id().to_string(),
-                size,
-            }],
+            segments: vec![SegRef::local(pending.id(), size)],
         };
         let meta = row.meta.clone();
         let bucket = bucket.to_string();
@@ -349,11 +395,18 @@ impl ObjectStore {
             let pin = PinGuard::new(&self.inner, &row.segments);
             let now = self.row(bucket, key).await?;
             if now.segments == row.segments {
+                // Refused before a status line is sent: a body that fails on its first
+                // remote segment would already have promised the client a 200.
+                let remote = self.inner.tier().remote_reader;
+                if remote.is_none() && now.segments.iter().any(|s| s.remote.is_some()) {
+                    return Err(ObjectError::SlowTierUnavailable);
+                }
                 return Ok((
                     now.meta,
                     ObjectBody {
                         segments: now.segments,
                         store: self.inner.segments.clone(),
+                        remote,
                         pin,
                     },
                 ));

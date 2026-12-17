@@ -60,12 +60,11 @@ impl Index {
                 .open_table(PARTS)?
                 .insert(k.as_slice(), json(row).as_slice())?
                 .map(|v| v.value().to_vec());
-            let mut retired = Vec::new();
+            let mut retired = Retired::default();
             if let Some(old) = old
                 && let Ok(old) = serde_json::from_slice::<PartRow>(&old)
             {
-                w.open_table(GARBAGE)?.insert(old.segment.as_str(), now)?;
-                retired.push(old.segment);
+                retire_local(w, &old.segment, now, &mut retired)?;
             }
             Ok(retired)
         })
@@ -118,10 +117,7 @@ impl Index {
                     return Err(ObjectError::EntityTooSmall(pn));
                 }
                 concat.update(unhex(&row.md5));
-                segments.push(SegRef {
-                    id: row.segment,
-                    size: row.size,
-                });
+                segments.push(SegRef::local(row.segment, row.size));
             }
             // The listed parts now belong to the object; dropping the upload retires the
             // ones uploaded but not listed.
@@ -130,7 +126,7 @@ impl Index {
                 parts.remove(part_key(upload_id, pn).as_slice())?;
             }
             drop(parts);
-            let mut retired = Vec::new();
+            let mut retired = Retired::default();
             drop_upload(w, bucket, upload_id, now, &mut retired)?;
             let meta = ObjectMeta {
                 key: key.to_string(),
@@ -139,17 +135,10 @@ impl Index {
                 content_type: info.content_type,
                 last_modified: now,
                 cache_control: info.cache_control,
+                storage_class: info.storage_class,
             };
-            let k = obj_key(bucket, key);
-            w.open_table(OBJECTS)?
-                .insert(k.as_slice(), json(&meta).as_slice())?;
-            let old = w
-                .open_table(MANIFESTS)?
-                .insert(k.as_slice(), json(&segments).as_slice())?
-                .map(|v| v.value().to_vec());
-            if let Some(old) = old {
-                retire_manifest(w, &old, now, &mut retired)?;
-            }
+            let old = replace_object(w, &obj_key(bucket, key), Some((&meta, &segments)))?;
+            retire_segments(w, &old, now, &mut retired)?;
             Ok((meta, retired))
         })
     }
@@ -157,7 +146,7 @@ impl Index {
     pub fn abort_upload(&self, bucket: &str, upload_id: &str, now: u64) -> Result<Retired> {
         self.write(|w| {
             require_upload(w, bucket, upload_id)?;
-            let mut retired = Vec::new();
+            let mut retired = Retired::default();
             drop_upload(w, bucket, upload_id, now, &mut retired)?;
             Ok(retired)
         })
@@ -206,7 +195,7 @@ impl Index {
                     }
                 }
             }
-            let mut retired = Vec::new();
+            let mut retired = Retired::default();
             let mut aborted = 0;
             for k in &stale {
                 if retired.len() >= SWEEP_PART_ROWS {
@@ -248,12 +237,10 @@ fn drop_upload(
             .map(|r| r.segment);
         doomed.push((k.value().to_vec(), seg));
     }
-    let mut g = w.open_table(GARBAGE)?;
     for (k, seg) in doomed {
         parts.remove(k.as_slice())?;
         if let Some(seg) = seg {
-            g.insert(seg.as_str(), now)?;
-            out.push(seg);
+            retire_local(w, &seg, now, out)?;
         }
     }
     w.open_table(UPLOADS)?

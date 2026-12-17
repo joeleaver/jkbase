@@ -146,10 +146,7 @@ fn migrate_bucket(
                     size: *size,
                     ..meta.clone()
                 },
-                segments: vec![SegRef {
-                    id: id.clone(),
-                    size: *size,
-                }],
+                segments: vec![SegRef::local(id.clone(), *size)],
             });
         }
         for fan in &fans {

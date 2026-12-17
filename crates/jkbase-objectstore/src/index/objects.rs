@@ -47,19 +47,18 @@ impl Index {
     pub fn commit_objects(&self, bucket: &str, rows: &[ObjectRow], now: u64) -> Result<Retired> {
         self.write(|w| {
             require_bucket(w, bucket)?;
-            let mut retired = Vec::new();
+            let mut retired = Retired::default();
             for row in rows {
+                // Every write lands local; only a move makes a segment remote.
+                if row.segments.iter().any(|s| s.remote.is_some()) {
+                    return Err(ObjectError::InvalidArgument(
+                        "a new object's segments must be local".into(),
+                    ));
+                }
                 take_pending(w, row.segments.iter().map(|s| s.id.as_str()))?;
                 let k = obj_key(bucket, &row.meta.key);
-                w.open_table(OBJECTS)?
-                    .insert(k.as_slice(), json(&row.meta).as_slice())?;
-                let old = w
-                    .open_table(MANIFESTS)?
-                    .insert(k.as_slice(), json(&row.segments).as_slice())?
-                    .map(|v| v.value().to_vec());
-                if let Some(old) = old {
-                    retire_manifest(w, &old, now, &mut retired)?;
-                }
+                let old = replace_object(w, &k, Some((&row.meta, &row.segments)))?;
+                retire_segments(w, &old, now, &mut retired)?;
             }
             Ok(retired)
         })
@@ -69,16 +68,9 @@ impl Index {
     pub fn delete_object(&self, bucket: &str, key: &str, now: u64) -> Result<Retired> {
         self.write(|w| {
             require_bucket(w, bucket)?;
-            let k = obj_key(bucket, key);
-            w.open_table(OBJECTS)?.remove(k.as_slice())?;
-            let old = w
-                .open_table(MANIFESTS)?
-                .remove(k.as_slice())?
-                .map(|v| v.value().to_vec());
-            let mut retired = Vec::new();
-            if let Some(old) = old {
-                retire_manifest(w, &old, now, &mut retired)?;
-            }
+            let old = replace_object(w, &obj_key(bucket, key), None)?;
+            let mut retired = Retired::default();
+            retire_segments(w, &old, now, &mut retired)?;
             Ok(retired)
         })
     }

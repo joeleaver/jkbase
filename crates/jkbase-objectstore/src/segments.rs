@@ -251,7 +251,7 @@ async fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Ids are lowercase hex the engine minted; anything else never reaches a path.
-fn check_id(id: &str) -> io::Result<()> {
+pub(crate) fn check_id(id: &str) -> io::Result<()> {
     if (1..=64).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         Ok(())
     } else {

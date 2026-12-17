@@ -52,6 +52,32 @@ pub(super) fn parse_part_numbers(xml: &str) -> Vec<u32> {
     out
 }
 
+pub(super) const STORAGE_CLASS: &str = "x-amz-storage-class";
+
+/// `x-amz-storage-class` on a PUT or multipart initiate: absent is STANDARD, and a class
+/// jkbase doesn't offer is refused (S3's `InvalidStorageClass`) rather than stored as
+/// something it isn't.
+pub(super) fn storage_class_of(headers: &HeaderMap) -> Result<StorageClass, ObjectError> {
+    let Some(v) = headers.get(STORAGE_CLASS) else {
+        return Ok(StorageClass::Standard);
+    };
+    let s = v.to_str().unwrap_or_default();
+    StorageClass::from_s3(s).ok_or_else(|| ObjectError::InvalidStorageClass(s.to_string()))
+}
+
+/// One `<Contents>` entry of a listing, with S3's `<StorageClass>` on every object.
+pub(super) fn contents_xml(m: &ObjectMeta) -> String {
+    format!(
+        "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size>\
+         <StorageClass>{}</StorageClass></Contents>",
+        xml_escape(&m.key),
+        iso8601(m.last_modified),
+        xml_escape(&quoted(&m.etag)),
+        m.size,
+        m.storage_class.as_s3(),
+    )
+}
+
 pub(super) fn content_type_of(headers: &HeaderMap) -> String {
     header_str(headers, header::CONTENT_TYPE).unwrap_or_else(|| "application/octet-stream".into())
 }
@@ -87,6 +113,10 @@ pub(super) fn build_object_response(
         .header(header::ACCEPT_RANGES, "bytes");
     if let Some(cc) = &meta.cache_control {
         b = b.header(header::CACHE_CONTROL, cc.as_str());
+    }
+    // As S3: the header only for a class other than STANDARD.
+    if !meta.storage_class.is_standard() {
+        b = b.header(STORAGE_CLASS, meta.storage_class.as_s3());
     }
     match content_range {
         Some((start, end, total)) => {
@@ -248,6 +278,8 @@ pub(super) fn s3_error(e: ObjectError) -> Response {
         }
         ObjectError::InvalidPartOrder => (StatusCode::BAD_REQUEST, "InvalidPartOrder"),
         ObjectError::EntityTooSmall(_) => (StatusCode::BAD_REQUEST, "EntityTooSmall"),
+        ObjectError::InvalidStorageClass(_) => (StatusCode::BAD_REQUEST, "InvalidStorageClass"),
+        ObjectError::SlowTierUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
         ObjectError::CorruptMeta(_) | ObjectError::Io(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
         }

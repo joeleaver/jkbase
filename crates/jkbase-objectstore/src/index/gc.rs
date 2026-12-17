@@ -22,12 +22,10 @@ impl Index {
     pub fn discard_pending(&self, ids: &[String], now: u64) -> Result<Retired> {
         self.write(|w| {
             let mut p = w.open_table(PENDING)?;
-            let mut g = w.open_table(GARBAGE)?;
-            let mut retired = Vec::new();
+            let mut retired = Retired::default();
             for id in ids {
                 if p.remove(id.as_str())?.is_some() {
-                    g.insert(id.as_str(), now)?;
-                    retired.push(id.clone());
+                    retire_local(w, id, now, &mut retired)?;
                 }
             }
             Ok(retired)
@@ -74,19 +72,41 @@ impl Index {
     }
 }
 
-pub(super) fn retire_manifest(
+/// Retire the segments of a manifest that just stopped being live, each by its tier: a
+/// local one to `garbage` (its bytes deletable at once), a remote one to `remote_garbage`
+/// with what the server needs to delete every copy and bill an early delete.
+pub(super) fn retire_segments(
     w: &WriteTransaction,
-    manifest: &[u8],
+    segments: &[SegRef],
     now: u64,
     out: &mut Retired,
 ) -> Result<()> {
-    let Ok(segments) = serde_json::from_slice::<Vec<SegRef>>(manifest) else {
-        return Ok(()); // unreadable manifest: nothing we can name to reclaim
-    };
-    let mut g = w.open_table(GARBAGE)?;
     for s in segments {
-        g.insert(s.id.as_str(), now)?;
-        out.push(s.id);
+        match &s.remote {
+            None => retire_local(w, &s.id, now, out)?,
+            Some(p) => {
+                let g = RemoteGarbage {
+                    id: s.id.clone(),
+                    size: s.size,
+                    written: p.written,
+                    retired: now,
+                    copies: p.copies.clone(),
+                };
+                remote_gc::add_remote_garbage(w, &g)?;
+                out.remote.push(g);
+            }
+        }
     }
+    Ok(())
+}
+
+pub(super) fn retire_local(
+    w: &WriteTransaction,
+    id: &str,
+    now: u64,
+    out: &mut Retired,
+) -> Result<()> {
+    w.open_table(GARBAGE)?.insert(id, now)?;
+    out.local.push(id.to_string());
     Ok(())
 }
