@@ -641,3 +641,30 @@ fn a_spooled_send_stops_when_its_domain_or_key_goes() {
     ));
     let _ = std::fs::remove_file(&path);
 }
+
+impl Store {
+    /// A suppression row as an event would leave it, for tests that don't need the send.
+    pub(crate) fn put_test_suppression(
+        &self,
+        project_id: &str,
+        address: &str,
+        reason: SuppressionReason,
+    ) {
+        let mail_id = self.get_mail_outbound(project_id).unwrap().unwrap().mail_id;
+        let s = Suppression {
+            address: address.into(),
+            reason,
+            added_unix: NOW,
+            send_id: "test-send".into(),
+        };
+        let txn = self.db.begin_write().unwrap();
+        txn.open_table(MAIL_SUPPRESSION)
+            .unwrap()
+            .insert(
+                crate::store::mail_sends::suppression_key(&mail_id, address).as_str(),
+                serde_json::to_vec(&s).unwrap().as_slice(),
+            )
+            .unwrap();
+        txn.commit().unwrap();
+    }
+}

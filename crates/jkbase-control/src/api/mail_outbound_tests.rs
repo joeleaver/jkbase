@@ -4,7 +4,7 @@
 use super::*;
 use crate::auth::Tenant;
 use crate::logstore::LogStore;
-use crate::store::{Project, ProjectState, Store};
+use crate::store::{Project, ProjectState, Store, SuppressionReason};
 use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::{Extension, Path, Query, State};
@@ -216,4 +216,83 @@ async fn pauses_show_in_the_status() {
     let (_, v) =
         json(get_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into())).await).await;
     assert_eq!(v["platform_paused"], true);
+}
+
+/// The owner lifts a bounce but gets 403 for a complaint, which stays; the admin route is invisible
+/// without the admin token, even to the owner, and lifts the complaint with it.
+#[tokio::test]
+async fn owners_lift_bounces_and_admins_lift_complaints() {
+    let st = state("lift");
+    json(request_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()), note("")).await)
+        .await;
+    let path = |who: &str| Path(("a".to_string(), who.to_string()));
+    st.store
+        .put_test_suppression("a", "b@d.example", SuppressionReason::HardBounce);
+    st.store
+        .put_test_suppression("a", "c@d.example", SuppressionReason::Complaint);
+
+    let own = async |who: &str| {
+        json(remove_mail_suppression(State(st.clone()), tenant("t1"), path(who)).await).await
+    };
+    assert_eq!(own("b@d.example").await.0, StatusCode::NO_CONTENT);
+    assert_eq!(own("b@d.example").await.0, StatusCode::NOT_FOUND);
+    let (s, v) = own("c@d.example").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(v["error"].as_str().unwrap().contains("operator"), "{v}");
+
+    let lift = async |h: HeaderMap| {
+        json(admin_lift_mail_suppression(State(st.clone()), path("c@d.example"), h).await).await
+    };
+    assert_eq!(lift(HeaderMap::new()).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(st.store.list_mail_suppressions("a").unwrap().len(), 1);
+    let (s, v) = lift(admin()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["reason"], "complaint");
+    assert!(st.store.list_mail_suppressions("a").unwrap().is_empty());
+    assert_eq!(lift(admin()).await.0, StatusCode::NOT_FOUND);
+}
+
+/// Through the real router: the lift route needs a login and the admin token, and an address with
+/// an escaped `/` arrives whole.
+#[tokio::test]
+async fn the_lift_route_is_wired_and_takes_an_escaped_address() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let st = state("lift-route");
+    json(request_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()), note("")).await)
+        .await;
+    let Extension(t1) = tenant("t1");
+    st.store.create_tenant(&t1).unwrap();
+    let token = crate::auth::generate_token();
+    st.store
+        .save_api_token(&crate::auth::ApiToken {
+            id: "tok".into(),
+            tenant_id: t1.id.clone(),
+            name: "test".into(),
+            token_hash: crate::auth::hash_token(&token).unwrap(),
+            created_at: 0,
+        })
+        .unwrap();
+    st.store
+        .put_test_suppression("a", "x/y@d.example", SuppressionReason::Complaint);
+
+    let app = router(st.clone(), "jkbase.test".into());
+    let call = async |auth: Option<&str>, admin: bool| {
+        let mut r = Request::post("/projects/a/mail/suppressions/x%2Fy@d.example/lift");
+        if let Some(t) = auth {
+            r = r.header("authorization", format!("Bearer {t}"));
+        }
+        if admin {
+            r = r.header("x-admin-token", "adm");
+        }
+        let req = r.body(Body::empty()).unwrap();
+        json(app.clone().oneshot(req).await.unwrap()).await.0
+    };
+    assert_eq!(call(None, true).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(Some(&token), false).await, StatusCode::NOT_FOUND);
+    assert_eq!(st.store.list_mail_suppressions("a").unwrap().len(), 1);
+    assert_eq!(call(Some(&token), true).await, StatusCode::OK);
+    assert!(st.store.list_mail_suppressions("a").unwrap().is_empty());
 }

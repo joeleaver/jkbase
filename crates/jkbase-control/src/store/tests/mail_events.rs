@@ -85,7 +85,12 @@ fn events_attribute_through_the_provider_id_and_count_once() {
         )),
         RefusalCode::Suppressed
     );
-    assert!(store.remove_mail_suppression("a", "X@d.example").unwrap());
+    assert!(matches!(
+        store
+            .lift_mail_suppression("a", "X@d.example", LiftBy::Owner)
+            .unwrap(),
+        SuppressionLift::Lifted(_)
+    ));
     ok(authorize(
         &store,
         &req(&a, "hi@a.example.com", &["x@d.example"]),
@@ -276,5 +281,67 @@ fn an_event_before_submitted_is_not_marked_seen() {
         store.apply_mail_event(&ev, NOW).unwrap().outcome,
         EventOutcome::Duplicate
     );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A complaint is the recipient's "no": the owner can't lift it, an admin can. A complaint about
+/// an address that had already bounced takes the row over, and a later bounce doesn't give it back.
+#[test]
+fn only_an_admin_lifts_a_complaint() {
+    let (store, path) = tmp_db();
+    let a = sender(&store, "a", "t1", "a.example.com");
+    let to = ["x@d.example", "y@d.example"];
+    for prov in ["prov-1", "prov-2"] {
+        let s = ok(authorize(&store, &req(&a, "hi@a.example.com", &to))).send_id;
+        store.submitted_mail_send(&s, prov, NOW).unwrap();
+    }
+    let bounce = |n: &str, prov: &str, who: &str| {
+        let recipients = vec![who.to_string()];
+        let kind = ProviderEventKind::Bounce {
+            permanent: true,
+            recipients,
+        };
+        store.apply_mail_event(&event(n, prov, kind), NOW).unwrap();
+    };
+    let complain = |n: &str, prov: &str, who: &str| {
+        let recipients = vec![who.to_string()];
+        let kind = ProviderEventKind::Complaint { recipients };
+        store.apply_mail_event(&event(n, prov, kind), NOW).unwrap();
+    };
+    let lift = |who: &str, by| store.lift_mail_suppression("a", who, by).unwrap();
+    let refused = |who: &str| {
+        code(authorize(&store, &req(&a, "hi@a.example.com", &[who]))) == RefusalCode::Suppressed
+    };
+
+    // x bounces, then complains; y complains, then bounces.
+    bounce("n1", "prov-1", "x@d.example");
+    complain("n2", "prov-1", "x@d.example");
+    complain("n3", "prov-1", "y@d.example");
+    bounce("n4", "prov-2", "y@d.example");
+    for who in to {
+        assert!(
+            matches!(lift(who, LiftBy::Owner), SuppressionLift::AdminOnly),
+            "{who}"
+        );
+        assert!(refused(who), "{who} stays suppressed");
+        match lift(who, LiftBy::Admin) {
+            SuppressionLift::Lifted(s) => assert_eq!(s.reason, SuppressionReason::Complaint),
+            other => panic!("{who}: {other:?}"),
+        }
+        assert!(matches!(
+            lift(who, LiftBy::Admin),
+            SuppressionLift::NotSuppressed
+        ));
+        ok(authorize(&store, &req(&a, "hi@a.example.com", &[who])));
+    }
+    // Lifted isn't immune: the next complaint suppresses it again.
+    complain("n5", "prov-2", "x@d.example");
+    assert!(refused("x@d.example"));
+    // A reason this build doesn't know is an admin's call.
+    store.put_test_suppression("a", "z@d.example", SuppressionReason::Unknown);
+    assert!(matches!(
+        lift("z@d.example", LiftBy::Owner),
+        SuppressionLift::AdminOnly
+    ));
     let _ = std::fs::remove_file(&path);
 }

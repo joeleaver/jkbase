@@ -46,6 +46,25 @@ pub struct Suppression {
     pub send_id: String,
 }
 
+/// Who asks for a suppression to be lifted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiftBy {
+    /// The project's owner: hard bounces only. A complaint is the recipient saying no, which the
+    /// sender doesn't get to overrule.
+    Owner,
+    /// A platform admin: any suppression.
+    Admin,
+}
+
+/// What asking to lift one suppression did.
+#[derive(Debug)]
+pub enum SuppressionLift {
+    Lifted(Suppression),
+    NotSuppressed,
+    /// Still suppressed: only an admin may lift it.
+    AdminOnly,
+}
+
 /// What applying one event did.
 #[derive(Debug, PartialEq, Eq)]
 pub struct EventApplied {
@@ -160,7 +179,19 @@ impl Store {
             if let Some(reason) = reason {
                 let key = suppression_key(&rec.mail_id, &r);
                 let mut table = txn.open_table(MAIL_SUPPRESSION)?;
-                if table.get(key.as_str())?.is_none() {
+                let held = match table.get(key.as_str())? {
+                    Some(v) => Some(decode::<Suppression>(v.value())?.reason),
+                    None => None,
+                };
+                // A complaint replaces a bounce, never the reverse: the owner may lift a bounce,
+                // so a complaint hidden behind an older one would be theirs to lift too.
+                let replaces = match held {
+                    None => true,
+                    Some(h) => {
+                        reason == SuppressionReason::Complaint && h != SuppressionReason::Complaint
+                    }
+                };
+                if replaces {
                     let s = Suppression {
                         address: r.clone(),
                         reason,
@@ -311,22 +342,41 @@ impl Store {
         Ok(out)
     }
 
-    /// The owner lifts one suppression (§4(k)). Returns whether it was there.
-    pub fn remove_mail_suppression(&self, project_id: &str, address: &str) -> Result<bool> {
+    /// Lift one suppression (§4(k)): an owner's hard bounces, or any as an admin. The reason is
+    /// read in the transaction that removes it, so a complaint landing meanwhile still holds.
+    pub fn lift_mail_suppression(
+        &self,
+        project_id: &str,
+        address: &str,
+        by: LiftBy,
+    ) -> Result<SuppressionLift> {
         let Some(o) = self.get_mail_outbound(project_id)? else {
-            return Ok(false);
+            return Ok(SuppressionLift::NotSuppressed);
         };
-        // Typed by the owner: surrounding blanks aren't part of the address.
+        // Typed by a person: surrounding blanks aren't part of the address.
         let Some(address) = canonical_address(address.trim()) else {
-            return Ok(false);
+            return Ok(SuppressionLift::NotSuppressed);
         };
+        let key = suppression_key(&o.mail_id, &address);
         let txn = self.db.begin_write()?;
-        let existed = txn
-            .open_table(MAIL_SUPPRESSION)?
-            .remove(suppression_key(&o.mail_id, &address).as_str())?
-            .is_some();
+        let held = {
+            let mut table = txn.open_table(MAIL_SUPPRESSION)?;
+            let held: Option<Suppression> = match table.get(key.as_str())? {
+                Some(v) => Some(decode(v.value())?),
+                None => None,
+            };
+            let Some(held) = held else {
+                return Ok(SuppressionLift::NotSuppressed);
+            };
+            // An allowlist: a reason this build doesn't know is an admin's call too.
+            if by == LiftBy::Owner && held.reason != SuppressionReason::HardBounce {
+                return Ok(SuppressionLift::AdminOnly);
+            }
+            table.remove(key.as_str())?;
+            held
+        };
         txn.commit()?;
-        Ok(existed)
+        Ok(SuppressionLift::Lifted(held))
     }
 
     pub(super) fn drop_suppressions_in(txn: &redb::WriteTransaction, mail_id: &str) -> Result<()> {

@@ -6,7 +6,9 @@
 
 use super::*;
 use crate::mail::policy::{self, GATE_MIN_SENT, GATE_WINDOW_DAYS};
-use crate::store::{MailOutbound, OutboundWrite, Pause, SendRecord, Suppression};
+use crate::store::{
+    LiftBy, MailOutbound, OutboundWrite, Pause, SendRecord, Suppression, SuppressionLift,
+};
 use jkbase_common::mail_edge::Stream;
 
 const MAX_NOTE: usize = 500;
@@ -239,8 +241,19 @@ pub(super) async fn list_mail_suppressions(
     }
 }
 
-/// `DELETE /projects/{id}/mail/suppressions/{address}` — the owner lifts one (§4(k)): the address
-/// is mailable again, and another hard bounce or complaint suppresses it again and counts.
+fn not_suppressed() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse {
+            error: "address is not suppressed".into(),
+        }),
+    )
+        .into_response()
+}
+
+/// `DELETE /projects/{id}/mail/suppressions/{address}` — the owner lifts a hard bounce (§4(k)):
+/// the address is mailable again, and another hard bounce or complaint suppresses it again and
+/// counts. A complaint answers 403: only an admin lifts it.
 pub(super) async fn remove_mail_suppression(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
@@ -249,15 +262,21 @@ pub(super) async fn remove_mail_suppression(
     if !owns_project(&state, &tenant, &id) {
         return project_not_found(&id);
     }
-    match state.store.remove_mail_suppression(&id, &address) {
-        Ok(true) => {
+    match state
+        .store
+        .lift_mail_suppression(&id, &address, LiftBy::Owner)
+    {
+        Ok(SuppressionLift::Lifted(_)) => {
             info!(project = %id, "mail suppression lifted");
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
+        Ok(SuppressionLift::NotSuppressed) => not_suppressed(),
+        Ok(SuppressionLift::AdminOnly) => (
+            StatusCode::FORBIDDEN,
             Json(ErrorResponse {
-                error: "address is not suppressed".into(),
+                error: "this address wasn't suppressed for a bounce (most likely its owner \
+                        reported your mail as spam); only a platform operator can lift that"
+                    .into(),
             }),
         )
             .into_response(),
@@ -315,6 +334,31 @@ pub(super) async fn admin_approve_mail_outbound(
             state.mail.changed();
             status_response(&state, &id)
         }
+        Err(e) => internal_error(e),
+    }
+}
+
+/// `POST /projects/{id}/mail/suppressions/{address}/lift` (admin) — lifts any suppression,
+/// complaints included, and answers with the row it removed.
+pub(super) async fn admin_lift_mail_suppression(
+    State(state): State<Arc<AppState>>,
+    Path((id, address)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !state.is_admin_request(&headers) {
+        return admin_not_found(&id);
+    }
+    match state
+        .store
+        .lift_mail_suppression(&id, &address, LiftBy::Admin)
+    {
+        Ok(SuppressionLift::Lifted(s)) => {
+            // The send names the recipient for an audit without putting the address in the log.
+            info!(project = %id, reason = s.reason.as_str(), send = %s.send_id,
+                "mail suppression lifted by an admin");
+            Json(s).into_response()
+        }
+        Ok(SuppressionLift::NotSuppressed | SuppressionLift::AdminOnly) => not_suppressed(),
         Err(e) => internal_error(e),
     }
 }
