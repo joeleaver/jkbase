@@ -48,7 +48,8 @@ took 24 s. How many of those wakes were for static files has not been measured.
   ever reuse a download. Playweft keeps its own copy in the browser. One game's first visit is about 143 MB
   (Overboard card `cmrcm5ses0003k4f3gkh49x7b`).
 - **DevelUp:** it hosts other people's browser games under `*.develup.stream`, sending COOP/COEP headers
-  where a game needs them. **How it stores and sends game files is not known here.** Part C depends on it.
+  where a game needs them. It chooses how to store and send game files. A public bucket behind the CDN (Part B)
+  is one choice open to it, as to any tenant; Part C is another.
 
 ## The plan in one paragraph
 
@@ -58,7 +59,7 @@ files public, at stable addresses, and a CDN can sit in front of them. That cove
 app can tell the proxy "send this stored file", so it can check permission and set headers without carrying
 the bytes. **Part D:** a site whose pages an app writes while it runs, such as a ferropress blog, is served
 from a bucket the same way, so its pages don't wait for the VM either. Build A first. B and D need A's byte
-counting and file serving. C waits for DevelUp's answer.
+counting and file serving. C waits for an app that needs it.
 
 ## Part A: the proxy serves static sites
 
@@ -167,8 +168,9 @@ On the Overboard card's figures, Playweft's engine drops from 37.8 MB to 9.1 MB 
   The existing total also includes bytes going in, so the page's request bytes are counted too.
 - A project over its cap gets the same 402 it gets today, from the proxy.
 - Count `storage.` downloads too, except those from the platform's own VMs, which already cross the VM's
-  network device and would count twice. **This is a change for tenants**: show the number first, and enforce it
-  only after Joe has seen what it does to existing projects.
+  network device and would count twice. They count against the bandwidth quota (decided 2026-12-17). As this is
+  a change for tenants, each project sees its number for one month before it is enforced, so no one is cut off
+  without warning.
 - A static-only project no longer needs waking at all. Later, it may not need a VM.
 - For a project that also has servers, an HTML page starts the wake in the background while the proxy
   answers at once, so the page's first API call finds the VM up or nearly up. Images and scripts don't. The
@@ -406,7 +408,8 @@ the header and streams that object with the app's other headers.
 - Ranges and conditional requests are handled by the proxy against the object. Bytes are counted once.
 - The VM must still be awake to answer, but it no longer carries the file.
 
-Build this only if DevelUp, or another app, carries game files through its own server.
+Build this when an app needs to check permission per download but not carry the bytes, for example DevelUp if
+it doesn't choose public files on the CDN.
 
 ## Part D: sites served from a bucket
 
@@ -501,7 +504,7 @@ ferropress's scheduled posts need a timer that wakes it when one is due, not the
 | 2 | Memory cache, read limits, background wake | |
 | 3 | Compression job and content-hash `ETag` | Card `cmrcm5ses0003k4f3gkh49x7b` |
 | 4 | Header settings per site | Card `cmr2j82ne00l3k4f31g1sivl7` |
-| 5 | Count `storage.` downloads, shown but not enforced | |
+| 5 | Count `storage.` downloads: shown for a month, then enforced | |
 | 6 | Public files: `[storage.public]`, `[[storage.upload]]`, CLI `storage cp/ls/rm`, `*.files.jkbase.app`, tenant domains | |
 | 7 | Trial zone, then `CdnProvider` and usage counting | After 5 and 6 |
 | 8 | Send-object header | Only if needed |
@@ -517,8 +520,8 @@ gets the adversarial review `CLAUDE.md` asks for.
 | 1 | How is CDN traffic paid for? | **Decided:** billed separately, with its own monthly budget per project. Price and invoicing come with billing |
 | 2 | May the CDN company see public files? They pass through it unencrypted | **Decided (2026-12-17):** yes, as it is opt-in and public files only |
 | 3 | Which domain for public files? | No new domain (Joe's preference): `<project>.files.jkbase.app`, or the tenant's own |
-| 4 | Start counting storage downloads against the quota? | Show the number for a month, then decide |
-| 5 | How does DevelUp store and send game files? | Decides whether Part C is built |
+| 4 | Count storage downloads against the quota? | **Decided (2026-12-17):** yes. Shown for one month, then enforced |
+| 5 | How does DevelUp store and send game files? | **Decided (2026-12-17):** DevelUp's choice; a public CDN bucket is one option. Part C waits for an app that needs it |
 
 ## Sources
 
