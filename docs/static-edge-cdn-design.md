@@ -56,7 +56,9 @@ took 24 s. How many of those wakes were for static files has not been measured.
 That covers goals 1–3 for every tenant with no change on their side. **Part B:** a tenant can mark stored
 files public, at stable addresses, and a CDN can sit in front of them. That covers goal 4. **Part C:** an
 app can tell the proxy "send this stored file", so it can check permission and set headers without carrying
-the bytes. Build A first. B needs A's byte counting. C waits for DevelUp's answer.
+the bytes. **Part D:** a site whose pages an app writes while it runs, such as a ferropress blog, is served
+from a bucket the same way, so its pages don't wait for the VM either. Build A first. B and D need A's byte
+counting and file serving. C waits for DevelUp's answer.
 
 ## Part A: the proxy serves static sites
 
@@ -399,6 +401,68 @@ the header and streams that object with the app's other headers.
 
 Build this only if DevelUp, or another app, carries game files through its own server.
 
+## Part D: sites served from a bucket
+
+Parts A and B miss a whole kind of site: one whose pages an app renders **while it runs**. Ferropress, which the
+WordPress sites are moving to, is the first. joeleaver.com routes every path to the ferropress server, which
+renders pages when content changes, keeps them on its data volume, and serves them itself. Part A sees no
+files from the deploy, so every page view still wakes the VM, and Part B's files address won't serve pages.
+
+### What a tenant writes
+
+```toml
+[sites.pages]
+bucket = "site/public/"          # bucket and prefix holding the rendered site
+fallback = "web"                 # optional: a server that answers what the bucket doesn't have
+
+[routes]
+"/admin" = { service = "server", name = "web" }
+```
+
+- The site mounts like any other site: at `/` here, or at a `prefix`. It is served on the project's own hosts,
+  including custom domains such as `joeleaver.com`, so it is a real site: HTML runs as it does today.
+- `/blog/hello/` is looked up as `site/public/blog/hello/index.html`. `/feed.xml` is looked up as
+  `site/public/feed.xml`, and if that is missing, as `site/public/feed.xml/index.html`, behind a redirect to
+  `/feed.xml/`, as the static server does today. A key is decoded once and must stay under the prefix.
+- **Found:** the proxy sends it, with the object's own `Content-Type`, `Cache-Control` and `ETag`, compressed
+  as in Part A. No VM is involved.
+- **Not found:** with `fallback`, the request goes to that server, waking it if needed. It decides what to
+  answer, so drafts, search or a 404 page keep working. Without `fallback`, `404.html` from the prefix, or a
+  plain 404.
+- Routes still win by depth, as in Part A: `/admin` goes straight to the server without a bucket lookup.
+  Methods other than GET and HEAD, and upgrades, always go to the VM.
+- Everything under the prefix is public. A bucket-served prefix follows the same rule as `[storage.public]`:
+  it takes effect at the deploy's commit point, and a rollback can narrow it, never widen it.
+
+### How pages get there
+
+The app writes them through the S3 API with an access key (Part B, way 3), as soon as it renders them. For
+ferropress that is ferropress work: a storage backend that writes the rendered output, by URL path, into the
+bucket, and deletes pages that are unpublished. Its media can go into a `[storage.public]` prefix in the same
+way, and onto the CDN through Part B, at a subdomain such as `cdn.joeleaver.com`. Drafts and previews must never
+be written under the served prefix, since everything there is public.
+
+### Freshness
+
+- The object store runs in the same process as the proxy, so a write or delete clears that page from the memory
+  cache at once. Visitors see a new page as soon as the app has written it.
+- `Cache-Control` is the app's choice per object. With none, HTML gets `no-cache`, so browsers check the
+  `ETag` each time, and other files get one hour, as sites do today.
+
+### Limits and accounting
+
+- Bytes count against the bandwidth quota, as in Part A. Storage counts as it does for any bucket.
+- The concurrent read limits, memory cache limits and request rate limits of Parts A and B apply.
+- With the feature off, everything goes to `fallback`, which serves from its own copy as today. Without a
+  `fallback`, the site is down while the feature is off, so it can only be declared once the feature is live.
+
+### What it doesn't do
+
+- **Pages on the CDN.** joeleaver.com is a bare domain, and Part B refuses bare domains and HTML. Its pages come
+  from jkbase directly: no cold start, and the memory cache takes spikes, but not from many locations.
+- **Logins.** A page for a signed-in user is the app's to answer. The proxy serves only what is in the bucket,
+  the same to everyone, and never looks at cookies.
+
 ## What this does not fix
 
 - **Loss of the host.** A CDN may go on serving files it holds, but that isn't a promise.
@@ -420,6 +484,7 @@ Build this only if DevelUp, or another app, carries game files through its own s
 | 6 | Public files: `[storage.public]`, `[[storage.upload]]`, CLI `storage cp/ls/rm`, `*.files.jkbase.app`, tenant domains | |
 | 7 | Trial zone, then `CdnProvider` and usage counting | After 5 and 6 |
 | 8 | Send-object header | Only if needed |
+| 9 | Bucket-served sites (`[sites.x] bucket`, `fallback`) | After 1, 2 and 6. Needs a ferropress storage backend |
 
 Every piece except 4 touches the tenant boundary, shared resources or quotas, so each of those
 gets the adversarial review `CLAUDE.md` asks for.
