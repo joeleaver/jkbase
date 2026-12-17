@@ -9,10 +9,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::*;
+use jkbase_common::mail_edge::{
+    AuthorizeRequest, AuthorizeResponse, CheckResponse, EventOutcome, KeyResponse, ProviderEvent,
+};
 use jkbase_control::store::{SendState, Store};
 use jkbase_mail::backend::capture::{CaptureBackend, Captured, Fail};
 use jkbase_mail::backend::{DeliveryBackend, Submission, SubmitError};
-use jkbase_mail::worker::{BACKOFF_BASE_SECS, COPIES_PER_TURN, HOLD_SECS, HORIZON_SECS, Worker};
+use jkbase_mail::policy::{PolicyClient, PolicyError, UdsPolicyClient};
+use jkbase_mail::worker::{
+    BACKOFF_BASE_SECS, COPIES_PER_TURN, DEFAULT_CONCURRENCY, HOLD_SECS, HORIZON_SECS, Worker,
+};
 use serde_json::json;
 
 /// Who got a copy, in order. Panics if any submission went to more than one person.
@@ -117,7 +123,12 @@ async fn a_throttle_midway_resends_to_nobody() {
         assert_eq!(capture.captured().len(), n);
         let env = edge.spool.all().await.unwrap().remove(0);
         assert_eq!(env.recipients.len(), 3 - n);
-        assert_eq!(env.next_attempt_unix, t + BACKOFF_BASE_SECS);
+        // The first backoff each time (an accept resets it), plus what the tick itself took.
+        let wait = env.next_attempt_unix - t;
+        assert!(
+            (BACKOFF_BASE_SECS..2 * BACKOFF_BASE_SECS).contains(&wait),
+            "{wait}"
+        );
         t = env.next_attempt_unix;
     }
     let got = capture.captured();
@@ -265,4 +276,95 @@ async fn stopping_finishes_the_copy_in_hand() {
         sent_to(&edge.capture.captured()),
         ["a@example.org", "b@example.org"]
     );
+}
+
+/// Stops the worker while the server is answering `check` for the first copy.
+struct StopsInCheck {
+    inner: Arc<UdsPolicyClient>,
+    worker: OnceLock<Worker>,
+}
+
+#[async_trait]
+impl PolicyClient for StopsInCheck {
+    async fn key(&self, k: &str) -> Result<KeyResponse, PolicyError> {
+        self.inner.key(k).await
+    }
+    async fn authorize(&self, r: &AuthorizeRequest) -> Result<AuthorizeResponse, PolicyError> {
+        self.inner.authorize(r).await
+    }
+    async fn release(&self, s: &str) -> Result<(), PolicyError> {
+        self.inner.release(s).await
+    }
+    async fn check(&self, s: &str) -> Result<CheckResponse, PolicyError> {
+        self.worker.get().unwrap().stop();
+        self.inner.check(s).await
+    }
+    async fn submitted(&self, s: &str, to: &str, p: &str) -> Result<(), PolicyError> {
+        self.inner.submitted(s, to, p).await
+    }
+    async fn failed(&self, s: &str, to: Option<&str>, r: &str) -> Result<(), PolicyError> {
+        self.inner.failed(s, to, r).await
+    }
+    async fn event(&self, e: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
+        self.inner.event(e).await
+    }
+    async fn health(&self) -> Result<(), PolicyError> {
+        self.inner.health().await
+    }
+}
+
+/// A copy isn't started once the worker is told to stop, even if it was about to be.
+#[tokio::test]
+async fn a_stop_during_check_starts_no_copy() {
+    let h = Harness::new().await;
+    let edge = h.edge().await;
+    send_ok(&edge, &h.secret, &["a@example.org"]).await;
+    let policy = Arc::new(StopsInCheck {
+        inner: h.policy.clone(),
+        worker: OnceLock::new(),
+    });
+    let worker = Worker::new(edge.spool.clone(), policy.clone(), edge.capture.clone());
+    assert!(policy.worker.set(worker.clone()).is_ok());
+    worker.tick(now()).await.unwrap();
+    assert!(edge.capture.captured().is_empty());
+
+    edge.worker.tick(now() + 1).await.unwrap();
+    assert_eq!(sent_to(&edge.capture.captured()), ["a@example.org"]);
+}
+
+/// The provider times out after a second and a bit.
+struct SlowlyThrottled;
+
+#[async_trait]
+impl DeliveryBackend for SlowlyThrottled {
+    async fn submit(&self, _: &Submission<'_>) -> Result<String, SubmitError> {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        Err(SubmitError::Temporary("Timeout".into()))
+    }
+}
+
+/// The backoff runs from when the copy failed, including the time the message waited behind others
+/// in the same tick.
+#[tokio::test]
+async fn backoff_runs_from_the_failure() {
+    let h = Harness::new().await;
+    let edge = h
+        .edge_with(h.policy.clone(), Some(Arc::new(SlowlyThrottled)))
+        .await;
+    for _ in 0..=DEFAULT_CONCURRENCY {
+        send_ok(&edge, &h.secret, &["a@example.org"]).await;
+    }
+    let t = now() + 1;
+    edge.worker.tick(t).await.unwrap();
+    let mut next: Vec<u64> = edge
+        .spool
+        .all()
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.next_attempt_unix - t - BACKOFF_BASE_SECS)
+        .collect();
+    next.sort();
+    assert!(next[0] >= 1, "{next:?}");
+    assert!(next[DEFAULT_CONCURRENCY] >= 2, "{next:?}");
 }

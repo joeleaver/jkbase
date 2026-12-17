@@ -218,6 +218,11 @@ async fn crash_before_submit_delivers_once_after_restart() {
     assert!(edge.spool.all().await.unwrap().is_empty());
 }
 
+/// `t` is `want`, or the few seconds later a slow tick can make it.
+fn soon_after(t: u64, want: u64) -> bool {
+    (want..want + 10).contains(&t)
+}
+
 /// The real client, except the `submitted` and `failed` reports fail (server down) while `down` is
 /// set.
 struct FlakyReports {
@@ -357,7 +362,7 @@ async fn pause_holds_spooled_mail() {
     assert_eq!(stats.deferred, 1);
     assert!(edge.capture.captured().is_empty());
     let env = edge.spool.all().await.unwrap();
-    assert_eq!(env[0].next_attempt_unix, t0 + HOLD_SECS);
+    assert!(soon_after(env[0].next_attempt_unix, t0 + HOLD_SECS));
     // Not due yet; then due and still paused.
     assert_eq!(edge.worker.tick(t0 + 10).await.unwrap().deferred, 0);
     edge.worker.tick(t0 + HOLD_SECS).await.unwrap();
@@ -443,14 +448,13 @@ async fn temporary_retries_permanent_fails() {
     let t0 = now();
     edge.worker.tick(t0).await.unwrap();
     let env = edge.spool.all().await.unwrap();
-    assert_eq!((env[0].attempts, env[0].next_attempt_unix), (1, t0 + 30));
-    edge.worker.tick(t0 + 30).await.unwrap();
+    let t1 = env[0].next_attempt_unix;
+    assert!(env[0].attempts == 1 && soon_after(t1, t0 + 30));
+    edge.worker.tick(t1).await.unwrap();
     let env = edge.spool.all().await.unwrap();
-    assert_eq!(
-        (env[0].attempts, env[0].next_attempt_unix),
-        (2, t0 + 30 + 60)
-    );
-    edge.worker.tick(t0 + 90).await.unwrap();
+    let t2 = env[0].next_attempt_unix;
+    assert!(env[0].attempts == 2 && soon_after(t2, t1 + 60));
+    edge.worker.tick(t2).await.unwrap();
     assert_eq!(edge.capture.captured().len(), 1);
     assert!(matches!(state(&h.store, &id), SendState::Submitted { .. }));
     assert_eq!(reserved_today(&h.store), 1);

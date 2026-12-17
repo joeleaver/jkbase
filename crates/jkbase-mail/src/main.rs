@@ -360,11 +360,12 @@ async fn run() -> anyhow::Result<()> {
     {
         tracing::warn!("SES event poller didn't stop in time");
     }
-    if tokio::time::timeout_at(worker_deadline, delivering)
-        .await
-        .is_err()
-    {
-        tracing::warn!("mail worker didn't stop in time; a copy in hand may be sent twice");
+    match tokio::time::timeout_at(worker_deadline, delivering).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "mail worker failed while stopping"),
+        Err(_) => {
+            tracing::warn!("mail worker didn't stop in time; a copy in hand may be sent twice")
+        }
     }
     Ok(())
 }

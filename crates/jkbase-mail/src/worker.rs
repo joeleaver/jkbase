@@ -158,6 +158,10 @@ impl Worker {
     /// Process everything due at `now` (pending releases first), then return. Each envelope is
     /// handled by exactly one task per tick.
     pub async fn tick(&self, now: u64) -> Result<TickStats, crate::spool::SpoolError> {
+        let clock = Clock {
+            start_unix: now,
+            started: Instant::now(),
+        };
         let mut stats = TickStats {
             releases: self.releases().await?,
             ..TickStats::default()
@@ -173,7 +177,7 @@ impl Worker {
             }
             set.spawn(async move {
                 let _permit = permit;
-                inner.process(env, now).await
+                inner.process(env, clock).await
             });
         }
         while let Some(r) = set.join_next().await {
@@ -194,6 +198,9 @@ impl Worker {
     async fn releases(&self) -> Result<usize, crate::spool::SpoolError> {
         let mut n = 0;
         for id in self.inner.spool.pending_releases().await? {
+            if self.inner.stopping() {
+                break;
+            }
             match self.inner.policy.release(&id).await {
                 // A 409 means it's already settled one way or another: nothing to give back.
                 Ok(()) | Err(PolicyError::Final(_)) => {
@@ -207,6 +214,21 @@ impl Worker {
     }
 }
 
+/// The time as a tick goes on: it can last minutes when the provider is slow, and each copy is
+/// judged and scheduled at its own time.
+#[derive(Clone, Copy)]
+struct Clock {
+    start_unix: u64,
+    started: Instant,
+}
+
+impl Clock {
+    fn now(&self) -> u64 {
+        self.start_unix
+            .saturating_add(self.started.elapsed().as_secs())
+    }
+}
+
 impl Inner {
     fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
@@ -214,18 +236,16 @@ impl Inner {
 
     /// One turn of one envelope: finish any unreported outcome, then send up to
     /// [`COPIES_PER_TURN`] copies.
-    async fn process(&self, env: Envelope, now: u64) -> Outcome {
-        match self.turn(env, now).await {
+    async fn process(&self, env: Envelope, clock: Clock) -> Outcome {
+        match self.turn(env, clock).await {
             Ok(outcome) | Err(outcome) => outcome,
         }
     }
 
     /// `Err` ends the turn early; it isn't a fault.
-    async fn turn(&self, mut env: Envelope, tick: u64) -> Result<Outcome, Outcome> {
+    async fn turn(&self, mut env: Envelope, clock: Clock) -> Result<Outcome, Outcome> {
         let started = Instant::now();
-        // A turn can take a while: each copy is judged and scheduled at its own time.
-        let clock = || tick.saturating_add(started.elapsed().as_secs());
-        let mut now = tick;
+        let mut now = clock.now();
         if let Some(r) = env.pending.take() {
             env = self.report(env, r, now).await?;
         }
@@ -235,7 +255,7 @@ impl Inner {
             if env.recipients.is_empty() || over || self.stopping() {
                 break;
             }
-            now = clock();
+            now = clock.now();
             if now >= env.created_unix.saturating_add(HORIZON_SECS) {
                 return self.fail_rest(env, "expired", now).await;
             }
@@ -255,7 +275,11 @@ impl Inner {
                     }
                 },
             };
-            env = self.send_next(env, body, now).await?;
+            // `check` can take a while too, and a copy started now might outlast the stop's grace.
+            if self.stopping() {
+                break;
+            }
+            env = self.send_next(env, body, clock).await?;
         }
         Ok(if env.recipients.is_empty() {
             self.settle(env).await
@@ -304,7 +328,7 @@ impl Inner {
         &self,
         mut env: Envelope,
         body: &[u8],
-        now: u64,
+        clock: Clock,
     ) -> Result<Envelope, Outcome> {
         let recipient = env.recipients[0].clone();
         let sub = Submission {
@@ -315,7 +339,6 @@ impl Inner {
             provider_tenant: &env.provider_tenant,
             configuration_set: &env.configuration_set,
         };
-        let asked = Instant::now();
         let outcome = match self.backend.submit(&sub).await {
             Ok(id) => {
                 tracing::info!(send_id = %env.send_id, provider_id = %id, "mail submitted");
@@ -337,8 +360,7 @@ impl Inner {
                 // keeps failing.
                 env.recipients.rotate_left(1);
                 // From when it failed: a timeout can take longer than the first backoff.
-                let failed = now.saturating_add(asked.elapsed().as_secs());
-                let next = schedule(&env, failed, backoff(env.attempts));
+                let next = schedule(&env, clock.now(), backoff(env.attempts));
                 tracing::warn!(send_id = %env.send_id, %code, attempts = env.attempts,
                     "mail submit failed temporarily");
                 return Err(self.defer(env, next).await);
@@ -352,7 +374,7 @@ impl Inner {
             }
         };
         env.attempts = 0;
-        self.report(env, outcome, now).await
+        self.report(env, outcome, clock.now()).await
     }
 
     /// Tell the server `r`, and take the copies it settles off the envelope. `Err` when the server
