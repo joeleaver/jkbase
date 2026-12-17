@@ -371,8 +371,9 @@ lists, because a key has one class.
   key that has left the signed class stops working at once.
 - **The signed text must be unambiguous.** If the provider's format joins path and expiry with no separator, a
   visitor could move digits from the end of a path into the expiry, turning a link to `build-12` into a link to
-  `build-1` that never expires. The trial zone confirms the exact format. If it has no separator, the link API
-  signs only keys whose last character isn't a digit, and origin refuses any expiry more than 7 days ahead.
+  `build-1` that never expires. The trial zone confirms the exact format. If it has no separator, a key ending in a
+  digit can't be signed: the link API refuses it and the signed address answers 404 for it, so the edge never
+  caches one. Digits can then move in neither direction. Origin also refuses any expiry more than 7 days ahead.
 - The format is the CDN provider's own (Bunny's token authentication, its HMAC-SHA256 method), so the CDN edge
   can check it. jkbase's own origin checks the same format with the same key, so a link works whether or not
   the CDN is on, and through any switch between them.
