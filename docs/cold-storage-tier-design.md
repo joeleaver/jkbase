@@ -284,7 +284,7 @@ outside the server, make new OVH and decryption keys for a new keeper, extend th
 
 - **The OVH account's own API key and login are never on the server.**
 - **Something outside the server must notice.** A small daily job on GitHub Actions, in a private repository, emails Joe if any of these is true:
-  no new copy has arrived for two days; a file's lock ran out over three days ago and the file is still there, which means the keeper has stopped; or the total stored
+  no new copy has arrived for two days; a file's lock ran out over three days ago and the file is still there, which means the keeper has stopped or isn't deleting; or the total stored
   fell by more than 10% since the day before. Its key can list files and read lock dates, but not read contents or delete. It also covers a dead server, which can't send its own alert.
   **It can be fooled:** someone with root who keeps sending junk copies, keeps some locks extended and deletes slowly can still go unnoticed.
 - **The keeper's key can also lock files for longer, perhaps for years,** and nobody can undo that, so an intruder could leave us paying for what is stored. Whether
