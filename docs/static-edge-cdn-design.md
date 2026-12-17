@@ -201,6 +201,10 @@ earlier, so a refused deploy doesn't change them:
 [storage.public]
 pw-assets = ["releases/"]
 
+# Signed files: readable only through a link that jkbase signs and that expires. See "Signed files".
+[storage.signed]
+pw-assets = ["drafts/"]
+
 # Optional: put the public files behind a CDN. Without this block they are served by jkbase directly.
 [cdn]
 enabled = true
@@ -301,6 +305,39 @@ again, deploy.
 
 This is useful without any CDN: the links are stable, so browsers can cache them.
 
+### Signed files
+
+For files that only some visitors may fetch: paid downloads, games for logged-in players, builds for testers.
+The app decides who may have a file, asks jkbase for a link, and hands that link to the visitor. The visitor then
+fetches the bytes from the files address or the CDN, never through the app.
+
+- `[storage.signed]` lists prefixes the same way as `[storage.public]`, with the same rules: own root only, a
+  prefix ends in `/`, it is checked on the decoded key, it takes effect at the commit point, and a rollback can
+  narrow it but never widen it. A prefix can't be both public and signed.
+- The app gets a link from the object-store service: a new call that only a key for that bucket may make, given
+  the bucket, key and lifetime. The lifetime is capped at 7 days, and defaults to 1 hour.
+- **Without the CDN,** jkbase signs and checks the link itself, on the files address: an HMAC over the project,
+  bucket, key and expiry, with a key per project kept on the host. A link for one file can't fetch another, and
+  a link from one project means nothing in another.
+- **With the CDN,** the link uses the provider's own signing (Bunny's token authentication, its SHA-256 method),
+  so the CDN checks it at the edge. The signing key is per zone, set by jkbase, and never leaves the host. The
+  link is for one file only, not a whole folder.
+- **Origin still checks.** A CDN fetch for a signed key must carry the zone's origin secret, and origin answers
+  it only for keys under a signed prefix. A visitor reaching origin directly needs a valid jkbase signature.
+  Without one, the answer is 404, the same as a missing key.
+- **What the signature doesn't change:** the cached copy. The signature is left out of the cache key, so every
+  visitor's link hits the same copy. That must be confirmed on the trial zone; if Bunny keeps it in the key,
+  signed files are not cached at the edge and gain nothing from the CDN.
+- **Limits, said plainly to tenants:**
+  - Anyone holding a link can share it until it expires. Short lifetimes are the only defence. Binding a link
+    to the visitor's IP is optional, as mobile visitors change addresses.
+  - Un-publishing a file, or deleting it, purges it from the CDN. Links already handed out stop working then.
+  - Changing the signing key (`jkbase storage rotate-signing-key`) ends every link at once.
+  - Signed files pass through the CDN company unencrypted, as public files do.
+- Signed files get the same headers as public ones, except `Cache-Control: private` toward browsers, so a shared
+  computer doesn't keep them.
+- Bytes are counted as for public files: by us without the CDN, against the CDN budget with it.
+
 ### Switching the CDN on
 
 - jkbase creates the project's zone, with our files host as its origin. Zone names are random, which
@@ -339,7 +376,7 @@ This is useful without any CDN: the links are stable, so browsers can cache them
   Otherwise each new query string, or each purge, would pull the whole file from us again across many
   locations.
 - No cookies in either direction, only GET and HEAD, and errors aren't cached. Origin sends
-  `private, no-store` on anything that isn't a public file.
+  `private, no-store` on anything that isn't a public or signed file.
 - Overwriting, deleting or un-publishing a file purges it. A project delete or an abuse takedown removes the
   zone. Files named by content hash never need a purge for being overwritten. Nothing can recall a copy already in a browser.
 - A `CdnProvider` trait (create zone, set cap, purge, read usage, remove) keeps the provider swappable. With
@@ -364,6 +401,8 @@ At Bunny's North America and Europe price, a 143 MB first visit costs about $0.0
 Check on a trial zone before building on it:
 
 - Whether the cache key includes the query string. Bunny's own pages disagree.
+- Whether the signature of a signed link is left out of the cache key, and which signing method Bunny
+  currently checks. Its own pages describe two different SHA-256 formulas.
 - Whether `private` and `no-store` are honoured, and whether `.wasm` arrives with Brotli intact.
 - How late the usage figures are, and how exactly the monthly cap cuts off.
 - How files of several hundred MB and range requests behave on a cache miss.
@@ -393,8 +432,9 @@ usage. Charging for it is left to whatever billing comes later.
 
 ### What Playweft would change
 
-- Publish a released game's assets under a public prefix and load them by stable address. Drafts keep their
-  signed links, because they are private.
+- Publish a released game's assets under a public prefix and load them by stable address. Drafts move to a
+  signed prefix: `pw-store` asks jkbase for a link instead of presigning its own, so testers get them from the
+  CDN too.
 - Optionally move the engine there too, through its build's `public_url`.
 
 ## Part C: the app decides, the proxy sends
@@ -408,8 +448,8 @@ the header and streams that object with the app's other headers.
 - Ranges and conditional requests are handled by the proxy against the object. Bytes are counted once.
 - The VM must still be awake to answer, but it no longer carries the file.
 
-Build this when an app needs to check permission per download but not carry the bytes, for example DevelUp if
-it doesn't choose public files on the CDN.
+Signed files cover most cases where an app checks permission. Build this only when an app also needs the file
+to come from its own address with its own headers.
 
 ## Part D: sites served from a bucket
 
@@ -505,7 +545,7 @@ ferropress's scheduled posts need a timer that wakes it when one is due, not the
 | 3 | Compression job and content-hash `ETag` | Card `cmrcm5ses0003k4f3gkh49x7b` |
 | 4 | Header settings per site | Card `cmr2j82ne00l3k4f31g1sivl7` |
 | 5 | Count `storage.` downloads: shown for a month, then enforced | |
-| 6 | Public files: `[storage.public]`, `[[storage.upload]]`, CLI `storage cp/ls/rm`, `*.files.jkbase.app`, tenant domains | |
+| 6 | Public and signed files: `[storage.public]`, `[storage.signed]`, `[[storage.upload]]`, CLI `storage cp/ls/rm`, `*.files.jkbase.app`, tenant domains | |
 | 7 | Trial zone, then `CdnProvider` and usage counting | After 5 and 6 |
 | 8 | Send-object header | Only if needed |
 | 9 | Bucket-served sites (`[sites.x] bucket`, `fallback`) | After 1, 2 and 6. Needs a ferropress storage backend |
@@ -522,8 +562,10 @@ gets the adversarial review `CLAUDE.md` asks for.
 | 3 | Which domain for public files? | No new domain (Joe's preference): `<project>.files.jkbase.app`, or the tenant's own |
 | 4 | Count storage downloads against the quota? | **Decided (2026-12-17):** yes. Shown for one month, then enforced |
 | 5 | How does DevelUp store and send game files? | **Decided (2026-12-17):** DevelUp's choice; a public CDN bucket is one option. Part C waits for an app that needs it |
+| 6 | May the CDN carry private files through signed links? | **Decided (2026-12-17):** yes, under `[storage.signed]` |
 
 ## Sources
+- Bunny token authentication: https://docs.bunny.net/cdn/security/token-authentication/advanced
 
 [Bunny pricing](https://bunny.net/pricing/cdn/) ·
 [Bunny limits](https://bunny.net/docs/cdn/limits.md) ·
