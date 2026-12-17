@@ -135,7 +135,7 @@ impl S3Client {
     /// not change during the upload (its digests are taken first and the provider checks them).
     pub async fn put_file(&self, key: &str, path: &Path, class: StorageClass) -> Result<PutResult> {
         let size = tokio::fs::metadata(path).await?.len();
-        if size > SINGLE_PUT_MAX {
+        if size > self.multipart_above {
             return self.put_file_multipart(key, path, size, class).await;
         }
         let d = digest_file(path, 0, size).await?;

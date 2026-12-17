@@ -110,7 +110,14 @@ pub struct S3Client {
     cfg: S3Config,
     host: String,
     http: reqwest::Client,
+    /// Files larger than this go up in parts ([`S3Client::with_multipart`]).
+    multipart_above: u64,
+    part_size: u64,
 }
+
+/// S3's own bounds on a part (the last part may be smaller) and on a single PUT.
+const MIN_PART: u64 = 5 << 20;
+const MAX_PART: u64 = 5 << 30;
 
 impl S3Client {
     pub fn new(cfg: S3Config) -> Result<Self> {
@@ -153,7 +160,26 @@ impl S3Client {
             .read_timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| Error::Config(format!("http client: {e}")))?;
-        Ok(Self { cfg, host, http })
+        Ok(Self {
+            cfg,
+            host,
+            http,
+            multipart_above: objects::SINGLE_PUT_MAX,
+            part_size: multipart::PART,
+        })
+    }
+
+    /// Upload files larger than `above` bytes in parts of `part` bytes, instead of the
+    /// defaults (1 GiB, 256 MiB). Both must be within S3's 5 MiB..=5 GiB, `part <= above`.
+    pub fn with_multipart(mut self, above: u64, part: u64) -> Result<Self> {
+        if !(MIN_PART..=MAX_PART).contains(&part) || !(part..=MAX_PART).contains(&above) {
+            return Err(Error::Config(format!(
+                "multipart above {above} in {part}-byte parts is outside S3's limits"
+            )));
+        }
+        self.multipart_above = above;
+        self.part_size = part;
+        Ok(self)
     }
 
     pub fn bucket(&self) -> &str {

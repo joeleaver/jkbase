@@ -1,4 +1,4 @@
-//! Multipart upload for files over [`SINGLE_PUT_MAX`](crate::objects::SINGLE_PUT_MAX). Each
+//! Multipart upload for files over the client's threshold (1 GiB by default). Each
 //! part carries its own signed SHA-256 and Content-MD5; a failed upload is aborted so no
 //! orphaned parts are billed.
 
@@ -8,8 +8,11 @@ use bytes::Bytes;
 use reqwest::Method;
 use std::path::Path;
 
-/// 256 MiB parts: 10,000 parts (S3's cap) is 2.5 TiB, and a retried part re-sends at most this.
+/// 256 MiB parts by default: 10,000 parts (S3's cap) is 2.5 TiB, and a retried part re-sends
+/// at most this.
 pub(crate) const PART: u64 = 256 << 20;
+/// S3's cap on parts in one upload.
+const MAX_PARTS: u64 = 10_000;
 
 impl S3Client {
     pub(crate) async fn put_file_multipart(
@@ -19,6 +22,12 @@ impl S3Client {
         size: u64,
         class: StorageClass,
     ) -> Result<PutResult> {
+        if size.div_ceil(self.part_size) > MAX_PARTS {
+            return Err(Error::Config(format!(
+                "{size} bytes needs more than {MAX_PARTS} parts of {}",
+                self.part_size
+            )));
+        }
         let resp = self
             .send(Req {
                 method: Method::POST,
@@ -55,7 +64,7 @@ impl S3Client {
         let mut offset = 0u64;
         let mut number = 1u32;
         while offset < size {
-            let len = PART.min(size - offset);
+            let len = self.part_size.min(size - offset);
             let d = digest_file(path, offset, len).await?;
             let resp = self
                 .send(Req {
