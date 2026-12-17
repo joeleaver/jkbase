@@ -98,6 +98,53 @@ pub(crate) fn version_of(h: &HeaderMap) -> Result<String> {
     }
 }
 
+/// A file's size and modification time, to notice it changing under an upload.
+pub(crate) struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Stamp {
+    pub(crate) async fn of(path: &Path) -> Result<Self> {
+        let m = tokio::fs::metadata(path).await?;
+        Ok(Self {
+            len: m.len(),
+            modified: m.modified().ok(),
+        })
+    }
+
+    pub(crate) async fn unchanged(&self, path: &Path) -> Result<()> {
+        let now = Self::of(path).await?;
+        if now.len != self.len || now.modified != self.modified {
+            return Err(Error::Protocol(format!(
+                "{} changed while uploading",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Removes a download's temp file however the download ends, cancellation included.
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A temp name beside `dst` that no other call, process or earlier crash will have used.
+fn temp_beside(dst: &Path) -> std::path::PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let r = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    dst.with_file_name(format!(".jks3-{}-{seq}-{r:016x}.part", std::process::id()))
+}
+
 fn version_query(version_id: &str) -> Vec<(String, String)> {
     vec![("versionId".into(), version_id.to_string())]
 }
@@ -134,7 +181,8 @@ impl S3Client {
     /// Upload a local file as a new version of `key`, streaming it from disk. The file must
     /// not change during the upload (its digests are taken first and the provider checks them).
     pub async fn put_file(&self, key: &str, path: &Path, class: StorageClass) -> Result<PutResult> {
-        let size = tokio::fs::metadata(path).await?.len();
+        let stamp = Stamp::of(path).await?;
+        let size = stamp.len;
         if size > self.multipart_above {
             return self.put_file_multipart(key, path, size, class).await;
         }
@@ -156,6 +204,7 @@ impl S3Client {
                 },
             })
             .await?;
+        stamp.unchanged(path).await?;
         Ok(PutResult {
             version_id: version_of(resp.headers())?,
             size,
@@ -203,10 +252,17 @@ impl S3Client {
         }))
     }
 
-    /// Download one version to a new file at `dst` (written to a temp sibling, linked into
-    /// place when complete; an existing `dst` is an `AlreadyExists` error). Returns its size. The size is checked against `content-length`; contents are
-    /// the caller's to verify (they are sealed).
-    pub async fn get_to_file(&self, key: &str, version_id: &str, dst: &Path) -> Result<u64> {
+    /// Download one version, which must be exactly `size` bytes (from its record or a
+    /// listing), to a new file at `dst`: written to a temp sibling, linked into place when
+    /// complete and durable (an existing `dst` is an `AlreadyExists` error), removed on any
+    /// failure or cancellation. Contents are the caller's to verify (they are sealed).
+    pub async fn get_to_file(
+        &self,
+        key: &str,
+        version_id: &str,
+        dst: &Path,
+        size: u64,
+    ) -> Result<()> {
         let resp = self
             .send(Req {
                 method: Method::GET,
@@ -217,37 +273,38 @@ impl S3Client {
                 body: Body::Empty,
             })
             .await?;
-        let expect = resp.content_length();
-        // Unique per call, so concurrent downloads to one destination can't share a temp file.
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = dst.with_file_name(format!(".jks3-{}-{seq}.part", std::process::id()));
+        let wrong = |got: &dyn std::fmt::Display| {
+            Error::Protocol(format!("{key}: expected {size} bytes, provider sent {got}"))
+        };
+        if let Some(n) = resp.content_length().filter(|n| *n != size) {
+            return Err(wrong(&n));
+        }
+        let tmp = TempFile(temp_beside(dst));
         let mut f = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp)
+            .open(&tmp.0)
             .await?;
         let mut got = 0u64;
         let mut stream = resp.bytes_stream();
-        let res: Result<()> = async {
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(Error::Http)?;
-                got += chunk.len() as u64;
-                f.write_all(&chunk).await?;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(Error::Http)?;
+            got += chunk.len() as u64;
+            if got > size {
+                return Err(wrong(&format!("more than {got}")));
             }
-            f.sync_all().await?;
-            if expect.is_some_and(|e| e != got) {
-                return Err(Error::Protocol(format!(
-                    "short download: {got} of {expect:?} bytes"
-                )));
-            }
-            // link(2), not rename: never replaces an existing file at `dst`.
-            tokio::fs::hard_link(&tmp, dst).await?;
-            Ok(())
+            f.write_all(&chunk).await?;
         }
-        .await;
-        let _ = tokio::fs::remove_file(&tmp).await;
-        res.map(|()| got)
+        if got != size {
+            return Err(wrong(&got));
+        }
+        f.sync_all().await?;
+        // link(2), not rename: never replaces an existing file at `dst`.
+        tokio::fs::hard_link(&tmp.0, dst).await?;
+        if let Some(dir) = dst.parent().filter(|d| !d.as_os_str().is_empty()) {
+            tokio::fs::File::open(dir).await?.sync_all().await?;
+        }
+        Ok(())
     }
 
     /// Read bytes `range` (end exclusive, non-empty) of one version.
@@ -265,12 +322,25 @@ impl S3Client {
                 body: Body::Empty,
             })
             .await?;
-        let partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        let body = resp.bytes().await.map_err(Error::Http)?;
         let want = range.end - range.start;
-        if body.len() as u64 != want || (!partial && range.start != 0) {
+        let partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        if partial {
+            // The provider must say it sent the bytes asked for, not others of the same length.
+            let expect = format!("bytes {}-{}/", range.start, range.end - 1);
+            if !header(resp.headers(), "content-range").is_some_and(|v| v.starts_with(&expect)) {
+                return Err(Error::Protocol(format!("{key}: 206 for the wrong range")));
+            }
+        } else if range.start != 0 {
             return Err(Error::Protocol(format!(
-                "asked for {want} bytes at {}, got {} (status partial: {partial})",
+                "{key}: range ignored at {}",
+                range.start
+            )));
+        }
+        // A whole object sent in place of a range is refused once it passes `want`, unread.
+        let body = crate::body::capped(resp, want, key).await?;
+        if body.len() as u64 != want {
+            return Err(Error::Protocol(format!(
+                "{key}: asked for {want} bytes at {}, got {}",
                 range.start,
                 body.len()
             )));
@@ -290,26 +360,15 @@ impl S3Client {
                 body: Body::Empty,
             })
             .await?;
-        if resp.content_length().is_some_and(|n| n > max) {
-            return Err(Error::Protocol(format!("{key} is larger than {max} bytes")));
-        }
-        let mut out = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            out.extend_from_slice(&chunk.map_err(Error::Http)?);
-            if out.len() as u64 > max {
-                return Err(Error::Protocol(format!("{key} is larger than {max} bytes")));
-            }
-        }
-        Ok(out.into())
+        crate::body::capped(resp, max, key).await
     }
 
     /// Delete one exact version. There is deliberately no delete-by-key: that would only add
     /// a delete marker, and every deletion here is a decision about one named version.
     pub async fn delete_version(&self, key: &str, version_id: &str) -> Result<()> {
-        if version_id.is_empty() {
+        if version_id.is_empty() || version_id == "null" {
             return Err(Error::Protocol(
-                "refusing a delete without a version id".into(),
+                "refusing a delete without a real version id".into(),
             ));
         }
         self.send(Req {

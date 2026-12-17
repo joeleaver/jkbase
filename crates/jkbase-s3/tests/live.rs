@@ -137,13 +137,30 @@ async fn versions_locks_and_ranges_against_a_live_bucket() {
         .unwrap();
     assert_eq!(put.size, data.len() as u64);
     let back = dir.path().join("back");
-    host.get_to_file(&big, &put.version_id, &back)
+    host.get_to_file(&big, &put.version_id, &back, put.size)
         .await
         .unwrap();
+    // Never over an existing file, and a wrong expected size is refused (and leaves nothing).
+    assert!(
+        host.get_to_file(&big, &put.version_id, &back, put.size)
+            .await
+            .is_err()
+    );
+    let other = dir.path().join("other");
+    assert!(
+        host.get_to_file(&big, &put.version_id, &other, put.size - 1)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        2,
+        "temp files left behind"
+    );
     assert!(std::fs::read(&back).unwrap() == data);
 
     // The listing shows every version, newest flagged.
-    let listed = keeper.list_versions(&prefix).await.unwrap();
+    let listed = keeper.list_versions(&prefix, 100).await.unwrap();
     let ids: Vec<_> = listed
         .iter()
         .filter(|v| v.kind == VersionKind::Object)

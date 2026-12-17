@@ -47,7 +47,7 @@ impl S3Client {
             Err(e) if e.code() == Some("NoSuchObjectLockConfiguration") => return Ok(None),
             Err(e) => return Err(e),
         };
-        parse(&resp.text().await.map_err(Error::Http)?).map(Some)
+        parse(&crate::body::capped_text(resp, crate::body::XML_MAX, "retention").await?).map(Some)
     }
 
     /// Set the version's Compliance retention to `until` (Unix seconds). The provider refuses

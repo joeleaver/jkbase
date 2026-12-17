@@ -15,6 +15,7 @@ use bytes::Bytes;
 use reqwest::{Method, StatusCode};
 use std::time::Duration;
 
+mod body;
 mod error;
 mod multipart;
 mod objects;
@@ -104,10 +105,14 @@ pub(crate) const EMPTY_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// How many times an idempotent request is retried after a 5xx, a 429 or a network error.
-const RETRIES: u32 = 4;
+pub(crate) const RETRIES: u32 = 4;
 
 pub struct S3Client {
     cfg: S3Config,
+    /// `scheme://host[:port]` as parsed, and the `host[:port]` that is signed: both come from
+    /// one parse, so the signed `Host` is exactly the one reqwest sends (a default port is
+    /// dropped from both).
+    base: String,
     host: String,
     http: reqwest::Client,
     /// Files larger than this go up in parts ([`S3Client::with_multipart`]).
@@ -121,29 +126,41 @@ const MAX_PART: u64 = 5 << 30;
 
 impl S3Client {
     pub fn new(cfg: S3Config) -> Result<Self> {
-        let (scheme, rest) = cfg
-            .endpoint
-            .split_once("://")
-            .ok_or_else(|| Error::Config(format!("endpoint {} has no scheme", cfg.endpoint)))?;
-        match scheme {
+        let shape = || {
+            Error::Config(format!(
+                "endpoint {} must be scheme://host[:port]",
+                cfg.endpoint
+            ))
+        };
+        let url = reqwest::Url::parse(&cfg.endpoint).map_err(|_| shape())?;
+        match url.scheme() {
             "https" => {}
             "http" if cfg.allow_http => {}
-            _ => {
+            other => {
                 return Err(Error::Config(format!(
-                    "endpoint scheme {scheme} not allowed"
+                    "endpoint scheme {other} not allowed"
                 )));
             }
         }
-        let host = rest.trim_end_matches('/').to_ascii_lowercase();
-        if host.is_empty() || host.contains('/') || host.contains('@') {
-            return Err(Error::Config(format!(
-                "endpoint {} must be scheme://host[:port]",
-                cfg.endpoint
-            )));
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(shape());
         }
+        let name = url.host_str().filter(|h| !h.is_empty()).ok_or_else(shape)?;
+        let host = match url.port() {
+            Some(p) => format!("{name}:{p}"),
+            None => name.to_string(),
+        };
+        let base = format!("{}://{host}", url.scheme());
+        // Catches a misconfiguration, not an attacker: an IP literal or a CNAME to our own
+        // store gets past it.
         if let Some(own) = &cfg.forbid_host {
             let own = own.trim().trim_end_matches('.').to_ascii_lowercase();
-            let bare = host.split(':').next().unwrap_or_default();
+            let bare = name.trim_end_matches('.').to_ascii_lowercase();
             if !own.is_empty() && (bare == own || bare.ends_with(&format!(".{own}"))) {
                 return Err(Error::Config(format!(
                     "endpoint {host} is jkbase's own object store"
@@ -162,6 +179,7 @@ impl S3Client {
             .map_err(|e| Error::Config(format!("http client: {e}")))?;
         Ok(Self {
             cfg,
+            base,
             host,
             http,
             multipart_above: objects::SINGLE_PUT_MAX,
@@ -193,16 +211,21 @@ impl S3Client {
         }
     }
 
-    /// Send `req`, retrying transient failures (every request here is idempotent: PUTs of a
-    /// fixed body under a fixed key create at worst an extra version nothing names). A
-    /// non-2xx answer becomes [`Error::Api`].
+    /// Send `req`, retrying transient failures. A non-2xx answer becomes [`Error::Api`].
+    ///
+    /// Retries are safe for what this crate sends, with two known costs, both bounded by the
+    /// keeper's rule that versions no record names are deleted once their lock ends:
+    /// - a retried PUT, or a retried multipart create, can leave an extra version or an
+    ///   unfinished upload nothing names (the bucket needs an abort-incomplete-uploads rule);
+    /// - a retried CompleteMultipartUpload whose first 200 was lost gets `NoSuchUpload`, so the
+    ///   caller sees a failure for an upload that did land, and sends it again.
     pub(crate) async fn send(&self, req: Req<'_>) -> Result<reqwest::Response> {
         let mut attempt = 0;
         loop {
             match self.send_once(&req).await {
                 Err(e) if e.is_retryable() && attempt < RETRIES => {
                     attempt += 1;
-                    let wait = Duration::from_millis(250 * 4u64.pow(attempt - 1));
+                    let wait = backoff(attempt);
                     tracing::debug!(error = %e, attempt, "s3 request failed; retrying");
                     tokio::time::sleep(wait).await;
                 }
@@ -211,8 +234,24 @@ impl S3Client {
         }
     }
 
-    async fn send_once(&self, req: &Req<'_>) -> Result<reqwest::Response> {
+    /// The canonical path and the full URL of `req`: the path is what is signed, and the URL
+    /// is built from the same encoding so that what is sent parses back to it.
+    fn target(&self, req: &Req<'_>) -> Result<(String, String)> {
+        if let Some(k) = req.key {
+            check_key(k)?;
+        }
         let path = self.path(req.key);
+        let mut url = format!("{}{}", self.base, jkbase_sigv4::uri_encode(&path, false));
+        let q = jkbase_sigv4::canonical_query(&req.query, "");
+        if !q.is_empty() {
+            url.push('?');
+            url.push_str(&q);
+        }
+        Ok((path, url))
+    }
+
+    async fn send_once(&self, req: &Req<'_>) -> Result<reqwest::Response> {
+        let (path, url) = self.target(req)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -230,16 +269,6 @@ impl S3Client {
             &self.cfg.region,
             now,
         );
-        let mut url = format!(
-            "{}{}",
-            self.cfg.endpoint.trim_end_matches('/'),
-            jkbase_sigv4::uri_encode(&path, false)
-        );
-        let q = jkbase_sigv4::canonical_query(&req.query, "");
-        if !q.is_empty() {
-            url.push('?');
-            url.push_str(&q);
-        }
         let mut rb = self
             .http
             .request(req.method.clone(), url)
@@ -266,9 +295,29 @@ impl S3Client {
             return Ok(resp);
         }
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = body::prefix(resp, body::ERROR_MAX).await;
         Err(Error::api(status, &text))
     }
+}
+
+/// Exponential, with jitter so a fleet of retries doesn't arrive in step: 250 ms, 1 s, 4 s,
+/// 16 s, each scaled by 0.5..1.5.
+pub(crate) fn backoff(attempt: u32) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let base = 250 * 4u64.pow(attempt - 1);
+    let r = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    Duration::from_millis(base / 2 + r % base.max(1))
+}
+
+/// Keys this crate will send. An empty key would address the bucket itself, and `.`/`..`
+/// segments are collapsed by URL parsing, so what is sent would differ from what is signed.
+fn check_key(key: &str) -> Result<()> {
+    if key.is_empty() || key.len() > 1024 || key.split('/').any(|s| s == "." || s == "..") {
+        return Err(Error::Config(format!("unusable object key {key:?}")));
+    }
+    Ok(())
 }
 
 pub(crate) fn is_not_found(e: &Error) -> bool {
@@ -302,9 +351,96 @@ mod tests {
             "s3.example.com",
             "https://s3.example.com/bucket",
             "https://user@s3.example.com",
+            "https://storage.jkbase.app./",
+            "https://s3.example.com?x",
+            "https://s3.example.com#x",
+            "ftp://s3.example.com",
         ] {
             assert!(S3Client::new(cfg(bad)).is_err(), "{bad} must be refused");
         }
+        // A default port is dropped from what is signed, as reqwest drops it from `Host`.
+        assert_eq!(
+            S3Client::new(cfg("https://h.example:443")).unwrap().host,
+            "h.example"
+        );
+        assert_eq!(
+            S3Client::new(cfg("https://h.example:8443/")).unwrap().host,
+            "h.example:8443"
+        );
         assert!(!format!("{:?}", cfg("https://x")).contains("SECRET"));
+    }
+
+    /// What is sent must parse back to exactly what was signed, for any key and version id.
+    #[test]
+    fn sent_urls_parse_back_to_the_signed_path_and_query() {
+        let c = S3Client::new(cfg("https://s3.example.com:443")).unwrap();
+        for key in [
+            "o/abc",
+            "a b+c%d=e&f",
+            "ünï/çødé/🦀",
+            "x//y",
+            "/lead",
+            "tail/",
+            "a..b/.c/d.",
+            "?#[]@!$'()*,;",
+        ] {
+            let req = Req {
+                method: Method::GET,
+                key: Some(key),
+                query: vec![("versionId".into(), "3+/=ab.c~_-".into())],
+                headers: vec![],
+                payload_sha256: EMPTY_SHA256.into(),
+                body: Body::Empty,
+            };
+            let (path, url) = c.target(&req).unwrap();
+            let parsed = reqwest::Url::parse(&url).unwrap();
+            assert_eq!(
+                parsed.path(),
+                jkbase_sigv4::uri_encode(&path, false),
+                "{key}"
+            );
+            assert_eq!(
+                parsed.query(),
+                Some(jkbase_sigv4::canonical_query(&req.query, "").as_str())
+            );
+            assert_eq!(parsed.host_str(), Some("s3.example.com"));
+        }
+        for bad in ["", ".", "..", "a/../b", "./x", "a/."] {
+            let req = Req {
+                method: Method::DELETE,
+                key: Some(bad),
+                query: vec![],
+                headers: vec![],
+                payload_sha256: EMPTY_SHA256.into(),
+                body: Body::Empty,
+            };
+            assert!(c.target(&req).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn long_multibyte_error_messages_are_cut_safely() {
+        for pad in 295..305 {
+            let msg = format!("{}{}", "a".repeat(pad), "é".repeat(50));
+            let body = format!("<Error><Code>X</Code><Message>{msg}</Message></Error>");
+            match Error::api(StatusCode::BAD_REQUEST, &body) {
+                Error::Api { message, code, .. } => {
+                    assert_eq!(code, "X");
+                    assert_eq!(message.chars().count(), 300);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(!Error::api(StatusCode::NOT_IMPLEMENTED, "").is_retryable());
+        assert!(Error::api(StatusCode::SERVICE_UNAVAILABLE, "").is_retryable());
+    }
+
+    #[test]
+    fn backoff_is_jittered_around_its_base() {
+        for attempt in 1..=RETRIES {
+            let base = 250 * 4u64.pow(attempt - 1);
+            let w = backoff(attempt).as_millis() as u64;
+            assert!(w >= base / 2 && w < base / 2 + base, "{attempt}: {w}");
+        }
     }
 }

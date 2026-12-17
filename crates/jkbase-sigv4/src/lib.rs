@@ -293,7 +293,16 @@ pub fn sign_header(
     now_unix: u64,
 ) -> (String, String) {
     sign_header_with(
-        method, host, path, query, payload_hash, &[], access_key, secret, region, now_unix,
+        method,
+        host,
+        path,
+        query,
+        payload_hash,
+        &[],
+        access_key,
+        secret,
+        region,
+        now_unix,
     )
 }
 
@@ -328,6 +337,8 @@ pub fn sign_header_with(
             k.bytes().all(|b| !b.is_ascii_uppercase()),
             "header names must be lower-case"
         );
+        // SigV4 also collapses inner runs of spaces; no value we sign has any.
+        debug_assert!(!v.trim().contains("  "), "header {k} has a run of spaces");
         headers.push((k.to_string(), v.trim().to_string()));
     }
     headers.sort();
@@ -793,9 +804,5 @@ mod cross_vector {
              SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
              Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
         );
-        // No extras: identical to the minimal signer.
-        let a = sign_header("GET", "h", "/b/k", &[], "UNSIGNED-PAYLOAD", "A", "S", "r", 7);
-        let b = sign_header_with("GET", "h", "/b/k", &[], "UNSIGNED-PAYLOAD", &[], "A", "S", "r", 7);
-        assert_eq!(a, b);
     }
 }

@@ -28,7 +28,10 @@ impl Error {
     pub(crate) fn api(status: StatusCode, body: &str) -> Self {
         let code = crate::xml::first_text(body, "Code").unwrap_or_default();
         let mut message = crate::xml::first_text(body, "Message").unwrap_or_default();
-        message.truncate(300);
+        // At a character boundary: a provider's message is arbitrary UTF-8.
+        if let Some((cut, _)) = message.char_indices().nth(300) {
+            message.truncate(cut);
+        }
         Self::Api {
             status,
             code,
@@ -58,7 +61,8 @@ impl Error {
         match self {
             Self::Http(e) => e.is_connect() || e.is_timeout() || e.is_request() || e.is_body(),
             Self::Api { status, code, .. } => {
-                status.is_server_error()
+                // 501 is OVH's "not implemented" (bucket policies): permanent, not transient.
+                (status.is_server_error() && *status != StatusCode::NOT_IMPLEMENTED)
                     || *status == StatusCode::TOO_MANY_REQUESTS
                     || matches!(
                         code.as_str(),

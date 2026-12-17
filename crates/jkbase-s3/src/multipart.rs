@@ -38,7 +38,7 @@ impl S3Client {
                 body: Body::Empty,
             })
             .await?;
-        let text = resp.text().await.map_err(Error::Http)?;
+        let text = crate::body::capped_text(resp, crate::body::XML_MAX, "multipart create").await?;
         let upload_id = crate::xml::first_text(&text, "UploadId")
             .filter(|u| !u.is_empty())
             .ok_or_else(|| Error::Protocol("multipart create without an UploadId".into()))?;
@@ -60,6 +60,7 @@ impl S3Client {
         size: u64,
         upload_id: &str,
     ) -> Result<String> {
+        let before = crate::objects::Stamp::of(path).await?;
         let mut etags = Vec::new();
         let mut offset = 0u64;
         let mut number = 1u32;
@@ -93,8 +94,22 @@ impl S3Client {
             offset += len;
             number += 1;
         }
+        // Each part was checked on its own; a file changed between parts would mix old and
+        // new bytes in one object, so refuse before completing it.
+        before.unchanged(path).await?;
+        self.complete_multipart(key, upload_id, &etags).await
+    }
+
+    /// Complete the upload. S3 may answer 200 and put a failure in the body; a transient one
+    /// (`InternalError`, `SlowDown`) is retried like any other, while the upload still exists.
+    async fn complete_multipart(
+        &self,
+        key: &str,
+        upload_id: &str,
+        etags: &[(u32, String)],
+    ) -> Result<String> {
         let mut body = String::from("<CompleteMultipartUpload>");
-        for (n, etag) in &etags {
+        for (n, etag) in etags {
             body.push_str(&format!(
                 "<Part><PartNumber>{n}</PartNumber><ETag>{}</ETag></Part>",
                 crate::xml::escape(etag)
@@ -102,26 +117,33 @@ impl S3Client {
         }
         body.push_str("</CompleteMultipartUpload>");
         let d = crate::objects::digest_bytes(body.as_bytes());
-        let resp = self
-            .send(Req {
-                method: Method::POST,
-                key: Some(key),
-                query: vec![("uploadId".into(), upload_id.to_string())],
-                headers: vec![],
-                payload_sha256: d.sha256_hex,
-                body: Body::Bytes(Bytes::from(body)),
-            })
-            .await?;
-        let version = version_of(resp.headers())?;
-        // S3 can answer 200 to CompleteMultipartUpload and put the failure in the body.
-        let text = resp.text().await.map_err(Error::Http)?;
-        if crate::xml::first_text(&text, "Code").is_some() {
-            return Err(Error::api(
-                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                &text,
-            ));
+        let body = Bytes::from(body);
+        let mut attempt = 0;
+        loop {
+            let resp = self
+                .send(Req {
+                    method: Method::POST,
+                    key: Some(key),
+                    query: vec![("uploadId".into(), upload_id.to_string())],
+                    headers: vec![],
+                    payload_sha256: d.sha256_hex.clone(),
+                    body: Body::Bytes(body.clone()),
+                })
+                .await?;
+            let headers = resp.headers().clone();
+            let text =
+                crate::body::capped_text(resp, crate::body::XML_MAX, "multipart complete").await?;
+            if crate::xml::first_text(&text, "Code").is_none() {
+                return version_of(&headers);
+            }
+            let e = Error::api(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &text);
+            if !e.is_retryable() || attempt >= crate::RETRIES {
+                return Err(e);
+            }
+            attempt += 1;
+            tracing::debug!(error = %e, attempt, "multipart complete failed in a 200; retrying");
+            tokio::time::sleep(crate::backoff(attempt)).await;
         }
-        Ok(version)
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {

@@ -85,17 +85,43 @@ pub(crate) fn parse_page(xml: &str) -> Result<(Vec<VersionEntry>, Option<Marker>
 }
 
 impl S3Client {
-    /// Every version and delete marker whose key starts with `prefix`, all pages.
-    pub async fn list_versions(&self, prefix: &str) -> Result<Vec<VersionEntry>> {
+    /// Every version and delete marker whose key starts with `prefix`, all pages, refusing
+    /// to collect more than `max_entries` (use [`S3Client::for_each_version_page`] to walk a
+    /// bucket of any size).
+    pub async fn list_versions(
+        &self,
+        prefix: &str,
+        max_entries: usize,
+    ) -> Result<Vec<VersionEntry>> {
         let mut all = Vec::new();
-        let mut marker: Option<Marker> = None;
+        self.for_each_version_page(prefix, |page| {
+            if all.len() + page.len() > max_entries {
+                return Err(Error::Protocol(format!(
+                    "more than {max_entries} versions under {prefix:?}"
+                )));
+            }
+            all.extend(page);
+            Ok(())
+        })
+        .await?;
+        Ok(all)
+    }
+
+    /// Walk every version and delete marker under `prefix` a page at a time, in the
+    /// provider's (key) order, handing each page to `f`; an error from `f` stops the walk.
+    pub async fn for_each_version_page(
+        &self,
+        prefix: &str,
+        mut f: impl FnMut(Vec<VersionEntry>) -> Result<()>,
+    ) -> Result<()> {
+        let mut walk = Walk::default();
         for _ in 0..MAX_PAGES {
             let mut query = vec![
                 ("versions".to_string(), String::new()),
                 ("prefix".into(), prefix.to_string()),
                 ("max-keys".into(), PAGE.into()),
             ];
-            if let Some((k, v)) = &marker {
+            if let Some((k, v)) = &walk.marker {
                 query.push(("key-marker".into(), k.clone()));
                 if !v.is_empty() {
                     query.push(("version-id-marker".into(), v.clone()));
@@ -111,18 +137,45 @@ impl S3Client {
                     body: Body::Empty,
                 })
                 .await?;
-            let text = resp.text().await.map_err(Error::Http)?;
+            let text =
+                crate::body::capped_text(resp, crate::body::LIST_PAGE_MAX, "listing").await?;
             let (page, next) = parse_page(&text)?;
-            all.extend(page);
+            f(page)?;
             match next {
-                Some(m) if Some(&m) == marker.as_ref() => {
-                    return Err(Error::Protocol("version listing did not advance".into()));
-                }
-                Some(m) => marker = Some(m),
-                None => return Ok(all),
+                Some(m) => walk.advance(m)?,
+                None => return Ok(()),
             }
         }
         Err(Error::Protocol("version listing never ended".into()))
+    }
+}
+
+/// Listing progress. S3 lists in key order, so the key marker may never go back, and within
+/// one key no version marker may come twice: a provider that cycles its markers is caught
+/// instead of looping (and growing) until `MAX_PAGES`.
+#[derive(Default)]
+struct Walk {
+    marker: Option<Marker>,
+    seen_for_key: std::collections::HashSet<String>,
+}
+
+impl Walk {
+    fn advance(&mut self, next: Marker) -> Result<()> {
+        let stuck = || Error::Protocol("version listing did not advance".into());
+        match &self.marker {
+            Some((k, _)) if next.0 < *k => return Err(stuck()),
+            Some((k, _)) if next.0 == *k => {
+                if !self.seen_for_key.insert(next.1.clone()) {
+                    return Err(stuck());
+                }
+            }
+            _ => {
+                self.seen_for_key.clear();
+                self.seen_for_key.insert(next.1.clone());
+            }
+        }
+        self.marker = Some(next);
+        Ok(())
     }
 }
 
@@ -164,5 +217,25 @@ mod tests {
                 .0,
             vec![]
         );
+    }
+
+    #[test]
+    fn markers_must_move_forward() {
+        let m = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let mut w = Walk::default();
+        w.advance(m("a", "1")).unwrap();
+        w.advance(m("a", "2")).unwrap();
+        w.advance(m("b", "1")).unwrap();
+        assert!(w.advance(m("a", "9")).is_err(), "went back a key");
+        let mut w = Walk::default();
+        w.advance(m("k", "x")).unwrap();
+        w.advance(m("k", "y")).unwrap();
+        assert!(
+            w.advance(m("k", "x")).is_err(),
+            "cycled versions within a key"
+        );
+        let mut w = Walk::default();
+        w.advance(m("k", "")).unwrap();
+        assert!(w.advance(m("k", "")).is_err(), "repeated itself");
     }
 }
