@@ -165,9 +165,15 @@ fn the_plaintext_is_written_beside_its_destination() {
     let cs = seal_control_store_local(&[&keeper.to_public()], &src, work.path()).unwrap();
     let mode = |m| std::fs::set_permissions(work.path(), std::fs::Permissions::from_mode(m));
     mode(0o500).unwrap();
+    // Root ignores directory modes; then this test would prove nothing.
+    let probe = std::fs::File::create(work.path().join("probe")).is_err();
     let file = open_local(&f, tmp.path(), &out.path().join("db.tar"));
     let store = open_control_store_local(&keeper, cs.path(), 1 << 20, &out.path().join("cs"));
     mode(0o700).unwrap();
+    assert!(
+        probe,
+        "the scratch dir must be read-only for this test (not root)"
+    );
     file.unwrap();
     store.unwrap();
     assert_eq!(
