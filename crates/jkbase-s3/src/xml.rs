@@ -1,0 +1,170 @@
+//! The little XML we read (listings, retention, errors, multipart) and write (retention,
+//! multipart completion). Read with a real parser (`quick-xml`), matching elements by local
+//! name, so namespaces and attributes providers add don't matter. Text is unescaped.
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use std::collections::HashMap;
+
+/// Text of the first element named `name` anywhere in `xml`.
+pub(crate) fn first_text(xml: &str, name: &str) -> Option<String> {
+    let mut r = Reader::from_str(xml);
+    let mut inside = false;
+    let mut text = String::new();
+    loop {
+        match r.read_event().ok()? {
+            Event::Start(e) if e.local_name().as_ref() == name.as_bytes() => {
+                inside = true;
+                text.clear();
+            }
+            Event::Text(t) if inside => text.push_str(&t.decode().ok()?),
+            Event::GeneralRef(g) if inside => text.push_str(&resolve(&g.decode().ok()?)?),
+            Event::CData(c) if inside => text.push_str(&String::from_utf8_lossy(&c)),
+            Event::End(e) if inside && e.local_name().as_ref() == name.as_bytes() => {
+                return Some(text);
+            }
+            Event::Empty(e) if e.local_name().as_ref() == name.as_bytes() => {
+                return Some(String::new());
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+fn resolve(entity: &str) -> Option<String> {
+    Some(match entity {
+        "amp" => "&".into(),
+        "lt" => "<".into(),
+        "gt" => ">".into(),
+        "quot" => "\"".into(),
+        "apos" => "'".into(),
+        e if e.starts_with("#x") => {
+            char::from_u32(u32::from_str_radix(&e[2..], 16).ok()?)?.to_string()
+        }
+        e if e.starts_with('#') => char::from_u32(e[1..].parse().ok()?)?.to_string(),
+        _ => return None,
+    })
+}
+
+/// One record element: its local name and the text of each direct child (by local name).
+#[derive(Debug, Default)]
+pub(crate) struct Record {
+    pub name: String,
+    pub fields: HashMap<String, String>,
+}
+
+impl Record {
+    pub fn get(&self, k: &str) -> Option<&str> {
+        self.fields.get(k).map(String::as_str)
+    }
+}
+
+/// Every element whose local name is in `names`, in document order, with its children's
+/// text. Children's own children are flattened into the child's text (unused here).
+pub(crate) fn records(xml: &str, names: &[&str]) -> Result<Vec<Record>, String> {
+    let mut r = Reader::from_str(xml);
+    let mut out = Vec::new();
+    let mut cur: Option<Record> = None;
+    let mut depth = 0usize; // depth inside the current record
+    let mut field: Option<String> = None;
+    let mut text = String::new();
+    loop {
+        let ev = r.read_event().map_err(|e| format!("bad xml: {e}"))?;
+        match ev {
+            Event::Start(e) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                match cur {
+                    None if names.contains(&local.as_str()) => {
+                        cur = Some(Record {
+                            name: local,
+                            ..Default::default()
+                        });
+                        depth = 0;
+                    }
+                    Some(_) => {
+                        depth += 1;
+                        if depth == 1 {
+                            field = Some(local);
+                            text.clear();
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Event::Empty(e) => {
+                if let Some(rec) = cur.as_mut().filter(|_| depth == 0) {
+                    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                    rec.fields.insert(local, String::new());
+                }
+            }
+            Event::Text(t) if field.is_some() => {
+                text.push_str(&t.decode().map_err(|e| format!("bad xml text: {e}"))?)
+            }
+            Event::GeneralRef(g) if field.is_some() => {
+                let name = g.decode().map_err(|e| format!("bad xml entity: {e}"))?;
+                text.push_str(&resolve(&name).ok_or_else(|| format!("unknown entity &{name};"))?)
+            }
+            Event::CData(c) if field.is_some() => text.push_str(&String::from_utf8_lossy(&c)),
+            Event::End(_) => match (&mut cur, depth) {
+                (Some(_), 0) => out.push(cur.take().expect("checked")),
+                (Some(rec), d) => {
+                    if d == 1
+                        && let Some(f) = field.take()
+                    {
+                        rec.fields.insert(f, std::mem::take(&mut text));
+                    }
+                    depth -= 1;
+                }
+                (None, _) => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Escape text for an element body we write.
+pub(crate) fn escape(s: &str) -> String {
+    quick_xml::escape::escape(s).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_records_with_namespaces_entities_and_order() {
+        let x = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>b</Name>
+<IsTruncated>false</IsTruncated>
+<Version><Key>a&amp;b</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest>
+<Owner><ID>x</ID><DisplayName>y</DisplayName></Owner><Size>10</Size></Version>
+<DeleteMarker><Key>c</Key><VersionId>v2</VersionId><IsLatest>true</IsLatest></DeleteMarker>
+<Version><Key>d</Key><VersionId>v3</VersionId><Size>0</Size></Version>
+</ListVersionsResult>"#;
+        let recs = records(x, &["Version", "DeleteMarker"]).unwrap();
+        let got: Vec<_> = recs
+            .iter()
+            .map(|r| (r.name.as_str(), r.get("Key").unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            [("Version", "a&b"), ("DeleteMarker", "c"), ("Version", "d")]
+        );
+        assert_eq!(recs[0].get("Size"), Some("10"));
+        assert_eq!(recs[0].get("VersionId"), Some("v1"));
+        assert_eq!(first_text(x, "IsTruncated").as_deref(), Some("false"));
+        assert_eq!(first_text(x, "Nope"), None);
+        assert!(records("<a><b></a>", &["b"]).is_err());
+    }
+
+    #[test]
+    fn error_bodies_parse() {
+        let x = "<Error><Code>AccessDenied</Code><Message>no &lt;way&gt;</Message></Error>";
+        assert_eq!(first_text(x, "Code").as_deref(), Some("AccessDenied"));
+        assert_eq!(first_text(x, "Message").as_deref(), Some("no <way>"));
+        assert_eq!(escape("a<&>"), "a&lt;&amp;&gt;");
+    }
+}

@@ -292,12 +292,51 @@ pub fn sign_header(
     region: &str,
     now_unix: u64,
 ) -> (String, String) {
+    sign_header_with(
+        method, host, path, query, payload_hash, &[], access_key, secret, region, now_unix,
+    )
+}
+
+/// [`sign_header`] that also signs `extra` headers. S3 refuses a request carrying an
+/// `x-amz-*` header it didn't sign (storage class, object-lock dates, checksums), and signing
+/// `content-md5` / `range` binds them too. Names must be lower-case and must not repeat the
+/// three always-signed ones; values are signed trimmed, as SigV4 canonicalises them. The
+/// caller sends exactly these headers with these values.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_header_with(
+    method: &str,
+    host: &str,
+    path: &str,
+    query: &[(String, String)],
+    payload_hash: &str,
+    extra: &[(&str, &str)],
+    access_key: &str,
+    secret: &str,
+    region: &str,
+    now_unix: u64,
+) -> (String, String) {
     let amzd = amz_date(now_unix);
     let date = date_stamp(now_unix);
     let scope = format!("{date}/{region}/{SERVICE}/{AWS_REQUEST}");
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-    let canonical_headers =
-        format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amzd}\n");
+    let mut headers: Vec<(String, String)> = vec![
+        ("host".into(), host.to_string()),
+        ("x-amz-content-sha256".into(), payload_hash.to_string()),
+        ("x-amz-date".into(), amzd.clone()),
+    ];
+    for (k, v) in extra {
+        debug_assert!(
+            k.bytes().all(|b| !b.is_ascii_uppercase()),
+            "header names must be lower-case"
+        );
+        headers.push((k.to_string(), v.trim().to_string()));
+    }
+    headers.sort();
+    let signed_headers = headers
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
     let cquery = canonical_query(query, "");
     let creq = format!(
         "{method}\n{}\n{cquery}\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
@@ -729,5 +768,34 @@ mod cross_vector {
         assert!(url.ends_with(
             "X-Amz-Signature=67dfd03db2009a8216e3779a68cb239b0ba9579b44c4b3fe168cd0b0bab28614"
         ));
+    }
+
+    #[test]
+    fn extra_signed_headers_match_the_aws_published_example() {
+        // AWS's own "GET Object" SigV4 example (S3 API reference, "Examples: Signature
+        // Calculations"): signs host;range;x-amz-content-sha256;x-amz-date.
+        let (auth, amzd) = sign_header_with(
+            "GET",
+            "examplebucket.s3.amazonaws.com",
+            "/test.txt",
+            &[],
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            &[("range", "bytes=0-9")],
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "us-east-1",
+            1_369_353_600, // 2013-05-24T00:00:00Z
+        );
+        assert_eq!(amzd, "20130524T000000Z");
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
+             SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
+             Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        );
+        // No extras: identical to the minimal signer.
+        let a = sign_header("GET", "h", "/b/k", &[], "UNSIGNED-PAYLOAD", "A", "S", "r", 7);
+        let b = sign_header_with("GET", "h", "/b/k", &[], "UNSIGNED-PAYLOAD", &[], "A", "S", "r", 7);
+        assert_eq!(a, b);
     }
 }
