@@ -4,7 +4,7 @@
 use super::*;
 use crate::auth::Tenant;
 use crate::logstore::LogStore;
-use crate::store::{Project, ProjectState, Store};
+use crate::store::{Project, ProjectState, Store, SuppressionReason};
 use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::{Extension, Path, Query, State};
@@ -216,4 +216,38 @@ async fn pauses_show_in_the_status() {
     let (_, v) =
         json(get_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into())).await).await;
     assert_eq!(v["platform_paused"], true);
+}
+
+/// The owner lifts a bounce but gets 403 for a complaint, which stays; the admin route is invisible
+/// without the admin token, even to the owner, and lifts the complaint with it.
+#[tokio::test]
+async fn owners_lift_bounces_and_admins_lift_complaints() {
+    let st = state("lift");
+    json(request_mail_outbound(State(st.clone()), tenant("t1"), Path("a".into()), note("")).await)
+        .await;
+    let path = |who: &str| Path(("a".to_string(), who.to_string()));
+    st.store
+        .put_test_suppression("a", "b@d.example", SuppressionReason::HardBounce);
+    st.store
+        .put_test_suppression("a", "c@d.example", SuppressionReason::Complaint);
+
+    let own = async |who: &str| {
+        json(remove_mail_suppression(State(st.clone()), tenant("t1"), path(who)).await).await
+    };
+    assert_eq!(own("b@d.example").await.0, StatusCode::NO_CONTENT);
+    assert_eq!(own("b@d.example").await.0, StatusCode::NOT_FOUND);
+    let (s, v) = own("c@d.example").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(v["error"].as_str().unwrap().contains("operator"), "{v}");
+
+    let lift = async |h: HeaderMap| {
+        json(admin_lift_mail_suppression(State(st.clone()), path("c@d.example"), h).await).await
+    };
+    assert_eq!(lift(HeaderMap::new()).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(st.store.list_mail_suppressions("a").unwrap().len(), 1);
+    let (s, v) = lift(admin()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["reason"], "complaint");
+    assert!(st.store.list_mail_suppressions("a").unwrap().is_empty());
+    assert_eq!(lift(admin()).await.0, StatusCode::NOT_FOUND);
 }

@@ -56,11 +56,12 @@ fn a_quoted_spelling_neither_dodges_suppression_nor_loses_its_bounce() {
         );
     }
     // The owner lifts it under any spelling.
-    assert!(
+    assert!(matches!(
         store
-            .remove_mail_suppression("a", "\"x\"@d.example")
-            .unwrap()
-    );
+            .lift_mail_suppression("a", "\"x\"@d.example", LiftBy::Owner)
+            .unwrap(),
+        SuppressionLift::Lifted(_)
+    ));
     let _ = std::fs::remove_file(&path);
 }
 

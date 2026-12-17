@@ -1,6 +1,6 @@
 //! `jkbase mail outbound|suppression|log` (M2): asking for and administering outbound approval
-//! (D11), the suppression list, and the delivery log. Approve and pause are platform-operator
-//! commands: they need `--admin-token` (or `$JKBASE_ADMIN_TOKEN`).
+//! (D11), the suppression list, and the delivery log. Approve, pause and `suppression lift` are
+//! platform-operator commands: they need `--admin-token` (or `$JKBASE_ADMIN_TOKEN`).
 
 use clap::Subcommand;
 use serde_json::Value;
@@ -85,12 +85,22 @@ pub enum SuppressionCommand {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
-    /// Make an address mailable again. Another hard bounce or complaint suppresses it again.
+    /// Make an address that bounced mailable again. Another hard bounce or complaint suppresses it
+    /// again. An address that complained stays suppressed unless a platform operator lifts it.
     #[command(alias = "rm")]
     Remove {
         address: String,
         #[arg(long)]
         project: Option<String>,
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Operator: lift any suppression, complaints included
+    Lift {
+        project: String,
+        address: String,
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
+        admin_token: String,
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
@@ -274,6 +284,20 @@ pub(super) async fn run_outbound(cmd: OutboundCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `{api}/projects/{project}/mail/suppressions/{address}`, the address escaped as one segment.
+fn suppression_url(api: &str, project: &str, address: &str) -> anyhow::Result<reqwest::Url> {
+    let addr = address.trim();
+    if addr.is_empty() || addr.contains('/') || addr.chars().any(char::is_control) {
+        anyhow::bail!("'{address}' is not an address");
+    }
+    let mut url = reqwest::Url::parse(&format!("{api}/projects/{project}/mail/suppressions/"))?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("bad --api URL"))?
+        .pop_if_empty()
+        .push(addr);
+    Ok(url)
+}
+
 pub(super) async fn run_suppression(cmd: SuppressionCommand) -> anyhow::Result<()> {
     match cmd {
         SuppressionCommand::List { project, api } => {
@@ -300,20 +324,34 @@ pub(super) async fn run_suppression(cmd: SuppressionCommand) -> anyhow::Result<(
             api,
         } => {
             let id = resolve_project_id(project)?;
-            let addr = address.trim();
-            if addr.is_empty() || addr.contains('/') || addr.chars().any(char::is_control) {
-                anyhow::bail!("'{address}' is not an address");
-            }
-            let mut url = reqwest::Url::parse(&format!("{api}/projects/{id}/mail/suppressions/"))?;
-            url.path_segments_mut()
-                .map_err(|_| anyhow::anyhow!("bad --api URL"))?
-                .pop_if_empty()
-                .push(addr);
+            let url = suppression_url(&api, &id, &address)?;
             let resp = auth_client()?.delete(url).send().await?;
             if !resp.status().is_success() {
                 api_json::<Value>(resp).await?;
             }
-            println!("{addr} can be mailed again.");
+            println!("{} can be mailed again.", address.trim());
+        }
+        SuppressionCommand::Lift {
+            project,
+            address,
+            admin_token,
+            api,
+        } => {
+            let mut url = suppression_url(&api, project_segment(&project)?, &address)?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("bad --api URL"))?
+                .push("lift");
+            let resp = auth_client()?
+                .post(url)
+                .header("X-Admin-Token", &admin_token)
+                .send()
+                .await?;
+            let s: Value = api_json(resp).await?;
+            println!(
+                "{} can be mailed again by '{project}' (was suppressed: {}).",
+                s["address"].as_str().unwrap_or(address.trim()),
+                s["reason"].as_str().unwrap_or("unknown")
+            );
         }
     }
     Ok(())

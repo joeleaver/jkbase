@@ -236,6 +236,10 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             "/projects/{id}/mail/suppressions/{address}",
             delete(remove_mail_suppression),
         )
+        .route(
+            "/projects/{id}/mail/suppressions/{address}/lift",
+            post(admin_lift_mail_suppression),
+        )
         .route("/mail/outbound", get(admin_list_mail_outbound))
         .route("/mail/pause", post(admin_global_mail_pause))
         .route("/mail/digest", get(admin_mail_digest))
