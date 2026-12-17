@@ -87,6 +87,12 @@ fn serve(stream: TcpStream, state: Arc<AgentState>) {
 /// can bind it — exact for every address the kernel owns, with no list to keep current. (A guest
 /// root that turns on `ip_nonlocal_bind` only refuses its own agent to the host: fail-closed.)
 ///
+/// Holds against tenant code WITHOUT `CAP_NET_ADMIN` only. With it, a tenant can put a foreign
+/// address beyond a veth in its own netns (or drop an address between connect and accept) and
+/// pass as the host; such a tenant can also ptrace PID 1, so no in-guest fence stops it. The
+/// load-bearing gates stay outside the guest's reach: the proxy's refusal, the edge-stamp fence,
+/// and the `/_jkbase/db*` splice secret.
+///
 /// Not "peer == the bridge gateway": a guest root can alias the gateway address onto `lo` and
 /// dial out from it, and the host side of a tap is topology, not something the agent should pin.
 pub(crate) fn from_inside_guest(local: IpAddr, peer: IpAddr) -> bool {
