@@ -10,9 +10,8 @@ use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use std::fmt;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Domain separation for object-key derivation. Changing it changes every derived key, so it
 /// is part of the format version (`stream::VERSION`), never edited in place.
@@ -29,8 +28,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex<const N: usize>(s: &str) -> Result<[u8; N]> {
-    let bad = || SealError::Malformed(format!("expected {} hex chars", N * 2));
-    if s.len() != N * 2 || !s.is_ascii() {
+    let bad = || SealError::Malformed(format!("expected {} lower-case hex chars", N * 2));
+    // Only the canonical form `to_hex` writes: `from_str_radix` alone would also take `+f` and
+    // upper case, so two different names could parse to one id (and one key).
+    if s.len() != N * 2 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(bad());
     }
     let mut out = [0u8; N];
@@ -40,18 +41,17 @@ fn unhex<const N: usize>(s: &str) -> Result<[u8; N]> {
     Ok(out)
 }
 
-fn decode_key(s: &str) -> Result<[u8; 32]> {
-    let mut v = B64
-        .decode(s.trim())
-        .map_err(|_| SealError::Malformed("key is not base64".into()))?;
+/// Decode a base64 key straight into `out` (no stray copies; the decoded buffer is wiped).
+fn decode_key(s: &str, out: &mut [u8; 32]) -> Result<()> {
+    let v = Zeroizing::new(
+        B64.decode(s.trim())
+            .map_err(|_| SealError::Malformed("key is not base64".into()))?,
+    );
     if v.len() != 32 {
-        v.zeroize();
         return Err(SealError::Malformed("key must be 32 bytes".into()));
     }
-    let mut k = [0u8; 32];
-    k.copy_from_slice(&v);
-    v.zeroize();
-    Ok(k)
+    out.copy_from_slice(&v);
+    Ok(())
 }
 
 /// A random 128-bit name for one remote object. It is the object's remote name (so remote
@@ -122,10 +122,19 @@ pub struct DataKey([u8; 32]);
 
 impl DataKey {
     pub fn generate() -> Self {
-        Self(random())
+        let mut k = Self([0; 32]);
+        OsRng.fill_bytes(&mut k.0);
+        k
     }
+    #[cfg(test)]
     pub(crate) fn from_bytes(b: [u8; 32]) -> Self {
         Self(b)
+    }
+    /// Build from a 32-byte slice without an intermediate stack copy.
+    pub(crate) fn from_slice(b: &[u8]) -> Self {
+        let mut k = Self([0; 32]);
+        k.0.copy_from_slice(b);
+        k
     }
     pub(crate) fn bytes(&self) -> &[u8; 32] {
         &self.0
@@ -158,11 +167,13 @@ impl ObjectKey {
     }
     /// Base64 of the raw key, for a copy record's (encrypted) body. Named loudly: the result
     /// is a secret and must only ever be written inside an [`envelope`](crate::envelope).
-    pub fn to_secret_base64(&self) -> String {
-        B64.encode(self.0)
+    pub fn to_secret_base64(&self) -> Zeroizing<String> {
+        Zeroizing::new(B64.encode(self.0))
     }
     pub fn from_secret_base64(s: &str) -> Result<Self> {
-        decode_key(s).map(Self)
+        let mut k = Self([0; 32]);
+        decode_key(s, &mut k.0)?;
+        Ok(k)
     }
 }
 
@@ -184,69 +195,31 @@ impl HostKey {
 
     /// A key that only lives in memory (tests, and tools that never persist one).
     pub fn generate() -> Self {
-        Self(random())
+        let mut k = Self([0; 32]);
+        OsRng.fill_bytes(&mut k.0);
+        k
     }
 
-    /// Create a new key file at `path`: `O_EXCL` (never overwrites — replacing a host key
-    /// would orphan every wrapped key), mode 0400, fsynced. The parent directory must exist.
+    /// Create a new key file at `path`, mode 0400, fully on disk before it appears, and never
+    /// over an existing file (replacing a host key would orphan every wrapped key). A crash
+    /// mid-write leaves no file at `path`, so a retry starts clean. The parent must exist.
     pub fn create_file(path: &Path) -> Result<Self> {
         let key = Self::generate();
-        let mut line = B64.encode(key.0);
+        let mut line = Zeroizing::new(B64.encode(key.0));
         line.push('\n');
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .open(path)?;
-        let written = f.write_all(line.as_bytes()).and_then(|()| f.sync_all());
-        line.zeroize();
-        written?;
-        if let Some(dir) = path.parent() {
-            std::fs::File::open(dir)?.sync_all()?;
-        }
+        crate::fsio::write_new(path, 0o400, |w| Ok(w.write_all(line.as_bytes())?))?;
         Ok(key)
     }
 
-    /// Load the key file, refusing one that anyone but its owner could read
-    /// ([`check_private_file`]): a host key readable by another user would let that user
-    /// unwrap every project's data key.
+    /// Load the key file, refusing one that anyone but its owner could read, a symlink, or
+    /// a non-regular file ([`crate::fsio::read_private_file`]): a host key readable by another
+    /// user would let that user unwrap every project's data key.
     pub fn load(path: &Path) -> Result<Self> {
-        check_private_file(path)?;
-        let mut text = std::fs::read_to_string(path)?;
-        let key = decode_key(&text);
-        text.zeroize();
-        Ok(Self(key?))
+        let text = crate::fsio::read_private_file(path)?;
+        let mut k = Self([0; 32]);
+        decode_key(&text, &mut k.0)?;
+        Ok(k)
     }
-}
-
-/// Refuse a secret file that is a symlink, not a regular file, readable or writable by group
-/// or others, or not owned by this process's effective user.
-pub(crate) fn check_private_file(path: &Path) -> Result<()> {
-    let unsafe_file = |why: String| SealError::UnsafeKeyFile {
-        path: path.display().to_string(),
-        why,
-    };
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
-        return Err(unsafe_file(
-            "not a regular file (symlinks are refused)".into(),
-        ));
-    }
-    let mode = meta.permissions().mode() & 0o7777;
-    if mode & 0o077 != 0 {
-        return Err(unsafe_file(format!(
-            "mode {mode:04o} lets group or others in"
-        )));
-    }
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    if meta.uid() != euid {
-        return Err(unsafe_file(format!(
-            "owned by uid {}, not {euid}",
-            meta.uid()
-        )));
-    }
-    Ok(())
 }
 
 impl fmt::Debug for HostKey {
@@ -258,6 +231,7 @@ impl fmt::Debug for HostKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn object_keys_differ_per_id_and_per_project() {
@@ -278,7 +252,7 @@ mod tests {
         let k = DataKey::from_bytes([7u8; 32]);
         let id = ObjectId::from_bytes([9u8; 16]);
         assert_eq!(
-            k.object_key(&id).to_secret_base64(),
+            *k.object_key(&id).to_secret_base64(),
             "l96WivD9DuJbH3T7pQSelg/COktC9JIA/MqK6MNytf8="
         );
     }
@@ -290,6 +264,9 @@ mod tests {
         assert!(ObjectId::from_hex("zz").is_err());
         assert!(ObjectId::from_hex(&"g".repeat(32)).is_err());
         assert!(ObjectId::from_hex(&"é".repeat(16)).is_err());
+        // Only the canonical form: no signs, no upper case.
+        assert!(ObjectId::from_hex(&"+f".repeat(16)).is_err());
+        assert!(ObjectId::from_hex(&"AB".repeat(16)).is_err());
     }
 
     #[test]
@@ -297,7 +274,7 @@ mod tests {
         let k = DataKey::generate();
         assert_eq!(format!("{k:?}"), "DataKey(<redacted>)");
         let ok = k.object_key(&ObjectId::random());
-        assert!(!format!("{ok:?}").contains(&ok.to_secret_base64()));
+        assert!(!format!("{ok:?}").contains(ok.to_secret_base64().as_str()));
     }
 
     #[test]

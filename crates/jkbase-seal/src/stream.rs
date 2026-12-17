@@ -167,7 +167,7 @@ pub fn seal(
         cur_len = next_len;
     }
     out.inner.flush()?;
-    debug_assert_eq!(out.len, crate::sealed_len(plain_len));
+    debug_assert_eq!(crate::sealed_len(plain_len).ok(), Some(out.len));
     Ok(SealedInfo {
         plain_len,
         sealed_len: out.len,
@@ -231,7 +231,7 @@ pub fn open(
     Ok((enc, plain_len))
 }
 
-/// [`seal`] a file to a file. `dst` is created fresh (`O_EXCL`), never overwritten.
+/// [`seal`] a file to a file. `dst` appears only complete, and never replaces a file.
 pub fn seal_file(
     key: &ObjectKey,
     id: &ObjectId,
@@ -240,24 +240,12 @@ pub fn seal_file(
     dst: &Path,
 ) -> Result<SealedInfo> {
     let r = std::io::BufReader::new(std::fs::File::open(src)?);
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)?;
-    let mut w = std::io::BufWriter::new(f);
-    let info = seal(key, id, enc, r, &mut w);
-    let done = info.and_then(|i| {
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        Ok(i)
-    });
-    if done.is_err() {
-        let _ = std::fs::remove_file(dst);
-    }
-    done
+    crate::fsio::write_new(dst, 0o600, |w| seal(key, id, enc, r, w))
 }
 
-/// [`open`] a file to a file. Plaintext goes to a sibling temp file that is renamed onto
-/// `dst` only once every chunk (and the end) has verified; on error nothing is left behind.
+/// [`open`] a file to a file. The plaintext (mode 0600: it may be any tenant's data, or the
+/// control store with every secret) appears at `dst` only once every chunk and the end have
+/// verified, and never replaces an existing file. On error nothing is left behind.
 pub fn open_file(
     key: &ObjectKey,
     id: &ObjectId,
@@ -265,25 +253,7 @@ pub fn open_file(
     dst: &Path,
 ) -> Result<(Encoding, u64)> {
     let r = std::io::BufReader::new(std::fs::File::open(src)?);
-    let tmp = dst.with_file_name(format!(
-        ".{}.opening-{}",
-        dst.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
-        ObjectId::random()
-    ));
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let mut w = std::io::BufWriter::new(f);
-    let done = open(key, id, r, &mut w).and_then(|res| {
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        std::fs::rename(&tmp, dst)?;
-        Ok(res)
-    });
-    if done.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    done
+    crate::fsio::write_new(dst, 0o600, |w| open(key, id, r, w))
 }
 
 #[cfg(test)]
@@ -303,7 +273,7 @@ mod tests {
         let info = seal(&key, &id, Encoding::None, &pt[..], &mut out).unwrap();
         assert_eq!(info.plain_len, n as u64);
         assert_eq!(info.sealed_len, out.len() as u64);
-        assert_eq!(info.sealed_len, crate::sealed_len(n as u64));
+        assert_eq!(info.sealed_len, crate::sealed_len(n as u64).unwrap());
         assert_eq!(info.sealed_sha256, <[u8; 32]>::from(Sha256::digest(&out)));
         (key, id, pt, out)
     }
@@ -332,6 +302,39 @@ mod tests {
         ));
         // Cut inside a chunk.
         assert!(open(&key, &id, &ct[..ct.len() - 1], Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_forged_empty_final_chunk_is_refused() {
+        // Someone holding the key could append an empty last chunk after a full non-last one;
+        // it authenticates, but it isn't the one sealed form of that plaintext.
+        let c = CHUNK as usize;
+        let (key, id, _, ct) = sealed(c);
+        let aad = header(&id, Encoding::None);
+        let ci = cipher(&key);
+        let first = ci
+            .encrypt(
+                &nonce(0, false),
+                Payload {
+                    msg: &sample(c),
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let empty = ci
+            .encrypt(
+                &nonce(1, true),
+                Payload {
+                    msg: &[],
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let forged = [&ct[..HEADER_LEN], &first, &empty].concat();
+        assert!(matches!(
+            open(&key, &id, &forged[..], Vec::new()),
+            Err(SealError::Malformed(_))
+        ));
     }
 
     #[test]

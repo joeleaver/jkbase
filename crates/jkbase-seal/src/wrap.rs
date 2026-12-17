@@ -19,19 +19,29 @@ const HOST_WRAP_LEN: usize = 1 + 24 + 32 + 16;
 const HOST_AAD_PREFIX: &[u8] = b"jkbase-seal/v1/host-wrap\0";
 const RECOVERY_MAGIC: &[u8] = b"jkbase-seal/v1/recovery-wrap\0";
 
-/// What a wrapped key is: project `project_id`'s data key generation `key_id`.
+/// What a wrapped key is: data key `key_id` of project `project_id` *in its incarnation
+/// `project_generation`* (the control store's per-registration generation). Binding the
+/// incarnation means a key can never be handed to a later project that reuses the slug.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyContext<'a> {
     pub project_id: &'a str,
+    pub project_generation: &'a str,
     pub key_id: &'a DataKeyId,
 }
 
 impl KeyContext<'_> {
+    /// `"project-data-key\0"`, then each field length-prefixed (u32 BE), so no two different
+    /// contexts encode alike whatever bytes the fields hold.
     fn bytes(&self) -> Vec<u8> {
         let mut b = b"project-data-key\0".to_vec();
-        b.extend_from_slice(self.project_id.as_bytes());
-        b.push(0);
-        b.extend_from_slice(self.key_id.to_hex().as_bytes());
+        for field in [
+            self.project_id.as_bytes(),
+            self.project_generation.as_bytes(),
+            self.key_id.to_hex().as_bytes(),
+        ] {
+            b.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            b.extend_from_slice(field);
+        }
         b
     }
 }
@@ -74,9 +84,7 @@ pub fn from_host(host: &HostKey, wrapped: &[u8], ctx: KeyContext<'_>) -> Result<
             )
             .map_err(|_| SealError::Auth)?,
     );
-    let mut k = [0u8; 32];
-    k.copy_from_slice(&pt);
-    Ok(DataKey::from_bytes(k))
+    Ok(DataKey::from_slice(&pt))
 }
 
 fn recovery_plaintext(key: &DataKey, ctx: KeyContext<'_>) -> Zeroizing<Vec<u8>> {
@@ -107,9 +115,7 @@ pub fn from_recovery(identity: &Identity, wrapped: &[u8], ctx: KeyContext<'_>) -
         // Decrypted fine, but it is another project's (or generation's) key.
         return Err(SealError::Auth);
     }
-    let mut k = [0u8; 32];
-    k.copy_from_slice(key);
-    Ok(DataKey::from_bytes(k))
+    Ok(DataKey::from_slice(key))
 }
 
 #[cfg(test)]
@@ -122,64 +128,62 @@ mod tests {
         a.object_key(&id) == b.object_key(&id)
     }
 
+    fn ctx<'a>(
+        project_id: &'a str,
+        project_generation: &'a str,
+        key_id: &'a DataKeyId,
+    ) -> KeyContext<'a> {
+        KeyContext {
+            project_id,
+            project_generation,
+            key_id,
+        }
+    }
+
     #[test]
     fn host_wrap_round_trips_and_is_bound_to_its_context() {
         let host = HostKey::generate();
         let key = DataKey::generate();
         let (k1, k2) = (DataKeyId::random(), DataKeyId::random());
-        let ctx = KeyContext {
-            project_id: "alpha",
-            key_id: &k1,
-        };
-        let w = for_host(&host, &key, ctx);
+        let good = ctx("alpha", "g1", &k1);
+        let w = for_host(&host, &key, good);
         assert_eq!(w.len(), HOST_WRAP_LEN);
-        assert!(same(&from_host(&host, &w, ctx).unwrap(), &key));
-        assert_ne!(w, for_host(&host, &key, ctx), "fresh nonce each time");
+        assert!(same(&from_host(&host, &w, good).unwrap(), &key));
+        assert_ne!(w, for_host(&host, &key, good), "fresh nonce each time");
         for bad in [
-            KeyContext {
-                project_id: "beta",
-                key_id: &k1,
-            },
-            KeyContext {
-                project_id: "alpha",
-                key_id: &k2,
-            },
-            // Prefix confusion: "alph" + "a\0…" must not equal "alpha" + "\0…".
-            KeyContext {
-                project_id: "alph",
-                key_id: &k1,
-            },
+            ctx("beta", "g1", &k1),
+            ctx("alpha", "g2", &k1),
+            ctx("alpha", "g1", &k2),
+            // Moving bytes between adjacent fields must not give the same context.
+            ctx("alphag", "1", &k1),
+            ctx("alph", "ag1", &k1),
         ] {
             assert!(matches!(from_host(&host, &w, bad), Err(SealError::Auth)));
         }
         assert!(matches!(
-            from_host(&HostKey::generate(), &w, ctx),
+            from_host(&HostKey::generate(), &w, good),
             Err(SealError::Auth)
         ));
-        assert!(from_host(&host, &w[1..], ctx).is_err());
+        assert!(from_host(&host, &w[1..], good).is_err());
     }
 
     #[test]
     fn recovery_wrap_round_trips_and_is_bound_to_its_context() {
         let rec = Identity::generate();
         let key = DataKey::generate();
-        let k1 = DataKeyId::random();
-        let ctx = KeyContext {
-            project_id: "alpha",
-            key_id: &k1,
-        };
-        let w = for_recovery(&rec.to_public(), &key, ctx).unwrap();
-        assert!(same(&from_recovery(&rec, &w, ctx).unwrap(), &key));
-        let other = KeyContext {
-            project_id: "beta",
-            key_id: &k1,
-        };
+        let (k1, k2) = (DataKeyId::random(), DataKeyId::random());
+        let good = ctx("alpha", "g1", &k1);
+        let w = for_recovery(&rec.to_public(), &key, good).unwrap();
+        assert!(same(&from_recovery(&rec, &w, good).unwrap(), &key));
+        for bad in [
+            ctx("beta", "g1", &k1),
+            ctx("alpha", "g2", &k1),
+            ctx("alpha", "g1", &k2),
+        ] {
+            assert!(matches!(from_recovery(&rec, &w, bad), Err(SealError::Auth)));
+        }
         assert!(matches!(
-            from_recovery(&rec, &w, other),
-            Err(SealError::Auth)
-        ));
-        assert!(matches!(
-            from_recovery(&Identity::generate(), &w, ctx),
+            from_recovery(&Identity::generate(), &w, good),
             Err(SealError::Auth)
         ));
     }

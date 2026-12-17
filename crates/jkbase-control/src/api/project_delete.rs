@@ -82,9 +82,11 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
     f.note("auth signing key", s.delete_signing_key(id));
     f.note("auth issuer keys", s.delete_all_issuer_keys(id));
     f.note("git-push credential", s.delete_repo_trigger(id));
-    // Backups / slow tier: the host forgets the data key. Copies of it survive (wrapped to the
-    // recovery key) in control-store backups, so the project's locked backups stay restorable
-    // until they expire; a recreated same-slug project gets a new key.
+    // Backups / slow tier: the host forgets the data key; a recreated same-slug project gets a
+    // new one (keys are bound to the project's generation). Copies survive, wrapped to the
+    // recovery key, only in control-store backups taken before this delete — so the keeper must
+    // keep the newest such backup at least as long as the project's last retired copy, or those
+    // copies become undecryptable before they expire.
     f.note("backup data key", s.delete_project_data_key(id));
     // Managed mail: a recreated same-slug project must not inherit mail domains (their DKIM keys)
     // or sending keys. The reconciler's next pass takes the domains' records out of DNS.

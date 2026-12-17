@@ -3,7 +3,13 @@
 //!
 //! A key is stored only **wrapped twice** ([`jkbase_seal::wrap`]): under the host key file
 //! (daily use) and to the offline recovery key (survives losing the host). Both wrappings are
-//! bound to `(project_id, key_id)`, so a row copied onto another project fails to unwrap.
+//! bound to `(project_id, project generation, key_id)`, so a row copied onto another project,
+//! or onto a later project that reuses the slug, fails to unwrap.
+//!
+//! **Every call names the incarnation** (P0-KEY-2). A caller passes the project generation of
+//! the data it is about to seal, read when it took that data; a key is handed out only for
+//! that generation. So a backup that snapshots project A, races A's deletion and B's
+//! re-registration of the slug, can never seal A's data under B's key.
 //!
 //! **No key is used before it is safe** (P0-KEY-1). A new key is [`DataKeyState::Pending`]
 //! until a control-store backup that holds its row is confirmed in every off-host copy; only
@@ -22,8 +28,11 @@ use jkbase_seal::{DataKey, DataKeyId, HostKey, Identity, Recipient};
 /// key the store doesn't hold.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredDataKey {
-    /// Hex [`DataKeyId`]: which generation this is. Part of both wrappings' context.
+    /// Hex [`DataKeyId`]: which key this is. Part of both wrappings' context.
     pub key_id: String,
+    /// The project's generation ([`Project::generation`]) when the key was minted: the key
+    /// belongs to that incarnation only. Part of both wrappings' context.
+    pub project_generation: String,
     /// base64 of `wrap::for_host`.
     pub host_wrapped: String,
     /// base64 of `wrap::for_recovery` (an age envelope to the recovery key).
@@ -69,77 +78,114 @@ fn decode_row(project_id: &str, bytes: &[u8]) -> Result<(StoredDataKey, DataKeyI
     Ok((row, id))
 }
 
+/// Unwrap `row` with the host key — pending rows too, so a key wrapped under a stale or wrong
+/// host key is caught before it is ever confirmed, not after.
 fn state_of(
     project_id: &str,
     row: &StoredDataKey,
     key_id: DataKeyId,
     host: &HostKey,
 ) -> Result<DataKeyState> {
-    if row.confirmed_unix.is_none() {
-        return Ok(DataKeyState::Pending { key_id });
-    }
     let wrapped = B64
         .decode(&row.host_wrapped)
         .with_context(|| format!("data key for {project_id}: host wrapping is not base64"))?;
     // A failure here means the host key file changed or the row was tampered with: never fall
     // back to anything, surface it.
-    let key = wrap::from_host(
-        host,
-        &wrapped,
-        KeyContext {
-            project_id,
-            key_id: &key_id,
-        },
+    let key = wrap::from_host(host, &wrapped, context(project_id, row, &key_id))
+        .with_context(|| format!("data key for {project_id} does not unwrap with this host key"))?;
+    Ok(match row.confirmed_unix {
+        None => DataKeyState::Pending { key_id },
+        Some(_) => DataKeyState::Confirmed { key_id, key },
+    })
+}
+
+fn context<'a>(
+    project_id: &'a str,
+    row: &'a StoredDataKey,
+    key_id: &'a DataKeyId,
+) -> KeyContext<'a> {
+    KeyContext {
+        project_id,
+        project_generation: &row.project_generation,
+        key_id,
+    }
+}
+
+fn other_incarnation(project_id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "project {project_id} was deleted and re-registered since this data was taken: \
+         not using the new project's data key"
     )
-    .with_context(|| format!("data key for {project_id} does not unwrap with this host key"))?;
-    Ok(DataKeyState::Confirmed { key_id, key })
 }
 
 impl Store {
-    /// The project's data key state, unwrapping it with `host` only once confirmed.
-    pub fn project_data_key(&self, project_id: &str, host: &HostKey) -> Result<DataKeyState> {
+    /// The data key state of project `project_id` in incarnation `generation` (the generation
+    /// read when the caller took the data it will seal). `Missing` if it has no key yet; an
+    /// error if the key belongs to another incarnation.
+    pub fn project_data_key(
+        &self,
+        project_id: &str,
+        generation: &str,
+        host: &HostKey,
+    ) -> Result<DataKeyState> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(PROJECT_DATA_KEYS)?;
         let Some(v) = table.get(project_id)? else {
             return Ok(DataKeyState::Missing);
         };
         let (row, key_id) = decode_row(project_id, v.value())?;
+        if row.project_generation != generation {
+            return Err(other_incarnation(project_id));
+        }
         state_of(project_id, &row, key_id, host)
     }
 
-    /// Mint the project's data key if it has none (wrapped under `host` and to `recovery`), and
-    /// return its state. A new key starts [`DataKeyState::Pending`]. Refuses a project that
-    /// isn't registered, so a delete racing this can't leave a key behind for a recreated slug.
+    /// Mint the data key of `project_id` in incarnation `generation` if it has none (wrapped
+    /// under `host` and to `recovery`), and return its state. A new key starts
+    /// [`DataKeyState::Pending`]. Refuses a project that isn't registered, or is registered
+    /// under another generation, so a delete racing this can't leave a key behind for a
+    /// recreated slug.
     pub fn ensure_project_data_key(
         &self,
         project_id: &str,
+        generation: &str,
         host: &HostKey,
         recovery: &Recipient,
     ) -> Result<DataKeyState> {
         let txn = self.db.begin_write()?;
         let state = {
-            if txn.open_table(PROJECTS)?.get(project_id)?.is_none() {
-                anyhow::bail!("no project {project_id}: not minting a data key");
+            let current = match txn.open_table(PROJECTS)?.get(project_id)? {
+                Some(data) => serde_json::from_slice::<Project>(data.value())?.generation,
+                None => anyhow::bail!("no project {project_id}: not minting a data key"),
+            };
+            if current.as_deref() != Some(generation) {
+                return Err(other_incarnation(project_id));
             }
             let mut table = txn.open_table(PROJECT_DATA_KEYS)?;
             let existing = table.get(project_id)?.map(|v| v.value().to_vec());
             if let Some(bytes) = existing {
                 let (row, key_id) = decode_row(project_id, &bytes)?;
+                if row.project_generation != generation {
+                    // Teardown deletes the row; one outliving its project is a bug to surface.
+                    anyhow::bail!("data key row for {project_id} is from another incarnation");
+                }
                 state_of(project_id, &row, key_id, host)?
             } else {
                 let key = DataKey::generate();
                 let key_id = DataKeyId::random();
-                let ctx = KeyContext {
-                    project_id,
-                    key_id: &key_id,
-                };
-                let row = StoredDataKey {
+                let mut row = StoredDataKey {
                     key_id: key_id.to_hex(),
-                    host_wrapped: B64.encode(wrap::for_host(host, &key, ctx)),
-                    recovery_wrapped: B64.encode(wrap::for_recovery(recovery, &key, ctx)?),
+                    project_generation: generation.to_string(),
+                    host_wrapped: String::new(),
+                    recovery_wrapped: String::new(),
                     created_unix: now_unix(),
                     confirmed_unix: None,
                 };
+                let ctx = context(project_id, &row, &key_id);
+                let host_wrapped = B64.encode(wrap::for_host(host, &key, ctx));
+                let recovery_wrapped = B64.encode(wrap::for_recovery(recovery, &key, ctx)?);
+                row.host_wrapped = host_wrapped;
+                row.recovery_wrapped = recovery_wrapped;
                 table.insert(project_id, serde_json::to_vec(&row)?.as_slice())?;
                 DataKeyState::Pending { key_id }
             }
@@ -207,7 +253,7 @@ impl Store {
         &self,
         project_id: &str,
         recovery: &Identity,
-    ) -> Result<Option<(DataKeyId, DataKey)>> {
+    ) -> Result<Option<RecoveredDataKey>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(PROJECT_DATA_KEYS)?;
         let Some(v) = table.get(project_id)? else {
@@ -217,17 +263,21 @@ impl Store {
         let wrapped = B64.decode(&row.recovery_wrapped).with_context(|| {
             format!("data key for {project_id}: recovery wrapping is not base64")
         })?;
-        let key = wrap::from_recovery(
-            recovery,
-            &wrapped,
-            KeyContext {
-                project_id,
-                key_id: &key_id,
-            },
-        )
-        .with_context(|| {
-            format!("data key for {project_id} does not open with this recovery key")
-        })?;
-        Ok(Some((key_id, key)))
+        let key = wrap::from_recovery(recovery, &wrapped, context(project_id, &row, &key_id))
+            .with_context(|| {
+                format!("data key for {project_id} does not open with this recovery key")
+            })?;
+        Ok(Some(RecoveredDataKey {
+            key_id,
+            project_generation: row.project_generation,
+            key,
+        }))
     }
+}
+
+/// A key opened with the recovery identity ([`Store::recover_project_data_key`]).
+pub struct RecoveredDataKey {
+    pub key_id: DataKeyId,
+    pub project_generation: String,
+    pub key: DataKey,
 }

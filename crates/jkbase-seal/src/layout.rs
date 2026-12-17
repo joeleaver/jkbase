@@ -21,9 +21,13 @@ pub fn chunk_count(plain: u64) -> u64 {
     plain.div_ceil(CHUNK).max(1)
 }
 
-/// Sealed size of a `plain`-byte object.
-pub fn sealed_len(plain: u64) -> u64 {
-    HEADER_LEN as u64 + plain + TAG * chunk_count(plain)
+/// Sealed size of a `plain`-byte object, or an error for a size so large the sealed form
+/// would not fit in a `u64` (only a lying caller or provider gets near it).
+pub fn sealed_len(plain: u64) -> Result<u64> {
+    (HEADER_LEN as u64)
+        .checked_add(plain)
+        .and_then(|n| n.checked_add(TAG.checked_mul(chunk_count(plain))?))
+        .ok_or_else(|| SealError::Range(format!("{plain} bytes is too large to seal")))
 }
 
 /// Plaintext size of a `sealed`-byte object, or an error if no sealed object has that size
@@ -40,7 +44,7 @@ pub fn plain_len(sealed: u64) -> Result<u64> {
         (_, r) if r > TAG => full * CHUNK + (r - TAG),
         _ => return Err(bad()),
     };
-    debug_assert_eq!(sealed_len(plain), sealed);
+    debug_assert_eq!(sealed_len(plain).ok(), Some(sealed));
     Ok(plain)
 }
 
@@ -71,7 +75,12 @@ pub fn sealed_range(plain: Range<u64>, sealed_len: u64) -> Result<ChunkSpan> {
     let first = plain.start / CHUNK;
     let last = (plain.end - 1) / CHUNK;
     let start = HEADER_LEN as u64 + first * SEALED_CHUNK;
-    let end = (HEADER_LEN as u64 + (last + 1) * SEALED_CHUNK).min(sealed_len);
+    // The last chunk ends at the next chunk boundary or the object's end, whichever is first.
+    // Near `u64::MAX` the boundary itself overflows; the object's end is then the answer.
+    let end = (last + 1)
+        .checked_mul(SEALED_CHUNK)
+        .and_then(|n| n.checked_add(HEADER_LEN as u64))
+        .map_or(sealed_len, |e| e.min(sealed_len));
     Ok(ChunkSpan {
         sealed_bytes: start..end,
         first_chunk: first,
@@ -92,7 +101,11 @@ pub fn open_span(
     sealed_len: u64,
     bytes: &[u8],
 ) -> Result<Vec<u8>> {
-    let want = span.sealed_bytes.end - span.sealed_bytes.start;
+    let want = span
+        .sealed_bytes
+        .end
+        .checked_sub(span.sealed_bytes.start)
+        .ok_or_else(|| SealError::Range("span ends before it starts".into()))?;
     if bytes.len() as u64 != want {
         return Err(SealError::Range(format!(
             "got {} sealed bytes, expected {want}",
@@ -102,13 +115,14 @@ pub fn open_span(
     let last_chunk = chunk_count(plain_len(sealed_len)?) - 1;
     let aad = header(id, enc);
     let c = cipher(key);
-    let mut out = Vec::with_capacity((span.skip + span.take) as usize);
+    // Sized from the bytes actually handed over, never from the span's (public) claims.
+    let mut out = Vec::with_capacity(bytes.len());
     for (i, sealed) in bytes.chunks(SEALED_CHUNK as usize).enumerate() {
         let index = span.first_chunk + i as u64;
         out.extend_from_slice(&open_chunk(&c, &aad, index, index == last_chunk, sealed)?);
     }
     let (s, t) = (span.skip as usize, span.take as usize);
-    if out.len() < s + t {
+    if s.checked_add(t).is_none_or(|end| out.len() < end) {
         return Err(SealError::Range(
             "span shorter than the range it claims".into(),
         ));
@@ -124,9 +138,21 @@ mod tests {
     use crate::{DataKey, seal};
 
     #[test]
+    fn huge_sizes_are_errors_not_overflows() {
+        assert!(sealed_len(u64::MAX).is_err());
+        assert!(sealed_len(u64::MAX - CHUNK).is_err());
+        // A provider claiming a near-u64::MAX object: the span stays inside it.
+        let sealed = u64::MAX - 1;
+        let total = plain_len(sealed).unwrap();
+        let span = sealed_range(total - 10..total, sealed).unwrap();
+        assert_eq!(span.sealed_bytes.end, sealed);
+        assert!(span.sealed_bytes.start < span.sealed_bytes.end);
+    }
+
+    #[test]
     fn plain_len_inverts_sealed_len_and_rejects_impossible_sizes() {
         for p in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 5 * CHUNK, 5 * CHUNK + 3] {
-            assert_eq!(plain_len(sealed_len(p)).unwrap(), p);
+            assert_eq!(plain_len(sealed_len(p).unwrap()).unwrap(), p);
         }
         let h = HEADER_LEN as u64;
         for bad in [
@@ -184,7 +210,7 @@ mod tests {
         assert!(open_span(&key, &id, Encoding::None, &span0, s, wrong).is_err());
         // The provider claims the object is one chunk shorter: the true last chunk is no
         // longer "last" and a middle chunk would be — both fail.
-        let fake_len = sealed_len(2 * CHUNK);
+        let fake_len = sealed_len(2 * CHUNK).unwrap();
         let span = sealed_range(CHUNK..CHUNK + 10, fake_len).unwrap();
         let b = &ct[span.sealed_bytes.start as usize..span.sealed_bytes.end as usize];
         assert!(matches!(

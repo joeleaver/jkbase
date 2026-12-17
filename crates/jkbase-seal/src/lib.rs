@@ -26,6 +26,7 @@
 
 pub mod envelope;
 mod error;
+mod fsio;
 pub mod keys;
 pub mod layout;
 pub mod stream;

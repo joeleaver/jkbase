@@ -1,7 +1,8 @@
 use super::*;
 use jkbase_seal::{DataKeyId, HostKey, Identity, ObjectId};
 
-fn project(store: &Store, id: &str) {
+/// Register `id` and return its generation.
+fn project(store: &Store, id: &str) -> String {
     store
         .create_project(&Project {
             id: id.into(),
@@ -14,6 +15,7 @@ fn project(store: &Store, id: &str) {
             generation: None,
         })
         .unwrap();
+    store.project_generation(id).unwrap().unwrap()
 }
 
 fn same_key(a: &jkbase_seal::DataKey, b: &jkbase_seal::DataKey) -> bool {
@@ -25,26 +27,26 @@ fn same_key(a: &jkbase_seal::DataKey, b: &jkbase_seal::DataKey) -> bool {
 fn a_new_key_is_pending_until_confirmed_then_unwraps() {
     let (store, _p) = tmp_db();
     let (host, recovery) = (HostKey::generate(), Identity::generate());
-    project(&store, "alpha");
+    let g = project(&store, "alpha");
     assert!(matches!(
-        store.project_data_key("alpha", &host).unwrap(),
+        store.project_data_key("alpha", &g, &host).unwrap(),
         DataKeyState::Missing
     ));
 
     let DataKeyState::Pending { key_id } = store
-        .ensure_project_data_key("alpha", &host, &recovery.to_public())
+        .ensure_project_data_key("alpha", &g, &host, &recovery.to_public())
         .unwrap()
     else {
         panic!("a fresh key must start pending");
     };
     // Idempotent: the same key, still pending, and never handed out.
     assert!(matches!(
-        store.ensure_project_data_key("alpha", &host, &recovery.to_public()).unwrap(),
+        store.ensure_project_data_key("alpha", &g, &host, &recovery.to_public()).unwrap(),
         DataKeyState::Pending { key_id: k } if k == key_id
     ));
     assert!(
         store
-            .project_data_key("alpha", &host)
+            .project_data_key("alpha", &g, &host)
             .unwrap()
             .confirmed()
             .is_none()
@@ -62,18 +64,19 @@ fn a_new_key_is_pending_until_confirmed_then_unwraps() {
     );
     assert!(store.pending_project_data_keys().unwrap().is_empty());
     let (id, key) = store
-        .project_data_key("alpha", &host)
+        .project_data_key("alpha", &g, &host)
         .unwrap()
         .confirmed()
         .unwrap();
     assert_eq!(id, key_id);
     // The recovery wrapping holds the same key, without the host key.
-    let (rid, rkey) = store
+    let rec = store
         .recover_project_data_key("alpha", &recovery)
         .unwrap()
         .unwrap();
-    assert_eq!(rid, key_id);
-    assert!(same_key(&key, &rkey));
+    assert_eq!(rec.key_id, key_id);
+    assert_eq!(rec.project_generation, g);
+    assert!(same_key(&key, &rec.key));
     // Confirming again is a no-op.
     assert_eq!(
         store
@@ -84,21 +87,31 @@ fn a_new_key_is_pending_until_confirmed_then_unwraps() {
 }
 
 #[test]
-fn confirmation_names_one_generation_and_survives_no_recreate() {
+fn a_recreated_slug_never_gets_or_confirms_the_old_incarnations_key() {
     let (store, _p) = tmp_db();
     let (host, recovery) = (HostKey::generate(), Identity::generate());
-    project(&store, "alpha");
+    let old_gen = project(&store, "alpha");
     let DataKeyState::Pending { key_id: old } = store
-        .ensure_project_data_key("alpha", &host, &recovery.to_public())
+        .ensure_project_data_key("alpha", &old_gen, &host, &recovery.to_public())
         .unwrap()
     else {
         panic!()
     };
-    // The project is deleted and the slug recreated while a backup was in flight.
+    // The project is deleted and the slug re-registered while a backup was in flight.
     store.delete_project_data_key("alpha").unwrap();
     store.delete_project_data_key("alpha").unwrap(); // idempotent
+    assert!(store.delete_project("alpha").unwrap());
+    let new_gen = project(&store, "alpha");
+    assert_ne!(old_gen, new_gen);
+
+    // The in-flight backup still holds the old generation: it can neither mint nor get a key.
+    assert!(
+        store
+            .ensure_project_data_key("alpha", &old_gen, &host, &recovery.to_public())
+            .is_err()
+    );
     let DataKeyState::Pending { key_id: new } = store
-        .ensure_project_data_key("alpha", &host, &recovery.to_public())
+        .ensure_project_data_key("alpha", &new_gen, &host, &recovery.to_public())
         .unwrap()
     else {
         panic!()
@@ -111,12 +124,17 @@ fn confirmation_names_one_generation_and_survives_no_recreate() {
             .unwrap(),
         0
     );
+    store
+        .confirm_project_data_keys(&[("alpha".into(), new)])
+        .unwrap();
+    // Even once the new key is confirmed, the old incarnation's data can't be sealed with it.
+    assert!(store.project_data_key("alpha", &old_gen, &host).is_err());
     assert!(
         store
-            .project_data_key("alpha", &host)
+            .project_data_key("alpha", &new_gen, &host)
             .unwrap()
             .confirmed()
-            .is_none()
+            .is_some()
     );
     // Unknown projects are skipped, not errors.
     assert_eq!(
@@ -133,28 +151,20 @@ fn refuses_unregistered_projects_and_foreign_host_keys() {
     let (host, recovery) = (HostKey::generate(), Identity::generate());
     assert!(
         store
-            .ensure_project_data_key("nobody", &host, &recovery.to_public())
+            .ensure_project_data_key("nobody", "g", &host, &recovery.to_public())
             .is_err()
     );
-    project(&store, "alpha");
-    let DataKeyState::Pending { key_id } = store
-        .ensure_project_data_key("alpha", &host, &recovery.to_public())
-        .unwrap()
-    else {
-        panic!()
-    };
+    let g = project(&store, "alpha");
     store
-        .confirm_project_data_keys(&[("alpha".into(), key_id)])
+        .ensure_project_data_key("alpha", &g, &host, &recovery.to_public())
         .unwrap();
-    // A different host key file must fail loudly, never mint or use another key.
+    // A different host key file fails loudly while the key is still pending, before it could
+    // ever be confirmed — never mints or uses another key.
+    let stranger = HostKey::generate();
+    assert!(store.project_data_key("alpha", &g, &stranger).is_err());
     assert!(
         store
-            .project_data_key("alpha", &HostKey::generate())
-            .is_err()
-    );
-    assert!(
-        store
-            .ensure_project_data_key("alpha", &HostKey::generate(), &recovery.to_public())
+            .ensure_project_data_key("alpha", &g, &stranger, &recovery.to_public())
             .is_err()
     );
     assert!(
@@ -168,10 +178,10 @@ fn refuses_unregistered_projects_and_foreign_host_keys() {
 fn a_row_copied_onto_another_project_does_not_unwrap() {
     let (store, _p) = tmp_db();
     let (host, recovery) = (HostKey::generate(), Identity::generate());
-    project(&store, "alpha");
+    let ga = project(&store, "alpha");
     project(&store, "beta");
     let DataKeyState::Pending { key_id } = store
-        .ensure_project_data_key("alpha", &host, &recovery.to_public())
+        .ensure_project_data_key("alpha", &ga, &host, &recovery.to_public())
         .unwrap()
     else {
         panic!()
@@ -179,7 +189,8 @@ fn a_row_copied_onto_another_project_does_not_unwrap() {
     store
         .confirm_project_data_keys(&[("alpha".into(), key_id)])
         .unwrap();
-    // Simulate a bug (or a hostile write) putting alpha's row under beta.
+    // Simulate a bug (or a hostile write) putting alpha's row under beta. Even asked with the
+    // generation the row claims, beta's name is in the wrapping's context.
     let txn = store.db.begin_write().unwrap();
     {
         let mut t = txn.open_table(PROJECT_DATA_KEYS).unwrap();
@@ -187,6 +198,6 @@ fn a_row_copied_onto_another_project_does_not_unwrap() {
         t.insert("beta", row.as_slice()).unwrap();
     }
     txn.commit().unwrap();
-    assert!(store.project_data_key("beta", &host).is_err());
+    assert!(store.project_data_key("beta", &ga, &host).is_err());
     assert!(store.recover_project_data_key("beta", &recovery).is_err());
 }

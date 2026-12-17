@@ -78,9 +78,7 @@ impl Identity {
     }
     /// [`Identity::from_file_text`] of a file that only its owner can read.
     pub fn load(path: &Path) -> Result<Self> {
-        crate::keys::check_private_file(path)?;
-        let text = Zeroizing::new(std::fs::read_to_string(path)?);
-        Self::from_file_text(&text)
+        Self::from_file_text(&crate::fsio::read_private_file(path)?)
     }
 }
 
@@ -110,21 +108,60 @@ pub fn seal_stream(recipients: &[&Recipient], mut src: impl Read, dst: impl Writ
 
 /// Decrypt a stream. As with [`crate::open`], output written before an error must be
 /// discarded: the end is only authenticated at the end.
+///
+/// A failure *reading `src`* (a dropped network body, a disk error) is [`SealError::Io`] —
+/// worth a retry. A stream that reads fine but doesn't verify, including one cut short
+/// anywhere (header or body), is [`SealError::Auth`].
 pub fn open_stream(identity: &Identity, src: impl Read, mut dst: impl Write) -> Result<()> {
+    let mut src = Tracked {
+        inner: src,
+        failed: None,
+    };
+    let result = decrypt_into(identity, &mut src, &mut dst);
+    if let Some(e) = src.failed {
+        return Err(SealError::Io(e));
+    }
+    result?;
+    dst.flush()?;
+    Ok(())
+}
+
+/// Remembers the first error the underlying reader itself returned, so it can't be mistaken
+/// for (or hidden behind) the decryptor's own verdict.
+struct Tracked<R> {
+    inner: R,
+    failed: Option<std::io::Error>,
+}
+
+impl<R: Read> Read for Tracked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf).inspect_err(|e| {
+            if self.failed.is_none() && e.kind() != std::io::ErrorKind::Interrupted {
+                self.failed = Some(std::io::Error::new(e.kind(), e.to_string()));
+            }
+        })
+    }
+}
+
+fn decrypt_into(identity: &Identity, src: impl Read, dst: &mut impl Write) -> Result<()> {
     let d = age::Decryptor::new(std::io::BufReader::new(src)).map_err(map_decrypt)?;
     let mut r = d
         .decrypt(std::iter::once(&identity.0 as &dyn age::Identity))
         .map_err(map_decrypt)?;
-    std::io::copy(&mut r, &mut dst).map_err(|e| match e.kind() {
+    // The source's own errors were caught by `Tracked`; what age reports here is its verdict.
+    std::io::copy(&mut r, dst).map_err(|e| match e.kind() {
         std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => SealError::Auth,
         _ => SealError::Io(e),
     })?;
-    dst.flush()?;
     Ok(())
 }
 
 fn map_decrypt(e: age::DecryptError) -> SealError {
     match e {
+        // A header cut short: truncation, like any other.
+        age::DecryptError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+            SealError::Auth
+        }
         age::DecryptError::Io(io) => SealError::Io(io),
         age::DecryptError::InvalidHeader | age::DecryptError::UnknownFormat => {
             SealError::Malformed(format!("not an age file: {e}"))
@@ -147,43 +184,17 @@ pub fn open(identity: &Identity, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
-/// Encrypt a file to a new file (`O_EXCL`; removed again on error).
+/// Encrypt a file to a new file: it appears only complete, and never replaces one.
 pub fn seal_file(recipients: &[&Recipient], src: &Path, dst: &Path) -> Result<()> {
     let r = std::io::BufReader::new(std::fs::File::open(src)?);
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)?;
-    let mut w = std::io::BufWriter::new(f);
-    let done = seal_stream(recipients, r, &mut w)
-        .and_then(|()| Ok(w.into_inner().map_err(|e| e.into_error())?.sync_all()?));
-    if done.is_err() {
-        let _ = std::fs::remove_file(dst);
-    }
-    done
+    crate::fsio::write_new(dst, 0o600, |w| seal_stream(recipients, r, w))
 }
 
-/// Decrypt a file; the plaintext appears at `dst` only once the whole file has verified.
+/// Decrypt a file. The plaintext (mode 0600) appears at `dst` only once the whole file has
+/// verified, and never replaces an existing file.
 pub fn open_file(identity: &Identity, src: &Path, dst: &Path) -> Result<()> {
     let r = std::fs::File::open(src)?;
-    let tmp = dst.with_file_name(format!(
-        ".{}.opening-{}",
-        dst.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
-        crate::ObjectId::random()
-    ));
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let mut w = std::io::BufWriter::new(f);
-    let done = open_stream(identity, r, &mut w).and_then(|()| {
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        Ok(std::fs::rename(&tmp, dst)?)
-    });
-    if done.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    done
+    crate::fsio::write_new(dst, 0o600, |w| open_stream(identity, r, w))
 }
 
 #[cfg(test)]
@@ -205,8 +216,32 @@ mod tests {
         let n = t.len();
         t[n - 5] ^= 1;
         assert!(matches!(open(&keeper, &t), Err(SealError::Auth)));
-        assert!(open(&keeper, &env[..n - 1]).is_err());
+        assert!(matches!(open(&keeper, &env[..n - 1]), Err(SealError::Auth)));
+        // Cut inside the header: still "cut short", not an I/O error to retry.
+        assert!(matches!(open(&keeper, &env[..40]), Err(SealError::Auth)));
         assert!(seal(&[], b"x").is_err());
+    }
+
+    #[test]
+    fn a_failing_source_is_io_not_auth() {
+        struct Broken<'a>(&'a [u8]);
+        impl Read for Broken<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    // What a dropped body looks like to a reader.
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                let n = buf.len().min(self.0.len()).min(100);
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let id = Identity::generate();
+        let env = seal(&[&id.to_public()], &[1u8; 5000]).unwrap();
+        let mut out = Vec::new();
+        let r = open_stream(&id, Broken(&env[..env.len() / 2]), &mut out);
+        assert!(matches!(r, Err(SealError::Io(_))), "{r:?}");
     }
 
     #[test]
