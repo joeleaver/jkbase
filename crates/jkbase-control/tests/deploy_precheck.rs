@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use jkbase_control::api::{AppState, DeployRefused, router};
+use jkbase_control::api::{AppState, DeployCommit, DeployRefused, router};
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::{Project, ProjectState, Store};
@@ -95,21 +95,25 @@ async fn spawn(tag: &str) -> Harness {
     }));
     let dc = deployed.clone();
     let live = deploy_dir.join("app").join("live");
-    state.deploy_callback = Some(Box::new(move |_id: String, version: u64| {
-        let dc = dc.clone();
-        let live = live.clone();
-        Box::pin(async move {
-            // Like `handle_deploy`, the callback reads the tree through `live`.
-            if live.join(CB_REFUSE).exists() {
-                return Err(DeployRefused("owner host changed (test)".to_string()).into());
-            }
-            dc.lock().unwrap().push(version);
-            if live.join(CB_FAIL).exists() {
-                anyhow::bail!("VM failed to boot (test)");
-            }
-            Ok(())
-        })
-    }));
+    state.deploy_callback = Some(Box::new(
+        move |_id: String, version: u64, commit: DeployCommit| {
+            let dc = dc.clone();
+            let live = live.clone();
+            Box::pin(async move {
+                // Like `handle_deploy`, the callback reads the tree through `live`.
+                if live.join(CB_REFUSE).exists() {
+                    return Err(DeployRefused("owner host changed (test)".to_string()).into());
+                }
+                // Past the last refusal: the commit point, then teardown + boot.
+                commit.commit();
+                dc.lock().unwrap().push(version);
+                if live.join(CB_FAIL).exists() {
+                    anyhow::bail!("VM failed to boot (test)");
+                }
+                Ok(())
+            })
+        },
+    ));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

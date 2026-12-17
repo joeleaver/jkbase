@@ -22,9 +22,17 @@ fn setup(dir: &std::path::Path) -> (Arc<Mutex<PlatformState>>, std::path::PathBu
 async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyhow::Error {
     let logs = dir.join("logs");
     let shipper = LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json"));
-    handle_deploy("p1", plat, Default::default(), Default::default(), shipper)
-        .await
-        .expect_err("refused before teardown")
+    let commit = jkbase_control::api::DeployCommit::unobserved();
+    handle_deploy(
+        "p1",
+        plat,
+        Default::default(),
+        Default::default(),
+        shipper,
+        commit,
+    )
+    .await
+    .expect_err("refused before teardown")
 }
 
 fn accepts(dir: &std::path::Path, who: &str) -> bool {

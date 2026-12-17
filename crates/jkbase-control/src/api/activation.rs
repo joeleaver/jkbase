@@ -136,15 +136,16 @@ pub(super) async fn activate_deployment(
         "deployment activated"
     );
 
-    if let Some(cb) = &state.deploy_callback
-        && let Err(e) = cb(project.id.clone(), version).await
-    {
+    // The commit point is inside the callback (see `run_deploy_callback`): the served deployment
+    // is recorded there, not at the swap above, which a refusal still reverts.
+    let outcome = run_deploy_callback(state, project, version).await;
+    if let Err(e) = outcome.result {
         // A refusal from the callback means it bailed before touching the runtime (e.g. the
         // owner-host gate flipped since the precheck, or a wake/hibernate outlasted its wait):
         // the old VM still runs the old tree, so put `live` and the store back on it rather than
         // let the next wake boot the refused one. Any other error is past teardown: the new tree
         // stays live (its metadata image may already be rebuilt — see the precheck comment).
-        if e.downcast_ref::<DeployRefused>().is_some() {
+        if !outcome.committed && e.downcast_ref::<DeployRefused>().is_some() {
             if before.restore(state, project).await {
                 let _ = state.store.remove_deployment(&project.id, version);
                 let _ = tokio::fs::remove_dir_all(&deploy_path).await;

@@ -112,10 +112,10 @@ pub(super) async fn do_rollback(
 
     // Rebuild the content image from the now-current `live` and restart the VM. A refusal
     // (nothing on the runtime touched) puts `live` back, as in `activate_deployment`.
-    if let Some(cb) = &state.deploy_callback
-        && let Err(e) = cb(project.id.clone(), target).await
-    {
-        if e.downcast_ref::<DeployRefused>().is_some() {
+    // Recording the served deployment at the commit point, as a deploy does.
+    let outcome = run_deploy_callback(state, project, target).await;
+    if let Err(e) = outcome.result {
+        if !outcome.committed && e.downcast_ref::<DeployRefused>().is_some() {
             before.restore(state, project).await;
         }
         return Err(e);
