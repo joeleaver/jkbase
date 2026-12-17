@@ -203,8 +203,8 @@ impl S3Client {
         }))
     }
 
-    /// Download one version to a new file at `dst` (written to a temp sibling, renamed when
-    /// complete). Returns its size. The size is checked against `content-length`; contents are
+    /// Download one version to a new file at `dst` (written to a temp sibling, linked into
+    /// place when complete; an existing `dst` is an `AlreadyExists` error). Returns its size. The size is checked against `content-length`; contents are
     /// the caller's to verify (they are sealed).
     pub async fn get_to_file(&self, key: &str, version_id: &str, dst: &Path) -> Result<u64> {
         let resp = self
@@ -218,7 +218,10 @@ impl S3Client {
             })
             .await?;
         let expect = resp.content_length();
-        let tmp = dst.with_extension(format!("part-{}", std::process::id()));
+        // Unique per call, so concurrent downloads to one destination can't share a temp file.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dst.with_file_name(format!(".jks3-{}-{seq}.part", std::process::id()));
         let mut f = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -238,13 +241,12 @@ impl S3Client {
                     "short download: {got} of {expect:?} bytes"
                 )));
             }
-            tokio::fs::rename(&tmp, dst).await?;
+            // link(2), not rename: never replaces an existing file at `dst`.
+            tokio::fs::hard_link(&tmp, dst).await?;
             Ok(())
         }
         .await;
-        if res.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
-        }
+        let _ = tokio::fs::remove_file(&tmp).await;
         res.map(|()| got)
     }
 
