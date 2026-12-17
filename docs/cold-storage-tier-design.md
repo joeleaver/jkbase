@@ -227,14 +227,20 @@ Each thing we back up is an **item** with its own random id. One backup of it is
 
 #### The life of a copy
 
-Two jobs share the work. **The host** can only add and read. **The keeper** is a small daily job on another machine that the host can't reach.
-It alone can extend locks and delete, and it alone decides what goes.
+Two programs share the work, each with its own OVH key. **The server** (jkbase itself) can only add and read. **The keeper** is a small
+separate program that runs once a day. Only it can extend locks and delete, and it alone decides what goes.
+
+**For now the keeper runs on the production machine** (Joe, 2026-12-17: there is no other suitable one). It has its own system user, service and
+key file, and the server never loads that key. So a bug in the server can't delete backups. **A full break-in can**, once the locks
+run out, because root reads every file on the machine. The locks are then the only protection: about 30 days to notice. The keeper
+uses nothing else on the machine, so it can move to another one later by moving its key and notes.
 
 1. **Sent.** The bucket locks every new file for 30 days in **Compliance mode**: nobody can shorten that, not even
-   the account's own credentials. (Governance mode can be bypassed.) The host isn't allowed to choose lock dates.
+   the account's own credentials. (Governance mode can be bypassed.) The server isn't allowed to choose lock dates.
 2. **Good.** The keeper downloads the copy, decrypts it and opens it: a database must open, a disk must pass a file-system check, an index or
    mail tree must parse and everything it names must be there. Until then a copy is "unchecked", and nothing relies on it.
-   Tenants wrote these bytes, so they are only opened inside a throwaway microVM.
+   Tenants wrote these bytes, so they are only opened inside a throwaway microVM. Checks run one at a time, at the lowest disk and CPU priority, so
+   customers' sites don't slow down.
 3. **Kept.** A copy is kept for 30 days after its upload. **The newest good copy of each item is kept however old it is**, or the
    newest copy if none has ever passed. So backups that fail, stop or turn out bad never push out the last good one. (Today's
    `prune_db_backups` also ignores age, but it counts backups nobody has checked.) Each day the keeper
@@ -255,32 +261,39 @@ the newest copy again the next day. So the newest good copy of a healthy item is
 The keeper alerts when an item has no new copy for two days, or no good one for ten.
 **A check isn't a restore:** mail's go-live still needs one full restore done by hand, using only the recovery key, and we repeat that twice a year.
 
-#### What the keeper sees, and what it trusts
+#### What the keeper trusts
 
-- **From OVH, which the host can't fake:** random names, version ids, sizes, upload times and lock dates.
-- **From the host, encrypted to the keeper's own key:** copy records and retire notes. A record holds the item's random id, its
+- **From OVH:** random names, version ids, sizes, upload times and lock dates.
+- **From the server, encrypted to the keeper's own key:** copy records and retire notes. A record holds the item's random id, its
   kind, and each file's name, version id, size, checksum and the key for that one file. No project, database or customer names.
 - **Its own notes:** what passed, and when. If it loses them, it deletes nothing until every item has been checked again.
 
-The per-file keys mean a break-in at the keeper could read backups. That is the price of checks the host can't fake.
-
-**If someone breaks into the host,** they can add bad copies and false notes, but can't delete anything. What the keeper does:
+**If the server misbehaves** through a bug, or a break-in that doesn't reach root, it can add bad copies and false notes but can't delete anything:
 
 - Bad newer copies fail the check, so the good one stays. A second version under a used name replaces nothing, because records name exact versions.
   A restore can always pick an older control-store version by its upload date. The control store can't be retired.
-- A lie must be kept up for 30 days to have any effect. If a later good copy names a file again, it stays. If copies still arrive for a retired item, that item is held and we are alerted.
-- **Large losses wait for Joe.** Each day the keeper adds up what is due to go with nothing matching in the newest good copy: retired items,
-  files no longer named, and the shrinkage of a database, mail tree or disk. If that passes 10% of the items or bytes
-  **in the newest good copy of each item as of 30 days ago**, those things are held and stay locked until he says yes. Newer items and bytes don't count, so
-  adding junk can't make a real loss look small. If items or bytes more than double within 30 days, every deletion is held too. He hears on the day the limit is crossed, up to 30 days before they are due.
+- A mistake must last 30 days to have any effect. If a later good copy names a file again, it stays. If copies still arrive for a retired item,
+  the note is ignored and we are alerted.
+- **Large deletions go through without asking, but send an email.** Joe chose not to approve them (2026-12-17). Each day the keeper adds up what is newly due to
+  go. Over 10% of the items or bytes in the newest good copies, or more than double the usual growth, sends one email that day, up to 30 days before anything is deleted.
 - One switch stops all deletion while we investigate. Locks keep being extended.
 
-**What is left:** only the host knows what customers really deleted. Someone who stays unnoticed for over 30 days, and
-removes little enough, inflates the totals slowly over several months, or damages data in ways that still open normally, can outlast the good copies. They could also upload
-junk that stays locked, and billed, for 30 days; the keeper alerts on unusual growth well before the doubling that holds deletions. Promising to erase deleted data within 30 days makes the first risk unavoidable.
+**If someone gets root on the machine,** they can stop new backups, send false emails, read the backups, and delete each file when its lock runs out.
+What was locked before the break-in stays until then, and the newest good copy of each item has about 30 days. To recover, we revoke both keys from
+outside the server, make a new keeper key, extend the locks and restore. So:
 
-The host and the keeper watch each other. The keeper reports to the host what passed and what went, so the catalogue stays true, and the host alerts
-if no report comes for three days. If the keeper is down, nothing is deleted, and the newest good copies have up to 30 days before their locks run out.
+- **The OVH account's own API key and login are never on the server.**
+- **Something outside the server must notice.** A small daily job on GitHub Actions, with a key that can only list names and dates, emails Joe if
+  no new copy has arrived for two days, or the newest locks have fewer than 25 days left. It can't read or delete anything. It also covers a dead server, which can't send its own alert.
+  It can't tell a false copy from a real one, so a careful intruder who keeps sending junk can still go unnoticed.
+- **The keeper's key can also lock files for longer, perhaps for years,** and nobody can undo that, so an intruder could leave us paying for what is stored. Whether
+  OVH lets us cap lock length is to be tested before this is built.
+
+**What is left:** an intruder with root who stays unnoticed for over 30 days can erase every backup. Moving the keeper to its own machine is the fix,
+and should happen before strangers' files depend on this, or sooner if a second server is rented.
+
+The keeper reports to the server what passed and what went, so the catalogue stays true, and the server alerts if no report comes for three days.
+If the keeper stops, nothing is deleted, even after locks run out, because OVH deletes nothing by itself. The same is true if the whole machine is lost.
 
 #### A limit on files that keep changing
 
@@ -353,11 +366,12 @@ across projects, because that would let one tenant test whether another holds a 
 - The segment id, chunk number and "last chunk" mark are authenticated. A provider can't swap, reorder
   or cut short data without the read failing. A failed check is an error and tries the other copy, never returns bad bytes.
 - Each project key is stored in the control store **wrapped twice**: by a host key in a separate root-only file, for daily
-  use, and to a **recovery key** whose private half is never on the server. Joe keeps that half offline, in two places.
+  use, and to a **recovery key** whose private half is never on the server. Joe keeps that half in an end-to-end encrypted store with a copy on his own computer, so it
+  survives losing the server. The server holding the synced copy can't read it. **That store syncs through this same server**, so his computer's copy is the one that counts if the server is lost.
   The control store has no encryption of its own today, so this is new work.
 - **If the host dies, the keys must not die with it.** The host key file dies with the host. The control-store
   backup is itself encrypted to the recovery key, so that key alone opens the backup and every project key in it.
-  Losing both the host and the recovery key loses everything.
+  Losing both the host and the recovery key loses everything. Each hand-made restore starts by opening the key from that computer's copy with the server unreachable.
 - **No key is used before it is safe.** A new project key must be confirmed in every off-host copy
   before it encrypts anything we send away. Otherwise a host that died an hour later would leave unreadable copies.
 - We hold the keys, so this protects against the providers, not against us. Customers who want secrecy
@@ -402,8 +416,8 @@ directory, so the index keeps a running total per tier, updated in the same tran
 - Deleting a project also destroys its data key on the host. Copies of the key survive in control-store backups and copy records, and the
   project's own locked backups survive too, until they all expire.
 - The privacy text should say "gone within about 30 days", and **"about five weeks" for a deleted mailbox** or anything else inside a
-  database, disk or mail tree, because those are checked weekly and the last good copy may hold it until the next check. Three things can make it
-  longer, and all alert us: a deletion the keeper is holding, backups that keep failing, and mail waiting at the overwrite limit.
+  database, disk or mail tree, because those are checked weekly and the last good copy may hold it until the next check. Two things can make it
+  longer, and both alert us: backups that keep failing, and mail waiting at the overwrite limit. So does switching deletion off.
 
 ## Abuse
 
@@ -428,8 +442,8 @@ it. Encryption means they can't scan the content, but complaints about a link st
 | OVH loses Beauharnois | Check the newest copy and restore it to a new server: about a day's changes are lost. If it is bad, try the one before. The newest one already checked can be a week old | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | Both copies are safe. Served once a server is rebuilt and the index restored; objects written since that index backup are lost |
 | OVH loses Virginia | **No backup until re-made**, but live data is intact | The same | Served from Oregon. Re-copy, $4/TB |
 | OVH closes the account | **Lost, with the server** (accepted for now) | **Lost** (accepted for now) | **Lost**, unless a second company holds a copy |
-| Our server is broken into | The last good copy from before the break-in survives about 30 days even if every note and later copy is false, and large losses wait for Joe | The same | Attacker can delete objects. **Not protected** |
-| The keeper is broken into | Backups can be read. Each newest good copy stays locked for about 30 days; after that they could be deleted | The same | Not affected |
+| Our server is broken into, without root | Bad copies and false notes can be added, nothing deleted. A lie that lasts over 30 days can outlast the good copies | The same | Attacker can delete objects. **Not protected** |
+| Someone gets root on our server | Backups can be read. The newest good copies stay locked for about 30 days, then **can be deleted** | The same | Attacker can delete objects. **Not protected** |
 | The OVH account login is stolen | Object lock stops file deletion, but closing the account is untested. Use two-factor login | The same | **Not protected** |
 | A bug deletes data on the host | Restore a copy from the last 30 days | Restore the segments from Virginia within 30 days | **Not protected**, so deletion code needs the strictest review |
 | Backups fail for weeks | The last good copy stays, and we are alerted after two days | The same. Files sent since aren't in any good index | – |
@@ -481,11 +495,10 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
 **Needed to start backups**
 
 1. **The account.** Done: OVH project and API key, Virginia.
-2. **The recovery key.** Where will you keep the two offline copies?
+2. **The recovery key.** Decided: in Joe's end-to-end encrypted store, with a copy on his own computer.
 3. **Keep backups 30 days** instead of the newest 14? Recommended; OVH charges the same.
-4. **Where the keeper runs.** It needs a machine outside OVH production that can run microVMs, and it will hold a key that opens backups. Your dev machine is
-   the simplest start and costs nothing. But it can also reach production, so one break-in there would touch both. A separate machine is safer.
-5. **The 10% limit.** Are you willing to be asked before larger deletions go through? Without it, an intruder unnoticed for a month could have everything erased.
+4. **Where the keeper runs.** Decided: on the production machine for now, as its own program, so it can move.
+5. **Approving large deletions.** Decided: no. They send an email and go through.
 
 **Can wait for the customer tier**
 
@@ -497,6 +510,8 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
 
 - OVH US's own contract terms on reselling, suspension and account closure. The terms quoted above are from OVH's international site.
 - Infrequent Access in Oregon.
+- A keeper key that isn't the bucket owner's, and a cap on how long it can lock files.
+- A list-only key for the outside check.
 - That 10%, twice the quota and weekly checks are the right numbers. They are starting points, to adjust from real use.
 - The price of MEGA's smaller plan (up to 750 GB), which might lower the starting cost. Its rate limits, and whether its
   access policies can express "add but never delete".
