@@ -1493,11 +1493,49 @@ spam filter).
 Stalwart's multi-tenancy (tenant isolation, per-tenant quotas, branding) is in its commercial
 Enterprise edition. jkbase doesn't need it: **the microVM is the tenant boundary**, exactly as for
 the dedicated DB VM (`managed-rhypedb-p2-design.md`). Each mail-enabled project gets a sibling `.mail`
-VM running the **unmodified AGPL Community edition**, single-tenant, with its store on the project's
-RWO data disk. One compromised or misbehaving instance reaches only its own project's mail, and no
-licence beyond AGPL is needed (we publish any patches we make, and link the source from the console).
+VM running **our build of the AGPL Community edition**, changed to store its data durably in rhypedb
+(§12.1.1), single-tenant, with its store on the project's RWO data disk. `enterprise` is one of
+Stalwart's default features, so the build must use `--no-default-features` and never enable it.
+One compromised or misbehaving instance reaches only its own project's mail, and no licence beyond
+AGPL is needed. Because we modify it, AGPL §13 makes us offer the **complete source of the running
+version** to *everyone who uses it over the network*. That includes someone who only has a mailbox
+and never sees the console, so the offer goes where they meet the service: the IMAP, SMTP and JMAP
+greetings or capabilities, the web login page, and the mailbox setup instructions.
 Spike S2 confirms the Community edition has everything a single-tenant instance needs (accounts,
 aliases, quotas, the filter, JMAP) and its memory footprint per idle instance.
+
+#### 12.1.1 Storage: rhypedb, in its own store (Joe, 2026-12-17)
+
+Mailboxes are stored in **rhypedb, not RocksDB**: one storage engine to understand, fix and back up.
+
+- **Embedded storage engine, not the database server.** Stalwart wants an ordered key-value store
+  (reads, range scans both ways, atomic batches with value checks). The backend therefore links
+  `rhypedb-storage` (`LsmTree`) into the Stalwart process. It doesn't use the typed object layer or
+  the query language, so mail can't be browsed with rhypedb queries or in the console's DB tab.
+- **Mail has its own store, never the project's database.** It reuses the managed DB's machinery
+  (sibling VM, data disk, backups, wake), but a project needs no managed DB to have mailboxes. The
+  app has full access to its own database: mail kept there could be read or deleted by any bug or
+  break-in in the app, and `jkbase db drop` would take it. Apps that work with mail use JMAP, so
+  Stalwart's permissions apply.
+- **Message bodies** go in Stalwart's filesystem blob store on the same disk, not in the LSM tree.
+  A backup must therefore capture both consistently. The managed DB's backup stream comes from
+  `rhypedb-server`, which an embedded tree doesn't have, so mail needs its own: a tree snapshot
+  (`LsmTree::snapshot_to`), then the body files it refers to.
+- **We carry a fork.** Upstream takes neither new features nor AI-written code (its
+  `CONTRIBUTING.md`), so the backend is ours to rebase on every release, security fixes included.
+  The change stays small and additive: one backend module, its arms in the `Store` dispatch, a
+  data-store type in the settings schema and the bootstrap defaults, and an error event. Upstream's
+  backend tests aren't published, so we need our own.
+- **Message bodies must reach the disk.** Upstream's filesystem blob store writes a new body without
+  an fsync, so a VM crash could keep a message's metadata and lose its text after we accepted it. The
+  fork writes to a temporary file, syncs it, renames it and syncs the directory.
+- **Needed from rhypedb:** range scans between arbitrary bounds in both directions, and a
+  transactional range delete. Until the second lands, a standalone range delete runs as several
+  transactions. A range cleared inside a write batch always stays in that batch's transaction.
+- **Keys** are escaped by the backend, because rhypedb's bounded scans need keys where none is a
+  prefix of another, and Stalwart's aren't.
+- **Before real mail:** the same operations run against RocksDB and rhypedb and compared, crash
+  tests at every durability point, and a restore from backup. RocksDB is only ever a test reference.
 
 ### 12.2 How it plugs into Phase 1
 
@@ -1539,13 +1577,14 @@ aliases, quotas, the filter, JMAP) and its memory footprint per idle instance.
 - **Always-on VMs.** IMAP IDLE and push keep a client connected, so a `.mail` VM with active users
   rarely hibernates. That's a capacity cost per mail-enabled project, which decides pricing and the
   memory budget (S2 measures it).
-- **Mail is precious data.** Backups of the data disk on the managed-DB backup path, storage counted
+- **Mail is precious data.** Backups on the managed-DB schedule and storage, from mail's own snapshot
+  (§12.1.1), storage counted
   against the project's quota, and export (mbox/JMAP) so a tenant can leave.
 - **Webmail.** Stalwart has an admin web UI but no full end-user webmail. A separate webmail
   (SnappyMail, Roundcube, or a JMAP client) is a choice to make (MB4).
 - **Autoconfig / autodiscover** records and SRV records so mail clients set themselves up.
 
-### 12.4 Open decisions for Phase 2
+### 12.4 Decisions for Phase 2 (MB6 settled, the rest open)
 
 | # | Decision | Recommendation |
 |---|---|---|
@@ -1554,3 +1593,4 @@ aliases, quotas, the filter, JMAP) and its memory footprint per idle instance.
 | MB3 | Public client ports terminated on the host (TLS) and forwarded to the VM | **Yes** |
 | MB4 | Webmail: none at first, SnappyMail/Roundcube in the VM, or a JMAP web client | **None at first**; native clients cover it, decide once used |
 | MB5 | Calendars/contacts (CalDAV/CardDAV), which Stalwart also serves | **Off at first**; turn on later |
+| MB6 | What Stalwart stores mail in | **Decided (Joe, 2026-12-17): rhypedb**, embedded, in a store separate from the project's database (§12.1.1) |
