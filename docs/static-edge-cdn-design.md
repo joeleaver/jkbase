@@ -227,6 +227,10 @@ Any of three ways, and they can be mixed. Every one counts against the storage q
      deploy, before anything changes: to change a file, give it a new name. Files should therefore carry a
      content hash in their name, which also lets browsers and the CDN keep them forever. So the copy can
      never change what visitors already get, and never overwrite a file an app or the CLI stored.
+   - **"Only if absent" is checked when the write commits,** in the same index transaction, not before it.
+     The object store can only overwrite today, so this is a new create-only write. An app writing the same
+     name during the copy then wins, and the deploy is refused. "Same content" means the same SHA-256 of the
+     whole file, which jkbase records on write. A multipart upload's ETag isn't such a hash.
    - **It runs before the switch-over, inside the deploy,** under the project's deploy lock, with the bytes
      reserved in the storage quota first. If they don't fit, the deploy is refused before anything is written.
      So the new page never asks for a file that isn't there yet, and a restart needs no catch-up: the deploy
@@ -235,6 +239,9 @@ Any of three ways, and they can be mixed. Every one counts against the storage q
      links to them, and they count as storage until removed. jkbase doesn't delete them itself, because it
      can't tell them apart from a file an app wrote under the same name meanwhile. The deploy output lists
      them, and `jkbase storage rm` removes them. Old files are removed the same way.
+   - Each deployment records the names its copy used, including names it skipped because they were already
+     there. `jkbase storage rm` warns before removing a file that the live version, or a version that can be
+     rolled back to, uses. A list of leftovers can go stale when a later deploy ships the same file.
    - The source is the deploy's own upload, on the host, so this works for `jkbase deploy` and for git-push
      deploys alike. It writes through the object-store service, into the project's own buckets only, and only
      under `to`. It refuses symlinks and anything outside the folder, as Part A's file opening does. These
