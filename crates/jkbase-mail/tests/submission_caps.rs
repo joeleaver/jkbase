@@ -52,11 +52,11 @@ impl PolicyClient for SlowGateway {
     async fn check(&self, s: &str) -> Result<CheckResponse, PolicyError> {
         self.inner.check(s).await
     }
-    async fn submitted(&self, s: &str, p: &str) -> Result<(), PolicyError> {
-        self.inner.submitted(s, p).await
+    async fn submitted(&self, s: &str, to: &str, p: &str) -> Result<(), PolicyError> {
+        self.inner.submitted(s, to, p).await
     }
-    async fn failed(&self, s: &str, r: &str) -> Result<(), PolicyError> {
-        self.inner.failed(s, r).await
+    async fn failed(&self, s: &str, to: Option<&str>, r: &str) -> Result<(), PolicyError> {
+        self.inner.failed(s, to, r).await
     }
     async fn event(&self, e: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
         self.inner.event(e).await

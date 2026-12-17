@@ -95,11 +95,11 @@ impl PolicyClient for Flaky {
     async fn check(&self, id: &str) -> Result<CheckResponse, PolicyError> {
         self.inner.check(id).await
     }
-    async fn submitted(&self, id: &str, pid: &str) -> Result<(), PolicyError> {
-        self.inner.submitted(id, pid).await
+    async fn submitted(&self, id: &str, to: &str, pid: &str) -> Result<(), PolicyError> {
+        self.inner.submitted(id, to, pid).await
     }
-    async fn failed(&self, id: &str, why: &str) -> Result<(), PolicyError> {
-        self.inner.failed(id, why).await
+    async fn failed(&self, id: &str, to: Option<&str>, why: &str) -> Result<(), PolicyError> {
+        self.inner.failed(id, to, why).await
     }
     async fn event(&self, ev: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
         let n = self

@@ -8,6 +8,7 @@
 //!
 //! Which events we act on:
 //! - `Delivery`, `Bounce`, `Complaint`, `Reject`, `DeliveryDelay` → their own kinds.
+//!   A `Complaint` whose feedback type says nobody complained (`not-spam`, `auth-failure`) → `None`.
 //! - `Rendering Failure` → `Other`: the message was never sent, which the tenant's event log
 //!   should show, but it touches no gate.
 //! - `Send` → `None`: it only echoes our own submit, which the server already recorded.
@@ -94,9 +95,20 @@ pub fn parse_ses_event(
                 recipients: object_list(b, "bouncedRecipients")?,
             }
         }
-        "Complaint" => ProviderEventKind::Complaint {
-            recipients: object_list(section(obj, "complaint")?, "complainedRecipients")?,
-        },
+        "Complaint" => {
+            let c = section(obj, "complaint")?;
+            // Reports that arrive as complaints but in which nobody complained: the recipient
+            // saying it *isn't* spam, and a receiver's SPF/DKIM/DMARC failure report. Any other
+            // type, or none (it's optional), counts.
+            if let Some("not-spam" | "auth-failure") =
+                c.get("complaintFeedbackType").and_then(Value::as_str)
+            {
+                return Ok(None);
+            }
+            ProviderEventKind::Complaint {
+                recipients: object_list(c, "complainedRecipients")?,
+            }
+        }
         "Reject" => ProviderEventKind::Reject,
         "DeliveryDelay" => ProviderEventKind::DeliveryDelay {
             recipients: object_list(section(obj, "deliveryDelay")?, "delayedRecipients")?,
@@ -167,6 +179,36 @@ fn object_list(sec: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "Not spam" and authentication reports come as complaints; nobody complained in either.
+    /// The rest count, including a type AWS adds later and none at all.
+    #[test]
+    fn only_real_complaints_count() {
+        let parse = |ty: &str| {
+            let m = format!(
+                r#"{{"eventType":"Complaint","mail":{{"timestamp":"2025-12-15T10:00:00Z","messageId":"m"}},
+                "complaint":{{{ty}"complainedRecipients":[{{"emailAddress":"a@x.example"}}]}}}}"#
+            );
+            parse_ses_event("n", &m).unwrap()
+        };
+        let typed = |t: &str| parse(&format!(r#""complaintFeedbackType":"{t}","#));
+        assert_eq!(typed("not-spam"), None);
+        assert_eq!(typed("auth-failure"), None);
+        for ev in [
+            typed("abuse"),
+            typed("fraud"),
+            typed("virus"),
+            typed("other"),
+            typed("new-thing"),
+            parse(""),
+            parse(r#""complaintFeedbackType":null,"#),
+        ] {
+            assert!(
+                matches!(&ev, Some(e) if matches!(e.kind, ProviderEventKind::Complaint { .. })),
+                "{ev:?}"
+            );
+        }
+    }
 
     const TS: u64 = 1_765_792_800; // 2025-12-15T10:00:00Z
 

@@ -3,8 +3,8 @@
 //! [`Store::authorize_mail_send`] is the whole gate, in one write transaction so no check can be
 //! raced by the write that would have failed it: key or gateway address (`mail_gateway.rs`) → owner re-bind → approval → pauses → stream
 //! → From/Sender alignment (P0-MAIL-2) → recipients → suppression → size → caps → reservation.
-//! The edge then reports what the provider did (`submitted` / `failed`, or `release` when it
-//! couldn't spool), and every provider event is attributed to a project only through the
+//! The edge then reports what the provider did with each recipient's copy (`mail_reports.rs`), and
+//! every provider event is attributed to a project only through the
 //! provider message id recorded at `submitted` (P0-MAIL-9) — see `mail_events.rs`.
 //!
 //! The ledger holds envelope metadata only (ids, envelope from/to, size, status, provider id,
@@ -27,14 +27,12 @@ pub const SEND_RETENTION_SECS: u64 = 30 * 86_400;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SendState {
-    /// Reserved against the caps; the edge is spooling or retrying it.
+    /// Reserved against the caps; the edge is spooling it or still has copies to send.
     Authorized,
-    /// The provider accepted it.
-    Submitted {
-        provider_message_id: String,
-        at: u64,
-    },
-    /// Never sent: refused by the provider, dropped by a pause re-check, or expired in the spool.
+    /// Finished, and the provider accepted at least one copy (`sent` and `unsent` say which).
+    Submitted { at: u64 },
+    /// Finished with nothing sent: refused by the provider, dropped by the pre-submit check, or
+    /// expired in the spool.
     Failed { reason: String, at: u64 },
     /// The edge couldn't spool it; the reservation was returned and nothing was sent.
     Released { at: u64 },
@@ -64,6 +62,13 @@ pub struct SendRecord {
     /// the spool ([`Store::check_mail_send`]). Never sent to, metered, or put back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suppressed: Vec<String>,
+    /// Recipient → the provider's id for their copy. Each recipient gets their own submission, so
+    /// an event's id names one person and a complaint can't be pinned on anyone else.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sent: BTreeMap<String, String>,
+    /// Recipient → why their copy will never go. Their reservation has been returned.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unsent: BTreeMap<String, String>,
     pub size: u64,
     pub created_unix: u64,
     #[serde(flatten)]
@@ -76,8 +81,26 @@ pub struct SendRecord {
 }
 
 impl SendRecord {
-    fn reserved(&self) -> u64 {
-        self.recipients.len() as u64
+    /// Whether `recipient`'s copy is still to be sent.
+    pub(super) fn awaits(&self, recipient: &str) -> bool {
+        self.recipients.iter().any(|r| r == recipient)
+            && !self.sent.contains_key(recipient)
+            && !self.unsent.contains_key(recipient)
+    }
+
+    /// The recipients whose copy is still to be sent.
+    pub(super) fn remaining(&self) -> Vec<String> {
+        let mut v = self.recipients.clone();
+        v.retain(|r| self.awaits(r));
+        v
+    }
+
+    /// Who the provider's `provider_message_id` was sent to.
+    pub(super) fn recipient_of(&self, provider_message_id: &str) -> Option<&str> {
+        self.sent
+            .iter()
+            .find(|(_, id)| *id == provider_message_id)
+            .map(|(r, _)| r.as_str())
     }
 }
 
@@ -378,6 +401,8 @@ impl Store {
             sender,
             recipients,
             suppressed: Vec::new(),
+            sent: BTreeMap::new(),
+            unsent: BTreeMap::new(),
             size: req.size,
             created_unix: now,
             state: SendState::Authorized,
@@ -484,123 +509,6 @@ impl Store {
             Some(v) => Ok(Some(decode(v.value())?)),
             None => Ok(None),
         }
-    }
-
-    /// Give back an authorized send's reservation (the edge couldn't spool it).
-    pub fn release_mail_send(&self, send_id: &str, now: u64) -> Result<ReportOutcome> {
-        self.settle_unsent(send_id, SendState::Released { at: now })
-    }
-
-    /// The send will never go (refused by the provider, expired, or dropped at the pre-submit
-    /// check). Its reservation is returned: the cap counts what reached the provider or may yet.
-    pub fn fail_mail_send(&self, send_id: &str, reason: &str, now: u64) -> Result<ReportOutcome> {
-        let reason: String = reason
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect();
-        self.settle_unsent(send_id, SendState::Failed { reason, at: now })
-    }
-
-    fn settle_unsent(&self, send_id: &str, to: SendState) -> Result<ReportOutcome> {
-        let txn = self.db.begin_write()?;
-        let Some(mut rec) = Self::get_send_in(&txn, send_id)? else {
-            return Ok(ReportOutcome::Rejected);
-        };
-        match (&rec.state, &to) {
-            (SendState::Authorized, _) => {}
-            (SendState::Released { .. }, SendState::Released { .. })
-            | (SendState::Failed { .. }, SendState::Failed { .. }) => {
-                return Ok(ReportOutcome::AlreadyDone);
-            }
-            _ => return Ok(ReportOutcome::Rejected),
-        }
-        Self::unreserve_in(&txn, &rec, rec.reserved())?;
-        rec.state = to;
-        Self::put_send_in(&txn, &rec)?;
-        txn.commit()?;
-        Ok(ReportOutcome::Applied)
-    }
-
-    /// Return `n` recipients of `rec`'s reservation to the day it was made on.
-    pub(super) fn unreserve_in(
-        txn: &redb::WriteTransaction,
-        rec: &SendRecord,
-        n: u64,
-    ) -> Result<()> {
-        let dk = day_key(&rec.mail_id, day_of(rec.created_unix));
-        let mut daily = txn.open_table(MAIL_DAILY)?;
-        let day: Option<MailDay> = match daily.get(dk.as_str())? {
-            Some(v) => Some(decode(v.value())?),
-            None => None,
-        };
-        if let Some(mut day) = day {
-            day.reserved = day.reserved.saturating_sub(n);
-            daily.insert(dk.as_str(), serde_json::to_vec(&day)?.as_slice())?;
-        }
-        Ok(())
-    }
-
-    /// The provider accepted the send: record its message id (the only way events find their
-    /// project, P0-MAIL-9), count it toward the gate, and meter it — all in one commit.
-    pub fn submitted_mail_send(
-        &self,
-        send_id: &str,
-        provider_message_id: &str,
-        now: u64,
-    ) -> Result<ReportOutcome> {
-        if provider_message_id.is_empty() || provider_message_id.len() > 256 {
-            return Ok(ReportOutcome::Rejected);
-        }
-        let txn = self.db.begin_write()?;
-        let Some(mut rec) = Self::get_send_in(&txn, send_id)? else {
-            return Ok(ReportOutcome::Rejected);
-        };
-        match &rec.state {
-            SendState::Authorized => {}
-            SendState::Submitted {
-                provider_message_id: id,
-                ..
-            } if id == provider_message_id => return Ok(ReportOutcome::AlreadyDone),
-            _ => return Ok(ReportOutcome::Rejected),
-        }
-        {
-            let mut ids = txn.open_table(MAIL_PROVIDER_IDS)?;
-            // A provider id is unique; one already naming another send is a confused edge, not
-            // something to overwrite (it would re-attribute that send's events).
-            if ids.get(provider_message_id)?.is_some() {
-                return Ok(ReportOutcome::Rejected);
-            }
-            ids.insert(provider_message_id, send_id.as_bytes())?;
-        }
-        let n = rec.reserved();
-        Self::bump_day_in(&txn, &rec.mail_id, day_of(now), rec.stream, |s| s.sent += n)?;
-        Self::add_mail_usage_in(
-            &txn,
-            &rec.project_id,
-            now / 3600 * 3600,
-            n,
-            rec.size.saturating_mul(n),
-        )?;
-        rec.state = SendState::Submitted {
-            provider_message_id: provider_message_id.to_string(),
-            at: now,
-        };
-        if let Some(list) = rec.list.as_deref() {
-            let domain = rec.from.rsplit_once('@').map_or("", |(_, d)| d);
-            Self::record_marketing_sent_in(
-                &txn,
-                &rec.mail_id,
-                &rec.project_id,
-                list,
-                &rec.recipients,
-                domain,
-                now,
-            )?;
-        }
-        Self::put_send_in(&txn, &rec)?;
-        txn.commit()?;
-        Ok(ReportOutcome::Applied)
     }
 
     pub(super) fn bump_day_in(

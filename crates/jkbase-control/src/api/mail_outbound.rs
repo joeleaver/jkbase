@@ -10,6 +10,7 @@ use crate::store::{
     LiftBy, MailOutbound, OutboundWrite, Pause, SendRecord, Suppression, SuppressionLift,
 };
 use jkbase_common::mail_edge::Stream;
+use std::collections::BTreeMap;
 
 const MAX_NOTE: usize = 500;
 const LOG_DEFAULT: usize = 100;
@@ -187,6 +188,12 @@ pub struct LogEntry {
     /// Not sent to: they bounced or complained while this send was queued.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub suppressed: Vec<String>,
+    /// Recipient → the provider's id for their copy.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sent: BTreeMap<String, String>,
+    /// Recipient → why their copy never went.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unsent: BTreeMap<String, String>,
     pub size: u64,
     pub created_unix: u64,
     #[serde(flatten)]
@@ -205,6 +212,8 @@ impl From<SendRecord> for LogEntry {
             from: r.from,
             recipients: r.recipients,
             suppressed: r.suppressed,
+            sent: r.sent,
+            unsent: r.unsent,
             size: r.size,
             created_unix: r.created_unix,
             state: r.state,

@@ -2,12 +2,14 @@
 //! §4(f)).
 //!
 //! An event reaches a project only through the provider message id recorded at `submitted`
-//! (P0-MAIL-9): a recipient named in an event counts only if it was on that send, so a forged or
-//! confused event can't suppress, or count against, an address the project never mailed. Each
+//! (P0-MAIL-9): that id names one recipient's copy, and an event counts only for them. So a forged
+//! or confused event can't suppress, or count against, an address the project never mailed, and a
+//! complaint, which SES pins on everyone the message went to at that domain, can't block a
+//! recipient who didn't complain. Each
 //! (kind, recipient) counts once per send, and the notification id is recorded in the same commit
 //! that applies the event, so an SNS retry after a crash still lands and a replay changes nothing.
 
-use super::mail_sends::{MailDay, SendState, StreamDay, day_key, decode, suppression_key};
+use super::mail_sends::{MailDay, StreamDay, day_key, decode, suppression_key};
 use super::*;
 use crate::mail::policy::{self, GATE_WINDOW_DAYS, GateCounts, GateVerdict, day_of};
 use jkbase_common::mail_address::canonical_address;
@@ -123,10 +125,13 @@ impl Store {
         let Some(mut rec) = Self::get_send_in(&txn, &send_id)? else {
             return applied(EventOutcome::Unknown);
         };
-        if !matches!(&rec.state, SendState::Submitted { provider_message_id, .. } if *provider_message_id == ev.provider_message_id)
-        {
+        // The other copies may still be in the spool: the send's own state doesn't matter here.
+        let Some(sent_to) = rec
+            .recipient_of(&ev.provider_message_id)
+            .map(str::to_string)
+        else {
             return applied(EventOutcome::Unknown);
-        }
+        };
         txn.open_table(MAIL_SNS_SEEN)?
             .insert(ev.notification_id.as_str(), now.to_le_bytes().as_slice())?;
         let (tag, reason, recipients): (&str, Option<SuppressionReason>, &[String]) = match &ev.kind
@@ -152,7 +157,7 @@ impl Store {
             let Some(r) = canonical_address(r) else {
                 continue;
             };
-            if !rec.recipients.contains(&r) || !rec.outcomes.insert(format!("{tag}:{r}")) {
+            if r != sent_to || !rec.outcomes.insert(format!("{tag}:{r}")) {
                 continue;
             }
             counted += 1;

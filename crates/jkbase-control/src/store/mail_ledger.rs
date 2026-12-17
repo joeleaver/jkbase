@@ -14,10 +14,10 @@ use jkbase_common::mail_edge::CheckResponse;
 impl Store {
     /// The worker's pre-submit question: may this spooled send go now? A pause holds it (it
     /// still expires at the edge's retry horizon); a send whose project or approval is gone, or
-    /// that is already settled, is dropped. Recipients suppressed since it was authorized are
-    /// taken off it, in the same commit as their reservation: what the edge is told to submit,
-    /// what `submitted` meters and what events may match are then one set, even if a suppression
-    /// is lifted or added before the report.
+    /// that is already settled, is dropped. The edge asks before every copy, and the answer names
+    /// only the recipients whose copy hasn't gone. Those suppressed since the gate are taken off
+    /// the send for good, in the same commit as their reservation, so lifting a suppression can't
+    /// put one back on half-sent mail.
     pub fn check_mail_send(&self, send_id: &str, mail_suffix: &str) -> Result<CheckResponse> {
         // A write transaction to share the gate's readers; committed only to drop recipients.
         let txn = self.db.begin_write()?;
@@ -104,33 +104,34 @@ impl Store {
         }
         // Either stream: a recipient who bounced or complained since the gate is not mailed, and
         // the rest still are (decided 2026-12-17).
-        let (mut keep, mut gone) = (Vec::new(), Vec::new());
+        let mut gone = Vec::new();
         {
             let suppression = txn.open_table(MAIL_SUPPRESSION)?;
-            for r in std::mem::take(&mut rec.recipients) {
+            for r in rec.remaining() {
                 let key = suppression_key(&rec.mail_id, &r);
-                let hit = suppression.get(key.as_str())?.is_some();
-                if hit { &mut gone } else { &mut keep }.push(r);
+                if suppression.get(key.as_str())?.is_some() {
+                    gone.push(r);
+                }
             }
         }
-        rec.recipients = keep;
         if !gone.is_empty() {
+            rec.recipients.retain(|r| !gone.contains(r));
             Self::unreserve_in(&txn, &rec, gone.len() as u64)?;
             rec.suppressed.append(&mut gone);
             Self::put_send_in(&txn, &rec)?;
             txn.commit()?;
         }
-        if rec.recipients.is_empty() {
+        let recipients = rec.remaining();
+        if recipients.is_empty() {
             return Ok(CheckResponse::Drop {
-                reason: "every recipient is on the suppression list".into(),
+                reason: "every recipient left is on the suppression list".into(),
             });
         }
-        Ok(CheckResponse::Proceed {
-            recipients: rec.recipients,
-        })
+        Ok(CheckResponse::Proceed { recipients })
     }
 
-    /// The owner's delivery log, newest first (envelope metadata only).
+    /// The owner's delivery log, newest first (envelope metadata only). `failed_only` keeps the
+    /// sends where any recipient's copy failed.
     pub fn list_mail_sends(
         &self,
         project_id: &str,
@@ -151,7 +152,9 @@ impl Store {
             };
             let rec: SendRecord = decode(row.value())?;
             if rec.project_id != project_id
-                || (failed_only && !matches!(rec.state, SendState::Failed { .. }))
+                || (failed_only
+                    && rec.unsent.is_empty()
+                    && !matches!(rec.state, SendState::Failed { .. }))
             {
                 continue;
             }
@@ -193,17 +196,11 @@ impl Store {
             Some(v) => Some(decode(v.value())?),
             None => None,
         };
-        if let Some(SendRecord {
-            state:
-                SendState::Submitted {
-                    provider_message_id,
-                    ..
-                },
-            ..
-        }) = removed
-        {
-            txn.open_table(MAIL_PROVIDER_IDS)?
-                .remove(provider_message_id.as_str())?;
+        if let Some(rec) = removed {
+            let mut ids = txn.open_table(MAIL_PROVIDER_IDS)?;
+            for id in rec.sent.values() {
+                ids.remove(id.as_str())?;
+            }
         }
         Ok(())
     }

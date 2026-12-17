@@ -231,7 +231,7 @@ pub struct ReleaseRequest {
     pub send_id: String,
 }
 
-/// Before a submission attempt: may this spooled send go now?
+/// Before each copy: may this spooled send go now, and to whom is it still to go?
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckRequest {
     pub send_id: String,
@@ -241,8 +241,8 @@ pub struct CheckRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum CheckResponse {
-    /// Submit now, to exactly these recipients (canonical, never empty): the send's own, minus any
-    /// suppressed since it was authorized. The server has already recorded the smaller set.
+    /// Submit the next copy now, to one of these recipients (canonical, never empty): the send's
+    /// own, minus those already settled and any suppressed since it was authorized.
     Proceed { recipients: Vec<String> },
     /// Paused: keep it spooled and ask again later (it still expires at the retry horizon).
     Hold { reason: String },
@@ -251,17 +251,21 @@ pub enum CheckResponse {
     Drop { reason: String },
 }
 
-/// The provider accepted the message. `provider_message_id` is what its events will name.
+/// The provider accepted one recipient's copy. `provider_message_id` is what its events will name.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmittedReport {
     pub send_id: String,
+    pub recipient: String,
     pub provider_message_id: String,
 }
 
-/// The message will never be delivered: a permanent provider refusal, or the retry window ran out.
+/// A copy will never be delivered: a permanent provider refusal, or the retry window ran out.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailedReport {
     pub send_id: String,
+    /// Whose copy; `None` for every copy still to be sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
     /// Short, content-free reason (P0-MAIL-10): an error code, never message text.
     pub reason: String,
 }

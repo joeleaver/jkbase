@@ -80,7 +80,7 @@ ExecStart=/usr/local/bin/jkbase-mail \
 # unit: choosing the edge's resolver is part of turning the MX on (M6).
 Restart=on-failure
 RestartSec=2
-# Give an in-flight send time to finish and be reported; the spool keeps the rest (P0-MAIL-5), and
+# Give an in-flight send time to finish and be reported (30 s); the spool keeps the rest (P0-MAIL-5), and
 # an SES event not yet deleted comes back from the queue.
 # SMTP sessions inside DATA get 20 s to finish (--smtp-drain-grace-secs, and
 # --submission-drain-grace-secs) and 5 more to close.

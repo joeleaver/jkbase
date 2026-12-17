@@ -122,6 +122,9 @@ struct Args {
 
 /// How long a stopping poller may take to finish the message it's reporting.
 const POLLER_STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long the delivery worker gets, from the stop signal, to finish the copies in hand. Within the
+/// unit's `TimeoutStopSec`; a submission slower than this is cut off.
+const WORKER_STOP_GRACE: Duration = Duration::from_secs(30);
 
 fn main() -> anyhow::Result<()> {
     // Before any thread exists: it reads and clears the LISTEN_* environment.
@@ -289,7 +292,7 @@ async fn run() -> anyhow::Result<()> {
         _ => None,
     };
     let mut events = poller.map(|p| tokio::spawn(p.run(stop)));
-    let worker = tokio::spawn(worker.run());
+    let mut delivering = tokio::spawn(worker.clone().run());
     // Both end only with the process; neither holds anything a restart loses (the server keeps
     // the queue and the leases).
     tokio::spawn(forward_resubscribes(marketing, resubs));
@@ -323,7 +326,10 @@ async fn run() -> anyhow::Result<()> {
             r.context("submission")?;
             bail!("submission stopped");
         }
-        r = worker => r.context("mail worker")?,
+        r = &mut delivering => {
+            r.context("mail worker")?;
+            bail!("mail worker stopped");
+        }
         r = events_ended => {
             r.context("SES event poller")?;
             bail!("SES event poller stopped");
@@ -332,7 +338,11 @@ async fn run() -> anyhow::Result<()> {
     }
     // Let the poller finish the message it's on; anything unfinished comes back from the queue.
     // SMTP sessions drain: idle ones get `421` now, ones inside DATA get the grace first.
+    // The worker finishes the copies in hand: cut off after the provider's accept but before the
+    // envelope records it, one would be sent twice.
     let _ = stop_tx.send(true);
+    worker.stop();
+    let worker_deadline = tokio::time::Instant::now() + WORKER_STOP_GRACE;
     if let Some(h) = mx {
         match h.await {
             Ok(Ok(())) => {}
@@ -350,10 +360,17 @@ async fn run() -> anyhow::Result<()> {
     {
         tracing::warn!("SES event poller didn't stop in time");
     }
+    match tokio::time::timeout_at(worker_deadline, delivering).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "mail worker failed while stopping"),
+        Err(_) => {
+            tracing::warn!("mail worker didn't stop in time; a copy in hand may be sent twice")
+        }
+    }
     Ok(())
 }
 
-/// SIGTERM or Ctrl-C. Stopping mid-flight is safe: anything answered `202` is in the spool, and a
+/// SIGTERM or Ctrl-C. Nothing is lost by stopping: anything answered `202` is in the spool, and a
 /// half-done delivery resumes from its envelope.
 async fn shutdown() {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

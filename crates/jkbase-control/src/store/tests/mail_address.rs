@@ -29,7 +29,9 @@ fn a_quoted_spelling_neither_dodges_suppression_nor_loses_its_bounce() {
         store.get_mail_send(&s).unwrap().unwrap().recipients,
         vec!["x@d.example"]
     );
-    store.submitted_mail_send(&s, "prov-a", NOW).unwrap();
+    store
+        .submitted_mail_send(&s, "\"X\"@D.example", "prov-a", NOW)
+        .unwrap();
     assert_eq!(
         store
             .apply_mail_event(&hard_bounce("n1", "prov-a", "x@d.example"), NOW)
@@ -79,7 +81,9 @@ fn a_unicode_domain_is_its_a_label() {
         store.get_mail_send(&s).unwrap().unwrap().recipients,
         vec!["x@xn--bcher-kva.de"]
     );
-    store.submitted_mail_send(&s, "prov-a", NOW).unwrap();
+    store
+        .submitted_mail_send(&s, "x@BÜCHER.de", "prov-a", NOW)
+        .unwrap();
     store
         .apply_mail_event(&hard_bounce("n1", "prov-a", "x@BÜCHER.de"), NOW)
         .unwrap();

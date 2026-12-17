@@ -17,6 +17,7 @@ use jkbase_mail::api::{BODY_GRACE, MIN_BODY_RATE};
 use jkbase_mail::backend::capture::Fail;
 use jkbase_mail::backend::{DeliveryBackend, Submission, SubmitError};
 use jkbase_mail::policy::{PolicyClient, PolicyError, UdsPolicyClient};
+use jkbase_mail::spool::Report;
 use jkbase_mail::worker::{HOLD_SECS, HORIZON_SECS};
 use serde_json::json;
 
@@ -66,8 +67,8 @@ async fn json_send_is_captured_and_logged() {
     let log = h.store.list_mail_sends(PROJECT, 10, false).unwrap();
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].send_id, id);
-    assert!(matches!(&log[0].state,
-        SendState::Submitted { provider_message_id, .. } if *provider_message_id == got[0].provider_id));
+    assert!(matches!(log[0].state, SendState::Submitted { .. }));
+    assert_eq!(log[0].sent["bob@example.org"], got[0].provider_id);
     assert!(edge.spool.all().await.unwrap().is_empty());
     assert_eq!(edge.spool.queued_bytes(PROJECT), 0);
     // The capture directory has the message and its sidecar.
@@ -217,14 +218,20 @@ async fn crash_before_submit_delivers_once_after_restart() {
     assert!(edge.spool.all().await.unwrap().is_empty());
 }
 
-/// The real client, except the `submitted` report fails (server down) while `down` is set.
-struct FlakySubmitted {
+/// `t` is `want`, or the few seconds later a slow tick can make it.
+fn soon_after(t: u64, want: u64) -> bool {
+    (want..want + 10).contains(&t)
+}
+
+/// The real client, except the `submitted` and `failed` reports fail (server down) while `down` is
+/// set.
+struct FlakyReports {
     inner: Arc<UdsPolicyClient>,
     down: AtomicBool,
 }
 
 #[async_trait]
-impl PolicyClient for FlakySubmitted {
+impl PolicyClient for FlakyReports {
     async fn key(&self, k: &str) -> Result<KeyResponse, PolicyError> {
         self.inner.key(k).await
     }
@@ -237,14 +244,17 @@ impl PolicyClient for FlakySubmitted {
     async fn check(&self, s: &str) -> Result<CheckResponse, PolicyError> {
         self.inner.check(s).await
     }
-    async fn submitted(&self, s: &str, p: &str) -> Result<(), PolicyError> {
+    async fn submitted(&self, s: &str, to: &str, p: &str) -> Result<(), PolicyError> {
         if self.down.load(Ordering::SeqCst) {
             return Err(PolicyError::Retryable("HTTP 503".into()));
         }
-        self.inner.submitted(s, p).await
+        self.inner.submitted(s, to, p).await
     }
-    async fn failed(&self, s: &str, r: &str) -> Result<(), PolicyError> {
-        self.inner.failed(s, r).await
+    async fn failed(&self, s: &str, to: Option<&str>, r: &str) -> Result<(), PolicyError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(PolicyError::Retryable("HTTP 503".into()));
+        }
+        self.inner.failed(s, to, r).await
     }
     async fn event(&self, e: &ProviderEvent) -> Result<EventOutcome, PolicyError> {
         self.inner.event(e).await
@@ -254,37 +264,87 @@ impl PolicyClient for FlakySubmitted {
     }
 }
 
-/// (c) The provider accepted it but the report didn't land before the crash: after restart only
-/// the report is retried — the message is never submitted twice.
+/// (c) The provider accepted a copy but the report didn't land before the crash: after restart only
+/// the report is retried — that copy is never submitted twice, and the others still go.
 #[tokio::test]
 async fn crash_after_provider_accept_never_resubmits() {
     let h = Harness::new().await;
-    let flaky = Arc::new(FlakySubmitted {
+    let flaky = Arc::new(FlakyReports {
         inner: h.policy.clone(),
         down: AtomicBool::new(true),
     });
     let (id, first) = {
         let edge = h.edge_with(flaky, None).await;
-        let id = send_ok(&edge, &h.secret, &["a@example.org"]).await;
+        let id = send_ok(&edge, &h.secret, &["a@example.org", "b@example.org"]).await;
         edge.worker.tick(now()).await.unwrap();
-        let got = edge.capture.captured();
-        assert_eq!(got.len(), 1);
+        let mut got = edge.capture.captured();
+        assert_eq!(got.len(), 1, "nothing more goes until the report lands");
+        let first = got.remove(0);
         let env = edge.spool.all().await.unwrap();
         assert_eq!(
-            env[0].submitted.as_deref(),
-            Some(got[0].provider_id.as_str())
+            env[0].pending,
+            Some(Report::Submitted {
+                recipient: first.recipients[0].clone(),
+                provider_message_id: first.provider_id.clone(),
+            })
         );
         assert_eq!(state(&h.store, &id), SendState::Authorized);
-        (id, got[0].provider_id.clone())
+        (id, first)
     };
     let edge = h.edge().await;
     edge.worker.tick(now() + 60).await.unwrap();
-    assert!(
-        edge.capture.captured().is_empty(),
-        "resubmitted after restart"
-    );
-    assert!(matches!(state(&h.store, &id),
-        SendState::Submitted { provider_message_id, .. } if provider_message_id == first));
+    let after = edge.capture.captured();
+    assert_eq!(after.len(), 1, "resubmitted after restart");
+    assert_ne!(after[0].recipients, first.recipients);
+    let rec = send_record(&h.store, &id);
+    assert!(matches!(rec.state, SendState::Submitted { .. }));
+    assert_eq!(rec.sent[&first.recipients[0]], first.provider_id);
+    assert_eq!(rec.sent[&after[0].recipients[0]], after[0].provider_id);
+    assert!(edge.spool.all().await.unwrap().is_empty());
+}
+
+/// A failure the server couldn't be told about is reported later, not tried again, whether it was
+/// one copy's or all of them.
+#[tokio::test]
+async fn an_unreported_failure_is_only_reported_again() {
+    let h = Harness::new().await;
+    let flaky = Arc::new(FlakyReports {
+        inner: h.policy.clone(),
+        down: AtomicBool::new(true),
+    });
+    let edge = h.edge_with(flaky.clone(), None).await;
+    let env = || async { edge.spool.all().await.unwrap().remove(0) };
+    let id = send_ok(&edge, &h.secret, &["a@example.org", "b@example.org"]).await;
+    let created = env().await.created_unix;
+
+    edge.capture.fail_next(1, Fail::Permanent);
+    edge.worker.tick(created).await.unwrap();
+    let refused = Report::Refused {
+        recipient: "a@example.org".into(),
+        reason: "Injected".into(),
+    };
+    assert_eq!(env().await.pending, Some(refused));
+    // Reported at last, and the provider is throttling: b waits, a isn't tried again.
+    flaky.down.store(false, Ordering::SeqCst);
+    edge.capture.fail_next(1, Fail::Temporary);
+    edge.worker.tick(created + 60).await.unwrap();
+    assert_eq!(env().await.recipients, ["b@example.org"]);
+    assert_eq!(reserved_today(&h.store), 1);
+
+    flaky.down.store(true, Ordering::SeqCst);
+    edge.worker.tick(created + HORIZON_SECS).await.unwrap();
+    let expired = Report::Failed {
+        reason: "expired".into(),
+    };
+    assert_eq!(env().await.pending, Some(expired));
+    flaky.down.store(false, Ordering::SeqCst);
+    edge.worker.tick(created + HORIZON_SECS + 60).await.unwrap();
+    assert!(edge.capture.captured().is_empty());
+    let rec = send_record(&h.store, &id);
+    assert!(matches!(rec.state, SendState::Failed { .. }));
+    assert_eq!(rec.unsent["a@example.org"], "Injected");
+    assert_eq!(rec.unsent["b@example.org"], "expired");
+    assert_eq!(reserved_today(&h.store), 0);
     assert!(edge.spool.all().await.unwrap().is_empty());
 }
 
@@ -302,7 +362,7 @@ async fn pause_holds_spooled_mail() {
     assert_eq!(stats.deferred, 1);
     assert!(edge.capture.captured().is_empty());
     let env = edge.spool.all().await.unwrap();
-    assert_eq!(env[0].next_attempt_unix, t0 + HOLD_SECS);
+    assert!(soon_after(env[0].next_attempt_unix, t0 + HOLD_SECS));
     // Not due yet; then due and still paused.
     assert_eq!(edge.worker.tick(t0 + 10).await.unwrap().deferred, 0);
     edge.worker.tick(t0 + HOLD_SECS).await.unwrap();
@@ -339,8 +399,8 @@ async fn a_recipient_suppressed_while_queued_is_not_mailed() {
 
     edge.worker.tick(now()).await.unwrap();
     let sent = edge.capture.captured();
-    assert_eq!(sent.len(), 2);
-    let mut got = sent[1].recipients.clone();
+    assert_eq!(sent.len(), 3);
+    let mut got = [&sent[1].recipients[..], &sent[2].recipients[..]].concat();
     got.sort();
     assert_eq!(got.len(), 2, "{got:?}");
     assert!(
@@ -388,19 +448,18 @@ async fn temporary_retries_permanent_fails() {
     let t0 = now();
     edge.worker.tick(t0).await.unwrap();
     let env = edge.spool.all().await.unwrap();
-    assert_eq!((env[0].attempts, env[0].next_attempt_unix), (1, t0 + 30));
-    edge.worker.tick(t0 + 30).await.unwrap();
+    let t1 = env[0].next_attempt_unix;
+    assert!(env[0].attempts == 1 && soon_after(t1, t0 + 30));
+    edge.worker.tick(t1).await.unwrap();
     let env = edge.spool.all().await.unwrap();
-    assert_eq!(
-        (env[0].attempts, env[0].next_attempt_unix),
-        (2, t0 + 30 + 60)
-    );
-    edge.worker.tick(t0 + 90).await.unwrap();
+    let t2 = env[0].next_attempt_unix;
+    assert!(env[0].attempts == 2 && soon_after(t2, t1 + 60));
+    edge.worker.tick(t2).await.unwrap();
     assert_eq!(edge.capture.captured().len(), 1);
     assert!(matches!(state(&h.store, &id), SendState::Submitted { .. }));
     assert_eq!(reserved_today(&h.store), 1);
 
-    edge.capture.fail_next(1, Fail::Permanent);
+    edge.capture.fail_next(2, Fail::Permanent);
     let id2 = send_ok(&edge, &h.secret, &["b@example.org", "c@example.org"]).await;
     assert_eq!(reserved_today(&h.store), 3);
     edge.worker.tick(t0 + 100).await.unwrap();
