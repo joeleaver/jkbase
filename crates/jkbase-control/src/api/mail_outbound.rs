@@ -184,6 +184,9 @@ pub struct LogEntry {
     pub list: Option<String>,
     pub from: String,
     pub recipients: Vec<String>,
+    /// Not sent to: they bounced or complained while this send was queued.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<String>,
     pub size: u64,
     pub created_unix: u64,
     #[serde(flatten)]
@@ -201,6 +204,7 @@ impl From<SendRecord> for LogEntry {
             list: r.list,
             from: r.from,
             recipients: r.recipients,
+            suppressed: r.suppressed,
             size: r.size,
             created_unix: r.created_unix,
             state: r.state,

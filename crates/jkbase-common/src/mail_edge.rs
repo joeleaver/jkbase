@@ -241,8 +241,9 @@ pub struct CheckRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum CheckResponse {
-    /// Submit now.
-    Proceed,
+    /// Submit now, to exactly these recipients (canonical, never empty): the send's own, minus any
+    /// suppressed since it was authorized. The server has already recorded the smaller set.
+    Proceed { recipients: Vec<String> },
     /// Paused: keep it spooled and ask again later (it still expires at the retry horizon).
     Hold { reason: String },
     /// Never send it (the project or its approval is gone, or the send was already settled):

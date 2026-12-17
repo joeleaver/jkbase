@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use jkbase_common::mail_address::canonical_address;
 use jkbase_common::mail_edge::CheckResponse;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
@@ -173,8 +174,18 @@ impl Inner {
         if now >= env.created_unix.saturating_add(HORIZON_SECS) {
             return self.report_failed(env, "expired", now).await;
         }
-        match self.policy.check(&env.send_id).await {
-            Ok(CheckResponse::Proceed) => {}
+        let recipients = match self.policy.check(&env.send_id).await {
+            Ok(CheckResponse::Proceed { recipients }) => {
+                match allowed(&env.recipients, &recipients) {
+                    Some(r) => r,
+                    None => {
+                        tracing::error!(send_id = %env.send_id,
+                            "mail check named recipients this send doesn't have; not sending");
+                        let next = schedule(&env, now, SERVER_RETRY_SECS);
+                        return self.defer(env, next).await;
+                    }
+                }
+            }
             Ok(CheckResponse::Hold { reason }) => {
                 tracing::info!(send_id = %env.send_id, %reason, "mail held");
                 let next = schedule(&env, now, HOLD_SECS);
@@ -191,7 +202,7 @@ impl Inner {
                 let next = schedule(&env, now, SERVER_RETRY_SECS);
                 return self.defer(env, next).await;
             }
-        }
+        };
         let body = match self.spool.read_body(&env.send_id).await {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -208,7 +219,7 @@ impl Inner {
             msg_id: &env.msg_id,
             raw: &body,
             from: &env.from,
-            recipients: &env.recipients,
+            recipients: &recipients,
             provider_tenant: &env.provider_tenant,
             configuration_set: &env.configuration_set,
         };
@@ -285,6 +296,18 @@ impl Inner {
     }
 }
 
+/// The spooled recipients the server still allows, in the sender's own spelling. `None` unless
+/// they are exactly the server's (canonical) set, and at least one: the server meters that set, and
+/// with no explicit recipient the provider would read them from the headers.
+fn allowed(spooled: &[String], server: &[String]) -> Option<Vec<String>> {
+    let keep: Vec<String> = spooled
+        .iter()
+        .filter(|r| canonical_address(r).is_some_and(|c| server.contains(&c)))
+        .cloned()
+        .collect();
+    (!keep.is_empty() && keep.len() == server.len()).then_some(keep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +336,19 @@ mod tests {
         assert_eq!(got, [30, 60, 120, 240, 480, 960, 1920, 3600, 3600]);
         assert_eq!(backoff(0), 30);
         assert_eq!(backoff(u32::MAX), 3600);
+    }
+
+    #[test]
+    fn only_the_servers_exact_set_is_submitted() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let spooled = v(&["Ann@Ex.example", "bob@ex.example"]);
+        let both = v(&["ann@ex.example", "bob@ex.example"]);
+        assert_eq!(allowed(&spooled, &both), Some(spooled.clone()));
+        assert_eq!(allowed(&spooled, &both[..1]), Some(v(&["Ann@Ex.example"])));
+        assert_eq!(allowed(&spooled, &[]), None);
+        assert_eq!(allowed(&spooled, &v(&["eve@ex.example"])), None);
+        let extra = v(&["ann@ex.example", "eve@ex.example"]);
+        assert_eq!(allowed(&spooled, &extra), None);
     }
 
     #[test]

@@ -487,10 +487,10 @@ fn pauses_stop_new_sends_and_spooled_ones() {
     let a = sender(&store, "a", "t1", "a.example.com");
     let r = req(&a, "hi@a.example.com", &["x@d.example"]);
     let queued = ok(authorize(&store, &r)).send_id;
-    assert_eq!(
+    assert!(matches!(
         store.check_mail_send(&queued, SUFFIX).unwrap(),
-        CheckResponse::Proceed
-    );
+        CheckResponse::Proceed { .. }
+    ));
     store.set_global_mail_pause(true, "incident", NOW).unwrap();
     assert_eq!(code(authorize(&store, &r)), RefusalCode::Paused);
     assert!(matches!(
@@ -520,10 +520,10 @@ fn pauses_stop_new_sends_and_spooled_ones() {
         store.unpause_mail_outbound("a", None, NOW).unwrap(),
         OutboundWrite::Unchanged
     );
-    assert_eq!(
+    assert!(matches!(
         store.check_mail_send(&queued, SUFFIX).unwrap(),
-        CheckResponse::Proceed
-    );
+        CheckResponse::Proceed { .. }
+    ));
     // A settled send, or one whose project lost its approval, is dropped.
     store.submitted_mail_send(&queued, "p1", NOW).unwrap();
     assert!(matches!(
@@ -616,10 +616,10 @@ fn a_spooled_send_stops_when_its_domain_or_key_goes() {
     let a = sender(&store, "a", "t1", "a.example.com");
     let r = req(&a, "hi@a.example.com", &["x@d.example"]);
     let queued = ok(authorize(&store, &r)).send_id;
-    assert_eq!(
+    assert!(matches!(
         store.check_mail_send(&queued, SUFFIX).unwrap(),
-        CheckResponse::Proceed
-    );
+        CheckResponse::Proceed { .. }
+    ));
     // The project gives up the From domain while the send waits: it must not go out.
     assert!(store.remove_mail_domain("a", "a.example.com").unwrap());
     assert!(matches!(

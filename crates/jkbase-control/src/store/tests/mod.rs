@@ -20,6 +20,7 @@ mod mail_inbound_gate;
 mod mail_key_sender;
 mod mail_marketing;
 mod mail_marketing_load;
+mod mail_queued;
 mod mail_send;
 mod projects;
 mod quota;

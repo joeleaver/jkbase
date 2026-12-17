@@ -24,7 +24,7 @@ pub(super) fn mk_sender(store: &Store, p: &str, t: &str, host: &str) -> String {
     secret
 }
 
-fn mk_req(secret: &str, to: &str, list: &str) -> AuthorizeRequest {
+pub(super) fn mk_req(secret: &str, to: &str, list: &str) -> AuthorizeRequest {
     mk_req_from(secret, "news@a.example.com", to, list)
 }
 
@@ -508,20 +508,20 @@ fn an_unsubscribe_stops_a_send_already_in_the_spool() {
         &mk_req(&a, "u@d.example", "offers"),
         NOW + 1,
     ));
-    assert_eq!(
+    assert!(matches!(
         store.check_mail_send(&held.send_id, SUFFIX).unwrap(),
-        CheckResponse::Proceed
-    );
+        CheckResponse::Proceed { .. }
+    ));
     unsub(&store, &tok, false, NOW + 2);
     assert!(matches!(
         store.check_mail_send(&held.send_id, SUFFIX).unwrap(),
         CheckResponse::Drop { .. }
     ));
     // Only the list it left.
-    assert_eq!(
+    assert!(matches!(
         store.check_mail_send(&other.send_id, SUFFIX).unwrap(),
-        CheckResponse::Proceed
-    );
+        CheckResponse::Proceed { .. }
+    ));
     let _ = std::fs::remove_file(&path);
 }
 
