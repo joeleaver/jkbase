@@ -106,7 +106,8 @@ about $830 is AWS egress.
   copy for months after it is deleted. (Scaleway Glacier looks cheaper, but I haven't checked its minimum.)
 - **On OVH, data deleted before day 16 is cheaper in Standard.** Infrequent Access is billed for 30 days whatever
   happens. Today's database backups keep the newest 14 (`DB_BACKUP_KEEP`), so a nightly backup would
-  live 14 days and be billed for 30. **Keep 30 days instead:** it costs the same.
+  live 14 days and be billed for 30. **Keep 30 days instead:** it costs the same. The last good backup stays
+  however old it is (see [Pruning](#pruning)).
 - **Infrequent Access beats OVH Standard until about 86% of the stored data is read each month**
   (before early-deletion charges). The sync app should stay under that once recent files are cached.
 - **Below about 2.3 TB, B2 is cheaper than MEGA's €15 base.** Above that MEGA is cheaper, by about $27 a
@@ -160,7 +161,7 @@ can't be deleted) as unsupported**. The OVH copy has to provide that protection.
 | | Assessment |
 |---|---|
 | **Backblaze B2** | **The best choice if we ever want a copy outside OVH.** Toronto region at the same price, free object lock, no minimums, free egress to 3×, a reseller programme, and usually 30 days to fix a breach, though it may suspend at once over illegal or banned files. About 65% dearer than MEGA at 10 TB. |
-| **Hetzner Storage Box** | Cheapest of all at about $2.17/TB, and reselling is allowed. But no S3, 10 connections, one machine per box ("not mirrored onto other servers"), and across the Atlantic. Saves about $20 a month at 10 TB and $160 at 100 TB, so worth another look at that size. |
+| **Hetzner Storage Box** | Cheapest of all at about $2.17/TB, and reselling is allowed. But no S3, 10 connections, one machine per box ("not mirrored onto other servers"), and across the Atlantic. Saves about $19 a month at 10 TB and $197 at 100 TB, so worth another look at that size. |
 | **Hetzner Object Storage** | Dearer than OVH, Europe only, 64 KB minimum object. |
 | **iDrive e2** | Terms forbid reselling outside a separate programme. |
 | **Wasabi** | 90-day minimum, resale only for authorised partners on reserved capacity, and monthly egress must stay under what is stored. |
@@ -207,19 +208,35 @@ What must be backed up, or a restore of the host isn't possible:
 1. managed databases (today's tars, which currently sit on the same disks as the databases);
 2. mail, from its tree snapshot and then the body files it names (managed-mail design, §12.1.1);
 3. tenant data disks (Step 3 of the scale-out design);
-4. **each project's object index.** Once bytes are remote, the index is the only map to them. Losing
-   it loses every object even with every copy intact;
-5. **the control store**, including the encryption keys (see below), hourly when changed. Remote names
+4. **customers' ordinary files**, the object-store segments on our own disk. A segment never changes once written,
+   so each is copied once, soon after upload, and its backup is removed 30 days after the customer deletes it;
+5. **each project's object index**, after the segments it names. Without the index no segment can be
+   matched to a file, so losing it loses every object even with every copy intact;
+6. **the control store**, including the encryption keys (see below). Remote names
    are random and the catalogue of backups lives here, so it goes last in each round, after the
-   backups it lists, and under a fixed, findable name. The newest backup of an index or of the control
-   store is never pruned, however old, because an idle project won't have made a newer one.
+   backups it lists, and under a fixed, findable name.
+
+The index and the control store are copied hourly when changed. Locking every hourly copy for 30 days would keep up to
+720 of each, so hourly copies use OVH Standard (no minimum) with a 2-day lock, and one a day
+goes to Infrequent Access with the 30-day lock.
 
 **Protection against a break-in or our own bug:** the Toronto bucket uses object lock in **Compliance mode** for
 30 days, the same as we keep backups, so even the host's own credentials can't delete a recent one. (Governance
 mode can be bypassed by a credential with that permission.) It costs almost nothing, because the 30 days are billed anyway. It needs versioning, so pruning
 must delete each version by its id. Locked copies can't be cleaned up early, so on-demand backups need a daily
-limit per tenant, or a hostile one could fill the bucket. The host's credential should only be able to add and read files;
-pruning uses another credential kept off the host.
+limit per tenant, or a hostile one could fill the bucket. The host's credential should only be able to add and read files.
+An intruder could still add a newer, bad version under the same name, so a restore must be able to pick an older one.
+
+<a id="pruning"></a>**Pruning and lock renewal** run off the host, with their own credential, as a small scheduled job. Where it
+runs is settled in step 2 of the order of work. Its rules:
+
+- Delete only what is past its retention and unlocked.
+- **Never delete the newest complete backup of anything**, or the newest one that passed a restore check, whatever its age.
+  A database whose backups have failed for a month, or an idle project, keeps its last good copy. Today's code
+  has this property because it counts complete backups and ignores their age (`prune_db_backups`).
+- Extend the lock on those kept backups, and on segments still in use, before it runs out. Otherwise they would be
+  the easiest ones to destroy.
+- Alert when a backup that should have been made is more than two days old, and when this job itself hasn't run.
 
 **A backup isn't real until it has been restored.** A monthly job restores one random backup from
 every copy and checks it. Mail's go-live needs one full restore done by hand first.
@@ -352,14 +369,17 @@ it. Encryption means they can't scan the content, but complaints about a link st
 
 With only one copy of customer objects, losing that one site would lose them.
 
-Index backups should therefore run hourly for projects whose index changed.
+That is why index backups run hourly when the index has changed. Until a new file's segment has been copied to Toronto, it exists
+only on our server.
 
 ## Order of work
 
 1. **Trial** (after Joe turns on Object Storage in the OVH account): measure speed from the
-   server, a restore, object lock, and an add-and-read-only credential. Synthetic data only.
-2. **Backups off the server**, one copy: the encrypting wrapper, keys and recovery key, databases and control store, then
-   mail. One full restore by hand. *This unblocks real mail.*
+   server, a server, a restore, object lock on Infrequent Access in Toronto, extending a lock, and an add-and-read-only
+   credential. Synthetic data only.
+2. **Backups off the server**, one copy: the encrypting wrapper, keys and recovery key, databases, object indexes and control
+   store, the off-host pruning job, then mail. One full restore by hand. *This unblocks real mail.* Customers' ordinary files follow on
+   the same path; until then they have no backup, as today.
 3. **Customer slow tier**: `RemoteSegments`, tiers in the index, mover, metering, quota, console and CLI,
    terms. Private first, then public.
 4. **Tenant data-disk backups**, on the same path as step 2.
