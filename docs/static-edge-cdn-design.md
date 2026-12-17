@@ -458,7 +458,8 @@ be written under the served prefix, since everything there is public.
 
 ### What it doesn't do
 
-- **Pages on the CDN.** joeleaver.com is a bare domain, and Part B refuses bare domains and HTML. Its pages come
+- **Pages on the CDN.** Not planned: CDN for bare domains stays refused (decided 2026-12-17), and Part B
+  serves no HTML. Its pages come
   from jkbase directly: no cold start, and the memory cache takes spikes, but not from many locations.
 - **Logins.** A page for a signed-in user is the app's to answer. The proxy serves only what is in the bucket,
   the same to everyone, and never looks at cookies.
