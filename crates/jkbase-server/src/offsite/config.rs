@@ -10,7 +10,7 @@
 //! host_key_file = "/etc/jkbase/host.key"           # jkbase_seal::HostKey, root-only
 //! keeper_recipient = "age1pq1…"                    # public: copy records are opened by these two
 //! recovery_recipient = "age1pq1…"
-//! work_dir = "/var/jkbase/offsite"                 # sealed temp files and snapshots; ours alone
+//! work_dir = "/var/jkbase/offsite"                 # ours alone: boot refuses one holding other files
 //! storage_class = "infrequent-access"              # or "standard"
 //! ```
 //!
@@ -64,7 +64,7 @@ pub(crate) struct Setup {
 }
 
 /// Names of the files the job leaves in `work_dir` (snapshots, and the temp files
-/// `jkbase-backup` seals into): the only ones the start-up sweep removes.
+/// `jkbase-backup` seals into): the only ones it may hold at start-up, which removes them.
 pub(crate) const SNAPSHOT_PREFIX: &str = "control-store-";
 const TEMPFILE_PREFIX: &str = ".tmp";
 
@@ -143,8 +143,9 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
     })
 }
 
-/// Make `dir` (0700, ours, a real directory) and remove what an interrupted run left in it:
-/// only files named like ours, so a mistyped path can't empty someone else's directory.
+/// Make `dir` (0700, ours, a real directory) and remove what an interrupted run left in it.
+/// A directory holding anything not named like our own files is refused untouched, neither
+/// chmodded nor swept: a mistyped path to a shared directory fails the boot, never empties it.
 fn prepare_work_dir(dir: &Path) -> Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -158,17 +159,28 @@ fn prepare_work_dir(dir: &Path) -> Result<()> {
             dir.display()
         );
     }
-    // Snapshots hold every secret in the control store: nobody else may even list them.
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let mut ours = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let ours = name.starts_with(SNAPSHOT_PREFIX) || name.starts_with(TEMPFILE_PREFIX);
-        if ours && entry.file_type()?.is_file() {
-            std::fs::remove_file(entry.path())
-                .with_context(|| format!("removing stale {}", entry.path().display()))?;
+        let named_ours = name
+            .to_str()
+            .is_some_and(|n| n.starts_with(SNAPSHOT_PREFIX) || n.starts_with(TEMPFILE_PREFIX));
+        if !named_ours || !entry.file_type()?.is_file() {
+            bail!(
+                "work_dir {} holds {:?}, which the backup job didn't make; give it a directory \
+                 of its own",
+                dir.display(),
+                name
+            );
         }
+        ours.push(entry.path());
+    }
+    // Snapshots hold every secret in the control store: nobody else may even list them.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    for path in ours {
+        std::fs::remove_file(&path)
+            .with_context(|| format!("removing stale {}", path.display()))?;
     }
     Ok(())
 }

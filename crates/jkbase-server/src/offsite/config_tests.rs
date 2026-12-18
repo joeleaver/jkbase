@@ -118,19 +118,42 @@ fn a_config_or_secret_others_could_touch_is_refused() {
 }
 
 #[test]
-fn the_work_dir_sweep_removes_only_our_leftovers() {
+fn the_work_dir_sweep_removes_our_leftovers() {
     let f = fixture();
     let work = f.dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    for name in ["control-store-abc.redb", ".tmpXYZ", "keep.txt"] {
+    for name in ["control-store-abc.redb", ".tmpXYZ"] {
         std::fs::write(work.join(name), b"x").unwrap();
     }
-    std::fs::create_dir(work.join(".tmpdir")).unwrap();
     f.load(&f.toml("https://s3.example.com", "")).unwrap();
-    let mut left: Vec<_> = std::fs::read_dir(&work)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    left.sort();
-    assert_eq!(left, [".tmpdir", "keep.txt"]);
+    assert!(std::fs::read_dir(&work).unwrap().next().is_none());
+}
+
+#[test]
+fn a_work_dir_holding_anything_else_is_refused_untouched() {
+    let f = fixture();
+    let work = f.dir.path().join("work");
+    for foreign in ["keep.txt", ".tmpdir"] {
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(work.join(".tmpXYZ"), b"x").unwrap();
+        if foreign == ".tmpdir" {
+            std::fs::create_dir(work.join(foreign)).unwrap();
+        } else {
+            std::fs::write(work.join(foreign), b"x").unwrap();
+        }
+        let err = f.load(&f.toml("https://s3.example.com", "")).err().unwrap();
+        assert!(format!("{err:#}").contains("didn't make"), "{err:#}");
+        let mut left: Vec<_> = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut want = vec![".tmpXYZ".to_string(), foreign.to_string()];
+        want.sort();
+        assert_eq!(left, want, "nothing swept");
+        let mode = std::fs::metadata(&work).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "not chmodded");
+    }
 }
