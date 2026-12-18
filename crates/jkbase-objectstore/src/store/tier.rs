@@ -108,6 +108,8 @@ impl ObjectStore {
     /// passes that number to [`release_local_after`](Self::release_local_after). Copied
     /// inside one read transaction, so reads and writes carry on meanwhile; see
     /// `index::snapshot`. The copy opens as the index of a root with [`open`](Self::open).
+    /// The read transaction pins the pages of the state it reads for as long as the copy
+    /// runs, so the index file can grow by what is written meanwhile until it ends.
     pub async fn snapshot_index(&self, dst: &Path) -> Result<u64> {
         let dst = dst.to_path_buf();
         self.inner.ix(move |ix| ix.snapshot_to(&dst)).await

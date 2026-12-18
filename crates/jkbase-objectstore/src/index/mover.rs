@@ -96,7 +96,13 @@ impl Index {
             let displaced = replace_object(w, &k, Some((&meta, new_refs)))?;
             let seq = {
                 let mut m = w.open_table(META)?;
-                let seq = m.get(SWAP_SEQ)?.map_or(0, |v| v.value()) + 1;
+                let seq = m
+                    .get(SWAP_SEQ)?
+                    .map_or(0, |v| v.value())
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        ObjectError::Io(std::io::Error::other("swap sequence exhausted"))
+                    })?;
                 m.insert(SWAP_SEQ, seq)?;
                 seq
             };

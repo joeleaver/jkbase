@@ -2,8 +2,9 @@
 
 use super::*;
 
-/// A store with rows in most tables: buckets, objects, manifests, an open upload and
-/// its part, a moved object (remote live, awaiting backup), a queued one, garbage.
+/// A store with rows in every table: buckets, objects, manifests, an open upload and its
+/// part, a moved object (remote live, awaiting backup), a queued one (to move), local
+/// pending and garbage, remote pending and garbage, and the meta counters.
 async fn populated(dir: &Path) -> (ObjectStore, MemRemote) {
     let remote = MemRemote::default();
     let s = ObjectStore::open(dir).unwrap();
@@ -29,6 +30,17 @@ async fn populated(dir: &Path) -> (ObjectStore, MemRemote) {
     s.upload_part("bkt", &up, 1, &big(7)[..], None)
         .await
         .unwrap();
+    let ix = &s.inner.index;
+    let (pending, garbage) = (new_segment_id(), new_segment_id());
+    ix.add_pending(&[pending, garbage.clone()], now_secs())
+        .unwrap();
+    ix.discard_pending(&[garbage], now_secs()).unwrap();
+    let (rpending, rgarbage) = (new_segment_id(), new_segment_id());
+    for id in [&rpending, &rgarbage] {
+        ix.add_remote_pending(id, 1, &copies_for(id), now_secs())
+            .unwrap();
+    }
+    assert!(ix.discard_remote_pending(&rgarbage, now_secs()).unwrap());
     (s, remote)
 }
 
@@ -102,24 +114,34 @@ async fn snapshot_refuses_an_existing_destination() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Writes and reads keep working while snapshots run, and each snapshot's number
-/// matches the swaps its copy holds.
+/// Writes, reads and swaps keep working while snapshots run, and each copy holds
+/// exactly the swaps numbered at or below the number it returned: an object is remote in
+/// the copy iff its swap committed first.
 #[tokio::test]
-async fn snapshots_run_beside_writes() {
+async fn snapshots_run_beside_writes_and_swaps() {
     let dir = root("snap-concurrent");
-    let (s, _remote) = populated(&dir).await;
+    let (s, remote) = populated(&dir).await;
+    let keys: Vec<String> = (0..12).map(|i| format!("m{i}")).collect();
+    for k in &keys {
+        put_class(&s, "bkt", k, k.as_bytes(), StorageClass::StandardIa).await;
+    }
     let out = root("snap-concurrent-out");
     std::fs::create_dir_all(&out).unwrap();
-    let snaps: Vec<_> = (0..4)
-        .map(|i| {
-            let (s, dst) = (
-                ObjectStore::open(&dir).unwrap(),
-                out.join(format!("snap-{i}.redb")),
-            );
-            tokio::spawn(async move { s.snapshot_index(&dst).await.unwrap() })
-        })
-        .collect();
-    for i in 0..20 {
+    let mut seq_of = std::collections::HashMap::new();
+    let mut snaps = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        let (s2, dst) = (
+            ObjectStore::open(&dir).unwrap(),
+            out.join(format!("snap-{i}.redb")),
+        );
+        snaps.push(tokio::spawn(async move {
+            s2.snapshot_index(&dst).await.unwrap()
+        }));
+        assert_eq!(
+            move_object(&s, &remote, "bkt", k).await,
+            SwapOutcome::Swapped
+        );
+        seq_of.insert(k.clone(), s.index_seq().await.unwrap());
         s.put_object("bkt", &format!("k{i}"), &b"x"[..], "text/plain", None)
             .await
             .unwrap();
@@ -129,6 +151,12 @@ async fn snapshots_run_beside_writes() {
         let seq = h.await.unwrap();
         let ix = Index::open(&out.join(format!("snap-{i}.redb"))).unwrap();
         assert_eq!(ix.index_seq().unwrap(), seq);
+        for k in &keys {
+            let remote_in_copy = ix.get_object("bkt", k).unwrap().segments[0]
+                .remote
+                .is_some();
+            assert_eq!(remote_in_copy, seq_of[k] <= seq, "snapshot {i} key {k}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);

@@ -18,6 +18,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Distinguishes temp files of concurrent snapshots in one process.
+/// The highest sequence number [`Index::bump_seq_past`] accepts: half the range, so
+/// at least 2^63 swaps remain after any bump.
+pub(crate) const MAX_SEQ_BUMP: u64 = u64::MAX / 2;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 macro_rules! table_names {
@@ -52,28 +56,38 @@ impl Index {
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let res = self.copy_into(&tmp).and_then(|seq| {
+        // Created here, never truncating: a path someone else holds is refused and left
+        // alone, so everything below may remove `tmp` as ours.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let linked = self.copy_into(file, &tmp).and_then(|seq| {
             std::fs::hard_link(&tmp, dst).map_err(|e| match e.kind() {
                 io::ErrorKind::AlreadyExists => exists(dst),
                 _ => e.into(),
             })?;
             Ok(seq)
         });
-        // Both paths name one inode once linked; on failure this drops the partial copy.
-        let removed = std::fs::remove_file(&tmp);
-        let seq = res?;
-        removed?;
+        let seq = match linked {
+            Ok(seq) => seq,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        // `dst` is linked: a failed unlink of the temp name only leaves a stray file, and
+        // the snapshot itself is still made durable and returned.
+        if let Err(e) = std::fs::remove_file(&tmp) {
+            tracing::warn!(tmp = %tmp.display(), error = %e, "index snapshot: temp file left behind");
+        }
         File::open(&dir)?.sync_all()?;
         Ok(seq)
     }
 
-    fn copy_into(&self, tmp: &Path) -> Result<u64> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(tmp)?;
+    fn copy_into(&self, file: File, tmp: &Path) -> Result<u64> {
         // `mode` is masked by the umask; make it exactly 0600 whatever the umask.
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         let copy = redb::Builder::new().create_file(file)?;
@@ -81,10 +95,13 @@ impl Index {
         let known = for_each_table!(table_names!());
         for t in r.list_tables()? {
             if !known.contains(&t.name()) {
-                return Err(ObjectError::Io(io::Error::other(format!(
-                    "index table {} is missing from for_each_table!: refusing a partial snapshot",
-                    t.name()
-                ))));
+                return Err(ObjectError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "index table {} is missing from for_each_table!: refusing a partial snapshot",
+                        t.name()
+                    ),
+                )));
             }
         }
         if let Some(t) = r.list_multimap_tables()?.next() {
@@ -110,10 +127,17 @@ impl Index {
     /// backup's, so the next swap would reuse a number an earlier backup already
     /// covered, and a release with that pre-restore number would free the new swap's
     /// local copy while no off-host index yet names its remote one.
+    ///
+    /// An `n` above [`MAX_SEQ_BUMP`] is refused: no real index comes near it, and one that
+    /// close to `u64::MAX` would leave swaps no room to count up and wedge the mover.
     pub fn bump_seq_past(&self, n: u64) -> Result<()> {
-        let next = n
-            .checked_add(1)
-            .ok_or_else(|| ObjectError::Io(io::Error::other("swap sequence overflow")))?;
+        if n > MAX_SEQ_BUMP {
+            return Err(ObjectError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("swap sequence {n} leaves no headroom: refusing to bump past it"),
+            )));
+        }
+        let next = n + 1;
         self.write(|w| {
             let mut m = w.open_table(META)?;
             let cur = m.get(SWAP_SEQ)?.map_or(0, |v| v.value());
@@ -190,10 +214,54 @@ mod tests {
         })
         .unwrap();
         let dst = dir.join("snap.redb");
-        assert!(ix.snapshot_to(&dst).is_err());
+        let err = ix.snapshot_to(&dst).unwrap_err();
+        assert!(
+            matches!(&err, ObjectError::Io(e) if e.kind() == io::ErrorKind::InvalidData
+                && e.to_string().contains("index table unlisted is missing from for_each_table!")),
+            "{err:?}"
+        );
         assert!(!dst.exists());
         let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(leftovers.len(), 1, "temp copy removed: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A temp path that already exists is someone else's: refused, and left in place.
+    #[test]
+    fn snapshot_leaves_a_foreign_temp_file_alone() {
+        let dir = std::env::temp_dir().join(format!("jkb-ix-snap-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ix = Index::open(&dir.join("ix.redb")).unwrap();
+        let next = TMP_SEQ.load(Ordering::Relaxed);
+        let foreign: Vec<_> = (next..next + 64)
+            .map(|i| dir.join(format!(".snap.redb.tmp-{}-{i}", std::process::id())))
+            .collect();
+        for f in &foreign {
+            std::fs::write(f, b"not ours").unwrap();
+        }
+        let err = ix.snapshot_to(&dir.join("snap.redb")).unwrap_err();
+        assert!(matches!(&err, ObjectError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert!(
+            foreign
+                .iter()
+                .all(|f| std::fs::read(f).unwrap() == b"not ours")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bump never lowers the number and refuses one with no headroom left.
+    #[test]
+    fn bump_refuses_a_sequence_without_headroom() {
+        let dir = std::env::temp_dir().join(format!("jkb-ix-bump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ix = Index::open(&dir.join("ix.redb")).unwrap();
+        ix.bump_seq_past(MAX_SEQ_BUMP).unwrap();
+        assert_eq!(ix.index_seq().unwrap(), MAX_SEQ_BUMP + 1);
+        assert!(ix.bump_seq_past(MAX_SEQ_BUMP + 1).is_err());
+        assert!(ix.bump_seq_past(u64::MAX).is_err());
+        assert_eq!(ix.index_seq().unwrap(), MAX_SEQ_BUMP + 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
