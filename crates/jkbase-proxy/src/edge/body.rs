@@ -4,6 +4,7 @@
 //! when the visitor goes.
 
 use super::EdgeInner;
+use super::disk::TenantFile;
 use super::limits::{BodyPermit, ProjectLimits};
 use super::meter::EdgeMeter;
 use super::read;
@@ -11,7 +12,6 @@ use super::resolve::AnswerBody;
 use crate::body::ProxyBody;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, SizeHint};
-use std::fs::File;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ struct FileBody {
     edge: Arc<EdgeInner>,
     project_id: Arc<str>,
     project: Arc<ProjectLimits>,
-    file: Arc<File>,
+    file: Arc<TenantFile>,
     offset: u64,
     remaining: u64,
     /// A read from disk in progress.
@@ -61,13 +61,7 @@ impl Body for FileBody {
         if self.pending.is_none() {
             // A file shorter than its length said fails the response (an error here) rather
             // than send fewer bytes than its Content-Length promised.
-            match read::try_cached(
-                &self.edge,
-                &self.project,
-                &self.file,
-                self.offset,
-                self.want(),
-            ) {
+            match read::try_cached(&self.project, &self.file, self.offset, self.want()) {
                 Ok(Some(chunk)) => return Poll::Ready(Some(Ok(self.take(chunk)))),
                 Ok(None) => {}
                 Err(e) => return Poll::Ready(Some(Err(e))),

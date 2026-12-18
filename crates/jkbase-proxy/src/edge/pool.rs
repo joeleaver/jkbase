@@ -9,7 +9,12 @@
 //! queues ahead of another's: a visitor of a quiet project waits behind at most one job per
 //! busy project, as blk-throttle's per-cgroup round robin does for builds (#155). The thread
 //! count bounds the edge's whole disk queue depth.
+//!
+//! Every job runs inside [`disk::charged`] for the project its slot is for, so whatever a job
+//! has the disk read is paid by that project, and a job gets the leave ([`disk::Disk`]) it needs
+//! to touch a tenant file only there. Callers pass a job, not a charge.
 
+use super::disk::{self, Charge, Disk};
 use super::limits::ReadPermit;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -82,23 +87,40 @@ impl ReadPool {
         Ok(Self { shared })
     }
 
+    /// Run `f` for `project` on the pool, charged to the project of `slot` as `kind`, once
+    /// its disk budget is out of debt. `None` if `f` panicked.
+    ///
+    /// Waiting for the budget debits nothing, so a caller that goes away then costs nothing.
+    /// Once queued (synchronously, right after the wait) the job always runs and pays for what
+    /// it read, whether or not its caller is still there.
+    pub(crate) async fn run<T: Send + 'static>(
+        &self,
+        project: &str,
+        slot: ReadPermit,
+        kind: Charge,
+        f: impl FnOnce(&Disk) -> T + Send + 'static,
+    ) -> Option<T> {
+        slot.project().out_of_debt().await;
+        self.submit(project, slot, kind, f).await.ok()
+    }
+
     /// Queue `f` in `project`'s turn, now (no await): the answer comes on the receiver, an
     /// error if the job panicked.
     ///
     /// The job owns `slot`, the project's queue slot, and frees it only when it has run: a
     /// caller that goes away (a visitor who disconnects) can't free its slot while its job
     /// still waits, so a project's queue stays within its cap however often its callers give
-    /// up. Queuing is synchronous so that a caller can debit a read and queue it in one step
-    /// ([`super::limits`]).
-    pub(crate) fn submit<T: Send + 'static>(
+    /// up.
+    fn submit<T: Send + 'static>(
         &self,
         project: &str,
         slot: ReadPermit,
-        f: impl FnOnce() -> T + Send + 'static,
+        kind: Charge,
+        f: impl FnOnce(&Disk) -> T + Send + 'static,
     ) -> oneshot::Receiver<T> {
         let (tx, rx) = oneshot::channel();
         let job: Job = Box::new(move || {
-            let out = f();
+            let out = disk::charged(slot.project(), kind, f);
             drop(slot);
             // The caller may have gone; its answer is then simply dropped.
             let _ = tx.send(out);
@@ -171,15 +193,17 @@ mod tests {
         let (p, q) = (limits.project("p"), limits.project("q"));
         let pool = ReadPool::new(1).unwrap();
         assert_eq!(
-            pool.submit("p", p.try_read().unwrap(), || 2 + 2).await.ok(),
+            pool.submit("p", p.try_read().unwrap(), Charge::Data, |_| 2 + 2)
+                .await
+                .ok(),
             Some(4)
         );
-        let panics = pool.submit("p", p.try_read().unwrap(), || -> u8 {
+        let panics = pool.submit("p", p.try_read().unwrap(), Charge::Data, |_| -> u8 {
             panic!("hostile bytes")
         });
         assert!(panics.await.is_err());
         assert_eq!(
-            pool.submit("q", q.try_read().unwrap(), || "still up")
+            pool.submit("q", q.try_read().unwrap(), Charge::Data, |_| "still up")
                 .await
                 .ok(),
             Some("still up")
@@ -197,7 +221,7 @@ mod tests {
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
         // Queued, then the caller goes: the visitor disconnected.
-        let call = pool.submit("p", p.try_read().unwrap(), move || {
+        let call = pool.submit("p", p.try_read().unwrap(), Charge::Data, move |_| {
             go_rx.recv().unwrap();
             ran_tx.send(()).unwrap();
         });

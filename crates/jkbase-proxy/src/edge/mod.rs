@@ -6,7 +6,8 @@
 //!   opens every tenant path with `openat2` confined beneath its folder.
 //! - [`limits`], [`pool`] and [`read`] keep any one tenant to its share: body permits held
 //!   for each response's life, a per-project queue on the edge's own round-robin read pool, and
-//!   a per-project disk budget for page-cache misses (the edge's `io.max`).
+//!   a per-project disk budget (the edge's `io.max`), charged by measuring every disk read in
+//!   one place, [`disk`], the only way to a tenant's bytes.
 //! - [`EdgeMode::Compare`] (the default) leaves every answer to the VM and compares a sample
 //!   off the response path ([`compare`]). [`EdgeMode::Serve`], globally or for listed
 //!   projects, sends the edge's answer itself and counts its bytes ([`meter`]).
@@ -19,6 +20,7 @@
 mod beneath;
 mod body;
 mod compare;
+mod disk;
 mod limits;
 mod meter;
 mod pool;
@@ -34,6 +36,7 @@ pub use meter::{EdgeMeter, EdgeStats, EdgeStatsSnapshot};
 use crate::body::ProxyBody;
 use crate::forward::{bad_gateway, forward_request};
 use crate::{ClientInfo, SharedState};
+use disk::{Charge, HostingRoot};
 use hyper::{Request, Response};
 use jkbase_common::served_deployment::{ServedDeployment, ServedDeployments};
 use limits::ReadLimits;
@@ -41,7 +44,6 @@ use pool::ReadPool;
 use request::EdgeRequest;
 use resolve::Resolved;
 use std::collections::HashSet;
-use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,7 +89,7 @@ pub(crate) struct EdgeInner {
     serve_projects: HashSet<String>,
     sample_one_in: u32,
     served: ServedDeployments,
-    hosting: OwnedFd,
+    hosting: HostingRoot,
     compares: Arc<Semaphore>,
     limits: ReadLimits,
     pool: ReadPool,
@@ -100,14 +102,14 @@ impl StaticEdge {
     /// Open the hosting root and build the edge over the version table `served`.
     pub fn new(config: EdgeConfig, served: ServedDeployments) -> std::io::Result<Self> {
         let budget = config.limits.project_read_bps > 0 || config.limits.project_read_iops > 0;
-        if budget && !read::io_accounting_available() {
+        if budget && !disk::accounting_available() {
             // Every measurement would read 0 and the budget would charge nothing.
             return Err(std::io::Error::other(
                 "static edge read budget needs per-task I/O accounting \
                  (CONFIG_TASK_IO_ACCOUNTING, /proc/self/io)",
             ));
         }
-        let hosting = beneath::open_base(&config.hosting_dir)?;
+        let hosting = HostingRoot::new(beneath::open_base(&config.hosting_dir)?);
         Ok(Self {
             inner: Arc::new(EdgeInner {
                 mode: config.mode,
@@ -220,10 +222,12 @@ impl EdgeInner {
         };
         let edge = self.clone();
         let pid = project_id.to_string();
-        let resolved = read::run_metered(self, project_id, &project, slot, move || {
-            resolve::resolve(edge.hosting.as_fd(), &pid, &served, &request)
-        })
-        .await?;
+        let job =
+            move |d: &disk::Disk| resolve::resolve(edge.hosting.fd(d), &pid, &served, &request);
+        let resolved = self
+            .pool
+            .run(project_id, slot, Charge::Metadata, job)
+            .await?;
         let Resolved::Answer(answer) = resolved else {
             return None;
         };

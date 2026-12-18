@@ -9,12 +9,13 @@
 //!   reads are queued or running on the edge's own pool ([`super::pool`]) at once, and the pool
 //!   takes projects in turn. One tenant can't fill the pool, and can't make the disk queue it
 //!   ahead of everyone else.
-//! - **Disk budget.** Reads that miss the page cache are charged to a per-project byte and
+//! - **Disk budget.** What the disk reads for a project is charged to a per-project byte and
 //!   operation budget, the edge's equivalent of `io.max`: host-side reads aren't under any VM's
 //!   cgroup, so without this a flood of distinct large files would reach the hard disks at
-//!   whatever rate the visitors ask. Reads the page cache already holds are free, so a popular
-//!   site isn't slowed by its own success. A project over budget waits (its own bodies slow
-//!   down); nobody else does.
+//!   whatever rate the visitors ask. Charges are measured where the read happens
+//!   ([`super::disk`]); reads the page cache already holds are free, so a popular site isn't
+//!   slowed by its own success. A project over budget waits (its own bodies slow down); nobody
+//!   else does.
 //!
 //! The per-project state is kept only while it matters: an entry nothing holds and whose budget
 //! has refilled is the same as a fresh one, so it is dropped.
@@ -60,11 +61,10 @@ impl Default for ReadLimitsConfig {
 
 /// A token bucket of bytes and operations, refilled continuously, holding at most one second's
 /// worth. A reader first waits, debiting nothing, until the balance is out of debt; then its
-/// read is debited (possibly into debt) and queued in one step, with no await between, so a
-/// debited read always happens and a reader that gives up while waiting costs nothing. At
-/// most [`ReadLimitsConfig::reads_per_project`] reads are debited ahead of the balance, plus
-/// what the project's queued opens are found to have read ([`ProjectLimits::debit`]), so the
-/// debt stays bounded however often visitors give up.
+/// read runs, and what the disk read for it is debited (possibly into debt) when it has
+/// ([`super::disk::charged`]). A reader that gives up while waiting costs nothing; one that
+/// gives up later has already queued its read, which still runs and pays. The debt past zero
+/// is bounded by what can pass the wait at once (`read.rs`).
 #[derive(Debug)]
 struct Budget {
     bytes: f64,
@@ -126,6 +126,7 @@ impl Budget {
 
 /// One project's share.
 pub(crate) struct ProjectLimits {
+    cfg: Arc<ReadLimitsConfig>,
     bodies: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     budget: Mutex<Budget>,
@@ -144,14 +145,21 @@ pub(crate) struct BodyPermit {
 /// [`BodyPermit`] does).
 pub(crate) struct ReadPermit {
     _permit: OwnedSemaphorePermit,
-    _limits: Arc<ProjectLimits>,
+    limits: Arc<ProjectLimits>,
+}
+
+impl ReadPermit {
+    /// The project the slot is for: the one its read is charged to.
+    pub(crate) fn project(&self) -> &Arc<ProjectLimits> {
+        &self.limits
+    }
 }
 
 /// Drop idle entries once the map holds this many.
 const PRUNE_AT: usize = 1024;
 
 pub(crate) struct ReadLimits {
-    cfg: ReadLimitsConfig,
+    cfg: Arc<ReadLimitsConfig>,
     bodies: Arc<Semaphore>,
     projects: Mutex<HashMap<String, Arc<ProjectLimits>>>,
 }
@@ -161,12 +169,8 @@ impl ReadLimits {
         Self {
             bodies: Arc::new(Semaphore::new(cfg.max_bodies)),
             projects: Mutex::new(HashMap::new()),
-            cfg,
+            cfg: Arc::new(cfg),
         }
-    }
-
-    pub(crate) fn config(&self) -> &ReadLimitsConfig {
-        &self.cfg
     }
 
     pub(crate) fn project(&self, project_id: &str) -> Arc<ProjectLimits> {
@@ -189,6 +193,7 @@ impl ReadLimits {
             });
         }
         let p = Arc::new(ProjectLimits {
+            cfg: self.cfg.clone(),
             bodies: Arc::new(Semaphore::new(self.cfg.bodies_per_project)),
             reads: Arc::new(Semaphore::new(self.cfg.reads_per_project)),
             budget: Mutex::new(Budget::full(&self.cfg, Instant::now())),
@@ -220,7 +225,7 @@ impl ProjectLimits {
         let permit = self.reads.clone().try_acquire_owned().ok()?;
         Some(ReadPermit {
             _permit: permit,
-            _limits: self.clone(),
+            limits: self.clone(),
         })
     }
 
@@ -234,15 +239,15 @@ impl ProjectLimits {
             .expect("the semaphore is never closed");
         ReadPermit {
             _permit: permit,
-            _limits: self.clone(),
+            limits: self.clone(),
         }
     }
 
     /// Wait until the project's disk budget is out of debt. Debits nothing, so a caller that
     /// gives up here costs the project nothing.
-    pub(crate) async fn out_of_debt(&self, cfg: &ReadLimitsConfig) {
+    pub(crate) async fn out_of_debt(&self) {
         loop {
-            let wait = self.budget().wait(cfg, Instant::now());
+            let wait = self.budget().wait(&self.cfg, Instant::now());
             if wait.is_zero() {
                 return;
             }
@@ -251,14 +256,21 @@ impl ProjectLimits {
     }
 
     /// Whether the project's disk budget is in debt now.
-    pub(crate) fn in_debt(&self, cfg: &ReadLimitsConfig) -> bool {
-        !self.budget().wait(cfg, Instant::now()).is_zero()
+    pub(crate) fn in_debt(&self) -> bool {
+        !self.budget().wait(&self.cfg, Instant::now()).is_zero()
     }
 
-    /// Debit disk reads to the budget. Callers debit only a read that is sure to happen (queued
-    /// in the same step), or one that already has.
-    pub(crate) fn debit(&self, cfg: &ReadLimitsConfig, bytes: u64, ops: u64) {
-        self.budget().debit(cfg, Instant::now(), bytes, ops);
+    /// Debit what the disk has read. Only [`super::disk::charged`] calls this, with what it
+    /// measured.
+    pub(crate) fn debit(&self, bytes: u64, ops: u64) {
+        self.budget().debit(&self.cfg, Instant::now(), bytes, ops);
+    }
+
+    /// Debit a full second of the budget: what a read the kernel couldn't measure is charged
+    /// (fail closed; `getrusage` failing is not expected).
+    pub(crate) fn debit_unmeasured(&self) {
+        let (bytes, ops) = (self.cfg.project_read_bps, self.cfg.project_read_iops);
+        self.debit(bytes, ops);
     }
 
     fn budget(&self) -> std::sync::MutexGuard<'_, Budget> {
@@ -267,8 +279,8 @@ impl ProjectLimits {
 
     /// How long a reader would wait now (tests).
     #[cfg(test)]
-    pub(crate) fn debt_wait(&self, cfg: &ReadLimitsConfig) -> Duration {
-        self.budget().wait(cfg, Instant::now())
+    pub(crate) fn debt_wait(&self) -> Duration {
+        self.budget().wait(&self.cfg, Instant::now())
     }
 }
 

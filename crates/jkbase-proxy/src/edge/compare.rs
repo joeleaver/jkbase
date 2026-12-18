@@ -13,9 +13,10 @@
 //! from file times), so they aren't compared, and the edge resolves the request without its
 //! validators: a VM 304 is compared as the 200 it confirms.
 
+use super::disk::{Charge, Disk};
 use super::limits::ProjectLimits;
 use super::meter::EdgeStats;
-use super::read::{SLOW_CHUNK, read_chunk, run_metered};
+use super::read::{SLOW_CHUNK, read_chunk};
 use super::resolve::{AnswerBody, EdgeAnswer, Resolved, resolve};
 use super::{EdgeInner, Sampled};
 use crate::body::ProxyBody;
@@ -24,7 +25,6 @@ use hyper::body::{Body, Bytes, Frame, SizeHint};
 use hyper::header::{self, HeaderMap, HeaderName};
 use hyper::{Response, StatusCode};
 use sha2::{Digest, Sha256};
-use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -205,9 +205,10 @@ async fn run(
             let slot = project.try_read().ok_or(Skipped::Busy)?;
             let job = {
                 let (edge, project_id) = (edge.clone(), project_id.clone());
-                move || resolve(edge.hosting.as_fd(), &project_id, &served, &request)
+                move |d: &Disk| resolve(edge.hosting.fd(d), &project_id, &served, &request)
             };
-            let resolved = run_metered(&edge, &project_id, &project, slot, job)
+            let resolved = (edge.pool)
+                .run(&project_id, slot, Charge::Metadata, job)
                 .await
                 .ok_or(Skipped::Incomplete)?;
             match resolved {
