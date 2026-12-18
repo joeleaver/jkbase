@@ -1,0 +1,307 @@
+//! The job against a versioned in-memory S3 over local HTTP: what reaches the provider, in
+//! which order, and what the catalogue says afterwards.
+
+use super::*;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use jkbase_backup::record::{open_record, open_retire_note};
+use jkbase_control::store::{Project, ProjectState};
+use jkbase_s3::{S3Client, S3Config, StorageClass};
+use jkbase_seal::{HostKey, Identity};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Every PUT in order, as (key, version, body); `fail` makes every request a 500.
+#[derive(Default)]
+struct Provider {
+    puts: Mutex<Vec<(String, String, Vec<u8>)>>,
+    fail: AtomicBool,
+}
+
+impl Provider {
+    fn keys(&self) -> Vec<String> {
+        let puts = self.puts.lock().unwrap();
+        puts.iter()
+            .map(|(k, _, _)| match k.split_once('/') {
+                Some((prefix, _)) => format!("{prefix}/"),
+                None => k.clone(),
+            })
+            .collect()
+    }
+
+    fn bodies(&self, prefix: &str) -> Vec<Vec<u8>> {
+        let puts = self.puts.lock().unwrap();
+        puts.iter()
+            .filter(|(k, _, _)| k.starts_with(prefix))
+            .map(|(_, _, b)| b.clone())
+            .collect()
+    }
+}
+
+async fn serve(p: Arc<Provider>) -> String {
+    let app = axum::Router::new().fallback(
+        move |method: Method, uri: Uri, _h: HeaderMap, body: Bytes| {
+            let p = p.clone();
+            async move {
+                if p.fail.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        HeaderMap::new(),
+                        Vec::new(),
+                    );
+                }
+                let key = uri.path().trim_start_matches("/b/").to_string();
+                let version = uri
+                    .query()
+                    .and_then(|q| q.strip_prefix("versionId="))
+                    .map(str::to_string);
+                let mut headers = HeaderMap::new();
+                let mut puts = p.puts.lock().unwrap();
+                if method == Method::PUT {
+                    let v = format!("v{}", puts.len() + 1);
+                    headers.insert("x-amz-version-id", v.parse().unwrap());
+                    puts.push((key, v, body.to_vec()));
+                    return (StatusCode::OK, headers, Vec::new());
+                }
+                let found = puts
+                    .iter()
+                    .find(|(k, v, _)| *k == key && Some(v) == version.as_ref());
+                match (method, found) {
+                    (Method::HEAD, Some((_, v, b))) => {
+                        headers.insert("x-amz-version-id", v.parse().unwrap());
+                        headers.insert("content-length", b.len().into());
+                        headers.insert(
+                            "last-modified",
+                            "Wed, 16 Dec 2026 00:00:00 GMT".parse().unwrap(),
+                        );
+                        (StatusCode::OK, headers, Vec::new())
+                    }
+                    _ => (StatusCode::NOT_FOUND, headers, Vec::new()),
+                }
+            }
+        },
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+struct Harness {
+    dir: tempfile::TempDir,
+    store: Store,
+    provider: Arc<Provider>,
+    keeper: Identity,
+    worker: Worker,
+}
+
+async fn harness() -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("ctl.redb")).unwrap();
+    let provider = Arc::<Provider>::default();
+    let s3 = S3Client::new(S3Config {
+        endpoint: serve(provider.clone()).await,
+        region: "r".into(),
+        bucket: "b".into(),
+        access_key: "AK".into(),
+        secret_key: "SK".into(),
+        allow_http: true,
+        forbid_host: None,
+    })
+    .unwrap();
+    let keeper = Identity::generate();
+    let recovery = Identity::generate().to_public();
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir(&work_dir).unwrap();
+    let sender = jkbase_backup::Sender::new(
+        s3,
+        vec![keeper.to_public(), recovery.clone()],
+        StorageClass::Standard,
+        work_dir.clone(),
+    )
+    .unwrap();
+    let setup = Setup {
+        sender,
+        host_key: HostKey::create_file(&dir.path().join("host.key")).unwrap(),
+        recovery,
+        work_dir,
+    };
+    let worker = Worker::new(setup, store.clone());
+    Harness {
+        dir,
+        store,
+        provider,
+        keeper,
+        worker,
+    }
+}
+
+impl Harness {
+    /// A project with a database backup tar; returns its copy job.
+    fn project_with_tar(&self, id: &str) -> DbCopy {
+        self.store
+            .create_project(&Project {
+                id: id.into(),
+                name: id.into(),
+                tenant_id: Some("t1".into()),
+                current_version: None,
+                state: ProjectState::Stopped,
+                vm_ip: None,
+                domains: Vec::new(),
+                generation: None,
+                offsite_backup: false,
+            })
+            .unwrap();
+        let tar = self.dir.path().join(format!("{id}.tar"));
+        std::fs::write(&tar, format!("made-up database of {id}").repeat(100)).unwrap();
+        DbCopy {
+            project_id: id.into(),
+            generation: self.store.project_generation(id).unwrap().unwrap(),
+            tar,
+            taken_unix: now_unix(),
+        }
+    }
+
+    fn work_dir_is_empty(&self) -> bool {
+        std::fs::read_dir(self.dir.path().join("work"))
+            .unwrap()
+            .next()
+            .is_none()
+    }
+}
+
+#[tokio::test]
+async fn a_first_copy_sends_the_key_home_before_using_it() {
+    let mut h = harness().await;
+    let job = h.project_with_tar("p1");
+    h.worker.round(vec![job.clone()]).await;
+    // P0-KEY-1: the control store holding the new key, then the file, its record, and the
+    // control store again so the catalogue row is off-host too.
+    assert_eq!(
+        h.provider.keys(),
+        ["control-store", "o/", "r/", "control-store"]
+    );
+    let state = h
+        .store
+        .project_data_key("p1", &job.generation, &h.worker.setup.host_key)
+        .unwrap();
+    assert!(matches!(state, DataKeyState::Confirmed { .. }));
+
+    let record = open_record(&h.keeper, &h.provider.bodies("r/")[0]).unwrap();
+    let items = h.store.list_backup_items("p1").unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(record.item, items[0].0);
+    assert_eq!(record.kind, ItemKind::Database);
+    assert_eq!(record.files.len(), 1);
+    let copies = h.store.list_backup_copies(&items[0].0).unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].taken_unix, job.taken_unix);
+    assert!(
+        h.work_dir_is_empty(),
+        "sealed temp files and snapshots are removed"
+    );
+
+    // A second copy the same day goes without a key round-trip; a third is over the allowance.
+    h.worker.round(vec![job.clone()]).await;
+    h.worker.round(vec![job]).await;
+    assert_eq!(h.provider.bodies("o/").len(), 2);
+    assert_eq!(h.provider.bodies("r/").len(), 2);
+    assert_eq!(h.provider.keys().last().unwrap(), "control-store");
+}
+
+#[tokio::test]
+async fn a_project_deleted_or_recreated_since_the_backup_gets_nothing() {
+    let mut h = harness().await;
+    let mut job = h.project_with_tar("p1");
+    job.generation = "an-older-incarnation".into();
+    h.worker.round(vec![job.clone()]).await;
+    assert!(h.provider.bodies("o/").is_empty());
+    assert!(h.store.list_backup_items("p1").unwrap().is_empty());
+    let real = h.store.project_generation("p1").unwrap().unwrap();
+    let state = h
+        .store
+        .project_data_key("p1", &real, &h.worker.setup.host_key)
+        .unwrap();
+    assert!(
+        matches!(state, DataKeyState::Missing),
+        "no key minted for the old one"
+    );
+}
+
+#[tokio::test]
+async fn a_delete_sends_a_retire_note_then_the_control_store_once() {
+    let mut h = harness().await;
+    let job = h.project_with_tar("p1");
+    h.worker.round(vec![job]).await;
+    let item = h.store.list_backup_items("p1").unwrap()[0].0;
+    let before = h.provider.keys().len();
+
+    h.store.tombstone_project("p1").unwrap();
+    h.worker.round(vec![]).await;
+    assert_eq!(h.provider.keys()[before..], ["t/", "control-store"]);
+    let note = open_retire_note(&h.keeper, &h.provider.bodies("t/")[0]).unwrap();
+    assert_eq!(note.item, item);
+    assert!(h.store.pending_retire_notes().unwrap().is_empty());
+
+    // Nothing new and the control store not due: a quiet round sends nothing.
+    h.worker.round(vec![]).await;
+    assert_eq!(h.provider.keys().len(), before + 2);
+}
+
+#[tokio::test]
+async fn a_failing_provider_changes_nothing_and_the_next_round_catches_up() {
+    let mut h = harness().await;
+    let job = h.project_with_tar("p1");
+    h.provider.fail.store(true, Ordering::SeqCst);
+    h.worker.round(vec![job.clone()]).await;
+    assert!(h.provider.keys().is_empty());
+    assert_eq!(h.store.control_store_sent_unix().unwrap(), None);
+    let state = h
+        .store
+        .project_data_key("p1", &job.generation, &h.worker.setup.host_key)
+        .unwrap();
+    assert!(
+        matches!(state, DataKeyState::Pending { .. }),
+        "never confirmed by a failed copy"
+    );
+    assert!(h.work_dir_is_empty());
+
+    h.provider.fail.store(false, Ordering::SeqCst);
+    h.worker.round(vec![job]).await;
+    assert_eq!(
+        h.provider.keys(),
+        ["control-store", "o/", "r/", "control-store"]
+    );
+}
+
+#[tokio::test]
+async fn a_pruned_tar_is_skipped_and_the_rest_of_the_round_runs() {
+    let mut h = harness().await;
+    let gone = h.project_with_tar("p1");
+    std::fs::remove_file(&gone.tar).unwrap();
+    let kept = h.project_with_tar("p2");
+    h.worker.round(vec![gone, kept]).await;
+    assert_eq!(h.provider.bodies("o/").len(), 1);
+    assert!(
+        h.store
+            .list_backup_items("p1")
+            .unwrap()
+            .iter()
+            .all(|(item, _)| { h.store.list_backup_copies(item).unwrap().is_empty() })
+    );
+    assert_eq!(h.provider.keys().last().unwrap(), "control-store");
+}
+
+#[tokio::test]
+async fn the_control_store_goes_when_due_even_with_nothing_new() {
+    let mut h = harness().await;
+    h.worker.round(vec![]).await;
+    assert_eq!(h.provider.keys(), ["control-store"]);
+    h.worker.round(vec![]).await;
+    assert_eq!(h.provider.keys().len(), 1, "not again within the day");
+    h.store
+        .record_control_store_sent(now_unix() - CONTROL_STORE_EVERY_SECS)
+        .unwrap();
+    h.worker.round(vec![]).await;
+    assert_eq!(h.provider.keys().len(), 2);
+}

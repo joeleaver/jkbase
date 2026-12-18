@@ -267,6 +267,12 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_SES_EVENTS_TOPIC_ARN")]
     pub(crate) mail_ses_events_topic_arn: Option<String>,
 
+    /// Off-host backups: a TOML file owned by this server's user (see `offsite/config.rs`)
+    /// naming the bucket, its key-pair file, the host key, the keeper's and recovery keys and
+    /// a work dir. Checked at boot; any fault stops the server. Unset = no off-host backups.
+    #[arg(long, env = "JKBASE_BACKUP_CONFIG")]
+    pub(crate) backup_config: Option<PathBuf>,
+
     /// Path of the mail edge's policy socket (jkbase-mail's `--policy-socket`). Unset = no socket.
     #[arg(long, env = "JKBASE_MAIL_SOCKET")]
     pub(crate) mail_socket: Option<PathBuf>,
