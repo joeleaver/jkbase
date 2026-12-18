@@ -19,6 +19,8 @@ pub mod mail_address;
 pub mod mail_inbound;
 pub mod mail_marketing;
 pub mod routing;
+/// Which deployment each project serves: the proxy's version table (static edge, Part A).
+pub mod served_deployment;
 pub mod source_globs;
 /// SigV4 now lives in the `jkbase-sigv4` leaf crate (so the tenant object-store
 /// client can depend on just the signer, not this whole crate). Re-exported here
@@ -43,3 +45,24 @@ pub mod storage;
 pub const AGENT_PROTOCOL_VERSION: u32 = 1;
 /// The header the agent stamps its [`AGENT_PROTOCOL_VERSION`] into on health responses.
 pub const AGENT_PROTOCOL_HEADER: &str = "X-Jkbase-Agent-Proto";
+
+/// The path segment that names the agent's host-only control namespace (`/_jkbase/health`,
+/// `/logs`, `/sync`, `/resync-clock`, `/db*`). The host reaches these by connecting straight to
+/// the VM; they are never a public address. The public proxy refuses ANY request whose first
+/// path segment decodes to this on a tenant host (`jkbase-proxy` `control_path`), and the agent
+/// refuses `/_jkbase/*` on loopback and on any request bearing [`EDGE_STAMPED_HEADERS`].
+pub const AGENT_CONTROL_SEGMENT: &str = "_jkbase";
+
+/// Headers the public proxy stamps on EVERY request it forwards to a tenant VM (replacing any
+/// inbound copy), and that no host→agent caller ever sends. Their presence is how the agent
+/// tells an edge-forwarded request from a host call: both arrive over eth0 from the host's
+/// bridge address, so the source can't. The agent refuses its control endpoints on a request
+/// carrying any of them — the second fence behind the proxy's own path refusal, so a parser
+/// differential between the two can't reopen the endpoints. Keep in step with
+/// `jkbase-proxy` `build_forward_headers` (a proxy test pins that every one is stamped).
+pub const EDGE_STAMPED_HEADERS: [&str; 4] = [
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "x-forwarded-proto",
+];

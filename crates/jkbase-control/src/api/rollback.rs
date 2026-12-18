@@ -101,8 +101,13 @@ pub(super) async fn do_rollback(
     precheck_deployment(state, &project.id, deploy_path).await?;
 
     let proj_dir = state.deploy_dir.join(&project.id);
-    let before = PreActivation::capture(state, project, &proj_dir.join("live"), false).await;
-    swap_live(&proj_dir, deploy_path).await?;
+    let mut before = PreActivation::capture(state, project, &proj_dir.join("live"), false).await;
+    // Withdrawn before `live` moves, recorded again at the commit point (see `served.rs`).
+    before.withdraw_served(state, &project.id)?;
+    if let Err(e) = swap_live(&proj_dir, deploy_path).await {
+        before.reinstate_served(state, project);
+        return Err(e.into());
+    }
 
     project.current_version = Some(target);
     project.state = crate::store::ProjectState::Active;
@@ -112,10 +117,10 @@ pub(super) async fn do_rollback(
 
     // Rebuild the content image from the now-current `live` and restart the VM. A refusal
     // (nothing on the runtime touched) puts `live` back, as in `activate_deployment`.
-    if let Some(cb) = &state.deploy_callback
-        && let Err(e) = cb(project.id.clone(), target).await
-    {
-        if e.downcast_ref::<DeployRefused>().is_some() {
+    // Recording the served deployment at the commit point, as a deploy does.
+    let outcome = run_deploy_callback(state, project, target).await;
+    if let Err(e) = outcome.result {
+        if !outcome.committed && e.downcast_ref::<DeployRefused>().is_some() {
             before.restore(state, project).await;
         }
         return Err(e);

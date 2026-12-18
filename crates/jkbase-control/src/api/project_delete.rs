@@ -106,7 +106,7 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
 /// Everything else the control plane keeps per id: stored data (object-store root, managed-DB
 /// backups, git bare repo, logs, build + deployment records) and bookkeeping (schedules,
 /// metering, quota override + enforcement, admin-granted L4 egress override, DB tier, deploy
-/// version high-water mark, L4 port rows + transit secret).
+/// version high-water mark, served deployment, L4 port rows + transit secret).
 async fn purge_data(state: &AppState, id: &str, f: &mut Failures) {
     let s = &state.store;
     let dd = data_dir(state);
@@ -152,6 +152,13 @@ async fn purge_data(state: &AppState, id: &str, f: &mut Failures) {
     f.note("l4 egress override", s.remove_l4_egress_limits(id));
     f.note("db deployed tier", s.delete_deployed_tier(id));
     f.note("deploy version hwm", s.delete_deploy_version_hwm(id));
+    // Backstop: the tombstone already dropped it, in the same transaction as the row.
+    f.note(
+        "served deployment",
+        state
+            .served_deployments
+            .sync(id, || s.remove_served_deployment(id).map(|_| None)),
+    );
     // The server teardown quarantines + frees the ports first (threat M1); these are the
     // backstop when it didn't run (no orchestrator) and are no-ops after it.
     f.note("l4 port allocations", s.remove_all_port_allocations(id));

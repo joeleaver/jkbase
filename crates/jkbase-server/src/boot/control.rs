@@ -7,7 +7,7 @@ use crate::cli::Args;
 use crate::deploy::handle_deploy;
 use crate::deploy_gate::deploy_refusal;
 use crate::teardown::{drop_dedicated_db, handle_teardown};
-use jkbase_control::api::AppState;
+use jkbase_control::api::{AppState, DeployCommit};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
 use jkbase_proxy::DomainMap;
@@ -73,15 +73,17 @@ pub(crate) fn wire_lifecycle_callbacks(state: &mut AppState, planes: &Planes) {
     let routing_for_cb = planes.routing.clone();
     let domain_for_cb = planes.domains.clone();
     let shipper_for_cb = planes.shipper.clone();
-    state.deploy_callback = Some(Box::new(move |project_id: String, _version: u64| {
-        let platform = platform_for_cb.clone();
-        let routing = routing_for_cb.clone();
-        let domains = domain_for_cb.clone();
-        let shipper = shipper_for_cb.clone();
-        Box::pin(
-            async move { handle_deploy(&project_id, platform, routing, domains, shipper).await },
-        )
-    }));
+    state.deploy_callback = Some(Box::new(
+        move |project_id: String, _version: u64, commit: DeployCommit| {
+            let platform = platform_for_cb.clone();
+            let routing = routing_for_cb.clone();
+            let domains = domain_for_cb.clone();
+            let shipper = shipper_for_cb.clone();
+            Box::pin(async move {
+                handle_deploy(&project_id, platform, routing, domains, shipper, commit).await
+            })
+        },
+    ));
 
     let platform_for_precheck = planes.platform.clone();
     state.deploy_precheck_callback = Some(Box::new(

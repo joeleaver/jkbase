@@ -177,7 +177,8 @@ async fn restart_as_owner(
     // `live` symlink change (that's rollback) and no source rebuild (that's
     // deploy). `None` (e.g. tests without an orchestrator) is a no-op success.
     if let Some(cb) = &state.deploy_callback {
-        cb(id.to_string(), target)
+        // Not an activation: the served deployment (the version already live) is unchanged.
+        cb(id.to_string(), target, DeployCommit::unobserved())
             .await
             .map_err(RestartRefused::Failed)?;
     }

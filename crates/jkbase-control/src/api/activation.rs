@@ -102,8 +102,19 @@ pub(super) async fn activate_deployment(
     let proj_dir = state.deploy_dir.join(&project.id);
     let live_link = proj_dir.join("live");
     // What to restore if the deploy callback refuses after the swap (see below).
-    let before = PreActivation::capture(state, project, &live_link, true).await;
-    swap_live(&proj_dir, &deploy_path).await?;
+    let mut before = PreActivation::capture(state, project, &live_link, true).await;
+    // The served deployment goes BEFORE `live` moves (see `served.rs`): from the swap to the
+    // commit point the project has no entry, so nothing (a restart included) can pair the old
+    // entry with the new `live`. A failed withdrawal refuses the deploy, nothing swapped.
+    if let Err(e) = before.withdraw_served(state, &project.id) {
+        let _ = tokio::fs::remove_dir_all(&deploy_path).await;
+        return Err(e);
+    }
+    if let Err(e) = swap_live(&proj_dir, &deploy_path).await {
+        before.reinstate_served(state, project);
+        let _ = tokio::fs::remove_dir_all(&deploy_path).await;
+        return Err(e.into());
+    }
 
     project.current_version = Some(version);
     project.state = crate::store::ProjectState::Active;
@@ -136,15 +147,16 @@ pub(super) async fn activate_deployment(
         "deployment activated"
     );
 
-    if let Some(cb) = &state.deploy_callback
-        && let Err(e) = cb(project.id.clone(), version).await
-    {
+    // The commit point is inside the callback (see `run_deploy_callback`): the served deployment
+    // is recorded there, not at the swap above, which a refusal still reverts.
+    let outcome = run_deploy_callback(state, project, version).await;
+    if let Err(e) = outcome.result {
         // A refusal from the callback means it bailed before touching the runtime (e.g. the
         // owner-host gate flipped since the precheck, or a wake/hibernate outlasted its wait):
         // the old VM still runs the old tree, so put `live` and the store back on it rather than
         // let the next wake boot the refused one. Any other error is past teardown: the new tree
         // stays live (its metadata image may already be rebuilt — see the precheck comment).
-        if e.downcast_ref::<DeployRefused>().is_some() {
+        if !outcome.committed && e.downcast_ref::<DeployRefused>().is_some() {
             if before.restore(state, project).await {
                 let _ = state.store.remove_deployment(&project.id, version);
                 let _ = tokio::fs::remove_dir_all(&deploy_path).await;
@@ -276,6 +288,9 @@ pub(super) struct PreActivation {
     /// The schedule registry as it was (`None` when the caller doesn't reconcile schedules):
     /// restored verbatim, so `last_run` cadence survives the refused version's reconcile.
     schedules: Option<Vec<crate::store::ScheduleRecord>>,
+    /// The served deployment [`withdraw_served`](Self::withdraw_served) took before the swap,
+    /// put back only once `live` and `current_version` are back on its version.
+    served: Option<ServedDeployment>,
 }
 
 impl PreActivation {
@@ -295,14 +310,35 @@ impl PreActivation {
                     .list_schedules_for_project(&project.id)
                     .unwrap_or_default()
             }),
+            served: None,
         }
     }
 
-    /// Put `live` (removed if there was none), `current_version`, state and schedules back.
-    /// Returns false — leaving the store as-is, consistent with the still-swapped `live` — when
-    /// `live` can't be restored. Re-reads the project FRESH: a wake/hibernate may have written
+    /// Withdraw the project's served deployment ahead of the `live` swap (see `served.rs`),
+    /// keeping it to reinstate on a refusal. `Err`: don't swap.
+    pub(super) fn withdraw_served(
+        &mut self,
+        state: &AppState,
+        project_id: &str,
+    ) -> anyhow::Result<()> {
+        self.served = withdraw_served(state, project_id)?;
+        Ok(())
+    }
+
+    /// Put the withdrawn entry back (the swap didn't happen, or was undone).
+    pub(super) fn reinstate_served(&mut self, state: &AppState, project: &Project) {
+        if let Some(entry) = self.served.take() {
+            reinstate_served(state, project, entry);
+        }
+    }
+
+    /// Put `live` (removed if there was none), `current_version`, state, schedules and the served
+    /// deployment back. Returns false — leaving the store as-is, consistent with the
+    /// still-swapped `live`, and the project with no served entry — when `live` can't be
+    /// restored. The served entry comes back only once `current_version` is stored on its version
+    /// again, so every moment of the undo keeps it absent or matching `live`. Re-reads the project FRESH: a wake/hibernate may have written
     /// its state since the swap, and only the swap's own `Active` is reverted.
-    pub(super) async fn restore(self, state: &AppState, project: &mut Project) -> bool {
+    pub(super) async fn restore(mut self, state: &AppState, project: &mut Project) -> bool {
         let proj_dir = state.deploy_dir.join(&project.id);
         let restored = match &self.live {
             Some(prev) => swap_live(&proj_dir, prev).await,
@@ -323,9 +359,10 @@ impl PreActivation {
         if project.state == crate::store::ProjectState::Active {
             project.state = self.state;
         }
-        if let Err(e) = state.store.update_project(project) {
-            tracing::error!(project_id = %project.id, error = %e,
-                "refused deploy: failed to restore current_version");
+        match state.store.update_project(project) {
+            Ok(()) => self.reinstate_served(state, project),
+            Err(e) => tracing::error!(project_id = %project.id, error = %e,
+                "refused deploy: failed to restore current_version"),
         }
         if let Some(prev) = self.schedules {
             for cur in state

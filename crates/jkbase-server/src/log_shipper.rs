@@ -143,16 +143,22 @@ fn load_cursors(path: &Path) -> HashMap<String, Cursor> {
 }
 
 async fn fetch_logs(ip: &str, since: u64) -> Result<LogsResponse> {
+    fetch_logs_at(&format!("{ip}:{}", crate::agent_client::AGENT_PORT), since).await
+}
+
+/// Pull from the agent at `addr` directly — never through the public proxy, which refuses
+/// `/_jkbase/`; unstamped, so the agent's edge fence admits it.
+async fn fetch_logs_at(addr: &str, since: u64) -> Result<LogsResponse> {
     // Bound the whole connect->handshake->send->collect against a wedged agent so
     // neither the 2s steady-state poll nor the shutdown final-flush can hang (and
     // so the spawned `conn` task can't accumulate against an unresponsive guest).
     tokio::time::timeout(Duration::from_secs(3), async {
-        let stream = tokio::net::TcpStream::connect(format!("{ip}:80")).await?;
+        let stream = tokio::net::TcpStream::connect(addr).await?;
         let io = hyper_util::rt::TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
         tokio::spawn(conn);
 
-        let url = format!("http://{ip}:80/_jkbase/logs?since={since}");
+        let url = format!("http://{addr}/_jkbase/logs?since={since}");
         let req = hyper::Request::builder()
             .uri(url)
             .body(http_body_util::Empty::<hyper::body::Bytes>::new())?;
@@ -194,5 +200,18 @@ pub(crate) async fn log_shipper_loop(
         for (project_id, ip) in targets {
             shipper.ship(&project_id, &ip).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::agent_client::tests::{assert_host_shaped, recording_agent};
+
+    #[tokio::test]
+    async fn the_shipper_pulls_logs_from_the_agent_directly_unstamped() {
+        let (addr, seen) = recording_agent().await;
+        let resp = super::fetch_logs_at(&addr, 42).await.unwrap();
+        assert_eq!(resp.boot_id, "b");
+        assert_host_shaped(&seen.lock().unwrap(), &["/_jkbase/logs?since=42"]);
     }
 }

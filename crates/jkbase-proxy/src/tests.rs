@@ -483,3 +483,21 @@ async fn activity_body_ignores_trailers_only_frame() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 0, "no data frame → no stamp");
 }
+
+#[test]
+fn every_edge_stamp_the_agent_fences_on_is_stamped() {
+    // The agent tells an edge-forwarded request from a host call by these headers alone, so the
+    // proxy must stamp every one of them on every forward — whatever the client sent.
+    for src in [
+        headers(&[]),
+        headers(&[(
+            "Connection",
+            "x-forwarded-for, x-real-ip, forwarded, x-forwarded-proto",
+        )]),
+    ] {
+        let out = build_forward_headers(&src, client("203.0.113.7"), false);
+        for h in jkbase_common::EDGE_STAMPED_HEADERS {
+            assert!(out.contains_key(h), "{h} not stamped");
+        }
+    }
+}

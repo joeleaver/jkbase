@@ -88,13 +88,15 @@ async fn spawn(tag: &str, project_state: ProjectState, current_version: Option<u
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_cb = calls.clone();
     let mut state = AppState::new(store.clone(), logs, deploy_dir);
-    state.deploy_callback = Some(Box::new(move |_id: String, _version: u64| {
-        let calls = calls_cb.clone();
-        Box::pin(async move {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
-    }));
+    state.deploy_callback = Some(Box::new(
+        move |_id: String, _version: u64, _commit: jkbase_control::api::DeployCommit| {
+            let calls = calls_cb.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        },
+    ));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
