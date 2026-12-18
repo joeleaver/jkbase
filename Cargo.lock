@@ -3123,17 +3123,21 @@ dependencies = [
  "base64 0.22.1",
  "hickory-client",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "instant-acme",
  "jkbase-common",
+ "jkbase-routing",
  "jkbase-wsproxy",
+ "libc",
  "rcgen 0.13.2",
  "reqwest",
  "rustls 0.23.40",
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2",
  "tokio",
  "tokio-rustls 0.26.4",
@@ -3146,6 +3150,7 @@ dependencies = [
 name = "jkbase-routing"
 version = "0.1.0"
 dependencies = [
+ "httpdate",
  "jkbase-common",
  "serde_json",
 ]

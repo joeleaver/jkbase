@@ -1,6 +1,7 @@
 pub mod db_ingress;
 pub mod db_preamble;
 pub mod db_relay;
+pub mod edge;
 pub mod l4_egress;
 pub mod l4_ingress;
 pub mod l4_plane;
@@ -108,8 +109,6 @@ pub fn new_domain_map() -> DomainMap {
     Arc::new(RwLock::new(HashMap::new()))
 }
 
-
-
 pub struct ProxyConfig {
     pub http_port: u16,
     pub https_port: Option<u16>,
@@ -166,6 +165,8 @@ pub struct ProxyConfig {
     pub db_preauth_per_ip_max: usize,
     /// Per-project live DB-relay cap.
     pub db_max_per_project: usize,
+    /// The static edge (static-edge design, Part A). `None`: every request takes the VM path.
+    pub static_edge: Option<edge::StaticEdge>,
 }
 
 struct SharedState {
@@ -184,6 +185,7 @@ struct SharedState {
     relay_permits: Arc<tokio::sync::Semaphore>,
     /// The managed-DB reach-plane edge, or `None` when the ingress is not configured.
     db_ingress: Option<Arc<db_ingress::DbIngress>>,
+    static_edge: Option<edge::StaticEdge>,
 }
 
 /// Serve the data-plane proxy until `shutdown` is cancelled, then GRACEFULLY DRAIN in-flight
@@ -237,6 +239,7 @@ pub async fn serve(
         relay_idle_timeout: config.relay_idle_timeout,
         relay_permits: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_upgrades)),
         db_ingress,
+        static_edge: config.static_edge,
     });
 
     // [R-drain] A raw DB relay never EOFs on its own, so on shutdown force-close every live
@@ -309,8 +312,6 @@ pub async fn serve(
     let _ = conn_rx.recv().await;
     Ok(())
 }
-
-
 
 async fn proxy_request(
     shared: Arc<SharedState>,
@@ -426,13 +427,7 @@ async fn proxy_request(
     };
 
     if let Some(ip) = backend_ip {
-        return match forward_request(&shared, &ip, &project_id, site, client, req).await {
-            Ok(resp) => Ok(resp),
-            Err(e) => {
-                error!(project = %project_id, error = %e, "backend request failed");
-                Ok(bad_gateway())
-            }
-        };
+        return Ok(edge::answer_running(&shared, &ip, &project_id, site, client, req).await);
     }
 
     // Known but not running — wake the owning project, then forward.

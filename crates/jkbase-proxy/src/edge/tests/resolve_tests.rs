@@ -1,0 +1,253 @@
+use super::*;
+use hyper::StatusCode;
+use jkbase_routing::VmReason;
+
+const SITES: &str =
+    r#"[{"name":"docs","public":"docs","spa":false,"prefix":"/docs","domain":null}]"#;
+
+#[test]
+fn serves_a_file_with_the_agents_headers_and_its_own_validators() {
+    let h = Hosting::new("file");
+    let t = h.tree("app", 3);
+    write(&t.join("index.html"), b"<h1>hi</h1>");
+    write(&t.join("app-8f3a2b1c.js"), b"js");
+
+    let a = answer(run(&h, "app", 3, &get("/")));
+    assert_eq!(a.status, StatusCode::OK);
+    assert_eq!(a.headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(a.headers["cache-control"], "no-cache");
+    assert_eq!(a.headers["accept-ranges"], "bytes");
+    assert_eq!(a.headers["content-length"], "11");
+    assert_eq!(a.headers["last-modified"], "Tue, 14 Nov 2023 22:13:20 GMT");
+    let etag = a.headers["etag"].to_str().unwrap().to_string();
+    assert!(etag.starts_with("\"0123456789abcdef-b-"), "{etag}");
+    assert_eq!(body(a), b"<h1>hi</h1>");
+
+    let a = answer(run(&h, "app", 3, &get("/app-8f3a2b1c.js")));
+    assert_eq!(
+        a.headers["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+
+    // Its own validator gives a 304; HEAD keeps the length and drops the body.
+    let a = answer(run(
+        &h,
+        "app",
+        3,
+        &request("GET", "/", &[("if-none-match", &etag)], None),
+    ));
+    assert_eq!(a.status, StatusCode::NOT_MODIFIED);
+    let a = answer(run(&h, "app", 3, &request("HEAD", "/", &[], None)));
+    assert_eq!(a.headers["content-length"], "11");
+    assert!(body(a).is_empty());
+}
+
+#[test]
+fn ranges_follow_the_shared_policy() {
+    let h = Hosting::new("range");
+    let t = h.tree("app", 1);
+    write(&t.join("data.bin"), b"0123456789");
+    let ranged =
+        |hdrs: &[(&str, &str)]| answer(run(&h, "app", 1, &request("GET", "/data.bin", hdrs, None)));
+
+    let a = ranged(&[("range", "bytes=2-5")]);
+    assert_eq!(a.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(a.headers["content-range"], "bytes 2-5/10");
+    assert_eq!(body(a), b"2345");
+
+    let a = ranged(&[("range", "bytes=100-")]);
+    assert_eq!(a.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(a.headers["content-range"], "bytes */10");
+
+    // An If-Range naming another version gets the whole file.
+    let a = ranged(&[("range", "bytes=2-5"), ("if-range", "\"stale\"")]);
+    assert_eq!(a.status, StatusCode::OK);
+    assert_eq!(body(a), b"0123456789");
+}
+
+#[test]
+fn dot_segments_never_climb_out() {
+    let h = Hosting::new("dots");
+    let t = h.tree("app", 1);
+    write(&t.join("index.html"), b"app");
+    // Another tenant's tree beside it.
+    write(&h.tree("victim", 1).join("secret.txt"), b"secret");
+
+    for path in [
+        "/../../victim/deployments/v1/secret.txt",
+        "/%2e%2e/%2e%2e/victim/deployments/v1/secret.txt",
+        "/a/../../secret.txt",
+    ] {
+        let a = answer(run(&h, "app", 1, &get(path)));
+        assert_eq!(a.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    // An encoded slash is malformed, never a separator: the root's SPA page, as in the VM,
+    // or a 400 where there is none.
+    let a = answer(run(&h, "app", 1, &get("/..%2f..%2fvictim")));
+    assert_eq!(body(a), b"app");
+    h.tree("bare", 1);
+    let a = answer(run(&h, "bare", 1, &get("/..%2f..%2fvictim")));
+    assert_eq!(a.status, StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn a_symlink_anywhere_goes_to_the_vm() {
+    let h = Hosting::new("symlink");
+    let t = h.tree("app", 1);
+    write(&t.join("index.html"), b"app");
+    let victim = h.tree("victim", 1);
+    write(&victim.join("secret.txt"), b"secret");
+    std::os::unix::fs::symlink(victim.join("secret.txt"), t.join("leak.txt")).unwrap();
+    std::os::unix::fs::symlink(&victim, t.join("dir")).unwrap();
+    std::os::unix::fs::symlink("index.html", t.join("inside.html")).unwrap();
+
+    for path in ["/leak.txt", "/dir/secret.txt", "/inside.html", "/dir/"] {
+        assert_eq!(
+            declined(run(&h, "app", 1, &get(path))),
+            Declined::Unsure,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_symlinked_site_folder_or_table_goes_to_the_vm() {
+    let h = Hosting::new("site-link");
+    let t = h.tree("app", 1);
+    let victim = h.tree("victim", 1);
+    write(&victim.join("index.html"), b"secret");
+    write(&t.join("_sites.json"), SITES.as_bytes());
+    std::os::unix::fs::symlink(&victim, t.join("_site_docs")).unwrap();
+    assert_eq!(
+        declined(run(&h, "app", 1, &get("/docs/"))),
+        Declined::Tables
+    );
+
+    let t2 = h.tree("app2", 1);
+    write(&victim.join("_sites.json"), SITES.as_bytes());
+    std::os::unix::fs::symlink(victim.join("_sites.json"), t2.join("_sites.json")).unwrap();
+    assert_eq!(declined(run(&h, "app2", 1, &get("/"))), Declined::Tables);
+}
+
+#[test]
+fn a_missing_version_or_bad_project_id_goes_to_the_vm() {
+    let h = Hosting::new("missing");
+    write(&h.tree("app", 1).join("index.html"), b"v1");
+    assert_eq!(declined(run(&h, "app", 2, &get("/"))), Declined::NoTree);
+    assert_eq!(declined(run(&h, "nobody", 1, &get("/"))), Declined::NoTree);
+    for id in ["..", ".", "", "a/b"] {
+        assert_eq!(
+            declined(run(&h, id, 1, &get("/"))),
+            Declined::NoTree,
+            "{id:?}"
+        );
+    }
+    // A symlinked version folder is not followed either.
+    let v1 = h.dir.join("app/deployments/v1");
+    std::os::unix::fs::symlink(&v1, h.dir.join("app/deployments/v7")).unwrap();
+    assert_eq!(declined(run(&h, "app", 7, &get("/"))), Declined::NoTree);
+}
+
+#[test]
+fn the_version_table_not_live_picks_the_tree() {
+    let h = Hosting::new("version");
+    write(&h.tree("app", 1).join("index.html"), b"one");
+    write(&h.tree("app", 2).join("index.html"), b"two");
+    std::os::unix::fs::symlink(h.dir.join("app/deployments/v2"), h.dir.join("app/live")).unwrap();
+    assert_eq!(body(answer(run(&h, "app", 1, &get("/")))), b"one");
+    assert_eq!(body(answer(run(&h, "app", 2, &get("/")))), b"two");
+}
+
+#[test]
+fn platform_files_at_the_root_are_never_served() {
+    let h = Hosting::new("internal");
+    let t = h.tree("app", 1);
+    write(&t.join("_servers/api.json"), br#"{"env":{"SECRET":"x"}}"#);
+    write(&t.join("_layerpaths.json"), b"[]");
+    for path in ["/_servers/api.json", "/_layerpaths.json", "/_servers/"] {
+        let a = answer(run(&h, "app", 1, &get(path)));
+        assert_eq!(a.status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[test]
+fn a_fifo_is_missing_and_never_opened_for_reading() {
+    let h = Hosting::new("fifo");
+    let t = h.tree("app", 1);
+    let fifo = std::ffi::CString::new(t.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    // Opening a FIFO for reading with no writer would block; this returns at once.
+    let a = answer(run(&h, "app", 1, &get("/pipe")));
+    assert_eq!(a.status, StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn routing_matches_the_agent() {
+    let h = Hosting::new("routing");
+    let t = h.tree("app", 1);
+    write(&t.join("_sites.json"), SITES.as_bytes());
+    write(
+        &t.join("_routes.json"),
+        br#"{"/":{"service":"server","name":"api"}}"#,
+    );
+    write(&t.join("_site_docs/index.html"), b"docs");
+    write(&t.join("_site_docs/guide/index.html"), b"guide");
+
+    // A server at `/` takes everything but the deeper site.
+    assert_eq!(
+        declined(run(&h, "app", 1, &get("/anything"))),
+        Declined::Routing(VmReason::Server)
+    );
+    assert_eq!(body(answer(run(&h, "app", 1, &get("/docs/")))), b"docs");
+    // A folder without its slash redirects, relative to the client's URL.
+    let a = answer(run(&h, "app", 1, &get("/docs/guide?x=1")));
+    assert_eq!(a.status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(a.headers["location"], "./guide/?x=1");
+    // Methods and upgrades go to the VM.
+    assert_eq!(
+        declined(run(&h, "app", 1, &request("POST", "/docs/", &[], None))),
+        Declined::Routing(VmReason::Method)
+    );
+}
+
+#[test]
+fn a_refused_table_goes_to_the_vm_and_a_missing_site_folder_is_dropped() {
+    let h = Hosting::new("tables");
+    let t = h.tree("app", 1);
+    write(
+        &t.join("_sites.json"),
+        br#"[{"name":"../x","public":"x","spa":false,"prefix":"/x","domain":null}]"#,
+    );
+    assert_eq!(declined(run(&h, "app", 1, &get("/x/"))), Declined::Tables);
+
+    // `docs` declared but its folder absent: the root answers `/docs/…`, as in the VM.
+    let t = h.tree("app", 2);
+    write(&t.join("_sites.json"), SITES.as_bytes());
+    write(&t.join("docs/index.html"), b"root copy");
+    assert_eq!(
+        body(answer(run(&h, "app", 2, &get("/docs/")))),
+        b"root copy"
+    );
+}
+
+#[test]
+fn spa_sites_fall_back_to_their_index_but_assets_404() {
+    let h = Hosting::new("spa");
+    let t = h.tree("app", 1);
+    write(
+        &t.join("_sites.json"),
+        br#"[{"name":"web","public":"w","spa":true,"prefix":"/","domain":null}]"#,
+    );
+    write(&t.join("_site_web/index.html"), b"spa");
+    let a = answer(run(
+        &h,
+        "app",
+        1,
+        &request("GET", "/some/route", &[("range", "bytes=0-0")], None),
+    ));
+    assert_eq!(a.status, StatusCode::OK, "the SPA page ignores ranges");
+    assert_eq!(body(a), b"spa");
+    let a = answer(run(&h, "app", 1, &get("/missing.js")));
+    assert_eq!(a.status, StatusCode::NOT_FOUND);
+}
