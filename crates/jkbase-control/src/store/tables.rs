@@ -258,3 +258,9 @@ pub(super) const PORT_QUARANTINE: TableDefinition<&str, &[u8]> = TableDefinition
 /// namespace, so leftover per-id state would otherwise be inherited by the next tenant). A
 /// separate table on purpose: a stale whole-row `PROJECTS` upsert can never overwrite it.
 pub(super) const PROJECT_TOMBSTONES: TableDefinition<&str, &[u8]> = TableDefinition::new("project_tombstones");
+
+/// Per-project backup/slow-tier data keys (`project_id` → JSON [`super::StoredDataKey`]): one
+/// 256-bit key per project, stored only wrapped twice (host key file + offline recovery key,
+/// `jkbase_seal::wrap`). Deleted with the project. Its rows reach Virginia in every
+/// control-store backup, which is what lets a key be marked confirmed (see `data_keys`).
+pub(super) const PROJECT_DATA_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("project_data_keys");
