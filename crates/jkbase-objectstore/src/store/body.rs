@@ -55,6 +55,21 @@ impl ObjectBody {
         )
     }
 
+    /// [`stream`](Self::stream), with its first chunk already read: a remote copy that is
+    /// missing or fails its check is an error here, before the caller sends a status line,
+    /// rather than a 200 whose body stops at once. A later failure can only cut the body
+    /// short of its Content-Length, which every client treats as a failed read.
+    pub async fn open(self, start: u64, len: u64) -> std::io::Result<ByteStream> {
+        let mut s = self.stream(start, len);
+        match s.next().await {
+            None => Ok(s),
+            Some(Err(e)) => Err(e),
+            Some(Ok(first)) => Ok(Box::pin(
+                futures_util::stream::once(async { Ok(first) }).chain(s),
+            )),
+        }
+    }
+
     /// The whole object.
     pub fn into_stream(self) -> ByteStream {
         let total = self.segments.iter().map(|s| s.size).sum();

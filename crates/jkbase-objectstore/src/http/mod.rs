@@ -178,14 +178,20 @@ async fn respond_object(
         return build_object_response(StatusCode::OK, &meta, None, None);
     };
     match parse_range(headers.get(header::RANGE), total) {
-        RangeOutcome::Full => {
-            let body = Body::from_stream(object.stream(0, total));
-            build_object_response(StatusCode::OK, &meta, Some(body), None)
-        }
+        RangeOutcome::Full => match object.open(0, total).await {
+            Ok(s) => {
+                let body = Body::from_stream(s);
+                build_object_response(StatusCode::OK, &meta, Some(body), None)
+            }
+            Err(e) => s3_error(ObjectError::Io(e)),
+        },
         RangeOutcome::Unsatisfiable => range_not_satisfiable(total),
         RangeOutcome::Partial { start, end } => {
             let len = end - start + 1;
-            let body = Body::from_stream(object.stream(start, len));
+            let body = match object.open(start, len).await {
+                Ok(s) => Body::from_stream(s),
+                Err(e) => return s3_error(ObjectError::Io(e)),
+            };
             build_object_response(
                 StatusCode::PARTIAL_CONTENT,
                 &meta,
