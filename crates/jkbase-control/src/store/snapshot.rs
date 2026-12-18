@@ -32,6 +32,17 @@ impl Drop for Partial<'_> {
     }
 }
 
+/// Every row of a table reached the copy. Both counts come from one read transaction and a
+/// fresh file, so a mismatch is a bug (or a damaged source), and a backup that would quietly
+/// lack rows must fail instead (P0-SNAP-1). Checked in release builds too: it costs two reads.
+pub(super) fn same_rows(table: &str, copied: u64, source: u64) -> Result<()> {
+    anyhow::ensure!(
+        copied == source,
+        "snapshot of table {table:?} has {copied} rows, the store {source}"
+    );
+    Ok(())
+}
+
 impl Store {
     /// Copy the whole store, as of one read transaction, into a new redb file at `dst` (mode
     /// 0600: it holds every secret the store does). Never overwrites: an existing `dst` is an
@@ -81,7 +92,7 @@ impl Store {
                 let (k, v) = entry?;
                 copy.insert(k.value(), v.value())?;
             }
-            debug_assert_eq!(copy.len()?, table.len()?);
+            same_rows(def.name(), copy.len()?, table.len()?)?;
         }
         for def in U64_TABLES {
             let table = match src.open_table(*def) {
@@ -94,6 +105,7 @@ impl Store {
                 let (k, v) = entry?;
                 copy.insert(k.value(), v.value())?;
             }
+            same_rows(def.name(), copy.len()?, table.len()?)?;
         }
         txn.commit()?;
         drop(out);

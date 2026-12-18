@@ -268,11 +268,20 @@ pub(super) const BACKUP_ITEMS_BY_PROJECT: TableDefinition<&str, &[u8]> =
     TableDefinition::new("backup_items_by_project");
 /// Copies sent, `{item}:{taken_unix:020}:{record name}` → [`super::BackupCopy`].
 pub(super) const BACKUP_COPIES: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_copies");
+/// Copies by send time, `{item}:{sent_unix:020}:{record name}` → empty: the daily copy cap
+/// counts what went out, not when its data was taken.
+pub(super) const BACKUP_COPIES_SENT: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("backup_copies_sent");
 /// Retired items whose retire note is not yet off-host, item → empty. The backup job drains it.
 pub(super) const BACKUP_RETIRE_PENDING: TableDefinition<&str, &[u8]> =
     TableDefinition::new("backup_retire_pending");
 /// The backup job's own clocks (`control_store_sent_unix`), name → unix seconds.
 pub(super) const BACKUP_STATE: TableDefinition<&str, u64> = TableDefinition::new("backup_state");
+/// Per-project managed-DB **incarnation** (`project_id` → JSON [`super::DbIncarnation`]): minted
+/// when a deploy first commits a managed DB, removed in the transaction that records its drop
+/// (or deletes the project). Database backup items belong to exactly one (P0-CAT-2).
+pub(super) const DB_INCARNATIONS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("db_incarnations");
 /// Per-project highest object-index sequence the keeper confirmed off-host, `project_id` → seq.
 /// Only ever raised (max). Deleted with the project.
 pub(super) const INDEX_BACKUP_CONFIRMED: TableDefinition<&str, u64> =
@@ -358,7 +367,9 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     BACKUP_ITEMS,
     BACKUP_ITEMS_BY_PROJECT,
     BACKUP_COPIES,
+    BACKUP_COPIES_SENT,
     BACKUP_RETIRE_PENDING,
+    DB_INCARNATIONS,
 ];
 
 /// Every `&str → u64` table (see [`BYTES_TABLES`]).

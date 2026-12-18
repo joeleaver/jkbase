@@ -7,6 +7,7 @@ mod backup_catalogue;
 mod data_keys;
 mod db_access;
 mod db_backups;
+mod db_incarnation;
 mod deployments;
 mod domain_claims;
 mod domains;

@@ -11,12 +11,15 @@
 //!   for, and [`Store::backup_item`] makes or finds one only while the project is registered
 //!   under that generation, in the same transaction. A delete retires every item in the
 //!   transaction that removes the row, so an item can't be made for a deleted project, nor
-//!   outlive its delete un-retired; a recreated slug gets new items.
+//!   outlive its delete un-retired; a recreated slug gets new items. A database's item also
+//!   names its DB incarnation (P0-CAT-2, `db_incarnation`): only [`Store::db_backup_item`]
+//!   makes one, and a dropped database is retired in the drop's own transaction.
 //! - **Missing copies never mean deleted; only a retire note does.** Retiring queues the item
 //!   in `BACKUP_RETIRE_PENDING`; the backup job writes the note off-host and then marks it sent,
 //!   so a crash in between only sends the note again.
-//! - **Copies are bounded per tenant** ([`Store::may_send_backup_copy`]): sent copies are locked
-//!   for 30 days in Compliance mode, so an on-demand loop would otherwise be cost nobody can undo.
+//! - **Copies are bounded per tenant** ([`Store::may_send_backup_copy`]), counted by when they
+//!   were sent: sent copies are locked for 30 days in Compliance mode, so an on-demand loop
+//!   would otherwise be cost nobody can undo.
 
 use super::*;
 use jkbase_backup::{ItemId, ItemKind};
@@ -38,7 +41,8 @@ pub struct BackupItem {
     /// a project doesn't reset them.
     pub tenant_id: Option<String>,
     pub kind: ItemKind,
-    /// Which one of the project's things of this kind, e.g. `managed-db`.
+    /// Which one of the project's things of this kind; for a database, `managed-db:` and its
+    /// incarnation.
     pub what: String,
     pub created_unix: u64,
     /// Set once, when the project (or this thing) is deleted. Never cleared.
@@ -75,6 +79,11 @@ fn copy_key(item: &ItemId, taken_unix: u64, record: &str) -> String {
     format!("{item}:{taken_unix:020}:{record}")
 }
 
+/// What a database item is called: one per incarnation, so a new database is a new item.
+pub fn db_item_what(incarnation: &str) -> String {
+    format!("managed-db:{incarnation}")
+}
+
 fn read_item(
     table: &impl ReadableTable<&'static str, &'static [u8]>,
     id: &ItemId,
@@ -97,16 +106,16 @@ fn project_items(txn: &impl ReadTxn, project_id: &str) -> Result<Vec<ItemId>> {
     Ok(out)
 }
 
-/// Copies of `item` taken at or after `since`.
+/// Copies of `item` sent at or after `since`.
 fn copies_since(txn: &impl ReadTxn, item: &ItemId, since: u64) -> Result<usize> {
-    let table = txn.read_table(BACKUP_COPIES)?;
+    let table = txn.read_table(BACKUP_COPIES_SENT)?;
     let (lo, hi) = (format!("{item}:{since:020}"), format!("{item};"));
     Ok(table.range(lo.as_str()..hi.as_str())?.count())
 }
 
 /// Retire `project_id`'s live items (only those of `kind`, if given) inside `txn`, queueing
 /// their retire notes. Returns how many were retired. Called by the delete transactions and
-/// [`Store::retire_backup_items`].
+/// [`Store::record_db_dropped`].
 pub(super) fn retire_in(
     txn: &redb::WriteTransaction,
     project_id: &str,
@@ -133,10 +142,59 @@ pub(super) fn retire_in(
     Ok(retired)
 }
 
+/// The live item for `what` of `kind` in `project_id`, incarnation `generation`, made inside
+/// `txn` if there is none. Refuses unless the project is registered under exactly that
+/// generation (P0-CAT-1).
+fn find_or_make(
+    txn: &redb::WriteTransaction,
+    project_id: &str,
+    generation: &str,
+    kind: ItemKind,
+    what: &str,
+) -> Result<ItemId> {
+    let project = match txn.open_table(PROJECTS)?.get(project_id)? {
+        Some(v) => serde_json::from_slice::<Project>(v.value())?,
+        None => anyhow::bail!("no project {project_id}: not making a backup item"),
+    };
+    if project.generation.as_deref() != Some(generation) {
+        anyhow::bail!("project {project_id} was re-registered since its data was taken");
+    }
+    for id in project_items(txn, project_id)? {
+        let items = txn.open_table(BACKUP_ITEMS)?;
+        if let Some(item) = read_item(&items, &id)?
+            && item.retired_unix.is_none()
+            && item.project_generation == generation
+            && item.kind == kind
+            && item.what == what
+        {
+            return Ok(id);
+        }
+    }
+    let id = ItemId::random();
+    let item = BackupItem {
+        project_id: project_id.to_string(),
+        project_generation: generation.to_string(),
+        tenant_id: project.tenant_id,
+        kind,
+        what: what.to_string(),
+        created_unix: now_unix(),
+        retired_unix: None,
+        retire_note: None,
+    };
+    txn.open_table(BACKUP_ITEMS)?
+        .insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;
+    txn.open_table(BACKUP_ITEMS_BY_PROJECT)?.insert(
+        by_project_key(project_id, &id).as_str(),
+        id.to_hex().as_bytes(),
+    )?;
+    Ok(id)
+}
+
 impl Store {
     /// The live item for `what` of `kind` in project `project_id`, incarnation `generation`,
     /// made if there is none. Refuses unless the project is registered under exactly that
-    /// generation (P0-CAT-1): pass the generation read before the data was taken.
+    /// generation (P0-CAT-1): pass the generation read before the data was taken. Not for
+    /// databases: they go through [`Self::db_backup_item`].
     pub fn backup_item(
         &self,
         project_id: &str,
@@ -144,41 +202,41 @@ impl Store {
         kind: ItemKind,
         what: &str,
     ) -> Result<ItemId> {
+        anyhow::ensure!(
+            kind != ItemKind::Database,
+            "a database's item is made by db_backup_item, against its incarnation"
+        );
         let txn = self.db.begin_write()?;
-        let project = match txn.open_table(PROJECTS)?.get(project_id)? {
-            Some(v) => serde_json::from_slice::<Project>(v.value())?,
-            None => anyhow::bail!("no project {project_id}: not making a backup item"),
-        };
-        if project.generation.as_deref() != Some(generation) {
-            anyhow::bail!("project {project_id} was re-registered since its data was taken");
-        }
-        for id in project_items(&txn, project_id)? {
-            let items = txn.open_table(BACKUP_ITEMS)?;
-            if let Some(item) = read_item(&items, &id)?
-                && item.retired_unix.is_none()
-                && item.project_generation == generation
-                && item.kind == kind
-                && item.what == what
-            {
-                return Ok(id);
+        let id = find_or_make(&txn, project_id, generation, kind, what)?;
+        txn.commit()?;
+        Ok(id)
+    }
+
+    /// The live item of managed-DB incarnation `incarnation` in `project_id`, incarnation
+    /// `generation`, made if there is none. Refuses (P0-CAT-2) unless, in the same
+    /// transaction, the project is still that generation AND its database still that
+    /// incarnation: pass both as read before the data was taken. A dropped database's copy is
+    /// refused here, never revived under a fresh item.
+    pub fn db_backup_item(
+        &self,
+        project_id: &str,
+        generation: &str,
+        incarnation: &str,
+    ) -> Result<ItemId> {
+        let txn = self.db.begin_write()?;
+        match db_incarnation::current_in(&txn, project_id)? {
+            Some(row) if row.project_generation == generation && row.incarnation == incarnation => {
             }
+            _ => anyhow::bail!(
+                "the database of {project_id} was dropped or replaced since its data was taken"
+            ),
         }
-        let id = ItemId::random();
-        let item = BackupItem {
-            project_id: project_id.to_string(),
-            project_generation: generation.to_string(),
-            tenant_id: project.tenant_id,
-            kind,
-            what: what.to_string(),
-            created_unix: now_unix(),
-            retired_unix: None,
-            retire_note: None,
-        };
-        txn.open_table(BACKUP_ITEMS)?
-            .insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;
-        txn.open_table(BACKUP_ITEMS_BY_PROJECT)?.insert(
-            by_project_key(project_id, &id).as_str(),
-            id.to_hex().as_bytes(),
+        let id = find_or_make(
+            &txn,
+            project_id,
+            generation,
+            ItemKind::Database,
+            &db_item_what(incarnation),
         )?;
         txn.commit()?;
         Ok(id)
@@ -200,15 +258,6 @@ impl Store {
             }
         }
         Ok(out)
-    }
-
-    /// Retire `project_id`'s live items (only those of `kind`, if given): a dropped database.
-    /// A project delete retires everything in its own transaction instead.
-    pub fn retire_backup_items(&self, project_id: &str, kind: Option<ItemKind>) -> Result<usize> {
-        let txn = self.db.begin_write()?;
-        let n = retire_in(&txn, project_id, kind)?;
-        txn.commit()?;
-        Ok(n)
     }
 
     /// Items retired whose note isn't off-host yet.
@@ -244,13 +293,15 @@ impl Store {
         Ok(())
     }
 
-    /// Record a copy whose record is off-host. Recording the same record twice is a no-op.
+    /// Record a copy whose record is off-host. Recording the same record twice is a no-op:
+    /// the first send time stands.
     pub fn record_backup_copy(
         &self,
         item: &ItemId,
         record: SentObject,
         taken_unix: u64,
     ) -> Result<()> {
+        let sent_unix = now_unix();
         let txn = self.db.begin_write()?;
         {
             anyhow::ensure!(
@@ -258,14 +309,20 @@ impl Store {
                 "no backup item {item}"
             );
             let key = copy_key(item, taken_unix, &record.name);
+            let mut copies = txn.open_table(BACKUP_COPIES)?;
+            if copies.get(key.as_str())?.is_some() {
+                return Ok(());
+            }
+            let sent_key = format!("{item}:{sent_unix:020}:{}", record.name);
             let copy = BackupCopy {
                 item: *item,
                 record,
                 taken_unix,
-                sent_unix: now_unix(),
+                sent_unix,
             };
-            txn.open_table(BACKUP_COPIES)?
-                .insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
+            copies.insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
+            txn.open_table(BACKUP_COPIES_SENT)?
+                .insert(sent_key.as_str(), &[][..])?;
         }
         txn.commit()?;
         Ok(())
@@ -285,7 +342,7 @@ impl Store {
     }
 
     /// Whether another copy of `item` may be sent now: at most `per_item_per_day` copies of it
-    /// in the last 24 h, and its tenant at most that many per live item of the same kind across
+    /// sent in the last 24 h (whenever their data was taken), and its tenant at most that many per live item of the same kind across
     /// all its projects — retired items' copies still count, so deleting and recreating a
     /// project (or database) buys no extra copies. A retired item gets none.
     pub fn may_send_backup_copy(&self, item: &ItemId, per_item_per_day: usize) -> Result<bool> {

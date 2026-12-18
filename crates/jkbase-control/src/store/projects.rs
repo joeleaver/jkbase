@@ -73,7 +73,10 @@ pub struct Project {
     pub generation: Option<String>,
     /// The tenant opted in (billed) to off-host backups of what isn't always backed up: today,
     /// server apps' data disks. Managed databases, the control store and the local object
-    /// store are backed up regardless. Platform-admin set only ([`Store::set_project_offsite_backup`]).
+    /// store are backed up regardless. Store-owned like `generation`: only
+    /// [`Store::set_project_offsite_backup`] (platform admin) changes it; a new row starts
+    /// opted out and [`Store::update_project`] keeps the stored value, so a whole-row write
+    /// from a copy read before the admin's change can't revert it.
     #[serde(default)]
     pub offsite_backup: bool,
 }
@@ -111,7 +114,7 @@ fn default_state() -> ProjectState {
 }
 
 /// A fresh project generation: 128 random bits, hex.
-fn mint_generation() -> String {
+pub(super) fn mint_generation() -> String {
     use argon2::password_hash::rand_core::{OsRng, RngCore};
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
@@ -197,10 +200,11 @@ pub(super) fn backfill_generations(txn: &redb::WriteTransaction) -> Result<usize
 impl Store {
     /// Register `project` as a NEW incarnation of its slug: insert-only, with a freshly minted
     /// generation (the caller's `generation` is ignored, so a hand-built copy can never forge
-    /// it). Refuses ([`ProjectExists`]) when the id is taken: by a live row — an upsert would
-    /// keep the old incarnation's generation and hand its build caches to whoever re-registered
-    /// the slug — or by a delete tombstone whose cleanup hasn't finished (see `tombstones`), so
-    /// the next owner can't inherit the leftovers. A read-modify-write of an existing row goes
+    /// it; likewise its `offsite_backup`, which starts off). Refuses ([`ProjectExists`]) when
+    /// the id is taken: by a live row — an upsert would keep the old incarnation's generation
+    /// and hand its build caches to whoever re-registered the slug — or by a delete tombstone
+    /// whose cleanup hasn't finished (see `tombstones`), so the next owner can't inherit the
+    /// leftovers. A read-modify-write of an existing row goes
     /// through [`Self::update_project`] instead. Both checks + the insert in one write txn: a
     /// concurrent delete or registration can't slip between check and write.
     pub fn create_project(&self, project: &Project) -> Result<()> {
@@ -215,6 +219,7 @@ impl Store {
             }
             let mut row = project.clone();
             row.generation = Some(mint_generation());
+            row.offsite_backup = false;
             let data = serde_json::to_vec(&row)?;
             table.insert(project.id.as_str(), data.as_slice())?;
         }
@@ -234,7 +239,7 @@ impl Store {
         {
             let mut table = txn.open_table(PROJECTS)?;
             let stored = match table.get(project.id.as_str())? {
-                Some(data) => serde_json::from_slice::<Project>(data.value())?.generation,
+                Some(data) => serde_json::from_slice::<Project>(data.value())?,
                 None => {
                     let id = project.id.clone();
                     return Err(ProjectWriteConflict::Deleted { id }.into());
@@ -242,11 +247,14 @@ impl Store {
             };
             // Both `None` only for a legacy row written behind `open`'s backfill (never in
             // production): the copy then matches the only incarnation there has been.
-            if stored != project.generation {
+            if stored.generation != project.generation {
                 let id = project.id.clone();
                 return Err(ProjectWriteConflict::Superseded { id }.into());
             }
-            let data = serde_json::to_vec(project)?;
+            // Store-owned: the copy's value may predate the admin's last change.
+            let mut row = project.clone();
+            row.offsite_backup = stored.offsite_backup;
+            let data = serde_json::to_vec(&row)?;
             table.insert(project.id.as_str(), data.as_slice())?;
         }
         txn.commit()?;
@@ -367,6 +375,7 @@ impl Store {
         };
         if existed {
             backup_catalogue::retire_in(&txn, id, None)?;
+            db_incarnation::forget_in(&txn, id)?;
         }
         txn.commit()?;
         Ok(existed)

@@ -29,22 +29,17 @@ fn an_item_is_made_once_per_thing_and_only_for_its_incarnation() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let g = generation(&s, "alpha");
-    let a = s
-        .backup_item("alpha", &g, ItemKind::Database, "managed-db")
-        .unwrap();
+    let a = s.backup_item("alpha", &g, ItemKind::Mail, "mail").unwrap();
     assert_eq!(
-        s.backup_item("alpha", &g, ItemKind::Database, "managed-db")
-            .unwrap(),
+        s.backup_item("alpha", &g, ItemKind::Mail, "mail").unwrap(),
         a
     );
     assert_ne!(
-        s.backup_item("alpha", &g, ItemKind::Disk, "managed-db")
-            .unwrap(),
+        s.backup_item("alpha", &g, ItemKind::Disk, "mail").unwrap(),
         a
     );
     assert_ne!(
-        s.backup_item("alpha", &g, ItemKind::Database, "other")
-            .unwrap(),
+        s.backup_item("alpha", &g, ItemKind::Mail, "other").unwrap(),
         a
     );
     let item = s.get_backup_item(&a).unwrap().unwrap();
@@ -55,13 +50,10 @@ fn an_item_is_made_once_per_thing_and_only_for_its_incarnation() {
     assert_eq!(item.retired_unix, None);
 
     assert!(
-        s.backup_item("alpha", "not-its-generation", ItemKind::Database, "x")
+        s.backup_item("alpha", "not-its-generation", ItemKind::Mail, "x")
             .is_err()
     );
-    assert!(
-        s.backup_item("nobody", &g, ItemKind::Database, "x")
-            .is_err()
-    );
+    assert!(s.backup_item("nobody", &g, ItemKind::Mail, "x").is_err());
     assert!(s.get_backup_item(&ItemId::random()).unwrap().is_none());
 }
 
@@ -71,17 +63,10 @@ fn a_delete_retires_every_item_in_the_same_transaction() {
     project(&s, "alpha", "t");
     project(&s, "beta", "t");
     let g = generation(&s, "alpha");
-    let a = s
-        .backup_item("alpha", &g, ItemKind::Database, "managed-db")
-        .unwrap();
+    let a = s.backup_item("alpha", &g, ItemKind::Mail, "mail").unwrap();
     let b = s.backup_item("alpha", &g, ItemKind::Disk, "data").unwrap();
     let other = s
-        .backup_item(
-            "beta",
-            &generation(&s, "beta"),
-            ItemKind::Database,
-            "managed-db",
-        )
+        .backup_item("beta", &generation(&s, "beta"), ItemKind::Mail, "mail")
         .unwrap();
     assert!(s.pending_retire_notes().unwrap().is_empty());
 
@@ -106,19 +91,11 @@ fn a_delete_retires_every_item_in_the_same_transaction() {
             .is_none()
     );
     // No item for the deleted incarnation, before or after the slug is free again.
-    assert!(
-        s.backup_item("alpha", &g, ItemKind::Database, "managed-db")
-            .is_err()
-    );
+    assert!(s.backup_item("alpha", &g, ItemKind::Mail, "mail").is_err());
     s.clear_project_tombstone("alpha").unwrap();
     project(&s, "alpha", "t");
     let fresh = s
-        .backup_item(
-            "alpha",
-            &generation(&s, "alpha"),
-            ItemKind::Database,
-            "managed-db",
-        )
+        .backup_item("alpha", &generation(&s, "alpha"), ItemKind::Mail, "mail")
         .unwrap();
     assert_ne!(fresh, a);
     // The catalogue outlives the delete: old items are still listed.
@@ -130,12 +107,7 @@ fn the_plain_row_delete_retires_too() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let a = s
-        .backup_item(
-            "alpha",
-            &generation(&s, "alpha"),
-            ItemKind::Database,
-            "managed-db",
-        )
+        .backup_item("alpha", &generation(&s, "alpha"), ItemKind::Mail, "mail")
         .unwrap();
     assert!(s.delete_project("alpha").unwrap());
     assert_eq!(s.pending_retire_notes().unwrap(), vec![a]);
@@ -143,39 +115,15 @@ fn the_plain_row_delete_retires_too() {
 }
 
 #[test]
-fn retiring_one_kind_leaves_the_rest_and_repeats_are_no_ops() {
+fn a_database_item_is_never_made_without_its_incarnation() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let g = generation(&s, "alpha");
-    let db = s
-        .backup_item("alpha", &g, ItemKind::Database, "managed-db")
-        .unwrap();
-    let disk = s.backup_item("alpha", &g, ItemKind::Disk, "data").unwrap();
-    assert_eq!(
-        s.retire_backup_items("alpha", Some(ItemKind::Database))
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        s.retire_backup_items("alpha", Some(ItemKind::Database))
-            .unwrap(),
-        0
-    );
-    assert_eq!(s.pending_retire_notes().unwrap(), vec![db]);
     assert!(
-        s.get_backup_item(&disk)
-            .unwrap()
-            .unwrap()
-            .retired_unix
-            .is_none()
-    );
-    // A new database after the drop is a new item.
-    assert_ne!(
         s.backup_item("alpha", &g, ItemKind::Database, "managed-db")
-            .unwrap(),
-        db
+            .is_err()
     );
-    assert_eq!(s.retire_backup_items("nobody", None).unwrap(), 0);
+    assert!(s.list_backup_items("alpha").unwrap().is_empty());
 }
 
 #[test]
@@ -183,15 +131,13 @@ fn a_sent_note_leaves_the_queue_and_only_retired_items_take_one() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let g = generation(&s, "alpha");
-    let a = s
-        .backup_item("alpha", &g, ItemKind::Database, "managed-db")
-        .unwrap();
+    let a = s.backup_item("alpha", &g, ItemKind::Mail, "mail").unwrap();
     assert!(s.record_retire_note_sent(&a, sent("t/1")).is_err());
     assert!(
         s.record_retire_note_sent(&ItemId::random(), sent("t/1"))
             .is_err()
     );
-    s.retire_backup_items("alpha", None).unwrap();
+    s.tombstone_project("alpha").unwrap().unwrap();
     s.record_retire_note_sent(&a, sent("t/1")).unwrap();
     assert!(s.pending_retire_notes().unwrap().is_empty());
     assert_eq!(
@@ -207,12 +153,7 @@ fn copies_are_recorded_in_taken_order() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let a = s
-        .backup_item(
-            "alpha",
-            &generation(&s, "alpha"),
-            ItemKind::Database,
-            "managed-db",
-        )
+        .backup_item("alpha", &generation(&s, "alpha"), ItemKind::Mail, "mail")
         .unwrap();
     assert!(s.list_backup_copies(&a).unwrap().is_empty());
     s.record_backup_copy(&a, sent("r/b"), 20).unwrap();
@@ -236,31 +177,36 @@ fn copies_per_day_are_bounded_per_item_and_per_tenant() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let a = s
-        .backup_item(
-            "alpha",
-            &generation(&s, "alpha"),
-            ItemKind::Database,
-            "managed-db",
-        )
+        .backup_item("alpha", &generation(&s, "alpha"), ItemKind::Mail, "mail")
         .unwrap();
     assert!(s.may_send_backup_copy(&a, 2).unwrap());
     s.record_backup_copy(&a, sent("r/1"), now()).unwrap();
     assert!(s.may_send_backup_copy(&a, 2).unwrap());
     s.record_backup_copy(&a, sent("r/2"), now()).unwrap();
     assert!(!s.may_send_backup_copy(&a, 2).unwrap(), "two a day");
-    // An old copy doesn't count.
     project(&s, "beta", "u");
     let b = s
-        .backup_item(
-            "beta",
-            &generation(&s, "beta"),
-            ItemKind::Database,
-            "managed-db",
-        )
+        .backup_item("beta", &generation(&s, "beta"), ItemKind::Mail, "mail")
         .unwrap();
+    // The cap counts copies by when they were SENT: a copy of two-day-old data sent just now
+    // uses today's allowance.
     s.record_backup_copy(&b, sent("r/old"), now() - 2 * 24 * 3600)
         .unwrap();
-    assert!(s.may_send_backup_copy(&b, 1).unwrap());
+    assert!(!s.may_send_backup_copy(&b, 1).unwrap());
+    assert!(s.may_send_backup_copy(&b, 2).unwrap());
+    // ...and one sent two days ago doesn't count, whatever it holds.
+    project(&s, "gamma", "v");
+    let c = s
+        .backup_item("gamma", &generation(&s, "gamma"), ItemKind::Mail, "mail")
+        .unwrap();
+    let txn = s.db.begin_write().unwrap();
+    let old = format!("{c}:{:020}:r/x", now() - 2 * 24 * 3600);
+    txn.open_table(BACKUP_COPIES_SENT)
+        .unwrap()
+        .insert(old.as_str(), &[][..])
+        .unwrap();
+    txn.commit().unwrap();
+    assert!(s.may_send_backup_copy(&c, 1).unwrap());
 
     // Deleting and recreating the project buys the tenant nothing.
     s.tombstone_project("alpha").unwrap();
@@ -271,12 +217,7 @@ fn copies_per_day_are_bounded_per_item_and_per_tenant() {
     s.clear_project_tombstone("alpha").unwrap();
     project(&s, "alpha", "t");
     let again = s
-        .backup_item(
-            "alpha",
-            &generation(&s, "alpha"),
-            ItemKind::Database,
-            "managed-db",
-        )
+        .backup_item("alpha", &generation(&s, "alpha"), ItemKind::Mail, "mail")
         .unwrap();
     assert!(!s.may_send_backup_copy(&again, 2).unwrap());
     assert!(!s.may_send_backup_copy(&ItemId::random(), 2).unwrap());
@@ -315,7 +256,7 @@ fn the_confirmed_index_seq_only_rises_and_goes_with_the_project() {
 }
 
 #[test]
-fn the_opt_in_is_set_on_the_stored_row() {
+fn the_opt_in_is_set_on_the_stored_row_and_only_there() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     assert!(!s.get_project("alpha").unwrap().unwrap().offsite_backup);
@@ -324,6 +265,21 @@ fn the_opt_in_is_set_on_the_stored_row() {
     assert!(s.set_project_offsite_backup("alpha", false).unwrap());
     assert!(!s.get_project("alpha").unwrap().unwrap().offsite_backup);
     assert!(!s.set_project_offsite_backup("nobody", true).unwrap());
+
+    // Store-owned: a whole-row write from a copy read before the admin's change keeps it...
+    let stale = s.get_project("alpha").unwrap().unwrap();
+    s.set_project_offsite_backup("alpha", true).unwrap();
+    s.update_project(&stale).unwrap();
+    assert!(s.get_project("alpha").unwrap().unwrap().offsite_backup);
+    // ...nor can a copy turn it on, and a new row starts off whatever it says.
+    let mut forged = s.get_project("alpha").unwrap().unwrap();
+    s.set_project_offsite_backup("alpha", false).unwrap();
+    forged.offsite_backup = true;
+    s.update_project(&forged).unwrap();
+    assert!(!s.get_project("alpha").unwrap().unwrap().offsite_backup);
+    forged.id = "gamma".into();
+    s.create_project(&forged).unwrap();
+    assert!(!s.get_project("gamma").unwrap().unwrap().offsite_backup);
     // A row from before the field reads back opted out.
     let legacy: Project = serde_json::from_str(
         r#"{"id":"x","name":"x","tenant_id":null,"current_version":null,"vm_ip":null}"#,

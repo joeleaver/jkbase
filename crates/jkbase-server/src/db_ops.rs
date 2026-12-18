@@ -281,11 +281,12 @@ pub(crate) fn db_splice_secret(store: &Store, project_id: &str) -> Result<String
 /// on EITHER outcome, so failed backups can never wedge the per-project row cap
 /// (adversarial-review finding).
 pub(crate) async fn run_db_backup(ctx: DbBackupCtx, project_id: String, backup_id: String) {
-    // The incarnation (and time) the data comes from, read before anything is taken: an
-    // off-host copy is sealed for exactly this incarnation, or not sent (P0-KEY-2).
+    // The project and database incarnations (and time) the data comes from, read before
+    // anything is taken: an off-host copy is sealed for exactly these, or not sent (P0-KEY-2,
+    // P0-CAT-2).
     let offsite_from = ctx.offsite.as_ref().map(|_| {
-        let generation = ctx.store.project_generation(&project_id);
-        (generation, crate::offsite::now_unix())
+        let incarnation = ctx.store.db_incarnation(&project_id);
+        (incarnation, crate::offsite::now_unix())
     });
     // Bound host-wide concurrent pulls (shared by on-demand + nightly). A closed semaphore never
     // happens (we never close it); on the impossible error, fail the backup rather than run
@@ -313,13 +314,13 @@ pub(crate) async fn run_db_backup(ctx: DbBackupCtx, project_id: String, backup_i
                 &summary,
             );
             info!(project = %project_id, backup = %backup_id, size, "managed-db backup complete");
-            if let (Some(offsite), Some((generation, taken_unix))) = (&ctx.offsite, offsite_from) {
+            if let (Some(offsite), Some((incarnation, taken_unix))) = (&ctx.offsite, offsite_from) {
                 offer_offsite_copy(
                     &ctx,
                     offsite,
                     &project_id,
                     &backup_id,
-                    generation,
+                    incarnation,
                     taken_unix,
                 );
             }
@@ -348,14 +349,18 @@ fn offer_offsite_copy(
     offsite: &crate::offsite::Offsite,
     project_id: &str,
     backup_id: &str,
-    generation: anyhow::Result<Option<String>>,
+    incarnation: anyhow::Result<Option<jkbase_control::store::DbIncarnation>>,
     taken_unix: u64,
 ) {
-    let generation = match generation {
-        Ok(Some(g)) => g,
-        Ok(None) => return, // deleted before the backup began: nothing of it goes off-host
+    let incarnation = match incarnation {
+        Ok(Some(i)) => i,
+        // Deleted, or its database dropped, before the backup began: nothing goes off-host.
+        Ok(None) => {
+            info!(project = %project_id, "off-host copy skipped: no managed-DB incarnation on record");
+            return;
+        }
         Err(e) => {
-            warn!(project = %project_id, error = %e, "off-host copy skipped: no generation");
+            warn!(project = %project_id, error = %e, "off-host copy skipped: no incarnation");
             return;
         }
     };
@@ -368,7 +373,8 @@ fn offer_offsite_copy(
     };
     offsite.offer_db_copy(crate::offsite::DbCopy {
         project_id: project_id.to_string(),
-        generation,
+        generation: incarnation.project_generation,
+        db_incarnation: incarnation.incarnation,
         tar,
         taken_unix,
     });

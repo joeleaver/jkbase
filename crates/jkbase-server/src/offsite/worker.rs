@@ -7,9 +7,10 @@
 //! - **No key is used before it is safe** (P0-KEY-1): a project's data key seals nothing sent
 //!   away until a control-store copy holding its wrapped form is off-host. A pending key makes
 //!   the round send the control store first and confirm only the keys that copy held.
-//! - **The incarnation is the one the data came from** (P0-KEY-2): every call carries the
-//!   generation read before the local tar was taken; a project deleted or recreated since gets
-//!   no key, no item and no copy.
+//! - **The incarnation is the one the data came from** (P0-KEY-2, P0-CAT-2): every call carries
+//!   the project generation and DB incarnation read before the local tar was taken; a project
+//!   deleted or recreated since gets no key, no item and no copy, and a database dropped since
+//!   gets no item and no copy.
 //! - **A retire note follows the item's last record.** Rounds run one at a time on one thread,
 //!   and notes go after the round's copies, so a note is never overtaken by a record for its
 //!   item (the keeper ignores, and alerts on, a note with copies still arriving).
@@ -24,8 +25,6 @@ use jkbase_seal::{Encoding, ObjectId};
 use std::path::PathBuf;
 use tracing::{info, warn};
 
-/// What a managed database's item is called within its project (one per project today).
-pub(crate) const DB_WHAT: &str = "managed-db";
 /// Copies a day per database (one nightly, one on demand), and per tenant that many per live
 /// database: sent copies are locked for 30 days and nobody can undo that.
 pub(crate) const DB_COPIES_PER_DAY: usize = 2;
@@ -38,6 +37,8 @@ pub(crate) struct DbCopy {
     pub(crate) project_id: String,
     /// Read before the tar was taken (P0-KEY-2).
     pub(crate) generation: String,
+    /// The database's incarnation, read with `generation` (P0-CAT-2).
+    pub(crate) db_incarnation: String,
     pub(crate) tar: PathBuf,
     pub(crate) taken_unix: u64,
 }
@@ -134,6 +135,13 @@ impl Worker {
     /// Copy one database backup. `Ok(false)` if it was skipped (over the daily allowance).
     pub(crate) async fn send_db_copy(&mut self, job: &DbCopy) -> Result<bool> {
         let (pid, generation) = (job.project_id.as_str(), job.generation.as_str());
+        // Cheap early refusal for a database dropped since: no key minted, nothing sent. The
+        // binding check is `db_backup_item`'s, in one transaction with making the item.
+        if !self.store.db_incarnation(pid)?.is_some_and(|i| {
+            i.project_generation == generation && i.incarnation == job.db_incarnation
+        }) {
+            bail!("the database was dropped or replaced since its data was taken");
+        }
         let mut state = self.store.ensure_project_data_key(
             pid,
             generation,
@@ -153,7 +161,7 @@ impl Worker {
         };
         let item = self
             .store
-            .backup_item(pid, generation, ItemKind::Database, DB_WHAT)?;
+            .db_backup_item(pid, generation, &job.db_incarnation)?;
         if !self.store.may_send_backup_copy(&item, DB_COPIES_PER_DAY)? {
             info!(project = %pid, "off-host database copy skipped: today's copies already sent");
             return Ok(false);
@@ -202,13 +210,20 @@ impl Worker {
     pub(crate) async fn send_retire_notes(&mut self) -> Result<usize> {
         let mut sent = 0;
         for item in self.store.pending_retire_notes()? {
-            let row = self
-                .store
-                .get_backup_item(&item)?
-                .with_context(|| format!("retire queue names unknown item {item}"))?;
-            let retired = row
-                .retired_unix
-                .with_context(|| format!("retire queue names live item {item}"))?;
+            // One bad entry must not hold up every later note: log it and go on.
+            let retired = match self.store.get_backup_item(&item)? {
+                Some(row) => match row.retired_unix {
+                    Some(t) => t,
+                    None => {
+                        warn!(item = %item, "retire queue names a live item; skipped");
+                        continue;
+                    }
+                },
+                None => {
+                    warn!(item = %item, "retire queue names an unknown item; skipped");
+                    continue;
+                }
+            };
             let (name, put) = self
                 .setup
                 .sender

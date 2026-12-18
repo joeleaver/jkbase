@@ -50,9 +50,10 @@ fn populated(dir: &std::path::Path) -> Store {
     project(&store, "alpha", "t1");
     project(&store, "beta", "t2");
     store.set_secret("alpha", "KEY", "value").unwrap();
-    let g = store.project_generation("alpha").unwrap().unwrap();
+    store.set_deployed_tier("alpha", "colocated").unwrap();
+    let db = store.db_incarnation("alpha").unwrap().unwrap();
     let item = store
-        .backup_item("alpha", &g, jkbase_backup::ItemKind::Database, "managed-db")
+        .db_backup_item("alpha", &db.project_generation, &db.incarnation)
         .unwrap();
     store
         .record_backup_copy(
@@ -182,4 +183,11 @@ fn an_empty_store_snapshots() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn a_copy_missing_rows_fails_the_snapshot() {
+    assert!(super::super::snapshot::same_rows("t", 3, 3).is_ok());
+    let err = super::super::snapshot::same_rows("t", 2, 3).unwrap_err();
+    assert!(err.to_string().contains("\"t\""), "{err}");
 }

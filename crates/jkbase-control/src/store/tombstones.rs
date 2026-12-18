@@ -54,6 +54,7 @@ impl Store {
         // In the transaction that removes the row, so no backup item outlives it un-retired
         // and none can be made for it after (P0-CAT-1).
         backup_catalogue::retire_in(&txn, id, None)?;
+        db_incarnation::forget_in(&txn, id)?;
         txn.commit()?;
         Ok(Some(project))
     }

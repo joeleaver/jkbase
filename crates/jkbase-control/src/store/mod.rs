@@ -19,6 +19,7 @@ mod builds;
 mod data_keys;
 mod db_access;
 mod db_backups;
+mod db_incarnation;
 mod deployments;
 mod domain_claims;
 mod domains;
@@ -62,6 +63,7 @@ pub use builds::*;
 pub use data_keys::*;
 pub use db_access::*;
 pub use db_backups::*;
+pub use db_incarnation::*;
 pub use deployments::*;
 pub use domain_claims::*;
 pub use domains::*;
@@ -109,9 +111,13 @@ impl Store {
             let _ = txn.open_table(*def)?;
         }
         let backfilled = projects::backfill_generations(&txn)?;
+        let incarnations = db_incarnation::backfill(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
             tracing::info!(count = backfilled, "minted generations for legacy project rows");
+        }
+        if incarnations > 0 {
+            tracing::info!(count = incarnations, "minted incarnations for existing managed DBs");
         }
 
         Ok(Store { db: Arc::new(db) })

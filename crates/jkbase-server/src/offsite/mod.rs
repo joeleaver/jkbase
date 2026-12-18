@@ -5,43 +5,36 @@
 //! The job runs on its own OS thread with its own single-threaded runtime, at the lowest CPU
 //! and I/O priority ([`priority`]), one round at a time: it never competes with tenants'
 //! requests for the server's runtime, and rounds never overlap. Work reaches it through a
-//! bounded queue; a full queue drops the copy (logged) and the next night's backup is offered
-//! again: the local backup is never held up or failed by anything off-host.
+//! [`queue`] with one slot per project, newest wins, so no tenant can crowd out another's copies;
+//! the local backup is never held up or failed by anything off-host.
 
 mod config;
 mod priority;
+mod queue;
 mod worker;
 
 use anyhow::{Context, Result};
 use jkbase_control::store::Store;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
 use tracing::{info, warn};
 pub(crate) use worker::{DbCopy, now_unix};
 
-/// Database copies waiting for the job; beyond this they are dropped until the next night.
-const QUEUE: usize = 64;
 /// How often the job wakes with nothing queued: retire notes and a due control store go then.
 const TICK: Duration = Duration::from_secs(15 * 60);
 
 /// A handle to the running job. Cloning shares it.
 #[derive(Clone)]
 pub(crate) struct Offsite {
-    tx: mpsc::Sender<DbCopy>,
+    queue: Arc<queue::Queue>,
 }
 
 impl Offsite {
-    /// Hand a completed local database backup to the job. Never blocks, never fails the caller.
+    /// Hand a completed local database backup to the job. Never blocks, never fails the caller;
+    /// replaces a copy of the same project still waiting.
     pub(crate) fn offer_db_copy(&self, copy: DbCopy) {
-        if let Err(e) = self.tx.try_send(copy) {
-            let project = match &e {
-                mpsc::error::TrySendError::Full(c) | mpsc::error::TrySendError::Closed(c) => {
-                    c.project_id.clone()
-                }
-            };
-            warn!(project = %project, "off-host backup queue unavailable; this copy is skipped");
-        }
+        self.queue.offer(copy);
     }
 }
 
@@ -52,17 +45,18 @@ pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Resul
         return Ok(None);
     };
     let setup = config::load(path, domain)?;
-    let (tx, rx) = mpsc::channel(QUEUE);
+    let queue = queue::Queue::new();
     let worker = worker::Worker::new(setup, store.clone());
+    let for_job = queue.clone();
     std::thread::Builder::new()
         .name("offsite-backup".into())
-        .spawn(move || run(worker, rx))
+        .spawn(move || run(worker, for_job))
         .context("starting the off-host backup thread")?;
     info!(config = %path.display(), "off-host backups on");
-    Ok(Some(Offsite { tx }))
+    Ok(Some(Offsite { queue }))
 }
 
-fn run(mut worker: worker::Worker, mut rx: mpsc::Receiver<DbCopy>) {
+fn run(mut worker: worker::Worker, queue: Arc<queue::Queue>) {
     if let Err(e) = priority::lower_this_thread() {
         warn!(error = %e, "couldn't lower the off-host backup thread's priority");
     }
@@ -79,16 +73,8 @@ fn run(mut worker: worker::Worker, mut rx: mpsc::Receiver<DbCopy>) {
     };
     rt.block_on(async move {
         loop {
-            let mut jobs = Vec::new();
-            match tokio::time::timeout(TICK, rx.recv()).await {
-                Ok(Some(job)) => jobs.push(job),
-                Ok(None) => return,
-                Err(_) => {}
-            }
-            while let Ok(job) = rx.try_recv() {
-                jobs.push(job);
-            }
-            worker.round(jobs).await;
+            let _ = tokio::time::timeout(TICK, queue.wait()).await;
+            worker.round(queue.drain()).await;
         }
     });
 }

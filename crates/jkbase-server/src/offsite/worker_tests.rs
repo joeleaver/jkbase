@@ -8,14 +8,16 @@ use jkbase_backup::record::{open_record, open_retire_note};
 use jkbase_control::store::{Project, ProjectState};
 use jkbase_s3::{S3Client, S3Config, StorageClass};
 use jkbase_seal::{HostKey, Identity};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Every PUT in order, as (key, version, body); `fail` makes every request a 500.
+/// Every PUT in order, as (key, version, body); `fail` makes every request a 500, and
+/// `miss_heads` makes that many HEADs of data files (`o/`) answer 404 as if never stored.
 #[derive(Default)]
 struct Provider {
     puts: Mutex<Vec<(String, String, Vec<u8>)>>,
     fail: AtomicBool,
+    miss_heads: AtomicUsize,
 }
 
 impl Provider {
@@ -63,9 +65,15 @@ async fn serve(p: Arc<Provider>) -> String {
                     puts.push((key, v, body.to_vec()));
                     return (StatusCode::OK, headers, Vec::new());
                 }
+                let missed = method == Method::HEAD
+                    && key.starts_with("o/")
+                    && p.miss_heads
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok();
                 let found = puts
                     .iter()
-                    .find(|(k, v, _)| *k == key && Some(v) == version.as_ref());
+                    .find(|(k, v, _)| *k == key && Some(v) == version.as_ref())
+                    .filter(|_| !missed);
                 match (method, found) {
                     (Method::HEAD, Some((_, v, b))) => {
                         headers.insert("x-amz-version-id", v.parse().unwrap());
@@ -152,14 +160,32 @@ impl Harness {
                 offsite_backup: false,
             })
             .unwrap();
+        self.store.set_deployed_tier(id, "colocated").unwrap();
+        self.copy_of(id)
+    }
+
+    /// A fresh backup tar of `id`'s current database.
+    fn copy_of(&self, id: &str) -> DbCopy {
         let tar = self.dir.path().join(format!("{id}.tar"));
         std::fs::write(&tar, format!("made-up database of {id}").repeat(100)).unwrap();
+        let db = self.store.db_incarnation(id).unwrap().unwrap();
         DbCopy {
             project_id: id.into(),
-            generation: self.store.project_generation(id).unwrap().unwrap(),
+            generation: db.project_generation,
+            db_incarnation: db.incarnation,
             tar,
             taken_unix: now_unix(),
         }
+    }
+
+    fn live_db_items(&self, id: &str) -> Vec<jkbase_backup::ItemId> {
+        self.store
+            .list_backup_items(id)
+            .unwrap()
+            .into_iter()
+            .filter(|(_, i)| i.kind == ItemKind::Database && i.retired_unix.is_none())
+            .map(|(id, _)| id)
+            .collect()
     }
 
     fn work_dir_is_empty(&self) -> bool {
@@ -304,4 +330,110 @@ async fn the_control_store_goes_when_due_even_with_nothing_new() {
         .unwrap();
     h.worker.round(vec![]).await;
     assert_eq!(h.provider.keys().len(), 2);
+}
+
+#[tokio::test]
+async fn a_database_dropped_between_offer_and_round_sends_nothing_and_leaves_no_live_item() {
+    let mut h = harness().await;
+    h.project_with_tar("p1");
+    h.worker.round(vec![h.copy_of("p1")]).await;
+    let old = h.live_db_items("p1");
+    assert_eq!(old.len(), 1);
+
+    // Queued, then the tenant drops the database before the round runs.
+    let queued = h.copy_of("p1");
+    assert_eq!(h.store.record_db_dropped("p1").unwrap(), 1);
+    h.worker.round(vec![queued]).await;
+    assert_eq!(
+        h.provider.bodies("o/").len(),
+        1,
+        "no copy of the dropped database"
+    );
+    assert!(h.live_db_items("p1").is_empty());
+    assert_eq!(h.store.list_backup_copies(&old[0]).unwrap().len(), 1);
+    let note = open_retire_note(&h.keeper, &h.provider.bodies("t/")[0]).unwrap();
+    assert_eq!(note.item, old[0]);
+
+    // The next database is a new item; it never joins the old one.
+    h.store.set_deployed_tier("p1", "dedicated").unwrap();
+    h.worker.round(vec![h.copy_of("p1")]).await;
+    let new = h.live_db_items("p1");
+    assert_eq!(new.len(), 1);
+    assert_ne!(new[0], old[0]);
+    assert_eq!(h.store.list_backup_copies(&old[0]).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_file_the_provider_lost_is_sent_again_and_the_record_names_the_resend() {
+    let mut h = harness().await;
+    let job = h.project_with_tar("p1");
+    h.provider.miss_heads.store(1, Ordering::SeqCst);
+    h.worker.round(vec![job]).await;
+    let files: Vec<String> = {
+        let puts = h.provider.puts.lock().unwrap();
+        puts.iter()
+            .filter(|(k, _, _)| k.starts_with("o/"))
+            .map(|(_, v, _)| v.clone())
+            .collect()
+    };
+    assert_eq!(
+        files.len(),
+        2,
+        "sent again after the presence check missed it"
+    );
+    let record = open_record(&h.keeper, &h.provider.bodies("r/")[0]).unwrap();
+    assert_eq!(record.files[0].version_id, files[1]);
+}
+
+#[tokio::test]
+async fn a_file_still_missing_after_the_resend_gets_no_record() {
+    let mut h = harness().await;
+    let job = h.project_with_tar("p1");
+    h.provider.miss_heads.store(2, Ordering::SeqCst);
+    h.worker.round(vec![job]).await;
+    assert_eq!(h.provider.bodies("o/").len(), 2);
+    assert!(
+        h.provider.bodies("r/").is_empty(),
+        "no record names an unconfirmed file"
+    );
+    let item = h.live_db_items("p1")[0];
+    assert!(h.store.list_backup_copies(&item).unwrap().is_empty());
+    assert!(h.work_dir_is_empty());
+}
+
+#[tokio::test]
+async fn one_tenant_flooding_the_queue_does_not_crowd_out_another() {
+    let mut h = harness().await;
+    h.project_with_tar("flood");
+    h.project_with_tar("quiet");
+    let queue = super::super::queue::Queue::new();
+    for _ in 0..500 {
+        queue.offer(h.copy_of("flood"));
+    }
+    queue.offer(h.copy_of("quiet"));
+    for _ in 0..500 {
+        queue.offer(h.copy_of("flood"));
+    }
+    h.worker.round(queue.drain()).await;
+    assert_eq!(h.provider.bodies("o/").len(), 2, "one copy each");
+    for p in ["flood", "quiet"] {
+        let item = h.live_db_items(p)[0];
+        assert_eq!(h.store.list_backup_copies(&item).unwrap().len(), 1, "{p}");
+    }
+}
+
+#[tokio::test]
+async fn a_bad_retire_queue_entry_does_not_hold_up_the_rest() {
+    let mut h = harness().await;
+    h.project_with_tar("p1");
+    h.worker.round(vec![h.copy_of("p1")]).await;
+    let item = h.live_db_items("p1")[0];
+    h.store.record_db_dropped("p1").unwrap();
+    // Sorts before the real one, so a `?` on it would stop the round before that note.
+    let zeros = "0".repeat(item.to_hex().len());
+    let bad = jkbase_backup::ItemId::from_hex(&zeros).unwrap();
+    jkbase_control::store::test_support::queue_retire_note_raw(&h.store, &bad);
+    assert_eq!(h.worker.send_retire_notes().await.unwrap(), 1);
+    let note = open_retire_note(&h.keeper, &h.provider.bodies("t/")[0]).unwrap();
+    assert_eq!(note.item, item);
 }
