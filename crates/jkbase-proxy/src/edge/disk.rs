@@ -47,23 +47,39 @@ pub(crate) struct Disk {
 
 /// Run `f` with leave to read the disk, then debit to `project` what the disk read for it on
 /// this thread. `f` must not hand the thread to anything else (no await: it is synchronous).
+/// The debit is a drop guard's, so a panic in `f` (which the pool catches) still pays.
 pub(crate) fn charged<T>(project: &ProjectLimits, kind: Charge, f: impl FnOnce(&Disk) -> T) -> T {
-    let before = thread_read_bytes();
-    let out = f(&Disk { _private: () });
-    match (before, thread_read_bytes()) {
-        (Ok(before), Ok(after)) => {
-            let read = after.saturating_sub(before);
-            if read > 0 {
-                let ops = match kind {
-                    Charge::Data => 1,
-                    Charge::Metadata => read.div_ceil(METADATA_OP_BYTES),
-                };
-                project.debit(read, ops);
+    let _meter = Meter {
+        project,
+        kind,
+        before: thread_read_bytes(),
+    };
+    f(&Disk { _private: () })
+}
+
+/// Debits, when dropped on the thread that made it, what the disk read since it was made.
+struct Meter<'a> {
+    project: &'a ProjectLimits,
+    kind: Charge,
+    before: io::Result<u64>,
+}
+
+impl Drop for Meter<'_> {
+    fn drop(&mut self) {
+        match (&self.before, thread_read_bytes()) {
+            (Ok(before), Ok(after)) => {
+                let read = after.saturating_sub(*before);
+                if read > 0 {
+                    let ops = match self.kind {
+                        Charge::Data => 1,
+                        Charge::Metadata => read.div_ceil(METADATA_OP_BYTES),
+                    };
+                    self.project.debit(read, ops);
+                }
             }
+            _ => self.project.debit_unmeasured(),
         }
-        _ => project.debit_unmeasured(),
     }
-    out
 }
 
 /// Bytes the disk has read for the calling thread so far: `ru_inblock` (512-byte units).

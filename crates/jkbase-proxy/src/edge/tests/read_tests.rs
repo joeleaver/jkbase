@@ -49,7 +49,22 @@ fn file(h: &Hosting, name: &str, len: usize) -> (Arc<TenantFile>, Vec<u8>, File)
     // SAFETY: plain syscall on an open descriptor.
     unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
     let raw = f.try_clone().unwrap();
+    warm(&raw);
     (Arc::new(TenantFile::new(f)), bytes, raw)
+}
+
+/// Read all of `f` unmetered, so its pages are in the page cache: a freshly written file's may
+/// already have been reclaimed when the machine is busy.
+fn warm(f: &File) {
+    use std::os::unix::fs::FileExt;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off = 0u64;
+    while let Ok(n) = f.read_at(&mut buf, off) {
+        if n == 0 {
+            break;
+        }
+        off += n as u64;
+    }
 }
 
 /// Drop `f`'s pages from the page cache (written back by `file`), so its next read is from disk.
@@ -268,6 +283,7 @@ async fn every_pool_job_pays_for_what_the_disk_read() {
         edge.pool.run("p", project.try_read().unwrap(), kind, job)
     };
     // From the page cache: the disk read nothing, so nothing is owed.
+    warm(&raw);
     assert_eq!(run(Charge::Metadata).await, Some(len as u64));
     assert_eq!(project.debt_wait(), Duration::ZERO);
     // From disk: 8 MiB against a 1 MiB/s budget is seconds owed.

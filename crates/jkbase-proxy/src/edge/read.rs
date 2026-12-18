@@ -14,9 +14,11 @@
 //!
 //! **How far past zero a project's debt can go.** The pool admits a job only out of debt and
 //! debits it when it has run, so at most [`ReadLimitsConfig::reads_per_project`] jobs pass the
-//! wait before the first one's debit lands: by default 4 × [`SLOW_CHUNK`] (1 MiB, files are
-//! opened `POSIX_FADV_RANDOM` so there is no readahead) or 4 resolutions, about 30 ms of the
-//! default budget. The fast path reads the disk only if a page is evicted between `cachestat`
+//! wait before the first one's debit lands. For file data that is 4 × [`SLOW_CHUNK`] (1 MiB,
+//! files are opened `POSIX_FADV_RANDOM` so there is no readahead), about 30 ms of the default
+//! budget. A resolution is not bounded that tightly: it reads the deployment's tables and looks
+//! up each site its `_sites.json` names before it is debited, so 4 cold ones can owe seconds
+//! (still paid, by the project alone; bounding a resolution's own work is a separate card). The fast path reads the disk only if a page is evicted between `cachestat`
 //! and the copy (or carries another reader's readahead mark), each time at most a [`CHUNK`]
 //! plus a readahead window, charged at once, and only past a check that the project is out of
 //! debt: so at most one such read per runtime thread at a time.
