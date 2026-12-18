@@ -129,7 +129,11 @@ pub(crate) fn tier_flip_refusal(
 /// prior stamp in place (see the commit-to-Running call site in [`handle_deploy`]).
 pub(crate) fn record_deployed_tier(store: &Store, project_id: &str, deployment_dir: &Path) {
     if let Some(tier) = deployment_db_tier(deployment_dir) {
-        let _ = store.set_deployed_tier(project_id, tier);
+        // Also mints the DB's backup incarnation: a failure here means no off-host copies
+        // until the next deploy, so it must be seen.
+        if let Err(e) = store.set_deployed_tier(project_id, tier) {
+            warn!(project = %project_id, error = %e, "recording the managed-DB tier failed");
+        }
     }
 }
 

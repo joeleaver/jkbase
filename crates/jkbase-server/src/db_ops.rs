@@ -355,8 +355,10 @@ fn offer_offsite_copy(
     let incarnation = match incarnation {
         Ok(Some(i)) => i,
         // Deleted, or its database dropped, before the backup began: nothing goes off-host.
+        // Warn: a drop whose reap then failed leaves a live DB here, uncopied until the drop
+        // is retried or the project redeploys.
         Ok(None) => {
-            info!(project = %project_id, "off-host copy skipped: no managed-DB incarnation on record");
+            warn!(project = %project_id, "off-host copy skipped: no managed-DB incarnation on record");
             return;
         }
         Err(e) => {
