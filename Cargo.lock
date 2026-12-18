@@ -3220,6 +3220,7 @@ dependencies = [
  "aws-sdk-sesv2",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "clap",
  "cron",

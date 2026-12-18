@@ -16,10 +16,12 @@ jkbase-control = { workspace = true }
 jkbase-orch = { workspace = true }
 jkbase-substrate = { workspace = true }
 jkbase-objectstore = { workspace = true }
-# Off-host backups (docs/cold-storage-tier-design.md): sealing, the S3 client, the copy format.
+# Off-host backups (docs/cold-storage-tier-design.md) and the slow tier's remote side
+# (`slow_remote`): sealing, the S3 client, the copy format.
 jkbase-seal = { workspace = true }
 jkbase-s3 = { workspace = true }
 jkbase-backup = { workspace = true }
+bytes = { workspace = true }
 jkbuild-types = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
@@ -48,7 +50,8 @@ tar = { workspace = true }
 globset = "0.4"
 tower = { workspace = true, features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
-tokio-util = { workspace = true }
+# `io-util`: the mover seals an engine byte stream on a blocking thread (SyncIoBridge).
+tokio-util = { workspace = true, features = ["io-util"] }
 # TCP keepalive on the host→agent DB socket (a dead VM must not pin a long admin pass).
 socket2 = "0.6"
 futures-util = { workspace = true }
@@ -62,7 +65,8 @@ aws-credential-types = "1"
 rsa = { workspace = true }
 base64 = { workspace = true }
 zeroize = "1"
-# The off-host backup config file (`--backup-config`).
+# The off-host backup config file (`--backup-config`) and the slow tier's root-owned
+# target list (`slow_remote/config.rs`).
 toml = { workspace = true }
 
 [dev-dependencies]

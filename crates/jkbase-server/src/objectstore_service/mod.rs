@@ -46,7 +46,7 @@ mod console;
 mod quota;
 mod request;
 mod s3;
-mod slow;
+pub(crate) mod slow;
 
 pub(crate) use slow::handover::reap_orphan_roots;
 

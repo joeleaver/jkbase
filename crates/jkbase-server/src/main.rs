@@ -55,6 +55,11 @@ mod project_facts;
 mod rootfs_cas;
 mod scheduler;
 mod shutdown;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired into boot by the follow-up PR")
+)]
+mod slow_remote;
 mod snapshot_single_use;
 mod socket_activation;
 mod tap;
