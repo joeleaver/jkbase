@@ -37,24 +37,49 @@ pub(in crate::objectstore_service) struct SlowReadMonth {
 
 /// Refuse a presigned request for a slow object whose link lives longer than
 /// [`PRESIGN_SLOW_MAX_SECS`]. `400 AuthorizationQueryParametersError` is what S3 answers for an
-/// `X-Amz-Expires` out of range. An expiry that doesn't parse can't have passed SigV4.
+/// `X-Amz-Expires` out of range.
+///
+/// The life is measured from the EARLIER of the signed date and `now`: SigV4 accepts an
+/// `X-Amz-Date` up to 300 s ahead, so a link dated in the future is usable from now on, and
+/// `X-Amz-Expires` alone would let it live that much longer. A date or expiry that doesn't
+/// parse can't have passed SigV4; refused all the same.
 pub(in crate::objectstore_service) fn check_presign_life(
     query: &[(String, String)],
+    now: u64,
 ) -> Result<(), SlowRefusal> {
-    let Some((_, v)) = query.iter().find(|(k, _)| k == "X-Amz-Expires") else {
+    let get = |name: &str| {
+        query
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let Some(expires) = get("X-Amz-Expires") else {
         return Ok(());
     };
-    match v.parse::<u64>() {
-        Ok(s) if s <= PRESIGN_SLOW_MAX_SECS => Ok(()),
-        _ => Err(SlowRefusal {
-            status: StatusCode::BAD_REQUEST,
-            code: "AuthorizationQueryParametersError",
-            msg: format!(
-                "a presigned URL for a STANDARD_IA object may live at most \
-                 {PRESIGN_SLOW_MAX_SECS} seconds"
-            ),
-        }),
+    let signed = get("X-Amz-Date").and_then(parse_amz_date);
+    let fits = match (expires.parse::<u64>(), signed) {
+        (Ok(expires), Some(signed)) => {
+            signed.saturating_add(expires) <= signed.min(now).saturating_add(PRESIGN_SLOW_MAX_SECS)
+        }
+        _ => false,
+    };
+    if fits {
+        return Ok(());
     }
+    Err(SlowRefusal {
+        status: StatusCode::BAD_REQUEST,
+        code: "AuthorizationQueryParametersError",
+        msg: format!(
+            "a presigned URL for a STANDARD_IA object may live at most \
+             {PRESIGN_SLOW_MAX_SECS} seconds"
+        ),
+    })
+}
+
+/// `YYYYMMDDTHHMMSSZ` (SigV4's `X-Amz-Date`) as unix seconds.
+fn parse_amz_date(s: &str) -> Option<u64> {
+    let t = chrono::NaiveDateTime::parse_from_str(s, "%Y%m%dT%H%M%SZ").ok()?;
+    u64::try_from(t.and_utc().timestamp()).ok()
 }
 
 /// Whether an engine response serves a slow object (GET/HEAD set the class header only for a
@@ -139,7 +164,7 @@ impl ObjectStoreService {
             return resp;
         }
         if sig.is_presigned
-            && let Err(r) = check_presign_life(sig.query)
+            && let Err(r) = check_presign_life(sig.query, now_secs())
         {
             return r.s3();
         }

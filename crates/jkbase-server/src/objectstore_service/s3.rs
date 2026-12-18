@@ -15,7 +15,7 @@ use super::bucket_cors::apply_actual_cors;
 use super::request::{
     is_bucket_create, is_complete_multipart, is_create_multipart, is_object_write, is_upload_part,
     limit_body, lower_headers, now_secs, object_key, parse_query, path_has_key, pct_decode,
-    set_canonical_path, write_len,
+    repeated_dispatch_param, set_canonical_path, write_len,
 };
 use super::slow::SigReq;
 use super::{MAX_INFLIGHT_UPLOADS, ObjectStoreService};
@@ -78,6 +78,13 @@ impl ObjectStoreService {
             Ok(k) => k,
             Err(e) => return s3_access_denied(&e),
         };
+        if let Some(name) = repeated_dispatch_param(&query) {
+            return s3_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+                &format!("query parameter {name} given more than once"),
+            );
+        }
 
         // --- 2. Resolve the owning project from the key (authoritative tenancy). ---
         let key = match self.control.lookup_access_key(&access_key_id) {

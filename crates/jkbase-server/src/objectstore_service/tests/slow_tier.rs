@@ -105,6 +105,11 @@ pub(super) fn put_as(
 }
 
 fn presigned_get(rig: &Rig, path: &str, expires: u64) -> Request {
+    presigned_get_at(rig, path, expires, now_secs())
+}
+
+/// [`presigned_get`], signed as of `signed_at`.
+fn presigned_get_at(rig: &Rig, path: &str, expires: u64, signed_at: u64) -> Request {
     let url = sigv4::presign(
         "GET",
         "storage.test",
@@ -113,7 +118,7 @@ fn presigned_get(rig: &Rig, path: &str, expires: u64) -> Request {
         &rig.secret,
         "us-east-1",
         expires,
-        now_secs(),
+        signed_at,
     );
     HttpRequest::builder()
         .method("GET")
@@ -235,6 +240,24 @@ async fn the_cap_is_the_tenants_across_its_projects() {
 
 /// Initiate parts and complete; returns the complete request for `path`.
 async fn staged_upload(rig: &Rig, path: &str, part: &str) -> Result<Request, (StatusCode, String)> {
+    let (uid, xml) = stage(rig, path, part).await?;
+    Ok(signed_q(
+        "POST",
+        path,
+        &[("uploadId", uid.as_str())],
+        &rig.akid,
+        &rig.secret,
+        &xml,
+    ))
+}
+
+/// Initiate a slow upload of `path` and stage `part` as its part 1: its upload id and the
+/// complete's body.
+async fn stage(
+    rig: &Rig,
+    path: &str,
+    part: &str,
+) -> Result<(String, String), (StatusCode, String)> {
     let mut init = signed_q("POST", path, &[("uploads", "")], &rig.akid, &rig.secret, "");
     init.headers_mut().insert(
         "x-amz-storage-class",
@@ -264,14 +287,60 @@ async fn staged_upload(rig: &Rig, path: &str, part: &str) -> Result<Request, (St
     let xml = format!(
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
     );
-    Ok(signed_q(
-        "POST",
-        path,
-        &[("uploadId", uid.as_str())],
-        &rig.akid,
-        &rig.secret,
-        &xml,
-    ))
+    Ok((uid, xml))
+}
+
+/// The gate and the engine must act on the same upload: a complete naming `uploadId` twice
+/// (the gate reads one, the engine another) is refused, and one whose upload can't be read is
+/// refused rather than let through uncharged.
+#[tokio::test]
+async fn a_complete_can_name_only_one_upload_and_one_it_can_read() {
+    let rig = rig("slow-mpu-dup", 10, 0).await;
+    let (uid, xml) = stage(&rig, "/bkt/big", "123456789012").await.unwrap();
+    for q in [
+        [("uploadId", "bogus"), ("uploadId", uid.as_str())],
+        [("uploadId", uid.as_str()), ("uploadId", "bogus")],
+    ] {
+        let (st, body) = rig
+            .send(signed_q(
+                "POST",
+                "/bkt/big",
+                &q,
+                &rig.akid,
+                &rig.secret,
+                &xml,
+            ))
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("more than once"), "{body}");
+    }
+    let unknown = "0".repeat(uid.len());
+    let (st, body) = rig
+        .send(signed_q(
+            "POST",
+            "/bkt/big",
+            &[("uploadId", unknown.as_str())],
+            &rig.akid,
+            &rig.secret,
+            &xml,
+        ))
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("NoSuchUpload"), "{body}");
+    // The real upload is still over the cap, and nothing slow landed.
+    let (st, body) = rig
+        .send(signed_q(
+            "POST",
+            "/bkt/big",
+            &[("uploadId", uid.as_str())],
+            &rig.akid,
+            &rig.secret,
+            &xml,
+        ))
+        .await;
+    assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+    let entry = rig.svc.project_entry("proj").await.unwrap();
+    assert_eq!(entry.store.tier_usage().await.unwrap().slow_objects, 0);
 }
 
 #[tokio::test]
@@ -369,6 +438,18 @@ async fn a_slow_objects_signed_link_lives_an_hour_at_most() {
     assert_eq!(
         rig.send(presigned_get(&rig, "/bkt/a", 3600)).await,
         (StatusCode::OK, "abc".to_string())
+    );
+    // SigV4 takes a date up to 300 s ahead; the life still counts from now, not that date.
+    let ahead = now_secs() + 290;
+    let (st, body) = rig
+        .send(presigned_get_at(&rig, "/bkt/a", 3600, ahead))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        rig.send(presigned_get_at(&rig, "/bkt/a", 3000, ahead))
+            .await
+            .0,
+        StatusCode::OK
     );
     // A standard object's link keeps the usual limit.
     assert_eq!(

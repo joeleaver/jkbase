@@ -73,6 +73,18 @@ pub(super) fn is_complete_multipart(method: &str, query: &[(String, String)]) ->
         && !query.iter().any(|(k, _)| k == "uploads")
 }
 
+/// Query parameters that choose what a request does or which upload it acts on. Named twice,
+/// this front (which reads the first) and the engine (which reads the last) could act on
+/// different uploads, so such a request is refused outright (the engine refuses it too).
+const DISPATCH_PARAMS: [&str; 3] = ["uploads", "uploadId", "partNumber"];
+
+/// The first of [`DISPATCH_PARAMS`] that `query` names more than once.
+pub(super) fn repeated_dispatch_param(query: &[(String, String)]) -> Option<&'static str> {
+    DISPATCH_PARAMS
+        .into_iter()
+        .find(|name| query.iter().filter(|(k, _)| k == name).count() > 1)
+}
+
 /// UploadPart = a PUT carrying `?uploadId=..&partNumber=..` (bytes, but not a new
 /// object — the object materializes at CompleteMultipartUpload).
 pub(super) fn is_upload_part(query: &[(String, String)]) -> bool {

@@ -133,13 +133,30 @@ impl ObjectStore {
         upload_id: &str,
         part_numbers: &[u32],
     ) -> Result<ObjectMeta> {
+        self.complete_multipart_within(bucket, key, upload_id, part_numbers, None)
+            .await
+    }
+
+    /// [`complete_multipart`](Self::complete_multipart), refusing
+    /// ([`ObjectError::SlowAllowanceExceeded`]) a slow-class upload whose object would be
+    /// larger than `slow_allowance` bytes — what the embedding server charged the request
+    /// against its slow budget. Checked inside the commit, so no part landing after the
+    /// server's read can add uncharged bytes. `None`: no limit (the engine on its own).
+    pub async fn complete_multipart_within(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        part_numbers: &[u32],
+        slow_allowance: Option<u64>,
+    ) -> Result<ObjectMeta> {
         validate_key(key)?;
         self.check_names(bucket, None, Some(upload_id)).await?;
         let (b, k, u) = (bucket.to_string(), key.to_string(), upload_id.to_string());
         let pns = part_numbers.to_vec();
         let (meta, retired) = self
             .inner
-            .ixw(move |ix| ix.complete_upload(&b, &k, &u, &pns, now_secs()))
+            .ixw(move |ix| ix.complete_upload(&b, &k, &u, &pns, slow_allowance, now_secs()))
             .await?;
         let _ = self.inner.reclaim(retired).await;
         Ok(meta)

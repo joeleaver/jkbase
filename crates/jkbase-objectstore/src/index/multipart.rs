@@ -107,6 +107,7 @@ impl Index {
         key: &str,
         upload_id: &str,
         part_numbers: &[u32],
+        slow_allowance: Option<u64>,
         now: u64,
     ) -> Result<(ObjectMeta, Retired)> {
         self.write(|w| {
@@ -145,6 +146,15 @@ impl Index {
                 concat.update(unhex(&row.md5));
                 segments.push(SegRef::local(row.segment, row.size));
             }
+            // Checked in the commit's own transaction, so a part landing after the embedding
+            // server read the upload's total can't slip past what it charged.
+            let size: u64 = segments.iter().map(|s| s.size).sum();
+            if let Some(allowed) = slow_allowance
+                && !info.storage_class.is_standard()
+                && size > allowed
+            {
+                return Err(ObjectError::SlowAllowanceExceeded { size, allowed });
+            }
             // The listed parts now belong to the object; dropping the upload retires the
             // ones uploaded but not listed.
             let mut parts = w.open_table(PARTS)?;
@@ -156,7 +166,7 @@ impl Index {
             drop_upload(w, bucket, upload_id, now, &mut retired)?;
             let meta = ObjectMeta {
                 key: key.to_string(),
-                size: segments.iter().map(|s| s.size).sum(),
+                size,
                 etag: format!("{}-{}", hex(&concat.finalize()), part_numbers.len()),
                 content_type: info.content_type,
                 last_modified: now,
