@@ -212,12 +212,10 @@ impl EdgeInner {
         };
         let edge = self.clone();
         let pid = project_id.to_string();
-        let resolved = self
-            .pool
-            .run(project_id, slot, move || {
-                resolve::resolve(edge.hosting.as_fd(), &pid, &served, &request)
-            })
-            .await?;
+        let resolved = read::run_metered(self, project_id, &project, slot, move || {
+            resolve::resolve(edge.hosting.as_fd(), &pid, &served, &request)
+        })
+        .await?;
         let Resolved::Answer(answer) = resolved else {
             return None;
         };

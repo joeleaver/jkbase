@@ -82,17 +82,20 @@ impl ReadPool {
         Ok(Self { shared })
     }
 
-    /// Run `f` on the pool in `project`'s turn; `None` if the job panicked.
+    /// Queue `f` in `project`'s turn, now (no await): the answer comes on the receiver, an
+    /// error if the job panicked.
     ///
     /// The job owns `slot`, the project's queue slot, and frees it only when it has run: a
     /// caller that goes away (a visitor who disconnects) can't free its slot while its job
-    /// still waits, so a project's queue stays within its cap however often its callers give up.
-    pub(crate) async fn run<T: Send + 'static>(
+    /// still waits, so a project's queue stays within its cap however often its callers give
+    /// up. Queuing is synchronous so that a caller can debit a read and queue it in one step
+    /// ([`super::limits`]).
+    pub(crate) fn submit<T: Send + 'static>(
         &self,
         project: &str,
         slot: ReadPermit,
         f: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<T> {
+    ) -> oneshot::Receiver<T> {
         let (tx, rx) = oneshot::channel();
         let job: Job = Box::new(move || {
             let out = f();
@@ -102,7 +105,7 @@ impl ReadPool {
         });
         self.lock().push(project, job);
         self.shared.ready.notify_one();
-        rx.await.ok()
+        rx
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Queues> {
@@ -168,15 +171,17 @@ mod tests {
         let (p, q) = (limits.project("p"), limits.project("q"));
         let pool = ReadPool::new(1).unwrap();
         assert_eq!(
-            pool.run("p", p.try_read().unwrap(), || 2 + 2).await,
+            pool.submit("p", p.try_read().unwrap(), || 2 + 2).await.ok(),
             Some(4)
         );
-        let panics = pool.run("p", p.try_read().unwrap(), || -> u8 {
+        let panics = pool.submit("p", p.try_read().unwrap(), || -> u8 {
             panic!("hostile bytes")
         });
-        assert_eq!(panics.await, None);
+        assert!(panics.await.is_err());
         assert_eq!(
-            pool.run("q", q.try_read().unwrap(), || "still up").await,
+            pool.submit("q", q.try_read().unwrap(), || "still up")
+                .await
+                .ok(),
             Some("still up")
         );
     }
@@ -191,12 +196,11 @@ mod tests {
         let pool = ReadPool::new(1).unwrap();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
-        // Polled once (so it is queued), then dropped: the visitor went.
-        let mut call = Box::pin(pool.run("p", p.try_read().unwrap(), move || {
+        // Queued, then the caller goes: the visitor disconnected.
+        let call = pool.submit("p", p.try_read().unwrap(), move || {
             go_rx.recv().unwrap();
             ran_tx.send(()).unwrap();
-        }));
-        assert!(futures_poll_once(call.as_mut()).await.is_none());
+        });
         drop(call);
         assert!(
             p.try_read().is_none(),
@@ -211,16 +215,5 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         panic!("the slot never came back after the job ran");
-    }
-
-    async fn futures_poll_once<F: std::future::Future + Unpin>(f: F) -> Option<F::Output> {
-        let mut f = f;
-        std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(match std::pin::Pin::new(&mut f).poll(cx) {
-                std::task::Poll::Ready(v) => Some(v),
-                std::task::Poll::Pending => None,
-            })
-        })
-        .await
     }
 }

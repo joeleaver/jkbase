@@ -15,7 +15,7 @@
 
 use super::limits::ProjectLimits;
 use super::meter::EdgeStats;
-use super::read::{SLOW_CHUNK, read_chunk};
+use super::read::{SLOW_CHUNK, read_chunk, run_metered};
 use super::resolve::{AnswerBody, EdgeAnswer, Resolved, resolve};
 use super::{EdgeInner, Sampled};
 use crate::body::ProxyBody;
@@ -207,9 +207,7 @@ async fn run(
                 let (edge, project_id) = (edge.clone(), project_id.clone());
                 move || resolve(edge.hosting.as_fd(), &project_id, &served, &request)
             };
-            let resolved = edge
-                .pool
-                .run(&project_id, slot, job)
+            let resolved = run_metered(&edge, &project_id, &project, slot, job)
                 .await
                 .ok_or(Skipped::Incomplete)?;
             match resolved {

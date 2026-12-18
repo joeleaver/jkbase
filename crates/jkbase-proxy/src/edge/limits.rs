@@ -59,9 +59,12 @@ impl Default for ReadLimitsConfig {
 }
 
 /// A token bucket of bytes and operations, refilled continuously, holding at most one second's
-/// worth. A charge is taken at once and may run the balance negative; the charger then waits
-/// until it is paid off. As each project's readers are bounded ([`ReadLimitsConfig::reads_per_project`]),
-/// so is its debt.
+/// worth. A reader first waits, debiting nothing, until the balance is out of debt; then its
+/// read is debited (possibly into debt) and queued in one step, with no await between, so a
+/// debited read always happens and a reader that gives up while waiting costs nothing. At
+/// most [`ReadLimitsConfig::reads_per_project`] reads are debited ahead of the balance, plus
+/// what the project's queued opens are found to have read ([`ProjectLimits::debit`]), so the
+/// debt stays bounded however often visitors give up.
 #[derive(Debug)]
 struct Budget {
     bytes: f64,
@@ -86,19 +89,33 @@ impl Budget {
         self.ops = (self.ops + dt * iops).min(iops);
     }
 
-    /// Take `bytes` and `ops`; how long the charger must wait for the balance to be back at 0.
-    fn charge(&mut self, cfg: &ReadLimitsConfig, now: Instant, bytes: u64, ops: u64) -> Duration {
+    fn debit(&mut self, cfg: &ReadLimitsConfig, now: Instant, bytes: u64, ops: u64) {
         self.refill(cfg, now);
-        let mut wait: f64 = 0.0;
         if cfg.project_read_bps > 0 {
             self.bytes -= bytes as f64;
-            wait = wait.max(-self.bytes / cfg.project_read_bps as f64);
         }
         if cfg.project_read_iops > 0 {
             self.ops -= ops as f64;
+        }
+    }
+
+    /// How long until the balance is out of debt.
+    fn wait(&mut self, cfg: &ReadLimitsConfig, now: Instant) -> Duration {
+        self.refill(cfg, now);
+        let mut wait: f64 = 0.0;
+        if cfg.project_read_bps > 0 {
+            wait = wait.max(-self.bytes / cfg.project_read_bps as f64);
+        }
+        if cfg.project_read_iops > 0 {
             wait = wait.max(-self.ops / cfg.project_read_iops as f64);
         }
         Duration::from_secs_f64(wait.max(0.0))
+    }
+
+    #[cfg(test)]
+    fn charge(&mut self, cfg: &ReadLimitsConfig, now: Instant, bytes: u64, ops: u64) -> Duration {
+        self.debit(cfg, now, bytes, ops);
+        self.wait(cfg, now)
     }
 
     fn is_full(&mut self, cfg: &ReadLimitsConfig, now: Instant) -> bool {
@@ -221,17 +238,32 @@ impl ProjectLimits {
         }
     }
 
-    /// Charge a page-cache miss of `bytes` to the project's disk budget, and wait until the
-    /// budget has paid for it.
-    pub(crate) async fn charge(&self, cfg: &ReadLimitsConfig, bytes: u64) {
-        let wait = self
-            .budget
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .charge(cfg, Instant::now(), bytes, 1);
-        if !wait.is_zero() {
+    /// Wait until the project's disk budget is out of debt. Debits nothing, so a caller that
+    /// gives up here costs the project nothing.
+    pub(crate) async fn out_of_debt(&self, cfg: &ReadLimitsConfig) {
+        loop {
+            let wait = self.budget().wait(cfg, Instant::now());
+            if wait.is_zero() {
+                return;
+            }
             tokio::time::sleep(wait).await;
         }
+    }
+
+    /// Debit disk reads to the budget. Callers debit only a read that is sure to happen (queued
+    /// in the same step), or one that already has.
+    pub(crate) fn debit(&self, cfg: &ReadLimitsConfig, bytes: u64, ops: u64) {
+        self.budget().debit(cfg, Instant::now(), bytes, ops);
+    }
+
+    fn budget(&self) -> std::sync::MutexGuard<'_, Budget> {
+        self.budget.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How long a reader would wait now (tests).
+    #[cfg(test)]
+    pub(crate) fn debt_wait(&self, cfg: &ReadLimitsConfig) -> Duration {
+        self.budget().wait(cfg, Instant::now())
     }
 }
 
