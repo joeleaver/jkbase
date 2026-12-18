@@ -250,6 +250,11 @@ impl ProjectLimits {
         }
     }
 
+    /// Whether the project's disk budget is in debt now.
+    pub(crate) fn in_debt(&self, cfg: &ReadLimitsConfig) -> bool {
+        !self.budget().wait(cfg, Instant::now()).is_zero()
+    }
+
     /// Debit disk reads to the budget. Callers debit only a read that is sure to happen (queued
     /// in the same step), or one that already has.
     pub(crate) fn debit(&self, cfg: &ReadLimitsConfig, bytes: u64, ops: u64) {

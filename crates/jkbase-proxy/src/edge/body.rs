@@ -61,7 +61,13 @@ impl Body for FileBody {
         if self.pending.is_none() {
             // A file shorter than its length said fails the response (an error here) rather
             // than send fewer bytes than its Content-Length promised.
-            match read::try_cached(&self.file, self.offset, self.want()) {
+            match read::try_cached(
+                &self.edge,
+                &self.project,
+                &self.file,
+                self.offset,
+                self.want(),
+            ) {
                 Ok(Some(chunk)) => return Poll::Ready(Some(Ok(self.take(chunk)))),
                 Ok(None) => {}
                 Err(e) => return Poll::Ready(Some(Err(e))),

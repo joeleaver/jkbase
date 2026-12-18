@@ -99,6 +99,14 @@ pub(crate) struct EdgeInner {
 impl StaticEdge {
     /// Open the hosting root and build the edge over the version table `served`.
     pub fn new(config: EdgeConfig, served: ServedDeployments) -> std::io::Result<Self> {
+        let budget = config.limits.project_read_bps > 0 || config.limits.project_read_iops > 0;
+        if budget && !read::io_accounting_available() {
+            // Every measurement would read 0 and the budget would charge nothing.
+            return Err(std::io::Error::other(
+                "static edge read budget needs per-task I/O accounting \
+                 (CONFIG_TASK_IO_ACCOUNTING, /proc/self/io)",
+            ));
+        }
         let hosting = beneath::open_base(&config.hosting_dir)?;
         Ok(Self {
             inner: Arc::new(EdgeInner {

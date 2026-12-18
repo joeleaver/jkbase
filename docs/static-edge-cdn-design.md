@@ -134,10 +134,14 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
     those get a 503.
   - The edge's own pool takes projects in turn, and each project has at most a few opens and reads
     queued on it, so one tenant's backlog never queues ahead of another's.
-  - Host reads are under no VM's `io.max`, so reads that miss the page cache are charged to a per-project
-    budget (`--static-edge-read-mibps`, `--static-edge-read-iops`; 32 MiB/s and 128 a second by
-    default). Each chunk is first tried with `preadv2(RWF_NOWAIT)`: cached bytes are free. A project over
-    its budget waits; nobody else does. Compare-mode reads go through the same limits.
+  - Host reads are under no VM's `io.max`, so what the disk reads for a project is charged to a
+    per-project budget (`--static-edge-read-mibps`, `--static-edge-read-iops`; 32 MiB/s and 128 a second
+    by default). Charges are measured, not guessed: the kernel's per-thread I/O accounting
+    (`ru_inblock`) is read around each open, lookup and read, and the difference debited in the same
+    step, so a visitor who disconnects can't leave a read unpaid; without that accounting the edge
+    refuses to start with a budget set. Each chunk is first tried with `preadv2(RWF_NOWAIT)`: cached
+    bytes are free, and a project in debt doesn't probe. A project over its budget waits; nobody else
+    does. Compare-mode reads go through the same limits.
   - `tools/edge-flood.sh` load-tests this on a loop device capped like a hard disk.
 - Large files still come from the hard disks on a cache miss. Part B is what takes that load away.
 

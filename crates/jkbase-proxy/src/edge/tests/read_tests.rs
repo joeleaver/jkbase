@@ -1,5 +1,6 @@
-//! Reading under the read limits: the bytes are right on both paths, and one project's disk
-//! budget slows only that project.
+//! Reading under the read limits: the bytes are right on both paths, one project's disk budget
+//! slows only that project, and what the disk reads is what is charged. The charging tests
+//! need the test directory on a real disk (not tmpfs), as CI's is.
 
 use super::Hosting;
 use crate::edge::read::{SLOW_CHUNK, read_chunk, read_from_disk, run_metered, try_cached};
@@ -25,11 +26,23 @@ fn edge(h: &Hosting, limits: ReadLimitsConfig) -> Arc<EdgeInner> {
         .inner
 }
 
+/// A file of `len` patterned bytes, written to disk, opened `POSIX_FADV_RANDOM` as the edge
+/// opens tenant files (`beneath.rs`), so a read from disk reads just what it asked for.
 fn file(h: &Hosting, name: &str, len: usize) -> (Arc<File>, Vec<u8>) {
     let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
     let path = h.dir.join(name);
     std::fs::write(&path, &bytes).unwrap();
-    (Arc::new(File::open(path).unwrap()), bytes)
+    let f = File::open(path).unwrap();
+    f.sync_all().unwrap();
+    // SAFETY: plain syscall on an open descriptor.
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+    (Arc::new(f), bytes)
+}
+
+/// Drop `f`'s pages from the page cache (written back by `file`), so its next read is from disk.
+fn evict(f: &File) {
+    // SAFETY: plain syscall on an open descriptor.
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
 }
 
 #[tokio::test]
@@ -41,7 +54,7 @@ async fn both_paths_read_the_right_bytes() {
     let project = edge.limits.project("p");
 
     // Just written, so cached: the probe answers without the pool.
-    let hit = try_cached(&f, 10, 100)
+    let hit = try_cached(&edge, &project, &f, 10, 100)
         .unwrap()
         .expect("a freshly written file is cached");
     assert_eq!(&hit[..], &bytes[10..110]);
@@ -83,7 +96,7 @@ async fn both_paths_read_the_right_bytes() {
         .await
         .is_err()
     );
-    assert!(try_cached(&f, end, 10).is_err());
+    assert!(try_cached(&edge, &project, &f, end, 10).is_err());
     assert!(
         read_chunk(&edge, &pid, &project, &f, end, 10)
             .await
@@ -108,6 +121,7 @@ async fn one_projects_budget_slows_only_that_project() {
         let (edge, f) = (edge.clone(), f.clone());
         async move {
             let project = edge.limits.project(p);
+            evict(&f);
             let started = Instant::now();
             read_from_disk(edge, Arc::from(p), project, f, off, SLOW_CHUNK)
                 .await
@@ -158,7 +172,9 @@ async fn a_reader_that_gives_up_while_waiting_costs_nothing() {
         )
     };
     // The burst, then one chunk into debt: a second's wait.
+    evict(&f);
     read().await.unwrap();
+    evict(&f);
     read().await.unwrap();
     let owed = project.debt_wait(&cfg);
     assert!(owed > Duration::from_millis(500), "{owed:?}");
@@ -188,11 +204,6 @@ async fn opens_and_lookups_pay_for_what_the_disk_read() {
     let edge = edge(&h, cfg.clone());
     let len = 8 * 1024 * 1024;
     let (f, _) = file(&h, "f", len);
-    f.sync_all().unwrap();
-    let evict = |f: &File| {
-        // SAFETY: plain syscall on an open descriptor.
-        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-    };
     let project = edge.limits.project("p");
     let read_all = |f: Arc<File>| {
         move || {
@@ -228,4 +239,78 @@ async fn opens_and_lookups_pay_for_what_the_disk_read() {
         owed > Duration::from_secs(4),
         "the disk read wasn't charged: {owed:?}"
     );
+}
+
+#[tokio::test]
+async fn a_read_from_the_page_cache_costs_nothing_and_one_from_disk_pays() {
+    let h = Hosting::new("read-measured");
+    let cfg = ReadLimitsConfig {
+        project_read_bps: SLOW_CHUNK as u64,
+        project_read_iops: 0,
+        ..ReadLimitsConfig::default()
+    };
+    let edge = edge(&h, cfg.clone());
+    let (f, _) = file(&h, "f", 4 * SLOW_CHUNK);
+    let pid: Arc<str> = Arc::from("p");
+    let project = edge.limits.project("p");
+    // Cached: no charge on either path, however much is read.
+    for off in (0..4 * SLOW_CHUNK as u64).step_by(SLOW_CHUNK) {
+        read_from_disk(
+            edge.clone(),
+            pid.clone(),
+            project.clone(),
+            f.clone(),
+            off,
+            SLOW_CHUNK,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(project.debt_wait(&cfg), Duration::ZERO);
+    // From disk: two slow chunks against one a second is about a second owed.
+    evict(&f);
+    for off in [0, SLOW_CHUNK as u64] {
+        read_from_disk(
+            edge.clone(),
+            pid.clone(),
+            project.clone(),
+            f.clone(),
+            off,
+            SLOW_CHUNK,
+        )
+        .await
+        .unwrap();
+    }
+    let owed = project.debt_wait(&cfg);
+    assert!(
+        owed > Duration::from_millis(800),
+        "the disk reads weren't charged: {owed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_probe_that_misses_pays_and_a_project_in_debt_does_not_probe() {
+    let h = Hosting::new("read-probe");
+    // A budget far below one probe's read: any disk read puts the project in debt.
+    let cfg = ReadLimitsConfig {
+        project_read_bps: 1024,
+        project_read_iops: 0,
+        ..ReadLimitsConfig::default()
+    };
+    let edge = edge(&h, cfg.clone());
+    let (f, _) = file(&h, "f", 4 * SLOW_CHUNK);
+    let project = edge.limits.project("p");
+    // `RWF_NOWAIT` misses, but starts reading its range first: that read is charged.
+    evict(&f);
+    assert!(!project.in_debt(&cfg));
+    let _ = try_cached(&edge, &project, &f, 0, 64 * 1024).unwrap();
+    assert!(
+        project.in_debt(&cfg),
+        "the probe's disk read wasn't charged"
+    );
+    // In debt, even a cached range isn't probed: the reader takes the slow path's wait.
+    f.read_at(&mut [0u8; 4096], 0).unwrap();
+    let other = edge.limits.project("q");
+    assert!(try_cached(&edge, &other, &f, 0, 4096).unwrap().is_some());
+    assert!(try_cached(&edge, &project, &f, 0, 4096).unwrap().is_none());
 }
