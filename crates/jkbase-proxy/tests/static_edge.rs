@@ -1,0 +1,371 @@
+//! The static edge end to end, through the real proxy and a stand-in VM: compare mode never
+//! changes what the visitor gets and counts every difference; serve mode answers from the
+//! host's tree without touching the VM and meters what it sends; neither wakes a VM.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use jkbase_common::served_deployment::{ServedDeployment, ServedDeployments};
+use jkbase_proxy::edge::{EdgeConfig, EdgeMode, EdgeStatsSnapshot, StaticEdge};
+use jkbase_proxy::{DomainTarget, ProxyConfig, new_domain_map, new_routing_table, serve};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+const HOST: &str = "shop.example.com";
+const PROJECT: &str = "app";
+
+/// The stand-in VM: answers each path with a canned raw response (head and body), counting hits.
+#[derive(Clone, Default)]
+struct Vm {
+    answers: Arc<Mutex<HashMap<String, String>>>,
+    hits: Arc<AtomicUsize>,
+}
+
+impl Vm {
+    fn answer(&self, path: &str, content_type: &str, body: &str) {
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache\r\n\
+             Accept-Ranges: bytes\r\nETag: \"vm-etag\"\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        self.answers.lock().unwrap().insert(path.to_string(), raw);
+    }
+
+    async fn spawn(&self) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let vm = self.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let vm = vm.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut seen = Vec::new();
+                    while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    vm.hits.fetch_add(1, Ordering::SeqCst);
+                    let line = String::from_utf8_lossy(&seen)
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .to_string();
+                    // The proxy sends the absolute form (`http://ip:port/path`).
+                    let target = line.split(' ').nth(1).unwrap_or("/");
+                    let path = match target.strip_prefix("http://") {
+                        Some(rest) => rest.find('/').map_or("/", |i| &rest[i..]),
+                        None => target,
+                    }
+                    .to_string();
+                    let raw = vm.answers.lock().unwrap().get(&path).cloned().unwrap_or_else(|| {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    });
+                    let _ = sock.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+}
+
+struct Setup {
+    hosting: PathBuf,
+    served: ServedDeployments,
+    edge: StaticEdge,
+    vm: Vm,
+    proxy_port: u16,
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.hosting);
+    }
+}
+
+fn tree(hosting: &std::path::Path, version: u64) -> PathBuf {
+    let t = hosting
+        .join(PROJECT)
+        .join("deployments")
+        .join(format!("v{version}"));
+    std::fs::create_dir_all(&t).unwrap();
+    t
+}
+
+fn serve_entry(served: &ServedDeployments, version: u64) {
+    served
+        .sync::<()>(PROJECT, || {
+            Ok(Some(ServedDeployment {
+                deployment_id: format!("{version:032x}"),
+                version,
+                activated_at: 1_700_000_000,
+            }))
+        })
+        .unwrap();
+}
+
+/// A proxy with `PROJECT`'s VM running (routed), the edge in `mode`, sampling every request.
+async fn setup(tag: &str, mode: EdgeMode, serve_projects: &[&str], running: bool) -> Setup {
+    let hosting = std::env::temp_dir().join(format!("edge-it-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&hosting);
+    std::fs::create_dir_all(&hosting).unwrap();
+    let served = ServedDeployments::default();
+    let edge = StaticEdge::new(
+        EdgeConfig {
+            hosting_dir: hosting.clone(),
+            mode,
+            serve_projects: serve_projects
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<HashSet<_>>(),
+            sample_one_in: 1,
+            max_compares: 8,
+            max_resolving: 8,
+        },
+        served.clone(),
+    )
+    .unwrap();
+    let vm = Vm::default();
+    let backend_port = vm.spawn().await;
+    let proxy_port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let domains = new_domain_map();
+    domains.write().await.insert(
+        HOST.to_string(),
+        DomainTarget {
+            project_id: PROJECT.to_string(),
+            site: None,
+            acme_delegation: None,
+        },
+    );
+    let routes = new_routing_table();
+    if running {
+        routes
+            .write()
+            .await
+            .insert(HOST.to_string(), "127.0.0.1".to_string());
+    }
+    let cfg = ProxyConfig {
+        http_port: proxy_port,
+        https_port: None,
+        platform_domain: "test.local".to_string(),
+        cert_manager: None,
+        api_addr: None,
+        storage_addr: None,
+        auth_addr: None,
+        mail_addr: None,
+        domains: Some(domains),
+        activity_tracker: None,
+        wake_callback: None,
+        db_wake_callback: None,
+        backend_port,
+        relay_idle_timeout: Duration::from_secs(600),
+        max_concurrent_upgrades: 64,
+        http_listener: None,
+        https_listener: None,
+        db_auth_callback: None,
+        db_relay_registry: None,
+        db_max_concurrent: 1024,
+        db_preauth_max: 256,
+        db_preauth_per_ip_max: 32,
+        db_max_per_project: 64,
+        static_edge: Some(edge.clone()),
+    };
+    tokio::spawn(async move {
+        let _ = serve(cfg, routes, tokio_util::sync::CancellationToken::new()).await;
+    });
+    Setup {
+        hosting,
+        served,
+        edge,
+        vm,
+        proxy_port,
+    }
+}
+
+/// `(status line, raw head, body)`.
+async fn send(port: u16, method: &str, path: &str) -> (String, String, String) {
+    let mut sock = None;
+    for _ in 0..100 {
+        if let Ok(s) = TcpStream::connect(("127.0.0.1", port)).await {
+            sock = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut sock = sock.expect("proxy never came up");
+    sock.write_all(
+        format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut all = Vec::new();
+    timeout(Duration::from_secs(5), sock.read_to_end(&mut all))
+        .await
+        .expect("timed out reading response")
+        .unwrap();
+    let text = String::from_utf8_lossy(&all).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head.lines().next().unwrap_or_default().to_string();
+    (status, head.to_string(), body.to_string())
+}
+
+/// Wait until the background comparisons have settled to `want`.
+async fn stats_reach(
+    edge: &StaticEdge,
+    want: impl Fn(&EdgeStatsSnapshot) -> bool,
+) -> EdgeStatsSnapshot {
+    for _ in 0..250 {
+        let s = edge.stats().snapshot();
+        if want(&s) {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("stats never settled: {:?}", edge.stats().snapshot());
+}
+
+#[tokio::test]
+async fn compare_counts_a_match_and_leaves_the_answer_alone() {
+    let s = setup("match", EdgeMode::Compare, &[], true).await;
+    std::fs::write(tree(&s.hosting, 1).join("index.html"), "hello").unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/", "text/html; charset=utf-8", "hello");
+
+    let (status, head, body) = send(s.proxy_port, "GET", "/").await;
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(body, "hello");
+    assert!(
+        head.contains("vm-etag"),
+        "the visitor got the VM's own answer: {head}"
+    );
+    let st = stats_reach(&s.edge, |st| st.matched == 1).await;
+    assert_eq!((st.sampled, st.mismatched), (1, 0));
+    assert!(
+        s.edge.meter().drain().is_empty(),
+        "compare mode serves, and meters, nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_version_that_disagrees_raises_the_mismatch_count() {
+    let s = setup("mismatch", EdgeMode::Compare, &[], true).await;
+    // The table serves v1; the VM answers as if it ran v2.
+    std::fs::write(tree(&s.hosting, 1).join("index.html"), "one").unwrap();
+    std::fs::write(tree(&s.hosting, 2).join("index.html"), "two").unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/", "text/html; charset=utf-8", "two");
+
+    let (_, _, body) = send(s.proxy_port, "GET", "/").await;
+    assert_eq!(
+        body, "two",
+        "compare mode never changes what the visitor gets"
+    );
+    stats_reach(&s.edge, |st| st.mismatched == 1).await;
+    send(s.proxy_port, "GET", "/").await;
+    stats_reach(&s.edge, |st| st.mismatched == 2).await;
+
+    // A header difference counts too.
+    s.vm.answer("/", "text/plain", "one");
+    send(s.proxy_port, "GET", "/").await;
+    let st = stats_reach(&s.edge, |st| st.mismatched == 3).await;
+    assert_eq!(st.matched, 0);
+}
+
+#[tokio::test]
+async fn a_missing_version_is_declined_not_compared() {
+    let s = setup("missing", EdgeMode::Compare, &[], true).await;
+    serve_entry(&s.served, 5); // no v5 tree on disk
+    s.vm.answer("/", "text/html; charset=utf-8", "vm");
+    let (_, _, body) = send(s.proxy_port, "GET", "/").await;
+    assert_eq!(body, "vm");
+    let st = stats_reach(&s.edge, |st| st.declined == 1).await;
+    assert_eq!((st.matched, st.mismatched), (0, 0));
+
+    // No entry at all: not even sampled.
+    s.served.sync::<()>(PROJECT, || Ok(None)).unwrap();
+    send(s.proxy_port, "GET", "/").await;
+    assert_eq!(s.edge.stats().snapshot().sampled, 1);
+}
+
+#[tokio::test]
+async fn serve_mode_answers_from_the_tree_and_meters_it_once() {
+    let s = setup("serve", EdgeMode::Compare, &[PROJECT], true).await;
+    std::fs::write(tree(&s.hosting, 1).join("index.html"), "from the edge").unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/", "text/html; charset=utf-8", "from the vm");
+
+    let (status, head, body) = send(s.proxy_port, "GET", "/").await;
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(body, "from the edge");
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 13"),
+        "{head}"
+    );
+    assert_eq!(s.vm.hits.load(Ordering::SeqCst), 0, "the VM never saw it");
+    let metered = s.edge.meter().drain();
+    let (rx, tx) = metered[PROJECT];
+    assert!(rx > 0, "request bytes are counted");
+    assert!(tx > 13 && tx < 13 + 400, "body and head, once: {tx}");
+    assert!(s.edge.meter().drain().is_empty());
+
+    // HEAD: the length, no body, still not the VM.
+    let (_, head, body) = send(s.proxy_port, "HEAD", "/").await;
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 13"),
+        "{head}"
+    );
+    assert!(body.is_empty());
+    assert_eq!(s.vm.hits.load(Ordering::SeqCst), 0);
+
+    // What the edge declines still reaches the VM.
+    let (_, _, body) = send(s.proxy_port, "POST", "/").await;
+    assert_eq!(body, "from the vm");
+    assert_eq!(s.vm.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(s.edge.stats().snapshot().served, 2);
+}
+
+#[tokio::test]
+async fn off_does_nothing_and_a_hibernated_project_is_never_compared() {
+    let s = setup("off", EdgeMode::Off, &[PROJECT], true).await;
+    std::fs::write(tree(&s.hosting, 1).join("index.html"), "edge").unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/", "text/html; charset=utf-8", "vm");
+    let (_, _, body) = send(s.proxy_port, "GET", "/").await;
+    assert_eq!(body, "vm", "off overrides the serve list");
+    assert!(s.edge.stats().snapshot().is_zero());
+
+    // Not running and no wake seam: today's 404, nothing sampled, nothing served.
+    let s = setup("asleep", EdgeMode::Serve, &[], false).await;
+    std::fs::write(tree(&s.hosting, 1).join("index.html"), "edge").unwrap();
+    serve_entry(&s.served, 1);
+    let (status, _, _) = send(s.proxy_port, "GET", "/").await;
+    assert!(status.contains("404"), "{status}");
+    assert!(s.edge.stats().snapshot().is_zero());
+}
+
+#[tokio::test]
+async fn a_body_past_the_hash_cap_is_counted_incomplete_and_sent_whole() {
+    let s = setup("big", EdgeMode::Compare, &[], true).await;
+    let big = "x".repeat(17 * 1024 * 1024);
+    std::fs::write(tree(&s.hosting, 1).join("big.txt"), &big).unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/big.txt", "text/plain; charset=utf-8", &big);
+
+    let (_, _, body) = send(s.proxy_port, "GET", "/big.txt").await;
+    assert_eq!(body.len(), big.len(), "the visitor gets every byte");
+    let st = stats_reach(&s.edge, |st| st.incomplete == 1).await;
+    assert_eq!((st.matched, st.mismatched), (0, 0));
+}

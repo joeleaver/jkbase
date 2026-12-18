@@ -126,6 +126,7 @@ async fn http_wake_uses_the_app_seam_never_the_db_seam() {
         db_preauth_max: 256,
         db_preauth_per_ip_max: 32,
         db_max_per_project: 64,
+        static_edge: None,
     };
     let routes = new_routing_table();
     tokio::spawn(async move {

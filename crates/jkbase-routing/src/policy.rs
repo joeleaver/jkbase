@@ -1,13 +1,23 @@
 //! Response policy for a resolved static file, decided from its name and the request's
-//! conditional/range headers alone (no I/O): Range parsing, conditional GET, the
-//! freshness policy and the Content-Type table. (The SPA-fallback asset test is a routing
-//! rule: `jkbase_routing::has_asset_extension`.)
+//! conditional/range headers alone (no I/O): Range parsing, conditional GET, `If-Range`, the
+//! freshness policy and the Content-Type table. Shared by the in-VM agent and the host proxy,
+//! so the two answer a static file with the same headers. (The SPA-fallback asset test is a
+//! routing rule: [`crate::has_asset_extension`].)
 
-use super::ReqConds;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) enum RangeOutcome {
+/// The conditional and range request headers a static GET honours, as the client sent them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Conditionals<'a> {
+    pub range: Option<&'a str>,
+    pub if_none_match: Option<&'a str>,
+    pub if_modified_since: Option<&'a str>,
+    pub if_range: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeOutcome {
     Full,
     Partial { start: u64, end: u64 },
     Unsatisfiable,
@@ -16,7 +26,7 @@ pub(super) enum RangeOutcome {
 /// Parse a single `Range: bytes=…` (see the object store's copy for the RFC 9110
 /// semantics): malformed / unknown-unit / multi-range → serve the full 200; a
 /// well-formed out-of-bounds range → 416.
-pub(super) fn parse_range(spec: &str, total: u64) -> RangeOutcome {
+pub fn parse_range(spec: &str, total: u64) -> RangeOutcome {
     let Some(rest) = spec.trim().strip_prefix("bytes=") else {
         return RangeOutcome::Full;
     };
@@ -55,21 +65,52 @@ pub(super) fn parse_range(spec: &str, total: u64) -> RangeOutcome {
 
 /// RFC 9110 conditional GET: If-None-Match (weak compare) takes precedence over
 /// If-Modified-Since. `true` ⇒ respond 304.
-pub(super) fn not_modified(conds: &ReqConds, etag: &str, mtime: u64) -> bool {
-    if let Some(inm) = &conds.if_none_match {
+pub fn not_modified(conds: &Conditionals<'_>, etag: &str, mtime: u64) -> bool {
+    if let Some(inm) = conds.if_none_match {
         let ours = etag.trim_matches('"');
         return inm.split(',').any(|t| {
             let t = t.trim();
             t == "*" || t.strip_prefix("W/").unwrap_or(t).trim_matches('"') == ours
         });
     }
-    if let Some(ims) = &conds.if_modified_since
-        && let Ok(t) = httpdate::parse_http_date(ims)
-        && let Ok(since) = t.duration_since(UNIX_EPOCH)
+    // RFC 9110 §13.1.3: a date later than the server's clock is invalid and ignored. Otherwise
+    // a client given a far-future `Last-Modified` would be told "not modified" forever.
+    if let Some(since) = conds.if_modified_since.and_then(http_secs)
+        && since <= now_secs()
     {
-        return mtime <= since.as_secs();
+        return mtime <= since;
     }
     false
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// RFC 9110 §13.1.5: whether a `Range` may be honoured. With no `If-Range` it may; with one,
+/// only if it still names this representation — the same strong entity tag, or exactly its
+/// `Last-Modified` date. Otherwise the client holds a different version and must get the whole
+/// file (200), or a resumed download would join two versions.
+pub fn range_applies(conds: &Conditionals<'_>, etag: &str, mtime: u64) -> bool {
+    let Some(if_range) = conds.if_range.map(str::trim) else {
+        return true;
+    };
+    if if_range.starts_with('"') {
+        return if_range == etag;
+    }
+    // A weak tag never matches (strong comparison only).
+    if if_range.starts_with("W/") {
+        return false;
+    }
+    http_secs(if_range) == Some(mtime)
+}
+
+/// An HTTP date as Unix seconds.
+fn http_secs(date: &str) -> Option<u64> {
+    let t = httpdate::parse_http_date(date).ok()?;
+    Some(t.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
 /// The lowercased final extension of `path`, if it has one. Legacy sites (and anything
@@ -89,7 +130,7 @@ fn extension_lower(path: &Path) -> Option<String> {
 ///   This is THE fix for the "11 MB wasm re-downloaded every load" report.
 /// - anything else → a short `max-age`; still revalidates via ETag/Last-Modified once
 ///   stale, so an overwrite is picked up within the window.
-pub(super) fn cache_control(path: &Path) -> &'static str {
+pub fn cache_control(path: &Path) -> &'static str {
     if is_html(path) {
         "no-cache"
     } else if is_fingerprinted(path) {
@@ -113,7 +154,7 @@ fn is_html(path: &Path) -> bool {
 /// run. Covers trunk (`app-8f3a2b1c_bg.wasm`, `app-<hex>.js/.css`; splitting `_` peels
 /// wasm-bindgen's `_bg`), Vite (`index.4e2f8a91.js`), and webpack `[contenthash:8+]`.
 /// A hand-named `index.html` / `logo.png` / `main.js` has no such segment.
-pub(super) fn is_fingerprinted(path: &Path) -> bool {
+pub fn is_fingerprinted(path: &Path) -> bool {
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -122,7 +163,7 @@ pub(super) fn is_fingerprinted(path: &Path) -> bool {
 }
 
 /// Content-Type by (case-insensitive) extension; unknown → `application/octet-stream`.
-pub(super) fn guess_mime(path: &Path) -> &'static str {
+pub fn guess_mime(path: &Path) -> &'static str {
     if is_html(path) {
         return "text/html; charset=utf-8";
     }
@@ -192,10 +233,64 @@ mod tests {
         for name in ["page.shtml", "INDEX.HTML", "a.HTM"] {
             assert_eq!(cache_control(Path::new(name)), "no-cache", "{name}");
         }
-        assert!(jkbase_routing::has_asset_extension(Path::new("APP.JS")));
-        assert!(!jkbase_routing::has_asset_extension(Path::new(
-            "page.shtml"
-        )));
+        assert!(crate::has_asset_extension(Path::new("APP.JS")));
+        assert!(!crate::has_asset_extension(Path::new("page.shtml")));
+    }
+
+    #[test]
+    fn if_range_needs_the_same_strong_tag_or_exact_date() {
+        let etag = "\"abc-10\"";
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let mtime = 784_111_777;
+        let with = |v| Conditionals {
+            if_range: Some(v),
+            ..Default::default()
+        };
+        assert!(range_applies(&Conditionals::default(), etag, mtime));
+        assert!(range_applies(&with(etag), etag, mtime));
+        assert!(!range_applies(&with("\"other\""), etag, mtime));
+        assert!(!range_applies(&with("W/\"abc-10\""), etag, mtime));
+        assert!(range_applies(&with(date), etag, mtime));
+        assert!(!range_applies(&with(date), etag, mtime + 1));
+        assert!(!range_applies(&with("garbage"), etag, mtime));
+    }
+
+    #[test]
+    fn not_modified_prefers_if_none_match() {
+        let etag = "\"abc\"";
+        let conds = Conditionals {
+            if_none_match: Some("W/\"abc\", \"x\""),
+            ..Default::default()
+        };
+        assert!(not_modified(&conds, etag, 0));
+        let conds = Conditionals {
+            if_none_match: Some("\"x\""),
+            if_modified_since: Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+            ..Default::default()
+        };
+        assert!(
+            !not_modified(&conds, etag, 0),
+            "a failed INM is not rescued by IMS"
+        );
+        let conds = Conditionals {
+            if_modified_since: Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+            ..Default::default()
+        };
+        assert!(not_modified(&conds, etag, 784_111_777));
+        assert!(!not_modified(&conds, etag, 784_111_778));
+    }
+
+    #[test]
+    fn if_modified_since_in_the_future_is_ignored() {
+        let conds = Conditionals {
+            if_modified_since: Some("Fri, 01 Jan 9999 00:00:00 GMT"),
+            ..Default::default()
+        };
+        assert!(
+            !not_modified(&conds, "\"abc\"", 253_402_300_799),
+            "a future date never yields a 304, even for a future mtime"
+        );
+        assert!(!not_modified(&conds, "\"abc\"", 0));
     }
 
     #[test]

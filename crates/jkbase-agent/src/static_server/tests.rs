@@ -81,6 +81,33 @@ async fn static_range_conditional_and_validators() {
     assert_eq!(st, 206);
     assert_eq!(body, b"789");
 
+    // If-Range naming another version: the whole file, not a slice of this one.
+    let (st, _, body) = serve_conds(
+        &dir,
+        "/data.bin",
+        ReqConds {
+            range: Some("bytes=2-5".into()),
+            if_range: Some("\"other\"".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(body, b"0123456789");
+    // ...and naming this one: the slice.
+    let (st, _, body) = serve_conds(
+        &dir,
+        "/data.bin",
+        ReqConds {
+            range: Some("bytes=2-5".into()),
+            if_range: Some(etag.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(st, 206);
+    assert_eq!(body, b"2345");
+
     // Unsatisfiable: 416 + bytes */10.
     let (st, h, _) = serve_conds(
         &dir,

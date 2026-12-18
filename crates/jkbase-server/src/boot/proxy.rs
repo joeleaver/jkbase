@@ -1,16 +1,58 @@
-//! The public proxy's configuration: its wake seams, the socket-activated listeners and the
-//! managed-DB reach-plane auth callback.
+//! The public proxy's configuration: its wake seams, the socket-activated listeners, the
+//! managed-DB reach-plane auth callback and the static edge.
 
 use super::Planes;
-use crate::cli::Args;
+use crate::cli::{Args, StaticEdgeArg};
 use crate::socket_activation;
 use crate::wake::{app_wake_callback, db_reach_wake_callback};
 use anyhow::Result;
+use jkbase_common::served_deployment::ServedDeployments;
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
+use jkbase_proxy::edge::{EdgeConfig, EdgeMode, StaticEdge};
 use jkbase_proxy::tls::CertManager;
 use jkbase_proxy::{ActivityTracker, ProxyConfig};
+use std::path::Path;
 use std::sync::Arc;
+
+/// Comparisons in flight at once (each reads and hashes at most 16 MiB of a tenant file).
+const EDGE_MAX_COMPARES: usize = 8;
+/// Edge resolutions in flight at once in serve mode; past that the VM answers.
+const EDGE_MAX_RESOLVING: usize = 64;
+
+/// The static edge over the hosting root `deploy_dir` and the version table `served`, as
+/// `--static-edge` sets it. `None` when off, or when the hosting root can't be opened (every
+/// request then takes the VM path, which is always correct).
+pub(crate) fn static_edge(
+    args: &Args,
+    deploy_dir: &Path,
+    served: &ServedDeployments,
+) -> Option<StaticEdge> {
+    let mode = match args.static_edge {
+        StaticEdgeArg::Off => return None,
+        StaticEdgeArg::Compare => EdgeMode::Compare,
+        StaticEdgeArg::Serve => EdgeMode::Serve,
+    };
+    let config = EdgeConfig {
+        hosting_dir: deploy_dir.to_path_buf(),
+        mode,
+        serve_projects: args.static_edge_serve.iter().cloned().collect(),
+        sample_one_in: args.static_edge_sample,
+        max_compares: EDGE_MAX_COMPARES,
+        max_resolving: EDGE_MAX_RESOLVING,
+    };
+    match StaticEdge::new(config, served.clone()) {
+        Ok(edge) => {
+            tracing::info!(?mode, serve = ?args.static_edge_serve, sample = args.static_edge_sample,
+                "static edge on");
+            Some(edge)
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "static edge off: hosting root not openable");
+            None
+        }
+    }
+}
 
 pub(crate) fn proxy_config(
     args: &Args,
@@ -19,6 +61,7 @@ pub(crate) fn proxy_config(
     activity_tracker: &ActivityTracker,
     cert_manager: Option<Arc<CertManager>>,
     db_relay_registry: &Arc<DbRelayRegistry>,
+    static_edge: Option<StaticEdge>,
 ) -> Result<ProxyConfig> {
     // The proxy's two wake seams: HTTP/WebSocket routing wakes the APP VM (it forwards the request
     // to the returned IP); the `jkbase-db` edge wakes the VM serving the managed DB.
@@ -137,5 +180,6 @@ pub(crate) fn proxy_config(
         // platform-wide ([R6]); still ample headroom for a legit sidecar's connection bursts.
         db_preauth_per_ip_max: 32,
         db_max_per_project: 64,
+        static_edge,
     })
 }

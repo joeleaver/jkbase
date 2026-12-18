@@ -18,11 +18,15 @@
 //!   the SPA page, 404 or 400 — by asking the caller to probe paths one at a time
 //!   (sans-I/O), so the agent can probe with `canonicalize` and the proxy with `openat2`.
 //!
+//! - [`policy`] decides a resolved file's headers (Content-Type, Cache-Control, ranges and
+//!   conditionals) from its name and the request alone, so both answer with the same headers.
+//!
 //! [`Caller::Edge`] is the proxy's view: anything it cannot answer with certainty — the
 //! `/_jkbase/` namespace, an upgrade, a method other than GET/HEAD, a route, a probe it is
 //! unsure of — is [`Decision::Vm`], so the VM stays the correct fallback for everything.
 
 mod decide;
+pub mod policy;
 mod request_path;
 mod select;
 pub mod tables;
