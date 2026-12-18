@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use jkbase_control::api::{AppState, retry_pending_project_deletes, router};
+use jkbase_control::api::{
+    AppState, HookFuture, ObjectStoreHooks, SlowUsage, retry_pending_project_deletes, router,
+};
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
@@ -49,6 +51,10 @@ fn add_tenant(store: &Store, id: &str) -> String {
 }
 
 async fn spawn(tag: &str) -> Harness {
+    spawn_with(tag, None).await
+}
+
+async fn spawn_with(tag: &str, objectstore: Option<Arc<dyn ObjectStoreHooks>>) -> Harness {
     let mut base = std::env::temp_dir();
     base.push(format!("jkbase-projdel-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -77,6 +83,7 @@ async fn spawn(tag: &str) -> Harness {
             Ok(())
         })
     }));
+    state.objectstore = objectstore;
     let state = Arc::new(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -198,7 +205,10 @@ async fn successful_delete_frees_the_id_with_nothing_inherited() {
 
     assert_eq!(delete(&h, &h.owner, "app").await, 204);
     assert!(h.store.get_project_tombstone("app").unwrap().is_none());
-    assert!(h.store.project_slow_set("app").unwrap().is_empty(), "slow set purged");
+    assert!(
+        h.store.project_slow_set("app").unwrap().is_empty(),
+        "slow set purged"
+    );
     assert_eq!(h.teardown_calls.load(Ordering::SeqCst), 1);
     // The DELETE itself reaped it — checked before the next create, whose own pre-registration
     // purge would otherwise mask a delete that left state behind.
@@ -220,4 +230,81 @@ async fn only_the_owner_can_delete_and_a_missing_project_is_404() {
     assert!(h.store.get_project_tombstone("app").unwrap().is_none());
     assert_eq!(delete(&h, &h.owner, "ghost").await, 404);
     assert_eq!(h.teardown_calls.load(Ordering::SeqCst), 0);
+}
+
+/// A stand-in object-store service: records each release (id, owner) and fails it while
+/// `fails` is set, keeping the root, as the real one does when the handover can't complete.
+#[derive(Default)]
+struct FakeObjectStore {
+    fails: AtomicBool,
+    releases: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    data_dir: std::sync::OnceLock<std::path::PathBuf>,
+}
+
+impl ObjectStoreHooks for FakeObjectStore {
+    fn evict(&self, _project_id: &str) {}
+
+    fn release_root<'a>(
+        &'a self,
+        project_id: &'a str,
+        tenant_id: Option<&'a str>,
+    ) -> HookFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.releases
+                .lock()
+                .unwrap()
+                .push((project_id.to_string(), tenant_id.map(str::to_string)));
+            if self.fails.load(Ordering::SeqCst) {
+                return Err("remote-delete queue unavailable".to_string());
+            }
+            let root = self
+                .data_dir
+                .get()
+                .unwrap()
+                .join("objectstore")
+                .join(project_id);
+            let _ = std::fs::remove_dir_all(root);
+            Ok(())
+        })
+    }
+
+    fn slow_usage<'a>(&'a self, _project_id: &'a str) -> HookFuture<'a, Result<SlowUsage, String>> {
+        Box::pin(async { Ok(SlowUsage::default()) })
+    }
+}
+
+#[tokio::test]
+async fn a_failed_slow_tier_handover_keeps_the_root_and_the_tombstone() {
+    let fake = Arc::new(FakeObjectStore::default());
+    let h = spawn_with("handover", Some(fake.clone())).await;
+    fake.data_dir.set(h.data_dir.clone()).unwrap();
+    assert_eq!(create(&h, &h.owner, "app").await, 201);
+    let obj = seed_state(&h);
+    // The create itself purged once (a leftover root of an older delete), owner unknown.
+    let before = fake.releases.lock().unwrap().len();
+
+    fake.fails.store(true, Ordering::SeqCst);
+    assert_eq!(delete(&h, &h.owner, "app").await, 202);
+    // The root (the only list of its remote segments) is still there, and so is the id's
+    // tombstone, naming the failed step.
+    assert!(obj.exists());
+    let tomb = h.store.get_project_tombstone("app").unwrap().unwrap();
+    assert!(tomb.last_error.unwrap().contains("remote-delete queue"));
+    assert_eq!(create(&h, &h.other, "app").await, 409);
+
+    fake.fails.store(false, Ordering::SeqCst);
+    assert_eq!(retry_pending_project_deletes(&h.state).await, 0);
+    assert!(!obj.exists());
+    assert!(h.store.get_project_tombstone("app").unwrap().is_none());
+    // Each pass charged the owner at delete (from the tombstone), never "nobody".
+    let releases = fake.releases.lock().unwrap()[before..].to_vec();
+    assert_eq!(releases.len(), 2);
+    for (id, tenant) in &releases {
+        assert_eq!((id.as_str(), tenant.as_deref()), ("app", Some("tenant-1")));
+    }
+
+    // The create-time purge goes through the service too; no row names an owner there.
+    assert_eq!(create(&h, &h.other, "app").await, 201);
+    let last = fake.releases.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last, ("app".to_string(), None));
 }

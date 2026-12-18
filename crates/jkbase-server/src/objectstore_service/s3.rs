@@ -17,6 +17,7 @@ use super::request::{
     limit_body, lower_headers, now_secs, object_key, parse_query, path_has_key, pct_decode,
     set_canonical_path, write_len,
 };
+use super::slow::SigReq;
 use super::{MAX_INFLIGHT_UPLOADS, ObjectStoreService};
 
 impl ObjectStoreService {
@@ -116,6 +117,24 @@ impl ObjectStoreService {
         }
 
         let quota = self.control.get_quota(&project_id).unwrap_or(DEFAULT_QUOTA);
+
+        // --- 3-. Slow tier: decide the write's class and charge a slow one against its owner's
+        // budget BEFORE any storage reservation (a refusal here has nothing to credit back). The
+        // hold lives to the end of the request, past the engine's commit. ---
+        let mut req = req;
+        let sig = SigReq {
+            method: &method,
+            path: &path,
+            query: &query,
+            is_presigned,
+        };
+        let _slow_hold = match self
+            .slow_write_gate(&entry, &project_id, &key.tenant_id, sig, &quota, &mut req)
+            .await
+        {
+            Ok(hold) => hold,
+            Err(refusal) => return refusal.s3(),
+        };
 
         // --- 3a. Cap bucket COUNT at create (PUT /{bucket}) via a lock-held reservation. ---
         let mut bucket_reserved = false;
@@ -238,6 +257,9 @@ impl ObjectStoreService {
                 "the project is being deleted",
             ),
         };
+        // A slow object's GET is capped and metered, its signed link's life checked, before a
+        // byte of its body is read.
+        let resp = self.gate_slow_read(&entry, &project_id, &quota, sig, resp);
 
         // --- 5. Reconcile the reservation against the outcome. ---
         if let Some((len, had_object)) = reservation

@@ -10,7 +10,7 @@ use axum::{
 };
 use futures_util::TryStreamExt;
 use jkbase_control::store::DEFAULT_QUOTA;
-use jkbase_objectstore::ObjectError;
+use jkbase_objectstore::{ObjectError, PutOptions};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -278,6 +278,7 @@ pub(super) async fn console_list_objects(
                 "etag": m.etag,
                 "content_type": m.content_type,
                 "last_modified": m.last_modified,
+                "storage_class": m.storage_class.as_s3(),
             })).collect::<Vec<_>>(),
             "is_truncated": page.is_truncated,
             "next_token": page.next_continuation_token,
@@ -311,6 +312,14 @@ pub(super) async fn console_get_object(
     );
     match entry.store.get_object(&bucket, key).await {
         Ok((meta, object)) => {
+            // A slow object's read counts against the month's cap like any other (the console
+            // is an owner's signed-in session, never public).
+            if !meta.storage_class.is_standard() {
+                let quota = svc.control.get_quota(&id).unwrap_or(DEFAULT_QUOTA);
+                if let Err(r) = svc.charge_slow_read(&entry, &id, &quota, meta.size) {
+                    return r.json();
+                }
+            }
             let disp = if download {
                 format!("attachment; filename=\"{}\"", sanitize_filename(key))
             } else {
@@ -369,6 +378,24 @@ pub(super) async fn console_put_object(
         .unwrap_or("application/octet-stream")
         .to_string();
     let quota = svc.control.get_quota(&id).unwrap_or(DEFAULT_QUOTA);
+    // The slow tier first, as on the SigV4 path: the class, then the owner's budget.
+    let class = match svc.effective_class(&id, &bucket, &key, req.headers()) {
+        Ok(Some(c)) => c,
+        Ok(None) => return json_error(StatusCode::BAD_REQUEST, "invalid storage class"),
+        Err(r) => return r.json(),
+    };
+    let _slow_hold = if class.is_standard() {
+        None
+    } else {
+        let tenant = match svc.control.get_project(&id) {
+            Ok(Some(p)) => p.tenant_id,
+            _ => return json_error(StatusCode::NOT_FOUND, "project not found"),
+        };
+        match svc.reserve_slow(&id, tenant.as_deref(), len, &quota).await {
+            Ok(h) => Some(h),
+            Err(r) => return r.json(),
+        }
+    };
     // Reserve only the NET delta vs any object already at this key (a re-upload adds
     // no new object and only its size delta), mirroring the SigV4 write path.
     let existing = entry.store.object_size(&bucket, &key).await.ok().flatten();
@@ -391,9 +418,14 @@ pub(super) async fn console_put_object(
             .map_err(std::io::Error::other),
     );
     // A delete draining the project aborts the upload as a client disconnect would.
-    let put = entry
-        .store
-        .put_object_capped(&bucket, &key, reader, &content_type, None, None, Some(len));
+    let opts = PutOptions {
+        content_type,
+        cache_control: None,
+        expected_sha256: None,
+        declared_len: Some(len),
+        storage_class: class,
+    };
+    let put = entry.store.put_object_with(&bucket, &key, reader, opts);
     let put = tokio::select! {
         r = put => r,
         () = gate.draining() => {

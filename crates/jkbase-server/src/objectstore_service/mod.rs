@@ -19,6 +19,8 @@
 //! - **Quota**: object writes are gated against the project's storage cap with an
 //!   authoritative base (re-walked on a TTL) plus an in-flight reservation that
 //!   fails CLOSED — it over-counts rather than under, so the cap can't be raced.
+//! - **Slow tier** ([`slow`]): the write's class, the owner's slow budget, the slow-read cap,
+//!   the early-delete ledger and the delete handover of remote segments.
 //!
 //! Per the no-S3-for-control-plane rule this never touches the control app's state;
 //! it runs as its own local listener that the proxy forwards `storage.{domain}` to.
@@ -32,7 +34,7 @@ use axum::{
 use jkbase_control::api::LayerCaches;
 use jkbase_control::project_gate::{ProjectWriteGates, ProjectWriteGuard};
 use jkbase_control::store::Store;
-use jkbase_objectstore::ObjectStore;
+use jkbase_objectstore::{ObjectStore, OpenOptions};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -44,6 +46,9 @@ mod console;
 mod quota;
 mod request;
 mod s3;
+mod slow;
+
+pub(crate) use slow::handover::hand_over_root;
 
 use console::{
     console_create_bucket, console_delete_bucket, console_delete_object, console_get_object,
@@ -92,6 +97,8 @@ struct Usage {
 struct ProjectEntry {
     store: Arc<ObjectStore>,
     usage: Mutex<Usage>,
+    /// This month's slow reads, seeded from the usage table on first use (see `slow::reads`).
+    slow_reads: Mutex<Option<slow::SlowReadMonth>>,
 }
 
 pub struct ObjectStoreService {
@@ -109,6 +116,8 @@ pub struct ObjectStoreService {
     /// The projects' per-target build caches, shed when a write is refused for the storage
     /// quota (they're rebuildable, so they never cost a tenant a write). `None` ⇒ no builds.
     layer_caches: Option<Arc<dyn LayerCaches>>,
+    /// In-flight slow-tier reservations, per owner (see `slow::budget`).
+    slow_budgets: slow::SlowBudgets,
 }
 
 impl ObjectStoreService {
@@ -126,6 +135,20 @@ impl ObjectStoreService {
             projects: Mutex::new(HashMap::new()),
             opening: Mutex::new(HashMap::new()),
             layer_caches: None,
+            slow_budgets: Default::default(),
+        }
+    }
+
+    /// What every open of `project_id`'s store installs: the early-delete notice (the mover's
+    /// remote reader joins it in PR4). Every open in this service passes it, so no handle
+    /// retires a remote segment unannounced.
+    fn open_options(&self, project_id: &str) -> OpenOptions {
+        OpenOptions {
+            remote_reader: None,
+            on_remote_retired: Some(slow::ledger::retired_hook(
+                self.control.clone(),
+                project_id.to_string(),
+            )),
         }
     }
 
@@ -216,7 +239,8 @@ impl ObjectStoreService {
             return Ok(e.clone());
         }
         let root = self.data_dir.join("objectstore").join(project_id);
-        let store = tokio::task::spawn_blocking(move || ObjectStore::open(&root))
+        let opts = self.open_options(project_id);
+        let store = tokio::task::spawn_blocking(move || ObjectStore::open_with(&root, opts))
             .await
             .map_err(std::io::Error::other)?
             .map_err(|e| std::io::Error::other(format!("open object store: {e}")))?;
@@ -235,6 +259,7 @@ impl ObjectStoreService {
                 reserved_buckets: 0,
                 epoch: 0,
             }),
+            slow_reads: Mutex::new(None),
         });
         let evicted = {
             let mut map = self.projects.lock().unwrap();
@@ -272,16 +297,19 @@ impl ObjectStoreService {
     }
 
     /// Drop a project's cached entry. Delete calls this (through the control plane's
-    /// `objectstore_evict` hook) while holding the project's drained write gate, before the
+    /// `ObjectStoreHooks::evict`) while holding the project's drained write gate, before the
     /// root is removed, so nothing can reuse the deleted incarnation's open index.
     pub fn invalidate(&self, project_id: &str) {
         let stale = self.projects.lock().unwrap().remove(project_id);
         close_off_runtime(stale);
     }
 
-    /// Sweep every registered project's store: abort abandoned multipart uploads and
-    /// reclaim unreachable segments. Returns the number of uploads aborted. Driven on boot
-    /// (which is also when a layout-1 store gets migrated) + on a timer.
+    /// Sweep every registered project's store: abort abandoned multipart uploads, reclaim
+    /// unreachable segments, and record its remote garbage in the early-delete ledger (the
+    /// durable catch-up behind the engine's notice, `slow::ledger`). Returns the number of
+    /// uploads aborted. Driven on boot (which is also when a layout-1 store gets migrated) + on
+    /// a timer. It holds each project's write gate for its pass, so a delete's drain waits it
+    /// out; the slow-tier mover (PR4) must do the same, which is what lets delete stop it.
     pub async fn sweep_all_stale_uploads(&self, max_age: Duration) -> usize {
         let projects = match self.control.list_projects() {
             Ok(p) => p,
@@ -295,16 +323,19 @@ impl ObjectStoreService {
             // Opening can recreate parts of the root: under the write gate, and only while the
             // project still exists (P0-DEL-1) — the listing above may predate a delete.
             let _gate = self.gates.enter(&p.id).await;
-            if !matches!(self.control.get_project(&p.id), Ok(Some(_))) {
-                continue;
-            }
+            let tenant = match self.control.get_project(&p.id) {
+                Ok(Some(now)) => now.tenant_id,
+                _ => continue,
+            };
             let root = self.data_dir.join("objectstore").join(&p.id);
             if !tokio::fs::try_exists(&root).await.unwrap_or(false) {
                 continue;
             }
             // Opening may migrate a layout-1 store (first boot of the index layout):
             // blocking filesystem work, kept off the async workers.
-            let opened = tokio::task::spawn_blocking(move || ObjectStore::open(&root)).await;
+            let opts = self.open_options(&p.id);
+            let opened =
+                tokio::task::spawn_blocking(move || ObjectStore::open_with(&root, opts)).await;
             let store = match opened {
                 Ok(Ok(store)) => store,
                 Ok(Err(e)) => {
@@ -316,6 +347,11 @@ impl ObjectStoreService {
             match store.sweep_stale_uploads(max_age).await {
                 Ok(n) => total += n,
                 Err(e) => warn!(project = %p.id, error = %e, "object-store: sweep failed"),
+            }
+            if let Err(e) =
+                slow::ledger::catch_up(&self.control, &store, &p.id, tenant.as_deref()).await
+            {
+                warn!(project = %p.id, error = %e, "object-store: slow ledger catch-up failed");
             }
             close_off_runtime(Some(store));
         }

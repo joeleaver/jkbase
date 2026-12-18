@@ -33,6 +33,7 @@ pub(crate) async fn reconcile_orphans_on_boot(platform: &Arc<Mutex<PlatformState
         }
     }
     let data_dir = plat.data_dir.clone();
+    let store = plat.store.clone();
     drop(plat);
 
     // A dedicated DB VM's artifacts are named by its RENDERED id (`{base}.db.img`,
@@ -118,14 +119,26 @@ pub(crate) async fn reconcile_orphans_on_boot(platform: &Arc<Mutex<PlatformState
     // cache. Delete purges them, but a crash-interrupted teardown can leave them — reap so a
     // recreated slug starts clean (it must never inherit the previous tenant's build
     // artifacts) and a deleted tenant's DB data doesn't linger.
-    for sub in [
-        "hosting",
-        "run",
-        "snapshots",
-        "objectstore",
-        "db-backups",
-        "buildcache",
-    ] {
+    // `objectstore/{id}` first hands its slow-tier segments to the remote-delete queue (its
+    // index is their only list) and is KEPT if it can't: see `hand_over_root`. No owner is known
+    // for an unregistered root, so the id is its own (`LedgerOwner::of`).
+    if let Ok(entries) = std::fs::read_dir(data_dir.join("objectstore")) {
+        for entry in entries.flatten().collect::<Vec<_>>() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().to_string();
+            if is_registered(&id) {
+                continue;
+            }
+            match crate::objectstore_service::hand_over_root(&store, &data_dir, &id, None).await {
+                Ok(()) => info!(project = %id, artifact = "objectstore", "reaped orphaned dir"),
+                Err(e) => warn!(project = %id, error = %e,
+                    "orphaned object-store root KEPT: its slow-tier segments could not be handed over"),
+            }
+        }
+    }
+    for sub in ["hosting", "run", "snapshots", "db-backups", "buildcache"] {
         let Ok(entries) = std::fs::read_dir(data_dir.join(sub)) else {
             continue;
         };
