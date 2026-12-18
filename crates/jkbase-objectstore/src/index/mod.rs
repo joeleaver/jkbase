@@ -91,6 +91,19 @@ const REMOTE_LIVE: TableDefinition<&str, ()> = TableDefinition::new("remote_live
 /// the mover's queue, kept in step with every manifest change.
 const TO_MOVE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("to_move");
 
+/// Every table of the index, listed once: [`Index::open`] creates each and
+/// [`Index::snapshot_to`] copies each, so a table added here is in every snapshot. A table
+/// opened anywhere but left off this list makes the snapshot refuse rather than skip it.
+/// Calls `$m!(args; TABLE, ...)`.
+macro_rules! for_each_table {
+    ($m:ident!($($arg:tt)*)) => {
+        $m!($($arg)*; BUCKETS, OBJECTS, MANIFESTS, UPLOADS, PARTS, PENDING, GARBAGE, META,
+            REMOTE_PENDING, REMOTE_GARBAGE, AWAITING_BACKUP, TO_MOVE, REMOTE_LIVE)
+    };
+}
+// After the macro: `macro_rules!` is in scope only for text that follows it.
+mod snapshot;
+
 /// A pending segment this old is a write whose process died before committing. Must
 /// exceed the longest a write can legitimately run (the 6 h upload ceiling plus idle
 /// reads). A wall-clock jump can still make a live write look dead; [`Index::claim_due`]
@@ -248,21 +261,10 @@ impl Index {
             }
         };
         let w = db.begin_write()?;
-        {
-            w.open_table(BUCKETS)?;
-            w.open_table(OBJECTS)?;
-            w.open_table(MANIFESTS)?;
-            w.open_table(UPLOADS)?;
-            w.open_table(PARTS)?;
-            w.open_table(PENDING)?;
-            w.open_table(GARBAGE)?;
-            w.open_table(META)?;
-            w.open_table(REMOTE_PENDING)?;
-            w.open_table(REMOTE_GARBAGE)?;
-            w.open_table(AWAITING_BACKUP)?;
-            w.open_table(TO_MOVE)?;
-            w.open_table(REMOTE_LIVE)?;
+        macro_rules! open_tables {
+            ($w:ident; $($t:ident),*) => {$( $w.open_table($t)?; )*};
         }
+        for_each_table!(open_tables!(w));
         let layout = w.open_table(META)?.get("layout")?.map(|v| v.value());
         if let Some(v) = layout.filter(|&v| v > LAYOUT) {
             return Err(ObjectError::Io(std::io::Error::other(format!(
