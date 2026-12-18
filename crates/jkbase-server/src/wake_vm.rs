@@ -117,7 +117,9 @@ pub(crate) async fn wake_project_inner(
             waking_guard.commit();
             info!(project = %project_id, "no allocation, cold booting");
             let routing_clone = routing.clone();
-            handle_deploy(project_id, platform, routing, domain_map, shipper).await?;
+            // Boots the version already served: not an activation, so no commit to observe.
+            let commit = jkbase_control::api::DeployCommit::unobserved();
+            handle_deploy(project_id, platform, routing, domain_map, shipper, commit).await?;
             let table = routing_clone.read().await;
             return table
                 .get(project_id)

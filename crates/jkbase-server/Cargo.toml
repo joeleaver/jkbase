@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 jkbase-common = { workspace = true }
+jkbase-routing = { workspace = true }
 jkbase-proxy = { workspace = true }
 jkbase-wsproxy = { workspace = true }
 jkbase-control = { workspace = true }

@@ -1,0 +1,63 @@
+use super::shared::PinGuard;
+use super::tier_types::RemoteReader;
+use crate::index::SegRef;
+use crate::segments::{ByteStream, SegmentStore};
+use futures_util::{StreamExt, TryStreamExt};
+use std::sync::Arc;
+
+/// An object's bytes as of the moment it was looked up: its segment manifest, pinned.
+/// While the body is alive (until its stream is dropped) none of its segments is deleted,
+/// even if the object is overwritten or deleted meanwhile, so a GET never mixes versions
+/// and never loses bytes mid-stream.
+pub struct ObjectBody {
+    pub(super) segments: Vec<SegRef>,
+    pub(super) store: Arc<dyn SegmentStore>,
+    /// Present whenever a segment is remote ([`ObjectStore::get_object`] refuses
+    /// otherwise).
+    pub(super) remote: Option<Arc<dyn RemoteReader>>,
+    pub(super) pin: PinGuard,
+}
+
+impl ObjectBody {
+    /// Stream bytes `[start, start + len)` of the object, each segment from its tier. The
+    /// caller bounds the range by the object's size (it has already promised the client a
+    /// Content-Length).
+    pub fn stream(self, start: u64, len: u64) -> ByteStream {
+        let end = start.saturating_add(len);
+        let mut plan = Vec::new();
+        let mut pos = 0u64;
+        for s in self.segments {
+            let (lo, hi) = (start.max(pos), end.min(pos + s.size));
+            if lo < hi {
+                plan.push((s.clone(), lo - pos, hi - lo));
+            }
+            pos += s.size;
+        }
+        let (store, remote, pin) = (self.store, self.remote, self.pin);
+        Box::pin(
+            futures_util::stream::iter(plan)
+                .then(move |(seg, offset, n): (SegRef, u64, u64)| {
+                    // The closure owns `pin`, and the stream owns the closure: the
+                    // segments stay pinned until the body is dropped.
+                    let _ = &pin;
+                    let (store, remote) = (store.clone(), remote.clone());
+                    async move {
+                        match (&seg.remote, remote) {
+                            (None, _) => store.read(&seg.id, offset, n).await,
+                            (Some(p), Some(r)) => r.read(&seg.id, p, offset, n).await,
+                            (Some(_), None) => Err(std::io::Error::other(
+                                "remote segment with no remote reader",
+                            )),
+                        }
+                    }
+                })
+                .try_flatten(),
+        )
+    }
+
+    /// The whole object.
+    pub fn into_stream(self) -> ByteStream {
+        let total = self.segments.iter().map(|s| s.size).sum();
+        self.stream(0, total)
+    }
+}

@@ -28,7 +28,7 @@ use container_supervisor::ContainerSupervisor;
 use function_runtime::FunctionRuntime;
 use jkbase_common::layers::RuntimeLayers;
 use log_sink::LogSink;
-use routing::{RouteEntry, SiteEntry, load_route_config, load_sites_config};
+use routing::load_tables;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -45,8 +45,8 @@ struct AgentState {
     /// shared by every producer so the host shipper sees a single `(boot_id, seq)`
     /// cursor space. Read directly by the `/_jkbase/logs` endpoint.
     log_sink: Arc<LogSink>,
-    route_config: Vec<RouteEntry>,
-    sites: Vec<SiteEntry>,
+    /// This deployment's routes and static sites; `jkbase_routing` decides with them.
+    tables: jkbase_routing::Tables,
     /// Host→agent managed-DB reach-plane splice secret ([R3]), read from the host-authored
     /// `_db_reach.json`. `Some` only for a project with a managed DB; the `/_jkbase/db`
     /// handler verifies it before splicing (a `None`/mismatch fails closed).
@@ -311,19 +311,15 @@ async fn main() -> Result<()> {
         ));
     }
 
-    let route_config = load_route_config(&serve_dir);
-    let sites = load_sites_config(&serve_dir);
-
-    if !sites.is_empty() {
-        for site in &sites {
-            info!(
-                site = %site.name,
-                prefix = %site.prefix,
-                root = %site.root.display(),
-                spa = site.spa,
-                "loaded site"
-            );
-        }
+    let tables = load_tables(&serve_dir);
+    for site in &tables.sites {
+        info!(
+            site = %site.name,
+            prefix = %site.prefix,
+            root = %serve_dir.join(site.dir_name()).display(),
+            spa = site.spa,
+            "loaded site"
+        );
     }
 
     if containers.is_supervising().await {
@@ -365,8 +361,7 @@ async fn main() -> Result<()> {
         functions,
         containers,
         log_sink,
-        route_config,
-        sites,
+        tables,
         db_splice_secret,
         db_admin_token,
     });

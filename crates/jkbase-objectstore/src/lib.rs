@@ -28,9 +28,13 @@ mod index;
 mod legacy;
 pub mod segments;
 mod store;
-pub use http::router;
-pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 pub use cors::{CorsConfig, cors_config_to_xml, parse_cors_config_xml};
+pub use http::router;
+pub use index::SegRef;
+pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 pub use store::{
-    ListPage, ListV2Page, MultipartUpload, ObjectBody, ObjectError, ObjectMeta, ObjectStore,
+    ListPage, ListV2Page, MoveJob, MultipartUpload, ObjectBody, ObjectError, ObjectMeta,
+    ObjectStore, OpenOptions, PutOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader,
+    RemoteRecord, RemoteRetiredHook, RemoteState, StorageClass, SwapOutcome, TierUsage,
+    new_segment_id,
 };

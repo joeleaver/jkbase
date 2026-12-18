@@ -8,7 +8,8 @@ use crate::l4_ports::{
 use crate::tap::slot_identity;
 use anyhow::{Context, Result};
 use jkbase_common::config::{L4Proto, PlatformEgress};
-use jkbase_control::store::{PortAllocation, Store, VmAllocation};
+use jkbase_common::served_deployment::ServedDeployments;
+use jkbase_control::store::{PortAllocation, Project, ProjectState, Store, VmAllocation};
 use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::{DataDiskProvider, FenceToken, Lease};
 use std::collections::HashMap;
@@ -151,6 +152,9 @@ pub(crate) struct PlatformState {
     /// The projects' per-target build caches, shed before a data disk's growth is cut short by
     /// the storage quota ([`crate::data_disk::data_disk_mib`]). `None` ⇒ none kept on this host.
     pub(crate) layer_caches: Option<Arc<dyn jkbase_control::api::LayerCaches>>,
+    /// The proxy's version table (shared with the control plane): a project marked
+    /// needs-redeploy leaves it ([`PlatformState::mark_needs_redeploy`]).
+    pub(crate) served_deployments: ServedDeployments,
 }
 
 /// Parent cgroup-v2 dir for runtime Firecrackers. Every runtime FC is migrated into a
@@ -191,11 +195,27 @@ impl PlatformState {
             is_leader: Arc::new(AtomicBool::new(true)),
             platform_egress: PlatformEgress::default(),
             layer_caches: None,
+            served_deployments: ServedDeployments::default(),
         }
     }
 }
 
 impl PlatformState {
+    /// Persist `project` as needs-redeploy, then resync its version-table entry. The store drops
+    /// the served deployment in the same transaction as the state ([`Store::update_project`]),
+    /// so the resync removes it here too: a project that can't wake has no static answer. A
+    /// refused write (the project was deleted or re-registered meanwhile) changes nothing.
+    pub(crate) fn mark_needs_redeploy(&self, project: &mut Project) {
+        project.state = ProjectState::NeedsRedeploy;
+        if let Err(e) = self.store.update_project(project) {
+            tracing::warn!(project = %project.id, error = %e, "needs-redeploy not recorded");
+            return;
+        }
+        let _ = self.served_deployments.sync(&project.id, || {
+            self.store.get_served_deployment(&project.id)
+        });
+    }
+
     /// HA P2: whether this host currently holds cluster leadership. Advisory until P3
     /// (placement) gates on it.
     #[allow(dead_code)] // consumed by the P3 placement gate

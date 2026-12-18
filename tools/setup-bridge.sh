@@ -51,6 +51,17 @@ PUB_IFACE=$(ip route show default | awk '{print $5; exit}')
 # own sites) on whichever it is, so JKRUNFW (below) allows guest→each of them and DROPs the
 # rest. (head -n1 would silently fence object-store/api/sites on a secondary-IP host.)
 PUB_IPS=$(ip -4 -o addr show "$PUB_IFACE" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ')
+# VM ↔ VM through the host is never legitimate: every cross-VM path the platform offers (DB
+# gateway, mail submission, the proxy) terminates ON the host (INPUT), never forwards. Bridge
+# port isolation already stops VM ↔ VM at L2, but a guest that routes a neighbour's address via
+# the gateway gets the host to forward its packets back onto the bridge (one-way: the neighbour's
+# reply is still stopped by isolation, so no TCP session forms) — unless FORWARD drops them.
+# Whether it does must not hinge on the host's FORWARD policy (ufw's "deny (routed)" drops it on
+# prod today; a plain host ACCEPTs). Inserted at the top, ahead of any ACCEPT.
+if ! iptables -C FORWARD -i "$BRIDGE" -o "$BRIDGE" -j DROP 2>/dev/null; then
+    iptables -I FORWARD 1 -i "$BRIDGE" -o "$BRIDGE" -j DROP
+fi
+
 if [ -n "$PUB_IFACE" ]; then
     if ! iptables -t nat -C POSTROUTING -s "$SUBNET" -o "$PUB_IFACE" -j MASQUERADE 2>/dev/null; then
         iptables -t nat -A POSTROUTING -s "$SUBNET" -o "$PUB_IFACE" -j MASQUERADE

@@ -35,6 +35,8 @@ pub trait SegmentStore: Send + Sync {
     async fn read(&self, id: &str, offset: u64, len: u64) -> io::Result<ByteStream>;
     /// Remove `id`. Idempotent.
     async fn delete(&self, id: &str) -> io::Result<()>;
+    /// Whether `id` holds committed bytes. An id the backend can't name holds none.
+    async fn contains(&self, id: &str) -> io::Result<bool>;
     /// Adopt an existing local file as segment `id` (legacy-layout migration). The
     /// default streams it through [`create`](Self::create); a local backend links it.
     async fn import_file(&self, id: &str, src: &Path) -> io::Result<()> {
@@ -161,6 +163,13 @@ impl SegmentStore for LocalSegments {
         }
     }
 
+    async fn contains(&self, id: &str) -> io::Result<bool> {
+        match self.path(id) {
+            Ok(p) => tokio::fs::try_exists(p).await,
+            Err(_) => Ok(false),
+        }
+    }
+
     /// A hard link: the legacy file and the segment are one inode, so migration moves no
     /// bytes and never needs twice the space. Both live under the project root.
     async fn import_file(&self, id: &str, src: &Path) -> io::Result<()> {
@@ -251,7 +260,7 @@ async fn sync_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Ids are lowercase hex the engine minted; anything else never reaches a path.
-fn check_id(id: &str) -> io::Result<()> {
+pub(crate) fn check_id(id: &str) -> io::Result<()> {
     if (1..=64).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         Ok(())
     } else {
