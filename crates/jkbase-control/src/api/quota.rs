@@ -35,6 +35,10 @@ pub struct UsageResponse {
     /// Month-to-date inbound bytes (size × recipients; the TAP meter bills the delivery).
     #[serde(default)]
     pub mail_received_bytes: u64,
+    /// Month-to-date slow-tier bytes fetched from the provider (what `slow_read_bytes_per_month`
+    /// caps).
+    #[serde(default)]
+    pub slow_read_bytes: u64,
     pub month_start: u64,
 }
 
@@ -57,6 +61,10 @@ pub struct QuotaResponse {
     pub mail_queued_bytes_max: u64,
     /// Managed mail: inbound recipients accepted per UTC day.
     pub mail_received_per_day: u64,
+    /// Slow storage tier: bytes the project may hold there; `0` = slow tier off.
+    pub slow_storage_bytes_max: u64,
+    /// Slow storage tier: provider bytes the project may read per UTC month.
+    pub slow_read_bytes_per_month: u64,
     /// True if this project has a per-project override (vs platform defaults).
     pub overridden: bool,
     pub bandwidth_blocked: bool,
@@ -72,6 +80,33 @@ pub struct QuotaResponse {
 /// `deny_unknown_fields` rejects a misspelled cap (e.g. `storage_gib`) instead of
 /// silently dropping it — without required fields there is otherwise nothing to force a
 /// 422 on a typo'd body.
+impl QuotaResponse {
+    fn new(
+        limits: &crate::store::QuotaLimits,
+        overridden: bool,
+        status: Option<crate::store::QuotaStatus>,
+    ) -> Self {
+        Self {
+            storage_bytes_max: limits.storage_bytes_max,
+            bandwidth_bytes_per_month: limits.bandwidth_bytes_per_month,
+            build_seconds_per_month: limits.build_seconds_per_month,
+            max_objects: limits.max_objects,
+            max_buckets: limits.max_buckets,
+            build_mem_mib: limits.build_mem_mib,
+            build_timeout_secs: limits.build_timeout_secs,
+            build_vcpus: limits.build_vcpus,
+            mail_sent_per_day: limits.mail_sent_per_day,
+            mail_queued_bytes_max: limits.mail_queued_bytes_max,
+            mail_received_per_day: limits.mail_received_per_day,
+            slow_storage_bytes_max: limits.slow_storage_bytes_max,
+            slow_read_bytes_per_month: limits.slow_read_bytes_per_month,
+            overridden,
+            bandwidth_blocked: status.as_ref().is_some_and(|s| s.bandwidth_blocked),
+            blocked_reason: status.and_then(|s| s.blocked_reason),
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SetQuotaRequest {
@@ -105,6 +140,13 @@ pub struct SetQuotaRequest {
     pub mail_queued_bytes_max: Option<u64>,
     #[serde(default)]
     pub mail_received_per_day: Option<u64>,
+    /// Slow-tier bytes the project may hold; platform-admin only (see [`check_slow_limits`]).
+    /// `0` turns the slow tier off for the project.
+    #[serde(default)]
+    pub slow_storage_bytes_max: Option<u64>,
+    /// Slow-tier provider read bytes per month; platform-admin only.
+    #[serde(default)]
+    pub slow_read_bytes_per_month: Option<u64>,
 }
 
 impl SetQuotaRequest {
@@ -123,6 +165,8 @@ impl SetQuotaRequest {
             && self.mail_sent_per_day.is_none()
             && self.mail_queued_bytes_max.is_none()
             && self.mail_received_per_day.is_none()
+            && self.slow_storage_bytes_max.is_none()
+            && self.slow_read_bytes_per_month.is_none()
     }
 }
 
@@ -168,6 +212,30 @@ pub(super) fn check_build_limits(
                     format!("{name} {v} is out of range ({min}..={max}, or 0 to clear)"),
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Gate the admin-only slow-tier fields of a quota write. Like the build-VM limits they are
+/// refused outright for a tenant, not clamped: slow bytes are paid to a provider, the tier is off
+/// (`0`) until the operator grants it, and an owner able to lower it to 0 and raise it again
+/// would reset nothing it shouldn't — but an owner able to raise it at all would spend our
+/// provider bill. Any value is valid for the admin (`0` = off).
+pub(super) fn check_slow_limits(
+    req: &SetQuotaRequest,
+    is_admin: bool,
+) -> Result<(), (StatusCode, String)> {
+    let fields = [
+        ("slow_storage_bytes_max", req.slow_storage_bytes_max),
+        ("slow_read_bytes_per_month", req.slow_read_bytes_per_month),
+    ];
+    for (name, value) in fields {
+        if value.is_some() && !is_admin {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("{name} can only be set by the platform operator"),
+            ));
         }
     }
     Ok(())
@@ -226,6 +294,13 @@ pub(super) fn resolve_quota(
             current.mail_received_per_day,
             d.mail_received_per_day,
         ),
+        // Admin-gated by `check_slow_limits` before this runs: taken as given.
+        slow_storage_bytes_max: req
+            .slow_storage_bytes_max
+            .unwrap_or(current.slow_storage_bytes_max),
+        slow_read_bytes_per_month: req
+            .slow_read_bytes_per_month
+            .unwrap_or(current.slow_read_bytes_per_month),
     }
 }
 
@@ -322,6 +397,7 @@ pub(super) async fn get_project_usage(
         mail_bytes: base.mail_bytes,
         mail_received: base.mail_received,
         mail_received_bytes: base.mail_received_bytes,
+        slow_read_bytes: base.slow_read_bytes,
         month_start,
     })
     .into_response()
@@ -355,26 +431,7 @@ pub(super) async fn get_project_quota(
         .unwrap_or(crate::store::DEFAULT_QUOTA);
     let overridden = state.store.get_quota_override(&id).ok().flatten().is_some();
     let status = state.store.get_quota_status(&id).ok().flatten();
-    Json(QuotaResponse {
-        storage_bytes_max: limits.storage_bytes_max,
-        bandwidth_bytes_per_month: limits.bandwidth_bytes_per_month,
-        build_seconds_per_month: limits.build_seconds_per_month,
-        max_objects: limits.max_objects,
-        max_buckets: limits.max_buckets,
-        build_mem_mib: limits.build_mem_mib,
-        build_timeout_secs: limits.build_timeout_secs,
-        build_vcpus: limits.build_vcpus,
-        mail_sent_per_day: limits.mail_sent_per_day,
-        mail_queued_bytes_max: limits.mail_queued_bytes_max,
-        mail_received_per_day: limits.mail_received_per_day,
-        overridden,
-        bandwidth_blocked: status
-            .as_ref()
-            .map(|s| s.bandwidth_blocked)
-            .unwrap_or(false),
-        blocked_reason: status.and_then(|s| s.blocked_reason),
-    })
-    .into_response()
+    Json(QuotaResponse::new(&limits, overridden, status)).into_response()
 }
 
 /// Set a per-project quota override by merging a PARTIAL request onto the project's
@@ -439,28 +496,15 @@ pub(super) async fn set_project_quota(
                 .into_response();
         }
     };
-    if let Err((status, error)) = check_build_limits(&req, is_admin) {
+    if let Err((status, error)) =
+        check_build_limits(&req, is_admin).and_then(|()| check_slow_limits(&req, is_admin))
+    {
         return (status, Json(ErrorResponse { error })).into_response();
     }
     let limits = resolve_quota(&req, &current, is_admin);
     match state.store.set_quota(&id, &limits) {
-        Ok(()) => Json(QuotaResponse {
-            storage_bytes_max: limits.storage_bytes_max,
-            bandwidth_bytes_per_month: limits.bandwidth_bytes_per_month,
-            build_seconds_per_month: limits.build_seconds_per_month,
-            max_objects: limits.max_objects,
-            max_buckets: limits.max_buckets,
-            build_mem_mib: limits.build_mem_mib,
-            build_timeout_secs: limits.build_timeout_secs,
-            build_vcpus: limits.build_vcpus,
-            mail_sent_per_day: limits.mail_sent_per_day,
-            mail_queued_bytes_max: limits.mail_queued_bytes_max,
-        mail_received_per_day: limits.mail_received_per_day,
-            overridden: true,
-            bandwidth_blocked: false,
-            blocked_reason: None,
-        })
-        .into_response(),
+        // A fresh write: reported unblocked, as before (enforcement re-evaluates on its loop).
+        Ok(()) => Json(QuotaResponse::new(&limits, true, None)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {

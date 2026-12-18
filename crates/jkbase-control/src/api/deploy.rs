@@ -275,7 +275,7 @@ pub(super) async fn do_deploy(state: &AppState, project: &mut Project, tarball: 
         return Err(e);
     }
 
-    activate_deployment(state, project, &staged)
+    activate_deployment(state, project, &staged, ActivationKind::Deploy)
         .await
         .map(|a| a.version)
 }

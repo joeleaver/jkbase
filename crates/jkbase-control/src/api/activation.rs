@@ -3,10 +3,22 @@
 
 use super::*;
 
+/// What an activation commits besides the tree itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActivationKind {
+    /// A real deploy (raw upload or build): also commits the tree's slow set.
+    Deploy,
+    /// A schema push: the LIVE tree cloned with a new schema. Leaves the committed slow set
+    /// alone — the clone carries whatever `_slow.json` the live version had, which after a
+    /// rollback is an older deploy's; only a real deploy may move the slow set.
+    SchemaPush,
+}
+
 pub(super) async fn activate_deployment(
     state: &AppState,
     project: &mut Project,
     staged: &std::path::Path,
+    kind: ActivationKind,
 ) -> anyhow::Result<Activated> {
     // Next version = one past the HIGHEST ever allocated, not `current_version + 1`: after a
     // rollback (v7 → v5) the latter is v6 — a retained version whose dir this deploy would
@@ -83,6 +95,18 @@ pub(super) async fn activate_deployment(
         let _ = tokio::fs::remove_dir_all(&deploy_path).await;
         return Err(e);
     }
+    // A deploy's slow set, read and validated now so a bad one refuses the deploy before
+    // anything moves; it takes effect at the commit point below. A schema push never reads it.
+    let slow_set = match kind {
+        ActivationKind::Deploy => match read_slow_sidecar(&deploy_path) {
+            Ok(set) => Some(set),
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(&deploy_path).await;
+                return Err(e);
+            }
+        },
+        ActivationKind::SchemaPush => None,
+    };
     let layer_cache_note = if shed_layer_caches {
         match shed_layer_caches_to_fit(state, &project.id, &deploy_path).await {
             Ok(note) => Some(note),
@@ -102,7 +126,15 @@ pub(super) async fn activate_deployment(
     let proj_dir = state.deploy_dir.join(&project.id);
     let live_link = proj_dir.join("live");
     // What to restore if the deploy callback refuses after the swap (see below).
-    let mut before = PreActivation::capture(state, project, &live_link, true).await;
+    let with_slow = slow_set.is_some();
+    let mut before = match PreActivation::capture(state, project, &live_link, true, with_slow).await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&deploy_path).await;
+            return Err(e);
+        }
+    };
     // The served deployment goes BEFORE `live` moves (see `served.rs`): from the swap to the
     // commit point the project has no entry, so nothing (a restart included) can pair the old
     // entry with the new `live`. A failed withdrawal refuses the deploy, nothing swapped.
@@ -141,6 +173,18 @@ pub(super) async fn activate_deployment(
         layer_digests: collect_app_layer_digests(&deploy_path),
     })?;
 
+    // The slow set moves HERE, last before the callback's commit point, and only on a deploy: a
+    // rollback or a schema push leaves it, and a deploy refused before its commit point is undone
+    // with the previous set put back (past it, the new set stands with the new `live`). If the
+    // store won't take it, the deploy is undone like a refusal rather than left live with the OLD
+    // set in force (its writes would land in the wrong tier, unnoticed).
+    if let Some(set) = &slow_set
+        && let Err(e) = state.store.set_project_slow_set(&project.id, set)
+    {
+        undo_refused(state, project, before, version, &deploy_path).await;
+        return Err(e.context("commit the deploy's slow storage set"));
+    }
+
     info!(
         project_id = %project.id,
         version,
@@ -157,12 +201,7 @@ pub(super) async fn activate_deployment(
         // let the next wake boot the refused one. Any other error is past teardown: the new tree
         // stays live (its metadata image may already be rebuilt — see the precheck comment).
         if !outcome.committed && e.downcast_ref::<DeployRefused>().is_some() {
-            if before.restore(state, project).await {
-                let _ = state.store.remove_deployment(&project.id, version);
-                let _ = tokio::fs::remove_dir_all(&deploy_path).await;
-                info!(project_id = %project.id, version,
-                    "refused deploy undone; previous version stays live");
-            }
+            undo_refused(state, project, before, version, &deploy_path).await;
         } else {
             // Committed (past teardown): bounded like a success, or a tenant could pile up
             // unpruned versions with deploys that fail on purpose (shared-disk DoS).
@@ -177,6 +216,24 @@ pub(super) async fn activate_deployment(
         version,
         layer_cache_note,
     })
+}
+
+/// Put the project back on its previous version after the swap (`live`, the store, schedules,
+/// the slow set) and drop the refused one. If `live` can't be put back, the refused version
+/// stays live with its history row, consistent with `live` (see [`PreActivation::restore`]).
+async fn undo_refused(
+    state: &AppState,
+    project: &mut Project,
+    before: PreActivation,
+    version: u64,
+    deploy_path: &std::path::Path,
+) {
+    if before.restore(state, project).await {
+        let _ = state.store.remove_deployment(&project.id, version);
+        let _ = tokio::fs::remove_dir_all(deploy_path).await;
+        info!(project_id = %project.id, version,
+            "refused deploy undone; previous version stays live");
+    }
 }
 
 /// A deployment that went live.
@@ -291,16 +348,29 @@ pub(super) struct PreActivation {
     /// The served deployment [`withdraw_served`](Self::withdraw_served) took before the swap,
     /// put back only once `live` and `current_version` are back on its version.
     served: Option<ServedDeployment>,
+    /// The slow-set row as it was, undecoded (`None` when the caller never changes the set: a
+    /// rollback or a schema push). Raw, so a stored row that no longer decodes neither blocks the
+    /// deploy that replaces it nor stops its undo from putting it back.
+    slow_set: Option<crate::store::SlowSetRow>,
 }
 
 impl PreActivation {
+    /// `with_schedules` / `with_slow_set`: also capture the schedule registry / the slow-set row,
+    /// for a caller that changes them. Errs only when the slow-set row can't be read — before
+    /// anything has moved, so the deploy fails rather than risk an undo that can't put it back.
     pub(super) async fn capture(
         state: &AppState,
         project: &Project,
         live_link: &std::path::Path,
         with_schedules: bool,
-    ) -> Self {
-        Self {
+        with_slow_set: bool,
+    ) -> anyhow::Result<Self> {
+        let slow_set = if with_slow_set {
+            Some(state.store.project_slow_set_row(&project.id)?)
+        } else {
+            None
+        };
+        Ok(Self {
             live: tokio::fs::read_link(live_link).await.ok(),
             version: project.current_version,
             state: project.state,
@@ -311,7 +381,8 @@ impl PreActivation {
                     .unwrap_or_default()
             }),
             served: None,
-        }
+            slow_set,
+        })
     }
 
     /// Withdraw the project's served deployment ahead of the `live` swap (see `served.rs`),
@@ -376,8 +447,42 @@ impl PreActivation {
                 let _ = state.store.save_schedule(rec);
             }
         }
+        if let Some(prev) = &self.slow_set
+            && let Err(e) = state.store.restore_project_slow_set_row(&project.id, prev)
+        {
+            tracing::error!(project_id = %project.id, error = %e,
+                "refused deploy: failed to restore the slow set");
+        }
         true
     }
+}
+
+/// Largest `_slow.json` read: 256 prefixes of up to 1 KiB, JSON-escaped, fit well inside it.
+const MAX_SLOW_SIDECAR: u64 = 1 << 20;
+
+/// The deployment's `_slow.json` as a validated [`SlowSet`]; empty when there is none. A raw
+/// artifact upload can author this file, so it is held to the full `[storage.slow]` rules and
+/// any failure refuses the deploy. `validate_deployment_tree` already refused a symlink here.
+fn read_slow_sidecar(
+    deploy_path: &std::path::Path,
+) -> anyhow::Result<jkbase_common::config::SlowSet> {
+    use std::io::Read;
+    let path = deploy_path.join("_slow.json");
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(DeployRefused("_slow.json is not a regular file".into()).into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SLOW_SIDECAR + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SLOW_SIDECAR {
+        return Err(DeployRefused("_slow.json is over its size bound".into()).into());
+    }
+    jkbase_common::config::SlowSet::from_sidecar(&bytes)
+        .map_err(|e| DeployRefused(format!("invalid _slow.json: {e:#}")).into())
 }
 
 /// Reconcile domains declared in a deploy (per-site `domain` in `_sites.json`

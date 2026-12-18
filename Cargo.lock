@@ -2991,6 +2991,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "jkbase-control",
  "jkbase-routing",
  "jkbase-seal",
  "libc",

@@ -297,6 +297,12 @@ pub(super) fn validate_manifest(config: &ProjectConfig) -> Result<()> {
         mail.validate().context("[mail] section")?;
     }
 
+    // Slow storage tier: a bad bucket name, prefix or an oversized table refuses the deploy here,
+    // before anything is built or committed (the set only moves at the commit point).
+    if let Some(storage) = &config.storage {
+        storage.validate().context("[storage] section")?;
+    }
+
     // The managed DB is supervised in-VM under the reserved server name `rhypedb` and is
     // loopback-only / NEVER routed. Fence that name from tenant input on both axes,
     // fail-closed at deploy: (1) a tenant server/function/site named `rhypedb` would

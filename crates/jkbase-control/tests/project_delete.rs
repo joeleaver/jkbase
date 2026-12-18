@@ -190,9 +190,15 @@ async fn successful_delete_frees_the_id_with_nothing_inherited() {
     let h = spawn("success").await;
     assert_eq!(create(&h, &h.owner, "app").await, 201);
     let obj = seed_state(&h);
+    let mut slow = std::collections::BTreeMap::new();
+    slow.insert("archive".to_string(), vec![String::new()]);
+    h.store
+        .set_project_slow_set("app", &jkbase_common::config::SlowSet::new(slow).unwrap())
+        .unwrap();
 
     assert_eq!(delete(&h, &h.owner, "app").await, 204);
     assert!(h.store.get_project_tombstone("app").unwrap().is_none());
+    assert!(h.store.project_slow_set("app").unwrap().is_empty(), "slow set purged");
     assert_eq!(h.teardown_calls.load(Ordering::SeqCst), 1);
     // The DELETE itself reaped it — checked before the next create, whose own pre-registration
     // purge would otherwise mask a delete that left state behind.

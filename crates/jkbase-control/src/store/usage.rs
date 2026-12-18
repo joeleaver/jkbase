@@ -50,6 +50,11 @@ pub struct UsageBucket {
     /// the VM crosses its TAP, which the TAP meter already counts.
     #[serde(default)]
     pub mail_received_bytes: u64,
+    /// Slow storage tier: bytes fetched from the provider this hour (not bytes sent to the
+    /// client: many tiny ranged reads must cost the tenant what they cost us). Capped monthly by
+    /// `slow_read_bytes_per_month`.
+    #[serde(default)]
+    pub slow_read_bytes: u64,
 }
 
 /// Summed month-to-date usage. Storage is the latest gauge, not summed.
@@ -70,6 +75,8 @@ pub struct MonthToDate {
     pub mail_received: u64,
     #[serde(default)]
     pub mail_received_bytes: u64,
+    #[serde(default)]
+    pub slow_read_bytes: u64,
 }
 
 /// Epoch seconds of the start (00:00:00) of the UTC calendar month containing
@@ -240,6 +247,26 @@ impl Store {
         Ok(())
     }
 
+    /// Add slow-tier read bytes (fetched from the provider) to the project's bucket for the hour
+    /// containing `now`.
+    pub fn add_slow_read_usage(&self, project_id: &str, now: u64, bytes: u64) -> Result<()> {
+        let hour_epoch = (now / 3600) * 3600;
+        let key = Self::usage_key(project_id, hour_epoch);
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(USAGE)?;
+            let existing = table.get(key.as_str())?.map(|d| d.value().to_vec());
+            let mut bucket: UsageBucket = match existing {
+                Some(bytes) => serde_json::from_slice(&bytes)?,
+                None => UsageBucket { project_id: project_id.to_string(), hour_epoch, ..Default::default() },
+            };
+            bucket.slow_read_bytes = bucket.slow_read_bytes.saturating_add(bytes);
+            table.insert(key.as_str(), serde_json::to_vec(&bucket)?.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     /// All buckets for a project with `hour_epoch` in `[from_hour, to_hour]`, oldest first.
     pub fn list_usage_for_project(
         &self,
@@ -291,6 +318,7 @@ impl Store {
                     mtd.mail_received = mtd.mail_received.saturating_add(b.mail_received);
                     mtd.mail_received_bytes =
                         mtd.mail_received_bytes.saturating_add(b.mail_received_bytes);
+                    mtd.slow_read_bytes = mtd.slow_read_bytes.saturating_add(b.slow_read_bytes);
                 }
                 if b.hour_epoch >= newest_hour {
                     newest_hour = b.hour_epoch;

@@ -86,6 +86,8 @@ fn quota_default_override_and_status() {
                 mail_sent_per_day: 4000,
                 mail_queued_bytes_max: 1 << 20,
                 mail_received_per_day: 2000,
+                slow_storage_bytes_max: 5 << 30,
+                slow_read_bytes_per_month: 0,
             },
         )
         .unwrap();
@@ -94,6 +96,8 @@ fn quota_default_override_and_status() {
     assert_eq!(store.get_quota("p").unwrap().build_timeout_secs, Some(3600));
     assert_eq!(store.get_quota("p").unwrap().build_vcpus, Some(8));
     assert_eq!(store.get_quota("p").unwrap().build_seconds_per_month, 789);
+    assert_eq!(store.get_quota("p").unwrap().slow_storage_bytes_max, 5 << 30);
+    assert_eq!(store.get_quota("p").unwrap().slow_read_bytes_per_month, 0);
     assert!(store.get_quota_override("p").unwrap().is_some());
     assert!(store.remove_quota("p").unwrap());
     assert_eq!(

@@ -43,10 +43,13 @@ mod mail_sends;
 mod projects;
 mod tombstones;
 mod quota;
+mod remote_delete_queue;
 mod repo_triggers;
 mod schedules;
 mod secrets;
 mod served_deployments;
+mod slow_ledger;
+mod slow_set;
 mod tables;
 mod tenants;
 mod txn;
@@ -80,10 +83,13 @@ pub use mail_sends::*;
 pub use projects::*;
 pub use tombstones::*;
 pub use quota::*;
+pub use remote_delete_queue::*;
 pub use repo_triggers::*;
 pub use schedules::*;
 pub use secrets::*;
 pub use served_deployments::*;
+pub use slow_ledger::*;
+pub use slow_set::SlowSetRow;
 pub use usage::*;
 pub use vm_slots::*;
 use tables::*;
@@ -92,6 +98,10 @@ use txn::ReadTxn;
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Database>,
+    /// Test-only: makes the next slow-set writes fail, to prove the deploy's commit point
+    /// undoes itself when the store refuses the write ([`Store::fail_slow_set_writes`]).
+    #[cfg(any(test, feature = "test-support"))]
+    slow_set_write_fault: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Store {
@@ -172,13 +182,22 @@ impl Store {
         let _ = txn.open_table(MAIL_ADMIN_FLAGS)?;
         let _ = txn.open_table(MAIL_TENANT_EVENTS)?;
         let _ = txn.open_table(MAIL_TENANT_EVENT_SEQ)?;
+        let _ = txn.open_table(SLOW_SETS)?;
+        let _ = txn.open_table(SLOW_LEDGER)?;
+        let _ = txn.open_table(SLOW_LEDGER_SEEN)?;
+        let _ = txn.open_table(REMOTE_DELETE_QUEUE)?;
+        let _ = txn.open_table(REMOTE_DELETE_DUE)?;
         let backfilled = projects::backfill_generations(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
             tracing::info!(count = backfilled, "minted generations for legacy project rows");
         }
 
-        Ok(Store { db: Arc::new(db) })
+        Ok(Store {
+            db: Arc::new(db),
+            #[cfg(any(test, feature = "test-support"))]
+            slow_set_write_fault: Default::default(),
+        })
     }
 }
 

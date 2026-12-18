@@ -23,6 +23,8 @@ fn partial_quota_set_preserves_unspecified_caps() {
         mail_sent_per_day: 4000,
         mail_queued_bytes_max: 1 << 20,
         mail_received_per_day: 2000,
+        slow_storage_bytes_max: 7 * GIB,
+        slow_read_bytes_per_month: 3 * GIB,
     };
 
     // Admin raises ONLY bandwidth (above default); every other cap omitted.
@@ -38,6 +40,8 @@ fn partial_quota_set_preserves_unspecified_caps() {
     assert_eq!(out.max_objects, current.max_objects);
     assert_eq!(out.max_buckets, current.max_buckets);
     assert_eq!(out.build_mem_mib, current.build_mem_mib);
+    assert_eq!(out.slow_storage_bytes_max, current.slow_storage_bytes_max);
+    assert_eq!(out.slow_read_bytes_per_month, current.slow_read_bytes_per_month);
     assert_eq!(out.build_timeout_secs, current.build_timeout_secs);
     assert_eq!(out.build_vcpus, current.build_vcpus);
 
