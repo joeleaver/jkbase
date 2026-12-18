@@ -331,7 +331,12 @@ pub(super) async fn console_get_object(
                 (header::ETAG, format!("\"{}\"", meta.etag)),
                 (header::CONTENT_DISPOSITION, disp),
             ];
-            (parts, Body::from_stream(object.into_stream())).into_response()
+            // First chunk read before the status line: a lost slow copy is a 500, not an
+            // empty 200.
+            match object.open(0, meta.size).await {
+                Ok(s) => (parts, Body::from_stream(s)).into_response(),
+                Err(e) => console_internal("object read", e),
+            }
         }
         Err(ObjectError::NoSuchKey(_)) | Err(ObjectError::NoSuchBucket(_)) => {
             json_error(StatusCode::NOT_FOUND, "not found")

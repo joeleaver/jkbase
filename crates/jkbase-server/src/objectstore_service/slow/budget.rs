@@ -34,28 +34,48 @@ use axum::http::StatusCode;
 /// Owner locks kept before idle ones are pruned.
 const PRUNE_AT: usize = 1024;
 
+/// Slow bytes a project may have waiting on local disk for the mover (landed but not moved,
+/// plus writes in flight) before more are refused for now. Bounds what a provider outage, or
+/// a mover that can't keep up, piles onto our disk. A write is never refused while nothing
+/// waits, so an object larger than this still goes in, one at a time.
+pub(in crate::objectstore_service) const WAITING_CAP: u64 = 32 << 30;
+
 /// In-flight slow reservations and the per-owner lock that orders check-then-reserve.
-#[derive(Default)]
+/// Reservations are kept per owner (`t:`/`p:`) and per project (`w:`, for [`WAITING_CAP`]).
 pub(in crate::objectstore_service) struct SlowBudgets {
     reserved: Arc<Mutex<HashMap<String, u64>>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    waiting_cap: std::sync::atomic::AtomicU64,
+}
+
+impl Default for SlowBudgets {
+    fn default() -> Self {
+        Self {
+            reserved: Arc::default(),
+            locks: Mutex::default(),
+            waiting_cap: WAITING_CAP.into(),
+        }
+    }
 }
 
 /// Bytes a slow write holds against its owner until it is dropped (after the write's response,
 /// when landed bytes are in the engine's totals).
 pub(in crate::objectstore_service) struct SlowReservation {
     reserved: Arc<Mutex<HashMap<String, u64>>>,
-    owner: String,
+    /// The owner's key and the project's.
+    keys: [String; 2],
     bytes: u64,
 }
 
 impl Drop for SlowReservation {
     fn drop(&mut self) {
         let mut r = self.reserved.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(v) = r.get_mut(&self.owner) {
-            *v = v.saturating_sub(self.bytes);
-            if *v == 0 {
-                r.remove(&self.owner);
+        for key in &self.keys {
+            if let Some(v) = r.get_mut(key) {
+                *v = v.saturating_sub(self.bytes);
+                if *v == 0 {
+                    r.remove(key);
+                }
             }
         }
     }
@@ -89,6 +109,8 @@ impl ObjectStoreService {
     /// - the project's own `slow_storage_bytes_max` is 0: `400 InvalidStorageClass` — the class
     ///   is not one this project may use (admin-granted, default off). Not retryable.
     /// - the owner's cap would be exceeded: `507 QuotaExceeded`, as the storage quota refuses.
+    /// - the project already has [`WAITING_CAP`] bytes waiting for the mover (landed or in
+    ///   flight): `503 SlowDown`, retryable once the mover catches up.
     /// - a figure can't be read: `503 SlowDown`, retryable.
     ///
     /// A slow write needs at least one byte of room, so a multipart initiate (which reserves
@@ -129,7 +151,20 @@ impl ObjectStoreService {
                 ),
             });
         }
-        Ok(self.slow_budgets.reserve(key, bytes))
+        // Under the owner's lock, which every write into this project also takes.
+        let wkey = format!("w:{project_id}");
+        let waiting = self
+            .project_tier_usage(project_id)
+            .await?
+            .slow_pending_bytes
+            .saturating_add(self.slow_budgets.reserved_for(&wkey));
+        if waiting > 0 && waiting.saturating_add(bytes.max(1)) > self.slow_budgets.waiting_cap() {
+            return Err(SlowRefusal::unavailable(format!(
+                "{waiting} bytes of this project's slow objects are still waiting to move off \
+                 this server; try again later"
+            )));
+        }
+        Ok(self.slow_budgets.reserve([key, wkey], bytes))
     }
 
     /// `owner`'s budget now. Every project is read through its write gate WITHOUT waiting
@@ -238,14 +273,26 @@ impl SlowBudgets {
         r.get(key).copied().unwrap_or(0)
     }
 
-    fn reserve(&self, key: String, bytes: u64) -> SlowReservation {
+    fn reserve(&self, keys: [String; 2], bytes: u64) -> SlowReservation {
         let mut r = self.reserved.lock().unwrap_or_else(|p| p.into_inner());
-        let v = r.entry(key.clone()).or_default();
-        *v = v.saturating_add(bytes);
+        for key in &keys {
+            let v = r.entry(key.clone()).or_default();
+            *v = v.saturating_add(bytes);
+        }
         SlowReservation {
             reserved: self.reserved.clone(),
-            owner: key,
+            keys,
             bytes,
         }
+    }
+
+    fn waiting_cap(&self) -> u64 {
+        self.waiting_cap.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(in crate::objectstore_service) fn set_waiting_cap(&self, cap: u64) {
+        self.waiting_cap
+            .store(cap, std::sync::atomic::Ordering::Relaxed);
     }
 }
