@@ -3151,6 +3151,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-s3"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "jkbase-sigv4",
+ "md-5",
+ "quick-xml",
+ "reqwest",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "jkbase-seal"
 version = "0.1.0"
 dependencies = [

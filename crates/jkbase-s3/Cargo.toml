@@ -1,0 +1,28 @@
+[package]
+name = "jkbase-s3"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+# A small S3 client for the remote providers jkbase stores encrypted copies at (OVH today):
+# exact object versions, Object Lock retention, storage classes and ranged reads — what the
+# backup path, the keeper and the slow tier need and the generic `object_store` backend in
+# jkbase-substrate can't express. Signs with the shared jkbase-sigv4. Never jkbase's own
+# tenant store (see `S3Config::forbid_host`).
+[dependencies]
+jkbase-sigv4 = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+thiserror = { workspace = true }
+md-5 = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+quick-xml = "0.39"
+chrono = { workspace = true, features = ["alloc"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

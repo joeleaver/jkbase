@@ -1,0 +1,257 @@
+//! Listing every version (and delete marker) under a prefix: what the keeper and the outside
+//! check see of the bucket. Listings carry no lock dates; those need a retention read or a
+//! `HEAD` per version.
+
+use crate::{Body, EMPTY_SHA256, Error, Req, Result, S3Client};
+use reqwest::Method;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionKind {
+    Object,
+    DeleteMarker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionEntry {
+    pub key: String,
+    pub version_id: String,
+    pub kind: VersionKind,
+    pub is_latest: bool,
+    /// 0 for delete markers.
+    pub size: u64,
+    pub last_modified: u64,
+    /// `STANDARD` when the provider omits it; empty for delete markers.
+    pub storage_class: String,
+}
+
+/// Page size asked for (S3's maximum).
+const PAGE: &str = "1000";
+/// A provider that never stops saying "truncated" mustn't loop us forever.
+const MAX_PAGES: usize = 1_000_000;
+
+/// Where the next page starts: `(key-marker, version-id-marker)`.
+type Marker = (String, String);
+
+pub(crate) fn parse_page(xml: &str) -> Result<(Vec<VersionEntry>, Option<Marker>)> {
+    let bad = |m: String| Error::Protocol(format!("version listing: {m}"));
+    let recs = crate::xml::records(xml, &["Version", "DeleteMarker"]).map_err(bad)?;
+    let mut out = Vec::with_capacity(recs.len());
+    for r in recs {
+        let field = |k: &str| {
+            r.get(k)
+                .ok_or_else(|| bad(format!("{} without {k}", r.name)))
+        };
+        let kind = if r.name == "Version" {
+            VersionKind::Object
+        } else {
+            VersionKind::DeleteMarker
+        };
+        let version_id = field("VersionId")?.to_string();
+        if version_id.is_empty() || version_id == "null" {
+            return Err(bad(
+                "an unversioned object: the bucket must have versioning on".into(),
+            ));
+        }
+        out.push(VersionEntry {
+            key: field("Key")?.to_string(),
+            version_id,
+            kind,
+            is_latest: r.get("IsLatest") == Some("true"),
+            size: match kind {
+                VersionKind::Object => {
+                    field("Size")?.parse().map_err(|_| bad("bad Size".into()))?
+                }
+                VersionKind::DeleteMarker => 0,
+            },
+            last_modified: crate::time::from_iso8601(field("LastModified")?)?,
+            storage_class: match kind {
+                VersionKind::Object => r.get("StorageClass").unwrap_or("STANDARD").to_string(),
+                VersionKind::DeleteMarker => String::new(),
+            },
+        });
+    }
+    let truncated = crate::xml::first_text(xml, "IsTruncated").as_deref() == Some("true");
+    let next = if truncated {
+        let k = crate::xml::first_text(xml, "NextKeyMarker").unwrap_or_default();
+        let v = crate::xml::first_text(xml, "NextVersionIdMarker").unwrap_or_default();
+        if k.is_empty() {
+            return Err(bad("truncated without a NextKeyMarker".into()));
+        }
+        Some((k, v))
+    } else {
+        None
+    };
+    Ok((out, next))
+}
+
+impl S3Client {
+    /// Every version and delete marker whose key starts with `prefix`, all pages, refusing
+    /// to collect more than `max_entries` (use [`S3Client::for_each_version_page`] to walk a
+    /// bucket of any size).
+    pub async fn list_versions(
+        &self,
+        prefix: &str,
+        max_entries: usize,
+    ) -> Result<Vec<VersionEntry>> {
+        let mut all = Vec::new();
+        self.for_each_version_page(prefix, |page| {
+            if all.len() + page.len() > max_entries {
+                return Err(Error::Protocol(format!(
+                    "more than {max_entries} versions under {prefix:?}"
+                )));
+            }
+            all.extend(page);
+            Ok(())
+        })
+        .await?;
+        Ok(all)
+    }
+
+    /// Walk every version and delete marker under `prefix` a page at a time, in the
+    /// provider's (key) order, handing each page to `f`; an error from `f` stops the walk.
+    pub async fn for_each_version_page(
+        &self,
+        prefix: &str,
+        mut f: impl FnMut(Vec<VersionEntry>) -> Result<()>,
+    ) -> Result<()> {
+        let mut walk = Walk::default();
+        for _ in 0..MAX_PAGES {
+            let mut query = vec![
+                ("versions".to_string(), String::new()),
+                ("prefix".into(), prefix.to_string()),
+                ("max-keys".into(), PAGE.into()),
+            ];
+            if let Some((k, v)) = &walk.marker {
+                query.push(("key-marker".into(), k.clone()));
+                if !v.is_empty() {
+                    query.push(("version-id-marker".into(), v.clone()));
+                }
+            }
+            let resp = self
+                .send(Req {
+                    method: Method::GET,
+                    key: None,
+                    query,
+                    headers: vec![],
+                    payload_sha256: EMPTY_SHA256.into(),
+                    body: Body::Empty,
+                })
+                .await?;
+            let text =
+                crate::body::capped_text(resp, crate::body::LIST_PAGE_MAX, "listing").await?;
+            let (page, next) = parse_page(&text)?;
+            f(page)?;
+            match next {
+                Some(m) => walk.advance(m)?,
+                None => return Ok(()),
+            }
+        }
+        Err(Error::Protocol("version listing never ended".into()))
+    }
+}
+
+/// Longest marker accepted: S3 keys are at most 1 KiB, and version ids are far shorter.
+const MAX_MARKER: usize = 1024;
+/// Most pages that may continue within one key: 100k pages is 100M versions of one object,
+/// no real bucket, and bounds the walk's remembered markers to ~6 MiB of hashes.
+const MAX_PAGES_PER_KEY: usize = 100_000;
+
+/// Listing progress. S3 lists in key order, so the key marker may never go back, and within
+/// one key no version marker may come twice: a provider that cycles its markers is caught
+/// instead of looping until `MAX_PAGES`. Markers are length-capped and only their hashes are
+/// kept, so what a hostile provider can make this hold is bounded.
+#[derive(Default)]
+struct Walk {
+    marker: Option<Marker>,
+    seen_for_key: std::collections::HashSet<[u8; 32]>,
+}
+
+impl Walk {
+    fn advance(&mut self, next: Marker) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let stuck = || Error::Protocol("version listing did not advance".into());
+        if next.0.len() > MAX_MARKER || next.1.len() > MAX_MARKER {
+            return Err(Error::Protocol("version listing marker too long".into()));
+        }
+        let seen: [u8; 32] = Sha256::digest(next.1.as_bytes()).into();
+        match &self.marker {
+            Some((k, _)) if next.0 < *k => return Err(stuck()),
+            Some((k, _)) if next.0 == *k => {
+                if self.seen_for_key.len() >= MAX_PAGES_PER_KEY || !self.seen_for_key.insert(seen) {
+                    return Err(stuck());
+                }
+            }
+            _ => {
+                self.seen_for_key.clear();
+                self.seen_for_key.insert(seen);
+            }
+        }
+        self.marker = Some(next);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_truncated_page() {
+        let x = r#"<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<IsTruncated>true</IsTruncated><NextKeyMarker>k2</NextKeyMarker><NextVersionIdMarker>v9</NextVersionIdMarker>
+<Version><Key>k1</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest>
+<LastModified>2026-12-17T10:00:00.000Z</LastModified><ETag>"x"</ETag><Size>42</Size>
+<StorageClass>STANDARD_IA</StorageClass></Version>
+<DeleteMarker><Key>k2</Key><VersionId>v9</VersionId><IsLatest>false</IsLatest>
+<LastModified>2026-12-17T11:00:00Z</LastModified></DeleteMarker></ListVersionsResult>"#;
+        let (v, next) = parse_page(x).unwrap();
+        assert_eq!(next, Some(("k2".into(), "v9".into())));
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].size, 42);
+        assert_eq!(v[0].storage_class, "STANDARD_IA");
+        assert!(v[0].is_latest);
+        assert_eq!(v[1].kind, VersionKind::DeleteMarker);
+        assert_eq!(v[1].last_modified, v[0].last_modified + 3600);
+    }
+
+    #[test]
+    fn refuses_unversioned_and_malformed_pages() {
+        let null = "<R><Version><Key>k</Key><VersionId>null</VersionId><Size>1</Size>\
+                    <LastModified>2026-12-17T10:00:00Z</LastModified></Version></R>";
+        assert!(parse_page(null).is_err());
+        let nosize = "<R><Version><Key>k</Key><VersionId>v</VersionId>\
+                      <LastModified>2026-12-17T10:00:00Z</LastModified></Version></R>";
+        assert!(parse_page(nosize).is_err());
+        assert!(parse_page("<R><IsTruncated>true</IsTruncated></R>").is_err());
+        assert_eq!(
+            parse_page("<R><IsTruncated>false</IsTruncated></R>")
+                .unwrap()
+                .0,
+            vec![]
+        );
+    }
+
+    #[test]
+    fn markers_must_move_forward() {
+        let m = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let mut w = Walk::default();
+        w.advance(m("a", "1")).unwrap();
+        w.advance(m("a", "2")).unwrap();
+        w.advance(m("b", "1")).unwrap();
+        assert!(w.advance(m("a", "9")).is_err(), "went back a key");
+        let mut w = Walk::default();
+        w.advance(m("k", "x")).unwrap();
+        w.advance(m("k", "y")).unwrap();
+        assert!(
+            w.advance(m("k", "x")).is_err(),
+            "cycled versions within a key"
+        );
+        let mut w = Walk::default();
+        w.advance(m("k", "")).unwrap();
+        assert!(w.advance(m("k", "")).is_err(), "repeated itself");
+        let mut w = Walk::default();
+        assert!(w.advance(m(&"k".repeat(1025), "v")).is_err());
+        assert!(w.advance(m("k", &"v".repeat(1025))).is_err());
+        w.advance(m(&"k".repeat(1024), &"v".repeat(1024))).unwrap();
+    }
+}
