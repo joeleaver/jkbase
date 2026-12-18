@@ -151,6 +151,8 @@ async fn a_failed_slow_set_commit_undoes_the_deploy() {
     let ok = h.deploy(&[("index.html", "v1"), ("_slow.json", RAW)]).await;
     assert_eq!(ok.status().as_u16(), 200, "{}", ok.text().await.unwrap());
     let v1 = h.live_target();
+    let served = h.store.get_served_deployment("app").unwrap();
+    assert_eq!(served.as_ref().map(|s| s.version), Some(1));
 
     h.store.fail_slow_set_writes(true);
     let r = h
@@ -166,6 +168,11 @@ async fn a_failed_slow_set_commit_undoes_the_deploy() {
         "the undone version left no history row"
     );
     assert!(!h.version_dir(2).exists(), "nor its tree");
+    assert_eq!(
+        h.store.get_served_deployment("app").unwrap(),
+        served,
+        "the served deployment withdrawn before the swap is put back"
+    );
     assert!(slow(&h, "pw-assets", "raw/a") && !slow(&h, "archive", "x"));
 }
 
