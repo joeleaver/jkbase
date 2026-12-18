@@ -9,6 +9,23 @@ build backups is decided; what the customer tier still needs is in [Decisions](#
 Joe, 2026-12-17: **one remote copy is fine for now. Customer prices, when we get there, assume at least two.
 Having everything at OVH is acceptable. Backups go to OVH Virginia.**
 
+Joe, 2026-12-18, for the customer slow tier:
+
+- **One copy, in Virginia (`us-east-va`), for now. The copy list is config; a second region comes later.**
+  The code moves every object to every configured target, so adding Oregon is a config change plus a one-time copy.
+- **The risk customers carry:** one provider copy. The local copy is kept until the index backup that records the move
+  is confirmed, and freed only after the remote copy answers for its exact version at the sealed size. A copy found missing
+  before that puts the object back on its local copy. **After the local copy is freed, a provider loss of the object is
+  a data loss.** A read of a lost object fails with an error, never empty or partial bytes.
+- **The price:** $12 per TB-month stored, reads $10 per TB, the provider's 30-day minimum per object passed through.
+- **No separate OVH account.** Customer slow-tier files use the existing account. Public launch is gated only on the
+  full on-server trial passing.
+- **Isolation inside the account:** customer slow-tier buckets are separate from backup buckets, and S3 keys are
+  narrowly scoped. No S3 key can reach both backups and customer data: every backup S3 user (including the one named
+  "owner") is scoped to its own bucket and gets 403 on `jkb-slow-*`. The slow-tier user is scoped to `jkb-slow-dev-use` only.
+  **The residual risk is the OVH API credential and the OVH account login.** Either can rewrite any S3 user's policy or
+  create users, so either can reach both. That credential lives only on the dev box and never goes on the server.
+
 ## Recommendation
 
 **Everything at OVH, in its Infrequent Access class**, encrypted by us before it leaves the host. It costs about
@@ -342,7 +359,7 @@ This is Step 2 of the scale-out design, plus a notion of tier:
   retryable error. Otherwise an outage at a provider would fill our disk.
 - The slow tier's own copies are not backups: the mover can delete them, and they aren't locked. An ordinary file that moves to slow leaves
   the backups like a deleted one, over 30 days.
-- Reads go to Virginia, and to the second copy in Oregon if that fails. Every byte passes through our server, so its network
+- Reads go to Virginia, and, once a second copy is configured, to it if that fails. Every byte passes through our server, so its network
   link and disks are shared with everything else. The mover and cache run at idle disk priority.
 - Any other S3 provider is a config change. **Replacing** one is a re-copy from the other: about
   $4/TB to read it out of OVH.
@@ -362,13 +379,11 @@ across projects, because that would let one tenant test whether another holds a 
   request" and no waiting hours. In the trial small reads usually started in 0.1 to 0.2 seconds, with one at 0.6. It isn't a promise.
 - **Moving back** is a button or a copy onto itself. The S3 copy operation doesn't exist in our store
   yet, so it has to be added.
-- **Price, proposed: $0.012 per GB-month ($12/TB)**, 30-day minimum per object, with monthly
-  reads of up to half of what is stored included, then $0.01/GB. As decided, this is
-  priced for two copies, even if we start with one. Two OVH copies cost
-  about $8.12/TB, or $10.15 if every customer uses the whole read allowance. R2's equivalent is $10/TB plus $10/TB read, and
+- **Price, decided 2026-12-18: $12 per TB-month**, reads $10 per TB, the 30-day minimum per object
+  passed through. One OVH copy costs about $4.06/TB plus $4.06/TB read; two would cost about $8.12/TB. R2's equivalent is $10/TB plus $10/TB read, and
   B2 is $6.95/TB, so we'd be selling convenience, not the lowest price.
-- **What we promise:** encrypted, and the number of copies we really keep. If the tier launches with one copy, we say so; we
-  don't advertise two until there are two. **What we must say plainly:** deleting
+- **What we promise:** encrypted, and the number of copies we really keep: one, in Virginia (2026-12-18). We
+  don't advertise two until there are two. Once an object's local copy is freed, losing the provider copy loses the object. **What we must say plainly:** deleting
   is final, and this is not a backup of itself.
 
 ## Encryption and keys
@@ -450,10 +465,10 @@ it. Encryption means they can't scan the content, but complaints about a link st
 
 ## If something goes wrong
 
-| | Databases, mail, opted-in disks (backup in Virginia). A disk not opted in is lost; its project redeploys from the restored control store | Ordinary files (backup in Virginia) | Customer slow objects (two copies) |
+| | Databases, mail, opted-in disks (backup in Virginia). A disk not opted in is lost; its project redeploys from the restored control store | Ordinary files (backup in Virginia) | Customer slow objects (one copy in Virginia; Oregon later) |
 |---|---|---|---|
-| OVH loses Beauharnois | Check the newest copy and restore it to a new server: about a day's changes are lost. If it is bad, try the one before. The newest one already checked can be a week old | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | Both copies are safe. Served once a server is rebuilt and the index restored; objects written since that index backup are lost |
-| OVH loses Virginia | **No backup until re-made**, but live data is intact | The same | Served from Oregon. Re-copy, $4/TB |
+| OVH loses Beauharnois | Check the newest copy and restore it to a new server: about a day's changes are lost. If it is bad, try the one before. The newest one already checked can be a week old | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | The Virginia copy is safe. Served once a server is rebuilt and the index restored; objects written since that index backup are lost |
+| OVH loses Virginia | **No backup until re-made**, but live data is intact | The same | **Lost** once their local copies were freed; with a second copy configured, served from Oregon |
 | OVH closes the account | **Lost, with the server** (accepted for now) | **Lost** (accepted for now) | **Lost**, unless a second company holds a copy |
 | A bug in our server, or a break-in to a part that isn't root | Bad copies and false notes can be added, nothing deleted. A lie that lasts over 30 days can outlast the good copies | The same | Attacker can delete objects. **Not protected** |
 | Someone breaks into jkbase-server, or gets root | Backups can be read. The newest good copies stay locked for about 30 days, then **can be deleted** | The same | Attacker can delete objects. **Not protected** |
@@ -463,7 +478,7 @@ it. Encryption means they can't scan the content, but complaints about a link st
 | A tenant hits the overwrite limit | Mail copies wait; the last good one stays | New versions wait; the last one sent stays | Counts toward their slow quota instead |
 | The index is lost | – | Restore the newest hourly copy. Files written since it are lost | Restore the index backup. Objects written since it are lost. Objects moved since it are still on local disk |
 
-With only one copy of customer objects, losing that one site would lose them.
+With one copy of customer objects (the 2026-12-18 decision), losing Virginia loses every object whose local copy was already freed.
 
 Until a new file's segment has reached Virginia and an index copy names it, it exists only on our server. That is why indexes are copied hourly.
 
@@ -533,8 +548,9 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
 
 **Can wait for the customer tier**
 
-7. **The customer price.** Is $12/TB right? Two copies cost $8.12 to $10.15.
-8. **A copy outside OVH** before strangers' files arrive, or only separate OVH accounts?
+7. **The customer price.** Decided 2026-12-18: $12/TB-month, reads $10/TB, 30-day minimum passed through.
+8. **A copy outside OVH, or a separate account.** Decided 2026-12-18: neither for now. One copy in Virginia, in the existing
+   account, isolated by bucket and narrowly scoped keys ([Decided](#decided)).
 9. **Abuse.** Signed links only and small default quotas at first?
 
 ## Not verified
