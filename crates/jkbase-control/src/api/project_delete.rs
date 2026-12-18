@@ -67,7 +67,8 @@ async fn drain_writers(state: &AppState, id: &str, f: &mut Failures) -> Option<P
 }
 
 /// Every credential keyed by the id: env secrets, S3 + managed-DB access keys, the DB splice
-/// secret and admin token, the jkbase-Auth signing + issuer keys, the git-push credential.
+/// secret and admin token, the jkbase-Auth signing + issuer keys, the git-push credential, the
+/// backup data key.
 /// Run first, so the deleted project's credentials stop working before anything else.
 fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
     let s = &state.store;
@@ -81,6 +82,12 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
     f.note("auth signing key", s.delete_signing_key(id));
     f.note("auth issuer keys", s.delete_all_issuer_keys(id));
     f.note("git-push credential", s.delete_repo_trigger(id));
+    // Backups / slow tier: the host forgets the data key; a recreated same-slug project gets a
+    // new one (keys are bound to the project's generation). Copies survive, wrapped to the
+    // recovery key, only in control-store backups taken before this delete — so the keeper must
+    // keep the newest such backup at least as long as the project's last retired copy, or those
+    // copies become undecryptable before they expire.
+    f.note("backup data key", s.delete_project_data_key(id));
     // Managed mail: a recreated same-slug project must not inherit mail domains (their DKIM keys)
     // or sending keys. The reconciler's next pass takes the domains' records out of DNS.
     f.note("mail domains", s.delete_all_mail_domains(id));

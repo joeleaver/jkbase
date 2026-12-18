@@ -24,6 +24,7 @@ async fn a_layout_one_store_migrates_on_open() {
             content_type: "t".into(),
             initiated: 0,
             cache_control: None,
+            storage_class: StorageClass::Standard,
         })
         .unwrap(),
     )

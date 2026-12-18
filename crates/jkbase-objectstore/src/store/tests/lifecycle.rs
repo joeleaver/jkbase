@@ -72,8 +72,9 @@ async fn crashed_writes_are_reclaimed_after_the_orphan_age() {
             content_type: "t".into(),
             last_modified: now,
             cache_control: None,
+            storage_class: StorageClass::Standard,
         },
-        segments: vec![SegRef { id: dead, size: 5 }],
+        segments: vec![SegRef::local(dead, 5)],
     };
     assert!(s.inner.index.commit_object("bkt", &r, now).is_err());
     assert!(matches!(
@@ -161,11 +162,9 @@ async fn a_request_cancelled_mid_commit_keeps_its_bytes() {
             content_type: "t".into(),
             last_modified: now_secs(),
             cache_control: None,
+            storage_class: StorageClass::Standard,
         },
-        segments: vec![SegRef {
-            id: id.clone(),
-            size,
-        }],
+        segments: vec![SegRef::local(id.clone(), size)],
     };
     // Same closure put_object_capped passes; the sleep stands in for a slow fsync.
     let fut = s.commit_with(pending, move |ix| {
