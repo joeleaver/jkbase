@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 jkbase-common = { workspace = true }
+jkbase-routing = { workspace = true }
 jkbase-wsproxy = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }

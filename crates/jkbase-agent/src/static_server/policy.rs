@@ -1,6 +1,7 @@
 //! Response policy for a resolved static file, decided from its name and the request's
 //! conditional/range headers alone (no I/O): Range parsing, conditional GET, the
-//! freshness policy, the SPA-fallback asset test, and the Content-Type table.
+//! freshness policy and the Content-Type table. (The SPA-fallback asset test is a routing
+//! rule: `jkbase_routing::has_asset_extension`.)
 
 use super::ReqConds;
 use std::path::Path;
@@ -120,35 +121,6 @@ pub(super) fn is_fingerprinted(path: &Path) -> bool {
         .any(|seg| (8..=64).contains(&seg.len()) && seg.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Does the request path name a build asset (a known non-HTML content extension)?
-/// Used to suppress the SPA index.html fallback for a missing asset — serving HTML as
-/// `application/wasm`/`javascript` breaks the client. HTML/dotless/unknown extensions
-/// stay eligible for the fallback (real client-side routes).
-pub(super) fn has_asset_extension(path: &Path) -> bool {
-    matches!(
-        extension_lower(path).as_deref(),
-        Some(
-            "js" | "mjs"
-                | "wasm"
-                | "css"
-                | "json"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "svg"
-                | "ico"
-                | "woff"
-                | "woff2"
-                | "ttf"
-                | "txt"
-                | "xml"
-                | "pdf"
-                | "map"
-        )
-    )
-}
-
 /// Content-Type by (case-insensitive) extension; unknown → `application/octet-stream`.
 pub(super) fn guess_mime(path: &Path) -> &'static str {
     if is_html(path) {
@@ -220,8 +192,10 @@ mod tests {
         for name in ["page.shtml", "INDEX.HTML", "a.HTM"] {
             assert_eq!(cache_control(Path::new(name)), "no-cache", "{name}");
         }
-        assert!(has_asset_extension(Path::new("APP.JS")));
-        assert!(!has_asset_extension(Path::new("page.shtml")));
+        assert!(jkbase_routing::has_asset_extension(Path::new("APP.JS")));
+        assert!(!jkbase_routing::has_asset_extension(Path::new(
+            "page.shtml"
+        )));
     }
 
     #[test]
