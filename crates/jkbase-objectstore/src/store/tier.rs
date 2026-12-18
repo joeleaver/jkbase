@@ -48,8 +48,9 @@ impl ObjectStore {
     }
 
     /// Record remote segment `id` (from [`new_segment_id`]) as being written to `copies`.
-    /// Must return before the first byte reaches any target. The caller must bound the
-    /// copy well under [`PENDING_ORPHAN_AGE`](crate::index::PENDING_ORPHAN_AGE): past it
+    /// Must return before the first byte reaches any target, so the copies' versions may
+    /// be empty until [`record_remote_versions`](Self::record_remote_versions). The caller
+    /// must bound the copy well under [`PENDING_ORPHAN_AGE`](crate::index::PENDING_ORPHAN_AGE): past it
     /// the remote sweep treats the row as a dead mover's and deletes the copies. An id
     /// already naming any segment, local or remote, is refused.
     pub async fn add_remote_pending(
@@ -67,6 +68,16 @@ impl ObjectStore {
         let (id, copies) = (id.to_string(), copies.to_vec());
         self.inner
             .ixw(move |ix| ix.add_remote_pending(&id, size, &copies, now_secs()))
+            .await
+    }
+
+    /// The uploads of remote pending `id` are done: record the version each target
+    /// returned (`copies` = the pending copies, same order, versions filled in). Returns
+    /// false if `id` is no longer pending (the sweep took it): give up the move.
+    pub async fn record_remote_versions(&self, id: &str, copies: &[RemoteCopy]) -> Result<bool> {
+        let (id, copies) = (id.to_string(), copies.to_vec());
+        self.inner
+            .ixw(move |ix| ix.record_remote_versions(&id, &copies))
             .await
     }
 
