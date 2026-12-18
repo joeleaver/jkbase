@@ -5,7 +5,7 @@
 //! routing rule: [`crate::has_asset_extension`].)
 
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The conditional and range request headers a static GET honours, as the client sent them.
 #[derive(Clone, Copy, Debug, Default)]
@@ -73,10 +73,20 @@ pub fn not_modified(conds: &Conditionals<'_>, etag: &str, mtime: u64) -> bool {
             t == "*" || t.strip_prefix("W/").unwrap_or(t).trim_matches('"') == ours
         });
     }
-    if let Some(since) = conds.if_modified_since.and_then(http_secs) {
+    // RFC 9110 §13.1.3: a date later than the server's clock is invalid and ignored. Otherwise
+    // a client given a far-future `Last-Modified` would be told "not modified" forever.
+    if let Some(since) = conds.if_modified_since.and_then(http_secs)
+        && since <= now_secs()
+    {
         return mtime <= since;
     }
     false
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// RFC 9110 §13.1.5: whether a `Range` may be honoured. With no `If-Range` it may; with one,
@@ -268,6 +278,19 @@ mod tests {
         };
         assert!(not_modified(&conds, etag, 784_111_777));
         assert!(!not_modified(&conds, etag, 784_111_778));
+    }
+
+    #[test]
+    fn if_modified_since_in_the_future_is_ignored() {
+        let conds = Conditionals {
+            if_modified_since: Some("Fri, 01 Jan 9999 00:00:00 GMT"),
+            ..Default::default()
+        };
+        assert!(
+            !not_modified(&conds, "\"abc\"", 253_402_300_799),
+            "a future date never yields a 304, even for a future mtime"
+        );
+        assert!(!not_modified(&conds, "\"abc\"", 0));
     }
 
     #[test]

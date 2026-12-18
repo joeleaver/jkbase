@@ -37,6 +37,27 @@ fn serves_a_file_with_the_agents_headers_and_its_own_validators() {
         &request("GET", "/", &[("if-none-match", &etag)], None),
     ));
     assert_eq!(a.status, StatusCode::NOT_MODIFIED);
+    assert!(
+        a.headers.get("content-length").is_none(),
+        "a 304 has no length"
+    );
+    assert!(body(a).is_empty());
+    // A date after the activation time is a 304; one in the future is ignored (RFC 9110
+    // §13.1.3), whatever the tenant's Last-Modified.
+    let ims = |date: &str| {
+        answer(run(
+            &h,
+            "app",
+            3,
+            &request("GET", "/", &[("if-modified-since", date)], None),
+        ))
+        .status
+    };
+    assert_eq!(
+        ims("Wed, 15 Nov 2023 00:00:00 GMT"),
+        StatusCode::NOT_MODIFIED
+    );
+    assert_eq!(ims("Fri, 01 Jan 9999 00:00:00 GMT"), StatusCode::OK);
     let a = answer(run(&h, "app", 3, &request("HEAD", "/", &[], None)));
     assert_eq!(a.headers["content-length"], "11");
     assert!(body(a).is_empty());

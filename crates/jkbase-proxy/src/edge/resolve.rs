@@ -321,7 +321,10 @@ fn finish(
     len: u64,
     head: bool,
 ) -> EdgeAnswer {
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    // A 304 carries no body and no Content-Length (the agent sends none either).
+    if status != StatusCode::NOT_MODIFIED {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    }
     EdgeAnswer {
         status,
         headers,

@@ -364,6 +364,72 @@ mod tests {
         }
     }
 
+    /// A VM body of fixed frames, ready at once.
+    struct Frames(std::collections::VecDeque<Bytes>);
+
+    impl Body for Frames {
+        type Data = Bytes;
+        type Error = std::io::Error;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+            Poll::Ready(self.0.pop_front().map(|b| Ok(Frame::data(b))))
+        }
+        fn is_end_stream(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+
+    /// Run `frames` through a tap the comparison reads only afterwards: what the visitor got,
+    /// and what the comparison made of it.
+    async fn tapped(frames: Vec<Bytes>) -> (Vec<u8>, Option<(u64, Option<[u8; 32]>)>) {
+        let (tx, rx) = mpsc::channel(TAP_FRAMES);
+        let tap = TapBody {
+            inner: Frames(frames.into()).boxed(),
+            tx: Some(tx),
+            seen: 0,
+        };
+        let visitor = tap.collect().await.unwrap().to_bytes().to_vec();
+        (visitor, drain(rx).await)
+    }
+
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_dropped_from_the_comparison_never_cut_short() {
+        let chunk = Bytes::from(vec![7u8; 1024 * 1024]);
+        let n = (MAX_HASHED / chunk.len() as u64) as usize + 1;
+        let (visitor, seen) = tapped(vec![chunk; n]).await;
+        assert_eq!(
+            visitor.len(),
+            n * 1024 * 1024,
+            "the visitor gets every byte"
+        );
+        assert_eq!(seen, None, "too large to compare: counted as incomplete");
+
+        // Exactly at the cap is still hashed.
+        let (_, seen) = tapped(vec![Bytes::from(vec![1u8; MAX_HASHED as usize])]).await;
+        assert_eq!(
+            seen.map(|(len, h)| (len, h.is_some())),
+            Some((MAX_HASHED, true))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tap_that_overflows_abandons_the_comparison_not_the_response() {
+        let frames: Vec<Bytes> = (0..TAP_FRAMES + 10)
+            .map(|i| Bytes::from(vec![i as u8; 3]))
+            .collect();
+        let (visitor, seen) = tapped(frames).await;
+        assert_eq!(visitor.len(), (TAP_FRAMES + 10) * 3);
+        assert_eq!(seen, None, "a dropped frame never yields a hash");
+
+        // Within the buffer, the whole body is seen and hashed.
+        let (visitor, seen) =
+            tapped(vec![Bytes::from_static(b"ab"), Bytes::from_static(b"c")]).await;
+        assert_eq!(visitor, b"abc");
+        assert_eq!(seen, Some((3, Some(Sha256::digest(b"abc").into()))));
+    }
+
     #[test]
     fn differences_name_each_field() {
         let vm = observed(200, b"abc", "text/html");

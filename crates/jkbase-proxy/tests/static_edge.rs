@@ -355,3 +355,17 @@ async fn off_does_nothing_and_a_hibernated_project_is_never_compared() {
     assert!(status.contains("404"), "{status}");
     assert!(s.edge.stats().snapshot().is_zero());
 }
+
+#[tokio::test]
+async fn a_body_past_the_hash_cap_is_counted_incomplete_and_sent_whole() {
+    let s = setup("big", EdgeMode::Compare, &[], true).await;
+    let big = "x".repeat(17 * 1024 * 1024);
+    std::fs::write(tree(&s.hosting, 1).join("big.txt"), &big).unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/big.txt", "text/plain; charset=utf-8", &big);
+
+    let (_, _, body) = send(s.proxy_port, "GET", "/big.txt").await;
+    assert_eq!(body.len(), big.len(), "the visitor gets every byte");
+    let st = stats_reach(&s.edge, |st| st.incomplete == 1).await;
+    assert_eq!((st.matched, st.mismatched), (0, 0));
+}
