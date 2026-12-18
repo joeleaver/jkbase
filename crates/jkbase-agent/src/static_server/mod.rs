@@ -1,17 +1,17 @@
 //! The in-VM static file server: a site's (or the image root's) files over HTTP, for an
 //! untrusted client. `jkbase_routing::StaticWalk` decides which paths to look at and what
-//! the answer is; this module resolves each path on disk and builds the response. `policy`
-//! decides headers from the resolved name.
-
-mod policy;
+//! the answer is; this module resolves each path on disk and builds the response.
+//! `jkbase_routing::policy` (shared with the host proxy) decides headers from the resolved name.
 
 use anyhow::Result;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::header::HeaderValue;
 use hyper::{HeaderMap, Request, Response, StatusCode, Uri};
+use jkbase_routing::policy::{
+    Conditionals, RangeOutcome, cache_control, guess_mime, not_modified, parse_range, range_applies,
+};
 use jkbase_routing::{Found, StaticAnswer, StaticWalk, Step, folder_location};
-use policy::{RangeOutcome, cache_control, guess_mime, not_modified, parse_range};
 use std::fs::Metadata;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ pub struct ReqConds {
     range: Option<String>,
     if_none_match: Option<String>,
     if_modified_since: Option<String>,
+    if_range: Option<String>,
 }
 
 impl ReqConds {
@@ -38,6 +39,16 @@ impl ReqConds {
             range: get("range"),
             if_none_match: get("if-none-match"),
             if_modified_since: get("if-modified-since"),
+            if_range: get("if-range"),
+        }
+    }
+
+    fn borrowed(&self) -> Conditionals<'_> {
+        Conditionals {
+            range: self.range.as_deref(),
+            if_none_match: self.if_none_match.as_deref(),
+            if_modified_since: self.if_modified_since.as_deref(),
+            if_range: self.if_range.as_deref(),
         }
     }
 }
@@ -191,7 +202,8 @@ async fn file_response(
     let cache = cache_control(canonical);
 
     // Conditional GET: If-None-Match (precedence) then If-Modified-Since → 304.
-    if not_modified(conds, &etag, mtime) {
+    let conds = conds.borrowed();
+    if not_modified(&conds, &etag, mtime) {
         return Ok(
             base_headers(StatusCode::NOT_MODIFIED, mime, &etag, &last_modified, cache)
                 .body(Full::new(Bytes::new()))
@@ -199,8 +211,11 @@ async fn file_response(
         );
     }
 
-    // Range → 206 (read only the requested slice) / 416.
-    if let Some(spec) = &conds.range {
+    // Range → 206 (read only the requested slice) / 416, unless an `If-Range` names another
+    // version of the file: then the whole file.
+    if let Some(spec) = conds.range
+        && range_applies(&conds, &etag, mtime)
+    {
         match parse_range(spec, size) {
             RangeOutcome::Partial { start, end } => {
                 let slice = read_slice(canonical, start, end).await?;

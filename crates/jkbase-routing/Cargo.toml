@@ -8,4 +8,5 @@ edition = "2024"
 # async runtime, so it builds for the agent's musl target and runs the same on the host.
 [dependencies]
 jkbase-common = { workspace = true }
+httpdate = { workspace = true }
 serde_json = { workspace = true }
