@@ -13,6 +13,7 @@ fn project(store: &Store, id: &str) -> String {
             vm_ip: None,
             domains: vec![],
             generation: None,
+            offsite_backup: false,
         })
         .unwrap();
     store.project_generation(id).unwrap().unwrap()

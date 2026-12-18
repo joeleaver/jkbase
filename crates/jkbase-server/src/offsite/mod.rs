@@ -1,0 +1,80 @@
+//! Off-host backups (docs/cold-storage-tier-design.md): managed databases after each local
+//! backup, and the control store at least nightly, sealed and sent to an S3 bucket the host
+//! can write but not delete from.
+//!
+//! The job runs on its own OS thread with its own single-threaded runtime, at the lowest CPU
+//! and I/O priority ([`priority`]), one round at a time: it never competes with tenants'
+//! requests for the server's runtime, and rounds never overlap. Work reaches it through a
+//! [`queue`] with one slot per project, newest wins, so no tenant can crowd out another's copies;
+//! the local backup is never held up or failed by anything off-host.
+
+mod config;
+mod priority;
+mod queue;
+mod worker;
+
+use anyhow::{Context, Result};
+use jkbase_control::store::Store;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{info, warn};
+pub(crate) use worker::{DbCopy, now_unix};
+
+/// How often the job wakes with nothing queued: retire notes and a due control store go then.
+const TICK: Duration = Duration::from_secs(15 * 60);
+
+/// A handle to the running job. Cloning shares it.
+#[derive(Clone)]
+pub(crate) struct Offsite {
+    queue: Arc<queue::Queue>,
+}
+
+impl Offsite {
+    /// Hand a completed local database backup to the job. Never blocks, never fails the caller;
+    /// replaces a copy of the same project still waiting.
+    pub(crate) fn offer_db_copy(&self, copy: DbCopy) {
+        self.queue.offer(copy);
+    }
+}
+
+/// Start off-host backups if `--backup-config` is set; `None` (and nothing changes) if not.
+/// A config that doesn't check out stops the boot.
+pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Result<Option<Offsite>> {
+    let Some(path) = config else {
+        return Ok(None);
+    };
+    let setup = config::load(path, domain)?;
+    let queue = queue::Queue::new();
+    let worker = worker::Worker::new(setup, store.clone());
+    let for_job = queue.clone();
+    std::thread::Builder::new()
+        .name("offsite-backup".into())
+        .spawn(move || run(worker, for_job))
+        .context("starting the off-host backup thread")?;
+    info!(config = %path.display(), "off-host backups on");
+    Ok(Some(Offsite { queue }))
+}
+
+fn run(mut worker: worker::Worker, queue: Arc<queue::Queue>) {
+    if let Err(e) = priority::lower_this_thread() {
+        warn!(error = %e, "couldn't lower the off-host backup thread's priority");
+    }
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!(error = %e, "off-host backups stopped: no runtime");
+            return;
+        }
+    };
+    rt.block_on(async move {
+        loop {
+            let _ = tokio::time::timeout(TICK, queue.wait()).await;
+            worker.round(queue.drain()).await;
+        }
+    });
+}

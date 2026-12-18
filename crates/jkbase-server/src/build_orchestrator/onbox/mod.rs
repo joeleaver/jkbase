@@ -68,6 +68,7 @@ pub(crate) fn register_project(store: &Store, project_id: &str) {
                 vm_ip: None,
                 domains: vec![],
                 generation: None,
+                offsite_backup: false,
             })
             .unwrap();
     }

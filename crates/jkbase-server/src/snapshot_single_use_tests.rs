@@ -166,6 +166,7 @@ async fn crash_after_resume_then_reconcile_cold_boots() {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
+            offsite_backup: false,
         })
         .unwrap();
     hibernate(&store, &root).await;

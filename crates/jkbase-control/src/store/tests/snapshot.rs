@@ -1,0 +1,193 @@
+use super::*;
+use redb::{ReadableTable, TableHandle};
+use std::collections::BTreeSet;
+
+type Rows = Vec<(String, Vec<u8>)>;
+
+fn bytes_rows(db: &Database, def: TableDefinition<&str, &[u8]>) -> Rows {
+    let txn = db.begin_read().unwrap();
+    let t = txn.open_table(def).unwrap();
+    t.iter()
+        .unwrap()
+        .map(|e| {
+            let (k, v) = e.unwrap();
+            (k.value().to_string(), v.value().to_vec())
+        })
+        .collect()
+}
+
+fn u64_rows(db: &Database, def: TableDefinition<&str, u64>) -> Vec<(String, u64)> {
+    let txn = db.begin_read().unwrap();
+    let t = txn.open_table(def).unwrap();
+    t.iter()
+        .unwrap()
+        .map(|e| {
+            let (k, v) = e.unwrap();
+            (k.value().to_string(), v.value())
+        })
+        .collect()
+}
+
+fn table_names(db: &Database) -> (BTreeSet<String>, BTreeSet<String>) {
+    use redb::MultimapTableHandle;
+    let txn = db.begin_read().unwrap();
+    let plain = txn
+        .list_tables()
+        .unwrap()
+        .map(|t| t.name().to_string())
+        .collect();
+    let multi = txn
+        .list_multimap_tables()
+        .unwrap()
+        .map(|t| t.name().to_string())
+        .collect();
+    (plain, multi)
+}
+
+/// A store with rows in tables of both value types, the backup catalogue included.
+fn populated(dir: &std::path::Path) -> Store {
+    let store = Store::open(&dir.join("src.redb")).unwrap();
+    project(&store, "alpha", "t1");
+    project(&store, "beta", "t2");
+    store.set_secret("alpha", "KEY", "value").unwrap();
+    store.set_deployed_tier("alpha", "colocated").unwrap();
+    let db = store.db_incarnation("alpha").unwrap().unwrap();
+    let item = store
+        .db_backup_item("alpha", &db.project_generation, &db.incarnation)
+        .unwrap();
+    store
+        .record_backup_copy(
+            &item,
+            SentObject {
+                name: "r/1".into(),
+                version_id: "v1".into(),
+            },
+            10,
+        )
+        .unwrap();
+    store.record_index_backup_confirmed("alpha", 7).unwrap();
+    store.record_control_store_sent(99).unwrap();
+    store
+}
+
+#[test]
+fn a_snapshot_holds_every_row_of_every_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = populated(dir.path());
+    let dst = dir.path().join("snap.redb");
+    store.snapshot_to(&dst).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Raw: every table, row for row.
+    let copy = Database::open(&dst).unwrap();
+    for def in BYTES_TABLES {
+        assert_eq!(
+            bytes_rows(&store.db, *def),
+            bytes_rows(&copy, *def),
+            "{}",
+            def.name()
+        );
+    }
+    for def in U64_TABLES {
+        assert_eq!(
+            u64_rows(&store.db, *def),
+            u64_rows(&copy, *def),
+            "{}",
+            def.name()
+        );
+    }
+    assert!(!bytes_rows(&copy, PROJECTS).is_empty());
+    drop(copy);
+
+    // And through the store's own API.
+    let restored = Store::open(&dst).unwrap();
+    let ids = |s: &Store| {
+        let mut v: Vec<_> = s
+            .list_projects()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(ids(&restored), ["alpha", "beta"]);
+    assert_eq!(restored.list_secrets("alpha").unwrap().len(), 1);
+    assert_eq!(restored.confirmed_index_seq("alpha").unwrap(), Some(7));
+    assert_eq!(restored.control_store_sent_unix().unwrap(), Some(99));
+    let items = restored.list_backup_items("alpha").unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(restored.list_backup_copies(&items[0].0).unwrap().len(), 1);
+}
+
+/// The guard against a table added later without updating `tables.rs`: whatever the source
+/// holds, the copy holds, and nothing is a multimap table `snapshot_to` can't copy.
+#[test]
+fn the_copy_has_exactly_the_source_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = populated(dir.path());
+    let dst = dir.path().join("snap.redb");
+    store.snapshot_to(&dst).unwrap();
+    let (src_plain, src_multi) = table_names(&store.db);
+    let (dst_plain, dst_multi) = table_names(&Database::open(&dst).unwrap());
+    assert_eq!(src_plain, dst_plain);
+    assert_eq!(src_multi, dst_multi);
+    assert!(src_multi.is_empty());
+    assert_eq!(src_plain.len(), BYTES_TABLES.len() + U64_TABLES.len());
+}
+
+#[test]
+fn a_table_the_snapshot_does_not_know_fails_it_and_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = populated(dir.path());
+    let txn = store.db.begin_write().unwrap();
+    let unknown: TableDefinition<&str, &[u8]> = TableDefinition::new("added_later");
+    txn.open_table(unknown)
+        .unwrap()
+        .insert("k", &b"v"[..])
+        .unwrap();
+    txn.commit().unwrap();
+    let dst = dir.path().join("snap.redb");
+    let err = store.snapshot_to(&dst).unwrap_err();
+    assert!(format!("{err:#}").contains("added_later"), "{err:#}");
+    assert!(!dst.exists());
+}
+
+#[test]
+fn a_snapshot_never_overwrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = populated(dir.path());
+    let dst = dir.path().join("snap.redb");
+    std::fs::write(&dst, b"keep me").unwrap();
+    assert!(store.snapshot_to(&dst).is_err());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"keep me");
+    // Repeat into a fresh name works, and a second snapshot of the same store too.
+    store.snapshot_to(&dir.path().join("a.redb")).unwrap();
+    store.snapshot_to(&dir.path().join("b.redb")).unwrap();
+}
+
+#[test]
+fn an_empty_store_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("e.redb")).unwrap();
+    let dst = dir.path().join("snap.redb");
+    store.snapshot_to(&dst).unwrap();
+    assert!(
+        Store::open(&dst)
+            .unwrap()
+            .list_projects()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_copy_missing_rows_fails_the_snapshot() {
+    assert!(super::super::snapshot::same_rows("t", 3, 3).is_ok());
+    let err = super::super::snapshot::same_rows("t", 2, 3).unwrap_err();
+    assert!(err.to_string().contains("\"t\""), "{err}");
+}

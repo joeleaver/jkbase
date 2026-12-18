@@ -20,6 +20,7 @@ pub fn mail_sender(store: &Store, p: &str, t: &str, host: &str, approve: bool, n
                 vm_ip: None,
                 domains: vec![],
                 generation: None,
+                offsite_backup: false,
             })
             .unwrap();
     }
@@ -93,6 +94,17 @@ pub fn put_raw_mail_rows(store: &Store, domain: &str, dom_id: &str, bytes: &[u8]
     txn.open_table(MAIL_DKIM_KEYS)
         .unwrap()
         .insert(dom_id, bytes)
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+/// Put `item` in the retire-note queue whatever the catalogue says of it: a damaged entry, for
+/// tests that one can't hold up the rest.
+pub fn queue_retire_note_raw(store: &Store, item: &jkbase_backup::ItemId) {
+    let txn = store.db.begin_write().unwrap();
+    txn.open_table(BACKUP_RETIRE_PENDING)
+        .unwrap()
+        .insert(item.to_hex().as_str(), &[][..])
         .unwrap();
     txn.commit().unwrap();
 }

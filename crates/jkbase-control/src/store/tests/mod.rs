@@ -3,9 +3,11 @@ use crate::jose::{self, Claims, VerifyOptions};
 
 mod access_keys;
 mod auth_keys;
+mod backup_catalogue;
 mod data_keys;
 mod db_access;
 mod db_backups;
+mod db_incarnation;
 mod deployments;
 mod domain_claims;
 mod domains;
@@ -28,6 +30,7 @@ mod projects;
 mod quota;
 mod schedules;
 mod secrets;
+mod snapshot;
 mod usage;
 mod vm_slots;
 
@@ -104,6 +107,7 @@ fn project(store: &Store, id: &str, tenant: &str) {
             vm_ip: None,
             domains: vec![],
             generation: None,
+            offsite_backup: false,
         })
         .unwrap();
 }

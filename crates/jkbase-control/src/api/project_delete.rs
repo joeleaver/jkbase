@@ -152,6 +152,10 @@ async fn purge_data(state: &AppState, id: &str, f: &mut Failures) {
     f.note("l4 egress override", s.remove_l4_egress_limits(id));
     f.note("db deployed tier", s.delete_deployed_tier(id));
     f.note("deploy version hwm", s.delete_deploy_version_hwm(id));
+    // The slow tier's confirmed index sequence. Backup items are NOT purged: they were retired
+    // in the delete transaction, and the catalogue must outlive the project until the keeper
+    // lets its copies go (a recreated slug never matches them: items carry the generation).
+    f.note("index backup confirmation", s.delete_index_backup_confirmed(id));
     // The server teardown quarantines + frees the ports first (threat M1); these are the
     // backstop when it didn't run (no orchestrator) and are no-ops after it.
     f.note("l4 port allocations", s.remove_all_port_allocations(id));

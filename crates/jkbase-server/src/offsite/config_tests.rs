@@ -1,0 +1,159 @@
+use super::*;
+use jkbase_seal::Identity;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    keeper: String,
+    recovery: String,
+}
+
+const SECRET: &str = "very-secret-key-value";
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let creds = dir.path().join("s3.env");
+    std::fs::write(
+        &creds,
+        format!("AWS_ACCESS_KEY_ID=AK\nAWS_SECRET_ACCESS_KEY={SECRET}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).unwrap();
+    HostKey::create_file(&dir.path().join("host.key")).unwrap();
+    Fixture {
+        dir,
+        keeper: Identity::generate().to_public().to_string(),
+        recovery: Identity::generate().to_public().to_string(),
+    }
+}
+
+impl Fixture {
+    fn toml(&self, endpoint: &str, extra: &str) -> String {
+        let d = self.dir.path().display();
+        format!(
+            "endpoint = \"{endpoint}\"\nregion = \"r\"\nbucket = \"b\"\n\
+             credentials_file = \"{d}/s3.env\"\nhost_key_file = \"{d}/host.key\"\n\
+             keeper_recipient = \"{}\"\nrecovery_recipient = \"{}\"\n\
+             work_dir = \"{d}/work\"\n{extra}",
+            self.keeper, self.recovery
+        )
+    }
+
+    fn write(&self, body: &str, mode: u32) -> PathBuf {
+        let p = self.dir.path().join("backup.toml");
+        let _ = std::fs::remove_file(&p);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    }
+
+    fn load(&self, body: &str) -> Result<Setup> {
+        load(&self.write(body, 0o600), "jkbase.app")
+    }
+}
+
+#[test]
+fn a_good_config_loads_and_makes_a_private_work_dir() {
+    let f = fixture();
+    let setup = f.load(&f.toml("https://s3.example.com", "")).unwrap();
+    assert_eq!(setup.work_dir, f.dir.path().join("work"));
+    let mode = std::fs::metadata(&setup.work_dir)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    // Both classes parse; a repeat load over the existing work dir is fine.
+    f.load(&f.toml("https://s3.example.com", "storage_class = \"standard\"\n"))
+        .unwrap();
+}
+
+#[test]
+fn anything_off_fails_the_boot() {
+    let f = fixture();
+    let ok = "https://s3.example.com";
+    let d = f.dir.path().display().to_string();
+    let cases = [
+        // Our own object store, or plain http.
+        f.toml("https://storage.jkbase.app", ""),
+        f.toml("https://x.storage.jkbase.app", ""),
+        f.toml("http://s3.example.com", ""),
+        // Unknown or misspelled keys, a bad class.
+        f.toml(ok, "storage_klass = \"standard\"\n"),
+        f.toml(ok, "storage_class = \"glacier\"\n"),
+        // Relative paths.
+        f.toml(ok, "").replace(&format!("{d}/work"), "work"),
+        // Keys that aren't age post-quantum recipients, or the same key twice.
+        f.toml(ok, "").replace(&f.keeper, "age1notakey"),
+        f.toml(ok, "").replace(&f.keeper, &f.recovery),
+        // A missing host key or credentials file.
+        f.toml(ok, "").replace("host.key", "nope.key"),
+        f.toml(ok, "").replace("s3.env", "nope.env"),
+        String::new(),
+    ];
+    for body in cases {
+        let err = format!("{:#}", f.load(&body).err().expect(&body));
+        assert!(!err.contains(SECRET), "{err}");
+    }
+}
+
+#[test]
+fn a_config_or_secret_others_could_touch_is_refused() {
+    let f = fixture();
+    let body = f.toml("https://s3.example.com", "");
+    for mode in [0o620, 0o602, 0o666] {
+        assert!(
+            load(&f.write(&body, mode), "jkbase.app").is_err(),
+            "{mode:o}"
+        );
+    }
+    assert!(
+        load(&f.write(&body, 0o644), "jkbase.app").is_ok(),
+        "readable is fine"
+    );
+    std::fs::set_permissions(
+        f.dir.path().join("s3.env"),
+        std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    assert!(f.load(&body).is_err());
+}
+
+#[test]
+fn the_work_dir_sweep_removes_our_leftovers() {
+    let f = fixture();
+    let work = f.dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for name in ["control-store-abc.redb", ".tmpXYZ"] {
+        std::fs::write(work.join(name), b"x").unwrap();
+    }
+    f.load(&f.toml("https://s3.example.com", "")).unwrap();
+    assert!(std::fs::read_dir(&work).unwrap().next().is_none());
+}
+
+#[test]
+fn a_work_dir_holding_anything_else_is_refused_untouched() {
+    let f = fixture();
+    let work = f.dir.path().join("work");
+    for foreign in ["keep.txt", ".tmpdir"] {
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(work.join(".tmpXYZ"), b"x").unwrap();
+        if foreign == ".tmpdir" {
+            std::fs::create_dir(work.join(foreign)).unwrap();
+        } else {
+            std::fs::write(work.join(foreign), b"x").unwrap();
+        }
+        let err = f.load(&f.toml("https://s3.example.com", "")).err().unwrap();
+        assert!(format!("{err:#}").contains("didn't make"), "{err:#}");
+        let mut left: Vec<_> = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut want = vec![".tmpXYZ".to_string(), foreign.to_string()];
+        want.sort();
+        assert_eq!(left, want, "nothing swept");
+        let mode = std::fs::metadata(&work).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "not chmodded");
+    }
+}

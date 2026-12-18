@@ -1,0 +1,248 @@
+//! One round of off-host backups: database copies, retire notes, then the control store.
+//! Design: docs/cold-storage-tier-design.md, "What is backed up" and "Encryption and keys".
+//!
+//! - **Order in each round** (P0-OFF-1): files first, then a copy record naming exactly the
+//!   versions the provider confirmed holding, then the control store last. A copy without a
+//!   record doesn't exist; a record whose catalogue row isn't off-host yet is still a copy.
+//! - **No key is used before it is safe** (P0-KEY-1): a project's data key seals nothing sent
+//!   away until a control-store copy holding its wrapped form is off-host. A pending key makes
+//!   the round send the control store first and confirm only the keys that copy held.
+//! - **The incarnation is the one the data came from** (P0-KEY-2, P0-CAT-2): every call carries
+//!   the project generation and DB incarnation read before the local tar was taken; a project
+//!   deleted or recreated since gets no key, no item and no copy, and a database dropped since
+//!   gets no item and no copy.
+//! - **A retire note follows the item's last record.** Rounds run one at a time on one thread,
+//!   and notes go after the round's copies, so a note is never overtaken by a record for its
+//!   item (the keeper ignores, and alerts on, a note with copies still arriving).
+//! - **Failures never touch local backups**: they are logged, and the next night's local
+//!   backup is offered again.
+
+use super::config::{SNAPSHOT_PREFIX, Setup};
+use anyhow::{Context, Result, bail};
+use jkbase_backup::{CopyRecord, FileRole, ItemKind, RetireNote};
+use jkbase_control::store::{DataKeyState, SentObject, Store};
+use jkbase_seal::{Encoding, ObjectId};
+use std::path::PathBuf;
+use tracing::{info, warn};
+
+/// Copies a day per database (one nightly, one on demand), and per tenant that many per live
+/// database: sent copies are locked for 30 days and nobody can undo that.
+pub(crate) const DB_COPIES_PER_DAY: usize = 2;
+/// The control store goes off-host at least this often, changed or not.
+pub(crate) const CONTROL_STORE_EVERY_SECS: u64 = 24 * 60 * 60;
+
+/// A completed local database backup to copy off-host.
+#[derive(Debug, Clone)]
+pub(crate) struct DbCopy {
+    pub(crate) project_id: String,
+    /// Read before the tar was taken (P0-KEY-2).
+    pub(crate) generation: String,
+    /// The database's incarnation, read with `generation` (P0-CAT-2).
+    pub(crate) db_incarnation: String,
+    pub(crate) tar: PathBuf,
+    pub(crate) taken_unix: u64,
+}
+
+pub(crate) struct Worker {
+    setup: Setup,
+    store: Store,
+    /// Something reached the provider that the last control-store copy doesn't describe.
+    dirty: bool,
+}
+
+pub(crate) fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Removes a snapshot however its send ends.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Worker {
+    pub(crate) fn new(setup: Setup, store: Store) -> Self {
+        Self {
+            setup,
+            store,
+            dirty: false,
+        }
+    }
+
+    /// One round: `jobs`, then retire notes, then the control store if anything was sent, it
+    /// is due, or an earlier round's final copy failed.
+    pub(crate) async fn round(&mut self, jobs: Vec<DbCopy>) {
+        for job in jobs {
+            match self.send_db_copy(&job).await {
+                Ok(true) => self.dirty = true,
+                Ok(false) => {}
+                Err(e) => warn!(project = %job.project_id, error = %format!("{e:#}"),
+                    "off-host database copy failed; the next local backup is offered again"),
+            }
+        }
+        match self.send_retire_notes().await {
+            Ok(0) => {}
+            Ok(_) => self.dirty = true,
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "sending retire notes failed; retried next round")
+            }
+        }
+        let due = match self.store.control_store_sent_unix() {
+            Ok(Some(t)) => now_unix().saturating_sub(t) >= CONTROL_STORE_EVERY_SECS,
+            Ok(None) => true,
+            Err(e) => {
+                warn!(error = %e, "reading the control-store backup clock failed");
+                true
+            }
+        };
+        if (self.dirty || due)
+            && let Err(e) = self.send_control_store().await
+        {
+            warn!(error = %format!("{e:#}"), "off-host control-store copy failed; retried next round");
+        }
+    }
+
+    /// Snapshot the control store and send it as a new version of its fixed name; then mark
+    /// confirmed the data keys that were pending *before* the snapshot (a key minted during it
+    /// stays pending until the next copy).
+    pub(crate) async fn send_control_store(&mut self) -> Result<()> {
+        let pending = self.store.pending_project_data_keys()?;
+        let path = self.setup.work_dir.join(format!(
+            "{SNAPSHOT_PREFIX}{}.redb",
+            ObjectId::random().to_hex()
+        ));
+        let scratch = Scratch(path.clone());
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.snapshot_to(&path))
+            .await
+            .context("snapshot task")??;
+        let put = self.setup.sender.send_control_store(&scratch.0).await?;
+        drop(scratch);
+        let confirmed = self.store.confirm_project_data_keys(&pending)?;
+        self.store.record_control_store_sent(now_unix())?;
+        self.dirty = false;
+        info!(version = %put.version_id, size = put.size, keys_confirmed = confirmed,
+            "control store copied off-host");
+        Ok(())
+    }
+
+    /// Copy one database backup. `Ok(false)` if it was skipped (over the daily allowance).
+    pub(crate) async fn send_db_copy(&mut self, job: &DbCopy) -> Result<bool> {
+        let (pid, generation) = (job.project_id.as_str(), job.generation.as_str());
+        // Cheap early refusal for a database dropped since: no key minted, nothing sent. The
+        // binding check is `db_backup_item`'s, in one transaction with making the item.
+        if !self.store.db_incarnation(pid)?.is_some_and(|i| {
+            i.project_generation == generation && i.incarnation == job.db_incarnation
+        }) {
+            bail!("the database was dropped or replaced since its data was taken");
+        }
+        let mut state = self.store.ensure_project_data_key(
+            pid,
+            generation,
+            &self.setup.host_key,
+            &self.setup.recovery,
+        )?;
+        if matches!(state, DataKeyState::Pending { .. }) {
+            self.send_control_store()
+                .await
+                .context("sending the control store that confirms the project's new data key")?;
+            state = self
+                .store
+                .project_data_key(pid, generation, &self.setup.host_key)?;
+        }
+        let Some((_, key)) = state.confirmed() else {
+            bail!("the project's data key is not confirmed off-host yet");
+        };
+        let item = self
+            .store
+            .db_backup_item(pid, generation, &job.db_incarnation)?;
+        if !self.store.may_send_backup_copy(&item, DB_COPIES_PER_DAY)? {
+            info!(project = %pid, "off-host database copy skipped: today's copies already sent");
+            return Ok(false);
+        }
+        let send = || {
+            self.setup
+                .sender
+                .send_file(&key, &job.tar, Encoding::Zstd, FileRole::Main)
+        };
+        let mut file = send().await?;
+        // Before a record names it, the provider must hold that exact version: send once more
+        // if it doesn't, and give up (no record) if it still doesn't.
+        if !self
+            .setup
+            .sender
+            .check_present(std::slice::from_ref(&file))
+            .await?
+            .is_empty()
+        {
+            file = send().await?;
+            if !self
+                .setup
+                .sender
+                .check_present(std::slice::from_ref(&file))
+                .await?
+                .is_empty()
+            {
+                bail!("the provider doesn't hold the file it just accepted");
+            }
+        }
+        let record = CopyRecord::new(item, ItemKind::Database, job.taken_unix, vec![file]);
+        let (name, put) = self.setup.sender.send_record(&record).await?;
+        self.store.record_backup_copy(
+            &item,
+            SentObject {
+                name,
+                version_id: put.version_id,
+            },
+            job.taken_unix,
+        )?;
+        info!(project = %pid, item = %item, "database copied off-host");
+        Ok(true)
+    }
+
+    /// Send a retire note for every retired item whose note isn't off-host. Returns how many.
+    pub(crate) async fn send_retire_notes(&mut self) -> Result<usize> {
+        let mut sent = 0;
+        for item in self.store.pending_retire_notes()? {
+            // One bad entry must not hold up every later note: log it and go on.
+            let retired = match self.store.get_backup_item(&item)? {
+                Some(row) => match row.retired_unix {
+                    Some(t) => t,
+                    None => {
+                        warn!(item = %item, "retire queue names a live item; skipped");
+                        continue;
+                    }
+                },
+                None => {
+                    warn!(item = %item, "retire queue names an unknown item; skipped");
+                    continue;
+                }
+            };
+            let (name, put) = self
+                .setup
+                .sender
+                .send_retire_note(&RetireNote::new(item, retired))
+                .await?;
+            self.store.record_retire_note_sent(
+                &item,
+                SentObject {
+                    name,
+                    version_id: put.version_id,
+                },
+            )?;
+            info!(item = %item, "retire note sent off-host");
+            sent += 1;
+        }
+        Ok(sent)
+    }
+}
+
+#[cfg(test)]
+#[path = "worker_tests.rs"]
+mod tests;

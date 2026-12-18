@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 jkbase-common = { workspace = true }
 jkbase-seal = { workspace = true }
+jkbase-backup = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }

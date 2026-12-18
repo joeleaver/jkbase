@@ -211,6 +211,15 @@ pub(crate) async fn drop_dedicated_db(
                 Err(e) => anyhow::bail!("lease acquire for {db_id}: {e}"),
             }
         };
+        // The drop is certain now: record it, retiring the database's off-host backup item in
+        // the same transaction (P0-CAT-2), BEFORE destroying anything. A crash after this
+        // leaves no live item for a database that is gone; a copy taken before it is refused.
+        if let Err(e) = plat.store.record_db_dropped(project_id) {
+            if let Some(t) = own_token {
+                let _ = plat.lease.release(&t).await;
+            }
+            return Err(e.context(format!("recording the drop of {db_id}")));
+        }
         info!(project = %project_id, db_vm = %db_id, "dropping dedicated DB VM + disk (tenant request)");
         let reaped = reap_db_vm_locked(&mut plat, &db_id).await;
         let released = match own_token {

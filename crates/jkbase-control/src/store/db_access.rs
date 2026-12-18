@@ -236,13 +236,16 @@ impl Store {
     }
 
     /// Record the managed-DB tier (`"colocated"` | `"dedicated"`) a deploy just committed, so the
-    /// NEXT deploy can detect an in-place tier flip. See [`DB_DEPLOYED_TIER`].
+    /// NEXT deploy can detect an in-place tier flip. See [`DB_DEPLOYED_TIER`]. The same
+    /// transaction mints the database's incarnation if it has none (see `db_incarnation`): this
+    /// is where a managed DB comes into being.
     pub fn set_deployed_tier(&self, project_id: &str, tier: &str) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
             let mut table = txn.open_table(DB_DEPLOYED_TIER)?;
             table.insert(project_id, tier.as_bytes())?;
         }
+        db_incarnation::ensure_in(&txn, project_id)?;
         txn.commit()?;
         Ok(())
     }
