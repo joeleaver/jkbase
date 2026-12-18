@@ -16,8 +16,10 @@
 //!    [`Index::release_local_after`] learns of a backup taken after the swap. "After" is
 //!    the index's own swap sequence number, never a clock: a wall clock stepped back
 //!    would make a backup taken before a swap look newer than it, and free local bytes
-//!    the only off-host copy of the index still needs.
+//!    the only off-host copy of the index still needs. The server also checks each
+//!    swap's remote copies before freeing its local segments (`release`).
 
+use super::release;
 use super::*;
 use crate::store::SwapOutcome;
 
@@ -142,9 +144,17 @@ impl Index {
                 seq
             };
             let mut awaiting = w.open_table(AWAITING_BACKUP)?;
-            for s in displaced {
+            for s in &displaced {
                 awaiting.insert(s.id.as_str(), seq)?;
             }
+            drop(awaiting);
+            let row = release::MovedRow {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                local: displaced,
+                remote: new_refs.to_vec(),
+            };
+            release::record_moved(w, seq, &row)?;
             Ok(SwapOutcome::Swapped)
         })
     }
@@ -161,7 +171,9 @@ impl Index {
     /// `backup_seq` (an [`index_seq`](Self::index_seq) read for a backup now off-host)
     /// become garbage: that backup no longer references them. A swap that committed
     /// after the read has a higher number and is kept. Returns what was retired; fewer
-    /// than the batch means none are left.
+    /// than the batch means none are left. Frees without checking the remote copies: the
+    /// server uses [`release_candidates`](Self::release_candidates) and
+    /// [`release_swaps`](Self::release_swaps) instead (`release`).
     pub fn release_local_after(&self, backup_seq: u64, now: u64) -> Result<Retired> {
         self.write(|w| {
             let mut awaiting = w.open_table(AWAITING_BACKUP)?;
@@ -180,6 +192,8 @@ impl Index {
                 awaiting.remove(id.as_str())?;
                 retire_local(w, id, now, &mut retired)?;
             }
+            drop(awaiting);
+            release::forget_moved_through(w, backup_seq)?;
             Ok(retired)
         })
     }

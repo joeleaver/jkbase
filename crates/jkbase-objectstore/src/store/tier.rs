@@ -4,6 +4,7 @@
 //! for why each step is crash- and race-safe.
 
 use super::*;
+use crate::index::ReleaseCandidate;
 use crate::segments::ByteStream;
 use futures_util::StreamExt;
 
@@ -152,6 +153,43 @@ impl ObjectStore {
                 return Ok(n);
             }
         }
+    }
+
+    /// Up to `limit` swaps numbered at or below `backup_seq` (an off-host index backup's)
+    /// whose local segments still await release, with the remote segments to check first.
+    /// See `index::release`.
+    pub async fn release_candidates(
+        &self,
+        backup_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<ReleaseCandidate>> {
+        self.inner
+            .ix(move |ix| ix.release_candidates(backup_seq, limit))
+            .await
+    }
+
+    /// Free the local segments of swaps `seqs` (from
+    /// [`release_candidates`](Self::release_candidates)), whose remote copies the caller has
+    /// just checked. Returns how many segments were deleted now.
+    pub async fn release_swaps(&self, seqs: &[u64], backup_seq: u64) -> Result<usize> {
+        let seqs = seqs.to_vec();
+        let retired = self
+            .inner
+            .ixw(move |ix| ix.release_swaps(&seqs, backup_seq, now_secs()))
+            .await?;
+        self.inner.reclaim(retired).await
+    }
+
+    /// A copy of remote segment `remote_id` is lost: put its object back on the local
+    /// segments the swap displaced, if they are still here, and queue it to move again.
+    pub async fn restore_local(&self, remote_id: &str) -> Result<RestoreOutcome> {
+        let id = remote_id.to_string();
+        let (outcome, retired) = self
+            .inner
+            .ixw(move |ix| ix.restore_local(&id, now_secs()))
+            .await?;
+        self.inner.reclaim(retired).await?;
+        Ok(outcome)
     }
 
     /// Up to `limit` remote segments to delete at their listed targets (stale remote

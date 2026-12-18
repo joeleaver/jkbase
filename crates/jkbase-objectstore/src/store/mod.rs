@@ -29,7 +29,7 @@ pub use error::ObjectError;
 pub(crate) use ids::{new_id, now_secs};
 pub use tier_types::{
     MoveJob, OpenOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
-    RemoteRetiredHook, RemoteState, SwapOutcome, TierUsage,
+    RemoteRetiredHook, RemoteState, RestoreOutcome, SwapOutcome, TierUsage,
 };
 pub(crate) use types::UploadInfo;
 pub use types::{ListPage, ListV2Page, MultipartUpload, ObjectMeta, PutOptions, StorageClass};

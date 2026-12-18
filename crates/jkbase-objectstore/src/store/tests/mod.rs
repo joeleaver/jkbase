@@ -16,6 +16,7 @@ mod multipart;
 mod tier;
 mod tier_guards;
 mod tier_moves;
+mod tier_release;
 mod snapshot;
 mod tier_totals;
 

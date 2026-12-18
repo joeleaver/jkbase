@@ -77,6 +77,19 @@ pub enum SwapOutcome {
     Changed,
 }
 
+/// What [`restore_local`](crate::ObjectStore::restore_local) did about a lost remote copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The object reads from its local segments again and is queued to move afresh; its
+    /// remote segments became garbage.
+    Restored,
+    /// The object still reads from the remote segment, but its local segments were already
+    /// freed. Only the remaining copies hold it: if none is left, the object is lost.
+    LocalGone,
+    /// No live object reads from that segment (overwritten, deleted, or never swapped).
+    NotLive,
+}
+
 /// A remote segment to delete at every listed target: retired from a manifest, or
 /// written by a mover that never committed it. Its row stays until each target confirms.
 #[derive(Clone, Debug, PartialEq, Eq)]
