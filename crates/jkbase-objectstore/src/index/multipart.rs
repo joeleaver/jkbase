@@ -33,6 +33,32 @@ impl Index {
             .is_some())
     }
 
+    /// An upload's class and the bytes staged in all its parts so far: what completing it
+    /// could add to the class's tier at most (a complete lists some or all of them).
+    pub fn upload_tier(&self, bucket: &str, upload_id: &str) -> Result<(StorageClass, u64)> {
+        let r = self.db.begin_read()?;
+        if r.open_table(BUCKETS)?.get(bucket)?.is_none() {
+            return Err(ObjectError::NoSuchBucket(bucket.to_string()));
+        }
+        let info: UploadInfo = match r
+            .open_table(UPLOADS)?
+            .get(upload_key(bucket, upload_id).as_slice())?
+        {
+            Some(v) => serde_json::from_slice(v.value())
+                .map_err(|_| ObjectError::CorruptMeta(upload_id.to_string()))?,
+            None => return Err(ObjectError::NoSuchUpload(upload_id.to_string())),
+        };
+        let (lo, hi) = upload_part_range(upload_id);
+        let mut staged = 0u64;
+        for item in r.open_table(PARTS)?.range(lo.as_slice()..hi.as_slice())? {
+            let (_, v) = item?;
+            let row: PartRow = serde_json::from_slice(v.value())
+                .map_err(|_| ObjectError::CorruptMeta(upload_id.to_string()))?;
+            staged = staged.saturating_add(row.size);
+        }
+        Ok((info.storage_class, staged))
+    }
+
     /// Record part `part` of an upload, retiring a part it replaces (S3 lets a client
     /// re-upload a part number).
     pub fn commit_part(

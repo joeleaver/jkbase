@@ -51,6 +51,15 @@ impl ObjectStore {
         Ok(upload_id)
     }
 
+    /// The upload's storage class and the bytes staged in its parts so far — what the
+    /// embedding server charges a complete against its slow budget before letting it
+    /// through (the class was fixed at initiate; parts ignore the header, as in S3).
+    pub async fn upload_tier(&self, bucket: &str, upload_id: &str) -> Result<(StorageClass, u64)> {
+        self.check_names(bucket, None, Some(upload_id)).await?;
+        let (b, u) = (bucket.to_string(), upload_id.to_string());
+        self.inner.ix(move |ix| ix.upload_tier(&b, &u)).await
+    }
+
     /// Upload one part (number 1..=10000), streamed; returns its hex-MD5 etag.
     ///
     /// `expected_sha256`: same semantics as `put_object`.
