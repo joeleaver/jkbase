@@ -116,7 +116,7 @@ fn ledger_outlives_the_project_and_tenantless_projects_are_their_own_owner() {
             .unwrap(),
         0
     );
-    // Segment ids are remembered per owner.
+    // Segment ids are remembered per project.
     assert!(
         store
             .record_early_delete(&del(LedgerOwner::Tenant("u"), "x", "s1", 1, NOW), NOW)
@@ -159,24 +159,40 @@ fn rows_merge_per_write_day_and_a_batch_is_one_commit() {
     );
 }
 
+/// Every counted segment is remembered, however many one row merges: the sweep replays all
+/// remote garbage every pass, so one forgotten would be charged again each time.
 #[test]
-fn seen_ids_are_capped_per_row_and_past_it_records_still_count() {
+fn replays_count_nothing_at_any_count() {
     let (store, _p) = tmp_db();
     let t = LedgerOwner::Tenant("t");
-    let segs: Vec<String> = (0..=MAX_SEEN_PER_LEDGER_ROW)
-        .map(|i| format!("s{i}"))
-        .collect();
+    let n = 10_001u64;
+    let segs: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
     let batch: Vec<EarlyDelete> = segs.iter().map(|s| del(t, "a", s, 1, NOW)).collect();
-    store.record_early_deletes(&batch, NOW).unwrap();
-    let n = MAX_SEEN_PER_LEDGER_ROW + 1;
+    assert_eq!(store.record_early_deletes(&batch, NOW).unwrap() as u64, n);
+    for _ in 0..2 {
+        assert_eq!(store.record_early_deletes(&batch, NOW).unwrap(), 0);
+    }
     assert_eq!(store.tenant_early_delete_bytes(t, NOW).unwrap(), n);
-    // A remembered id replays as a no-op; the one past the cap counts again (an over-count).
-    assert!(!store.record_early_delete(&batch[0], NOW).unwrap());
+}
+
+/// A segment is charged once whoever a later pass takes for its owner.
+#[test]
+fn a_segment_is_charged_to_one_owner_only() {
+    let (store, _p) = tmp_db();
+    let t = LedgerOwner::Tenant("t");
+    let p = LedgerOwner::Project("a");
     assert!(
         store
-            .record_early_delete(batch.last().unwrap(), NOW)
+            .record_early_delete(&del(t, "a", "s1", 5, NOW), NOW)
             .unwrap()
     );
+    assert!(
+        !store
+            .record_early_delete(&del(p, "a", "s1", 5, NOW), NOW)
+            .unwrap()
+    );
+    assert_eq!(store.tenant_early_delete_bytes(p, NOW).unwrap(), 0);
+    assert_eq!(store.tenant_early_delete_bytes(t, NOW).unwrap(), 5);
 }
 
 #[test]

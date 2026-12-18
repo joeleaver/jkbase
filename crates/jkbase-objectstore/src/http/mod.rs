@@ -16,10 +16,11 @@ mod util;
 
 use crate::{ObjectBody, ObjectError, ObjectMeta, ObjectStore, PutOptions, StorageClass};
 use axum::{
-    Router,
+    Extension, Router,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, put},
 };
@@ -50,7 +51,36 @@ pub fn router(store: Arc<ObjectStore>) -> Router {
                 .head(head_object)
                 .delete(delete_dispatch),
         )
+        .layer(middleware::from_fn(refuse_repeated_dispatch_params))
         .with_state(store)
+}
+
+/// The most bytes a request may add to the slow tier: what the embedding server charged it
+/// against the owner's slow budget. A request extension, so only the server can set it (never a
+/// client header). Read by CompleteMultipartUpload, which refuses a slow upload whose object
+/// would be larger ([`ObjectError::SlowAllowanceExceeded`]); absent = no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlowAllowance(pub u64);
+
+/// Query parameters that choose what a request does or which upload it acts on.
+const DISPATCH_PARAMS: [&str; 3] = ["uploads", "uploadId", "partNumber"];
+
+/// Refuse a request naming one of [`DISPATCH_PARAMS`] twice. The handlers read the query as a
+/// map (the last value wins) while a front may read the first, so a repeat could make the two
+/// act on different uploads; S3 has no use for one.
+async fn refuse_repeated_dispatch_params(req: Request, next: Next) -> Response {
+    let pairs: Vec<(String, String)> = match Query::try_from_uri(req.uri()) {
+        Ok(Query(p)) => p,
+        Err(_) => return s3_error(ObjectError::InvalidArgument("malformed query".into())),
+    };
+    for name in DISPATCH_PARAMS {
+        if pairs.iter().filter(|(k, _)| k == name).count() > 1 {
+            return s3_error(ObjectError::InvalidArgument(format!(
+                "query parameter {name} given more than once"
+            )));
+        }
+    }
+    next.run(req).await
 }
 
 // ---- objects --------------------------------------------------------------
@@ -191,6 +221,7 @@ async fn post_dispatch(
     State(store): State<Arc<ObjectStore>>,
     Path((bucket, key)): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
+    allowance: Option<Extension<SlowAllowance>>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -229,7 +260,11 @@ async fn post_dispatch(
             Err(_) => return s3_error(ObjectError::InvalidArgument("parts list too large".into())),
         };
         let parts = parse_part_numbers(&String::from_utf8_lossy(&bytes));
-        return match store.complete_multipart(&bucket, &key, uid, &parts).await {
+        let allowance = allowance.map(|Extension(SlowAllowance(n))| n);
+        return match store
+            .complete_multipart_within(&bucket, &key, uid, &parts, allowance)
+            .await
+        {
             Ok(meta) => xml_ok(format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
                  <CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\

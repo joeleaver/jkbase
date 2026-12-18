@@ -54,8 +54,8 @@ impl Failures {
 async fn drain_writers(state: &AppState, id: &str, f: &mut Failures) -> Option<ProjectDrainGuard> {
     match state.project_gates.drain(id, WRITER_DRAIN_TIMEOUT).await {
         Ok(g) => {
-            if let Some(evict) = &state.objectstore_evict {
-                evict(id);
+            if let Some(os) = &state.objectstore {
+                os.evict(id);
             }
             Some(g)
         }
@@ -107,11 +107,32 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
 /// backups, git bare repo, logs, build + deployment records) and bookkeeping (schedules,
 /// metering, quota override + enforcement, admin-granted L4 egress override, DB tier, deploy
 /// version high-water mark, served deployment, L4 port rows + transit secret, slow set).
-async fn purge_data(state: &AppState, id: &str, f: &mut Failures) {
+///
+/// `drained`: this pass holds the project's drained write gate (and knows the owner); without it
+/// the object-store root is kept. `tenant_id`: who the slow tier's early deletions are charged to.
+async fn purge_data(
+    state: &AppState,
+    id: &str,
+    drained: bool,
+    tenant_id: Option<&str>,
+    f: &mut Failures,
+) {
     let s = &state.store;
     let dd = data_dir(state);
-    f.remove_tree("object-store root", &dd.join("objectstore").join(id))
-        .await;
+    let root = dd.join("objectstore").join(id);
+    match &state.objectstore {
+        // The root's index is the only list of its slow-tier segments: the service hands them
+        // to the remote-delete queue first, and keeps the root if it can't. Never without the
+        // drain, which is what stops the mover (see `ObjectStoreHooks::release_root`); the
+        // retry drains again.
+        Some(os) if drained => f.note("object-store root", os.release_root(id, tenant_id).await),
+        Some(_) => f.note::<(), _>(
+            "object-store root",
+            Err("kept: its writers and slow-tier mover were not drained, or its owner is unknown"),
+        ),
+        // No object-store service in this process (tests): nothing here can hold a slow segment.
+        None => f.remove_tree("object-store root", &root).await,
+    }
     // Managed-DB backups ([RB11]): catalog rows + blobs.
     f.note("db backup catalog", s.delete_all_db_backups(id));
     f.remove_tree("db backups", &dd.join("db-backups").join(id))
@@ -176,8 +197,9 @@ pub(super) async fn purge_control_state(
 ) -> std::result::Result<(), String> {
     let mut f = Failures::default();
     revoke_credentials(state, id, &mut f);
-    let _drained = drain_writers(state, id, &mut f).await;
-    purge_data(state, id, &mut f).await;
+    let drained = drain_writers(state, id, &mut f).await;
+    // No project row (nor tombstone) names an owner here: the id is its own (`LedgerOwner::of`).
+    purge_data(state, id, drained.is_some(), None, &mut f).await;
     f.into_result()
 }
 
@@ -192,7 +214,7 @@ async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<(), Stri
     }
     // The row is already tombstoned, so a writer entering from here on fails its ownership
     // re-check; this waits out (or aborts) the ones already inside.
-    let _drained = drain_writers(state, id, &mut f).await;
+    let drained = drain_writers(state, id, &mut f).await;
     // Release every hostname (the primary included) so none routes to — or wakes — the dead
     // id. Conditional: a row another tenant has taken over since the listing is theirs.
     match state.store.list_domains_for_project(id) {
@@ -215,7 +237,17 @@ async fn run_cleanup(state: &AppState, id: &str) -> std::result::Result<(), Stri
     if let Some(cb) = &state.teardown_callback {
         f.note("vm teardown", cb(id.to_string()).await);
     }
-    purge_data(state, id, &mut f).await;
+    // Early deletions are charged to the owner at delete, which the tombstone records. Unreadable
+    // ⇒ keep the object-store root rather than charge the wrong owner (as an undrained pass
+    // does); everything else is purged, and the retry reads it again.
+    let (release, tenant) = match state.store.get_project_tombstone(id) {
+        Ok(tomb) => (drained.is_some(), tomb.and_then(|t| t.tenant_id)),
+        Err(e) => {
+            f.note::<(), _>("project tombstone", Err(e));
+            (false, None)
+        }
+    };
+    purge_data(state, id, release, tenant.as_deref(), &mut f).await;
     // A git push deferred behind a build must not rebuild the deleted id.
     state
         .pending_git_pushes

@@ -286,7 +286,7 @@ async fn async_main() -> Result<()> {
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
     state.project_gates = project_gates;
-    state.objectstore_evict = Some(Arc::new(move |id: &str| objectstore_svc.invalidate(id)));
+    state.objectstore = Some(objectstore_svc);
 
     // Build pipeline. ORDER IS LOAD-BEARING: prepare_build_net reaps orphan build VMs BEFORE any
     // egress proxy binds or the memory budget admits a build, and binds the public-any listener

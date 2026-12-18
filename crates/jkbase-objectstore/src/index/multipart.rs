@@ -33,6 +33,32 @@ impl Index {
             .is_some())
     }
 
+    /// An upload's class and the bytes staged in all its parts so far: what completing it
+    /// could add to the class's tier at most (a complete lists some or all of them).
+    pub fn upload_tier(&self, bucket: &str, upload_id: &str) -> Result<(StorageClass, u64)> {
+        let r = self.db.begin_read()?;
+        if r.open_table(BUCKETS)?.get(bucket)?.is_none() {
+            return Err(ObjectError::NoSuchBucket(bucket.to_string()));
+        }
+        let info: UploadInfo = match r
+            .open_table(UPLOADS)?
+            .get(upload_key(bucket, upload_id).as_slice())?
+        {
+            Some(v) => serde_json::from_slice(v.value())
+                .map_err(|_| ObjectError::CorruptMeta(upload_id.to_string()))?,
+            None => return Err(ObjectError::NoSuchUpload(upload_id.to_string())),
+        };
+        let (lo, hi) = upload_part_range(upload_id);
+        let mut staged = 0u64;
+        for item in r.open_table(PARTS)?.range(lo.as_slice()..hi.as_slice())? {
+            let (_, v) = item?;
+            let row: PartRow = serde_json::from_slice(v.value())
+                .map_err(|_| ObjectError::CorruptMeta(upload_id.to_string()))?;
+            staged = staged.saturating_add(row.size);
+        }
+        Ok((info.storage_class, staged))
+    }
+
     /// Record part `part` of an upload, retiring a part it replaces (S3 lets a client
     /// re-upload a part number).
     pub fn commit_part(
@@ -81,6 +107,7 @@ impl Index {
         key: &str,
         upload_id: &str,
         part_numbers: &[u32],
+        slow_allowance: Option<u64>,
         now: u64,
     ) -> Result<(ObjectMeta, Retired)> {
         self.write(|w| {
@@ -119,6 +146,15 @@ impl Index {
                 concat.update(unhex(&row.md5));
                 segments.push(SegRef::local(row.segment, row.size));
             }
+            // Checked in the commit's own transaction, so a part landing after the embedding
+            // server read the upload's total can't slip past what it charged.
+            let size: u64 = segments.iter().map(|s| s.size).sum();
+            if let Some(allowed) = slow_allowance
+                && !info.storage_class.is_standard()
+                && size > allowed
+            {
+                return Err(ObjectError::SlowAllowanceExceeded { size, allowed });
+            }
             // The listed parts now belong to the object; dropping the upload retires the
             // ones uploaded but not listed.
             let mut parts = w.open_table(PARTS)?;
@@ -130,7 +166,7 @@ impl Index {
             drop_upload(w, bucket, upload_id, now, &mut retired)?;
             let meta = ObjectMeta {
                 key: key.to_string(),
-                size: segments.iter().map(|s| s.size).sum(),
+                size,
                 etag: format!("{}-{}", hex(&concat.finalize()), part_numbers.len()),
                 content_type: info.content_type,
                 last_modified: now,

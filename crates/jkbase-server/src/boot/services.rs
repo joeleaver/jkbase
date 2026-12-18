@@ -20,7 +20,7 @@ use tracing::info;
 ///
 /// `gates` MUST be the same instance the control plane's delete drains (P0-DEL-1), and
 /// `layer_caches` must take the builds' own per-cache locks. The service
-/// is returned too, for the control plane's `objectstore_evict` hook.
+/// is returned too, for the control plane's object-store hooks (`AppState::objectstore`).
 pub(crate) fn spawn_storage(
     args: &Args,
     data_dir: PathBuf,
@@ -55,6 +55,28 @@ pub(crate) fn spawn_storage(
                 let n = sweeper.sweep_all_stale_uploads(MULTIPART_MAX_AGE).await;
                 if n > 0 {
                     info!(reaped = n, "object-store: swept stale multipart uploads");
+                }
+            }
+        });
+    }
+    // The slow tier's early-delete ledger, daily: rows whose tail ran out before this month
+    // (kept that long for the month's display) and remembered segment ids past their expiry.
+    {
+        let control = store.clone();
+        tokio::spawn(async move {
+            const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+            let mut tick = tokio::time::interval(PRUNE_INTERVAL);
+            loop {
+                tick.tick().await;
+                let c = control.clone();
+                let now = jkbase_control::auth::timestamp();
+                match tokio::task::spawn_blocking(move || c.prune_slow_ledger(now)).await {
+                    Ok(Ok((rows, ids))) if rows + ids > 0 => {
+                        info!(rows, ids, "slow ledger: pruned expired rows")
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "slow ledger: prune failed"),
+                    Err(e) => tracing::warn!(error = %e, "slow ledger: prune task failed"),
                 }
             }
         });

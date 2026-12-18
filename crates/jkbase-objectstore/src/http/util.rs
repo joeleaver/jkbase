@@ -280,6 +280,10 @@ pub(super) fn s3_error(e: ObjectError) -> Response {
         ObjectError::EntityTooSmall(_) => (StatusCode::BAD_REQUEST, "EntityTooSmall"),
         ObjectError::InvalidStorageClass(_) => (StatusCode::BAD_REQUEST, "InvalidStorageClass"),
         ObjectError::SlowTierUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
+        // As the server refuses a slow write over its owner's cap.
+        ObjectError::SlowAllowanceExceeded { .. } => {
+            (StatusCode::INSUFFICIENT_STORAGE, "QuotaExceeded")
+        }
         ObjectError::CorruptMeta(_) | ObjectError::Io(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
         }

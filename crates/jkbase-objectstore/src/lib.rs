@@ -29,7 +29,7 @@ mod legacy;
 pub mod segments;
 mod store;
 pub use cors::{CorsConfig, cors_config_to_xml, parse_cors_config_xml};
-pub use http::router;
+pub use http::{SlowAllowance, router};
 pub use index::SegRef;
 pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 pub use store::{

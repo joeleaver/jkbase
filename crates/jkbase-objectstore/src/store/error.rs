@@ -38,6 +38,12 @@ pub enum ObjectError {
     /// The object's bytes are in the slow tier and this store has no remote reader.
     #[error("the object is in slow storage, which is not available right now")]
     SlowTierUnavailable,
+    /// A complete would put more bytes in the slow tier than the embedding server charged the
+    /// request for ([`SlowAllowance`](crate::SlowAllowance)).
+    #[error(
+        "completing this upload would add {size} bytes to the slow tier; {allowed} were reserved"
+    )]
+    SlowAllowanceExceeded { size: u64, allowed: u64 },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

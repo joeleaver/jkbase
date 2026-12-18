@@ -14,8 +14,10 @@ use super::*;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectTombstone {
     pub project_id: String,
-    /// The tenant that owned the project when it was deleted (for the operator log only —
-    /// nothing is ever authorized against it).
+    /// The tenant that owned the project when it was deleted. Nothing is ever AUTHORIZED
+    /// against it, but billing relies on it: every cleanup pass charges the slow tier's early
+    /// deletes to this owner (`ObjectStoreHooks::release_root`), and the boot sweep leaves a
+    /// tombstoned id's object-store root to those passes for that reason.
     pub tenant_id: Option<String>,
     pub deleted_at: u64,
     /// Cleanup attempts that have failed so far.

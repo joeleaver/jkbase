@@ -33,6 +33,7 @@ pub(crate) async fn reconcile_orphans_on_boot(platform: &Arc<Mutex<PlatformState
         }
     }
     let data_dir = plat.data_dir.clone();
+    let store = plat.store.clone();
     drop(plat);
 
     // A dedicated DB VM's artifacts are named by its RENDERED id (`{base}.db.img`,
@@ -118,14 +119,10 @@ pub(crate) async fn reconcile_orphans_on_boot(platform: &Arc<Mutex<PlatformState
     // cache. Delete purges them, but a crash-interrupted teardown can leave them — reap so a
     // recreated slug starts clean (it must never inherit the previous tenant's build
     // artifacts) and a deleted tenant's DB data doesn't linger.
-    for sub in [
-        "hosting",
-        "run",
-        "snapshots",
-        "objectstore",
-        "db-backups",
-        "buildcache",
-    ] {
+    // `objectstore/{id}` first hands its slow-tier segments to the remote-delete queue (its
+    // index is their only list) and is KEPT if it can't: see `reap_orphan_roots`.
+    crate::objectstore_service::reap_orphan_roots(&store, &data_dir, is_registered).await;
+    for sub in ["hosting", "run", "snapshots", "db-backups", "buildcache"] {
         let Ok(entries) = std::fs::read_dir(data_dir.join(sub)) else {
             continue;
         };

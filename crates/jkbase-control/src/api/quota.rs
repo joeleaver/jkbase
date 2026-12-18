@@ -39,6 +39,14 @@ pub struct UsageResponse {
     /// caps).
     #[serde(default)]
     pub slow_read_bytes: u64,
+    /// This month's early-deleted slow bytes of this project (deleted before their 30-day
+    /// minimum, so still billed and still counted against the owner's slow cap until it runs out).
+    #[serde(default)]
+    pub slow_early_delete_bytes: u64,
+    /// Slow-tier bytes now: local vs moved vs pending, and the owner's budget. Absent when this
+    /// process has no object-store service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow: Option<SlowUsage>,
     pub month_start: u64,
 }
 
@@ -65,6 +73,10 @@ pub struct QuotaResponse {
     pub slow_storage_bytes_max: u64,
     /// Slow storage tier: provider bytes the project may read per UTC month.
     pub slow_read_bytes_per_month: u64,
+    /// Slow storage tier now, incl. the owner's in-force bytes and cap (what a slow upload is
+    /// refused against). Absent when this process has no object-store service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slow: Option<SlowUsage>,
     /// True if this project has a per-project override (vs platform defaults).
     pub overridden: bool,
     pub bandwidth_blocked: bool,
@@ -100,6 +112,7 @@ impl QuotaResponse {
             mail_received_per_day: limits.mail_received_per_day,
             slow_storage_bytes_max: limits.slow_storage_bytes_max,
             slow_read_bytes_per_month: limits.slow_read_bytes_per_month,
+            slow: None,
             overridden,
             bandwidth_blocked: status.as_ref().is_some_and(|s| s.bandwidth_blocked),
             blocked_reason: status.and_then(|s| s.blocked_reason),
@@ -336,8 +349,8 @@ pub(super) async fn get_project_usage(
     Extension(tenant): Extension<Tenant>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.store.get_project(&id) {
-        Ok(Some(p)) if p.tenant_id.as_deref() == Some(&tenant.id) => {}
+    let project = match state.store.get_project(&id) {
+        Ok(Some(p)) if p.tenant_id.as_deref() == Some(&tenant.id) => p,
         _ => {
             return (
                 StatusCode::NOT_FOUND,
@@ -347,8 +360,9 @@ pub(super) async fn get_project_usage(
             )
                 .into_response();
         }
-    }
-    let month_start = crate::store::month_start_epoch(auth::timestamp());
+    };
+    let now = auth::timestamp();
+    let month_start = crate::store::month_start_epoch(now);
     let base = match state.store.sum_month_to_date(&id, month_start) {
         Ok(mtd) => mtd,
         Err(e) => {
@@ -398,6 +412,15 @@ pub(super) async fn get_project_usage(
         mail_received: base.mail_received,
         mail_received_bytes: base.mail_received_bytes,
         slow_read_bytes: base.slow_read_bytes,
+        slow_early_delete_bytes: state
+            .store
+            .project_early_delete_bytes_month(
+                crate::store::LedgerOwner::of(project.tenant_id.as_deref(), &id),
+                &id,
+                now,
+            )
+            .unwrap_or_default(),
+        slow: slow_usage(&state, &id).await,
         month_start,
     })
     .into_response()
@@ -431,7 +454,22 @@ pub(super) async fn get_project_quota(
         .unwrap_or(crate::store::DEFAULT_QUOTA);
     let overridden = state.store.get_quota_override(&id).ok().flatten().is_some();
     let status = state.store.get_quota_status(&id).ok().flatten();
-    Json(QuotaResponse::new(&limits, overridden, status)).into_response()
+    let mut resp = QuotaResponse::new(&limits, overridden, status);
+    resp.slow = slow_usage(&state, &id).await;
+    Json(resp).into_response()
+}
+
+/// The object-store service's slow figures for `id`; `None` without a service or on its error
+/// (logged): a display, never a check.
+async fn slow_usage(state: &AppState, id: &str) -> Option<SlowUsage> {
+    let os = state.objectstore.as_ref()?;
+    match os.slow_usage(id).await {
+        Ok(u) => Some(u),
+        Err(e) => {
+            tracing::warn!(project_id = %id, error = %e, "slow-tier usage unavailable");
+            None
+        }
+    }
 }
 
 /// Set a per-project quota override by merging a PARTIAL request onto the project's

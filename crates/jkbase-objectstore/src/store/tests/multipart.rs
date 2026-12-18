@@ -334,3 +334,61 @@ async fn staged_parts_are_capped_and_swept_in_bounded_passes() {
     assert_eq!(segment_files(&dir), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn upload_tier_reports_the_class_and_every_staged_byte() {
+    let dir = root("mpu-tier");
+    let s = ObjectStore::open(&dir).unwrap();
+    s.create_bucket("tier-bucket").await.unwrap();
+    let uid = s
+        .create_multipart_with(
+            "tier-bucket",
+            "k",
+            "text/plain",
+            None,
+            StorageClass::StandardIa,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        s.upload_tier("tier-bucket", &uid).await.unwrap(),
+        (StorageClass::StandardIa, 0)
+    );
+    s.upload_part("tier-bucket", &uid, 1, &b"hello"[..], None)
+        .await
+        .unwrap();
+    s.upload_part("tier-bucket", &uid, 2, &b"abc"[..], None)
+        .await
+        .unwrap();
+    // A re-uploaded part replaces, never adds to, what is staged.
+    s.upload_part("tier-bucket", &uid, 2, &b"ab"[..], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.upload_tier("tier-bucket", &uid).await.unwrap(),
+        (StorageClass::StandardIa, 7)
+    );
+
+    let std_uid = s
+        .create_multipart("tier-bucket", "k2", "text/plain", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.upload_tier("tier-bucket", &std_uid).await.unwrap(),
+        (StorageClass::Standard, 0)
+    );
+    // A completed upload is gone.
+    s.complete_multipart("tier-bucket", "k2", &std_uid, &[])
+        .await
+        .unwrap_err();
+    s.abort_multipart("tier-bucket", &std_uid).await.unwrap();
+    assert!(matches!(
+        s.upload_tier("tier-bucket", &std_uid).await,
+        Err(ObjectError::NoSuchUpload(_))
+    ));
+    assert!(matches!(
+        s.upload_tier("no-bucket", &uid).await,
+        Err(ObjectError::NoSuchBucket(_))
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
