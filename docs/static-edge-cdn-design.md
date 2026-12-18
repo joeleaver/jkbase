@@ -127,8 +127,29 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
   out the rest. This is what protects visitors from builds: builds are already capped at 60 MiB/s and 120
   operations a second (`build-io-priority-design.md`), but the hard disks still queue, and the kernel's own
   file cache can be emptied by a build.
-- Limit concurrent file reads, in total and per project, and answer 503 past that. Use a separate thread
-  pool, so a slow disk cannot hold up API or proxy work.
+- Limit concurrent file reads, in total and per project. Use a separate thread pool, so a slow disk cannot
+  hold up API or proxy work. **Built (card 1d):** `jkbase-proxy/src/edge/{limits,pool,read}.rs`.
+  - A permit per response body, server-wide and per project, held until the body is dropped. Past a
+    limit, the VM answers while it runs (a correct answer); once the edge serves hibernated projects,
+    those get a 503.
+  - The edge's own pool takes projects in turn, and each project has at most a few opens and reads
+    queued on it, so one tenant's backlog never queues ahead of another's.
+  - Host reads are under no VM's `io.max`, so what the disk reads for a project is charged to a
+    per-project budget (`--static-edge-read-mibps`, `--static-edge-read-iops`; 32 MiB/s and 128 a second
+    by default). Charges are measured, not guessed, in one place (`edge/disk.rs`): every disk read for
+    a project runs inside one function that reads the kernel's per-thread I/O accounting (`ru_inblock`)
+    around it and debits the difference in the same synchronous step, so a visitor who disconnects
+    can't leave a read unpaid. It is the only way to a tenant's bytes: the hosting root's descriptor
+    and every tenant file read only against a token that function lends for the call, so a new path
+    can't forget to pay. Every pool job runs inside it. Without that accounting the edge refuses to
+    start with a budget set. Cached bytes are free and stay on the runtime thread: `cachestat(2)` (no
+    I/O) says whether the page cache holds the whole chunk, and only then is it copied with
+    `preadv2(RWF_NOWAIT)` (a bare `RWF_NOWAIT` probe starts a disk read on a miss, outside the pool's
+    queue depth). A miss goes to the pool, which waits out the project's debt before reading. Debt
+    past zero is bounded by the 4 pool jobs that can pass that wait at once (about 1 MiB). A project
+    over its budget waits, cached reads included; nobody else does. Compare-mode reads go through the
+    same limits.
+  - `tools/edge-flood.sh` load-tests this on a loop device capped like a hard disk.
 - Large files still come from the hard disks on a cache miss. Part B is what takes that load away.
 
 ### Compression

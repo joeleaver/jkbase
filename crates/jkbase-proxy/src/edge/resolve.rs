@@ -1,13 +1,14 @@
 //! The edge's own answer to a static request, worked out from the host's copy of the
 //! deployment the project SERVES (the version table, never `live`), with the same routing
 //! decision and file rules as the in-VM agent (`jkbase_routing`). Synchronous, blocking file
-//! I/O: callers run it on the blocking pool.
+//! I/O: the edge runs it as a job on its read pool, charged to the project (`disk.rs`).
 //!
 //! Anything the edge can't answer with certainty is [`Resolved::Vm`]: no tree for the served
 //! version, a routing table it refuses, a route, a symlink, an unusual entry. The VM stays the
 //! correct fallback for everything.
 
 use super::beneath::{self, Entry};
+use super::disk::TenantFile;
 use super::request::EdgeRequest;
 use hyper::StatusCode;
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -60,7 +61,7 @@ pub(crate) enum AnswerBody {
     Text(&'static str),
     /// `len` bytes of `file` from `start`.
     File {
-        file: File,
+        file: TenantFile,
         start: u64,
         len: u64,
     },
@@ -308,7 +309,11 @@ fn file_response(
         },
         None => (StatusCode::OK, 0, size),
     };
-    let body = AnswerBody::File { file, start, len };
+    let body = AnswerBody::File {
+        file: TenantFile::new(file),
+        start,
+        len,
+    };
     finish(status, headers, body, len, ctx.req.head)
 }
 

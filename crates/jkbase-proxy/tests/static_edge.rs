@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jkbase_common::served_deployment::{ServedDeployment, ServedDeployments};
-use jkbase_proxy::edge::{EdgeConfig, EdgeMode, EdgeStatsSnapshot, StaticEdge};
+use jkbase_proxy::edge::{EdgeConfig, EdgeMode, EdgeStatsSnapshot, ReadLimitsConfig, StaticEdge};
 use jkbase_proxy::{DomainTarget, ProxyConfig, new_domain_map, new_routing_table, serve};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -114,6 +114,23 @@ fn serve_entry(served: &ServedDeployments, version: u64) {
 
 /// A proxy with `PROJECT`'s VM running (routed), the edge in `mode`, sampling every request.
 async fn setup(tag: &str, mode: EdgeMode, serve_projects: &[&str], running: bool) -> Setup {
+    setup_limited(
+        tag,
+        mode,
+        serve_projects,
+        running,
+        ReadLimitsConfig::default(),
+    )
+    .await
+}
+
+async fn setup_limited(
+    tag: &str,
+    mode: EdgeMode,
+    serve_projects: &[&str],
+    running: bool,
+    limits: ReadLimitsConfig,
+) -> Setup {
     let hosting = std::env::temp_dir().join(format!("edge-it-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&hosting);
     std::fs::create_dir_all(&hosting).unwrap();
@@ -128,7 +145,7 @@ async fn setup(tag: &str, mode: EdgeMode, serve_projects: &[&str], running: bool
                 .collect::<HashSet<_>>(),
             sample_one_in: 1,
             max_compares: 8,
-            max_resolving: 8,
+            limits,
         },
         served.clone(),
     )
@@ -195,17 +212,20 @@ async fn setup(tag: &str, mode: EdgeMode, serve_projects: &[&str], running: bool
     }
 }
 
-/// `(status line, raw head, body)`.
-async fn send(port: u16, method: &str, path: &str) -> (String, String, String) {
-    let mut sock = None;
+/// A connection to the proxy, once it is up.
+async fn connect(port: u16) -> TcpStream {
     for _ in 0..100 {
         if let Ok(s) = TcpStream::connect(("127.0.0.1", port)).await {
-            sock = Some(s);
-            break;
+            return s;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let mut sock = sock.expect("proxy never came up");
+    panic!("proxy never came up");
+}
+
+/// `(status line, raw head, body)`.
+async fn send(port: u16, method: &str, path: &str) -> (String, String, String) {
+    let mut sock = connect(port).await;
     sock.write_all(
         format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n").as_bytes(),
     )
@@ -368,4 +388,51 @@ async fn a_body_past_the_hash_cap_is_counted_incomplete_and_sent_whole() {
     assert_eq!(body.len(), big.len(), "the visitor gets every byte");
     let st = stats_reach(&s.edge, |st| st.incomplete == 1).await;
     assert_eq!((st.matched, st.mismatched), (0, 0));
+}
+
+#[tokio::test]
+async fn a_body_keeps_its_permit_until_the_visitor_goes() {
+    let limits = ReadLimitsConfig {
+        bodies_per_project: 1,
+        ..ReadLimitsConfig::default()
+    };
+    let s = setup_limited("permit", EdgeMode::Serve, &[], true, limits).await;
+    let t = tree(&s.hosting, 1);
+    // Far more than the socket buffers hold, so a visitor that stops reading keeps it open.
+    std::fs::write(t.join("big.bin"), vec![7u8; 64 * 1024 * 1024]).unwrap();
+    std::fs::write(t.join("index.html"), "edge").unwrap();
+    serve_entry(&s.served, 1);
+    s.vm.answer("/", "text/html; charset=utf-8", "vm");
+
+    let mut slow = connect(s.proxy_port).await;
+    slow.write_all(
+        format!("GET /big.bin HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut first = [0u8; 64];
+    timeout(Duration::from_secs(5), slow.read_exact(&mut first))
+        .await
+        .expect("the download started")
+        .unwrap();
+    assert!(first.starts_with(b"HTTP/1.1 200"));
+
+    // The download is still being sent: the project's one body permit is held, so the next
+    // request goes to the VM, which is always a correct answer.
+    let (_, _, body) = send(s.proxy_port, "GET", "/").await;
+    assert_eq!(body, "vm");
+    assert_eq!(s.edge.stats().snapshot().limited, 1);
+
+    // The visitor goes: the permit comes back with the body, and the edge answers again.
+    drop(slow);
+    let mut served = false;
+    for _ in 0..100 {
+        let (_, _, body) = send(s.proxy_port, "GET", "/").await;
+        if body == "edge" {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(served, "the permit was never released");
 }

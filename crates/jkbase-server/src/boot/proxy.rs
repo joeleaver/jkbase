@@ -9,7 +9,7 @@ use anyhow::Result;
 use jkbase_common::served_deployment::ServedDeployments;
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
-use jkbase_proxy::edge::{EdgeConfig, EdgeMode, StaticEdge};
+use jkbase_proxy::edge::{EdgeConfig, EdgeMode, ReadLimitsConfig, StaticEdge};
 use jkbase_proxy::tls::CertManager;
 use jkbase_proxy::{ActivityTracker, ProxyConfig};
 use std::path::Path;
@@ -17,8 +17,6 @@ use std::sync::Arc;
 
 /// Comparisons in flight at once (each reads and hashes at most 16 MiB of a tenant file).
 const EDGE_MAX_COMPARES: usize = 8;
-/// Edge resolutions in flight at once in serve mode; past that the VM answers.
-const EDGE_MAX_RESOLVING: usize = 64;
 
 /// The static edge over the hosting root `deploy_dir` and the version table `served`, as
 /// `--static-edge` sets it. `None` when off, or when the hosting root can't be opened (every
@@ -39,7 +37,11 @@ pub(crate) fn static_edge(
         serve_projects: args.static_edge_serve.iter().cloned().collect(),
         sample_one_in: args.static_edge_sample,
         max_compares: EDGE_MAX_COMPARES,
-        max_resolving: EDGE_MAX_RESOLVING,
+        limits: ReadLimitsConfig {
+            project_read_bps: u64::from(args.static_edge_read_mibps) * 1024 * 1024,
+            project_read_iops: u64::from(args.static_edge_read_iops),
+            ..ReadLimitsConfig::default()
+        },
     };
     match StaticEdge::new(config, served.clone()) {
         Ok(edge) => {

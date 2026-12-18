@@ -1,13 +1,15 @@
 //! Edge resolution against real trees on disk: what it answers, and everything it must refuse
 //! or leave to the VM.
 
+mod read_tests;
 mod resolve_tests;
 
 use super::beneath;
+use super::disk::{self, Charge};
+use super::limits::{ReadLimits, ReadLimitsConfig};
 use super::request::EdgeRequest;
 use super::resolve::{AnswerBody, Declined, EdgeAnswer, Resolved, resolve};
 use jkbase_common::served_deployment::ServedDeployment;
-use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -99,15 +101,14 @@ pub(super) fn body(a: EdgeAnswer) -> Vec<u8> {
     match a.body {
         AnswerBody::Empty => Vec::new(),
         AnswerBody::Text(t) => t.as_bytes().to_vec(),
-        AnswerBody::File {
-            mut file,
-            start,
-            len,
-        } => {
-            use std::io::{Seek, SeekFrom};
-            file.seek(SeekFrom::Start(start)).unwrap();
-            let mut out = Vec::new();
-            file.take(len).read_to_end(&mut out).unwrap();
+        AnswerBody::File { file, start, len } => {
+            let limits = ReadLimits::new(ReadLimitsConfig::default());
+            let mut out = vec![0u8; len as usize];
+            let n = disk::charged(&limits.project("t"), Charge::Data, |d| {
+                file.read_at(d, &mut out, start)
+            })
+            .unwrap();
+            out.truncate(n);
             out
         }
     }

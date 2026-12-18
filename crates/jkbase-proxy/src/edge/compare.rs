@@ -6,13 +6,17 @@
 //! frame's `Bytes` (a reference count, no copy) into a bounded channel with `try_send`: if the
 //! comparison can't keep up, it is abandoned, never waited for. All hashing and file I/O happen
 //! in a background task, bounded by the comparison permits (a request finding none is simply
-//! not sampled) and by [`MAX_HASHED`] and [`DEADLINE`].
+//! not sampled), by [`MAX_HASHED`] and [`DEADLINE`], and by the same read limits as serving
+//! ([`super::limits`]): its opens and reads take the project's own pool slots and disk budget.
 //!
 //! `ETag` and `Last-Modified` differ on purpose (the edge's come from the deployment, the VM's
 //! from file times), so they aren't compared, and the edge resolves the request without its
 //! validators: a VM 304 is compared as the 200 it confirms.
 
+use super::disk::{Charge, Disk};
+use super::limits::ProjectLimits;
 use super::meter::EdgeStats;
+use super::read::{SLOW_CHUNK, read_chunk};
 use super::resolve::{AnswerBody, EdgeAnswer, Resolved, resolve};
 use super::{EdgeInner, Sampled};
 use crate::body::ProxyBody;
@@ -21,14 +25,12 @@ use hyper::body::{Body, Bytes, Frame, SizeHint};
 use hyper::header::{self, HeaderMap, HeaderName};
 use hyper::{Response, StatusCode};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom};
-use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Bodies longer than this are compared by length only.
 pub(crate) const MAX_HASHED: u64 = 16 * 1024 * 1024;
@@ -192,16 +194,34 @@ async fn run(
         _permit,
     } = sampled;
     let head = request.head;
+    // The edge's side runs concurrently with the VM's body, under the same read limits as
+    // serving: a queue slot of the project's own on the edge's pool, and its disk budget.
     let edge_side = {
         let edge = edge.clone();
         let (project_id, served) = (project_id.clone(), served.clone());
         let request = request.without_validators();
-        tokio::task::spawn_blocking(move || {
-            match resolve(edge.hosting.as_fd(), &project_id, &served, &request) {
-                Resolved::Vm(why) => Err(why),
-                Resolved::Answer(answer) => Ok(digest(answer)),
+        tokio::spawn(tokio::time::timeout(DEADLINE, async move {
+            let project = edge.limits.project(&project_id);
+            let slot = project.try_read().ok_or(Skipped::Busy)?;
+            let job = {
+                let (edge, project_id) = (edge.clone(), project_id.clone());
+                move |d: &Disk| resolve(edge.hosting.fd(d), &project_id, &served, &request)
+            };
+            let resolved = (edge.pool)
+                .run(&project_id, slot, Charge::Metadata, job)
+                .await
+                .ok_or(Skipped::Incomplete)?;
+            match resolved {
+                Resolved::Vm(why) => {
+                    debug!(target: "static_edge", project = %project_id, ?why, "edge declines");
+                    Err(Skipped::Declined)
+                }
+                Resolved::Answer(answer) => {
+                    let pid: Arc<str> = Arc::from(project_id.as_str());
+                    Ok(digest(&edge, &pid, &project, answer).await)
+                }
             }
-        })
+        }))
     };
     let vm_body = tokio::time::timeout(DEADLINE, drain(rx))
         .await
@@ -209,9 +229,10 @@ async fn run(
         .flatten();
     let stats = &edge.stats;
     let ours = match edge_side.await {
-        Ok(Ok(ours)) => ours,
-        Ok(Err(_)) => return EdgeStats::bump(&stats.declined),
-        Err(_) => return EdgeStats::bump(&stats.incomplete),
+        Ok(Ok(Ok(ours))) => ours,
+        Ok(Ok(Err(Skipped::Declined))) => return EdgeStats::bump(&stats.declined),
+        Ok(Ok(Err(Skipped::Busy))) => return EdgeStats::bump(&stats.busy),
+        _ => return EdgeStats::bump(&stats.incomplete),
     };
     let vm = match (head, vm_body) {
         (true, _) => Observed {
@@ -267,25 +288,48 @@ async fn drain(mut rx: mpsc::Receiver<Tap>) -> Option<(u64, Option<[u8; 32]>)> {
     }
 }
 
-/// The edge answer reduced to what is compared (file read and hashed within [`MAX_HASHED`]).
-fn digest(answer: EdgeAnswer) -> Observed {
+/// Why the edge's side of a comparison has nothing to compare.
+enum Skipped {
+    /// The edge would leave the request to the VM.
+    Declined,
+    /// The project's pool queue was full.
+    Busy,
+    /// The resolution didn't finish.
+    Incomplete,
+}
+
+/// The edge answer reduced to what is compared (file read and hashed within [`MAX_HASHED`],
+/// chunk by chunk under the project's read limits).
+async fn digest(
+    edge: &Arc<EdgeInner>,
+    project_id: &Arc<str>,
+    project: &Arc<ProjectLimits>,
+    answer: EdgeAnswer,
+) -> Observed {
     let len = answer.body.len();
     let hash = match answer.body {
         AnswerBody::Empty => Some(Sha256::digest(b"").into()),
         AnswerBody::Text(t) => Some(Sha256::digest(t.as_bytes()).into()),
-        AnswerBody::File {
-            mut file,
-            start,
-            len,
-        } if len <= MAX_HASHED => {
+        AnswerBody::File { file, start, len } if len <= MAX_HASHED => {
+            let file = Arc::new(file);
             let mut hasher = Sha256::new();
-            let read = file.seek(SeekFrom::Start(start)).and_then(|_| {
-                std::io::copy(&mut (&mut file).take(len), &mut HashWriter(&mut hasher))
-            });
-            match read {
-                Ok(n) if n == len => Some(hasher.finalize().into()),
-                _ => None,
+            let mut done = 0u64;
+            let mut whole = true;
+            while done < len {
+                let want = (len - done).min(SLOW_CHUNK as u64) as usize;
+                match read_chunk(edge, project_id, project, &file, start + done, want).await {
+                    Ok(mut b) => {
+                        b.truncate((len - done) as usize);
+                        done += b.len() as u64;
+                        hasher.update(&b);
+                    }
+                    Err(_) => {
+                        whole = false;
+                        break;
+                    }
+                }
             }
+            whole.then(|| hasher.finalize().into())
         }
         AnswerBody::File { .. } => None,
     };
@@ -294,18 +338,6 @@ fn digest(answer: EdgeAnswer) -> Observed {
         len: content_length(&answer.headers).or(Some(len)),
         hash,
         headers: key_headers(&answer.headers),
-    }
-}
-
-struct HashWriter<'a>(&'a mut Sha256);
-
-impl std::io::Write for HashWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 

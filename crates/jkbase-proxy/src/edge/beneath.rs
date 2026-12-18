@@ -164,18 +164,26 @@ fn refused(e: &io::Error) -> Entry {
 /// it is the same inode and still a regular file.
 fn reopen_for_reading(fd: &OwnedFd, st: &libc::stat) -> Option<File> {
     let link = CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()?;
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
+    // `O_NOATIME`: a read never queues an atime write (a journal commit on the hard disks)
+    // behind the page-cache read on the runtime thread (`read.rs`). Refused (EPERM) unless the server
+    // owns the file or has CAP_FOWNER; then without it.
     // SAFETY: `link` is NUL-terminated; a non-negative return is a descriptor we now own.
-    let raw = unsafe {
-        libc::open(
-            link.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
-        )
-    };
+    let mut raw = unsafe { libc::open(link.as_ptr(), flags | libc::O_NOATIME) };
+    if raw < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+        // SAFETY: as above.
+        raw = unsafe { libc::open(link.as_ptr(), flags) };
+    }
     if raw < 0 {
         return None;
     }
     // SAFETY: `raw` was just returned by `open` and is owned by nothing else.
     let file = unsafe { File::from_raw_fd(raw) };
+    // No readahead beyond what is asked for: a read on the pool reads just its chunk, which
+    // bounds how far one read can take its project past its budget (`read.rs`), however large
+    // the device's readahead window (md RAID's is often MiBs).
+    // SAFETY: plain syscall on a descriptor we own; its advice can't affect memory safety.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
     let again = fstat(file.as_fd()).ok()?;
     (again.st_dev == st.st_dev && again.st_ino == st.st_ino && is_type(&again, libc::S_IFREG))
         .then_some(file)
