@@ -355,6 +355,13 @@ pub(crate) struct Args {
     /// Compare one static request in this many (0: none).
     #[arg(long, env = "JKBASE_STATIC_EDGE_SAMPLE", default_value_t = 20)]
     pub(crate) static_edge_sample: u32,
+    /// Per project: MiB a second the static edge may read from disk for it (page-cache misses
+    /// only; the edge's equivalent of a VM's `io.max`). 0 lifts it.
+    #[arg(long, env = "JKBASE_STATIC_EDGE_READ_MIBPS", default_value_t = 32)]
+    pub(crate) static_edge_read_mibps: u32,
+    /// Per project: disk reads a second (page-cache misses) for the static edge. 0 lifts it.
+    #[arg(long, env = "JKBASE_STATIC_EDGE_READ_IOPS", default_value_t = 128)]
+    pub(crate) static_edge_read_iops: u32,
 }
 
 /// `--static-edge`.

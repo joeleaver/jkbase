@@ -1,6 +1,7 @@
 //! Edge resolution against real trees on disk: what it answers, and everything it must refuse
 //! or leave to the VM.
 
+mod read_tests;
 mod resolve_tests;
 
 use super::beneath;

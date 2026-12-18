@@ -4,6 +4,9 @@
 //! - [`resolve`] works out the edge's answer: the version table ([`ServedDeployments`], never
 //!   `live`) names the tree; `jkbase_routing` makes the agent's own decision; [`beneath`]
 //!   opens every tenant path with `openat2` confined beneath its folder.
+//! - [`limits`], [`pool`] and [`read`] keep any one tenant to its share: body permits held
+//!   for each response's life, a per-project queue on the edge's own round-robin read pool, and
+//!   a per-project disk budget for page-cache misses (the edge's `io.max`).
 //! - [`EdgeMode::Compare`] (the default) leaves every answer to the VM and compares a sample
 //!   off the response path ([`compare`]). [`EdgeMode::Serve`], globally or for listed
 //!   projects, sends the edge's answer itself and counts its bytes ([`meter`]).
@@ -16,12 +19,16 @@
 mod beneath;
 mod body;
 mod compare;
+mod limits;
 mod meter;
+mod pool;
+mod read;
 mod request;
 mod resolve;
 #[cfg(test)]
 mod tests;
 
+pub use limits::ReadLimitsConfig;
 pub use meter::{EdgeMeter, EdgeStats, EdgeStatsSnapshot};
 
 use crate::body::ProxyBody;
@@ -29,6 +36,8 @@ use crate::forward::{bad_gateway, forward_request};
 use crate::{ClientInfo, SharedState};
 use hyper::{Request, Response};
 use jkbase_common::served_deployment::{ServedDeployment, ServedDeployments};
+use limits::ReadLimits;
+use pool::ReadPool;
 use request::EdgeRequest;
 use resolve::Resolved;
 use std::collections::HashSet;
@@ -62,8 +71,9 @@ pub struct EdgeConfig {
     pub sample_one_in: u32,
     /// Comparisons in flight at once; a request finding none free isn't sampled.
     pub max_compares: usize,
-    /// Edge resolutions in flight at once in serve mode; past that the VM answers.
-    pub max_resolving: usize,
+    /// What any one project may take of the edge and the disk. Past a body or queue limit
+    /// the VM answers; past the disk budget the project's own reads wait.
+    pub limits: ReadLimitsConfig,
 }
 
 /// The edge, shared by the proxy and the metering loop.
@@ -79,7 +89,8 @@ pub(crate) struct EdgeInner {
     served: ServedDeployments,
     hosting: OwnedFd,
     compares: Arc<Semaphore>,
-    resolving: Arc<Semaphore>,
+    limits: ReadLimits,
+    pool: ReadPool,
     counter: AtomicU64,
     pub(crate) stats: EdgeStats,
     meter: EdgeMeter,
@@ -97,7 +108,8 @@ impl StaticEdge {
                 served,
                 hosting,
                 compares: Arc::new(Semaphore::new(config.max_compares)),
-                resolving: Arc::new(Semaphore::new(config.max_resolving)),
+                pool: ReadPool::new(config.limits.threads)?,
+                limits: ReadLimits::new(config.limits),
                 counter: AtomicU64::new(0),
                 stats: EdgeStats::default(),
                 meter: EdgeMeter::default(),
@@ -177,8 +189,9 @@ impl EdgeInner {
         })
     }
 
-    /// The edge's answer for `request`, or `None` for the VM: a decline, or no resolution
-    /// permit free (the VM is the correct answer, so load never fails a request here).
+    /// The edge's answer for `request`, or `None` for the VM: a decline, or the edge or the
+    /// project at a read limit (the VM is the correct answer, so load never fails a request
+    /// here).
     async fn serve(
         self: &Arc<Self>,
         project_id: &str,
@@ -186,25 +199,31 @@ impl EdgeInner {
         request: EdgeRequest,
         request_bytes: u64,
     ) -> Option<Response<ProxyBody>> {
-        let _permit = self.resolving.clone().try_acquire_owned().ok()?;
+        let project = self.limits.project(project_id);
+        // Taken before any I/O and held until the body is dropped, so the cap counts
+        // responses still being sent, not just ones being worked out.
+        let Some(permit) = self.limits.try_body(&project) else {
+            EdgeStats::bump(&self.stats.limited);
+            return None;
+        };
+        let Some(slot) = project.try_read() else {
+            EdgeStats::bump(&self.stats.limited);
+            return None;
+        };
         let edge = self.clone();
         let pid = project_id.to_string();
-        let resolved = tokio::task::spawn_blocking(move || {
-            resolve::resolve(edge.hosting.as_fd(), &pid, &served, &request)
-        })
-        .await
-        .ok()?;
+        let resolved = self
+            .pool
+            .run(project_id, slot, move || {
+                resolve::resolve(edge.hosting.as_fd(), &pid, &served, &request)
+            })
+            .await?;
         let Resolved::Answer(answer) = resolved else {
             return None;
         };
         let head_bytes = response_head_bytes(&answer);
-        let body = match body::metered(answer.body, &self.meter, project_id).await {
-            Ok(body) => body,
-            Err(e) => {
-                error!(project = %project_id, error = %e, "static edge: file not readable");
-                return None;
-            }
-        };
+        let pid: Arc<str> = Arc::from(project_id);
+        let body = body::metered(self, answer.body, &pid, &project, permit);
         self.meter.add(project_id, request_bytes, head_bytes);
         EdgeStats::bump(&self.stats.served);
         let mut resp = Response::new(body);

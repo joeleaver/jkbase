@@ -208,7 +208,7 @@ pub(crate) async fn metering_loop(
                     target: "static_edge",
                     sampled = st.sampled, matched = st.matched, mismatched = st.mismatched,
                     declined = st.declined, incomplete = st.incomplete, busy = st.busy,
-                    served = st.served,
+                    served = st.served, limited = st.limited,
                     "static edge counters (tick)"
                 );
             }

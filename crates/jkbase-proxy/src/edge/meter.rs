@@ -51,6 +51,8 @@ pub struct EdgeStats {
     pub(crate) busy: AtomicU64,
     /// Answers the edge served itself (serve mode).
     pub(crate) served: AtomicU64,
+    /// Serve-mode requests left to the VM because the edge or the project was at a read limit.
+    pub(crate) limited: AtomicU64,
 }
 
 /// A point-in-time copy of [`EdgeStats`].
@@ -63,6 +65,7 @@ pub struct EdgeStatsSnapshot {
     pub incomplete: u64,
     pub busy: u64,
     pub served: u64,
+    pub limited: u64,
 }
 
 impl EdgeStatsSnapshot {
@@ -85,6 +88,7 @@ impl EdgeStats {
             incomplete: f(&self.incomplete),
             busy: f(&self.busy),
             served: f(&self.served),
+            limited: f(&self.limited),
         }
     }
 

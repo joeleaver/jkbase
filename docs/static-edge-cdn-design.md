@@ -127,8 +127,18 @@ process with far more access opens it. A raw `POST /deploy` upload can contain s
   out the rest. This is what protects visitors from builds: builds are already capped at 60 MiB/s and 120
   operations a second (`build-io-priority-design.md`), but the hard disks still queue, and the kernel's own
   file cache can be emptied by a build.
-- Limit concurrent file reads, in total and per project, and answer 503 past that. Use a separate thread
-  pool, so a slow disk cannot hold up API or proxy work.
+- Limit concurrent file reads, in total and per project. Use a separate thread pool, so a slow disk cannot
+  hold up API or proxy work. **Built (card 1d):** `jkbase-proxy/src/edge/{limits,pool,read}.rs`.
+  - A permit per response body, server-wide and per project, held until the body is dropped. Past a
+    limit, the VM answers while it runs (a correct answer); once the edge serves hibernated projects,
+    those get a 503.
+  - The edge's own pool takes projects in turn, and each project has at most a few opens and reads
+    queued on it, so one tenant's backlog never queues ahead of another's.
+  - Host reads are under no VM's `io.max`, so reads that miss the page cache are charged to a per-project
+    budget (`--static-edge-read-mibps`, `--static-edge-read-iops`; 32 MiB/s and 128 a second by
+    default). Each chunk is first tried with `preadv2(RWF_NOWAIT)`: cached bytes are free. A project over
+    its budget waits; nobody else does. Compare-mode reads go through the same limits.
+  - `tools/edge-flood.sh` load-tests this on a loop device capped like a hard disk.
 - Large files still come from the hard disks on a cache miss. Part B is what takes that load away.
 
 ### Compression
