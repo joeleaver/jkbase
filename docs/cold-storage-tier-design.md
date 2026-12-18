@@ -1,6 +1,6 @@
 # Slow storage tier: where cheap bytes live, and how jkbase fronts them
 
-Status: **proposal, nothing built.** A storage trial ran in OVH Virginia on 2026-12-17 ([results](#trial-results)). Everything needed to
+Status: **backups being built** (encryption and keys #186, the S3 client #190, the copy format #192). Storage trials ran in OVH Virginia on 2026-12-17 ([results](#trial-results)). Everything needed to
 build backups is decided; what the customer tier still needs is in [Decisions](#decisions-for-joe). All prices were read from the providers' own pages or price APIs on
 2026-12-17 and exclude tax. They will drift, so check them again before signing up.
 
@@ -207,15 +207,24 @@ Below, "every copy" means every provider configured at the time. The backup buck
 
 #### What is backed up
 
+Joe, 2026-12-17: **not every tenant by default.** What we run as a service, and what it takes to rebuild the server, is always backed up.
+Anything else a tenant keeps is backed up only if the tenant opts in, and that is billed. After a disaster, a tenant that didn't opt in redeploys,
+which it can, because the control store (its projects, domains, secrets and settings) comes back.
+
+- **Always:** managed databases, managed mail, a project's ordinary files in our **local** S3-compatible object store (which is billed already), and the control store.
+- **Opt-in, billed:** everything else. Today that is server apps' data disks.
+- **Never:** what a deploy rebuilds (site files served from the edge, build layers), and any future remote (cloud) storage tier, which is already off the server.
+- **Opted in from the start:** Joe's own projects, lost-conn and penneyknightly, once disk backups land ([step 4](#order-of-work)).
+
 Each thing we back up is an **item** with its own random id. One backup of it is a **copy**: a list of remote files.
 
-| Item | One copy is | Made |
-|---|---|---|
-| A managed database | one file (today's tars, which sit on the same disks as the databases) | nightly |
-| A project's mail | its tree snapshot, plus the message bodies it names (managed-mail design, §12.1.1) | nightly |
-| A tenant data disk | one snapshot (Step 3 of the scale-out design) | nightly |
-| **A project's ordinary files** | its object index, plus the segments on our own disk that it names | nightly, and the index hourly when changed |
-| **The control store** | one file, with the wrapped keys and the catalogue of backups, under a fixed, findable name | nightly, and hourly when changed |
+| Item | Backed up | One copy is | Made |
+|---|---|---|---|
+| A managed database | always | one file (today's tars, which sit on the same disks as the databases) | nightly |
+| A project's mail | always | its tree snapshot, plus the message bodies it names (managed-mail design, §12.1.1) | nightly |
+| **A project's ordinary files** | always (local object store only) | its object index, plus the segments on our own disk that it names | nightly, and the index hourly when changed |
+| **The control store** | always | one file, with the wrapped keys and the catalogue of backups, under a fixed, findable name | nightly, and hourly when changed |
+| A tenant data disk | opt-in, billed | one snapshot (Step 3 of the scale-out design) | nightly |
 
 - **Segments and message bodies never change once written, so each is sent once**, soon after it arrives. Later copies just
   name it again. An unchanged item gets a new copy that names the same files, with nothing uploaded.
@@ -284,11 +293,13 @@ outside the server, make new OVH and decryption keys for a new keeper, extend th
 
 - **The OVH account's own API key and login are never on the server.**
 - **Something outside the server must notice.** A small daily job on GitHub Actions, in a private repository, emails Joe if any of these is true:
-  no new copy has arrived for two days; a file's lock ran out over three days ago and the file is still there, which means the keeper has stopped or isn't deleting; or the total stored
-  fell by more than 10% since the day before. Its key can list files and read lock dates, but not read contents or delete. It also covers a dead server, which can't send its own alert.
+  no new copy has arrived for two days; a file's lock ran out over three days ago and the file is still there, which means the keeper has stopped or isn't deleting; the total stored
+  fell by more than 10% since the day before; or a lock runs more than 40 days ahead (below). Listings carry no lock dates, so it reads each file's retention,
+  one request per file: at about 500 a second, a million files take about half an hour a day. Its key can list files and read lock dates, but not read contents or delete. It also covers a dead server, which can't send its own alert.
   **It can be fooled:** someone with root who keeps sending junk copies, keeps some locks extended and deletes slowly can still go unnoticed.
-- **The keeper's key can also lock files for longer, perhaps for years,** and nobody can undo that, so an intruder could leave us paying for what is stored. Whether
-  OVH lets us cap lock length is to be tested before this is built.
+- **The keeper's key can also lock files for longer, perhaps for years,** and nobody can undo that, so an intruder could leave us paying for what is stored.
+  **OVH can't cap lock length** (tested 2026-12-17: it rejects every lock condition in a policy), so the outside check alerts on any lock
+  that runs more than 40 days ahead.
 
 **What is left:** an intruder in jkbase-server, or with root, who stays unnoticed for over 30 days can erase every backup. Moving the keeper to its own machine is the fix,
 and should happen before strangers' files depend on this, or sooner if a second server is rented.
@@ -439,7 +450,7 @@ it. Encryption means they can't scan the content, but complaints about a link st
 
 ## If something goes wrong
 
-| | Databases, mail, disks (backup in Virginia) | Ordinary files (backup in Virginia) | Customer slow objects (two copies) |
+| | Databases, mail, opted-in disks (backup in Virginia). A disk not opted in is lost; its project redeploys from the restored control store | Ordinary files (backup in Virginia) | Customer slow objects (two copies) |
 |---|---|---|---|
 | OVH loses Beauharnois | Check the newest copy and restore it to a new server: about a day's changes are lost. If it is bad, try the one before. The newest one already checked can be a week old | Restore. About an hour of uploads is lost, and files that were waiting come back older or not at all | Both copies are safe. Served once a server is rebuilt and the index restored; objects written since that index backup are lost |
 | OVH loses Virginia | **No backup until re-made**, but live data is intact | The same | Served from Oregon. Re-copy, $4/TB |
@@ -470,22 +481,35 @@ OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
 - **Policy changes take minutes to apply.** One took 30 seconds, another between 3 and 6 minutes.
   Old and new rules can alternate meanwhile: uploads were refused now and then for about 3 minutes. The host must retry, and every new key must be tested before it is trusted.
 - **The bucket owner's key can delete the host's files but can't read them or extend their locks by default.** With an explicit
-  policy on the bucket it could do both, and still couldn't shorten a lock. The keeper needs that policy.
+  policy it could do both, and still couldn't shorten a lock. (That was the owner's own user policy: OVH has no bucket policies, as the second trial found.
+  The keeper has its own key instead.)
 - **Speed from our server:** 54 MB/s up and 61 MB/s down, with one 256 MB file each way in OVH Standard. That one read
   took 2 seconds to start.
 - **Small reads from our server, Infrequent Access:** 12 reads of 64 KB started in 0.12 s (median, slowest 0.6 s); 12 reads of 1 MB from inside a
   64 MB file in 0.16 s (slowest 0.23 s). Each used a new connection. A few dozen reads in one minute say nothing about busy hours.
 
+- **Second trial, 2026-12-17, with four keys of their own (owner, host, keeper, watcher):**
+  - **OVH has no bucket policies** (every call returns 501). Each key is limited by its own user policy alone.
+  - **The keeper's key isn't the bucket owner's:** list, read, read and extend locks, and delete. OVH has no `s3:DeleteObjectVersion`, so it needs
+    `s3:DeleteObject`, which also lets it add delete markers. Those hide nothing a record names, because records name exact versions,
+    and the keeper removes any marker it finds.
+  - **Lock length can't be capped** (above). Extending locks is fast: about 530 files a second at 64 to 128 at once, with no throttling.
+  - **The outside check's key works:** it can list and read lock dates, and gets 403 on reads, deletes, uploads and lock changes. Listings carry no lock dates,
+    so it reads each file's retention, one request per file.
+  - The client (`jkbase-s3`) and a full copy (`jkbase-backup`) passed their live tests against it: versions, ranged reads, multipart, locks
+    the host can't change and the keeper can only extend, and a restore with only the recovery key.
+
 ## Order of work
 
-1. **Trial: mostly done** ([results](#trial-results)). Left: extending locks on many files a day, and a restore of a real-sized
-   encrypted backup. Synthetic data only.
+1. **Trial: done** ([results](#trial-results)), including bulk lock extension and a restore with only the recovery key. Left: a restore of a
+   real-sized encrypted backup, which the first hand restore in step 2 covers. Synthetic data only.
 2. **Backups off the server**, one copy: the encrypting wrapper, keys and recovery key, copy records, **the keeper with its checks**, databases and the control
    store, then mail. One full restore by hand. *This unblocks real mail.* Then **ordinary files together with their indexes**, the overwrite limit
    and its ledger. Until that lands, customers' files have no backup, as today. The keeper deletes nothing until its rules have been tested against false notes and bad copies.
 3. **Customer slow tier**: `RemoteSegments`, tiers in the index, mover, metering, quota, console and CLI,
    terms. Private first, then public.
-4. **Tenant data-disk backups**, on the same path as step 2.
+4. **Tenant data-disk backups**, opt-in and billed, on the same path as step 2, with the per-project opt-in flag. Joe's
+   projects, lost-conn and penneyknightly are opted in when this lands; until then no disk has an off-server copy.
 5. **Sync app**: its own design.
 
 Steps 2 to 4 change the host's security boundary, so each gets the usual adversarial review.
@@ -501,19 +525,22 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
 3. **Keep backups 30 days** instead of the newest 14. Decided with the plan; OVH charges the same.
 4. **Where the keeper runs.** Decided: on the production machine for now, as its own program, so it can move.
 5. **Approving large deletions.** Decided: no. They send an email and go through.
+6. **What is backed up.** Decided: managed services, the local object store and the control store always. Everything else opt-in, billed ([above](#what-is-backed-up)).
+
+**Open before opt-in backups are sold** (not needed to build them)
+
+- **Their price.** One copy costs about $4.06 per TB a month plus about 30 nightly copies' worth of churn for disks.
 
 **Can wait for the customer tier**
 
-6. **The customer price.** Is $12/TB right? Two copies cost $8.12 to $10.15.
-7. **A copy outside OVH** before strangers' files arrive, or only separate OVH accounts?
-8. **Abuse.** Signed links only and small default quotas at first?
+7. **The customer price.** Is $12/TB right? Two copies cost $8.12 to $10.15.
+8. **A copy outside OVH** before strangers' files arrive, or only separate OVH accounts?
+9. **Abuse.** Signed links only and small default quotas at first?
 
 ## Not verified
 
 - OVH US's own contract terms on reselling, suspension and account closure. The terms quoted above are from OVH's international site.
 - Infrequent Access in Oregon.
-- A keeper key that isn't the bucket owner's, and a cap on how long it can lock files.
-- A key that can only list files and read lock dates, for the outside check.
 - That 10%, twice the quota and weekly checks are the right numbers. They are starting points, to adjust from real use.
 - The price of MEGA's smaller plan (up to 750 GB), which might lower the starting cost. Its rate limits, and whether its
   access policies can express "add but never delete".
@@ -522,6 +549,7 @@ Decided: OVH for everything, one remote copy now, and customer prices that assum
 - How fast storage will grow. On 2026-12-17 the server held about 43 GB worth backing up: 19 GB of database backups
   (up to 14 nights), 14 GB of data disks and 10 GB of customer objects. One copy costs about $0.20 a month. Thirty
   nightly full copies of the databases and data disks would be roughly 485 GB, about $2 a month, plus about $0.30 for weekly checks.
+  Disks are now opt-in, so by default only the database share of that is ours to pay.
 
 ## Sources
 

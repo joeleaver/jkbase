@@ -16,6 +16,7 @@ mod multipart;
 mod tier;
 mod tier_guards;
 mod tier_moves;
+mod snapshot;
 mod tier_totals;
 
 pub(super) fn root(tag: &str) -> PathBuf {

@@ -1,0 +1,11 @@
+[package]
+name = "jkbase-routing"
+version = "0.1.0"
+edition = "2024"
+
+# Who answers a tenant request: the routing decision the in-VM agent makes today and the host
+# proxy will make for static files (docs/static-edge-cdn-design.md, Part A). Pure: no I/O, no
+# async runtime, so it builds for the agent's musl target and runs the same on the host.
+[dependencies]
+jkbase-common = { workspace = true }
+serde_json = { workspace = true }

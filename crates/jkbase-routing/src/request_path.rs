@@ -5,15 +5,16 @@
 //! turned into a separator or a C-string terminator, and a `.`/`..` segment (raw or
 //! `%2E`-encoded) is refused rather than resolved. The result is pushed onto the root one
 //! component at a time, so the joined path cannot climb above the root by construction;
-//! the caller's canonicalize + `starts_with` check still guards against symlinks.
+//! the caller's own resolution (the agent's canonicalize + `starts_with`, the proxy's
+//! `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`) still guards against symlinks.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 /// Why a request path was refused.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum PathError {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathError {
     /// Not a well-formed path: a bad `%` escape, or an escape that decodes to `/` or NUL
     /// inside a segment. → 400.
     Malformed,
@@ -22,15 +23,15 @@ pub(super) enum PathError {
 }
 
 /// A decoded request path: its segments, each a single non-empty file name.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct SitePath {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SitePath {
     segments: Vec<OsString>,
 }
 
 impl SitePath {
     /// Decode `raw` (the URI path below the site's mount, leading `/` optional). Empty
     /// segments (`a//b`, the leading `/`) are skipped, as a filesystem would.
-    pub(super) fn parse(raw: &str) -> Result<Self, PathError> {
+    pub fn parse(raw: &str) -> Result<Self, PathError> {
         let mut segments = Vec::new();
         for raw_seg in raw.split('/').filter(|s| !s.is_empty()) {
             let seg = percent_decode(raw_seg)?;
@@ -46,12 +47,34 @@ impl SitePath {
     }
 
     /// The final decoded segment (the file or folder name), if any.
-    pub(super) fn last(&self) -> Option<&OsStr> {
+    pub fn last(&self) -> Option<&OsStr> {
         self.segments.last().map(OsString::as_os_str)
     }
 
+    /// The decoded segments, in order. Each is one non-empty file name: never `.`/`..`,
+    /// never containing `/` or NUL.
+    pub fn segments(&self) -> impl Iterator<Item = &OsStr> {
+        self.segments.iter().map(OsString::as_os_str)
+    }
+
+    /// This path with one more segment, `name`, which must itself be a plain file name
+    /// (the walk only appends the fixed [`crate::INDEX_FILES`]).
+    pub(crate) fn join(&self, name: &str) -> Self {
+        debug_assert!(!name.is_empty() && !name.contains('/') && name != "." && name != "..");
+        let mut segments = self.segments.clone();
+        segments.push(OsString::from(name));
+        Self { segments }
+    }
+
+    /// The empty path: the root itself.
+    pub(crate) fn root() -> Self {
+        Self {
+            segments: Vec::new(),
+        }
+    }
+
     /// `root` with each segment pushed as one normal component.
-    pub(super) fn under(&self, root: &Path) -> PathBuf {
+    pub fn under(&self, root: &Path) -> PathBuf {
         let mut p = root.to_path_buf();
         for seg in &self.segments {
             p.push(seg);

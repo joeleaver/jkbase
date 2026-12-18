@@ -2915,6 +2915,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "jkbase-routing",
  "jkbase-wsproxy",
  "libc",
  "rustls 0.23.40",
@@ -2990,6 +2991,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jkbase-common",
+ "jkbase-routing",
  "jkbase-seal",
  "libc",
  "redb",
@@ -3141,6 +3143,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-routing"
+version = "0.1.0"
+dependencies = [
+ "jkbase-common",
+ "serde_json",
+]
+
+[[package]]
 name = "jkbase-s3"
 version = "0.1.0"
 dependencies = [
@@ -3202,6 +3212,7 @@ dependencies = [
  "jkbase-objectstore",
  "jkbase-orch",
  "jkbase-proxy",
+ "jkbase-routing",
  "jkbase-substrate",
  "jkbase-wsproxy",
  "jkbuild-types",

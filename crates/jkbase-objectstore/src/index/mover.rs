@@ -21,7 +21,7 @@ use crate::store::SwapOutcome;
 pub(crate) const RELEASE_BATCH: usize = 10_000;
 
 /// `meta` key: the sequence number of the last swap. Only ever grows.
-const SWAP_SEQ: &str = "tier.swap_seq";
+pub(super) const SWAP_SEQ: &str = "tier.swap_seq";
 
 impl Index {
     /// Record that remote segment `id` (plaintext `size` bytes) is about to be written to
@@ -96,7 +96,13 @@ impl Index {
             let displaced = replace_object(w, &k, Some((&meta, new_refs)))?;
             let seq = {
                 let mut m = w.open_table(META)?;
-                let seq = m.get(SWAP_SEQ)?.map_or(0, |v| v.value()) + 1;
+                let seq = m
+                    .get(SWAP_SEQ)?
+                    .map_or(0, |v| v.value())
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        ObjectError::Io(std::io::Error::other("swap sequence exhausted"))
+                    })?;
                 m.insert(SWAP_SEQ, seq)?;
                 seq
             };

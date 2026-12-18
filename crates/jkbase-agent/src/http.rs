@@ -9,13 +9,13 @@ use crate::backends::{
 use crate::clock;
 use crate::db_engine::{DbHttpOp, handle_db_query, handle_db_rewrite_covers};
 use crate::db_reach::{handle_db_backup, handle_db_restore, handle_db_splice};
-use crate::routing::{
-    LEGACY_FUNCTIONS_PREFIX, RouteKind, extract_function_name, prefix_depth, select_site,
-};
 use crate::static_server;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{Request, Response, StatusCode};
+use jkbase_routing::{
+    Caller, ControlEndpoint, Decision, Method, Request as RoutingRequest, StaticRoot,
+};
 use std::sync::Arc;
 use tracing::{error, info};
 
@@ -32,145 +32,113 @@ pub(crate) async fn handle_request(
         return Ok(box_full(not_found_response()));
     }
 
-    if path == "/_jkbase/health" {
-        return Ok(box_full(health_response(&state).await));
-    }
-
-    if path == "/_jkbase/db" {
-        return Ok(box_full(handle_db_splice(state, req).await));
-    }
-
-    if path == "/_jkbase/db/backup" {
-        return Ok(box_full(handle_db_backup(state, req).await));
-    }
-
-    if path == "/_jkbase/db/restore" {
-        return Ok(box_full(handle_db_restore(state, req).await));
-    }
-
-    if path == "/_jkbase/db/query" {
-        return Ok(box_full(handle_db_query(state, req, DbHttpOp::Query).await));
-    }
-
-    if path == "/_jkbase/db/schema" {
-        return Ok(box_full(
-            handle_db_query(state, req, DbHttpOp::Schema).await,
-        ));
-    }
-
-    if path == "/_jkbase/db/status" {
-        return Ok(box_full(
-            handle_db_query(state, req, DbHttpOp::Status).await,
-        ));
-    }
-
-    if path == "/_jkbase/db/rewrite-covers" {
-        return Ok(box_full(handle_db_rewrite_covers(state, req).await));
-    }
-
-    if path == "/_jkbase/sync" {
-        // sync(2) can take as long as the disks need to flush: run it on the blocking pool,
-        // never on a runtime worker (a few concurrent syncs would stall every connection).
-        // SAFETY: sync(2) takes no arguments and touches no memory of ours.
-        let _ = tokio::task::spawn_blocking(|| unsafe { libc::sync() }).await;
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .body(full_body("{\"synced\":true}"))
-            .unwrap());
-    }
-
-    if path == "/_jkbase/resync-clock" {
-        return Ok(box_full(resync_clock_response(req).await));
-    }
-
-    if path == "/_jkbase/logs" || path.starts_with("/_jkbase/logs?") {
-        return Ok(box_full(logs_response(&state, &req).await));
-    }
-
-    // Walk the tenant route table, dispatching by backend kind. A FUNCTION route is
-    // request/response only: an upgrade to it gets 426 (before the body is buffered) and a
-    // declared-but-missing function 404s WITHOUT falling through to static — so a misspelled
-    // function name can't accidentally serve the static site or probe the metadata image.
-    // A SERVER route that matches but has no running backend falls through (unchanged).
-    //
-    // A route only takes a path that no MORE specific static site mounts: the deeper prefix
-    // wins and a tie goes to the route, so `"/" = server` still owns `/` (and a host's root
-    // site) while `[sites.games] prefix = "/games"` serves `/games/…` beside it. The proxy
-    // sets X-Jkbase-Site (stripped from inbound, so trusted) when the request's hostname is
-    // bound to a site; `select_site` mounts that host's root site plus any longer-prefix
-    // site, and otherwise picks by prefix alone.
-    let host_site = req
-        .headers()
-        .get("x-jkbase-site")
-        .and_then(|v| v.to_str().ok());
-    let site = select_site(&state.sites, host_site, &path);
-    let site_depth = site.as_ref().map(|m| m.depth);
-    let outranked = |depth: usize| site_depth.is_some_and(|d| d > depth);
-    for route in &state.route_config {
-        let prefix = route.prefix.trim_end_matches('*');
-        if !path.starts_with(prefix) || outranked(prefix_depth(&route.prefix)) {
-            continue;
-        }
-        match route.kind {
-            RouteKind::Server => {
-                if let Some(target) = state.containers.get_server_for_route(&route.name).await {
-                    return Ok(proxy_to_server(target, req).await);
+    // Who answers is `jkbase_routing`'s decision (shared with the host proxy, so the two
+    // cannot disagree); this loop does the I/O. The proxy sets X-Jkbase-Site (stripped from
+    // inbound, so trusted) when the request's hostname is bound to a site.
+    let request = RoutingRequest {
+        caller: Caller::Vm,
+        method: routing_method(req.method()),
+        path: &path,
+        upgrade: jkbase_wsproxy::is_upgrade_request(req.headers()),
+        host_site: req
+            .headers()
+            .get("x-jkbase-site")
+            .and_then(|v| v.to_str().ok()),
+    };
+    let mut decision = state.tables.decide(&request);
+    loop {
+        return match decision {
+            Decision::Platform(endpoint) => control_endpoint(state.clone(), endpoint, req).await,
+            // A SERVER route with no running backend falls through to whatever is next.
+            Decision::Server { name, resume } => {
+                match state.containers.get_server_for_route(name).await {
+                    Some(target) => Ok(proxy_to_server(target, req).await),
+                    None => {
+                        decision = state.tables.resume(&request, resume);
+                        continue;
+                    }
                 }
             }
-            RouteKind::Function => {
-                if jkbase_wsproxy::is_upgrade_request(req.headers()) {
-                    return Ok(box_full(upgrade_required_response()));
+            Decision::Function { name, legacy } => {
+                if !state.functions.has_function(name) {
+                    return Ok(box_full(not_found_response()));
                 }
-                if state.functions.has_function(&route.name) {
-                    // Own the name so nothing borrows `state.route_config` across the move.
-                    let name = route.name.clone();
+                // Own the name so nothing borrows `state` or `path` across the move of `req`.
+                let name = name.to_string();
+                if legacy {
+                    info!(function = %name, path = %path, "routing to function");
+                } else {
                     info!(function = %name, path = %path, "routing to function (route)");
-                    return Ok(box_full(invoke_function(state.clone(), &name, req).await));
                 }
-                return Ok(box_full(not_found_response()));
+                Ok(box_full(invoke_function(state.clone(), &name, req).await))
             }
-        }
+            Decision::UpgradeRequired => Ok(box_full(upgrade_required_response())),
+            Decision::Static(target) => match target.root {
+                StaticRoot::Site(site) => static_server::handle_static_with_path(
+                    &state.serve_dir.join(site.dir_name()),
+                    target.rest,
+                    req.uri(),
+                    target.spa,
+                    &static_server::ReqConds::from_headers(req.headers()),
+                )
+                .await
+                .map(box_full),
+                // The deployment root, which holds the host-internal `_`-prefixed control
+                // files (`_servers/*.json` carries the app env, plus `_routes`/`_sites`/
+                // `_layers`/`_layerpaths`/`_functions`) — so `handle_static` refuses any
+                // request that resolves onto a `_`-prefixed top-level entry, keeping tenant
+                // config off the public surface. (Site roots `_site_<name>/` are served above,
+                // where `_`-prefixed framework dirs like `_next/` remain legitimate.)
+                StaticRoot::Image => static_server::handle_static(&state.serve_dir, req)
+                    .await
+                    .map(box_full),
+            },
+            // Only `Caller::Edge` is ever sent to the VM; this IS the VM.
+            Decision::Vm(reason) => {
+                error!(?reason, path = %path, "routing sent the VM's own request to the VM");
+                Ok(box_full(not_found_response()))
+            }
+        };
     }
+}
 
-    // Legacy implicit function route: `/functions/{name}`. Same request/response rules —
-    // 426 on upgrade, 404 (no fallthrough) on a missing function — and the same precedence,
-    // as a route at `/functions`.
-    if let Some(func_name) =
-        extract_function_name(&path).filter(|_| !outranked(prefix_depth(LEGACY_FUNCTIONS_PREFIX)))
-    {
-        if jkbase_wsproxy::is_upgrade_request(req.headers()) {
-            return Ok(box_full(upgrade_required_response()));
-        }
-        if state.functions.has_function(&func_name) {
-            info!(function = %func_name, path = %path, "routing to function");
-            return Ok(box_full(invoke_function(state, &func_name, req).await));
-        }
-        return Ok(box_full(not_found_response()));
+fn routing_method(method: &hyper::Method) -> Method {
+    match *method {
+        hyper::Method::GET => Method::Get,
+        hyper::Method::HEAD => Method::Head,
+        _ => Method::Other,
     }
+}
 
-    // Static sites: the site chosen above, when no route took the path.
-    if let Some(m) = site {
-        return static_server::handle_static_with_path(
-            &m.site.root,
-            m.rest,
-            req.uri(),
-            m.site.spa,
-            &static_server::ReqConds::from_headers(req.headers()),
-        )
-        .await
-        .map(box_full);
-    }
-
-    // Fall through to default static file serving. handle_static serves the image
-    // ROOT, which holds the host-internal `_`-prefixed control files
-    // (`_servers/*.json` carries the app env, plus `_routes`/`_sites`/`_layers`/
-    // `_layerpaths`/`_functions`) — so it refuses any request that resolves onto a
-    // `_`-prefixed top-level entry, keeping tenant config off the public surface.
-    // (Site roots `_site_<name>/` are served via the site paths above, where
-    // `_`-prefixed framework dirs like `_next/` remain legitimate.)
-    static_server::handle_static(&state.serve_dir, req)
-        .await
-        .map(box_full)
+/// One of the agent's own `/_jkbase/*` control endpoints, already fenced to the host.
+async fn control_endpoint(
+    state: Arc<AgentState>,
+    endpoint: ControlEndpoint,
+    req: Request<hyper::body::Incoming>,
+) -> Result<Response<AgentBody>, hyper::Error> {
+    Ok(match endpoint {
+        ControlEndpoint::Health => box_full(health_response(&state).await),
+        ControlEndpoint::Db => box_full(handle_db_splice(state, req).await),
+        ControlEndpoint::DbBackup => box_full(handle_db_backup(state, req).await),
+        ControlEndpoint::DbRestore => box_full(handle_db_restore(state, req).await),
+        ControlEndpoint::DbQuery => box_full(handle_db_query(state, req, DbHttpOp::Query).await),
+        ControlEndpoint::DbSchema => box_full(handle_db_query(state, req, DbHttpOp::Schema).await),
+        ControlEndpoint::DbStatus => box_full(handle_db_query(state, req, DbHttpOp::Status).await),
+        ControlEndpoint::DbRewriteCovers => box_full(handle_db_rewrite_covers(state, req).await),
+        ControlEndpoint::Sync => {
+            // sync(2) can take as long as the disks need to flush: run it on the blocking
+            // pool, never on a runtime worker (a few concurrent syncs would stall every
+            // connection).
+            // SAFETY: sync(2) takes no arguments and touches no memory of ours.
+            let _ = tokio::task::spawn_blocking(|| unsafe { libc::sync() }).await;
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(full_body("{\"synced\":true}"))
+                .unwrap()
+        }
+        ControlEndpoint::ResyncClock => box_full(resync_clock_response(req).await),
+        ControlEndpoint::Logs => box_full(logs_response(&state, &req).await),
+    })
 }
 
 /// Whether a `/_jkbase/*` request must be refused (404, not 403, so a prober can't even confirm
@@ -293,7 +261,7 @@ mod tests {
     use crate::function_egress;
     use crate::function_runtime::FunctionRuntime;
     use crate::log_sink::LogSink;
-    use crate::routing::{load_route_config, load_sites_config};
+    use crate::routing::load_tables;
     use http_body_util::BodyExt;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
@@ -332,8 +300,7 @@ mod tests {
                 log_sink.clone(),
             )),
             log_sink,
-            route_config: load_route_config(serve_dir),
-            sites: load_sites_config(serve_dir),
+            tables: load_tables(serve_dir),
             db_splice_secret: db_splice_secret.map(str::to_string),
             db_admin_token: db_admin_token.map(str::to_string),
         });
@@ -645,7 +612,8 @@ mod tests {
             ("/oldies/", (404, "not found")),
             ("/api/x", (404, "not found")),
             ("/api/docsx", (404, "not found")),
-            // The legacy `/functions/{name}` route outranks the `/` route, not a deeper site.
+            // Routes come before the legacy `/functions/{name}` route, so the `/` route takes
+            // this; a deeper site (`/functions/docs`) still wins.
             ("/functions/hello", (404, "not found")),
         ] {
             assert_eq!(
