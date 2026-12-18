@@ -4,6 +4,8 @@
 
 use super::slow_tier::{Rig, rig};
 use super::*;
+use crate::objectstore_service::reap_orphan_roots;
+use crate::objectstore_service::slow::handover::hand_over_root;
 use jkbase_control::store::LedgerOwner;
 use jkbase_objectstore::{ObjectStore, RemoteCopy, RemotePlacement, SegRef, new_segment_id};
 
@@ -47,10 +49,26 @@ async fn move_to_remote(store: &ObjectStore, bucket: &str, key: &str, len: u64) 
 }
 
 fn early_deletes(rig: &Rig) -> u64 {
+    charged(rig, LedgerOwner::Tenant("tenant-x"))
+}
+
+fn charged(rig: &Rig, owner: LedgerOwner<'_>) -> u64 {
     rig.svc
         .control
-        .tenant_early_delete_bytes(LedgerOwner::Tenant("tenant-x"), now_secs())
+        .tenant_early_delete_bytes(owner, now_secs())
         .unwrap()
+}
+
+/// `proj` with one slow object of `len` bytes at `bkt/a`, moved to the remote tier.
+async fn moved_object(rig: &Rig, len: usize) {
+    assert_eq!(
+        rig.put("/bkt/a", &"x".repeat(len), Some("STANDARD_IA"))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let store = rig.svc.project_entry("proj").await.unwrap().store.clone();
+    move_to_remote(&store, "bkt", "a", len as u64).await;
 }
 
 #[tokio::test]
@@ -144,7 +162,7 @@ async fn deleting_a_root_hands_its_remote_segments_over_first() {
     )
     .await;
     let root = rig.dir.join("data/objectstore/proj");
-    rig.svc.invalidate("proj");
+    rig.svc.evict_now("proj").await;
     hand_over_root(
         &rig.svc.control,
         &rig.dir.join("data"),
@@ -199,4 +217,102 @@ async fn a_root_whose_index_cant_be_read_is_kept() {
             .is_err()
     );
     assert!(rig.dir.join("data/objectstore").exists());
+}
+
+/// The boot sweep leaves a tombstoned project's root to the delete's retry, which charges the
+/// owner the tombstone names; a root no project or tombstone names is handed over as its own.
+#[tokio::test]
+async fn the_boot_sweep_leaves_a_tombstoned_root_to_its_delete() {
+    let rig = rig("slow-boot-tomb", 100, 0).await;
+    moved_object(&rig, 4).await;
+    let data = rig.dir.join("data");
+    let root = data.join("objectstore/proj");
+    // Mid-delete: the row is gone, the tombstone names the tenant.
+    rig.svc.control.tombstone_project("proj").unwrap().unwrap();
+    rig.svc.evict_now("proj").await;
+    let registered = |id: &str| matches!(rig.svc.control.get_project(id), Ok(Some(_)));
+    reap_orphan_roots(&rig.svc.control, &data, registered).await;
+    assert!(root.exists(), "kept for the delete's retry");
+    assert_eq!(charged(&rig, LedgerOwner::Project("proj")), 0);
+    assert_eq!(
+        rig.svc.control.remote_delete_pending(TARGETS[0]).unwrap().0,
+        0
+    );
+    // The retry's handover charges the tenant, once.
+    let tenant = rig
+        .svc
+        .control
+        .get_project_tombstone("proj")
+        .unwrap()
+        .unwrap()
+        .tenant_id;
+    hand_over_root(&rig.svc.control, &data, "proj", tenant.as_deref())
+        .await
+        .unwrap();
+    assert!(!root.exists());
+    assert_eq!(early_deletes(&rig), 4);
+    assert_eq!(charged(&rig, LedgerOwner::Project("proj")), 0);
+
+    // An orphan nobody names: handed over, charged to its own id.
+    let orphan = ObjectStore::open(data.join("objectstore/stray")).unwrap();
+    orphan.create_bucket("bkt").await.unwrap();
+    let opts = jkbase_objectstore::PutOptions {
+        storage_class: jkbase_objectstore::StorageClass::StandardIa,
+        ..Default::default()
+    };
+    orphan
+        .put_object_with("bkt", "a", &b"123"[..], opts)
+        .await
+        .unwrap();
+    move_to_remote(&orphan, "bkt", "a", 3).await;
+    tokio::task::spawn_blocking(move || drop(orphan))
+        .await
+        .unwrap();
+    reap_orphan_roots(&rig.svc.control, &data, registered).await;
+    assert!(!data.join("objectstore/stray").exists());
+    assert_eq!(charged(&rig, LedgerOwner::Project("stray")), 3);
+}
+
+/// A handover whose queueing succeeded but whose removal failed keeps the root; the retry
+/// queues and charges nothing twice, then removes it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_handover_retried_after_a_failed_removal_counts_nothing_twice() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = rig("slow-handover-retry", 100, 0).await;
+    moved_object(&rig, 4).await;
+    let data = rig.dir.join("data");
+    let root = data.join("objectstore/proj");
+    rig.svc.evict_now("proj").await;
+    // A root whose entries can't be unlinked: removal fails after the queueing.
+    let mode = |m| std::fs::set_permissions(&root, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let probe = root.join("probe");
+    let blocked = std::fs::write(&probe, b"").is_err();
+    if blocked {
+        let err = hand_over_root(&rig.svc.control, &data, "proj", Some("tenant-x"))
+            .await
+            .unwrap_err();
+        assert!(root.join(".index.redb").exists(), "{err}");
+        for t in TARGETS {
+            assert_eq!(
+                rig.svc.control.remote_delete_pending(t).unwrap(),
+                (1, 4),
+                "{err}"
+            );
+        }
+        assert_eq!(early_deletes(&rig), 4);
+    } else {
+        // Running as root: permissions don't block; the retry below still checks the rest.
+        let _ = std::fs::remove_file(&probe);
+    }
+    mode(0o700);
+    hand_over_root(&rig.svc.control, &data, "proj", Some("tenant-x"))
+        .await
+        .unwrap();
+    assert!(!root.exists());
+    for t in TARGETS {
+        assert_eq!(rig.svc.control.remote_delete_pending(t).unwrap(), (1, 4));
+    }
+    assert_eq!(early_deletes(&rig), 4);
 }

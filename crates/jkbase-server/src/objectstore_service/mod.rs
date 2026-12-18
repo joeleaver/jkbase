@@ -48,7 +48,7 @@ mod request;
 mod s3;
 mod slow;
 
-pub(crate) use slow::handover::hand_over_root;
+pub(crate) use slow::handover::reap_orphan_roots;
 
 use console::{
     console_create_bucket, console_delete_bucket, console_delete_object, console_get_object,
@@ -285,6 +285,14 @@ impl ObjectStoreService {
         Ok(entry)
     }
 
+    /// `project_id`'s cached store, if one is open and still current. Never opens one.
+    fn cached_store(&self, project_id: &str) -> Option<Arc<ObjectStore>> {
+        let map = self.projects.lock().unwrap();
+        map.get(project_id)
+            .filter(|e| e.store.is_current())
+            .map(|e| e.store.clone())
+    }
+
     /// Enter `project_id`'s write gate and confirm, while holding it, that the project still
     /// exists and is `tenant_id`'s. `None` = gone or not theirs. The caller keeps the guard
     /// until its last write (see the module docs).
@@ -302,6 +310,16 @@ impl ObjectStoreService {
     pub fn invalidate(&self, project_id: &str) {
         let stale = self.projects.lock().unwrap().remove(project_id);
         close_off_runtime(stale);
+    }
+
+    /// [`invalidate`](Self::invalidate), returning once the entry's handle is dropped: with no
+    /// other holder (the caller holds the drained gate) the index is closed by then, so a root
+    /// removed next never receives its last flush.
+    pub(crate) async fn evict_now(&self, project_id: &str) {
+        let stale = self.projects.lock().unwrap().remove(project_id);
+        if let Some(entry) = stale {
+            let _ = tokio::task::spawn_blocking(move || drop(entry)).await;
+        }
     }
 
     /// Sweep every registered project's store: abort abandoned multipart uploads, reclaim

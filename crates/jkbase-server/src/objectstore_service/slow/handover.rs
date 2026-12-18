@@ -6,13 +6,15 @@
 //! would pay for unreadable bytes forever.
 //!
 //! Callers: project delete and the create-time purge (through [`ObjectStoreHooks`], holding the
-//! project's drained write gate — what stops the mover) and the boot sweep of unregistered roots
-//! (before any service runs).
+//! project's drained write gate — what stops the mover) and the boot sweep of unregistered,
+//! untombstoned roots ([`reap_orphan_roots`], before any service runs).
 
 use jkbase_control::api::{HookFuture, ObjectStoreHooks, SlowUsage};
 use jkbase_control::store::{LedgerOwner, RemoteDeleteRequest, Store};
 use jkbase_objectstore::{ObjectStore, RemoteRecord, RemoteState};
+use std::collections::HashSet;
 use std::path::Path;
+use tracing::{info, warn};
 
 use super::ledger::{Retired, record_retired};
 use crate::objectstore_service::ObjectStoreService;
@@ -66,6 +68,44 @@ pub(crate) async fn hand_over_root(
     }
 }
 
+/// The boot sweep's part: hand over and remove every object-store root no registered project
+/// owns. No owner is known for such a root, so its id is its own (`LedgerOwner::of`) — except
+/// a root whose project is TOMBSTONED (a delete whose cleanup hasn't finished): that one is
+/// skipped, left to the delete's retry, which charges the owner the tombstone names. Charging
+/// it here would bill the project id instead of the tenant (its tail escaping the tenant's
+/// cap), and the retry would then find the root gone. A tombstone list that can't be read
+/// keeps every root this pass.
+pub(crate) async fn reap_orphan_roots(
+    control: &Store,
+    data_dir: &Path,
+    is_registered: impl Fn(&str) -> bool,
+) {
+    let tombstoned: HashSet<String> = match control.list_project_tombstones() {
+        Ok(t) => t.into_iter().map(|t| t.project_id).collect(),
+        Err(e) => {
+            warn!(error = %e, "project tombstones unreadable: orphaned object-store roots kept this boot");
+            return;
+        }
+    };
+    let Ok(entries) = std::fs::read_dir(data_dir.join("objectstore")) else {
+        return;
+    };
+    for entry in entries.flatten().collect::<Vec<_>>() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        if is_registered(&id) || tombstoned.contains(&id) {
+            continue;
+        }
+        match hand_over_root(control, data_dir, &id, None).await {
+            Ok(()) => info!(project = %id, artifact = "objectstore", "reaped orphaned dir"),
+            Err(e) => warn!(project = %id, error = %e,
+                "orphaned object-store root KEPT: its slow-tier segments could not be handed over"),
+        }
+    }
+}
+
 /// Charge the early deletes (live objects and garbage: pending copies were never the tenant's
 /// object), then queue every copy of every segment in one transaction. Both are idempotent, so
 /// a pass that fails after either is simply run again.
@@ -114,8 +154,9 @@ impl ObjectStoreHooks for ObjectStoreService {
         tenant_id: Option<&'a str>,
     ) -> HookFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            // The cached entry goes first, so no request reuses the incarnation being removed.
-            self.invalidate(project_id);
+            // The cached entry goes first, so no request reuses the incarnation being removed,
+            // and is closed before the handover opens the root and removes it.
+            self.evict_now(project_id).await;
             hand_over_root(&self.control, &self.data_dir, project_id, tenant_id).await
         })
     }

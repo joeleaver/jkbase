@@ -238,11 +238,14 @@ async fn only_the_owner_can_delete_and_a_missing_project_is_404() {
 struct FakeObjectStore {
     fails: AtomicBool,
     releases: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    evictions: std::sync::Mutex<Vec<String>>,
     data_dir: std::sync::OnceLock<std::path::PathBuf>,
 }
 
 impl ObjectStoreHooks for FakeObjectStore {
-    fn evict(&self, _project_id: &str) {}
+    fn evict(&self, project_id: &str) {
+        self.evictions.lock().unwrap().push(project_id.to_string());
+    }
 
     fn release_root<'a>(
         &'a self,
@@ -282,9 +285,14 @@ async fn a_failed_slow_tier_handover_keeps_the_root_and_the_tombstone() {
     let obj = seed_state(&h);
     // The create itself purged once (a leftover root of an older delete), owner unknown.
     let before = fake.releases.lock().unwrap().len();
+    let evicted = |fake: &FakeObjectStore| fake.evictions.lock().unwrap().len();
+    let evicted_before = evicted(&fake);
 
     fake.fails.store(true, Ordering::SeqCst);
     assert_eq!(delete(&h, &h.owner, "app").await, 202);
+    // The drained delete evicted the cached store.
+    assert_eq!(evicted(&fake), evicted_before + 1);
+    assert_eq!(fake.evictions.lock().unwrap().last().unwrap(), "app");
     // The root (the only list of its remote segments) is still there, and so is the id's
     // tombstone, naming the failed step.
     assert!(obj.exists());
@@ -294,6 +302,7 @@ async fn a_failed_slow_tier_handover_keeps_the_root_and_the_tombstone() {
 
     fake.fails.store(false, Ordering::SeqCst);
     assert_eq!(retry_pending_project_deletes(&h.state).await, 0);
+    assert_eq!(evicted(&fake), evicted_before + 2, "the retry evicts again");
     assert!(!obj.exists());
     assert!(h.store.get_project_tombstone("app").unwrap().is_none());
     // Each pass charged the owner at delete (from the tombstone), never "nobody".

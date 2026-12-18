@@ -11,12 +11,18 @@
 //! any of its projects, sees them. Landed bytes count in the totals before the reservation
 //! drops, so the overlap only ever over-counts.
 //!
+//! **An overwrite reserves its full length**, not its net change. A replaced slow object that
+//! was moved retires into the early-delete tail and keeps counting for 30 days, so crediting it
+//! would under-count; one still waiting for the mover could be credited, but only racily (a
+//! concurrent delete of it between the check and the commit would leave both uncounted). So
+//! the new object needs room before the old one goes: an over-count, never an under-count.
+//!
 //! Slow bytes still count toward the ordinary storage quota while they are on our disk (the
 //! directory walk sees them, exactly as before); once moved they leave the directory and count
 //! only here. The design's separate quota is for exactly that.
 
 use jkbase_control::store::{LedgerOwner, QuotaLimits};
-use jkbase_objectstore::TierUsage;
+use jkbase_objectstore::{ObjectStore, TierUsage};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -194,14 +200,27 @@ impl ObjectStoreService {
         if !tokio::fs::try_exists(&root).await.unwrap_or(false) {
             return Ok(TierUsage::default());
         }
-        let entry = self.project_entry(project_id).await.map_err(|e| {
-            tracing::warn!(project = %project_id, error = %e, "slow budget: open store");
+        let refused = |what: &str, e: &dyn std::fmt::Display| {
+            tracing::warn!(project = %project_id, error = %e, "slow budget: {what}");
             SlowRefusal::unavailable("the slow-tier budget can't be checked; try again later")
-        })?;
-        entry.store.tier_usage().await.map_err(|e| {
-            tracing::warn!(project = %project_id, error = %e, "slow budget: tier usage");
-            SlowRefusal::unavailable("the slow-tier budget can't be checked; try again later")
-        })
+        };
+        // A cached store answers at once. Any other is opened for this read only, not cached:
+        // one tenant's many projects must not evict every other tenant's open stores.
+        if let Some(store) = self.cached_store(project_id) {
+            return store
+                .tier_usage()
+                .await
+                .map_err(|e| refused("tier usage", &e));
+        }
+        let opts = self.open_options(project_id);
+        let store = tokio::task::spawn_blocking(move || ObjectStore::open_with(&root, opts))
+            .await
+            .map_err(|e| refused("open store", &e))?
+            .map_err(|e| refused("open store", &e))?;
+        let usage = store.tier_usage().await;
+        // Closed (when no one else holds the root) before the gate is let go.
+        let _ = tokio::task::spawn_blocking(move || drop(store)).await;
+        usage.map_err(|e| refused("tier usage", &e))
     }
 }
 
