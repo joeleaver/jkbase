@@ -18,20 +18,19 @@
 //! early-deleted, so an owner holds at most ~31 rows per project that ever had slow objects
 //! (and slow is per-project, admin-granted: `slow_storage_bytes_max` defaults to 0).
 //!
-//! **Idempotent per segment.** Each counted segment id is remembered in [`SLOW_LEDGER_SEEN`]
-//! until its own expiry, after which a replay is a no-op anyway (the deletion is no longer
-//! early). To keep THAT table bounded against a loop of tiny overwrites, a row remembers at most
-//! [`MAX_SEEN_PER_LEDGER_ROW`] ids; past it, records still count but aren't remembered, so a
-//! crash-replay of one of them may count it twice. The error is an over-count, only for an owner
-//! deleting more than that many slow objects written on one day, and only on a replay.
+//! **Idempotent per segment, at any count.** Each counted segment is remembered in
+//! [`SLOW_LEDGER_SEEN`], keyed by project and segment id (not owner: a segment is charged once,
+//! whoever a later pass thinks owns it), until its own expiry, after which a replay is a no-op
+//! anyway (the deletion is no longer early). Nothing is ever counted unremembered: the sweep
+//! replays every remote-garbage row each pass, so an id forgotten early would be charged again
+//! every pass. The table holds one key per slow segment early-deleted in the last 30 days —
+//! each a provider upload by the mover, for which the engine's garbage and the remote-delete
+//! queue each hold a row too — and [`Store::prune_slow_ledger`] drops keys past their expiry.
 
 use super::*;
 
 /// The minimum a slow object is billed for, from its write.
 pub const SLOW_MIN_RETENTION_SECS: u64 = 30 * 86_400;
-/// Segment ids remembered per ledger row (see the module doc): bounds [`SLOW_LEDGER_SEEN`] to
-/// ~31 × this per project.
-pub const MAX_SEEN_PER_LEDGER_ROW: u64 = 10_000;
 /// Longest segment id accepted (engine ids are short hex; this is a sanity bound).
 const MAX_SEGMENT_ID: usize = 128;
 const DAY: u64 = 86_400;
@@ -71,7 +70,7 @@ pub struct LedgerRow {
     /// The latest write time (unix secs) among the merged objects: the row counts until this +
     /// [`SLOW_MIN_RETENTION_SECS`].
     pub latest_write: u64,
-    /// Records merged into this row (bounds the remembered ids).
+    /// Records merged into this row.
     pub entries: u64,
 }
 
@@ -132,7 +131,7 @@ impl Store {
                     continue;
                 }
                 let owner = e.owner.key()?;
-                let seen_key = format!("{owner}\0{}", e.segment_id);
+                let seen_key = format!("{}\0{}", e.project_id, e.segment_id);
                 if seen.get(seen_key.as_str())?.is_some() {
                     continue;
                 }
@@ -147,9 +146,7 @@ impl Store {
                 row.bytes = row.bytes.saturating_add(e.bytes);
                 row.latest_write = row.latest_write.max(written);
                 row.entries = row.entries.saturating_add(1);
-                if row.entries <= MAX_SEEN_PER_LEDGER_ROW {
-                    seen.insert(seen_key.as_str(), expires)?;
-                }
+                seen.insert(seen_key.as_str(), expires)?;
                 rows.insert(row_key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
                 counted += 1;
             }
