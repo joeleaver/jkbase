@@ -11,6 +11,7 @@ use crate::scheduler::scheduler_loop;
 use jkbase_control::api::{AppState, retry_pending_project_deletes};
 use jkbase_proxy::ActivityTracker;
 use jkbase_proxy::db_relay::DbRelayRegistry;
+use jkbase_proxy::edge::StaticEdge;
 use jkbase_proxy::l4_plane::L4Plane;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +24,7 @@ pub(crate) fn spawn_loops(
     db_backup_ctx: &DbBackupCtx,
     db_relay_registry: &Arc<DbRelayRegistry>,
     l4_plane: &Arc<L4Plane>,
+    static_edge: Option<StaticEdge>,
 ) {
     // Spawn log shipper loop (pulls guest logs into the persistent store)
     tokio::spawn(log_shipper_loop(
@@ -62,14 +64,15 @@ pub(crate) fn spawn_loops(
     ));
 
     // Spawn the metering + quota-enforcement loop. Samples per-project CPU,
-    // bandwidth, and storage into hourly rollup buckets and hibernates +
-    // blocks projects that exceed their monthly bandwidth cap.
+    // bandwidth (the TAPs, plus what the static edge served), and storage into hourly rollup
+    // buckets and hibernates + blocks projects that exceed their monthly bandwidth cap.
     tokio::spawn(metering_loop(
         planes.platform.clone(),
         planes.routing.clone(),
         planes.shipper.clone(),
         Some(db_relay_registry.clone()),
         Some(l4_plane.clone()),
+        static_edge,
     ));
 }
 
