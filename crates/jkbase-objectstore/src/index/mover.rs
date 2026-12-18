@@ -21,7 +21,7 @@ use crate::store::SwapOutcome;
 pub(crate) const RELEASE_BATCH: usize = 10_000;
 
 /// `meta` key: the sequence number of the last swap. Only ever grows.
-const SWAP_SEQ: &str = "tier.swap_seq";
+pub(super) const SWAP_SEQ: &str = "tier.swap_seq";
 
 impl Index {
     /// Record that remote segment `id` (plaintext `size` bytes) is about to be written to

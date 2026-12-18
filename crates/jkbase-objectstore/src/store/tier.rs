@@ -103,6 +103,24 @@ impl ObjectStore {
         self.inner.ix(|ix| ix.index_seq()).await
     }
 
+    /// Write a consistent copy of the index to `dst` (which must not exist) and return
+    /// the [`index_seq`](Self::index_seq) it contains: the backup ships the file, then
+    /// passes that number to [`release_local_after`](Self::release_local_after). Copied
+    /// inside one read transaction, so reads and writes carry on meanwhile; see
+    /// `index::snapshot`. The copy opens as the index of a root with [`open`](Self::open).
+    pub async fn snapshot_index(&self, dst: &Path) -> Result<u64> {
+        let dst = dst.to_path_buf();
+        self.inner.ix(move |ix| ix.snapshot_to(&dst)).await
+    }
+
+    /// After restoring the index from a backup, raise its swap sequence number past `n`,
+    /// the highest one used before the restore, so no later swap reuses a number a
+    /// pre-restore release already covers (which would free that swap's local copy
+    /// before any backup names its remote one).
+    pub async fn bump_seq_past(&self, n: u64) -> Result<()> {
+        self.inner.ixw(move |ix| ix.bump_seq_past(n)).await
+    }
+
     /// An index backup whose snapshot followed [`index_seq`](Self::index_seq) =
     /// `backup_seq` is off-host: the local segments displaced by swaps numbered at or
     /// below it are freed (unless a GET still reads them, in which case the sweeper frees
