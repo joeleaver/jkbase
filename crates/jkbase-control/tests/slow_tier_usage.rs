@@ -27,7 +27,7 @@ const STORED: SlowUsage = SlowUsage {
     pending_bytes: 1_000,
     objects: 7,
     pending_objects: 2,
-    awaiting_release_bytes: 0,
+    awaiting_release_bytes: 4_000,
     owner_in_force_bytes: 3 * TB + 1_000 + 500,
     owner_cap_bytes: 5 * TB,
 };
@@ -247,6 +247,10 @@ async fn the_summary_carries_the_projects_own_figures_and_cost() {
         ),
         (3 * TB, 1_000, 7, 2)
     );
+    assert_eq!(
+        stored.awaiting_release_bytes, 4_000,
+        "the waiting window's local bytes are shown"
+    );
     assert_eq!(stored.owner_cap_bytes, 5 * TB);
     assert_eq!(
         s.early_delete.bytes_in_force, 500,
@@ -264,6 +268,8 @@ async fn the_summary_carries_the_projects_own_figures_and_cost() {
         written_at,
         expires_at: written_at + slow_tier::MIN_BILLED_SECS,
     }];
+    // The awaiting bytes stay out of the slow estimate: they are billed as slow inside
+    // `moved_bytes` already, and their local copy as standard storage, never a third time here.
     let want = slow_tier::estimate(&EstimateInputs {
         live_bytes: Some(3 * TB + 1_000),
         read_bytes: TB / 4,

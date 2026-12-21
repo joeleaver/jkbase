@@ -1,6 +1,6 @@
 //! `GET /projects/{id}/slow-tier`: one project's slow tier as its owner sees it — stored bytes
-//! (moved vs not yet moved), budget and read cap, reads this month, the early-delete ledger and
-//! the month's estimated cost, priced from `jkbase_common::slow_tier::PRICING` here so no client
+//! (moved vs not yet moved, and moved copies' local bytes still awaiting release), budget and
+//! read cap, reads this month, the early-delete ledger and the month's estimated cost, priced from `jkbase_common::slow_tier::PRICING` here so no client
 //! carries its own copy of the price.
 //!
 //! Owner-or-operator only. Every tenant is hostile: a project that isn't the caller's answers
@@ -71,6 +71,7 @@ async fn summary(
                 pending_bytes: u.pending_bytes,
                 objects: u.objects,
                 pending_objects: u.pending_objects,
+                awaiting_release_bytes: u.awaiting_release_bytes,
                 owner_in_force_bytes: u.owner_in_force_bytes,
                 owner_cap_bytes: u.owner_cap_bytes,
             }),

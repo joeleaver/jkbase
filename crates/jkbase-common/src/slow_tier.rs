@@ -176,6 +176,12 @@ pub struct SlowStored {
     pub objects: u64,
     /// Of `objects`, those not yet moved.
     pub pending_objects: u64,
+    /// The waiting window: moved objects' local copies, still on this host's disk until every
+    /// remote copy reads back whole and the next confirmed index backup (nightly) covers the move. Billed BOTH ways meanwhile (Joe, 2026-12-21):
+    /// as slow, inside `moved_bytes`, and as standard storage, since the disk really is used. Not
+    /// in `estimate`, which is the slow bill only. Absent (0) from servers that predate it.
+    #[serde(default)]
+    pub awaiting_release_bytes: u64,
     /// The owner's slow bytes in force across all its projects (live plus early-delete tail):
     /// what a slow upload is refused against.
     pub owner_in_force_bytes: u64,
@@ -331,6 +337,18 @@ mod tests {
         });
         assert_eq!(e, Some(SlowCostEstimate::default()));
         assert_eq!(l, SlowEarlyDelete::default());
+    }
+
+    /// A summary from a server that predates the waiting window still parses, as 0 awaiting.
+    #[test]
+    fn stored_without_awaiting_release_parses_as_zero() {
+        let st: SlowStored = serde_json::from_str(
+            r#"{"moved_bytes":1,"pending_bytes":2,"objects":3,"pending_objects":1,
+                "owner_in_force_bytes":3,"owner_cap_bytes":9}"#,
+        )
+        .unwrap();
+        assert_eq!(st.awaiting_release_bytes, 0);
+        assert_eq!(st.moved_bytes, 1);
     }
 
     /// Unknown live bytes: no estimate (not one with $0 storage), while the ledger figures, which
