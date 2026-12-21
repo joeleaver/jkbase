@@ -5,10 +5,12 @@
 //!   from `backup.change_seq`, which every live-row change bumps. A delete removes it, so
 //!   a recreated key is born later than any send of its old self, and
 //!   [`Index::mark_sent`] can refuse to bring an old version back.
-//! - `backup_queue` holds the keys whose live version is still to send: standard-class,
-//!   all local, and not the one already sent. A slow-class object is never sent: the slow
-//!   tier is its off-host copy (it reaches it by the mover), and remote storage is never
-//!   backed up.
+//! - `backup_queue` holds the keys whose live version is still to send: all local,
+//!   standard-class or empty, and not the one already sent. A slow-class object with bytes
+//!   is never sent: the slow tier is its off-host copy (it reaches it by the mover), and
+//!   remote storage is never backed up. An empty one is: it costs one seal's bytes, and
+//!   until the mover takes it (or forever, on a host with no slow tier) nothing else holds
+//!   its key and metadata off-host, so a restore would lose it.
 //! - A key keeps its queue place from the change it began waiting (`queued_at`), not its
 //!   latest one: under a standing backlog, a key overwritten faster than the backlog drains
 //!   would otherwise never reach the front. The sender sends whatever is live at its turn.
@@ -23,9 +25,11 @@
 //!   `backup.named_bytes` counts what the named rows' files hold, `backup.named_files` the
 //!   named versions.
 //!
-//! Segment ids are unique per version (no CopyObject; [`Index::restore_local`] reuses ids,
-//! but only of slow-class objects, which are never sent), so one key's rows alone can name
-//! a segment.
+//! Segment ids are unique per version (no CopyObject), so one key's rows alone can name a
+//! segment. [`Index::restore_local`] reuses the ids of a slow object it brings back, which
+//! for an empty one may have been sent: the swap that made it remote unnamed that send's
+//! files (or, for a send never named, `settle_uploads` does), so the reused id starts with
+//! no `segment_sent` row.
 
 use super::*;
 use crate::store::{SentSegment, UnnamedSegment};
@@ -136,9 +140,11 @@ fn next_change(w: &WriteTransaction) -> Result<u64> {
     Ok(seq)
 }
 
-/// Whether a live version is one the sender takes. A manifest is all local or all remote.
+/// Whether a live version is one the sender takes (module docs). A manifest is all local or
+/// all remote; an empty object is one empty segment.
 fn queueable(meta: &ObjectMeta, segments: &[SegRef]) -> bool {
-    meta.storage_class.is_standard() && segments.iter().all(|s| s.remote.is_none())
+    let empty = segments.iter().all(|s| s.size == 0);
+    (meta.storage_class.is_standard() || empty) && segments.iter().all(|s| s.remote.is_none())
 }
 
 /// The backup half of [`replace_object`]: number the change, keep `key_state`, queue or

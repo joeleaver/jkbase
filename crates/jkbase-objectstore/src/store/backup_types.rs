@@ -107,7 +107,7 @@ pub struct BackupView {
     /// order. Slow-tier segments are never parts: the slow tier is their off-host copy.
     pub parts: Vec<ViewPart>,
     /// Live versions the copy doesn't hold, in key order: never sent yet, or slow-class
-    /// still local (the mover's to take, never the sender's).
+    /// with bytes still local (the mover's to take, never the sender's).
     pub not_backed_up: Vec<NotBackedUp>,
     /// Sealed bytes of `parts`, and versions they make up: equal to
     /// [`backup_named`](crate::ObjectStore::backup_named) at the same instant.
