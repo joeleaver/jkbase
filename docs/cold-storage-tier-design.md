@@ -480,6 +480,21 @@ it. Encryption means they can't scan the content, but complaints about a link st
 
 With one copy of customer objects (the 2026-12-18 decision), losing Virginia loses every object whose local copy was already freed.
 
+**So a copy is read back whole before its local one is freed** (`slow_remote::release`). After a confirmed index backup names
+the move, each copy must answer a `HEAD` for its exact version with its sealed size, and then every sealed chunk is fetched
+(ranged `GET`s of 4 MiB) and authenticated under the project's key. A copy that is gone, the wrong size or fails
+authentication puts the object back on its local segments to move again; a provider that won't answer keeps the local copy
+for the next round.
+
+- **Why not the provider's checksums.** The upload already sends a Content-MD5 and a signed SHA-256, so the provider
+  refuses anything but the bytes we read. What it reports afterwards (an ETag, or an `x-amz-checksum-*` header, which the
+  trial didn't test on OVH) describes what it was sent, not what it holds now, so it can't catch damage at rest. A multipart
+  upload's ETag isn't a digest of the bytes at all. Only reading the bytes back catches damage that keeps the size.
+- **Its cost.** One retrieval of the sealed bytes per moved object: $4.06 per TB on Infrequent Access, about 0.03% more
+  bytes than the plaintext. A check cut short by a provider error is paid again on the next round, and an object
+  restored after a failed check is moved and read back again. An object overwritten or deleted before its release needs no
+  check: nothing reads its copy any more, so its local segments are freed without asking the provider.
+
 Until a new file's segment has reached Virginia and an index copy names it, it exists only on our server. That is why indexes are copied hourly.
 
 ## Trial results
