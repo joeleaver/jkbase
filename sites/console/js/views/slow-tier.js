@@ -22,7 +22,8 @@ function body(s) {
   var p = s.pricing, e = s.estimate, st = s.stored;
   var b = fmtDecimalBytes;
   // Unknown stored figures (`stored` null) may hide a bill: show what is known, not "nothing".
-  var anything = !st || st.objects > 0 || s.early_delete.bytes_in_force > 0 ||
+  var awaiting = st ? (st.awaiting_release_bytes || 0) : 0;
+  var anything = !st || st.objects > 0 || awaiting > 0 || s.early_delete.bytes_in_force > 0 ||
     (e && e.total_micro_usd > 0);
   var parts = [];
   if (!s.enabled) {
@@ -70,6 +71,13 @@ function body(s) {
   } else {
     parts.push(row("Estimated cost this month", "Unavailable",
       "It needs the stored figures; no partial total is shown."));
+  }
+  // The waiting window (decided 2026-12-21: bill both). No standard storage price exists in
+  // code, so the bytes and the note only, never a `$` figure.
+  if (awaiting > 0) {
+    parts.push(row("Awaiting release", b(awaiting) + " of moved files still on local disk",
+      "Also billed as standard storage until freed, after the next confirmed index backup " +
+      "(usually nightly). Not in the estimate above."));
   }
   parts.push(h("div", { style: "font-size:11px;color:var(--text-dim);margin-top:4px" },
     "$" + p.stored_usd_per_tb_month + " per TB-month, $" + p.read_usd_per_tb + " per TB read, " +
