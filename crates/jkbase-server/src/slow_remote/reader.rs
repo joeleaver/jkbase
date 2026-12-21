@@ -48,6 +48,7 @@ use jkbase_objectstore::{RemoteCopy, RemotePlacement, RemoteReader};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Plaintext bytes fetched per provider request: 16 chunks.
 pub(crate) const WINDOW: u64 = 16 * jkbase_seal::layout::CHUNK;
@@ -224,11 +225,20 @@ impl Plan {
             .targets
             .get(&copy.target)
             .ok_or("target not configured")?;
+        let received = AtomicU64::new(0);
+        // Dropped before the read reports (the request aborted it: a delete draining the
+        // project, a client gone): what the provider already sent is reported all the same.
+        let mut unreported = Unreported {
+            plan: self,
+            received: &received,
+            armed: true,
+        };
         let read = {
             // Never closed, so acquiring only waits.
             let _turn = self.gets.acquire().await.map_err(|e| e.to_string())?;
-            read_span(target, copy, &self.key, range).await
+            read_span(target, copy, &self.key, range, &received).await
         };
+        unreported.armed = false;
         if read.fetched > 0 {
             SlowStats::add(&self.stats.fetched_bytes, read.fetched);
         }
@@ -239,6 +249,28 @@ impl Plan {
             m.fetched(read.fetched, delivered);
         }
         read.plain.map_err(|e| e.to_string())
+    }
+}
+
+/// Reports a dropped read's bytes received as fetched, nothing delivered: the provider bills
+/// them. Inside a request the report goes to its scope (a task-local future drops its inner
+/// future with the task-local still set), which the front settles after the request ends.
+struct Unreported<'a> {
+    plan: &'a Plan,
+    received: &'a AtomicU64,
+    armed: bool,
+}
+
+impl Drop for Unreported<'_> {
+    fn drop(&mut self) {
+        let n = self.received.load(Ordering::Relaxed);
+        if !self.armed || n == 0 {
+            return;
+        }
+        SlowStats::add(&self.plan.stats.fetched_bytes, n);
+        if let Some(m) = &self.plan.meter {
+            m.fetched(n, 0);
+        }
     }
 }
 
@@ -266,7 +298,7 @@ impl std::fmt::Display for SpanError {
 }
 
 /// What one ranged read of one copy got: the plaintext, or why not, and the sealed bytes the
-/// provider sent either way (what it bills).
+/// provider sent either way (what it bills), a read refused part-way included.
 pub(crate) struct SpanRead {
     pub(crate) plain: Result<Bytes, SpanError>,
     pub(crate) fetched: u64,
@@ -274,12 +306,14 @@ pub(crate) struct SpanRead {
 
 /// Plaintext `range` (non-empty, inside the segment) of `copy` at `target`: one ranged `GET`
 /// of the copy's exact version for the whole chunks that hold it, every chunk authenticated.
-/// Shared by reads and by the release check's read-back (`release`).
+/// Shared by reads and by the release check's read-back (`release`). Each body byte is added
+/// to `received` as it arrives, so a caller whose read is dropped still knows what was sent.
 pub(crate) async fn read_span(
     target: &Target,
     copy: &RemoteCopy,
     key: &DataKey,
     range: std::ops::Range<u64>,
+    received: &AtomicU64,
 ) -> SpanRead {
     let fail = |e: SpanError| SpanRead {
         plain: Err(e),
@@ -297,18 +331,26 @@ pub(crate) async fn read_span(
         Ok(s) => s,
         Err(e) => return fail(SpanError::Corrupt(e.to_string())),
     };
-    let sealed = match target
+    let got = target
         .client
-        .get_range(&name, &copy.version_id, span.sealed_bytes.clone())
-        .await
-    {
+        .get_range_counted(&name, &copy.version_id, span.sealed_bytes.clone(), received)
+        .await;
+    let fetched = received.load(Ordering::Relaxed);
+    let sealed = match got {
         Ok(b) => b,
         Err(e) if e.status().map(|s| s.as_u16()) == Some(404) => {
-            return fail(SpanError::Gone(e.to_string()));
+            return SpanRead {
+                plain: Err(SpanError::Gone(e.to_string())),
+                fetched,
+            };
         }
-        Err(e) => return fail(SpanError::Provider(e.to_string())),
+        Err(e) => {
+            return SpanRead {
+                plain: Err(SpanError::Provider(e.to_string())),
+                fetched,
+            };
+        }
     };
-    let fetched = sealed.len() as u64;
     let plain = jkbase_seal::open_span(
         &key.object_key(&oid),
         &oid,

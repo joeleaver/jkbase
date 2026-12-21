@@ -1,6 +1,7 @@
 //! Slow reads charged as they cost, through the S3 front with the remote side on (a fake
 //! provider): a moved object by the bytes fetched, an unmoved one by the bytes served, and a
-//! read past the cap refused before anything is fetched.
+//! read past the cap refused before anything is fetched, and a fetch a project delete cuts off
+//! charged what the provider had sent.
 
 use super::slow_tier::set_slow;
 use super::*;
@@ -21,7 +22,7 @@ struct Rig {
     secret: String,
     keys: Arc<BackupKeys>,
     stats: Arc<SlowStats>,
-    _s3: FakeS3,
+    s3: FakeS3,
 }
 
 impl Drop for Rig {
@@ -75,7 +76,7 @@ async fn rig(tag: &str, read_max: u64) -> Rig {
         secret: a.secret_key,
         keys,
         stats,
-        _s3: s3,
+        s3,
     };
     assert_eq!(
         rig.get_req(signed("PUT", "/bkt", &rig.akid, &rig.secret, ""))
@@ -253,4 +254,37 @@ async fn usage_and_counters_report_a_move() {
         (stats.targets, stats.keys, stats.moved_objects),
         (1, true, 1)
     );
+}
+
+/// A delete draining the project wins the race with a read whose provider fetch is mid-body:
+/// the request is dropped before the fetch reports, and the bytes the provider already sent
+/// (and bills) are charged all the same.
+#[tokio::test]
+async fn a_fetch_cut_off_by_a_delete_is_charged_what_was_sent() {
+    let rig = rig("meter-cut", 10_000_000).await;
+    rig.put_slow("a", 5000).await;
+    rig.move_all().await;
+    let sent = Arc::new(tokio::sync::Notify::new());
+    const SENT: usize = 700;
+    rig.s3.state().stall_get_body = Some((SENT, sent.clone()));
+    let req = signed("GET", "/bkt/a", &rig.akid, &rig.secret, "");
+    let get = tokio::spawn(rig.app.clone().oneshot(req));
+    tokio::time::timeout(Duration::from_secs(5), sent.notified())
+        .await
+        .expect("the provider sent part of the body");
+    // Long enough for the client to have read what was sent.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!get.is_finished(), "the fetch should be stalled mid-body");
+    let drained = tokio::time::timeout(
+        Duration::from_secs(5),
+        rig.svc.gates.drain("proj", Duration::from_secs(5)),
+    )
+    .await
+    .expect("drain hung")
+    .expect("drain timed out");
+    let (st, _) = status_body(get.await.unwrap().unwrap()).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    drop(drained);
+    assert_eq!(rig.fetched(), SENT as u64, "counted as fetched");
+    assert_eq!(rig.charged(), SENT as u64, "charged to the project");
 }

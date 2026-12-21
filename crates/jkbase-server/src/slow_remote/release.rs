@@ -44,6 +44,7 @@ use anyhow::Result;
 use futures_util::StreamExt;
 use jkbase_objectstore::{ObjectStore, ReleaseCandidate, RemoteCopy, RestoreOutcome, SegRef};
 use jkbase_seal::DataKey;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -307,7 +308,7 @@ async fn check_copy(
     let mut at = 0;
     while at < plain {
         let end = (at + VERIFY_WINDOW).min(plain);
-        let read = read_span(target, copy, key, at..end).await;
+        let read = read_span(target, copy, key, at..end, &AtomicU64::new(0)).await;
         SlowStats::add(&stats.verified_bytes, read.fetched);
         match read.plain {
             Ok(_) => {}
@@ -345,18 +346,20 @@ async fn verify_empty(
         skip: 0,
         take: 0,
     };
-    let sealed = match target
+    let received = AtomicU64::new(0);
+    let got = target
         .client
-        .get_range(&name, &copy.version_id, span.sealed_bytes.clone())
-        .await
-    {
+        .get_range_counted(&name, &copy.version_id, span.sealed_bytes.clone(), &received)
+        .await;
+    // Billed whether or not the read succeeded.
+    SlowStats::add(&stats.verified_bytes, received.load(Ordering::Relaxed));
+    let sealed = match got {
         Ok(b) => b,
         Err(e) if e.status().map(|s| s.as_u16()) == Some(404) => {
             return Err(CopyFault::Missing(e.to_string()));
         }
         Err(e) => return Err(CopyFault::Unknown(e.to_string())),
     };
-    SlowStats::add(&stats.verified_bytes, sealed.len() as u64);
     jkbase_seal::open_span(
         &key.object_key(&oid),
         &oid,

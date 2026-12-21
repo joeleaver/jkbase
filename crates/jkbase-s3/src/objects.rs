@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Seek};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use tokio::io::AsyncWriteExt;
 
 /// Files up to this size go up in one PUT; larger ones as a multipart upload (S3 caps a
@@ -310,6 +311,20 @@ impl S3Client {
 
     /// Read bytes `range` (end exclusive, non-empty) of one version.
     pub async fn get_range(&self, key: &str, version_id: &str, range: Range<u64>) -> Result<Bytes> {
+        self.get_range_counted(key, version_id, range, &AtomicU64::new(0))
+            .await
+    }
+
+    /// [`get_range`](Self::get_range), adding each body byte to `received` as it arrives: what
+    /// the provider sent (and bills) is known even when the read fails part-way or the future is
+    /// dropped before it finishes.
+    pub async fn get_range_counted(
+        &self,
+        key: &str,
+        version_id: &str,
+        range: Range<u64>,
+        received: &AtomicU64,
+    ) -> Result<Bytes> {
         if range.start >= range.end {
             return Err(Error::Protocol("empty range".into()));
         }
@@ -338,7 +353,7 @@ impl S3Client {
             )));
         }
         // A whole object sent in place of a range is refused once it passes `want`, unread.
-        let body = crate::body::capped(resp, want, key).await?;
+        let body = crate::body::capped_counted(resp, want, key, received).await?;
         if body.len() as u64 != want {
             return Err(Error::Protocol(format!(
                 "{key}: asked for {want} bytes at {}, got {}",

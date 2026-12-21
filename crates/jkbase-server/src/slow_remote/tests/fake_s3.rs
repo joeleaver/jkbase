@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap};
+use futures_util::StreamExt;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
@@ -42,6 +43,9 @@ pub(crate) struct FakeState {
     pub(crate) range_gets: usize,
     /// GET and HEAD requests received, refused ones included.
     pub(crate) gets: usize,
+    /// The next ranged GET sends this many body bytes, signals the `Notify`, then stalls
+    /// forever (a read cut off mid-body by whoever drops it).
+    pub(crate) stall_get_body: Option<(usize, Arc<tokio::sync::Notify>)>,
 }
 
 impl FakeState {
@@ -301,6 +305,23 @@ async fn handle(
                     let b = b.min(total - 1);
                     let cr = format!("bytes {a}-{b}/{total}");
                     let chunk = data[a as usize..=b as usize].to_vec();
+                    if let Some((n, sent)) = s.stall_get_body.take() {
+                        let head = Bytes::from(chunk[..n.min(chunk.len())].to_vec());
+                        let body = futures_util::stream::once(async move {
+                            Ok::<_, std::io::Error>(head)
+                        })
+                        .chain(futures_util::stream::once(async move {
+                            sent.notify_one();
+                            std::future::pending::<std::io::Result<Bytes>>().await
+                        }));
+                        return (
+                            StatusCode::PARTIAL_CONTENT,
+                            common,
+                            [("content-range", cr)],
+                            Body::from_stream(body),
+                        )
+                            .into_response();
+                    }
                     (
                         StatusCode::PARTIAL_CONTENT,
                         common,
