@@ -1,0 +1,95 @@
+name: Promote
+
+# The only way `main` (what prod deploys) moves: fast-forward it to a `develop` commit whose landing
+# run passed (docs/ci-tiers.md). Run it from develop:
+#
+#   gh workflow run promote.yml --ref develop -f sha=<full develop sha>
+#
+# `main`'s rulesets refuse every push except one made with the `promote main` deploy key, whose
+# private half lives only in the `promote` environment's PROMOTE_DEPLOY_KEY secret; that
+# environment deploys from `develop` alone, so only this file as reviewed onto develop can use it.
+# GitHub's own required-status rule can't do this job by itself: it passes a push when ANY new
+# commit in it carries the status (so a feature commit on top of landed develop commits would get
+# through), and any branch's workflow can post that status. Hence the checks below, on the exact
+# commit and against the landing run itself, before pushing.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "develop commit to promote (full 40-hex sha, with a green landing run)"
+        required: true
+
+permissions:
+  contents: read
+  actions: read # the runs and jobs API, for the landing-run check
+
+# One promotion at a time; never cancel one mid-push.
+concurrency:
+  group: promote
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    environment: promote
+    steps:
+      - name: Commit id is a full sha
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be 40 lowercase hex chars"; exit 1; }
+
+      - uses: actions/checkout@v5
+        with:
+          ref: develop
+          fetch-depth: 0
+          ssh-key: ${{ secrets.PROMOTE_DEPLOY_KEY }}
+
+      - name: On develop, a fast-forward of main
+        id: ancestry
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          git fetch --no-tags origin develop main
+          git merge-base --is-ancestor "$SHA" origin/develop \
+            || { echo "::error::$SHA is not on develop"; exit 1; }
+          git merge-base --is-ancestor origin/main "$SHA" \
+            || { echo "::error::$SHA is not a fast-forward of main"; exit 1; }
+          if [ "$(git rev-parse origin/main)" = "$SHA" ]; then
+            echo "already_main=true" >> "$GITHUB_OUTPUT"
+            echo "### main is already at $SHA" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Proof the landing tier passed on this exact commit: a run of ci.yml for a PUSH to develop
+      # whose `landing-gate` job succeeded. Not the `landing` status: any branch's workflow can ask
+      # for `statuses: write` and post one as github-actions[bot]. A push run whose head_branch is
+      # `develop` comes from a push to (protected) develop running its reviewed ci.yml, or from a
+      # TAG named `develop` (head_branch is the tag name then); the `tags` ruleset lets no tag but
+      # `cli-v*` be created, which closes that.
+      - name: Landing run passed on this commit
+        env:
+          SHA: ${{ inputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ids="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=develop&per_page=100" \
+            | jq -r --arg sha "$SHA" '.workflow_runs[]
+                | select(.head_sha == $sha and .event == "push" and .head_branch == "develop"
+                         and .path == ".github/workflows/ci.yml") | .id')"
+          for id in $ids; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?filter=latest&per_page=100" \
+                 | jq -e 'any(.jobs[]; .name == "landing-gate" and .conclusion == "success")' >/dev/null; then
+              echo "landing passed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+              exit 0
+            fi
+          done
+          echo "::error::no develop push run of ci.yml with a successful landing-gate on $SHA"
+          exit 1
+
+      - name: Fast-forward main
+        if: steps.ancestry.outputs.already_main != 'true'
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          git push origin "$SHA:refs/heads/main"
+          echo "### main is now $SHA" >> "$GITHUB_STEP_SUMMARY"

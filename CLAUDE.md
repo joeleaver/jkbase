@@ -78,18 +78,13 @@ cargo build -p jkbase-agent --release --target x86_64-unknown-linux-musl
 cd sdk/js && node --test objectstore.test.mjs
 ```
 
-### Releasing the CLI
+### Branches, CI tiers, releases
 
-Users install prebuilt binaries (`sites/www/install.sh` / `install.ps1`, served from jkbase.app) and
-update with `jkbase upgrade`; both pull GitHub Releases tagged `cli-v<version>`. The CLI and
-`jkbase-common` share `[workspace.package] version`, which the server advertises at `GET /cli`. To
-release: bump that version, merge, run the "Release CLI" workflow by hand on main (PRs build only
-Linux and Windows; macOS runs there and on the tag), push tag `cli-v<version>` on main (`.github/workflows/release.yml`
-builds linux/macOS/windows, signs `SHA256SUMS` in the `cli-release` environment and publishes),
-and only then deploy the server — otherwise it advertises
-a release that doesn't exist yet. Bump `MIN_CLI_VERSION` (`jkbase-common/src/cli_version.rs`) only
-for a breaking API change. All installers verify the release signature fail-closed; keys,
-setup and rotation are in `docs/cli-release-signing.md`.
+PRs target `develop` (the default branch); branch from `origin/develop`. `main` is what prod deploys
+and moves only by promotion (`gh workflow run promote.yml --ref develop -f sha=<sha>`, a `develop`
+commit whose landing run passed); nobody can push to it. Per-PR checks test only the crates a PR changes (docs-only PRs build nothing); every
+`develop` push runs the full suite. Tiers, protection, promotion and the CLI release steps are in
+`docs/ci-tiers.md`: read it before changing CI or branch rules, promoting, or releasing.
 
 Toolchain is pinned in `rust-toolchain.toml`. `.github/workflows/ci.yml` is the source of truth for
 what must pass.
