@@ -118,12 +118,9 @@ async fn get(proxy_port: u16, host: &str) -> (String, String) {
 #[tokio::test]
 async fn wildcard_routes_one_label_behind_exact_hosts_over_plain_http() {
     let backend_port = spawn_host_echo_backend().await;
-    let proxy_port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Pre-bound and handed to `serve` (never bind-drop-rebind: a parallel test can take the port).
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
 
     // Two projects (both "running" on the echo backend); sites tell them apart.
     let domains = new_domain_map();
@@ -139,6 +136,7 @@ async fn wildcard_routes_one_label_behind_exact_hosts_over_plain_http() {
             .insert(key.to_string(), "127.0.0.1".to_string());
     }
     let mut cfg = config(proxy_port, backend_port);
+    cfg.http_listener = Some(proxy_listener);
     cfg.domains = Some(domains.clone());
     let r = routes.clone();
     tokio::spawn(async move {

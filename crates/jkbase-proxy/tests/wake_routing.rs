@@ -81,12 +81,9 @@ async fn get(proxy_port: u16, host: &str) -> (String, String) {
 #[tokio::test]
 async fn http_wake_uses_the_app_seam_never_the_db_seam() {
     let backend_port = spawn_backend().await;
-    let proxy_port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Pre-bound and handed to `serve` (never bind-drop-rebind: a parallel test can take the port).
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
 
     // A known host with NO route = a hibernated project the proxy must wake.
     let domains = new_domain_map();
@@ -118,7 +115,7 @@ async fn http_wake_uses_the_app_seam_never_the_db_seam() {
         backend_port,
         relay_idle_timeout: Duration::from_secs(600),
         max_concurrent_upgrades: 64,
-        http_listener: None,
+        http_listener: Some(proxy_listener),
         https_listener: None,
         db_auth_callback: None,
         db_relay_registry: None,

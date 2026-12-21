@@ -96,13 +96,12 @@ fn config(proxy_port: u16, backend_port: u16, mail_addr: Option<String>) -> Prox
     }
 }
 
-async fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A bound loopback listener for the proxy, and its port. The listener itself goes to
+/// `serve` via `http_listener`: binding, dropping and re-binding the port races parallel tests.
+async fn proxy_listener() -> (TcpListener, u16) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    (l, port)
 }
 
 /// POST `len` bytes to `host` → (status line, body).
@@ -147,7 +146,7 @@ async fn post(proxy_port: u16, host: &str, len: usize) -> (String, String) {
 async fn mail_host_streams_a_large_send_to_the_edge() {
     let edge = spawn_backend("edge").await;
     let tenant = spawn_backend("tenant").await;
-    let proxy_port = free_port().await;
+    let (listener, proxy_port) = proxy_listener().await;
     // A (impossible, since `mail` is reserved) tenant claim on `mail` must still lose to the edge.
     let domains = new_domain_map();
     domains.write().await.insert(
@@ -164,6 +163,7 @@ async fn mail_host_streams_a_large_send_to_the_edge() {
         .await
         .insert("mail".into(), "127.0.0.1".into());
     let mut cfg = config(proxy_port, tenant, Some(format!("127.0.0.1:{edge}")));
+    cfg.http_listener = Some(listener);
     cfg.domains = Some(domains);
     let tok = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(serve(cfg, routes, tok.clone()));
@@ -185,11 +185,13 @@ async fn mail_host_streams_a_large_send_to_the_edge() {
 
 #[tokio::test]
 async fn mail_host_without_an_edge_is_not_routed() {
-    let proxy_port = free_port().await;
+    let (listener, proxy_port) = proxy_listener().await;
     let tenant = spawn_backend("tenant").await;
     let tok = tokio_util::sync::CancellationToken::new();
+    let mut cfg = config(proxy_port, tenant, None);
+    cfg.http_listener = Some(listener);
     let task = tokio::spawn(serve(
-        config(proxy_port, tenant, None),
+        cfg,
         new_routing_table(),
         tok.clone(),
     ));
