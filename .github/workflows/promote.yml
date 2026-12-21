@@ -16,12 +16,12 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: "develop commit to promote (full 40-hex sha, with a green `landing` status)"
+        description: "develop commit to promote (full 40-hex sha, with a green landing run)"
         required: true
 
 permissions:
   contents: read
-  statuses: read
+  actions: read # the runs and jobs API, for the landing-run check
 
 # One promotion at a time; never cancel one mid-push.
 concurrency:
@@ -63,8 +63,10 @@ jobs:
 
       # Proof the landing tier passed on this exact commit: a run of ci.yml for a PUSH to develop
       # whose `landing-gate` job succeeded. Not the `landing` status: any branch's workflow can ask
-      # for `statuses: write` and post one as github-actions[bot]. A push run on develop, though,
-      # only comes from a push to (protected) develop, and runs develop's reviewed ci.yml.
+      # for `statuses: write` and post one as github-actions[bot]. A push run whose head_branch is
+      # `develop` comes from a push to (protected) develop running its reviewed ci.yml, or from a
+      # TAG named `develop` (head_branch is the tag name then); the `tags` ruleset lets no tag but
+      # `cli-v*` be created, which closes that.
       - name: Landing run passed on this commit
         env:
           SHA: ${{ inputs.sha }}

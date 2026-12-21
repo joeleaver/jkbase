@@ -69,10 +69,13 @@ never starts stays pending and the PR cannot merge.
   HEAD:main` from a feature branch on top of landed-but-unpromoted develop commits would have landed
   unreviewed code. Worse, any branch's workflow can request `statuses: write` and post `landing` as
   github-actions[bot]. So Promote trusts neither: it checks the exact commit, and the landing run
-  itself (event `push`, branch `develop`, `ci.yml`, `landing-gate` succeeded), which only a push to
-  protected `develop` can create.
+  itself (event `push`, branch `develop`, `ci.yml`, `landing-gate` succeeded). Only a push to
+  protected `develop` can create that run, or a tag named `develop` (a tag push run's head_branch is
+  the tag name), which the `tags` ruleset forbids.
 - **`landing` status**: posted by `landing-gate` (ci.yml) for the ruleset backstop and for humans.
   A status posted by a person's token is from the wrong app and refused.
+- **Tags** (ruleset `tags`, no bypass): no tag may be created except `cli-v*`. Without it a tag
+  named `develop` on a commit with a doctored ci.yml would fake a landing run for Promote.
 - **`cli-v*` tags** keep their own guard: the `cli-release` environment only deploys from those tags,
   and `release.yml` refuses a tag whose commit is not on `main`.
 - **Rotating the deploy key:** add a new write deploy key, `gh secret set PROMOTE_DEPLOY_KEY --env

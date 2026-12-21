@@ -7,7 +7,7 @@ name: CI
 #   these jobs are required on `develop` and a path-filtered required check stays pending forever.
 # - per landing: every push to `develop` runs everything, then `landing-gate` posts the `landing`
 #   status. Only the Promote workflow (promote.yml) can move `main`, and only to a `develop`
-#   commit carrying that status.
+#   commit whose develop push run here had a successful `landing-gate`.
 # No `push: main` trigger: main only ever receives commits that already passed here.
 on:
   push:
