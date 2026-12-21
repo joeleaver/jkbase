@@ -5,9 +5,9 @@ name: CI
 #   PR changes and their dependents (tools/ci/scope.py). A docs-only PR passes every job here
 #   without building: the check runs and succeeds, it is never skipped or path-filtered, because
 #   these jobs are required on `develop` and a path-filtered required check stays pending forever.
-# - per landing: every push to `develop` runs everything, then `landing-gate` records a deployment
-#   to the `landing` environment. `main` takes only commits with that deployment, so promotion
-#   (`git push origin <sha>:main`) can only move it to a commit whose landing run passed.
+# - per landing: every push to `develop` runs everything, then `landing-gate` posts the `landing`
+#   status. Only the Promote workflow (promote.yml) can move `main`, and only to a `develop`
+#   commit carrying that status.
 # No `push: main` trigger: main only ever receives commits that already passed here.
 on:
   push:
@@ -197,16 +197,27 @@ jobs:
         if: steps.scope.outputs.docs_only != 'true'
         run: sudo tools/setup-bridge.test.sh
 
-  # Per landing: the commit `main` may be promoted to. Runs only for a push to `develop`, and only
-  # when every job above succeeded (the implicit `success()` of `needs`: a failed, cancelled or
-  # skipped job skips this one). Its job records a deployment to the `landing` environment, whose
-  # branch policy allows `develop` alone, and `main`'s ruleset requires that deployment on any commit
-  # pushed to it. No step here does anything: the successful deployment IS the gate.
+  # Per landing: marks the commit as promotable. Runs only for a push to `develop`, and only when
+  # every job above succeeded (the implicit `success()` of `needs`: a failed, cancelled or skipped
+  # job skips this one). It posts the commit status `landing`, which the Promote workflow and
+  # `main`'s ruleset both require (pinned to the GitHub Actions app, so a status posted by hand does
+  # not count). The `landing` environment allows only `develop`, so even a workflow edited to run
+  # this job elsewhere fails before posting. No job anywhere may be NAMED `landing`: a check run of
+  # that name from the same app would satisfy the ruleset too.
   landing-gate:
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
     needs: [build-test-lint, js-sdk, tools]
     runs-on: ubuntu-latest
     environment: landing
+    permissions:
+      statuses: write
     steps:
-      - name: Landing tier passed
-        run: echo "landing passed for $GITHUB_SHA; promote with git push origin $GITHUB_SHA:main"
+      - name: Post the landing status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state=success -f context=landing \
+            -f description="full suite passed on develop: promotable" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          echo "promote with: gh workflow run promote.yml --ref develop -f sha=$GITHUB_SHA"

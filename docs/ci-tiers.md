@@ -10,18 +10,20 @@ says why and how the pieces fit.
   from `origin/develop`. A PR merges once it has a fresh-agent review and its per-PR checks are green.
 - **`main` is what prod runs.** `tools/deploy-server.sh` does `git pull --ff-only` in the prod
   checkout, which tracks `main`. Nothing but promotion moves `main`.
-- **Promotion** fast-forwards `main` to a `develop` commit whose landing run passed:
+- **Promotion** fast-forwards `main` to a `develop` commit whose landing run passed, and only the
+  Promote workflow (`.github/workflows/promote.yml`) can do it:
 
   ```bash
-  git fetch origin
-  git push origin <sha>:main      # <sha>: a develop commit with a green landing-gate
+  sha=$(gh api repos/joeleaver/jkbase/commits/develop/status --jq 'select(any(.statuses[]; .context=="landing" and .state=="success")) | .sha')
+  gh workflow run promote.yml --ref develop -f sha=$sha    # then: gh run watch
   ```
 
-  Find the newest promotable commit with
-  `gh run list --workflow CI --branch develop --event push --status success --limit 1 --json headSha`.
-  The push is refused unless `<sha>` has a successful deployment to the `landing` environment (the
-  `main` ruleset's deployment rule) and is a fast-forward of `main` (its no-force-push rule). Promote whenever `develop` is green with something worth shipping, at least
-  daily while work lands, and before every release or prod deploy. The jkbase master session owns
+  (Empty `sha` means develop's tip has no green landing run yet: wait for it, or pick an older
+  commit with `gh run list --workflow CI --branch develop --event push --status success`.) The
+  workflow checks the commit is on `develop`, fast-forwards `main`, and carries a `landing` status
+  from GitHub Actions, then pushes it with the promote deploy key. Nobody can `git push` to `main`,
+  admins included. Promote whenever `develop` is green with something worth shipping, at least daily
+  while work lands, and before every release or prod deploy. The jkbase master session owns
   watching `develop` and promoting. If merges arrive faster than a landing run, each run is cancelled
   by the next and nothing becomes promotable: hold merges briefly to let one run finish.
 
@@ -30,7 +32,7 @@ says why and how the pieces fit.
 | Tier | When | What runs | Required where |
 |---|---|---|---|
 | **Per PR** | every `pull_request` | `build-test-lint`: workspace clippy (`-D warnings`), `cargo check -p jkbase-server` without test-support, the I-2/I-3 invariant gates, and `cargo test` for the crates the PR changes **plus every workspace crate depending on them** (feature-gated substrate backends only when `jkbase-substrate` is selected). `js-sdk`: SigV4 cross-validation. `tools`: rhypedb cover guard, scope-selection tests, bridge egress netns test. | `develop`: `build-test-lint`, `js-sdk`, `tools` |
-| **Per landing** | every push to `develop` | All of the above with `cargo test --workspace` and every substrate backend, then `landing-gate` (needs all three green) records a deployment to the `landing` environment. Superseded runs are cancelled (`concurrency`), so one run covers a burst of merges. | `main`: a successful `landing` deployment on the pushed commit |
+| **Per landing** | every push to `develop` | All of the above with `cargo test --workspace` and every substrate backend, then `landing-gate` (needs all three green) posts the `landing` status. Superseded runs are cancelled (`concurrency`), so one run covers a burst of merges. | `main`: `landing` (checked by Promote and by the ruleset) |
 | **Per release** | by hand, before a CLI release | `Release CLI` (`.github/workflows/release.yml`) on `main` via `workflow_dispatch`: all five targets including macOS, plus the installer tests. PRs touching the CLI run its Linux/Windows subset (path-filtered, so it is never a required check). | before tagging `cli-v*` |
 
 **Test selection** (`tools/ci/scope.py`, tests in `tools/ci/scope.test.py`) maps the PR's changed
@@ -49,18 +51,31 @@ rest of its own steps, so the check runs and succeeds. A `.md` that Rust code `i
 code, and so does a `.md` inside a crate whose name any of that crate's `.rs` files mention. Never put workflow-level `paths`/`paths-ignore` on a required workflow: a required check that
 never starts stays pending and the PR cannot merge.
 
-## Protection (rulesets, no bypass actors, so admins too)
+## Protection (rulesets; admins included)
 
-- **`develop`** (`protect develop`): changes only through a pull request (0 GitHub approvals: the
-  required review is the fresh-agent review, which cannot approve under the author's own account);
-  `build-test-lint`, `js-sdk`, `tools` must pass, from GitHub Actions; no force-push; no deletion.
-- **`main`** (`protect main`): every pushed commit needs a successful deployment to `landing`; no
-  force-push; no deletion. No pull-request rule, because promotion is a push. The `landing`
-  environment's branch policy allows only `develop`, so only a `develop` push run can produce that
-  deployment through a workflow, and `develop` only holds reviewed PRs. The gate assumes nobody with
-  write access creates `landing` deployments by hand through the REST API: never do that, and never
-  give a workflow `deployments: write`. (Fork PRs only ever get a read-only token.)
-- **`cli-v*` tags** keep their own guard: the `cli-release` environment only deploys from those tags.
+- **`develop`** (ruleset `protect develop`, no bypass): changes only through a pull request (0 GitHub
+  approvals: the required review is the fresh-agent review, which cannot approve under the author's
+  own account); `build-test-lint`, `js-sdk`, `tools` must pass, from GitHub Actions; no force-push;
+  no deletion.
+- **`main`**, two rulesets:
+  - `main updates`: nobody may update `main`, except the `promote main` deploy key (its only bypass).
+    Its private half exists only as the `PROMOTE_DEPLOY_KEY` secret of the `promote` environment,
+    which deploys from `develop` alone, so only `promote.yml` as reviewed onto develop can use it.
+  - `protect main` (no bypass, so the deploy key too): the `landing` status from GitHub Actions
+    (app 15368) is required; no force-push; no deletion.
+- **Why a workflow and not a plain push with a required status**, tested 2026-12-21 on throwaway
+  branches: a ruleset's `required_deployments` is not checked on pushes at all, and a required
+  status check passes a push when *any* new commit in it carries the status. So `git push origin
+  HEAD:main` from a feature branch on top of landed-but-unpromoted develop commits would have landed
+  unreviewed code. Promote checks the exact commit instead; the status rule only backs it up.
+- **`landing` status**: posted by `landing-gate` (ci.yml) with the Actions token. Its `landing`
+  environment deploys from `develop` alone, so the job fails before posting anywhere else. A status
+  posted by a person's token is from the wrong app and refused. Never name a job `landing`.
+- **`cli-v*` tags** keep their own guard: the `cli-release` environment only deploys from those tags,
+  and `release.yml` refuses a tag whose commit is not on `main`.
+- **Rotating the deploy key:** add a new write deploy key, `gh secret set PROMOTE_DEPLOY_KEY --env
+  promote`, then delete the old key. The ruleset bypass covers every deploy key of the repo, so add
+  no other write deploy keys.
 
 ## Red `develop` and urgent fixes
 
@@ -69,7 +84,7 @@ never starts stays pending and the PR cannot merge.
   fixing forward while others merge on top.
 - **Urgent prod fix:** a PR to `develop`, then promote once its landing run is green (10–12 minutes
   as measured in December 2026). There is deliberately no side door into `main`: it takes only commits with a `landing`
-  deployment, which only `develop` push runs produce. If `develop` holds work that must not ship yet,
+  status, which only `develop` push runs produce. If `develop` holds work that must not ship yet,
   revert that work on `develop` (by PR) rather than going around it.
 
 ## Releasing the CLI
@@ -79,7 +94,7 @@ update with `jkbase upgrade`; both pull GitHub Releases tagged `cli-v<version>`.
 `jkbase-common` share `[workspace.package] version`, which the server advertises at `GET /cli`.
 
 1. Bump that version in a PR to `develop`; merge on green.
-2. Promote that commit (or a later green one) to `main`.
+2. Promote that commit (or a later green one) to `main` (see Promotion above).
 3. Run the "Release CLI" workflow by hand on `main` (`gh workflow run release.yml --ref main`); it
    builds every target and releases nothing.
 4. Tag the promoted commit and push the tag: `git tag cli-v<version> <sha> && git push origin cli-v<version>`.

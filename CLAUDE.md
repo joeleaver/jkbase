@@ -81,8 +81,8 @@ cd sdk/js && node --test objectstore.test.mjs
 ### Branches, CI tiers, releases
 
 PRs target `develop` (the default branch); branch from `origin/develop`. `main` is what prod deploys
-and moves only by promotion, `git push origin <sha>:main` of a `develop` commit whose landing run
-passed. Per-PR checks test only the crates a PR changes (docs-only PRs build nothing); every
+and moves only by promotion (`gh workflow run promote.yml --ref develop -f sha=<sha>`, a `develop`
+commit whose landing run passed); nobody can push to it. Per-PR checks test only the crates a PR changes (docs-only PRs build nothing); every
 `develop` push runs the full suite. Tiers, protection, promotion and the CLI release steps are in
 `docs/ci-tiers.md`: read it before changing CI or branch rules, promoting, or releasing.
 
