@@ -50,7 +50,8 @@ pub(crate) async fn hand_over_root(
         Ok(Err(e)) => return Err(format!("kept {}: open: {e}", root.display())),
         Err(e) => return Err(format!("kept {}: open: {e}", root.display())),
     };
-    let counted = crate::offsite::files_ledger::count_deleted(control, &store, project_id).await;
+    let counted =
+        crate::offsite::files_ledger::count_deleted(control, &store, project_id, now_secs()).await;
     let records = store.all_remote_ids().await;
     // Close the index before the tree goes (its last flush must not land in a removed dir).
     let _ = tokio::task::spawn_blocking(move || drop(store)).await;

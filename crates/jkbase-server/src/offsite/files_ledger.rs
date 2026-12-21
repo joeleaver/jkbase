@@ -83,11 +83,12 @@ impl Drop for Held<'_> {
     }
 }
 
-/// Count `files` in `inc`'s tail by file id. `true` if any was new.
+/// Count `files` in `inc`'s tail by file id, at `now`. `true` if any was new.
 pub(super) fn count_files(
     control: &Store,
     inc: &Incarnation,
     files: &[(String, UnnamedSegment)],
+    now: u64,
 ) -> Result<bool> {
     if files.is_empty() {
         return Ok(false);
@@ -100,7 +101,7 @@ pub(super) fn count_files(
             sent_unix: r.sent_unix,
         })
         .collect();
-    match control.add_backup_tail(&inc.id, &inc.generation, &entries, now_unix())? {
+    match control.add_backup_tail(&inc.id, &inc.generation, &entries, now)? {
         Some(n) => Ok(n > 0),
         None => bail!(GONE),
     }
@@ -116,7 +117,8 @@ pub(super) async fn let_go(
     inc: &Incarnation,
     job: &BackupJob,
 ) -> Result<bool> {
-    let counted = count_files(control, inc, &store.job_uploads(job).await?)?;
+    let now = now_unix();
+    let counted = count_files(control, inc, &store.job_uploads(job, now).await?, now)?;
     store.release_job(job).await?;
     Ok(hand_over(control, store, inc).await? | counted)
 }
@@ -131,7 +133,7 @@ pub(super) async fn sweep_page(
     after: Option<&str>,
 ) -> Result<(Option<String>, bool)> {
     let page = store.settle_uploads(after, SWEEP).await?;
-    let counted = count_files(control, inc, &page.unnamed)?;
+    let counted = count_files(control, inc, &page.unnamed, now_unix())?;
     Ok((page.next, counted))
 }
 
@@ -139,11 +141,13 @@ pub(super) async fn sweep_page(
 /// incarnation its tombstone names. Nothing to do without one: a root with neither row nor
 /// tombstone (the create-time purge, the boot sweep of orphans) outlived a delete from before
 /// tombstones, and a tombstone without a generation one from before generations; the sender
-/// never sends for either (it sends only under a registered generation).
+/// never sends for either (it sends only under a registered generation). `now`: the counting
+/// time (the server's clock; a test's own).
 pub(crate) async fn count_deleted(
     control: &Store,
     store: &ObjectStore,
     project_id: &str,
+    now: u64,
 ) -> Result<()> {
     let Some(tomb) = control.get_project_tombstone(project_id)? else {
         return Ok(());
@@ -156,14 +160,21 @@ pub(crate) async fn count_deleted(
         generation,
         tenant: tomb.tenant_id,
     };
-    count_all(control, store, &inc).await
+    count_all(control, store, &inc, now).await
 }
 
 /// Before a deleted incarnation's root is removed, under its drained gate: every off-host file
 /// its index still knows of and the ledger may not (journalled uploads at their journalled
 /// size, unnamed sent files, the outbox, a named total above the retired one) is counted. The
-/// ledger dedupes by file id, so a repeat after a crash adds nothing.
-async fn count_all(control: &Store, store: &ObjectStore, inc: &Incarnation) -> Result<()> {
+/// ledger dedupes by file id, so a repeat after a crash adds nothing. A journalled upload counts
+/// from `now`, not its journalled start: its lock starts when it completes, which under a
+/// drained gate it has by now or never will.
+async fn count_all(
+    control: &Store,
+    store: &ObjectStore,
+    inc: &Incarnation,
+    now: u64,
+) -> Result<()> {
     let mut after: Option<String> = None;
     loop {
         let page = store.pending_sends(after.as_deref(), SWEEP).await?;
@@ -176,12 +187,12 @@ async fn count_all(control: &Store, store: &ObjectStore, inc: &Incarnation) -> R
                     segment: p.segment.clone(),
                     sealed_bytes: p.sealed_size,
                     files: 1,
-                    sent_unix: p.since,
+                    sent_unix: now,
                 };
                 (p.file_id.clone(), u)
             })
             .collect();
-        count_files(control, inc, &files)?;
+        count_files(control, inc, &files, now)?;
     }
     let mut after: Option<String> = None;
     loop {
@@ -223,7 +234,7 @@ async fn drain_outbox(
     let mut counted = false;
     for _ in 0..MAX_DRAINS {
         let rows = store.drain_unnamed(DRAIN).await?;
-        counted |= count_files(control, inc, &rows)?;
+        counted |= count_files(control, inc, &rows, now_unix())?;
         let ids: Vec<String> = rows.into_iter().map(|(id, _)| id).collect();
         // Recorded first: a crash before this forget re-adds rows the ledger skips by file id.
         store.forget_unnamed(&ids).await?;

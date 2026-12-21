@@ -1,7 +1,7 @@
 //! Letting go of a version (P0-LED-2): a delete's drain, a failed send and a crash before the
 //! named total each leave every off-host file counted, over the fake S3 and made-up data.
 
-use super::super::files_send::tests::{PROJECT, Rig, rig};
+use super::super::files_send::tests::{PROJECT, Rig, TENANT, rig};
 use super::super::files_send::{FilesCtx, FilesState, SendLimits, send_project};
 use super::*;
 use jkbase_control::store::Usage;
@@ -87,7 +87,9 @@ async fn a_delete_mid_version_counts_the_sent_and_the_in_flight() {
     assert_eq!(u.tail, all, "two sent, one in flight");
     assert_eq!((u.named, u.reserved), (Usage::default(), Usage::default()));
     assert_eq!(r.store.pending_sends(None, 10).await.unwrap().len(), 1);
-    count_deleted(&r.control, &r.store, PROJECT).await.unwrap();
+    count_deleted(&r.control, &r.store, PROJECT, now_unix())
+        .await
+        .unwrap();
     assert_eq!(r.usage().tail, all, "the release dedupes by file id");
     drop(drained);
 }
@@ -113,10 +115,14 @@ async fn a_cut_between_naming_and_the_named_total_still_counts() {
     );
     r.control.tombstone_project(PROJECT).unwrap().unwrap();
     assert_eq!(r.usage().tail, Usage::default());
-    count_deleted(&r.control, &r.store, PROJECT).await.unwrap();
+    count_deleted(&r.control, &r.store, PROJECT, now_unix())
+        .await
+        .unwrap();
     assert_eq!(r.usage().tail, Usage { bytes, files });
     hand_over(&r.control, &r.store, &inc).await.unwrap();
-    count_deleted(&r.control, &r.store, PROJECT).await.unwrap();
+    count_deleted(&r.control, &r.store, PROJECT, now_unix())
+        .await
+        .unwrap();
     assert_eq!(r.usage().tail, Usage { bytes, files }, "counted once");
 }
 
@@ -147,4 +153,107 @@ async fn a_failed_send_of_a_live_version_counts_its_uploads() {
     );
     assert_eq!(r.usage().tail, all);
     r.assert_settled().await;
+}
+
+/// Journal an upload of `key`'s first segment that never completes: a send cut mid-upload.
+/// Returns its journalled start and sealed size.
+async fn in_flight(r: &Rig, key: &str) -> (u64, u64) {
+    r.put(
+        key,
+        b"in flight",
+        jkbase_objectstore::StorageClass::Standard,
+    )
+    .await;
+    let job = r
+        .store
+        .next_backup_batch(10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.key == key)
+        .unwrap();
+    let size = sealed_len(9).unwrap();
+    let id = jkbase_seal::ObjectId::random().to_hex();
+    r.store
+        .begin_segment_send(&job, &job.segments[0].id, &id, size)
+        .await
+        .unwrap();
+    let pending = r.store.pending_sends(None, 10).await.unwrap();
+    (pending[0].since, size)
+}
+
+/// The root's removal is what counts a send cut by the delete: an upload in flight and a
+/// version named after the ledger's total. Removing the root without counting them first lets
+/// their locked bytes leave the tenant's limit.
+#[tokio::test]
+async fn removing_a_deleted_root_counts_what_its_cut_send_left() {
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    r.put("a", b"alpha", jkbase_objectstore::StorageClass::Standard)
+        .await;
+    assert_eq!(r.pass(&key).await.named, 1);
+    let (bytes, files) = r.store.backup_named().await.unwrap();
+    let inc = r.inc();
+    r.control
+        .set_backup_named(PROJECT, &inc.generation, 0, 0)
+        .unwrap();
+    let (_, size) = in_flight(&r, "b").await;
+    r.control.tombstone_project(PROJECT).unwrap().unwrap();
+    assert_eq!(r.usage().tail, Usage::default());
+    let data = r.data_dir();
+    let control = r.control.clone();
+    // The root is opened afresh by the hand-over: the rig's copy closes first.
+    drop(r.svc);
+    drop(Arc::try_unwrap(r.store).ok().unwrap());
+    crate::objectstore_service::slow::handover::hand_over_root(
+        &control,
+        &data,
+        PROJECT,
+        Some(TENANT),
+    )
+    .await
+    .unwrap();
+    assert!(!data.join("objectstore").join(PROJECT).exists());
+    let tail = control
+        .backup_usage(LedgerOwner::Tenant(TENANT), now_unix())
+        .unwrap()
+        .tail;
+    assert_eq!(
+        tail,
+        Usage {
+            bytes: bytes + size,
+            files: files + 1
+        },
+        "the named version and the upload in flight"
+    );
+}
+
+/// An upload begun just before a UTC day boundary and counted after it: its lock starts no
+/// earlier than the count, so the tail still holds it a second before count + 30 days (from
+/// its start, expiry rounds up to the boundary + 30 days, earlier than that).
+#[tokio::test]
+async fn an_upload_in_flight_counts_from_when_it_is_counted() {
+    const DAY: u64 = 86_400;
+    let r = rig().await;
+    r.confirm_key();
+    let (since, size) = in_flight(&r, "b").await;
+    r.control.tombstone_project(PROJECT).unwrap().unwrap();
+    let counted_at = since.div_ceil(DAY) * DAY + 10;
+    count_deleted(&r.control, &r.store, PROJECT, counted_at)
+        .await
+        .unwrap();
+    let at = |t| {
+        r.control
+            .backup_usage(LedgerOwner::Tenant(TENANT), t)
+            .unwrap()
+            .tail
+    };
+    let lock_end = counted_at + 30 * DAY;
+    assert_eq!(
+        at(lock_end - 1),
+        Usage {
+            bytes: size,
+            files: 1
+        }
+    );
 }

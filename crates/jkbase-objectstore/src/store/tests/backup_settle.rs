@@ -64,6 +64,8 @@ async fn settle_pages_through_every_sent_file() {
 /// for the same segment ids are never its own.
 #[tokio::test]
 async fn job_uploads_lists_what_only_the_let_go_version_holds() {
+    // Far past the journal's `since`: an upload in flight counts from the counting time.
+    const NOW: u64 = 4_000_000_000;
     let dir = root("bk-job-uploads");
     let s = ObjectStore::open(&dir).unwrap();
     s.create_bucket("bkt").await.unwrap();
@@ -72,12 +74,12 @@ async fn job_uploads_lists_what_only_the_let_go_version_holds() {
         .unwrap();
     let j = job(&s, "bkt", "k").await;
     let seg = &j.segments[0];
-    assert!(s.job_uploads(&j).await.unwrap().is_empty());
+    assert!(s.job_uploads(&j, NOW).await.unwrap().is_empty());
     let sent = sent_for(seg);
     s.begin_segment_send(&j, &seg.id, &sent.file_id, 4242)
         .await
         .unwrap();
-    let pending = s.job_uploads(&j).await.unwrap();
+    let pending = s.job_uploads(&j, NOW).await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].0, sent.file_id);
     assert_eq!(
@@ -85,18 +87,22 @@ async fn job_uploads_lists_what_only_the_let_go_version_holds() {
         (4242, 1),
         "journalled size, the version's first segment"
     );
+    assert_eq!(
+        pending[0].1.sent_unix, NOW,
+        "from the counting time, not its start"
+    );
     let other = BackupJob {
         change: j.change + 1,
         ..j.clone()
     };
-    assert!(s.job_uploads(&other).await.unwrap().is_empty());
+    assert!(s.job_uploads(&other, NOW).await.unwrap().is_empty());
     s.finish_segment_send(&seg.id, &sent).await.unwrap();
-    let done = s.job_uploads(&j).await.unwrap();
+    let done = s.job_uploads(&j, NOW).await.unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].1.sealed_bytes, sent.sealed_size);
     assert_eq!(s.mark_sent(&j).await.unwrap(), MarkOutcome::Named);
     assert!(
-        s.job_uploads(&j).await.unwrap().is_empty(),
+        s.job_uploads(&j, NOW).await.unwrap().is_empty(),
         "named: counted"
     );
     let _ = std::fs::remove_dir_all(&dir);

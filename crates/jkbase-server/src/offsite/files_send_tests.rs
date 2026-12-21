@@ -14,7 +14,7 @@ use jkbase_seal::{HostKey, Identity};
 use std::sync::Arc;
 
 pub(crate) const PROJECT: &str = "proj";
-const TENANT: &str = "tenant-f";
+pub(crate) const TENANT: &str = "tenant-f";
 
 pub(crate) struct Rig {
     _dir: tempfile::TempDir,
@@ -84,6 +84,11 @@ pub(crate) async fn rig() -> Rig {
 }
 
 impl Rig {
+    /// The service's data dir (object-store roots under `objectstore/`).
+    pub(crate) fn data_dir(&self) -> std::path::PathBuf {
+        self._dir.path().join("data")
+    }
+
     pub(crate) fn inc(&self) -> Incarnation {
         Incarnation {
             id: PROJECT.into(),

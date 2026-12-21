@@ -100,10 +100,15 @@ impl ObjectStore {
     }
 
     /// The files a send of `job` left that nothing counts yet, keyed by file id: for a sender
-    /// letting go of `job` (cut, failed, or overwritten), before its booking goes back.
-    pub async fn job_uploads(&self, job: &BackupJob) -> Result<Vec<(String, UnnamedSegment)>> {
+    /// letting go of `job` (cut, failed, or overwritten), before its booking goes back. Its
+    /// uploads in flight count from `now`, the counting time (see the index's `job_uploads`).
+    pub async fn job_uploads(
+        &self,
+        job: &BackupJob,
+        now: u64,
+    ) -> Result<Vec<(String, UnnamedSegment)>> {
         let job = job.clone();
-        self.inner.ix(move |ix| ix.job_uploads(&job)).await
+        self.inner.ix(move |ix| ix.job_uploads(&job, now)).await
     }
 
     /// Up to `n` outbox rows `(file id, row)`, for the ledger to key by file id.

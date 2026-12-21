@@ -36,6 +36,7 @@
 
 use super::files_ledger::{Held, hand_over, let_go, sweep_page};
 use super::files_resolve::{Resolved, resolve};
+use super::now_unix;
 use crate::objectstore_service::ObjectStoreService;
 use crate::slow_remote::keys::{self, MoverKeys};
 use anyhow::{Context, Result};
@@ -283,7 +284,7 @@ async fn prepare(
         for job in jobs {
             store.release_job(&job).await?;
             // Still live and unnamed: its files wait for the retry, counted.
-            if !store.job_uploads(&job).await?.is_empty() {
+            if !store.job_uploads(&job, now_unix()).await?.is_empty() {
                 kept.push(job);
             }
         }

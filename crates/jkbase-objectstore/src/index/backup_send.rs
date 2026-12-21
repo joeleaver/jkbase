@@ -348,9 +348,11 @@ impl Index {
 
     /// The files `job`'s send left that nothing counts: unless `job` is its key's named
     /// version (the named counters hold it), each segment sent for it and each upload
-    /// journalled for it, at its journalled size and from when it began. Keyed by file id;
-    /// for a sender letting go of `job`, before its booking is given back.
-    pub fn job_uploads(&self, job: &BackupJob) -> Result<Vec<(String, UnnamedSegment)>> {
+    /// journalled for it, at its journalled size and from `now`: its lock starts when it
+    /// completes, and an upload let go of has completed by now or never will (its start would
+    /// end the tail before the lock). Keyed by file id; for a sender letting go of `job`,
+    /// before its booking is given back.
+    pub fn job_uploads(&self, job: &BackupJob, now: u64) -> Result<Vec<(String, UnnamedSegment)>> {
         let r = self.db.begin_read()?;
         let k = obj_key(&job.bucket, &job.key);
         let named = r
@@ -379,7 +381,7 @@ impl Index {
                     segment: s.id.clone(),
                     sealed_bytes: row.sealed_size,
                     files: u64::from(row.owner.first),
-                    sent_unix: row.since,
+                    sent_unix: now,
                 };
                 out.push((row.file_id, u));
             }
