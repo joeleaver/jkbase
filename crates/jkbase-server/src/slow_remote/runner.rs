@@ -27,6 +27,7 @@ use super::mover::{MoverCtx, PassLimits, Rotation, move_project};
 use super::provider_check::{RESTORE_MARKER, check};
 use super::release::{ReleaseCtx, ReleaseRetries, release_confirmed};
 use super::{now_secs, stats::SlowStats};
+use crate::boot::supervise::supervise_until;
 use crate::objectstore_service::ObjectStoreService;
 
 /// A mover round (one bounded pass per project, [`PassLimits`]) starts this long after the last
@@ -67,36 +68,49 @@ impl Default for Schedule {
 /// Start the passes over `svc`'s slow tier, moving and releasing with `keys`
 /// (`AppState.backup_keys`). `None` if the tier is off. The tasks end once `stop` is
 /// cancelled; await the set to let a move in flight discard its rows.
+///
+/// **Supervised.** Each pass runs under [`supervise_until`]: one that panics or returns on its
+/// own is logged at `error` and started again after a backoff, never left dead unnoticed, and
+/// its [`LoopHealth`](crate::boot::supervise::LoopHealth) (running, restarts) is in
+/// `GET /slow-tier/stats`.
 pub(crate) fn spawn(
     svc: Arc<ObjectStoreService>,
     keys: Option<Arc<BackupKeys>>,
     schedule: Schedule,
     stop: CancellationToken,
 ) -> Option<JoinSet<()>> {
-    svc.slow_tier()?;
+    let loops = &svc.slow_tier()?.stats.loops;
+    let (mover, release, drain, check) = (
+        loops.mover.clone(),
+        loops.release.clone(),
+        loops.drain.clone(),
+        loops.check.clone(),
+    );
     let mut set = JoinSet::new();
     match keys {
         Some(keys) => {
-            set.spawn(mover_loop(
-                svc.clone(),
-                keys.clone(),
-                schedule.move_every,
-                stop.clone(),
-            ));
-            set.spawn(release_loop(
-                svc.clone(),
-                keys,
-                schedule.release_every,
-                stop.clone(),
-            ));
+            let (s, k, st) = (svc.clone(), keys.clone(), stop.clone());
+            set.spawn(supervise_until("slow-tier mover", stop.clone(), mover, move || {
+                mover_loop(s.clone(), k.clone(), schedule.move_every, st.clone())
+            }));
+            let (s, st) = (svc.clone(), stop.clone());
+            set.spawn(supervise_until("slow-tier release", stop.clone(), release, move || {
+                release_loop(s.clone(), keys.clone(), schedule.release_every, st.clone())
+            }));
         }
         None => warn!(
             "slow tier: no backup keys (--backup-config unset); nothing moves to the provider \
              and STANDARD_IA objects stay on local disk"
         ),
     }
-    set.spawn(drain_loop(svc.clone(), schedule.drain_every, stop.clone()));
-    set.spawn(check_loop(svc, schedule, stop));
+    let (s, st) = (svc.clone(), stop.clone());
+    set.spawn(supervise_until("slow-tier drain", stop.clone(), drain, move || {
+        drain_loop(s.clone(), schedule.drain_every, st.clone())
+    }));
+    let st = stop.clone();
+    set.spawn(supervise_until("slow-tier check", stop, check, move || {
+        check_loop(svc.clone(), schedule, st.clone())
+    }));
     Some(set)
 }
 

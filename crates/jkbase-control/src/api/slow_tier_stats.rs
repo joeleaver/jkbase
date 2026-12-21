@@ -73,6 +73,13 @@ mod tests {
             targets: 1,
             keys: true,
             provider_missing: 2,
+            loops: SlowTierLoops {
+                mover: LoopStatus {
+                    alive: true,
+                    restarts: 3,
+                },
+                ..Default::default()
+            },
             ..Default::default()
         };
         let on = state(dir.path(), Some(stats));

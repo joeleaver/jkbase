@@ -205,10 +205,21 @@ async fn with_backup_keys_the_started_tier_moves_a_slow_upload() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let pending = b.state.store.pending_project_data_keys().unwrap();
     assert!(pending.iter().all(|(p, _)| p != PLAIN), "{pending:?}");
+    // Every pass runs under its supervisor, none restarted.
+    let loops = tier.report().loops;
+    for (name, l) in [
+        ("mover", loops.mover),
+        ("release", loops.release),
+        ("drain", loops.drain),
+        ("check", loops.check),
+    ] {
+        assert!(l.alive && l.restarts == 0, "{name}: {l:?}");
+    }
     stop.cancel();
     tokio::time::timeout(Duration::from_secs(5), stopped(passes))
         .await
         .expect("the passes stop on shutdown");
+    assert!(!tier.report().loops.mover.alive, "stopped, not restarted");
     assert_eq!(b.provider_objects(), 1, "the copy is at the provider");
     let _gate = b.svc.gates().try_enter(PROJECT).unwrap();
     let store = b.svc.pass_store(PROJECT).await.unwrap().unwrap();
@@ -231,6 +242,9 @@ async fn without_backup_keys_nothing_moves() {
     assert!(b.svc.slow_tier().unwrap().keys.is_none());
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(b.provider_objects(), 0);
+    let loops = b.svc.slow_tier().unwrap().report().loops;
+    assert!(!loops.mover.alive && !loops.release.alive, "{loops:?}");
+    assert!(loops.drain.alive && loops.check.alive, "{loops:?}");
     stop.cancel();
     tokio::time::timeout(Duration::from_secs(5), stopped(passes))
         .await

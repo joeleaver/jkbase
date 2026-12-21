@@ -2,7 +2,10 @@
 //! with the providers' own usage figures (design, "Metering, quota and money"). Process-lifetime
 //! totals, shown to the operator at `GET /slow-tier/stats` (`objectstore_service::slow::tier`).
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::boot::supervise::LoopHealth;
 
 #[derive(Default, Debug)]
 pub(crate) struct SlowStats {
@@ -33,6 +36,18 @@ pub(crate) struct SlowStats {
     /// Swaps given up after repeated failed checks before release (`release`): their objects
     /// stay local until a restart retries them. Loud: a provider keeps failing one object.
     pub(crate) release_stuck: AtomicU64,
+    /// The passes' supervisors' view of them (`runner`): running, and restarts after a panic
+    /// or an early return.
+    pub(crate) loops: SlowLoops,
+}
+
+/// Each pass's [`LoopHealth`].
+#[derive(Default, Debug)]
+pub(crate) struct SlowLoops {
+    pub(crate) mover: Arc<LoopHealth>,
+    pub(crate) release: Arc<LoopHealth>,
+    pub(crate) drain: Arc<LoopHealth>,
+    pub(crate) check: Arc<LoopHealth>,
 }
 
 impl SlowStats {

@@ -405,8 +405,9 @@ Read metering: the gate charges a slow GET's length before the status line; a mo
 reads then add what the provider sent beyond the plaintext delivered (whole sealed chunks), so a
 completed read is charged exactly the bytes fetched. A remote read longer than what is left of
 the month's cap is refused before anything is fetched. The operator sees the host's counters at
-`GET /slow-tier/stats` (admin token; 404 otherwise), and each project's usage shows its bytes
-awaiting release.
+`GET /slow-tier/stats` (admin token; 404 otherwise), with each pass's `loops` status (running,
+and restarts: a pass that panics or returns on its own is logged at `error` and restarted after a
+backoff), and each project's usage shows its bytes awaiting release.
 
 ## What customers see
 

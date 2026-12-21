@@ -16,7 +16,7 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use jkbase_control::api::SlowTierStats;
+use jkbase_control::api::{LoopStatus, SlowTierLoops, SlowTierStats};
 use jkbase_control::backup_keys::BackupKeys;
 use jkbase_control::project_gate::ProjectWriteGates;
 use jkbase_control::store::Store;
@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::read_meter::ProjectReadMeter;
+use crate::boot::supervise::LoopHealth;
 use crate::objectstore_service::ObjectStoreService;
 use crate::objectstore_service::request::is_valid_project_id;
 use crate::slow_remote::config::SlowTargets;
@@ -60,7 +61,20 @@ impl SlowTier {
             provider_missing: get(&s.provider_missing),
             provider_orphans: get(&s.provider_orphans),
             release_stuck: get(&s.release_stuck),
+            loops: SlowTierLoops {
+                mover: status(&s.loops.mover),
+                release: status(&s.loops.release),
+                drain: status(&s.loops.drain),
+                check: status(&s.loops.check),
+            },
         }
+    }
+}
+
+fn status(h: &LoopHealth) -> LoopStatus {
+    LoopStatus {
+        alive: h.alive(),
+        restarts: h.restarts(),
     }
 }
 

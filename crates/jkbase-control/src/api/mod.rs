@@ -68,7 +68,9 @@ pub use deploy::*;
 pub use dns::*;
 pub use domains::*;
 pub use errors::*;
-pub use objectstore_hooks::{HookFuture, ObjectStoreHooks, SlowTierStats, SlowUsage};
+pub use objectstore_hooks::{
+    HookFuture, LoopStatus, ObjectStoreHooks, SlowTierLoops, SlowTierStats, SlowUsage,
+};
 pub use project_delete::retry_pending_project_deletes;
 pub use projects::*;
 pub use quota::*;
