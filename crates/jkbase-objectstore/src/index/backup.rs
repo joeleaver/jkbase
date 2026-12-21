@@ -1,0 +1,380 @@
+//! The off-host backup state of local files, kept in step with every live-row change by
+//! [`track`], which [`replace_object`] calls in the same transaction:
+//!
+//! - `key_state` numbers each key's current incarnation (`born`) and version (`change`)
+//!   from `backup.change_seq`, which every live-row change bumps. A delete removes it, so
+//!   a recreated key is born later than any send of its old self, and
+//!   [`Index::mark_sent`] can refuse to bring an old version back.
+//! - `backup_queue` holds the live versions still to send: standard-class, all local, and
+//!   not the one already sent. A slow-class object is never sent: the slow tier is its
+//!   off-host copy (it reaches it by the mover), and remote storage is never backed up.
+//! - `backup_sent` names the newest version of a key whose every segment is off-host, and
+//!   `segment_sent` the file holding each such segment. That version stays named until a
+//!   newer one is, so a key overwritten faster than it uploads still has one backed up.
+//!   A delete, or a swap to remote, unnames it.
+//! - Unnamed files go to `backup_unnamed`, the outbox the server's ledger drains: their
+//!   bytes stay at the provider, locked, and still count against the tenant's limit.
+//!   `backup.named_bytes` and `backup.named_files` count what the named rows hold.
+//!
+//! Segment ids are unique per version (no CopyObject; [`Index::restore_local`] reuses ids,
+//! but only of slow-class objects, which are never sent), so one key's rows alone can name
+//! a segment.
+
+use super::*;
+use crate::store::{SentSegment, UnnamedSegment};
+
+/// `meta` key: the number of the last live-row change. Only ever grows.
+pub(super) const CHANGE_SEQ: &str = "backup.change_seq";
+/// `meta` keys: sealed bytes, and versions, that `backup_sent` rows name.
+pub(super) const NAMED_BYTES: &str = "backup.named_bytes";
+pub(super) const NAMED_FILES: &str = "backup.named_files";
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct KeyState {
+    pub(super) born: u64,
+    pub(super) change: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(super) struct SentRow {
+    pub(super) change: u64,
+    pub(super) meta: ObjectMeta,
+    pub(super) manifest: Vec<SegRef>,
+}
+
+/// The version a send was for. In the row rather than the key: segment ids alone key the
+/// journal, and the owner is only read back.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(super) struct Owner {
+    pub(super) bucket: String,
+    pub(super) key: String,
+    pub(super) change: u64,
+    /// The segment is its version's first: it carries the version's file count.
+    pub(super) first: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(super) struct SendPendingRow {
+    pub(super) file_id: String,
+    pub(super) since: u64,
+    pub(super) owner: Owner,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(super) struct SegmentSentRow {
+    pub(super) sent: SentSegment,
+    pub(super) sent_unix: u64,
+    pub(super) owner: Owner,
+}
+
+/// `{change:020} \0 bucket \0 key`: fixed-width, so numeric order is byte order and the
+/// tenant's key after it can't reach into the number.
+pub(super) fn queue_key(change: u64, k: &[u8]) -> Vec<u8> {
+    [format!("{change:020}").as_bytes(), &[0], k].concat()
+}
+
+/// The change and `bucket \0 key` of a queue key; `None` for one this code never wrote.
+pub(super) fn split_queue_key(q: &[u8]) -> Option<(u64, &[u8])> {
+    let (num, rest) = (q.get(..20)?, q.get(20..)?);
+    let (0, k) = rest.split_first().map(|(b, k)| (*b, k))? else {
+        return None;
+    };
+    let change = std::str::from_utf8(num).ok()?.parse().ok()?;
+    Some((change, k))
+}
+
+/// The two halves of `bucket \0 key`.
+pub(super) fn split_obj_key(k: &[u8]) -> Option<(&str, &str)> {
+    let nul = k.iter().position(|&b| b == 0)?;
+    Some((
+        std::str::from_utf8(&k[..nul]).ok()?,
+        std::str::from_utf8(&k[nul + 1..]).ok()?,
+    ))
+}
+
+fn parse<T: serde::de::DeserializeOwned>(v: &[u8]) -> Option<T> {
+    serde_json::from_slice(v).ok()
+}
+
+pub(super) fn key_state(w: &WriteTransaction, k: &[u8]) -> Result<Option<KeyState>> {
+    Ok(w.open_table(KEY_STATE)?
+        .get(k)?
+        .and_then(|v| parse(v.value())))
+}
+
+pub(super) fn sent_row(w: &WriteTransaction, k: &[u8]) -> Result<Option<SentRow>> {
+    Ok(w.open_table(BACKUP_SENT)?
+        .get(k)?
+        .and_then(|v| parse(v.value())))
+}
+
+pub(super) fn segment_sent(w: &WriteTransaction, id: &str) -> Result<Option<SegmentSentRow>> {
+    Ok(w.open_table(SEGMENT_SENT)?
+        .get(id)?
+        .and_then(|v| parse(v.value())))
+}
+
+fn next_change(w: &WriteTransaction) -> Result<u64> {
+    let mut m = w.open_table(META)?;
+    let seq = m
+        .get(CHANGE_SEQ)?
+        .map_or(0, |v| v.value())
+        .checked_add(1)
+        .ok_or_else(|| ObjectError::Io(std::io::Error::other("change sequence exhausted")))?;
+    m.insert(CHANGE_SEQ, seq)?;
+    Ok(seq)
+}
+
+/// Whether a live version is one the sender takes. A manifest is all local or all remote.
+fn queueable(meta: &ObjectMeta, segments: &[SegRef]) -> bool {
+    meta.storage_class.is_standard() && segments.iter().all(|s| s.remote.is_none())
+}
+
+/// The backup half of [`replace_object`]: number the change, keep `key_state`, queue or
+/// dequeue the key, and unname its sent version once a delete or a swap to remote leaves
+/// it no copy to stand in for. The caller must hold no backup table open.
+pub(super) fn track(
+    w: &WriteTransaction,
+    k: &[u8],
+    new: Option<(&ObjectMeta, &[SegRef])>,
+) -> Result<()> {
+    let seq = next_change(w)?;
+    let prev = key_state(w, k)?;
+    let unname = {
+        let mut ks = w.open_table(KEY_STATE)?;
+        let mut queue = w.open_table(BACKUP_QUEUE)?;
+        if let Some(p) = prev {
+            queue.remove(queue_key(p.change, k).as_slice())?;
+        }
+        match new {
+            None => {
+                ks.remove(k)?;
+                true
+            }
+            Some((meta, segments)) => {
+                let state = KeyState {
+                    born: prev.map_or(seq, |p| p.born),
+                    change: seq,
+                };
+                ks.insert(k, json(&state).as_slice())?;
+                drop((ks, queue));
+                if segments.iter().any(|s| s.remote.is_some()) {
+                    true
+                } else {
+                    let sent = sent_row(w, k)?;
+                    let same = sent.is_some_and(|s| s.meta == *meta && s.manifest == segments);
+                    if queueable(meta, segments) && !same {
+                        w.open_table(BACKUP_QUEUE)?
+                            .insert(queue_key(seq, k).as_slice(), ())?;
+                    }
+                    false
+                }
+            }
+        }
+    };
+    if unname {
+        unname_sent(w, k)?;
+    }
+    Ok(())
+}
+
+/// Remove `k`'s sent row, its files to the outbox and its share off the counters.
+pub(super) fn unname_sent(w: &WriteTransaction, k: &[u8]) -> Result<()> {
+    let Some(row) = w
+        .open_table(BACKUP_SENT)?
+        .remove(k)?
+        .and_then(|v| parse::<SentRow>(v.value()))
+    else {
+        return Ok(());
+    };
+    let share = named_share(w, &row.manifest)?;
+    move_named(w, share, false)?;
+    for s in &row.manifest {
+        unname_segment(w, &s.id)?;
+    }
+    Ok(())
+}
+
+/// Name `row` as `k`'s sent version (the caller has unnamed any older one).
+pub(super) fn name_sent(w: &WriteTransaction, k: &[u8], row: &SentRow) -> Result<()> {
+    w.open_table(BACKUP_SENT)?.insert(k, json(row).as_slice())?;
+    let share = named_share(w, &row.manifest)?;
+    move_named(w, share, true)
+}
+
+/// Move one sent file to the outbox. A segment never sent is left alone.
+pub(super) fn unname_segment(w: &WriteTransaction, id: &str) -> Result<()> {
+    let Some(row) = w
+        .open_table(SEGMENT_SENT)?
+        .remove(id)?
+        .and_then(|v| parse::<SegmentSentRow>(v.value()))
+    else {
+        return Ok(());
+    };
+    let out = UnnamedSegment {
+        sealed_bytes: row.sent.sealed_size,
+        files: u64::from(row.owner.first),
+        sent_unix: row.sent_unix,
+    };
+    w.open_table(BACKUP_UNNAMED)?
+        .insert(id, json(&out).as_slice())?;
+    Ok(())
+}
+
+/// What a named manifest adds to the counters, from its files' rows: one function for the
+/// running update and the recount, so the two agree exactly.
+fn named_share(w: &WriteTransaction, manifest: &[SegRef]) -> Result<(u64, u64)> {
+    let t = w.open_table(SEGMENT_SENT)?;
+    share_of(&t, manifest)
+}
+
+fn share_of(
+    t: &impl ReadableTable<&'static str, &'static [u8]>,
+    manifest: &[SegRef],
+) -> Result<(u64, u64)> {
+    let (mut bytes, mut files) = (0u64, 0u64);
+    for s in manifest {
+        if let Some(row) = t
+            .get(s.id.as_str())?
+            .and_then(|v| parse::<SegmentSentRow>(v.value()))
+        {
+            bytes = bytes.saturating_add(row.sent.sealed_size);
+            files += u64::from(row.owner.first);
+        }
+    }
+    Ok((bytes, files))
+}
+
+/// The counters only ever lose what an earlier add gave them: below zero is a bookkeeping
+/// bug, loud in tests and clamped in production (as the tier totals are).
+fn move_named(w: &WriteTransaction, (bytes, files): (u64, u64), add: bool) -> Result<()> {
+    let mut m = w.open_table(META)?;
+    for (name, d) in [(NAMED_BYTES, bytes), (NAMED_FILES, files)] {
+        let cur = m.get(name)?.map_or(0, |v| v.value());
+        let next = if add {
+            cur.saturating_add(d)
+        } else {
+            debug_assert!(cur >= d, "{name} would go below zero");
+            cur.saturating_sub(d)
+        };
+        m.insert(name, next)?;
+    }
+    Ok(())
+}
+
+/// On the first open of a layout-3 (or older) index: number every live key with one fresh
+/// change and queue every local standard object, in the open transaction. No version of an
+/// older index was ever sent, so every one is queued.
+pub(super) fn queue_all(w: &WriteTransaction) -> Result<()> {
+    let seq = next_change(w)?;
+    let mut ks = w.open_table(KEY_STATE)?;
+    let mut queue = w.open_table(BACKUP_QUEUE)?;
+    ks.retain(|_, _| false)?;
+    queue.retain(|_, _| false)?;
+    let objects = w.open_table(OBJECTS)?;
+    let manifests = w.open_table(MANIFESTS)?;
+    let state = json(&KeyState {
+        born: seq,
+        change: seq,
+    });
+    for item in objects.iter()? {
+        let (k, meta) = item?;
+        let k = k.value();
+        ks.insert(k, state.as_slice())?;
+        let meta = parse::<ObjectMeta>(meta.value());
+        let segments = manifests.get(k)?.and_then(|v| segments_of(v.value()));
+        if let (Some(meta), Some(segments)) = (meta, segments)
+            && queueable(&meta, &segments)
+        {
+            queue.insert(queue_key(seq, k).as_slice(), ())?;
+        }
+    }
+    Ok(())
+}
+
+/// The backup state as a full recount derives it from the live and sent rows.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BackupDerived {
+    pub named_bytes: u64,
+    pub named_files: u64,
+    /// Queue keys, sorted.
+    pub queue: Vec<Vec<u8>>,
+    /// Keys with a `key_state` row, sorted.
+    pub keys: Vec<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl Index {
+    /// What the running backup state must always equal, and what it is.
+    pub fn backup_recount(&self) -> Result<(BackupDerived, BackupDerived)> {
+        let r = self.db.begin_read()?;
+        let (objects, manifests) = (r.open_table(OBJECTS)?, r.open_table(MANIFESTS)?);
+        let (ks, sent) = (r.open_table(KEY_STATE)?, r.open_table(BACKUP_SENT)?);
+        let seg_sent = r.open_table(SEGMENT_SENT)?;
+        let mut want = BackupDerived {
+            named_bytes: 0,
+            named_files: 0,
+            queue: Vec::new(),
+            keys: Vec::new(),
+        };
+        for item in sent.iter()? {
+            let row: SentRow = parse(item?.1.value()).expect("sent rows parse");
+            let (b, f) = share_of(&seg_sent, &row.manifest)?;
+            want.named_bytes += b;
+            want.named_files += f;
+        }
+        for item in objects.iter()? {
+            let (k, meta) = item?;
+            let k = k.value();
+            want.keys.push(k.to_vec());
+            let meta: ObjectMeta = parse(meta.value()).expect("meta parses");
+            let segments = segments_of(manifests.get(k)?.unwrap().value()).unwrap();
+            let state: KeyState = parse(ks.get(k)?.expect("every live key").value()).unwrap();
+            let is_sent = sent
+                .get(k)?
+                .and_then(|v| parse::<SentRow>(v.value()))
+                .is_some_and(|s| s.meta == meta && s.manifest == segments);
+            if queueable(&meta, &segments) && !is_sent {
+                want.queue.push(queue_key(state.change, k));
+            }
+        }
+        let m = r.open_table(META)?;
+        let counter = |n: &str| -> Result<u64> { Ok(m.get(n)?.map_or(0, |v| v.value())) };
+        let mut have = BackupDerived {
+            named_bytes: counter(NAMED_BYTES)?,
+            named_files: counter(NAMED_FILES)?,
+            queue: Vec::new(),
+            keys: Vec::new(),
+        };
+        for item in r.open_table(BACKUP_QUEUE)?.iter()? {
+            have.queue.push(item?.0.value().to_vec());
+        }
+        for item in ks.iter()? {
+            have.keys.push(item?.0.value().to_vec());
+        }
+        Ok((want, have))
+    }
+
+    /// Make this index look like one from before layout 4: no backup state at all.
+    pub fn forget_backup_state(&self) -> Result<()> {
+        self.write(|w| {
+            macro_rules! clear {
+                ($($t:ident),*) => {$( w.open_table($t)?.retain(|_, _| false)?; )*};
+            }
+            clear!(
+                KEY_STATE,
+                BACKUP_QUEUE,
+                BACKUP_SENT,
+                SEGMENT_SENT,
+                SEND_PENDING,
+                BACKUP_UNNAMED
+            );
+            let mut m = w.open_table(META)?;
+            for k in [CHANGE_SEQ, NAMED_BYTES, NAMED_FILES] {
+                m.remove(k)?;
+            }
+            Ok(())
+        })
+    }
+}

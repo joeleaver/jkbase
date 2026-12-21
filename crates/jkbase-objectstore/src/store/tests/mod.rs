@@ -8,16 +8,18 @@ use md5::{Digest, Md5};
 use std::path::PathBuf;
 use upload::{MAX_UPLOAD_DEADLINE, MIN_UPLOAD_DEADLINE, MIN_UPLOAD_RATE, upload_deadline};
 
+mod backup;
+mod backup_send;
 mod basic;
 mod lifecycle;
 mod listing;
 mod migration;
 mod multipart;
+mod snapshot;
 mod tier;
 mod tier_guards;
 mod tier_moves;
 mod tier_release;
-mod snapshot;
 mod tier_totals;
 
 pub(super) fn root(tag: &str) -> PathBuf {

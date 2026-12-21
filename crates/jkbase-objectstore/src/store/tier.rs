@@ -6,7 +6,6 @@
 use super::*;
 use crate::index::ReleaseCandidate;
 use crate::segments::ByteStream;
-use futures_util::StreamExt;
 
 impl ObjectStore {
     /// Per-tier totals of the live objects — O(1), kept in step with every manifest.
@@ -29,23 +28,11 @@ impl ObjectStore {
             .await
     }
 
-    /// Stream a queued local segment's bytes for the mover. The segment is pinned while
-    /// the stream lives, so a customer's overwrite meanwhile can't delete it mid-copy; if
-    /// the overwrite reclaimed it before the pin, the read fails and the swap would have
-    /// been refused anyway.
+    /// Stream a queued local segment's bytes for the mover, pinned
+    /// ([`local_source`](Self::local_source)). If a customer's overwrite reclaimed it first,
+    /// the read fails and the swap would have been refused anyway.
     pub async fn move_source(&self, seg: &SegRef) -> Result<ByteStream> {
-        if seg.remote.is_some() {
-            return Err(ObjectError::InvalidArgument(format!(
-                "segment {} is already remote",
-                seg.id
-            )));
-        }
-        let pin = PinGuard::new(&self.inner, std::slice::from_ref(seg));
-        let s = self.inner.segments.read(&seg.id, 0, seg.size).await?;
-        Ok(Box::pin(s.map(move |chunk| {
-            let _ = &pin;
-            chunk
-        })))
+        self.local_source(seg).await
     }
 
     /// Record remote segment `id` (from [`new_segment_id`]) as being written to `copies`.

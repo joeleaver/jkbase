@@ -33,8 +33,9 @@ pub use http::{SlowAllowance, router};
 pub use index::{ReleaseCandidate, SegRef};
 pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 pub use store::{
-    ListPage, ListV2Page, MoveJob, MultipartUpload, ObjectBody, ObjectError, ObjectMeta,
-    ObjectStore, OpenOptions, PutOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader,
-    RemoteRecord, RemoteRetiredHook, RemoteState, RestoreOutcome, StorageClass, SwapOutcome,
-    TierUsage, new_segment_id,
+    BackupJob, ListPage, ListV2Page, MarkOutcome, MoveJob, MultipartUpload, ObjectBody,
+    ObjectError, ObjectMeta, ObjectStore, OpenOptions, PendingSend, PutOptions, RemoteCopy,
+    RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord, RemoteRetiredHook, RemoteState,
+    RestoreOutcome, SentSegment, StorageClass, SwapOutcome, TierUsage, UnnamedSegment,
+    new_segment_id,
 };
