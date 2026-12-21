@@ -52,6 +52,12 @@ pub(crate) struct FakeState {
     /// The next ranged GET sends this many body bytes, signals the `Notify`, then stalls
     /// forever (a read cut off mid-body by whoever drops it).
     pub(crate) stall_get_body: Option<(usize, Arc<tokio::sync::Notify>)>,
+    /// HEAD requests received.
+    pub(crate) heads: usize,
+    /// `?versions` listings answered (each one page).
+    pub(crate) lists: usize,
+    /// Entries per listing page, at most: 0 is S3's 1000.
+    pub(crate) page: usize,
 }
 
 impl FakeState {
@@ -244,11 +250,15 @@ async fn handle(
     if matches!(method, Method::GET | Method::HEAD) {
         s.gets += 1;
     }
+    if method == Method::HEAD {
+        s.heads += 1;
+    }
     if method == Method::GET && headers.contains_key("range") {
         s.range_gets += 1;
     }
     if key.is_empty() && method == Method::GET && q.contains_key("versions") {
-        return list(&s, q.get("prefix").map(String::as_str).unwrap_or(""));
+        s.lists += 1;
+        return list(&s, &q);
     }
     let version = q.get("versionId").cloned();
     match method {
@@ -353,18 +363,54 @@ async fn handle(
     }
 }
 
-fn list(s: &FakeState, prefix: &str) -> Response {
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult>");
-    xml.push_str("<IsTruncated>false</IsTruncated>");
-    for (key, versions) in s.objects.range(prefix.to_string()..) {
+/// One `?versions` page: keys under `prefix` from the markers on (`key-marker` alone: keys
+/// after it; with `version-id-marker`: that key's versions after it, then later keys), each
+/// key's versions newest first, at most `max-keys` (or the state's `page`) entries.
+fn list(s: &FakeState, q: &HashMap<String, String>) -> Response {
+    let prefix = q.get("prefix").map(String::as_str).unwrap_or("");
+    let marker = q.get("key-marker").cloned().unwrap_or_default();
+    let vmarker = q.get("version-id-marker").filter(|v| !v.is_empty());
+    let cap = q
+        .get("max-keys")
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(1000usize)
+        .min(if s.page == 0 { 1000 } else { s.page });
+    let mut entries = Vec::new();
+    let mut next = None;
+    'keys: for (key, versions) in s.objects.range(prefix.to_string()..) {
         if !key.starts_with(prefix) {
             break;
         }
+        if !marker.is_empty() && (*key < marker || (*key == marker && vmarker.is_none())) {
+            continue;
+        }
         let n = versions.len();
+        let mut skipping = *key == marker;
         for (i, v) in versions.iter().enumerate().rev() {
-            let latest = if i + 1 == n { "true" } else { "false" };
-            let when = jkbase_s3::time::to_iso8601(v.last_modified).unwrap();
-            match &v.data {
+            if skipping {
+                skipping = Some(&v.id) != vmarker;
+                continue;
+            }
+            if entries.len() == cap {
+                next = Some(());
+                break 'keys;
+            }
+            entries.push((key, i + 1 == n, v));
+        }
+    }
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult>");
+    match (next, entries.last()) {
+        (Some(()), Some((key, _, v))) => xml.push_str(&format!(
+            "<IsTruncated>true</IsTruncated><NextKeyMarker>{key}</NextKeyMarker>\
+             <NextVersionIdMarker>{}</NextVersionIdMarker>",
+            v.id
+        )),
+        _ => xml.push_str("<IsTruncated>false</IsTruncated>"),
+    }
+    for (key, latest, v) in entries {
+        let latest = if latest { "true" } else { "false" };
+        let when = jkbase_s3::time::to_iso8601(v.last_modified).unwrap();
+        match &v.data {
                 Some(d) => xml.push_str(&format!(
                     "<Version><Key>{key}</Key><VersionId>{}</VersionId><IsLatest>{latest}</IsLatest>\
                      <LastModified>{when}</LastModified><Size>{}</Size><StorageClass>{}</StorageClass></Version>",
@@ -377,7 +423,6 @@ fn list(s: &FakeState, prefix: &str) -> Response {
                      <LastModified>{when}</LastModified></DeleteMarker>",
                     v.id
                 )),
-            }
         }
     }
     xml.push_str("</ListVersionsResult>");

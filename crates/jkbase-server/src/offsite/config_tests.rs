@@ -177,6 +177,15 @@ fn the_hourly_bucket_is_optional_and_its_own() {
     ] {
         assert!(f.load(&f.toml(ok, &bad)).is_err(), "{bad}");
     }
+    // The nightly bucket however its endpoint is spelt.
+    for endpoint in ["HTTPS://S3.Example.COM/", "https://s3.example.com:443"] {
+        let bad = format!("[hourly]\nendpoint = \"{endpoint}\"\nbucket = \"B\"\n{own}");
+        let e = f.load(&f.toml(ok, &bad)).err().expect(endpoint);
+        assert!(
+            format!("{e:#}").contains("must not be the nightly one"),
+            "{e:#}"
+        );
+    }
 }
 
 #[test]

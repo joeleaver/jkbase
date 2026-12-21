@@ -281,9 +281,19 @@ A deleted file or mailbox needs no note: the next good copy no longer names it, 
 **Hourly copies** of indexes and the control store go to a second bucket, in OVH Standard (no minimum), with a 2-day lock. The keeper deletes
 them after that, so there are at most about 72 of each, not 720. The nightly ones are in Infrequent Access and follow the rules above.
 The hourly bucket is the optional `[hourly]` section of the server's backup config (`bucket`, `credentials_file`, and `endpoint` and `region` defaulting
-to the nightly bucket's); without it there are no hourly copies. It must be another bucket with its own key. An hourly copy puts its record, index and part
-lists there; the parts it names stay in the nightly bucket, where every part lives. Nightly part lists are sent once and named again by later copies until
-under half of their entries are live; hourly ones are written fresh each time.
+to the nightly bucket's); without it there are no hourly copies. It must be another bucket with its own key. An hourly copy puts its record, its index and
+one small part list of its own there. Its list holds only the parts sent since the last nightly copy listed them; for the rest it names the nightly part
+lists as they are, in the nightly bucket, where every part lives too. A nightly list is locked 30 days, so it outlives the 2-day hourly copies that name
+it, just as the parts do. Nightly part lists are sent once and named again by later copies until under half of their entries are live; an hourly copy's
+own list is written fresh each time and never named again.
+
+**The server checks before it names.** Before a record names a file, the server lists the bucket and finds that file's exact version at its sealed size;
+listing reads about a thousand files a request, where asking file by file would cost a request each. A nightly copy checks everything it names: every
+part, every part list, its index. An hourly copy checks only what is new: its own list's parts, its list and its index; the rest were checked by the
+nightly copy that listed them. A part the bucket doesn't hold fails the copy, which then writes no record. The server forgets that it sent the part
+and sends it again under a new random name, and the next copy names that one. A project's copy gets a few minutes of each round; a big project's stops at a
+safe point and carries on next round, so it takes several rounds rather than everyone else's turn. At start-up the server checks that each bucket locks in
+Compliance mode, 30 days nightly and 2 days hourly, and sends nothing until it does.
 
 **How often things are checked.** Indexes and the control store: every nightly copy. Segments and message bodies: once on arrival, then once a year.
 Databases, disks and mail trees: the first copy, then one a week, because each check reads the whole copy back. If one fails, the keeper alerts and tries
@@ -296,6 +306,8 @@ The keeper alerts when an item has no new copy for two days, or no good one for 
 - **From OVH:** random names, version ids, sizes, upload times and lock dates.
 - **From the server, encrypted to the keeper's own key and to the recovery key,** so they can still be read if the machine is lost: copy records and retire notes. A record holds the item's random id, its
   kind, and each file's name, version id, size, checksum and the key for that one file. No project, database or customer names.
+  An index record also names part lists, sealed like any other file, whose keys are in the record, so the recovery key alone opens them. An hourly record's
+  lists are its own, in the hourly bucket, and the nightly ones, in the nightly bucket. The keeper expands every list as if the record named its parts.
 - **Its own notes:** what passed, and when. If it loses them, it deletes nothing until every item has been checked again.
 
 **If the server has a bug,** or someone breaks into a part of it that isn't root, such as the mail service, it can add bad copies and false notes but can't delete anything:

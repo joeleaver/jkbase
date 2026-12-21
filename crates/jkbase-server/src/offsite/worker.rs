@@ -28,6 +28,9 @@
 //! - **The hourly control store** (`[hourly]` only) is a version of the same fixed name in
 //!   the hourly bucket, at most about hourly and only when its snapshot's bytes changed. It
 //!   confirms no data key: a key is safe only once a copy that is kept 30 days holds it.
+//! - **Nothing goes to a bucket whose lock is wrong** ([`Setup::check_locks`]): checked before
+//!   the first round, and before each round until it passes; a round that finds it wrong
+//!   sends nothing.
 
 use super::FilesSource;
 use super::config::{SNAPSHOT_PREFIX, Setup};
@@ -41,7 +44,7 @@ use jkbase_seal::{Encoding, ObjectId};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Copies a day per database (one nightly, one on demand), and per tenant that many per live
 /// database: sent copies are locked for 30 days and nobody can undo that.
@@ -73,6 +76,8 @@ pub(crate) struct Worker {
     copy_state: CopyState,
     /// When the hourly control store last went, and the SHA-256 of what it sent.
     hourly_sent: Option<(Instant, [u8; 32])>,
+    /// Every bucket's Object Lock was found as it must be.
+    locks_ok: bool,
 }
 
 pub(crate) fn now_unix() -> u64 {
@@ -101,6 +106,7 @@ impl Worker {
             files_state: FilesState::default(),
             copy_state: CopyState::default(),
             hourly_sent: None,
+            locks_ok: false,
         }
     }
 
@@ -113,6 +119,14 @@ impl Worker {
     /// control store if anything was sent, a data key waits for it, it is due, or an earlier
     /// round's final copy failed; then the hourly control store, if configured and due.
     pub(crate) async fn round(&mut self, jobs: Vec<DbCopy>) {
+        if !self.locks_ok {
+            if let Err(e) = self.setup.check_locks().await {
+                error!(error = %format!("{e:#}"),
+                    "off-host backups: a bucket's Object Lock is wrong; nothing is sent until it is fixed");
+                return;
+            }
+            self.locks_ok = true;
+        }
         for job in jobs {
             match self.send_db_copy(&job).await {
                 Ok(true) => self.dirty = true,

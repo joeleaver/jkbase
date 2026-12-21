@@ -9,16 +9,18 @@ use jkbase_backup::record::{open_record, open_retire_note};
 use jkbase_control::store::{Project, ProjectState};
 use jkbase_s3::{S3Client, S3Config, StorageClass};
 use jkbase_seal::{HostKey, Identity};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Every PUT in order, as (key, version, body); `fail` makes every request a 500, and
-/// `miss_heads` makes that many HEADs of data files (`o/`) answer 404 as if never stored.
+/// `miss_heads` makes that many HEADs of data files (`o/`) answer 404 as if never stored;
+/// `lock_days` is the bucket's Compliance default retention (0: no Object Lock).
 #[derive(Default)]
 struct Provider {
     puts: Mutex<Vec<(String, String, Vec<u8>)>>,
     fail: AtomicBool,
     miss_heads: AtomicUsize,
+    lock_days: AtomicU64,
 }
 
 impl Provider {
@@ -52,6 +54,27 @@ async fn serve(p: Arc<Provider>) -> String {
                         HeaderMap::new(),
                         Vec::new(),
                     );
+                }
+                if matches!(uri.query(), Some("object-lock" | "object-lock=")) {
+                    return match p.lock_days.load(Ordering::SeqCst) {
+                        0 => (
+                            StatusCode::NOT_FOUND,
+                            HeaderMap::new(),
+                            b"<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>"
+                                .to_vec(),
+                        ),
+                        days => (
+                            StatusCode::OK,
+                            HeaderMap::new(),
+                            format!(
+                                "<ObjectLockConfiguration><ObjectLockEnabled>Enabled\
+                                 </ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE\
+                                 </Mode><Days>{days}</Days></DefaultRetention></Rule>\
+                                 </ObjectLockConfiguration>"
+                            )
+                            .into_bytes(),
+                        ),
+                    };
                 }
                 let key = uri.path().trim_start_matches("/b/").to_string();
                 let version = uri
@@ -108,6 +131,7 @@ async fn harness() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("ctl.redb")).unwrap();
     let provider = Arc::<Provider>::default();
+    provider.lock_days.store(30, Ordering::SeqCst);
     let s3 = S3Client::new(S3Config {
         endpoint: serve(provider.clone()).await,
         region: "r".into(),
@@ -282,6 +306,8 @@ async fn a_delete_sends_a_retire_note_then_the_control_store_once() {
 async fn a_failing_provider_changes_nothing_and_the_next_round_catches_up() {
     let mut h = harness().await;
     let job = h.project_with_tar("p1");
+    // The locks were found right before the provider started failing.
+    h.worker.locks_ok = true;
     h.provider.fail.store(true, Ordering::SeqCst);
     h.worker.round(vec![job.clone()]).await;
     assert!(h.provider.keys().is_empty());
@@ -449,6 +475,7 @@ async fn a_bad_retire_queue_entry_does_not_hold_up_the_rest() {
 async fn the_hourly_control_store_goes_hourly_and_only_when_changed() {
     let mut h = harness().await;
     let hourly = Arc::<Provider>::default();
+    hourly.lock_days.store(2, Ordering::SeqCst);
     let s3 = S3Client::new(S3Config {
         endpoint: serve(hourly.clone()).await,
         region: "r".into(),
@@ -498,4 +525,24 @@ async fn the_hourly_control_store_goes_hourly_and_only_when_changed() {
     h.worker.send_hourly_control_store().await.unwrap();
     assert_eq!(hourly.keys().len(), 2, "changed, an hour on");
     assert!(h.work_dir_is_empty());
+}
+
+/// A bucket whose Object Lock isn't on, or keeps copies the wrong number of days, gets
+/// nothing, and no key is minted for it; fixed, the next round sends as usual.
+#[tokio::test]
+async fn a_bucket_with_the_wrong_lock_gets_nothing() {
+    let mut h = harness().await;
+    let job = h.project_with_tar("p1");
+    for days in [0, 1, 31] {
+        h.provider.lock_days.store(days, Ordering::SeqCst);
+        h.worker.round(vec![job.clone()]).await;
+        assert!(h.provider.keys().is_empty(), "{days} days");
+        assert_eq!(h.store.control_store_sent_unix().unwrap(), None);
+    }
+    h.provider.lock_days.store(30, Ordering::SeqCst);
+    h.worker.round(vec![job]).await;
+    assert_eq!(
+        h.provider.keys(),
+        ["control-store", "o/", "r/", "control-store"]
+    );
 }

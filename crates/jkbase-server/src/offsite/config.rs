@@ -29,6 +29,12 @@
 //!   copy"): its 2-day lock is the bucket's own default, which the server can't choose, so
 //!   the same bucket (or a key that can write the nightly one) would put short-lived copies
 //!   among the 30-day ones. Its copies are always sent as Standard (no minimum storage).
+//!   Endpoints are compared as URLs (scheme and host case, default port, trailing `/`), so
+//!   no spelling of the nightly bucket passes for another.
+//! - **Each bucket's lock is checked before any copy** ([`Setup::check_locks`]): Object Lock
+//!   on, Compliance mode, 30 days nightly and 2 hourly by default. A bucket that drifted
+//!   from that would keep copies shorter, or let them be deleted, while the keeper counts on
+//!   them; the worker sends nothing until it is fixed.
 
 use super::keys::BackupKeys;
 use crate::key_pair_file::read_key_pair;
@@ -150,7 +156,7 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
         None => None,
         Some(h) => {
             let endpoint = h.endpoint.unwrap_or_else(|| cfg.endpoint.clone());
-            if endpoint == cfg.endpoint && h.bucket == cfg.bucket {
+            if same_bucket((&endpoint, &h.bucket), (&cfg.endpoint, &cfg.bucket))? {
                 bail!("the hourly bucket must not be the nightly one");
             }
             let hkeys = read_key_pair(&h.credentials_file, "hourly backup S3")?;
@@ -202,6 +208,53 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
         keys: Arc::new(BackupKeys { host_key, recovery }),
         work_dir: cfg.work_dir,
     })
+}
+
+/// Whether two `(endpoint, bucket)` pairs name the same bucket: endpoints compared as URLs,
+/// buckets without case (S3 names are lowercase; a provider folding case is the same one).
+fn same_bucket(a: (&str, &str), b: (&str, &str)) -> Result<bool> {
+    let url = |e: &str| -> Result<String> {
+        let u = reqwest::Url::parse(e).with_context(|| format!("endpoint {e:?}"))?;
+        let host = u.host_str().context("endpoint without a host")?;
+        Ok(format!(
+            "{}://{}:{}{}",
+            u.scheme(),
+            host.to_ascii_lowercase(),
+            u.port_or_known_default().unwrap_or(0),
+            u.path().trim_end_matches('/')
+        ))
+    };
+    Ok(url(a.0)? == url(b.0)? && a.1.eq_ignore_ascii_case(b.1))
+}
+
+/// Default retention each bucket must hold its copies for (design, "The life of a copy").
+pub(crate) const NIGHTLY_LOCK_DAYS: u64 = 30;
+pub(crate) const HOURLY_LOCK_DAYS: u64 = 2;
+
+impl Setup {
+    /// Refuse a bucket whose Object Lock isn't on, in Compliance mode, with its default
+    /// retention: what every copy's safety rests on (module docs). Asked of the provider, so
+    /// the worker runs it before its first round and again after a failure.
+    pub(crate) async fn check_locks(&self) -> Result<()> {
+        let hourly = self.hourly.as_ref().map(|h| (h, HOURLY_LOCK_DAYS));
+        for (sender, days) in std::iter::once((&self.sender, NIGHTLY_LOCK_DAYS)).chain(hourly) {
+            let lock = sender
+                .bucket_lock()
+                .await
+                .with_context(|| format!("reading bucket {}'s Object Lock", sender.bucket()))?;
+            let ok = lock.enabled
+                && lock.mode.as_deref() == Some("COMPLIANCE")
+                && lock.days == Some(days);
+            if !ok {
+                bail!(
+                    "bucket {} must have Object Lock on, in COMPLIANCE mode, with a \
+                     {days}-day default retention; it has {lock:?}",
+                    sender.bucket()
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Make `dir` (0700, ours, a real directory) and remove what an interrupted run left in it.

@@ -4,54 +4,61 @@
 //! and a record naming both.
 //!
 //! Per project, under its write gate (a delete's drain ends the copy at once, before its
-//! record):
+//! record), as one [`CopyJob`] carried across rounds:
 //!
 //! 1. The engine writes a copy holding only what is off-host (`backup_snapshot`) into a
 //!    private staging file in the work dir, removed however the copy ends.
-//! 2. Its parts get lists ([`part_lists`]), each part checked at the provider first. Nightly
-//!    lists are recorded in the engine once sent; hourly ones are the copy's own.
+//! 2. Its parts get lists ([`super::part_lists`]), each part listed checked at the provider
+//!    first, by listing. Nightly lists are recorded in the engine once sent; hourly ones are
+//!    the copy's own. A part the provider lost is unnamed and sent again, and the copy fails.
 //! 3. The index goes as the record's `Main`, sealed with the project's confirmed data key.
 //! 4. Listing check: the provider must hold the index and every list at their exact versions
-//!    and sizes (the parts were checked in step 2). The index is sent once more if missing;
-//!    a missing nightly list is forgotten, so the next copy lists its parts again. Anything
-//!    still missing ends the copy with no record and no catalogue row.
-//! 5. The record ([`CopyRecord::new_files`]), sealed to the keeper and recovery keys, then
-//!    its catalogue row, then the engine learns what is copied (`record_backup_copied`).
+//!    and sizes. The index is sent once more if missing; a missing nightly list is forgotten,
+//!    so the next copy lists its parts again. Anything still missing ends the copy with no
+//!    record and no catalogue row.
+//! 5. The record ([`jkbase_backup::CopyRecord::new_files`]), sealed to the keeper and
+//!    recovery keys, then its catalogue row, then the engine learns what is copied
+//!    (`record_backup_copied`).
 //!
 //! The control store goes last, after the round ([`super::worker`]). A crash anywhere leaves
 //! nothing named that isn't off-host: a list is recorded only after its upload, a record is
 //! written only after the check, and a row only after its record.
 //!
+//! **Bounded per project.** A project's turn gets [`COPY_BUDGET`] a round: a copy that needs
+//! longer stops at a safe point and carries on next round where it stopped, so one tenant's
+//! million objects take several rounds, not every other tenant's turn. A failed copy backs
+//! off ([`backoff`]), so one failing every time costs a turn every few hours, not every round.
+//!
 //! **Which bucket.** Nightly copies go to the nightly bucket, kept and checked by the keeper.
-//! Hourly copies, only with an `[hourly]` section, put their record, index and lists in the
-//! hourly bucket (Standard, 2-day lock). Parts always live in the nightly bucket: an hourly
-//! copy names them there, and lives a fraction of the 30 days they are locked for.
+//! Hourly copies, only with an `[hourly]` section, put their record, index and own lists in the
+//! hourly bucket (Standard, 2-day lock). Parts, and the nightly part lists, always live in the
+//! nightly bucket: an hourly copy names them there, and lives a fraction of the 30 days they
+//! are locked for.
 //!
 //! **When.** A nightly copy once about every day, whatever changed; an hourly one about every
 //! hour, only if the engine's copy sequence moved since the last copy of either kind (a named
 //! version, a write, a delete). Both are bounded per item and per tenant
 //! ([`FILES_COPIES_PER_DAY`]), so no tenant's churn buys more copies. A round is bounded in
-//! time and resumes at the project after the last it reached.
+//! time and resumes at the project after the last it reached, copies under way first.
 //!
 //! **Hostile tenants.** The index's bytes are the tenant's: it is sealed, never opened here
 //! beyond the engine's own reader of a copy it just wrote. Remote names are random
 //! (`o/<ObjectId>`), never a segment or project id.
 
-use super::config::INDEX_PREFIX;
+use super::copy_job::{CopyJob, LostParts};
 use super::now_unix;
-use super::part_lists::{self, Lists, Parts};
-use super::worker::Scratch;
 use crate::objectstore_service::ObjectStoreService;
 use crate::slow_remote::keys::{self, MoverKeys};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use jkbase_backup::part_list::MAX_ENTRIES;
-use jkbase_backup::{CopyRecord, FileRef, FileRole, ItemId, ItemKind, Sender};
-use jkbase_control::store::{CopySchedule, SentObject, Store};
+use jkbase_backup::{ItemId, ItemKind, Sender};
+use jkbase_control::store::{CopySchedule, Store};
 use jkbase_objectstore::ObjectStore;
-use jkbase_seal::{DataKey, Encoding, ObjectId};
+use jkbase_seal::DataKey;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// What a project's Files item is called in its catalogue.
 pub(crate) const FILES_ITEM: &str = "objects";
@@ -65,6 +72,13 @@ const HOURLY_EVERY_SECS: u64 = 60 * 60 - 5 * 60;
 pub(crate) const FILES_COPIES_PER_DAY: usize = 27;
 /// Longest one round's copies take, all projects together.
 const ROUND_WALL: Duration = Duration::from_secs(30 * 60);
+/// Longest one project's copy works in one round before it stops at a safe point.
+pub(crate) const COPY_BUDGET: Duration = Duration::from_secs(5 * 60);
+/// A copy still unfinished this long after its snapshot starts again from a new one: what it
+/// names would be hours behind the project.
+const JOB_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
+/// Parts checked per listing page of a copy's walk.
+const PAGE: usize = 1000;
 
 /// What a copy round needs.
 #[derive(Clone, Copy)]
@@ -77,6 +91,12 @@ pub(crate) struct CopyCtx<'a> {
     pub(crate) work_dir: &'a Path,
     /// Entries per part list: [`MAX_ENTRIES`], smaller in tests.
     pub(crate) list_entries: usize,
+    /// Parts per page of the walk, smaller in tests.
+    pub(crate) page: usize,
+    /// One project's copy time per round: [`COPY_BUDGET`].
+    pub(crate) budget: Duration,
+    /// All projects' together: [`ROUND_WALL`].
+    pub(crate) round_wall: Duration,
 }
 
 impl<'a> CopyCtx<'a> {
@@ -92,10 +112,13 @@ impl<'a> CopyCtx<'a> {
             hourly,
             work_dir,
             list_entries: MAX_ENTRIES,
+            page: PAGE,
+            budget: COPY_BUDGET,
+            round_wall: ROUND_WALL,
         }
     }
 
-    fn sender(&self, schedule: CopySchedule) -> Result<&'a Sender> {
+    pub(crate) fn sender(&self, schedule: CopySchedule) -> Result<&'a Sender> {
         match schedule {
             CopySchedule::Nightly => Ok(self.nightly),
             CopySchedule::Hourly => self.hourly.context("no hourly bucket"),
@@ -103,10 +126,29 @@ impl<'a> CopyCtx<'a> {
     }
 }
 
-/// Where the next round starts.
-#[derive(Debug, Default)]
+/// What carries over between rounds: where the next starts, the copies under way, and the
+/// projects backing off after a failure.
+#[derive(Default)]
 pub(crate) struct CopyState {
     after: Option<String>,
+    jobs: HashMap<String, (CopyJob, Instant)>,
+    failures: HashMap<String, (u32, Instant)>,
+}
+
+#[cfg(test)]
+impl CopyState {
+    /// Copies under way.
+    pub(crate) fn under_way(&self) -> usize {
+        self.jobs.len()
+    }
+}
+
+/// How long a project waits after its `n`th failure in a row: about a round, doubling, at
+/// most six hours.
+pub(crate) fn backoff(n: u32) -> Duration {
+    let base = Duration::from_secs(10 * 60);
+    base.saturating_mul(1 << n.saturating_sub(1).min(6))
+        .min(Duration::from_secs(6 * 60 * 60))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +156,10 @@ pub(crate) struct CopyRoundReport {
     pub(crate) nightly: u64,
     pub(crate) hourly: u64,
     pub(crate) failed: u64,
+    /// Copies stopped at a safe point, to carry on next round.
+    pub(crate) paused: u64,
+    /// Parts found missing at the provider, unnamed to send again.
+    pub(crate) lost_parts: u64,
     /// A project's data key is pending: the round's control-store copy must confirm it.
     pub(crate) keys_pending: bool,
 }
@@ -121,13 +167,16 @@ pub(crate) struct CopyRoundReport {
 /// How one project's turn went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// Gone, deleting, not due, over its allowance, or cut by a delete.
+    /// Gone, deleting, not due, over its allowance, backing off, or cut by a delete.
     Skipped,
     KeyPending,
+    /// Stopped at a safe point: the copy carries on next round.
+    Paused,
     Copied(CopySchedule),
 }
 
-/// One round over every project, resuming after the last one the previous round reached.
+/// One round over every project: copies under way first, then the rest, resuming after the
+/// last one the previous round reached.
 pub(crate) async fn copy_round(
     ctx: CopyCtx<'_>,
     keys: MoverKeys<'_>,
@@ -141,79 +190,160 @@ pub(crate) async fn copy_round(
         .map(|p| p.id)
         .collect();
     ids.sort_unstable();
+    state.jobs.retain(|pid, _| ids.binary_search(pid).is_ok());
+    state
+        .failures
+        .retain(|pid, _| ids.binary_search(pid).is_ok());
     let start = state
         .after
         .as_ref()
         .map_or(0, |a| ids.partition_point(|id| id <= a));
     let n = start.min(ids.len());
     ids.rotate_left(n);
+    ids.sort_by_key(|id| !state.jobs.contains_key(id));
     let began = Instant::now();
     let mut report = CopyRoundReport::default();
-    for pid in ids {
-        if began.elapsed() >= ROUND_WALL {
-            return Ok(report);
+    let mut reached_all = true;
+    for (turn, pid) in ids.into_iter().enumerate() {
+        // At least one turn a round, so a round always moves on.
+        if turn > 0 && began.elapsed() >= ctx.round_wall {
+            reached_all = false;
+            break;
         }
-        match project_copy(ctx, keys, svc, &pid).await {
-            Ok(Outcome::Copied(CopySchedule::Nightly)) => report.nightly += 1,
-            Ok(Outcome::Copied(CopySchedule::Hourly)) => report.hourly += 1,
-            Ok(Outcome::KeyPending) => report.keys_pending = true,
-            Ok(Outcome::Skipped) => {}
+        if state
+            .failures
+            .get(&pid)
+            .is_some_and(|(_, until)| Instant::now() < *until)
+        {
+            state.after = Some(pid);
+            continue;
+        }
+        match project_copy(ctx, keys, svc, &pid, state).await {
+            Ok(o) => {
+                if matches!(o, Outcome::Copied(_)) {
+                    state.failures.remove(&pid);
+                }
+                match o {
+                    Outcome::Copied(CopySchedule::Nightly) => report.nightly += 1,
+                    Outcome::Copied(CopySchedule::Hourly) => report.hourly += 1,
+                    Outcome::KeyPending => report.keys_pending = true,
+                    Outcome::Paused => report.paused += 1,
+                    Outcome::Skipped => {}
+                }
+            }
             Err(e) => {
                 report.failed += 1;
-                warn!(project = %pid, error = %format!("{e:#}"),
-                    "off-host index copy failed; retried next round");
+                let n = state.failures.get(&pid).map_or(0, |(n, _)| *n) + 1;
+                let wait = backoff(n);
+                state
+                    .failures
+                    .insert(pid.clone(), (n, Instant::now() + wait));
+                if let Some(LostParts(lost)) = e.downcast_ref::<LostParts>() {
+                    report.lost_parts += lost;
+                }
+                warn!(project = %pid, failures = n, retry_in_secs = wait.as_secs(),
+                    error = %format!("{e:#}"), "off-host index copy failed");
             }
         }
         state.after = Some(pid);
     }
-    state.after = None;
+    if reached_all {
+        state.after = None;
+    }
+    if report.lost_parts > 0 {
+        error!(
+            lost = report.lost_parts,
+            "off-host index copies found parts missing at the provider this round"
+        );
+    }
     Ok(report)
 }
 
-/// `pid`'s copy, if one is due, under its write gate.
+/// `pid`'s copy under its write gate: the one under way, else a new one if due.
 pub(crate) async fn project_copy(
     ctx: CopyCtx<'_>,
     keys: MoverKeys<'_>,
     svc: &ObjectStoreService,
     pid: &str,
+    state: &mut CopyState,
 ) -> Result<Outcome> {
     let Some(gate) = svc.gates().try_enter(pid) else {
         return Ok(Outcome::Skipped);
     };
-    // Under the gate: the generation as of now, before any data is taken (P0-KEY-2).
-    let Some(generation) = ctx.control.project_generation(pid)? else {
+    // Under the gate: the generation as of now, before any data is taken (P0-KEY-2). A copy
+    // under way of an earlier incarnation, or too old, is dropped.
+    let generation = ctx.control.project_generation(pid)?;
+    let held = state.jobs.remove(pid).filter(|(job, at)| {
+        Some(&job.generation) == generation.as_ref() && at.elapsed() < JOB_MAX_AGE
+    });
+    let Some(generation) = generation else {
         return Ok(Outcome::Skipped);
     };
     let Some(store) = svc.pass_store(pid).await? else {
         return Ok(Outcome::Skipped);
     };
+    let deadline = Instant::now() + ctx.budget;
     let out = async {
         let Some(key) = keys::sealing_key(ctx.control, pid, &generation, keys)? else {
-            return Ok(Outcome::KeyPending);
+            return Ok(None);
         };
-        let item = ctx
-            .control
-            .backup_item(pid, &generation, ItemKind::Files, FILES_ITEM)?;
-        let Some(schedule) = due(ctx, &store, &item).await? else {
-            return Ok(Outcome::Skipped);
+        let job = match held {
+            Some(held) => held,
+            None => {
+                let item = ctx
+                    .control
+                    .backup_item(pid, &generation, ItemKind::Files, FILES_ITEM)?;
+                let Some(schedule) = due(ctx, &store, &item).await? else {
+                    return Ok(Some((None, Outcome::Skipped)));
+                };
+                if !ctx
+                    .control
+                    .may_send_backup_copy(&item, FILES_COPIES_PER_DAY)?
+                {
+                    info!(project = %pid, "off-host index copy skipped: today's copies already sent");
+                    return Ok(Some((None, Outcome::Skipped)));
+                }
+                let job = CopyJob::start(ctx, &store, item, &generation, &key, schedule).await?;
+                (job, Instant::now())
+            }
         };
-        if !ctx
-            .control
-            .may_send_backup_copy(&item, FILES_COPIES_PER_DAY)?
-        {
-            info!(project = %pid, "off-host index copy skipped: today's copies already sent");
-            return Ok(Outcome::Skipped);
-        }
-        tokio::select! {
-            biased;
-            // Dropped at an await: never between a record and its row, which has none.
-            _ = gate.draining() => Ok(Outcome::Skipped),
-            r = copy(ctx, &store, &item, &key, schedule) => r.map(|()| Outcome::Copied(schedule)),
-        }
+        run(ctx, &store, &key, job, deadline, &gate).await.map(Some)
     }
     .await;
     svc.close_store(store).await;
-    out
+    match out? {
+        None => Ok(Outcome::KeyPending),
+        Some((job, outcome)) => {
+            if let Some(job) = job {
+                state.jobs.insert(pid.to_string(), job);
+            }
+            Ok(outcome)
+        }
+    }
+}
+
+/// Carry `job` on until `deadline`, or until a delete drains the project (the job is dropped
+/// then: nothing of it named). Returns the job back if it paused.
+async fn run(
+    ctx: CopyCtx<'_>,
+    store: &ObjectStore,
+    key: &DataKey,
+    (mut job, at): (CopyJob, Instant),
+    deadline: Instant,
+    gate: &jkbase_control::project_gate::ProjectWriteGuard,
+) -> Result<(Option<(CopyJob, Instant)>, Outcome)> {
+    let schedule = job.schedule;
+    let done = tokio::select! {
+        biased;
+        // Dropped at an await: never between a record and its row, which has none.
+        _ = gate.draining() => return Ok((None, Outcome::Skipped)),
+        r = job.resume(ctx, store, key, deadline) => r?,
+    };
+    Ok(if done {
+        (None, Outcome::Copied(schedule))
+    } else {
+        (Some((job, at)), Outcome::Paused)
+    })
 }
 
 /// Which copy of `item` is due now, if any (module docs, "When").
@@ -239,114 +369,28 @@ async fn due(ctx: CopyCtx<'_>, store: &ObjectStore, item: &ItemId) -> Result<Opt
     Ok(older(latest, HOURLY_EVERY_SECS).then_some(CopySchedule::Hourly))
 }
 
-/// One copy of `store` for `item` (module docs, steps 1-5).
+/// One whole copy of `store` for `item`, however many steps it takes (module docs, steps
+/// 1-5): what a round does over several turns, at once. Returns how many parts it checked.
+#[cfg(test)]
 pub(crate) async fn copy(
     ctx: CopyCtx<'_>,
     store: &ObjectStore,
     item: &ItemId,
+    generation: &str,
     key: &DataKey,
     schedule: CopySchedule,
-) -> Result<()> {
-    let sender = ctx.sender(schedule)?;
-    let taken_unix = now_unix();
-    let staged = ctx.work_dir.join(format!(
-        "{INDEX_PREFIX}{}.redb",
-        ObjectId::random().to_hex()
-    ));
-    let scratch = Scratch(staged.clone());
-    let view = store
-        .backup_snapshot(&staged)
-        .await
-        .context("writing the index copy")?;
-    // Read before the copy is sealed: opening it rewrites its header.
-    let parts = Parts::open(&staged).await?;
-    let lists = match schedule {
-        CopySchedule::Nightly => {
-            part_lists::nightly(store, &parts, key, ctx.nightly, ctx.list_entries).await?
-        }
-        CopySchedule::Hourly => {
-            part_lists::hourly(&parts, key, ctx.nightly, sender, ctx.list_entries).await?
-        }
-    };
-    drop(parts);
-    let main = send_main(sender, key, &scratch.0).await?;
-    drop(scratch);
-    check_lists(store, sender, schedule, &lists).await?;
-    let files: Vec<FileRef> = std::iter::once(main).chain(lists.named).collect();
-    let record = CopyRecord::new_files(
-        *item,
-        view.seq,
-        record_schedule(schedule),
-        taken_unix,
-        files,
-    );
-    let (name, put) = sender.send_record(&record).await?;
-    ctx.control.record_files_copy(
-        item,
-        SentObject {
-            name,
-            version_id: put.version_id,
-        },
-        taken_unix,
-        view.seq,
-        schedule,
-    )?;
-    store.record_backup_copied(view.copy_seq).await?;
-    info!(item = %item, schedule = ?schedule, seq = view.seq, parts = lists.parts,
-        lists_sent = lists.written, lists_compacted = lists.compacted,
-        not_backed_up = view.not_backed_up_count, "index copied off-host");
-    Ok(())
-}
-
-/// Send the staged index as `Main`, once more if the provider then doesn't hold it.
-async fn send_main(sender: &Sender, key: &DataKey, path: &Path) -> Result<FileRef> {
-    let send = || sender.send_file(key, path, Encoding::Zstd, FileRole::Main);
-    for _ in 0..2 {
-        let f = send().await.context("sending the index")?;
-        if sender
-            .check_present(std::slice::from_ref(&f))
-            .await?
-            .is_empty()
-        {
-            return Ok(f);
-        }
-    }
-    bail!("the provider doesn't hold the index it just accepted");
-}
-
-/// Step 4 for the lists: all at the provider, or the copy ends. A missing nightly list is
-/// forgotten first, so its parts go into a new one next time.
-async fn check_lists(
-    store: &ObjectStore,
-    sender: &Sender,
-    schedule: CopySchedule,
-    lists: &Lists,
-) -> Result<()> {
-    let missing: Vec<String> = sender
-        .check_present(&lists.named)
+) -> Result<u64> {
+    let mut job = CopyJob::start(ctx, store, *item, generation, key, schedule).await?;
+    while !job
+        .resume(ctx, store, key, Instant::now() + ctx.budget)
         .await?
-        .into_iter()
-        .map(|f| f.id.to_hex())
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    if schedule == CopySchedule::Nightly {
-        store.forget_part_lists(&missing).await?;
-    }
-    bail!(
-        "{} part lists are not at the provider as sent",
-        missing.len()
-    );
+    {}
+    Ok(job.checked())
 }
 
-fn record_schedule(s: CopySchedule) -> jkbase_backup::CopySchedule {
-    match s {
-        CopySchedule::Nightly => jkbase_backup::CopySchedule::Nightly,
-        CopySchedule::Hourly => jkbase_backup::CopySchedule::Hourly,
-    }
-}
-
+#[cfg(test)]
+#[path = "files_copy_round_tests.rs"]
+mod round_tests;
 #[cfg(test)]
 #[path = "files_copy_tests.rs"]
 mod tests;
