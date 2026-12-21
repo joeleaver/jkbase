@@ -2,6 +2,7 @@
 //! which order, and what the catalogue says afterwards.
 
 use super::*;
+use crate::offsite::keys::BackupKeys;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use jkbase_backup::record::{open_record, open_retire_note};
@@ -130,8 +131,10 @@ async fn harness() -> Harness {
     .unwrap();
     let setup = Setup {
         sender,
-        host_key: HostKey::create_file(&dir.path().join("host.key")).unwrap(),
-        recovery,
+        keys: Arc::new(BackupKeys {
+            host_key: HostKey::create_file(&dir.path().join("host.key")).unwrap(),
+            recovery,
+        }),
         work_dir,
     };
     let worker = Worker::new(setup, store.clone());
@@ -209,7 +212,7 @@ async fn a_first_copy_sends_the_key_home_before_using_it() {
     );
     let state = h
         .store
-        .project_data_key("p1", &job.generation, &h.worker.setup.host_key)
+        .project_data_key("p1", &job.generation, &h.worker.setup.keys.host_key)
         .unwrap();
     assert!(matches!(state, DataKeyState::Confirmed { .. }));
 
@@ -246,7 +249,7 @@ async fn a_project_deleted_or_recreated_since_the_backup_gets_nothing() {
     let real = h.store.project_generation("p1").unwrap().unwrap();
     let state = h
         .store
-        .project_data_key("p1", &real, &h.worker.setup.host_key)
+        .project_data_key("p1", &real, &h.worker.setup.keys.host_key)
         .unwrap();
     assert!(
         matches!(state, DataKeyState::Missing),
@@ -284,7 +287,7 @@ async fn a_failing_provider_changes_nothing_and_the_next_round_catches_up() {
     assert_eq!(h.store.control_store_sent_unix().unwrap(), None);
     let state = h
         .store
-        .project_data_key("p1", &job.generation, &h.worker.setup.host_key)
+        .project_data_key("p1", &job.generation, &h.worker.setup.keys.host_key)
         .unwrap();
     assert!(
         matches!(state, DataKeyState::Pending { .. }),

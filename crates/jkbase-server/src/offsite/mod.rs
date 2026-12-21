@@ -9,12 +9,14 @@
 //! the local backup is never held up or failed by anything off-host.
 
 mod config;
+pub(crate) mod keys;
 mod priority;
 mod queue;
 mod worker;
 
 use anyhow::{Context, Result};
 use jkbase_control::store::Store;
+use keys::BackupKeys;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +30,7 @@ const TICK: Duration = Duration::from_secs(15 * 60);
 #[derive(Clone)]
 pub(crate) struct Offsite {
     queue: Arc<queue::Queue>,
+    keys: Arc<BackupKeys>,
 }
 
 impl Offsite {
@@ -35,6 +38,12 @@ impl Offsite {
     /// replaces a copy of the same project still waiting.
     pub(crate) fn offer_db_copy(&self, copy: DbCopy) {
         self.queue.offer(copy);
+    }
+
+    /// The keys the job seals with, for `AppState.backup_keys`: the same `Arc`, so the slow-tier
+    /// mover wraps data keys exactly as the job does and the host key stays a single copy.
+    pub(crate) fn keys(&self) -> &Arc<BackupKeys> {
+        &self.keys
     }
 }
 
@@ -45,6 +54,7 @@ pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Resul
         return Ok(None);
     };
     let setup = config::load(path, domain)?;
+    let keys = setup.keys.clone();
     let queue = queue::Queue::new();
     let worker = worker::Worker::new(setup, store.clone());
     let for_job = queue.clone();
@@ -53,7 +63,7 @@ pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Resul
         .spawn(move || run(worker, for_job))
         .context("starting the off-host backup thread")?;
     info!(config = %path.display(), "off-host backups on");
-    Ok(Some(Offsite { queue }))
+    Ok(Some(Offsite { queue, keys }))
 }
 
 fn run(mut worker: worker::Worker, queue: Arc<queue::Queue>) {

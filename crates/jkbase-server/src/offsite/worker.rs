@@ -145,8 +145,8 @@ impl Worker {
         let mut state = self.store.ensure_project_data_key(
             pid,
             generation,
-            &self.setup.host_key,
-            &self.setup.recovery,
+            &self.setup.keys.host_key,
+            &self.setup.keys.recovery,
         )?;
         if matches!(state, DataKeyState::Pending { .. }) {
             self.send_control_store()
@@ -154,7 +154,7 @@ impl Worker {
                 .context("sending the control store that confirms the project's new data key")?;
             state = self
                 .store
-                .project_data_key(pid, generation, &self.setup.host_key)?;
+                .project_data_key(pid, generation, &self.setup.keys.host_key)?;
         }
         let Some((_, key)) = state.confirmed() else {
             bail!("the project's data key is not confirmed off-host yet");
