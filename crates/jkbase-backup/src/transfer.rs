@@ -40,7 +40,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 /// lock) and the hourly one (Standard, 2-day lock, its own credentials) are two senders, each
 /// with its own client and storage class, so nothing sent through one can land in the other.
 pub struct Sender {
-    s3: S3Client,
+    pub(crate) s3: S3Client,
     /// The keeper's and the recovery key's public halves: every record, note and control
     /// store copy is readable by either.
     recipients: Vec<Recipient>,
@@ -243,7 +243,8 @@ impl Sender {
 
     /// The files of `files` the provider doesn't hold at exactly the named version and size,
     /// checked by a `HEAD` of each named version (a few at a time) before a record is written:
-    /// cost follows the record, not the bucket. Empty means the record may go.
+    /// cost follows the record, not the bucket. Empty means the record may go. For a few files
+    /// (a database copy); many go by [`Sender::check_listed`].
     pub async fn check_present<'a>(&self, files: &'a [FileRef]) -> Result<Vec<&'a FileRef>> {
         use futures_util::{StreamExt, TryStreamExt};
         let found: Vec<(&FileRef, bool)> = futures_util::stream::iter(files)

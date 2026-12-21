@@ -294,3 +294,51 @@ async fn a_lost_reply_is_verified_against_the_bytes_only() {
     // Only the scratch the checks used is gone: nothing is left in the work dir.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+/// The listing check finds exactly the files the provider doesn't hold at their named version
+/// and size, over many pages, with no `HEAD`: one gone, one at another version, one of another
+/// size, one in the other bucket. The rest, and a repeat of one, pass.
+#[tokio::test]
+async fn the_listing_check_finds_exactly_what_is_missing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let (provider, url) = Provider::serve().await;
+    provider.page.store(3, SeqCst);
+    let (nightly, _) = sender(client(&url, "n"), StorageClass::Standard, dir.path());
+    let (hourly, _) = sender(client(&url, "h"), StorageClass::Standard, dir.path());
+    let key = DataKey::generate();
+    let mut files = Vec::new();
+    for i in 0..40 {
+        let s = if i == 7 { &hourly } else { &nightly };
+        let f = s
+            .send_stream(
+                &key,
+                ObjectId::random(),
+                chunks(sample(i + 1), 4),
+                (i + 1) as u64,
+                Encoding::None,
+                FileRole::Part,
+            )
+            .await
+            .unwrap();
+        files.push(f);
+    }
+    assert!(nightly.check_listed(&files[..7]).await.unwrap().is_empty());
+    let gone = names::object(&files[3].id);
+    provider.puts.lock().unwrap().retain(|p| p.key != gone);
+    files[11].version_id = "v-other".into();
+    files[20].sealed_size += 1;
+    let mut asked = files.clone();
+    asked.push(files[30].clone());
+    let missing: Vec<usize> = nightly
+        .check_listed(&asked)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| files.iter().position(|g| g.id == f.id).unwrap())
+        .collect();
+    assert_eq!(missing, [3, 7, 11, 20]);
+    assert_eq!(provider.heads.load(SeqCst), 0, "no HEAD");
+    assert!(provider.lists.load(SeqCst) > 1, "more than one page");
+    assert!(nightly.check_listed(&[]).await.unwrap().is_empty());
+}

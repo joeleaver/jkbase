@@ -35,8 +35,9 @@
 //!
 //! Then it extends the locks on the record, its part lists and every part they name. **Hourly**
 //! copies ([`CopySchedule::Hourly`]) are never checked and never extended: they live out their
-//! short lock and go. An hourly record, its `Main` and its part lists are in the hourly
-//! bucket; the parts those lists name are always in the nightly one, as for every copy. Its verdicts, `(record, version, good|bad, checked_unix)`, are signed by
+//! short lock and go. An hourly record, its `Main` and its own part lists are in the hourly
+//! bucket; the nightly part lists it names as they are, and every part, are in the nightly one,
+//! as for every copy. Its verdicts, `(record, version, good|bad, checked_unix)`, are signed by
 //! the keeper's signing key, whose public half is in the backup config: a forged "good" would
 //! let the server free local segments. The server takes a verdict only for a nightly record in
 //! its catalogue, of an item not retired, of the project's current generation; and it takes
