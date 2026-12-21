@@ -20,10 +20,11 @@
 //! of exactly the state copied.
 
 use super::backup::*;
+use super::backup_copy::COPIED_SEQ;
 use super::mover::SWAP_SEQ;
 use super::snapshot::{check_tables, copy_table, publish};
 use super::*;
-use crate::store::{BackupView, NotBackedUp, SentSegment, ViewPart};
+use crate::store::{BackupView, MAX_NOT_BACKED_UP_LISTED, NotBackedUp};
 use redb::{ReadTransaction, TableHandle};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -41,7 +42,7 @@ pub(crate) enum Fate {
 }
 
 /// Every table of [`for_each_table!`] and what the copy does with it, with why.
-pub(crate) const TABLE_FATES: [(&str, Fate); 21] = [
+pub(crate) const TABLE_FATES: [(&str, Fate); 22] = [
     // Configuration; no bytes.
     ("buckets", Fate::Kept),
     // Only the versions the copy names.
@@ -77,6 +78,9 @@ pub(crate) const TABLE_FATES: [(&str, Fate); 21] = [
     // restore's. A file in either is in no copy, so the keeper frees it once its lock ends.
     ("send_pending", Fate::Emptied),
     ("backup_unnamed", Fate::Emptied),
+    // Lists a later copy may name again: a restored root's may be gone from the provider by
+    // then, so it relists everything (see `backup_copy`).
+    ("part_lists", Fate::Emptied),
 ];
 
 /// Every `meta` key and what the copy does with it; `None` for one with no decision,
@@ -85,7 +89,9 @@ pub(super) fn meta_fate(k: &str) -> Option<Fate> {
     match k {
         // The layout this binary wrote; the swap number releases are judged by; the
         // change number every key state and sent row is below.
-        "layout" | SWAP_SEQ | CHANGE_SEQ => Some(Fate::Kept),
+        "layout" | SWAP_SEQ | CHANGE_SEQ | COPY_SEQ => Some(Fate::Kept),
+        // A restored root has made no copy of its own yet.
+        COPIED_SEQ => Some(Fate::Emptied),
         NAMED_BYTES | NAMED_FILES => Some(Fate::Rebuilt),
         _ if tier::TOTALS_META.contains(&k) => Some(Fate::Rebuilt),
         _ => None,
@@ -200,11 +206,13 @@ fn backup_snapshot_from(r: ReadTransaction, dst: &Path) -> Result<BackupView> {
     })
 }
 
-/// What [`copy_objects`] names, as it goes.
+/// What [`copy_objects`] names, as it goes. Its parts are only counted: they are in the
+/// copy's own `segment_sent`, which the server pages ([`super::BackupCopyReader`]).
 #[derive(Default)]
 struct Named {
-    parts: BTreeMap<String, SentSegment>,
+    parts: u64,
     not_backed_up: Vec<NotBackedUp>,
+    not_backed_up_count: u64,
     bytes: u64,
     files: u64,
     /// The remote segments of the slow-tier versions copied, and each copy's `(target,
@@ -234,7 +242,7 @@ fn fill(r: &ReadTransaction, w: &WriteTransaction) -> Result<BackupView> {
         }
     }
     let get = |n: &str| -> Result<u64> { Ok(meta.get(n)?.map_or(0, |v| v.value())) };
-    let (seq, change) = (get(SWAP_SEQ)?, get(CHANGE_SEQ)?);
+    let (seq, change, copy_seq) = (get(SWAP_SEQ)?, get(CHANGE_SEQ)?, get(COPY_SEQ)?);
     let counters = (get(NAMED_BYTES)?, get(NAMED_FILES)?);
     copy_table(r, w, BUCKETS)?;
     copy_table(r, w, REMOTE_PENDING)?;
@@ -263,12 +271,10 @@ fn fill(r: &ReadTransaction, w: &WriteTransaction) -> Result<BackupView> {
     Ok(BackupView {
         seq,
         change,
-        parts: named
-            .parts
-            .into_iter()
-            .map(|(segment, sent)| ViewPart { segment, sent })
-            .collect(),
+        copy_seq,
+        parts: named.parts,
         not_backed_up: named.not_backed_up,
+        not_backed_up_count: named.not_backed_up_count,
         named_bytes: named.bytes,
         named_files: named.files,
     })
@@ -336,15 +342,11 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
             continue;
         }
         let (Some(sent), Some(sent_raw)) = (sent, sent_raw) else {
-            named
-                .not_backed_up
-                .push(not_backed_up(bucket, key, &meta, false));
+            named.not_backed_up(bucket, key, &meta, false);
             continue;
         };
         if sent.meta != meta || sent.manifest != segments {
-            named
-                .not_backed_up
-                .push(not_backed_up(bucket, key, &meta, true));
+            named.not_backed_up(bucket, key, &meta, true);
         }
         // `mark_sent` names only this incarnation's versions, and nothing newer than live.
         if !(state.born <= sent.change && sent.change <= state.change) {
@@ -356,7 +358,7 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
         for (pos, s) in sent.manifest.iter().enumerate() {
             // Before the owner check, which a repeat within one manifest would also fail
             // (`first`), so each refusal says what is wrong.
-            if named.parts.contains_key(&s.id) {
+            if seg_w.get(s.id.as_str())?.is_some() {
                 return Err(invalid(format!("segment {} named twice", s.id)));
             }
             let row = seg_t
@@ -393,7 +395,7 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
             }
             seg_w.insert(s.id.as_str(), json(&row).as_slice())?;
             named.bytes = named.bytes.saturating_add(row.sent.sealed_size);
-            named.parts.insert(s.id.clone(), row.sent);
+            named.parts += 1;
         }
         named.files += 1;
         objects_w.insert(k, json(&sent.meta).as_slice())?;
@@ -439,13 +441,20 @@ fn check_remote_rows(r: &ReadTransaction, named: &Named) -> Result<()> {
     Ok(())
 }
 
-fn not_backed_up(bucket: &str, key: &str, meta: &ObjectMeta, older_named: bool) -> NotBackedUp {
-    NotBackedUp {
-        bucket: bucket.to_string(),
-        key: key.to_string(),
-        size: meta.size,
-        storage_class: meta.storage_class,
-        older_named,
+impl Named {
+    /// Count a live version the copy doesn't hold; list only the first few (the view is held
+    /// whole, and a tenant's millions of unsent keys must not be).
+    fn not_backed_up(&mut self, bucket: &str, key: &str, meta: &ObjectMeta, older_named: bool) {
+        self.not_backed_up_count += 1;
+        if self.not_backed_up.len() < MAX_NOT_BACKED_UP_LISTED {
+            self.not_backed_up.push(NotBackedUp {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                size: meta.size,
+                storage_class: meta.storage_class,
+                older_named,
+            });
+        }
     }
 }
 
@@ -470,9 +479,17 @@ mod tests {
     /// and leaves no file.
     #[test]
     fn an_undecided_meta_key_refuses_the_copy() {
-        for k in ["layout", SWAP_SEQ, CHANGE_SEQ, NAMED_BYTES, NAMED_FILES]
-            .into_iter()
-            .chain(tier::TOTALS_META)
+        for k in [
+            "layout",
+            SWAP_SEQ,
+            CHANGE_SEQ,
+            NAMED_BYTES,
+            NAMED_FILES,
+            COPY_SEQ,
+            COPIED_SEQ,
+        ]
+        .into_iter()
+        .chain(tier::TOTALS_META)
         {
             assert!(meta_fate(k).is_some(), "{k}");
         }

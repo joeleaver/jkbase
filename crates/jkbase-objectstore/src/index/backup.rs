@@ -39,6 +39,17 @@ pub(super) const CHANGE_SEQ: &str = "backup.change_seq";
 /// `meta` keys: sealed bytes, and versions, that `backup_sent` rows name.
 pub(super) const NAMED_BYTES: &str = "backup.named_bytes";
 pub(super) const NAMED_FILES: &str = "backup.named_files";
+/// `meta` key: bumped by every change to what an index copy holds or lists, each live-row
+/// change and each naming or unnaming, so an unchanged root is told apart in O(1) and its
+/// hourly copy skipped. Only ever grows.
+pub(super) const COPY_SEQ: &str = "backup.copy_seq";
+
+/// Count one change to what a copy holds (see [`COPY_SEQ`]), in `m`'s transaction.
+fn bump_copy_seq(m: &mut redb::Table<&'static str, u64>) -> Result<()> {
+    let next = m.get(COPY_SEQ)?.map_or(0, |v| v.value()).saturating_add(1);
+    m.insert(COPY_SEQ, next)?;
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct KeyState {
@@ -138,6 +149,7 @@ fn next_change(w: &WriteTransaction) -> Result<u64> {
         .checked_add(1)
         .ok_or_else(|| ObjectError::Io(std::io::Error::other("change sequence exhausted")))?;
     m.insert(CHANGE_SEQ, seq)?;
+    bump_copy_seq(&mut m)?;
     Ok(seq)
 }
 
@@ -291,7 +303,7 @@ fn move_named(w: &WriteTransaction, (bytes, files): (u64, u64), add: bool) -> Re
         };
         m.insert(name, next)?;
     }
-    Ok(())
+    bump_copy_seq(&mut m)
 }
 
 /// On the first open of a layout-3 (or older) index: number every live key with one fresh
@@ -411,10 +423,17 @@ impl Index {
                 BACKUP_SENT,
                 SEGMENT_SENT,
                 SEND_PENDING,
-                BACKUP_UNNAMED
+                BACKUP_UNNAMED,
+                PART_LISTS
             );
             let mut m = w.open_table(META)?;
-            for k in [CHANGE_SEQ, NAMED_BYTES, NAMED_FILES] {
+            for k in [
+                CHANGE_SEQ,
+                NAMED_BYTES,
+                NAMED_FILES,
+                COPY_SEQ,
+                super::backup_copy::COPIED_SEQ,
+            ] {
                 m.remove(k)?;
             }
             Ok(())
