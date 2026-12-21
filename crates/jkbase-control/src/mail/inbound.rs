@@ -471,6 +471,14 @@ fn prepare(st: &InboundEdge, meta: &DeliverMeta) -> anyhow::Result<Option<Prepar
     if owner != row.project_id {
         return gone("mail domain no longer this project's");
     }
+    // Mail approval revoked since it was accepted: held, not dropped, so approving again delivers
+    // it. It waits at the edge (counted in the project's queued bytes) and expires there if the
+    // approval doesn't come back inside the retry window.
+    if !st.store.mail_approved(&row.project_id)? {
+        return Ok(Some(Prepared::Done(DeliverResponse::Retry {
+            reason: "mail is not approved for this project".into(),
+        })));
+    }
     let Some(cfg) = st.host.live_inbound(&row.project_id) else {
         return gone("inbound mail turned off");
     };

@@ -28,7 +28,7 @@ pub enum OutboundCommand {
     },
     /// Operator: list every request and approval
     Queue {
-        #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
@@ -36,7 +36,7 @@ pub enum OutboundCommand {
     /// Operator: approve a project's request
     Approve {
         project: String,
-        #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
@@ -48,7 +48,7 @@ pub enum OutboundCommand {
         stream: Option<String>,
         #[arg(long, default_value = "")]
         note: String,
-        #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
@@ -58,7 +58,7 @@ pub enum OutboundCommand {
         project: String,
         #[arg(long)]
         stream: Option<String>,
-        #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
@@ -69,7 +69,7 @@ pub enum OutboundCommand {
         state: String,
         #[arg(long, default_value = "")]
         note: String,
-        #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
@@ -99,7 +99,7 @@ pub enum SuppressionCommand {
     Lift {
         project: String,
         address: String,
-        #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: String,
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
@@ -115,7 +115,7 @@ fn stream_arg(stream: Option<String>) -> anyhow::Result<Value> {
 }
 
 /// A project slug as a path segment (operator commands take it verbatim).
-fn project_segment(p: &str) -> anyhow::Result<&str> {
+pub(super) fn project_segment(p: &str) -> anyhow::Result<&str> {
     if p.is_empty()
         || !p
             .bytes()
@@ -132,6 +132,11 @@ fn print_status(v: &Value) {
         v["project_id"].as_str().unwrap_or(""),
         v["state"].as_str().unwrap_or("")
     );
+    if v["mail_approved"] == false {
+        println!(
+            "  MAIL IS NOT APPROVED for this project: nothing sends until an operator approves it."
+        );
+    }
     if v["platform_paused"].as_bool().unwrap_or(false) {
         println!("  ALL OUTBOUND MAIL IS PAUSED by the platform operator.");
     }
@@ -168,7 +173,12 @@ fn print_status(v: &Value) {
     }
 }
 
-async fn admin_post(api: &str, path: &str, token: &str, body: Value) -> anyhow::Result<Value> {
+pub(super) async fn admin_post(
+    api: &str,
+    path: &str,
+    token: &str,
+    body: Value,
+) -> anyhow::Result<Value> {
     let resp = auth_client()?
         .post(format!("{api}{path}"))
         .header("X-Admin-Token", token)

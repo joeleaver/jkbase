@@ -8,6 +8,7 @@ mod domain;
 mod l4;
 mod logs;
 mod mail;
+mod mail_approval;
 mod mail_outbound;
 mod project;
 mod quota;
@@ -147,7 +148,7 @@ pub enum Command {
         /// Platform-operator admin token. With a valid token the server allows
         /// raising limits above the platform defaults (operator-only; ignored by a
         /// server started without --admin-token). Falls back to $JKBASE_ADMIN_TOKEN.
-        #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: Option<String>,
         /// Platform API URL
         #[arg(long, default_value = "https://api.jkbase.app")]

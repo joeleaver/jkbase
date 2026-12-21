@@ -39,6 +39,7 @@ pub fn mail_sender(store: &Store, p: &str, t: &str, host: &str, approve: bool, n
             })
             .unwrap()
     );
+    store.approve_mail(p, "", now).unwrap();
     let md = match store.add_mail_domain(host, p, t, now).unwrap() {
         MailDomainAdd::Added(md) => md,
         _ => panic!("add mail domain"),

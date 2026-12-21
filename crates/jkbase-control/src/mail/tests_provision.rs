@@ -109,6 +109,7 @@ fn approved(store: &Store, p: &str, t: &str, host: &str) -> String {
                 offsite_backup: false,
             })
             .unwrap();
+        store.approve_mail(p, "", 1).unwrap();
         store.request_mail_outbound(p, t, "", 1).unwrap();
         assert_eq!(
             store.approve_mail_outbound(p, 1).unwrap(),

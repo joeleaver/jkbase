@@ -45,6 +45,7 @@ mod errors;
 mod git;
 mod l4;
 mod mail;
+mod mail_approval;
 mod mail_keys;
 mod mail_marketing;
 mod mail_outbound;
@@ -85,6 +86,7 @@ use git::*;
 use l4::*;
 pub use mail::{MailDomainResponse, MailVerifyResponse, TenantDnsRecord};
 use mail::*;
+use mail_approval::*;
 use mail_keys::*;
 use mail_marketing::*;
 use mail_outbound::*;
@@ -223,6 +225,18 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         )
         .route("/projects/{id}/mail/keys/{key_id}", delete(revoke_mail_key))
         .route(
+            "/projects/{id}/mail/approval",
+            get(get_mail_approval).post(request_mail_approval),
+        )
+        .route(
+            "/projects/{id}/mail/approval/approve",
+            post(admin_approve_mail),
+        )
+        .route(
+            "/projects/{id}/mail/approval/revoke",
+            post(admin_revoke_mail),
+        )
+        .route(
             "/projects/{id}/mail/outbound",
             get(get_mail_outbound).post(request_mail_outbound),
         )
@@ -252,6 +266,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             "/projects/{id}/mail/suppressions/{address}/lift",
             post(admin_lift_mail_suppression),
         )
+        .route("/mail/approvals", get(admin_list_mail_approvals))
         .route("/mail/outbound", get(admin_list_mail_outbound))
         .route("/mail/pause", post(admin_global_mail_pause))
         .route("/mail/digest", get(admin_mail_digest))
@@ -291,3 +306,5 @@ mod delete_race_tests;
 mod mail_tests;
 #[cfg(test)]
 mod mail_outbound_tests;
+#[cfg(test)]
+mod mail_approval_tests;

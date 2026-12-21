@@ -1,15 +1,20 @@
-//! `jkbase mail`: managed mail (docs/managed-mail-design.md): sending domains (with their DKIM
+//! `jkbase mail`: managed mail (docs/managed-mail-design.md): the project's mail approval
+//! ([`super::mail_approval`], needed before anything else), sending domains (with their DKIM
 //! keys) and mail keys (M1); outbound approval, the suppression list and the log (M2,
 //! [`super::mail_outbound`]). Apps send over HTTPS at `mail.{domain}/v1/send` with a mail key.
 
 use clap::Subcommand;
 use serde_json::Value;
 
+use super::mail_approval::{ApprovalCommand, run_approval};
 use super::mail_outbound::{OutboundCommand, SuppressionCommand, run_log, run_outbound, run_suppression};
 use super::{api_json, auth_client, resolve_project_id};
 
 #[derive(Subcommand)]
 pub enum MailCommand {
+    /// Mail approval: every kind of mail needs an operator's approval of the project first
+    #[command(subcommand)]
+    Approval(ApprovalCommand),
     /// Manage the domains this project sends mail from
     #[command(subcommand)]
     Domain(MailDomainCommand),
@@ -112,6 +117,7 @@ pub enum MailKeyCommand {
 
 pub(super) async fn run_mail(cmd: MailCommand) -> anyhow::Result<()> {
     match cmd {
+        MailCommand::Approval(c) => run_approval(c).await,
         MailCommand::Domain(c) => run_domain(c).await,
         MailCommand::Key(c) => run_key(c).await,
         MailCommand::Outbound(c) => run_outbound(c).await,

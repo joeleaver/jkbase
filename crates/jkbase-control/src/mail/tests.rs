@@ -265,7 +265,8 @@ fn verified(store: &Store, p: &str, host: &str) -> String {
                 offsite_backup: false,
             })
             .unwrap();
-        // D11: records are published only for an approved project.
+        // D11 and MB2: records are published only for a project approved for mail and outbound.
+        store.approve_mail(p, "", 1).unwrap();
         store.request_mail_outbound(p, "t1", "", 1).unwrap();
         store.approve_mail_outbound(p, 1).unwrap();
     }

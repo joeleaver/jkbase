@@ -282,6 +282,7 @@ impl Store {
         let o = Self::outbound_bound_in(
             &txn.open_table(MAIL_OUTBOUND)?,
             &txn.open_table(PROJECTS)?,
+            &txn.open_table(MAIL_APPROVALS)?,
             project_id,
         )?;
         let Some(mut o) = o.filter(|o| o.mail_id == mail_id) else {

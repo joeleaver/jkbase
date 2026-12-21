@@ -46,6 +46,7 @@ fn state(tag: &str) -> (Arc<AppState>, Cnames) {
                 offsite_backup: false,
             })
             .unwrap();
+        store.approve_mail(p, "", 0).unwrap();
     }
     store
         .claim_domain(&DomainRecord {

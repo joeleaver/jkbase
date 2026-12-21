@@ -176,6 +176,15 @@ fn mail_not_found(domain: &str) -> Response {
         .into_response()
 }
 
+/// `Some(answer)` when the project isn't mail-approved (or the store failed).
+fn require_mail_approved(state: &AppState, id: &str) -> Option<Response> {
+    match state.store.mail_approved(id) {
+        Ok(true) => None,
+        Ok(false) => Some(mail_not_approved(id)),
+        Err(e) => Some(mail_internal(e)),
+    }
+}
+
 /// A store failure: logged in full, answered generically (no internals to the tenant).
 fn mail_internal(e: impl std::fmt::Display) -> Response {
     tracing::error!(error = %e, "mail API store error");
@@ -227,6 +236,7 @@ pub(super) async fn add_mail_domain(
              (jkbase domain add {domain}, then jkbase domain verify {domain})"
         )),
         Ok(MailDomainAdd::ProjectGone) => project_not_found(&id),
+        Ok(MailDomainAdd::NotApproved) => mail_not_approved(&id),
         Ok(MailDomainAdd::LimitReached(msg)) => conflict(msg),
         Err(e) => mail_internal(e),
     }
@@ -269,6 +279,11 @@ pub(super) async fn verify_mail_domain(
     }
     if !owns_project(&state, &tenant, &id) {
         return project_not_found(&id);
+    }
+    // No DNS lookups or keygen for a project that may not have mail. (Publication is gated by
+    // approval on its own: this is not what keeps an unapproved domain out of DNS.)
+    if let Some(r) = require_mail_approved(&state, &id) {
+        return r;
     }
     let domain = jkbase_common::routing::normalize_host(&domain);
     let md = match state.store.get_project_mail_domain(&id, &domain) {
@@ -371,6 +386,9 @@ pub(super) async fn rotate_mail_dkim(
     }
     if !owns_project(&state, &tenant, &id) {
         return project_not_found(&id);
+    }
+    if let Some(r) = require_mail_approved(&state, &id) {
+        return r;
     }
     let domain = jkbase_common::routing::normalize_host(&domain);
     let md = match state.store.get_project_mail_domain(&id, &domain) {

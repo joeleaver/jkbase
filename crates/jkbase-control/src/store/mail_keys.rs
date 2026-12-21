@@ -149,6 +149,7 @@ impl Store {
         let outbound = Self::outbound_bound_in(
             &txn.open_table(MAIL_OUTBOUND)?,
             &txn.open_table(PROJECTS)?,
+            &txn.open_table(MAIL_APPROVALS)?,
             project_id,
         )?;
         let Some(outbound) =
