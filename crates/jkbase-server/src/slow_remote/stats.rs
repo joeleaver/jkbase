@@ -1,6 +1,6 @@
 //! Running counters of the slow tier's remote side, for the operator and the daily comparison
 //! with the providers' own usage figures (design, "Metering, quota and money"). Process-lifetime
-//! totals; the wiring PR decides where they are shown.
+//! totals, shown to the operator at `GET /slow-tier/stats` (`objectstore_service::slow::tier`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

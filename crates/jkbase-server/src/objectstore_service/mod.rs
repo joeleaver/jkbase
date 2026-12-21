@@ -342,7 +342,8 @@ impl ObjectStoreService {
     /// durable catch-up behind the engine's notice, `slow::ledger`). Returns the number of
     /// uploads aborted. Driven on boot (which is also when a layout-1 store gets migrated) + on
     /// a timer. It holds each project's write gate for its pass, so a delete's drain waits it
-    /// out; the slow-tier mover (PR4) must do the same, which is what lets delete stop it.
+    /// out; the slow-tier passes (`slow_remote::runner`) do the same, which is what lets delete
+    /// stop them.
     pub async fn sweep_all_stale_uploads(&self, max_age: Duration) -> usize {
         let projects = match self.control.list_projects() {
             Ok(p) => p,
