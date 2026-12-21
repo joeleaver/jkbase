@@ -17,6 +17,16 @@ const SLOW_BYTES: &str = "tier.slow_bytes";
 const SLOW_PENDING_BYTES: &str = "tier.slow_pending_bytes";
 const SLOW_OBJECTS: &str = "tier.slow_objects";
 const SLOW_PENDING_OBJECTS: &str = "tier.slow_pending_objects";
+/// Every `meta` key the totals keep: what [`ensure_totals`] rebuilds when the marker is
+/// absent.
+pub(super) const TOTALS_META: [&str; 6] = [
+    TOTALS_MARKER,
+    LOCAL_BYTES,
+    SLOW_BYTES,
+    SLOW_PENDING_BYTES,
+    SLOW_OBJECTS,
+    SLOW_PENDING_OBJECTS,
+];
 
 impl Index {
     pub fn tier_usage(&self) -> Result<TierUsage> {
@@ -100,14 +110,7 @@ impl Index {
     pub fn forget_tier_totals(&self) -> Result<()> {
         self.write(|w| {
             let mut m = w.open_table(META)?;
-            for k in [
-                TOTALS_MARKER,
-                LOCAL_BYTES,
-                SLOW_BYTES,
-                SLOW_PENDING_BYTES,
-                SLOW_OBJECTS,
-                SLOW_PENDING_OBJECTS,
-            ] {
+            for k in TOTALS_META {
                 m.remove(k)?;
             }
             w.open_table(TO_MOVE)?.retain(|_, _| false)?;

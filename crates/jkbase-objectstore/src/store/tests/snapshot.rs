@@ -7,7 +7,7 @@ use super::*;
 /// part, a moved object (remote live, awaiting backup), a queued one (to move), local
 /// pending and garbage, remote pending and garbage, the meta counters, and the backup
 /// state: a named version, one queued with a send in flight, and an unnamed file.
-async fn populated(dir: &Path) -> (ObjectStore, MemRemote) {
+pub(super) async fn populated(dir: &Path) -> (ObjectStore, MemRemote) {
     let remote = MemRemote::default();
     let s = ObjectStore::open(dir).unwrap();
     s.create_bucket("bkt").await.unwrap();
