@@ -5,6 +5,7 @@
 //!   alone has a fixed, findable name), so a listing reveals no customer.
 //! - [`record`]: copy records and retire notes, age envelopes to the keeper and the recovery
 //!   key, naming exact file versions and the one key per file.
+//! - [`part_list`]: sealed lists of parts, so a copy can name millions of segments.
 //! - [`transfer`]: seal-and-send (zstd then [`jkbase_seal`]) and fetch-and-verify.
 //!
 //! What to back up, when, and the keeper's rules live with their callers; this crate is the
@@ -12,12 +13,18 @@
 
 mod digest_io;
 mod error;
+#[cfg(test)]
+mod fake_s3;
 pub mod names;
+pub mod part_list;
 pub mod record;
 mod serde_hex;
+#[cfg(test)]
+mod testutil;
 pub mod transfer;
 
 pub use error::{Error, Result};
 pub use names::ItemId;
-pub use record::{CopyRecord, FileRef, FileRole, ItemKind, RetireNote};
+pub use part_list::fetch_part_list;
+pub use record::{CopyRecord, CopySchedule, FileRef, FileRole, ItemKind, RetireNote};
 pub use transfer::{Sender, fetch_control_store, fetch_envelope, fetch_file};

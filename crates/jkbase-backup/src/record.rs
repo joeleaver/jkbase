@@ -11,6 +11,35 @@
 //! believes a record only as far as it can check it: every file must exist at that exact
 //! version with that size and hash, and must open with the key given. A record that fails is
 //! a bad copy, never a reason to delete anything.
+//!
+//! **A Files copy** (a project's object index) is a `Main` index file plus sealed
+//! [`FileRole::PartList`]s ([`crate::part_list`]) naming its segments, so a million-object
+//! index needs no million-entry record. What the keeper must check, inside its microVM, before
+//! calling one good:
+//!
+//! - the record validates ([`CopyRecord::validate`]) and so does every part list
+//!   ([`crate::part_list::open`]);
+//! - an id repeated across the record and its lists is refused: each validates only on its
+//!   own, so only the reader expanding them all can see it;
+//! - every file, part lists and the parts they name, is present at its exact version, size
+//!   and hash, and opens with its key;
+//! - the index parses (engine layout 4 or older);
+//! - every local segment the index names maps, through its `segment_sent.file_id`, to a part
+//!   in the lists with the same `data_size`; the record names no remote (slow-tier) segment;
+//! - every segment and file id passes the engine's `check_id`.
+//!
+//! Mail copies may name part lists too (a tree with many message bodies): the keeper, and a
+//! hand restore, must expand every [`FileRole::PartList`] a Files *or* Mail record names, and
+//! check, extend and fetch the parts in it exactly as parts the record names itself, refusing
+//! repeated ids the same way.
+//!
+//! Then it extends the locks on the record, its part lists and every part they name. **Hourly**
+//! copies ([`CopySchedule::Hourly`]) are never checked and never extended: they live out their
+//! short lock and go. Its verdicts, `(record, version, good|bad, checked_unix)`, are signed by
+//! the keeper's signing key, whose public half is in the backup config: a forged "good" would
+//! let the server free local segments. The server takes a verdict only for a nightly record in
+//! its catalogue, of an item not retired, of the project's current generation; and it takes
+//! the index seq it then marks backed up from its catalogue, never from the report.
 
 use crate::{Error, ItemId, Result};
 use jkbase_seal::{Encoding, Identity, ObjectId, ObjectKey, Recipient, envelope};
@@ -24,6 +53,8 @@ const FORMAT: u32 = 1;
 pub const MAX_ENVELOPE: u64 = 256 << 20;
 /// More files than any copy names (a large index names segments, ~millions at most).
 const MAX_FILES: usize = 20_000_000;
+/// Longest provider version id accepted (OVH's are ~30 bytes; S3 allows far fewer than this).
+pub(crate) const MAX_VERSION_ID: usize = 1024;
 
 /// What an item is. Decides how the keeper checks a copy and how often.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -47,6 +78,30 @@ pub enum FileRole {
     Main,
     /// A file the main one names: a segment or a message body. Sent once, named by many copies.
     Part,
+    /// A sealed list of parts ([`crate::part_list`]): how a copy names more parts than one
+    /// record should hold. Immutable once sent, so many copies may name the same list.
+    PartList,
+}
+
+/// How often a kind of copy is taken, which decides how the keeper treats it (module docs).
+/// Absent in a record means nightly: records written before hourly copies existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Serialized as "nightly"/"hourly", as the control store's catalogue writes its own
+/// schedule, so the two can become one type.
+#[serde(rename_all = "lowercase")]
+pub enum CopySchedule {
+    /// Kept and checked by the keeper's rules.
+    #[default]
+    Nightly,
+    /// A second, short-locked bucket; never checked, never extended. Only indexes are hourly
+    /// by record (the hourly control store is a version of its fixed name, with no record).
+    Hourly,
+}
+
+impl CopySchedule {
+    fn is_nightly(&self) -> bool {
+        *self == Self::Nightly
+    }
 }
 
 /// One remote file, exactly: an object version, and how to open it. Three layers, each
@@ -101,6 +156,14 @@ pub struct CopyRecord {
     pub kind: ItemKind,
     /// When the server took the copy (its claim; the keeper trusts the provider's upload time).
     pub taken_unix: u64,
+    /// A Files copy's index sequence number: what the server marks backed up once the keeper
+    /// calls the copy good, and what a restore bumps past. Only Files copies have one. Both
+    /// new fields are left out when at their default, so a record of any other kind reads
+    /// exactly as before to an older reader (which refuses unknown fields).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "CopySchedule::is_nightly")]
+    pub schedule: CopySchedule,
     pub files: Vec<FileRef>,
 }
 
@@ -115,13 +178,31 @@ pub struct RetireNote {
 }
 
 impl CopyRecord {
+    /// A nightly copy of any kind but Files (see [`CopyRecord::new_files`]).
     pub fn new(item: ItemId, kind: ItemKind, taken_unix: u64, files: Vec<FileRef>) -> Self {
         Self {
             format: FORMAT,
             item,
             kind,
             taken_unix,
+            index_seq: None,
+            schedule: CopySchedule::Nightly,
             files,
+        }
+    }
+
+    /// A copy of a project's files: its index as `Main` at `index_seq`, plus its part lists.
+    pub fn new_files(
+        item: ItemId,
+        index_seq: u64,
+        schedule: CopySchedule,
+        taken_unix: u64,
+        files: Vec<FileRef>,
+    ) -> Self {
+        Self {
+            index_seq: Some(index_seq),
+            schedule,
+            ..Self::new(item, ItemKind::Files, taken_unix, files)
         }
     }
 
@@ -131,8 +212,9 @@ impl CopyRecord {
     }
 
     /// Refuse a record no honest server writes: wrong format, no files, not exactly one main
-    /// file, parts on a kind that has none, a file named twice, a version id that isn't
-    /// plain printable ASCII (or is "null"), malformed hashes, or sizes that disagree.
+    /// file, parts on a kind that has none, an index seq on anything but a Files copy (or a
+    /// Files copy without one), an hourly copy that isn't Files, a file named twice, or a
+    /// file that fails [`FileRef::validate`].
     pub fn validate(&self) -> Result<()> {
         let bad = |m: &str| Err(Error::BadRecord(m.into()));
         if self.format != FORMAT {
@@ -151,30 +233,49 @@ impl CopyRecord {
             return bad("record must have exactly one main file");
         }
         // A database or disk copy is one file; only indexes and mail trees name parts.
-        if matches!(self.kind, ItemKind::Database | ItemKind::Disk) && self.files.len() != 1 {
+        let has_parts = matches!(self.kind, ItemKind::Files | ItemKind::Mail);
+        if !has_parts && self.files.len() != 1 {
             return bad("this kind of copy is a single file");
+        }
+        if (self.kind == ItemKind::Files) != self.index_seq.is_some() {
+            return bad("an index seq belongs to Files copies, and every one has it");
+        }
+        // The control store's hourly copies carry no record, so only indexes are hourly here.
+        if self.schedule == CopySchedule::Hourly && self.kind != ItemKind::Files {
+            return bad("only Files copies are hourly");
         }
         let mut seen = HashSet::with_capacity(self.files.len());
         for f in &self.files {
             if !seen.insert(f.id) {
                 return bad("a file is named twice");
             }
-            if f.version_id.is_empty()
-                || f.version_id == "null"
-                || f.version_id.len() > 1024
-                || !f.version_id.bytes().all(|b| b.is_ascii_graphic())
-            {
-                return bad("bad version id");
-            }
-            if !is_sha256_hex(&f.sealed_sha256) || !is_sha256_hex(&f.data_sha256) {
-                return bad("bad sha256");
-            }
-            if jkbase_seal::plain_len(f.sealed_size).ok() != Some(f.inner_size) {
-                return bad("sealed and inner sizes disagree");
-            }
-            if f.encoding == Encoding::None && f.data_size != f.inner_size {
-                return bad("an uncompressed file's data size must equal its inner size");
-            }
+            f.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl FileRef {
+    /// Refuse an entry no honest server writes: a version id that isn't plain printable ASCII
+    /// (or is "null"), malformed hashes, or sizes that disagree. Shared by records and part
+    /// lists, so a list entry is held to exactly a record's rules.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |m: &str| Err(Error::BadRecord(m.into()));
+        if self.version_id.is_empty()
+            || self.version_id == "null"
+            || self.version_id.len() > MAX_VERSION_ID
+            || !self.version_id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return bad("bad version id");
+        }
+        if !is_sha256_hex(&self.sealed_sha256) || !is_sha256_hex(&self.data_sha256) {
+            return bad("bad sha256");
+        }
+        if jkbase_seal::plain_len(self.sealed_size).ok() != Some(self.inner_size) {
+            return bad("sealed and inner sizes disagree");
+        }
+        if self.encoding == Encoding::None && self.data_size != self.inner_size {
+            return bad("an uncompressed file's data size must equal its inner size");
         }
         Ok(())
     }
@@ -234,3 +335,7 @@ pub fn open_retire_note(identity: &Identity, sealed: &[u8]) -> Result<RetireNote
     }
     Ok(n)
 }
+
+#[cfg(test)]
+#[path = "record_tests.rs"]
+mod tests;
