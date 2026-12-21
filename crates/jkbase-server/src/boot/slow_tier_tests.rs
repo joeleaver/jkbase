@@ -263,3 +263,21 @@ async fn without_a_slow_tier_config_nothing_starts() {
         "the backups' keys are installed all the same"
     );
 }
+
+/// A pass that panicked (here, before shutdown) is drained by [`stopped`], which returns
+/// normally: an unwind there on the upgrade path would SIGKILL every tenant VM.
+#[tokio::test]
+async fn stopped_returns_when_a_pass_panicked() {
+    let mut set = JoinSet::new();
+    set.spawn(async { panic!("a pass blew up days ago") });
+    let stop = CancellationToken::new();
+    let s = stop.clone();
+    set.spawn(async move { s.cancelled().await });
+    tokio::task::yield_now().await;
+    stop.cancel();
+    let run = tokio::spawn(stopped(Some(set)));
+    let res = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("stopped returns");
+    assert!(res.is_ok(), "stopped must not re-raise a pass's panic");
+}

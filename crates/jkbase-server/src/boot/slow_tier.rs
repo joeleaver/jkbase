@@ -83,15 +83,25 @@ pub(crate) fn install(
 /// gives up at once and only discards its pending rows (one index write).
 const STOP_GRACE: Duration = Duration::from_secs(30);
 
-/// Wait (at most [`STOP_GRACE`]) for passes [`start`] returned to end after their `stop`.
+/// Wait (at most [`STOP_GRACE`]) for passes [`install`] returned to end after their `stop`.
+///
+/// **Never unwinds.** Both the upgrade drain and the normal shutdown await this, and an unwind
+/// on the upgrade path runs `PlatformState`'s destructors and SIGKILLs every tenant VM
+/// (`shutdown.rs` guards its own step the same way). A pass that panicked, however long ago,
+/// is drained here as a [`JoinError`](tokio::task::JoinError) and logged, never re-raised
+/// (`JoinSet::join_all` would re-raise it).
 pub(crate) async fn stopped(passes: Option<JoinSet<()>>) {
-    let Some(passes) = passes else {
+    let Some(mut passes) = passes else {
         return;
     };
-    if tokio::time::timeout(STOP_GRACE, passes.join_all())
-        .await
-        .is_err()
-    {
+    let drain = async {
+        while let Some(res) = passes.join_next().await {
+            if let Err(e) = res {
+                tracing::error!(error = %e, "slow tier: a pass ended abnormally (drained at shutdown)");
+            }
+        }
+    };
+    if tokio::time::timeout(STOP_GRACE, drain).await.is_err() {
         tracing::warn!("slow tier: passes still running at shutdown; abandoned");
     }
 }
