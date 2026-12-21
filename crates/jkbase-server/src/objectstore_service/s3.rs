@@ -18,6 +18,7 @@ use super::request::{
     repeated_dispatch_param, set_canonical_path, write_len,
 };
 use super::slow::SigReq;
+use super::slow::read_meter::{ReadScope, in_scope};
 use super::{MAX_INFLIGHT_UPLOADS, ObjectStoreService};
 
 impl ObjectStoreService {
@@ -251,10 +252,13 @@ impl ObjectStoreService {
             None => req,
         };
         let app = jkbase_objectstore::router(entry.store.clone());
+        // A moved object's provider fetches report to this request (`slow::read_meter`), held
+        // to what is left of the month's read cap until the gate below charges the read.
+        let scope = ReadScope::new(quota.slow_read_bytes_per_month);
         // A delete draining the project aborts the request exactly as a client disconnect
         // would (the engine is cancel-safe: an unfinished write never commits).
         let resp = tokio::select! {
-            r = app.oneshot(req) => match r {
+            r = in_scope(scope.clone(), app.oneshot(req)) => match r {
                 Ok(resp) => resp,
                 Err(e) => match e {}, // Router error is Infallible
             },
@@ -266,7 +270,7 @@ impl ObjectStoreService {
         };
         // A slow object's GET is capped and metered, its signed link's life checked, before a
         // byte of its body is read.
-        let resp = self.gate_slow_read(&entry, &project_id, &quota, sig, resp);
+        let resp = self.gate_slow_read(&project_id, &quota, sig, resp, &scope);
 
         // --- 5. Reconcile the reservation against the outcome. ---
         if let Some((len, had_object)) = reservation

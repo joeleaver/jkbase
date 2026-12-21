@@ -316,7 +316,7 @@ pub(super) async fn console_get_object(
             // is an owner's signed-in session, never public).
             if !meta.storage_class.is_standard() {
                 let quota = svc.control.get_quota(&id).unwrap_or(DEFAULT_QUOTA);
-                if let Err(r) = svc.charge_slow_read(&entry, &id, &quota, meta.size) {
+                if let Err(r) = svc.charge_slow_read(&id, &quota, meta.size) {
                     return r.json();
                 }
             }
@@ -450,7 +450,9 @@ pub(super) async fn console_put_object(
                 ObjectError::NoSuchBucket(_) => {
                     json_error(StatusCode::NOT_FOUND, "bucket not found")
                 }
-                ObjectError::InvalidKey(_) => json_error(StatusCode::BAD_REQUEST, "invalid key (1 to 1024 bytes)"),
+                ObjectError::InvalidKey(_) => {
+                    json_error(StatusCode::BAD_REQUEST, "invalid key (1 to 1024 bytes)")
+                }
                 ObjectError::Timeout(_) => {
                     json_error(StatusCode::REQUEST_TIMEOUT, "upload timed out")
                 }
@@ -480,7 +482,9 @@ pub(super) async fn console_delete_object(
             StatusCode::NO_CONTENT.into_response()
         }
         Err(ObjectError::NoSuchBucket(_)) => json_error(StatusCode::NOT_FOUND, "bucket not found"),
-        Err(ObjectError::InvalidKey(_)) => json_error(StatusCode::BAD_REQUEST, "invalid key (1 to 1024 bytes)"),
+        Err(ObjectError::InvalidKey(_)) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid key (1 to 1024 bytes)")
+        }
         Err(e) => console_internal("object api", e),
     }
 }

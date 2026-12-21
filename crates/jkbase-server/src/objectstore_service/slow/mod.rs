@@ -20,11 +20,12 @@ pub(super) mod budget;
 pub(super) mod class;
 pub(crate) mod handover;
 pub(crate) mod ledger;
+pub(super) mod read_meter;
 pub(super) mod reads;
+pub(crate) mod tier;
 pub(super) mod write_gate;
 
 pub(super) use budget::SlowBudgets;
-pub(super) use reads::SlowReadMonth;
 
 /// What the slow-tier gates need of a verified SigV4 request.
 #[derive(Clone, Copy)]

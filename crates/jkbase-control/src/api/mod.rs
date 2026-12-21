@@ -57,6 +57,7 @@ mod restart;
 mod rollback;
 mod secrets;
 mod served;
+mod slow_tier_stats;
 mod state;
 
 pub use accounts::*;
@@ -67,7 +68,7 @@ pub use deploy::*;
 pub use dns::*;
 pub use domains::*;
 pub use errors::*;
-pub use objectstore_hooks::{HookFuture, ObjectStoreHooks, SlowUsage};
+pub use objectstore_hooks::{HookFuture, ObjectStoreHooks, SlowTierStats, SlowUsage};
 pub use project_delete::retry_pending_project_deletes;
 pub use projects::*;
 pub use quota::*;
@@ -255,6 +256,10 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route("/mail/outbound", get(admin_list_mail_outbound))
         .route("/mail/pause", post(admin_global_mail_pause))
         .route("/mail/digest", get(admin_mail_digest))
+        .route(
+            "/slow-tier/stats",
+            get(slow_tier_stats::admin_slow_tier_stats),
+        )
         .route("/me", get(get_me))
         .route("/me/token", post(generate_new_token))
         .route("/me/password", post(change_password))

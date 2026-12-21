@@ -97,8 +97,6 @@ struct Usage {
 struct ProjectEntry {
     store: Arc<ObjectStore>,
     usage: Mutex<Usage>,
-    /// This month's slow reads, seeded from the usage table on first use (see `slow::reads`).
-    slow_reads: Mutex<Option<slow::SlowReadMonth>>,
 }
 
 pub struct ObjectStoreService {
@@ -118,6 +116,12 @@ pub struct ObjectStoreService {
     layer_caches: Option<Arc<dyn LayerCaches>>,
     /// In-flight slow-tier reservations, per owner (see `slow::budget`).
     slow_budgets: slow::SlowBudgets,
+    /// Each project's slow reads this month (see `slow::read_meter`).
+    slow_months: Arc<slow::read_meter::SlowReadMonths>,
+    /// The remote side, when configured (see `slow::tier`).
+    slow_tier: Option<slow::tier::SlowTier>,
+    /// One remote reader per project (see `slow::tier`).
+    readers: Mutex<HashMap<String, Arc<crate::slow_remote::reader::RemoteSegments>>>,
 }
 
 impl ObjectStoreService {
@@ -129,22 +133,25 @@ impl ObjectStoreService {
     ) -> Self {
         Self {
             data_dir,
-            control,
             gates,
             public_host,
             projects: Mutex::new(HashMap::new()),
             opening: Mutex::new(HashMap::new()),
             layer_caches: None,
             slow_budgets: Default::default(),
+            slow_months: Arc::new(slow::read_meter::SlowReadMonths::new(control.clone())),
+            slow_tier: None,
+            readers: Mutex::new(HashMap::new()),
+            control,
         }
     }
 
-    /// What every open of `project_id`'s store installs: the early-delete notice (the mover's
-    /// remote reader joins it in PR4). Every open in this service passes it, so no handle
-    /// retires a remote segment unannounced.
+    /// What every open of `project_id`'s store installs: the project's remote reader (when the
+    /// slow tier is on) and the early-delete notice. Every open in this service passes both, so
+    /// no handle drops the reader or retires a remote segment unannounced.
     fn open_options(&self, project_id: &str) -> OpenOptions {
         OpenOptions {
-            remote_reader: None,
+            remote_reader: self.remote_reader(project_id),
             on_remote_retired: Some(slow::ledger::retired_hook(
                 self.control.clone(),
                 project_id.to_string(),
@@ -259,7 +266,6 @@ impl ObjectStoreService {
                 reserved_buckets: 0,
                 epoch: 0,
             }),
-            slow_reads: Mutex::new(None),
         });
         let evicted = {
             let mut map = self.projects.lock().unwrap();
@@ -309,7 +315,15 @@ impl ObjectStoreService {
     /// root is removed, so nothing can reuse the deleted incarnation's open index.
     pub fn invalidate(&self, project_id: &str) {
         let stale = self.projects.lock().unwrap().remove(project_id);
+        self.forget_slow(project_id);
         close_off_runtime(stale);
+    }
+
+    /// A deleted project's reader and read figure go with it: a project recreated under the
+    /// same id starts afresh.
+    fn forget_slow(&self, project_id: &str) {
+        self.readers.lock().unwrap().remove(project_id);
+        self.slow_months.forget(project_id);
     }
 
     /// [`invalidate`](Self::invalidate), returning once the entry's handle is dropped: with no
@@ -317,6 +331,7 @@ impl ObjectStoreService {
     /// removed next never receives its last flush.
     pub(crate) async fn evict_now(&self, project_id: &str) {
         let stale = self.projects.lock().unwrap().remove(project_id);
+        self.forget_slow(project_id);
         if let Some(entry) = stale {
             let _ = tokio::task::spawn_blocking(move || drop(entry)).await;
         }
