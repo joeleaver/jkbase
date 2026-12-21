@@ -21,12 +21,13 @@
 
 use super::config::INDEX_PREFIX;
 use super::files_copy::CopyCtx;
+use super::files_send::sent_segment;
 use super::now_unix;
 use super::part_lists::{Plan, StepCtx};
 use super::worker::Scratch;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{CopyRecord, FileRef, FileRole, ItemId, Sender};
-use jkbase_control::store::{CopySchedule, SentObject};
+use jkbase_control::store::{CopyFile, CopySchedule, SentObject};
 use jkbase_objectstore::{BackupView, ObjectStore};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
 use std::path::{Path, PathBuf};
@@ -216,6 +217,7 @@ impl CopyJob {
                 missing.len()
             );
         }
+        let main_file = catalogue_file(&main);
         let files: Vec<FileRef> = std::iter::once(main)
             .chain(lists.kept.iter().cloned())
             .chain(lists.written.iter().cloned())
@@ -238,6 +240,7 @@ impl CopyJob {
             self.taken_unix,
             seq,
             schedule,
+            Some(main_file),
         )?;
         store.record_backup_copied(self.view.copy_seq).await?;
         info!(item = %self.item, schedule = ?schedule, seq, checked = lists.checked,
@@ -262,7 +265,22 @@ async fn send_main(sender: &Sender, key: &DataKey, path: &Path) -> Result<FileRe
         .context("sending the index")
 }
 
-fn record_schedule(s: CopySchedule) -> jkbase_backup::CopySchedule {
+/// `f` as the catalogue keeps it: everything but its key.
+pub(super) fn catalogue_file(f: &FileRef) -> CopyFile {
+    let s = sent_segment(f);
+    CopyFile {
+        file_id: s.file_id,
+        version_id: s.version_id,
+        sealed_size: s.sealed_size,
+        sealed_sha256: s.sealed_sha256,
+        inner_size: s.inner_size,
+        encoding: s.encoding,
+        data_size: s.data_size,
+        data_sha256: s.data_sha256,
+    }
+}
+
+pub(super) fn record_schedule(s: CopySchedule) -> jkbase_backup::CopySchedule {
     match s {
         CopySchedule::Nightly => jkbase_backup::CopySchedule::Nightly,
         CopySchedule::Hourly => jkbase_backup::CopySchedule::Hourly,

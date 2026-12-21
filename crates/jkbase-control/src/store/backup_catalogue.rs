@@ -65,9 +65,28 @@ pub struct BackupCopy {
     pub index_seq: Option<u64>,
     #[serde(default)]
     pub schedule: CopySchedule,
+    /// A Files copy's index file. The record names it too, but the host can't open records: with
+    /// this and the project's data key, a hand restore needs no recovery key; with the recovery
+    /// key, it is what the record is held to. `None` in rows from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<CopyFile>,
     /// The keeper's last verdict on this copy.
     #[serde(default)]
     pub verdict: Option<CopyVerdict>,
+}
+
+/// One sealed off-host file, exactly, as its copy record names it but for its key, which is
+/// secret and derives from the project's data key and `file_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyFile {
+    pub file_id: String,
+    pub version_id: String,
+    pub sealed_size: u64,
+    pub sealed_sha256: String,
+    pub inner_size: u64,
+    pub encoding: String,
+    pub data_size: u64,
+    pub data_sha256: String,
 }
 
 /// Which run sent a copy. Hourly copies sit in their own short-lock bucket and are never
@@ -343,10 +362,11 @@ impl Store {
         record: SentObject,
         taken_unix: u64,
     ) -> Result<()> {
-        self.record_copy(item, record, taken_unix, None, CopySchedule::Nightly)
+        self.record_copy(item, record, taken_unix, None, CopySchedule::Nightly, None)
     }
 
-    /// Record a Files copy holding object-index sequence `index_seq`, sent by `schedule`. The
+    /// Record a Files copy holding object-index sequence `index_seq`, sent by `schedule`, its
+    /// index file `main` ([`BackupCopy::main`]; `None` only in tests of older rows). The
     /// seq is kept here so a verdict confirms what WE sent, never what a report claims.
     pub fn record_files_copy(
         &self,
@@ -355,8 +375,9 @@ impl Store {
         taken_unix: u64,
         index_seq: u64,
         schedule: CopySchedule,
+        main: Option<CopyFile>,
     ) -> Result<()> {
-        self.record_copy(item, record, taken_unix, Some(index_seq), schedule)
+        self.record_copy(item, record, taken_unix, Some(index_seq), schedule, main)
     }
 
     fn record_copy(
@@ -366,6 +387,7 @@ impl Store {
         taken_unix: u64,
         index_seq: Option<u64>,
         schedule: CopySchedule,
+        main: Option<CopyFile>,
     ) -> Result<()> {
         let sent_unix = now_unix();
         let txn = self.db.begin_write()?;
@@ -401,6 +423,7 @@ impl Store {
                 sent_unix,
                 index_seq,
                 schedule,
+                main,
                 verdict: None,
             };
             copies.insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
