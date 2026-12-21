@@ -293,10 +293,39 @@ listing reads about a thousand files a request, where asking file by file would 
 part, every part list, its index. An hourly copy checks only what is new: its own list's parts, its list and its index; the rest were checked by the
 nightly copy that listed them. An answer that isn't a whole listing fails the copy and says nothing about any file. A part a listing leaves out is asked for
 by itself before it counts as lost, at most 10,000 of them a copy. A part the bucket doesn't hold fails the copy, which then writes no record. The server forgets that it sent the part
-and sends it again under a new random name, and the next copy names that one. A project's copy gets a few minutes of each round; a big project's stops at a
-safe point and carries on next round, so it takes several rounds rather than everyone else's turn. Turns go round all projects in order, half-done copies included, so each project gets one
-however many big ones there are. At most four copies wait half done; further big ones queue for a place, first come first served. A nightly copy not finished
-in a day (an hourly one, in 6 hours) starts again.
+and sends it again under a new random name, and the next copy names that one. A copy that failed this way got something done, so the next
+is tried 10 minutes later each time. Any other failure doubles the wait, up to 6 hours.
+
+**No tenant's copies hold up another's.** One worker makes every copy, so its time and the half-done copies it keeps on disk are shared **by owner first** (the
+tenant, or the project itself if it has none), then among that owner's projects:
+
+- Turns go round the owners. A turn is 5 minutes, spent on as many of the owner's projects as fit. A round makes turns for up to 30 minutes, or until there is no work left.
+- A copy that needs longer stops at a safe point and carries on at a later turn. At most four copies wait half done, **one per owner**. An owner who needs
+  a place joins a queue, once, however many big projects it has, and goes to the back when its copy ends.
+- Only a copy that outlasts a whole turn takes a place. One cut off because its owner's other projects used up the turn starts again, first in the next turn.
+- A nightly copy not finished in a day (an hourly one, in 6 hours) is dropped and starts again.
+- One step of a copy can't be cut short: writing the staged index, sorting its parts, or uploading it. An upload cut off would only start again. These steps grow
+  with the project's index, which its object quota limits (1,000,000 by default). We estimate a minute or so each at that size, but haven't measured it. An owner whose turn takes
+  two whole turns or more sits out the extra ones.
+
+The worst delays, with `A` owners that have a copy due or under way (or so many projects that looking through them takes a turn), `G` of them with one that outlasts a turn, `L` the longest single step, and `P` the time from one round to the next:
+
+| | Worst case |
+|---|---|
+| An owner's next turn, `R` | `ceil(A × (5 min + L) / 30 min) × P` |
+| A project whose copy fits in a turn | `R × (2 + 2 × own / 5 min)`, where `own` is the work its own owner has ahead of it |
+| A bigger one, needing `t` of work: the wait for a place | `ceil(max(0, G − 4) / 4) × (24 h + R + P)` |
+| ... and then the copy itself | `ceil(t / 5 min) × R` if it is its owner's only work, else that many passes over the owner's projects. It must end within 24 h |
+
+So another tenant's number of projects doesn't matter, and up to four owners with big copies never wait for a place. **Three things in these bounds have no cap:**
+
+- **Accounts.** Registration is open, so one person with many accounts counts as many owners. With 17 accounts, each keeping a copy going for a whole day, they could
+  still make another tenant's big project wait about four days. Nor is the number of projects per account capped, but that only slows their own owner.
+- **The rest of the round**, which is part of `P`. Sending files takes up to about 35 minutes, copies about the same, and the pause between rounds up to 15, so `P` is
+  about 85 minutes plus the database copies. Those go first and all of them go, so a tenant with many databases makes every round longer.
+- **Sending files goes round projects, not owners**, so a tenant with many projects still delays when others' new files are sent. A copy names only files already sent.
+
+A restart forgets all of this: half-done copies start again, and the bounds count from the restart.
 
 At start-up the server checks that each bucket locks in Compliance mode, 30 days nightly and 2 days hourly, and sends a bucket nothing until it does.
 A wrong nightly lock stops everything, and database copies wait for the first round that may send them. A wrong hourly lock stops only the hourly copies.
@@ -571,7 +600,7 @@ OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
   lock. By default it **could** set lock dates, so it needs an explicit Deny on `s3:PutObjectRetention` and
   `s3:PutObjectLegalHold`. Without it, an intruder could lock junk for years at our cost.
   With the Deny settled, the key could still upload in Infrequent Access, the bucket's default lock applied, and neither the host's key nor the owner's could delete the file.
-- **The server key's whole policy** (approved 2026-12-21; to be added when the production buckets are set up). The trial's key lacked two of these
+- **The server key's whole policy** (approved 2026-12-21, tested the same day, below; to be added when the production buckets are set up). The first trial's key lacked two of these
   permissions and got a 403 on both calls, so a server with it would send nothing.
   - **Allow:** `s3:PutObject`, `s3:GetObject`, `s3:ListBucket`, `s3:ListBucketVersions`, `s3:GetBucketObjectLockConfiguration`.
   - **Deny:** `s3:PutObjectRetention`, `s3:PutObjectLegalHold`.
@@ -580,9 +609,17 @@ OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
   - **Why the listing and lock permissions:** the server lists versions to check that every file is there before a record names it, and reads the lock
     configuration before its first round. `s3:ListBucket` is there because S3 otherwise answers a missing file with a 403 instead of a 404, and the
     server never takes a 403 to mean "missing". When a call is refused, its log names the missing permission and the bucket.
+- **That policy does what it should**, applied exactly as above to the trial bucket's server key on 2026-12-21:
+  - **Works:** uploads in Infrequent Access (single and multipart), reads, listing versions (a just-uploaded version appears at once) and reading the bucket's lock configuration.
+  - **Refused with a 403:** deleting (a version, by a delete marker, in bulk), setting retention or a legal hold, uploading with a lock date, changing the bucket's lock,
+    suspending versioning, and any access to another bucket.
+  - **A `HEAD` of a missing key or version gets a 404**, so a lost file is told apart from a refusal.
+  - **It took about 8 minutes to apply:** the two new permissions were still refused 7 minutes after the change.
+  - **Then it held steady:** 8 further rounds, about a minute apart, ran the same 21 checks each (9 calls that must work, 12 that must be refused). All 168 came out right.
 - **OVH rejects `s3:GetObjectVersion` in a policy.** `s3:GetObject` was enough to read a version by its id.
-- **Policy changes take minutes to apply.** One took 30 seconds, another between 3 and 6 minutes.
-  Old and new rules can alternate meanwhile: uploads were refused now and then for about 3 minutes. The host must retry, and every new key must be tested before it is trusted.
+- **Policy changes take minutes to apply.** One took 30 seconds, another between 3 and 6 minutes, the last about 8.
+  Old and new rules can alternate meanwhile: uploads were refused now and then for about 3 minutes. The host must retry. **Setup must wait 10 minutes after any policy change,
+  then test everything the key may and may not do, and trust the key only after several clean rounds in a row.**
 - **The bucket owner's key can delete the host's files but can't read them or extend their locks by default.** With an explicit
   policy it could do both, and still couldn't shorten a lock. (That was the owner's own user policy: OVH has no bucket policies, as the second trial found.
   The keeper has its own key instead.)
