@@ -168,7 +168,8 @@ jobs:
         run: node --test sdk/js/objectstore.test.mjs
 
   # Ops tooling with its own tests: the rhypedb engine-downgrade guard that
-  # tools/ship-rhypedb-layer.sh runs on the host before it swaps the engine layer.
+  # tools/ship-rhypedb-layer.sh runs on the host before it swaps the engine layer, and the
+  # console's asset-hash generator (sites/console has no build step).
   tools:
     runs-on: ubuntu-latest
     steps:
@@ -193,6 +194,14 @@ jobs:
       - name: CI scope selection (tools/ci/scope.py)
         if: steps.scope.outputs.docs_only != 'true'
         run: python3 tools/ci/scope.test.py
+      # The console's index.html names every module and sheet by content hash; a stale hash
+      # would let a browser mix module versions across a deploy.
+      - name: console asset hashes current
+        if: steps.scope.outputs.docs_only != 'true'
+        run: python3 tools/console-assets.py --check
+      - name: console asset hasher
+        if: steps.scope.outputs.docs_only != 'true'
+        run: python3 tools/console-assets.test.py
       - name: runtime bridge egress policy (netns)
         if: steps.scope.outputs.docs_only != 'true'
         run: sudo tools/setup-bridge.test.sh

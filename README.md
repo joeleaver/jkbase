@@ -666,6 +666,55 @@ let body = s3.get_object_bytes("assets", "hello.txt").await?;
 Both speak the same SigV4 canonicalization the server verifies — no AWS SDK bloat. (Any AWS SDK also
 works: set path-style addressing and region `us-east-1`.)
 
+### Slow storage tier
+
+Cheap storage for files you rarely read: usually a fraction of a second slower to the first byte,
+then normal speed. No restore request, no waiting.
+
+**It is off until the platform operator turns it on for your project** (a slow budget of 0 means
+off). Ask the operator for a budget; until then a slow upload is refused with `InvalidStorageClass`.
+
+**Put files there** with the standard S3 header, so existing S3 tools work:
+
+```bash
+aws s3 cp big.tar s3://archive/big.tar --storage-class STANDARD_IA \
+  --endpoint-url https://storage.jkbase.app      # sends x-amz-storage-class: STANDARD_IA
+```
+
+or make whole prefixes slow in `jkbase.toml`, applied at the next deploy (new writes only; a prefix
+written slow stays slow even if the upload says `STANDARD`):
+
+```toml
+[storage.slow]
+archive = [""]                # the whole bucket ("" must be written explicitly)
+assets  = ["raw/", "old/"]    # just these prefixes
+```
+
+**Price:** $12 per TB-month stored, $10 per TB read, where a TB is 10^12 bytes. Every slow object
+is billed for at least 30 days from its write: deleting or overwriting it sooner still bills (and
+counts against your budget) until day 30. Reads count the bytes fetched from the provider, in whole
+64 KiB chunks, so a small ranged read costs a little more than its length.
+
+**Limits:**
+
+- **Budget** — the slow bytes your account may hold, across all its projects (each project's budget
+  adds to the total), including early-deleted bytes still inside their 30 days. Past it, uploads get
+  `507 QuotaExceeded`.
+- **Read cap** — slow bytes you may read per month; past it, reads get `403 QuotaExceeded` until
+  the month resets. A cap of 0 means no slow reads.
+- **Private only.** Slow objects are never public and never served by a public host. Read them with
+  SigV4 or a presigned link, and **a link to a slow object lasts at most 1 hour** (`X-Amz-Expires`
+  over 3600 is refused).
+
+**See where you stand** with `jkbase slow-tier`, or the "Slow storage tier" card on the console's
+Storage tab: bytes stored (moved to the slow tier, and not yet moved — those wait on local disk for
+the mover and are already billed as slow), files not yet moved, your budget, reads against the cap,
+early-delete charges still to come, and this month's estimated cost.
+
+**What we promise:** encrypted with a per-project key, and **one copy**, at OVH in Virginia. Once a
+file's local copy is freed, losing the provider copy loses the file. Deleting is final, and the slow
+tier is not a backup of itself.
+
 ---
 
 ## Routing & custom domains
@@ -950,6 +999,7 @@ guest_port   = 9987              # REQUIRED — the loopback port your service b
 | `jkbase deployments` | Show deployment history |
 | `jkbase logs [-f] [--service X] [-n N] [--json]` | Tail server logs (`-f` to follow) |
 | `jkbase usage` | Month-to-date metered usage (CPU, bandwidth, storage, build-minutes) |
+| `jkbase slow-tier` | Slow storage tier: stored (and not yet moved), budget, reads, estimated cost |
 | `jkbase quota [--set-storage-gib N] [--set-bandwidth-gib N] [--set-build-minutes N]` | Show / restrict per-project quotas |
 | `jkbase secret set\|list\|rm` | Manage secrets |
 | `jkbase access-key issue\|list\|rm` | Manage S3 object-store access keys |
