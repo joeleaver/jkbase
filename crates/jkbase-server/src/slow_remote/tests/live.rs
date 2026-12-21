@@ -10,7 +10,6 @@
 
 use super::*;
 use crate::slow_remote::drainer::drain_project;
-use crate::slow_remote::mover::release_confirmed;
 
 fn env() -> std::collections::HashMap<String, String> {
     let home = std::env::var("HOME").expect("HOME");
@@ -78,9 +77,7 @@ async fn live_round_trip_through_the_provider() {
     assert_eq!(head.storage_class, "STANDARD_IA");
 
     let seq = r.store.index_seq().await.unwrap();
-    let rel = release_confirmed(&r.store, &r.targets, &r.stats, Some(seq))
-        .await
-        .unwrap();
+    let rel = r.release(Some(seq)).await.unwrap();
     assert_eq!(rel.freed, 1, "{rel:?}");
     assert_eq!(
         r.read("k").await.unwrap(),

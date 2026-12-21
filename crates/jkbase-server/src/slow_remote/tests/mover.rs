@@ -1,6 +1,6 @@
 use super::*;
 use crate::slow_remote::drainer::drain_project;
-use crate::slow_remote::mover::{Skipped, release_confirmed};
+use crate::slow_remote::mover::Skipped;
 use jkbase_control::store::DataKeyState;
 use jkbase_objectstore::RemoteState;
 use std::time::Duration;
@@ -25,7 +25,7 @@ async fn a_pending_key_moves_nothing() {
     ));
     assert_eq!(r.provider_versions(), 0);
     assert_eq!(r.store.next_to_move(None, 10).await.unwrap().len(), 1);
-    let none = move_project(r.ctx(), &r.store, PROJECT, None)
+    let none = move_project(r.ctx(), &r.store, PROJECT, None, None)
         .await
         .unwrap();
     assert_eq!(none.skipped, Some(Skipped::NoKeys));
@@ -162,17 +162,11 @@ async fn release_needs_a_confirmed_backup_and_a_present_copy() {
     r.put_slow("k", b"bytes").await;
     r.move_all().await;
     let seq = r.store.index_seq().await.unwrap();
-    let none = release_confirmed(&r.store, &r.targets, &r.stats, None)
-        .await
-        .unwrap();
+    let none = r.release(None).await.unwrap();
     assert_eq!(none.freed, 0);
-    let early = release_confirmed(&r.store, &r.targets, &r.stats, Some(seq - 1))
-        .await
-        .unwrap();
+    let early = r.release(Some(seq - 1)).await.unwrap();
     assert_eq!(early.freed, 0);
-    let rep = release_confirmed(&r.store, &r.targets, &r.stats, Some(seq))
-        .await
-        .unwrap();
+    let rep = r.release(Some(seq)).await.unwrap();
     assert_eq!(
         (rep.freed, rep.unchecked, rep.restored),
         (1, 0, 0),
@@ -194,9 +188,7 @@ async fn a_missing_copy_before_release_keeps_the_object_local() {
 
     // A refusal is "don't know", not "gone": kept, nothing restored.
     r.s3[0].state().refuse_gets = true;
-    let rep = release_confirmed(&r.store, &r.targets, &r.stats, Some(seq))
-        .await
-        .unwrap();
+    let rep = r.release(Some(seq)).await.unwrap();
     assert_eq!(
         (rep.freed, rep.unchecked, rep.restored),
         (0, 1, 0),
@@ -205,9 +197,7 @@ async fn a_missing_copy_before_release_keeps_the_object_local() {
     r.s3[0].state().refuse_gets = false;
 
     r.s3[0].state().objects.get_mut(&key).unwrap()[0].data = Some(b"short".to_vec());
-    let rep = release_confirmed(&r.store, &r.targets, &r.stats, Some(seq))
-        .await
-        .unwrap();
+    let rep = r.release(Some(seq)).await.unwrap();
     assert_eq!(
         (rep.freed, rep.restored),
         (0, 1),
@@ -221,9 +211,7 @@ async fn a_missing_copy_before_release_keeps_the_object_local() {
     assert_eq!(r.move_all().await.moved, 1);
     let seq = r.store.index_seq().await.unwrap();
     r.s3[0].state().objects.clear();
-    let rep = release_confirmed(&r.store, &r.targets, &r.stats, Some(seq))
-        .await
-        .unwrap();
+    let rep = r.release(Some(seq)).await.unwrap();
     assert_eq!((rep.freed, rep.restored), (0, 1), "{rep:?}");
     assert_eq!(r.read("k").await.unwrap(), b"bytes");
 }

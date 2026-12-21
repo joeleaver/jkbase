@@ -15,6 +15,9 @@ pub(crate) struct SlowStats {
     pub(crate) moves_changed: AtomicU64,
     /// Sealed bytes fetched from providers by reads: what the providers bill.
     pub(crate) fetched_bytes: AtomicU64,
+    /// Sealed bytes read back to verify copies before their local segments are freed (billed
+    /// as retrieval too, to the host: `release`).
+    pub(crate) verified_bytes: AtomicU64,
     /// Reads no copy could serve (the client got a 500, or a body cut short). Loud: with one
     /// copy, an object may be lost.
     pub(crate) read_failures: AtomicU64,

@@ -20,13 +20,22 @@
 //! `PENDING_ORPHAN_AGE` (12 h). Past that age the sweep takes a pending row for a dead mover's
 //! and deletes its copies. A swap after that is refused, never pointed at copies being deleted.
 //!
+//! **Fair passes.** A pass is bounded by [`PassLimits`] (objects, plaintext bytes, wall time,
+//! checked between objects), so a tenant writing new keys faster than they move can't keep one
+//! pass running and starve every other project. A pass that stops at a limit returns where it
+//! stopped ([`MoveReport::resume`]); the next pass of that project starts after it, so the
+//! objects behind it (and not just a front of failing ones) get their turn. The wiring runs
+//! rounds over every project with one bounded pass each, keeping the cursors and rotating who
+//! goes first in a [`Rotation`].
+//!
 //! **Who may move.** A pass holds the project's write gate (`try_enter`: never waits, and never
 //! enters while a delete drains or is queued), and stops at once when a delete starts draining.
 //! The project's generation is read under the gate before any data is taken (P0-KEY-2), and
 //! only a confirmed data key seals (P0-KEY-1, [`keys::sealing_key`]).
 //!
 //! **What it never does:** free local bytes. That waits for an index backup that names the
-//! swap, and a check that every copy is still at its provider ([`release_confirmed`]).
+//! swap, and a check that every copy is still at its provider, whole
+//! ([`release_confirmed`](super::release::release_confirmed)).
 
 use super::config::SlowTargets;
 use super::keys::{self, MoverKeys};
@@ -34,12 +43,10 @@ use super::seal_temp::seal_stream;
 use super::stats::SlowStats;
 use super::{now_secs, remote_key};
 use anyhow::{Context, Result, anyhow, bail};
-use futures_util::StreamExt;
 use jkbase_control::project_gate::ProjectWriteGates;
 use jkbase_control::store::Store;
 use jkbase_objectstore::{
-    MoveJob, ObjectStore, RemoteCopy, RemotePlacement, RestoreOutcome, SegRef, SwapOutcome,
-    new_segment_id,
+    MoveJob, ObjectStore, RemoteCopy, RemotePlacement, SegRef, SwapOutcome, new_segment_id,
 };
 use jkbase_s3::StorageClass;
 use jkbase_seal::{DataKey, ObjectId};
@@ -52,6 +59,72 @@ pub(crate) const MAX_MOVE: Duration = Duration::from_secs(4 * 3600);
 /// Objects read from the move queue per index read.
 const BATCH: usize = 64;
 
+/// Where a project's move queue is resumed: the last object a pass got to.
+pub(crate) type Cursor = (String, String);
+
+/// How much one pass over a project may do before it yields to the next project. Checked
+/// between objects: an object already moving finishes (within [`MAX_MOVE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PassLimits {
+    pub(crate) objects: u64,
+    /// Plaintext bytes of the objects tried, moved or not.
+    pub(crate) bytes: u64,
+    pub(crate) wall: Duration,
+}
+
+impl Default for PassLimits {
+    fn default() -> Self {
+        Self {
+            objects: 1_000,
+            bytes: 8 << 30,
+            wall: Duration::from_secs(10 * 60),
+        }
+    }
+}
+
+/// The mover's place in each project's queue, and the order of its rounds. Each round gives
+/// every project one bounded pass, starting one project later than the round before, so no
+/// project is always first or always last.
+#[derive(Debug, Default)]
+pub(crate) struct Rotation {
+    cursors: std::collections::HashMap<String, Cursor>,
+    rounds: usize,
+}
+
+impl Rotation {
+    /// This round's order over `projects` (the authoritative list): sorted, then rotated by
+    /// the round number. Cursors of projects no longer listed are dropped.
+    pub(crate) fn round(&mut self, mut projects: Vec<String>) -> Vec<String> {
+        projects.sort_unstable();
+        projects.dedup();
+        self.cursors
+            .retain(|p, _| projects.binary_search(p).is_ok());
+        if !projects.is_empty() {
+            let n = self.rounds % projects.len();
+            projects.rotate_left(n);
+        }
+        self.rounds = self.rounds.wrapping_add(1);
+        projects
+    }
+
+    /// Where `project_id`'s next pass starts (`None`: the front of its queue).
+    pub(crate) fn cursor(&self, project_id: &str) -> Option<&Cursor> {
+        self.cursors.get(project_id)
+    }
+
+    /// Keep where `project_id`'s next pass starts ([`MoveReport::resume`]).
+    pub(crate) fn record(&mut self, project_id: &str, report: &MoveReport) {
+        match &report.resume {
+            Some(c) => {
+                self.cursors.insert(project_id.to_string(), c.clone());
+            }
+            None => {
+                self.cursors.remove(project_id);
+            }
+        }
+    }
+}
+
 /// What a mover pass needs besides the project's store.
 #[derive(Clone, Copy)]
 pub(crate) struct MoverCtx<'a> {
@@ -60,6 +133,7 @@ pub(crate) struct MoverCtx<'a> {
     pub(crate) gates: &'a ProjectWriteGates,
     pub(crate) targets: &'a SlowTargets,
     pub(crate) stats: &'a SlowStats,
+    pub(crate) limits: PassLimits,
 }
 
 /// Why a pass moved nothing at all.
@@ -87,19 +161,25 @@ pub(crate) struct MoveReport {
     pub(crate) failed: u64,
     /// The pass stopped early because a delete began draining the project.
     pub(crate) interrupted: bool,
+    /// Where the next pass starts: just after this object, or at the front of the queue when
+    /// `None` (this pass reached the end, or stopped at a bound before passing the front).
+    pub(crate) resume: Option<Cursor>,
 }
 
-/// One pass over `project_id`'s move queue. `store` must be the project's current root (the
-/// service's cached entry); `keys` `None` moves nothing.
+/// One pass over `project_id`'s move queue, from just after `from` (`None`: its front),
+/// bounded by `ctx.limits`. `store` must be the project's current root (the service's cached
+/// entry); `keys` `None` moves nothing.
 pub(crate) async fn move_project(
     ctx: MoverCtx<'_>,
     store: &ObjectStore,
     project_id: &str,
     keys: Option<MoverKeys<'_>>,
+    from: Option<&Cursor>,
 ) -> Result<MoveReport> {
     let skipped = |s| {
         Ok(MoveReport {
             skipped: Some(s),
+            resume: from.cloned(),
             ..Default::default()
         })
     };
@@ -115,30 +195,56 @@ pub(crate) async fn move_project(
     let Some(data_key) = keys::sealing_key(ctx.control, project_id, &generation, keys)? else {
         return skipped(Skipped::KeyNotConfirmed);
     };
+    let started = std::time::Instant::now();
+    let (mut tried, mut tried_bytes) = (0u64, 0u64);
     let mut report = MoveReport::default();
-    let mut cursor: Option<(String, String)> = None;
-    loop {
+    let mut cursor: Option<Cursor> = from.cloned();
+    // A pass that started mid-queue wraps to the front once, and stops where it started.
+    let mut wrapped = false;
+    'pass: loop {
         let after = cursor.as_ref().map(|(b, k)| (b.as_str(), k.as_str()));
         let jobs = store.next_to_move(after, BATCH).await?;
-        let Some(last) = jobs.last() else { break };
-        cursor = Some((last.bucket.clone(), last.key.clone()));
+        if jobs.is_empty() {
+            cursor = None;
+            if from.is_some() && !wrapped {
+                wrapped = true;
+                continue;
+            }
+            break;
+        }
         for job in &jobs {
+            if wrapped && from.is_some_and(|(b, k)| (&job.bucket, &job.key) > (b, k)) {
+                cursor = None;
+                break 'pass;
+            }
+            if tried >= ctx.limits.objects
+                || tried_bytes >= ctx.limits.bytes
+                || started.elapsed() >= ctx.limits.wall
+            {
+                break 'pass;
+            }
             let outcome = tokio::select! {
                 biased;
                 // A delete is waiting: let go now. A move cut off here leaves pending rows,
                 // which the delete's handover queues for deletion with everything else.
                 _ = gate.draining() => {
                     report.interrupted = true;
+                    report.resume = cursor;
                     return Ok(report);
                 }
                 o = move_object(ctx, store, &data_key, job) => o,
             };
+            tried += 1;
+            tried_bytes = tried_bytes.saturating_add(job.segments.iter().map(|s| s.size).sum());
+            cursor = Some((job.bucket.clone(), job.key.clone()));
             tally(ctx.stats, &mut report, project_id, job, outcome);
         }
     }
+    report.resume = cursor;
     if report.moved + report.failed > 0 {
         info!(project = %project_id, moved = report.moved, bytes = report.moved_bytes,
-            changed = report.changed, failed = report.failed, "slow tier: mover pass");
+            changed = report.changed, failed = report.failed,
+            "slow tier: mover pass");
     }
     Ok(report)
 }
@@ -280,110 +386,4 @@ async fn copy_segment(
             written: now_secs(),
         }),
     })
-}
-
-/// Swaps checked per [`release_confirmed`] call; the rest wait for the next.
-const RELEASE_CHECKS: usize = 10_000;
-/// Provider `HEAD`s in flight at once while checking.
-const CHECKS_IN_FLIGHT: usize = 16;
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct ReleaseReport {
-    /// Local segments deleted now.
-    pub(crate) freed: usize,
-    /// Swaps whose copies couldn't be checked this time (a provider error, an unconfigured
-    /// target): kept local, retried next call.
-    pub(crate) unchecked: usize,
-    /// Objects put back on their local segments because a copy was missing.
-    pub(crate) restored: usize,
-}
-
-/// Free the local segments displaced by swaps that an off-host index backup names, after
-/// checking that every remote copy of each swap is still there. `confirmed` is the newest
-/// CONFIRMED index-backup sequence for this project (offsite-backups'
-/// `Store::confirmed_index_seq`, not on main yet). `None` (no confirmed backup) frees
-/// nothing: until a backup that includes the swap is off-host, the local segment is what a
-/// restored index would point at.
-///
-/// A host may keep ONE remote copy, so a local segment is freed only once a `HEAD` of the
-/// exact version of every copy answered with its sealed size. A copy that is gone (or the
-/// wrong size) puts the object back on its local segments and queues it to move afresh
-/// ([`ObjectStore::restore_local`]). A check that fails for any other reason keeps the
-/// local segments for the next call.
-pub(crate) async fn release_confirmed(
-    store: &ObjectStore,
-    targets: &SlowTargets,
-    stats: &SlowStats,
-    confirmed: Option<u64>,
-) -> Result<ReleaseReport> {
-    let mut report = ReleaseReport::default();
-    let Some(seq) = confirmed else {
-        return Ok(report);
-    };
-    let candidates = store.release_candidates(seq, RELEASE_CHECKS).await?;
-    let checked: Vec<(u64, Check)> = futures_util::stream::iter(candidates)
-        .map(|c| async move {
-            let check = check_swap(targets, &c.remote).await;
-            (c.seq, check)
-        })
-        .buffer_unordered(CHECKS_IN_FLIGHT)
-        .collect()
-        .await;
-    let mut verified = Vec::new();
-    for (swap, check) in checked {
-        match check {
-            Check::Present => verified.push(swap),
-            Check::Unknown => report.unchecked += 1,
-            Check::Missing(segment) => {
-                SlowStats::add(&stats.provider_missing, 1);
-                let outcome = store.restore_local(&segment).await?;
-                tracing::error!(%segment, ?outcome,
-                    "slow tier: a remote copy is missing before release; the object stays local");
-                if outcome == RestoreOutcome::Restored {
-                    report.restored += 1;
-                }
-            }
-        }
-    }
-    if !verified.is_empty() {
-        report.freed = store.release_swaps(&verified, seq).await?;
-    }
-    Ok(report)
-}
-
-enum Check {
-    /// Every copy answered with its exact version and sealed size.
-    Present,
-    /// This remote segment has a copy that is gone or the wrong size.
-    Missing(String),
-    /// Couldn't tell: keep the local segments.
-    Unknown,
-}
-
-async fn check_swap(targets: &SlowTargets, remote: &[SegRef]) -> Check {
-    // A swap recorded before its remote segments were kept has nothing to check.
-    if remote.is_empty() {
-        return Check::Unknown;
-    }
-    for seg in remote {
-        let Some(placement) = &seg.remote else {
-            return Check::Unknown;
-        };
-        for copy in &placement.copies {
-            let (Some(target), Some(key)) =
-                (targets.get(&copy.target), remote_key(&copy.object_id))
-            else {
-                return Check::Unknown;
-            };
-            match target.client.head(&key, Some(&copy.version_id)).await {
-                Ok(Some(h)) if h.size == copy.sealed_len => {}
-                Ok(_) => return Check::Missing(seg.id.clone()),
-                Err(e) => {
-                    warn!(target = %copy.target, error = %e, "slow tier: copy check failed");
-                    return Check::Unknown;
-                }
-            }
-        }
-    }
-    Check::Present
 }

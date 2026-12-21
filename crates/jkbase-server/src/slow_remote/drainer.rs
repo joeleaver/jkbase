@@ -7,6 +7,10 @@
 //!   version). Once every copy of a row is deleted, the row is recorded in the slow ledger
 //!   ([`record_retired`]) and only THEN confirmed: the confirmation removes the last durable
 //!   record of the segment's size and write time, which the 30-day minimum is charged from.
+//!   Copies of a move that never swapped in (`never_live`: failed, timed out, abandoned, or
+//!   lost to the customer's overwrite) are deleted the same way but charged to no one: the
+//!   object never left local disk, so an OVH outage retried hourly can't bill a tenant for
+//!   every attempt.
 //!   Runs under the project's write gate, so it never races a project delete's handover.
 //! - **The control store's queue** ([`drain_queue`]), for deleted projects and the provider
 //!   check's orphans. Leased per target; each entry is done or failed with backoff, never
@@ -25,9 +29,16 @@ use tracing::warn;
 
 /// Garbage rows per claim from a project's index.
 const CLAIM: usize = 256;
-/// Queue entries claimed per target per call, and how long a claim is ours.
-const QUEUE_CLAIM: usize = 256;
+/// Queue entries claimed per target per call, and how long a claim is ours. A delete is a
+/// version listing plus one delete per version, each retried by the client for up to ~30 s,
+/// so 64 entries fit the lease many times over; the pass also stops taking entries once
+/// [`LEASE_MARGIN`] of the lease is all that is left, so it never works on one another
+/// claimer may hold. Entries it didn't reach are simply claimed again when the lease ends.
+const QUEUE_CLAIM: usize = 64;
 pub(crate) const QUEUE_LEASE_SECS: u64 = 3600;
+/// Lease time an entry must still have before the pass starts deleting it: well over the
+/// longest one delete can run.
+const LEASE_MARGIN: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct DrainReport {
@@ -82,7 +93,11 @@ pub(crate) async fn drain_project(
     if done.is_empty() {
         return Ok(report);
     }
-    let rows: Vec<Retired<'_>> = done.iter().map(|g| Retired::from(*g)).collect();
+    let rows: Vec<Retired<'_>> = done
+        .iter()
+        .filter(|g| !g.never_live)
+        .map(|g| Retired::from(*g))
+        .collect();
     record_retired(control, project_id, tenant.as_deref(), &rows)
         .context("slow ledger before confirming remote deletes")?;
     for g in done {
@@ -131,10 +146,17 @@ pub(crate) async fn drain_queue(
     stats: &SlowStats,
 ) -> Result<DrainReport> {
     let mut report = DrainReport::default();
+    let lease = std::time::Duration::from_secs(QUEUE_LEASE_SECS);
     for t in targets.targets() {
+        let claimed_at = std::time::Instant::now();
         let claimed =
             control.claim_remote_deletes(&t.name, now_secs(), QUEUE_CLAIM, QUEUE_LEASE_SECS)?;
         for entry in claimed {
+            if claimed_at.elapsed() + LEASE_MARGIN > lease {
+                // Still leased to us: claimed again once the lease ends, never dropped.
+                report.left += 1;
+                continue;
+            }
             let copy = RemoteCopy {
                 target: t.name.clone(),
                 object_id: entry.object.clone(),

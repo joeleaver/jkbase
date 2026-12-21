@@ -72,3 +72,59 @@ async fn no_readable_copy_is_an_error_before_any_byte() {
     assert!(r.read_range("k", 5, 5).await.is_err());
     assert_eq!(SlowStats::get(&r.stats.read_failures), 2);
 }
+
+/// The meter is told what every copy sent, a copy that then failed included (the provider
+/// bills it), with nothing delivered for that one.
+#[tokio::test]
+async fn bytes_from_a_failed_copy_are_metered() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+    let s = seen.clone();
+    let meter: crate::slow_remote::reader::ReadMeter =
+        Arc::new(move |fetched, delivered| s.lock().unwrap().push((fetched, delivered)));
+    let mut targets = Vec::new();
+    let mut fakes = Vec::new();
+    for name in ["use", "usw"] {
+        let f = fake_s3::FakeS3::start(&format!("jkb-slow-{name}")).await;
+        targets.push(Target {
+            name: name.into(),
+            client: f.client(),
+        });
+        fakes.push(f);
+    }
+    let r = rig_metered("read-meter", targets, fakes, Some(meter)).await;
+    r.confirm_key();
+    let data = bytes(10_000);
+    r.put_slow("k", &data).await;
+    assert_eq!(r.move_all().await.moved, 1);
+    let copies = r.live_copies().await;
+    let (i0, key0, _) = copies.iter().find(|c| c.0 == 0).unwrap().clone();
+    r.s3[i0].state().objects.get_mut(&key0).unwrap()[0]
+        .data
+        .as_mut()
+        .unwrap()[100] ^= 1;
+    seen.lock().unwrap().clear();
+    assert_eq!(r.read("k").await.unwrap(), data);
+    let sealed = jkbase_seal::sealed_len(data.len() as u64).unwrap()
+        - (jkbase_seal::sealed_len(0).unwrap() - jkbase_seal::layout::TAG);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(sealed, 0), (sealed, data.len() as u64)]
+    );
+}
+
+/// One project's parallel reads hold at most its share of provider requests at once.
+#[tokio::test]
+async fn a_project_holds_a_bounded_number_of_provider_requests() {
+    let data = bytes(4 << 20);
+    let r = moved("read-cap", &data).await;
+    r.s3[0].state().slow_gets = Some(std::time::Duration::from_millis(30));
+    let reads = (0..24u64).map(|i| r.read_range("k", i * 100_000, 10));
+    for got in futures_util::future::join_all(reads).await {
+        assert_eq!(got.unwrap().len(), 10);
+    }
+    let max = r.s3[0].state().max_gets_in_flight;
+    assert!(
+        (2..=crate::slow_remote::reader::GETS_PER_PROJECT).contains(&max),
+        "{max} requests at once"
+    );
+}

@@ -33,6 +33,13 @@ pub(crate) struct FakeState {
     pub(crate) refuse_deletes: bool,
     /// The next PUT signals `arrived`, then waits for `release` before it stores anything.
     pub(crate) hold_put: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// Every ranged GET takes this long, counted in `gets_in_flight` meanwhile.
+    pub(crate) slow_gets: Option<std::time::Duration>,
+    pub(crate) gets_in_flight: usize,
+    /// The most ranged GETs ever in flight at once while `slow_gets` was set.
+    pub(crate) max_gets_in_flight: usize,
+    /// Ranged GETs answered (each a provider request a read or a check made).
+    pub(crate) range_gets: usize,
 }
 
 impl FakeState {
@@ -201,7 +208,23 @@ async fn handle(
             release.notified().await;
         }
     }
+    let delay = state.lock().unwrap().slow_gets;
+    if let Some(d) = delay
+        && method == Method::GET
+        && headers.contains_key("range")
+    {
+        {
+            let mut s = state.lock().unwrap();
+            s.gets_in_flight += 1;
+            s.max_gets_in_flight = s.max_gets_in_flight.max(s.gets_in_flight);
+        }
+        tokio::time::sleep(d).await;
+        state.lock().unwrap().gets_in_flight -= 1;
+    }
     let mut s = state.lock().unwrap();
+    if method == Method::GET && headers.contains_key("range") {
+        s.range_gets += 1;
+    }
     if key.is_empty() && method == Method::GET && q.contains_key("versions") {
         return list(&s, q.get("prefix").map(String::as_str).unwrap_or(""));
     }

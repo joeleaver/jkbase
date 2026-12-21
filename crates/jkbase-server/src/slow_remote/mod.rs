@@ -3,8 +3,8 @@
 //! slow objects move to, and everything that touches them.
 //!
 //! - [`mover`]: seals a slow object's local segments and writes them to every configured copy,
-//!   then swaps the manifest. The local copy stays until a backup names the move
-//!   ([`mover::release_confirmed`]).
+//!   then swaps the manifest. The local copy stays until a backup names the move and every
+//!   copy has read back whole ([`release::release_confirmed`]).
 //! - [`reader::RemoteSegments`]: the engine's `RemoteReader`. Fetches the chunks a range needs,
 //!   in bounded windows, checks and decrypts them, and falls over to the next copy.
 //! - [`drainer`]: deletes remote garbage (a live project's index rows, and the control store's
@@ -42,6 +42,7 @@ pub(crate) mod keys;
 pub(crate) mod mover;
 pub(crate) mod provider_check;
 pub(crate) mod reader;
+pub(crate) mod release;
 pub(crate) mod seal_temp;
 pub(crate) mod stats;
 pub(crate) mod versions;

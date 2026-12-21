@@ -13,21 +13,36 @@
 //!   unless its local segments still wait for release: then the object is put back on them
 //!   and queued to move afresh ([`ObjectStore::restore_local`]). Index rows are never
 //!   deleted for it.
-//! - **Keys outside the `seg/<object id>` pattern:** logged, never touched.
+//! - **Keys outside the `seg/<object id>` pattern:** logged, never touched. (The listing is by
+//!   slice, below, so only those starting with a hex digit are seen to be logged.)
 //!
 //! The inventory is read BEFORE the listing: anything written after it is younger than the
-//! grace. A target's `seg/` prefix must be this host's alone, and the check must not run
-//! while an index is being restored from a backup (that index's objects are unknown until
-//! it is back).
+//! grace. A target's `seg/` prefix must be this host's alone.
+//!
+//! **Every index, or no check.** A store left out makes its objects look unknown, and they
+//! would be deleted. So the check takes the project list from the control store itself (never
+//! from a caller), and fails before deleting anything if any listed project's store won't open.
+//! An index being restored from a backup is just as incomplete, so whoever restores one first
+//! creates [`RESTORE_MARKER`] in the object-store directory and removes it only once the index
+//! is back (and `bump_seq_past` has run); the check refuses to start while it exists, and
+//! refuses to queue or restore anything if it appeared meanwhile.
+//!
+//! **Bounded memory.** The object-id space is walked in [`SHARDS`] slices by the first hex digit
+//! of the id: per slice, each index hands over only its records in that slice
+//! (`remote_ids_with_prefix`) and each target lists only `seg/<digit>`. Ids are uniformly
+//! random, so the check holds about a sixteenth of the host's copies at a time, at the price of
+//! reading every index sixteen times a day.
 
 use super::config::{SlowTargets, Target};
 use super::stats::SlowStats;
 use super::{SEG_PREFIX, now_secs, object_id_of, remote_key};
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use jkbase_control::store::{RemoteDeleteRequest, Store};
 use jkbase_objectstore::{ObjectStore, RemoteState, RestoreOutcome};
 use jkbase_s3::VersionKind;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use tracing::{error, warn};
 
@@ -35,13 +50,19 @@ use tracing::{error, warn};
 pub(crate) const ORPHAN_GRACE: u64 = 24 * 3600;
 /// The queue's `project_id` for an object no index names.
 pub(crate) const ORPHAN_PROJECT: &str = "-";
+/// In the object-store directory while any index is being restored from a backup.
+pub(crate) const RESTORE_MARKER: &str = ".index-restore";
+/// Slices of the object-id space, one hex digit each.
+const SHARDS: [char; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+];
 
-/// One project's store, as the wiring lists them. The list must hold EVERY project with a
-/// store on this host: a store left out makes its objects look unknown. Fail the check
-/// rather than return a partial list.
-pub(crate) struct KnownStore {
-    pub(crate) project_id: String,
-    pub(crate) store: Arc<ObjectStore>,
+/// Opens a project's store for the check (the wiring hands over the service's cached entry).
+#[async_trait]
+pub(crate) trait ProjectStores: Send + Sync {
+    /// `project_id`'s store, or `None` if the project has no store on this host. An error
+    /// fails the whole check: the store's objects would look unknown.
+    async fn open(&self, project_id: &str) -> Result<Option<Arc<ObjectStore>>>;
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -60,32 +81,80 @@ pub(crate) struct CheckReport {
 
 /// A live copy the index expects at a target.
 struct Expected {
-    store: usize,
+    project: usize,
     segment: String,
     version: String,
     sealed_len: u64,
 }
 
-/// Run the check over every target. `stores` is every project store on the host (see
-/// [`KnownStore`]).
+/// What every index names in one slice of the id space.
+#[derive(Default)]
+struct Inventory {
+    known: HashSet<String>,
+    expected: HashMap<(String, String), Expected>,
+}
+
+fn restoring(objectstore_dir: &Path) -> Result<bool> {
+    std::fs::exists(objectstore_dir.join(RESTORE_MARKER)).context("checking for an index restore")
+}
+
+/// Run the check over every target, for every project the control store lists.
+/// `objectstore_dir` is the stores' parent (`<data>/objectstore`), where [`RESTORE_MARKER`] is.
 pub(crate) async fn check(
     control: &Store,
     targets: &SlowTargets,
     stats: &SlowStats,
-    stores: &[KnownStore],
+    stores: &dyn ProjectStores,
+    objectstore_dir: &Path,
 ) -> Result<CheckReport> {
-    // Inventory first: every object id any index names, and the live copies it expects.
-    let mut known: HashSet<String> = HashSet::new();
-    let mut expected: HashMap<(String, String), Expected> = HashMap::new();
-    for (i, k) in stores.iter().enumerate() {
-        for r in k.store.all_remote_ids().await? {
+    if restoring(objectstore_dir)? {
+        bail!("an index is being restored; the provider check waits for it");
+    }
+    let projects: Vec<String> = control.list_projects()?.into_iter().map(|p| p.id).collect();
+    let mut report = CheckReport::default();
+    for shard in SHARDS {
+        let inv = inventory(stores, &projects, shard).await?;
+        check_shard(
+            control,
+            targets,
+            stats,
+            stores,
+            &projects,
+            objectstore_dir,
+            shard,
+            &inv,
+            &mut report,
+        )
+        .await?;
+    }
+    Ok(report)
+}
+
+/// Every object id any listed index names in `shard`, and the live copies it expects. Read
+/// before the listing.
+async fn inventory(
+    stores: &dyn ProjectStores,
+    projects: &[String],
+    shard: char,
+) -> Result<Inventory> {
+    let prefix = shard.to_string();
+    let mut inv = Inventory::default();
+    for (i, p) in projects.iter().enumerate() {
+        let Some(store) = stores
+            .open(p)
+            .await
+            .with_context(|| format!("provider check: opening project {p}'s store"))?
+        else {
+            continue;
+        };
+        for r in store.remote_ids_with_prefix(&prefix).await? {
             for c in &r.copies {
-                known.insert(c.object_id.clone());
+                inv.known.insert(c.object_id.clone());
                 if r.state == RemoteState::Live {
-                    expected.insert(
+                    inv.expected.insert(
                         (c.target.clone(), c.object_id.clone()),
                         Expected {
-                            store: i,
+                            project: i,
                             segment: r.id.clone(),
                             version: c.version_id.clone(),
                             sealed_len: c.sealed_len,
@@ -95,13 +164,29 @@ pub(crate) async fn check(
             }
         }
     }
-    let mut report = CheckReport::default();
+    Ok(inv)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_shard(
+    control: &Store,
+    targets: &SlowTargets,
+    stats: &SlowStats,
+    stores: &dyn ProjectStores,
+    projects: &[String],
+    objectstore_dir: &Path,
+    shard: char,
+    inv: &Inventory,
+    report: &mut CheckReport,
+) -> Result<()> {
     let now = now_secs();
+    let prefix = format!("{SEG_PREFIX}{shard}");
     let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut orphans: Vec<(&Target, HashMap<String, u64>)> = Vec::new();
     for t in targets.targets() {
-        let mut orphans: HashMap<String, u64> = HashMap::new();
+        let mut found: HashMap<String, u64> = HashMap::new();
         t.client
-            .for_each_version_page(SEG_PREFIX, |page| {
+            .for_each_version_page(&prefix, |page| {
                 for v in page {
                     let Some(oid) = object_id_of(&v.key) else {
                         report.foreign += 1;
@@ -111,12 +196,12 @@ pub(crate) async fn check(
                     if v.kind == VersionKind::Object {
                         report.listed += 1;
                     }
-                    if known.contains(oid) {
+                    if inv.known.contains(oid) {
                         if v.kind == VersionKind::Object {
                             seen.insert((t.name.clone(), format!("{oid}\0{}", v.version_id)));
                         }
                     } else if now.saturating_sub(v.last_modified) > ORPHAN_GRACE {
-                        *orphans.entry(oid.to_string()).or_default() += v.size;
+                        *found.entry(oid.to_string()).or_default() += v.size;
                     } else {
                         report.orphans_young += 1;
                     }
@@ -124,11 +209,19 @@ pub(crate) async fn check(
                 Ok(())
             })
             .await?;
-        report.orphans_queued += queue_orphans(control, t, &orphans)?;
+        orphans.push((t, found));
     }
-    SlowStats::add(&stats.provider_orphans, report.orphans_queued as u64);
+    // A restore that began while we read would make its index's objects look unknown.
+    if restoring(objectstore_dir)? {
+        bail!("an index restore began during the provider check; nothing queued or restored");
+    }
+    for (t, found) in &orphans {
+        let n = queue_orphans(control, t, found)?;
+        report.orphans_queued += n;
+        SlowStats::add(&stats.provider_orphans, n as u64);
+    }
 
-    for ((target, oid), e) in &expected {
+    for ((target, oid), e) in &inv.expected {
         if targets.get(target).is_none()
             || seen.contains(&(target.clone(), format!("{oid}\0{}", e.version)))
         {
@@ -139,15 +232,20 @@ pub(crate) async fn check(
         }
         report.missing += 1;
         SlowStats::add(&stats.provider_missing, 1);
-        let k = &stores[e.store];
-        let outcome = k.store.restore_local(&e.segment).await?;
-        error!(project = %k.project_id, segment = %e.segment, %target, ?outcome,
+        let project = &projects[e.project];
+        let Some(store) = stores.open(project).await? else {
+            error!(%project, segment = %e.segment, %target,
+                "slow tier: provider lacks a live copy of a project now gone");
+            continue;
+        };
+        let outcome = store.restore_local(&e.segment).await?;
+        error!(%project, segment = %e.segment, %target, ?outcome,
             "slow tier: provider lacks a live copy");
         if outcome == RestoreOutcome::Restored {
             report.restored += 1;
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 /// A copy the listing didn't show: `HEAD` its exact version (the listing may have raced a

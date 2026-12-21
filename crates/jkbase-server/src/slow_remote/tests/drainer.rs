@@ -153,3 +153,53 @@ async fn the_queue_drains_by_name_and_keeps_failures() {
     assert_eq!(r.control.remote_delete_pending("use").unwrap().0, 0);
     assert_eq!(r.control.remote_delete_pending("usw").unwrap().0, 1);
 }
+
+/// Copies of a move that never swapped in are deleted but charged to no one: a failed move
+/// (retried every pass through an outage) and one lost to the customer's own overwrite. The
+/// sweep's catch-up and the drainer's own charge both pass them over.
+#[tokio::test]
+async fn copies_of_a_move_that_never_swapped_in_are_never_charged() {
+    let r = rig("drain-never-live", 2).await;
+    r.confirm_key();
+    r.put_slow("k", b"bytes").await;
+    r.s3[1].state().refuse_puts = true;
+    for _ in 0..3 {
+        assert_eq!(r.move_all().await.failed, 1);
+    }
+    r.s3[1].state().refuse_puts = false;
+    // Lost to an overwrite mid-upload.
+    let (arrived, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    r.s3[1].state().hold_put = Some((arrived.clone(), release.clone()));
+    let (rep, ()) = tokio::join!(r.move_all(), async {
+        arrived.notified().await;
+        r.put_slow("k", b"newer").await;
+        release.notify_one();
+    });
+    assert_eq!(rep.changed, 1, "{rep:?}");
+    let owner = LedgerOwner::of(Some(TENANT), PROJECT);
+    let charged = crate::objectstore_service::slow::ledger::catch_up(
+        &r.control,
+        &r.store,
+        PROJECT,
+        Some(TENANT),
+    )
+    .await
+    .unwrap();
+    assert_eq!(charged, 0);
+    let d = drain_project(
+        &r.control, &r.gates, &r.targets, &r.stats, &r.store, PROJECT,
+    )
+    .await
+    .unwrap();
+    assert_eq!((d.deleted, d.left), (4, 0), "{d:?}");
+    assert_eq!(r.provider_versions(), 0);
+    assert_eq!(
+        r.control
+            .tenant_early_delete_bytes(owner, now_secs())
+            .unwrap(),
+        0
+    );
+}

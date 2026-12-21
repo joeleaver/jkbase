@@ -5,13 +5,16 @@ mod drainer;
 mod fake_s3;
 mod live;
 mod mover;
+mod passes;
 mod provider_check;
 mod reader;
+mod release;
 
 use super::config::{SlowTargets, Target};
 use super::keys::MoverKeys;
-use super::mover::{MoveReport, MoverCtx, move_project};
+use super::mover::{MoveReport, MoverCtx, PassLimits, move_project};
 use super::reader::RemoteSegments;
+use super::release::{ReleaseReport, release_confirmed};
 use super::stats::SlowStats;
 use fake_s3::FakeS3;
 use jkbase_control::project_gate::ProjectWriteGates;
@@ -67,6 +70,16 @@ pub(super) async fn rig(tag: &str, copies: usize) -> Rig {
 
 /// [`rig`] over the given targets (`s3`: the fakes behind them, if any).
 pub(super) async fn rig_with(tag: &str, targets: Vec<Target>, s3: Vec<FakeS3>) -> Rig {
+    rig_metered(tag, targets, s3, None).await
+}
+
+/// [`rig_with`], reads reporting to `meter`.
+pub(super) async fn rig_metered(
+    tag: &str,
+    targets: Vec<Target>,
+    s3: Vec<FakeS3>,
+    meter: Option<super::reader::ReadMeter>,
+) -> Rig {
     let dir = tmp(tag);
     let control = Store::open(&dir.join("ctl.redb")).unwrap();
     control
@@ -88,14 +101,14 @@ pub(super) async fn rig_with(tag: &str, targets: Vec<Target>, s3: Vec<FakeS3>) -
     let host = Arc::new(HostKey::generate());
     let recovery = Identity::generate().to_public();
     let stats = Arc::new(SlowStats::default());
-    let reader = RemoteSegments {
-        project_id: PROJECT.into(),
-        control: control.clone(),
-        host: host.clone(),
-        targets: targets.clone(),
-        stats: stats.clone(),
-        meter: None,
-    };
+    let reader = RemoteSegments::new(
+        PROJECT.into(),
+        control.clone(),
+        host.clone(),
+        targets.clone(),
+        stats.clone(),
+        meter,
+    );
     let opts = OpenOptions {
         remote_reader: Some(Arc::new(reader)),
         on_remote_retired: None,
@@ -129,6 +142,7 @@ impl Rig {
             gates: &self.gates,
             targets: &self.targets,
             stats: &self.stats,
+            limits: PassLimits::default(),
         }
     }
 
@@ -154,9 +168,15 @@ impl Rig {
     }
 
     pub(super) async fn move_all(&self) -> MoveReport {
-        move_project(self.ctx(), &self.store, PROJECT, Some(self.keys()))
+        move_project(self.ctx(), &self.store, PROJECT, Some(self.keys()), None)
             .await
             .unwrap()
+    }
+
+    /// [`release_confirmed`] under the project's data key.
+    pub(super) async fn release(&self, confirmed: Option<u64>) -> anyhow::Result<ReleaseReport> {
+        let key = super::keys::reading_key(&self.control, PROJECT, &self.host)?;
+        release_confirmed(&self.store, &self.targets, &self.stats, &key, confirmed).await
     }
 
     pub(super) async fn read(&self, key: &str) -> std::io::Result<Vec<u8>> {
