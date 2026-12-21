@@ -1,6 +1,7 @@
 //! Index copies across rounds: the per-project time budget and the resume, the round's limit
 //! and where the next starts, a delete's drain mid-copy, the per-item and per-tenant caps, and
-//! the backoff after a failure. The rig is `files_copy_tests`'.
+//! the backoff after a failure. Each project has a tenant of its own unless a test says so;
+//! one tenant's many are `files_copy_fair_tests`'. The rig is `files_copy_tests`'.
 
 use super::tests::{CopyRig, backdated, copy_rig, ids};
 use super::*;
@@ -11,17 +12,18 @@ use std::sync::Arc;
 
 const OTHER: &str = "proj2";
 
-/// A second project of the same tenant, with an object store of its own and no data key.
-async fn other_project(c: &CopyRig) {
-    project(c, OTHER).await;
+/// Project `id` of a tenant of its own, which sorts after the rig's as `id` does after
+/// [`PROJECT`], with an object store and no data key.
+async fn project(c: &CopyRig, id: &str) -> ObjectStore {
+    project_of(c, id, &format!("tenant-{id}")).await
 }
 
-async fn project(c: &CopyRig, id: &str) -> ObjectStore {
+pub(super) async fn project_of(c: &CopyRig, id: &str, tenant: &str) -> ObjectStore {
     c.r.control
         .create_project(&Project {
             id: id.into(),
             name: id.into(),
-            tenant_id: Some(TENANT.into()),
+            tenant_id: Some(tenant.into()),
             current_version: None,
             state: ProjectState::Stopped,
             vm_ip: None,
@@ -37,7 +39,11 @@ async fn project(c: &CopyRig, id: &str) -> ObjectStore {
 
 /// Project `id` with `keys` sent off-host under its confirmed data key, ready to copy.
 async fn sent_project(c: &mut CopyRig, id: &str, keys: &[&str]) {
-    let store = project(c, id).await;
+    sent_project_of(c, id, &format!("tenant-{id}"), keys).await;
+}
+
+pub(super) async fn sent_project_of(c: &mut CopyRig, id: &str, tenant: &str, keys: &[&str]) {
+    let store = project_of(c, id, tenant).await;
     for k in keys {
         store
             .put_object_with("bkt", k, k.as_bytes(), Default::default())
@@ -56,7 +62,7 @@ async fn sent_project(c: &mut CopyRig, id: &str, keys: &[&str]) {
 }
 
 /// Index copies in `id`'s catalogue.
-fn copies_of(c: &CopyRig, id: &str) -> usize {
+pub(super) fn copies_of(c: &CopyRig, id: &str) -> usize {
     let items = c.r.control.list_backup_items(id).unwrap();
     let copies = |(item, _): &(ItemId, _)| c.r.control.list_backup_copies(item).unwrap().len();
     items.iter().map(copies).sum()
@@ -64,17 +70,17 @@ fn copies_of(c: &CopyRig, id: &str) -> usize {
 
 /// Every file a paused copy keeps in the work dir can be opened, which redb refuses while
 /// anyone has it open: the wait between turns holds no database, so no page cache.
-fn assert_no_database_open(c: &CopyRig) {
+fn assert_no_database_open(c: &CopyRig, want: usize) {
     let mut files = 0;
     for f in std::fs::read_dir(&c.work).unwrap() {
         let path = f.unwrap().path();
         jkbase_objectstore::PartsByFile::open(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
         files += 1;
     }
-    assert_eq!(files, 2, "the staged index and its sorted parts");
+    assert_eq!(files, want, "the staged index, then its sorted parts too");
 }
 
-/// A copy with no time to spare stops after each page and carries on next turn from where
+/// A copy with no time to spare stops after each step and carries on next turn from where
 /// it stopped: every part checked once, every list sent once, then one record. Nothing is
 /// left under way, or in the work dir.
 #[tokio::test]
@@ -92,14 +98,15 @@ async fn a_copy_over_its_budget_carries_on_next_round() {
                 paused += 1;
                 assert_eq!(state.under_way(), 1);
                 assert!(c.copies().is_empty() && c.records().is_empty());
-                assert_no_database_open(&c);
+                assert_no_database_open(&c, paused.min(2));
             }
             o => break o,
         }
         assert!(paused < 20, "never finishes");
     };
     assert_eq!(outcome, Outcome::Copied(CopySchedule::Nightly));
-    assert!(paused >= 5, "a page a turn: {paused}");
+    let steps = "snapshot, sort, 5 pages and the empty one, index, then the end";
+    assert_eq!(paused, 9, "a step a turn: {steps}");
     assert_eq!(state.under_way(), 0);
     c.assert_work_dir_empty();
     assert_eq!(
@@ -119,7 +126,7 @@ async fn a_copy_over_its_budget_carries_on_next_round() {
 async fn a_round_stops_at_its_limit_and_the_next_resumes() {
     let mut c = copy_rig(true).await;
     c.put_sent(&["a"]).await;
-    other_project(&c).await;
+    project(&c, OTHER).await;
     c.round_wall = Duration::ZERO;
     let mut state = CopyState::default();
     let r = c.copy_round(&mut state).await;
@@ -131,7 +138,7 @@ async fn a_round_stops_at_its_limit_and_the_next_resumes() {
 
     let mut c = copy_rig(true).await;
     c.put_sent(&["a", "b", "c"]).await;
-    other_project(&c).await;
+    project(&c, OTHER).await;
     (c.round_wall, c.budget, c.page) = (Duration::ZERO, Duration::ZERO, 1);
     let mut state = CopyState::default();
     assert_eq!(c.copy_round(&mut state).await.paused, 1);
@@ -154,7 +161,7 @@ async fn big_copies_delay_nobody_and_still_finish() {
     (c.round_wall, c.budget, c.page) = (Duration::ZERO, Duration::ZERO, 1);
     let all = [PROJECT, "proj2", "proj3"];
     let mut state = CopyState::default();
-    for round in 0..3 * 10 {
+    for round in 0..3 * 11 {
         let turn = all[round % 3];
         let (before, copies) = (state.under_way(), copies_of(&c, turn));
         let r = c.copy_round(&mut state).await;
@@ -181,7 +188,7 @@ async fn copies_waiting_half_done_are_bounded_and_the_rest_queue() {
     c.max_paused = 1;
     let mut state = CopyState::default();
     let (mut queued, mut since_third) = (0, 0);
-    for _ in 0..30 {
+    for _ in 0..45 {
         let r = c.copy_round(&mut state).await;
         assert!(state.under_way() <= 1);
         queued += r.queued;
@@ -193,22 +200,8 @@ async fn copies_waiting_half_done_are_bounded_and_the_rest_queue() {
     }
     assert_eq!(queued, 1, "asked once, then waited without a turn");
     assert_eq!([PROJECT, "proj2"].map(|p| copies_of(&c, p)), [1, 1]);
-    assert!(state.waiting.is_empty() && state.under_way() == 0);
+    assert!(state.turns.is_clear());
     c.assert_work_dir_empty();
-}
-
-/// Places go to the queue in order, and to someone not in it only once all of it has one.
-#[test]
-fn places_go_first_come_first_served() {
-    let state = CopyState {
-        waiting: ["b".to_string(), "a".into()].into(),
-        ..CopyState::default()
-    };
-    let places = |max| ["b", "a", "new"].map(|p| state.has_place(p, max));
-    assert_eq!(places(0), [false, false, false]);
-    assert_eq!(places(1), [true, false, false]);
-    assert_eq!(places(2), [true, true, false]);
-    assert_eq!(places(3), [true, true, true]);
 }
 
 /// A project deleted and registered again while its copy waits: the old incarnation's copy is
@@ -221,7 +214,7 @@ async fn a_recreated_project_drops_the_old_ones_copy() {
     let (old, old_gen) = (c.item(), c.r.inc().generation);
     let mut state = CopyState::default();
     assert_eq!(c.turn(&mut state).await.unwrap(), Outcome::Paused);
-    assert_eq!(state.jobs[PROJECT].0.generation, old_gen);
+    assert_eq!(state.turns.job(PROJECT).unwrap().0.generation, old_gen);
 
     let row = c.r.control.tombstone_project(PROJECT).unwrap().unwrap();
     c.r.control.delete_project_data_key(PROJECT).unwrap();
@@ -231,7 +224,7 @@ async fn a_recreated_project_drops_the_old_ones_copy() {
     let new_gen = c.r.inc().generation;
     assert_ne!(new_gen, old_gen);
     assert_eq!(c.turn(&mut state).await.unwrap(), Outcome::Paused);
-    let job = &state.jobs[PROJECT].0;
+    let job = &state.turns.job(PROJECT).unwrap().0;
     assert_eq!(job.generation, new_gen, "started again, not carried on");
     assert_eq!(job.item, c.item());
     while c.turn(&mut state).await.unwrap() == Outcome::Paused {}
@@ -289,7 +282,7 @@ async fn todays_copies_are_capped_per_item_and_per_tenant() {
 
     let mut c = copy_rig(true).await;
     c.put_sent(&["a"]).await;
-    other_project(&c).await;
+    project_of(&c, OTHER, TENANT).await;
     let generation = c.r.control.project_generation(OTHER).unwrap().unwrap();
     let other =
         c.r.control

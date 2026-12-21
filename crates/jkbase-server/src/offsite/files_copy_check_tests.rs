@@ -43,8 +43,7 @@ async fn an_hourly_copy_naming_a_missing_nightly_list_fails_then_recovers() {
     assert!(!c.recorded_lists().await.contains(&gone), "forgotten");
     c.assert_work_dir_empty();
 
-    c.copy(CopySchedule::Hourly).await.unwrap();
-    let row = c.copies().pop().unwrap();
+    let row = c.new_copy(CopySchedule::Hourly).await;
     assert_eq!(row.schedule, CopySchedule::Hourly);
     let rec = c.record(&c.hourly_s3, &row).await;
     let (list_ids, entries) = c.lists(&rec).await;
@@ -106,11 +105,11 @@ async fn asking_part_by_part_is_bounded() {
         st.objects.retain(|k, _| !k.starts_with(OBJECTS));
     }
     let err = c.copy(CopySchedule::Nightly).await.unwrap_err();
-    assert_eq!(err.downcast_ref::<LostParts>().unwrap().0, 3, "{err:#}");
+    assert_eq!(err.downcast_ref::<LostParts>().unwrap().found, 3, "{err:#}");
     assert_eq!(c.r.s3.state().heads, heads + 6);
     c.r.round().await;
     let err = c.copy(CopySchedule::Nightly).await.unwrap_err();
-    assert_eq!(err.downcast_ref::<LostParts>().unwrap().0, 2, "{err:#}");
+    assert_eq!(err.downcast_ref::<LostParts>().unwrap().found, 2, "{err:#}");
     c.r.round().await;
     c.copy(CopySchedule::Nightly).await.unwrap();
     let rec = c.record(&c.r.s3, &c.copies()[0]).await;

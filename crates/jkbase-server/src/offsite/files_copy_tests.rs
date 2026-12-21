@@ -123,6 +123,17 @@ impl CopyRig {
         .await
     }
 
+    /// One whole copy, and its row. Not the catalogue's last: two copies of one second sort by
+    /// their random names.
+    pub(super) async fn new_copy(&self, schedule: CopySchedule) -> BackupCopy {
+        let before = self.copies();
+        self.copy(schedule).await.unwrap();
+        let mut new = self.copies();
+        new.retain(|c| !before.contains(c));
+        assert_eq!(new.len(), 1);
+        new.remove(0)
+    }
+
     pub(super) async fn project_copy(&self) -> Outcome {
         self.turn(&mut CopyState::default()).await.unwrap()
     }
@@ -130,7 +141,13 @@ impl CopyRig {
     /// One project turn, carrying `state` over.
     pub(super) async fn turn(&self, state: &mut CopyState) -> Result<Outcome> {
         let keys = MoverKeys::of(&self.r.keys);
-        project_copy(self.ctx(), keys, &self.r.svc, PROJECT, state).await
+        let owner = Owner::of(&self.r.control.get_project(PROJECT).unwrap().unwrap());
+        let turn = Turn {
+            owner: &owner,
+            deadline: Instant::now() + self.budget,
+            whole: true,
+        };
+        project_copy(self.ctx(), keys, &self.r.svc, turn, PROJECT, state).await
     }
 
     pub(super) async fn copy_round(&self, state: &mut CopyState) -> CopyRoundReport {
@@ -474,8 +491,8 @@ async fn a_missing_list_writes_no_record_and_is_listed_again() {
         !c.recorded_lists().await.contains(&gone),
         "the missing list is forgotten"
     );
-    c.copy(CopySchedule::Nightly).await.unwrap();
-    let rec = c.record(&c.r.s3, c.copies().last().unwrap()).await;
+    let row = c.new_copy(CopySchedule::Nightly).await;
+    let rec = c.record(&c.r.s3, &row).await;
     let (_, entries) = c.lists(&rec).await;
     assert_eq!(ids(&entries), c.live_part_ids().await);
 }
@@ -537,7 +554,7 @@ async fn a_lost_part_is_sent_again_and_the_next_copy_names_it() {
             (bytes, files),
             "ledger named"
         );
-        c.copy(schedule).await.unwrap();
+        let row = c.new_copy(schedule).await;
         let rec = c
             .record(
                 if schedule == CopySchedule::Nightly {
@@ -545,7 +562,7 @@ async fn a_lost_part_is_sent_again_and_the_next_copy_names_it() {
                 } else {
                     &c.hourly_s3
                 },
-                c.copies().last().unwrap(),
+                &row,
             )
             .await;
         let (_, entries) = c.lists(&rec).await;
@@ -614,12 +631,12 @@ async fn a_list_under_half_live_is_compacted() {
         c.r.store.delete_object("bkt", k).await.unwrap();
     }
     c.put_sent(&["i"]).await;
-    c.copy(CopySchedule::Nightly).await.unwrap();
+    let row = c.new_copy(CopySchedule::Nightly).await;
     let now = c.recorded_lists().await;
     assert!(now.is_disjoint(&first), "one live of four: let go of");
     assert!(second.is_subset(&now), "two live of four: kept");
     assert_eq!(now.len(), 2, "the kept one and one new");
-    let rec = c.record(&c.r.s3, c.copies().last().unwrap()).await;
+    let rec = c.record(&c.r.s3, &row).await;
     let (list_ids, entries) = c.lists(&rec).await;
     assert_eq!(list_ids.into_iter().collect::<BTreeSet<_>>(), now);
     // The kept list still holds its dead entries; every live part is listed once.

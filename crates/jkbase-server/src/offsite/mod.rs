@@ -10,6 +10,7 @@
 
 mod config;
 mod copy_job;
+mod copy_turns;
 mod files_copy;
 pub(crate) mod files_ledger;
 mod files_resolve;

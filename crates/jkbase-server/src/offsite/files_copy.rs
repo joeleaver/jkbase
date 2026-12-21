@@ -24,17 +24,22 @@
 //! nothing named that isn't off-host: a list is recorded only after its upload, a record is
 //! written only after the check, and a row only after its record.
 //!
-//! **Bounded per project.** A project's turn gets [`COPY_BUDGET`] a round: a copy that needs
-//! longer stops at a safe point and carries on next round where it stopped, so one tenant's
-//! million objects take several rounds, not every other tenant's turn. A failed copy backs
-//! off ([`backoff`]), so one failing every time costs a turn every few hours, not every round.
+//! **Bounded per turn, fair between owners** ([`super::copy_turns`], with the worst delays).
+//! Turns go round the owners, not the projects, half-done copies included: an owner's turn
+//! gets [`COPY_BUDGET`], spent on as many of its projects as fit, and a round goes round until
+//! no owner has work left or [`ROUND_WALL`] is up. So no tenant's million objects, or thousand
+//! projects, cost another more than one turn a time round. A copy that needs longer stops at a
+//! safe point and carries on at a later turn. At most [`MAX_PAUSED`] copies wait half done, one
+//! an owner (each keeps its staged index on disk and an unfinished list in memory); an owner
+//! with one more that needs longer than a turn queues, first come first served, for the next
+//! of those places, that project taking no turns meanwhile. Its finished nightly lists are
+//! kept, so little is redone.
 //!
-//! **Fair between projects.** Turns go round every project in id order, across rounds, copies
-//! under way included: however many big ones there are, each due project gets its turn within
-//! one time round, and each big one another [`COPY_BUDGET`]. At most [`MAX_PAUSED`] copies wait
-//! half done (each keeps its staged index on disk and an unfinished list in memory). One more
-//! project that needs longer than a turn queues, first come first served, for the next of those
-//! places, taking no turns meanwhile; its finished nightly lists are kept, so little is redone.
+//! **Backoff.** A failed copy backs off ([`backoff`]), so one failing every time costs a turn
+//! every few hours, not every round. One that failed because parts were lost, and queued them
+//! to be sent again, got somewhere: it waits only the first step, however often it happens, so
+//! a project that lost far more than a copy may ask for ([`CONFIRMS`]) is repaired a round at
+//! a time.
 //!
 //! **Which bucket.** Nightly copies go to the nightly bucket, kept and checked by the keeper.
 //! Hourly copies, only with an `[hourly]` section, put their record, index and own lists in the
@@ -46,13 +51,14 @@
 //! hour, only if the engine's copy sequence moved since the last copy of either kind (a named
 //! version, a write, a delete). Both are bounded per item and per tenant
 //! ([`FILES_COPIES_PER_DAY`]), so no tenant's churn buys more copies. A round is bounded in
-//! time and resumes at the project after the last it reached.
+//! time and resumes at the owner after the last it served.
 //!
 //! **Hostile tenants.** The index's bytes are the tenant's: it is sealed, never opened here
 //! beyond the engine's own reader of a copy it just wrote. Remote names are random
 //! (`o/<ObjectId>`), never a segment or project id.
 
 use super::copy_job::{CopyJob, LostParts};
+use super::copy_turns::{Owner, Turns};
 use super::now_unix;
 use super::part_lists::CONFIRMS;
 use crate::objectstore_service::ObjectStoreService;
@@ -63,7 +69,7 @@ use jkbase_backup::{ItemId, ItemKind, Sender};
 use jkbase_control::store::{CopySchedule, Store};
 use jkbase_objectstore::ObjectStore;
 use jkbase_seal::DataKey;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
@@ -80,9 +86,9 @@ const HOURLY_EVERY_SECS: u64 = 60 * 60 - 5 * 60;
 pub(crate) const FILES_COPIES_PER_DAY: usize = 27;
 /// Longest one round's copies take, all projects together.
 const ROUND_WALL: Duration = Duration::from_secs(30 * 60);
-/// Longest one project's copy works in one round before it stops at a safe point.
+/// Longest one owner's copies work in one turn before they stop at a safe point.
 pub(crate) const COPY_BUDGET: Duration = Duration::from_secs(5 * 60);
-/// Copies that may wait half done at once.
+/// Copies that may wait half done at once, of different owners.
 pub(crate) const MAX_PAUSED: usize = 4;
 /// Parts checked per listing page of a copy's walk.
 const PAGE: usize = 1000;
@@ -110,9 +116,9 @@ pub(crate) struct CopyCtx<'a> {
     pub(crate) list_entries: usize,
     /// Parts per page of the walk, smaller in tests.
     pub(crate) page: usize,
-    /// One project's copy time per round: [`COPY_BUDGET`].
+    /// One owner's copy time per turn: [`COPY_BUDGET`].
     pub(crate) budget: Duration,
-    /// All projects' together: [`ROUND_WALL`].
+    /// All owners' together per round: [`ROUND_WALL`].
     pub(crate) round_wall: Duration,
     /// [`MAX_PAUSED`] and [`CONFIRMS`], smaller in tests.
     pub(crate) max_paused: usize,
@@ -148,29 +154,33 @@ impl<'a> CopyCtx<'a> {
     }
 }
 
-/// What carries over between rounds: where the next starts, the copies under way, the projects
-/// queued for a place among them, and those backing off after a failure.
+/// What carries over between rounds: whose turn is next, the copies half done and the queue
+/// for a place among them, and the projects backing off after a failure.
 #[derive(Default)]
 pub(crate) struct CopyState {
-    after: Option<String>,
-    jobs: HashMap<String, (CopyJob, Instant)>,
-    /// Projects whose copy outlasts a turn, waiting for a place in `jobs`, longest first.
-    waiting: VecDeque<String>,
+    turns: Turns<(CopyJob, Instant)>,
     failures: HashMap<String, (u32, Instant)>,
 }
 
 impl CopyState {
-    /// Whether `pid`, with no copy under way, may keep one: a place is free once everyone
-    /// queued before it has theirs.
-    fn has_place(&self, pid: &str, max: usize) -> bool {
-        let before = self.waiting.iter().position(|w| w == pid);
-        self.jobs.len() + before.unwrap_or(self.waiting.len()) < max
-    }
-
     /// Copies under way.
     #[cfg(test)]
     pub(crate) fn under_way(&self) -> usize {
-        self.jobs.len()
+        self.turns.half_done()
+    }
+
+    /// Count `pid`'s failure `e`, and say how long it waits: longer each time in a row, but
+    /// from the start again if it got somewhere (module docs, "Backoff").
+    fn failed(&mut self, pid: &str, e: &anyhow::Error) -> Duration {
+        let progress = e
+            .downcast_ref::<LostParts>()
+            .is_some_and(|l| l.requeued > 0);
+        let before = self.failures.get(pid).map_or(0, |(n, _)| *n);
+        let n = if progress { 1 } else { before + 1 };
+        let wait = backoff(n);
+        self.failures
+            .insert(pid.to_string(), (n, Instant::now() + wait));
+        wait
     }
 }
 
@@ -187,7 +197,7 @@ pub(crate) struct CopyRoundReport {
     pub(crate) nightly: u64,
     pub(crate) hourly: u64,
     pub(crate) failed: u64,
-    /// Copies stopped at a safe point, to carry on next round.
+    /// Turns a copy ended at a safe point, to carry on in a later one.
     pub(crate) paused: u64,
     /// Copies that need longer than a turn and queued for a place.
     pub(crate) queued: u64,
@@ -205,148 +215,204 @@ pub(crate) enum Outcome {
     /// Gone, deleting, not due, over its allowance, backing off, or cut by a delete.
     Skipped,
     KeyPending,
-    /// Stopped at a safe point: the copy carries on next round.
+    /// Stopped at a safe point: the copy carries on at a later turn.
     Paused,
-    /// Out of time with no place to wait half done: starts again once it has one.
-    Queued,
+    /// Out of time with no place to wait half done, or with less than a whole turn: dropped.
+    NoPlace,
     Copied(CopySchedule),
 }
 
-/// One round over every project, copies under way and new ones alike, resuming after the last
-/// one the previous round reached (module docs, "Fair between projects").
+/// One round of turns, copies under way and new ones alike, going on after the owner the
+/// previous round served last (module docs, "Bounded per turn, fair between owners").
 pub(crate) async fn copy_round(
     ctx: CopyCtx<'_>,
     keys: MoverKeys<'_>,
     svc: &ObjectStoreService,
     state: &mut CopyState,
 ) -> Result<CopyRoundReport> {
-    let mut ids: Vec<String> = ctx
-        .control
-        .list_projects()?
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
-    ids.sort_unstable();
-    state.jobs.retain(|pid, _| ids.binary_search(pid).is_ok());
-    state
-        .failures
-        .retain(|pid, _| ids.binary_search(pid).is_ok());
-    state.waiting.retain(|pid| ids.binary_search(pid).is_ok());
-    let start = state
-        .after
-        .as_ref()
-        .map_or(0, |a| ids.partition_point(|id| id <= a));
-    let n = start.min(ids.len());
-    ids.rotate_left(n);
+    let projects = ctx.control.list_projects()?;
+    let live: HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+    state.failures.retain(|pid, _| live.contains(pid.as_str()));
+    let mut ring = state.turns.begin(&projects);
     let began = Instant::now();
-    let mut report = CopyRoundReport::default();
-    let mut reached_all = true;
+    let mut tally = Tally::default();
     let mut turns = 0u64;
-    let mut refusal = None;
-    for pid in ids {
+    while let Some((owner, mut todo)) = ring.pop_front() {
         // At least one turn a round, so a round always moves on.
         if turns > 0 && began.elapsed() >= ctx.round_wall {
-            reached_all = false;
+            ring.push_front((owner, todo));
             break;
         }
-        let backing_off = state
-            .failures
-            .get(&pid)
-            .is_some_and(|(_, until)| Instant::now() < *until);
-        let queued = state.waiting.contains(&pid) && !state.has_place(&pid, ctx.max_paused);
-        if backing_off || queued {
-            state.after = Some(pid);
+        if !state.turns.visit(&owner) {
+            ring.push_back((owner, todo));
             continue;
         }
-        turns += 1;
-        let outcome = project_copy(ctx, keys, svc, &pid, state).await;
-        // Whatever else came of its turn, it no longer needs the place kept for it.
-        if !matches!(outcome, Ok(Outcome::Queued)) {
-            state.waiting.retain(|w| *w != pid);
-        }
-        match outcome {
-            Ok(o) => {
-                if matches!(o, Outcome::Copied(_)) {
-                    state.failures.remove(&pid);
-                }
-                match o {
-                    Outcome::Copied(CopySchedule::Nightly) => report.nightly += 1,
-                    Outcome::Copied(CopySchedule::Hourly) => report.hourly += 1,
-                    Outcome::KeyPending => report.keys_pending = true,
-                    Outcome::Paused => report.paused += 1,
-                    Outcome::Queued => report.queued += 1,
-                    Outcome::Skipped => {}
-                }
+        let start = Instant::now();
+        let deadline = start + ctx.budget;
+        let mut worked = false;
+        while let Some(pid) = todo.pop_front() {
+            let backing_off = state
+                .failures
+                .get(&pid)
+                .is_some_and(|(_, until)| Instant::now() < *until);
+            if backing_off || state.turns.waits(&owner, &pid, ctx.max_paused) {
+                state.turns.reach(&owner, &pid);
+                continue;
             }
-            Err(e) => {
-                report.failed += 1;
-                let n = state.failures.get(&pid).map_or(0, |(n, _)| *n) + 1;
-                let wait = backoff(n);
-                state
-                    .failures
-                    .insert(pid.clone(), (n, Instant::now() + wait));
-                if let Some(LostParts(lost)) = e.downcast_ref::<LostParts>() {
-                    report.lost_parts += lost;
+            let whole = !worked;
+            worked = true;
+            let turn = Turn {
+                owner: &owner,
+                deadline,
+                whole,
+            };
+            let outcome = project_copy(ctx, keys, svc, turn, &pid, state).await;
+            let unfinished = matches!(outcome, Ok(Outcome::Paused | Outcome::NoPlace));
+            if unfinished && !whole {
+                // Cut off by its owner's other projects, not by its own size: first next turn.
+                todo.push_front(pid);
+                break;
+            }
+            state.turns.reach(&owner, &pid);
+            match outcome {
+                Ok(Outcome::NoPlace) => {
+                    tally.report.queued += 1;
+                    state.turns.want_place(&owner, &pid);
                 }
-                let refused = |c: &(dyn std::error::Error + 'static)| {
-                    let e = c.downcast_ref::<jkbase_backup::Error>()?;
-                    matches!(e, jkbase_backup::Error::Denied { .. }).then(|| e.to_string())
-                };
-                if let Some(r) = e.chain().find_map(refused) {
-                    report.denied += 1;
-                    refusal = Some(r);
-                }
-                warn!(project = %pid, failures = n, retry_in_secs = wait.as_secs(),
-                    error = %format!("{e:#}"), "off-host index copy failed");
+                // Whatever else came of its turn, it needs no place, or has one.
+                _ => state.turns.ended(&owner, &pid),
+            }
+            tally.count(&pid, outcome, state);
+            if unfinished {
+                todo.push_back(pid);
+            }
+            if Instant::now() >= deadline {
+                break;
             }
         }
-        state.after = Some(pid);
+        if worked {
+            turns += 1;
+            state.turns.charge(&owner, start.elapsed(), ctx.budget);
+        }
+        if !todo.is_empty() {
+            ring.push_back((owner, todo));
+        }
     }
-    if reached_all {
-        state.after = None;
+    if ring.is_empty() {
+        state.turns.idle();
     }
-    // Once a round: a policy that lacks a permission fails every project's copy alike.
-    if let Some(refusal) = refusal {
-        error!(
-            copies = report.denied,
-            "off-host index copies failed: {refusal}"
-        );
-    }
-    if report.lost_parts > 0 {
-        error!(
-            lost = report.lost_parts,
-            "off-host index copies found parts missing at the provider this round"
-        );
-    }
-    Ok(report)
+    Ok(tally.finish())
 }
 
-/// `pid`'s copy under its write gate: the one under way, else a new one if due.
+/// A round's report in the making, and one refusal to log at its end.
+#[derive(Default)]
+struct Tally {
+    report: CopyRoundReport,
+    refusal: Option<String>,
+}
+
+impl Tally {
+    /// Count how `pid`'s turn went; a failure backs it off, a copy clears its failures.
+    fn count(&mut self, pid: &str, outcome: Result<Outcome>, state: &mut CopyState) {
+        let report = &mut self.report;
+        let e = match outcome {
+            Ok(o) => {
+                match o {
+                    Outcome::Copied(schedule) => {
+                        state.failures.remove(pid);
+                        match schedule {
+                            CopySchedule::Nightly => report.nightly += 1,
+                            CopySchedule::Hourly => report.hourly += 1,
+                        }
+                    }
+                    Outcome::KeyPending => report.keys_pending = true,
+                    Outcome::Paused => report.paused += 1,
+                    Outcome::NoPlace | Outcome::Skipped => {}
+                }
+                return;
+            }
+            Err(e) => e,
+        };
+        report.failed += 1;
+        let wait = state.failed(pid, &e);
+        if let Some(l) = e.downcast_ref::<LostParts>() {
+            report.lost_parts += l.found;
+        }
+        let refused = |c: &(dyn std::error::Error + 'static)| {
+            let e = c.downcast_ref::<jkbase_backup::Error>()?;
+            matches!(e, jkbase_backup::Error::Denied { .. }).then(|| e.to_string())
+        };
+        if let Some(r) = e.chain().find_map(refused) {
+            report.denied += 1;
+            self.refusal = Some(r);
+        }
+        warn!(project = %pid, retry_in_secs = wait.as_secs(),
+            error = %format!("{e:#}"), "off-host index copy failed");
+    }
+
+    /// Log once a round what no single copy should: a policy that lacks a permission fails
+    /// every project's copy alike.
+    fn finish(self) -> CopyRoundReport {
+        let report = self.report;
+        if let Some(refusal) = self.refusal {
+            error!(
+                copies = report.denied,
+                "off-host index copies failed: {refusal}"
+            );
+        }
+        if report.lost_parts > 0 {
+            error!(
+                lost = report.lost_parts,
+                "off-host index copies found parts missing at the provider this round"
+            );
+        }
+        report
+    }
+}
+
+/// The turn a project's copy runs in.
+#[derive(Clone, Copy)]
+pub(crate) struct Turn<'a> {
+    pub(crate) owner: &'a Owner,
+    pub(crate) deadline: Instant,
+    /// Nothing else has used any of it: only a copy that outlasts a whole turn takes a place,
+    /// so no owner's small ones hold one.
+    pub(crate) whole: bool,
+}
+
+/// `pid`'s copy under its write gate, until the turn's end: the one under way, else a new one
+/// if due. The turn's owner is `pid`'s as the round read it: a project deleted and registered to another
+/// since fails the generation check, and the next round drops its place.
 pub(crate) async fn project_copy(
     ctx: CopyCtx<'_>,
     keys: MoverKeys<'_>,
     svc: &ObjectStoreService,
+    turn: Turn<'_>,
     pid: &str,
     state: &mut CopyState,
 ) -> Result<Outcome> {
+    let Turn {
+        owner,
+        deadline,
+        whole,
+    } = turn;
     let Some(gate) = svc.gates().try_enter(pid) else {
         return Ok(Outcome::Skipped);
     };
     // Under the gate: the generation as of now, before any data is taken (P0-KEY-2). A copy
     // under way of an earlier incarnation, or too old, is dropped.
     let generation = ctx.control.project_generation(pid)?;
-    let held = state.jobs.remove(pid).filter(|(job, at)| {
+    let held = state.turns.take(owner, pid).filter(|(job, at)| {
         Some(&job.generation) == generation.as_ref() && at.elapsed() < max_age(job.schedule)
     });
     // A copy under way keeps its place; any other needs one free if it is to wait half done.
-    let may_pause = held.is_some() || state.has_place(pid, ctx.max_paused);
+    let may_pause = held.is_some() || (whole && state.turns.has_place(owner, pid, ctx.max_paused));
     let Some(generation) = generation else {
         return Ok(Outcome::Skipped);
     };
     let Some(store) = svc.pass_store(pid).await? else {
         return Ok(Outcome::Skipped);
     };
-    let deadline = Instant::now() + ctx.budget;
     let out = async {
         let Some(key) = keys::sealing_key(ctx.control, pid, &generation, keys)? else {
             return Ok(None);
@@ -367,28 +433,24 @@ pub(crate) async fn project_copy(
                     info!(project = %pid, "off-host index copy skipped: today's copies already sent");
                     return Ok(Some((None, Outcome::Skipped)));
                 }
-                let job = CopyJob::start(ctx, &store, item, &generation, &key, schedule).await?;
-                (job, Instant::now())
+                let job = CopyJob::start(ctx, &store, item, &generation, schedule).await?;
+                let started = (job, Instant::now());
+                if started.1 >= deadline {
+                    return Ok(Some((Some(started), Outcome::Paused)));
+                }
+                started
             }
         };
         run(ctx, &store, &key, job, deadline, &gate).await.map(Some)
     }
     .await;
     svc.close_store(store).await;
-    if let Ok(Some((Some(_), _))) = &out
-        && !may_pause
-    {
-        if !state.waiting.iter().any(|w| w == pid) {
-            state.waiting.push_back(pid.to_string());
-        }
-        return Ok(Outcome::Queued);
-    }
     match out? {
         None => Ok(Outcome::KeyPending),
-        Some((job, outcome)) => {
-            if let Some(job) = job {
-                state.jobs.insert(pid.to_string(), job);
-            }
+        Some((None, outcome)) => Ok(outcome),
+        Some((Some(_), _)) if !may_pause => Ok(Outcome::NoPlace),
+        Some((Some(job), outcome)) => {
+            state.turns.keep(owner, pid, job);
             Ok(outcome)
         }
     }
@@ -452,7 +514,7 @@ pub(crate) async fn copy(
     key: &DataKey,
     schedule: CopySchedule,
 ) -> Result<u64> {
-    let mut job = CopyJob::start(ctx, store, *item, generation, key, schedule).await?;
+    let mut job = CopyJob::start(ctx, store, *item, generation, schedule).await?;
     while !job
         .resume(ctx, store, key, Instant::now() + ctx.budget)
         .await?
@@ -463,6 +525,9 @@ pub(crate) async fn copy(
 #[cfg(test)]
 #[path = "files_copy_check_tests.rs"]
 mod check_tests;
+#[cfg(test)]
+#[path = "files_copy_fair_tests.rs"]
+mod fair_tests;
 #[cfg(test)]
 #[path = "files_copy_round_tests.rs"]
 mod round_tests;

@@ -103,6 +103,8 @@ pub(crate) struct Plan {
     pub(crate) lists: Lists,
     /// Parts found missing at the provider, all unnamed in the engine.
     pub(crate) lost: u64,
+    /// Those of them the engine still named, so queued to be sent again.
+    pub(crate) requeued: u64,
     /// Parts asked for one by one so far, and whether more needed it than [`CONFIRMS`] allows:
     /// the walk ended there and the copy must fail.
     confirmed: usize,
@@ -177,6 +179,7 @@ impl Plan {
             members: Vec::new(),
             lists,
             lost: 0,
+            requeued: 0,
             confirmed: 0,
             gave_up: false,
         })
@@ -283,7 +286,8 @@ impl Plan {
         }
         if !lost.is_empty() {
             self.lost += lost.len() as u64;
-            cx.store
+            self.requeued += cx
+                .store
                 .lost_parts(&lost)
                 .await
                 .context("unnaming lost parts")?;

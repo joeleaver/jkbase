@@ -1,14 +1,20 @@
-//! One index copy, from its snapshot to its catalogue row, carried across rounds
+//! One index copy, from its snapshot to its catalogue row, carried across turns
 //! ([`super::files_copy`] for when and whose; module docs there for the steps). A copy is
-//! bounded in time per round, not in size: a project of a million objects checks and lists
-//! its parts over as many rounds as it takes, keeping its staged index, its sorted parts and
+//! bounded in time per turn, not in size: a project of a million objects checks and lists
+//! its parts over as many turns as it takes, keeping its staged index, its sorted parts and
 //! every list it sent, and never starts again from nothing.
 //!
-//! - **Stops only at safe points**: between pages of the walk, or before the final step. No
-//!   record is written until the final step, which runs whole: index, listing check, record,
-//!   row.
+//! - **Stops only at safe points, between steps**: the snapshot, the sort, each page of the
+//!   walk, the index's upload, and the end (listing check, record, row), which runs whole. No
+//!   record is written before the end.
+//! - **What a turn can't bound is one step.** Each turn takes at least one, and one begun in
+//!   time runs on past the deadline: the snapshot and the sort are one redb pass each, and an
+//!   upload cut off would only start again from its first byte. They grow with the project's
+//!   index alone, which its object quota limits (1,000,000 objects unless an admin raises it),
+//!   about a gigabyte: a minute or so, an estimate not measured at that size. The owner pays for a turn that runs
+//!   far over ([`super::copy_turns`]).
 //! - **Nothing named on a guess.** Parts are checked as they are listed
-//!   ([`super::part_lists`]); the final step checks the index and every list the record
+//!   ([`super::part_lists`]); the end checks the index and every list the record
 //!   names, by listing, at their exact versions and sizes. The index is sent once more if
 //!   missing; a missing list is forgotten, so the next copy lists its parts again. A lost
 //!   part, or anything still missing, ends the copy with no record and no catalogue row.
@@ -23,21 +29,25 @@ use jkbase_backup::{CopyRecord, FileRef, FileRole, ItemId, Sender};
 use jkbase_control::store::{CopySchedule, SentObject};
 use jkbase_objectstore::{BackupView, ObjectStore};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tracing::{error, info};
 
 /// Parts the provider lost: the copy that found them failed, and their versions wait to be
 /// sent again. Carried as the error, so the round counts them.
 #[derive(Debug)]
-pub(crate) struct LostParts(pub(crate) u64);
+pub(crate) struct LostParts {
+    pub(crate) found: u64,
+    /// Those the engine still named, now unnamed and queued: what the copy got done.
+    pub(crate) requeued: u64,
+}
 
 impl std::fmt::Display for LostParts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "{} parts the engine named are not at the provider; unnamed and queued to send again",
-            self.0
+            self.found
         )
     }
 }
@@ -53,31 +63,29 @@ pub(crate) struct CopyJob {
     taken_unix: u64,
     view: BackupView,
     staged: Scratch,
-    plan: Plan,
+    /// The parts' walk, once the staged copy is sorted.
+    plan: Option<Plan>,
+    /// The index at the provider, once sent.
+    main: Option<FileRef>,
 }
 
 impl CopyJob {
-    /// Steps 1 and 2's start: snapshot what is off-host into a staged file in the work dir,
-    /// and sort its parts. Local work only.
+    /// Step 1: snapshot what is off-host into a staged file in the work dir. Local work only.
     pub(crate) async fn start(
         ctx: CopyCtx<'_>,
         store: &ObjectStore,
         item: ItemId,
         generation: &str,
-        key: &DataKey,
         schedule: CopySchedule,
     ) -> Result<Self> {
         ctx.sender(schedule)?;
         let taken_unix = now_unix();
-        let base = format!("{INDEX_PREFIX}{}", ObjectId::random().to_hex());
-        let path = ctx.work_dir.join(format!("{base}.redb"));
+        let path = scratch_path(ctx, "redb");
         let staged = Scratch(path.clone());
         let view = store
             .backup_snapshot(&path)
             .await
             .context("writing the index copy")?;
-        let order = ctx.work_dir.join(format!("{base}.order.redb"));
-        let plan = Plan::new(store, &path, order, key, schedule).await?;
         Ok(Self {
             generation: generation.to_string(),
             item,
@@ -85,13 +93,13 @@ impl CopyJob {
             taken_unix,
             view,
             staged,
-            plan,
+            plan: None,
+            main: None,
         })
     }
 
-    /// Carry on until `deadline`: the walk (at least a page, unless it is done), then, if it
-    /// is done and time is left, or it was done already, the final step. `Ok(true)` once the
-    /// copy is recorded; `Ok(false)` at a safe point, to resume next round.
+    /// Carry on until `deadline`, at least one step (module docs). `Ok(true)` once the copy is
+    /// recorded; `Ok(false)` at a safe point, to resume at a later turn.
     pub(crate) async fn resume(
         &mut self,
         ctx: CopyCtx<'_>,
@@ -100,8 +108,19 @@ impl CopyJob {
         deadline: Instant,
     ) -> Result<bool> {
         let out = ctx.sender(self.schedule)?;
-        let was_done = self.plan.done();
-        if !was_done {
+        let mut plan = match self.plan.take() {
+            Some(plan) => plan,
+            None => {
+                let order = scratch_path(ctx, "order.redb");
+                let plan = Plan::new(store, &self.staged.0, order, key, self.schedule).await?;
+                if Instant::now() >= deadline {
+                    self.plan = Some(plan);
+                    return Ok(false);
+                }
+                plan
+            }
+        };
+        if !plan.done() {
             let cx = StepCtx {
                 store,
                 key,
@@ -112,36 +131,55 @@ impl CopyJob {
                 page: ctx.page,
                 confirms: ctx.confirms,
             };
-            self.plan.step(&cx, deadline).await?;
-            if !self.plan.done() || Instant::now() >= deadline {
+            plan.step(&cx, deadline).await?;
+            if !plan.done() || Instant::now() >= deadline {
+                self.plan = Some(plan);
                 return Ok(false);
             }
         }
-        if self.plan.lost > 0 {
-            error!(item = %self.item, lost = self.plan.lost,
+        if plan.lost > 0 {
+            error!(item = %self.item, lost = plan.lost,
                 "off-host index copy found parts missing at the provider; they are sent again");
-            return Err(LostParts(self.plan.lost).into());
+            return Err(LostParts {
+                found: plan.lost,
+                requeued: plan.requeued,
+            }
+            .into());
         }
-        self.finish(ctx, store, key, out).await?;
+        let main = match self.main.take() {
+            Some(main) => main,
+            None => {
+                let main = send_main(out, key, &self.staged.0).await?;
+                if Instant::now() >= deadline {
+                    (self.plan, self.main) = (Some(plan), Some(main));
+                    return Ok(false);
+                }
+                main
+            }
+        };
+        self.finish(ctx, store, key, out, &plan, main).await?;
+        self.plan = Some(plan);
         Ok(true)
     }
 
     /// Parts checked at the provider so far.
     #[cfg(test)]
     pub(crate) fn checked(&self) -> u64 {
-        self.plan.lists.checked
+        self.plan.as_ref().map_or(0, |p| p.lists.checked)
     }
 
-    /// Steps 3-5: the index, the listing check of it and every list, the record, its row.
+    /// The end, steps 4 and 5: the listing check of the index and every list, the record, its
+    /// row.
     async fn finish(
-        &mut self,
+        &self,
         ctx: CopyCtx<'_>,
         store: &ObjectStore,
         key: &DataKey,
         out: &Sender,
+        plan: &Plan,
+        mut main: FileRef,
     ) -> Result<()> {
-        let mut main = send_main(out, key, &self.staged.0).await?;
-        let lists = &self.plan.lists;
+        let lists = &plan.lists;
         // Nightly: everything is in the nightly bucket. Hourly: the kept lists are there, the
         // index and new lists in the hourly one.
         let (here, there): (Vec<FileRef>, &[FileRef]) = match self.schedule {
@@ -208,6 +246,12 @@ impl CopyJob {
             not_backed_up = self.view.not_backed_up_count, "index copied off-host");
         Ok(())
     }
+}
+
+/// A new scratch file's path in the work dir, under the prefix a restart clears.
+fn scratch_path(ctx: CopyCtx<'_>, ext: &str) -> PathBuf {
+    let id = ObjectId::random().to_hex();
+    ctx.work_dir.join(format!("{INDEX_PREFIX}{id}.{ext}"))
 }
 
 /// Send the staged index as `Main`.
