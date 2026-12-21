@@ -179,6 +179,7 @@ impl ObjectStoreHooks for ObjectStoreService {
                 moved_bytes: t.slow_bytes,
                 pending_bytes: t.slow_pending_bytes,
                 objects: t.slow_objects,
+                pending_objects: t.slow_pending_objects,
                 awaiting_release_bytes: self.awaiting_release_bytes(project_id).await?,
                 owner_in_force_bytes: budget.in_force,
                 owner_cap_bytes: budget.cap,
