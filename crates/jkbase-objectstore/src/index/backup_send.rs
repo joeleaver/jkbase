@@ -102,6 +102,11 @@ impl Index {
             if segment_sent(w, seg)?.is_some() {
                 return bad(format!("segment {seg} is already sent"));
             }
+            // The outbox is keyed by file id: a reused id would overwrite a sent file's row
+            // and its locked bytes would go uncounted. The sender mints a fresh id per upload.
+            if w.open_table(BACKUP_UNNAMED)?.get(file_id)?.is_some() {
+                return bad(format!("file id {file_id} was already used"));
+            }
             let mut p = w.open_table(SEND_PENDING)?;
             if let Some(v) = p.get(seg)? {
                 let row = serde_json::from_slice::<SendPendingRow>(v.value()).ok();

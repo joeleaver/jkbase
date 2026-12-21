@@ -346,8 +346,14 @@ async fn a_segment_sent_twice_is_two_outbox_rows() {
         .await
         .unwrap();
     assert_eq!(s.release_job(&j).await.unwrap(), 1);
-    // A stale copy of the job, sent again under a new file id.
     let seg = &j.segments[0];
+    assert!(
+        s.begin_segment_send(&j, &seg.id, &sent_for(seg).file_id)
+            .await
+            .is_err(),
+        "a file id already in the outbox is never reused"
+    );
+    // A stale copy of the job, sent again under a new file id.
     let again = SentSegment {
         file_id: "f-again".into(),
         ..sent_for(seg)
