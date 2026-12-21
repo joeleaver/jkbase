@@ -190,11 +190,7 @@ async fn mail_host_without_an_edge_is_not_routed() {
     let tok = tokio_util::sync::CancellationToken::new();
     let mut cfg = config(proxy_port, tenant, None);
     cfg.http_listener = Some(listener);
-    let task = tokio::spawn(serve(
-        cfg,
-        new_routing_table(),
-        tok.clone(),
-    ));
+    let task = tokio::spawn(serve(cfg, new_routing_table(), tok.clone()));
     let (status, body) = post(proxy_port, "mail.test.local", 10).await;
     assert!(status.contains("404"), "{status} {body}");
     tok.cancel();
