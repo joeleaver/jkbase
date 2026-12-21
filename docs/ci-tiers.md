@@ -84,3 +84,4 @@ update with `jkbase upgrade`; both pull GitHub Releases tagged `cli-v<version>`.
 Bump `MIN_CLI_VERSION` (`jkbase-common/src/cli_version.rs`) only for a breaking API change. All
 installers verify the release signature fail-closed; keys, setup and rotation are in
 `docs/cli-release-signing.md`.
+
