@@ -9,8 +9,9 @@ name: Promote
 # private half lives only in the `promote` environment's PROMOTE_DEPLOY_KEY secret; that
 # environment deploys from `develop` alone, so only this file as reviewed onto develop can use it.
 # GitHub's own required-status rule can't do this job by itself: it passes a push when ANY new
-# commit in it carries the status, so a feature commit on top of landed develop commits would get
-# through. Hence the checks below, on the exact commit, before pushing.
+# commit in it carries the status (so a feature commit on top of landed develop commits would get
+# through), and any branch's workflow can post that status. Hence the checks below, on the exact
+# commit and against the landing run itself, before pushing.
 on:
   workflow_dispatch:
     inputs:
@@ -46,6 +47,7 @@ jobs:
           ssh-key: ${{ secrets.PROMOTE_DEPLOY_KEY }}
 
       - name: On develop, a fast-forward of main
+        id: ancestry
         env:
           SHA: ${{ inputs.sha }}
         run: |
@@ -55,23 +57,35 @@ jobs:
           git merge-base --is-ancestor origin/main "$SHA" \
             || { echo "::error::$SHA is not a fast-forward of main"; exit 1; }
           if [ "$(git rev-parse origin/main)" = "$SHA" ]; then
-            echo "main is already at $SHA"
+            echo "already_main=true" >> "$GITHUB_OUTPUT"
+            echo "### main is already at $SHA" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # The newest `landing` status on this exact commit must be success, posted by GitHub Actions
-      # (ci.yml's landing-gate). A status posted by a person or another app doesn't count.
+      # Proof the landing tier passed on this exact commit: a run of ci.yml for a PUSH to develop
+      # whose `landing-gate` job succeeded. Not the `landing` status: any branch's workflow can ask
+      # for `statuses: write` and post one as github-actions[bot]. A push run on develop, though,
+      # only comes from a push to (protected) develop, and runs develop's reviewed ci.yml.
       - name: Landing run passed on this commit
         env:
           SHA: ${{ inputs.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Newest first. `landing` is the only status this repo posts, so page one holds its newest.
-          latest="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses?per_page=100" \
-            --jq '[.[] | select(.context == "landing")][0] | "\(.state) \(.creator.login)"')"
-          [ "$latest" = "success github-actions[bot]" ] \
-            || { echo "::error::no successful landing status from GitHub Actions on $SHA (got: '${latest:-none}')"; exit 1; }
+          ids="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=develop&per_page=100" \
+            | jq -r --arg sha "$SHA" '.workflow_runs[]
+                | select(.head_sha == $sha and .event == "push" and .head_branch == "develop"
+                         and .path == ".github/workflows/ci.yml") | .id')"
+          for id in $ids; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?filter=latest&per_page=100" \
+                 | jq -e 'any(.jobs[]; .name == "landing-gate" and .conclusion == "success")' >/dev/null; then
+              echo "landing passed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+              exit 0
+            fi
+          done
+          echo "::error::no develop push run of ci.yml with a successful landing-gate on $SHA"
+          exit 1
 
       - name: Fast-forward main
+        if: steps.ancestry.outputs.already_main != 'true'
         env:
           SHA: ${{ inputs.sha }}
         run: |

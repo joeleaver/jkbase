@@ -199,11 +199,10 @@ jobs:
 
   # Per landing: marks the commit as promotable. Runs only for a push to `develop`, and only when
   # every job above succeeded (the implicit `success()` of `needs`: a failed, cancelled or skipped
-  # job skips this one). It posts the commit status `landing`, which the Promote workflow and
-  # `main`'s ruleset both require (pinned to the GitHub Actions app, so a status posted by hand does
-  # not count). The `landing` environment allows only `develop`, so even a workflow edited to run
-  # this job elsewhere fails before posting. No job anywhere may be NAMED `landing`: a check run of
-  # that name from the same app would satisfy the ruleset too.
+  # job skips this one). Promote (promote.yml) requires this job's success in a develop push run of
+  # this file: that is the real gate. The `landing` status it posts backs up `main`'s ruleset and
+  # shows on the commit, but proves little alone: any branch's workflow could post the same status.
+  # The `landing` environment (develop only) keeps this job from succeeding on any other ref.
   landing-gate:
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
     needs: [build-test-lint, js-sdk, tools]

@@ -14,14 +14,14 @@ says why and how the pieces fit.
   Promote workflow (`.github/workflows/promote.yml`) can do it:
 
   ```bash
-  sha=$(gh api repos/joeleaver/jkbase/commits/develop/status --jq 'select(any(.statuses[]; .context=="landing" and .state=="success")) | .sha')
-  gh workflow run promote.yml --ref develop -f sha=$sha    # then: gh run watch
+  sha=$(gh run list --workflow CI --branch develop --event push --status success --limit 1 --json headSha --jq '.[0].headSha')
+  [ -n "$sha" ] && gh workflow run promote.yml --ref develop -f sha="$sha"    # then: gh run watch
   ```
 
-  (Empty `sha` means develop's tip has no green landing run yet: wait for it, or pick an older
-  commit with `gh run list --workflow CI --branch develop --event push --status success`.) The
-  workflow checks the commit is on `develop`, fast-forwards `main`, and carries a `landing` status
-  from GitHub Actions, then pushes it with the promote deploy key. Nobody can `git push` to `main`,
+  (`sha` is the newest develop commit with a green landing run; empty means none yet.) The workflow
+  checks the commit is on `develop` and fast-forwards `main`, and that a push run of `ci.yml` on
+  `develop` for that exact commit has a successful `landing-gate` job, then pushes it with the
+  promote deploy key. Nobody can `git push` to `main`,
   admins included. Promote whenever `develop` is green with something worth shipping, at least daily
   while work lands, and before every release or prod deploy. The jkbase master session owns
   watching `develop` and promoting. If merges arrive faster than a landing run, each run is cancelled
@@ -32,7 +32,7 @@ says why and how the pieces fit.
 | Tier | When | What runs | Required where |
 |---|---|---|---|
 | **Per PR** | every `pull_request` | `build-test-lint`: workspace clippy (`-D warnings`), `cargo check -p jkbase-server` without test-support, the I-2/I-3 invariant gates, and `cargo test` for the crates the PR changes **plus every workspace crate depending on them** (feature-gated substrate backends only when `jkbase-substrate` is selected). `js-sdk`: SigV4 cross-validation. `tools`: rhypedb cover guard, scope-selection tests, bridge egress netns test. | `develop`: `build-test-lint`, `js-sdk`, `tools` |
-| **Per landing** | every push to `develop` | All of the above with `cargo test --workspace` and every substrate backend, then `landing-gate` (needs all three green) posts the `landing` status. Superseded runs are cancelled (`concurrency`), so one run covers a burst of merges. | `main`: `landing` (checked by Promote and by the ruleset) |
+| **Per landing** | every push to `develop` | All of the above with `cargo test --workspace` and every substrate backend, then `landing-gate` (needs all three green) posts the `landing` status. Superseded runs are cancelled (`concurrency`), so one run covers a burst of merges. | `main`: Promote requires the run's `landing-gate` success; the ruleset requires the `landing` status |
 | **Per release** | by hand, before a CLI release | `Release CLI` (`.github/workflows/release.yml`) on `main` via `workflow_dispatch`: all five targets including macOS, plus the installer tests. PRs touching the CLI run its Linux/Windows subset (path-filtered, so it is never a required check). | before tagging `cli-v*` |
 
 **Test selection** (`tools/ci/scope.py`, tests in `tools/ci/scope.test.py`) maps the PR's changed
@@ -62,20 +62,23 @@ never starts stays pending and the PR cannot merge.
     Its private half exists only as the `PROMOTE_DEPLOY_KEY` secret of the `promote` environment,
     which deploys from `develop` alone, so only `promote.yml` as reviewed onto develop can use it.
   - `protect main` (no bypass, so the deploy key too): the `landing` status from GitHub Actions
-    (app 15368) is required; no force-push; no deletion.
+    (app 15368) is required; no force-push; no deletion. The status is a backstop only.
 - **Why a workflow and not a plain push with a required status**, tested 2026-12-21 on throwaway
   branches: a ruleset's `required_deployments` is not checked on pushes at all, and a required
   status check passes a push when *any* new commit in it carries the status. So `git push origin
   HEAD:main` from a feature branch on top of landed-but-unpromoted develop commits would have landed
-  unreviewed code. Promote checks the exact commit instead; the status rule only backs it up.
-- **`landing` status**: posted by `landing-gate` (ci.yml) with the Actions token. Its `landing`
-  environment deploys from `develop` alone, so the job fails before posting anywhere else. A status
-  posted by a person's token is from the wrong app and refused. Never name a job `landing`.
+  unreviewed code. Worse, any branch's workflow can request `statuses: write` and post `landing` as
+  github-actions[bot]. So Promote trusts neither: it checks the exact commit, and the landing run
+  itself (event `push`, branch `develop`, `ci.yml`, `landing-gate` succeeded), which only a push to
+  protected `develop` can create.
+- **`landing` status**: posted by `landing-gate` (ci.yml) for the ruleset backstop and for humans.
+  A status posted by a person's token is from the wrong app and refused.
 - **`cli-v*` tags** keep their own guard: the `cli-release` environment only deploys from those tags,
   and `release.yml` refuses a tag whose commit is not on `main`.
 - **Rotating the deploy key:** add a new write deploy key, `gh secret set PROMOTE_DEPLOY_KEY --env
   promote`, then delete the old key. The ruleset bypass covers every deploy key of the repo, so add
-  no other write deploy keys.
+  no other write deploy keys: `gh api repos/joeleaver/jkbase/keys --jq '[.[]|select(.read_only|not)]|length'`
+  must print 1 (the prod checkout's `jkbase-server1` key is read-only).
 
 ## Red `develop` and urgent fixes
 
@@ -83,8 +86,8 @@ never starts stays pending and the PR cannot merge.
   that merges on per-PR green, then send the failure to its author for a new PR. No direct push, no
   fixing forward while others merge on top.
 - **Urgent prod fix:** a PR to `develop`, then promote once its landing run is green (10–12 minutes
-  as measured in December 2026). There is deliberately no side door into `main`: it takes only commits with a `landing`
-  status, which only `develop` push runs produce. If `develop` holds work that must not ship yet,
+  as measured in December 2026). There is deliberately no side door into `main`: it takes only
+  commits with a green landing run, which only `develop` pushes produce. If `develop` holds work that must not ship yet,
   revert that work on `develop` (by PR) rather than going around it.
 
 ## Releasing the CLI
