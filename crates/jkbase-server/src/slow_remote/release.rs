@@ -26,6 +26,15 @@
 //! no live copy to check: its remote segments are garbage the drainer may already have
 //! deleted, and its local ones are no copy of anything live. It is freed with no provider
 //! request.
+//!
+//! **Stopping and crashes.** Shutdown's `stop` is checked between swaps: the checks still in
+//! flight are dropped (they only read from providers, so they commit nothing), the swaps
+//! already checked are freed in one index write, and the call returns without waiting for the
+//! rest. A crash at any await is safe: every change is one index commit (`restore_local`,
+//! `release_swaps`) that records the segments it retires as garbage before their files are
+//! deleted, best effort, so a crash before or during the deletes leaves files the sweeper
+//! removes, and never a manifest naming a deleted segment. A swap not yet freed is simply
+//! checked again by the next call.
 
 use super::config::SlowTargets;
 use super::reader::{SpanError, read_span};
@@ -35,6 +44,7 @@ use anyhow::Result;
 use futures_util::StreamExt;
 use jkbase_objectstore::{ObjectStore, ReleaseCandidate, RemoteCopy, RestoreOutcome, SegRef};
 use jkbase_seal::DataKey;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 /// Swaps checked per [`release_confirmed`] call; the rest wait for the next.
@@ -107,6 +117,8 @@ pub(crate) struct ReleaseReport {
     pub(crate) held: usize,
     /// Swaps given up by this call ([`MAX_ATTEMPTS`] failed checks).
     pub(crate) given_up: usize,
+    /// `stop` ended the call before every swap was checked; the rest wait for the next.
+    pub(crate) stopped: bool,
 }
 
 /// What [`release_confirmed`] works with besides the project's store.
@@ -119,6 +131,8 @@ pub(crate) struct ReleaseCtx<'a> {
     pub(crate) retries: &'a mut ReleaseRetries,
     /// Unix secs.
     pub(crate) now: u64,
+    /// Shutdown: checked between swaps (see the module docs).
+    pub(crate) stop: &'a CancellationToken,
 }
 
 /// Free the local segments displaced by swaps that an off-host index backup names, after the
@@ -135,6 +149,7 @@ pub(crate) async fn release_confirmed(
         key,
         retries,
         now,
+        stop,
     } = ctx;
     let mut report = ReleaseReport::default();
     let Some(seq) = confirmed else {
@@ -161,15 +176,25 @@ pub(crate) async fn release_confirmed(
             to_check.push(c);
         }
     }
-    let checked: Vec<(u64, Check)> = futures_util::stream::iter(to_check)
+    let mut checks = futures_util::stream::iter(to_check)
         .map(|c| async move {
             let check = check_swap(targets, stats, key, &c.remote).await;
             (c.seq, check)
         })
-        .buffer_unordered(CHECKS_IN_FLIGHT)
-        .collect()
-        .await;
-    for (swap, check) in checked {
+        .buffer_unordered(CHECKS_IN_FLIGHT);
+    loop {
+        // A swap boundary: stop here, not after the whole list.
+        let next = tokio::select! {
+            biased;
+            () = stop.cancelled() => {
+                report.stopped = true;
+                break;
+            }
+            n = checks.next() => n,
+        };
+        let Some((swap, check)) = next else {
+            break;
+        };
         if !matches!(check, Check::Unknown) {
             retries.swaps.remove(&swap);
         }
@@ -200,6 +225,8 @@ pub(crate) async fn release_confirmed(
             }
         }
     }
+    // The checks still in flight only read: dropped, they commit nothing.
+    drop(checks);
     if !free.is_empty() {
         report.freed = store.release_swaps(&free, seq).await?;
     }

@@ -202,6 +202,7 @@ impl Rig {
             key: &key,
             retries: &mut retries,
             now,
+            stop: &self.stop,
         };
         release_confirmed(&self.store, ctx, confirmed).await
     }

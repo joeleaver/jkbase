@@ -5,8 +5,9 @@
 //! taken with `try_enter` (never waits, never enters while a delete drains or is queued), and
 //! opens only a root that exists (`pass_store`), so a pass can't recreate a deleted root
 //! (P0-DEL-1); the mover also stops mid-pass when a delete starts draining. Shutdown cancels
-//! `stop`: no new pass starts, the move in flight gives up and discards its pending rows, and
-//! a provider check in progress is dropped (it commits nothing it hasn't finished deciding).
+//! `stop`: no new pass starts, the move in flight gives up and discards its pending rows, a
+//! release stops at its next swap boundary (freeing what it already checked), and a provider
+//! check in progress is dropped (it commits nothing it hasn't finished deciding).
 //!
 //! **Keys.** Moving and releasing need the backup keys (`AppState.backup_keys`): without them
 //! nothing is sealed or read back, so neither pass runs, and that is logged once. Draining
@@ -217,7 +218,7 @@ async fn release_loop(
             if stop.is_cancelled() {
                 return;
             }
-            if let Err(e) = release_one(&svc, &keys, &pid, &mut retries).await {
+            if let Err(e) = release_one(&svc, &keys, &pid, &mut retries, &stop).await {
                 warn!(project = %pid, error = %e, "slow tier: release pass failed");
             }
         }
@@ -233,6 +234,7 @@ async fn release_one(
     keys: &BackupKeys,
     pid: &str,
     retries: &mut Retries,
+    stop: &CancellationToken,
 ) -> anyhow::Result<()> {
     let control = svc.control();
     let Some(_gate) = svc.gates().try_enter(pid) else {
@@ -257,7 +259,7 @@ async fn release_one(
     if held.0 != generation {
         *held = (generation, ReleaseRetries::default());
     }
-    let r = release_in(svc, keys, pid, &store, confirmed, &mut held.1).await;
+    let r = release_in(svc, keys, pid, &store, confirmed, &mut held.1, stop).await;
     svc.close_store(store).await;
     r
 }
@@ -269,6 +271,7 @@ async fn release_in(
     store: &ObjectStore,
     confirmed: u64,
     retries: &mut ReleaseRetries,
+    stop: &CancellationToken,
 ) -> anyhow::Result<()> {
     let Some((targets, stats)) = stats(svc) else {
         return Ok(());
@@ -283,6 +286,7 @@ async fn release_in(
         key: &key,
         retries,
         now: now_secs(),
+        stop,
     };
     let r = release_confirmed(store, ctx, Some(confirmed)).await?;
     if r.freed + r.restored + r.given_up > 0 {
