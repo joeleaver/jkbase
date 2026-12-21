@@ -108,10 +108,10 @@ impl Wiring {
         )
     }
 
-    /// Install the backup job's keys as `AppState.backup_keys` (see the module docs) and start
-    /// the passes over `svc`'s tier with them, in one step, so the passes can't run on keys the
-    /// control plane doesn't hold. `None` if the tier is off. Without keys the passes that need
-    /// them don't start (logged once).
+    /// Install the backup job's keys as `AppState.backup_keys` (see the module docs), hand the
+    /// job `svc` for its local-files passes, and start the passes over `svc`'s tier with the
+    /// keys, in one step, so no pass can run on keys the control plane doesn't hold. `None` if
+    /// the tier is off. Without keys the passes that need them don't start (logged once).
     pub(crate) fn install(
         &self,
         state: &mut AppState,
@@ -120,6 +120,9 @@ impl Wiring {
         stop: CancellationToken,
     ) -> Option<JoinSet<()>> {
         state.backup_keys = self.offsite.as_ref().map(|o| o.keys().clone());
+        if let Some(o) = &self.offsite {
+            o.serve_files(svc.clone());
+        }
         if let Some(why) = self.unreadable_why() {
             tokio::spawn(report_unreadable(svc.clone(), why));
         }

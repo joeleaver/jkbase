@@ -72,8 +72,9 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
     /// The tenant opted in (billed) to off-host backups of what isn't always backed up: today,
-    /// server apps' data disks. Managed databases, the control store and the local object
-    /// store are backed up regardless. Store-owned like `generation`: only
+    /// server apps' data disks. Managed databases and the control store are backed up
+    /// regardless. The local object store's files are sent off-host only for opted-in projects
+    /// for now (`jkbase-server`'s `offsite::files_send::sends_files`). Store-owned like `generation`: only
     /// [`Store::set_project_offsite_backup`] (platform admin) changes it; a new row starts
     /// opted out and [`Store::update_project`] keeps the stored value, so a whole-row write
     /// from a copy read before the admin's change can't revert it.

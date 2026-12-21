@@ -9,21 +9,26 @@
 //! the local backup is never held up or failed by anything off-host.
 
 mod config;
+mod files_ledger;
+mod files_resolve;
+pub(crate) mod files_send;
 pub(crate) mod keys;
 mod priority;
 mod queue;
 mod worker;
 
+use crate::objectstore_service::ObjectStoreService;
 use anyhow::{Context, Result};
 use jkbase_control::store::Store;
 use keys::BackupKeys;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tracing::{info, warn};
 pub(crate) use worker::{DbCopy, now_unix};
 
-/// How often the job wakes with nothing queued: retire notes and a due control store go then.
+/// How often the job wakes with nothing queued: local files, retire notes and a due control
+/// store go then.
 const TICK: Duration = Duration::from_secs(15 * 60);
 
 /// A handle to the running job. Cloning shares it.
@@ -31,7 +36,12 @@ const TICK: Duration = Duration::from_secs(15 * 60);
 pub(crate) struct Offsite {
     queue: Arc<queue::Queue>,
     keys: Arc<BackupKeys>,
+    files: FilesSource,
 }
+
+/// The object-store service whose projects' files the job sends, once boot has built it (it
+/// is built after the job starts, with the job's keys).
+pub(crate) type FilesSource = Arc<OnceLock<Arc<ObjectStoreService>>>;
 
 impl Offsite {
     /// Hand a completed local database backup to the job. Never blocks, never fails the caller;
@@ -44,6 +54,12 @@ impl Offsite {
     /// mover wraps data keys exactly as the job does and the host key stays a single copy.
     pub(crate) fn keys(&self) -> &Arc<BackupKeys> {
         &self.keys
+    }
+
+    /// Start sending `svc`'s projects' local files from the next round on. Only the first
+    /// call counts: one service per process.
+    pub(crate) fn serve_files(&self, svc: Arc<ObjectStoreService>) {
+        let _ = self.files.set(svc);
     }
 }
 
@@ -68,9 +84,10 @@ pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Resul
 fn assemble(setup: config::Setup, store: &Store) -> (worker::Worker, Offsite) {
     let keys = setup.keys.clone();
     let queue = queue::Queue::new();
+    let files = FilesSource::default();
     (
-        worker::Worker::new(setup, store.clone()),
-        Offsite { queue, keys },
+        worker::Worker::new(setup, store.clone(), files.clone()),
+        Offsite { queue, keys, files },
     )
 }
 
