@@ -232,3 +232,27 @@ fn a_key_row_from_another_incarnation_is_refused_not_reused() {
             .is_err()
     );
 }
+
+/// Every project with a key is listed, pending or confirmed; one without, or whose key was
+/// deleted, is not.
+#[test]
+fn projects_with_data_keys_lists_pending_and_confirmed() {
+    let (store, _p) = tmp_db();
+    let (host, recovery) = (HostKey::generate(), Identity::generate().to_public());
+    for id in ["a", "b", "c", "d"] {
+        project(&store, id);
+    }
+    for id in ["a", "b", "d"] {
+        let g = store.project_generation(id).unwrap().unwrap();
+        store
+            .ensure_project_data_key(id, &g, &host, &recovery)
+            .unwrap();
+    }
+    let pending = store.pending_project_data_keys().unwrap();
+    let a: Vec<_> = pending.into_iter().filter(|(p, _)| p == "a").collect();
+    store.confirm_project_data_keys(&a).unwrap();
+    store.delete_project_data_key("d").unwrap();
+    let mut got = store.projects_with_data_keys().unwrap();
+    got.sort();
+    assert_eq!(got, vec!["a".to_string(), "b".to_string()]);
+}

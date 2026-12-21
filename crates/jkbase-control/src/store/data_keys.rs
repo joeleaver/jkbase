@@ -222,6 +222,18 @@ impl Store {
         Ok(out)
     }
 
+    /// Every project with a data key, pending or confirmed. A key is minted before anything of
+    /// a project's moves to the slow tier, so no other project can hold a moved object.
+    pub fn projects_with_data_keys(&self) -> Result<Vec<String>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(PROJECT_DATA_KEYS)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            out.push(entry?.0.value().to_string());
+        }
+        Ok(out)
+    }
+
     /// Mark keys confirmed once a control-store backup holding them is in every off-host copy.
     /// A listed key is confirmed only if it is still that project's key (a project deleted and
     /// recreated meanwhile has a new, still-pending one). Returns how many were confirmed.

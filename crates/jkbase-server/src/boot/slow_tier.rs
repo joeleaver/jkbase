@@ -120,13 +120,68 @@ impl Wiring {
         stop: CancellationToken,
     ) -> Option<JoinSet<()>> {
         state.backup_keys = self.offsite.as_ref().map(|o| o.keys().clone());
+        if let Some(why) = self.unreadable_why() {
+            tokio::spawn(report_unreadable(svc.clone(), why));
+        }
         runner::spawn(svc.clone(), state.backup_keys.clone(), schedule, stop)
+    }
+
+    /// Why objects already moved can't be read back this boot, if they can't.
+    fn unreadable_why(&self) -> Option<&'static str> {
+        match (&self.slow, &self.offsite) {
+            (None, _) => Some("no --slow-tier-config"),
+            (Some(_), None) => Some("no --backup-config (no keys to open the copies)"),
+            (Some(_), Some(_)) => None,
+        }
     }
 
     /// The backup job, for the database backups' wiring.
     pub(crate) fn into_offsite(self) -> Option<Offsite> {
         self.offsite
     }
+}
+
+/// Booted without the slow tier's config or its keys: objects moved by an earlier boot are not
+/// lost (their copies are intact) but each read of one answers 500. Not a boot failure (an
+/// operator may mean it, and every other object still serves), but it must be loud: logged at
+/// `error` with how many.
+async fn report_unreadable(svc: Arc<ObjectStoreService>, why: &'static str) {
+    match moved_objects(&svc).await {
+        Ok((0, _)) => {}
+        Ok((objects, projects)) => tracing::error!(
+            objects,
+            projects,
+            "slow tier: {why}, but {objects} objects of {projects} projects were already moved to \
+             the provider; they are UNREADABLE (each read answers 500) until the slow tier and \
+             its keys are configured again. Their copies are intact."
+        ),
+        Err(e) => tracing::error!(error = %e, "slow tier: {why}; whether objects were already \
+            moved (and are now unreadable) couldn't be counted"),
+    }
+}
+
+/// Objects already moved to the provider, and how many projects hold them: only a project with
+/// a data key can have one (it is minted before anything moves), and each such store's tier
+/// totals are O(1). A project being deleted is skipped (its objects are going anyway).
+pub(super) async fn moved_objects(svc: &ObjectStoreService) -> Result<(u64, usize)> {
+    let (mut objects, mut projects) = (0, 0);
+    for pid in svc.control().projects_with_data_keys()? {
+        let Some(_gate) = svc.gates().try_enter(&pid) else {
+            continue;
+        };
+        let Some(store) = svc.pass_store(&pid).await? else {
+            continue;
+        };
+        let usage = store.tier_usage().await;
+        svc.close_store(store).await;
+        let u = usage?;
+        let moved = u.slow_objects.saturating_sub(u.slow_pending_objects);
+        if moved > 0 {
+            objects += moved;
+            projects += 1;
+        }
+    }
+    Ok((objects, projects))
 }
 
 /// Longest a shutdown waits for the passes to end once `stop` is cancelled: a move in flight

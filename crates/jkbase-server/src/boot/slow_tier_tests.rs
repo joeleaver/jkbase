@@ -213,16 +213,37 @@ async fn with_backup_keys_the_started_tier_moves_a_slow_upload() {
         .expect("the passes stop on shutdown");
     assert!(!tier.report().loops.mover.alive, "stopped, not restarted");
     assert_eq!(b.provider_objects(), 1, "the copy is at the provider");
-    let _gate = b.svc.gates().try_enter(PROJECT).unwrap();
-    let store = b.svc.pass_store(PROJECT).await.unwrap().unwrap();
-    assert_eq!(
-        store.next_to_move(None, 10).await.unwrap().len(),
-        0,
-        "moved"
-    );
+    {
+        let _gate = b.svc.gates().try_enter(PROJECT).unwrap();
+        let store = b.svc.pass_store(PROJECT).await.unwrap().unwrap();
+        assert_eq!(
+            store.next_to_move(None, 10).await.unwrap().len(),
+            0,
+            "moved"
+        );
+        b.svc.close_store(store).await;
+    }
+    assert_eq!(moved_objects(&b.svc).await.unwrap(), (1, 1));
+
+    // A later boot without the slow tier's config, or without the backup keys: the moved object
+    // is counted as unreadable (and logged at error), the boot goes on.
+    let data = b.svc.objectstore_dir().parent().unwrap().to_path_buf();
+    let offsite = std::mem::replace(&mut b.wiring, Wiring::from_parts(None, None)).into_offsite();
+    for wiring in [Wiring::from_parts(offsite, None), Wiring::from_parts(None, None)] {
+        assert!(wiring.unreadable_why().is_some());
+        let svc = wiring.storage_service(
+            "jkbase.test",
+            data.clone(),
+            &b.state.store,
+            Arc::new(ProjectWriteGates::default()),
+            None,
+        );
+        assert_eq!(moved_objects(&svc).await.unwrap(), (1, 1));
+    }
 }
 
-/// Without a backup config: no keys, no reader, and the passes start but move nothing.
+/// Without a backup config: no keys, no reader, and the passes start but move nothing (and
+/// nothing moved is counted unreadable).
 #[tokio::test]
 async fn without_backup_keys_nothing_moves() {
     let mut b = boot(false).await;
@@ -234,6 +255,7 @@ async fn without_backup_keys_nothing_moves() {
     assert!(b.svc.slow_tier().unwrap().keys.is_none());
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(b.provider_objects(), 0);
+    assert_eq!(moved_objects(&b.svc).await.unwrap(), (0, 0));
     let loops = b.svc.slow_tier().unwrap().report().loops;
     assert!(!loops.mover.alive && !loops.release.alive, "{loops:?}");
     assert!(loops.drain.alive && loops.check.alive, "{loops:?}");

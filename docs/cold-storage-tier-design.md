@@ -389,7 +389,9 @@ credentials_file = "/etc/jkbase/slow-s3.env"   # 0600: AWS_ACCESS_KEY_ID= / AWS_
 A fault in it stops the boot; an endpoint on our own `storage.` host is refused. Unset, nothing
 moves, no remote reader exists, and STANDARD_IA uploads stay on local disk. Sealing and reading
 need the backup keys, so the tier also needs `--backup-config`: without it the passes that need
-keys don't start, and that is logged once. Draining and the provider check run either way.
+keys don't start, and that is logged once. Draining and the provider check run either way. A boot
+missing either config while objects were already moved is not refused, but those objects answer
+500 until both are back (their copies are intact); the boot logs at `error` how many there are.
 
 The passes (`slow_remote::runner`), each holding the project's write gate per step and stopping
 at shutdown or when a delete drains the project:
