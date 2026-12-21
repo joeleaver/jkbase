@@ -11,15 +11,17 @@
 //!   ledger). A delete moves the project's named totals into the owner's tail in the
 //!   transaction that removes its row: they are still locked off-host, and deleting and
 //!   recreating a project (or spreading over many) must not reset the limit.
-//! - **Idempotent outbox.** The engine hands over each version that left the named set once per
-//!   segment; [`BACKUP_TAIL_SEEN`] remembers it (per project generation) until its tail runs
-//!   out, after which a replay is skipped as expired anyway.
+//! - **Idempotent outbox.** The engine hands over each off-host file that left the named set,
+//!   keyed by file id (a segment resent after a crash is two files, both locked);
+//!   [`BACKUP_TAIL_SEEN`] remembers it (per project generation) until its tail runs out, after
+//!   which a replay is skipped as expired anyway.
 //! - **Reserve before sending.** [`Store::reserve_backup`] checks and books in one transaction,
 //!   so two sends can't both fit in the last room. The same transaction moves the owner's level
 //!   (ok / 80% / 100%) and queues a notice per transition: each fires once, with hysteresis so a
-//!   usage hovering at a threshold doesn't mail the tenant every pass.
+//!   usage hovering at a threshold doesn't mail the tenant every pass. The level is usage only;
+//!   a refused send is recorded apart ([`LimitState::last_refused`]) and queues no notice.
 
-use super::slow_ledger::{MAX_ID, MAX_SEGMENT_ID, ensure_plain, prefix_range};
+use super::slow_ledger::{MAX_ID, ensure_plain, prefix_range};
 use super::txn::ReadTxn;
 use super::*;
 use redb::ReadableTableMetadata;
@@ -80,8 +82,12 @@ pub enum LimitLevel {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LimitState {
     pub level: LimitLevel,
-    /// When it last changed (unix secs); 0 = never.
+    /// When the level last changed (unix secs); 0 = never.
     pub since: u64,
+    /// When a send last didn't fit (unix secs); 0 = never. Not a level: one large
+    /// all-or-nothing send can wait at any usage, and a notice per refusal would spam.
+    #[serde(default)]
+    pub last_refused: u64,
 }
 
 /// An owner, owned: what a notice names.
@@ -121,11 +127,12 @@ pub struct LimitNotice {
     pub limit: Usage,
 }
 
-/// A version that left a project's named set: still locked off-host from its upload.
+/// An off-host file that left a project's named set: still locked from its upload.
 #[derive(Debug, Clone)]
 pub struct TailEntry<'a> {
-    /// The engine's segment id: the idempotency key.
-    pub segment_id: &'a str,
+    /// The off-host file id: the idempotency key. Not the segment id: one segment can be sent
+    /// as several files (a resend after a crash), each locked and each counted.
+    pub file_id: &'a str,
     pub bytes: u64,
     /// When it reached Virginia (unix secs).
     pub sent_unix: u64,
@@ -189,7 +196,14 @@ fn tail_key(owner: &str, day: u64) -> String {
     format!("{owner}\0{day:010}")
 }
 
-/// Add `u` to the owner's tail row of `day`.
+/// The tail row of a version sent at `sent`: the first UTC day boundary at or after its lock
+/// runs out. Rounding up costs at most a day of room; rounding down would let an owner at its
+/// limit send again while the old versions are still locked.
+fn expiry_day(sent: u64) -> u64 {
+    sent.saturating_add(BACKUP_LOCK_DAYS * DAY).div_ceil(DAY)
+}
+
+/// Add `u` to the owner's tail row expiring on `day`.
 fn add_tail_in(txn: &redb::WriteTransaction, owner: &str, day: u64, u: Usage) -> Result<()> {
     let mut tail = txn.open_table(BACKUP_TAIL)?;
     let key = tail_key(owner, day);
@@ -198,13 +212,16 @@ fn add_tail_in(txn: &redb::WriteTransaction, owner: &str, day: u64, u: Usage) ->
     Ok(())
 }
 
-/// When a tail row of `day` stops counting.
+/// When the tail row of expiry `day` stops counting (unix secs).
 fn tail_expiry(day: u64) -> u64 {
-    day.saturating_add(BACKUP_LOCK_DAYS).saturating_mul(DAY)
+    day.saturating_mul(DAY)
 }
 
 /// Move the deleted `project`'s named totals into its owner's tail, inside the transaction that
-/// removes its row. They count from today: at least as long as their real locks, never shorter.
+/// removes its row. They count from now: every named version was sent by now, so at least as
+/// long as its real lock. An unkeyable owner fails the delete; owner ids are server-minted
+/// (tenant ids by `auth::generate_id`, project ids validated slugs) so no tenant can make one,
+/// and failing beats dropping locked bytes from the ledger.
 pub(super) fn retire_named_in(txn: &redb::WriteTransaction, project: &Project) -> Result<()> {
     let owner = owner_of(project).key()?;
     let key = format!("{owner}\0{}", project.id);
@@ -215,7 +232,7 @@ pub(super) fn retire_named_in(txn: &redb::WriteTransaction, project: &Project) -
             files: row.files,
         };
         if !u.is_zero() {
-            add_tail_in(txn, &owner, now_unix() / DAY, u)?;
+            add_tail_in(txn, &owner, expiry_day(now_unix()), u)?;
         }
     }
     Ok(())
@@ -250,20 +267,13 @@ fn used_parts(txn: &impl ReadTxn, owner: &str, now: u64) -> Result<(Usage, Usage
     Ok((named, tail, reserved))
 }
 
-/// Twice the quotas of the owner's live projects. Deleted projects add nothing; their tail
-/// still counts against what's left.
-fn limit_in(txn: &impl ReadTxn, owner: LedgerOwner<'_>) -> Result<Usage> {
+/// Twice the quotas of the live projects of the owner keyed `owner`, found through
+/// [`PROJECTS_BY_OWNER`]. Deleted projects add nothing; their tail still counts against what's
+/// left.
+fn limit_in(txn: &impl ReadTxn, owner: &str) -> Result<Usage> {
     let quotas = txn.read_table(QUOTAS)?;
     let mut limit = Usage::default();
-    for e in txn.read_table(PROJECTS)?.iter()? {
-        let p: Project = serde_json::from_slice(e?.1.value())?;
-        let mine = match owner {
-            LedgerOwner::Tenant(t) => p.tenant_id.as_deref() == Some(t),
-            LedgerOwner::Project(id) => p.tenant_id.is_none() && p.id == id,
-        };
-        if !mine {
-            continue;
-        }
+    for p in project_owners::projects_in(txn, owner)? {
         let q: QuotaLimits = decode(quotas.get(p.id.as_str())?)?.unwrap_or(DEFAULT_QUOTA);
         limit = limit.plus(Usage {
             bytes: q.storage_bytes_max.saturating_mul(2),
@@ -285,10 +295,10 @@ fn permille(used: Usage, limit: Usage) -> u64 {
     dim(used.bytes, limit.bytes).max(dim(used.files, limit.files))
 }
 
-/// The next level: up at 80% / 100% (or a refusal), down only 5 points below the threshold
+/// The next level, from usage alone: up at 80% / 100%, down only 5 points below the threshold
 /// left, so a usage hovering at one doesn't flap.
-fn next_level(current: LimitLevel, pm: u64, refused: bool) -> LimitLevel {
-    let up = if refused || pm >= 1000 {
+fn next_level(current: LimitLevel, pm: u64) -> LimitLevel {
+    let up = if pm >= 1000 {
         LimitLevel::Full
     } else if pm >= 800 {
         LimitLevel::Warn
@@ -308,7 +318,8 @@ fn next_level(current: LimitLevel, pm: u64, refused: bool) -> LimitLevel {
     sticky.min(current)
 }
 
-/// Move `owner`'s level for `used` against `limit`, queueing a notice if it changed.
+/// Move `owner`'s level for `used` against `limit`, queueing a notice if it changed. A
+/// `refused` send only stamps [`LimitState::last_refused`].
 fn update_level_in(
     txn: &redb::WriteTransaction,
     owner: LedgerOwner<'_>,
@@ -320,15 +331,22 @@ fn update_level_in(
     let key = owner.key()?;
     let mut states = txn.open_table(BACKUP_LIMIT_STATE)?;
     let current: LimitState = decode(states.get(key.as_str())?)?.unwrap_or_default();
-    let to = next_level(current.level, permille(used, limit), refused);
+    let to = next_level(current.level, permille(used, limit));
+    let state = LimitState {
+        level: to,
+        since: if to == current.level {
+            current.since
+        } else {
+            now
+        },
+        last_refused: if refused { now } else { current.last_refused },
+    };
+    if state != current {
+        states.insert(key.as_str(), serde_json::to_vec(&state)?.as_slice())?;
+    }
     if to == current.level {
         return Ok(());
     }
-    let state = LimitState {
-        level: to,
-        since: now,
-    };
-    states.insert(key.as_str(), serde_json::to_vec(&state)?.as_slice())?;
     let mut clocks = txn.open_table(BACKUP_STATE)?;
     let seq = clocks.get(NOTICE_SEQ)?.map_or(0, |v| v.value()) + 1;
     clocks.insert(NOTICE_SEQ, seq)?;
@@ -379,8 +397,9 @@ impl Store {
     }
 
     /// Count versions that left `project_id`'s named set into its owner's tail, one file each,
-    /// until upload day + [`BACKUP_LOCK_DAYS`]. A segment already counted for this generation,
-    /// or whose tail already ran out, is skipped; a `sent_unix` in the future is taken as `now`.
+    /// until at least upload + [`BACKUP_LOCK_DAYS`] (rounded up to a UTC day boundary). A file
+    /// already counted for this generation, or whose tail already ran out, is skipped; a
+    /// `sent_unix` in the future is taken as `now`.
     /// Returns how many were counted, or `None` (nothing written) if the project isn't
     /// registered under `generation`: a delete already moved its whole named total.
     pub fn add_backup_tail(
@@ -393,7 +412,7 @@ impl Store {
         ensure_plain("project id", project_id, MAX_ID)?;
         ensure_plain("generation", generation, MAX_ID)?;
         for e in entries {
-            ensure_plain("segment id", e.segment_id, MAX_SEGMENT_ID)?;
+            ensure_plain("file id", e.file_id, MAX_ID)?;
         }
         let txn = self.db.begin_write()?;
         let counted = {
@@ -404,9 +423,9 @@ impl Store {
             let mut seen = txn.open_table(BACKUP_TAIL_SEEN)?;
             let mut counted = 0;
             for e in entries {
-                let day = e.sent_unix.min(now) / DAY;
+                let day = expiry_day(e.sent_unix.min(now));
                 let expires = tail_expiry(day);
-                let seen_key = format!("{project_id}\0{generation}\0{}", e.segment_id);
+                let seen_key = format!("{project_id}\0{generation}\0{}", e.file_id);
                 if expires <= now || seen.get(seen_key.as_str())?.is_some() {
                     continue;
                 }
@@ -430,7 +449,8 @@ impl Store {
 
     /// Book `bytes` and `files` for a send by `owner`, if used + this fits its limit; else
     /// [`Reserve::Refused`] and nothing booked, so the caller waits. Either way the owner's
-    /// level moves in the same transaction, queueing a notice on a transition.
+    /// level follows its usage in the same transaction, queueing a notice on a transition; a
+    /// refusal only stamps [`LimitState::last_refused`].
     pub fn reserve_backup(
         &self,
         owner: LedgerOwner<'_>,
@@ -443,7 +463,7 @@ impl Store {
         let txn = self.db.begin_write()?;
         let outcome = {
             let (named, tail, reserved) = used_parts(&txn, &key, now)?;
-            let limit = limit_in(&txn, owner)?;
+            let limit = limit_in(&txn, &key)?;
             let used = named.plus(tail).plus(reserved);
             let want = used.plus(ask);
             let refused = want.bytes > limit.bytes || want.files > limit.files;
@@ -507,7 +527,7 @@ impl Store {
             named,
             tail,
             reserved,
-            limit: limit_in(&txn, owner)?,
+            limit: limit_in(&txn, &key)?,
             state,
         })
     }
@@ -534,7 +554,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Drop tail rows and remembered segments that ran out by `now`. Returns (rows, ids).
+    /// Drop tail rows and remembered files that ran out by `now`. Returns (rows, ids).
     pub fn prune_backup_ledger(&self, now: u64) -> Result<(usize, usize)> {
         let txn = self.db.begin_write()?;
         let removed = {

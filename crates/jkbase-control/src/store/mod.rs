@@ -46,6 +46,7 @@ mod mail_tenant_events;
 mod mail_unsub;
 mod mail_outbound;
 mod mail_sends;
+mod project_owners;
 mod projects;
 mod tombstones;
 mod quota;
@@ -132,6 +133,7 @@ impl Store {
         let mail_approved = Store::backfill_mail_approvals_in(&txn)?;
         let incarnations = db_incarnation::backfill(&txn)?;
         let copies_indexed = backup_catalogue::backfill_copies_by_record(&txn)?;
+        let (owners_added, owners_dropped) = project_owners::reconcile(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
             tracing::info!(count = backfilled, "minted generations for legacy project rows");
@@ -143,6 +145,13 @@ impl Store {
             tracing::info!(
                 count = copies_indexed,
                 "indexed existing backup copies by record"
+            );
+        }
+        if owners_added + owners_dropped > 0 {
+            tracing::info!(
+                added = owners_added,
+                dropped = owners_dropped,
+                "reconciled the projects-by-owner index"
             );
         }
         if mail_approved > 0 {

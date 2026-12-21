@@ -46,9 +46,9 @@ fn tenantless(s: &Store, id: &str) {
     .unwrap();
 }
 
-fn entry(segment: &str, bytes: u64, sent_unix: u64) -> TailEntry<'_> {
+fn entry(file_id: &str, bytes: u64, sent_unix: u64) -> TailEntry<'_> {
     TailEntry {
-        segment_id: segment,
+        file_id,
         bytes,
         sent_unix,
     }
@@ -61,7 +61,7 @@ fn u(bytes: u64, files: u64) -> Usage {
 const T: LedgerOwner<'static> = LedgerOwner::Tenant("t");
 
 #[test]
-fn a_replayed_outbox_counts_each_segment_once() {
+fn a_replayed_outbox_counts_each_file_once() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let g = generation(&s, "alpha");
@@ -100,6 +100,24 @@ fn a_replayed_outbox_counts_each_segment_once() {
 }
 
 #[test]
+fn a_resent_segment_counts_each_of_its_files() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    // Segment "seg7" sent twice (a resend after a crash): two files, both locked off-host.
+    let files = [entry("seg7.f1", 10, NOW - DAY), entry("seg7.f2", 10, NOW)];
+    assert_eq!(
+        s.add_backup_tail("alpha", &g, &files, NOW).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        s.add_backup_tail("alpha", &g, &files[1..], NOW).unwrap(),
+        Some(0)
+    );
+    assert_eq!(s.backup_usage(T, NOW).unwrap().tail, u(20, 2));
+}
+
+#[test]
 fn named_totals_follow_the_index_and_refuse_a_stale_generation() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
@@ -134,7 +152,7 @@ fn delete_and_recreate_never_resets_the_ledger() {
     let fresh = s.backup_usage(T, NOW).unwrap();
     assert_eq!(fresh.tail, u(350, 8), "the recreated project inherits it");
     assert_eq!(fresh.limit, u(2_000, 200));
-    // The old generation's outbox stays refused; the new one's segment ids are its own.
+    // The old generation's outbox stays refused; the new one's file ids are its own.
     assert_eq!(
         s.add_backup_tail("alpha", &g, &[entry("s2", 9, NOW)], NOW)
             .unwrap(),
@@ -198,48 +216,79 @@ fn the_limit_spans_every_project_of_the_tenant() {
     );
 }
 
+/// The (from, to) of every queued notice, drained.
+fn levels(s: &Store) -> Vec<(LimitLevel, LimitLevel)> {
+    s.drain_backup_notices(100)
+        .unwrap()
+        .into_iter()
+        .map(|n| {
+            assert_eq!(n.owner, BackupOwner::Tenant("t".into()));
+            (n.from, n.to)
+        })
+        .collect()
+}
+
 #[test]
 fn each_level_transition_fires_once() {
     let (s, _d) = store();
     quota_project(&s, "alpha", "t", 500, 1_000);
-    let levels = |s: &Store| -> Vec<(LimitLevel, LimitLevel)> {
-        s.drain_backup_notices(100)
-            .unwrap()
-            .into_iter()
-            .map(|n| {
-                assert_eq!(n.owner, BackupOwner::Tenant("t".into()));
-                (n.from, n.to)
-            })
-            .collect()
-    };
     assert_eq!(s.reserve_backup(T, 700, 1, NOW).unwrap(), Reserve::Granted);
     assert!(levels(&s).is_empty());
     assert_eq!(s.reserve_backup(T, 100, 1, NOW).unwrap(), Reserve::Granted);
     assert_eq!(s.reserve_backup(T, 10, 1, NOW).unwrap(), Reserve::Granted);
     assert_eq!(levels(&s), [(LimitLevel::Ok, LimitLevel::Warn)]);
+    // A send that doesn't fit is recorded, not reported as full: 810 of 1000 is 80%.
     assert_eq!(s.reserve_backup(T, 200, 1, NOW).unwrap(), Reserve::Refused);
-    assert_eq!(s.reserve_backup(T, 200, 1, NOW).unwrap(), Reserve::Refused);
-    assert_eq!(levels(&s), [(LimitLevel::Warn, LimitLevel::Full)]);
+    assert!(levels(&s).is_empty());
     let state = s.backup_usage(T, NOW).unwrap().state;
+    assert_eq!(state.level, LimitLevel::Warn);
+    assert_eq!(state.last_refused, NOW);
+    assert_eq!(s.reserve_backup(T, 190, 1, NOW).unwrap(), Reserve::Granted);
+    assert_eq!(levels(&s), [(LimitLevel::Warn, LimitLevel::Full)]);
+    let state = s.backup_usage(T, NOW + 1).unwrap().state;
     assert_eq!((state.level, state.since), (LimitLevel::Full, NOW));
 
     // Hovering just under a threshold doesn't flap back down.
-    s.release_backup(T, 50, 0).unwrap(); // 760 of 1000
+    s.release_backup(T, 240, 0).unwrap(); // 760 of 1000
     assert_eq!(s.reserve_backup(T, 0, 0, NOW).unwrap(), Reserve::Granted);
     assert_eq!(levels(&s), [(LimitLevel::Full, LimitLevel::Warn)]);
     assert_eq!(s.reserve_backup(T, 0, 0, NOW).unwrap(), Reserve::Granted);
     assert!(levels(&s).is_empty(), "760 stays at 80%");
     // Down the other way, once.
-    s.release_backup(T, 760, 3).unwrap();
+    s.release_backup(T, 760, 4).unwrap();
     assert_eq!(s.reserve_backup(T, 1, 1, NOW).unwrap(), Reserve::Granted);
     assert_eq!(s.reserve_backup(T, 1, 1, NOW).unwrap(), Reserve::Granted);
     assert_eq!(levels(&s), [(LimitLevel::Warn, LimitLevel::Ok)]);
     // Straight from ok to full, and drained notices are gone.
-    assert_eq!(s.reserve_backup(T, 999, 1, NOW).unwrap(), Reserve::Refused);
+    assert_eq!(s.reserve_backup(T, 998, 1, NOW).unwrap(), Reserve::Granted);
     let n = s.drain_backup_notices(100).unwrap();
     assert_eq!((n[0].from, n[0].to), (LimitLevel::Ok, LimitLevel::Full));
-    assert_eq!((n[0].used, n[0].limit), (u(2, 2), u(1_000, 2_000)));
+    assert_eq!((n[0].used, n[0].limit), (u(1_000, 3), u(1_000, 2_000)));
     assert!(s.drain_backup_notices(100).unwrap().is_empty());
+}
+
+#[test]
+fn a_big_send_refused_between_granted_ones_queues_no_notice() {
+    let (s, _d) = store();
+    quota_project(&s, "alpha", "t", 500, 1_000);
+    s.set_backup_named("alpha", &generation(&s, "alpha"), 600, 10)
+        .unwrap(); // 60%
+    for i in 0..5 {
+        // The nightly all-or-nothing copy doesn't fit; the hourly sends do.
+        let night = NOW + i * DAY;
+        assert_eq!(
+            s.reserve_backup(T, 500, 1, night).unwrap(),
+            Reserve::Refused
+        );
+        assert_eq!(
+            s.reserve_backup(T, 10, 1, night + 1).unwrap(),
+            Reserve::Granted
+        );
+        s.release_backup(T, 10, 1).unwrap();
+        let state = s.backup_usage(T, night + 2).unwrap().state;
+        assert_eq!((state.level, state.last_refused), (LimitLevel::Ok, night));
+    }
+    assert!(levels(&s).is_empty());
 }
 
 #[test]
@@ -247,7 +296,7 @@ fn notices_drain_in_order_and_in_batches() {
     let (s, _d) = store();
     quota_project(&s, "alpha", "t", 50, 1_000);
     for _ in 0..3 {
-        assert_eq!(s.reserve_backup(T, 200, 1, NOW).unwrap(), Reserve::Refused);
+        assert_eq!(s.reserve_backup(T, 100, 1, NOW).unwrap(), Reserve::Granted);
         s.reset_backup_reservations().unwrap();
         assert_eq!(s.reserve_backup(T, 0, 0, NOW).unwrap(), Reserve::Granted);
     }
@@ -275,23 +324,66 @@ fn reservations_reset_at_start_up() {
 }
 
 #[test]
-fn the_tail_runs_out_thirty_days_after_the_upload_day() {
+fn the_tail_never_runs_out_before_the_lock() {
+    // Any upload time of a day, 00:00 and 23:59 included: still counted the second before
+    // its lock ends, gone at most a day after.
+    for offset in [0, 1, 3_600, DAY - 60, DAY - 1] {
+        let (s, _d) = store();
+        project(&s, "alpha", "t");
+        let g = generation(&s, "alpha");
+        let sent = (NOW / DAY - 10) * DAY + offset;
+        let lock = sent + 30 * DAY;
+        s.add_backup_tail("alpha", &g, &[entry("s1", 10, sent)], NOW)
+            .unwrap();
+        assert_eq!(
+            s.backup_usage(T, lock - 1).unwrap().tail,
+            u(10, 1),
+            "{offset}"
+        );
+        assert_eq!(
+            s.backup_usage(T, lock + DAY).unwrap().tail,
+            u(0, 0),
+            "{offset}"
+        );
+        // Its remembered file lives as long as its row: a replay before then is no-op.
+        assert_eq!(s.prune_backup_ledger(lock - 1).unwrap(), (0, 0));
+        assert_eq!(
+            s.add_backup_tail("alpha", &g, &[entry("s1", 10, sent)], lock - 1)
+                .unwrap(),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn tail_rows_expire_on_the_day_boundary_after_the_lock() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let g = generation(&s, "alpha");
-    let sent = NOW - 10 * DAY;
-    let expiry = (sent / DAY + 30) * DAY;
+    let day_start = (NOW / DAY - 10) * DAY;
+    let late = day_start + DAY - 60; // 23:59 UTC
     s.add_backup_tail(
         "alpha",
         &g,
-        &[entry("s1", 10, sent), entry("future", 4, NOW + 99 * DAY)],
+        &[
+            entry("midnight", 20, day_start),
+            entry("late", 10, late),
+            entry("future", 4, NOW + 99 * DAY),
+        ],
         NOW,
     )
     .unwrap();
-    assert_eq!(s.backup_usage(T, expiry - 1).unwrap().tail, u(14, 2));
-    assert_eq!(s.backup_usage(T, expiry).unwrap().tail, u(4, 1));
+    // 00:00 exactly: its lock ends on a boundary, so the row ends with it.
+    let midnight_lock = day_start + 30 * DAY;
+    assert_eq!(s.backup_usage(T, midnight_lock - 1).unwrap().tail, u(34, 3));
+    assert_eq!(s.backup_usage(T, midnight_lock).unwrap().tail, u(14, 2));
+    // 23:59: counted past its own lock, to the next boundary, never before.
+    let late_expiry = day_start + 31 * DAY;
+    assert!(late_expiry >= late + 30 * DAY);
+    assert_eq!(s.backup_usage(T, late + 30 * DAY).unwrap().tail, u(14, 2));
+    assert_eq!(s.backup_usage(T, late_expiry).unwrap().tail, u(4, 1));
     // A future send time counts from now, not from the future.
-    let now_expiry = (NOW / DAY + 30) * DAY;
+    let now_expiry = (NOW / DAY + 31) * DAY;
     assert_eq!(s.backup_usage(T, now_expiry - 1).unwrap().tail, u(4, 1));
     assert_eq!(s.backup_usage(T, now_expiry).unwrap().tail, u(0, 0));
     // A version whose lock already ran out is never counted.
@@ -301,13 +393,14 @@ fn the_tail_runs_out_thirty_days_after_the_upload_day() {
         Some(0)
     );
 
-    assert_eq!(s.prune_backup_ledger(expiry - 1).unwrap(), (0, 0));
-    assert_eq!(s.prune_backup_ledger(expiry).unwrap(), (1, 1));
+    assert_eq!(s.prune_backup_ledger(midnight_lock - 1).unwrap(), (0, 0));
+    assert_eq!(s.prune_backup_ledger(midnight_lock).unwrap(), (1, 1));
+    assert_eq!(s.prune_backup_ledger(late_expiry).unwrap(), (1, 1));
     assert_eq!(s.prune_backup_ledger(now_expiry).unwrap(), (1, 1));
     assert_eq!(s.prune_backup_ledger(now_expiry).unwrap(), (0, 0));
     // A replay after the sweep is skipped as expired, not charged again.
     assert_eq!(
-        s.add_backup_tail("alpha", &g, &[entry("s1", 10, sent)], expiry)
+        s.add_backup_tail("alpha", &g, &[entry("late", 10, late)], late_expiry)
             .unwrap(),
         Some(0)
     );

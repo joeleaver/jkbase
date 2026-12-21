@@ -309,11 +309,14 @@ pub(super) const BACKUP_COPIES_BY_RECORD: TableDefinition<&str, &[u8]> =
 /// [`super::NamedRow`]. Set by the sender from the index's counters; moved into the owner's
 /// tail in the transaction that deletes the project.
 pub(super) const BACKUP_NAMED: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_named");
-/// Versions no longer named but still locked off-host, `{owner}\0{sent_day:010}` →
-/// [`super::Usage`]. Rows count until `(sent_day + 30)` days and leave only by expiry.
+/// Versions no longer named but still locked off-host, `{owner}\0{expiry_day:010}` →
+/// [`super::Usage`]: each version in the row of the first UTC day boundary at or after its
+/// upload + 30 days, so a row counts until `expiry_day` and never stops before a real lock.
+/// Rows leave only by expiry.
 pub(super) const BACKUP_TAIL: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_tail");
-/// Segments already counted in [`BACKUP_TAIL`], `{project}\0{generation}\0{segment}` → expiry
-/// (unix secs): what makes a replayed outbox a no-op. Swept at expiry.
+/// Off-host files already counted in [`BACKUP_TAIL`], `{project}\0{generation}\0{file_id}` →
+/// the expiry of the tail row it went into (unix secs): what makes a replayed outbox a no-op.
+/// Keyed by file, not segment: a resent segment is two locked files. Swept with that row.
 pub(super) const BACKUP_TAIL_SEEN: TableDefinition<&str, u64> =
     TableDefinition::new("backup_tail_seen");
 /// Bytes and files in flight, owner → [`super::Usage`]. Cleared at start-up: one worker, so
@@ -327,6 +330,11 @@ pub(super) const BACKUP_LIMIT_STATE: TableDefinition<&str, &[u8]> =
 /// `limit_notice_seq` in [`BACKUP_STATE`].
 pub(super) const BACKUP_LIMIT_NOTICES: TableDefinition<&str, &[u8]> =
     TableDefinition::new("backup_limit_notices");
+/// Live projects by owner, `{owner}\0{project_id}` → empty: the files limit sums an owner's
+/// quotas without scanning [`PROJECTS`]. Kept with the row's create and remove; reconciled at
+/// open (`project_owners`).
+pub(super) const PROJECTS_BY_OWNER: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("projects_by_owner");
 
 // -- Slow storage tier (docs/cold-storage-tier-design.md) --
 
@@ -446,6 +454,7 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     BACKUP_RESERVED,
     BACKUP_LIMIT_STATE,
     BACKUP_LIMIT_NOTICES,
+    PROJECTS_BY_OWNER,
     DB_INCARNATIONS,
 ];
 
