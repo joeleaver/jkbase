@@ -39,6 +39,7 @@ fn state(tag: &str) -> Arc<AppState> {
                 vm_ip: None,
                 domains: vec![],
                 generation: None,
+                offsite_backup: false,
             })
             .unwrap();
     }

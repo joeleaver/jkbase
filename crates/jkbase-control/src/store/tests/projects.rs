@@ -237,6 +237,7 @@ fn new_project(id: &str, tenant: &str) -> Project {
         vm_ip: None,
         domains: Vec::new(),
         generation: None,
+        offsite_backup: false,
     }
 }
 

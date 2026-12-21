@@ -54,6 +54,10 @@ impl Store {
                 tombs.insert(id, serde_json::to_vec(&tomb)?.as_slice())?;
             }
         }
+        // In the transaction that removes the row, so no backup item outlives it un-retired
+        // and none can be made for it after (P0-CAT-1).
+        backup_catalogue::retire_in(&txn, id, None)?;
+        db_incarnation::forget_in(&txn, id)?;
         // The served deployment goes with the row: the deleted incarnation serves nothing from
         // here on, and nothing of it is left for whoever registers the id next.
         txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;

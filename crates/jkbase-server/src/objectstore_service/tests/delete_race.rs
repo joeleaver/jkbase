@@ -73,6 +73,7 @@ async fn delete_drains_an_in_flight_upload_before_the_root_is_reaped() {
             vm_ip: None,
             domains: Vec::new(),
             generation: None,
+            offsite_backup: false,
         })
         .unwrap();
 

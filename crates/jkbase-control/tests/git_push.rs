@@ -78,6 +78,7 @@ async fn git_push_authenticates_lands_and_triggers_build() {
             vm_ip: None,
             domains: vec![],
             generation: None,
+            offsite_backup: false,
         })
         .unwrap();
 
@@ -208,6 +209,7 @@ async fn stale_token_after_delete_recreate_is_rejected() {
         vm_ip: None,
         domains: vec![],
         generation: None,
+        offsite_backup: false,
     };
     store.create_project(&mk("tenant-A")).unwrap();
     let token_a = auth::generate_git_token();

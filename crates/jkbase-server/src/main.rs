@@ -30,6 +30,7 @@ mod ha_placement;
 mod handoff;
 mod hibernate;
 mod idle;
+mod key_pair_file;
 mod l4_ports;
 mod l4_runtime;
 mod layer_plan;
@@ -46,6 +47,7 @@ mod mail_live_tests;
 mod metering;
 mod metering_loop;
 mod mirror;
+mod offsite;
 mod objectstore_service;
 mod orphan_allocs;
 mod platform;
@@ -153,6 +155,8 @@ async fn async_main() -> Result<()> {
     tokio::fs::create_dir_all(&deploy_dir).await?;
 
     let store = Store::open(&db_path)?;
+    // Off-host backups, if configured: checked now so a bad config stops the boot early.
+    let offsite = offsite::start(args.backup_config.as_deref(), &args.domain, &store)?;
     let logs_dir = data_dir.join("logs");
     tokio::fs::create_dir_all(&logs_dir).await?;
     let log_store = LogStore::new(logs_dir.clone());
@@ -318,7 +322,7 @@ async fn async_main() -> Result<()> {
     state.build_callback = Some(build_orchestrator::build_callback(build_deps));
 
     let (db_relay_registry, db_backup_ctx) =
-        boot::db_wiring::wire_db_callbacks(&mut state, &planes, &data_dir);
+        boot::db_wiring::wire_db_callbacks(&mut state, &planes, &data_dir, offsite);
 
     let state = Arc::new(state);
     let router = api::router(state.clone(), args.domain.clone());

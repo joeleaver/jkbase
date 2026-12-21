@@ -286,6 +286,7 @@ fn plan_restart_targets_current_version_or_fails_closed() {
         vm_ip: None,
         domains: vec![],
         generation: None,
+        offsite_backup: false,
     };
 
     // A deployed project restarts its current live version — never a rebuild

@@ -49,6 +49,7 @@ mod mail_keys;
 mod mail_marketing;
 mod mail_outbound;
 mod objectstore_hooks;
+mod offsite_backup;
 mod project_delete;
 mod projects;
 mod quota;
@@ -72,6 +73,7 @@ pub use projects::*;
 pub use quota::*;
 pub use restart::{RestartRefused, restart_unresponsive};
 use restart::*;
+use offsite_backup::set_project_offsite_backup;
 pub use rollback::*;
 pub use secrets::*;
 pub use served::{DeployCommit, rebuild_served_deployments};
@@ -175,6 +177,10 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route(
             "/projects/{id}/quota",
             get(get_project_quota).post(set_project_quota),
+        )
+        .route(
+            "/projects/{id}/offsite-backup",
+            axum::routing::put(set_project_offsite_backup),
         )
         .route(
             "/projects/{id}/l4/limits",

@@ -51,6 +51,8 @@ pub(crate) struct DbBackupCtx {
     /// Per-project in-flight restore guard so two overlapping restores can't corrupt the shared
     /// staging dir (adversarial-review finding).
     pub(crate) restoring: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// The off-host backup job, if `--backup-config` is set: each completed backup is offered.
+    pub(crate) offsite: Option<crate::offsite::Offsite>,
 }
 
 /// Client-side HTTP/1.1 `Upgrade` to `<vm_ip>:80{path}` presenting the reach-plane splice
@@ -279,6 +281,13 @@ pub(crate) fn db_splice_secret(store: &Store, project_id: &str) -> Result<String
 /// on EITHER outcome, so failed backups can never wedge the per-project row cap
 /// (adversarial-review finding).
 pub(crate) async fn run_db_backup(ctx: DbBackupCtx, project_id: String, backup_id: String) {
+    // The project and database incarnations (and time) the data comes from, read before
+    // anything is taken: an off-host copy is sealed for exactly these, or not sent (P0-KEY-2,
+    // P0-CAT-2).
+    let offsite_from = ctx.offsite.as_ref().map(|_| {
+        let incarnation = ctx.store.db_incarnation(&project_id);
+        (incarnation, crate::offsite::now_unix())
+    });
     // Bound host-wide concurrent pulls (shared by on-demand + nightly). A closed semaphore never
     // happens (we never close it); on the impossible error, fail the backup rather than run
     // unbounded.
@@ -305,6 +314,16 @@ pub(crate) async fn run_db_backup(ctx: DbBackupCtx, project_id: String, backup_i
                 &summary,
             );
             info!(project = %project_id, backup = %backup_id, size, "managed-db backup complete");
+            if let (Some(offsite), Some((incarnation, taken_unix))) = (&ctx.offsite, offsite_from) {
+                offer_offsite_copy(
+                    &ctx,
+                    offsite,
+                    &project_id,
+                    &backup_id,
+                    incarnation,
+                    taken_unix,
+                );
+            }
         }
         Err(e) => {
             warn!(project = %project_id, backup = %backup_id, error = %e, "managed-db backup failed");
@@ -321,6 +340,46 @@ pub(crate) async fn run_db_backup(ctx: DbBackupCtx, project_id: String, backup_i
     // Prune on EVERY outcome so a run of failures can't fill the per-project row cap and
     // permanently disable backups for the project.
     prune_db_backups(&ctx, &project_id).await;
+}
+
+/// Offer a completed backup to the off-host job. Managed databases are always copied, whatever
+/// the project's opt-in (that gates data disks only). Anything missing is logged and skipped.
+fn offer_offsite_copy(
+    ctx: &DbBackupCtx,
+    offsite: &crate::offsite::Offsite,
+    project_id: &str,
+    backup_id: &str,
+    incarnation: anyhow::Result<Option<jkbase_control::store::DbIncarnation>>,
+    taken_unix: u64,
+) {
+    let incarnation = match incarnation {
+        Ok(Some(i)) => i,
+        // Deleted, or its database dropped, before the backup began: nothing goes off-host.
+        // Warn: a drop whose reap then failed leaves a live DB here, uncopied until the drop
+        // is retried or the project redeploys.
+        Ok(None) => {
+            warn!(project = %project_id, "off-host copy skipped: no managed-DB incarnation on record");
+            return;
+        }
+        Err(e) => {
+            warn!(project = %project_id, error = %e, "off-host copy skipped: no incarnation");
+            return;
+        }
+    };
+    let tar = match ctx.backups.committed_path(project_id, backup_id) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(project = %project_id, error = %e, "off-host copy skipped: no tar path");
+            return;
+        }
+    };
+    offsite.offer_db_copy(crate::offsite::DbCopy {
+        project_id: project_id.to_string(),
+        generation: incarnation.project_generation,
+        db_incarnation: incarnation.incarnation,
+        tar,
+        taken_unix,
+    });
 }
 
 /// Push a restore: resolve the (Complete) backup, wake the VM, and stream the tar to the agent,

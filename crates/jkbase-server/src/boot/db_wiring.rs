@@ -16,6 +16,7 @@ pub(crate) fn wire_db_callbacks(
     state: &mut AppState,
     planes: &Planes,
     data_dir: &Path,
+    offsite: Option<crate::offsite::Offsite>,
 ) -> (Arc<DbRelayRegistry>, DbBackupCtx) {
     // Managed-DB reach-plane live-relay registry — shared with the proxy edge, the idle
     // loop, and the drain. [R5]: the control API force-closes live relays through it when a
@@ -52,6 +53,7 @@ pub(crate) fn wire_db_callbacks(
         backups: Arc::new(db_backup_store::BackupStore::new(data_dir)),
         backup_sem: Arc::new(tokio::sync::Semaphore::new(DB_BACKUP_MAX_CONCURRENT)),
         restoring: Arc::new(std::sync::Mutex::new(HashSet::new())),
+        offsite,
     };
     {
         let ctx = db_backup_ctx.clone();

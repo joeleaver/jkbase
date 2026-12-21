@@ -160,6 +160,12 @@ impl BackupStore {
             .with_context(|| format!("open backup {}", path.display()))
     }
 
+    /// Where a committed backup's tar lives (the off-host copy reads it from there; it may be
+    /// pruned before then, and that copy is then skipped).
+    pub fn committed_path(&self, project_id: &str, backup_id: &str) -> Result<PathBuf> {
+        self.object_path(project_id, backup_id)
+    }
+
     /// Delete one committed backup (retention / on-demand prune).
     pub async fn delete(&self, project_id: &str, backup_id: &str) -> Result<()> {
         let path = self.object_path(project_id, backup_id)?;

@@ -113,6 +113,7 @@ pub(super) async fn create_project(
         state: crate::store::ProjectState::Stopped,
         domains: Vec::new(),
         generation: None,
+        offsite_backup: false,
     };
 
     // Insert-only with a fresh generation, re-checking the tombstone in the same transaction

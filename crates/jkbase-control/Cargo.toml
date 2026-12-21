@@ -7,6 +7,7 @@ edition = "2024"
 jkbase-common = { workspace = true }
 jkbase-routing = { workspace = true }
 jkbase-seal = { workspace = true }
+jkbase-backup = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }

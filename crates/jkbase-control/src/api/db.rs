@@ -93,6 +93,8 @@ pub(super) async fn drop_dedicated_db(
             format!("the database of '{id}' is starting or hibernating; retry in a moment"),
         )
         .into_response(),
+        // The drop callback retired the database's off-host backup item in the transaction
+        // that recorded the drop, before destroying anything (`Store::record_db_dropped`).
         Ok(outcome) => {
             if matches!(state.store.get_deployed_tier(&id), Ok(Some(t)) if t == "dedicated") {
                 let _ = state.store.delete_deployed_tier(&id);

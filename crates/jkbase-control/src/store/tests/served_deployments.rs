@@ -11,6 +11,7 @@ fn project(store: &Store, id: &str) -> Project {
             vm_ip: None,
             domains: vec![],
             generation: None,
+            offsite_backup: false,
         })
         .unwrap();
     store.get_project(id).unwrap().unwrap()

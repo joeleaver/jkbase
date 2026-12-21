@@ -14,14 +14,17 @@ use std::sync::Arc;
 
 mod access_keys;
 mod auth_keys;
+mod backup_catalogue;
 mod builds;
 mod data_keys;
 mod db_access;
 mod db_backups;
+mod db_incarnation;
 mod deployments;
 mod domain_claims;
 mod domains;
 mod hosts;
+mod index_backup;
 mod l4_ports;
 mod mail_domain_sweep;
 mod mail_domains;
@@ -50,6 +53,7 @@ mod secrets;
 mod served_deployments;
 mod slow_ledger;
 mod slow_set;
+mod snapshot;
 mod tables;
 mod tenants;
 mod txn;
@@ -58,10 +62,12 @@ mod vm_slots;
 
 pub use access_keys::*;
 pub use auth_keys::*;
+pub use backup_catalogue::*;
 pub use builds::*;
 pub use data_keys::*;
 pub use db_access::*;
 pub use db_backups::*;
+pub use db_incarnation::*;
 pub use deployments::*;
 pub use domain_claims::*;
 pub use domains::*;
@@ -109,88 +115,21 @@ impl Store {
         let db = Database::create(path).context("failed to open database")?;
 
         let txn = db.begin_write()?;
-        let _ = txn.open_table(PROJECTS)?;
-        let _ = txn.open_table(VM_ALLOCATIONS)?;
-        let _ = txn.open_table(TENANTS)?;
-        let _ = txn.open_table(API_TOKENS)?;
-        let _ = txn.open_table(SECRETS)?;
-        let _ = txn.open_table(SNAPSHOTS)?;
-        let _ = txn.open_table(DEPLOYMENTS)?;
-        let _ = txn.open_table(BUILDS)?;
-        let _ = txn.open_table(DOMAINS)?;
-        let _ = txn.open_table(WILDCARD_DOMAINS)?;
-        let _ = txn.open_table(PLATFORM_SECRETS)?;
-        let _ = txn.open_table(TENANT_ACME_ORDERS)?;
-        let _ = txn.open_table(CLAIM_GENERATIONS)?;
-        let _ = txn.open_table(SCHEDULES)?;
-        let _ = txn.open_table(USAGE)?;
-        let _ = txn.open_table(QUOTAS)?;
-        let _ = txn.open_table(QUOTA_STATUS)?;
-        let _ = txn.open_table(TENANT_QUOTAS)?;
-        let _ = txn.open_table(ACCESS_KEYS)?;
-        let _ = txn.open_table(ACCESS_KEYS_BY_PROJECT)?;
-        let _ = txn.open_table(DB_ACCESS_KEYS)?;
-        let _ = txn.open_table(DB_ACCESS_KEYS_BY_PROJECT)?;
-        let _ = txn.open_table(DB_SPLICE)?;
-        let _ = txn.open_table(DB_ADMIN_TOKEN)?;
-        let _ = txn.open_table(DEPLOY_VERSION_HWM)?;
-        let _ = txn.open_table(SERVED_DEPLOYMENTS)?;
-        let _ = txn.open_table(DB_BACKUPS)?;
-        let _ = txn.open_table(DB_BACKUPS_BY_PROJECT)?;
-        let _ = txn.open_table(AUTH_SIGNING_KEYS)?;
-        let _ = txn.open_table(AUTH_ISSUER_KEYS)?;
-        let _ = txn.open_table(AUTH_ISSUER_KEYS_BY_PROJECT)?;
-        let _ = txn.open_table(HOSTS)?;
-        let _ = txn.open_table(PORT_ALLOCATIONS)?;
-        let _ = txn.open_table(PORT_QUARANTINE)?;
-        let _ = txn.open_table(L4_TRANSIT)?;
-        let _ = txn.open_table(PROJECT_TOMBSTONES)?;
-        let _ = txn.open_table(PROJECT_DATA_KEYS)?;
-        let _ = txn.open_table(MAIL_DOMAINS)?;
-        let _ = txn.open_table(MAIL_DOMAINS_BY_PROJECT)?;
-        let _ = txn.open_table(MAIL_DKIM_KEYS)?;
-        let _ = txn.open_table(MAIL_KEYS)?;
-        let _ = txn.open_table(MAIL_KEYS_BY_PROJECT)?;
-        let _ = txn.open_table(MAIL_OUTBOUND)?;
-        let _ = txn.open_table(MAIL_GLOBAL)?;
-        let _ = txn.open_table(MAIL_PROVISIONED)?;
-        let _ = txn.open_table(MAIL_SENDS)?;
-        let _ = txn.open_table(MAIL_SENDS_BY_PROJECT)?;
-        let _ = txn.open_table(MAIL_PROVIDER_IDS)?;
-        let _ = txn.open_table(MAIL_DAILY)?;
-        let _ = txn.open_table(MAIL_SUPPRESSION)?;
-        let _ = txn.open_table(MAIL_SNS_SEEN)?;
-        let _ = txn.open_table(MAIL_INBOUND)?;
-        let _ = txn.open_table(MAIL_INBOUND_BY_PROJECT)?;
-        let _ = txn.open_table(MAIL_INBOUND_DAILY)?;
-        let _ = txn.open_table(MAIL_INBOUND_SECRETS)?;
-        let _ = txn.open_table(MAIL_INBOUND_RESERVED)?;
-        let _ = txn.open_table(MAIL_MK_STATE)?;
-        let _ = txn.open_table(MAIL_UNSUB_TOKENS)?;
-        let _ = txn.open_table(MAIL_UNSUB_TOKEN_INDEX)?;
-        let _ = txn.open_table(MAIL_UNSUB)?;
-        let _ = txn.open_table(MAIL_MK_LISTS)?;
-        let _ = txn.open_table(MAIL_MK_REACH)?;
-        let _ = txn.open_table(MAIL_MK_REACH_BY_TIME)?;
-        let _ = txn.open_table(MAIL_RESUB_QUEUE)?;
-        let _ = txn.open_table(MAIL_RESUB_PENDING)?;
-        let _ = txn.open_table(MAIL_CONFIRMS)?;
-        let _ = txn.open_table(MAIL_CONF_PROVIDER_IDS)?;
-        let _ = txn.open_table(MAIL_CONFIRM_TOKENS)?;
-        let _ = txn.open_table(MAIL_CONF_BLOCK)?;
-        let _ = txn.open_table(MAIL_BODY_COUNTS)?;
-        let _ = txn.open_table(MAIL_ADMIN_FLAGS)?;
-        let _ = txn.open_table(MAIL_TENANT_EVENTS)?;
-        let _ = txn.open_table(MAIL_TENANT_EVENT_SEQ)?;
-        let _ = txn.open_table(SLOW_SETS)?;
-        let _ = txn.open_table(SLOW_LEDGER)?;
-        let _ = txn.open_table(SLOW_LEDGER_SEEN)?;
-        let _ = txn.open_table(REMOTE_DELETE_QUEUE)?;
-        let _ = txn.open_table(REMOTE_DELETE_DUE)?;
+        // Every table, so a read never meets a missing one and a snapshot copies them all.
+        for def in BYTES_TABLES {
+            let _ = txn.open_table(*def)?;
+        }
+        for def in U64_TABLES {
+            let _ = txn.open_table(*def)?;
+        }
         let backfilled = projects::backfill_generations(&txn)?;
+        let incarnations = db_incarnation::backfill(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
             tracing::info!(count = backfilled, "minted generations for legacy project rows");
+        }
+        if incarnations > 0 {
+            tracing::info!(count = incarnations, "minted incarnations for existing managed DBs");
         }
 
         Ok(Store {
