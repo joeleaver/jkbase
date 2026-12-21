@@ -3,10 +3,14 @@
 //! at a million parts holds the one backup worker for hours; a listing costs a request per
 //! 1000 bucket entries, and seeks past the ones a copy doesn't name
 //! ([`jkbase_s3::S3Client::versions_of`]), so a sparse set costs no more than the `HEAD`s did.
+//!
+//! Both calls need a permission a key that only adds and reads lacks (`s3:ListBucketVersions`,
+//! `s3:GetBucketObjectLockConfiguration`). A refusal is [`Error::Denied`], naming it and the
+//! bucket: never a missing file, never a wrong lock.
 
 use crate::record::FileRef;
 use crate::transfer::Sender;
-use crate::{Result, names};
+use crate::{Error, Result, names};
 use jkbase_s3::{BucketLock, VersionKind};
 use std::collections::HashSet;
 
@@ -28,7 +32,8 @@ impl Sender {
                 .map(|keys| s3.versions_of(names::OBJECTS, keys))
                 .buffer_unordered(STREAMS)
                 .try_collect()
-                .await?;
+                .await
+                .map_err(|e| self.denied(e, "s3:ListBucketVersions"))?;
         let held: HashSet<(String, String, u64)> = pages
             .into_iter()
             .flatten()
@@ -46,6 +51,21 @@ impl Sender {
 
     /// The bucket's Object Lock configuration, for the job's check before it sends.
     pub async fn bucket_lock(&self) -> Result<BucketLock> {
-        Ok(self.s3.bucket_lock().await?)
+        let lock = self.s3.bucket_lock().await;
+        lock.map_err(|e| self.denied(e, "s3:GetBucketObjectLockConfiguration"))
+    }
+
+    /// `e`, or [`Error::Denied`] naming `permission` if the provider refused the call. A 403
+    /// with another code (a bad signature, an unknown key) is not a policy's.
+    pub(crate) fn denied(&self, e: jkbase_s3::Error, permission: &'static str) -> Error {
+        let policy = matches!(e.code(), None | Some("AccessDenied"));
+        match e.status().map(|s| s.as_u16()) {
+            Some(403) if policy => Error::Denied {
+                bucket: self.bucket().to_string(),
+                permission,
+                source: e,
+            },
+            _ => Error::S3(e),
+        }
     }
 }

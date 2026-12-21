@@ -188,6 +188,14 @@ const SWEEP_PART_ROWS: usize = 20;
 /// thousands of project stores open.
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 
+/// How every redb file here is opened, copies and scratch files included: a tenant decides how
+/// big its index is, so none may fill redb's default cache.
+fn db_builder() -> redb::Builder {
+    let mut b = redb::Builder::new();
+    b.set_cache_size(CACHE_BYTES);
+    b
+}
+
 /// The first index layout; the legacy directory layout is 1 (see `legacy`).
 pub(crate) const LAYOUT_V2: u64 = 2;
 /// Layout 2 plus the slow tier: storage classes, remote segments, the tier totals and the
@@ -306,10 +314,7 @@ impl Index {
         // flush, so a reopen racing a close can briefly see "already open": wait it out.
         let mut tries = 0;
         let db = loop {
-            match redb::Builder::new()
-                .set_cache_size(CACHE_BYTES)
-                .create(path)
-            {
+            match db_builder().create(path) {
                 Err(redb::DatabaseError::DatabaseAlreadyOpen) if tries < 100 => {
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(20));

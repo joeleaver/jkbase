@@ -47,6 +47,33 @@ fn resolve(entity: &str) -> Option<String> {
     })
 }
 
+/// Refuse anything but one whole `root` document: another root (an HTML page, an `<Error>`),
+/// nothing at all, a body cut off before the root closes, or text or elements beside it.
+/// [`records`] and [`first_text`] find what is there; only this says nothing was left out.
+pub(crate) fn whole_document(xml: &str, root: &str) -> Result<(), String> {
+    let mut r = Reader::from_str(xml);
+    let (mut depth, mut seen) = (0usize, false);
+    loop {
+        match r.read_event().map_err(|e| format!("bad xml: {e}"))? {
+            Event::Start(e) => {
+                if depth == 0 && (seen || e.local_name().as_ref() != root.as_bytes()) {
+                    return Err(format!("not a {root} document"));
+                }
+                seen = true;
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Empty(_) if depth == 0 => return Err(format!("not a {root} document")),
+            Event::Text(t) if depth == 0 && !t.iter().all(u8::is_ascii_whitespace) => {
+                return Err(format!("text outside the {root} document"));
+            }
+            Event::Eof if seen && depth == 0 => return Ok(()),
+            Event::Eof => return Err(format!("no whole {root} document")),
+            _ => {}
+        }
+    }
+}
+
 /// One record element: its local name and the text of each direct child (by local name).
 #[derive(Debug, Default)]
 pub(crate) struct Record {
@@ -158,6 +185,26 @@ mod tests {
         assert_eq!(first_text(x, "IsTruncated").as_deref(), Some("false"));
         assert_eq!(first_text(x, "Nope"), None);
         assert!(records("<a><b></a>", &["b"]).is_err());
+    }
+
+    #[test]
+    fn only_a_whole_document_of_the_root_passes() {
+        let ok = "<?xml version=\"1.0\"?>\n<x:R xmlns:x=\"u\"><a/><b>t</b></x:R>\n";
+        whole_document(ok, "R").unwrap();
+        for bad in [
+            "",
+            "  ",
+            "plain text",
+            "<R/>",
+            "<R><a>t</a>",
+            "<R><a>",
+            "<Q></Q>",
+            "<Q><R></R></Q>",
+            "<R></R><R></R>",
+            "<R></R>more",
+        ] {
+            assert!(whole_document(bad, "R").is_err(), "{bad:?}");
+        }
     }
 
     #[test]

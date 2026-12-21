@@ -281,7 +281,8 @@ A deleted file or mailbox needs no note: the next good copy no longer names it, 
 **Hourly copies** of indexes and the control store go to a second bucket, in OVH Standard (no minimum), with a 2-day lock. The keeper deletes
 them after that, so there are at most about 72 of each, not 720. The nightly ones are in Infrequent Access and follow the rules above.
 The hourly bucket is the optional `[hourly]` section of the server's backup config (`bucket`, `credentials_file`, and `endpoint` and `region` defaulting
-to the nightly bucket's); without it there are no hourly copies. It must be another bucket with its own key. An hourly copy puts its record, its index and
+to the nightly bucket's); without it there are no hourly copies. It must be another bucket with its own key.
+Each key's policy is the server key's (see [Trial results](#trial-results)), for its own bucket only. An hourly copy puts its record, its index and
 one small part list of its own there. Its list holds only the parts sent since the last nightly copy listed them; for the rest it names the nightly part
 lists as they are, in the nightly bucket, where every part lives too. A nightly list is locked 30 days, so it outlives the 2-day hourly copies that name
 it, just as the parts do. Nightly part lists are sent once and named again by later copies until under half of their entries are live; an hourly copy's
@@ -290,10 +291,15 @@ own list is written fresh each time and never named again.
 **The server checks before it names.** Before a record names a file, the server lists the bucket and finds that file's exact version at its sealed size;
 listing reads about a thousand files a request, where asking file by file would cost a request each. A nightly copy checks everything it names: every
 part, every part list, its index. An hourly copy checks only what is new: its own list's parts, its list and its index; the rest were checked by the
-nightly copy that listed them. A part the bucket doesn't hold fails the copy, which then writes no record. The server forgets that it sent the part
+nightly copy that listed them. An answer that isn't a whole listing fails the copy and says nothing about any file. A part a listing leaves out is asked for
+by itself before it counts as lost, at most 10,000 of them a copy. A part the bucket doesn't hold fails the copy, which then writes no record. The server forgets that it sent the part
 and sends it again under a new random name, and the next copy names that one. A project's copy gets a few minutes of each round; a big project's stops at a
-safe point and carries on next round, so it takes several rounds rather than everyone else's turn. At start-up the server checks that each bucket locks in
-Compliance mode, 30 days nightly and 2 days hourly, and sends nothing until it does.
+safe point and carries on next round, so it takes several rounds rather than everyone else's turn. Turns go round all projects in order, half-done copies included, so each project gets one
+however many big ones there are. At most four copies wait half done; further big ones queue for a place, first come first served. A nightly copy not finished
+in a day (an hourly one, in 6 hours) starts again.
+
+At start-up the server checks that each bucket locks in Compliance mode, 30 days nightly and 2 days hourly, and sends a bucket nothing until it does.
+A wrong nightly lock stops everything, and database copies wait for the first round that may send them. A wrong hourly lock stops only the hourly copies.
 
 **How often things are checked.** Indexes and the control store: every nightly copy. Segments and message bodies: once on arrival, then once a year.
 Databases, disks and mail trees: the first copy, then one a week, because each check reads the whole copy back. If one fails, the keeper alerts and tries
@@ -565,6 +571,15 @@ OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
   lock. By default it **could** set lock dates, so it needs an explicit Deny on `s3:PutObjectRetention` and
   `s3:PutObjectLegalHold`. Without it, an intruder could lock junk for years at our cost.
   With the Deny settled, the key could still upload in Infrequent Access, the bucket's default lock applied, and neither the host's key nor the owner's could delete the file.
+- **The server key's whole policy** (approved 2026-12-21; to be added when the production buckets are set up). The trial's key lacked two of these
+  permissions and got a 403 on both calls, so a server with it would send nothing.
+  - **Allow:** `s3:PutObject`, `s3:GetObject`, `s3:ListBucket`, `s3:ListBucketVersions`, `s3:GetBucketObjectLockConfiguration`.
+  - **Deny:** `s3:PutObjectRetention`, `s3:PutObjectLegalHold`.
+  - **Resources:** exactly `arn:aws:s3:::<bucket>` and `arn:aws:s3:::<bucket>/*`, for the backup bucket the key is for. Never a wildcard bucket. No
+    delete, and no change to the bucket's lock. The nightly and hourly buckets each keep their own key.
+  - **Why the listing and lock permissions:** the server lists versions to check that every file is there before a record names it, and reads the lock
+    configuration before its first round. `s3:ListBucket` is there because S3 otherwise answers a missing file with a 403 instead of a 404, and the
+    server never takes a 403 to mean "missing". When a call is refused, its log names the missing permission and the bucket.
 - **OVH rejects `s3:GetObjectVersion` in a policy.** `s3:GetObject` was enough to read a version by its id.
 - **Policy changes take minutes to apply.** One took 30 seconds, another between 3 and 6 minutes.
   Old and new rules can alternate meanwhile: uploads were refused now and then for about 3 minutes. The host must retry, and every new key must be tested before it is trusted.

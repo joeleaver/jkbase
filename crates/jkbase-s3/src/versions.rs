@@ -32,8 +32,12 @@ const MAX_PAGES: usize = 1_000_000;
 /// Where the next page starts: `(key-marker, version-id-marker)`.
 type Marker = (String, String);
 
+/// One page. A key it doesn't name is taken as not held, so a body that isn't a whole listing
+/// (empty, another document, cut off, or not saying whether more follows) is refused, never
+/// read as "nothing there".
 pub(crate) fn parse_page(xml: &str) -> Result<(Vec<VersionEntry>, Option<Marker>)> {
     let bad = |m: String| Error::Protocol(format!("version listing: {m}"));
+    crate::xml::whole_document(xml, "ListVersionsResult").map_err(bad)?;
     let recs = crate::xml::records(xml, &["Version", "DeleteMarker"]).map_err(bad)?;
     let mut out = Vec::with_capacity(recs.len());
     for r in recs {
@@ -70,7 +74,11 @@ pub(crate) fn parse_page(xml: &str) -> Result<(Vec<VersionEntry>, Option<Marker>
             },
         });
     }
-    let truncated = crate::xml::first_text(xml, "IsTruncated").as_deref() == Some("true");
+    let truncated = match crate::xml::first_text(xml, "IsTruncated").as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        other => return Err(bad(format!("IsTruncated {other:?}"))),
+    };
     let next = if truncated {
         let k = crate::xml::first_text(xml, "NextKeyMarker").unwrap_or_default();
         let v = crate::xml::first_text(xml, "NextVersionIdMarker").unwrap_or_default();
@@ -281,19 +289,39 @@ mod tests {
 
     #[test]
     fn refuses_unversioned_and_malformed_pages() {
-        let null = "<R><Version><Key>k</Key><VersionId>null</VersionId><Size>1</Size>\
-                    <LastModified>2026-12-17T10:00:00Z</LastModified></Version></R>";
-        assert!(parse_page(null).is_err());
-        let nosize = "<R><Version><Key>k</Key><VersionId>v</VersionId>\
-                      <LastModified>2026-12-17T10:00:00Z</LastModified></Version></R>";
-        assert!(parse_page(nosize).is_err());
-        assert!(parse_page("<R><IsTruncated>true</IsTruncated></R>").is_err());
-        assert_eq!(
-            parse_page("<R><IsTruncated>false</IsTruncated></R>")
-                .unwrap()
-                .0,
-            vec![]
-        );
+        let page = |inner: &str| {
+            let end = "<IsTruncated>false</IsTruncated></ListVersionsResult>";
+            parse_page(&format!("<ListVersionsResult>{inner}{end}"))
+        };
+        let null = "<Version><Key>k</Key><VersionId>null</VersionId><Size>1</Size>\
+                    <LastModified>2026-12-17T10:00:00Z</LastModified></Version>";
+        let whole = null.replace("null", "v");
+        assert_eq!(page(&whole).unwrap().0.len(), 1);
+        assert!(page(null).is_err());
+        let nosize = "<Version><Key>k</Key><VersionId>v</VersionId>\
+                      <LastModified>2026-12-17T10:00:00Z</LastModified></Version>";
+        assert!(page(nosize).is_err());
+        let no_marker = "<ListVersionsResult><IsTruncated>true</IsTruncated></ListVersionsResult>";
+        assert!(parse_page(no_marker).is_err());
+        assert_eq!(page("").unwrap(), (vec![], None));
+    }
+
+    /// A 200 whose body isn't a whole listing must not read as an empty one.
+    #[test]
+    fn refuses_a_body_that_is_not_a_whole_listing() {
+        for body in [
+            "",
+            "OK",
+            "<html><body>maintenance</body></html>",
+            "<Error><Code>InternalError</Code></Error>",
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            "<ListVersionsResult/>",
+            "<ListVersionsResult></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated></IsTruncated></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated>",
+        ] {
+            assert!(parse_page(body).is_err(), "{body:?}");
+        }
     }
 
     #[test]

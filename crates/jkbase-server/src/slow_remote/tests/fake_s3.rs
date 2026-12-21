@@ -58,6 +58,14 @@ pub(crate) struct FakeState {
     pub(crate) lists: usize,
     /// Entries per listing page, at most: 0 is S3's 1000.
     pub(crate) page: usize,
+    /// The bucket's Compliance default retention in days; 0, no Object Lock.
+    pub(crate) lock_days: u64,
+    /// Every listing answers 403 (a key whose policy lacks it).
+    pub(crate) refuse_lists: bool,
+    /// Every listing answers 200 with this body.
+    pub(crate) list_body: Option<String>,
+    /// Names listings leave out, though the bucket holds them.
+    pub(crate) unlisted: std::collections::BTreeSet<String>,
 }
 
 impl FakeState {
@@ -256,8 +264,29 @@ async fn handle(
     if method == Method::GET && headers.contains_key("range") {
         s.range_gets += 1;
     }
+    if key.is_empty() && method == Method::GET && q.contains_key("object-lock") {
+        let days = s.lock_days;
+        if days == 0 {
+            return error(
+                StatusCode::NOT_FOUND,
+                "ObjectLockConfigurationNotFoundError",
+            );
+        }
+        let xml = format!(
+            "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule>\
+             <DefaultRetention><Mode>COMPLIANCE</Mode><Days>{days}</Days></DefaultRetention>\
+             </Rule></ObjectLockConfiguration>"
+        );
+        return (StatusCode::OK, xml).into_response();
+    }
     if key.is_empty() && method == Method::GET && q.contains_key("versions") {
         s.lists += 1;
+        if s.refuse_lists {
+            return error(StatusCode::FORBIDDEN, "AccessDenied");
+        }
+        if let Some(body) = &s.list_body {
+            return (StatusCode::OK, body.clone()).into_response();
+        }
         return list(&s, &q);
     }
     let version = q.get("versionId").cloned();
@@ -377,7 +406,8 @@ fn list(s: &FakeState, q: &HashMap<String, String>) -> Response {
         .min(if s.page == 0 { 1000 } else { s.page });
     let mut entries = Vec::new();
     let mut next = None;
-    'keys: for (key, versions) in s.objects.range(prefix.to_string()..) {
+    let from = s.objects.range(prefix.to_string()..);
+    'keys: for (key, versions) in from.filter(|(k, _)| !s.unlisted.contains(*k)) {
         if !key.starts_with(prefix) {
             break;
         }

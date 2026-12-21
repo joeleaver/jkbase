@@ -22,12 +22,14 @@ pub(super) struct CopyRig {
     pub(super) r: Rig,
     recovery: Identity,
     pub(super) hourly_s3: FakeS3,
-    hourly: Option<Sender>,
-    work: PathBuf,
+    pub(super) hourly: Option<Sender>,
+    pub(super) work: PathBuf,
     pub(super) list_entries: usize,
     pub(super) page: usize,
     pub(super) budget: Duration,
     pub(super) round_wall: Duration,
+    pub(super) max_paused: usize,
+    pub(super) confirms: usize,
 }
 
 /// The files rig, its sender sealing records to keys the test holds, and an hourly bucket
@@ -64,6 +66,8 @@ pub(super) async fn copy_rig(hourly: bool) -> CopyRig {
         page: 2,
         budget: COPY_BUDGET,
         round_wall: Duration::from_secs(60),
+        max_paused: MAX_PAUSED,
+        confirms: CONFIRMS,
     }
 }
 
@@ -74,6 +78,8 @@ impl CopyRig {
             page: self.page,
             budget: self.budget,
             round_wall: self.round_wall,
+            max_paused: self.max_paused,
+            confirms: self.confirms,
             ..CopyCtx::new(
                 &self.r.control,
                 &self.r.sender,

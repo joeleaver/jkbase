@@ -110,6 +110,7 @@ impl CopyJob {
                 schedule: self.schedule,
                 max_entries: ctx.list_entries,
                 page: ctx.page,
+                confirms: ctx.confirms,
             };
             self.plan.step(&cx, deadline).await?;
             if !self.plan.done() || Instant::now() >= deadline {

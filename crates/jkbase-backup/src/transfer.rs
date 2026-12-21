@@ -244,7 +244,7 @@ impl Sender {
     /// The files of `files` the provider doesn't hold at exactly the named version and size,
     /// checked by a `HEAD` of each named version (a few at a time) before a record is written:
     /// cost follows the record, not the bucket. Empty means the record may go. For a few files
-    /// (a database copy); many go by [`Sender::check_listed`].
+    /// (a database copy, or parts a listing left out); many go by [`Sender::check_listed`].
     pub async fn check_present<'a>(&self, files: &'a [FileRef]) -> Result<Vec<&'a FileRef>> {
         use futures_util::{StreamExt, TryStreamExt};
         let found: Vec<(&FileRef, bool)> = futures_util::stream::iter(files)
@@ -252,7 +252,10 @@ impl Sender {
                 let head = self
                     .s3
                     .head(&names::object(&f.id), Some(&f.version_id))
-                    .await?;
+                    .await
+                    // S3 answers a file that isn't there with a 403, not a 404, unless the key
+                    // may list: a refusal is never read as "missing".
+                    .map_err(|e| self.denied(e, "s3:GetObject and s3:ListBucket"))?;
                 Ok::<_, Error>((f, head.is_some_and(|h| h.size == f.sealed_size)))
             })
             .buffer_unordered(PRESENCE_CHECKS)

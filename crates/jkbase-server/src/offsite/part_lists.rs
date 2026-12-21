@@ -22,13 +22,16 @@
 //!   only the parts its own lists hold, as a recorded list's members were checked before it
 //!   was. A part the provider doesn't hold is unnamed in the engine
 //!   (`ObjectStore::lost_parts`) and the copy fails: nothing is named on a guess, and the next
-//!   send pass sends it again. Dead entries of a kept list are not checked again: they were
+//!   send pass sends it again. A listing that leaves a part out isn't enough to call it lost:
+//!   each such part is asked for by itself first, and one the provider then holds is listed as
+//!   usual. A copy asks for at most [`CONFIRMS`]: past that it ends there, what it confirmed
+//!   lost sent again and the rest left to the next copy. Dead entries of a kept list are not checked again: they were
 //!   checked before the list was recorded, and every copy since has named that list, so the
 //!   keeper kept them.
 
 use super::worker::Scratch;
 use crate::offsite::files_send::sent_segment;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use jkbase_backup::record::encoding_from_name;
 use jkbase_backup::{FileRef, FileRole, Sender};
 use jkbase_control::store::CopySchedule;
@@ -40,6 +43,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Parts a copy asks the provider for one by one after a listing left them out: a `HEAD` each,
+/// about half a minute's worth. A bucket that lost more is repaired over several copies, and a
+/// listing that is wrong can't cost a request per part of a million-object project.
+pub(crate) const CONFIRMS: usize = 10_000;
 
 /// The file `sent` describes, as a record names it, under its own key from `key`. Refused
 /// unless it validates as a record entry: the engine's rows are ours, but a row a bug
@@ -80,10 +88,10 @@ pub(crate) struct Lists {
 }
 
 /// A copy's lists in the making: decided once from the staged copy, then walked across as
-/// many rounds as the time budget needs. Owns its scratch file.
+/// many rounds as the time budget needs. Owns its scratch file, open only while it walks: a
+/// copy waiting for its next turn holds no database.
 pub(crate) struct Plan {
-    order: Arc<PartsByFile>,
-    _scratch: Scratch,
+    scratch: Scratch,
     /// Recorded lists named as they are: their members aren't listed again.
     kept: HashSet<String>,
     /// Where the walk resumes: the last file id done.
@@ -95,6 +103,10 @@ pub(crate) struct Plan {
     pub(crate) lists: Lists,
     /// Parts found missing at the provider, all unnamed in the engine.
     pub(crate) lost: u64,
+    /// Parts asked for one by one so far, and whether more needed it than [`CONFIRMS`] allows:
+    /// the walk ended there and the copy must fail.
+    confirmed: usize,
+    gave_up: bool,
 }
 
 /// What [`Plan::step`] needs beside the plan.
@@ -108,6 +120,8 @@ pub(crate) struct StepCtx<'a> {
     pub(crate) schedule: CopySchedule,
     pub(crate) max_entries: usize,
     pub(crate) page: usize,
+    /// [`CONFIRMS`], smaller in tests.
+    pub(crate) confirms: usize,
 }
 
 impl Plan {
@@ -130,8 +144,9 @@ impl Plan {
         };
         let scratch = Scratch(order_path.clone());
         let staged = staged.to_path_buf();
-        let (order, live) = tokio::task::spawn_blocking(move || {
-            BackupCopyReader::open(&staged)?.order_by_file(&order_path, &skip)
+        let live = tokio::task::spawn_blocking(move || {
+            let (_, live) = BackupCopyReader::open(&staged)?.order_by_file(&order_path, &skip)?;
+            Ok::<_, jkbase_objectstore::ObjectError>(live)
         })
         .await
         .context("copy reader task")??;
@@ -154,8 +169,7 @@ impl Plan {
                 .push(file_ref(key, &row.sent, FileRole::PartList)?);
         }
         Ok(Self {
-            order: Arc::new(order),
-            _scratch: scratch,
+            scratch,
             kept: kept.into_iter().map(|(id, _)| id.clone()).collect(),
             cursor: None,
             done: false,
@@ -163,6 +177,8 @@ impl Plan {
             members: Vec::new(),
             lists,
             lost: 0,
+            confirmed: 0,
+            gave_up: false,
         })
     }
 
@@ -174,9 +190,35 @@ impl Plan {
     /// `deadline`. Each page is checked by listing, its lost parts unnamed, the rest queued
     /// for a list (unless a kept list holds them), and full lists sent. Stops only between
     /// pages, where every list sent is recorded.
+    /// The scratch file is open only meanwhile. An error ends the copy.
     pub(crate) async fn step(&mut self, cx: &StepCtx<'_>, deadline: Instant) -> Result<()> {
+        let path = self.scratch.0.clone();
+        let order = tokio::task::spawn_blocking(move || PartsByFile::open(&path))
+            .await
+            .context("scratch reader task")??;
+        let order = Arc::new(order);
+        self.walk(cx, &order, deadline).await?;
+        // Closing writes: off the async thread.
+        tokio::task::spawn_blocking(move || drop(order))
+            .await
+            .context("scratch reader task")?;
+        if self.gave_up && self.lost == 0 {
+            bail!(
+                "the bucket's listing leaves out parts it holds: more than {} asked for one by one",
+                cx.confirms
+            );
+        }
+        Ok(())
+    }
+
+    async fn walk(
+        &mut self,
+        cx: &StepCtx<'_>,
+        order: &Arc<PartsByFile>,
+        deadline: Instant,
+    ) -> Result<()> {
         while !self.done {
-            let (order, after, n) = (self.order.clone(), self.cursor.clone(), cx.page);
+            let (order, after, n) = (order.clone(), self.cursor.clone(), cx.page);
             let page = tokio::task::spawn_blocking(move || order.page(after.as_deref(), n))
                 .await
                 .context("scratch reader task")??;
@@ -187,6 +229,11 @@ impl Plan {
             };
             self.cursor = Some(last.sent.file_id.clone());
             self.check_page(cx, page).await?;
+            if self.gave_up {
+                // Lost parts fail the copy whatever the rest of the walk would find.
+                self.done = true;
+                break;
+            }
             if Instant::now() >= deadline {
                 break;
             }
@@ -199,9 +246,22 @@ impl Plan {
             .iter()
             .map(|p| file_ref(cx.key, &p.sent, FileRole::Part))
             .collect::<Result<Vec<_>>>()?;
-        let missing: HashSet<ObjectId> = cx
+        let mut unlisted: Vec<FileRef> = cx
             .nightly
             .check_listed(&refs)
+            .await?
+            .into_iter()
+            .cloned()
+            .collect();
+        // Neither lost nor listed: more than this copy may ask for.
+        let left = cx.confirms.saturating_sub(self.confirmed);
+        let unasked = unlisted.split_off(left.min(unlisted.len()));
+        self.gave_up = !unasked.is_empty();
+        self.confirmed += unlisted.len();
+        let unasked: HashSet<ObjectId> = unasked.into_iter().map(|f| f.id).collect();
+        let missing: HashSet<ObjectId> = cx
+            .nightly
+            .check_present(&unlisted)
             .await?
             .into_iter()
             .map(|f| f.id)
@@ -211,6 +271,8 @@ impl Plan {
         for (p, f) in page.into_iter().zip(refs) {
             if missing.contains(&f.id) {
                 lost.push((p.segment, p.sent.file_id));
+            } else if unasked.contains(&f.id) {
+                continue;
             } else if !p.sent.list.as_ref().is_some_and(|l| self.kept.contains(l)) {
                 self.members.push((p.segment, p.sent.file_id));
                 self.entries.push(f);

@@ -198,7 +198,7 @@ fn backup_snapshot_from(r: ReadTransaction, dst: &Path) -> Result<BackupView> {
         }
     }
     publish(dst, |file: File| {
-        let copy = redb::Builder::new().create_file(file)?;
+        let copy = db_builder().create_file(file)?;
         let w = copy.begin_write()?;
         let view = fill(&r, &w)?;
         w.commit()?;

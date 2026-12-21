@@ -28,14 +28,16 @@
 //! - **The hourly control store** (`[hourly]` only) is a version of the same fixed name in
 //!   the hourly bucket, at most about hourly and only when its snapshot's bytes changed. It
 //!   confirms no data key: a key is safe only once a copy that is kept 30 days holds it.
-//! - **Nothing goes to a bucket whose lock is wrong** ([`Setup::check_locks`]): checked before
-//!   the first round, and before each round until it passes; a round that finds it wrong
-//!   sends nothing.
+//! - **Nothing goes to a bucket whose lock is wrong** or can't be read ([`check_lock`]): each is
+//!   checked before the first round, and before each round until it passes. Without the nightly
+//!   bucket a round sends nothing (hourly copies name files in it) and keeps its database
+//!   copies for the next; without the hourly one only the hourly copies wait.
 
 use super::FilesSource;
-use super::config::{SNAPSHOT_PREFIX, Setup};
+use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, SNAPSHOT_PREFIX, Setup, check_lock};
 use super::files_copy::{CopyCtx, CopyState, copy_round};
 use super::files_send::{FilesCtx, FilesState, SendLimits, files_round};
+use super::queue::Queue;
 use crate::slow_remote::keys::MoverKeys;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{CopyRecord, FileRole, ItemKind, RetireNote};
@@ -43,6 +45,7 @@ use jkbase_control::store::{DataKeyState, SentObject, Store};
 use jkbase_seal::{Encoding, ObjectId};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
@@ -76,8 +79,11 @@ pub(crate) struct Worker {
     copy_state: CopyState,
     /// When the hourly control store last went, and the SHA-256 of what it sent.
     hourly_sent: Option<(Instant, [u8; 32])>,
-    /// Every bucket's Object Lock was found as it must be.
-    locks_ok: bool,
+    /// The bucket's Object Lock was found as it must be.
+    nightly_locked: bool,
+    hourly_locked: bool,
+    /// Database copies no round could send yet: one a project, newest wins, as in the job's queue.
+    held: Arc<Queue>,
 }
 
 pub(crate) fn now_unix() -> u64 {
@@ -106,7 +112,9 @@ impl Worker {
             files_state: FilesState::default(),
             copy_state: CopyState::default(),
             hourly_sent: None,
-            locks_ok: false,
+            nightly_locked: false,
+            hourly_locked: false,
+            held: Queue::new(),
         }
     }
 
@@ -119,15 +127,14 @@ impl Worker {
     /// control store if anything was sent, a data key waits for it, it is due, or an earlier
     /// round's final copy failed; then the hourly control store, if configured and due.
     pub(crate) async fn round(&mut self, jobs: Vec<DbCopy>) {
-        if !self.locks_ok {
-            if let Err(e) = self.setup.check_locks().await {
-                error!(error = %format!("{e:#}"),
-                    "off-host backups: a bucket's Object Lock is wrong; nothing is sent until it is fixed");
-                return;
-            }
-            self.locks_ok = true;
-        }
         for job in jobs {
+            self.held.offer(job);
+        }
+        self.check_locks().await;
+        if !self.nightly_locked {
+            return;
+        }
+        for job in self.held.drain() {
             match self.send_db_copy(&job).await {
                 Ok(true) => self.dirty = true,
                 Ok(false) => {}
@@ -162,6 +169,26 @@ impl Worker {
         }
     }
 
+    /// Check each bucket not yet found locked as it must be (module docs).
+    async fn check_locks(&mut self) {
+        if !self.nightly_locked {
+            match check_lock(&self.setup.sender, NIGHTLY_LOCK_DAYS).await {
+                Ok(()) => self.nightly_locked = true,
+                Err(e) => error!(error = %format!("{e:#}"),
+                    "off-host backups: the nightly bucket's lock check failed; nothing is sent until it passes"),
+            }
+        }
+        if let Some(hourly) = &self.setup.hourly
+            && !self.hourly_locked
+        {
+            match check_lock(hourly, HOURLY_LOCK_DAYS).await {
+                Ok(()) => self.hourly_locked = true,
+                Err(e) => error!(error = %format!("{e:#}"),
+                    "off-host backups: the hourly bucket's lock check failed; no hourly copies until it passes"),
+            }
+        }
+    }
+
     /// One round of index copies, if boot has handed over the object-store service.
     async fn send_copies(&mut self) {
         let Some(svc) = self.files.get().cloned() else {
@@ -170,7 +197,7 @@ impl Worker {
         let ctx = CopyCtx::new(
             &self.store,
             &self.setup.sender,
-            self.setup.hourly.as_ref(),
+            self.setup.hourly.as_ref().filter(|_| self.hourly_locked),
             &self.setup.work_dir,
         );
         let keys = MoverKeys::of(&self.setup.keys);
@@ -183,10 +210,10 @@ impl Worker {
         }
     }
 
-    /// Send the control store to the hourly bucket, if there is one, it is due, and its
+    /// Send the control store to the hourly bucket, if there is one whose lock is right, it is due, and its
     /// snapshot differs from the last one sent there (module docs).
     pub(crate) async fn send_hourly_control_store(&mut self) -> Result<()> {
-        let Some(hourly) = &self.setup.hourly else {
+        let Some(hourly) = self.setup.hourly.as_ref().filter(|_| self.hourly_locked) else {
             return Ok(());
         };
         if self

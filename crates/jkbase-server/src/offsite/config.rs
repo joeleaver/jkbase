@@ -15,7 +15,7 @@
 //!
 //! [hourly]                                         # optional: no section, no hourly copies
 //! bucket = "jkbase-backups-hourly-…"               # Standard class, a 2-day default lock
-//! credentials_file = "/etc/jkbase/backup-hourly-s3.env"
+//! credentials_file = "/etc/jkbase/backup-hourly-s3.env" # its own key; policy: see below
 //! # endpoint, region: default to the nightly bucket's
 //! ```
 //!
@@ -31,10 +31,16 @@
 //!   among the 30-day ones. Its copies are always sent as Standard (no minimum storage).
 //!   Endpoints are compared as URLs (scheme and host case, default port, trailing `/`), so
 //!   no spelling of the nightly bucket passes for another.
-//! - **Each bucket's lock is checked before any copy** ([`Setup::check_locks`]): Object Lock
-//!   on, Compliance mode, 30 days nightly and 2 hourly by default. A bucket that drifted
-//!   from that would keep copies shorter, or let them be deleted, while the keeper counts on
-//!   them; the worker sends nothing until it is fixed.
+//! - **Each bucket's lock is checked before any copy** ([`check_lock`]): Object Lock on,
+//!   Compliance mode, 30 days nightly and 2 hourly by default. A bucket that drifted from
+//!   that would keep copies shorter, or let them be deleted, while the keeper counts on them;
+//!   the worker sends that bucket nothing until it is fixed.
+//! - **Each key's policy** names its own bucket exactly (`arn:aws:s3:::<bucket>` and
+//!   `arn:aws:s3:::<bucket>/*`), never a wildcard. Allow `s3:PutObject`, `s3:GetObject`,
+//!   `s3:ListBucket`, `s3:ListBucketVersions` (the listing check before a record names a file)
+//!   and `s3:GetBucketObjectLockConfiguration` (the lock check); deny `s3:PutObjectRetention`
+//!   and `s3:PutObjectLegalHold`. Without the lock check's nothing is sent to that bucket;
+//!   without the listing's no index is copied.
 
 use super::keys::BackupKeys;
 use crate::key_pair_file::read_key_pair;
@@ -231,30 +237,24 @@ fn same_bucket(a: (&str, &str), b: (&str, &str)) -> Result<bool> {
 pub(crate) const NIGHTLY_LOCK_DAYS: u64 = 30;
 pub(crate) const HOURLY_LOCK_DAYS: u64 = 2;
 
-impl Setup {
-    /// Refuse a bucket whose Object Lock isn't on, in Compliance mode, with its default
-    /// retention: what every copy's safety rests on (module docs). Asked of the provider, so
-    /// the worker runs it before its first round and again after a failure.
-    pub(crate) async fn check_locks(&self) -> Result<()> {
-        let hourly = self.hourly.as_ref().map(|h| (h, HOURLY_LOCK_DAYS));
-        for (sender, days) in std::iter::once((&self.sender, NIGHTLY_LOCK_DAYS)).chain(hourly) {
-            let lock = sender
-                .bucket_lock()
-                .await
-                .with_context(|| format!("reading bucket {}'s Object Lock", sender.bucket()))?;
-            let ok = lock.enabled
-                && lock.mode.as_deref() == Some("COMPLIANCE")
-                && lock.days == Some(days);
-            if !ok {
-                bail!(
-                    "bucket {} must have Object Lock on, in COMPLIANCE mode, with a \
-                     {days}-day default retention; it has {lock:?}",
-                    sender.bucket()
-                );
-            }
-        }
-        Ok(())
+/// Refuse `sender`'s bucket unless its Object Lock is on, in Compliance mode, with a default
+/// retention of `days`: what every copy's safety rests on (module docs). Asked of the provider,
+/// so the worker runs it before its first round and again after a failure. A provider that
+/// won't say is an error of its own, never reported as a wrong lock.
+pub(crate) async fn check_lock(sender: &Sender, days: u64) -> Result<()> {
+    let lock = sender
+        .bucket_lock()
+        .await
+        .with_context(|| format!("couldn't read bucket {}'s Object Lock", sender.bucket()))?;
+    let ok = lock.enabled && lock.mode.as_deref() == Some("COMPLIANCE") && lock.days == Some(days);
+    if !ok {
+        bail!(
+            "bucket {} must have Object Lock on, in COMPLIANCE mode, with a {days}-day default \
+             retention; it has {lock:?}",
+            sender.bucket()
+        );
     }
+    Ok(())
 }
 
 /// Make `dir` (0700, ours, a real directory) and remove what an interrupted run left in it.

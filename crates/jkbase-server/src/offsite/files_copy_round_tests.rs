@@ -13,10 +13,14 @@ const OTHER: &str = "proj2";
 
 /// A second project of the same tenant, with an object store of its own and no data key.
 async fn other_project(c: &CopyRig) {
+    project(c, OTHER).await;
+}
+
+async fn project(c: &CopyRig, id: &str) -> ObjectStore {
     c.r.control
         .create_project(&Project {
-            id: OTHER.into(),
-            name: OTHER.into(),
+            id: id.into(),
+            name: id.into(),
             tenant_id: Some(TENANT.into()),
             current_version: None,
             state: ProjectState::Stopped,
@@ -26,8 +30,48 @@ async fn other_project(c: &CopyRig) {
             offsite_backup: false,
         })
         .unwrap();
-    let store = ObjectStore::open(c.r.data_dir().join("objectstore").join(OTHER)).unwrap();
+    let store = ObjectStore::open(c.r.data_dir().join("objectstore").join(id)).unwrap();
     store.create_bucket("bkt").await.unwrap();
+    store
+}
+
+/// Project `id` with `keys` sent off-host under its confirmed data key, ready to copy.
+async fn sent_project(c: &mut CopyRig, id: &str, keys: &[&str]) {
+    let store = project(c, id).await;
+    for k in keys {
+        store
+            .put_object_with("bkt", k, k.as_bytes(), Default::default())
+            .await
+            .unwrap();
+    }
+    drop(store);
+    let generation = c.r.control.project_generation(id).unwrap().unwrap();
+    let k = &c.r.keys;
+    c.r.control
+        .ensure_project_data_key(id, &generation, &k.host_key, &k.recovery)
+        .unwrap();
+    let pending = c.r.control.pending_project_data_keys().unwrap();
+    c.r.control.confirm_project_data_keys(&pending).unwrap();
+    c.r.round().await;
+}
+
+/// Index copies in `id`'s catalogue.
+fn copies_of(c: &CopyRig, id: &str) -> usize {
+    let items = c.r.control.list_backup_items(id).unwrap();
+    let copies = |(item, _): &(ItemId, _)| c.r.control.list_backup_copies(item).unwrap().len();
+    items.iter().map(copies).sum()
+}
+
+/// Every file a paused copy keeps in the work dir can be opened, which redb refuses while
+/// anyone has it open: the wait between turns holds no database, so no page cache.
+fn assert_no_database_open(c: &CopyRig) {
+    let mut files = 0;
+    for f in std::fs::read_dir(&c.work).unwrap() {
+        let path = f.unwrap().path();
+        jkbase_objectstore::PartsByFile::open(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        files += 1;
+    }
+    assert_eq!(files, 2, "the staged index and its sorted parts");
 }
 
 /// A copy with no time to spare stops after each page and carries on next turn from where
@@ -48,6 +92,7 @@ async fn a_copy_over_its_budget_carries_on_next_round() {
                 paused += 1;
                 assert_eq!(state.under_way(), 1);
                 assert!(c.copies().is_empty() && c.records().is_empty());
+                assert_no_database_open(&c);
             }
             o => break o,
         }
@@ -68,8 +113,8 @@ async fn a_copy_over_its_budget_carries_on_next_round() {
     assert_eq!(ids(&entries), c.live_part_ids().await);
 }
 
-/// A round past its limit stops after the turn it is on, and the next starts after it; a
-/// copy under way goes first whatever the order.
+/// A round past its limit stops after the turn it is on, and the next starts after it,
+/// a copy under way or not.
 #[tokio::test]
 async fn a_round_stops_at_its_limit_and_the_next_resumes() {
     let mut c = copy_rig(true).await;
@@ -92,12 +137,110 @@ async fn a_round_stops_at_its_limit_and_the_next_resumes() {
     assert_eq!(c.copy_round(&mut state).await.paused, 1);
     for _ in 0..2 {
         let r = c.copy_round(&mut state).await;
-        assert_eq!(
-            (r.paused, r.keys_pending),
-            (1, false),
-            "the copy under way first"
-        );
+        assert_eq!((r.paused, r.keys_pending), (0, true), "{OTHER}'s turn");
+        let r = c.copy_round(&mut state).await;
+        assert_eq!((r.paused, r.keys_pending), (1, false), "{PROJECT}'s again");
     }
+}
+
+/// However many big copies are under way, every project gets a turn within one time round, a
+/// round taking one turn here; and every big one finishes.
+#[tokio::test]
+async fn big_copies_delay_nobody_and_still_finish() {
+    let mut c = copy_rig(false).await;
+    c.put_sent(&["a", "b", "c", "d"]).await;
+    sent_project(&mut c, "proj2", &["a", "b", "c", "d", "e", "f"]).await;
+    sent_project(&mut c, "proj3", &["a"]).await;
+    (c.round_wall, c.budget, c.page) = (Duration::ZERO, Duration::ZERO, 1);
+    let all = [PROJECT, "proj2", "proj3"];
+    let mut state = CopyState::default();
+    for round in 0..3 * 10 {
+        let turn = all[round % 3];
+        let (before, copies) = (state.under_way(), copies_of(&c, turn));
+        let r = c.copy_round(&mut state).await;
+        if round < 3 {
+            assert_eq!((r.paused, state.under_way()), (1, before + 1), "{turn}");
+        }
+        if r.nightly == 1 {
+            assert_eq!(copies_of(&c, turn), copies + 1, "round {round} is {turn}'s");
+        }
+    }
+    assert_eq!(all.map(|p| copies_of(&c, p)), [1, 1, 1]);
+    assert_eq!(state.under_way(), 0);
+}
+
+/// With every place to wait half done taken, one more big copy queues for one, taking no turn
+/// from anyone else meanwhile; it gets the place once free, and finishes.
+#[tokio::test]
+async fn copies_waiting_half_done_are_bounded_and_the_rest_queue() {
+    let mut c = copy_rig(false).await;
+    c.put_sent(&["a", "b", "c", "d"]).await;
+    sent_project(&mut c, "proj2", &["a", "b", "c", "d"]).await;
+    project(&c, "proj3").await; // its key never confirmed: each turn it gets shows
+    (c.round_wall, c.budget, c.page) = (Duration::ZERO, Duration::ZERO, 1);
+    c.max_paused = 1;
+    let mut state = CopyState::default();
+    let (mut queued, mut since_third) = (0, 0);
+    for _ in 0..30 {
+        let r = c.copy_round(&mut state).await;
+        assert!(state.under_way() <= 1);
+        queued += r.queued;
+        since_third = if r.keys_pending { 0 } else { since_third + 1 };
+        assert!(since_third < 3, "proj3 waited more than one time round");
+        if copies_of(&c, PROJECT) == 0 {
+            assert_eq!(copies_of(&c, "proj2"), 0, "no place yet");
+        }
+    }
+    assert_eq!(queued, 1, "asked once, then waited without a turn");
+    assert_eq!([PROJECT, "proj2"].map(|p| copies_of(&c, p)), [1, 1]);
+    assert!(state.waiting.is_empty() && state.under_way() == 0);
+    c.assert_work_dir_empty();
+}
+
+/// Places go to the queue in order, and to someone not in it only once all of it has one.
+#[test]
+fn places_go_first_come_first_served() {
+    let state = CopyState {
+        waiting: ["b".to_string(), "a".into()].into(),
+        ..CopyState::default()
+    };
+    let places = |max| ["b", "a", "new"].map(|p| state.has_place(p, max));
+    assert_eq!(places(0), [false, false, false]);
+    assert_eq!(places(1), [true, false, false]);
+    assert_eq!(places(2), [true, true, false]);
+    assert_eq!(places(3), [true, true, true]);
+}
+
+/// A project deleted and registered again while its copy waits: the old incarnation's copy is
+/// dropped, nothing of it is ever recorded, and the new one gets a copy of its own.
+#[tokio::test]
+async fn a_recreated_project_drops_the_old_ones_copy() {
+    let mut c = copy_rig(true).await;
+    c.put_sent(&["a", "b", "c"]).await;
+    (c.budget, c.page) = (Duration::ZERO, 1);
+    let (old, old_gen) = (c.item(), c.r.inc().generation);
+    let mut state = CopyState::default();
+    assert_eq!(c.turn(&mut state).await.unwrap(), Outcome::Paused);
+    assert_eq!(state.jobs[PROJECT].0.generation, old_gen);
+
+    let row = c.r.control.tombstone_project(PROJECT).unwrap().unwrap();
+    c.r.control.delete_project_data_key(PROJECT).unwrap();
+    assert!(c.r.control.clear_project_tombstone(PROJECT).unwrap());
+    c.r.control.create_project(&row).unwrap();
+    c.r.confirm_key();
+    let new_gen = c.r.inc().generation;
+    assert_ne!(new_gen, old_gen);
+    assert_eq!(c.turn(&mut state).await.unwrap(), Outcome::Paused);
+    let job = &state.jobs[PROJECT].0;
+    assert_eq!(job.generation, new_gen, "started again, not carried on");
+    assert_eq!(job.item, c.item());
+    while c.turn(&mut state).await.unwrap() == Outcome::Paused {}
+    assert_eq!(c.copies().len(), 1);
+    assert_ne!(c.item(), old);
+    assert!(c.r.control.list_backup_copies(&old).unwrap().is_empty());
+    let rec = c.record(&c.r.s3, &c.copies()[0]).await;
+    assert_eq!(rec.item, c.item());
+    c.assert_work_dir_empty();
 }
 
 /// A delete draining the project mid-copy ends it at once: no record, no row, no list

@@ -130,6 +130,14 @@ pub struct PartsByFile {
 }
 
 impl PartsByFile {
+    /// Open the scratch file at `path` again; never creates one. A copy that waits for its next
+    /// turn keeps only the file, not an open database and its cache.
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            db: db_builder().open(path)?,
+        })
+    }
+
     /// Up to `limit` parts after file id `after`, in file-id order.
     pub fn page(&self, after: Option<&str>, limit: usize) -> Result<Vec<ViewPart>> {
         let r = self.db.begin_read()?;
@@ -163,7 +171,7 @@ impl BackupCopyReader {
     /// Open the copy at `path`; never creates one.
     pub fn open(path: &Path) -> Result<Self> {
         Ok(Self {
-            db: Database::open(path)?,
+            db: db_builder().open(path)?,
         })
     }
 
@@ -175,7 +183,7 @@ impl BackupCopyReader {
         dst: &Path,
         skip: &std::collections::HashSet<String>,
     ) -> Result<(PartsByFile, std::collections::HashMap<String, u64>)> {
-        let db = Database::create(dst)?;
+        let db = db_builder().create(dst)?;
         let mut live = std::collections::HashMap::new();
         let w = db.begin_write()?;
         {
