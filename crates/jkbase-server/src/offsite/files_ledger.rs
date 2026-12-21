@@ -1,0 +1,262 @@
+//! The segment sender's side of the backup ledger (`jkbase_control::store::backup_ledger`):
+//! what a project's copies name off-host, the tail of sent files nothing names any more, and
+//! the reservation each send holds while its bytes are in flight.
+//!
+//! **Order** (P0-LED-1): an outbox row reaches the tail BEFORE the named total drops, and a
+//! reservation is given back only AFTER the named total grew. A crash in between counts a file
+//! twice, never not at all: the limit only ever errs toward refusing a send, and every byte
+//! the provider locks is counted until its lock runs out.
+//!
+//! **Letting go** (P0-LED-2): a version's uploads are in neither the named total nor the
+//! outbox until it is named. However the sender lets go of one without naming it (a delete's
+//! drain, an error, a failed send), [`let_go`] counts each of its files, sent or in flight,
+//! in the tail by file id before its booking goes. Whatever a crash left uncounted is found
+//! again from the engine: by the incarnation's first pass ([`sweep_page`], after the journal is
+//! resolved) or, for a deleted one, by [`count_all`] before its root is removed.
+
+use super::files_send::Incarnation;
+use super::now_unix;
+use anyhow::{Result, bail};
+use jkbase_control::store::{LedgerOwner, Reserve, Store, TailEntry};
+use jkbase_objectstore::{BackupJob, ObjectStore, UnnamedSegment};
+use tracing::warn;
+
+/// Outbox rows moved to the tail per index read.
+const DRAIN: usize = 256;
+/// Most outbox reads in one hand-over. A tenant deleting faster than this drains leaves the
+/// rest for the next hand-over, and the named total waits with them (see [`hand_over`]).
+const MAX_DRAINS: usize = 64;
+/// `segment_sent` rows per sweep page, and journal rows per page of [`count_all`].
+pub(super) const SWEEP: usize = 4_096;
+
+const GONE: &str = "the project was deleted or recreated during the pass";
+
+/// A send's booking against its owner's limit, given back however the send ends: dropped on
+/// error, on a delete's drain, and after [`hand_over`] on success.
+pub(super) struct Held<'a> {
+    control: &'a Store,
+    owner: LedgerOwner<'a>,
+    bytes: u64,
+    files: u64,
+}
+
+impl<'a> Held<'a> {
+    /// Book `bytes` and `files` for `owner`, or `None` if they don't fit: the ledger has
+    /// recorded the refusal (and any level change) itself.
+    pub(super) fn take(
+        control: &'a Store,
+        owner: LedgerOwner<'a>,
+        bytes: u64,
+        files: u64,
+    ) -> Result<Option<Self>> {
+        Ok(
+            match control.reserve_backup(owner, bytes, files, now_unix())? {
+                Reserve::Granted => Some(Self {
+                    control,
+                    owner,
+                    bytes,
+                    files,
+                }),
+                Reserve::Refused => None,
+            },
+        )
+    }
+}
+
+impl Held<'_> {
+    /// Keep the booking: what it covers couldn't be counted. It stays until the next start
+    /// resets it, when the first pass (or the delete) counts the files from the engine.
+    pub(super) fn keep(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self
+            .control
+            .release_backup(self.owner, self.bytes, self.files)
+        {
+            // Left booked until the next start resets it: refuses early, never over-sends.
+            warn!(error = %e, "off-host files: giving back a reservation failed");
+        }
+    }
+}
+
+/// Count `files` in `inc`'s tail by file id, at `now`. `true` if any was new.
+pub(super) fn count_files(
+    control: &Store,
+    inc: &Incarnation,
+    files: &[(String, UnnamedSegment)],
+    now: u64,
+) -> Result<bool> {
+    if files.is_empty() {
+        return Ok(false);
+    }
+    let entries: Vec<_> = files
+        .iter()
+        .map(|(id, r)| TailEntry {
+            file_id: id,
+            bytes: r.sealed_bytes,
+            sent_unix: r.sent_unix,
+        })
+        .collect();
+    match control.add_backup_tail(&inc.id, &inc.generation, &entries, now)? {
+        Some(n) => Ok(n > 0),
+        None => bail!(GONE),
+    }
+}
+
+/// The sender lets go of `job` without naming it (module docs): its files, sent or in flight,
+/// to the tail, then what the engine can release to the outbox, then the outbox and the named
+/// total (a version named just before the cut lands there). Call while its booking is held.
+/// `Ok(changed)`; on an error the booking must be kept.
+pub(super) async fn let_go(
+    control: &Store,
+    store: &ObjectStore,
+    inc: &Incarnation,
+    job: &BackupJob,
+) -> Result<bool> {
+    let now = now_unix();
+    let counted = count_files(control, inc, &store.job_uploads(job, now).await?, now)?;
+    store.release_job(job).await?;
+    Ok(hand_over(control, store, inc).await? | counted)
+}
+
+/// One page of the sweep after segment `after`: orphans to the outbox, live versions' unnamed
+/// files to the tail. Returns where the next page starts (`None`: done) and whether the
+/// ledger changed. Only with no send in flight.
+pub(super) async fn sweep_page(
+    control: &Store,
+    store: &ObjectStore,
+    inc: &Incarnation,
+    after: Option<&str>,
+) -> Result<(Option<String>, bool)> {
+    let page = store.settle_uploads(after, SWEEP).await?;
+    let counted = count_files(control, inc, &page.unnamed, now_unix())?;
+    Ok((page.next, counted))
+}
+
+/// The delete's step before `project_id`'s root goes (P0-LED-2): [`count_all`] for the
+/// incarnation its tombstone names. Nothing to do without one: a root with neither row nor
+/// tombstone (the create-time purge, the boot sweep of orphans) outlived a delete from before
+/// tombstones, and a tombstone without a generation one from before generations; the sender
+/// never sends for either (it sends only under a registered generation). `now`: the counting
+/// time (the server's clock; a test's own).
+pub(crate) async fn count_deleted(
+    control: &Store,
+    store: &ObjectStore,
+    project_id: &str,
+    now: u64,
+) -> Result<()> {
+    let Some(tomb) = control.get_project_tombstone(project_id)? else {
+        return Ok(());
+    };
+    let Some(generation) = tomb.generation else {
+        return Ok(());
+    };
+    let inc = Incarnation {
+        id: project_id.to_string(),
+        generation,
+        tenant: tomb.tenant_id,
+    };
+    count_all(control, store, &inc, now).await
+}
+
+/// Before a deleted incarnation's root is removed, under its drained gate: every off-host file
+/// its index still knows of and the ledger may not (journalled uploads at their journalled
+/// size, unnamed sent files, the outbox, a named total above the retired one) is counted. The
+/// ledger dedupes by file id, so a repeat after a crash adds nothing. A journalled upload counts
+/// from `now`, not its journalled start: its lock starts when it completes, which under a
+/// drained gate it has by now or never will.
+async fn count_all(
+    control: &Store,
+    store: &ObjectStore,
+    inc: &Incarnation,
+    now: u64,
+) -> Result<()> {
+    let mut after: Option<String> = None;
+    loop {
+        let page = store.pending_sends(after.as_deref(), SWEEP).await?;
+        let Some(last) = page.last() else { break };
+        after = Some(last.segment.clone());
+        let files: Vec<_> = page
+            .iter()
+            .map(|p| {
+                let u = UnnamedSegment {
+                    segment: p.segment.clone(),
+                    sealed_bytes: p.sealed_size,
+                    files: 1,
+                    sent_unix: now,
+                };
+                (p.file_id.clone(), u)
+            })
+            .collect();
+        count_files(control, inc, &files, now)?;
+    }
+    let mut after: Option<String> = None;
+    loop {
+        let (next, _) = sweep_page(control, store, inc, after.as_deref()).await?;
+        match next {
+            Some(n) => after = Some(n),
+            None => break,
+        }
+    }
+    while !drain_outbox(control, store, inc).await?.1 {}
+    named_total(control, store, inc).await?;
+    Ok(())
+}
+
+/// Move `store`'s outbox to the tail of `inc`, then set its named total. The total is read
+/// FIRST: a version a tenant unnames meanwhile is then in both, never in neither. With rows
+/// left over (a tenant unnaming faster than [`MAX_DRAINS`] reads), the total is left as it
+/// was: it may still name what the left-over rows hold, which errs toward counting them twice.
+/// `Ok(changed)`: whether the tail or the named total moved.
+pub(super) async fn hand_over(
+    control: &Store,
+    store: &ObjectStore,
+    inc: &Incarnation,
+) -> Result<bool> {
+    let named = store.backup_named().await?;
+    let (counted, done) = drain_outbox(control, store, inc).await?;
+    if !done {
+        return Ok(counted);
+    }
+    Ok(set_named(control, inc, named)? | counted)
+}
+
+/// Up to [`MAX_DRAINS`] outbox reads into the tail: `(any counted, outbox empty)`.
+async fn drain_outbox(
+    control: &Store,
+    store: &ObjectStore,
+    inc: &Incarnation,
+) -> Result<(bool, bool)> {
+    let mut counted = false;
+    for _ in 0..MAX_DRAINS {
+        let rows = store.drain_unnamed(DRAIN).await?;
+        counted |= count_files(control, inc, &rows, now_unix())?;
+        let ids: Vec<String> = rows.into_iter().map(|(id, _)| id).collect();
+        // Recorded first: a crash before this forget re-adds rows the ledger skips by file id.
+        store.forget_unnamed(&ids).await?;
+        if ids.len() < DRAIN {
+            return Ok((counted, true));
+        }
+    }
+    Ok((counted, false))
+}
+
+async fn named_total(control: &Store, store: &ObjectStore, inc: &Incarnation) -> Result<bool> {
+    let named = store.backup_named().await?;
+    set_named(control, inc, named)
+}
+
+fn set_named(control: &Store, inc: &Incarnation, (bytes, files): (u64, u64)) -> Result<bool> {
+    match control.set_backup_named(&inc.id, &inc.generation, bytes, files)? {
+        Some(changed) => Ok(changed),
+        None => bail!(GONE),
+    }
+}
+
+#[cfg(test)]
+#[path = "files_ledger_tests.rs"]
+mod tests;

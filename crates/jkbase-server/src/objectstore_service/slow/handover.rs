@@ -1,9 +1,12 @@
 //! Removing an object-store root without losing its remote segments (design, "Deletion"). The
 //! index is the only list of a project's slow-tier segments — live, pending and garbage — so
 //! before a root goes, every one moves to the control store's remote-delete queue, which
-//! outlives the project, and its early deletes are charged to the owner's ledger. Any failure
-//! keeps the root: the next pass (a delete's retry, the next boot) tries again. Without this we
-//! would pay for unreadable bytes forever.
+//! outlives the project, and its early deletes are charged to the owner's ledger. It is also
+//! the only list of the off-host backup's files no ledger total holds yet (a send cut by the
+//! delete or a crash): those are counted into the owner's backup ledger first
+//! (`offsite::files_ledger::count_deleted`, P0-LED-2). Any failure keeps the root: the next pass
+//! (a delete's retry, the next boot) tries again. Without this we would pay for unreadable
+//! bytes forever, or let a tenant's locked bytes escape its limit.
 //!
 //! Callers: project delete and the create-time purge (through [`ObjectStoreHooks`], holding the
 //! project's drained write gate — what stops the mover) and the boot sweep of unregistered,
@@ -47,9 +50,12 @@ pub(crate) async fn hand_over_root(
         Ok(Err(e)) => return Err(format!("kept {}: open: {e}", root.display())),
         Err(e) => return Err(format!("kept {}: open: {e}", root.display())),
     };
+    let counted =
+        crate::offsite::files_ledger::count_deleted(control, &store, project_id, now_secs()).await;
     let records = store.all_remote_ids().await;
     // Close the index before the tree goes (its last flush must not land in a removed dir).
     let _ = tokio::task::spawn_blocking(move || drop(store)).await;
+    counted.map_err(|e| format!("kept {}: backup ledger: {e:#}", root.display()))?;
     let records = records.map_err(|e| format!("kept {}: list remote: {e}", root.display()))?;
     if !records.is_empty() {
         let control = control.clone();

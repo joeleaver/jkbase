@@ -1,4 +1,5 @@
-//! One round of off-host backups: database copies, retire notes, then the control store.
+//! One round of off-host backups: database copies, local object-store files, retire notes,
+//! then the control store.
 //! Design: docs/cold-storage-tier-design.md, "What is backed up" and "Encryption and keys".
 //!
 //! - **Order in each round** (P0-OFF-1): files first, then a copy record naming exactly the
@@ -16,8 +17,15 @@
 //!   item (the keeper ignores, and alerts on, a note with copies still arriving).
 //! - **Failures never touch local backups**: they are logged, and the next night's local
 //!   backup is offered again.
+//! - **Local files go after the database copies** ([`super::files_send`]): their passes are
+//!   bounded, but a round over many projects is long, and a database copy is due now. A data
+//!   key a files pass minted or found pending makes the round end with the control store,
+//!   which confirms it for the next round.
 
+use super::FilesSource;
 use super::config::{SNAPSHOT_PREFIX, Setup};
+use super::files_send::{FilesCtx, FilesState, SendLimits, files_round};
+use crate::slow_remote::keys::MoverKeys;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{CopyRecord, FileRole, ItemKind, RetireNote};
 use jkbase_control::store::{DataKeyState, SentObject, Store};
@@ -48,6 +56,8 @@ pub(crate) struct Worker {
     store: Store,
     /// Something reached the provider that the last control-store copy doesn't describe.
     dirty: bool,
+    files: FilesSource,
+    files_state: FilesState,
 }
 
 pub(crate) fn now_unix() -> u64 {
@@ -67,11 +77,13 @@ impl Drop for Scratch {
 }
 
 impl Worker {
-    pub(crate) fn new(setup: Setup, store: Store) -> Self {
+    pub(crate) fn new(setup: Setup, store: Store, files: FilesSource) -> Self {
         Self {
             setup,
             store,
             dirty: false,
+            files,
+            files_state: FilesState::default(),
         }
     }
 
@@ -80,8 +92,9 @@ impl Worker {
         &self.setup.keys
     }
 
-    /// One round: `jobs`, then retire notes, then the control store if anything was sent, it
-    /// is due, or an earlier round's final copy failed.
+    /// One round: `jobs`, then local files, then retire notes, then the control store if
+    /// anything was sent, a data key waits for it, it is due, or an earlier round's final copy
+    /// failed.
     pub(crate) async fn round(&mut self, jobs: Vec<DbCopy>) {
         for job in jobs {
             match self.send_db_copy(&job).await {
@@ -91,6 +104,7 @@ impl Worker {
                     "off-host database copy failed; the next local backup is offered again"),
             }
         }
+        self.send_files().await;
         match self.send_retire_notes().await {
             Ok(0) => {}
             Ok(_) => self.dirty = true,
@@ -110,6 +124,28 @@ impl Worker {
             && let Err(e) = self.send_control_store().await
         {
             warn!(error = %format!("{e:#}"), "off-host control-store copy failed; retried next round");
+        }
+    }
+
+    /// One round of local files, if boot has handed over the object-store service.
+    async fn send_files(&mut self) {
+        let Some(svc) = self.files.get().cloned() else {
+            return;
+        };
+        let ctx = FilesCtx {
+            control: &self.store,
+            sender: &self.setup.sender,
+            limits: SendLimits::default(),
+        };
+        let keys = MoverKeys::of(&self.setup.keys);
+        match files_round(ctx, keys, &svc, &mut self.files_state).await {
+            // A pending key waits for the copy to confirm it; a moved ledger is what a restore
+            // of the control store must not lose (the tail outlives the files' projects).
+            Ok(r) if r.keys_pending || r.ledger_changed => self.dirty = true,
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "off-host files: round failed; retried next round")
+            }
         }
     }
 

@@ -15,11 +15,23 @@
 //!
 //! Uploads of a version that is never named (the sender gave up, or died, while a newer
 //! version replaced it) go to the outbox through [`Index::release_job`] or, after a
-//! restart, [`Index::settle_uploads`].
+//! restart, [`Index::settle_uploads`]. Until then they are in neither the named counters
+//! nor the outbox: a sender letting go of a version reads them ([`Index::job_uploads`]),
+//! and a restart or a delete ([`Index::settle_uploads`], [`Index::pending_sends`]), for
+//! the ledger to count by file id.
 
 use super::backup::*;
 use super::*;
-use crate::store::{BackupJob, MarkOutcome, PendingSend, SentSegment, UnnamedSegment};
+use crate::store::{BackupJob, MarkOutcome, PendingSend, SentSegment, SettlePage, UnnamedSegment};
+use std::ops::Bound;
+
+/// Rows from `after` (exclusive), or from the start.
+fn from(after: Option<&str>) -> (Bound<&str>, Bound<&str>) {
+    (
+        after.map_or(Bound::Unbounded, Bound::Excluded),
+        Bound::Unbounded,
+    )
+}
 
 impl Index {
     /// Up to `limit` queued keys, longest waiting first, each as its live version, read in
@@ -77,15 +89,16 @@ impl Index {
         Ok(out)
     }
 
-    /// Journal that segment `seg` of `job` is about to be uploaded as file `file_id`. Must
-    /// commit before the first byte leaves. A repeat with the same file id is a no-op; a
-    /// different one is refused (the earlier upload would be lost track of), as is a
-    /// segment already sent.
+    /// Journal that segment `seg` of `job` is about to be uploaded as file `file_id`, sealing
+    /// to `sealed_size` bytes. Must commit before the first byte leaves. A repeat with the
+    /// same file id is a no-op; a different one is refused (the earlier upload would be lost
+    /// track of), as is a segment already sent.
     pub fn begin_segment_send(
         &self,
         job: &BackupJob,
         seg: &str,
         file_id: &str,
+        sealed_size: u64,
         now: u64,
     ) -> Result<()> {
         let bad = |why: String| Err(ObjectError::InvalidArgument(why));
@@ -118,6 +131,7 @@ impl Index {
             let row = SendPendingRow {
                 file_id: file_id.to_string(),
                 since: now,
+                sealed_size,
                 owner: Owner {
                     bucket: job.bucket.clone(),
                     key: job.key.clone(),
@@ -161,21 +175,39 @@ impl Index {
         self.write(|w| Ok(w.open_table(SEND_PENDING)?.remove(seg)?.is_some()))
     }
 
-    /// Every upload begun and not finished, for the server to resolve after a restart.
-    pub fn pending_sends(&self) -> Result<Vec<PendingSend>> {
+    /// Up to `limit` uploads begun and not finished, in segment order after `after`, for the
+    /// server to resolve after a restart (or to count at a delete).
+    pub fn pending_sends(&self, after: Option<&str>, limit: usize) -> Result<Vec<PendingSend>> {
         let r = self.db.begin_read()?;
+        let (manifests, ks) = (r.open_table(MANIFESTS)?, r.open_table(KEY_STATE)?);
         let mut out = Vec::new();
-        for item in r.open_table(SEND_PENDING)?.iter()? {
+        for item in r
+            .open_table(SEND_PENDING)?
+            .range::<&str>(from(after))?
+            .take(limit)
+        {
             let (id, v) = item?;
             let row: SendPendingRow = serde_json::from_slice(v.value())
                 .map_err(|_| ObjectError::CorruptMeta(id.value().to_string()))?;
+            let segment = id.value().to_string();
+            let k = obj_key(&row.owner.bucket, &row.owner.key);
+            let live = ks
+                .get(k.as_slice())?
+                .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok())
+                .filter(|s| s.change == row.owner.change)
+                .and_then(|_| manifests.get(k.as_slice()).ok().flatten())
+                .and_then(|m| segments_of(m.value()))
+                .and_then(|segs| segs.into_iter().find(|s| s.id == segment))
+                .filter(|s| s.remote.is_none());
             out.push(PendingSend {
-                segment: id.value().to_string(),
+                segment,
                 file_id: row.file_id,
                 since: row.since,
+                sealed_size: row.sealed_size,
                 bucket: row.owner.bucket,
                 key: row.owner.key,
                 change: row.owner.change,
+                live,
             });
         }
         Ok(out)
@@ -264,21 +296,24 @@ impl Index {
         })
     }
 
-    /// Move to the outbox every sent file of a version that is neither named nor live: what
-    /// a sender that died mid-version leaves once the key changed. Only while no send is
-    /// in flight (at the sender's start): a version being sent for is in neither state yet.
-    /// One pass over `segment_sent`. Returns how many moved.
-    pub fn settle_uploads(&self) -> Result<usize> {
+    /// Up to `limit` rows of `segment_sent` after `after`: move to the outbox each sent file
+    /// of a version neither named nor live (what a sender that died mid-version leaves once
+    /// the key changed), and hand back each of a live version not named, for the ledger. Only
+    /// while no send is in flight (a pass's start, a delete): a version being sent for is in
+    /// neither state yet. Bounded per call, so a sweep holds the index for one page at a time.
+    pub fn settle_uploads(&self, after: Option<&str>, limit: usize) -> Result<SettlePage> {
         self.write(|w| {
-            let mut orphans = Vec::new();
+            let (mut page, mut orphans, mut read) = (SettlePage::default(), Vec::new(), 0);
             {
                 let (ss, ks, sent) = (
                     w.open_table(SEGMENT_SENT)?,
                     w.open_table(KEY_STATE)?,
                     w.open_table(BACKUP_SENT)?,
                 );
-                for item in ss.iter()? {
+                for item in ss.range::<&str>(from(after))?.take(limit) {
                     let (id, v) = item?;
+                    read += 1;
+                    page.next = Some(id.value().to_string());
                     let Ok(row) = serde_json::from_slice::<SegmentSentRow>(v.value()) else {
                         continue;
                     };
@@ -291,16 +326,67 @@ impl Index {
                         .get(k.as_slice())?
                         .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok())
                         .is_some_and(|s| s.change == row.owner.change);
-                    if !named && !live {
-                        orphans.push(id.value().to_string());
+                    match (named, live) {
+                        (true, _) => {}
+                        (false, true) => page
+                            .unnamed
+                            .push((row.sent.file_id.clone(), unnamed_of(id.value(), &row))),
+                        (false, false) => orphans.push(id.value().to_string()),
                     }
                 }
+            }
+            if read < limit {
+                page.next = None;
             }
             for id in &orphans {
                 unname_segment(w, id)?;
             }
-            Ok(orphans.len())
+            page.moved = orphans.len();
+            Ok(page)
         })
+    }
+
+    /// The files `job`'s send left that nothing counts: unless `job` is its key's named
+    /// version (the named counters hold it), each segment sent for it and each upload
+    /// journalled for it, at its journalled size and from `now`: its lock starts when it
+    /// completes, and an upload let go of has completed by now or never will (its start would
+    /// end the tail before the lock). Keyed by file id; for a sender letting go of `job`,
+    /// before its booking is given back.
+    pub fn job_uploads(&self, job: &BackupJob, now: u64) -> Result<Vec<(String, UnnamedSegment)>> {
+        let r = self.db.begin_read()?;
+        let k = obj_key(&job.bucket, &job.key);
+        let named = r
+            .open_table(BACKUP_SENT)?
+            .get(k.as_slice())?
+            .and_then(|v| serde_json::from_slice::<SentRow>(v.value()).ok())
+            .is_some_and(|s| s.change == job.change);
+        if named {
+            return Ok(Vec::new());
+        }
+        let ours = |o: &Owner| o.change == job.change && o.bucket == job.bucket && o.key == job.key;
+        let (ss, p) = (r.open_table(SEGMENT_SENT)?, r.open_table(SEND_PENDING)?);
+        let mut out = Vec::new();
+        for s in &job.segments {
+            let sent = ss
+                .get(s.id.as_str())?
+                .and_then(|v| serde_json::from_slice::<SegmentSentRow>(v.value()).ok());
+            if let Some(row) = sent.filter(|r| ours(&r.owner)) {
+                out.push((row.sent.file_id.clone(), unnamed_of(&s.id, &row)));
+            }
+            let pending = p
+                .get(s.id.as_str())?
+                .and_then(|v| serde_json::from_slice::<SendPendingRow>(v.value()).ok());
+            if let Some(row) = pending.filter(|r| ours(&r.owner)) {
+                let u = UnnamedSegment {
+                    segment: s.id.clone(),
+                    sealed_bytes: row.sealed_size,
+                    files: u64::from(row.owner.first),
+                    sent_unix: now,
+                };
+                out.push((row.file_id, u));
+            }
+        }
+        Ok(out)
     }
 
     /// Up to `n` outbox rows `(file id, row)`, in file-id order, for the ledger to record

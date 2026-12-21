@@ -59,10 +59,16 @@ pub struct PendingSend {
     pub file_id: String,
     /// Unix secs the send began.
     pub since: u64,
+    /// What the upload seals to, as journalled: what it counts if it can only be counted.
+    pub sealed_size: u64,
     pub bucket: String,
     pub key: String,
     /// The version it was sent for ([`BackupJob::change`]).
     pub change: u64,
+    /// The segment as that version's manifest holds it, if the version is still the key's
+    /// live one and the segment still local: the bytes a check of the upload reseals. `None`
+    /// once the version is gone: its file is only to be counted, never named.
+    pub live: Option<SegRef>,
 }
 
 /// A sent file no index copy will name again, for the ledger: its bytes stay at the
@@ -78,6 +84,18 @@ pub struct UnnamedSegment {
     pub files: u64,
     /// Unix secs the upload finished: when its lock began.
     pub sent_unix: u64,
+}
+
+/// One bounded step of [`settle_uploads`](crate::ObjectStore::settle_uploads).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettlePage {
+    /// Sent files of versions neither named nor live, moved to the outbox.
+    pub moved: usize,
+    /// Sent files of live versions not named (a send let go of, or cut by a restart), keyed
+    /// by file id: nothing else counts them until the version is named.
+    pub unnamed: Vec<(String, UnnamedSegment)>,
+    /// The segment id to resume after; `None` once the last row was read.
+    pub next: Option<String>,
 }
 
 /// How a [`mark_sent`](crate::ObjectStore::mark_sent) ended. A customer's overwrite or
@@ -107,7 +125,7 @@ pub struct BackupView {
     /// order. Slow-tier segments are never parts: the slow tier is their off-host copy.
     pub parts: Vec<ViewPart>,
     /// Live versions the copy doesn't hold, in key order: never sent yet, or slow-class
-    /// still local (the mover's to take, never the sender's).
+    /// with bytes still local (the mover's to take, never the sender's).
     pub not_backed_up: Vec<NotBackedUp>,
     /// Sealed bytes of `parts`, and versions they make up: equal to
     /// [`backup_named`](crate::ObjectStore::backup_named) at the same instant.

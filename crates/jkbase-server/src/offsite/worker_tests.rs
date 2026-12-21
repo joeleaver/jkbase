@@ -137,7 +137,7 @@ async fn harness() -> Harness {
         }),
         work_dir,
     };
-    let worker = Worker::new(setup, store.clone());
+    let worker = Worker::new(setup, store.clone(), Default::default());
     Harness {
         dir,
         store,

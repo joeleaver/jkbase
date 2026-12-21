@@ -34,6 +34,12 @@ pub(crate) struct FakeState {
     pub(crate) refuse_deletes: bool,
     /// The next PUT signals `arrived`, then waits for `release` before it stores anything.
     pub(crate) hold_put: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// PUTs received, refused and held ones included.
+    pub(crate) puts: usize,
+    /// `hold_put` and `refuse_puts_after` let this many PUTs through first.
+    pub(crate) puts_allowed: usize,
+    /// Every PUT after the first `puts_allowed` answers 403.
+    pub(crate) refuse_puts_after: bool,
     /// Every ranged GET takes this long, counted in `gets_in_flight` meanwhile.
     pub(crate) slow_gets: Option<std::time::Duration>,
     pub(crate) gets_in_flight: usize,
@@ -207,8 +213,15 @@ async fn handle(
     let body: Bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
         .await
         .unwrap();
+    let mut refuse_put = false;
     if method == Method::PUT {
-        let hold = state.lock().unwrap().hold_put.take();
+        let hold = {
+            let mut s = state.lock().unwrap();
+            s.puts += 1;
+            let past = s.puts > s.puts_allowed;
+            refuse_put = past && s.refuse_puts_after;
+            if past { s.hold_put.take() } else { None }
+        };
         if let Some((arrived, release)) = hold {
             arrived.notify_one();
             release.notified().await;
@@ -240,7 +253,7 @@ async fn handle(
     let version = q.get("versionId").cloned();
     match method {
         Method::PUT => {
-            if s.refuse_puts {
+            if s.refuse_puts || refuse_put {
                 return error(StatusCode::FORBIDDEN, "AccessDenied");
             }
             let class = headers

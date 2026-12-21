@@ -122,10 +122,17 @@ fn named_totals_follow_the_index_and_refuse_a_stale_generation() {
     let (s, _d) = store();
     project(&s, "alpha", "t");
     let g = generation(&s, "alpha");
-    assert!(s.set_backup_named("alpha", &g, 100, 4).unwrap());
-    assert!(s.set_backup_named("alpha", &g, 60, 3).unwrap());
-    assert!(!s.set_backup_named("alpha", "stale", 1_000, 1).unwrap());
-    assert!(!s.set_backup_named("nobody", &g, 1_000, 1).unwrap());
+    assert_eq!(s.set_backup_named("alpha", &g, 100, 4).unwrap(), Some(true));
+    assert_eq!(
+        s.set_backup_named("alpha", &g, 100, 4).unwrap(),
+        Some(false)
+    );
+    assert_eq!(s.set_backup_named("alpha", &g, 60, 3).unwrap(), Some(true));
+    assert_eq!(
+        s.set_backup_named("alpha", "stale", 1_000, 1).unwrap(),
+        None
+    );
+    assert_eq!(s.set_backup_named("nobody", &g, 1_000, 1).unwrap(), None);
     assert_eq!(s.backup_usage(T, NOW).unwrap().named, u(60, 3));
 }
 
@@ -143,16 +150,38 @@ fn delete_and_recreate_never_resets_the_ledger() {
     assert_eq!(after.named, u(0, 0));
     assert_eq!(after.tail, u(350, 8), "named moved into the tail");
     assert_eq!(after.limit, u(0, 0), "a deleted project adds no room");
-    // The old incarnation's sender can't write onto the gone row.
-    assert!(!s.set_backup_named("alpha", &g, 1, 1).unwrap());
+    // While its cleanup is pending the deleted incarnation still counts (P0-LED-2): a lower
+    // named total changes nothing, a higher one (a version named as the delete began) tops
+    // the tail up by the excess, once; a file cut mid-send reaches the tail by its id.
+    assert_eq!(s.set_backup_named("alpha", &g, 1, 1).unwrap(), Some(false));
+    assert_eq!(s.set_backup_named("alpha", &g, 320, 7).unwrap(), Some(true));
+    assert_eq!(
+        s.set_backup_named("alpha", &g, 320, 7).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        s.add_backup_tail("alpha", &g, &[entry("cut", 30, NOW)], NOW)
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(s.backup_usage(T, NOW).unwrap().tail, u(400, 9));
+    assert_eq!(
+        s.backup_usage(T, NOW).unwrap().named,
+        u(0, 0),
+        "never revived"
+    );
+    assert_eq!(
+        s.set_backup_named("alpha", "other", 1_000, 1).unwrap(),
+        None
+    );
 
     s.clear_project_tombstone("alpha").unwrap();
     quota_project(&s, "alpha", "t", 1_000, 100);
     let g2 = generation(&s, "alpha");
     let fresh = s.backup_usage(T, NOW).unwrap();
-    assert_eq!(fresh.tail, u(350, 8), "the recreated project inherits it");
+    assert_eq!(fresh.tail, u(400, 9), "the recreated project inherits it");
     assert_eq!(fresh.limit, u(2_000, 200));
-    // The old generation's outbox stays refused; the new one's file ids are its own.
+    // Once cleared, the old generation's outbox is refused; the new one's file ids are its own.
     assert_eq!(
         s.add_backup_tail("alpha", &g, &[entry("s2", 9, NOW)], NOW)
             .unwrap(),
@@ -167,7 +196,7 @@ fn delete_and_recreate_never_resets_the_ledger() {
     // The plain row delete moves it too.
     s.set_backup_named("alpha", &g2, 40, 2).unwrap();
     assert!(s.delete_project("alpha").unwrap());
-    assert_eq!(s.backup_usage(T, NOW).unwrap().tail, u(399, 11));
+    assert_eq!(s.backup_usage(T, NOW).unwrap().tail, u(449, 12));
 }
 
 #[test]
