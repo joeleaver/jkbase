@@ -98,6 +98,17 @@ impl ObjectStore {
         self.inner.ixw(move |ix| ix.forget_unnamed(&ids)).await
     }
 
+    /// Write the index copy an off-host backup ships to `dst` (which must not exist) and
+    /// return what it names. Unlike [`snapshot_index`](Self::snapshot_index) the copy holds
+    /// only versions already off-host: each key's sent version, or its slow-tier one;
+    /// live versions not yet sent are listed in [`BackupView::not_backed_up`]. One read
+    /// transaction, so reads and writes carry on meanwhile; see `index::backup_view`. The
+    /// copy opens as the index of a root with [`open`](Self::open).
+    pub async fn backup_snapshot(&self, dst: &Path) -> Result<BackupView> {
+        let dst = dst.to_path_buf();
+        self.inner.ix(move |ix| ix.backup_snapshot(&dst)).await
+    }
+
     /// `(sealed bytes, versions)` the sent rows name. O(1).
     pub async fn backup_named(&self) -> Result<(u64, u64)> {
         self.inner.ix(|ix| ix.backup_named()).await

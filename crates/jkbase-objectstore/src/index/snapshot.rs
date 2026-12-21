@@ -40,83 +40,17 @@ impl Index {
     /// overwrite) and the directory fsynced, so `dst` either is absent or a whole,
     /// durable index.
     pub fn snapshot_to(&self, dst: &Path) -> Result<u64> {
-        if dst.symlink_metadata().is_ok() {
-            return Err(exists(dst));
-        }
-        let name = dst
-            .file_name()
-            .ok_or_else(|| ObjectError::Io(io::Error::other("snapshot path has no file name")))?;
-        let dir = match dst.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        let tmp = dir.join(format!(
-            ".{}.tmp-{}-{}",
-            name.to_string_lossy(),
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        // Created here, never truncating: a path someone else holds is refused and left
-        // alone, so everything below may remove `tmp` as ours.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        let linked = self.copy_into(file, &tmp).and_then(|seq| {
-            std::fs::hard_link(&tmp, dst).map_err(|e| match e.kind() {
-                io::ErrorKind::AlreadyExists => exists(dst),
-                _ => e.into(),
-            })?;
-            Ok(seq)
-        });
-        let seq = match linked {
-            Ok(seq) => seq,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-        // `dst` is linked: a failed unlink of the temp name only leaves a stray file, and
-        // the snapshot itself is still made durable and returned.
-        if let Err(e) = std::fs::remove_file(&tmp) {
-            tracing::warn!(tmp = %tmp.display(), error = %e, "index snapshot: temp file left behind");
-        }
-        File::open(&dir)?.sync_all()?;
-        Ok(seq)
+        publish(dst, |file| self.copy_into(file))
     }
 
-    fn copy_into(&self, file: File, tmp: &Path) -> Result<u64> {
-        // `mode` is masked by the umask; make it exactly 0600 whatever the umask.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    fn copy_into(&self, file: File) -> Result<u64> {
         let copy = redb::Builder::new().create_file(file)?;
         let r = self.db.begin_read()?;
-        let known = for_each_table!(table_names!());
-        for t in r.list_tables()? {
-            if !known.contains(&t.name()) {
-                return Err(ObjectError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "index table {} is missing from for_each_table!: refusing a partial snapshot",
-                        t.name()
-                    ),
-                )));
-            }
-        }
-        if let Some(t) = r.list_multimap_tables()?.next() {
-            return Err(ObjectError::Io(io::Error::other(format!(
-                "index multimap table {} is not copied by snapshots",
-                t.name()
-            ))));
-        }
+        check_tables(&r)?;
         let seq = r.open_table(META)?.get(SWAP_SEQ)?.map_or(0, |v| v.value());
         let w = copy.begin_write()?;
         for_each_table!(copy_tables!(r, w));
         w.commit()?;
-        drop(r);
-        drop(copy);
-        File::open(tmp)?.sync_all()?;
         Ok(seq)
     }
 
@@ -159,6 +93,86 @@ impl Index {
     }
 }
 
+/// Build a fresh index at `dst` with `build` and make it durable, never replacing `dst`:
+/// an existing path is refused. The file is built as a 0600 temp beside `dst`, fsynced,
+/// hard-linked into place (which fails rather than overwrite) and the directory fsynced,
+/// so `dst` either is absent or a whole, durable index. `build` gets the open temp file
+/// and must have dropped every handle on it when it returns.
+pub(super) fn publish<T>(dst: &Path, build: impl FnOnce(File) -> Result<T>) -> Result<T> {
+    if dst.symlink_metadata().is_ok() {
+        return Err(exists(dst));
+    }
+    let name = dst
+        .file_name()
+        .ok_or_else(|| ObjectError::Io(io::Error::other("snapshot path has no file name")))?;
+    let dir = match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Created here, never truncating: a path someone else holds is refused and left
+    // alone, so everything below may remove `tmp` as ours.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let linked = (|| {
+        // `mode` is masked by the umask; make it exactly 0600 whatever the umask.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let v = build(file)?;
+        File::open(&tmp)?.sync_all()?;
+        std::fs::hard_link(&tmp, dst).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => exists(dst),
+            _ => e.into(),
+        })?;
+        Ok(v)
+    })();
+    let v = match linked {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    // `dst` is linked: a failed unlink of the temp name only leaves a stray file, and
+    // the snapshot itself is still made durable and returned.
+    if let Err(e) = std::fs::remove_file(&tmp) {
+        tracing::warn!(tmp = %tmp.display(), error = %e, "index snapshot: temp file left behind");
+    }
+    File::open(&dir)?.sync_all()?;
+    Ok(v)
+}
+
+/// Refuse a source with a table [`for_each_table!`] doesn't list: a copy would skip it.
+pub(super) fn check_tables(r: &ReadTransaction) -> Result<()> {
+    let known = for_each_table!(table_names!());
+    for t in r.list_tables()? {
+        if !known.contains(&t.name()) {
+            return Err(ObjectError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "index table {} is missing from for_each_table!: refusing a partial snapshot",
+                    t.name()
+                ),
+            )));
+        }
+    }
+    if let Some(t) = r.list_multimap_tables()?.next() {
+        return Err(ObjectError::Io(io::Error::other(format!(
+            "index multimap table {} is not copied by snapshots",
+            t.name()
+        ))));
+    }
+    Ok(())
+}
+
 fn exists(dst: &Path) -> ObjectError {
     ObjectError::Io(io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -166,7 +180,7 @@ fn exists(dst: &Path) -> ObjectError {
     ))
 }
 
-fn copy_table<K: Key + 'static, V: Value + 'static>(
+pub(super) fn copy_table<K: Key + 'static, V: Value + 'static>(
     r: &ReadTransaction,
     w: &WriteTransaction,
     def: TableDefinition<K, V>,

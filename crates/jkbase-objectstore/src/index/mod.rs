@@ -32,7 +32,8 @@
 //! `tier` (per-tier totals and the move queue, kept in step with every manifest),
 //! `mover` (remote pending, the swap, release after backup), `remote_gc` (remote garbage
 //! and the project-delete handover), `backup` (the backup state every live-row change
-//! keeps), `backup_send` (the sender's journal and what it reads).
+//! keeps), `backup_send` (the sender's journal and what it reads), `snapshot` (raw
+//! consistent copies), `backup_view` (the copy a backup ships: only what is off-host).
 
 mod backup;
 mod backup_send;
@@ -58,6 +59,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[cfg(test)]
+pub(crate) use backup_view::{Fate, TABLE_FATES};
 use gc::{retire_local, retire_segments};
 use keys::*;
 pub(crate) use mover::RELEASE_BATCH;
@@ -141,6 +144,7 @@ macro_rules! for_each_table {
     };
 }
 // After the macro: `macro_rules!` is in scope only for text that follows it.
+mod backup_view;
 mod snapshot;
 
 /// A pending segment this old is a write whose process died before committing. Must

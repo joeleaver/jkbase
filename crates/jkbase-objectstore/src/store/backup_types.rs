@@ -92,3 +92,57 @@ pub enum MarkOutcome {
     /// live one is remote: the version's files went to the outbox.
     Stale,
 }
+
+/// What an index copy for the off-host backup names, read in the same transaction as the
+/// copy ([`backup_snapshot`](crate::ObjectStore::backup_snapshot)). The copy holds only
+/// versions already off-host: a key's sent version, or a slow-tier (all-remote) one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupView {
+    /// The swap sequence number the copy holds: once a check of the copy confirms it,
+    /// [`release_local_after`](crate::ObjectStore::release_local_after) takes this.
+    pub seq: u64,
+    /// The `backup.change_seq` number of the last live-row change the copy reflects.
+    pub change: u64,
+    /// Every sent file the copy's local segments are in, one per segment, in segment-id
+    /// order. Slow-tier segments are never parts: the slow tier is their off-host copy.
+    pub parts: Vec<ViewPart>,
+    /// Live versions the copy doesn't hold, in key order: never sent yet, or slow-class
+    /// still local (the mover's to take, never the sender's).
+    pub not_backed_up: Vec<NotBackedUp>,
+    /// Sealed bytes of `parts`, and versions they make up: equal to
+    /// [`backup_named`](crate::ObjectStore::backup_named) at the same instant.
+    pub named_bytes: u64,
+    pub named_files: u64,
+}
+
+impl BackupView {
+    /// Named parts per sealed part list that lists them, by list id. A part whose
+    /// [`SentSegment::list`] is `None` is in no list yet.
+    pub fn part_lists(&self) -> std::collections::BTreeMap<&str, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        for p in &self.parts {
+            if let Some(l) = p.sent.list.as_deref() {
+                *out.entry(l).or_insert(0) += 1;
+            }
+        }
+        out
+    }
+}
+
+/// One local segment a copy names, and the off-host file holding it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewPart {
+    pub segment: String,
+    pub sent: SentSegment,
+}
+
+/// A live version an index copy doesn't hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotBackedUp {
+    pub bucket: String,
+    pub key: String,
+    pub size: u64,
+    pub storage_class: crate::store::StorageClass,
+    /// An older version of the key is in the copy in its place.
+    pub older_named: bool,
+}

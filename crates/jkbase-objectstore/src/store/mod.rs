@@ -28,7 +28,10 @@ mod types;
 mod upload;
 mod validate;
 
-pub use backup_types::{BackupJob, MarkOutcome, PendingSend, SentSegment, UnnamedSegment};
+pub use backup_types::{
+    BackupJob, BackupView, MarkOutcome, NotBackedUp, PendingSend, SentSegment, UnnamedSegment,
+    ViewPart,
+};
 pub use body::ObjectBody;
 pub use error::ObjectError;
 pub(crate) use ids::{new_id, now_secs};

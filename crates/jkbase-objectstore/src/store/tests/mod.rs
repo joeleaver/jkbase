@@ -10,6 +10,8 @@ use upload::{MAX_UPLOAD_DEADLINE, MIN_UPLOAD_DEADLINE, MIN_UPLOAD_RATE, upload_d
 
 mod backup;
 mod backup_send;
+mod backup_view;
+mod backup_view_refusals;
 mod basic;
 mod lifecycle;
 mod listing;
