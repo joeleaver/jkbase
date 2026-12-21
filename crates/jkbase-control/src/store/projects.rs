@@ -222,6 +222,7 @@ impl Store {
             row.offsite_backup = false;
             let data = serde_json::to_vec(&row)?;
             table.insert(project.id.as_str(), data.as_slice())?;
+            project_owners::add_in(&txn, &row)?;
         }
         txn.commit()?;
         Ok(())
@@ -253,6 +254,14 @@ impl Store {
                 let id = project.id.clone();
                 return Err(ProjectWriteConflict::Superseded { id }.into());
             }
+            // Ownership never moves through a whole-row write: no caller transfers a project,
+            // and the owner-keyed state (the off-host backup ledger, [`PROJECTS_BY_OWNER`])
+            // would be left under the old owner. A transfer would need its own operation.
+            anyhow::ensure!(
+                stored.tenant_id == project.tenant_id,
+                "project '{}': update_project cannot change its tenant",
+                project.id
+            );
             // Store-owned: the copy's value may predate the admin's last change.
             let mut row = project.clone();
             row.offsite_backup = stored.offsite_backup;
@@ -384,12 +393,17 @@ impl Store {
     /// has succeeded.
     pub fn delete_project(&self, id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
-        let existed = {
+        let removed = {
             let mut table = txn.open_table(PROJECTS)?;
-            table.remove(id)?.is_some()
+            let row = table.remove(id)?;
+            row.map(|v| serde_json::from_slice::<Project>(v.value()))
+                .transpose()?
         };
-        if existed {
+        let existed = removed.is_some();
+        if let Some(project) = removed {
             backup_catalogue::retire_in(&txn, id, None)?;
+            backup_ledger::retire_named_in(&txn, &project)?;
+            project_owners::remove_in(&txn, &project)?;
             db_incarnation::forget_in(&txn, id)?;
         }
         txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;

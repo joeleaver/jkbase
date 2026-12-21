@@ -57,6 +57,8 @@ impl Store {
         // In the transaction that removes the row, so no backup item outlives it un-retired
         // and none can be made for it after (P0-CAT-1).
         backup_catalogue::retire_in(&txn, id, None)?;
+        backup_ledger::retire_named_in(&txn, &project)?;
+        project_owners::remove_in(&txn, &project)?;
         db_incarnation::forget_in(&txn, id)?;
         // The served deployment goes with the row: the deleted incarnation serves nothing from
         // here on, and nothing of it is left for whoever registers the id next.

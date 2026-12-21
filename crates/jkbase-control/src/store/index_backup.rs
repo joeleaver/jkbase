@@ -8,6 +8,18 @@
 
 use super::*;
 
+/// [`Store::record_index_backup_confirmed`] inside `txn`: a verdict confirms in its own
+/// transaction.
+pub(super) fn confirm_in(txn: &redb::WriteTransaction, project_id: &str, seq: u64) -> Result<u64> {
+    let mut table = txn.open_table(INDEX_BACKUP_CONFIRMED)?;
+    let current = table.get(project_id)?.map(|v| v.value());
+    let next = current.map_or(seq, |c| c.max(seq));
+    if current != Some(next) {
+        table.insert(project_id, next)?;
+    }
+    Ok(next)
+}
+
 impl Store {
     /// The confirmed index sequence of `project_id`, or `None` if none was ever confirmed.
     pub fn confirmed_index_seq(&self, project_id: &str) -> Result<Option<u64>> {
@@ -22,15 +34,7 @@ impl Store {
     /// of `seq` and what is stored; returns the value now stored.
     pub fn record_index_backup_confirmed(&self, project_id: &str, seq: u64) -> Result<u64> {
         let txn = self.db.begin_write()?;
-        let stored = {
-            let mut table = txn.open_table(INDEX_BACKUP_CONFIRMED)?;
-            let current = table.get(project_id)?.map(|v| v.value());
-            let next = current.map_or(seq, |c| c.max(seq));
-            if current != Some(next) {
-                table.insert(project_id, next)?;
-            }
-            next
-        };
+        let stored = confirm_in(&txn, project_id, seq)?;
         txn.commit()?;
         Ok(stored)
     }

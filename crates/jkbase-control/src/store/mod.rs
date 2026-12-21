@@ -15,6 +15,8 @@ use std::sync::Arc;
 mod access_keys;
 mod auth_keys;
 mod backup_catalogue;
+mod backup_ledger;
+mod backup_verdict;
 mod builds;
 mod data_keys;
 mod db_access;
@@ -44,6 +46,7 @@ mod mail_tenant_events;
 mod mail_unsub;
 mod mail_outbound;
 mod mail_sends;
+mod project_owners;
 mod projects;
 mod tombstones;
 mod quota;
@@ -64,6 +67,8 @@ mod vm_slots;
 pub use access_keys::*;
 pub use auth_keys::*;
 pub use backup_catalogue::*;
+pub use backup_ledger::*;
+pub use backup_verdict::*;
 pub use builds::*;
 pub use data_keys::*;
 pub use db_access::*;
@@ -127,12 +132,27 @@ impl Store {
         let backfilled = projects::backfill_generations(&txn)?;
         let mail_approved = Store::backfill_mail_approvals_in(&txn)?;
         let incarnations = db_incarnation::backfill(&txn)?;
+        let copies_indexed = backup_catalogue::backfill_copies_by_record(&txn)?;
+        let (owners_added, owners_dropped) = project_owners::reconcile(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
             tracing::info!(count = backfilled, "minted generations for legacy project rows");
         }
         if incarnations > 0 {
             tracing::info!(count = incarnations, "minted incarnations for existing managed DBs");
+        }
+        if copies_indexed > 0 {
+            tracing::info!(
+                count = copies_indexed,
+                "indexed existing backup copies by record"
+            );
+        }
+        if owners_added + owners_dropped > 0 {
+            tracing::info!(
+                added = owners_added,
+                dropped = owners_dropped,
+                "reconciled the projects-by-owner index"
+            );
         }
         if mail_approved > 0 {
             tracing::info!(

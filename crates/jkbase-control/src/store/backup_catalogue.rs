@@ -59,6 +59,32 @@ pub struct BackupCopy {
     /// When the data was taken (what the record says), unix seconds.
     pub taken_unix: u64,
     pub sent_unix: u64,
+    /// The object-index sequence a Files copy holds: what a good verdict confirms. Always
+    /// `Some` for Files, `None` for every other kind.
+    #[serde(default)]
+    pub index_seq: Option<u64>,
+    #[serde(default)]
+    pub schedule: CopySchedule,
+    /// The keeper's last verdict on this copy.
+    #[serde(default)]
+    pub verdict: Option<CopyVerdict>,
+}
+
+/// Which run sent a copy. Hourly copies sit in their own short-lock bucket and are never
+/// checked, so only Nightly ones may confirm anything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CopySchedule {
+    #[default]
+    Nightly,
+    Hourly,
+}
+
+/// What the keeper found when it checked a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyVerdict {
+    pub good: bool,
+    pub checked_unix: u64,
 }
 
 const CONTROL_STORE_SENT: &str = "control_store_sent_unix";
@@ -77,6 +103,22 @@ fn by_project_key(project_id: &str, item: &ItemId) -> String {
 
 fn copy_key(item: &ItemId, taken_unix: u64, record: &str) -> String {
     format!("{item}:{taken_unix:020}:{record}")
+}
+
+/// Index copies recorded before [`BACKUP_COPIES_BY_RECORD`] existed (at open). Returns how many.
+pub(super) fn backfill_copies_by_record(txn: &redb::WriteTransaction) -> Result<usize> {
+    let copies = txn.open_table(BACKUP_COPIES)?;
+    let mut by_record = txn.open_table(BACKUP_COPIES_BY_RECORD)?;
+    let mut added = 0;
+    for entry in copies.iter()? {
+        let (k, v) = entry?;
+        let copy: BackupCopy = serde_json::from_slice(v.value())?;
+        if by_record.get(copy.record.name.as_str())?.is_none() {
+            by_record.insert(copy.record.name.as_str(), k.value().as_bytes())?;
+            added += 1;
+        }
+    }
+    Ok(added)
 }
 
 /// What a database item is called: one per incarnation, so a new database is a new item.
@@ -294,31 +336,72 @@ impl Store {
     }
 
     /// Record a copy whose record is off-host. Recording the same record twice is a no-op:
-    /// the first send time stands.
+    /// the first send time stands. Not for Files: see [`Self::record_files_copy`].
     pub fn record_backup_copy(
         &self,
         item: &ItemId,
         record: SentObject,
         taken_unix: u64,
     ) -> Result<()> {
+        self.record_copy(item, record, taken_unix, None, CopySchedule::Nightly)
+    }
+
+    /// Record a Files copy holding object-index sequence `index_seq`, sent by `schedule`. The
+    /// seq is kept here so a verdict confirms what WE sent, never what a report claims.
+    pub fn record_files_copy(
+        &self,
+        item: &ItemId,
+        record: SentObject,
+        taken_unix: u64,
+        index_seq: u64,
+        schedule: CopySchedule,
+    ) -> Result<()> {
+        self.record_copy(item, record, taken_unix, Some(index_seq), schedule)
+    }
+
+    fn record_copy(
+        &self,
+        item: &ItemId,
+        record: SentObject,
+        taken_unix: u64,
+        index_seq: Option<u64>,
+        schedule: CopySchedule,
+    ) -> Result<()> {
         let sent_unix = now_unix();
         let txn = self.db.begin_write()?;
         {
+            let kind = read_item(&txn.open_table(BACKUP_ITEMS)?, item)?
+                .with_context(|| format!("no backup item {item}"))?
+                .kind;
             anyhow::ensure!(
-                read_item(&txn.open_table(BACKUP_ITEMS)?, item)?.is_some(),
-                "no backup item {item}"
+                (kind == ItemKind::Files) == index_seq.is_some(),
+                "a Files copy carries its index seq, and only a Files copy does"
+            );
+            anyhow::ensure!(
+                kind == ItemKind::Files || schedule == CopySchedule::Nightly,
+                "only Files copies are sent hourly"
             );
             let key = copy_key(item, taken_unix, &record.name);
             let mut copies = txn.open_table(BACKUP_COPIES)?;
             if copies.get(key.as_str())?.is_some() {
                 return Ok(());
             }
+            let mut by_record = txn.open_table(BACKUP_COPIES_BY_RECORD)?;
+            anyhow::ensure!(
+                by_record.get(record.name.as_str())?.is_none(),
+                "record {} is already another copy's",
+                record.name
+            );
             let sent_key = format!("{item}:{sent_unix:020}:{}", record.name);
+            by_record.insert(record.name.as_str(), key.as_bytes())?;
             let copy = BackupCopy {
                 item: *item,
                 record,
                 taken_unix,
                 sent_unix,
+                index_seq,
+                schedule,
+                verdict: None,
             };
             copies.insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
             txn.open_table(BACKUP_COPIES_SENT)?
