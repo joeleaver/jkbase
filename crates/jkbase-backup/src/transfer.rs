@@ -6,7 +6,7 @@
 //! record will name — the record, then the control store last. A copy without a record
 //! doesn't exist, so a crash anywhere leaves at worst unnamed files the keeper deletes.
 
-use crate::digest_io::{CappedWriter, HashingReader};
+use crate::digest_io::{CappedWriter, ExactReader, HashingReader};
 use crate::record::{self, CopyRecord, FileRef, FileRole, RetireNote};
 use crate::{Error, Result, names};
 use jkbase_s3::{PutResult, S3Client, StorageClass};
@@ -14,7 +14,7 @@ use jkbase_seal::{
     DataKey, Encoding, Identity, ObjectId, ObjectKey, Recipient, SealedInfo, envelope,
 };
 use sha2::{Digest, Sha256};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// zstd level for whole-file backups: database tars and indexes compress well at 3, and
@@ -23,18 +23,22 @@ const ZSTD_LEVEL: i32 = 3;
 /// `HEAD`s in flight while checking a record's files before it is written.
 const PRESENCE_CHECKS: usize = 16;
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| Error::Io(std::io::Error::other(format!("worker panicked: {e}"))))?
 }
 
-/// Writes one provider's copies. Holds only public keys: it can make records and envelopes
-/// but never read them back.
+/// Writes one bucket's copies. Holds only public keys: it can make records and envelopes but
+/// never read them back. **One per bucket:** the nightly bucket (Infrequent Access, 30-day
+/// lock) and the hourly one (Standard, 2-day lock, its own credentials) are two senders, each
+/// with its own client and storage class, so nothing sent through one can land in the other.
 pub struct Sender {
     s3: S3Client,
     /// The keeper's and the recovery key's public halves: every record, note and control
@@ -70,6 +74,15 @@ impl Sender {
         self.recipients.iter().collect()
     }
 
+    /// The bucket this sender writes to.
+    pub fn bucket(&self) -> &str {
+        self.s3.bucket()
+    }
+
+    pub fn storage_class(&self) -> StorageClass {
+        self.class
+    }
+
     /// Seal `src` under a fresh id with a key derived from `data_key`, compressing first if
     /// `encoding` is `Zstd`, and upload it. The returned [`FileRef`] is what a record names.
     pub async fn send_file(
@@ -82,7 +95,67 @@ impl Sender {
         let id = ObjectId::random();
         let key = data_key.object_key(&id);
         let (src, work, k) = (src.to_path_buf(), self.work_dir.clone(), key.clone());
-        let (tmp, sealed) = blocking(move || seal_local(&k, &id, encoding, &src, &work)).await?;
+        let sealed = blocking(move || {
+            let input = std::fs::File::open(&src)?;
+            seal_reader(&k, &id, encoding, input, &work)
+        })
+        .await?;
+        self.upload(id, key, encoding, role, sealed).await
+    }
+
+    /// As [`Sender::send_file`], from a byte source of exactly `len` bytes (an engine segment,
+    /// read as a stream so it stays pinned while it is read). Read, sealed and spooled in
+    /// bounded memory, as a file is. A source that ends early or runs past `len` fails the
+    /// send, so the [`FileRef`] can't name other bytes than the caller sized. Dropping the
+    /// future doesn't stop a seal already running: it reads `src` to the end (keeping any pin
+    /// the source holds that long), then removes its temp file.
+    pub async fn send_stream<R>(
+        &self,
+        data_key: &DataKey,
+        src: R,
+        len: u64,
+        encoding: Encoding,
+        role: FileRole,
+    ) -> Result<FileRef>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    {
+        let id = ObjectId::random();
+        let key = data_key.object_key(&id);
+        // The bridge must be made on the runtime; it then blocks the sealing thread, not it.
+        let input = tokio_util::io::SyncIoBridge::new(src);
+        let (work, k) = (self.work_dir.clone(), key.clone());
+        let sealed =
+            blocking(move || seal_reader(&k, &id, encoding, ExactReader::new(input, len), &work))
+                .await?;
+        self.upload(id, key, encoding, role, sealed).await
+    }
+
+    /// Seal `entries` as one part list ([`crate::part_list`]) under its own key and upload it:
+    /// what a record names, with [`FileRole::PartList`], in place of the parts.
+    pub async fn send_part_list(
+        &self,
+        data_key: &DataKey,
+        entries: Vec<FileRef>,
+    ) -> Result<FileRef> {
+        let id = ObjectId::random();
+        let key = data_key.object_key(&id);
+        let (work, k) = (self.work_dir.clone(), key.clone());
+        let sealed =
+            blocking(move || crate::part_list::seal_local(&k, &id, entries, &work)).await?;
+        self.upload(id, key, Encoding::Zstd, FileRole::PartList, sealed)
+            .await
+    }
+
+    /// Upload a sealed temp file as `o/<id>` and describe it as a record will.
+    async fn upload(
+        &self,
+        id: ObjectId,
+        key: ObjectKey,
+        encoding: Encoding,
+        role: FileRole,
+        (tmp, sealed): (tempfile::NamedTempFile, Sealed),
+    ) -> Result<FileRef> {
         let info = &sealed.info;
         let name = names::object(&id);
         let put = self.s3.put_file(&name, tmp.path(), self.class).await?;
@@ -239,16 +312,16 @@ pub(crate) struct Sealed {
     pub(crate) data_sha256: [u8; 32],
 }
 
-/// Seal (zstd first, for `Zstd`) `src` into a 0600 temp file in `work`.
-pub(crate) fn seal_local(
+/// Seal (zstd first, for `Zstd`) everything `src` yields into a 0600 temp file in `work`.
+pub(crate) fn seal_reader(
     key: &ObjectKey,
     id: &ObjectId,
     encoding: Encoding,
-    src: &Path,
+    src: impl Read,
     work: &Path,
 ) -> Result<(tempfile::NamedTempFile, Sealed)> {
     let mut tmp = tempfile::NamedTempFile::new_in(work)?;
-    let mut input = HashingReader::new(BufReader::new(std::fs::File::open(src)?));
+    let mut input = HashingReader::new(BufReader::new(src));
     let mut out = BufWriter::new(tmp.as_file_mut());
     let info = match encoding {
         Encoding::None => jkbase_seal::seal(key, id, encoding, &mut input, &mut out)?,
@@ -292,6 +365,15 @@ fn land(out: tempfile::NamedTempFile, dst: &Path) -> Result<()> {
 /// Check a downloaded file against its record (SHA-256), open it, decompress if `Zstd`, and
 /// only then put the plaintext at `dst` (0600, never replacing a file).
 pub(crate) fn open_local(f: &FileRef, sealed: &Path, dst: &Path) -> Result<()> {
+    let mut out = temp_beside(dst)?;
+    drop(open_into(f, sealed, BufWriter::new(out.as_file_mut()))?);
+    land(out, dst)
+}
+
+/// Check `sealed` against `f` (SHA-256 before any decryption), then open and decode it into
+/// `w`, never writing past `f.data_size`, and check what came out. Hands `w` back; what it
+/// received is trustworthy only once this returned `Ok`.
+pub(crate) fn open_into<W: Write>(f: &FileRef, sealed: &Path, w: W) -> Result<W> {
     let mismatch = |why: &str| Error::Mismatch {
         name: names::object(&f.id),
         why: why.into(),
@@ -301,20 +383,19 @@ pub(crate) fn open_local(f: &FileRef, sealed: &Path, dst: &Path) -> Result<()> {
     if hex(&h.finalize()) != f.sealed_sha256 {
         return Err(mismatch("sha256 differs from the record"));
     }
-    let mut out = temp_beside(dst)?;
     let input = BufReader::new(std::fs::File::open(sealed)?);
-    let capped = CappedWriter::new(BufWriter::new(out.as_file_mut()), f.data_size);
-    let ((enc, inner), (len, sha)) = match f.encoding {
+    let capped = CappedWriter::new(w, f.data_size);
+    let ((enc, inner), (w, len, sha)) = match f.encoding {
         Encoding::None => {
             let mut w = capped;
             let r = jkbase_seal::open(&f.key, &f.id, input, &mut w)?;
-            (r, w.finish()?)
+            (r, w.finish_into()?)
         }
         Encoding::Zstd => {
             let mut w = zstd::stream::write::Decoder::new(capped)?;
             let r = jkbase_seal::open(&f.key, &f.id, input, &mut w)?;
             w.flush()?;
-            (r, w.into_inner().finish()?)
+            (r, w.into_inner().finish_into()?)
         }
     };
     if enc != f.encoding || inner != f.inner_size {
@@ -323,7 +404,7 @@ pub(crate) fn open_local(f: &FileRef, sealed: &Path, dst: &Path) -> Result<()> {
     if len != f.data_size || hex(&sha) != f.data_sha256 {
         return Err(mismatch("data differs from the record"));
     }
-    land(out, dst)
+    Ok(w)
 }
 
 /// zstd, then an age envelope to `recipients`, into a 0600 temp file in `work`.
@@ -362,3 +443,7 @@ pub(crate) fn open_control_store_local(
 #[cfg(test)]
 #[path = "transfer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "sender_tests.rs"]
+mod sender_tests;

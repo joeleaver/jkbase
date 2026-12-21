@@ -8,7 +8,7 @@
 //! ```
 
 use jkbase_backup::{
-    CopyRecord, FileRole, ItemId, ItemKind, Sender, fetch_control_store, fetch_envelope,
+    CopyRecord, CopySchedule, FileRole, ItemId, Sender, fetch_control_store, fetch_envelope,
     fetch_file, record,
 };
 use jkbase_s3::{S3Client, S3Config, StorageClass};
@@ -84,7 +84,13 @@ async fn a_copy_comes_back_with_only_the_recovery_key() {
         1
     );
 
-    let r = CopyRecord::new(ItemId::random(), ItemKind::Files, 1_800_000_000, files);
+    let r = CopyRecord::new_files(
+        ItemId::random(),
+        1,
+        CopySchedule::Nightly,
+        1_800_000_000,
+        files,
+    );
     let (rec_name, rec_put) = sender.send_record(&r).await.unwrap();
 
     std::fs::write(dir.path().join("control"), b"made-up control store").unwrap();

@@ -1,38 +1,7 @@
 use super::*;
 use crate::record::{open_record, open_retire_note, seal_record, seal_retire_note};
-use crate::{CopyRecord, ItemId, ItemKind, RetireNote};
-
-fn file_ref(
-    id: ObjectId,
-    key: ObjectKey,
-    enc: Encoding,
-    sealed: &Sealed,
-    role: FileRole,
-) -> FileRef {
-    let info = &sealed.info;
-    FileRef {
-        id,
-        version_id: "v1".into(),
-        role,
-        sealed_size: info.sealed_len,
-        sealed_sha256: hex(&info.sealed_sha256),
-        inner_size: info.plain_len,
-        encoding: enc,
-        data_size: sealed.data_len,
-        data_sha256: hex(&sealed.data_sha256),
-        key,
-    }
-}
-
-/// Seal `data` from a file in `dir`; returns the sealed temp file and its record entry.
-fn sealed(dir: &Path, data: &[u8], enc: Encoding) -> (tempfile::NamedTempFile, FileRef) {
-    let src = dir.join(format!("src-{}", ObjectId::random()));
-    std::fs::write(&src, data).unwrap();
-    let id = ObjectId::random();
-    let key = DataKey::generate().object_key(&id);
-    let (tmp, info) = seal_local(&key, &id, enc, &src, dir).unwrap();
-    (tmp, file_ref(id, key, enc, &info, FileRole::Main))
-}
+use crate::testutil::sealed;
+use crate::{CopyRecord, CopySchedule, ItemId, ItemKind, RetireNote};
 
 fn sample(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i % 7) as u8).collect()
@@ -115,9 +84,10 @@ fn anything_unlike_the_record_leaves_no_plaintext() {
         Err(Error::Mismatch { .. })
     ));
     assert!(!dst.exists());
-    // Nothing but the inputs remains: every temp file was cleaned up.
+    // Nothing but the inputs (the sealed file and its tampered copy) remains: every temp
+    // file was cleaned up.
     let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-    assert_eq!(left.len(), 3, "{left:?}");
+    assert_eq!(left.len(), 2, "{left:?}");
 
     // And a good open never replaces an existing file.
     std::fs::write(&dst, b"keep").unwrap();
@@ -205,7 +175,13 @@ fn a_decompression_bomb_stops_at_the_record_size() {
 }
 
 fn record_with(files: Vec<FileRef>) -> CopyRecord {
-    CopyRecord::new(ItemId::random(), ItemKind::Files, 1_800_000_000, files)
+    CopyRecord::new_files(
+        ItemId::random(),
+        7,
+        CopySchedule::Nightly,
+        1_800_000_000,
+        files,
+    )
 }
 
 #[test]
@@ -283,6 +259,7 @@ fn records_no_honest_server_writes_are_refused() {
     part.role = FileRole::Part;
     let mut db = record_with(vec![main.clone(), part]);
     db.kind = ItemKind::Database;
+    db.index_seq = None;
     assert!(db.validate().is_err());
     // An uncompressed file's data is exactly what's inside the seal.
     let (_r, mut raw_f) = sealed(dir.path(), b"raw", Encoding::None);

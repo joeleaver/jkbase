@@ -36,6 +36,47 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
+/// Yields exactly `len` bytes of `inner`, failing as soon as it proves shorter or longer: a
+/// streamed source (a segment the engine may reclaim mid-read) can't seal into a file that
+/// differs from the size the caller will name.
+pub(crate) struct ExactReader<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> ExactReader<R> {
+    pub(crate) fn new(inner: R, len: u64) -> Self {
+        Self { inner, left: len }
+    }
+}
+
+impl<R: Read> Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            // One byte more than promised fails the seal; a true end is the only success.
+            return match self.inner.read(&mut [0u8])? {
+                0 => Ok(0),
+                _ => Err(io::Error::other("source is longer than its stated length")),
+            };
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "source is shorter than its stated length",
+            ));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
 /// Writes through to `inner`, hashing and counting, and fails once more than `cap` bytes
 /// were offered: nothing past the cap reaches `inner`.
 pub(crate) struct CappedWriter<W> {
@@ -56,9 +97,14 @@ impl<W: Write> CappedWriter<W> {
     }
 
     /// Flush and give back the size and SHA-256 of everything written.
-    pub(crate) fn finish(mut self) -> io::Result<(u64, [u8; 32])> {
+    pub(crate) fn finish(self) -> io::Result<(u64, [u8; 32])> {
+        self.finish_into().map(|(_, len, sha)| (len, sha))
+    }
+
+    /// As [`CappedWriter::finish`], also giving back the writer (a part-list parser).
+    pub(crate) fn finish_into(mut self) -> io::Result<(W, u64, [u8; 32])> {
         self.inner.flush()?;
-        Ok((self.len, self.hash.finalize().into()))
+        Ok((self.inner, self.len, self.hash.finalize().into()))
     }
 }
 
@@ -92,6 +138,19 @@ mod tests {
         assert_eq!(h, <[u8; 32]>::from(Sha256::digest(b"abcd")));
         assert!(CappedWriter::new(Vec::new(), 0).write_all(b"x").is_err());
         assert!(CappedWriter::new(Vec::new(), 0).write_all(b"").is_ok());
+    }
+
+    #[test]
+    fn an_exact_reader_refuses_short_and_long_sources() {
+        let read = |src: &'static [u8], len| {
+            let mut out = Vec::new();
+            io::copy(&mut ExactReader::new(src, len), &mut out).map(|_| out)
+        };
+        assert_eq!(read(b"abcd", 4).unwrap(), b"abcd");
+        assert_eq!(read(b"", 0).unwrap(), b"");
+        assert!(read(b"abc", 4).is_err());
+        assert!(read(b"abcde", 4).is_err());
+        assert!(read(b"a", 0).is_err());
     }
 
     #[test]
