@@ -1482,7 +1482,7 @@ Phase 2 (mailboxes) is outlined in §12 and starts after M6.
 | D16 | How an unsubscribed recipient gets back on a list | **Capped confirmations** (§4(l)): recipient-started form with a proof-of-work challenge; only addresses the project mailed; one per address per 30 days; sent on the project's own marketing SES tenant and counted in its own gate (no shared tenant or breaker); per-project cap max(20, 1% of 30-day marketing reach), requests queued, never dropped. A bounce or complaint on a confirmation blocks the address from confirmations platform-wide; the resulting leak (a tenant can infer the address complained about another project's confirmation) accepted 2026-12-15, beside the gate-outcome probe. |
 
 
-## 12. Phase 2: mailboxes (outline, not yet designed in detail)
+## 12. Phase 2: mailboxes (decisions settled; detailed design next)
 
 Real mailboxes (`alice@acme.example` read in Apple Mail, Thunderbird or a phone) for a project's
 domains. Built on **Stalwart**, the Rust mail server (IMAP4rev2, JMAP, CalDAV/CardDAV, a learning
@@ -1500,7 +1500,7 @@ One compromised or misbehaving instance reaches only its own project's mail, and
 AGPL is needed. Because we modify it, AGPL §13 makes us offer the **complete source of the running
 version** to *everyone who uses it over the network*. That includes someone who only has a mailbox
 and never sees the console, so the offer goes where they meet the service: the IMAP, SMTP and JMAP
-greetings or capabilities, the web login page, and the mailbox setup instructions.
+greetings or capabilities, the console's Mail pages, and the mailbox setup instructions.
 Spike S2 confirms the Community edition has everything a single-tenant instance needs (accounts,
 aliases, quotas, the filter, JMAP) and its memory footprint per idle instance.
 
@@ -1580,17 +1580,40 @@ Mailboxes are stored in **rhypedb, not RocksDB**: one storage engine to understa
 - **Mail is precious data.** Backups on the managed-DB schedule and storage, from mail's own snapshot
   (§12.1.1), storage counted
   against the project's quota, and export (mbox/JMAP) so a tenant can leave.
-- **Webmail.** Stalwart has an admin web UI but no full end-user webmail. A separate webmail
-  (SnappyMail, Roundcube, or a JMAP client) is a choice to make (MB4).
+- **Webmail.** Stalwart has an admin web UI but no full end-user webmail, and none is planned
+  (MB4): native clients only. Mailbox management for tenants is the console's job (§12.5).
 - **Autoconfig / autodiscover** records and SRV records so mail clients set themselves up.
 
-### 12.4 Decisions for Phase 2 (MB6 settled, the rest open)
+### 12.4 Decisions for Phase 2 (all settled)
 
-| # | Decision | Recommendation |
+| # | Decision | Outcome |
 |---|---|---|
-| MB1 | Stalwart Community per project VM, vs. one Enterprise instance with multi-tenancy | **Per-project VM**: VM isolation, no commercial licence |
-| MB2 | Who can have mailboxes: admin-approved like outbound, and how many per project | **Admin-approved**; small default count, raised by admin |
-| MB3 | Public client ports terminated on the host (TLS) and forwarded to the VM | **Yes** |
-| MB4 | Webmail: none at first, SnappyMail/Roundcube in the VM, or a JMAP web client | **None at first**; native clients cover it, decide once used |
-| MB5 | Calendars/contacts (CalDAV/CardDAV), which Stalwart also serves | **Off at first**; turn on later |
+| MB1 | Stalwart Community per project VM, vs. one Enterprise instance with multi-tenancy | **Decided (Joe, 2026-12-21): per-project VM**: VM isolation, no commercial licence |
+| MB2 | Who can have mailboxes | **Decided (Joe, 2026-12-21): two levels.** A jkbase admin approves which projects get mail at all: mailboxes, and any other managed mail, inbound to the app included, not only outbound. Inside an approved project, the project's own admins create and manage its mailboxes in the console (§12.5), up to a count an admin can raise |
+| MB3 | Public client ports terminated on the host (TLS) and forwarded to the VM | **Decided (Joe, 2026-12-21): yes** |
+| MB4 | Webmail | **Decided (Joe, 2026-12-21): none, and none planned**; native clients only. The AGPL source offer (§12.1) still goes in the protocol greetings and setup instructions |
+| MB5 | Calendars/contacts (CalDAV/CardDAV), which Stalwart also serves | **Decided (Joe, 2026-12-21): on from the start.** CalDAV/CardDAV join IMAP and submission among the client ports the host terminates (MB3), and autoconfig covers them |
 | MB6 | What Stalwart stores mail in | **Decided (Joe, 2026-12-17): rhypedb**, embedded, in a store separate from the project's database (§12.1.1) |
+
+**MB2 changes Phase 1.** Today only outbound waits for approval (§4(f), D11): any project can
+add a mail domain and receive inbound mail to its app (M4) unapproved. Under MB2 adding a mail
+domain, inbound and outbound all need the project to be approved for mail first; outbound
+approval stays a separate, later step, because sending carries the platform's reputation.
+
+### 12.5 Managing mail in the console
+
+Mailboxes are only usable with a UI, so the console gets a **Mail** section per project, backed by
+the control API and mirrored by `jkbase mail` in the CLI. It also carries Phase 1's tenant-facing
+settings, the part of M5 that was deferred.
+
+- **Project admins** (approved projects only): add and remove mailboxes, aliases and forwards;
+  reset passwords and issue app passwords for native clients; set per-mailbox storage limits; see
+  each domain's DNS status; export a mailbox (mbox/JMAP); calendar and contact sharing; and the
+  Phase 1 settings (send keys, unsubscribe, events).
+- **jkbase admins**: approve or revoke a project for mail, approve outbound, lift complaint
+  suppressions, raise mailbox counts, and see which projects run `.mail` VMs and their memory.
+- **Stalwart's own admin UI is never exposed to tenants.** It controls the whole server
+  (listeners, relaying, storage), and tenants are untrusted. The jkbase server drives each
+  instance's management API with a fixed allowlist of operations (create mailbox, set password,
+  add alias, set quota, and so on), and the console and CLI reach only that. The full Stalwart UI
+  stays reachable by jkbase admins alone, for debugging.
