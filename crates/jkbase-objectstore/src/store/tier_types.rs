@@ -102,6 +102,12 @@ pub struct RemoteGarbage {
     /// Unix secs it became unreachable. `retired - written` under the provider's minimum
     /// storage period is an early delete, billed as if kept.
     pub retired: u64,
+    /// Written by a move that never swapped in: it failed, timed out, was abandoned by a
+    /// dead mover, or lost to the customer's own overwrite (`SwapOutcome::Changed`). No
+    /// object ever read from these copies and the object never left local disk, so they are
+    /// deleted like any garbage but never charged to anyone's early-delete ledger: the
+    /// provider's minimum-storage fee for them is the host's cost of moving, not the tenant's.
+    pub never_live: bool,
     /// The copies not yet confirmed deleted.
     pub copies: Vec<RemoteCopy>,
 }
@@ -125,6 +131,8 @@ pub struct RemoteRecord {
     pub size: u64,
     pub written: u64,
     pub state: RemoteState,
+    /// Garbage (or pending) no object ever read from: see [`RemoteGarbage::never_live`].
+    pub never_live: bool,
     /// The copies still to delete (for garbage, those not yet confirmed).
     pub copies: Vec<RemoteCopy>,
 }

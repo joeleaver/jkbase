@@ -217,4 +217,14 @@ impl ObjectStore {
     pub async fn all_remote_ids(&self) -> Result<Vec<RemoteRecord>> {
         self.inner.ix(|ix| ix.all_remote_ids()).await
     }
+
+    /// The remote segments with a copy whose object id starts with `prefix`, each with only
+    /// those copies: one slice of [`all_remote_ids`](Self::all_remote_ids), for a walk that
+    /// must not hold a large index at once (the server's provider check).
+    pub async fn remote_ids_with_prefix(&self, prefix: &str) -> Result<Vec<RemoteRecord>> {
+        let prefix = prefix.to_string();
+        self.inner
+            .ix(move |ix| ix.remote_ids_with_prefix(&prefix))
+            .await
+    }
 }

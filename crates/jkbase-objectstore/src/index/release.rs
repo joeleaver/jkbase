@@ -6,6 +6,9 @@
 //!   server lists the swaps a confirmed backup covers ([`Index::release_candidates`]),
 //!   checks every remote copy still exists at its provider, and frees only the swaps it
 //!   checked ([`Index::release_swaps`]).
+//!   A swap whose object was overwritten or deleted since is no copy of anything live: its
+//!   remote segments are garbage the drainer may already have deleted, so the candidate says
+//!   so ([`ReleaseCandidate::live`]) and is freed without a check once a backup covers it.
 //! - **A lost copy brings the local segments back.** If a check finds a copy missing while
 //!   the local segments still wait, [`Index::restore_local`] points the object at them again
 //!   and queues it to move afresh. Its remote segments become garbage. The local segments
@@ -30,13 +33,41 @@ pub(super) struct MovedRow {
 pub struct ReleaseCandidate {
     /// The swap's sequence number, passed back to [`release_swaps`](Index::release_swaps).
     pub seq: u64,
-    /// The remote segments the swap installed. Empty for a swap recorded before `moved`
-    /// existed: there is nothing to check, so the caller must not free it.
+    /// The remote segments the swap installed.
     pub remote: Vec<SegRef>,
+    /// Whether the object still reads from `remote`. Once a customer overwrote or deleted it,
+    /// the local segments are no copy of anything live: the remote segments are garbage (and
+    /// may already be deleted at the provider), so there is nothing to check, and the caller
+    /// frees them as soon as the backup covers the swap. Never true again once false: remote
+    /// ids are never reused, and a restore points an object at local segments only.
+    pub live: bool,
 }
 
 pub(super) fn record_moved(w: &WriteTransaction, seq: u64, row: &MovedRow) -> Result<()> {
     w.open_table(MOVED)?.insert(seq, json(row).as_slice())?;
+    let mut by = w.open_table(MOVED_BY_REMOTE)?;
+    for s in &row.remote {
+        by.insert(s.id.as_str(), seq)?;
+    }
+    Ok(())
+}
+
+/// Drop `moved` row `seq` and its entries in `moved_by_remote`.
+fn remove_moved(w: &WriteTransaction, seq: u64) -> Result<()> {
+    let Some(row) = w
+        .open_table(MOVED)?
+        .remove(seq)?
+        .map(|v| v.value().to_vec())
+    else {
+        return Ok(());
+    };
+    // A row we can't read names no remote ids we could unindex; ours are always JSON.
+    if let Some(m) = moved_row(&row) {
+        let mut by = w.open_table(MOVED_BY_REMOTE)?;
+        for s in &m.remote {
+            by.remove(s.id.as_str())?;
+        }
+    }
     Ok(())
 }
 
@@ -47,8 +78,17 @@ pub(super) fn forget_moved_through(w: &WriteTransaction, seq: u64) -> Result<()>
         .iter()?
         .map(|i| i.map(|(_, s)| s.value()))
         .collect::<std::result::Result<_, _>>()?;
-    w.open_table(MOVED)?
-        .retain(|s, _| s > seq || waiting.contains(&s))?;
+    let gone: Vec<u64> = w
+        .open_table(MOVED)?
+        .range(..=seq)?
+        .map(|i| i.map(|(s, _)| s.value()))
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|s| !waiting.contains(s))
+        .collect();
+    for s in gone {
+        remove_moved(w, s)?;
+    }
     Ok(())
 }
 
@@ -56,9 +96,26 @@ fn moved_row(v: &[u8]) -> Option<MovedRow> {
     serde_json::from_slice(v).ok()
 }
 
+/// Whether `bucket/key` still reads from the remote segments swap `m` installed.
+fn reads_swap(
+    manifests: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    m: &MovedRow,
+) -> Result<bool> {
+    let k = obj_key(&m.bucket, &m.key);
+    let current = manifests
+        .get(k.as_slice())?
+        .and_then(|v| segments_of(v.value()));
+    Ok(current
+        .as_ref()
+        .is_some_and(|c| c.iter().map(|s| &s.id).eq(m.remote.iter().map(|s| &s.id))))
+}
+
 impl Index {
     /// Up to `limit` swaps numbered at or below `backup_seq` with local segments still
-    /// awaiting release, oldest first.
+    /// awaiting release, oldest first, each saying whether its object still reads from it. A
+    /// swap with no `moved` row (none exist: the table shipped with the mover) can't be
+    /// checked, so it is passed over without taking a place in `limit`; only
+    /// [`release_local_after`](Self::release_local_after) frees it.
     pub fn release_candidates(
         &self,
         backup_seq: u64,
@@ -74,23 +131,30 @@ impl Index {
         }
         seqs.sort_unstable();
         seqs.dedup();
-        seqs.truncate(limit);
         let moved = r.open_table(MOVED)?;
-        let mut out = Vec::with_capacity(seqs.len());
+        let manifests = r.open_table(MANIFESTS)?;
+        let mut out = Vec::with_capacity(seqs.len().min(limit));
         for seq in seqs {
-            let remote = moved
-                .get(seq)?
-                .and_then(|v| moved_row(v.value()))
-                .map(|m| m.remote)
-                .unwrap_or_default();
-            out.push(ReleaseCandidate { seq, remote });
+            if out.len() == limit {
+                break;
+            }
+            let Some(m) = moved.get(seq)?.and_then(|v| moved_row(v.value())) else {
+                continue;
+            };
+            let live = reads_swap(&manifests, &m)?;
+            out.push(ReleaseCandidate {
+                seq,
+                remote: m.remote,
+                live,
+            });
         }
         Ok(out)
     }
 
-    /// Free the local segments of the swaps `seqs` (each at or below `backup_seq`, whose
-    /// remote copies the caller has just checked). A swap whose segments were taken back
-    /// meanwhile has none left awaiting and frees nothing.
+    /// Free the local segments of the swaps `seqs` (each at or below `backup_seq`): ones whose
+    /// remote copies the caller has just checked, or whose object no longer reads from them.
+    /// A swap whose segments were taken back meanwhile has none left awaiting and frees
+    /// nothing.
     pub fn release_swaps(&self, seqs: &[u64], backup_seq: u64, now: u64) -> Result<Retired> {
         let seqs: std::collections::BTreeSet<u64> =
             seqs.iter().copied().filter(|&s| s <= backup_seq).collect();
@@ -109,9 +173,8 @@ impl Index {
                 retire_local(w, id, now, &mut retired)?;
             }
             drop(awaiting);
-            let mut moved = w.open_table(MOVED)?;
             for s in &seqs {
-                moved.remove(*s)?;
+                remove_moved(w, *s)?;
             }
             Ok(retired)
         })
@@ -123,19 +186,15 @@ impl Index {
     /// garbage. Otherwise change nothing and say why.
     pub fn restore_local(&self, remote_id: &str, now: u64) -> Result<(RestoreOutcome, Retired)> {
         self.write(|w| {
-            let found = {
-                let moved = w.open_table(MOVED)?;
-                let mut found = None;
-                for item in moved.iter()? {
-                    let (seq, v) = item?;
-                    if let Some(m) = moved_row(v.value())
-                        && m.remote.iter().any(|s| s.id == remote_id)
-                    {
-                        found = Some((seq.value(), m));
-                        break;
-                    }
+            let found = match w.open_table(MOVED_BY_REMOTE)?.get(remote_id)? {
+                Some(seq) => {
+                    let seq = seq.value();
+                    w.open_table(MOVED)?
+                        .get(seq)?
+                        .and_then(|v| moved_row(v.value()))
+                        .map(|m| (seq, m))
                 }
-                found
+                None => None,
             };
             let live = w.open_table(REMOTE_LIVE)?.get(remote_id)?.is_some();
             let Some((seq, m)) = found else {
@@ -146,15 +205,7 @@ impl Index {
                 };
                 return Ok((outcome, Retired::default()));
             };
-            let k = obj_key(&m.bucket, &m.key);
-            let current = w
-                .open_table(MANIFESTS)?
-                .get(k.as_slice())?
-                .and_then(|v| segments_of(v.value()));
-            let reads_it = current
-                .as_ref()
-                .is_some_and(|c| c.iter().map(|s| &s.id).eq(m.remote.iter().map(|s| &s.id)));
-            if !reads_it {
+            if !reads_swap(&w.open_table(MANIFESTS)?, &m)? {
                 return Ok((RestoreOutcome::NotLive, Retired::default()));
             }
             {
@@ -165,6 +216,7 @@ impl Index {
                     }
                 }
             }
+            let k = obj_key(&m.bucket, &m.key);
             let meta = w
                 .open_table(OBJECTS)?
                 .get(k.as_slice())?
@@ -177,10 +229,16 @@ impl Index {
                     awaiting.remove(s.id.as_str())?;
                 }
             }
-            w.open_table(MOVED)?.remove(seq)?;
+            remove_moved(w, seq)?;
             let mut retired = Retired::default();
             retire_segments(w, &displaced, now, &mut retired)?;
             Ok((RestoreOutcome::Restored, retired))
         })
+    }
+
+    /// Drop swap `seq`'s `moved` row, as a swap recorded before the table existed has none.
+    #[cfg(test)]
+    pub fn forget_moved_row(&self, seq: u64) -> Result<()> {
+        self.write(|w| remove_moved(w, seq))
     }
 }

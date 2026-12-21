@@ -96,6 +96,9 @@ const TO_MOVE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("to_move");
 /// its local segments await release, so the server can check the remote copies before it
 /// frees them, and put the local ones back if a copy is lost ([`Index::restore_local`]).
 const MOVED: TableDefinition<u64, &[u8]> = TableDefinition::new("moved");
+/// remote segment id → the `moved` row (swap sequence number) that installed it, kept in step
+/// with `moved`, so a lost copy finds its swap without a scan ([`Index::restore_local`]).
+const MOVED_BY_REMOTE: TableDefinition<&str, u64> = TableDefinition::new("moved_by_remote");
 
 /// Every table of the index, listed once: [`Index::open`] creates each and
 /// [`Index::snapshot_to`] copies each, so a table added here is in every snapshot. A table
@@ -104,7 +107,8 @@ const MOVED: TableDefinition<u64, &[u8]> = TableDefinition::new("moved");
 macro_rules! for_each_table {
     ($m:ident!($($arg:tt)*)) => {
         $m!($($arg)*; BUCKETS, OBJECTS, MANIFESTS, UPLOADS, PARTS, PENDING, GARBAGE, META,
-            REMOTE_PENDING, REMOTE_GARBAGE, AWAITING_BACKUP, TO_MOVE, REMOTE_LIVE, MOVED)
+            REMOTE_PENDING, REMOTE_GARBAGE, AWAITING_BACKUP, TO_MOVE, REMOTE_LIVE, MOVED,
+            MOVED_BY_REMOTE)
     };
 }
 // After the macro: `macro_rules!` is in scope only for text that follows it.
