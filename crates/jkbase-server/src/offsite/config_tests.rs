@@ -186,6 +186,7 @@ fn start_shares_the_loaded_keys_and_none_without_a_config() {
         .expect("the shared host key is the one in host_key_file");
     let obj = ObjectId::random();
     assert!(unwrapped.object_key(&obj) == key.object_key(&obj));
-    // Clones of the handle share one copy of the keys.
-    assert!(Arc::ptr_eq(keys, offsite.clone().keys()));
+    // The worker seals with the very keys the handle hands out: one load, one copy.
+    let (worker, handle) = crate::offsite::assemble(load(&path, "jkbase.app").unwrap(), &store);
+    assert!(Arc::ptr_eq(worker.keys(), handle.keys()));
 }

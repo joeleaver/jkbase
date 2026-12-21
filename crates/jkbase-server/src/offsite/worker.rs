@@ -75,6 +75,11 @@ impl Worker {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn keys(&self) -> &std::sync::Arc<super::keys::BackupKeys> {
+        &self.setup.keys
+    }
+
     /// One round: `jobs`, then retire notes, then the control store if anything was sent, it
     /// is due, or an earlier round's final copy failed.
     pub(crate) async fn round(&mut self, jobs: Vec<DbCopy>) {

@@ -53,17 +53,25 @@ pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Resul
     let Some(path) = config else {
         return Ok(None);
     };
-    let setup = config::load(path, domain)?;
-    let keys = setup.keys.clone();
-    let queue = queue::Queue::new();
-    let worker = worker::Worker::new(setup, store.clone());
-    let for_job = queue.clone();
+    let (worker, offsite) = assemble(config::load(path, domain)?, store);
+    let for_job = offsite.queue.clone();
     std::thread::Builder::new()
         .name("offsite-backup".into())
         .spawn(move || run(worker, for_job))
         .context("starting the off-host backup thread")?;
     info!(config = %path.display(), "off-host backups on");
-    Ok(Some(Offsite { queue, keys }))
+    Ok(Some(offsite))
+}
+
+/// The worker and its handle from one loaded [`config::Setup`]: both hold the same keys, so
+/// the host key is loaded once and `AppState.backup_keys` wraps exactly as the job does.
+fn assemble(setup: config::Setup, store: &Store) -> (worker::Worker, Offsite) {
+    let keys = setup.keys.clone();
+    let queue = queue::Queue::new();
+    (
+        worker::Worker::new(setup, store.clone()),
+        Offsite { queue, keys },
+    )
 }
 
 fn run(mut worker: worker::Worker, queue: Arc<queue::Queue>) {
