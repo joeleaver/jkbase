@@ -1,5 +1,6 @@
 //! `jkbase slow-tier`: the project's slow storage tier — what is stored (and what the mover
-//! hasn't moved yet), the budget, reads against the cap, and the month's estimated cost.
+//! hasn't moved yet), the budget, reads against the cap, the month's estimated cost, and moved
+//! files' local copies still awaiting release (billed as standard storage too until freed).
 //!
 //! Every dollar figure and the price itself come from the server (`GET /projects/{id}/slow-tier`),
 //! which prices from the one list in `jkbase_common::slow_tier`; this only formats. Bytes show in
@@ -39,7 +40,9 @@ pub(super) fn render(s: &SlowTierSummary) -> Vec<String> {
     let mut out = Vec::new();
     let p = &s.pricing;
     // Unknown stored figures may hide a bill: show what is known rather than "nothing".
-    let anything = s.stored.is_none_or(|st| st.objects > 0)
+    let anything = s
+        .stored
+        .is_none_or(|st| st.objects > 0 || st.awaiting_release_bytes > 0)
         || s.early_delete.bytes_in_force > 0
         || s.estimate.is_some_and(|e| e.total_micro_usd > 0);
     if !s.enabled {
@@ -119,6 +122,17 @@ pub(super) fn render(s: &SlowTierSummary) -> Vec<String> {
                 .into()
         }
     });
+    // The waiting window (decided 2026-12-21: bill both): moved files' local copies are on our
+    // disk until the next confirmed index backup frees them, so they are standard storage too.
+    // No standard price exists in code to put a figure on it: bytes and the note, no `$`.
+    if let Some(st) = s.stored.filter(|st| st.awaiting_release_bytes > 0) {
+        out.push(format!(
+            "  Awaiting release: {} of moved files still on local disk, also billed as standard \
+             storage until freed (after the next confirmed index backup, usually nightly); not in \
+             the estimate above",
+            b(st.awaiting_release_bytes)
+        ));
+    }
     out.push(format!(
         "  Price:        ${} per TB-month, ${} per TB read, {}-day minimum per object (TB = {} bytes)",
         p.stored_usd_per_tb_month, p.read_usd_per_tb, p.min_billed_days, p.tb_bytes
@@ -143,6 +157,7 @@ mod tests {
                 pending_bytes: 2_000_000_000,
                 objects: 7,
                 pending_objects: 2,
+                awaiting_release_bytes: 0,
                 owner_in_force_bytes: 3 * TB,
                 owner_cap_bytes: 5 * TB,
             }),
@@ -190,6 +205,35 @@ mod tests {
         );
         assert!(out.contains("$12 per TB-month, $10 per TB read, 30-day minimum per object (TB = 1000000000000 bytes)"), "{out}");
         assert!(!out.contains("operator"), "{out}");
+        assert!(!out.contains("Awaiting release"), "nothing waits: {out}");
+    }
+
+    /// The waiting window gets its own line after the estimate: the bytes, that they are also
+    /// billed as standard storage until the nightly backup frees them, and no price for that.
+    #[test]
+    fn awaiting_release_bytes_show_as_also_billed_as_standard() {
+        let mut s = summary();
+        if let Some(st) = s.stored.as_mut() {
+            st.awaiting_release_bytes = 4_000_000_000;
+        }
+        let out = render(&s);
+        let est = out.iter().position(|l| l.contains("Est. cost:")).unwrap();
+        let line = &out[est + 1];
+        assert!(
+            line.starts_with("  Awaiting release: 4.00 GB of moved files still on local disk"),
+            "{line}"
+        );
+        assert!(
+            line.contains("also billed as standard storage until freed"),
+            "{line}"
+        );
+        assert!(line.contains("usually nightly"), "{line}");
+        assert!(!line.contains('$'), "no standard price is invented: {line}");
+        assert!(
+            out[est].contains("$38.53"),
+            "the slow estimate is unchanged: {}",
+            out[est]
+        );
     }
 
     /// Budget 0: the tier is admin-enabled, so the user is told whom to ask, and nothing else
@@ -207,6 +251,24 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         assert!(out[0].ends_with("off."));
         assert!(out[1].contains("platform operator") && out[1].contains("Contact them"));
+    }
+
+    /// Off with every slow file gone but local copies still awaiting release: those are still
+    /// on standard storage, so it doesn't stop at "off".
+    #[test]
+    fn an_off_project_with_only_awaiting_bytes_still_shows_them() {
+        let mut s = summary();
+        s.enabled = false;
+        s.budget_bytes = 0;
+        s.stored = Some(SlowStored {
+            awaiting_release_bytes: 1_000,
+            ..SlowStored::default()
+        });
+        s.early_delete = SlowEarlyDelete::default();
+        s.estimate = Some(SlowCostEstimate::default());
+        let out = render(&s).join("\n");
+        assert!(out.contains("Contact them"), "{out}");
+        assert!(out.contains("Awaiting release: 1.00 kB"), "{out}");
     }
 
     /// Turned off with objects still billed: the note, then the figures.
