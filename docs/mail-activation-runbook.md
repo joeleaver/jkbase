@@ -423,7 +423,18 @@ server (`[servers.web]`): inbound mail is POSTed to the app VM's :80, and the ag
 app that also covers step 9. Add its custom domain on a subdomain (e.g. `mailtest.joeleaver.com`;
 Joe's DNS) and wait until it's Active.
 
-7.2 **Mail domain:**
+7.2 **Mail approval (Joe's yes).** Every kind of mail needs it first; without it `domain add`
+answers 403. The admin token is read from the environment and never typed:
+```bash
+jkbase mail approval request --project mail-smoke --note "jkbase activation smoke test"
+JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail approval approve mail-smoke
+jkbase mail approval status --project mail-smoke     # approved
+```
+Undo: `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail approval revoke mail-smoke`
+(stops all its mail, deletes nothing; approving again restores it). The server is roll-forward
+only from here: an older binary ignores mail approval, so a rollback lifts every revoke.
+
+7.2a **Mail domain:**
 ```bash
 jkbase mail domain add mailtest.joeleaver.com --project mail-smoke
 jkbase mail domain list --project mail-smoke     # prints the three CNAMEs (+ the optional MX)
@@ -571,6 +582,7 @@ back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 |---|---|---|
 | All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes. |
 | One project | `… jkbase mail outbound pause <project> [--stream marketing]` | Just that project. |
+| One project, all mail | `… jkbase mail approval revoke <project> --note "<why>"` | Its records leave DNS, its SES tenant is torn down, sends and new inbound are refused, accepted inbound is held (unless the app no longer takes it). Nothing is deleted; `approve` restores it. |
 | Inbound, from outside | `sudo ufw delete allow in on eno1 to any port 25 proto tcp` | New :25 connections from the internet are dropped. Senders retry for days, so nothing is lost; mailto unsubscribes wait with them. If :25 stays shut for long, drop `JKBASE_MAIL_INBOUND_MX` (restart) so new marketing mail stops naming the mailto address. |
 | The whole edge | `sudo systemctl stop jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service` | Stop the **sockets too**. A socket left running starts the service again on the next connection. The spool stays in `/var/lib/jkbase-mail/spool`. |
 | Keep it off across reboots | `sudo systemctl disable jkbase-mail.service jkbase-mail-smtp.socket jkbase-mail-submission.socket` | |

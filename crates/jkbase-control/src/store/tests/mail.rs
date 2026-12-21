@@ -13,10 +13,14 @@ pub(super) fn key(selector: Selector, tag: &str) -> DkimKey {
     }
 }
 
-/// Project `p` of tenant `t`, approved for outbound (D11), with `host` as an Active custom domain.
+/// Project `p` of tenant `t`, approved for mail (MB2) and outbound (D11), with `host` as an
+/// Active custom domain.
 pub(super) fn setup(store: &Store, p: &str, t: &str, host: &str) {
     if store.get_project(p).unwrap().is_none() {
         project(store, p, t);
+    }
+    store.approve_mail(p, "", 1).unwrap();
+    if store.get_mail_outbound(p).unwrap().is_none() {
         store.request_mail_outbound(p, t, "", 1).unwrap();
         store.approve_mail_outbound(p, 1).unwrap();
     }
@@ -36,6 +40,7 @@ pub(super) fn variant(r: &MailDomainAdd) -> &'static str {
         MailDomainAdd::AlreadyAdded(_) => "AlreadyAdded",
         MailDomainAdd::NotEligible => "NotEligible",
         MailDomainAdd::ProjectGone => "ProjectGone",
+        MailDomainAdd::NotApproved => "NotApproved",
         MailDomainAdd::LimitReached(_) => "LimitReached",
     }
 }
@@ -45,6 +50,7 @@ fn only_an_active_custom_domain_of_the_tenants_own_project_is_eligible() {
     let (store, path) = tmp_db();
     project(&store, "a", "t1");
     project(&store, "b", "t2");
+    store.approve_mail("a", "", 1).unwrap();
     // Not a domain of the project at all.
     assert_eq!(variant(&store.add_mail_domain("x.example.com", "a", "t1", 1).unwrap()), "NotEligible");
     // Pending custom domain.
@@ -244,6 +250,7 @@ fn mail_keys_are_tenant_bound_hashed_and_capped() {
 fn nothing_is_published_until_outbound_is_approved() {
     let (store, path) = tmp_db();
     project(&store, "a", "t1");
+    store.approve_mail("a", "", 1).unwrap();
     assert!(store.claim_domain(&domain("a.example.com", "a", "t1", DomainStatus::Active)).unwrap());
     let md = added(store.add_mail_domain("a.example.com", "a", "t1", 1).unwrap());
     store.verify_mail_domain(&md, key(Selector::Jk1, "k1"), 2).unwrap();

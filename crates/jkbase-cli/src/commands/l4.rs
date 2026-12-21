@@ -28,7 +28,7 @@ pub enum L4Command {
         #[arg(long)]
         project: Option<String>,
         /// Platform-operator admin token (falls back to $JKBASE_ADMIN_TOKEN)
-        #[arg(long, env = "JKBASE_ADMIN_TOKEN")]
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: Option<String>,
         /// Platform API URL
         #[arg(long, default_value = "https://api.jkbase.app")]

@@ -23,6 +23,7 @@ pub(super) fn receiver(store: &Store, p: &str, t: &str, host: &str) {
             .claim_domain(&domain(host, p, t, DomainStatus::Active))
             .unwrap()
     );
+    store.approve_mail(p, "", NOW).unwrap();
     let md = match store.add_mail_domain(host, p, t, NOW).unwrap() {
         MailDomainAdd::Added(md) => md,
         _ => panic!("add"),

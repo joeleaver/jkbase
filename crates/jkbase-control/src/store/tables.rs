@@ -152,7 +152,11 @@ pub(super) const MAIL_KEYS_BY_PROJECT: TableDefinition<&str, &[u8]> =
 /// Managed mail (M2) **outbound approval**, keyed by project id → [`super::MailOutbound`]
 /// (D11 approval, pauses, warm-up clock, the project's `mail_id`).
 pub(super) const MAIL_OUTBOUND: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_outbound");
-/// The platform-wide outbound kill switch (one row, `outbound`) → [`super::GlobalOutbound`].
+/// Managed mail **mail approval** (MB2), keyed by project id → [`super::MailApproval`]: the
+/// admin's per-project yes to any mail at all, which outbound approval and mailboxes need first.
+pub(super) const MAIL_APPROVALS: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_approvals");
+/// Platform-wide singletons: the outbound kill switch (`outbound` → [`super::GlobalOutbound`]), the
+/// platform DKIM key, and one-time migration markers (`approval_backfill_v1`).
 pub(super) const MAIL_GLOBAL: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_global");
 /// What exists at the delivery provider per `mail_id` → [`super::MailProvisioned`]. Outlives the
 /// project row, so teardown knows what to delete at the provider.
@@ -362,6 +366,7 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     MAIL_KEYS_BY_PROJECT,
     MAIL_OUTBOUND,
     MAIL_GLOBAL,
+    MAIL_APPROVALS,
     MAIL_PROVISIONED,
     MAIL_SENDS,
     MAIL_SENDS_BY_PROJECT,

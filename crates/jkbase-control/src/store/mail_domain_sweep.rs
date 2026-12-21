@@ -99,7 +99,8 @@ impl Store {
     }
 
     /// Every mail domain whose records belong in DNS now: Verified, still bound, and its project
-    /// approved for outbound (D11: nothing is published for a project an admin hasn't approved),
+    /// approved for outbound in effect (D11 and MB2: nothing is published for a project an admin
+    /// hasn't approved for both, so a mail revoke unpublishes at once),
     /// with its DKIM state, read in one snapshot. The DNS reconciler's and the provisioner's
     /// desired sets are built from exactly this.
     pub fn list_publishable_mail_domains(&self) -> Result<PublishableSet> {
@@ -109,6 +110,7 @@ impl Store {
         let projects = txn.open_table(PROJECTS)?;
         let keys = txn.open_table(MAIL_DKIM_KEYS)?;
         let outbound = txn.open_table(MAIL_OUTBOUND)?;
+        let approvals = txn.open_table(MAIL_APPROVALS)?;
         let mut out = PublishableSet {
             domains: Vec::new(),
             unreadable: 0,
@@ -135,7 +137,7 @@ impl Store {
                     continue;
                 }
             }
-            let approved = Self::outbound_bound_in(&outbound, &projects, &md.project_id)?
+            let approved = Self::outbound_bound_in(&outbound, &projects, &approvals, &md.project_id)?
                 .is_some_and(|o| o.approved() && o.tenant_id == md.tenant_id);
             if !approved {
                 continue;

@@ -15,7 +15,9 @@
 //!   in full and needs room. So a report can't count, meter or log mail the server wouldn't take,
 //!   and a compromised edge can't inflate a project's count past what it could have accepted.
 //!
-//! Nothing is cached; a domain removed or taken over stops taking mail at once.
+//! A domain is ours to take mail for only while its project holds mail approval (MB2,
+//! [`super::mail_approval`]); without it the domain answers like one we don't host. Nothing is
+//! cached: a domain removed or taken over, or a project's approval revoked, stops mail at once.
 
 use super::mail_inbound::{
     INBOUND_RETENTION_SECS, InboundRecord, InboundState, MAX_INBOUND_RECIPIENTS, daily_key,
@@ -61,6 +63,7 @@ struct GateTables<T> {
     projects: T,
     status: T,
     quotas: T,
+    approvals: T,
 }
 
 type Def = TableDefinition<'static, &'static str, &'static [u8]>;
@@ -74,11 +77,32 @@ impl<T: ReadableTable<&'static str, &'static [u8]>> GateTables<T> {
             projects: o(PROJECTS)?,
             status: o(QUOTA_STATUS)?,
             quotas: o(QUOTAS)?,
+            approvals: o(MAIL_APPROVALS)?,
         })
     }
 
-    /// The recipient's local part and mail domain, if the domain is ours and still bound.
+    /// The recipient's local part and mail domain, if the domain is ours, still bound, and its
+    /// project mail-approved for the domain's tenant. Every decision goes through here, so no
+    /// path admits mail for an unapproved project.
     fn bound(&self, recipient: &str) -> Result<Option<(String, MailDomain)>> {
+        let Some((local, md)) = self.bound_domain(recipient)? else {
+            return Ok(None);
+        };
+        if !Store::mail_approved_in(
+            &self.approvals,
+            &self.projects,
+            &md.project_id,
+            &md.tenant_id,
+        )? {
+            return Ok(None);
+        }
+        Ok(Some((local, md)))
+    }
+
+    /// [`Self::bound`] without the approval: only for a recipient already decided in full
+    /// (reserved before `250`, approval included). A revoke after that `250` must not drop the
+    /// message it admitted: it is recorded, and delivery holds it until approval is back.
+    fn bound_domain(&self, recipient: &str) -> Result<Option<(String, MailDomain)>> {
         let Some((local, domain)) = split_recipient(recipient) else {
             return Ok(None);
         };
@@ -332,8 +356,9 @@ impl Store {
                 }
                 if held.remove(key.as_str())?.is_some() {
                     // Decided in full when reserved; the domain must still be the project's (a
-                    // domain that changed hands since takes nothing for the old owner).
-                    match t.bound(&a.recipient)? {
+                    // domain that changed hands since takes nothing for the old owner). Approval
+                    // was decided then too: a revoke since holds the copy at delivery instead.
+                    match t.bound_domain(&a.recipient)? {
                         Some((_, md)) if md.project_id == a.project_id => {}
                         _ => return Ok(false),
                     }

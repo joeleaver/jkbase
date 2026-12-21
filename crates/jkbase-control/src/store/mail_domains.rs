@@ -92,6 +92,8 @@ pub enum MailDomainAdd {
     NotEligible,
     /// The project is gone or no longer the caller's.
     ProjectGone,
+    /// The project isn't approved for mail (MB2): an admin approves that first.
+    NotApproved,
     LimitReached(String),
 }
 
@@ -241,9 +243,10 @@ impl Store {
     }
 
     /// Enable mail on `domain` for `project_id`. Everything is decided in one write txn: the
-    /// project is still `tenant_id`'s, `domain` is an Active Custom domain of that project, and the
-    /// caps hold. An existing row for another project is necessarily stale (the custom domain is
-    /// globally unique and now ours) and is replaced, keys and all, under a fresh `dom_id`.
+    /// project is still `tenant_id`'s and mail-approved for it (MB2), `domain` is an Active Custom
+    /// domain of that project, and the caps hold. An existing row for another project is
+    /// necessarily stale (the custom domain is globally unique and now ours) and is replaced, keys
+    /// and all, under a fresh `dom_id`.
     pub fn add_mail_domain(
         &self,
         domain: &str,
@@ -263,6 +266,14 @@ impl Store {
         let txn = self.db.begin_write()?;
         if !Self::project_owned_in(&txn, project_id, tenant_id)? {
             return Ok(MailDomainAdd::ProjectGone);
+        }
+        if !Self::mail_approved_in(
+            &txn.open_table(MAIL_APPROVALS)?,
+            &txn.open_table(PROJECTS)?,
+            project_id,
+            tenant_id,
+        )? {
+            return Ok(MailDomainAdd::NotApproved);
         }
         let (bound, existing) = {
             let domains = txn.open_table(DOMAINS)?;

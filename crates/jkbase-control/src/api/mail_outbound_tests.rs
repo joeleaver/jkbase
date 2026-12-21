@@ -13,7 +13,7 @@ use axum::response::Response;
 use jkbase_common::mail_edge::Stream;
 use std::sync::Arc;
 
-fn tenant(id: &str) -> Extension<Tenant> {
+pub(super) fn tenant(id: &str) -> Extension<Tenant> {
     Extension(Tenant {
         id: id.into(),
         email: format!("{id}@example.com"),
@@ -23,7 +23,7 @@ fn tenant(id: &str) -> Extension<Tenant> {
 }
 
 /// Project `a` of t1 and `b` of t2; admin token `adm`.
-fn state(tag: &str) -> Arc<AppState> {
+pub(super) fn state(tag: &str) -> Arc<AppState> {
     let base = std::env::temp_dir().join(format!("jkbase-mailout-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("hosting")).unwrap();
@@ -52,13 +52,13 @@ fn state(tag: &str) -> Arc<AppState> {
     Arc::new(st)
 }
 
-fn admin() -> HeaderMap {
+pub(super) fn admin() -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert("x-admin-token", "adm".parse().unwrap());
     h
 }
 
-async fn json(r: Response) -> (StatusCode, serde_json::Value) {
+pub(super) async fn json(r: Response) -> (StatusCode, serde_json::Value) {
     let status = r.status();
     let body = to_bytes(r.into_body(), 1 << 20).await.unwrap();
     (
@@ -102,11 +102,18 @@ async fn request_approve_and_status() {
     let (s, _) =
         json(admin_approve_mail_outbound(State(st.clone()), Path("b".into()), admin()).await).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    // MB2: outbound can't be approved before the project is approved for mail.
+    let (s, v) =
+        json(admin_approve_mail_outbound(State(st.clone()), Path("a".into()), admin()).await).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert!(!st.store.mail_outbound_approved("a").unwrap());
+    st.store.approve_mail("a", "", 1).unwrap();
 
     let (s, v) =
         json(admin_approve_mail_outbound(State(st.clone()), Path("a".into()), admin()).await).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["state"], "approved");
+    assert_eq!(v["mail_approved"], true);
     assert_eq!(v["streams"][0]["stream"], "transactional");
     assert_eq!(
         v["streams"][0]["daily_cap"],

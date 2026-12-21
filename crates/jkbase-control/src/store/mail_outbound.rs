@@ -65,11 +65,18 @@ pub struct MailOutbound {
     /// Per-stream pauses (the gate's, or an admin's `--stream`).
     #[serde(default)]
     pub stream_paused: BTreeMap<Stream, Pause>,
+    /// Whether the project holds mail approval ([`super::MailApproval`]) for this row's tenant.
+    /// Never stored: [`Store::outbound_bound_in`], the only way a gate reads this row, derives it
+    /// in the same transaction, so every check of [`Self::approved`] sees a revoke at once.
+    #[serde(skip)]
+    pub mail_approved: bool,
 }
 
 impl MailOutbound {
+    /// Outbound is in effect: approved for outbound (D11) AND for mail (MB2). A revoked mail
+    /// approval leaves `state` as it was, so approving mail again restores outbound as it stood.
     pub fn approved(&self) -> bool {
-        self.state == OutboundState::Approved
+        self.state == OutboundState::Approved && self.mail_approved
     }
 
     /// The pause that stops `stream`, if any (the project's own pause first).
@@ -136,6 +143,8 @@ pub enum OutboundWrite {
     ProjectGone,
     /// Approve: there's no request to approve (an admin approves what a tenant asked for).
     NotRequested,
+    /// Approve: the project isn't approved for mail (MB2); that comes first.
+    MailNotApproved,
     Unchanged,
 }
 
@@ -153,25 +162,32 @@ impl Store {
         Self::outbound_bound_in(
             &txn.open_table(MAIL_OUTBOUND)?,
             &txn.open_table(PROJECTS)?,
+            &txn.open_table(MAIL_APPROVALS)?,
             project_id,
         )
     }
 
-    /// The outbound row, only while its project is still its tenant's (re-derived on every read).
+    /// The outbound row, only while its project is still its tenant's, with
+    /// [`MailOutbound::mail_approved`] filled in (both re-derived on every read).
     pub(super) fn outbound_bound_in(
         outbound: &impl ReadableTable<&'static str, &'static [u8]>,
         projects: &impl ReadableTable<&'static str, &'static [u8]>,
+        approvals: &impl ReadableTable<&'static str, &'static [u8]>,
         project_id: &str,
     ) -> Result<Option<MailOutbound>> {
         let Some(row) = outbound.get(project_id)? else {
             return Ok(None);
         };
-        let o: MailOutbound = decode(row.value())?;
+        let mut o: MailOutbound = decode(row.value())?;
         let Some(p) = projects.get(project_id)? else {
             return Ok(None);
         };
         let p: Project = decode(p.value())?;
-        Ok((p.tenant_id.as_deref() == Some(o.tenant_id.as_str())).then_some(o))
+        if p.tenant_id.as_deref() != Some(o.tenant_id.as_str()) {
+            return Ok(None);
+        }
+        o.mail_approved = Self::mail_approved_in(approvals, projects, project_id, &o.tenant_id)?;
+        Ok(Some(o))
     }
 
     /// Record a tenant's request. Idempotent; an approved project stays approved (the note is
@@ -195,6 +211,7 @@ impl Store {
         let current = Self::outbound_bound_in(
             &txn.open_table(MAIL_OUTBOUND)?,
             &txn.open_table(PROJECTS)?,
+            &txn.open_table(MAIL_APPROVALS)?,
             project_id,
         )?;
         let row = match current {
@@ -213,6 +230,7 @@ impl Store {
                 warmup_start: now,
                 paused: None,
                 stream_paused: BTreeMap::new(),
+                mail_approved: false,
             },
         };
         txn.open_table(MAIL_OUTBOUND)?
@@ -221,9 +239,13 @@ impl Store {
         Ok(OutboundWrite::Done)
     }
 
-    /// Admin: approve a requested project (D11). Starts the warm-up clock.
+    /// Admin: approve a requested project (D11). Starts the warm-up clock. Only a mail-approved
+    /// project (MB2) can be approved for outbound, decided in the same transaction as the write.
     pub fn approve_mail_outbound(&self, project_id: &str, now: u64) -> Result<OutboundWrite> {
         self.update_outbound(project_id, |o| {
+            if !o.mail_approved {
+                return Ok(OutboundWrite::MailNotApproved);
+            }
             if o.approved() {
                 return Ok(OutboundWrite::Unchanged);
             }
@@ -299,6 +321,7 @@ impl Store {
         let current = Self::outbound_bound_in(
             &txn.open_table(MAIL_OUTBOUND)?,
             &txn.open_table(PROJECTS)?,
+            &txn.open_table(MAIL_APPROVALS)?,
             project_id,
         )?;
         let Some(mut o) = current else {
@@ -318,10 +341,11 @@ impl Store {
         let txn = self.db.begin_read()?;
         let outbound = txn.open_table(MAIL_OUTBOUND)?;
         let projects = txn.open_table(PROJECTS)?;
+        let approvals = txn.open_table(MAIL_APPROVALS)?;
         let mut out = Vec::new();
         for entry in outbound.iter()? {
             let (k, _) = entry?;
-            if let Some(o) = Self::outbound_bound_in(&outbound, &projects, k.value())? {
+            if let Some(o) = Self::outbound_bound_in(&outbound, &projects, &approvals, k.value())? {
                 out.push(o);
             }
         }
@@ -333,10 +357,11 @@ impl Store {
         let txn = self.db.begin_read()?;
         let outbound = txn.open_table(MAIL_OUTBOUND)?;
         let projects = txn.open_table(PROJECTS)?;
+        let approvals = txn.open_table(MAIL_APPROVALS)?;
         let mut out = Vec::new();
         for entry in outbound.iter()? {
             let (k, _) = entry?;
-            if let Some(o) = Self::outbound_bound_in(&outbound, &projects, k.value())?
+            if let Some(o) = Self::outbound_bound_in(&outbound, &projects, &approvals, k.value())?
                 && o.approved()
             {
                 out.push(o);
@@ -345,7 +370,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Whether `project_id` is approved for outbound now (gates DNS publication, D11).
+    /// Whether `project_id`'s outbound is in effect now: approved for outbound and for mail.
     pub fn mail_outbound_approved(&self, project_id: &str) -> Result<bool> {
         Ok(self
             .get_mail_outbound(project_id)?

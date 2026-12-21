@@ -294,6 +294,7 @@ impl Store {
         let o = Self::outbound_bound_in(
             &txn.open_table(MAIL_OUTBOUND)?,
             &txn.open_table(PROJECTS)?,
+            &txn.open_table(MAIL_APPROVALS)?,
             &mk.project_id,
         )?;
         let Some(o) = o.filter(|o| {

@@ -53,6 +53,9 @@ pub struct OutboundStatus {
     pub paused: Option<Pause>,
     /// The platform-wide switch is on: nothing sends, whatever this project's state.
     pub platform_paused: bool,
+    /// The project holds mail approval (MB2). Without it nothing sends, whatever `state` says:
+    /// a revoked project keeps its outbound state for when it is approved again.
+    pub mail_approved: bool,
     pub streams: Vec<StreamStatus>,
 }
 
@@ -90,6 +93,7 @@ fn status_of(state: &AppState, o: MailOutbound) -> anyhow::Result<OutboundStatus
         approved_unix: o.approved_unix,
         paused: o.paused.clone(),
         platform_paused: state.store.get_global_mail_outbound()?.paused.is_some(),
+        mail_approved: o.mail_approved,
         streams,
     })
 }
@@ -339,6 +343,16 @@ pub(super) async fn admin_approve_mail_outbound(
         .approve_mail_outbound(&id, crate::auth::timestamp())
     {
         Ok(OutboundWrite::NotRequested | OutboundWrite::ProjectGone) => not_requested(&id),
+        Ok(OutboundWrite::MailNotApproved) => (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: format!(
+                    "project '{id}' isn't approved for mail; approve that first \
+                     (jkbase mail approval approve {id})"
+                ),
+            }),
+        )
+            .into_response(),
         Ok(w) => {
             if w == OutboundWrite::Done {
                 info!(project = %id, "mail outbound approved");

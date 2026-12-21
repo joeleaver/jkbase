@@ -96,6 +96,8 @@ fn revoke_credentials(state: &AppState, id: &str, f: &mut Failures) {
     // recreated slug starts unapproved, with a new mail_id); the provisioner then deletes its
     // provider tenant and identities, from the provisioned row that outlives this.
     f.note("mail outbound", s.delete_mail_outbound(id));
+    // Mail approval (MB2): a recreated slug needs approving again (it's tenant-bound anyway).
+    f.note("mail approval", s.delete_mail_approval(id));
     // Inbound (M4): the signing secret and the ledger, so a recreated slug can neither verify
     // with nor read the old project's mail.
     f.note("mail inbound", s.delete_mail_inbound(id));

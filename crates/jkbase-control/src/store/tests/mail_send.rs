@@ -31,6 +31,7 @@ pub(super) fn sender(store: &Store, p: &str, t: &str, host: &str) -> String {
             .claim_domain(&domain(host, p, t, DomainStatus::Active))
             .unwrap()
     );
+    store.approve_mail(p, "", NOW).unwrap();
     let md = match store.add_mail_domain(host, p, t, NOW).unwrap() {
         MailDomainAdd::Added(md) => md,
         _ => panic!("add"),
@@ -136,6 +137,7 @@ pub(super) fn event(n: &str, provider_id: &str, kind: ProviderEventKind) -> Prov
 fn outbound_is_off_until_approved_and_provisioned() {
     let (store, path) = tmp_db();
     project(&store, "a", "t1");
+    store.approve_mail("a", "", NOW).unwrap();
     assert!(
         store
             .claim_domain(&domain("a.example.com", "a", "t1", DomainStatus::Active))
@@ -177,8 +179,26 @@ fn outbound_is_off_until_approved_and_provisioned() {
     assert_eq!(code(authorize(&store, &r)), RefusalCode::NotApproved);
     provision(&store, "a", "a.example.com", &md.dom_id);
     let a = ok(authorize(&store, &r));
+    // MB2: revoking mail approval stops sends at once, and keeps the outbound row as it was;
+    // approving mail again sends again, with no new outbound approval.
+    assert_eq!(
+        store.revoke_mail("a", "abuse", NOW).unwrap(),
+        ApprovalWrite::Done
+    );
+    assert_eq!(code(authorize(&store, &r)), RefusalCode::NotApproved);
+    assert!(!store.mail_outbound_approved("a").unwrap());
+    assert!(store.list_approved_mail_outbound().unwrap().is_empty());
+    let kept = store.get_mail_outbound("a").unwrap().unwrap();
+    assert_eq!(kept.state, OutboundState::Approved);
+    assert!(!kept.mail_approved && !kept.approved());
+    assert_eq!(
+        store.approve_mail("a", "", NOW).unwrap(),
+        ApprovalWrite::Done
+    );
+    ok(authorize(&store, &r));
     let o = store.get_mail_outbound("a").unwrap().unwrap();
     assert_eq!(o.mail_id.len(), 16);
+    assert_eq!(o.mail_id, kept.mail_id);
     assert_eq!(a.provider_tenant, format!("prj-{}-tx", o.mail_id));
     assert_eq!(a.configuration_set, a.provider_tenant);
     // An identity provisioned for an older dom_id (the domain was removed and re-added) doesn't count.

@@ -362,6 +362,8 @@ checks the selector.
 - **Records are published only for verified domains** (the tenant's three CNAMEs resolved). Nothing
   for a merely added domain appears in our zone. M2 adds the next gate: publish (and register the
   SES identity) only once outbound is approved (D11).
+- **A domain can be added, verified and rotated only by a mail-approved project** (MB2, §4(f)).
+  The add checks it in the same write transaction as the rest; verify and rotate check it first.
 - **Keys are minted at verify (jk1) and at rotation**, never at add, so adding domains costs no
   CPU. Keygen runs off the async runtime, at most two at a time platform-wide, and verify and rotate
   are rate-limited per tenant.
@@ -435,7 +437,7 @@ DATA) are parsed with **one strict header parser** and normalised before policy 
 
 **Policy, in order** (in `jkbase-server`, called over the local socket; any failure → 4xx/5xx to the
 submitter, nothing queued):
-1. The project has **outbound approved** (§4(f)) and is not paused.
+1. The project has **mail and outbound approved** (§4(f)) and is not paused.
 2. The header `From` domain (and `Sender`, if present) is one of the project's verified, enabled
    mail domains, or a subdomain of one, and never a name under `m.{domain}` (jkbase's own
    `unsub.m.{domain}` identity is associated with every marketing tenant, so here SES is no second
@@ -673,7 +675,42 @@ confirms it).
 
 Outbound is **off by default**, and the gates are absolute caps, per `smarter-l4-limiting-design.md`:
 
-- **Approval (D11, decided; widened by MB2, §12.4).** Since MB2 a project needs a jkbase admin's mail approval before any managed mail, inbound included; outbound approval below is a further step on top. Outbound is off for every project, and every free account. Only an
+- **Mail approval (MB2, decided 2026-12-21; §12.4).** Every kind of managed mail needs a platform
+  admin's approval of the project first: mail domains, inbound, outbound and, later, mailboxes. Two levels:
+  admins decide which projects get mail at all; the tenant then sets it up. A tenant asks with
+  `jkbase mail approval request --note "…"`, an admin grants it with `jkbase mail approval approve
+  <project>` and takes it back with `… revoke <project>` (admin token; `queue` lists them). The row
+  is bound to the project's owner like the outbound one, so a re-registered slug starts unapproved.
+  Outbound approval (D11, below) is a separate, later step, and needs mail approval first: the
+  outbound approve refuses without it, and every outbound gate reads both.
+  - **Enforced in the store, in the same transaction as what it guards:** adding a mail domain;
+    the inbound gate at RCPT, at reserve and at an unreserved accepted report; every outbound gate
+    (send authorization, VM submission, the edge's spool re-check, the publishable DNS set, the
+    provisioner's desired set). Verify and rotate check it in the API first. Deploys are never
+    refused for it: without approval `[mail.inbound]` simply has no effect.
+  - **Revoke stops everything and deletes nothing.** The row stays `revoked` (a tenant's request
+    can't reopen it). Our DKIM and bounce records leave DNS on the next reconcile pass, and the
+    provisioner tears down the SES tenant and identities, as when outbound approval is lost.
+    Each gate takes it from its next decision: a send already authorized, or an inbound copy
+    already being posted to the app, finishes. Sends are refused and spooled mail is dropped at
+    the edge's re-check. New inbound gets
+    `550 5.7.1` like a domain we don't host. Inbound the edge had already accepted (reserved
+    before the revoke) is recorded and **held**, not dropped, and delivered if approval comes back
+    within the retry window; mail the tenant no longer takes (`[mail.inbound]` removed, or the
+    recipient dropped from it) still fails at once. Mail domains, DKIM keys, the outbound row (its state, `mail_id`,
+    warm-up and pauses) and suppressions are all kept, so an approve restores everything under the
+    same names, with no DNS change by the tenant. Two things still run: the 7-day sweep of mail
+    domains that were never verified (verify is refused while revoked, so one mid-verification is
+    lost and must be added again), and bounce and unsubscribe events to the project's event
+    outbox, so its own suppression records stay true.
+  - **Roll-forward only.** An older binary ignores mail approval: rolled back, a revoked project's
+    inbound and (if outbound-approved) sends come back until the next upgrade.
+  - **Migration.** Mail approval arrived after D11. On first start, every project whose outbound
+    was approved (for its current owner) is granted mail approval, once (a marker in
+    `mail_global`); a mere outbound request implies nothing, and a project that only received
+    mail is refused from then on until approved. Prod had no mail domains and no
+    outbound requests at the time (checked 2026-12-21), so it granted nothing there.
+- **Outbound approval (D11, decided), on top of mail approval.** Outbound is off for every project, and every free account. Only an
   admin turns it on (`jkbase mail outbound approve <project>`, admin token). `jkbase mail outbound
   request` lets a tenant record what they'd use it for. At launch the only approved projects are
   Joe's and lost-conn's. This is also the gate the SES production-access review will ask about. Any
@@ -713,8 +750,8 @@ better one):**
   deleted. An identity is recorded (and so sendable) only once it is associated. A provider
   NotFound on a key switch or a pause (the identity or tenant gone at SES) drops what was recorded,
   so the next pass re-creates it rather than retry against nothing.
-- **D11 gates DNS too:** records are published only for approved projects, and losing approval
-  unpublishes at once.
+- **D11 gates DNS too:** records are published only for approved projects (outbound and mail
+  approval both), and losing either unpublishes at once.
 - **Rotation switches the provider first.** Once a pending key has been visible a negative-cache
   TTL, the provisioner switches the identity to it; the DNS reconciler promotes only when the
   provider already signs with the pending key.
@@ -890,6 +927,8 @@ route = "/_jkbase/mail-events"   # delivered / bounced / complained / failed for
 ```
 
 `[mail]` is a new optional section on `ProjectConfig` (`crates/jkbase-common/src/config/mod.rs`).
+It has no effect until the project is mail-approved (§4(f)): the RCPT gate answers for an
+unapproved project's domains as for a domain we don't host.
 Domains aren't in the toml: they're managed by the CLI and console like custom domains, because
 they need DNS verification.
 
@@ -1086,9 +1125,10 @@ ToS excludes PHI (D15); this retention rule is about minimising what jkbase hold
 
 ### 4(k) Tenant surface
 
-- CLI: `jkbase mail domain add|list|verify|rotate|remove`, `jkbase mail key create|list|revoke`,
-  `jkbase mail outbound request|status`, `jkbase mail log [--failed]`, `jkbase mail suppression
-  list|remove`. Admin: `jkbase mail outbound approve|pause|unpause`, `jkbase mail suppression
+- CLI: `jkbase mail approval request|status`, `jkbase mail domain add|list|verify|rotate|remove`,
+  `jkbase mail key create|list|revoke`, `jkbase mail outbound request|status`, `jkbase mail log
+  [--failed]`, `jkbase mail suppression list|remove`. Admin: `jkbase mail approval
+  queue|approve|revoke`, `jkbase mail outbound approve|pause|unpause`, `jkbase mail suppression
   lift`, quota flags.
 - **Lifting a suppression** (decided 2026-12-17): an owner may lift a hard bounce (a typo or a full
   mailbox gets fixed), never a complaint, which is the recipient saying no. A platform admin may
@@ -1539,6 +1579,8 @@ Mailboxes are stored in **rhypedb, not RocksDB**: one storage engine to understa
 
 ### 12.2 How it plugs into Phase 1
 
+- **Approval:** mailboxes need the project's mail approval (§4(f), MB2), the same row as the rest
+  of mail; a revoke stops them like everything else.
 - **Inbound:** jkbase-mail stays the only MX. For a domain with mailboxes, an accepted message is
   relayed over LMTP to the project's `.mail` VM through the wake path, carrying jkbase's
   `Authentication-Results` (the VM trusts only jkbase's, stripped and re-added as in §4(h)).
@@ -1595,9 +1637,9 @@ Mailboxes are stored in **rhypedb, not RocksDB**: one storage engine to understa
 | MB5 | Calendars/contacts (CalDAV/CardDAV), which Stalwart also serves | **Decided (Joe, 2026-12-21): on from the start.** How CalDAV/CardDAV (HTTPS) reach the VM is for the detailed design |
 | MB6 | What Stalwart stores mail in | **Decided (Joe, 2026-12-17): rhypedb**, embedded, in a store separate from the project's database (§12.1.1) |
 
-**MB2 changes Phase 1.** Today only outbound waits for approval (§4(f), D11): any project can
-add a mail domain and receive inbound mail to its app (M4) unapproved. Under MB2 adding a mail
-domain, inbound and outbound all need the project to be approved for mail first; outbound
+**MB2 changes Phase 1** (built; §4(f)). Before it, only outbound waited for approval (D11): any
+project could add a mail domain and receive inbound mail to its app (M4) unapproved. Now adding a
+mail domain, inbound and outbound all need the project to be approved for mail first; outbound
 approval stays a separate, later step (a design choice, not part of MB2 itself), because sending
 carries the platform's reputation.
 

@@ -299,6 +299,12 @@ async fn run(
         created_at: t0,
         acme_delegation: None,
     })?);
+    // MB2: no mail domain without the project's mail approval.
+    ensure!(matches!(
+        store.add_mail_domain(host, PROJECT, TENANT, t0)?,
+        MailDomainAdd::NotApproved
+    ));
+    ensure!(store.approve_mail(PROJECT, "live proof", t0)? == ApprovalWrite::Done);
     let MailDomainAdd::Added(md) = store.add_mail_domain(host, PROJECT, TENANT, t0)? else {
         bail!("add mail domain");
     };
@@ -324,7 +330,8 @@ async fn run(
         store.request_mail_outbound(PROJECT, TENANT, "M2 live proof", t0)? == OutboundWrite::Done
     );
 
-    // D11: nothing of the project's is published or provisioned before approval. jkbase's own
+    // D11: mail approval alone publishes and provisions nothing of the project's; that waits for
+    // outbound approval. jkbase's own
     // confirm identity is: its three records (DKIM, bounce MX + SPF) and its SES identity.
     let lookup = doh();
     let r = run_pass(store, Some(dns), &lookup, settings, now(), 100).await?;

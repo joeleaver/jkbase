@@ -26,6 +26,7 @@ mod domains;
 mod hosts;
 mod index_backup;
 mod l4_ports;
+mod mail_approval;
 mod mail_domain_sweep;
 mod mail_domains;
 mod mail_events;
@@ -73,6 +74,7 @@ pub use domain_claims::*;
 pub use domains::*;
 pub use hosts::*;
 pub use l4_ports::*;
+pub use mail_approval::*;
 pub use mail_domain_sweep::*;
 pub use mail_domains::*;
 pub use mail_events::*;
@@ -123,6 +125,7 @@ impl Store {
             let _ = txn.open_table(*def)?;
         }
         let backfilled = projects::backfill_generations(&txn)?;
+        let mail_approved = Store::backfill_mail_approvals_in(&txn)?;
         let incarnations = db_incarnation::backfill(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
@@ -130,6 +133,12 @@ impl Store {
         }
         if incarnations > 0 {
             tracing::info!(count = incarnations, "minted incarnations for existing managed DBs");
+        }
+        if mail_approved > 0 {
+            tracing::info!(
+                count = mail_approved,
+                "granted mail approval to projects already approved for outbound"
+            );
         }
 
         Ok(Store {

@@ -48,12 +48,15 @@ impl Post {
 struct StubHost {
     posts: Mutex<Vec<Post>>,
     answers: Mutex<VecDeque<u16>>,
+    /// The project's live `[mail.inbound]` is gone (removed by a deploy).
+    inbound_off: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
 impl InboundHost for StubHost {
     fn live_inbound(&self, project_id: &str) -> Option<MailInboundConfig> {
-        (project_id == common::PROJECT).then(|| MailInboundConfig {
+        let off = self.inbound_off.load(std::sync::atomic::Ordering::SeqCst);
+        (project_id == common::PROJECT && !off).then(|| MailInboundConfig {
             route: "/_mail".into(),
             recipients: vec!["support".into(), "reply+*".into()],
         })
@@ -489,3 +492,66 @@ const _: () = assert!(
     jkbase_mail::inbound::dispatch::CONCURRENCY
         <= jkbase_control::mail::inbound::DELIVER_CONCURRENCY
 );
+
+#[tokio::test]
+async fn a_revoked_project_takes_no_mail_and_holds_what_it_had() {
+    let mx = Mx::new(1 << 30).await;
+    let mut c = mx.client().await;
+    let (code, text) = send(&mut c, &["support@acme.example"], "Subject: held\r\n\r\nb").await;
+    assert_eq!(code, 250, "{text}");
+    let id = in_id(&text);
+
+    // MB2 revoke: the domain answers like one we don't host, and the queued copy is held.
+    mx.store.revoke_mail(common::PROJECT, "", 1).unwrap();
+    assert_eq!(c.cmd("MAIL FROM:<alice@sender.example>").await, 250);
+    c.send(b"RCPT TO:<support@acme.example>\r\n").await;
+    let (code, text) = c.reply().await.unwrap();
+    assert_eq!((code, &text[..5]), (550, "5.7.1"), "{text}");
+    let d = mx.dispatcher();
+    assert!(d.settle().await.is_some(), "held for a retry, not dropped");
+    assert!(mx.posts().is_empty(), "nothing reaches the app");
+    let row = || {
+        mx.store
+            .get_mail_inbound(&id, common::PROJECT, "support@acme.example")
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    assert_eq!(row(), InboundState::Queued);
+
+    // Approved again: the held copy is delivered when it's next due, and RCPT takes mail again.
+    mx.store.approve_mail(common::PROJECT, "", 2).unwrap();
+    let mut e = mx.spool.all().await.unwrap()[0].clone();
+    e.copies[0].next_attempt_unix = 0;
+    mx.spool.update(&e).await.unwrap();
+    assert_eq!(d.settle().await, None);
+    assert_eq!(mx.posts().len(), 1);
+    assert!(matches!(row(), InboundState::Delivered { .. }));
+    assert_eq!(c.cmd("RSET").await, 250);
+    assert_eq!(c.cmd("MAIL FROM:<alice@sender.example>").await, 250);
+    assert_eq!(c.cmd("RCPT TO:<support@acme.example>").await, 250);
+}
+
+#[tokio::test]
+async fn a_revoked_project_that_no_longer_wants_the_mail_bounces_it() {
+    // Held mail waits for approval only if the tenant still takes it: with `[mail.inbound]` gone
+    // it fails at once, as it would approved, rather than sitting out the retry window.
+    let mx = Mx::new(1 << 30).await;
+    let mut c = mx.client().await;
+    let (code, text) = send(&mut c, &["support@acme.example"], "Subject: x\r\n\r\nb").await;
+    assert_eq!(code, 250, "{text}");
+    let id = in_id(&text);
+    mx.store.revoke_mail(common::PROJECT, "", 1).unwrap();
+    mx.host
+        .inbound_off
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(mx.dispatcher().settle().await, None);
+    assert!(mx.spool.all().await.unwrap().is_empty());
+    assert!(mx.posts().is_empty());
+    let row = mx
+        .store
+        .get_mail_inbound(&id, common::PROJECT, "support@acme.example")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(row.state, InboundState::Failed { .. }), "{:?}", row.state);
+}
