@@ -4,6 +4,7 @@ import { loadDeployments, loadUsage } from "./deployments-api.js";
 import { loadDomains } from "./domains-api.js";
 import { loadLogs } from "./logs.js";
 import { loadBuckets } from "./objects-api.js";
+import { loadSlowTier } from "./slow-tier-api.js";
 import { render } from "./render.js";
 import { state } from "./state.js";
 
@@ -52,6 +53,9 @@ export function openProject(project) {
   state.restoreConfirm = null;
   state.dbError = null;
   state.dbNote = null;
+  // Never show the previous project's slow tier while this one's loads.
+  state.slowTier = null;
+  state.slowTierError = null;
   render();
   // Fetch all data in parallel
   loadStatus(project.id);
@@ -60,6 +64,7 @@ export function openProject(project) {
   loadDeployments(project.id);
   loadAccessKeys(project.id);
   loadBuckets(project.id);
+  loadSlowTier(project.id);
   loadDbKeys(project.id);
   loadDbBackups(project.id);
   loadUsage(project.id);
@@ -98,6 +103,7 @@ export function setProjectTab(tab) {
   // Re-fetch the bucket list when entering Storage so it reflects current state.
   if (tab === "storage" && state.currentProject) {
     loadBuckets(state.currentProject.id);
+    loadSlowTier(state.currentProject.id);
   }
   // Re-fetch DB keys + backups + schema when entering the Database tab.
   if (tab === "database" && state.currentProject) {

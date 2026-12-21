@@ -72,6 +72,9 @@ export var state = {
   prefixes: [],               // current folder common-prefixes at this level
   objectsLoading: false,
   objToken: null,             // continuation token for "load more" (null = end)
+  slowTier: null,             // GET /projects/{id}/slow-tier summary (Storage tab)
+  slowTierLoading: false,
+  slowTierError: null,        // inline slow-tier panel error
   objError: null,             // inline object-browser error
   uploadBusy: false,
   deleteObjectConfirm: null,  // object key awaiting delete confirm

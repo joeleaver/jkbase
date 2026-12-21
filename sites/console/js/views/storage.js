@@ -4,6 +4,7 @@ import { closeBucket, createBucket, deleteBucket, deleteObject, downloadObject, 
 import { createAccessKey, revokeAccessKey } from "../project.js";
 import { render } from "../render.js";
 import { state } from "../state.js";
+import { renderSlowTierPanel } from "./slow-tier.js";
 
 // Storage (object-store access keys)
 // Bucket/object browser card shown under the Storage tab. Two modes: a bucket
@@ -388,6 +389,8 @@ export function renderStorageView(project) {
         h("div", null, listItems)
       )
     ),
+
+    renderSlowTierPanel(project),
 
     renderObjectBrowser(project)
   );
