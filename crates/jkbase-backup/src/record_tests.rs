@@ -122,3 +122,24 @@ fn seqs_schedules_and_part_lists_only_where_they_belong() {
         assert!(open_record(&keeper, &raw).is_err(), "{what} opened");
     }
 }
+
+/// A record exactly as the format wrote it before index seqs and schedules (a literal, not a
+/// round trip of today's type) still reads: nightly, no seq.
+#[test]
+fn an_old_record_reads_as_nightly_without_a_seq() {
+    let sha = "ab".repeat(32);
+    let old = format!(
+        r#"{{"format":1,"item":"{item}","kind":"database","taken_unix":1800000000,
+        "files":[{{"id":"{id}","version_id":"v1","role":"main","sealed_size":{sealed},
+        "sealed_sha256":"{sha}","inner_size":1000,"encoding":"none","data_size":1000,
+        "data_sha256":"{sha}","key":"{key}="}}]}}"#,
+        item = "11".repeat(16),
+        id = "22".repeat(16),
+        key = "M".repeat(43),
+        sealed = jkbase_seal::sealed_len(1000).unwrap(),
+    );
+    let r: CopyRecord = serde_json::from_str(&old).unwrap();
+    assert_eq!((r.index_seq, r.schedule), (None, CopySchedule::Nightly));
+    assert_eq!(r.kind, ItemKind::Database);
+    r.validate().unwrap();
+}

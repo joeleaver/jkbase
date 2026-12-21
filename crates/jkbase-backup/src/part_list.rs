@@ -9,7 +9,13 @@
 //! entry is held to a record's rules ([`FileRef::validate`]) and must be a `Part`, and no file
 //! is named twice. Memory stays bounded by those caps whatever size the record claims.
 //!
-//! Every entry carries its file's key, so plaintext lists live only in zeroized buffers; the
+//! **Every entry carries its file's key, and not every copy of the plaintext is zeroized.**
+//! Zeroized: each serialized line while writing ([`write()`], sealing) and the line being
+//! parsed while reading, both preallocated so they never reallocate; and every [`FileRef`]'s
+//! key itself ([`ObjectKey`] zeroizes on drop). Not zeroized: the `BufReader` and zstd
+//! encoder buffers behind the seal, the zstd decoder and [`jkbase_seal::open`]'s chunk buffer
+//! on opening, and the freed blocks a growing `Vec<FileRef>` leaves behind. Those hold
+//! plaintext only in this process's memory, as for any file this crate seals or opens; the
 //! temp files hold sealed bytes only.
 
 use crate::record::{FileRef, FileRole};

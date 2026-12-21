@@ -18,13 +18,20 @@
 //! calling one good:
 //!
 //! - the record validates ([`CopyRecord::validate`]) and so does every part list
-//!   ([`crate::part_list::open`]); no file id appears twice across the record and its lists;
+//!   ([`crate::part_list::open`]);
+//! - an id repeated across the record and its lists is refused: each validates only on its
+//!   own, so only the reader expanding them all can see it;
 //! - every file, part lists and the parts they name, is present at its exact version, size
 //!   and hash, and opens with its key;
 //! - the index parses (engine layout 4 or older);
 //! - every local segment the index names maps, through its `segment_sent.file_id`, to a part
 //!   in the lists with the same `data_size`; the record names no remote (slow-tier) segment;
 //! - every segment and file id passes the engine's `check_id`.
+//!
+//! Mail copies may name part lists too (a tree with many message bodies): the keeper, and a
+//! hand restore, must expand every [`FileRole::PartList`] a Files *or* Mail record names, and
+//! check, extend and fetch the parts in it exactly as parts the record names itself, refusing
+//! repeated ids the same way.
 //!
 //! Then it extends the locks on the record, its part lists and every part they name. **Hourly**
 //! copies ([`CopySchedule::Hourly`]) are never checked and never extended: they live out their
