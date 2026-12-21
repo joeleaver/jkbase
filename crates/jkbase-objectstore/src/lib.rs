@@ -30,7 +30,7 @@ pub mod segments;
 mod store;
 pub use cors::{CorsConfig, cors_config_to_xml, parse_cors_config_xml};
 pub use http::{SlowAllowance, router};
-pub use index::{BackupCopyReader, PartListRow, ReleaseCandidate, SegRef};
+pub use index::{BackupCopyReader, PartListRow, PartsByFile, ReleaseCandidate, SegRef};
 pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 pub use store::{
     BackupJob, BackupView, ListPage, ListV2Page, MAX_NOT_BACKED_UP_LISTED, MarkOutcome, MoveJob,

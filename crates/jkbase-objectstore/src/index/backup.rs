@@ -45,7 +45,7 @@ pub(super) const NAMED_FILES: &str = "backup.named_files";
 pub(super) const COPY_SEQ: &str = "backup.copy_seq";
 
 /// Count one change to what a copy holds (see [`COPY_SEQ`]), in `m`'s transaction.
-fn bump_copy_seq(m: &mut redb::Table<&'static str, u64>) -> Result<()> {
+pub(super) fn bump_copy_seq(m: &mut redb::Table<&'static str, u64>) -> Result<()> {
     let next = m.get(COPY_SEQ)?.map_or(0, |v| v.value()).saturating_add(1);
     m.insert(COPY_SEQ, next)?;
     Ok(())
@@ -155,7 +155,7 @@ fn next_change(w: &WriteTransaction) -> Result<u64> {
 
 /// Whether a live version is one the sender takes (module docs). A manifest is all local or
 /// all remote; an empty object is one empty segment.
-fn queueable(meta: &ObjectMeta, segments: &[SegRef]) -> bool {
+pub(super) fn queueable(meta: &ObjectMeta, segments: &[SegRef]) -> bool {
     let empty = segments.iter().all(|s| s.size == 0);
     (meta.storage_class.is_standard() || empty) && segments.iter().all(|s| s.remote.is_none())
 }
@@ -268,7 +268,7 @@ pub(super) fn unname_segment(w: &WriteTransaction, id: &str) -> Result<()> {
 /// What a named manifest adds to the counters: its files' sealed bytes, and one version.
 /// One function for the running update and the recount, so the two
 /// agree exactly.
-fn named_share(w: &WriteTransaction, manifest: &[SegRef]) -> Result<(u64, u64)> {
+pub(super) fn named_share(w: &WriteTransaction, manifest: &[SegRef]) -> Result<(u64, u64)> {
     let t = w.open_table(SEGMENT_SENT)?;
     share_of(&t, manifest)
 }
@@ -291,7 +291,7 @@ fn share_of(
 
 /// The counters only ever lose what an earlier add gave them: below zero is a bookkeeping
 /// bug, loud in tests and clamped in production (as the tier totals are).
-fn move_named(w: &WriteTransaction, (bytes, files): (u64, u64), add: bool) -> Result<()> {
+pub(super) fn move_named(w: &WriteTransaction, (bytes, files): (u64, u64), add: bool) -> Result<()> {
     let mut m = w.open_table(META)?;
     for (name, d) in [(NAMED_BYTES, bytes), (NAMED_FILES, files)] {
         let cur = m.get(name)?.map_or(0, |v| v.value());

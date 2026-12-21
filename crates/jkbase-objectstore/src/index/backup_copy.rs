@@ -15,7 +15,9 @@
 //!   since the copy was taken (sent again as another file) or removed (its version unnamed)
 //!   keeps out of the list: a list's row never points a segment at another file's entry.
 //! - **Parts are read from the copy, not held.** At a million objects the parts a copy names
-//!   are hundreds of MiB; [`BackupCopyReader`] pages them from the copy file itself.
+//!   are hundreds of MiB; [`BackupCopyReader`] pages them from the copy file itself, and
+//!   [`PartsByFile`] in file-id order from a scratch file beside it: the order the provider
+//!   lists them in, so a copy checks them by listing, a page at a time.
 
 use super::backup::{COPY_SEQ, SegmentSentRow};
 use super::*;
@@ -118,6 +120,37 @@ impl Index {
     }
 }
 
+/// Scratch: a copy's parts by file id. Holds nothing of the copy's that isn't in the copy.
+const BY_FILE: TableDefinition<&str, &[u8]> = TableDefinition::new("parts_by_file");
+
+/// A copy's parts in file-id order ([`BackupCopyReader::order_by_file`]), in a scratch file
+/// the caller removes.
+pub struct PartsByFile {
+    db: Database,
+}
+
+impl PartsByFile {
+    /// Up to `limit` parts after file id `after`, in file-id order.
+    pub fn page(&self, after: Option<&str>, limit: usize) -> Result<Vec<ViewPart>> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(BY_FILE)?;
+        let range = match after {
+            Some(a) => {
+                t.range::<&str>((std::ops::Bound::Excluded(a), std::ops::Bound::Unbounded))?
+            }
+            None => t.range::<&str>(..)?,
+        };
+        let mut out = Vec::with_capacity(limit.min(4096));
+        for item in range.take(limit) {
+            let (k, v) = item?;
+            let part: ViewPart = serde_json::from_slice(v.value())
+                .map_err(|_| ObjectError::CorruptMeta(format!("scratch part {}", k.value())))?;
+            out.push(part);
+        }
+        Ok(out)
+    }
+}
+
 /// Reads the parts an index copy names from the copy file itself, a page at a time, so no
 /// caller holds them all. For the copy's maker only: the file is one this engine wrote
 /// ([`Index::backup_snapshot`]); opening it does write redb's own header flags, so read it
@@ -132,6 +165,44 @@ impl BackupCopyReader {
         Ok(Self {
             db: Database::open(path)?,
         })
+    }
+
+    /// Write the copy's parts into a new scratch file at `dst`, by file id, leaving out those
+    /// whose list is in `skip`; and count, per list any part points at, the parts that do. One
+    /// pass, one transaction. A file id named twice is refused: a copy names each file once.
+    pub fn order_by_file(
+        &self,
+        dst: &Path,
+        skip: &std::collections::HashSet<String>,
+    ) -> Result<(PartsByFile, std::collections::HashMap<String, u64>)> {
+        let db = Database::create(dst)?;
+        let mut live = std::collections::HashMap::new();
+        let w = db.begin_write()?;
+        {
+            let mut by_file = w.open_table(BY_FILE)?;
+            let mut after: Option<String> = None;
+            loop {
+                let page = self.parts(after.as_deref(), 4096)?;
+                let Some(last) = page.last() else { break };
+                after = Some(last.segment.clone());
+                for p in page {
+                    if let Some(l) = &p.sent.list {
+                        *live.entry(l.clone()).or_insert(0u64) += 1;
+                        if skip.contains(l) {
+                            continue;
+                        }
+                    }
+                    let id = p.sent.file_id.clone();
+                    if by_file.insert(id.as_str(), json(&p).as_slice())?.is_some() {
+                        return Err(ObjectError::CorruptMeta(format!(
+                            "copy names file {id} twice"
+                        )));
+                    }
+                }
+            }
+        }
+        w.commit()?;
+        Ok((PartsByFile { db }, live))
     }
 
     /// Up to `limit` parts after segment `after`, in segment-id order. A row that doesn't

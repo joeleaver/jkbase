@@ -146,7 +146,7 @@ pub struct BackupView {
 }
 
 /// One local segment a copy names, and the off-host file holding it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ViewPart {
     pub segment: String,
     pub sent: SentSegment,

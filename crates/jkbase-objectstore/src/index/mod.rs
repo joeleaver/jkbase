@@ -34,10 +34,12 @@
 //! and the project-delete handover), `backup` (the backup state every live-row change
 //! keeps), `backup_send` (the sender's journal and what it reads), `snapshot` (raw
 //! consistent copies), `backup_view` (the copy a backup ships: only what is off-host),
-//! `backup_copy` (the part lists copies name, and reading a copy back).
+//! `backup_copy` (the part lists copies name, and reading a copy back), `backup_lost` (a part
+//! the provider lost: unnamed and sent again).
 
 mod backup;
 mod backup_copy;
+mod backup_lost;
 mod backup_send;
 mod buckets;
 mod gc;
@@ -61,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub use backup_copy::{BackupCopyReader, PartListRow};
+pub use backup_copy::{BackupCopyReader, PartListRow, PartsByFile};
 #[cfg(test)]
 pub(crate) use backup_view::{Fate, TABLE_FATES};
 use gc::{retire_local, retire_segments};

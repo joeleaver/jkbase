@@ -167,6 +167,14 @@ impl ObjectStore {
             .await
     }
 
+    /// The provider lost the files of `lost`, `(segment, file id)`: unname their versions and
+    /// queue them to be sent again, and forget the lists holding them, in one transaction.
+    /// Returns how many were still the engine's. See `index::backup_lost`.
+    pub async fn lost_parts(&self, lost: &[(String, String)]) -> Result<u64> {
+        let lost = lost.to_vec();
+        self.inner.ixw(move |ix| ix.lost_parts(&lost)).await
+    }
+
     /// Forget part lists `ids` (compacted, or missing at the provider): their members read
     /// as unlisted.
     pub async fn forget_part_lists(&self, ids: &[String]) -> Result<()> {

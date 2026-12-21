@@ -130,3 +130,31 @@ async fn the_copy_seq_moves_with_what_a_copy_holds() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);
 }
+
+/// A copy holds the bucket rows, so creating or deleting a bucket, or changing its CORS,
+/// moves the copy seq; a refused delete doesn't.
+#[tokio::test]
+async fn bucket_changes_move_the_copy_seq() {
+    let dir = root("copy-seq-buckets");
+    let s = ObjectStore::open(&dir).unwrap();
+    let seq = || async { s.backup_copy_seq().await.unwrap().0 };
+    let s0 = seq().await;
+    s.create_bucket("bkt").await.unwrap();
+    let s1 = seq().await;
+    assert!(s1 > s0, "a create");
+    let cors = crate::CorsConfig { rules: Vec::new() };
+    s.put_bucket_cors("bkt", &cors).await.unwrap();
+    let s2 = seq().await;
+    assert!(s2 > s1, "a CORS change");
+    s.put_object("bkt", "k", &b"x"[..], "text/plain", None)
+        .await
+        .unwrap();
+    let s3 = seq().await;
+    assert!(s.delete_bucket("bkt").await.is_err());
+    assert_eq!(seq().await, s3, "a refused delete changes nothing");
+    s.delete_object("bkt", "k").await.unwrap();
+    let s4 = seq().await;
+    s.delete_bucket("bkt").await.unwrap();
+    assert!(seq().await > s4, "a delete");
+    let _ = std::fs::remove_dir_all(&dir);
+}
