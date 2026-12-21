@@ -673,7 +673,7 @@ confirms it).
 
 Outbound is **off by default**, and the gates are absolute caps, per `smarter-l4-limiting-design.md`:
 
-- **Approval (D11, decided).** Outbound is off for every project, and every free account. Only an
+- **Approval (D11, decided; widened by MB2, §12.4).** Since MB2 a project needs a jkbase admin's mail approval before any managed mail, inbound included; outbound approval below is a further step on top. Outbound is off for every project, and every free account. Only an
   admin turns it on (`jkbase mail outbound approve <project>`, admin token). `jkbase mail outbound
   request` lets a tenant record what they'd use it for. At launch the only approved projects are
   Joe's and lost-conn's. This is also the gate the SES production-access review will ask about. Any
@@ -1589,24 +1589,27 @@ Mailboxes are stored in **rhypedb, not RocksDB**: one storage engine to understa
 | # | Decision | Outcome |
 |---|---|---|
 | MB1 | Stalwart Community per project VM, vs. one Enterprise instance with multi-tenancy | **Decided (Joe, 2026-12-21): per-project VM**: VM isolation, no commercial licence |
-| MB2 | Who can have mailboxes | **Decided (Joe, 2026-12-21): two levels.** A jkbase admin approves which projects get mail at all: mailboxes, and any other managed mail, inbound to the app included, not only outbound. Inside an approved project, the project's own admins create and manage its mailboxes in the console (§12.5), up to a count an admin can raise |
+| MB2 | Who can have mailboxes | **Decided (Joe, 2026-12-21): two levels.** A jkbase admin approves which projects get mail at all: mailboxes, and any other managed mail, inbound to the app included, not only outbound. Inside an approved project, the project's own admins create and manage its mailboxes in the console (§12.5), |
 | MB3 | Public client ports terminated on the host (TLS) and forwarded to the VM | **Decided (Joe, 2026-12-21): yes** |
 | MB4 | Webmail | **Decided (Joe, 2026-12-21): none, and none planned**; native clients only. The AGPL source offer (§12.1) still goes in the protocol greetings and setup instructions |
-| MB5 | Calendars/contacts (CalDAV/CardDAV), which Stalwart also serves | **Decided (Joe, 2026-12-21): on from the start.** CalDAV/CardDAV join IMAP and submission among the client ports the host terminates (MB3), and autoconfig covers them |
+| MB5 | Calendars/contacts (CalDAV/CardDAV), which Stalwart also serves | **Decided (Joe, 2026-12-21): on from the start.** How CalDAV/CardDAV (HTTPS) reach the VM is for the detailed design |
 | MB6 | What Stalwart stores mail in | **Decided (Joe, 2026-12-17): rhypedb**, embedded, in a store separate from the project's database (§12.1.1) |
 
 **MB2 changes Phase 1.** Today only outbound waits for approval (§4(f), D11): any project can
 add a mail domain and receive inbound mail to its app (M4) unapproved. Under MB2 adding a mail
 domain, inbound and outbound all need the project to be approved for mail first; outbound
-approval stays a separate, later step, because sending carries the platform's reputation.
+approval stays a separate, later step (a design choice, not part of MB2 itself), because sending
+carries the platform's reputation.
 
 ### 12.5 Managing mail in the console
 
 Mailboxes are only usable with a UI, so the console gets a **Mail** section per project, backed by
 the control API and mirrored by `jkbase mail` in the CLI. It also carries Phase 1's tenant-facing
-settings, the part of M5 that was deferred.
+settings: M5's console tab, not built yet.
 
-- **Project admins** (approved projects only): add and remove mailboxes, aliases and forwards;
+What it covers is a proposal, to be settled in the detailed design:
+
+- **Project admins** (approved projects only): add and remove mailboxes and aliases;
   reset passwords and issue app passwords for native clients; set per-mailbox storage limits; see
   each domain's DNS status; export a mailbox (mbox/JMAP); calendar and contact sharing; and the
   Phase 1 settings (send keys, unsubscribe, events).
