@@ -111,12 +111,14 @@ async fn bytes_from_a_failed_copy_are_metered() {
 
     // A read the meter refuses fails before anything is fetched.
     seen.fetches.lock().unwrap().clear();
-    seen.refuse
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    seen.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
     let err = r.read("k").await.unwrap_err();
     assert_eq!(err.to_string(), crate::slow_remote::reader::QUOTA_REFUSED);
     assert!(seen.fetches.lock().unwrap().is_empty());
-    assert_eq!(*seen.admitted.lock().unwrap().last().unwrap(), data.len() as u64);
+    assert_eq!(
+        *seen.admitted.lock().unwrap().last().unwrap(),
+        data.len() as u64
+    );
 }
 
 /// A meter that records what it is told and refuses on demand.

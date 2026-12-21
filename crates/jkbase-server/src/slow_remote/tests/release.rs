@@ -144,7 +144,11 @@ async fn a_failing_check_backs_off_and_is_given_up() {
     for attempt in 1..=MAX_ATTEMPTS {
         let before = gets();
         let rep = r.release_at(Some(seq), now).await.unwrap();
-        assert_eq!((rep.freed, rep.unchecked), (0, 1), "attempt {attempt}: {rep:?}");
+        assert_eq!(
+            (rep.freed, rep.unchecked),
+            (0, 1),
+            "attempt {attempt}: {rep:?}"
+        );
         assert!(gets() > before, "attempt {attempt} asked the provider");
         assert_eq!(rep.given_up, usize::from(attempt == MAX_ATTEMPTS));
         // Held until the wait is over: no provider request.

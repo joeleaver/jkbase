@@ -273,6 +273,15 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_BACKUP_CONFIG")]
     pub(crate) backup_config: Option<PathBuf>,
 
+    /// The slow storage tier's provider copies: a TOML file owned by this server's user (see
+    /// `slow_remote/config.rs`) with a `work_dir` and one `[[target]]` per copy (`name`, an
+    /// https `endpoint`, `region`, `bucket`, a 0600 `credentials_file`). Checked at boot; any
+    /// fault stops the server. Unset = the tier is off: nothing moves, no remote reads, and
+    /// STANDARD_IA uploads stay on local disk. Moving also needs `--backup-config` (its keys
+    /// seal each project's data key); without it the tier waits and says so once.
+    #[arg(long, env = "JKBASE_SLOW_TIER_CONFIG")]
+    pub(crate) slow_tier_config: Option<PathBuf>,
+
     /// Path of the mail edge's policy socket (jkbase-mail's `--policy-socket`). Unset = no socket.
     #[arg(long, env = "JKBASE_MAIL_SOCKET")]
     pub(crate) mail_socket: Option<PathBuf>,

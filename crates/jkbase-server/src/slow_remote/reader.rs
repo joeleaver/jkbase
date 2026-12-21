@@ -41,10 +41,10 @@ use super::stats::SlowStats;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use jkbase_control::backup_keys::BackupKeys;
 use jkbase_control::store::Store;
 use jkbase_objectstore::segments::ByteStream;
 use jkbase_objectstore::{RemoteCopy, RemotePlacement, RemoteReader};
-use jkbase_control::backup_keys::BackupKeys;
 use jkbase_seal::{DataKey, Encoding, ObjectId};
 use std::io;
 use std::sync::Arc;
@@ -135,10 +135,11 @@ impl RemoteReader for RemoteSegments {
         {
             return Err(io::Error::other(QUOTA_REFUSED));
         }
-        let key = reading_key(&self.control, &self.project_id, &self.keys.host_key).map_err(|e| {
-            self.fail(id, &format!("{e:#}"));
-            io::Error::other("slow tier: no key for this project")
-        })?;
+        let key =
+            reading_key(&self.control, &self.project_id, &self.keys.host_key).map_err(|e| {
+                self.fail(id, &format!("{e:#}"));
+                io::Error::other("slow tier: no key for this project")
+            })?;
         // Configured targets only, in their order: a copy at a target no longer configured
         // has no client to read it with.
         let mut copies: Vec<(usize, RemoteCopy)> = placement

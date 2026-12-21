@@ -2,6 +2,7 @@
 //! object store (`storage.{domain}`) and the jkbase-Auth issuer (`auth.{domain}`).
 
 use crate::cli::Args;
+use crate::objectstore_service::slow::tier::SlowTier;
 use crate::{auth_service, objectstore_service};
 use jkbase_control::api::LayerCaches;
 use jkbase_control::project_gate::ProjectWriteGates;
@@ -21,22 +22,24 @@ use tracing::info;
 /// `gates` MUST be the same instance the control plane's delete drains (P0-DEL-1), and
 /// `layer_caches` must take the builds' own per-cache locks. The service
 /// is returned too, for the control plane's object-store hooks (`AppState::objectstore`).
+///
+/// `slow` is the slow tier's remote side (`boot::slow_tier::service_tier`; `None` = off).
 pub(crate) fn spawn_storage(
     args: &Args,
     data_dir: PathBuf,
     store: &Store,
     gates: Arc<ProjectWriteGates>,
     layer_caches: Arc<dyn LayerCaches>,
+    slow: Option<SlowTier>,
     storage_tok: CancellationToken,
 ) -> (JoinHandle<()>, Arc<objectstore_service::ObjectStoreService>) {
-    let svc = Arc::new(
-        objectstore_service::ObjectStoreService::new(
-            data_dir,
-            store.clone(),
-            format!("storage.{}", args.domain),
-            gates,
-        )
-        .with_layer_caches(Some(layer_caches)),
+    let svc = storage_service(
+        &args.domain,
+        data_dir,
+        store,
+        gates,
+        Some(layer_caches),
+        slow,
     );
     let handle = svc.clone();
     // Object-store sweeper, on boot then on a timer: aborts multipart uploads older
@@ -101,6 +104,27 @@ pub(crate) fn spawn_storage(
         }
     });
     (join, handle)
+}
+
+/// The object-store service as boot builds it, before its loops and listener start.
+pub(crate) fn storage_service(
+    domain: &str,
+    data_dir: PathBuf,
+    store: &Store,
+    gates: Arc<ProjectWriteGates>,
+    layer_caches: Option<Arc<dyn LayerCaches>>,
+    slow: Option<SlowTier>,
+) -> Arc<objectstore_service::ObjectStoreService> {
+    Arc::new(
+        objectstore_service::ObjectStoreService::new(
+            data_dir,
+            store.clone(),
+            format!("storage.{domain}"),
+            gates,
+        )
+        .with_layer_caches(layer_caches)
+        .with_slow_tier(slow),
+    )
 }
 
 /// jkbase-Auth issuer service (P3): same in-process loopback model as the object store — the

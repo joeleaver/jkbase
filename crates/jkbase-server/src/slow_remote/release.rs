@@ -180,10 +180,13 @@ pub(crate) async fn release_confirmed(
                 if retries.failed(swap, now) {
                     report.given_up += 1;
                     SlowStats::add(&stats.release_stuck, 1);
-                    tracing::error!(swap, attempts = MAX_ATTEMPTS,
+                    tracing::error!(
+                        swap,
+                        attempts = MAX_ATTEMPTS,
                         "slow tier: a moved object's copies can't be checked; giving up on \
                          freeing its local segments until the server restarts (the object stays \
-                         local)");
+                         local)"
+                    );
                 }
             }
             Check::Missing(segment, why) => {

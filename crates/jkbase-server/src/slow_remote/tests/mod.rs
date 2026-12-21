@@ -2,7 +2,7 @@
 //! targets, so the second-copy paths stay tested while a host runs one.
 
 mod drainer;
-mod fake_s3;
+pub(crate) mod fake_s3;
 mod live;
 mod mover;
 mod passes;
@@ -17,10 +17,10 @@ use super::reader::RemoteSegments;
 use super::release::{ReleaseCtx, ReleaseReport, ReleaseRetries, release_confirmed};
 use super::stats::SlowStats;
 use fake_s3::FakeS3;
+use jkbase_control::backup_keys::BackupKeys;
 use jkbase_control::project_gate::ProjectWriteGates;
 use jkbase_control::store::{Project, ProjectState, Store};
 use jkbase_objectstore::{ObjectStore, OpenOptions, PutOptions, StorageClass};
-use jkbase_control::backup_keys::BackupKeys;
 use jkbase_seal::{HostKey, Identity};
 use std::path::PathBuf;
 use std::sync::Arc;
