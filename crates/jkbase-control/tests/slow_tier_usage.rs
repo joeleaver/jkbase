@@ -17,8 +17,8 @@ use jkbase_control::store::{
 
 const ADMIN: &str = "admin-secret-for-this-test";
 
-/// The object-store service's figures for `app` only; any other id is an error, so a handler
-/// that asked about the wrong project would show no `stored` block.
+/// The object-store service's figures for `app` only; any other id (`broken` among them) is an
+/// error, so a handler that asked about the wrong project would show no `stored` block.
 struct Hooks;
 
 const STORED: SlowUsage = SlowUsage {
@@ -106,6 +106,10 @@ async fn serve(hooks: bool) -> World {
     let owner = tenant(&store, "t");
     let other = tenant(&store, "u");
     project(&store, "app", "t");
+    // The same owner's other project: shares the owner's ledger, never `app`'s figures.
+    project(&store, "sibling", "t");
+    // The owner's project whose object-store figures fail to come back.
+    project(&store, "broken", "t");
     project(&store, "theirs", "u");
 
     let mut state = AppState::new(
@@ -203,8 +207,11 @@ async fn the_summary_carries_the_projects_own_figures_and_cost() {
     // Another project's reads and early deletes are not this one's.
     w.store.add_slow_read_usage("theirs", now, TB).unwrap();
     let written_at = now - 3_600;
+    // `sibling`'s row sits in the same owner's ledger as `app`'s: only the per-project filter
+    // keeps it out (`theirs`, under another owner, is kept out by the owner key alone).
     for (owner, project, seg, bytes) in [
         (LedgerOwner::Tenant("t"), "app", "seg-a", 500),
+        (LedgerOwner::Tenant("t"), "sibling", "seg-s", 2 * TB),
         (LedgerOwner::Tenant("u"), "theirs", "seg-b", 7 * TB),
     ] {
         assert!(
@@ -241,7 +248,10 @@ async fn the_summary_carries_the_projects_own_figures_and_cost() {
         (3 * TB, 1_000, 7, 2)
     );
     assert_eq!(stored.owner_cap_bytes, 5 * TB);
-    assert_eq!(s.early_delete.bytes_in_force, 500);
+    assert_eq!(
+        s.early_delete.bytes_in_force, 500,
+        "only app's own row, not the same owner's sibling's"
+    );
     assert_eq!(s.pricing, slow_tier::PRICING);
     assert_eq!(s.pricing.tb_bytes, 1_000_000_000_000);
 
@@ -255,7 +265,7 @@ async fn the_summary_carries_the_projects_own_figures_and_cost() {
         expires_at: written_at + slow_tier::MIN_BILLED_SECS,
     }];
     let want = slow_tier::estimate(&EstimateInputs {
-        live_bytes: 3 * TB + 1_000,
+        live_bytes: Some(3 * TB + 1_000),
         read_bytes: TB / 4,
         early_deletes: &rows,
         // The month estimate does not depend on `now` (only the ledger remainder does).
@@ -264,21 +274,66 @@ async fn the_summary_carries_the_projects_own_figures_and_cost() {
         month_end: s.month_end,
     });
     assert_eq!(s.estimate, want.0);
-    // A whole month of 3 TB is $36; a quarter TB read is $2.50.
-    assert!(s.estimate.storage_micro_usd >= 36_000_000);
-    assert_eq!(s.estimate.reads_micro_usd, 2_500_000);
+    assert_eq!(s.early_delete, want.1);
+    let e = s.estimate.expect("an estimate with the stored figures");
+    // A whole month of 3 TB is $36; a quarter TB read is $2.50; the sibling's 2 TB adds nothing.
+    assert!(e.storage_micro_usd >= 36_000_000);
+    assert!(e.early_delete_micro_usd < 1_000, "{e:?}");
+    assert_eq!(e.reads_micro_usd, 2_500_000);
 }
 
 /// Budget 0 is the off state (the operator enables the tier); without an object-store service
-/// there is simply no `stored` block, never invented zeros.
+/// `stored` and `estimate` are explicitly `null`, never invented zeros.
 #[tokio::test]
-async fn an_unenabled_project_says_so_and_no_service_means_no_stored_block() {
+async fn an_unenabled_project_says_so_and_no_service_means_no_figures() {
     let w = serve(false).await;
     let (st, body) = get(&w, "app", Some(&w.owner), None).await;
     assert_eq!(st, 200, "{body}");
-    assert!(body.get("stored").is_none(), "{body}");
+    assert!(
+        body["stored"].is_null() && body.get("stored").is_some(),
+        "{body}"
+    );
+    assert!(
+        body["estimate"].is_null() && body.get("estimate").is_some(),
+        "{body}"
+    );
     let s: SlowTierSummary = serde_json::from_value(body).unwrap();
     assert!(!s.enabled);
     assert_eq!((s.budget_bytes, s.read_cap_bytes_per_month), (0, 0));
-    assert_eq!(s.estimate.total_micro_usd, 0);
+}
+
+/// The service is there but fails for this project: no stored figures and no estimate (a total
+/// with $0 storage would read low), while the reads and the ledger, which don't need it, show.
+#[tokio::test]
+async fn failed_object_store_figures_leave_out_the_estimate() {
+    let w = serve(true).await;
+    let now = auth::timestamp();
+    w.store.add_slow_read_usage("broken", now, TB).unwrap();
+    assert!(
+        w.store
+            .record_early_delete(
+                &EarlyDelete {
+                    owner: LedgerOwner::Tenant("t"),
+                    project_id: "broken",
+                    segment_id: "seg-x",
+                    bytes: 900,
+                    written_at: now - 60,
+                },
+                now,
+            )
+            .unwrap()
+    );
+    let (st, body) = get(&w, "broken", Some(&w.owner), None).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(
+        body["stored"].is_null() && body.get("stored").is_some(),
+        "{body}"
+    );
+    assert!(
+        body["estimate"].is_null() && body.get("estimate").is_some(),
+        "{body}"
+    );
+    let s: SlowTierSummary = serde_json::from_value(body).unwrap();
+    assert_eq!(s.read_bytes_month, TB);
+    assert_eq!(s.early_delete.bytes_in_force, 900);
 }

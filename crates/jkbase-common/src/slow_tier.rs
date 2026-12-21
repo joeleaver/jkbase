@@ -85,8 +85,9 @@ pub struct EarlyDeleteRow {
 /// What a project's estimate is made of.
 #[derive(Debug, Clone, Copy)]
 pub struct EstimateInputs<'a> {
-    /// Live slow bytes now, moved and not yet moved.
-    pub live_bytes: u64,
+    /// Live slow bytes now, moved and not yet moved; `None` when the object-store figures are
+    /// unavailable. There is then no estimate at all: a total without its storage reads low.
+    pub live_bytes: Option<u64>,
     /// Provider bytes fetched this month.
     pub read_bytes: u64,
     /// The project's early-delete ledger rows (expired ones are fine: they add nothing).
@@ -126,13 +127,10 @@ fn overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
     a1.min(b1).saturating_sub(a0.max(b0))
 }
 
-/// The month's estimate and the ledger's remaining charge.
-pub fn estimate(i: &EstimateInputs<'_>) -> (SlowCostEstimate, SlowEarlyDelete) {
+/// The month's estimate (`None` without the live bytes: never a partial total) and the
+/// ledger's remaining charge (the ledger alone decides it, so it is always known).
+pub fn estimate(i: &EstimateInputs<'_>) -> (Option<SlowCostEstimate>, SlowEarlyDelete) {
     let month_secs = i.month_end.saturating_sub(i.month_start);
-    let storage = storage_micro_usd(
-        u128::from(i.live_bytes) * u128::from(month_secs),
-        month_secs,
-    );
     let mut month_byte_secs = 0u128;
     let mut remaining_byte_secs = 0u128;
     let mut in_force = 0u64;
@@ -148,13 +146,17 @@ pub fn estimate(i: &EstimateInputs<'_>) -> (SlowCostEstimate, SlowEarlyDelete) {
     }
     let early = storage_micro_usd(month_byte_secs, month_secs);
     let reads = read_micro_usd(i.read_bytes);
-    (
+    let estimate = i.live_bytes.map(|live| {
+        let storage = storage_micro_usd(u128::from(live) * u128::from(month_secs), month_secs);
         SlowCostEstimate {
             storage_micro_usd: storage,
             early_delete_micro_usd: early,
             reads_micro_usd: reads,
             total_micro_usd: storage.saturating_add(early).saturating_add(reads),
-        },
+        }
+    });
+    (
+        estimate,
         SlowEarlyDelete {
             bytes_in_force: in_force,
             remaining_micro_usd: storage_micro_usd(remaining_byte_secs, month_secs),
@@ -193,12 +195,15 @@ pub struct SlowTierSummary {
     pub read_cap_bytes_per_month: u64,
     /// Provider bytes fetched this month (what the read cap counts).
     pub read_bytes_month: u64,
-    /// Absent when this process has no object-store service (the estimate then counts no live
-    /// bytes).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `null` when the object-store figures are unavailable (no service in this process, or it
+    /// failed to answer): unknown, never zeros.
+    #[serde(default)]
     pub stored: Option<SlowStored>,
     pub early_delete: SlowEarlyDelete,
-    pub estimate: SlowCostEstimate,
+    /// `null` exactly when `stored` is: the estimate needs the live bytes, and a total missing
+    /// its storage would read low.
+    #[serde(default)]
+    pub estimate: Option<SlowCostEstimate>,
     pub pricing: SlowPricing,
     /// The UTC month the figures are for: `[month_start, month_end)`, unix seconds.
     pub month_start: u64,
@@ -290,13 +295,14 @@ mod tests {
         };
         let rows = [before, gone];
         let (e, l) = estimate(&EstimateInputs {
-            live_bytes: 2 * TB,
+            live_bytes: Some(2 * TB),
             read_bytes: TB / 2,
             early_deletes: &rows,
             now: month_start + 5 * DAY,
             month_start,
             month_end,
         });
+        let e = e.expect("live bytes known");
         assert_eq!(e.storage_micro_usd, 24 * MICRO_USD);
         assert_eq!(
             e.early_delete_micro_usd,
@@ -316,14 +322,37 @@ mod tests {
     #[test]
     fn an_empty_project_costs_nothing() {
         let (e, l) = estimate(&EstimateInputs {
-            live_bytes: 0,
+            live_bytes: Some(0),
             read_bytes: 0,
             early_deletes: &[],
             now: 10,
             month_start: 0,
             month_end: 30 * DAY,
         });
-        assert_eq!(e, SlowCostEstimate::default());
+        assert_eq!(e, Some(SlowCostEstimate::default()));
         assert_eq!(l, SlowEarlyDelete::default());
+    }
+
+    /// Unknown live bytes: no estimate (not one with $0 storage), while the ledger figures, which
+    /// don't depend on them, are still given.
+    #[test]
+    fn unknown_live_bytes_give_no_estimate_but_keep_the_ledger() {
+        let month_start = 1_000 * DAY;
+        let rows = [EarlyDeleteRow {
+            bytes: TB,
+            written_at: month_start,
+            expires_at: month_start + 30 * DAY,
+        }];
+        let (e, l) = estimate(&EstimateInputs {
+            live_bytes: None,
+            read_bytes: TB,
+            early_deletes: &rows,
+            now: month_start + 15 * DAY,
+            month_start,
+            month_end: month_start + 30 * DAY,
+        });
+        assert_eq!(e, None);
+        assert_eq!(l.bytes_in_force, TB);
+        assert_eq!(l.remaining_micro_usd, 6 * MICRO_USD);
     }
 }

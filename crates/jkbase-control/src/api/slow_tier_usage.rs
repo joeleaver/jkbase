@@ -44,7 +44,8 @@ pub(super) async fn get_project_slow_tier(
 }
 
 /// The summary at `now`. A store error fails the request rather than showing a figure of 0: a
-/// cost that reads low is worse than none.
+/// cost that reads low is worse than none. For the same reason, object-store figures that are
+/// unavailable leave `stored` and `estimate` out (`null`), never counted as 0 bytes.
 async fn summary(
     state: &AppState,
     project: &crate::store::Project,
@@ -61,7 +62,8 @@ async fn summary(
         .slow_read_bytes;
     let owner = crate::store::LedgerOwner::of(project.tenant_id.as_deref(), id);
     let early_rows = state.store.project_early_delete_rows(owner, id, now)?;
-    // Display only: the service's own error is logged and the figures are left out.
+    // Display only: the service's own error is logged and the figures are left out, and with
+    // them the estimate (see `slow_tier::estimate`): unavailable, never a partial total.
     let stored = match state.objectstore.as_ref() {
         Some(os) => match os.slow_usage(id).await {
             Ok(u) => Some(SlowStored {
@@ -79,7 +81,7 @@ async fn summary(
         },
         None => None,
     };
-    let live_bytes = stored.map_or(0, |s| s.moved_bytes.saturating_add(s.pending_bytes));
+    let live_bytes = stored.map(|s| s.moved_bytes.saturating_add(s.pending_bytes));
     let (estimate, early_delete) = slow_tier::estimate(&EstimateInputs {
         live_bytes,
         read_bytes,

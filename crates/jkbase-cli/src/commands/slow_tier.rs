@@ -38,9 +38,10 @@ pub(super) async fn run_slow_tier(project: Option<String>, api: String) -> anyho
 pub(super) fn render(s: &SlowTierSummary) -> Vec<String> {
     let mut out = Vec::new();
     let p = &s.pricing;
-    let anything = s.stored.is_some_and(|st| st.objects > 0)
+    // Unknown stored figures may hide a bill: show what is known rather than "nothing".
+    let anything = s.stored.is_none_or(|st| st.objects > 0)
         || s.early_delete.bytes_in_force > 0
-        || s.estimate.total_micro_usd > 0;
+        || s.estimate.is_some_and(|e| e.total_micro_usd > 0);
     if !s.enabled {
         out.push(format!("Slow storage tier for '{}': off.", s.project_id));
         out.push(
@@ -78,7 +79,9 @@ pub(super) fn render(s: &SlowTierSummary) -> Vec<String> {
             ));
         }
         None => {
-            out.push("  Stored:       unavailable on this server".into());
+            out.push(
+                "  Stored:       unavailable (the object store's figures could not be read)".into(),
+            );
             out.push(format!(
                 "  Budget:       {} for this project",
                 b(s.budget_bytes)
@@ -103,14 +106,19 @@ pub(super) fn render(s: &SlowTierSummary) -> Vec<String> {
         p.min_billed_days,
         usd(s.early_delete.remaining_micro_usd)
     ));
-    let e = &s.estimate;
-    out.push(format!(
-        "  Est. cost:    {} this month (storage {}, early delete {}, reads {})",
-        usd(e.total_micro_usd),
-        usd(e.storage_micro_usd),
-        usd(e.early_delete_micro_usd),
-        usd(e.reads_micro_usd)
-    ));
+    out.push(match &s.estimate {
+        Some(e) => format!(
+            "  Est. cost:    {} this month (storage {}, early delete {}, reads {})",
+            usd(e.total_micro_usd),
+            usd(e.storage_micro_usd),
+            usd(e.early_delete_micro_usd),
+            usd(e.reads_micro_usd)
+        ),
+        None => {
+            "  Est. cost:    unavailable (it needs the stored figures; no partial total is shown)"
+                .into()
+        }
+    });
     out.push(format!(
         "  Price:        ${} per TB-month, ${} per TB read, {}-day minimum per object (TB = {} bytes)",
         p.stored_usd_per_tb_month, p.read_usd_per_tb, p.min_billed_days, p.tb_bytes
@@ -142,12 +150,12 @@ mod tests {
                 bytes_in_force: 500,
                 remaining_micro_usd: 1,
             },
-            estimate: SlowCostEstimate {
+            estimate: Some(SlowCostEstimate {
                 storage_micro_usd: 36_024_000,
                 early_delete_micro_usd: 1,
                 reads_micro_usd: 2_500_000,
                 total_micro_usd: 38_524_001,
-            },
+            }),
             pricing: PRICING,
             month_start: 0,
             month_end: 0,
@@ -193,7 +201,7 @@ mod tests {
         s.budget_bytes = 0;
         s.stored = Some(SlowStored::default());
         s.early_delete = SlowEarlyDelete::default();
-        s.estimate = SlowCostEstimate::default();
+        s.estimate = Some(SlowCostEstimate::default());
         s.read_bytes_month = 0;
         let out = render(&s);
         assert_eq!(out.len(), 2, "{out:?}");
@@ -218,15 +226,32 @@ mod tests {
         assert!(out.contains("Est. cost:    $38.53"), "{out}");
     }
 
+    /// No object-store figures: stored and cost both say unavailable, never a total or a `$`
+    /// figure for the month; the ledger, known on its own, still shows.
     #[test]
-    fn a_server_without_the_object_store_says_unavailable() {
+    fn unavailable_stored_figures_show_no_estimate() {
         let mut s = summary();
         s.stored = None;
+        s.estimate = None;
         let out = render(&s).join("\n");
-        assert!(
-            out.contains("Stored:       unavailable on this server"),
-            "{out}"
-        );
+        assert!(out.contains("Stored:       unavailable"), "{out}");
         assert!(!out.contains("Files:"), "{out}");
+        assert!(out.contains("Est. cost:    unavailable"), "{out}");
+        assert!(!out.contains("$38") && !out.contains("$0.00"), "{out}");
+        assert!(out.contains("(<$0.01 left to charge)"), "{out}");
+    }
+
+    /// Off, and the figures unavailable: it may still be billing, so it doesn't stop at "off".
+    #[test]
+    fn an_off_project_with_unknown_figures_still_says_unavailable() {
+        let mut s = summary();
+        s.enabled = false;
+        s.budget_bytes = 0;
+        s.stored = None;
+        s.estimate = None;
+        s.early_delete = SlowEarlyDelete::default();
+        let out = render(&s).join("\n");
+        assert!(out.contains("Contact them"), "{out}");
+        assert!(out.contains("Est. cost:    unavailable"), "{out}");
     }
 }
