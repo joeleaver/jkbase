@@ -59,6 +59,7 @@ mod rollback;
 mod secrets;
 mod served;
 mod slow_tier_stats;
+mod slow_tier_usage;
 mod state;
 
 pub use accounts::*;
@@ -179,6 +180,10 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route("/projects/{id}/restart", post(restart))
         .route("/projects/{id}/status", get(get_project_status))
         .route("/projects/{id}/usage", get(get_project_usage))
+        .route(
+            "/projects/{id}/slow-tier",
+            get(slow_tier_usage::get_project_slow_tier),
+        )
         .route(
             "/projects/{id}/quota",
             get(get_project_quota).post(set_project_quota),

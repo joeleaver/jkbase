@@ -64,5 +64,6 @@ pub(super) async fn run_usage(project: Option<String>, api: String) -> anyhow::R
         "  Build:     {:.1} build-minutes ({build_seconds} build-seconds)",
         build_seconds as f64 / 60.0
     );
+    println!("  Slow tier: see `jkbase slow-tier` (stored, budget, reads, estimated cost)");
     Ok(())
 }

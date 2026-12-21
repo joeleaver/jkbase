@@ -102,6 +102,9 @@ pub struct SlowUsage {
     pub pending_bytes: u64,
     /// Live slow objects.
     pub objects: u64,
+    /// Of `objects`, those still on local disk waiting for the mover.
+    #[serde(default)]
+    pub pending_objects: u64,
     /// Bytes of local segments that moves displaced, still on this host's disk until an
     /// off-host backup names the move and every copy has read back whole (in no live total).
     #[serde(default)]

@@ -21,6 +21,8 @@ pub mod mail_marketing;
 pub mod routing;
 /// Which deployment each project serves: the proxy's version table (static edge, Part A).
 pub mod served_deployment;
+/// The slow storage tier's price (ONE spot), cost arithmetic and customer summary.
+pub mod slow_tier;
 pub mod source_globs;
 /// SigV4 now lives in the `jkbase-sigv4` leaf crate (so the tenant object-store
 /// client can depend on just the signer, not this whole crate). Re-exported here
