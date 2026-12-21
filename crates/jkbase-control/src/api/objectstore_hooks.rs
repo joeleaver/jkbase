@@ -33,6 +33,58 @@ pub trait ObjectStoreHooks: Send + Sync {
         &'a self,
         project_id: &'a str,
     ) -> HookFuture<'a, std::result::Result<SlowUsage, String>>;
+
+    /// The host's slow-tier counters for the operator (`GET /slow-tier/stats`); `None` while
+    /// the tier's remote side is off.
+    fn slow_tier_stats(&self) -> Option<SlowTierStats> {
+        None
+    }
+}
+
+/// The slow tier's remote side on this host since the server started (process-lifetime
+/// counters; the loud ones are logged at `error` as they happen).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlowTierStats {
+    /// Provider copies configured.
+    pub targets: u64,
+    /// Whether the backup keys are present: without them nothing moves or reads remotely.
+    pub keys: bool,
+    pub moved_objects: u64,
+    pub moved_bytes: u64,
+    pub move_failures: u64,
+    /// Sealed bytes fetched by reads, and read back to verify copies before release.
+    pub fetched_bytes: u64,
+    pub verified_bytes: u64,
+    /// Reads no copy could serve (with one copy, an object may be lost).
+    pub read_failures: u64,
+    pub read_failovers: u64,
+    pub copies_deleted: u64,
+    pub delete_failures: u64,
+    /// Provider check: live copies a target lacks, and unknown objects queued for deletion.
+    pub provider_missing: u64,
+    pub provider_orphans: u64,
+    /// Swaps whose release checks were given up after repeated provider errors.
+    pub release_stuck: u64,
+    /// The background passes: a pass not running while the tier is on (the mover and the
+    /// release need the backup keys), or restarted often, is worth a look.
+    pub loops: SlowTierLoops,
+}
+
+/// Each slow-tier pass's [`LoopStatus`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlowTierLoops {
+    pub mover: LoopStatus,
+    pub release: LoopStatus,
+    pub drain: LoopStatus,
+    pub check: LoopStatus,
+}
+
+/// A supervised background loop: running now, and restarts after a panic or an early return
+/// since the server started (each logged at `error`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopStatus {
+    pub alive: bool,
+    pub restarts: u64,
 }
 
 /// A project's slow-tier figures, and its owner's budget (the slow cap is per tenant: the sum of
@@ -50,6 +102,10 @@ pub struct SlowUsage {
     pub pending_bytes: u64,
     /// Live slow objects.
     pub objects: u64,
+    /// Bytes of local segments that moves displaced, still on this host's disk until an
+    /// off-host backup names the move and every copy has read back whole (in no live total).
+    #[serde(default)]
+    pub awaiting_release_bytes: u64,
     /// The owner's slow bytes in force now: every live slow byte across its projects plus its
     /// early-delete tail. What a slow upload is refused against.
     pub owner_in_force_bytes: u64,

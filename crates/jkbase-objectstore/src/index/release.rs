@@ -151,6 +151,36 @@ impl Index {
         Ok(out)
     }
 
+    /// Local segments swaps displaced that still await release, and their bytes: on this
+    /// host's disk, yet in no live object's total ([`TierUsage`](crate::TierUsage) counts the
+    /// remote copies those objects read from now). A swap with no `moved` row has no size on
+    /// record; its segments are counted, its bytes aren't.
+    pub fn awaiting_release(&self) -> Result<(u64, u64)> {
+        let r = self.db.begin_read()?;
+        let mut by_seq: std::collections::BTreeMap<u64, Vec<String>> = Default::default();
+        for item in r.open_table(AWAITING_BACKUP)?.iter()? {
+            let (id, s) = item?;
+            by_seq
+                .entry(s.value())
+                .or_default()
+                .push(id.value().to_string());
+        }
+        let moved = r.open_table(MOVED)?;
+        let (mut segments, mut bytes) = (0u64, 0u64);
+        for (seq, ids) in by_seq {
+            segments += ids.len() as u64;
+            if let Some(m) = moved.get(seq)?.and_then(|v| moved_row(v.value())) {
+                bytes += m
+                    .local
+                    .iter()
+                    .filter(|s| ids.contains(&s.id))
+                    .map(|s| s.size)
+                    .sum::<u64>();
+            }
+        }
+        Ok((segments, bytes))
+    }
+
     /// Free the local segments of the swaps `seqs` (each at or below `backup_seq`): ones whose
     /// remote copies the caller has just checked, or whose object no longer reads from them.
     /// A swap whose segments were taken back meanwhile has none left awaiting and frees

@@ -9,7 +9,7 @@
 //! project's drained write gate — what stops the mover) and the boot sweep of unregistered,
 //! untombstoned roots ([`reap_orphan_roots`], before any service runs).
 
-use jkbase_control::api::{HookFuture, ObjectStoreHooks, SlowUsage};
+use jkbase_control::api::{HookFuture, ObjectStoreHooks, SlowTierStats, SlowUsage};
 use jkbase_control::store::{LedgerOwner, RemoteDeleteRequest, Store};
 use jkbase_objectstore::{ObjectStore, RemoteRecord, RemoteState};
 use std::collections::HashSet;
@@ -179,9 +179,14 @@ impl ObjectStoreHooks for ObjectStoreService {
                 moved_bytes: t.slow_bytes,
                 pending_bytes: t.slow_pending_bytes,
                 objects: t.slow_objects,
+                awaiting_release_bytes: self.awaiting_release_bytes(project_id).await?,
                 owner_in_force_bytes: budget.in_force,
                 owner_cap_bytes: budget.cap,
             })
         })
+    }
+
+    fn slow_tier_stats(&self) -> Option<SlowTierStats> {
+        self.slow_tier().map(super::tier::SlowTier::report)
     }
 }

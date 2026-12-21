@@ -7,8 +7,8 @@
 //! copy confirms its delete. The engine's retired hook ([`retired_hook`]) only makes the ledger
 //! prompt; the sweep's [`catch_up`] re-reads those rows, and the ledger is idempotent per segment
 //! id, so a crash between the commit and the notice neither loses nor doubles a row. Whoever
-//! confirms a remote delete (the PR4 drainer) must [`record_retired`] the claimed rows first: the
-//! confirmation removes the last durable copy of the facts.
+//! confirms a remote delete (`slow_remote::drainer`) must [`record_retired`] the claimed rows
+//! first: the confirmation removes the last durable copy of the facts.
 
 use jkbase_control::store::{EarlyDelete, LedgerOwner, Store};
 use jkbase_objectstore::{ObjectStore, RemoteGarbage, RemoteRetiredHook, RemoteState};

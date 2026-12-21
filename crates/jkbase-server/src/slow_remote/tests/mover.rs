@@ -19,7 +19,7 @@ async fn a_pending_key_moves_nothing() {
     let generation = r.control.project_generation(PROJECT).unwrap().unwrap();
     assert!(matches!(
         r.control
-            .project_data_key(PROJECT, &generation, &r.host)
+            .project_data_key(PROJECT, &generation, &r.keys.host_key)
             .unwrap(),
         DataKeyState::Pending { .. }
     ));
@@ -153,6 +153,36 @@ async fn a_draining_delete_stops_the_mover() {
     assert_eq!(r.provider_versions(), 0);
 }
 
+/// The server stopping mid-move: the pass ends at once, the object stays local and queued,
+/// nothing counts as a failure, and the move's pending row is already garbage for the drainer
+/// (not left for the sweep's 12 h). A pass started after the stop moves nothing.
+#[tokio::test]
+async fn a_shutdown_stops_the_mover_and_discards_its_copies() {
+    let r = rig("move-stop", 1).await;
+    r.confirm_key();
+    r.put_slow("k", b"bytes").await;
+    let (arrived, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    r.s3[0].state().hold_put = Some((arrived.clone(), release.clone()));
+    let (rep, ()) = tokio::join!(r.move_all(), async {
+        arrived.notified().await;
+        r.stop.cancel();
+    });
+    release.notify_one();
+    assert!(rep.interrupted, "{rep:?}");
+    assert_eq!((rep.moved, rep.failed), (0, 0), "{rep:?}");
+    assert_eq!(SlowStats::get(&r.stats.move_failures), 0);
+    let held = r.store.all_remote_ids().await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].state, RemoteState::Garbage, "{held:?}");
+    assert_eq!(r.store.next_to_move(None, 10).await.unwrap().len(), 1);
+    assert_eq!(r.read("k").await.unwrap(), b"bytes");
+    let again = r.move_all().await;
+    assert!(again.interrupted && again.moved == 0, "{again:?}");
+}
+
 /// `None` (no confirmed backup) frees nothing; a confirmed backup frees the local segment
 /// only after its copy answered HEAD with the right size.
 #[tokio::test]
@@ -197,7 +227,9 @@ async fn a_missing_copy_before_release_keeps_the_object_local() {
     r.s3[0].state().refuse_gets = false;
 
     r.s3[0].state().objects.get_mut(&key).unwrap()[0].data = Some(b"short".to_vec());
-    let rep = r.release(Some(seq)).await.unwrap();
+    // Checked again once the refusal's backoff is over.
+    let later = crate::slow_remote::now_secs() + crate::slow_remote::release::RETRY_FIRST;
+    let rep = r.release_at(Some(seq), later).await.unwrap();
     assert_eq!(
         (rep.freed, rep.restored),
         (0, 1),

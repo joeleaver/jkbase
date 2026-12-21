@@ -21,6 +21,7 @@ pub(crate) mod loops;
 pub(crate) mod mail;
 pub(crate) mod proxy;
 pub(crate) mod services;
+pub(crate) mod slow_tier;
 pub(crate) mod supervise;
 pub(crate) mod tls;
 

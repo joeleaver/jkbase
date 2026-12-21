@@ -14,6 +14,7 @@ mod delete_race;
 mod e2e;
 mod quota;
 mod s3_api;
+mod slow_read_meter;
 mod slow_tier;
 mod slow_tier_remote;
 

@@ -39,26 +39,22 @@ mod mail_dns_cloudflare;
 mod mail_edge;
 mod mail_edge_stream;
 mod mail_inbound_host;
-mod mail_ses;
 #[cfg(test)]
 mod mail_live_marketing;
 #[cfg(test)]
 mod mail_live_tests;
+mod mail_ses;
 mod metering;
 mod metering_loop;
 mod mirror;
-mod offsite;
 mod objectstore_service;
+mod offsite;
 mod orphan_allocs;
 mod platform;
 mod project_facts;
 mod rootfs_cas;
 mod scheduler;
 mod shutdown;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into boot by the follow-up PR")
-)]
 mod slow_remote;
 mod snapshot_single_use;
 mod socket_activation;
@@ -77,10 +73,10 @@ use crate::boot_reconcile::{
 use crate::cli::{Args, resolve_guest_kernel, resolve_hostname, validate_substrate_selection};
 use crate::data_disk::migrate_legacy_data_disks;
 use crate::log_shipper::LogShipper;
+use crate::orphan_allocs::cleanup_orphans;
 use crate::platform::{Incarnations, PlatformState};
 use crate::shutdown::{DRAIN_GRACE, shutdown_signal, upgrade_flag_path};
 use crate::tap::{ensure_runtime_source_guard_chain, runtime_ebtables_lock};
-use crate::orphan_allocs::cleanup_orphans;
 use anyhow::{Context, Result};
 use clap::Parser;
 use jkbase_control::api;
@@ -160,8 +156,9 @@ async fn async_main() -> Result<()> {
     tokio::fs::create_dir_all(&deploy_dir).await?;
 
     let store = Store::open(&db_path)?;
-    // Off-host backups, if configured: checked now so a bad config stops the boot early.
-    let offsite = offsite::start(args.backup_config.as_deref(), &args.domain, &store)?;
+    // Off-host backups and the slow tier's provider copies, if configured: checked now so a bad
+    // config stops the boot early.
+    let slow_wiring = boot::slow_tier::Wiring::load(&args, &store)?;
     let logs_dir = data_dir.join("logs");
     tokio::fs::create_dir_all(&logs_dir).await?;
     let log_store = LogStore::new(logs_dir.clone());
@@ -188,6 +185,7 @@ async fn async_main() -> Result<()> {
         &store,
         project_gates.clone(),
         layer_caches.clone(),
+        &slow_wiring,
         storage_shutdown.clone(),
     );
     let auth_join = boot::services::spawn_auth(&args, &store, auth_shutdown.clone());
@@ -211,7 +209,10 @@ async fn async_main() -> Result<()> {
     let retired = snapshot_single_use::drop_legacy_snapshot_records(&store)
         .context("retiring legacy-layout snapshot records")?;
     if retired > 0 {
-        info!(retired, "retired legacy-layout snapshot records (those VMs cold-boot once)");
+        info!(
+            retired,
+            "retired legacy-layout snapshot records (those VMs cold-boot once)"
+        );
     }
 
     // ORDER IS LOAD-BEARING: the base rootfs is CAS-ized and GC'd synchronously here, before any
@@ -295,7 +296,7 @@ async fn async_main() -> Result<()> {
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
     state.project_gates = project_gates;
-    state.objectstore = Some(objectstore_svc);
+    state.objectstore = Some(objectstore_svc.clone());
 
     // Build pipeline. ORDER IS LOAD-BEARING: prepare_build_net reaps orphan build VMs BEFORE any
     // egress proxy binds or the memory budget admits a build, and binds the public-any listener
@@ -326,9 +327,20 @@ async fn async_main() -> Result<()> {
     state.layer_caches = Some(layer_caches);
     state.build_callback = Some(build_orchestrator::build_callback(build_deps));
 
-    state.backup_keys = offsite.as_ref().map(|o| o.keys().clone());
-    let (db_relay_registry, db_backup_ctx) =
-        boot::db_wiring::wire_db_callbacks(&mut state, &planes, &data_dir, offsite);
+    // The backup keys, and the slow tier's passes with them (none: they wait, and say so once).
+    let slow_stop = tokio_util::sync::CancellationToken::new();
+    let slow_passes = slow_wiring.install(
+        &mut state,
+        &objectstore_svc,
+        Default::default(),
+        slow_stop.clone(),
+    );
+    let (db_relay_registry, db_backup_ctx) = boot::db_wiring::wire_db_callbacks(
+        &mut state,
+        &planes,
+        &data_dir,
+        slow_wiring.into_offsite(),
+    );
 
     let state = Arc::new(state);
     let router = api::router(state.clone(), args.domain.clone());
@@ -383,7 +395,14 @@ async fn async_main() -> Result<()> {
     // Managed mail: jkbase's own DNS records under `m.{domain}` and the delivery provider made to
     // match the control store, the send-ledger GC, and the mail edge's policy socket.
     let host_id = planes.platform.lock().await.host_id.clone();
-    boot::mail::spawn(mail_boot, &state, &planes, &data_dir, cert_manager.clone(), &host_id);
+    boot::mail::spawn(
+        mail_boot,
+        &state,
+        &planes,
+        &data_dir,
+        cert_manager.clone(),
+        &host_id,
+    );
 
     // Retry the cleanup of every project whose delete didn't finish (failed step or crash): the
     // id stays tombstoned — unregistrable — until it does. After the reconcilers + adoption above,
@@ -424,16 +443,23 @@ async fn async_main() -> Result<()> {
     // unwind) rather than fall through to a normal return.
     let upgrade_kind = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let serve_res = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(
-            platform_for_shutdown,
-            routing_for_shutdown,
-            shipper_for_shutdown,
-            proxy_shutdown.clone(),
-            storage_shutdown.clone(),
-            auth_shutdown.clone(),
-            upgrade_kind.clone(),
-            l4_registry.clone(),
-        ))
+        .with_graceful_shutdown({
+            let signal = shutdown_signal(
+                platform_for_shutdown,
+                routing_for_shutdown,
+                shipper_for_shutdown,
+                proxy_shutdown.clone(),
+                storage_shutdown.clone(),
+                auth_shutdown.clone(),
+                upgrade_kind.clone(),
+                l4_registry.clone(),
+            );
+            let slow_stop = slow_stop.clone();
+            async move {
+                signal.await;
+                slow_stop.cancel(); // both branches: no slow-tier pass outlives the serve
+            }
+        })
         .await;
 
     // UPGRADE path: NEVER let `main` unwind — a `?` here would drop PlatformState → vms →
@@ -446,6 +472,7 @@ async fn async_main() -> Result<()> {
             let _ = proxy_join.await; // serve() returns once its in-flight connections drain
             let _ = storage_join.await; // axum storage graceful drain returns
             let _ = auth_join.await; // axum jkbase-auth graceful drain returns
+            boot::slow_tier::stopped(slow_passes).await; // a move in flight discards its rows
         })
         .await;
         // exit(0): survivors live in the jkbase-runtime cgroup, adopted by the successor; the open
@@ -453,6 +480,7 @@ async fn async_main() -> Result<()> {
         std::process::exit(0);
     }
 
+    boot::slow_tier::stopped(slow_passes).await;
     serve_res?; // normal shutdown: shutdown_signal already hibernated the VMs
     Ok(())
 }

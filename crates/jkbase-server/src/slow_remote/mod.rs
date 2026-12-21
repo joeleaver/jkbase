@@ -32,8 +32,9 @@
 //! `seg/` prefix must belong to this host alone: the provider check deletes what no index
 //! names there.
 //!
-//! Not wired into boot yet: the follow-up PR builds [`config::SlowTargets`] from a flag and
-//! runs these passes.
+//! **Wiring.** `--slow-tier-config` ([`config::load`]) turns the tier on at boot
+//! (`boot::slow_tier`): the object-store service installs a [`reader::RemoteSegments`] in every
+//! project store, and [`runner`] runs the passes on timers. Unset, none of this exists.
 
 pub(crate) mod config;
 pub(crate) mod drainer;
@@ -43,12 +44,13 @@ pub(crate) mod mover;
 pub(crate) mod provider_check;
 pub(crate) mod reader;
 pub(crate) mod release;
+pub(crate) mod runner;
 pub(crate) mod seal_temp;
 pub(crate) mod stats;
 pub(crate) mod versions;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Prefix of every slow-tier object at a target.
 pub(crate) const SEG_PREFIX: &str = "seg/";

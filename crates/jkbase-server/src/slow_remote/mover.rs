@@ -30,6 +30,9 @@
 //!
 //! **Who may move.** A pass holds the project's write gate (`try_enter`: never waits, and never
 //! enters while a delete drains or is queued), and stops at once when a delete starts draining.
+//! It stops too when the server does ([`MoverCtx::stop`]): the move in flight gives up and
+//! discards its pending rows, so its copies go to the drainer now rather than after the
+//! sweep's 12 h.
 //! The project's generation is read under the gate before any data is taken (P0-KEY-2), and
 //! only a confirmed data key seals (P0-KEY-1, [`keys::sealing_key`]).
 //!
@@ -51,6 +54,7 @@ use jkbase_objectstore::{
 use jkbase_s3::StorageClass;
 use jkbase_seal::{DataKey, ObjectId};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 /// Longest a single object's move may take, all its segments and copies included. Well under
@@ -134,6 +138,8 @@ pub(crate) struct MoverCtx<'a> {
     pub(crate) targets: &'a SlowTargets,
     pub(crate) stats: &'a SlowStats,
     pub(crate) limits: PassLimits,
+    /// Cancelled when the server shuts down.
+    pub(crate) stop: &'a CancellationToken,
 }
 
 /// Why a pass moved nothing at all.
@@ -159,7 +165,8 @@ pub(crate) struct MoveReport {
     pub(crate) changed: u64,
     /// Objects whose move failed (left queued for the next pass).
     pub(crate) failed: u64,
-    /// The pass stopped early because a delete began draining the project.
+    /// The pass stopped early: a delete began draining the project, or the server is
+    /// stopping.
     pub(crate) interrupted: bool,
     /// Where the next pass starts: just after this object, or at the front of the queue when
     /// `None` (this pass reached the end, or stopped at a bound before passing the front).
@@ -223,6 +230,10 @@ pub(crate) async fn move_project(
             {
                 break 'pass;
             }
+            if ctx.stop.is_cancelled() {
+                report.interrupted = true;
+                break 'pass;
+            }
             let outcome = tokio::select! {
                 biased;
                 // A delete is waiting: let go now. A move cut off here leaves pending rows,
@@ -234,6 +245,12 @@ pub(crate) async fn move_project(
                 }
                 o = move_object(ctx, store, &data_key, job) => o,
             };
+            if ctx.stop.is_cancelled() {
+                // Given up for the shutdown, not failed: the next boot's pass retries it.
+                report.interrupted = true;
+                report.resume = cursor;
+                return Ok(report);
+            }
             tried += 1;
             tried_bytes = tried_bytes.saturating_add(job.segments.iter().map(|s| s.size).sum());
             cursor = Some((job.bucket.clone(), job.key.clone()));
@@ -298,9 +315,13 @@ async fn move_object(
                 .await?,
         )
     };
-    let result = match tokio::time::timeout(MAX_MOVE, attempt).await {
-        Ok(r) => r,
-        Err(_) => Err(anyhow!("move did not finish within {MAX_MOVE:?}")),
+    let result = tokio::select! {
+        biased;
+        () = ctx.stop.cancelled() => Err(anyhow!("the server is stopping")),
+        r = tokio::time::timeout(MAX_MOVE, attempt) => match r {
+            Ok(r) => r,
+            Err(_) => Err(anyhow!("move did not finish within {MAX_MOVE:?}")),
+        },
     };
     if !matches!(result, Ok(SwapOutcome::Swapped)) {
         for id in &pending {

@@ -77,10 +77,8 @@ async fn no_readable_copy_is_an_error_before_any_byte() {
 /// bills it), with nothing delivered for that one.
 #[tokio::test]
 async fn bytes_from_a_failed_copy_are_metered() {
-    let seen = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
-    let s = seen.clone();
-    let meter: crate::slow_remote::reader::ReadMeter =
-        Arc::new(move |fetched, delivered| s.lock().unwrap().push((fetched, delivered)));
+    let meter = Arc::new(Seen::default());
+    let seen = meter.clone();
     let mut targets = Vec::new();
     let mut fakes = Vec::new();
     for name in ["use", "usw"] {
@@ -102,14 +100,44 @@ async fn bytes_from_a_failed_copy_are_metered() {
         .data
         .as_mut()
         .unwrap()[100] ^= 1;
-    seen.lock().unwrap().clear();
+    seen.fetches.lock().unwrap().clear();
     assert_eq!(r.read("k").await.unwrap(), data);
     let sealed = jkbase_seal::sealed_len(data.len() as u64).unwrap()
         - (jkbase_seal::sealed_len(0).unwrap() - jkbase_seal::layout::TAG);
     assert_eq!(
-        *seen.lock().unwrap(),
+        *seen.fetches.lock().unwrap(),
         vec![(sealed, 0), (sealed, data.len() as u64)]
     );
+
+    // A read the meter refuses fails before anything is fetched.
+    seen.fetches.lock().unwrap().clear();
+    seen.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = r.read("k").await.unwrap_err();
+    assert_eq!(err.to_string(), crate::slow_remote::reader::QUOTA_REFUSED);
+    assert!(seen.fetches.lock().unwrap().is_empty());
+    assert_eq!(
+        *seen.admitted.lock().unwrap().last().unwrap(),
+        data.len() as u64
+    );
+}
+
+/// A meter that records what it is told and refuses on demand.
+#[derive(Default)]
+struct Seen {
+    fetches: std::sync::Mutex<Vec<(u64, u64)>>,
+    admitted: std::sync::Mutex<Vec<u64>>,
+    refuse: std::sync::atomic::AtomicBool,
+}
+
+impl crate::slow_remote::reader::ReadMeter for Seen {
+    fn admit(&self, len: u64) -> bool {
+        self.admitted.lock().unwrap().push(len);
+        !self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn fetched(&self, fetched: u64, delivered: u64) {
+        self.fetches.lock().unwrap().push((fetched, delivered));
+    }
 }
 
 /// One project's parallel reads hold at most its share of provider requests at once.

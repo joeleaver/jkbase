@@ -156,6 +156,38 @@ async fn ranges_must_be_the_bytes_asked_for() {
     assert_eq!(&c.get_range("k", "v", 10..14).await.unwrap()[..], b"wxyz");
 }
 
+/// A ranged read counts every body byte the provider sent, the bytes of a read refused
+/// part-way included: they are billed either way.
+#[tokio::test]
+async fn a_ranged_read_counts_what_was_sent() {
+    let c = client(
+        provider(vec![
+            sized(
+                "206 Partial Content",
+                &["content-range: bytes 10-13/100"],
+                b"wxyz",
+            ),
+            // A 206 with no length that never ends: refused once past the range.
+            Reply::Endless(
+                b"HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-3/100\r\n\r\n".to_vec(),
+            ),
+        ])
+        .await,
+    );
+    let n = std::sync::atomic::AtomicU64::new(0);
+    let got = c.get_range_counted("k", "v", 10..14, &n).await.unwrap();
+    assert_eq!(
+        (&got[..], n.load(std::sync::atomic::Ordering::Relaxed)),
+        (&b"wxyz"[..], 4)
+    );
+    let n = std::sync::atomic::AtomicU64::new(0);
+    assert!(c.get_range_counted("k", "v", 0..4, &n).await.is_err());
+    assert!(
+        n.load(std::sync::atomic::Ordering::Relaxed) > 4,
+        "the refused bytes were sent"
+    );
+}
+
 /// Valid XML followed by whitespace forever: only a ceiling on the read ends it, so each of
 /// these would hang (and time out) without its cap.
 fn endless(status: &str, xml: &str) -> Reply {

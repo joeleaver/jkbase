@@ -370,6 +370,47 @@ A bounded cache of recent segments on our disk, kept as ciphertext. Nothing else
 The app would split files into pieces of about 4 MB and deduplicate only **within one project**, never
 across projects, because that would let one tenant test whether another holds a file.
 
+### Turning it on
+
+The remote side is off unless `--slow-tier-config` (env `JKBASE_SLOW_TIER_CONFIG`) names a TOML
+file owned by the server's user and not writable by others:
+
+```toml
+work_dir = "/var/lib/jkbase/slow-work"     # private temp files of sealed segments
+
+[[target]]                                 # one per copy; one today (Virginia)
+name = "ovh-use"
+endpoint = "https://s3.us-east-va.io.cloud.ovh.us"
+region = "us-east-va"
+bucket = "jkbase-slow"
+credentials_file = "/etc/jkbase/slow-s3.env"   # 0600: AWS_ACCESS_KEY_ID= / AWS_SECRET_ACCESS_KEY=
+```
+
+A fault in it stops the boot; an endpoint on our own `storage.` host is refused. Unset, nothing
+moves, no remote reader exists, and STANDARD_IA uploads stay on local disk. Sealing and reading
+need the backup keys, so the tier also needs `--backup-config`: without it the passes that need
+keys don't start, and that is logged once. Draining and the provider check run either way. A boot
+missing either config while objects were already moved is not refused, but those objects answer
+500 until both are back (their copies are intact); the boot logs at `error` how many there are.
+
+The passes (`slow_remote::runner`), each holding the project's write gate per step and stopping
+at shutdown or when a delete drains the project:
+
+| Pass | Every | What it does |
+|---|---|---|
+| Mover | 60 s after the last round | one bounded pass per project (1,000 objects, 8 GiB, 10 min) |
+| Release | 15 min | frees segments a confirmed index backup names, after every copy reads back; a check the provider keeps failing backs off (15 min doubling to a day) and is given up after 8 |
+| Drainer | 10 min | deletes remote garbage, then the control store's delete queue |
+| Provider check | 1 h after boot, then daily | compares every copy's listing with every index; skipped while `.index-restore` exists |
+
+Read metering: the gate charges a slow GET's length before the status line; a moved object's
+reads then add what the provider sent beyond the plaintext delivered (whole sealed chunks), so a
+completed read is charged exactly the bytes fetched. A remote read longer than what is left of
+the month's cap is refused before anything is fetched. The operator sees the host's counters at
+`GET /slow-tier/stats` (admin token; 404 otherwise), with each pass's `loops` status (running,
+and restarts: a pass that panics or returns on its own is logged at `error` and restarted after a
+backoff), and each project's usage shows its bytes awaiting release.
+
 ## What customers see
 
 - **A "slow" class per object**, next to the default. It is set on upload with the standard S3 header

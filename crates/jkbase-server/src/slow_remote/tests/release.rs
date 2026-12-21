@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::slow_remote::drainer::drain_project;
-use crate::slow_remote::release::VERIFY_WINDOW;
+use crate::slow_remote::release::{MAX_ATTEMPTS, RETRY_FIRST, RETRY_MAX, VERIFY_WINDOW};
+use std::time::Duration;
 
 /// Moved, then overwritten (or deleted), and the drainer deleted the old copies at once: the
 /// swap's local segments are no copy of anything live, so the release frees them without
@@ -124,4 +125,94 @@ async fn an_empty_object_is_verified() {
         2 * jkbase_seal::layout::TAG
     );
     assert_eq!(r.read("k").await.unwrap(), b"");
+}
+
+/// A provider that keeps failing the read-back: the swap backs off (no request while it
+/// waits, the wait doubling), and after [`MAX_ATTEMPTS`] failures it is given up loudly and
+/// never read again, the object still local. The swap behind it is not starved meanwhile.
+#[tokio::test]
+async fn a_failing_check_backs_off_and_is_given_up() {
+    let r = rig("release-backoff", 1).await;
+    r.confirm_key();
+    let data = bytes(10_000);
+    r.put_slow("k", &data).await;
+    assert_eq!(r.move_all().await.moved, 1);
+    let seq = r.store.index_seq().await.unwrap();
+    r.s3[0].state().refuse_gets = true;
+    let gets = || r.s3[0].state().gets;
+    let mut now = 1_000_000;
+    let mut wait = RETRY_FIRST;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let before = gets();
+        let rep = r.release_at(Some(seq), now).await.unwrap();
+        assert_eq!(
+            (rep.freed, rep.unchecked),
+            (0, 1),
+            "attempt {attempt}: {rep:?}"
+        );
+        assert!(gets() > before, "attempt {attempt} asked the provider");
+        assert_eq!(rep.given_up, usize::from(attempt == MAX_ATTEMPTS));
+        // Held until the wait is over: no provider request.
+        let before = gets();
+        let held = r.release_at(Some(seq), now + wait - 1).await.unwrap();
+        assert_eq!((held.held, held.unchecked), (1, 0), "{held:?}");
+        assert_eq!(gets(), before, "no request while backing off");
+        now += wait;
+        wait = (wait * 2).min(RETRY_MAX);
+    }
+    assert_eq!(SlowStats::get(&r.stats.release_stuck), 1);
+    // Given up: never read again, however long it waits; the provider recovering changes
+    // nothing until a restart (a fresh backoff) retries it.
+    r.s3[0].state().refuse_gets = false;
+    let before = gets();
+    let rep = r.release_at(Some(seq), now + 10 * RETRY_MAX).await.unwrap();
+    assert_eq!((rep.freed, rep.held), (0, 1), "{rep:?}");
+    assert_eq!(gets(), before);
+    assert_eq!(r.read("k").await.unwrap(), data, "still readable");
+    *r.retries.lock().await = Default::default();
+    let rep = r.release_at(Some(seq), now).await.unwrap();
+    assert_eq!(rep.freed, 1, "a fresh process frees it: {rep:?}");
+}
+
+/// Shutdown stops a release at a swap boundary: the checks in flight are dropped, the swaps
+/// already checked are freed, and the call returns at once rather than after every check. The
+/// rest stay awaiting release, for the next call.
+#[tokio::test]
+async fn a_stop_ends_a_release_at_a_swap_boundary() {
+    let r = rig("release-stop", 1).await;
+    r.confirm_key();
+    const N: usize = 20;
+    for i in 0..N {
+        r.put_slow(&format!("k{i:02}"), b"bytes").await;
+    }
+    assert_eq!(r.move_all().await.moved, N as u64);
+    let seq = r.store.index_seq().await.unwrap();
+    // Each read-back takes 400 ms, eight at a time: all twenty would take about 1.2 s.
+    r.s3[0].state().slow_gets = Some(Duration::from_millis(400));
+    let started = tokio::time::Instant::now();
+    let (rep, cancelled_at) = tokio::join!(r.release(Some(seq)), async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        r.stop.cancel();
+        tokio::time::Instant::now()
+    });
+    let returned = tokio::time::Instant::now();
+    let rep = rep.unwrap();
+    assert!(rep.stopped, "{rep:?}");
+    assert!(rep.freed > 0 && rep.freed < N, "{rep:?}");
+    assert!(
+        returned.saturating_duration_since(cancelled_at) < Duration::from_millis(150),
+        "returned {:?} after the stop ({:?} in all)",
+        returned.saturating_duration_since(cancelled_at),
+        returned - started
+    );
+    let (left, _) = r.store.awaiting_release().await.unwrap();
+    assert_eq!(
+        left as usize,
+        N - rep.freed,
+        "the rest wait for the next call"
+    );
+    r.s3[0].state().slow_gets = None;
+    for i in 0..N {
+        assert_eq!(r.read(&format!("k{i:02}")).await.unwrap(), b"bytes");
+    }
 }

@@ -155,6 +155,13 @@ impl ObjectStore {
             .await
     }
 
+    /// Local segments displaced by swaps and not yet released, as (segments, bytes): disk
+    /// this project still holds for objects that now read from their remote copies. Walks
+    /// the awaiting table, so for an operator's display, not a hot path.
+    pub async fn awaiting_release(&self) -> Result<(u64, u64)> {
+        self.inner.ix(|ix| ix.awaiting_release()).await
+    }
+
     /// Free the local segments of swaps `seqs` (from
     /// [`release_candidates`](Self::release_candidates)), whose remote copies the caller has
     /// just checked. Returns how many segments were deleted now.
