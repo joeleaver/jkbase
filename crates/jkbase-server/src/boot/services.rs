@@ -1,6 +1,7 @@
 //! The in-process loopback services the proxy forwards reserved hosts to: the tenant S3
 //! object store (`storage.{domain}`) and the jkbase-Auth issuer (`auth.{domain}`).
 
+use crate::boot::slow_tier::Wiring;
 use crate::cli::Args;
 use crate::objectstore_service::slow::tier::SlowTier;
 use crate::{auth_service, objectstore_service};
@@ -23,24 +24,17 @@ use tracing::info;
 /// `layer_caches` must take the builds' own per-cache locks. The service
 /// is returned too, for the control plane's object-store hooks (`AppState::objectstore`).
 ///
-/// `slow` is the slow tier's remote side (`boot::slow_tier::service_tier`; `None` = off).
+/// `slow` gives the slow tier's remote side ([`Wiring::storage_service`]).
 pub(crate) fn spawn_storage(
     args: &Args,
     data_dir: PathBuf,
     store: &Store,
     gates: Arc<ProjectWriteGates>,
     layer_caches: Arc<dyn LayerCaches>,
-    slow: Option<SlowTier>,
+    slow: &Wiring,
     storage_tok: CancellationToken,
 ) -> (JoinHandle<()>, Arc<objectstore_service::ObjectStoreService>) {
-    let svc = storage_service(
-        &args.domain,
-        data_dir,
-        store,
-        gates,
-        Some(layer_caches),
-        slow,
-    );
+    let svc = slow.storage_service(&args.domain, data_dir, store, gates, Some(layer_caches));
     let handle = svc.clone();
     // Object-store sweeper, on boot then on a timer: aborts multipart uploads older
     // than MULTIPART_MAX_AGE (S3's abort-incomplete-multipart lifecycle) and deletes
@@ -106,7 +100,8 @@ pub(crate) fn spawn_storage(
     (join, handle)
 }
 
-/// The object-store service as boot builds it, before its loops and listener start.
+/// The object-store service as boot builds it, before its loops and listener start (`slow`:
+/// [`Wiring::storage_service`]'s tier).
 pub(crate) fn storage_service(
     domain: &str,
     data_dir: PathBuf,

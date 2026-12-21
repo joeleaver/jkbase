@@ -156,10 +156,9 @@ async fn async_main() -> Result<()> {
     tokio::fs::create_dir_all(&deploy_dir).await?;
 
     let store = Store::open(&db_path)?;
-    // Off-host backups, if configured: checked now so a bad config stops the boot early.
-    let offsite = offsite::start(args.backup_config.as_deref(), &args.domain, &store)?;
-    // The slow tier's provider copies, if configured: checked now for the same reason.
-    let slow_tier = boot::slow_tier::load(&args)?;
+    // Off-host backups and the slow tier's provider copies, if configured: checked now so a bad
+    // config stops the boot early.
+    let slow_wiring = boot::slow_tier::Wiring::load(&args, &store)?;
     let logs_dir = data_dir.join("logs");
     tokio::fs::create_dir_all(&logs_dir).await?;
     let log_store = LogStore::new(logs_dir.clone());
@@ -186,7 +185,7 @@ async fn async_main() -> Result<()> {
         &store,
         project_gates.clone(),
         layer_caches.clone(),
-        boot::slow_tier::service_tier(slow_tier.as_ref(), offsite.as_ref()),
+        &slow_wiring,
         storage_shutdown.clone(),
     );
     let auth_join = boot::services::spawn_auth(&args, &store, auth_shutdown.clone());
@@ -330,15 +329,18 @@ async fn async_main() -> Result<()> {
 
     // The backup keys, and the slow tier's passes with them (none: they wait, and say so once).
     let slow_stop = tokio_util::sync::CancellationToken::new();
-    let slow_passes = boot::slow_tier::install(
+    let slow_passes = slow_wiring.install(
         &mut state,
-        offsite.as_ref(),
         &objectstore_svc,
         Default::default(),
         slow_stop.clone(),
     );
-    let (db_relay_registry, db_backup_ctx) =
-        boot::db_wiring::wire_db_callbacks(&mut state, &planes, &data_dir, offsite);
+    let (db_relay_registry, db_backup_ctx) = boot::db_wiring::wire_db_callbacks(
+        &mut state,
+        &planes,
+        &data_dir,
+        slow_wiring.into_offsite(),
+    );
 
     let state = Arc::new(state);
     let router = api::router(state.clone(), args.domain.clone());

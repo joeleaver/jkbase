@@ -1,9 +1,8 @@
-//! The slow tier through boot's own steps ([`load`]'s output aside: the fake provider is plain
-//! http, which the config refuses): a backup config gives `AppState.backup_keys`, and the
+//! The slow tier through main's own [`Wiring`] (its slow config aside: the fake provider is plain
+//! http, which [`Wiring::load`] refuses): a backup config gives `AppState.backup_keys`, and the
 //! started passes move a slow upload to the provider. Without one, nothing moves.
 
 use super::*;
-use crate::boot::services::storage_service;
 use crate::slow_remote::config::Target;
 use crate::slow_remote::runner::Schedule;
 use crate::slow_remote::tests::fake_s3::FakeS3;
@@ -47,7 +46,7 @@ struct Booted {
     s3: FakeS3,
     state: AppState,
     svc: Arc<ObjectStoreService>,
-    offsite: Option<Offsite>,
+    wiring: Wiring,
 }
 
 /// Boot's steps in main's order, with `backup` or without, the slow tier on a fake provider.
@@ -85,15 +84,13 @@ async fn boot(backup: bool) -> Booted {
         work,
     )
     .unwrap();
-    let slow = SlowTierConfig::from_targets(targets);
-
-    let svc = storage_service(
+    let wiring = Wiring::from_parts(offsite, Some(SlowTierConfig::from_targets(targets)));
+    let svc = wiring.storage_service(
         "jkbase.test",
         data.clone(),
         &control,
         Arc::new(ProjectWriteGates::default()),
         None,
-        service_tier(Some(&slow), offsite.as_ref()),
     );
     let state = AppState::new(
         control,
@@ -105,20 +102,15 @@ async fn boot(backup: bool) -> Booted {
         s3,
         state,
         svc,
-        offsite,
+        wiring,
     }
 }
 
 impl Booted {
-    /// Boot's [`install`]: the keys, and the passes on `schedule`.
+    /// Main's [`Wiring::install`]: the keys, and the passes on `schedule`.
     fn install(&mut self, schedule: Schedule, stop: &CancellationToken) -> Option<JoinSet<()>> {
-        install(
-            &mut self.state,
-            self.offsite.as_ref(),
-            &self.svc,
-            schedule,
-            stop.clone(),
-        )
+        self.wiring
+            .install(&mut self.state, &self.svc, schedule, stop.clone())
     }
 
     /// A slow upload to `proj` and a standard one to `plain`, through the service's stores.
@@ -262,13 +254,14 @@ async fn without_backup_keys_nothing_moves() {
 #[tokio::test]
 async fn without_a_slow_tier_config_nothing_starts() {
     let mut b = boot(true).await;
-    b.svc = storage_service(
+    let offsite = std::mem::replace(&mut b.wiring, Wiring::from_parts(None, None)).into_offsite();
+    b.wiring = Wiring::from_parts(offsite, None);
+    b.svc = b.wiring.storage_service(
         "jkbase.test",
-        b.svc.objectstore_dir(),
+        b.svc.objectstore_dir().parent().unwrap().to_path_buf(),
         &b.state.store,
         Arc::new(ProjectWriteGates::default()),
         None,
-        service_tier(None, None),
     );
     assert!(b.svc.slow_tier().is_none());
     assert!(b.install(fast(), &CancellationToken::new()).is_none());
