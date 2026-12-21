@@ -14,6 +14,7 @@ async fn release_waits_for_the_backup_and_names_what_to_check() {
     s.create_bucket("bkt").await.unwrap();
     put_class(&s, "bkt", "k", b"0123456789", StorageClass::StandardIa).await;
     let local_seg = row(&s, "bkt", "k").segments[0].id.clone();
+    assert_eq!(s.awaiting_release().await.unwrap(), (0, 0), "nothing moved yet");
     let before = s.index_seq().await.unwrap();
     move_object(&s, &remote, "bkt", "k").await;
     let after = s.index_seq().await.unwrap();
@@ -28,7 +29,9 @@ async fn release_waits_for_the_backup_and_names_what_to_check() {
     // A swap past the backup is never freed, whatever the caller passes.
     assert_eq!(s.release_swaps(&[after], before).await.unwrap(), 0);
     assert!(local(&dir).exists(&local_seg));
+    assert_eq!(s.awaiting_release().await.unwrap(), (1, 10), "the displaced segment waits");
     assert_eq!(s.release_swaps(&[after], after).await.unwrap(), 1);
+    assert_eq!(s.awaiting_release().await.unwrap(), (0, 0));
     assert!(!local(&dir).exists(&local_seg));
     assert!(s.release_candidates(after, 10).await.unwrap().is_empty());
     assert!(
