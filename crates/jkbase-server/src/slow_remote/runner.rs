@@ -149,6 +149,19 @@ async fn mover_loop(
                     continue;
                 }
             };
+            // Nothing queued: no pass, so no data key is minted for a project with nothing slow.
+            match store.next_to_move(None, 1).await {
+                Ok(q) if q.is_empty() => {
+                    svc.close_store(store).await;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(project = %pid, error = %e, "slow tier: move queue unreadable");
+                    svc.close_store(store).await;
+                    continue;
+                }
+            }
             let ctx = MoverCtx {
                 control: svc.control(),
                 gates: svc.gates(),

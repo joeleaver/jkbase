@@ -16,6 +16,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 const PROJECT: &str = "proj";
+/// A project with a store and nothing slow in it.
+const PLAIN: &str = "plain";
 
 /// A backup config as an operator writes one (https endpoint: never contacted here).
 fn backup_config(dir: &Path) -> std::path::PathBuf {
@@ -54,19 +56,21 @@ async fn boot(backup: bool) -> Booted {
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let control = Store::open(&data.join("jkbase.redb")).unwrap();
-    control
-        .create_project(&Project {
-            id: PROJECT.into(),
-            name: PROJECT.into(),
-            tenant_id: Some("tenant".into()),
-            current_version: None,
-            state: ProjectState::Stopped,
-            vm_ip: None,
-            domains: Vec::new(),
-            generation: None,
-            offsite_backup: false,
-        })
-        .unwrap();
+    for id in [PROJECT, PLAIN] {
+        control
+            .create_project(&Project {
+                id: id.into(),
+                name: id.into(),
+                tenant_id: Some("tenant".into()),
+                current_version: None,
+                state: ProjectState::Stopped,
+                vm_ip: None,
+                domains: Vec::new(),
+                generation: None,
+                offsite_backup: false,
+            })
+            .unwrap();
+    }
     let config = backup.then(|| backup_config(dir.path()));
     let offsite = crate::offsite::start(config.as_deref(), "jkbase.test", &control).unwrap();
 
@@ -117,20 +121,26 @@ impl Booted {
         )
     }
 
-    /// A slow upload, through the service's own store for the project.
+    /// A slow upload to `proj` and a standard one to `plain`, through the service's stores.
     async fn put_slow(&self) {
-        std::fs::create_dir_all(self.svc.objectstore_dir().join(PROJECT)).unwrap();
-        let _gate = self.svc.gates().try_enter(PROJECT).unwrap();
-        let store = self.svc.pass_store(PROJECT).await.unwrap().unwrap();
-        store.create_bucket("bkt").await.unwrap();
-        let opts = PutOptions {
-            storage_class: StorageClass::StandardIa,
-            ..PutOptions::default()
-        };
-        store
-            .put_object_with("bkt", "k", &b"slow bytes"[..], opts)
-            .await
-            .unwrap();
+        for (id, class) in [
+            (PROJECT, StorageClass::StandardIa),
+            (PLAIN, StorageClass::Standard),
+        ] {
+            std::fs::create_dir_all(self.svc.objectstore_dir().join(id)).unwrap();
+            let _gate = self.svc.gates().try_enter(id).unwrap();
+            let store = self.svc.pass_store(id).await.unwrap().unwrap();
+            store.create_bucket("bkt").await.unwrap();
+            let opts = PutOptions {
+                storage_class: class,
+                ..PutOptions::default()
+            };
+            store
+                .put_object_with("bkt", "k", &b"some bytes"[..], opts)
+                .await
+                .unwrap();
+            self.svc.close_store(store).await;
+        }
     }
 
     /// Confirm the project's data key as a backup round would, with the keys boot installed.
@@ -191,6 +201,10 @@ async fn with_backup_keys_the_started_tier_moves_a_slow_upload() {
         assert!(tokio::time::Instant::now() < deadline, "nothing moved");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // Rounds go on over both projects; one with nothing slow never gets a data key minted.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pending = b.state.store.pending_project_data_keys().unwrap();
+    assert!(pending.iter().all(|(p, _)| p != PLAIN), "{pending:?}");
     stop.cancel();
     tokio::time::timeout(Duration::from_secs(5), stopped(passes))
         .await
