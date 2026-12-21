@@ -8,8 +8,8 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeMap, HashMap};
 use futures_util::StreamExt;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
@@ -307,13 +307,16 @@ async fn handle(
                     let chunk = data[a as usize..=b as usize].to_vec();
                     if let Some((n, sent)) = s.stall_get_body.take() {
                         let head = Bytes::from(chunk[..n.min(chunk.len())].to_vec());
-                        let body = futures_util::stream::once(async move {
-                            Ok::<_, std::io::Error>(head)
-                        })
-                        .chain(futures_util::stream::once(async move {
-                            sent.notify_one();
-                            std::future::pending::<std::io::Result<Bytes>>().await
-                        }));
+                        let body =
+                            futures_util::stream::once(
+                                async move { Ok::<_, std::io::Error>(head) },
+                            )
+                            .chain(futures_util::stream::once(
+                                async move {
+                                    sent.notify_one();
+                                    std::future::pending::<std::io::Result<Bytes>>().await
+                                },
+                            ));
                         return (
                             StatusCode::PARTIAL_CONTENT,
                             common,

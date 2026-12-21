@@ -206,7 +206,11 @@ async fn a_stop_ends_a_release_at_a_swap_boundary() {
         returned - started
     );
     let (left, _) = r.store.awaiting_release().await.unwrap();
-    assert_eq!(left as usize, N - rep.freed, "the rest wait for the next call");
+    assert_eq!(
+        left as usize,
+        N - rep.freed,
+        "the rest wait for the next call"
+    );
     r.s3[0].state().slow_gets = None;
     for i in 0..N {
         assert_eq!(r.read(&format!("k{i:02}")).await.unwrap(), b"bytes");

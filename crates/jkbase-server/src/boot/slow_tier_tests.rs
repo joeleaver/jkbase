@@ -229,7 +229,10 @@ async fn with_backup_keys_the_started_tier_moves_a_slow_upload() {
     // is counted as unreadable (and logged at error), the boot goes on.
     let data = b.svc.objectstore_dir().parent().unwrap().to_path_buf();
     let offsite = std::mem::replace(&mut b.wiring, Wiring::from_parts(None, None)).into_offsite();
-    for wiring in [Wiring::from_parts(offsite, None), Wiring::from_parts(None, None)] {
+    for wiring in [
+        Wiring::from_parts(offsite, None),
+        Wiring::from_parts(None, None),
+    ] {
         assert!(wiring.unreadable_why().is_some());
         let svc = wiring.storage_service(
             "jkbase.test",

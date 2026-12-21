@@ -160,16 +160,21 @@ mod tests {
         let health = Arc::new(LoopHealth::default());
         let runs = Arc::new(AtomicU32::new(0));
         let (r, s) = (runs.clone(), stop.clone());
-        let h = tokio::spawn(supervise_until("t", stop.clone(), health.clone(), move || {
-            let (r, s) = (r.clone(), s.clone());
-            async move {
-                match r.fetch_add(1, Ordering::SeqCst) {
-                    0 => panic!("boom"),
-                    1 => {} // returned on its own: as bad as a panic
-                    _ => s.cancelled().await,
+        let h = tokio::spawn(supervise_until(
+            "t",
+            stop.clone(),
+            health.clone(),
+            move || {
+                let (r, s) = (r.clone(), s.clone());
+                async move {
+                    match r.fetch_add(1, Ordering::SeqCst) {
+                        0 => panic!("boom"),
+                        1 => {} // returned on its own: as bad as a panic
+                        _ => s.cancelled().await,
+                    }
                 }
-            }
-        }));
+            },
+        ));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!((runs.load(Ordering::SeqCst), health.restarts()), (1, 1));
         assert!(!health.alive(), "backing off");
@@ -187,9 +192,12 @@ mod tests {
         // Stop during a backoff: ended at once, not after it.
         let stop = CancellationToken::new();
         let health = Arc::new(LoopHealth::default());
-        let h = tokio::spawn(supervise_until("t", stop.clone(), health.clone(), || async {
-            panic!("always")
-        }));
+        let h = tokio::spawn(supervise_until(
+            "t",
+            stop.clone(),
+            health.clone(),
+            || async { panic!("always") },
+        ));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(health.restarts(), 1);
         stop.cancel();

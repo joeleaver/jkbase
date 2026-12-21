@@ -349,7 +349,12 @@ async fn verify_empty(
     let received = AtomicU64::new(0);
     let got = target
         .client
-        .get_range_counted(&name, &copy.version_id, span.sealed_bytes.clone(), &received)
+        .get_range_counted(
+            &name,
+            &copy.version_id,
+            span.sealed_bytes.clone(),
+            &received,
+        )
         .await;
     // Billed whether or not the read succeeded.
     SlowStats::add(&stats.verified_bytes, received.load(Ordering::Relaxed));

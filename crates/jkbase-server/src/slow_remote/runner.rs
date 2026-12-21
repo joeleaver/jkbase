@@ -91,13 +91,19 @@ pub(crate) fn spawn(
     match keys {
         Some(keys) => {
             let (s, k, st) = (svc.clone(), keys.clone(), stop.clone());
-            set.spawn(supervise_until("slow-tier mover", stop.clone(), mover, move || {
-                mover_loop(s.clone(), k.clone(), schedule.move_every, st.clone())
-            }));
+            set.spawn(supervise_until(
+                "slow-tier mover",
+                stop.clone(),
+                mover,
+                move || mover_loop(s.clone(), k.clone(), schedule.move_every, st.clone()),
+            ));
             let (s, st) = (svc.clone(), stop.clone());
-            set.spawn(supervise_until("slow-tier release", stop.clone(), release, move || {
-                release_loop(s.clone(), keys.clone(), schedule.release_every, st.clone())
-            }));
+            set.spawn(supervise_until(
+                "slow-tier release",
+                stop.clone(),
+                release,
+                move || release_loop(s.clone(), keys.clone(), schedule.release_every, st.clone()),
+            ));
         }
         None => warn!(
             "slow tier: no backup keys (--backup-config unset); nothing moves to the provider \
@@ -105,9 +111,12 @@ pub(crate) fn spawn(
         ),
     }
     let (s, st) = (svc.clone(), stop.clone());
-    set.spawn(supervise_until("slow-tier drain", stop.clone(), drain, move || {
-        drain_loop(s.clone(), schedule.drain_every, st.clone())
-    }));
+    set.spawn(supervise_until(
+        "slow-tier drain",
+        stop.clone(),
+        drain,
+        move || drain_loop(s.clone(), schedule.drain_every, st.clone()),
+    ));
     let st = stop.clone();
     set.spawn(supervise_until("slow-tier check", stop, check, move || {
         check_loop(svc.clone(), schedule, st.clone())

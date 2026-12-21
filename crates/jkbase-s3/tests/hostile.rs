@@ -176,10 +176,16 @@ async fn a_ranged_read_counts_what_was_sent() {
     );
     let n = std::sync::atomic::AtomicU64::new(0);
     let got = c.get_range_counted("k", "v", 10..14, &n).await.unwrap();
-    assert_eq!((&got[..], n.load(std::sync::atomic::Ordering::Relaxed)), (&b"wxyz"[..], 4));
+    assert_eq!(
+        (&got[..], n.load(std::sync::atomic::Ordering::Relaxed)),
+        (&b"wxyz"[..], 4)
+    );
     let n = std::sync::atomic::AtomicU64::new(0);
     assert!(c.get_range_counted("k", "v", 0..4, &n).await.is_err());
-    assert!(n.load(std::sync::atomic::Ordering::Relaxed) > 4, "the refused bytes were sent");
+    assert!(
+        n.load(std::sync::atomic::Ordering::Relaxed) > 4,
+        "the refused bytes were sent"
+    );
 }
 
 /// Valid XML followed by whitespace forever: only a ceiling on the read ends it, so each of
