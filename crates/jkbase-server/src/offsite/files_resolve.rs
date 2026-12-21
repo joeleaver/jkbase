@@ -24,6 +24,10 @@ use jkbase_objectstore::{ObjectError, ObjectStore, PendingSend, SentSegment};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
 use tokio_util::io::StreamReader;
 
+/// Pending uploads one pass resolves: each may cost a provider lookup and a verify download.
+/// A pass leaves at most one per version it tried, so the journal is normally far shorter.
+const MAX_RESOLVE: usize = 64;
+
 /// What resolving a project's journal did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Resolved {
@@ -33,6 +37,8 @@ pub(crate) struct Resolved {
     pub(crate) abandoned: u64,
     /// Uploads at the provider that can't be named, counted to the tail.
     pub(crate) counted: u64,
+    /// More are pending than one pass resolves: nothing is sent until they are.
+    pub(crate) more: bool,
 }
 
 impl Resolved {
@@ -41,9 +47,9 @@ impl Resolved {
     }
 }
 
-/// Resolve every pending upload of `store` (module docs). Stops at the first error, which
-/// leaves the rest pending: the project's pass then sends nothing, as a segment pending under
-/// one id can't be sent under another.
+/// Resolve up to [`MAX_RESOLVE`] pending uploads of `store` (module docs). Stops at the first
+/// error, which leaves the rest pending: the project's pass then sends nothing, as a segment
+/// pending under one id can't be sent under another.
 pub(super) async fn resolve(
     control: &Store,
     sender: &Sender,
@@ -51,8 +57,12 @@ pub(super) async fn resolve(
     inc: &Incarnation,
     key: &DataKey,
 ) -> Result<Resolved> {
-    let mut done = Resolved::default();
-    for p in store.pending_sends().await? {
+    let pending = store.pending_sends(None, MAX_RESOLVE).await?;
+    let mut done = Resolved {
+        more: pending.len() == MAX_RESOLVE,
+        ..Resolved::default()
+    };
+    for p in pending {
         let id = ObjectId::from_hex(&p.file_id)
             .with_context(|| format!("pending send of {} has a bad file id", p.segment))?;
         let Some(head) = sender.head_object(&id).await? else {

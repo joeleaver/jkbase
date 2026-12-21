@@ -59,6 +59,8 @@ pub struct PendingSend {
     pub file_id: String,
     /// Unix secs the send began.
     pub since: u64,
+    /// What the upload seals to, as journalled: what it counts if it can only be counted.
+    pub sealed_size: u64,
     pub bucket: String,
     pub key: String,
     /// The version it was sent for ([`BackupJob::change`]).
@@ -82,6 +84,18 @@ pub struct UnnamedSegment {
     pub files: u64,
     /// Unix secs the upload finished: when its lock began.
     pub sent_unix: u64,
+}
+
+/// One bounded step of [`settle_uploads`](crate::ObjectStore::settle_uploads).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettlePage {
+    /// Sent files of versions neither named nor live, moved to the outbox.
+    pub moved: usize,
+    /// Sent files of live versions not named (a send let go of, or cut by a restart), keyed
+    /// by file id: nothing else counts them until the version is named.
+    pub unnamed: Vec<(String, UnnamedSegment)>,
+    /// The segment id to resume after; `None` once the last row was read.
+    pub next: Option<String>,
 }
 
 /// How a [`mark_sent`](crate::ObjectStore::mark_sent) ended. A customer's overwrite or

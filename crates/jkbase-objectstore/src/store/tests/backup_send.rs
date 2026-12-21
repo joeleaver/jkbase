@@ -27,11 +27,11 @@ async fn a_crash_after_begin_leaves_a_send_to_resolve() {
     let (dir, s) = one_object("bk-crash-begin").await;
     let j = job(&s, "bkt", "k").await;
     let seg = &j.segments[0];
-    s.begin_segment_send(&j, &seg.id, "f1").await.unwrap();
-    s.begin_segment_send(&j, &seg.id, "f1").await.unwrap(); // a repeat is a no-op
-    assert!(s.begin_segment_send(&j, &seg.id, "f2").await.is_err());
+    s.begin_segment_send(&j, &seg.id, "f1", 99).await.unwrap();
+    s.begin_segment_send(&j, &seg.id, "f1", 99).await.unwrap(); // a repeat is a no-op
+    assert!(s.begin_segment_send(&j, &seg.id, "f2", 99).await.is_err());
     let s = restart(s, &dir);
-    let p = s.pending_sends().await.unwrap();
+    let p = s.pending_sends(None, 100).await.unwrap();
     assert_eq!(p.len(), 1);
     assert_eq!(
         (p[0].segment.as_str(), p[0].file_id.as_str(), p[0].change),
@@ -41,7 +41,7 @@ async fn a_crash_after_begin_leaves_a_send_to_resolve() {
     assert_eq!(p[0].live.as_ref(), Some(seg), "still the live version's");
     assert!(s.abandon_segment_send(&seg.id).await.unwrap());
     assert!(!s.abandon_segment_send(&seg.id).await.unwrap());
-    assert!(s.pending_sends().await.unwrap().is_empty());
+    assert!(s.pending_sends(None, 100).await.unwrap().is_empty());
     assert_eq!(job(&s, "bkt", "k").await, j);
     assert_eq!(send(&s, "bkt", "k").await, MarkOutcome::Named);
     assert_backup_exact(&s);
@@ -55,7 +55,7 @@ async fn a_crash_mid_upload_is_finished_from_the_journal() {
     let (dir, s) = one_object("bk-crash-upload").await;
     let j = job(&s, "bkt", "k").await;
     let sent = sent_for(&j.segments[0]);
-    s.begin_segment_send(&j, &j.segments[0].id, &sent.file_id)
+    s.begin_segment_send(&j, &j.segments[0].id, &sent.file_id, 99)
         .await
         .unwrap();
     let s = restart(s, &dir);
@@ -68,11 +68,15 @@ async fn a_crash_mid_upload_is_finished_from_the_journal() {
             .await
             .is_err()
     );
-    assert_eq!(s.pending_sends().await.unwrap().len(), 1, "refusal kept it");
+    assert_eq!(
+        s.pending_sends(None, 100).await.unwrap().len(),
+        1,
+        "refusal kept it"
+    );
     s.finish_segment_send(&j.segments[0].id, &sent)
         .await
         .unwrap();
-    assert!(s.pending_sends().await.unwrap().is_empty());
+    assert!(s.pending_sends(None, 100).await.unwrap().is_empty());
     assert!(
         s.finish_segment_send(&j.segments[0].id, &sent)
             .await
@@ -90,12 +94,12 @@ async fn a_pending_send_names_its_segment_only_while_live() {
     let (dir, s) = one_object("bk-pending-live").await;
     for change in ["overwrite", "delete"] {
         let j = job(&s, "bkt", "k").await;
-        s.begin_segment_send(&j, &j.segments[0].id, &format!("f-{change}"))
+        s.begin_segment_send(&j, &j.segments[0].id, &format!("f-{change}"), 99)
             .await
             .unwrap();
         let live = |p: Vec<PendingSend>| p.into_iter().map(|p| p.live).collect::<Vec<_>>();
         assert_eq!(
-            live(s.pending_sends().await.unwrap()),
+            live(s.pending_sends(None, 100).await.unwrap()),
             [Some(j.segments[0].clone())]
         );
         if change == "overwrite" {
@@ -105,7 +109,11 @@ async fn a_pending_send_names_its_segment_only_while_live() {
         } else {
             s.delete_object("bkt", "k").await.unwrap();
         }
-        assert_eq!(live(s.pending_sends().await.unwrap()), [None], "{change}");
+        assert_eq!(
+            live(s.pending_sends(None, 100).await.unwrap()),
+            [None],
+            "{change}"
+        );
         assert!(s.abandon_segment_send(&j.segments[0].id).await.unwrap());
         s.put_object("bkt", "k", &b"again"[..], "text/plain", None)
             .await
@@ -124,7 +132,7 @@ async fn a_crash_after_finish_or_mark_resumes_where_it_stopped() {
     upload(&s, &j).await;
     let s = restart(s, &dir);
     assert_eq!(
-        s.settle_uploads().await.unwrap(),
+        s.settle_uploads(None, 100).await.unwrap().moved,
         0,
         "live: kept for the resume"
     );
@@ -150,9 +158,9 @@ async fn settle_moves_a_dead_senders_orphans_to_the_outbox() {
     s.put_object("bkt", "k", &b"newer"[..], "text/plain", None)
         .await
         .unwrap();
-    assert_eq!(s.settle_uploads().await.unwrap(), 1);
+    assert_eq!(s.settle_uploads(None, 100).await.unwrap().moved, 1);
     assert_eq!(outbox(&s).await[0].1.segment, j.segments[0].id);
-    assert_eq!(s.settle_uploads().await.unwrap(), 0);
+    assert_eq!(s.settle_uploads(None, 100).await.unwrap().moved, 0);
     let newer = job(&s, "bkt", "k").await;
     assert!(newer.uploaded.is_empty());
     assert!(
@@ -182,7 +190,9 @@ async fn an_overwrite_during_a_send_names_the_older_version() {
 
     // Half sent, given up while live: kept. Then overwritten and given up: released.
     let seg = &newer.segments[0];
-    s.begin_segment_send(&newer, &seg.id, "fn").await.unwrap();
+    s.begin_segment_send(&newer, &seg.id, "fn", 99)
+        .await
+        .unwrap();
     s.finish_segment_send(
         &seg.id,
         &SentSegment {
@@ -360,7 +370,7 @@ async fn settle_keeps_a_named_older_version() {
         .unwrap();
     assert_eq!(s.mark_sent(&j).await.unwrap(), MarkOutcome::Named);
     let s = restart(s, &dir);
-    assert_eq!(s.settle_uploads().await.unwrap(), 0);
+    assert_eq!(s.settle_uploads(None, 100).await.unwrap().moved, 0);
     assert!(outbox(&s).await.is_empty());
     assert_eq!(sent_change(&s, "bkt", "k"), Some(j.change));
     assert_backup_exact(&s);
@@ -380,7 +390,7 @@ async fn a_segment_sent_twice_is_two_outbox_rows() {
     assert_eq!(s.release_job(&j).await.unwrap(), 1);
     let seg = &j.segments[0];
     assert!(
-        s.begin_segment_send(&j, &seg.id, &sent_for(seg).file_id)
+        s.begin_segment_send(&j, &seg.id, &sent_for(seg).file_id, 99)
             .await
             .is_err(),
         "a file id already in the outbox is never reused"
@@ -390,7 +400,7 @@ async fn a_segment_sent_twice_is_two_outbox_rows() {
         file_id: "f-again".into(),
         ..sent_for(seg)
     };
-    s.begin_segment_send(&j, &seg.id, &again.file_id)
+    s.begin_segment_send(&j, &seg.id, &again.file_id, 99)
         .await
         .unwrap();
     s.finish_segment_send(&seg.id, &again).await.unwrap();

@@ -139,7 +139,9 @@ impl Worker {
         };
         let keys = MoverKeys::of(&self.setup.keys);
         match files_round(ctx, keys, &svc, &mut self.files_state).await {
-            Ok(r) if r.keys_pending => self.dirty = true,
+            // A pending key waits for the copy to confirm it; a moved ledger is what a restore
+            // of the control store must not lose (the tail outlives the files' projects).
+            Ok(r) if r.keys_pending || r.ledger_changed => self.dirty = true,
             Ok(_) => {}
             Err(e) => {
                 warn!(error = %format!("{e:#}"), "off-host files: round failed; retried next round")

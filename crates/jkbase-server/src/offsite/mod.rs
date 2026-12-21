@@ -9,7 +9,7 @@
 //! the local backup is never held up or failed by anything off-host.
 
 mod config;
-mod files_ledger;
+pub(crate) mod files_ledger;
 mod files_resolve;
 pub(crate) mod files_send;
 pub(crate) mod keys;

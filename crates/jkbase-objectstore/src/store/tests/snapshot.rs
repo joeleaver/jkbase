@@ -25,7 +25,7 @@ pub(super) async fn populated(dir: &Path) -> (ObjectStore, MemRemote) {
         .await
         .unwrap();
     let j = job(&s, "other", "sending").await;
-    s.begin_segment_send(&j, &j.segments[0].id, "f-sending")
+    s.begin_segment_send(&j, &j.segments[0].id, "f-sending", 99)
         .await
         .unwrap();
     put_class(&s, "bkt", "moved", b"0123456789", StorageClass::StandardIa).await;

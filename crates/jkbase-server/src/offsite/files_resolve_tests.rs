@@ -19,7 +19,12 @@ async fn head_job(r: &Rig) -> BackupJob {
 async fn upload_unrecorded(r: &Rig, key: &DataKey, job: &BackupJob, id: ObjectId) {
     let seg = &job.segments[0];
     r.store
-        .begin_segment_send(job, &seg.id, &id.to_hex())
+        .begin_segment_send(
+            job,
+            &seg.id,
+            &id.to_hex(),
+            jkbase_seal::sealed_len(seg.size).unwrap(),
+        )
         .await
         .unwrap();
     let src = StreamReader::new(r.store.local_source(seg).await.unwrap());
@@ -62,7 +67,7 @@ async fn pass_meddled<F: std::future::Future<Output = ()>>(
 /// records it, without sending it again, then names the version.
 #[tokio::test]
 async fn an_upload_that_arrived_is_finished_not_sent_again() {
-    let mut r = rig(true).await;
+    let mut r = rig().await;
     let key = r.confirm_key();
     r.put("a", &vec![3u8; 100_000], StorageClass::Standard)
         .await;
@@ -76,7 +81,9 @@ async fn an_upload_that_arrived_is_finished_not_sent_again() {
     assert_eq!(report.files, 0, "nothing left to upload");
     assert_eq!(r.versions(), before, "no second upload");
     assert_eq!(r.parts().await, [(job.segments[0].id.clone(), id.to_hex())]);
-    assert_eq!(r.usage().tail.files, 0);
+    // The dead sender's booking went with it: the first pass's sweep counts the file in the
+    // tail before anything is sent (P0-LED-2), so it is counted twice until its lock ends.
+    assert_eq!(r.usage().tail.files, 1);
     r.assert_settled().await;
 }
 
@@ -84,13 +91,13 @@ async fn an_upload_that_arrived_is_finished_not_sent_again() {
 /// at the next pass, and the segment goes again under a fresh id: an id is never reused.
 #[tokio::test]
 async fn an_upload_that_never_arrived_goes_again_under_a_new_id() {
-    let mut r = rig(true).await;
+    let mut r = rig().await;
     let key = r.confirm_key();
     r.put("a", b"alpha", StorageClass::Standard).await;
     r.s3.state().refuse_puts = true;
     let failed = r.pass(&key).await;
     assert_eq!((failed.failed, failed.named), (1, 0));
-    let pending = r.store.pending_sends().await.unwrap();
+    let pending = r.store.pending_sends(None, 100).await.unwrap();
     assert_eq!(pending.len(), 1, "fate unknown to the sender: left to ask");
     assert_eq!(r.usage().reserved.bytes, 0, "booking given back");
     r.s3.state().refuse_puts = false;
@@ -109,14 +116,19 @@ async fn an_upload_that_never_arrived_goes_again_under_a_new_id() {
 /// size, and the live version goes again under a fresh id.
 #[tokio::test]
 async fn an_upload_not_provably_ours_is_counted_not_named() {
-    let mut r = rig(true).await;
+    let mut r = rig().await;
     let key = r.confirm_key();
     r.put("a", b"the real bytes", StorageClass::Standard).await;
     let job = head_job(&r).await;
     let seg = &job.segments[0];
     let forged = ObjectId::random();
     r.store
-        .begin_segment_send(&job, &seg.id, &forged.to_hex())
+        .begin_segment_send(
+            &job,
+            &seg.id,
+            &forged.to_hex(),
+            jkbase_seal::sealed_len(seg.size).unwrap(),
+        )
         .await
         .unwrap();
     let other = std::io::Cursor::new(b"other  bytes!!".to_vec());
@@ -169,7 +181,7 @@ async fn an_upload_not_provably_ours_is_counted_not_named() {
 /// leaves the named total for the tail, counted once.
 #[tokio::test]
 async fn an_overwrite_during_a_send_names_the_older_then_the_newer() {
-    let mut r = rig(true).await;
+    let mut r = rig().await;
     let key = r.confirm_key();
     r.put("a", b"first", StorageClass::Standard).await;
     let first = head_job(&r).await;
@@ -199,7 +211,7 @@ async fn an_overwrite_during_a_send_names_the_older_then_the_newer() {
 /// named in the same pass.
 #[tokio::test]
 async fn a_delete_during_a_send_sends_its_file_to_the_tail() {
-    let mut r = rig(true).await;
+    let mut r = rig().await;
     let key = r.confirm_key();
     r.put("a", b"doomed", StorageClass::Standard).await;
     let report = pass_meddled(&mut r, &key, |s| async move {

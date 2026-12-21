@@ -5,7 +5,9 @@ use super::*;
 use crate::slow_remote::tests::fake_s3::FakeS3;
 use jkbase_control::backup_keys::BackupKeys;
 use jkbase_control::project_gate::ProjectWriteGates;
-use jkbase_control::store::{BackupUsage, DEFAULT_QUOTA, DataKeyState, ProjectState, QuotaLimits};
+use jkbase_control::store::{
+    BackupUsage, DEFAULT_QUOTA, DataKeyState, Project, ProjectState, QuotaLimits,
+};
 use jkbase_objectstore::{PutOptions, StorageClass};
 use jkbase_s3::StorageClass as S3Class;
 use jkbase_seal::{HostKey, Identity};
@@ -26,8 +28,9 @@ pub(crate) struct Rig {
     pub(crate) state: FilesState,
 }
 
-/// A project opted in (or not) with bucket `bkt`, its service, and a backup bucket.
-pub(crate) async fn rig(opted_in: bool) -> Rig {
+/// A project (not opted in to off-host backups: its object store is sent regardless) with
+/// bucket `bkt`, its service, and a backup bucket.
+pub(crate) async fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let control = Store::open(&dir.path().join("ctl.redb")).unwrap();
     control
@@ -42,9 +45,6 @@ pub(crate) async fn rig(opted_in: bool) -> Rig {
             generation: None,
             offsite_backup: false,
         })
-        .unwrap();
-    control
-        .set_project_offsite_backup(PROJECT, opted_in)
         .unwrap();
     let gates = Arc::new(ProjectWriteGates::default());
     let svc = Arc::new(ObjectStoreService::new(
@@ -208,7 +208,7 @@ impl Rig {
                 "{name}"
             );
         }
-        assert!(self.store.pending_sends().await.unwrap().is_empty());
+        assert!(self.store.pending_sends(None, 10).await.unwrap().is_empty());
     }
 }
 
@@ -218,7 +218,7 @@ impl Rig {
 /// sealed under its id.
 #[tokio::test]
 async fn a_round_sends_and_names_every_queued_version() {
-    let mut r = rig(true).await;
+    let mut r = rig().await;
     let key = r.confirm_key();
     r.put("a", b"alpha", StorageClass::Standard).await;
     r.put("b", &vec![7u8; 200_000], StorageClass::Standard)
@@ -272,22 +272,20 @@ async fn a_round_sends_and_names_every_queued_version() {
     }
 }
 
-/// A project not opted in sends nothing and gets no data key, though files wait to go.
+/// A project not opted in is still sent: the local object store is always backed up
+/// (`offsite_backup` gates only data disks).
 #[tokio::test]
-async fn a_project_not_opted_in_sends_nothing() {
-    let mut r = rig(false).await;
+async fn a_project_not_opted_in_is_still_sent() {
+    let mut r = rig().await;
+    let project = r.control.get_project(PROJECT).unwrap().unwrap();
+    assert!(!project.offsite_backup);
+    r.confirm_key();
     r.put("a", b"alpha", StorageClass::Standard).await;
     let report = r.round().await;
-    assert_eq!(report, RoundReport::default());
-    assert!(r.names().is_empty());
-    let generation = r.inc().generation;
-    assert!(matches!(
-        r.control
-            .project_data_key(PROJECT, &generation, &r.keys.host_key)
-            .unwrap(),
-        DataKeyState::Missing
-    ));
-    assert_eq!(r.store.next_backup_batch(10).await.unwrap().len(), 1);
+    assert_eq!((report.passes, report.keys_pending), (1, false));
+    assert_eq!(r.names().len(), 1);
+    assert!(r.store.next_backup_batch(10).await.unwrap().is_empty());
+    r.assert_settled().await;
 }
 
 /// With no confirmed data key nothing is sealed: the first round mints one (pending) and
@@ -295,7 +293,7 @@ async fn a_project_not_opted_in_sends_nothing() {
 /// next round sends.
 #[tokio::test]
 async fn a_pending_data_key_sends_nothing() {
-    let mut r = rig(true).await;
+    let mut r = rig().await;
     r.put("a", b"alpha", StorageClass::Standard).await;
     let first = r.round().await;
     assert!(first.keys_pending, "minted, waiting for confirmation");
@@ -319,7 +317,7 @@ async fn a_pending_data_key_sends_nothing() {
 /// is recorded, nothing is booked or named. Room made later lets it go.
 #[tokio::test]
 async fn a_version_over_the_limit_sends_nothing() {
-    let mut r = rig(true).await;
+    let mut r = rig().await;
     let key = r.confirm_key();
     let small = QuotaLimits {
         storage_bytes_max: 100,
@@ -345,4 +343,21 @@ async fn a_version_over_the_limit_sends_nothing() {
     let report = r.pass(&key).await;
     assert_eq!((report.refused, report.named), (false, 2));
     r.assert_settled().await;
+}
+
+/// A version whose segment an overwrite reclaimed before its read is gone, not failed: its
+/// journal row is dropped (nothing was read, so nothing can be at the provider) and it never
+/// counts toward the failures that end a pass.
+#[tokio::test]
+async fn a_reclaimed_segment_is_gone_not_failed() {
+    let r = rig().await;
+    let key = r.confirm_key();
+    r.put("a", b"alpha", StorageClass::Standard).await;
+    let job = r.store.next_backup_batch(1).await.unwrap().remove(0);
+    r.put("a", b"newer", StorageClass::Standard).await;
+    let todo: Vec<&SegRef> = job.segments.iter().collect();
+    let sent = send_version(&r.sender, &r.store, &key, &job, &todo).await;
+    assert!(matches!(sent, Ok(Sent::Gone)), "{:?}", sent.err());
+    assert!(r.names().is_empty());
+    assert!(r.store.pending_sends(None, 10).await.unwrap().is_empty());
 }

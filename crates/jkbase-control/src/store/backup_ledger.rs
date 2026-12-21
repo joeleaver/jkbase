@@ -11,6 +11,11 @@
 //!   ledger). A delete moves the project's named totals into the owner's tail in the
 //!   transaction that removes its row: they are still locked off-host, and deleting and
 //!   recreating a project (or spreading over many) must not reset the limit.
+//! - **A deleted incarnation still counts until its tombstone clears** (P0-LED-2). Its sender
+//!   is cut mid-version by the delete's drain, and its root is released after: files uploaded
+//!   or in flight then are in neither named total nor outbox. Both write here under the
+//!   tombstone's generation (tail by file id; a later named total only tops the tail up by
+//!   what exceeds the retired one), before the root that lists them is removed.
 //! - **Idempotent outbox.** The engine hands over each off-host file that left the named set,
 //!   keyed by file id (a segment resent after a crash is two files, both locked);
 //!   [`BACKUP_TAIL_SEEN`] remembers it (per project generation) until its tail runs out, after
@@ -192,6 +197,34 @@ fn current_project(
     Ok(row.filter(|p| p.generation.as_deref() == Some(generation)))
 }
 
+/// Who the incarnation `generation` of `project_id` counts against, if it still may count.
+enum Incarnation {
+    Live(Project),
+    /// Deleted, cleanup pending: the tombstone names the generation (P0-LED-2). A tombstone
+    /// blocks registering the id, so no other incarnation can share it meanwhile.
+    Deleted(ProjectTombstone),
+}
+
+impl Incarnation {
+    fn find(txn: &impl ReadTxn, project_id: &str, generation: &str) -> Result<Option<Self>> {
+        if let Some(p) = current_project(txn, project_id, generation)? {
+            return Ok(Some(Self::Live(p)));
+        }
+        let tomb: Option<ProjectTombstone> =
+            decode(txn.read_table(PROJECT_TOMBSTONES)?.get(project_id)?)?;
+        Ok(tomb
+            .filter(|t| t.generation.as_deref() == Some(generation))
+            .map(Self::Deleted))
+    }
+
+    fn owner_key(&self) -> Result<String> {
+        match self {
+            Self::Live(p) => owner_of(p).key(),
+            Self::Deleted(t) => LedgerOwner::of(t.tenant_id.as_deref(), &t.project_id).key(),
+        }
+    }
+}
+
 fn tail_key(owner: &str, day: u64) -> String {
     format!("{owner}\0{day:010}")
 }
@@ -222,20 +255,45 @@ fn tail_expiry(day: u64) -> u64 {
 /// long as its real lock. An unkeyable owner fails the delete; owner ids are server-minted
 /// (tenant ids by `auth::generate_id`, project ids validated slugs) so no tenant can make one,
 /// and failing beats dropping locked bytes from the ledger.
-pub(super) fn retire_named_in(txn: &redb::WriteTransaction, project: &Project) -> Result<()> {
+/// Returns what moved, for the tombstone (P0-LED-2).
+pub(super) fn retire_named_in(txn: &redb::WriteTransaction, project: &Project) -> Result<Usage> {
     let owner = owner_of(project).key()?;
     let key = format!("{owner}\0{}", project.id);
     let removed: Option<NamedRow> = decode(txn.open_table(BACKUP_NAMED)?.remove(key.as_str())?)?;
-    if let Some(row) = removed {
-        let u = Usage {
-            bytes: row.bytes,
-            files: row.files,
-        };
-        if !u.is_zero() {
-            add_tail_in(txn, &owner, expiry_day(now_unix()), u)?;
-        }
+    let u = removed.map_or(Usage::default(), |row| Usage {
+        bytes: row.bytes,
+        files: row.files,
+    });
+    if !u.is_zero() {
+        add_tail_in(txn, &owner, expiry_day(now_unix()), u)?;
     }
-    Ok(())
+    Ok(u)
+}
+
+/// A deleted incarnation's named total is now `now_named`: add what exceeds the retired one to
+/// the tail, from now, and remember the new high mark. What it no longer names reached the
+/// outbox, so the tail already has it: a lower total changes nothing.
+fn top_up_retired_in(
+    txn: &redb::WriteTransaction,
+    mut tomb: ProjectTombstone,
+    now_named: Usage,
+) -> Result<bool> {
+    let had = tomb.backup_retired;
+    let over = now_named.minus(had);
+    if over.is_zero() {
+        return Ok(false);
+    }
+    let owner = LedgerOwner::of(tomb.tenant_id.as_deref(), &tomb.project_id).key()?;
+    add_tail_in(txn, &owner, expiry_day(now_unix()), over)?;
+    tomb.backup_retired = Usage {
+        bytes: had.bytes.max(now_named.bytes),
+        files: had.files.max(now_named.files),
+    };
+    txn.open_table(PROJECT_TOMBSTONES)?.insert(
+        tomb.project_id.as_str(),
+        serde_json::to_vec(&tomb)?.as_slice(),
+    )?;
+    Ok(true)
 }
 
 /// The owner's named, unexpired tail and reserved totals at `now`.
@@ -366,9 +424,11 @@ fn update_level_in(
 }
 
 impl Store {
-    /// Set what `project_id`'s current copies name off-host, from the index's counters. `false`
-    /// (nothing written) unless the project is registered under exactly `generation`: a stale
-    /// sender must not write totals onto a recreated slug, nor revive a deleted one's.
+    /// Set what `project_id`'s current copies name off-host, from the index's counters.
+    /// `Some(changed)`, or `None` (nothing written) unless the project is registered under
+    /// exactly `generation`, or deleted from it with cleanup pending: a stale sender must not
+    /// write totals onto a recreated slug. A deleted incarnation's total is never revived, only
+    /// topped up into the tail (P0-LED-2).
     /// Lowering it while versions leave: hand them to [`Self::add_backup_tail`] FIRST, so a
     /// crash in between counts them twice, never not at all.
     pub fn set_backup_named(
@@ -377,31 +437,39 @@ impl Store {
         generation: &str,
         bytes: u64,
         files: u64,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let txn = self.db.begin_write()?;
-        {
-            let Some(project) = current_project(&txn, project_id, generation)? else {
-                return Ok(false);
-            };
-            let key = format!("{}\0{project_id}", owner_of(&project).key()?);
-            let row = NamedRow {
-                bytes,
-                files,
-                generation: generation.to_string(),
-            };
-            txn.open_table(BACKUP_NAMED)?
-                .insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
-        }
+        let changed = match Incarnation::find(&txn, project_id, generation)? {
+            None => return Ok(None),
+            Some(Incarnation::Deleted(tomb)) => {
+                top_up_retired_in(&txn, tomb, Usage { bytes, files })?
+            }
+            Some(live @ Incarnation::Live(_)) => {
+                let key = format!("{}\0{project_id}", live.owner_key()?);
+                let row = NamedRow {
+                    bytes,
+                    files,
+                    generation: generation.to_string(),
+                };
+                let mut table = txn.open_table(BACKUP_NAMED)?;
+                let old: Option<NamedRow> = decode(table.get(key.as_str())?)?;
+                let changed = old.as_ref() != Some(&row);
+                if changed {
+                    table.insert(key.as_str(), serde_json::to_vec(&row)?.as_slice())?;
+                }
+                changed
+            }
+        };
         txn.commit()?;
-        Ok(true)
+        Ok(Some(changed))
     }
 
     /// Count versions that left `project_id`'s named set into its owner's tail, one file each,
     /// until at least upload + [`BACKUP_LOCK_DAYS`] (rounded up to a UTC day boundary). A file
     /// already counted for this generation, or whose tail already ran out, is skipped; a
     /// `sent_unix` in the future is taken as `now`.
-    /// Returns how many were counted, or `None` (nothing written) if the project isn't
-    /// registered under `generation`: a delete already moved its whole named total.
+    /// Returns how many were counted, or `None` (nothing written) if the project is neither
+    /// registered under `generation` nor deleted from it with cleanup pending (P0-LED-2).
     pub fn add_backup_tail(
         &self,
         project_id: &str,
@@ -416,10 +484,10 @@ impl Store {
         }
         let txn = self.db.begin_write()?;
         let counted = {
-            let Some(project) = current_project(&txn, project_id, generation)? else {
+            let Some(inc) = Incarnation::find(&txn, project_id, generation)? else {
                 return Ok(None);
             };
-            let owner = owner_of(&project).key()?;
+            let owner = inc.owner_key()?;
             let mut seen = txn.open_table(BACKUP_TAIL_SEEN)?;
             let mut counted = 0;
             for e in entries {

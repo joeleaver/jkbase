@@ -72,6 +72,7 @@ pub(super) struct Owner {
 pub(super) struct SendPendingRow {
     pub(super) file_id: String,
     pub(super) since: u64,
+    pub(super) sealed_size: u64,
     pub(super) owner: Owner,
 }
 
@@ -226,6 +227,16 @@ pub(super) fn name_sent(w: &WriteTransaction, k: &[u8], row: &SentRow) -> Result
     move_named(w, share, true)
 }
 
+/// Sent file `row` of segment `id`, as the ledger counts it.
+pub(super) fn unnamed_of(id: &str, row: &SegmentSentRow) -> UnnamedSegment {
+    UnnamedSegment {
+        segment: id.to_string(),
+        sealed_bytes: row.sent.sealed_size,
+        files: u64::from(row.owner.first),
+        sent_unix: row.sent_unix,
+    }
+}
+
 /// Move one sent file to the outbox, keyed by its file id. A segment never sent is left
 /// alone.
 pub(super) fn unname_segment(w: &WriteTransaction, id: &str) -> Result<()> {
@@ -236,12 +247,7 @@ pub(super) fn unname_segment(w: &WriteTransaction, id: &str) -> Result<()> {
     else {
         return Ok(());
     };
-    let out = UnnamedSegment {
-        segment: id.to_string(),
-        sealed_bytes: row.sent.sealed_size,
-        files: u64::from(row.owner.first),
-        sent_unix: row.sent_unix,
-    };
+    let out = unnamed_of(id, &row);
     w.open_table(BACKUP_UNNAMED)?
         .insert(row.sent.file_id.as_str(), json(&out).as_slice())?;
     Ok(())

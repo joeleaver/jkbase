@@ -32,17 +32,18 @@ impl ObjectStore {
         })))
     }
 
-    /// Journal that segment `seg` of `job` is about to go off-host as file `file_id`.
-    /// Returns before the first byte may leave.
+    /// Journal that segment `seg` of `job` is about to go off-host as file `file_id`,
+    /// sealing to `sealed_size` bytes. Returns before the first byte may leave.
     pub async fn begin_segment_send(
         &self,
         job: &BackupJob,
         seg: &str,
         file_id: &str,
+        sealed_size: u64,
     ) -> Result<()> {
         let (job, seg, file_id) = (job.clone(), seg.to_string(), file_id.to_string());
         self.inner
-            .ixw(move |ix| ix.begin_segment_send(&job, &seg, &file_id, now_secs()))
+            .ixw(move |ix| ix.begin_segment_send(&job, &seg, &file_id, sealed_size, now_secs()))
             .await
     }
 
@@ -63,9 +64,17 @@ impl ObjectStore {
             .await
     }
 
-    /// Uploads begun and not finished, for resolving at the provider after a restart.
-    pub async fn pending_sends(&self) -> Result<Vec<PendingSend>> {
-        self.inner.ix(|ix| ix.pending_sends()).await
+    /// Up to `limit` uploads begun and not finished, after segment `after`, for resolving at
+    /// the provider after a restart (or counting at a delete).
+    pub async fn pending_sends(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<PendingSend>> {
+        let after = after.map(str::to_string);
+        self.inner
+            .ix(move |ix| ix.pending_sends(after.as_deref(), limit))
+            .await
     }
 
     /// Every segment of `job` is off-host: name it, if it still may be. See [`MarkOutcome`].
@@ -80,11 +89,21 @@ impl ObjectStore {
         self.inner.ixw(move |ix| ix.release_job(&job)).await
     }
 
-    /// At the sender's start, once [`pending_sends`](Self::pending_sends) are resolved and
-    /// before any send: move the files of versions a dead sender left neither named nor
-    /// live to the outbox.
-    pub async fn settle_uploads(&self) -> Result<usize> {
-        self.inner.ixw(|ix| ix.settle_uploads()).await
+    /// With no send in flight, one page of sent files after segment `after`: those of
+    /// versions neither named nor live go to the outbox, those of live versions not named are
+    /// handed back for the ledger. See [`SettlePage`].
+    pub async fn settle_uploads(&self, after: Option<&str>, limit: usize) -> Result<SettlePage> {
+        let after = after.map(str::to_string);
+        self.inner
+            .ixw(move |ix| ix.settle_uploads(after.as_deref(), limit))
+            .await
+    }
+
+    /// The files a send of `job` left that nothing counts yet, keyed by file id: for a sender
+    /// letting go of `job` (cut, failed, or overwritten), before its booking goes back.
+    pub async fn job_uploads(&self, job: &BackupJob) -> Result<Vec<(String, UnnamedSegment)>> {
+        let job = job.clone();
+        self.inner.ix(move |ix| ix.job_uploads(&job)).await
     }
 
     /// Up to `n` outbox rows `(file id, row)`, for the ledger to key by file id.

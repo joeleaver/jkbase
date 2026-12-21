@@ -27,7 +27,7 @@ pub(super) async fn upload(s: &ObjectStore, job: &BackupJob) {
         .filter(|g| !job.uploaded.contains(&g.id))
     {
         let sent = sent_for(seg);
-        s.begin_segment_send(job, &seg.id, &sent.file_id)
+        s.begin_segment_send(job, &seg.id, &sent.file_id, sent.sealed_size)
             .await
             .unwrap();
         let chunks: Vec<_> = s

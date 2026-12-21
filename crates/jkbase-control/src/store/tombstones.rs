@@ -24,6 +24,15 @@ pub struct ProjectTombstone {
     pub failed_attempts: u32,
     /// What the last failed attempt reported.
     pub last_error: Option<String>,
+    /// The incarnation deleted ([`Project::generation`]). Until the tombstone is cleared, its
+    /// off-host files still being let go of (a send cut by the delete, the root's release)
+    /// count into the owner's backup ledger under this generation, and only this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    /// The named totals the delete moved into the owner's tail: a named total of the same
+    /// incarnation set later (a version named as the delete began) adds only what exceeds it.
+    #[serde(default)]
+    pub backup_retired: Usage,
 }
 
 impl Store {
@@ -41,6 +50,10 @@ impl Store {
                 None => return Ok(None), // txn dropped ⇒ aborted, nothing written
             }
         };
+        // In the transaction that removes the row, so no backup item outlives it un-retired
+        // and none can be made for it after (P0-CAT-1).
+        backup_catalogue::retire_in(&txn, id, None)?;
+        let retired = backup_ledger::retire_named_in(&txn, &project)?;
         {
             let mut tombs = txn.open_table(PROJECT_TOMBSTONES)?;
             if tombs.get(id)?.is_none() {
@@ -50,14 +63,12 @@ impl Store {
                     deleted_at: auth::timestamp(),
                     failed_attempts: 0,
                     last_error: None,
+                    generation: project.generation.clone(),
+                    backup_retired: retired,
                 };
                 tombs.insert(id, serde_json::to_vec(&tomb)?.as_slice())?;
             }
         }
-        // In the transaction that removes the row, so no backup item outlives it un-retired
-        // and none can be made for it after (P0-CAT-1).
-        backup_catalogue::retire_in(&txn, id, None)?;
-        backup_ledger::retire_named_in(&txn, &project)?;
         project_owners::remove_in(&txn, &project)?;
         db_incarnation::forget_in(&txn, id)?;
         // The served deployment goes with the row: the deleted incarnation serves nothing from

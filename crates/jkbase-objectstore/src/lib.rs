@@ -36,6 +36,6 @@ pub use store::{
     BackupJob, BackupView, ListPage, ListV2Page, MarkOutcome, MoveJob, MultipartUpload,
     NotBackedUp, ObjectBody, ObjectError, ObjectMeta, ObjectStore, OpenOptions, PendingSend,
     PutOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
-    RemoteRetiredHook, RemoteState, RestoreOutcome, SentSegment, StorageClass, SwapOutcome,
-    TierUsage, UnnamedSegment, ViewPart, new_segment_id,
+    RemoteRetiredHook, RemoteState, RestoreOutcome, SentSegment, SettlePage, StorageClass,
+    SwapOutcome, TierUsage, UnnamedSegment, ViewPart, new_segment_id,
 };
