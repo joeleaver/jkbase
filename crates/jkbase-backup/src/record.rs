@@ -79,7 +79,9 @@ pub enum FileRole {
 /// How often a kind of copy is taken, which decides how the keeper treats it (module docs).
 /// Absent in a record means nightly: records written before hourly copies existed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// Serialized as "nightly"/"hourly", as the control store's catalogue writes its own
+/// schedule, so the two can become one type.
+#[serde(rename_all = "lowercase")]
 pub enum CopySchedule {
     /// Kept and checked by the keeper's rules.
     #[default]

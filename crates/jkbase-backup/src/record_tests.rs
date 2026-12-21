@@ -67,6 +67,8 @@ fn other_kinds_read_and_write_as_before() {
     assert!(v.get("schedule").is_none());
     let hourly = files_copy(vec![main_file(dir.path())], CopySchedule::Hourly);
     assert_eq!(serde_json::to_value(&hourly).unwrap()["schedule"], "hourly");
+    let nightly: CopySchedule = serde_json::from_value("nightly".into()).unwrap();
+    assert_eq!(nightly, CopySchedule::Nightly);
 
     // An unknown schedule is refused, not defaulted.
     let mut odd = serde_json::to_value(&hourly).unwrap();

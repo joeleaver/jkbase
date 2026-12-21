@@ -100,7 +100,7 @@ impl Read for Lines {
 }
 
 /// Write `entries` as a part list (plaintext: the caller seals it). Refuses a list
-/// [`read`] would refuse.
+/// [`read()`] would refuse.
 pub fn write(entries: Vec<FileRef>, mut w: impl Write) -> Result<()> {
     io::copy(&mut Lines::new(entries)?, &mut w)?;
     Ok(())
@@ -190,7 +190,7 @@ impl Write for Parser {
     }
 }
 
-/// Read a plaintext part list, refusing anything [`write`] wouldn't produce.
+/// Read a plaintext part list, refusing anything [`write()`] wouldn't produce.
 pub fn read(mut r: impl Read) -> Result<Vec<FileRef>> {
     let mut p = Parser::new();
     if let Err(e) = io::copy(&mut r, &mut p) {
