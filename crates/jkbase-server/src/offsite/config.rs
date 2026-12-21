@@ -21,6 +21,7 @@
 //! - **Never our own object store**: the endpoint may not be `storage.<domain>` (backing the
 //!   store up into itself is circular).
 
+use super::keys::BackupKeys;
 use crate::key_pair_file::read_key_pair;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::Sender;
@@ -29,6 +30,7 @@ use jkbase_seal::{HostKey, Recipient};
 use serde::Deserialize;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,9 +59,8 @@ enum Class {
 /// Everything the backup job needs, checked.
 pub(crate) struct Setup {
     pub(crate) sender: Sender,
-    pub(crate) host_key: HostKey,
-    /// The recovery key's public half: new data keys are wrapped to it.
-    pub(crate) recovery: Recipient,
+    /// Shared with the rest of the server ([`super::Offsite::keys`]): one load, one copy.
+    pub(crate) keys: Arc<BackupKeys>,
     pub(crate) work_dir: PathBuf,
 }
 
@@ -137,8 +138,7 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
     )?;
     Ok(Setup {
         sender,
-        host_key,
-        recovery,
+        keys: Arc::new(BackupKeys { host_key, recovery }),
         work_dir: cfg.work_dir,
     })
 }

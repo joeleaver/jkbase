@@ -157,3 +157,36 @@ fn a_work_dir_holding_anything_else_is_refused_untouched() {
         assert_eq!(mode, 0o755, "not chmodded");
     }
 }
+
+/// `start` hands out the very keys it loaded: the host key unwraps what the file's key wraps,
+/// and the recovery recipient is the configured one. No config, no keys.
+#[test]
+fn start_shares_the_loaded_keys_and_none_without_a_config() {
+    use crate::offsite::start;
+    use jkbase_seal::{DataKey, DataKeyId, ObjectId, wrap};
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = jkbase_control::store::Store::open(&store_dir.path().join("c.redb")).unwrap();
+    assert!(start(None, "jkbase.app", &store).unwrap().is_none());
+
+    let f = fixture();
+    let path = f.write(&f.toml("https://s3.example.com", ""), 0o600);
+    let offsite = start(Some(&path), "jkbase.app", &store).unwrap().unwrap();
+    let keys = offsite.keys();
+    assert_eq!(keys.recovery.to_string(), f.recovery);
+    let on_disk = HostKey::load(&f.dir.path().join("host.key")).unwrap();
+    let id = DataKeyId::random();
+    let ctx = wrap::KeyContext {
+        project_id: "p",
+        project_generation: "g",
+        key_id: &id,
+    };
+    let key = DataKey::generate();
+    let unwrapped = wrap::from_host(&keys.host_key, &wrap::for_host(&on_disk, &key, ctx), ctx)
+        .expect("the shared host key is the one in host_key_file");
+    let obj = ObjectId::random();
+    assert!(unwrapped.object_key(&obj) == key.object_key(&obj));
+    // The worker seals with the very keys the handle hands out: one load, one copy.
+    let (worker, handle) = crate::offsite::assemble(load(&path, "jkbase.app").unwrap(), &store);
+    assert!(Arc::ptr_eq(worker.keys(), handle.keys()));
+}

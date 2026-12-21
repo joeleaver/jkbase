@@ -1,5 +1,6 @@
 pub mod api;
 pub mod auth;
+pub mod backup_keys;
 pub mod domain_name;
 pub mod git_http;
 pub mod host_clock;

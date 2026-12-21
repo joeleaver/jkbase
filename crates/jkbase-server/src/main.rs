@@ -326,6 +326,7 @@ async fn async_main() -> Result<()> {
     state.layer_caches = Some(layer_caches);
     state.build_callback = Some(build_orchestrator::build_callback(build_deps));
 
+    state.backup_keys = offsite.as_ref().map(|o| o.keys().clone());
     let (db_relay_registry, db_backup_ctx) =
         boot::db_wiring::wire_db_callbacks(&mut state, &planes, &data_dir, offsite);
 

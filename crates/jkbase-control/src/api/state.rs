@@ -336,6 +336,10 @@ pub struct AppState {
     pub db_query_callback: Option<DbQueryCallback>,
     /// Drops a project's dedicated DB VM + disk (`DELETE … /db/dedicated`). `None` ⇒ 503.
     pub db_drop_callback: Option<DbDropCallback>,
+    /// The off-host backup keys, the same `Arc` the backup job holds (one load, one copy of the
+    /// host key). `None` ⇒ no `--backup-config`: nothing is sealed for off-host, so the slow-tier
+    /// mover moves nothing.
+    pub backup_keys: Option<Arc<crate::backup_keys::BackupKeys>>,
     /// Platform apex (e.g. `jkbase.app`), for classifying subdomains vs custom domains.
     pub platform_domain: String,
     /// Optional platform-operator admin token (jkbase-server `--admin-token`).
@@ -390,6 +394,7 @@ impl AppState {
             db_restore_callback: None,
             db_query_callback: None,
             db_drop_callback: None,
+            backup_keys: None,
             platform_domain: "jkbase.app".to_string(),
             admin_token: None,
             mail: crate::mail::reconcile::MailSettings::new("m.jkbase.app", "ca-central-1")
