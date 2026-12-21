@@ -1,8 +1,8 @@
 //! An S3-style access key pair from a root-only drop-in (never a flag, so it never shows in `ps`
 //! or a unit file). Env-file lines `AWS_ACCESS_KEY_ID=…` and `AWS_SECRET_ACCESS_KEY=…`, each
 //! exactly once; blank lines and `#` comments allowed, anything else refused. The file must be
-//! a regular file (a symlink is refused, never followed), owned by this server's user, and
-//! readable by no one else (0600 or tighter), checked on the opened file itself so nothing
+//! a regular file (a symlink is refused, never followed), owned by root or this server's user
+//! (no one else could have planted or edited it), and readable by no one else (0600 or tighter), checked on the opened file itself so nothing
 //! can swap it between the check and the read. Errors name the file and the line number,
 //! never a line's content.
 //! Used for SES (managed mail) and the off-host backup bucket.
@@ -42,10 +42,9 @@ pub(crate) fn read_key_pair(path: &Path, what: &str) -> Result<KeyPair> {
         );
     }
     // SAFETY: geteuid has no preconditions and can't fail.
-    let euid = unsafe { libc::geteuid() };
-    if meta.uid() != euid {
+    if !owner_trusted(meta.uid(), unsafe { libc::geteuid() }) {
         bail!(
-            "{what} credentials file {} must be owned by this server's user",
+            "{what} credentials file {} must be owned by root or this server's user",
             path.display()
         );
     }
@@ -58,6 +57,11 @@ pub(crate) fn read_key_pair(path: &Path, what: &str) -> Result<KeyPair> {
     let mut text = Zeroizing::new(String::new());
     file.read_to_string(&mut text).with_context(ctx)?;
     parse(&text).with_context(|| format!("{what} credentials file {}", path.display()))
+}
+
+/// Only root or the server itself may own the file: anyone else who owns it can rewrite it.
+fn owner_trusted(owner: u32, euid: u32) -> bool {
+    owner == 0 || owner == euid
 }
 
 pub(crate) fn parse(text: &str) -> Result<KeyPair> {
@@ -156,5 +160,14 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(read_key_pair(&sub, "test").is_err());
+    }
+
+    #[test]
+    fn only_root_or_the_server_may_own_it() {
+        assert!(owner_trusted(0, 1000));
+        assert!(owner_trusted(1000, 1000));
+        assert!(owner_trusted(0, 0));
+        assert!(!owner_trusted(1001, 1000));
+        assert!(!owner_trusted(1000, 0));
     }
 }
