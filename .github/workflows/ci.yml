@@ -32,7 +32,9 @@ jobs:
           fetch-depth: 2 # a PR checks out its merge commit: HEAD^1 is the base it merges into
 
       # What this run covers. Push (landing): everything. PR: the merge commit's diff against
-      # its base; fails closed (red) if that diff can't be computed.
+      # its base; fails closed (red) if that diff can't be computed. Runs before the toolchain step
+      # on purpose (docs-only PRs install nothing); a code PR's `cargo metadata` uses the runner's
+      # preinstalled rustup, which fetches the rust-toolchain.toml pin.
       - name: Scope
         id: scope
         run: |

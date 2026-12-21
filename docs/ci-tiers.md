@@ -19,10 +19,11 @@ says why and how the pieces fit.
 
   Find the newest promotable commit with
   `gh run list --workflow CI --branch develop --event push --status success --limit 1 --json headSha`.
-  The push is refused unless `<sha>` has a successful deployment to the `landing` environment and is a
-  fast-forward of `main`. Promote whenever `develop` is green with something worth shipping, at least
+  The push is refused unless `<sha>` has a successful deployment to the `landing` environment (the
+  `main` ruleset's deployment rule) and is a fast-forward of `main` (its no-force-push rule). Promote whenever `develop` is green with something worth shipping, at least
   daily while work lands, and before every release or prod deploy. The jkbase master session owns
-  watching `develop` and promoting.
+  watching `develop` and promoting. If merges arrive faster than a landing run, each run is cancelled
+  by the next and nothing becomes promotable: hold merges briefly to let one run finish.
 
 ## Tiers
 
@@ -36,13 +37,16 @@ says why and how the pieces fit.
 files to workspace crates and adds their reverse dependencies. It fails closed: any changed path no
 crate owns (`Cargo.lock`, `rust-toolchain.toml`, workflows, `tools/`, `images/`, `sites/` …) runs the
 whole workspace, and so does an empty or uncomputable diff. Only `sdk/js/` is known not to touch Rust.
-What per-PR selection can miss (feature unification across crates, a test reading a file outside its
-crate) the landing run catches.
+What per-PR selection can miss the landing run catches: feature unification across crates, or a test
+reading another crate's file (jkbase-server's on-box tests read jkbase-agent's
+`tests/fixtures/echo-component.wasm`, so a change there alone does not select jkbase-server).
+Retargeting a PR (`gh pr edit --base`) does not rerun its checks; close and reopen it so they run
+against the new base.
 
 **Docs-only PRs** — every changed path is Markdown, under `docs/` or `.claude/rules/`, or `CLAUDE.md`
 — pass all three required jobs without building: each job's first step detects the diff and skips the
 rest of its own steps, so the check runs and succeeds. A `.md` that Rust code `include_str!`s counts as
-code. Never put workflow-level `paths`/`paths-ignore` on a required workflow: a required check that
+code, and so does a `.md` inside a crate whose name any of that crate's `.rs` files mention. Never put workflow-level `paths`/`paths-ignore` on a required workflow: a required check that
 never starts stays pending and the PR cannot merge.
 
 ## Protection (rulesets, no bypass actors, so admins too)
@@ -53,7 +57,9 @@ never starts stays pending and the PR cannot merge.
 - **`main`** (`protect main`): every pushed commit needs a successful deployment to `landing`; no
   force-push; no deletion. No pull-request rule, because promotion is a push. The `landing`
   environment's branch policy allows only `develop`, so only a `develop` push run can produce that
-  deployment, and `develop` only holds reviewed PRs.
+  deployment through a workflow, and `develop` only holds reviewed PRs. The gate assumes nobody with
+  write access creates `landing` deployments by hand through the REST API: never do that, and never
+  give a workflow `deployments: write`. (Fork PRs only ever get a read-only token.)
 - **`cli-v*` tags** keep their own guard: the `cli-release` environment only deploys from those tags.
 
 ## Red `develop` and urgent fixes
@@ -61,8 +67,8 @@ never starts stays pending and the PR cannot merge.
 - **Red landing run stops the line.** Revert the breaking merge (`git revert -m 1 <merge>`) in a PR
   that merges on per-PR green, then send the failure to its author for a new PR. No direct push, no
   fixing forward while others merge on top.
-- **Urgent prod fix:** a PR to `develop`, then promote once its landing run is green (about
-  11 minutes). There is deliberately no side door into `main`: it takes only commits with a `landing`
+- **Urgent prod fix:** a PR to `develop`, then promote once its landing run is green (10–12 minutes
+  as measured in December 2026). There is deliberately no side door into `main`: it takes only commits with a `landing`
   deployment, which only `develop` push runs produce. If `develop` holds work that must not ship yet,
   revert that work on `develop` (by PR) rather than going around it.
 
@@ -77,7 +83,7 @@ update with `jkbase upgrade`; both pull GitHub Releases tagged `cli-v<version>`.
 3. Run the "Release CLI" workflow by hand on `main` (`gh workflow run release.yml --ref main`); it
    builds every target and releases nothing.
 4. Tag the promoted commit and push the tag: `git tag cli-v<version> <sha> && git push origin cli-v<version>`.
-   `release.yml` checks the tag equals the workspace version, builds linux/macOS/windows, signs
+   `release.yml` checks the tag is on `main` and equals the workspace version, builds linux/macOS/windows, signs
    `SHA256SUMS` in the `cli-release` environment and publishes.
 5. Only then deploy the server, or it advertises a release that doesn't exist yet.
 

@@ -70,10 +70,43 @@ def included_markdown(root):
     return found
 
 
-def is_doc(path, compiled_md):
+def crate_dir(path, root):
+    """Nearest ancestor directory of `path` holding a Cargo.toml (repo-relative), or None."""
+    d = os.path.dirname(path)
+    while d:
+        if os.path.exists(os.path.join(root, d, "Cargo.toml")):
+            return d
+        d = os.path.dirname(d)
+    return None
+
+
+def named_in_crate(path, root):
+    """True when a `.md` inside a crate is named by any of that crate's `.rs` files.
+
+    Catches what the include_str! regex can't (raw strings, concat!, a test reading the file at
+    runtime): such a file counts as code. Errs wide: a mere mention only costs a full run.
+    """
+    crate = crate_dir(path, root)
+    if crate is None:
+        return False
+    name = os.path.basename(path)
+    for d, dirs, files in os.walk(os.path.join(root, crate)):
+        if os.path.exists(os.path.join(d, "Cargo.toml")):
+            dirs[:] = [x for x in dirs if x != "target"]
+        for f in files:
+            if f.endswith(".rs"):
+                with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                    if name in fh.read():
+                        return True
+    return False
+
+
+def is_doc(path, compiled_md, root=None):
     if path in compiled_md:
         return False
-    return path.startswith(DOC_PREFIXES) or path in DOC_FILES or path.endswith(".md")
+    if path.startswith(DOC_PREFIXES) or path in DOC_FILES:
+        return True
+    return path.endswith(".md") and not (root and named_in_crate(path, root))
 
 
 def workspace(root):
@@ -122,7 +155,7 @@ def with_dependents(selected, pkgs):
 def docs_only(base, root):
     files = changed_files(base)
     compiled_md = included_markdown(root)
-    return bool(files) and all(is_doc(f, compiled_md) for f in files)
+    return bool(files) and all(is_doc(f, compiled_md, root) for f in files)
 
 
 def scope(mode, base, root):
@@ -133,7 +166,7 @@ def scope(mode, base, root):
         # An empty diff is not "docs only": it is a state this script doesn't expect. Run it all.
         return {"docs_only": False, "full": True, "packages": None}
     compiled_md = included_markdown(root)
-    code = [f for f in files if not is_doc(f, compiled_md)]
+    code = [f for f in files if not is_doc(f, compiled_md, root)]
     if not code:
         return {"docs_only": True, "full": False, "packages": set()}
     pkgs = workspace(root)

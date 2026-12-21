@@ -138,6 +138,23 @@ class RealGit(unittest.TestCase):
                 os.chdir(cwd)
             self.assertEqual(scope.included_markdown(d), {"crates/a/README.md", "crates/a/M.md"})
 
+    def test_markdown_a_crate_names_is_code(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/crates/a/src")
+            os.makedirs(f"{d}/crates/a/tests/data")
+            os.makedirs(f"{d}/docs")
+            open(f"{d}/crates/a/Cargo.toml", "w").write("")
+            # Not a plain include_str! literal: only the mention check can see it.
+            open(f"{d}/crates/a/src/lib.rs", "w").write('const P: &str = concat!(env!("X"), "/USED.md");\n')
+            for f in ("crates/a/USED.md", "crates/a/tests/data/USED.md", "crates/a/OTHER.md", "docs/USED.md"):
+                open(f"{d}/{f}", "w").write("x\n")
+            self.assertFalse(scope.is_doc("crates/a/USED.md", set(), d))
+            self.assertFalse(scope.is_doc("crates/a/tests/data/USED.md", set(), d))
+            self.assertTrue(scope.is_doc("crates/a/OTHER.md", set(), d))
+            # Outside every crate the rule's docs paths stay docs (a literal include is still caught).
+            self.assertTrue(scope.is_doc("docs/USED.md", set(), d))
+            self.assertTrue(scope.is_doc("README.md", set(), d))
+
 
 if __name__ == "__main__":
     unittest.main()
