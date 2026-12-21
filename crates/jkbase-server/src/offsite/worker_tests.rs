@@ -131,6 +131,7 @@ async fn harness() -> Harness {
     .unwrap();
     let setup = Setup {
         sender,
+        hourly: None,
         keys: Arc::new(BackupKeys {
             host_key: HostKey::create_file(&dir.path().join("host.key")).unwrap(),
             recovery,
@@ -439,4 +440,62 @@ async fn a_bad_retire_queue_entry_does_not_hold_up_the_rest() {
     assert_eq!(h.worker.send_retire_notes().await.unwrap(), 1);
     let note = open_retire_note(&h.keeper, &h.provider.bodies("t/")[0]).unwrap();
     assert_eq!(note.item, item);
+}
+
+/// With `[hourly]`, the control store also goes to the hourly bucket: at most once in the
+/// hour, again after it only if its bytes changed, and never as the nightly copy (its clock
+/// and the pending keys are untouched: a key is safe only in a copy kept 30 days).
+#[tokio::test]
+async fn the_hourly_control_store_goes_hourly_and_only_when_changed() {
+    let mut h = harness().await;
+    let hourly = Arc::<Provider>::default();
+    let s3 = S3Client::new(S3Config {
+        endpoint: serve(hourly.clone()).await,
+        region: "r".into(),
+        bucket: "b".into(),
+        access_key: "AK-H".into(),
+        secret_key: "SK".into(),
+        allow_http: true,
+        forbid_host: None,
+    })
+    .unwrap();
+    h.worker.setup.hourly = Some(
+        jkbase_backup::Sender::new(
+            s3,
+            vec![h.keeper.to_public()],
+            StorageClass::Standard,
+            h.worker.setup.work_dir.clone(),
+        )
+        .unwrap(),
+    );
+    let job = h.project_with_tar("p1");
+    let keys = &h.worker.setup.keys;
+    h.store
+        .ensure_project_data_key("p1", &job.generation, &keys.host_key, &keys.recovery)
+        .unwrap();
+
+    h.worker.send_hourly_control_store().await.unwrap();
+    assert_eq!(hourly.keys(), ["control-store"]);
+    assert!(
+        h.provider.keys().is_empty(),
+        "nothing in the nightly bucket"
+    );
+    assert_eq!(h.store.control_store_sent_unix().unwrap(), None);
+    assert_eq!(h.store.pending_project_data_keys().unwrap().len(), 1);
+    assert!(h.work_dir_is_empty());
+
+    h.worker.send_hourly_control_store().await.unwrap();
+    assert_eq!(hourly.keys().len(), 1, "not again within the hour");
+    let rewind = |w: &mut Worker| {
+        let (_, hash) = w.hourly_sent.unwrap();
+        w.hourly_sent = Some((Instant::now() - HOURLY_CONTROL_STORE_EVERY, hash));
+    };
+    rewind(&mut h.worker);
+    h.worker.send_hourly_control_store().await.unwrap();
+    assert_eq!(hourly.keys().len(), 1, "unchanged");
+    h.project_with_tar("p2");
+    rewind(&mut h.worker);
+    h.worker.send_hourly_control_store().await.unwrap();
+    assert_eq!(hourly.keys().len(), 2, "changed, an hour on");
+    assert!(h.work_dir_is_empty());
 }

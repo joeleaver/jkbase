@@ -1,6 +1,6 @@
 # Slow storage tier: where cheap bytes live, and how jkbase fronts them
 
-Status: **backups being built** (encryption and keys #186, the S3 client #190, the copy format #192). Storage trials ran in OVH Virginia on 2026-12-17 ([results](#trial-results)). Everything needed to
+Status: **backups being built** (encryption and keys #186, the S3 client #190, the copy format #192, sending files #212, nightly and hourly index copies). Storage trials ran in OVH Virginia on 2026-12-17 ([results](#trial-results)). Everything needed to
 build backups is decided; what the customer tier still needs is in [Decisions](#decisions-for-joe). All prices were read from the providers' own pages or price APIs on
 2026-12-17 and exclude tax. They will drift, so check them again before signing up.
 
@@ -280,6 +280,10 @@ A deleted file or mailbox needs no note: the next good copy no longer names it, 
 
 **Hourly copies** of indexes and the control store go to a second bucket, in OVH Standard (no minimum), with a 2-day lock. The keeper deletes
 them after that, so there are at most about 72 of each, not 720. The nightly ones are in Infrequent Access and follow the rules above.
+The hourly bucket is the optional `[hourly]` section of the server's backup config (`bucket`, `credentials_file`, and `endpoint` and `region` defaulting
+to the nightly bucket's); without it there are no hourly copies. It must be another bucket with its own key. An hourly copy puts its record, index and part
+lists there; the parts it names stay in the nightly bucket, where every part lives. Nightly part lists are sent once and named again by later copies until
+under half of their entries are live; hourly ones are written fresh each time.
 
 **How often things are checked.** Indexes and the control store: every nightly copy. Segments and message bodies: once on arrival, then once a year.
 Databases, disks and mail trees: the first copy, then one a week, because each check reads the whole copy back. If one fails, the keeper alerts and tries
