@@ -2934,6 +2934,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-backup"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "jkbase-s3",
+ "jkbase-seal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "zeroize",
+ "zstd",
+]
+
+[[package]]
 name = "jkbase-cli"
 version = "0.2.1"
 dependencies = [
