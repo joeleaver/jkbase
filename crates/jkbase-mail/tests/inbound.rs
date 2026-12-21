@@ -48,12 +48,15 @@ impl Post {
 struct StubHost {
     posts: Mutex<Vec<Post>>,
     answers: Mutex<VecDeque<u16>>,
+    /// The project's live `[mail.inbound]` is gone (removed by a deploy).
+    inbound_off: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
 impl InboundHost for StubHost {
     fn live_inbound(&self, project_id: &str) -> Option<MailInboundConfig> {
-        (project_id == common::PROJECT).then(|| MailInboundConfig {
+        let off = self.inbound_off.load(std::sync::atomic::Ordering::SeqCst);
+        (project_id == common::PROJECT && !off).then(|| MailInboundConfig {
             route: "/_mail".into(),
             recipients: vec!["support".into(), "reply+*".into()],
         })
@@ -527,4 +530,28 @@ async fn a_revoked_project_takes_no_mail_and_holds_what_it_had() {
     assert_eq!(c.cmd("RSET").await, 250);
     assert_eq!(c.cmd("MAIL FROM:<alice@sender.example>").await, 250);
     assert_eq!(c.cmd("RCPT TO:<support@acme.example>").await, 250);
+}
+
+#[tokio::test]
+async fn a_revoked_project_that_no_longer_wants_the_mail_bounces_it() {
+    // Held mail waits for approval only if the tenant still takes it: with `[mail.inbound]` gone
+    // it fails at once, as it would approved, rather than sitting out the retry window.
+    let mx = Mx::new(1 << 30).await;
+    let mut c = mx.client().await;
+    let (code, text) = send(&mut c, &["support@acme.example"], "Subject: x\r\n\r\nb").await;
+    assert_eq!(code, 250, "{text}");
+    let id = in_id(&text);
+    mx.store.revoke_mail(common::PROJECT, "", 1).unwrap();
+    mx.host
+        .inbound_off
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(mx.dispatcher().settle().await, None);
+    assert!(mx.spool.all().await.unwrap().is_empty());
+    assert!(mx.posts().is_empty());
+    let row = mx
+        .store
+        .get_mail_inbound(&id, common::PROJECT, "support@acme.example")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(row.state, InboundState::Failed { .. }), "{:?}", row.state);
 }

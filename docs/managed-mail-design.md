@@ -696,7 +696,8 @@ Outbound is **off by default**, and the gates are absolute caps, per `smarter-l4
     the edge's re-check. New inbound gets
     `550 5.7.1` like a domain we don't host. Inbound the edge had already accepted (reserved
     before the revoke) is recorded and **held**, not dropped, and delivered if approval comes back
-    within the retry window. Mail domains, DKIM keys, the outbound row (its state, `mail_id`,
+    within the retry window; mail the tenant no longer takes (`[mail.inbound]` removed, or the
+    recipient dropped from it) still fails at once. Mail domains, DKIM keys, the outbound row (its state, `mail_id`,
     warm-up and pauses) and suppressions are all kept, so an approve restores everything under the
     same names, with no DNS change by the tenant. Two things still run: the 7-day sweep of mail
     domains that were never verified (verify is refused while revoked, so one mid-verification is

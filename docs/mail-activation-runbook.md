@@ -582,7 +582,7 @@ back to `OK`. Undo: `DeleteAlarms`, `Unsubscribe`, `DeleteTopic`.
 |---|---|---|
 | All outbound, now | `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail outbound global-pause on --note "<why>"` | Every send is refused or held. Spooled mail waits (it expires at 24 h). `off` resumes. |
 | One project | `… jkbase mail outbound pause <project> [--stream marketing]` | Just that project. |
-| One project, all mail | `… jkbase mail approval revoke <project> --note "<why>"` | Its records leave DNS, its SES tenant is torn down, sends and new inbound are refused, accepted inbound is held. Nothing is deleted; `approve` restores it. |
+| One project, all mail | `… jkbase mail approval revoke <project> --note "<why>"` | Its records leave DNS, its SES tenant is torn down, sends and new inbound are refused, accepted inbound is held (unless the app no longer takes it). Nothing is deleted; `approve` restores it. |
 | Inbound, from outside | `sudo ufw delete allow in on eno1 to any port 25 proto tcp` | New :25 connections from the internet are dropped. Senders retry for days, so nothing is lost; mailto unsubscribes wait with them. If :25 stays shut for long, drop `JKBASE_MAIL_INBOUND_MX` (restart) so new marketing mail stops naming the mailto address. |
 | The whole edge | `sudo systemctl stop jkbase-mail-smtp.socket jkbase-mail-submission.socket jkbase-mail.service` | Stop the **sockets too**. A socket left running starts the service again on the next connection. The spool stays in `/var/lib/jkbase-mail/spool`. |
 | Keep it off across reboots | `sudo systemctl disable jkbase-mail.service jkbase-mail-smtp.socket jkbase-mail-submission.socket` | |
