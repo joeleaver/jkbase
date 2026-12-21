@@ -309,6 +309,12 @@ fn open_json<T: for<'de> Deserialize<'de>>(identity: &Identity, sealed: &[u8]) -
 }
 
 /// Seal a record to the keeper and the recovery key. Refuses an invalid one.
+/// The name a record gives `e`: what a caller storing a [`FileRef`]'s facts in its own rows
+/// writes, so the two can't disagree.
+pub fn encoding_name(e: Encoding) -> &'static str {
+    crate::serde_hex::encoding::name(e)
+}
+
 pub fn seal_record(recipients: &[&Recipient], r: &CopyRecord) -> Result<Vec<u8>> {
     r.validate()?;
     seal_json(recipients, r)

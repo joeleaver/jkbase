@@ -42,7 +42,14 @@ async fn a_stream_is_sent_like_a_file_and_comes_back() {
     for enc in [Encoding::None, Encoding::Zstd] {
         let src = chunks(data.clone(), 64 << 10);
         let f = s
-            .send_stream(&key, src, data.len() as u64, enc, FileRole::Part)
+            .send_stream(
+                &key,
+                ObjectId::random(),
+                src,
+                data.len() as u64,
+                enc,
+                FileRole::Part,
+            )
             .await
             .unwrap();
         f.validate().unwrap();
@@ -79,6 +86,7 @@ async fn a_stream_of_the_wrong_length_is_never_sent() {
         let r = s
             .send_stream(
                 &key,
+                ObjectId::random(),
                 chunks(sample(len), 100),
                 stated,
                 Encoding::None,
@@ -93,9 +101,16 @@ async fn a_stream_of_the_wrong_length_is_never_sent() {
         Err(std::io::Error::other("segment reclaimed")),
     ]));
     assert!(
-        s.send_stream(&key, broken, 10, Encoding::Zstd, FileRole::Part)
-            .await
-            .is_err()
+        s.send_stream(
+            &key,
+            ObjectId::random(),
+            broken,
+            10,
+            Encoding::Zstd,
+            FileRole::Part
+        )
+        .await
+        .is_err()
     );
     assert!(provider.puts.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -116,7 +131,14 @@ async fn a_part_list_is_sent_under_its_own_key_and_comes_back() {
         let data = sample(1000 + i);
         let n = data.len() as u64;
         let f = s
-            .send_stream(&key, chunks(data, 333), n, Encoding::None, FileRole::Part)
+            .send_stream(
+                &key,
+                ObjectId::random(),
+                chunks(data, 333),
+                n,
+                Encoding::None,
+                FileRole::Part,
+            )
             .await
             .unwrap();
         parts.push(f);
@@ -158,6 +180,7 @@ async fn each_sender_writes_its_own_bucket_and_class() {
     let a = nightly
         .send_stream(
             &key,
+            ObjectId::random(),
             chunks(sample(10), 5),
             10,
             Encoding::None,
@@ -168,6 +191,7 @@ async fn each_sender_writes_its_own_bucket_and_class() {
     let b = hourly
         .send_stream(
             &key,
+            ObjectId::random(),
             chunks(sample(10), 5),
             10,
             Encoding::None,
@@ -198,4 +222,75 @@ async fn each_sender_writes_its_own_bucket_and_class() {
             .len(),
         1
     );
+}
+
+/// A send whose reply was lost is found again by its id: the same bytes under the same id
+/// verify as the file a record would name; other bytes of the same length, a version that
+/// isn't there, and an id never sent don't. Verifying uploads nothing.
+#[tokio::test]
+async fn a_lost_reply_is_verified_against_the_bytes_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (provider, url) = Provider::serve().await;
+    let (s, _) = sender(client(&url, "b"), StorageClass::Standard, dir.path());
+    let key = DataKey::generate();
+    let (id, data) = (ObjectId::random(), sample(200_000));
+    let n = data.len() as u64;
+    let sent = s
+        .send_stream(
+            &key,
+            id,
+            chunks(data.clone(), 4096),
+            n,
+            Encoding::None,
+            FileRole::Part,
+        )
+        .await
+        .unwrap();
+    let verify = |src: Vec<u8>, id: ObjectId, version: &'static str| {
+        let s = &s;
+        let key = &key;
+        async move {
+            s.verify_stream(
+                key,
+                id,
+                version,
+                chunks(src, 999),
+                n,
+                Encoding::None,
+                FileRole::Part,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let found = verify(data.clone(), id, "v1").await.expect("the file sent");
+    assert_eq!(
+        (
+            &found.version_id,
+            found.sealed_size,
+            &found.sealed_sha256,
+            &found.data_sha256
+        ),
+        (
+            &sent.version_id,
+            sent.sealed_size,
+            &sent.sealed_sha256,
+            &sent.data_sha256
+        )
+    );
+    assert!(found.key == sent.key);
+    let mut other = data.clone();
+    other[100_000] ^= 1;
+    assert!(verify(other, id, "v1").await.is_none(), "other bytes");
+    assert!(
+        verify(data.clone(), id, "v7").await.is_none(),
+        "no such version"
+    );
+    assert!(
+        verify(data, ObjectId::random(), "v1").await.is_none(),
+        "never sent"
+    );
+    assert_eq!(provider.puts.lock().unwrap().len(), 1);
+    // Only the scratch the checks used is gone: nothing is left in the work dir.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

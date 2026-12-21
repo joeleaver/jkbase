@@ -9,7 +9,7 @@
 use crate::digest_io::{CappedWriter, ExactReader, HashingReader};
 use crate::record::{self, CopyRecord, FileRef, FileRole, RetireNote};
 use crate::{Error, Result, names};
-use jkbase_s3::{PutResult, S3Client, StorageClass};
+use jkbase_s3::{ObjectHead, PutResult, S3Client, StorageClass};
 use jkbase_seal::{
     DataKey, Encoding, Identity, ObjectId, ObjectKey, Recipient, SealedInfo, envelope,
 };
@@ -104,14 +104,17 @@ impl Sender {
     }
 
     /// As [`Sender::send_file`], from a byte source of exactly `len` bytes (an engine segment,
-    /// read as a stream so it stays pinned while it is read). Read, sealed and spooled in
-    /// bounded memory, as a file is. A source that ends early or runs past `len` fails the
-    /// send, so the [`FileRef`] can't name other bytes than the caller sized. Dropping the
-    /// future doesn't stop a seal already running: it reads `src` to the end (keeping any pin
-    /// the source holds that long), then removes its temp file.
+    /// read as a stream so it stays pinned while it is read), under the caller's fresh `id`:
+    /// the caller journals it before calling, so a crash mid-upload leaves a name to look up
+    /// ([`Sender::verify_stream`]). Read, sealed and spooled in bounded memory, as a file is. A
+    /// source that ends early or runs past `len` fails the send, so the [`FileRef`] can't name
+    /// other bytes than the caller sized. Dropping the future doesn't stop a seal already
+    /// running: it reads `src` to the end (keeping any pin the source holds that long), then
+    /// removes its temp file.
     pub async fn send_stream<R>(
         &self,
         data_key: &DataKey,
+        id: ObjectId,
         src: R,
         len: u64,
         encoding: Encoding,
@@ -120,15 +123,85 @@ impl Sender {
     where
         R: tokio::io::AsyncRead + Send + Unpin + 'static,
     {
-        let id = ObjectId::random();
         let key = data_key.object_key(&id);
+        let sealed = self.seal_stream(&key, id, src, len, encoding).await?;
+        self.upload(id, key, encoding, role, sealed).await
+    }
+
+    async fn seal_stream<R>(
+        &self,
+        key: &ObjectKey,
+        id: ObjectId,
+        src: R,
+        len: u64,
+        encoding: Encoding,
+    ) -> Result<(tempfile::NamedTempFile, Sealed)>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    {
         // The bridge must be made on the runtime; it then blocks the sealing thread, not it.
         let input = tokio_util::io::SyncIoBridge::new(src);
         let (work, k) = (self.work_dir.clone(), key.clone());
-        let sealed =
-            blocking(move || seal_reader(&k, &id, encoding, ExactReader::new(input, len), &work))
-                .await?;
-        self.upload(id, key, encoding, role, sealed).await
+        blocking(move || seal_reader(&k, &id, encoding, ExactReader::new(input, len), &work)).await
+    }
+
+    /// The newest version the provider holds as `o/<id>`, if any. Names are never reused, so
+    /// for a file of ours that is its only one.
+    pub async fn head_object(&self, id: &ObjectId) -> Result<Option<ObjectHead>> {
+        Ok(self.s3.head(&names::object(id), None).await?)
+    }
+
+    /// Whether version `version_id` of `o/<id>` holds exactly what [`Sender::send_stream`] of
+    /// `src` under `id` sends: for a send cut off between upload and journal, whose reply
+    /// was lost. Sealing is deterministic (one key per id, chunk-counter nonces), so `src` is
+    /// sealed again here, nothing uploaded, and the provider's bytes are downloaded and
+    /// compared by SHA-256: the size alone could be any bytes. `Some` is the file as a
+    /// record names it; `None` if the provider holds other bytes, or none.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn verify_stream<R>(
+        &self,
+        data_key: &DataKey,
+        id: ObjectId,
+        version_id: &str,
+        src: R,
+        len: u64,
+        encoding: Encoding,
+        role: FileRole,
+    ) -> Result<Option<FileRef>>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    {
+        let key = data_key.object_key(&id);
+        let (tmp, sealed) = self.seal_stream(&key, id, src, len, encoding).await?;
+        drop(tmp);
+        let name = names::object(&id);
+        let head = self.s3.head(&name, Some(version_id)).await?;
+        if head.is_none_or(|h| h.size != sealed.info.sealed_len) {
+            return Ok(None);
+        }
+        let scratch = tempfile::TempDir::new_in(&self.work_dir)?;
+        let got = scratch.path().join("sealed");
+        self.s3
+            .get_to_file(&name, version_id, &got, sealed.info.sealed_len)
+            .await?;
+        let sha = blocking(move || {
+            let mut h = Sha256::new();
+            std::io::copy(&mut std::fs::File::open(&got)?, &mut h)?;
+            drop(scratch);
+            Ok(h.finalize())
+        })
+        .await?;
+        if sha[..] != sealed.info.sealed_sha256[..] {
+            return Ok(None);
+        }
+        Ok(Some(file_ref(
+            id,
+            key,
+            version_id.to_string(),
+            encoding,
+            role,
+            &sealed,
+        )))
     }
 
     /// Seal `entries` as one part list ([`crate::part_list`]) under its own key and upload it:
@@ -165,18 +238,7 @@ impl Sender {
                 why: format!("sent {} bytes, provider took {}", info.sealed_len, put.size),
             });
         }
-        Ok(FileRef {
-            id,
-            version_id: put.version_id,
-            role,
-            sealed_size: info.sealed_len,
-            sealed_sha256: hex(&info.sealed_sha256),
-            inner_size: info.plain_len,
-            encoding,
-            data_size: sealed.data_len,
-            data_sha256: hex(&sealed.data_sha256),
-            key,
-        })
+        Ok(file_ref(id, key, put.version_id, encoding, role, &sealed))
     }
 
     /// The files of `files` the provider doesn't hold at exactly the named version and size,
@@ -310,6 +372,29 @@ pub(crate) struct Sealed {
     pub(crate) info: SealedInfo,
     pub(crate) data_len: u64,
     pub(crate) data_sha256: [u8; 32],
+}
+
+fn file_ref(
+    id: ObjectId,
+    key: ObjectKey,
+    version_id: String,
+    encoding: Encoding,
+    role: FileRole,
+    sealed: &Sealed,
+) -> FileRef {
+    let info = &sealed.info;
+    FileRef {
+        id,
+        version_id,
+        role,
+        sealed_size: info.sealed_len,
+        sealed_sha256: hex(&info.sealed_sha256),
+        inner_size: info.plain_len,
+        encoding,
+        data_size: sealed.data_len,
+        data_sha256: hex(&sealed.data_sha256),
+        key,
+    }
 }
 
 /// Seal (zstd first, for `Zstd`) everything `src` yields into a 0600 temp file in `work`.

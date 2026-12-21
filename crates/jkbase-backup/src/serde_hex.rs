@@ -32,11 +32,14 @@ pub(crate) mod encoding {
     use jkbase_seal::Encoding;
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
-    pub fn serialize<S: Serializer>(e: &Encoding, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(match e {
+    pub fn name(e: Encoding) -> &'static str {
+        match e {
             Encoding::None => "none",
             Encoding::Zstd => "zstd",
-        })
+        }
+    }
+    pub fn serialize<S: Serializer>(e: &Encoding, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(name(*e))
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Encoding, D::Error> {
         match String::deserialize(d)?.as_str() {
