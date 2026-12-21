@@ -112,6 +112,16 @@ impl ProjectWriteGates {
         ProjectWriteGuard { gate, _read: read }
     }
 
+    /// [`enter`](Self::enter) without waiting: `None` while a delete holds the gate or is
+    /// queued for it. For a holder of ANOTHER project's gate that must read this one (the slow
+    /// tier's per-tenant budget): waiting there could deadlock two deletes against two such
+    /// readers, and a project being deleted is no one to wait for.
+    pub fn try_enter(&self, id: &str) -> Option<ProjectWriteGuard> {
+        let gate = self.gate(id);
+        let read = gate.rw.clone().try_read_owned().ok()?;
+        Some(ProjectWriteGuard { gate, _read: read })
+    }
+
     /// Drain `id`'s writers and lock new ones out, for at most `within`. Holders are told to
     /// abort ([`ProjectWriteGuard::draining`]); the guard returned means none is inside.
     pub async fn drain(
@@ -155,6 +165,28 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn try_enter_refuses_while_a_drain_holds_or_waits() {
+        let gates = Arc::new(ProjectWriteGates::default());
+        let held = gates.try_enter("p").expect("an idle gate admits");
+        // A drain queued behind the holder already locks new writers out.
+        let g2 = gates.clone();
+        let drain = tokio::spawn(async move { g2.drain("p", Duration::from_secs(5)).await });
+        tokio::time::timeout(Duration::from_secs(5), held.draining())
+            .await
+            .unwrap();
+        assert!(gates.try_enter("p").is_none());
+        assert!(
+            gates.try_enter("q").is_some(),
+            "other projects are unaffected"
+        );
+        drop(held);
+        let guard = drain.await.unwrap().unwrap();
+        assert!(gates.try_enter("p").is_none());
+        drop(guard);
+        assert!(gates.try_enter("p").is_some());
+    }
+
+    #[tokio::test]
     async fn drain_waits_for_writers_and_signals_them() {
         let gates = Arc::new(ProjectWriteGates::default());
         let w = gates.enter("p").await;
@@ -166,7 +198,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), w.draining())
             .await
             .expect("writer was not signalled");
-        assert!(!drain.is_finished(), "drain returned while a writer was inside");
+        assert!(
+            !drain.is_finished(),
+            "drain returned while a writer was inside"
+        );
         drop(w);
         // …and the drain completes once it leaves.
         let d = drain.await.unwrap().expect("drained");

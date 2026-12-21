@@ -347,6 +347,35 @@ pub(crate) struct Args {
     /// Blob store: "localfs" (default) | "s3" (clustered/offsite).
     #[arg(long, env = "JKBASE_SUBSTRATE_BLOB_STORE", default_value = "localfs")]
     pub(crate) substrate_blob_store: String,
+
+    // --- Static edge (docs/static-edge-cdn-design.md, Part A) ---
+    /// What the proxy does with static-site requests to a running VM: `off` (today's path),
+    /// `compare` (the VM answers; the proxy works out its own answer for a sample and logs any
+    /// difference) or `serve` (the proxy answers static files itself, the VM the rest).
+    #[arg(long, env = "JKBASE_STATIC_EDGE", value_enum, default_value_t = StaticEdgeArg::Compare)]
+    pub(crate) static_edge: StaticEdgeArg,
+    /// Projects (comma-separated ids) the proxy serves static files for while `--static-edge`
+    /// is `compare`. `off` turns them off too.
+    #[arg(long, env = "JKBASE_STATIC_EDGE_SERVE", value_delimiter = ',')]
+    pub(crate) static_edge_serve: Vec<String>,
+    /// Compare one static request in this many (0: none).
+    #[arg(long, env = "JKBASE_STATIC_EDGE_SAMPLE", default_value_t = 20)]
+    pub(crate) static_edge_sample: u32,
+    /// Per project: MiB a second the static edge may read from disk for it (page-cache misses
+    /// only; the edge's equivalent of a VM's `io.max`). 0 lifts it.
+    #[arg(long, env = "JKBASE_STATIC_EDGE_READ_MIBPS", default_value_t = 32)]
+    pub(crate) static_edge_read_mibps: u32,
+    /// Per project: disk reads a second (page-cache misses) for the static edge. 0 lifts it.
+    #[arg(long, env = "JKBASE_STATIC_EDGE_READ_IOPS", default_value_t = 128)]
+    pub(crate) static_edge_read_iops: u32,
+}
+
+/// `--static-edge`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum StaticEdgeArg {
+    Off,
+    Compare,
+    Serve,
 }
 
 /// Validate the `[substrate]` backend selection (HA P0). Accepts the single-node

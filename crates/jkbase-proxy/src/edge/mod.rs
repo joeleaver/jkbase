@@ -1,0 +1,303 @@
+//! The static edge (docs/static-edge-cdn-design.md, Part A): the proxy answering static-site
+//! requests from the host's copy of the deployment a project serves, instead of the VM.
+//!
+//! - [`resolve`] works out the edge's answer: the version table ([`ServedDeployments`], never
+//!   `live`) names the tree; `jkbase_routing` makes the agent's own decision; [`beneath`]
+//!   opens every tenant path with `openat2` confined beneath its folder.
+//! - [`limits`], [`pool`] and [`read`] keep any one tenant to its share: body permits held
+//!   for each response's life, a per-project queue on the edge's own round-robin read pool, and
+//!   a per-project disk budget (the edge's `io.max`), charged by measuring every disk read in
+//!   one place, [`disk`], the only way to a tenant's bytes.
+//! - [`EdgeMode::Compare`] (the default) leaves every answer to the VM and compares a sample
+//!   off the response path ([`compare`]). [`EdgeMode::Serve`], globally or for listed
+//!   projects, sends the edge's answer itself and counts its bytes ([`meter`]).
+//!
+//! Only requests to a RUNNING VM take part: a hibernated project takes today's path (wake, or
+//! the over-quota 402), so the edge never wakes a VM and never answers for one the quota gate
+//! has stopped. Serving a hibernated static-only project without a wake comes with the
+//! background-wake work (design, "Work, in order", piece 2).
+
+mod beneath;
+mod body;
+mod compare;
+mod disk;
+mod limits;
+mod meter;
+mod pool;
+mod read;
+mod request;
+mod resolve;
+#[cfg(test)]
+mod tests;
+
+pub use limits::ReadLimitsConfig;
+pub use meter::{EdgeMeter, EdgeStats, EdgeStatsSnapshot};
+
+use crate::body::ProxyBody;
+use crate::forward::{bad_gateway, forward_request};
+use crate::{ClientInfo, SharedState};
+use disk::{Charge, HostingRoot};
+use hyper::{Request, Response};
+use jkbase_common::served_deployment::{ServedDeployment, ServedDeployments};
+use limits::ReadLimits;
+use pool::ReadPool;
+use request::EdgeRequest;
+use resolve::Resolved;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracing::error;
+
+/// What the edge does with a static request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeMode {
+    /// Nothing: today's path for every request (the kill switch).
+    Off,
+    /// The VM answers; the edge compares its own answer for a sample of requests.
+    Compare,
+    /// The edge answers static requests itself; anything it can't answer goes to the VM.
+    Serve,
+}
+
+pub struct EdgeConfig {
+    /// The hosting root: `<data_dir>/hosting`, holding `<project>/deployments/v<N>/`.
+    pub hosting_dir: PathBuf,
+    /// The mode for every project not listed in `serve_projects`.
+    pub mode: EdgeMode,
+    /// Projects the edge serves for real under [`EdgeMode::Compare`]. [`EdgeMode::Off`] still
+    /// turns them off.
+    pub serve_projects: HashSet<String>,
+    /// Compare one request in this many (0: never).
+    pub sample_one_in: u32,
+    /// Comparisons in flight at once; a request finding none free isn't sampled.
+    pub max_compares: usize,
+    /// What any one project may take of the edge and the disk. Past a body or queue limit
+    /// the VM answers; past the disk budget the project's own reads wait.
+    pub limits: ReadLimitsConfig,
+}
+
+/// The edge, shared by the proxy and the metering loop.
+#[derive(Clone)]
+pub struct StaticEdge {
+    inner: Arc<EdgeInner>,
+}
+
+pub(crate) struct EdgeInner {
+    mode: EdgeMode,
+    serve_projects: HashSet<String>,
+    sample_one_in: u32,
+    served: ServedDeployments,
+    hosting: HostingRoot,
+    compares: Arc<Semaphore>,
+    limits: ReadLimits,
+    pool: ReadPool,
+    counter: AtomicU64,
+    pub(crate) stats: EdgeStats,
+    meter: EdgeMeter,
+}
+
+impl StaticEdge {
+    /// Open the hosting root and build the edge over the version table `served`.
+    pub fn new(config: EdgeConfig, served: ServedDeployments) -> std::io::Result<Self> {
+        let budget = config.limits.project_read_bps > 0 || config.limits.project_read_iops > 0;
+        if budget && !disk::accounting_available() {
+            // Every measurement would read 0 and the budget would charge nothing.
+            return Err(std::io::Error::other(
+                "static edge read budget needs per-task I/O accounting \
+                 (CONFIG_TASK_IO_ACCOUNTING, /proc/self/io)",
+            ));
+        }
+        let hosting = HostingRoot::new(beneath::open_base(&config.hosting_dir)?);
+        Ok(Self {
+            inner: Arc::new(EdgeInner {
+                mode: config.mode,
+                serve_projects: config.serve_projects,
+                sample_one_in: config.sample_one_in,
+                served,
+                hosting,
+                compares: Arc::new(Semaphore::new(config.max_compares)),
+                pool: ReadPool::new(config.limits.threads)?,
+                limits: ReadLimits::new(config.limits),
+                counter: AtomicU64::new(0),
+                stats: EdgeStats::default(),
+                meter: EdgeMeter::default(),
+            }),
+        })
+    }
+
+    pub fn meter(&self) -> &EdgeMeter {
+        &self.inner.meter
+    }
+
+    pub fn stats(&self) -> &EdgeStats {
+        &self.inner.stats
+    }
+}
+
+/// A request picked for comparison, holding its comparison permit until the comparison ends.
+pub(crate) struct Sampled {
+    project_id: String,
+    served: ServedDeployment,
+    request: EdgeRequest,
+    _permit: OwnedSemaphorePermit,
+}
+
+enum Plan {
+    /// Today's path, untouched.
+    Pass,
+    Serve(ServedDeployment, EdgeRequest),
+    Compare(Sampled),
+}
+
+impl EdgeInner {
+    fn mode_for(&self, project_id: &str) -> EdgeMode {
+        match self.mode {
+            EdgeMode::Compare if self.serve_projects.contains(project_id) => EdgeMode::Serve,
+            mode => mode,
+        }
+    }
+
+    /// Decide cheaply, with no I/O, what this request gets.
+    fn plan<B>(&self, project_id: &str, site: Option<&str>, req: &Request<B>) -> Plan {
+        let mode = self.mode_for(project_id);
+        if mode == EdgeMode::Off {
+            return Plan::Pass;
+        }
+        let request = EdgeRequest::from_request(req, site);
+        if !request.may_be_static() {
+            return Plan::Pass;
+        }
+        // No entry: suspended, deleted, needs-redeploy, or mid-activation. The VM answers.
+        let Some(served) = self.served.get(project_id) else {
+            return Plan::Pass;
+        };
+        if mode == EdgeMode::Serve {
+            return Plan::Serve(served, request);
+        }
+        // An `If-Range` is judged against validators that differ by design.
+        if self.sample_one_in == 0
+            || request.conds.if_range.is_some()
+            || !self
+                .counter
+                .fetch_add(1, Ordering::Relaxed)
+                .is_multiple_of(u64::from(self.sample_one_in))
+        {
+            return Plan::Pass;
+        }
+        let Ok(permit) = self.compares.clone().try_acquire_owned() else {
+            EdgeStats::bump(&self.stats.busy);
+            return Plan::Pass;
+        };
+        EdgeStats::bump(&self.stats.sampled);
+        Plan::Compare(Sampled {
+            project_id: project_id.to_string(),
+            served,
+            request,
+            _permit: permit,
+        })
+    }
+
+    /// The edge's answer for `request`, or `None` for the VM: a decline, or the edge or the
+    /// project at a read limit (the VM is the correct answer, so load never fails a request
+    /// here).
+    async fn serve(
+        self: &Arc<Self>,
+        project_id: &str,
+        served: ServedDeployment,
+        request: EdgeRequest,
+        request_bytes: u64,
+    ) -> Option<Response<ProxyBody>> {
+        let project = self.limits.project(project_id);
+        // Taken before any I/O and held until the body is dropped, so the cap counts
+        // responses still being sent, not just ones being worked out.
+        let Some(permit) = self.limits.try_body(&project) else {
+            EdgeStats::bump(&self.stats.limited);
+            return None;
+        };
+        let Some(slot) = project.try_read() else {
+            EdgeStats::bump(&self.stats.limited);
+            return None;
+        };
+        let edge = self.clone();
+        let pid = project_id.to_string();
+        let job =
+            move |d: &disk::Disk| resolve::resolve(edge.hosting.fd(d), &pid, &served, &request);
+        let resolved = self
+            .pool
+            .run(project_id, slot, Charge::Metadata, job)
+            .await?;
+        let Resolved::Answer(answer) = resolved else {
+            return None;
+        };
+        let head_bytes = response_head_bytes(&answer);
+        let pid: Arc<str> = Arc::from(project_id);
+        let body = body::metered(self, answer.body, &pid, &project, permit);
+        self.meter.add(project_id, request_bytes, head_bytes);
+        EdgeStats::bump(&self.stats.served);
+        let mut resp = Response::new(body);
+        *resp.status_mut() = answer.status;
+        *resp.headers_mut() = answer.headers;
+        Some(resp)
+    }
+}
+
+/// Bytes of a request's head as sent: request line and headers.
+fn request_head_bytes<B>(req: &Request<B>) -> u64 {
+    let line = req.method().as_str().len() + req.uri().to_string().len() + 12;
+    line as u64 + headers_bytes(req.headers())
+}
+
+fn response_head_bytes(answer: &resolve::EdgeAnswer) -> u64 {
+    // "HTTP/1.1 200 OK\r\n" and the blank line.
+    19 + headers_bytes(&answer.headers)
+}
+
+fn headers_bytes(h: &hyper::HeaderMap) -> u64 {
+    h.iter()
+        .map(|(k, v)| (k.as_str().len() + v.len() + 4) as u64)
+        .sum()
+}
+
+/// A request for a project whose VM is running at `backend_ip`: the edge's answer in serve
+/// mode, else the VM's — compared in the background when sampled.
+pub(crate) async fn answer_running(
+    shared: &SharedState,
+    backend_ip: &str,
+    project_id: &str,
+    site: Option<&str>,
+    client: ClientInfo,
+    req: Request<hyper::body::Incoming>,
+) -> Response<ProxyBody> {
+    let plan = match &shared.static_edge {
+        Some(edge) => edge.inner.plan(project_id, site, &req),
+        None => Plan::Pass,
+    };
+    let sampled = match plan {
+        Plan::Pass => None,
+        Plan::Compare(sampled) => Some(sampled),
+        Plan::Serve(served, request) => {
+            let edge = &shared
+                .static_edge
+                .as_ref()
+                .expect("planned by the edge")
+                .inner;
+            let request_bytes = request_head_bytes(&req);
+            if let Some(resp) = edge.serve(project_id, served, request, request_bytes).await {
+                return resp;
+            }
+            None
+        }
+    };
+    match forward_request(shared, backend_ip, project_id, site, client, req).await {
+        Ok(resp) => match (sampled, &shared.static_edge) {
+            (Some(sampled), Some(edge)) => compare::observe(edge.inner.clone(), sampled, resp),
+            _ => resp,
+        },
+        Err(e) => {
+            error!(project = %project_id, error = %e, "backend request failed");
+            bad_gateway()
+        }
+    }
+}

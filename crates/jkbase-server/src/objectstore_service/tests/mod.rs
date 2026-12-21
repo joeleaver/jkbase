@@ -14,6 +14,8 @@ mod delete_race;
 mod e2e;
 mod quota;
 mod s3_api;
+mod slow_tier;
+mod slow_tier_remote;
 
 fn tmp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("jkb-objsvc-{}-{tag}", std::process::id()));

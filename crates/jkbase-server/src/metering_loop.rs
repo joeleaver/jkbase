@@ -29,6 +29,17 @@ pub(crate) fn bandwidth_used(mtd: &MonthToDate) -> u64 {
         .saturating_add(mtd.mail_bytes)
 }
 
+/// Add what the static edge served (per project: request bytes in, response bytes out) to the
+/// TAP deltas. The edge counts only what it answered itself, which never crossed the TAP, so
+/// each byte is counted once.
+fn add_edge_bytes(bw: &mut HashMap<String, (u64, u64)>, edge: HashMap<String, (u64, u64)>) {
+    for (id, (rx, tx)) in edge {
+        let e = bw.entry(id).or_default();
+        e.0 = e.0.saturating_add(rx);
+        e.1 = e.1.saturating_add(tx);
+    }
+}
+
 /// Host-side metering + quota enforcement. Each tick: sample per-project CPU
 /// (/proc), bandwidth (TAP /sys, delta-accumulated), and storage (on-disk), roll
 /// them into the current hour bucket, then enforce the monthly bandwidth cap by
@@ -44,6 +55,9 @@ pub(crate) async fn metering_loop(
     // reflection kill-switch is enforced: a flow flagged reflection-suspected (sustained
     // egress:ingress above `amp_k`, or a destination-entropy spike) force-hibernates its VM.
     l4_plane: Option<Arc<jkbase_proxy::l4_plane::L4Plane>>,
+    // The static edge: bytes it served never cross a TAP, so its meter is drained into the same
+    // rollups here; its compare-mode outcomes are logged per tick.
+    static_edge: Option<jkbase_proxy::edge::StaticEdge>,
 ) {
     let mut state = metering::SamplerState::default();
     let mut last_sample = Instant::now();
@@ -186,6 +200,20 @@ pub(crate) async fn metering_loop(
             }
         }
 
+        if let Some(edge) = &static_edge {
+            add_edge_bytes(&mut bw, edge.meter().drain());
+            let st = edge.stats().drain();
+            if !st.is_zero() {
+                info!(
+                    target: "static_edge",
+                    sampled = st.sampled, matched = st.matched, mismatched = st.mismatched,
+                    declined = st.declined, incomplete = st.incomplete, busy = st.busy,
+                    served = st.served, limited = st.limited,
+                    "static edge counters (tick)"
+                );
+            }
+        }
+
         // A dedicated project's DB VM has its OWN alloc row (`{id}.db`) but no project row, so the
         // per-project roll below skips it — accrue its usage under the rendered id (decision #3:
         // separate rows, rolled up in display by `get_project_usage`). cpu/bw are already keyed by
@@ -317,6 +345,21 @@ pub(crate) async fn metering_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_bytes_join_the_tap_deltas() {
+        let mut bw = HashMap::from([("a".to_string(), (1, 2))]);
+        add_edge_bytes(
+            &mut bw,
+            HashMap::from([("a".to_string(), (10, 20)), ("b".to_string(), (0, 5))]),
+        );
+        assert_eq!(bw["a"], (11, 22));
+        assert_eq!(
+            bw["b"],
+            (0, 5),
+            "a project with no TAP delta still gets its edge bytes"
+        );
+    }
 
     #[test]
     fn mail_bytes_count_against_the_bandwidth_cap() {

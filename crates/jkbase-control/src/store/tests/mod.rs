@@ -28,9 +28,13 @@ mod mail_queued;
 mod mail_send;
 mod projects;
 mod quota;
+mod remote_delete_queue;
 mod schedules;
 mod secrets;
+mod served_deployments;
 mod snapshot;
+mod slow_ledger;
+mod slow_set;
 mod usage;
 mod vm_slots;
 

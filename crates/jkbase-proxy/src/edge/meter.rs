@@ -1,0 +1,120 @@
+//! Counting what the edge serves (design, "Metering, quota and waking"): bytes the proxy sends
+//! for a project are counted HERE, against that project, once. They never cross the VM's
+//! network device, so the TAP counters the metering loop reads don't see them; the loop drains
+//! this meter each tick into the same hourly buckets and monthly bandwidth total.
+//!
+//! Only answers the edge actually sends are counted. In compare mode the VM answers, the TAP
+//! counts it as it always has, and nothing is added here.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Per-project byte counts since the last drain: `(rx, tx)` — request bytes in, response bytes
+/// out (head and body, as sent).
+#[derive(Clone, Default)]
+pub struct EdgeMeter {
+    counts: Arc<Mutex<HashMap<String, (u64, u64)>>>,
+}
+
+impl EdgeMeter {
+    pub(crate) fn add(&self, project_id: &str, rx: u64, tx: u64) {
+        if rx == 0 && tx == 0 {
+            return;
+        }
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = counts.entry(project_id.to_string()).or_default();
+        entry.0 = entry.0.saturating_add(rx);
+        entry.1 = entry.1.saturating_add(tx);
+    }
+
+    /// Take every count since the last drain. Each byte is returned by exactly one drain.
+    pub fn drain(&self) -> HashMap<String, (u64, u64)> {
+        std::mem::take(&mut *self.counts.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// Compare-mode outcomes since start (or the last [`EdgeStats::drain`]).
+#[derive(Default)]
+pub struct EdgeStats {
+    /// Requests sampled for comparison.
+    pub(crate) sampled: AtomicU64,
+    /// The edge's answer matched the VM's.
+    pub(crate) matched: AtomicU64,
+    /// It didn't (logged, with the fields that differ).
+    pub(crate) mismatched: AtomicU64,
+    /// The edge would have left the request to the VM: nothing to compare.
+    pub(crate) declined: AtomicU64,
+    /// The VM's answer couldn't be observed whole (client gone, too slow, tap overflow).
+    pub(crate) incomplete: AtomicU64,
+    /// Not sampled because the comparison budget was in use.
+    pub(crate) busy: AtomicU64,
+    /// Answers the edge served itself (serve mode).
+    pub(crate) served: AtomicU64,
+    /// Serve-mode requests left to the VM because the edge or the project was at a read limit.
+    pub(crate) limited: AtomicU64,
+}
+
+/// A point-in-time copy of [`EdgeStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EdgeStatsSnapshot {
+    pub sampled: u64,
+    pub matched: u64,
+    pub mismatched: u64,
+    pub declined: u64,
+    pub incomplete: u64,
+    pub busy: u64,
+    pub served: u64,
+    pub limited: u64,
+}
+
+impl EdgeStatsSnapshot {
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl EdgeStats {
+    pub(crate) fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn read(&self, f: impl Fn(&AtomicU64) -> u64) -> EdgeStatsSnapshot {
+        EdgeStatsSnapshot {
+            sampled: f(&self.sampled),
+            matched: f(&self.matched),
+            mismatched: f(&self.mismatched),
+            declined: f(&self.declined),
+            incomplete: f(&self.incomplete),
+            busy: f(&self.busy),
+            served: f(&self.served),
+            limited: f(&self.limited),
+        }
+    }
+
+    pub fn snapshot(&self) -> EdgeStatsSnapshot {
+        self.read(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Read and reset (the metering loop's per-tick log line).
+    pub fn drain(&self) -> EdgeStatsSnapshot {
+        self.read(|c| c.swap(0, Ordering::Relaxed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_byte_is_drained_once() {
+        let m = EdgeMeter::default();
+        m.add("a", 10, 100);
+        m.add("a", 1, 2);
+        m.add("b", 0, 0);
+        let first = m.drain();
+        assert_eq!(first.get("a"), Some(&(11, 102)));
+        assert!(!first.contains_key("b"), "nothing served, nothing recorded");
+        assert!(m.drain().is_empty());
+    }
+}

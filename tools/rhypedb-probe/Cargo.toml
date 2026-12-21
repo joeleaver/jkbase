@@ -20,7 +20,7 @@ name = "rhypedb-probe"
 path = "main.rs"
 
 [dependencies]
-rhypedb-client = { git = "https://github.com/joeleaver/rhypedb", tag = "v0.3.1" }
+rhypedb-client = { git = "https://github.com/joeleaver/rhypedb", tag = "v0.4.0" }
 serde = { version = "1", features = ["derive"] }
 
 # Own workspace root → excluded from the jkbase workspace resolution.

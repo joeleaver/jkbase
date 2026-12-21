@@ -14,6 +14,22 @@ fn validate_rejects_unsafe_site_name() {
 }
 
 #[test]
+fn validate_manifest_refuses_a_bad_slow_table() {
+    let ok: ProjectConfig =
+        toml::from_str("[storage.slow]\narchive = [\"\"]\npw-assets = [\"raw/\"]\n").unwrap();
+    validate_manifest(&ok).unwrap();
+    for bad in [
+        "[storage.slow]\nBAD = [\"\"]\n",
+        "[storage.slow]\narchive = [\"raw\"]\n",
+        "[storage.slow]\narchive = []\n",
+    ] {
+        let cfg: ProjectConfig = toml::from_str(bad).unwrap();
+        let err = format!("{:#}", validate_manifest(&cfg).unwrap_err());
+        assert!(err.contains("[storage"), "{bad:?} got: {err}");
+    }
+}
+
+#[test]
 fn validate_rejects_empty_egress_allowlist() {
     let fn_empty: ProjectConfig =
         toml::from_str("[functions.api]\nsource = \"api\"\negress = []\n").unwrap();
@@ -261,4 +277,67 @@ fn stage_db_file_refuses_symlink_escape() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Intake holds `[sites]` / `[routes]` to the routing crate's strict table rules, so a
+/// manifest that would build and then have its tables refused (every site gone) never builds.
+#[test]
+fn validate_refuses_tables_the_routing_parser_refuses() {
+    let max = jkbase_routing::tables::MAX_SITES;
+    let sites = |n: usize| {
+        (0..n)
+            .map(|i| format!("[sites.s{i}]\npublic = \"s{i}\"\nprefix = \"/s{i}\"\n"))
+            .collect::<String>()
+    };
+    let crowded: ProjectConfig = toml::from_str(&sites(max + 1)).unwrap();
+    let err = format!("{:#}", validate_manifest(&crowded).unwrap_err());
+    assert!(
+        err.contains("[sites] refused") && err.contains("257"),
+        "got: {err}"
+    );
+
+    let routes: String = (0..=jkbase_routing::tables::MAX_ROUTES)
+        .map(|i| format!("\"/r{i}\" = {{ service = \"server\", name = \"web\" }}\n"))
+        .collect();
+    let crowded: ProjectConfig = toml::from_str(&format!("[routes]\n{routes}")).unwrap();
+    let err = format!("{:#}", validate_manifest(&crowded).unwrap_err());
+    assert!(err.contains("[routes] refused"), "got: {err}");
+
+    // A dotted site name is refused by the name gate before it ever reaches a table.
+    let dotted: ProjectConfig = toml::from_str("[sites.\"docs.v2\"]\npublic = \"d\"\n").unwrap();
+    let err = validate_manifest(&dotted).unwrap_err().to_string();
+    assert!(err.contains("invalid site name"), "got: {err}");
+}
+
+/// An accepted manifest's tables round-trip through the strict parser whole: at the site
+/// limit, with routes, the JSON `assemble` writes parses back to what was declared.
+#[test]
+fn an_accepted_manifest_round_trips_through_the_routing_parser() {
+    let max = jkbase_routing::tables::MAX_SITES;
+    let mut toml_src: String = (0..max)
+        .map(|i| format!("[sites._s-{i}]\npublic = \"s{i}\"\nprefix = \"/s{i}\"\n"))
+        .collect();
+    toml_src.push_str("[routes]\n\"/api/*\" = { service = \"server\", name = \"api\" }\n");
+    toml_src.push_str("\"/fn\" = { service = \"function\", name = \"f\" }\n");
+    let cfg: ProjectConfig = toml::from_str(&toml_src).unwrap();
+    validate_manifest(&cfg).unwrap();
+
+    let sites = jkbase_routing::tables::parse_sites(cfg.sites_json().unwrap().as_bytes()).unwrap();
+    assert_eq!(sites.len(), max);
+    let mut names: Vec<_> = sites.iter().map(|s| s.name.clone()).collect();
+    names.sort();
+    let mut want: Vec<_> = cfg.sites.keys().cloned().collect();
+    want.sort();
+    assert_eq!(names, want);
+    let s7 = sites.iter().find(|s| s.name == "_s-7").unwrap();
+    assert_eq!(s7.prefix, "/s7");
+
+    let routes =
+        jkbase_routing::tables::parse_routes(cfg.routes_json().unwrap().as_bytes()).unwrap();
+    let got: Vec<_> = routes
+        .iter()
+        .map(|r| (r.prefix.as_str(), r.name.as_str(), r.kind))
+        .collect();
+    use jkbase_routing::RouteKind::{Function, Server};
+    assert_eq!(got, [("/api/*", "api", Server), ("/fn", "f", Function)]);
 }

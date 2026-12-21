@@ -1,0 +1,52 @@
+/// Errors surfaced by the object store. The HTTP layer maps these onto S3 error
+/// codes (NoSuchBucket, NoSuchKey, BucketNotEmpty, …).
+#[derive(Debug, thiserror::Error)]
+pub enum ObjectError {
+    #[error("no such bucket: {0}")]
+    NoSuchBucket(String),
+    #[error("no such key: {0}")]
+    NoSuchKey(String),
+    #[error("bucket already exists: {0}")]
+    BucketAlreadyExists(String),
+    #[error("bucket not empty: {0}")]
+    BucketNotEmpty(String),
+    #[error("invalid bucket name: {0}")]
+    InvalidBucketName(String),
+    #[error("invalid key: {0}")]
+    InvalidKey(String),
+    #[error("corrupt object metadata for {0}")]
+    CorruptMeta(String),
+    #[error("no such upload: {0}")]
+    NoSuchUpload(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    /// Slow-loris: idle-timeout per read or total upload cap exceeded.
+    #[error("request timeout: {0}")]
+    Timeout(String),
+    /// x-amz-content-sha256 mismatch (body corrupted in transit).
+    #[error("content sha256 mismatch")]
+    ContentSha256Mismatch,
+    /// CompleteMultipartUpload listed parts out of ascending order (or repeated one).
+    #[error("parts must be listed in ascending order without repeats")]
+    InvalidPartOrder,
+    /// A part other than the last is under S3's 5 MiB minimum.
+    #[error("part {0} is smaller than the 5 MiB minimum for all but the last part")]
+    EntityTooSmall(u32),
+    /// `x-amz-storage-class` names a class jkbase doesn't offer.
+    #[error("invalid storage class: {0}")]
+    InvalidStorageClass(String),
+    /// The object's bytes are in the slow tier and this store has no remote reader.
+    #[error("the object is in slow storage, which is not available right now")]
+    SlowTierUnavailable,
+    /// A complete would put more bytes in the slow tier than the embedding server charged the
+    /// request for ([`SlowAllowance`](crate::SlowAllowance)).
+    #[error(
+        "completing this upload would add {size} bytes to the slow tier; {allowed} were reserved"
+    )]
+    SlowAllowanceExceeded { size: u64, allowed: u64 },
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Result alias used throughout the object store.
+pub(super) type Result<T> = std::result::Result<T, ObjectError>;

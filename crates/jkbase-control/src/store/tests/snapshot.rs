@@ -140,6 +140,61 @@ fn the_copy_has_exactly_the_source_tables() {
     assert_eq!(src_plain.len(), BYTES_TABLES.len() + U64_TABLES.len());
 }
 
+/// Every table name the crate's source defines (`TableDefinition::new("…")`, tests aside), and
+/// whether any multimap table is defined at all.
+fn defined_tables() -> (BTreeSet<String>, bool) {
+    fn walk(dir: &std::path::Path, names: &mut BTreeSet<String>, multi: &mut bool) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n != "tests") {
+                    walk(&path, names, multi);
+                }
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            *multi |= src.contains("MultimapTableDefinition");
+            for (i, _) in src.match_indices("TableDefinition::new(") {
+                let rest = &src[i + "TableDefinition::new(".len()..];
+                let rest = rest.trim_start().strip_prefix('"').unwrap_or_else(|| {
+                    panic!("{}: a table name that is not a literal", path.display())
+                });
+                names.insert(rest[..rest.find('"').unwrap()].to_string());
+            }
+        }
+    }
+    let (mut names, mut multi) = (BTreeSet::new(), false);
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    walk(&src, &mut names, &mut multi);
+    (names, multi)
+}
+
+/// The other half of the guard: a table defined but missing from `tables.rs`'s lists is never
+/// created by `Store::open`, so the store-vs-copy comparison above can't see it until something
+/// writes to it. This compares the source's definitions with the lists directly.
+#[test]
+fn every_defined_table_is_in_a_snapshot_list() {
+    let (defined, multi) = defined_tables();
+    assert!(
+        !multi,
+        "a multimap table needs its own typed list and copy in snapshot.rs"
+    );
+    let listed: BTreeSet<String> = BYTES_TABLES
+        .iter()
+        .map(|d| d.name().to_string())
+        .chain(U64_TABLES.iter().map(|d| d.name().to_string()))
+        .collect();
+    assert_eq!(defined, listed);
+    assert_eq!(
+        listed.len(),
+        BYTES_TABLES.len() + U64_TABLES.len(),
+        "a table listed twice"
+    );
+}
+
 #[test]
 fn a_table_the_snapshot_does_not_know_fails_it_and_leaves_no_file() {
     let dir = tempfile::tempdir().unwrap();

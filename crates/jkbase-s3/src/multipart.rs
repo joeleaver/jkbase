@@ -19,9 +19,10 @@ impl S3Client {
         &self,
         key: &str,
         path: &Path,
-        size: u64,
+        stamp: crate::objects::Stamp,
         class: StorageClass,
     ) -> Result<PutResult> {
+        let size = stamp.len;
         if size.div_ceil(self.part_size) > MAX_PARTS {
             return Err(Error::Config(format!(
                 "{size} bytes needs more than {MAX_PARTS} parts of {}",
@@ -42,7 +43,7 @@ impl S3Client {
         let upload_id = crate::xml::first_text(&text, "UploadId")
             .filter(|u| !u.is_empty())
             .ok_or_else(|| Error::Protocol("multipart create without an UploadId".into()))?;
-        match self.upload_parts(key, path, size, &upload_id).await {
+        match self.upload_parts(key, path, &stamp, &upload_id).await {
             Ok(version_id) => Ok(PutResult { version_id, size }),
             Err(e) => {
                 if let Err(abort) = self.abort_multipart(key, &upload_id).await {
@@ -57,10 +58,10 @@ impl S3Client {
         &self,
         key: &str,
         path: &Path,
-        size: u64,
+        before: &crate::objects::Stamp,
         upload_id: &str,
     ) -> Result<String> {
-        let before = crate::objects::Stamp::of(path).await?;
+        let size = before.len;
         let mut etags = Vec::new();
         let mut offset = 0u64;
         let mut number = 1u32;
@@ -136,7 +137,8 @@ impl S3Client {
             if crate::xml::first_text(&text, "Code").is_none() {
                 return version_of(&headers);
             }
-            let e = Error::api(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &text);
+            // Retried or not by its code alone (`InternalError` yes, `InvalidPart` no).
+            let e = Error::api(reqwest::StatusCode::OK, &text);
             if !e.is_retryable() || attempt >= crate::RETRIES {
                 return Err(e);
             }

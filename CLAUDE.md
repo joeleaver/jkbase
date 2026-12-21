@@ -26,6 +26,7 @@ host/guest boundary, assume the guest is adversarial.
 | `jkbase-substrate` | Vendor-neutral storage abstraction: four roles (control store, lease, data disk, blob store) with pluggable backends + capability negotiation that refuses unsafe multi-node configs. |
 | `jkbase-proxy` | HTTPS reverse proxy: `Host` → project routing, TLS/ACME, on-demand wake, idle hibernation gateway. |
 | `jkbase-wsproxy` | WebSocket / HTTP-upgrade relay to backend tenant VMs. |
+| `jkbase-routing` | Pure (no I/O) decision of who answers a request: routes vs sites vs static files. Used by the agent; shared with the proxy. |
 | `jkbase-objectstore` | The S3 engine: bucket/object/multipart ops, ListV2 with delimiter folding. Unauthenticated; isolation + quota live in the server's `objectstore_service.rs` front. |
 | `jkbase-agent` | In-VM init (musl static): mounts layers, injects secrets, serves HTTP on :80, dispatches to the server supervisor or the wasmtime function runtime. |
 | `jkbase-common` | Shared types: `ProjectConfig` (the `jkbase.toml` schema), routing table, log framing, metered resources. |

@@ -92,6 +92,7 @@ fn config(proxy_port: u16, backend_port: u16, mail_addr: Option<String>) -> Prox
         db_preauth_max: 256,
         db_preauth_per_ip_max: 32,
         db_max_per_project: 64,
+        static_edge: None,
     }
 }
 

@@ -600,7 +600,14 @@ pub(super) async fn db_schema_apply(
     }
 
     // Activate (move → atomic live swap → VM reboot). On failure, clean the stage and map quota.
-    let new_version = match activate_deployment(&state, &mut project, &staged).await {
+    let new_version = match activate_deployment(
+        &state,
+        &mut project,
+        &staged,
+        ActivationKind::SchemaPush,
+    )
+    .await
+    {
         Ok(a) => a.version,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staged);

@@ -81,6 +81,7 @@ fn platform(env: &Env, store: Store) -> Arc<Mutex<PlatformState>> {
         is_leader: Arc::new(AtomicBool::new(true)),
         platform_egress: PlatformEgress::default(),
         layer_caches: None,
+        served_deployments: Default::default(),
     }))
 }
 

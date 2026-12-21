@@ -104,8 +104,7 @@ pub(crate) async fn wake_project(
             if let Ok(Some(mut proj)) = plat.store.get_project(base)
                 && proj.state != ProjectState::NeedsRedeploy
             {
-                proj.state = ProjectState::NeedsRedeploy;
-                let _ = plat.store.update_project(&proj);
+                plat.mark_needs_redeploy(&mut proj);
                 let _ = plat.store.remove_snapshot_meta(base);
             }
             return Err(jkbase_proxy::WakeError::Gone(

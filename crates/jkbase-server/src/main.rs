@@ -187,6 +187,15 @@ async fn async_main() -> Result<()> {
     );
     let auth_join = boot::services::spawn_auth(&args, &store, auth_shutdown.clone());
     let routing_table = new_routing_table();
+    // Which deployment each project serves (static edge, Part A): rebuilt from the store here,
+    // then updated by the control plane at each commit point, and read by the proxy's static
+    // edge. A store error leaves it empty: every project takes the VM path, as today.
+    let served_deployments = jkbase_control::api::ServedDeployments::default();
+    match jkbase_control::api::rebuild_served_deployments(&store, &served_deployments) {
+        Ok(n) => info!(projects = n, "served-deployment table rebuilt"),
+        Err(e) => tracing::error!(error = %e, "served-deployment table not rebuilt; left empty"),
+    }
+    let static_edge = boot::proxy::static_edge(&args, &deploy_dir, &served_deployments);
     let domain_map: DomainMap = new_domain_map();
     let activity_tracker: ActivityTracker = Arc::new(RwLock::new(HashMap::new()));
 
@@ -245,6 +254,7 @@ async fn async_main() -> Result<()> {
         platform_egress,
         is_leader: is_leader.clone(),
         layer_caches: Some(layer_caches.clone()),
+        served_deployments: served_deployments.clone(),
     }));
 
     boot::ha::spawn_cluster_loops(
@@ -276,10 +286,11 @@ async fn async_main() -> Result<()> {
         shipper: log_shipper.clone(),
     };
     boot::control::wire_lifecycle_callbacks(&mut state, &planes);
+    state.served_deployments = served_deployments;
     let mail_boot = boot::mail::prepare(&args)?;
     state.mail = mail_boot.settings.clone();
     state.project_gates = project_gates;
-    state.objectstore_evict = Some(Arc::new(move |id: &str| objectstore_svc.invalidate(id)));
+    state.objectstore = Some(objectstore_svc);
 
     // Build pipeline. ORDER IS LOAD-BEARING: prepare_build_net reaps orphan build VMs BEFORE any
     // egress proxy binds or the memory budget admits a build, and binds the public-any listener
@@ -323,6 +334,7 @@ async fn async_main() -> Result<()> {
         &activity_tracker,
         cert_manager.clone(),
         &db_relay_registry,
+        static_edge.clone(),
     )?;
     let proxy_port = proxy_config.http_port;
     let proxy_routes = routing_table.clone();
@@ -379,6 +391,7 @@ async fn async_main() -> Result<()> {
         &db_backup_ctx,
         &db_relay_registry,
         &l4_plane,
+        static_edge,
     );
 
     boot::egress_proxies::spawn_egress_proxies(&args, &data_dir, public_any_proxy, build_peers);

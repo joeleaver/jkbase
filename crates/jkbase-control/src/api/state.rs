@@ -3,8 +3,15 @@
 
 use super::*;
 
+/// Boot the project's runtime on the tree just swapped live: called with
+/// `(project_id, version, commit)` by deploy, build, rollback and restart. The callback calls
+/// [`DeployCommit::commit`] at the deploy's commit point (past its last refusal, as it starts
+/// tearing down the old VM), and may return [`DeployRefused`] only before that. See
+/// [`DeployCommit`] for what each outcome means.
 pub type DeployCallback = Box<
-    dyn Fn(String, u64) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync,
+    dyn Fn(String, u64, DeployCommit) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>
+        + Send
+        + Sync,
 >;
 
 /// Server-side refusal checks for a deployment tree that is about to go live: called with
@@ -23,11 +30,6 @@ pub type DeployPrecheckCallback = Box<
 /// (control owns no orch dependency); the server binary provides the impl.
 pub type TeardownCallback =
     Box<dyn Fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
-
-/// Drop the object-store service's cached store for a project (its open index) — called by
-/// delete's cleanup while it holds the project's drained write gate, before the root is removed,
-/// so no later request can reuse the deleted incarnation's handle. Wired by the server.
-pub type ObjectStoreEvictCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// What to tear down when a managed-DB credential is revoked ([R5]): a single revoked
 /// key, or every relay for a deleted/transferred project.
@@ -277,6 +279,10 @@ pub struct AppState {
     pub log_store: LogStore,
     pub deploy_dir: PathBuf,
     pub deploy_callback: Option<DeployCallback>,
+    /// The proxy's version table: which deployment each project serves, updated at each
+    /// activation's commit point and on delete/needs-redeploy. The server rebuilds it from the
+    /// store at boot ([`rebuild_served_deployments`]) and shares this handle with the proxy.
+    pub served_deployments: ServedDeployments,
     /// Refusal checks run against the NEW deployment dir before the `live` swap. `None` ⇒ no
     /// server-side policy (tests without an orchestrator).
     pub deploy_precheck_callback: Option<DeployPrecheckCallback>,
@@ -313,8 +319,11 @@ pub struct AppState {
     /// per-id trees. The server MUST set this to the same `Arc` it hands the object-store
     /// service, or the drain can't see that service's writers.
     pub project_gates: Arc<crate::project_gate::ProjectWriteGates>,
-    /// Evicts a deleted project's cached object store. `None` ⇒ no object-store service.
-    pub objectstore_evict: Option<ObjectStoreEvictCallback>,
+    /// The object-store service: evicts a deleted project's cached store, hands its slow-tier
+    /// segments to the remote-delete queue before its root goes, and reports slow usage.
+    /// `None` ⇒ no object-store service in this process (tests): delete then removes the root
+    /// itself, and the APIs report no slow figures.
+    pub objectstore: Option<Arc<dyn ObjectStoreHooks>>,
     /// Tears down live managed-DB relays on key revocation / project delete ([R5]).
     pub db_revoke_callback: Option<DbRevokeCallback>,
     /// Runs a managed-DB backup (host-relay pull → platform store). `None` ⇒ backups disabled
@@ -359,6 +368,7 @@ impl AppState {
             log_store,
             deploy_dir,
             deploy_callback: None,
+            served_deployments: ServedDeployments::default(),
             deploy_precheck_callback: None,
             teardown_callback: None,
             build_callback: None,
@@ -374,7 +384,7 @@ impl AppState {
             acme_budget: crate::store::AcmeOrderBudget::default(),
             verify_limiter: VerifyLimiter::default(),
             project_gates: Arc::new(crate::project_gate::ProjectWriteGates::default()),
-            objectstore_evict: None,
+            objectstore: None,
             db_revoke_callback: None,
             db_backup_callback: None,
             db_restore_callback: None,

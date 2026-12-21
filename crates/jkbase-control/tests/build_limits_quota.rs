@@ -1,7 +1,7 @@
 //! `POST /projects/{id}/quota` through the real router: a tenant — even the project's owner —
 //! can't set its own build timeout or vCPUs (403, nothing written), whether or not the server
 //! has an admin token; the admin can. The unit tests cover `check_build_limits`; this proves
-//! the handler actually applies it before writing.
+//! the handler actually applies it before writing. The slow-tier limits follow the same rule.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -167,4 +167,40 @@ async fn only_the_operator_sets_the_offsite_backup_opt_in() {
         }
         let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+#[tokio::test]
+async fn a_tenant_cannot_grant_itself_the_slow_tier() {
+    let base = std::env::temp_dir().join(format!("jkbase-slow-quota-{}", std::process::id()));
+    let (addr, token, store) = serve(&base, Some(ADMIN)).await;
+    for body in [
+        json!({ "slow_storage_bytes_max": 1u64 << 40 }),
+        json!({ "slow_read_bytes_per_month": 1u64 << 40 }),
+        json!({ "max_buckets": 5, "slow_storage_bytes_max": 1 }),
+        json!({ "slow_storage_bytes_max": 0 }),
+    ] {
+        assert_eq!(set_quota(addr, &token, None, body.clone()).await, 403, "{body}");
+    }
+    let q = store.get_quota("app").unwrap();
+    assert_eq!((q.slow_storage_bytes_max, q.slow_read_bytes_per_month), (0, 0), "off by default");
+    assert_ne!(q.max_buckets, 5, "a refused body writes nothing");
+
+    let body = json!({ "slow_storage_bytes_max": 1u64 << 30, "slow_read_bytes_per_month": 1u64 << 29 });
+    assert_eq!(set_quota(addr, &token, Some(ADMIN), body).await, 200);
+    let q = store.get_quota("app").unwrap();
+    assert_eq!((q.slow_storage_bytes_max, q.slow_read_bytes_per_month), (1 << 30, 1 << 29));
+    // A tenant write of another cap leaves the grant alone; the GET reports it.
+    assert_eq!(set_quota(addr, &token, None, json!({ "max_buckets": 5 })).await, 200);
+    let got: serde_json::Value = reqwest::Client::new()
+        .get(format!("http://{addr}/projects/app/quota"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["slow_storage_bytes_max"], 1u64 << 30);
+    assert_eq!(got["slow_read_bytes_per_month"], 1u64 << 29);
+    let _ = std::fs::remove_dir_all(&base);
 }

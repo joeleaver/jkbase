@@ -114,6 +114,18 @@ pub(super) fn validate_manifest(config: &ProjectConfig) -> Result<()> {
             bail!("invalid {kind} name {name:?}: must be 1-64 chars of [A-Za-z0-9_-]");
         }
     }
+    // The routing tables this manifest becomes must pass the strict parse the host applies to
+    // them (`jkbase_routing::tables`: entry counts, size, site names), checked on the exact JSON
+    // `assemble` writes so the two can't drift. Otherwise a manifest with too many `[sites.*]`
+    // would build, ship, and then have its tables refused — every site gone.
+    if let Some(json) = config.sites_json() {
+        jkbase_routing::tables::parse_sites(json.as_bytes())
+            .map_err(|e| anyhow::anyhow!("[sites] refused: {e}"))?;
+    }
+    if let Some(json) = config.routes_json() {
+        jkbase_routing::tables::parse_routes(json.as_bytes())
+            .map_err(|e| anyhow::anyhow!("[routes] refused: {e}"))?;
+    }
     for (name, f) in &config.functions {
         if !path_ok(&f.source) {
             bail!(
@@ -283,6 +295,12 @@ pub(super) fn validate_manifest(config: &ProjectConfig) -> Result<()> {
     // live as a project that silently takes no mail.
     if let Some(mail) = &config.mail {
         mail.validate().context("[mail] section")?;
+    }
+
+    // Slow storage tier: a bad bucket name, prefix or an oversized table refuses the deploy here,
+    // before anything is built or committed (the set only moves at the commit point).
+    if let Some(storage) = &config.storage {
+        storage.validate().context("[storage] section")?;
     }
 
     // The managed DB is supervised in-VM under the reserved server name `rhypedb` and is

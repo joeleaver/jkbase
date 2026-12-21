@@ -14,8 +14,10 @@ use super::*;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectTombstone {
     pub project_id: String,
-    /// The tenant that owned the project when it was deleted (for the operator log only —
-    /// nothing is ever authorized against it).
+    /// The tenant that owned the project when it was deleted. Nothing is ever AUTHORIZED
+    /// against it, but billing relies on it: every cleanup pass charges the slow tier's early
+    /// deletes to this owner (`ObjectStoreHooks::release_root`), and the boot sweep leaves a
+    /// tombstoned id's object-store root to those passes for that reason.
     pub tenant_id: Option<String>,
     pub deleted_at: u64,
     /// Cleanup attempts that have failed so far.
@@ -25,7 +27,8 @@ pub struct ProjectTombstone {
 }
 
 impl Store {
-    /// Atomically remove `id`'s project row and leave a tombstone in its place. `None` (and
+    /// Atomically remove `id`'s project row (and its served deployment) and leave a tombstone in
+    /// its place. `None` (and
     /// nothing written) if the project doesn't exist. A tombstone already present (an earlier
     /// delete's cleanup still pending) is kept as is.
     pub fn tombstone_project(&self, id: &str) -> Result<Option<Project>> {
@@ -55,6 +58,9 @@ impl Store {
         // and none can be made for it after (P0-CAT-1).
         backup_catalogue::retire_in(&txn, id, None)?;
         db_incarnation::forget_in(&txn, id)?;
+        // The served deployment goes with the row: the deleted incarnation serves nothing from
+        // here on, and nothing of it is left for whoever registers the id next.
+        txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;
         txn.commit()?;
         Ok(Some(project))
     }

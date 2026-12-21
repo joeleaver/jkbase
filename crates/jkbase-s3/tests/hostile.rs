@@ -5,24 +5,57 @@ use jkbase_s3::{S3Client, S3Config};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Serve `replies` in order, one request per connection, then stop. Each reply is raw HTTP;
-/// a reply without `content-length` is ended by closing the connection.
-async fn provider(replies: Vec<Vec<u8>>) -> String {
+/// One scripted answer: raw HTTP bytes, or a head followed by spaces forever (a body no
+/// uncapped reader would ever finish).
+enum Reply {
+    Raw(Vec<u8>),
+    Endless(Vec<u8>),
+}
+
+/// Serve `replies` in order, one request per connection (its body drained), then stop. A
+/// reply without `content-length` is ended by closing the connection.
+async fn provider(replies: Vec<Reply>) -> String {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move {
         for reply in replies {
             let (mut s, _) = l.accept().await.unwrap();
             let mut req = Vec::new();
-            let mut buf = [0u8; 4096];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut buf = vec![0u8; 1 << 16];
+            let head_end = loop {
+                if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break req.len();
+                }
+                req.extend_from_slice(&buf[..n]);
+            };
+            let head = String::from_utf8_lossy(&req[..head_end]).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |v| v.trim().parse().unwrap());
+            let mut have = req.len() - head_end;
+            while have < len {
                 let n = s.read(&mut buf).await.unwrap();
                 if n == 0 {
                     break;
                 }
-                req.extend_from_slice(&buf[..n]);
+                have += n;
             }
-            let _ = s.write_all(&reply).await;
+            match reply {
+                Reply::Raw(r) => {
+                    let _ = s.write_all(&r).await;
+                }
+                Reply::Endless(head) => {
+                    if s.write_all(&head).await.is_ok() {
+                        let pad = vec![b' '; 1 << 16];
+                        while s.write_all(&pad).await.is_ok() {}
+                    }
+                }
+            }
             let _ = s.shutdown().await;
         }
     });
@@ -42,7 +75,11 @@ fn client(endpoint: String) -> S3Client {
     .unwrap()
 }
 
-fn reply(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
+fn reply(status: &str, headers: &[&str], body: &[u8]) -> Reply {
+    Reply::Raw(raw(status, headers, body))
+}
+
+fn raw(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
     let mut r = format!("HTTP/1.1 {status}\r\nconnection: close\r\n");
     for h in headers {
         r.push_str(h);
@@ -54,7 +91,7 @@ fn reply(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
     r
 }
 
-fn sized(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
+fn sized(status: &str, headers: &[&str], body: &[u8]) -> Reply {
     let len = format!("content-length: {}", body.len());
     let mut h = headers.to_vec();
     h.push(&len);
@@ -119,29 +156,124 @@ async fn ranges_must_be_the_bytes_asked_for() {
     assert_eq!(&c.get_range("k", "v", 10..14).await.unwrap()[..], b"wxyz");
 }
 
+/// Valid XML followed by whitespace forever: only a ceiling on the read ends it, so each of
+/// these would hang (and time out) without its cap.
+fn endless(status: &str, xml: &str) -> Reply {
+    Reply::Endless(raw(status, &[], xml.as_bytes()))
+}
+
+async fn finishes<T>(f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(20), f)
+        .await
+        .expect("an unbounded read: the call never finished")
+}
+
 #[tokio::test]
 async fn bodies_are_bounded() {
-    let huge = vec![b'x'; 40 << 20];
     let mut msg = b"<Error><Code>AccessDenied</Code><Message>".to_vec();
     msg.extend_from_slice("é".repeat(10_000).as_bytes());
     msg.extend_from_slice(b"</Message></Error>");
     let c = client(
         provider(vec![
             reply("403 Forbidden", &[], &msg), // long multi-byte message: no panic
-            reply("200 OK", &[], &huge),       // a listing page past its cap
-            sized("200 OK", &[], &huge[..(2 << 20)]), // a retention answer past its cap
-            reply("200 OK", &[], &huge),       // get_bytes past its max
+            endless("403 Forbidden", "<Error><Code>AccessDenied</Code>"),
+            endless(
+                "200 OK",
+                "<ListVersionsResult><IsTruncated>false</IsTruncated>",
+            ),
+            endless(
+                "200 OK",
+                "<Retention><Mode>COMPLIANCE</Mode>\
+                 <RetainUntilDate>2027-01-01T00:00:00Z</RetainUntilDate></Retention>",
+            ),
+            endless("200 OK", "abc"),
         ])
         .await,
     );
-    let e = c.get_bytes("k", "v", 10).await.unwrap_err();
+    let e = finishes(c.get_bytes("k", "v", 10)).await.unwrap_err();
     assert_eq!(e.code(), Some("AccessDenied"));
-    assert!(c.list_versions("", 10).await.is_err());
-    assert!(c.get_retention("k", "v").await.is_err());
-    assert!(c.get_bytes("k", "v", 1 << 20).await.is_err());
+    // Error bodies: only a prefix is read, and the code still comes through.
+    let e = finishes(c.get_bytes("k", "v", 10)).await.unwrap_err();
+    assert_eq!(e.code(), Some("AccessDenied"));
+    assert!(finishes(c.list_versions("", 10)).await.is_err());
+    assert!(finishes(c.get_retention("k", "v")).await.is_err());
+    assert!(finishes(c.get_bytes("k", "v", 1 << 20)).await.is_err());
 }
 
-fn page(key: &str, marker: (&str, &str)) -> Vec<u8> {
+#[tokio::test]
+async fn multipart_answers_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big");
+    std::fs::write(&src, vec![3u8; 6 << 20]).unwrap();
+    let created = "<InitiateMultipartUploadResult><UploadId>u1</UploadId>";
+    let c = client(
+        provider(vec![
+            // Create that never ends.
+            endless("200 OK", created),
+            // Create, two parts, then a completion that never ends; then the abort.
+            sized(
+                "200 OK",
+                &[],
+                format!("{created}</InitiateMultipartUploadResult>").as_bytes(),
+            ),
+            sized("200 OK", &["etag: \"p1\""], b""),
+            sized("200 OK", &["etag: \"p2\""], b""),
+            endless("200 OK", "<CompleteMultipartUploadResult><Key>k</Key>"),
+            sized("204 No Content", &[], b""),
+        ])
+        .await,
+    )
+    .with_multipart(5 << 20, 5 << 20)
+    .unwrap();
+    use jkbase_s3::StorageClass::Standard;
+    assert!(finishes(c.put_file("k", &src, Standard)).await.is_err());
+    assert!(finishes(c.put_file("k", &src, Standard)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_failed_completion_is_retried_only_when_transient() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big");
+    std::fs::write(&src, vec![3u8; 6 << 20]).unwrap();
+    let created =
+        b"<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>";
+    let failed = |code: &str| {
+        sized(
+            "200 OK",
+            &[],
+            format!("<Error><Code>{code}</Code></Error>").as_bytes(),
+        )
+    };
+    let c = client(
+        provider(vec![
+            sized("200 OK", &[], created),
+            sized("200 OK", &["etag: \"p1\""], b""),
+            sized("200 OK", &["etag: \"p2\""], b""),
+            failed("InternalError"),
+            sized(
+                "200 OK",
+                &["x-amz-version-id: v7"],
+                b"<CompleteMultipartUploadResult/>",
+            ),
+            // A permanent failure: not retried, then aborted.
+            sized("200 OK", &[], created),
+            sized("200 OK", &["etag: \"p1\""], b""),
+            sized("200 OK", &["etag: \"p2\""], b""),
+            failed("InvalidPart"),
+            sized("204 No Content", &[], b""),
+        ])
+        .await,
+    )
+    .with_multipart(5 << 20, 5 << 20)
+    .unwrap();
+    use jkbase_s3::StorageClass::Standard;
+    let put = finishes(c.put_file("k", &src, Standard)).await.unwrap();
+    assert_eq!(put.version_id, "v7");
+    let e = finishes(c.put_file("k", &src, Standard)).await.unwrap_err();
+    assert_eq!(e.code(), Some("InvalidPart"));
+}
+
+fn page(key: &str, marker: (&str, &str)) -> Reply {
     let x = format!(
         "<ListVersionsResult><IsTruncated>true</IsTruncated>\
          <NextKeyMarker>{}</NextKeyMarker><NextVersionIdMarker>{}</NextVersionIdMarker>\

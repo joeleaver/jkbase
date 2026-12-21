@@ -1,12 +1,14 @@
 pub mod db_ingress;
 pub mod db_preamble;
 pub mod db_relay;
+pub mod edge;
 pub mod l4_egress;
 pub mod l4_ingress;
 pub mod l4_plane;
 pub mod tls;
 
 mod body;
+mod control_path;
 mod forward;
 mod headers;
 mod host;
@@ -15,7 +17,9 @@ mod listen;
 mod tests;
 
 use body::{ProxyBody, full_body};
-use forward::{bad_gateway, forward_request, forward_to_api, not_found, payment_required};
+use forward::{
+    bad_gateway, forward_request, forward_to_api, not_found, not_found_plain, payment_required,
+};
 pub use headers::ClientInfo;
 use host::{extract_subdomain, is_platform_host, request_hostname, resolve_domain};
 use listen::{serve_http, serve_http_redirect, serve_https};
@@ -105,8 +109,6 @@ pub fn new_domain_map() -> DomainMap {
     Arc::new(RwLock::new(HashMap::new()))
 }
 
-
-
 pub struct ProxyConfig {
     pub http_port: u16,
     pub https_port: Option<u16>,
@@ -163,6 +165,8 @@ pub struct ProxyConfig {
     pub db_preauth_per_ip_max: usize,
     /// Per-project live DB-relay cap.
     pub db_max_per_project: usize,
+    /// The static edge (static-edge design, Part A). `None`: every request takes the VM path.
+    pub static_edge: Option<edge::StaticEdge>,
 }
 
 struct SharedState {
@@ -181,6 +185,7 @@ struct SharedState {
     relay_permits: Arc<tokio::sync::Semaphore>,
     /// The managed-DB reach-plane edge, or `None` when the ingress is not configured.
     db_ingress: Option<Arc<db_ingress::DbIngress>>,
+    static_edge: Option<edge::StaticEdge>,
 }
 
 /// Serve the data-plane proxy until `shutdown` is cancelled, then GRACEFULLY DRAIN in-flight
@@ -234,6 +239,7 @@ pub async fn serve(
         relay_idle_timeout: config.relay_idle_timeout,
         relay_permits: Arc::new(tokio::sync::Semaphore::new(config.max_concurrent_upgrades)),
         db_ingress,
+        static_edge: config.static_edge,
     });
 
     // [R-drain] A raw DB relay never EOFs on its own, so on shutdown force-close every live
@@ -306,8 +312,6 @@ pub async fn serve(
     let _ = conn_rx.recv().await;
     Ok(())
 }
-
-
 
 async fn proxy_request(
     shared: Arc<SharedState>,
@@ -383,6 +387,13 @@ async fn proxy_request(
         };
     }
 
+    // The platform's `/_jkbase/` control namespace is host→VM only: refuse it on EVERY tenant
+    // host (project, custom, wildcard, and unknown alike) before resolving, stamping activity
+    // or waking anything. 404, not 403, so a prober learns nothing. See `control_path`.
+    if control_path::is_platform_control_path(req.uri().path()) {
+        return Ok(not_found_plain());
+    }
+
     // Host-key: bare apex/www both resolve to the "www" landing project.
     let host_key = match subdomain.as_deref() {
         None | Some("www") => "www".to_string(),
@@ -416,13 +427,7 @@ async fn proxy_request(
     };
 
     if let Some(ip) = backend_ip {
-        return match forward_request(&shared, &ip, &project_id, site, client, req).await {
-            Ok(resp) => Ok(resp),
-            Err(e) => {
-                error!(project = %project_id, error = %e, "backend request failed");
-                Ok(bad_gateway())
-            }
-        };
+        return Ok(edge::answer_running(&shared, &ip, &project_id, site, client, req).await);
     }
 
     // Known but not running — wake the owning project, then forward.

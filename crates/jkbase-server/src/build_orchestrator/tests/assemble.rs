@@ -14,6 +14,22 @@ fn sidecars_written_only_when_present() {
     assert!(dir.join("_routes.json").exists());
     assert!(!dir.join("_sites.json").exists());
     assert!(!dir.join("_schedules.json").exists());
+    assert!(!dir.join("_slow.json").exists());
+}
+
+#[test]
+fn slow_sidecar_carries_the_validated_set() {
+    let job = JobDisk::for_test(&scratch_dir("jkb-slow"));
+    let dir = job.staged();
+    let cfg: ProjectConfig =
+        toml::from_str("[storage.slow]\npw-assets = [\"raw/\"]\n").unwrap();
+    write_sidecars(&mut &*job, dir, &render_sidecars(&cfg).unwrap()).unwrap();
+    let set = jkbase_common::config::SlowSet::from_sidecar(
+        &std::fs::read(dir.join("_slow.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(set.is_slow("pw-assets", "raw/a"));
+    assert!(!set.is_slow("pw-assets", "a"));
 }
 
 #[test]

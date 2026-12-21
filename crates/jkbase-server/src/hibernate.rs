@@ -384,6 +384,7 @@ mod tests {
             is_leader: Arc::new(AtomicBool::new(true)),
             platform_egress: PlatformEgress::default(),
             layer_caches: None,
+            served_deployments: Default::default(),
         }));
         let routing: jkbase_proxy::RoutingTable = Default::default();
         let domain_map: DomainMap = Default::default();
