@@ -318,24 +318,32 @@ fn no_reserve_after_a_revoke_commits_takes_mail() {
     let (store, path) = tmp_db();
     receiver(&store, "p1", "t1", "acme.test");
     let revoked = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(std::sync::Barrier::new(2));
     let worker = {
-        let (s, revoked) = (store.clone(), revoked.clone());
+        let (s, revoked, started) = (store.clone(), revoked.clone(), started.clone());
         std::thread::spawn(move || {
+            // One reserve before the revoke can start, then keep going until 20 began after it
+            // committed: the test can't pass by finishing before the revoke.
+            let first = reserve(&s, &in_id(0), "u0@acme.test");
+            started.wait();
             let mut late = Vec::new();
-            for n in 0..400 {
+            let mut n = 1;
+            while late.len() < 20 {
                 let after = revoked.load(Ordering::SeqCst);
                 let r = reserve(&s, &in_id(n), &format!("u{n}@acme.test"));
                 if after {
                     late.push(r);
                 }
+                n += 1;
             }
-            late
+            (first, late)
         })
     };
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    started.wait();
     store.revoke_mail("p1", "", NOW).unwrap();
     revoked.store(true, Ordering::SeqCst);
-    let late = worker.join().unwrap();
+    let (first, late) = worker.join().unwrap();
+    assert_eq!(first, InboundReserveResponse::Reserved);
     assert!(
         late.iter().all(|r| *r
             == InboundReserveResponse::Defer {
@@ -346,18 +354,13 @@ fn no_reserve_after_a_revoke_commits_takes_mail() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// What the store looked like before mail approval existed: drop the rows and the marker.
-fn unmigrate(store: &Store) {
+/// What the store looked like before mail approval existed: drop `projects`' rows and the marker.
+fn unmigrate(store: &Store, projects: &[&str]) {
     let txn = store.db.begin_write().unwrap();
     {
         let mut t = txn.open_table(MAIL_APPROVALS).unwrap();
-        let keys: Vec<String> = t
-            .iter()
-            .unwrap()
-            .map(|e| e.unwrap().0.value().to_string())
-            .collect();
-        for k in keys {
-            t.remove(k.as_str()).unwrap();
+        for p in projects {
+            t.remove(*p).unwrap();
         }
         txn.open_table(MAIL_GLOBAL)
             .unwrap()
@@ -376,11 +379,18 @@ fn the_migration_grants_approved_outbound_once() {
         store.approve_mail(p, "", 1).unwrap();
         store.request_mail_outbound(p, t, "receipts", 1).unwrap();
     }
-    store.approve_mail_outbound("a", 2).unwrap();
-    store.approve_mail_outbound("c", 2).unwrap();
+    // d: approved for outbound, then its mail revoked; the revoke is what the migration must keep.
+    project(&store, "d", "t1");
+    store.approve_mail("d", "", 1).unwrap();
+    store.request_mail_outbound("d", "t1", "", 1).unwrap();
+    for p in ["a", "c", "d"] {
+        store.approve_mail_outbound(p, 2).unwrap();
+    }
+    store.revoke_mail("d", "abuse", 2).unwrap();
     store.delete_project("c").unwrap();
     project(&store, "c", "t2");
-    unmigrate(&store);
+    let d_row = store.get_mail_approval("d").unwrap();
+    unmigrate(&store, &["a", "b", "c"]);
     assert!(!store.mail_outbound_approved("a").unwrap());
     drop(store);
 
@@ -401,6 +411,12 @@ fn the_migration_grants_approved_outbound_once() {
         store.get_mail_approval("c").unwrap().is_none(),
         "a former owner's approval"
     );
+    assert_eq!(
+        store.get_mail_approval("d").unwrap(),
+        d_row,
+        "an admin's revoke stands"
+    );
+    assert!(!store.mail_outbound_approved("d").unwrap());
 
     // Once only: a revoke after it survives every later start.
     store.revoke_mail("a", "", 3).unwrap();

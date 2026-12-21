@@ -347,7 +347,8 @@ pub(super) async fn admin_approve_mail_outbound(
             StatusCode::CONFLICT,
             Json(ErrorResponse {
                 error: format!(
-                    "project '{id}' isn't approved for mail; approve that first                      (jkbase mail approval approve {id})"
+                    "project '{id}' isn't approved for mail; approve that first \
+                     (jkbase mail approval approve {id})"
                 ),
             }),
         )

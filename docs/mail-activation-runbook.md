@@ -431,7 +431,8 @@ JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail approval approve mai
 jkbase mail approval status --project mail-smoke     # approved
 ```
 Undo: `JKBASE_ADMIN_TOKEN=$(cat ~/.jkbase/admin-token) jkbase mail approval revoke mail-smoke`
-(stops all its mail, deletes nothing; approving again restores it).
+(stops all its mail, deletes nothing; approving again restores it). The server is roll-forward
+only from here: an older binary ignores mail approval, so a rollback lifts every revoke.
 
 7.2a **Mail domain:**
 ```bash

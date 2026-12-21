@@ -5,7 +5,8 @@
 //! can neither be granted nor take effect. Phase 2 mailboxes hang off the same approval.
 //!
 //! Approval is `tenant_id`-bound like every mail row: it counts only while the project is still
-//! that tenant's, so a slug deleted and re-registered (by anyone) needs approving again. Nothing
+//! that tenant's, so a slug re-registered by another tenant needs approving again (teardown drops
+//! the row too, so normally the same tenant's does as well). Nothing
 //! caches it: every gate re-reads it in the transaction it decides in.
 //!
 //! **Revoking is a stop, not a teardown** (§4(f)): the row stays, `Revoked`, and nothing the

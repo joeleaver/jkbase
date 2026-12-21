@@ -44,7 +44,10 @@ async fn only_an_admin_approves_and_revokes() {
         json(admin_approve_mail(State(st.clone()), Path("a".into()), admin(), note("ok")).await)
             .await;
     assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("approved")));
-    assert_eq!(v["admin_note"], "ok");
+    assert_eq!(
+        (v["admin_note"].as_str(), v["tenant_id"].as_str()),
+        (Some("ok"), Some("t1"))
+    );
     let (s, v) =
         json(admin_revoke_mail(State(st.clone()), Path("a".into()), admin(), note("abuse")).await)
             .await;

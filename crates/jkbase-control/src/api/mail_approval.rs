@@ -31,6 +31,9 @@ pub struct ApprovalStatus {
 pub struct AdminApprovalStatus {
     #[serde(flatten)]
     pub status: ApprovalStatus,
+    /// Who owns the project now: an approval goes to its current owner, so an operator checks
+    /// this is who asked (a slug can change hands between request and approve).
+    pub tenant_id: String,
     pub admin_note: String,
 }
 
@@ -57,6 +60,7 @@ fn status_of(a: &MailApproval) -> ApprovalStatus {
 fn admin_status_of(a: &MailApproval) -> AdminApprovalStatus {
     AdminApprovalStatus {
         status: status_of(a),
+        tenant_id: a.tenant_id.clone(),
         admin_note: a.admin_note.clone(),
     }
 }

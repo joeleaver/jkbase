@@ -691,15 +691,23 @@ Outbound is **off by default**, and the gates are absolute caps, per `smarter-l4
   - **Revoke stops everything and deletes nothing.** The row stays `revoked` (a tenant's request
     can't reopen it). Our DKIM and bounce records leave DNS on the next reconcile pass, and the
     provisioner tears down the SES tenant and identities, as when outbound approval is lost.
-    Sends are refused and spooled mail is dropped at the edge's re-check. New inbound gets
+    Each gate takes it from its next decision: a send already authorized, or an inbound copy
+    already being posted to the app, finishes. Sends are refused and spooled mail is dropped at
+    the edge's re-check. New inbound gets
     `550 5.7.1` like a domain we don't host. Inbound the edge had already accepted (reserved
     before the revoke) is recorded and **held**, not dropped, and delivered if approval comes back
     within the retry window. Mail domains, DKIM keys, the outbound row (its state, `mail_id`,
     warm-up and pauses) and suppressions are all kept, so an approve restores everything under the
-    same names, with no DNS change by the tenant.
+    same names, with no DNS change by the tenant. Two things still run: the 7-day sweep of mail
+    domains that were never verified (verify is refused while revoked, so one mid-verification is
+    lost and must be added again), and bounce and unsubscribe events to the project's event
+    outbox, so its own suppression records stay true.
+  - **Roll-forward only.** An older binary ignores mail approval: rolled back, a revoked project's
+    inbound and (if outbound-approved) sends come back until the next upgrade.
   - **Migration.** Mail approval arrived after D11. On first start, every project whose outbound
     was approved (for its current owner) is granted mail approval, once (a marker in
-    `mail_global`); a mere outbound request implies nothing. Prod had no mail domains and no
+    `mail_global`); a mere outbound request implies nothing, and a project that only received
+    mail is refused from then on until approved. Prod had no mail domains and no
     outbound requests at the time (checked 2026-12-21), so it granted nothing there.
 - **Outbound approval (D11, decided), on top of mail approval.** Outbound is off for every project, and every free account. Only an
   admin turns it on (`jkbase mail outbound approve <project>`, admin token). `jkbase mail outbound

@@ -63,6 +63,18 @@ fn print_status(v: &Value) {
         v["project_id"].as_str().unwrap_or(""),
         v["state"].as_str().unwrap_or("")
     );
+    if let Some(t) = v["tenant_id"].as_str() {
+        println!("  Owner: {t}");
+    }
+    for (label, key) in [
+        ("Requested", "requested_unix"),
+        ("Approved", "approved_unix"),
+        ("Revoked", "revoked_unix"),
+    ] {
+        if let Some(t) = v[key].as_u64() {
+            println!("  {label}: {}", super::db::fmt_ms(t.saturating_mul(1000)));
+        }
+    }
     if let Some(n) = v["request_note"].as_str().filter(|n| !n.is_empty()) {
         println!("  Request: {n}");
     }

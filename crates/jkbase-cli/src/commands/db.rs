@@ -198,7 +198,7 @@ fn describe_rewrite_covers(body: &serde_json::Value) -> anyhow::Result<String> {
 }
 
 /// Format a unix-ms timestamp as a compact UTC string without pulling in chrono.
-fn fmt_ms(ms: u64) -> String {
+pub(super) fn fmt_ms(ms: u64) -> String {
     let secs = ms / 1000;
     // Days since epoch → y/m/d via a civil-from-days conversion (Howard Hinnant's algorithm).
     let days = (secs / 86400) as i64;
