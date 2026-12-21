@@ -29,8 +29,9 @@
 
 use super::*;
 
-/// The minimum a slow object is billed for, from its write.
-pub const SLOW_MIN_RETENTION_SECS: u64 = 30 * 86_400;
+/// The minimum a slow object is billed for, from its write: the price list's
+/// (`jkbase_common::slow_tier::PRICING`), so the ledger and the estimate can't disagree.
+pub const SLOW_MIN_RETENTION_SECS: u64 = jkbase_common::slow_tier::MIN_BILLED_SECS;
 /// Longest segment id accepted (engine ids are short hex; this is a sanity bound).
 pub(super) const MAX_SEGMENT_ID: usize = 128;
 const DAY: u64 = 86_400;
@@ -197,6 +198,27 @@ impl Store {
             .iter()
             .filter(|r| r.project_id == project_id && r.expires_at() > month_start)
             .fold(0u64, |acc, r| acc.saturating_add(r.bytes)))
+    }
+
+    /// For display: `project_id`'s ledger rows that counted at some point in the UTC month
+    /// containing `now`, as the cost estimate takes them.
+    pub fn project_early_delete_rows(
+        &self,
+        owner: LedgerOwner<'_>,
+        project_id: &str,
+        now: u64,
+    ) -> Result<Vec<jkbase_common::slow_tier::EarlyDeleteRow>> {
+        let month_start = month_start_epoch(now);
+        Ok(self
+            .ledger_rows(owner)?
+            .into_iter()
+            .filter(|r| r.project_id == project_id && r.expires_at() > month_start)
+            .map(|r| jkbase_common::slow_tier::EarlyDeleteRow {
+                bytes: r.bytes,
+                written_at: r.latest_write,
+                expires_at: r.expires_at(),
+            })
+            .collect())
     }
 
     /// Drop ledger rows that ran out before the current month began (kept that long for the

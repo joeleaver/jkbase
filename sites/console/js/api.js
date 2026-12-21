@@ -1,0 +1,164 @@
+import { render } from "./render.js";
+import { API, EMAIL_KEY, TOKEN_KEY, state } from "./state.js";
+
+// --- API helpers ---
+
+export function api(method, path, body) {
+  var headers = { "Content-Type": "application/json" };
+  if (state.token) {
+    headers["Authorization"] = "Bearer " + state.token;
+  }
+  var opts = { method: method, headers: headers };
+  if (body) {
+    opts.body = JSON.stringify(body);
+  }
+  return fetch(API + path, opts).then(function(res) {
+    if (res.status === 401) {
+      logout();
+      throw new Error("Session expired. Please sign in again.");
+    }
+    if (res.status === 204) {
+      return null;
+    }
+    return res.json().then(function(data) {
+      if (!res.ok) {
+        throw new Error(data.error || data.message || "Request failed (" + res.status + ")");
+      }
+      return data;
+    });
+  });
+}
+
+// --- Auth ---
+
+export function logout() {
+  state.token = null;
+  state.email = null;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(EMAIL_KEY);
+  state.view = "auth";
+  state.projects = [];
+  state.currentProject = null;
+  state.error = null;
+  state.success = null;
+  state.sidebarOpen = false;
+  state.dropdownOpen = false;
+  render();
+}
+
+export function verifyToken() {
+  api("GET", "/me").then(function(me) {
+    state.email = me.email;
+    localStorage.setItem(EMAIL_KEY, me.email);
+    state.view = "console";
+    render();
+    loadProjects();
+  }).catch(function() {
+    state.token = null;
+    localStorage.removeItem(TOKEN_KEY);
+    state.view = "auth";
+    render();
+  });
+}
+
+export function doRegister(email, password) {
+  state.error = null;
+  state.loading = true;
+  render();
+  api("POST", "/register", { email: email, password: password }).then(function(data) {
+    state.token = data.token;
+    state.email = email;
+    localStorage.setItem(TOKEN_KEY, data.token);
+    localStorage.setItem(EMAIL_KEY, email);
+    state.loading = false;
+    state.view = "token-reveal";
+    state.revealedToken = data.token;
+    render();
+  }).catch(function(e) {
+    state.loading = false;
+    state.error = e.message;
+    render();
+  });
+}
+
+export function doLogin(email, password) {
+  state.error = null;
+  state.loading = true;
+  render();
+  api("POST", "/login", { email: email, password: password }).then(function(data) {
+    state.token = data.token;
+    state.email = email;
+    localStorage.setItem(TOKEN_KEY, data.token);
+    localStorage.setItem(EMAIL_KEY, email);
+    state.loading = false;
+    state.view = "console";
+    render();
+    loadProjects();
+  }).catch(function(e) {
+    state.loading = false;
+    state.error = e.message;
+    render();
+  });
+}
+
+// --- Projects ---
+
+export function loadProjects() {
+  state.loading = true;
+  state.error = null;
+  render();
+  api("GET", "/projects").then(function(projects) {
+    state.projects = projects;
+    state.loading = false;
+    // If we had a current project, update its data from the fresh list
+    if (state.currentProject) {
+      var updated = projects.filter(function(p) { return p.id === state.currentProject.id; })[0];
+      if (updated) {
+        state.currentProject = updated;
+      } else {
+        // Project was deleted
+        state.currentProject = null;
+        state.projectTab = "overview";
+      }
+    }
+    render();
+  }).catch(function(e) {
+    state.loading = false;
+    state.error = e.message;
+    render();
+  });
+}
+
+export function createProject(name) {
+  state.error = null;
+  state.loading = true;
+  render();
+  api("POST", "/projects", { name: name }).then(function() {
+    state.showNewProjectModal = false;
+    state.loading = false;
+    render();
+    loadProjects();
+  }).catch(function(e) {
+    state.loading = false;
+    state.error = e.message;
+    render();
+  });
+}
+
+export function deleteProject(id) {
+  state.error = null;
+  state.deleteConfirm = false;
+  state.loading = true;
+  render();
+  api("DELETE", "/projects/" + id).then(function() {
+    state.loading = false;
+    state.currentProject = null;
+    state.projectTab = "overview";
+    render();
+    loadProjects();
+  }).catch(function(e) {
+    state.loading = false;
+    state.error = e.message;
+    render();
+  });
+}

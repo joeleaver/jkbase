@@ -17,7 +17,7 @@ Joe, 2026-12-18, for the customer slow tier:
   is confirmed, and freed only after the remote copy answers for its exact version at the sealed size. A copy found missing
   before that puts the object back on its local copy. **After the local copy is freed, a provider loss of the object is
   a data loss.** A read of a lost object fails with an error, never empty or partial bytes.
-- **The price:** $12 per TB-month stored, reads $10 per TB, the provider's 30-day minimum per object passed through.
+- **The price:** $12 per TB-month stored, reads $10 per TB, a TB (10^12 bytes) everywhere, the provider's 30-day minimum per object passed through.
 - **No separate OVH account.** Customer slow-tier files use the existing account. Public launch is gated only on the
   full on-server trial passing.
 - **Isolation inside the account:** customer slow-tier buckets are separate from backup buckets, and S3 keys are
@@ -420,8 +420,9 @@ backoff), and each project's usage shows its bytes awaiting release.
   request" and no waiting hours. In the trial small reads usually started in 0.1 to 0.2 seconds, with one at 0.6. It isn't a promise.
 - **Moving back** is a button or a copy onto itself. The S3 copy operation doesn't exist in our store
   yet, so it has to be added.
-- **Price, decided 2026-12-18: $12 per TB-month**, reads $10 per TB, the 30-day minimum per object
-  passed through. One OVH copy costs about $4.06/TB plus $4.06/TB read; two would cost about $8.12/TB. R2's equivalent is $10/TB plus $10/TB read, and
+- **Price, decided 2026-12-18: $12 per TB-month**, reads $10 per TB, TB (10^12 bytes), the 30-day minimum per object
+  passed through. It lives in one constant, `jkbase_common::slow_tier::PRICING`; customers see it, their figures and the
+  month's estimate at `GET /projects/{id}/slow-tier`, in `jkbase slow-tier` and on the console's Storage tab. One OVH copy costs about $4.06/TB plus $4.06/TB read; two would cost about $8.12/TB. R2's equivalent is $10/TB plus $10/TB read, and
   B2 is $6.95/TB, so we'd be selling convenience, not the lowest price.
 - **What we promise:** encrypted, and the number of copies we really keep: one, in Virginia (2026-12-18). We
   don't advertise two until there are two. Once an object's local copy is freed, losing the provider copy loses the object. **What we must say plainly:** deleting
