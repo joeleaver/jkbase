@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Tests for tools/ci/scope.py: what a PR's CI covers. Run: python3 tools/ci/scope.test.py"""
+
+import importlib.util
+import os
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("scope", os.path.join(HERE, "scope.py"))
+scope = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scope)
+
+# common <- control <- server ; common <- cli ; substrate standalone; sdk/rust client.
+PKGS = {
+    "jkbase-common": ("crates/jkbase-common/", set()),
+    "jkbase-control": ("crates/jkbase-control/", {"jkbase-common"}),
+    "jkbase-server": ("crates/jkbase-server/", {"jkbase-control", "jkbase-substrate"}),
+    "jkbase-cli": ("crates/jkbase-cli/", {"jkbase-common"}),
+    "jkbase-substrate": ("crates/jkbase-substrate/", set()),
+    "jkbase-objectstore-client": ("sdk/rust/", set()),
+}
+
+
+def run(files, compiled_md=()):
+    orig = (scope.changed_files, scope.workspace, scope.included_markdown)
+    scope.changed_files = lambda base: list(files)
+    scope.workspace = lambda root: PKGS
+    scope.included_markdown = lambda root: set(compiled_md)
+    try:
+        return scope.render(scope.scope("pr", "BASE", "/repo"))
+    finally:
+        scope.changed_files, scope.workspace, scope.included_markdown = orig
+
+
+class DocsOnly(unittest.TestCase):
+    def test_docs_paths_pass_without_building(self):
+        for files in (
+            ["CLAUDE.md"],
+            ["docs/ci-tiers.md", "docs/diagram.svg"],
+            [".claude/rules/x.md", "README.md", "crates/jkbase-cli/NOTES.md"],
+        ):
+            self.assertEqual(run(files)["docs_only"], "true", files)
+
+    def test_any_code_or_config_is_not_docs_only(self):
+        for f in (
+            ".github/workflows/ci.yml",
+            "Cargo.toml",
+            "Cargo.lock",
+            "tools/ci/scope.py",
+            "crates/jkbase-common/src/lib.rs",
+            ".claude/settings.json",
+        ):
+            self.assertEqual(run(["docs/a.md", f])["docs_only"], "false", f)
+
+    def test_compiled_markdown_is_code(self):
+        out = run(["crates/jkbase-cli/README.md"], compiled_md={"crates/jkbase-cli/README.md"})
+        self.assertEqual(out["docs_only"], "false")
+        self.assertEqual(out["test_args"], "-p jkbase-cli")
+
+    def test_docs_mode_agrees_and_needs_no_cargo(self):
+        orig = (scope.changed_files, scope.workspace, scope.included_markdown)
+        scope.workspace = lambda root: self.fail("docs mode must not run cargo metadata")
+        scope.included_markdown = lambda root: set()
+        try:
+            for files, want in ((["docs/a.md"], True), (["docs/a.md", "x.rs"], False), ([], False)):
+                scope.changed_files = lambda base, f=files: list(f)
+                self.assertIs(scope.docs_only("BASE", "/repo"), want, files)
+        finally:
+            scope.changed_files, scope.workspace, scope.included_markdown = orig
+
+    def test_empty_diff_runs_everything(self):
+        out = run([])
+        self.assertEqual((out["docs_only"], out["full"]), ("false", "true"))
+
+
+class Selection(unittest.TestCase):
+    def test_leaf_crate_alone(self):
+        out = run(["crates/jkbase-cli/src/main.rs"])
+        self.assertEqual((out["full"], out["test_args"]), ("false", "-p jkbase-cli"))
+        self.assertEqual(out["substrate"], "false")
+
+    def test_dependents_follow_transitively(self):
+        out = run(["crates/jkbase-common/src/lib.rs"])
+        self.assertEqual(
+            out["test_args"], "-p jkbase-cli -p jkbase-common -p jkbase-control -p jkbase-server"
+        )
+
+    def test_substrate_flag(self):
+        self.assertEqual(run(["crates/jkbase-substrate/src/lib.rs"])["substrate"], "true")
+
+    def test_unowned_path_runs_everything(self):
+        for f in ("Cargo.lock", "rust-toolchain.toml", "sites/www/install.sh", "tools/dev", "images/x"):
+            out = run(["crates/jkbase-cli/src/main.rs", f])
+            self.assertEqual((out["full"], out["test_args"]), ("true", "--workspace"), f)
+            self.assertEqual(out["substrate"], "true", f)
+
+    def test_js_sdk_only_skips_rust_tests(self):
+        out = run(["sdk/js/objectstore.mjs"])
+        self.assertEqual((out["docs_only"], out["full"], out["rust"]), ("false", "false", "false"))
+
+    def test_sdk_rust_is_a_crate_not_js(self):
+        self.assertEqual(run(["sdk/rust/src/lib.rs"])["test_args"], "-p jkbase-objectstore-client")
+
+    def test_push_is_always_full(self):
+        out = scope.render(scope.scope("push", None, "/repo"))
+        self.assertEqual((out["docs_only"], out["full"], out["test_args"]), ("false", "true", "--workspace"))
+
+
+class RealGit(unittest.TestCase):
+    """changed_files and included_markdown against a real repository, not stubs."""
+
+    def test_rename_lists_both_paths_and_included_md_resolves(self):
+        with tempfile.TemporaryDirectory() as d:
+            g = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            g("init", "-q")
+            g("config", "user.email", "t@t")
+            g("config", "user.name", "t")
+            os.makedirs(f"{d}/crates/a/src/target")
+            os.makedirs(f"{d}/crates/a/target")
+            open(f"{d}/crates/a/Cargo.toml", "w").write("")
+            open(f"{d}/crates/a/src/lib.rs", "w").write('#![doc = include_str!("../README.md")]\n')
+            # A source module named `target` is scanned; a crate's build dir is not.
+            open(f"{d}/crates/a/src/target/m.rs", "w").write('include_str!("../../M.md")\n')
+            open(f"{d}/crates/a/target/x.rs", "w").write('include_str!("../IGNORED.md")\n')
+            open(f"{d}/crates/a/README.md", "w").write("x\n")
+            open(f"{d}/crates/a/old.txt", "w").write("x\n")
+            g("add", "-A")
+            g("commit", "-qm", "a")
+            g("mv", "crates/a/old.txt", "docs-new.txt")
+            g("commit", "-qm", "b")
+            cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                self.assertEqual(sorted(scope.changed_files("HEAD~1")), ["crates/a/old.txt", "docs-new.txt"])
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(scope.included_markdown(d), {"crates/a/README.md", "crates/a/M.md"})
+
+
+if __name__ == "__main__":
+    unittest.main()

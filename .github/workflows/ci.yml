@@ -1,11 +1,21 @@
 name: CI
 
+# Two tiers from one workflow (docs/ci-tiers.md):
+# - per PR: clippy + build checks over the whole workspace, but `cargo test` only for the crates the
+#   PR changes and their dependents (tools/ci/scope.py). A docs-only PR passes every job here
+#   without building: the check runs and succeeds, it is never skipped or path-filtered, because
+#   these jobs are required on `develop` and a path-filtered required check stays pending forever.
+# - per landing: every push to `develop` runs everything, then `landing-gate` records a deployment
+#   to the `landing` environment. `main` takes only commits with that deployment, so promotion
+#   (`git push origin <sha>:main`) can only move it to a commit whose landing run passed.
+# No `push: main` trigger: main only ever receives commits that already passed here.
 on:
   push:
-    branches: [main]
+    branches: [develop]
   pull_request:
 
-# Supersede in-flight runs on the same ref.
+# Supersede in-flight runs on the same ref: on `develop`, a quick run of merges makes one landing run
+# cover several (an older commit just never gets promoted).
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -18,20 +28,40 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2 # a PR checks out its merge commit: HEAD^1 is the base it merges into
+
+      # What this run covers. Push (landing): everything. PR: the merge commit's diff against
+      # its base; fails closed (red) if that diff can't be computed.
+      - name: Scope
+        id: scope
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            [ "$(git rev-list --parents -n1 HEAD | wc -w)" = 3 ] \
+              || { echo "::error::expected a PR merge commit at HEAD"; exit 1; }
+            out="$(python3 tools/ci/scope.py pr HEAD^1)"
+          else
+            out="$(python3 tools/ci/scope.py push)"
+          fi
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
 
       - name: System dependencies
+        if: steps.scope.outputs.docs_only != 'true'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
 
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.scope.outputs.docs_only != 'true'
         with:
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.scope.outputs.docs_only != 'true'
 
       # NOTE: deliberately no `cargo fmt --check` — the tree carries heavy
       # pre-existing rustfmt drift that a format gate would flag wholesale.
 
       - name: Clippy (workspace, warnings = errors)
+        if: steps.scope.outputs.docs_only != 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       # `--all-targets` unifies dev-dependency features into the library build, which
@@ -39,6 +69,7 @@ jobs:
       # `DeployLockWitness::standalone()`). Check the server WITHOUT test targets so
       # production code that calls a test-only helper fails here, not at release build.
       - name: Check jkbase-server without test-support
+        if: steps.scope.outputs.docs_only != 'true'
         run: cargo check -p jkbase-server
 
       # Build-mirror CA isolation (invariant I-3): the build-mirror CA is baked ONLY
@@ -46,6 +77,7 @@ jobs:
       # image — neither the runtime apko configs nor the runtime-layer builder may
       # reference it, or a tenant app would trust a CA that can impersonate registries.
       - name: Build-mirror CA never in runtime path (I-3)
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           if grep -RnE 'jkbase-build-ca|BUILD_CA_CERT' \
                images/apko/run-*.apko.yaml tools/build-base-layer.sh; then
@@ -61,6 +93,7 @@ jobs:
       # trust the host OS store — which on a mirror host has the build CA appended. Fail
       # if reqwest ever resolves with native roots.
       - name: Mirror upstream leg uses webpki roots only (I-2)
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           # Capture the feature tree once and FAIL CLOSED: if cargo tree errors or
           # reqwest stops resolving (rename/removal/resolver change), an empty/garbled
@@ -81,8 +114,9 @@ jobs:
       # Runs the substrate neutrality grep gate + the trybuild role-trait
       # compile-fail check too. KVM/root/network-gated tests are #[ignore]d, so
       # they are skipped on the runner.
-      - name: Test (workspace)
-        run: cargo test --workspace
+      - name: Test (changed crates + dependents; workspace on landing)
+        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.rust == 'true'
+        run: cargo test ${{ steps.scope.outputs.test_args }}
 
       # The substrate's optional cluster backends are feature-gated (off by
       # default, so the line above never compiles them). Exercise each backend's
@@ -91,8 +125,10 @@ jobs:
       # contract tests are #[ignore]d and run only with --ignored + a server.
       # etcd-client compiles protobufs at build time, hence protoc.
       - name: Install protoc (etcd backend builds protobufs)
+        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.substrate == 'true'
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Substrate cluster backends (feature-gated)
+        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.substrate == 'true'
         run: |
           cargo clippy -p jkbase-substrate --features s3 --all-targets -- -D warnings
           cargo test -p jkbase-substrate --features s3
@@ -107,10 +143,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      # Docs-only PRs pass here without running anything (same rule as build-test-lint's Scope).
+      - name: Scope
+        id: scope
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            [ "$(git rev-list --parents -n1 HEAD | wc -w)" = 3 ] \
+              || { echo "::error::expected a PR merge commit at HEAD"; exit 1; }
+            out="$(python3 tools/ci/scope.py docs HEAD^1)"
+          else
+            out="docs_only=false"
+          fi
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
+        if: steps.scope.outputs.docs_only != 'true'
         with:
           node-version: "22"
       - name: SDK SigV4 cross-validation
+        if: steps.scope.outputs.docs_only != 'true'
         run: node --test sdk/js/objectstore.test.mjs
 
   # Ops tooling with its own tests: the rhypedb engine-downgrade guard that
@@ -119,7 +171,40 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      # Docs-only PRs pass here without running anything (same rule as build-test-lint's Scope).
+      - name: Scope
+        id: scope
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            [ "$(git rev-list --parents -n1 HEAD | wc -w)" = 3 ] \
+              || { echo "::error::expected a PR merge commit at HEAD"; exit 1; }
+            out="$(python3 tools/ci/scope.py docs HEAD^1)"
+          else
+            out="docs_only=false"
+          fi
+          printf '%s\n' "$out" | tee -a "$GITHUB_OUTPUT"
       - name: rhypedb cover guard
+        if: steps.scope.outputs.docs_only != 'true'
         run: python3 tools/rhypedb-cover-guard.test.py
+      - name: CI scope selection (tools/ci/scope.py)
+        if: steps.scope.outputs.docs_only != 'true'
+        run: python3 tools/ci/scope.test.py
       - name: runtime bridge egress policy (netns)
+        if: steps.scope.outputs.docs_only != 'true'
         run: sudo tools/setup-bridge.test.sh
+
+  # Per landing: the commit `main` may be promoted to. Runs only for a push to `develop`, and only
+  # when every job above succeeded (the implicit `success()` of `needs`: a failed, cancelled or
+  # skipped job skips this one). Its job records a deployment to the `landing` environment, whose
+  # branch policy allows `develop` alone, and `main`'s ruleset requires that deployment on any commit
+  # pushed to it. No step here does anything: the successful deployment IS the gate.
+  landing-gate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    needs: [build-test-lint, js-sdk, tools]
+    runs-on: ubuntu-latest
+    environment: landing
+    steps:
+      - name: Landing tier passed
+        run: echo "landing passed for $GITHUB_SHA; promote with git push origin $GITHUB_SHA:main"
