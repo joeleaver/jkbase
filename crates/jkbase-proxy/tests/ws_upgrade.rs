@@ -99,15 +99,12 @@ async fn spawn_http_200_backend() -> u16 {
     port
 }
 
-/// Bind to port 0 and release it. There is a small race before `serve()` re-binds —
-/// see [`spawn_proxy`], which surfaces the real bind error if it loses that race.
-async fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A bound loopback listener for the proxy, and its port. The listener itself goes to
+/// `serve` via `http_listener`: binding, dropping and re-binding the port races parallel tests.
+async fn proxy_listener() -> (TcpListener, u16) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    (l, port)
 }
 
 fn base_config(proxy_port: u16) -> ProxyConfig {
@@ -140,8 +137,7 @@ fn base_config(proxy_port: u16) -> ProxyConfig {
 }
 
 /// Spawn `serve()` and return a receiver that yields its error string if it ever
-/// returns `Err` (e.g. a bind failure when `free_port`'s port was taken in the race
-/// window). [`connect_proxy`] consults it so a startup failure reports the REAL error
+/// returns `Err` (e.g. a TLS or listener setup failure). [`connect_proxy`] consults it so a startup failure reports the REAL error
 /// instead of a misleading "proxy never came up".
 fn spawn_proxy(config: ProxyConfig, routes: RoutingTable) -> oneshot::Receiver<String> {
     let (tx, rx) = oneshot::channel();
@@ -194,10 +190,11 @@ async fn read_head(sock: &mut TcpStream) -> String {
 #[tokio::test]
 async fn proxy_relays_websocket_upgrade_via_api() {
     let backend_port = spawn_echo_upgrade_backend().await;
-    let proxy_port = free_port().await;
+    let (listener, proxy_port) = proxy_listener().await;
 
     let routes: RoutingTable = Arc::new(RwLock::new(HashMap::new()));
     let mut config = base_config(proxy_port);
+    config.http_listener = Some(listener);
     config.api_addr = Some(format!("127.0.0.1:{backend_port}"));
     let mut err = spawn_proxy(config, routes);
     let mut client = connect_proxy(proxy_port, &mut err).await;
@@ -244,7 +241,7 @@ async fn proxy_relays_websocket_upgrade_via_tenant_path() {
     // The tenant path (forward_request) hard-coded `:80` before; backend_port makes it
     // testable against a local echo server.
     let backend_port = spawn_echo_upgrade_backend().await;
-    let proxy_port = free_port().await;
+    let (listener, proxy_port) = proxy_listener().await;
 
     let domains = new_domain_map();
     domains.write().await.insert(
@@ -262,6 +259,7 @@ async fn proxy_relays_websocket_upgrade_via_tenant_path() {
         .insert("myapp".to_string(), "127.0.0.1".to_string());
 
     let mut config = base_config(proxy_port);
+    config.http_listener = Some(listener);
     config.domains = Some(domains);
     config.backend_port = backend_port;
     let mut err = spawn_proxy(config, routes.clone());
@@ -297,7 +295,7 @@ async fn proxy_relays_websocket_upgrade_via_tenant_path() {
 #[tokio::test]
 async fn non_upgrade_response_is_buffered_and_sanitized() {
     let backend_port = spawn_http_200_backend().await;
-    let proxy_port = free_port().await;
+    let (listener, proxy_port) = proxy_listener().await;
 
     let domains = new_domain_map();
     domains.write().await.insert(
@@ -315,6 +313,7 @@ async fn non_upgrade_response_is_buffered_and_sanitized() {
         .insert("myapp".to_string(), "127.0.0.1".to_string());
 
     let mut config = base_config(proxy_port);
+    config.http_listener = Some(listener);
     config.domains = Some(domains);
     config.backend_port = backend_port;
     let mut err = spawn_proxy(config, routes);
@@ -424,7 +423,7 @@ async fn websocket_frame_flow_restamps_activity() {
     // wake-on-WS: byte flow over an already-upgraded WebSocket must re-stamp the shared
     // ActivityTracker, or the idle loop would hibernate the VM out from under a live socket.
     let backend_port = spawn_echo_upgrade_backend().await;
-    let proxy_port = free_port().await;
+    let (listener, proxy_port) = proxy_listener().await;
 
     let domains = new_domain_map();
     domains.write().await.insert(
@@ -443,6 +442,7 @@ async fn websocket_frame_flow_restamps_activity() {
 
     let tracker: ActivityTracker = Arc::new(RwLock::new(HashMap::new()));
     let mut config = base_config(proxy_port);
+    config.http_listener = Some(listener);
     config.domains = Some(domains);
     config.backend_port = backend_port;
     config.activity_tracker = Some(tracker.clone());
@@ -494,7 +494,7 @@ async fn streamed_response_streams_through_activity_wrapper() {
     // re-stamp — the request-start stamp covers it; the >interval re-stamp is unit- + on-box-
     // tested, since the 30s throttle can't be observed in a fast in-process test.)
     let backend_port = spawn_delayed_stream_backend().await;
-    let proxy_port = free_port().await;
+    let (listener, proxy_port) = proxy_listener().await;
 
     let domains = new_domain_map();
     domains.write().await.insert(
@@ -513,6 +513,7 @@ async fn streamed_response_streams_through_activity_wrapper() {
 
     let tracker: ActivityTracker = Arc::new(RwLock::new(HashMap::new()));
     let mut config = base_config(proxy_port);
+    config.http_listener = Some(listener);
     config.domains = Some(domains);
     config.backend_port = backend_port;
     config.activity_tracker = Some(tracker.clone());
@@ -568,7 +569,7 @@ async fn unsolicited_backend_101_becomes_502() {
     // The echo backend 101s regardless; a NON-upgrade client request means there is
     // no client upgrade to splice to, so the proxy must answer 502 (not a spurious 101).
     let backend_port = spawn_echo_upgrade_backend().await;
-    let proxy_port = free_port().await;
+    let (listener, proxy_port) = proxy_listener().await;
 
     let domains = new_domain_map();
     domains.write().await.insert(
@@ -586,6 +587,7 @@ async fn unsolicited_backend_101_becomes_502() {
         .insert("myapp".to_string(), "127.0.0.1".to_string());
 
     let mut config = base_config(proxy_port);
+    config.http_listener = Some(listener);
     config.domains = Some(domains);
     config.backend_port = backend_port;
     let mut err = spawn_proxy(config, routes);

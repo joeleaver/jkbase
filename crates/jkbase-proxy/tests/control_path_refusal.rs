@@ -96,12 +96,9 @@ fn target(project: &str) -> DomainTarget {
 async fn control_namespace_is_refused_on_every_tenant_host_without_waking() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let backend_port = spawn_backend(seen.clone()).await;
-    let proxy_port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Pre-bound and handed to `serve` (never bind-drop-rebind: a parallel test can take the port).
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
 
     // `running` is up (routed); `shop.example.com` (custom) and `*.games.example.org`
     // (wildcard) belong to a hibernated project the proxy would have to wake.
@@ -135,7 +132,7 @@ async fn control_namespace_is_refused_on_every_tenant_host_without_waking() {
         backend_port,
         relay_idle_timeout: Duration::from_secs(600),
         max_concurrent_upgrades: 64,
-        http_listener: None,
+        http_listener: Some(proxy_listener),
         https_listener: None,
         db_auth_callback: None,
         db_relay_registry: None,
