@@ -1,0 +1,338 @@
+//! Swapping a staged root in for the live one, so that a crash anywhere leaves the project with
+//! either its old object store or the restored one, whole, and a rerun finishes the job.
+//!
+//! - **The marker** ([`RESTORE_MARKER`]) goes down, durable, before anything live moves and comes
+//!   up last. While it exists the slow tier's provider check deletes nothing, whoever reads it
+//!   ([`crate::slow_remote::provider_check`]); its content is ours alone and says which restore is under way.
+//! - **One exchange.** The staged root is moved beside the replaced ones, then exchanged with the
+//!   live root in a single rename: there is no moment without a store, and what was live is
+//!   never in a place the restore deletes from (P0-RST-3).
+//! - **The stamp**, the marker's nonce in a file of the staged root, tells a rerun which side of
+//!   the exchange it is on. After it, only the finishing steps are left, each safe to repeat; the
+//!   restored root may have taken writes by then and is never replaced again.
+//! - The index's sequence number is raised while it is still in staging: no index is ever live
+//!   that could reuse a number an earlier backup released local files by.
+
+use super::super::files_ledger::{count_replaced, named_total};
+use super::super::files_send::Incarnation;
+use super::{Request, Step, slow};
+use crate::slow_remote::provider_check::RESTORE_MARKER;
+use anyhow::{Context, Result, bail, ensure};
+use jkbase_control::store::Store;
+use jkbase_objectstore::{BackupCopyReader, ObjectStore};
+use jkbase_seal::ObjectId;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use tracing::warn;
+
+/// In a restored root until its restore is finished: the marker's nonce.
+const STAMP: &str = ".index-restore-stamp";
+/// A marker is a few hundred bytes; nothing longer is ours.
+const MAX_MARKER: u64 = 4096;
+
+/// Which restore is under way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Marker {
+    pub(super) project: String,
+    pub(super) record: String,
+    nonce: String,
+}
+
+/// Every path a restore of one project uses.
+pub(super) struct Places {
+    objectstore: PathBuf,
+    replaced: PathBuf,
+    pub(super) live: PathBuf,
+    /// This project's staging: holds nothing live, so it may be emptied at any time.
+    pub(super) staging: PathBuf,
+}
+
+impl Places {
+    /// `project` must be a valid project id: it becomes a path. Makes the directories.
+    pub(super) fn of(data_dir: &Path, project: &str) -> Result<Self> {
+        let objectstore = data_dir.join("objectstore");
+        let restore = data_dir.join("objectstore-restore");
+        let p = Self {
+            live: objectstore.join(project),
+            staging: restore.join("staging").join(project),
+            replaced: restore.join("replaced"),
+            objectstore,
+        };
+        for d in [&p.objectstore, &p.staging, &p.replaced] {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(d)
+                .with_context(|| format!("creating {}", d.display()))?;
+        }
+        // SAFETY: geteuid has no preconditions and can't fail.
+        let euid = unsafe { libc::geteuid() };
+        let (live, staged) = (p.objectstore.metadata()?, p.staging.metadata()?);
+        ensure!(
+            live.uid() == euid,
+            "{} belongs to uid {}, not to you ({euid}): run this as the server's user",
+            p.objectstore.display(),
+            live.uid()
+        );
+        ensure!(
+            live.dev() == staged.dev(),
+            "{} and {} are on different filesystems, so no rename can swap them",
+            p.objectstore.display(),
+            restore.display()
+        );
+        Ok(p)
+    }
+
+    fn marker_path(&self) -> PathBuf {
+        self.objectstore.join(RESTORE_MARKER)
+    }
+
+    /// Where `m`'s staged root waits for the exchange, and the replaced one stays after it.
+    fn aside(&self, m: &Marker) -> PathBuf {
+        self.replaced.join(format!("{}-{}", m.project, m.nonce))
+    }
+
+    /// The restore under way, if any. A marker this command didn't write is an error: whoever
+    /// did is in the middle of something.
+    pub(super) fn marker(&self) -> Result<Option<Marker>> {
+        let path = self.marker_path();
+        let text = match std::fs::metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("reading the restore marker"),
+            Ok(m) if m.len() > MAX_MARKER => String::new(),
+            Ok(_) => std::fs::read_to_string(&path).context("reading the restore marker")?,
+        };
+        let m: Option<Marker> = serde_json::from_str(&text).ok();
+        match m.filter(|m| ObjectId::from_hex(&m.nonce).is_ok()) {
+            Some(m) => Ok(Some(m)),
+            None => bail!(
+                "{} was not written by this command: another restore is under way",
+                path.display()
+            ),
+        }
+    }
+
+    /// Whether `m`'s exchange has happened: the live root is the one it staged.
+    pub(super) fn swapped(&self, m: &Marker) -> Result<bool> {
+        Ok(stamp_of(&self.live)?.as_deref() == Some(&m.nonce))
+    }
+
+    /// Start staging for `record` afresh, keeping what an earlier run of the same record
+    /// fetched. Returns the root to build and the scratch directory.
+    pub(super) fn prepare(
+        &self,
+        record: &str,
+        under_way: Option<&Marker>,
+    ) -> Result<(PathBuf, PathBuf)> {
+        let (root, scratch) = (self.staging.join("root"), self.staging.join("scratch"));
+        let of = self.staging.join("record");
+        if read_or_none(&of)?.as_deref() != Some(record) {
+            remove_tree(&root)?;
+            write_durable(&of, record)?;
+        }
+        if let Some(m) = under_way {
+            let aside = self.aside(m);
+            // Moved aside, not yet exchanged. Any other directory there is not ours to touch.
+            if aside.exists() {
+                ensure!(
+                    stamp_of(&aside)?.as_deref() == Some(&m.nonce),
+                    "{} is in the way",
+                    aside.display()
+                );
+                remove_tree(&root)?;
+                std::fs::rename(&aside, &root)?;
+            }
+        }
+        remove_tree(&scratch)?;
+        for d in [&root, &scratch] {
+            std::fs::create_dir_all(d)?;
+        }
+        // Rebuilt from the copy every time: an earlier run may have changed it.
+        remove_file(&ObjectStore::index_path(&root))?;
+        remove_file(&root.join(STAMP))?;
+        probe_exchange(&scratch)?;
+        Ok((root, scratch))
+    }
+}
+
+/// The marker for `project` and `record`: the one under way, or a new one (not yet written).
+pub(super) fn marker_for(under_way: Option<Marker>, project: &str, record: &str) -> Marker {
+    under_way.unwrap_or_else(|| Marker {
+        project: project.to_string(),
+        record: record.to_string(),
+        nonce: ObjectId::random().to_hex(),
+    })
+}
+
+/// Stamp the staged `root`, closed and whole, and make every byte of it durable.
+pub(super) fn seal_staged(root: &Path, m: &Marker) -> Result<()> {
+    write_durable(&root.join(STAMP), &m.nonce)?;
+    let dir = File::open(root)?;
+    // SAFETY: `dir` is an open descriptor for the length of the call. One call for the whole
+    // filesystem: a fan directory's own entry is synced by nothing else.
+    if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("syncing the staged store");
+    }
+    Ok(())
+}
+
+/// Write the marker, durable, before anything live moves.
+pub(super) fn raise_marker(p: &Places, m: &Marker) -> Result<()> {
+    write_durable(&p.marker_path(), &serde_json::to_string(m)?)
+}
+
+/// Move the staged root beside the replaced ones: from here it is not staging's to delete.
+pub(super) fn move_aside(p: &Places, root: &Path, m: &Marker) -> Result<()> {
+    std::fs::rename(root, p.aside(m))?;
+    sync_dir(&p.replaced)
+}
+
+/// Make the staged root live. What was live, if anything, is then where the staged one was.
+pub(super) fn exchange_roots(p: &Places, m: &Marker) -> Result<()> {
+    let aside = p.aside(m);
+    if p.live.symlink_metadata().is_ok() {
+        exchange(&aside, &p.live).context("exchanging the live store with the restored one")?;
+    } else {
+        std::fs::rename(&aside, &p.live)?;
+    }
+    sync_dir(&p.objectstore)?;
+    sync_dir(&p.replaced)
+}
+
+/// Everything after the exchange, each step safe to repeat: the ledger, the delete queue, then
+/// the marker, whose removal ends the restore. Returns where the replaced store is, if there was
+/// one.
+pub(super) async fn finish(
+    control: &Store,
+    p: &Places,
+    project: &Incarnation,
+    m: &Marker,
+    req: &Request<'_>,
+) -> Result<Option<PathBuf>> {
+    let kept = file_ids(&ObjectStore::index_path(&p.live))?;
+    let replaced = Some(p.aside(m)).filter(|d| d.exists());
+    if let Some(old) = &replaced
+        && ObjectStore::index_path(old).exists()
+        // A broken index may be why we are here. The files it knew of stay locked, and unmetered.
+        && let Err(e) = count_replaced(control, old, &kept, project, req.now).await
+    {
+        warn!(project = %project.id, error = format!("{e:#}"),
+            "couldn't count the replaced store's off-host files");
+    }
+    req.done(Step::Counted)?;
+    let store = ObjectStore::open(&p.live)?;
+    slow::keep_named(control, &store).await?;
+    named_total(control, &store, project).await?;
+    drop(store);
+    remove_tree(&p.staging)?;
+    req.done(Step::Settled)?;
+    // Before the stamp: a marker without one would read as not yet exchanged.
+    remove_file(&p.marker_path())?;
+    sync_dir(&p.objectstore)?;
+    req.done(Step::Unmarked)?;
+    remove_file(&p.live.join(STAMP))?;
+    Ok(replaced)
+}
+
+/// The off-host file of every segment the index at `path` names.
+fn file_ids(path: &Path) -> Result<HashSet<String>> {
+    let index = BackupCopyReader::open(path)?;
+    let (mut out, mut after) = (HashSet::new(), None::<String>);
+    loop {
+        let page = index.parts(after.as_deref(), 4096)?;
+        let Some(last) = page.last() else { break };
+        after = Some(last.segment.clone());
+        out.extend(page.into_iter().map(|p| p.sent.file_id));
+    }
+    Ok(out)
+}
+
+fn stamp_of(root: &Path) -> Result<Option<String>> {
+    read_or_none(&root.join(STAMP))
+}
+
+fn read_or_none(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn remove_tree(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
+}
+
+/// `text` at `path`, whole or not at all, and durable.
+fn write_durable(path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().context("a path with no directory")?;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    sync_dir(dir)
+}
+
+/// Swap two paths in one step.
+fn exchange(a: &Path, b: &Path) -> Result<()> {
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (a, b) = (c(a)?, c(b)?);
+    // SAFETY: both are valid NUL-terminated paths for the length of the call.
+    let r = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Find out before fetching anything that this filesystem can't exchange two directories.
+fn probe_exchange(scratch: &Path) -> Result<()> {
+    let (a, b) = (scratch.join("a"), scratch.join("b"));
+    std::fs::create_dir(&a)?;
+    std::fs::create_dir(&b)?;
+    exchange(&a, &b).context("this filesystem can't exchange two directories")?;
+    std::fs::remove_dir(&a)?;
+    std::fs::remove_dir(&b)?;
+    Ok(())
+}

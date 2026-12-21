@@ -18,7 +18,7 @@ use super::files_send::Incarnation;
 use super::now_unix;
 use anyhow::{Result, bail};
 use jkbase_control::store::{LedgerOwner, Reserve, Store, TailEntry};
-use jkbase_objectstore::{BackupJob, ObjectStore, UnnamedSegment};
+use jkbase_objectstore::{BackupCopyReader, BackupJob, ObjectStore, UnnamedSegment};
 use tracing::warn;
 
 /// Outbox rows moved to the tail per index read.
@@ -207,6 +207,57 @@ async fn count_all(
     Ok(())
 }
 
+/// A hand restore replaced `inc`'s root: count in the tail every off-host file the replaced
+/// index at `old_root` knew of and the restored one doesn't name (`kept`, file ids), from `now`:
+/// what a sent row says of when isn't read, so a lock is counted long, never short. The server
+/// is down, so nothing changes under it, and the ledger dedupes a repeat by file id.
+pub(super) async fn count_replaced(
+    control: &Store,
+    old_root: &std::path::Path,
+    kept: &std::collections::HashSet<String>,
+    inc: &Incarnation,
+    now: u64,
+) -> Result<()> {
+    let left = |segment: &str, file_id: &str, sealed_bytes: u64| {
+        let u = UnnamedSegment {
+            segment: segment.to_string(),
+            sealed_bytes,
+            files: 1,
+            sent_unix: now,
+        };
+        (!kept.contains(file_id)).then(|| (file_id.to_string(), u))
+    };
+    {
+        // The index's own sent rows; the reader's lock goes before the store opens the file.
+        let sent = BackupCopyReader::open(&ObjectStore::index_path(old_root))?;
+        let mut after: Option<String> = None;
+        loop {
+            let page = sent.parts(after.as_deref(), SWEEP)?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.segment.clone());
+            let files: Vec<_> = page
+                .iter()
+                .filter_map(|p| left(&p.segment, &p.sent.file_id, p.sent.sealed_size))
+                .collect();
+            count_files(control, inc, &files, now)?;
+        }
+    }
+    let store = ObjectStore::open(old_root)?;
+    let mut after: Option<String> = None;
+    loop {
+        let page = store.pending_sends(after.as_deref(), SWEEP).await?;
+        let Some(last) = page.last() else { break };
+        after = Some(last.segment.clone());
+        let files: Vec<_> = page
+            .iter()
+            .filter_map(|p| left(&p.segment, &p.file_id, p.sealed_size))
+            .collect();
+        count_files(control, inc, &files, now)?;
+    }
+    while !drain_outbox(control, &store, inc).await?.1 {}
+    Ok(())
+}
+
 /// Move `store`'s outbox to the tail of `inc`, then set its named total. The total is read
 /// FIRST: a version a tenant unnames meanwhile is then in both, never in neither. With rows
 /// left over (a tenant unnaming faster than [`MAX_DRAINS`] reads), the total is left as it
@@ -245,7 +296,11 @@ async fn drain_outbox(
     Ok((counted, false))
 }
 
-async fn named_total(control: &Store, store: &ObjectStore, inc: &Incarnation) -> Result<bool> {
+pub(super) async fn named_total(
+    control: &Store,
+    store: &ObjectStore,
+    inc: &Incarnation,
+) -> Result<bool> {
     let named = store.backup_named().await?;
     set_named(control, inc, named)
 }

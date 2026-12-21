@@ -108,7 +108,7 @@ impl SlowTargets {
 
 /// Short, plain names: they are stored in every index row naming a copy and in the control
 /// store's delete queue (whose limit is 64).
-fn check_name(name: &str) -> Result<()> {
+pub(crate) fn check_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 32
         && name

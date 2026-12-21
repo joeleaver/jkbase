@@ -99,7 +99,7 @@ impl DiskProbe for HostDiskProbe {
 
 /// `f_bavail * f_frsize` for the filesystem holding `path`. A product that doesn't fit a u64
 /// is an error, not a clamp: no real filesystem reports one, so it means a bad reading.
-fn statvfs_free_bytes(path: &Path) -> std::io::Result<u64> {
+pub(crate) fn statvfs_free_bytes(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
