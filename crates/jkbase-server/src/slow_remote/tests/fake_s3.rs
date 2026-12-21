@@ -40,6 +40,8 @@ pub(crate) struct FakeState {
     pub(crate) max_gets_in_flight: usize,
     /// Ranged GETs answered (each a provider request a read or a check made).
     pub(crate) range_gets: usize,
+    /// GET and HEAD requests received, refused ones included.
+    pub(crate) gets: usize,
 }
 
 impl FakeState {
@@ -222,6 +224,9 @@ async fn handle(
         state.lock().unwrap().gets_in_flight -= 1;
     }
     let mut s = state.lock().unwrap();
+    if matches!(method, Method::GET | Method::HEAD) {
+        s.gets += 1;
+    }
     if method == Method::GET && headers.contains_key("range") {
         s.range_gets += 1;
     }

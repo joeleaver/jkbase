@@ -14,13 +14,14 @@ use super::config::{SlowTargets, Target};
 use super::keys::MoverKeys;
 use super::mover::{MoveReport, MoverCtx, PassLimits, move_project};
 use super::reader::RemoteSegments;
-use super::release::{ReleaseReport, release_confirmed};
+use super::release::{ReleaseCtx, ReleaseReport, ReleaseRetries, release_confirmed};
 use super::stats::SlowStats;
 use fake_s3::FakeS3;
 use jkbase_control::project_gate::ProjectWriteGates;
 use jkbase_control::store::{Project, ProjectState, Store};
 use jkbase_objectstore::{ObjectStore, OpenOptions, PutOptions, StorageClass};
-use jkbase_seal::{HostKey, Identity, Recipient};
+use jkbase_control::backup_keys::BackupKeys;
+use jkbase_seal::{HostKey, Identity};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -31,12 +32,15 @@ pub(super) struct Rig {
     pub(super) dir: PathBuf,
     pub(super) control: Store,
     pub(super) gates: Arc<ProjectWriteGates>,
-    pub(super) host: Arc<HostKey>,
-    pub(super) recovery: Recipient,
+    pub(super) keys: Arc<BackupKeys>,
     pub(super) s3: Vec<FakeS3>,
     pub(super) targets: Arc<SlowTargets>,
     pub(super) stats: Arc<SlowStats>,
     pub(super) store: ObjectStore,
+    /// The release's backoff, kept across [`Rig::release`] calls as the scheduler keeps it.
+    pub(super) retries: tokio::sync::Mutex<ReleaseRetries>,
+    /// The mover's shutdown token.
+    pub(super) stop: tokio_util::sync::CancellationToken,
 }
 
 impl Drop for Rig {
@@ -78,7 +82,7 @@ pub(super) async fn rig_metered(
     tag: &str,
     targets: Vec<Target>,
     s3: Vec<FakeS3>,
-    meter: Option<super::reader::ReadMeter>,
+    meter: Option<Arc<dyn super::reader::ReadMeter>>,
 ) -> Rig {
     let dir = tmp(tag);
     let control = Store::open(&dir.join("ctl.redb")).unwrap();
@@ -98,13 +102,15 @@ pub(super) async fn rig_metered(
     let work = dir.join("work");
     super::config::prepare_work_dir(&work).unwrap();
     let targets = Arc::new(SlowTargets::new(targets, work).unwrap());
-    let host = Arc::new(HostKey::generate());
-    let recovery = Identity::generate().to_public();
+    let keys = Arc::new(BackupKeys {
+        host_key: HostKey::generate(),
+        recovery: Identity::generate().to_public(),
+    });
     let stats = Arc::new(SlowStats::default());
     let reader = RemoteSegments::new(
         PROJECT.into(),
         control.clone(),
-        host.clone(),
+        keys.clone(),
         targets.clone(),
         stats.clone(),
         meter,
@@ -119,21 +125,19 @@ pub(super) async fn rig_metered(
         dir,
         control,
         gates: Arc::new(ProjectWriteGates::default()),
-        host,
-        recovery,
+        keys,
         s3,
         targets,
         stats,
         store,
+        retries: Default::default(),
+        stop: Default::default(),
     }
 }
 
 impl Rig {
     pub(super) fn keys(&self) -> MoverKeys<'_> {
-        MoverKeys {
-            host: &self.host,
-            recovery: &self.recovery,
-        }
+        MoverKeys::of(&self.keys)
     }
 
     pub(super) fn ctx(&self) -> MoverCtx<'_> {
@@ -143,6 +147,7 @@ impl Rig {
             targets: &self.targets,
             stats: &self.stats,
             limits: PassLimits::default(),
+            stop: &self.stop,
         }
     }
 
@@ -150,7 +155,12 @@ impl Rig {
     pub(super) fn confirm_key(&self) {
         let generation = self.control.project_generation(PROJECT).unwrap().unwrap();
         self.control
-            .ensure_project_data_key(PROJECT, &generation, &self.host, &self.recovery)
+            .ensure_project_data_key(
+                PROJECT,
+                &generation,
+                &self.keys.host_key,
+                &self.keys.recovery,
+            )
             .unwrap();
         let pending = self.control.pending_project_data_keys().unwrap();
         self.control.confirm_project_data_keys(&pending).unwrap();
@@ -173,10 +183,27 @@ impl Rig {
             .unwrap()
     }
 
-    /// [`release_confirmed`] under the project's data key.
+    /// [`release_confirmed`] under the project's data key, now.
     pub(super) async fn release(&self, confirmed: Option<u64>) -> anyhow::Result<ReleaseReport> {
-        let key = super::keys::reading_key(&self.control, PROJECT, &self.host)?;
-        release_confirmed(&self.store, &self.targets, &self.stats, &key, confirmed).await
+        self.release_at(confirmed, super::now_secs()).await
+    }
+
+    /// [`release_confirmed`] as if at unix secs `now`.
+    pub(super) async fn release_at(
+        &self,
+        confirmed: Option<u64>,
+        now: u64,
+    ) -> anyhow::Result<ReleaseReport> {
+        let key = super::keys::reading_key(&self.control, PROJECT, &self.keys.host_key)?;
+        let mut retries = self.retries.lock().await;
+        let ctx = ReleaseCtx {
+            targets: &self.targets,
+            stats: &self.stats,
+            key: &key,
+            retries: &mut retries,
+            now,
+        };
+        release_confirmed(&self.store, ctx, confirmed).await
     }
 
     pub(super) async fn read(&self, key: &str) -> std::io::Result<Vec<u8>> {

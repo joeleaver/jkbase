@@ -11,7 +11,8 @@
 //! next read of the source fails, it stops writing, and the task itself removes the file. Only
 //! whoever finishes last removes it: the caller if the task completed before the caller went,
 //! the task otherwise. So the file never outlives the seal, and is never unlinked while the
-//! task still writes it.
+//! task still writes it. A panic in the task (the sealer, or a source that panics) unwinds
+//! through [`TaskSide`], which removes the file: the caller only sees the task fail.
 
 use super::config::TEMP_PREFIX;
 use super::idle_io::IdleIo;
@@ -78,6 +79,22 @@ impl Drop for CallerSide {
     }
 }
 
+/// The blocking task's side: unless the task hands a complete file over (`done`), dropping
+/// it removes the file. Dropped on every way out of the task, a panic's unwind included.
+struct TaskSide {
+    hand: Hand,
+    path: PathBuf,
+}
+
+impl Drop for TaskSide {
+    fn drop(&mut self) {
+        let st = self.hand.0.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.done {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// A source read that fails once the caller has gone, so the seal stops at its next read.
 struct StopOnCancel<R> {
     inner: R,
@@ -118,6 +135,11 @@ pub(crate) async fn seal_stream(
             .mode(0o600)
             .open(&p)
             .with_context(|| format!("creating {}", p.display()))?;
+        // From here the file is ours to remove until it is handed over.
+        let task = TaskSide {
+            hand: hand.clone(),
+            path: p.clone(),
+        };
         let sealed = (|| -> Result<SealedInfo> {
             let reader = StopOnCancel {
                 inner: SyncIoBridge::new(StreamReader::new(src)),
@@ -128,18 +150,19 @@ pub(crate) async fn seal_stream(
             w.flush()?;
             Ok(info)
         })();
-        let mut st = hand.0.lock().unwrap_or_else(|p| p.into_inner());
-        match sealed {
-            Ok(info) if !st.cancelled => {
-                st.done = true;
-                Ok(info)
+        let result = {
+            let mut st = hand.0.lock().unwrap_or_else(|p| p.into_inner());
+            match sealed {
+                Ok(info) if !st.cancelled => {
+                    st.done = true;
+                    Ok(info)
+                }
+                // Failed, or the caller is gone: `task` removes it, nobody else will.
+                other => other.and_then(|_| bail!("seal cancelled")),
             }
-            other => {
-                // Failed, or the caller is gone: nobody else will remove it.
-                let _ = std::fs::remove_file(&p);
-                other.and_then(|_| bail!("seal cancelled"))
-            }
-        }
+        };
+        drop(task);
+        result
     })
     .await
     .context("seal task")??;
@@ -159,6 +182,27 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A panic inside the seal task (here: its source panics) leaves no temp file behind, and
+    /// the caller gets an error rather than the panic.
+    #[tokio::test]
+    async fn a_panicking_seal_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src: ByteStream = Box::pin(futures_util::stream::unfold(0u8, |n| async move {
+            if n == 2 {
+                panic!("source blew up");
+            }
+            Some((Ok::<_, std::io::Error>(Bytes::from(vec![n; 70_000])), n + 1))
+        }));
+        let id = ObjectId::random();
+        let key = jkbase_seal::DataKey::generate().object_key(&id);
+        let err = seal_stream(src, key, id, u64::MAX, dir.path())
+            .await
+            .err()
+            .expect("the panic is an error");
+        assert!(format!("{err:#}").contains("seal task"), "{err:#}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     /// A seal cut off mid-stream (its caller timed out) stops reading its source, and its
     /// temp file is gone once the task ends, removed by the task rather than unlinked under it.

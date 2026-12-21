@@ -30,6 +30,9 @@ pub(crate) struct SlowStats {
     /// and objects no index names that were queued for deletion.
     pub(crate) provider_missing: AtomicU64,
     pub(crate) provider_orphans: AtomicU64,
+    /// Swaps given up after repeated failed checks before release (`release`): their objects
+    /// stay local until a restart retries them. Loud: a provider keeps failing one object.
+    pub(crate) release_stuck: AtomicU64,
 }
 
 impl SlowStats {

@@ -18,15 +18,16 @@
 //! never an empty 200. A later window that fails ends the body short of its length.
 //! Either way it is logged at `error` and counted ([`SlowStats::read_failures`]).
 //!
-//! **Read metering.** #198 charges a slow read's Content-Length at the gate ("bytes
-//! served"), before any byte is fetched, because a refusal must come before the status
-//! line. The provider bills what we fetch: whole sealed chunks, 16 bytes of tag per 64 KiB,
-//! plus a partial chunk at each end. That is at most `2 × 64 KiB + len/4096` more than
-//! served. The gate's charge can't see it in time, so the reader reports both through
-//! [`ReadMeter`]; the wiring PR charges the difference to the project after the read. Bytes
-//! fetched from a copy that then failed (a cut, altered or swapped object) are reported too,
-//! with nothing delivered: the provider bills them all the same, and a read that fails over
-//! costs what both copies sent.
+//! **Read metering.** The front charges a slow read's Content-Length at its gate ("bytes
+//! served"), because a refusal must come before the status line. The provider bills what we
+//! fetch: whole sealed chunks, 16 bytes of tag per 64 KiB, plus a partial chunk at each end.
+//! That is at most `2 × 64 KiB + len/4096` more than served. The gate's charge can't see it in
+//! time, so the reader reports both through [`ReadMeter`] and the front charges the difference
+//! (`objectstore_service::slow::read_meter`). Bytes fetched from a copy that then failed (a
+//! cut, altered or swapped object) are reported too, with nothing delivered: the provider
+//! bills them all the same, and a read that fails over costs what both copies sent. Before a
+//! read fetches anything the meter may refuse it ([`ReadMeter::admit`]): a read the front's cap
+//! would refuse anyway costs no retrieval.
 //!
 //! **Fair share of the bucket.** Every target is one bucket shared by every project, with one
 //! request-rate limit. A project's reads hold at most [`GETS_PER_PROJECT`] provider requests
@@ -43,7 +44,8 @@ use futures_util::StreamExt;
 use jkbase_control::store::Store;
 use jkbase_objectstore::segments::ByteStream;
 use jkbase_objectstore::{RemoteCopy, RemotePlacement, RemoteReader};
-use jkbase_seal::{DataKey, Encoding, HostKey, ObjectId};
+use jkbase_control::backup_keys::BackupKeys;
+use jkbase_seal::{DataKey, Encoding, ObjectId};
 use std::io;
 use std::sync::Arc;
 
@@ -53,18 +55,27 @@ pub(crate) const WINDOW: u64 = 16 * jkbase_seal::layout::CHUNK;
 /// Provider requests one project's reads may have in flight at once.
 pub(crate) const GETS_PER_PROJECT: usize = 8;
 
-/// Told after each copy fetched from: sealed bytes fetched from the provider, plaintext
-/// delivered (0 when that copy then failed).
-pub(crate) type ReadMeter = Arc<dyn Fn(u64, u64) + Send + Sync>;
+/// The front's view of a project's remote reads.
+pub(crate) trait ReadMeter: Send + Sync {
+    /// Before a read of `len` plaintext bytes fetches anything. `false` refuses it, unfetched:
+    /// the read fails with [`QUOTA_REFUSED`].
+    fn admit(&self, len: u64) -> bool;
+    /// After each copy fetched from: sealed bytes fetched from the provider, plaintext
+    /// delivered (0 when that copy then failed).
+    fn fetched(&self, fetched: u64, delivered: u64);
+}
+
+/// The error of a read its [`ReadMeter`] refused.
+pub(crate) const QUOTA_REFUSED: &str = "slow tier: read refused by the read quota";
 
 /// The remote reader of one project's store.
 pub(crate) struct RemoteSegments {
     project_id: String,
     control: Store,
-    host: Arc<HostKey>,
+    keys: Arc<BackupKeys>,
     targets: Arc<SlowTargets>,
     stats: Arc<SlowStats>,
-    meter: Option<ReadMeter>,
+    meter: Option<Arc<dyn ReadMeter>>,
     /// This project's share of provider requests ([`GETS_PER_PROJECT`]).
     gets: Arc<tokio::sync::Semaphore>,
 }
@@ -75,15 +86,15 @@ impl RemoteSegments {
     pub(crate) fn new(
         project_id: String,
         control: Store,
-        host: Arc<HostKey>,
+        keys: Arc<BackupKeys>,
         targets: Arc<SlowTargets>,
         stats: Arc<SlowStats>,
-        meter: Option<ReadMeter>,
+        meter: Option<Arc<dyn ReadMeter>>,
     ) -> Self {
         Self {
             project_id,
             control,
-            host,
+            keys,
             targets,
             stats,
             meter,
@@ -99,7 +110,7 @@ struct Plan {
     copies: Vec<RemoteCopy>,
     targets: Arc<SlowTargets>,
     stats: Arc<SlowStats>,
-    meter: Option<ReadMeter>,
+    meter: Option<Arc<dyn ReadMeter>>,
     gets: Arc<tokio::sync::Semaphore>,
     project_id: String,
 }
@@ -119,7 +130,12 @@ impl RemoteReader for RemoteSegments {
         if len == 0 {
             return Ok(Box::pin(futures_util::stream::empty()));
         }
-        let key = reading_key(&self.control, &self.project_id, &self.host).map_err(|e| {
+        if let Some(m) = &self.meter
+            && !m.admit(len)
+        {
+            return Err(io::Error::other(QUOTA_REFUSED));
+        }
+        let key = reading_key(&self.control, &self.project_id, &self.keys.host_key).map_err(|e| {
             self.fail(id, &format!("{e:#}"));
             io::Error::other("slow tier: no key for this project")
         })?;
@@ -219,7 +235,7 @@ impl Plan {
         if let Some(m) = &self.meter
             && read.fetched > 0
         {
-            m(read.fetched, delivered);
+            m.fetched(read.fetched, delivered);
         }
         read.plain.map_err(|e| e.to_string())
     }

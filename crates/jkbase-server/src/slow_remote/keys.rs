@@ -9,15 +9,28 @@
 //!   the project's write gate, before the first segment, and passes that value.
 
 use anyhow::{Context, Result, anyhow};
+use jkbase_control::backup_keys::BackupKeys;
 use jkbase_control::store::{DataKeyState, Store};
 use jkbase_seal::{DataKey, HostKey, Recipient};
 
 /// The keys the mover needs: the host key unwraps data keys, the recovery key's public half
-/// wraps new ones. The wiring fills it from `AppState.backup_keys`. Without them nothing moves.
+/// wraps new ones. Borrowed from `AppState.backup_keys` ([`MoverKeys::of`]); without them
+/// nothing moves.
 #[derive(Clone, Copy)]
 pub(crate) struct MoverKeys<'a> {
     pub(crate) host: &'a HostKey,
     pub(crate) recovery: &'a Recipient,
+}
+
+impl<'a> MoverKeys<'a> {
+    /// The backup job's own keys: data keys the mover mints are wrapped exactly as the
+    /// control-store backup that confirms them expects.
+    pub(crate) fn of(keys: &'a BackupKeys) -> Self {
+        Self {
+            host: &keys.host_key,
+            recovery: &keys.recovery,
+        }
+    }
 }
 
 /// The confirmed data key of `project_id` in incarnation `generation`, or `None` when it can't
