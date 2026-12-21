@@ -36,6 +36,7 @@ mod list;
 mod mover;
 mod multipart;
 mod objects;
+mod release;
 mod remote_gc;
 mod tier;
 
@@ -53,6 +54,7 @@ use std::path::Path;
 use gc::{retire_local, retire_segments};
 use keys::*;
 pub(crate) use mover::RELEASE_BATCH;
+pub use release::ReleaseCandidate;
 use remote_gc::RemotePendingRow;
 use tier::{replace_object, segments_of};
 
@@ -90,6 +92,13 @@ const REMOTE_LIVE: TableDefinition<&str, ()> = TableDefinition::new("remote_live
 /// `bucket \0 key` → the local [`SegRef`]s of a slow-class object still on local disk:
 /// the mover's queue, kept in step with every manifest change.
 const TO_MOVE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("to_move");
+/// swap sequence number → [`release::MovedRow`]: what a swap replaced with what, kept while
+/// its local segments await release, so the server can check the remote copies before it
+/// frees them, and put the local ones back if a copy is lost ([`Index::restore_local`]).
+const MOVED: TableDefinition<u64, &[u8]> = TableDefinition::new("moved");
+/// remote segment id → the `moved` row (swap sequence number) that installed it, kept in step
+/// with `moved`, so a lost copy finds its swap without a scan ([`Index::restore_local`]).
+const MOVED_BY_REMOTE: TableDefinition<&str, u64> = TableDefinition::new("moved_by_remote");
 
 /// Every table of the index, listed once: [`Index::open`] creates each and
 /// [`Index::snapshot_to`] copies each, so a table added here is in every snapshot. A table
@@ -98,7 +107,8 @@ const TO_MOVE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("to_move");
 macro_rules! for_each_table {
     ($m:ident!($($arg:tt)*)) => {
         $m!($($arg)*; BUCKETS, OBJECTS, MANIFESTS, UPLOADS, PARTS, PENDING, GARBAGE, META,
-            REMOTE_PENDING, REMOTE_GARBAGE, AWAITING_BACKUP, TO_MOVE, REMOTE_LIVE)
+            REMOTE_PENDING, REMOTE_GARBAGE, AWAITING_BACKUP, TO_MOVE, REMOTE_LIVE, MOVED,
+            MOVED_BY_REMOTE)
     };
 }
 // After the macro: `macro_rules!` is in scope only for text that follows it.

@@ -3,7 +3,11 @@
 //! makes each step crash-safe and race-safe:
 //!
 //! 1. [`Index::add_remote_pending`] commits the new segment's id and copies BEFORE the
-//!    first remote byte, so a crash leaves a row the sweep turns into remote garbage.
+//!    first remote byte, so a crash leaves a row the sweep turns into remote garbage. A
+//!    versioned target names a write only once it is done, so the row starts with each
+//!    copy's target and object name and no version; [`Index::record_remote_versions`]
+//!    fills the versions in after the uploads. A copy deleted before then is deleted by
+//!    name, every version of it (the server's drainer lists them), so nothing leaks.
 //! 2. [`Index::swap_to_remote`] switches the manifest in one transaction, and only if the
 //!    object still has exactly the manifest the mover copied: a customer's overwrite or
 //!    delete in between wins, and the copies become garbage instead.
@@ -12,8 +16,10 @@
 //!    [`Index::release_local_after`] learns of a backup taken after the swap. "After" is
 //!    the index's own swap sequence number, never a clock: a wall clock stepped back
 //!    would make a backup taken before a swap look newer than it, and free local bytes
-//!    the only off-host copy of the index still needs.
+//!    the only off-host copy of the index still needs. The server also checks each
+//!    swap's remote copies before freeing its local segments (`release`).
 
+use super::release;
 use super::*;
 use crate::store::SwapOutcome;
 
@@ -25,9 +31,10 @@ pub(super) const SWAP_SEQ: &str = "tier.swap_seq";
 
 impl Index {
     /// Record that remote segment `id` (plaintext `size` bytes) is about to be written to
-    /// `copies`. Must commit before any byte reaches a target. The caller must finish (or
-    /// abandon) the copy well within [`PENDING_ORPHAN_AGE`]: past it the remote sweep
-    /// takes the row for a dead mover's and deletes the copies.
+    /// `copies`. Must commit before any byte reaches a target, so a copy's `version_id` may
+    /// still be empty (see [`record_remote_versions`](Self::record_remote_versions)). The
+    /// caller must finish (or abandon) the copy well within [`PENDING_ORPHAN_AGE`]: past it
+    /// the remote sweep takes the row for a dead mover's and deletes the copies.
     pub fn add_remote_pending(
         &self,
         id: &str,
@@ -37,7 +44,7 @@ impl Index {
     ) -> Result<()> {
         crate::segments::check_id(id)
             .map_err(|_| ObjectError::InvalidArgument(format!("segment id {id:?}")))?;
-        check_copies(copies)?;
+        check_copies(copies, Versions::MayBeUnwritten)?;
         self.write(|w| {
             // Ids are minted unique; a repeat is a mover bug that would let one row's
             // deletion take another's bytes, so every table that names a segment is
@@ -61,6 +68,36 @@ impl Index {
             w.open_table(REMOTE_PENDING)?
                 .insert(id, json(&row).as_slice())?;
             Ok(())
+        })
+    }
+
+    /// The uploads of pending `id` are done: `copies` are the row's copies (same targets,
+    /// object names and sizes, in the same order) with the versions the targets returned.
+    /// Returns false, changing nothing, if the row is no longer pending: the sweep judged
+    /// the mover dead and its copies are garbage, so the mover must give up.
+    pub fn record_remote_versions(&self, id: &str, copies: &[RemoteCopy]) -> Result<bool> {
+        check_copies(copies, Versions::Written)?;
+        self.write(|w| {
+            let mut p = w.open_table(REMOTE_PENDING)?;
+            let Some(v) = p.get(id)?.map(|v| v.value().to_vec()) else {
+                return Ok(false);
+            };
+            let mut row: RemotePendingRow =
+                serde_json::from_slice(&v).map_err(|_| ObjectError::CorruptMeta(id.to_string()))?;
+            let same_names = row.copies.len() == copies.len()
+                && row.copies.iter().zip(copies).all(|(a, b)| {
+                    a.target == b.target
+                        && a.object_id == b.object_id
+                        && a.sealed_len == b.sealed_len
+                });
+            if !same_names {
+                return Err(ObjectError::InvalidArgument(format!(
+                    "remote segment {id}: versions recorded for copies it doesn't have"
+                )));
+            }
+            row.copies = copies.to_vec();
+            p.insert(id, json(&row).as_slice())?;
+            Ok(true)
         })
     }
 
@@ -107,9 +144,17 @@ impl Index {
                 seq
             };
             let mut awaiting = w.open_table(AWAITING_BACKUP)?;
-            for s in displaced {
+            for s in &displaced {
                 awaiting.insert(s.id.as_str(), seq)?;
             }
+            drop(awaiting);
+            let row = release::MovedRow {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                local: displaced,
+                remote: new_refs.to_vec(),
+            };
+            release::record_moved(w, seq, &row)?;
             Ok(SwapOutcome::Swapped)
         })
     }
@@ -126,7 +171,9 @@ impl Index {
     /// `backup_seq` (an [`index_seq`](Self::index_seq) read for a backup now off-host)
     /// become garbage: that backup no longer references them. A swap that committed
     /// after the read has a higher number and is kept. Returns what was retired; fewer
-    /// than the batch means none are left.
+    /// than the batch means none are left. Frees without checking the remote copies: the
+    /// server uses [`release_candidates`](Self::release_candidates) and
+    /// [`release_swaps`](Self::release_swaps) instead (`release`).
     pub fn release_local_after(&self, backup_seq: u64, now: u64) -> Result<Retired> {
         self.write(|w| {
             let mut awaiting = w.open_table(AWAITING_BACKUP)?;
@@ -145,6 +192,8 @@ impl Index {
                 awaiting.remove(id.as_str())?;
                 retire_local(w, id, now, &mut retired)?;
             }
+            drop(awaiting);
+            release::forget_moved_through(w, backup_seq)?;
             Ok(retired)
         })
     }
@@ -198,6 +247,12 @@ fn check_refs(old: &[SegRef], new_refs: &[SegRef]) -> Result<()> {
     if new_refs.iter().any(|s| s.remote.is_none()) {
         return bad("a segment has no remote placement");
     }
+    // A manifest names exact versions: a read by name alone could be served another one.
+    for s in new_refs {
+        if let Some(p) = &s.remote {
+            check_copies(&p.copies, Versions::Written)?;
+        }
+    }
     let size = |v: &[SegRef]| v.iter().try_fold(0u64, |a, s| a.checked_add(s.size));
     if size(old) != size(new_refs) {
         return bad("the remote segments hold a different number of bytes");
@@ -215,17 +270,28 @@ fn check_refs(old: &[SegRef], new_refs: &[SegRef]) -> Result<()> {
     Ok(())
 }
 
-fn check_copies(copies: &[RemoteCopy]) -> Result<()> {
+/// Whether copies must already name their versions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Versions {
+    /// A pending row, written before the upload that mints the version.
+    MayBeUnwritten,
+    /// Recorded after the upload, and what a manifest references.
+    Written,
+}
+
+fn check_copies(copies: &[RemoteCopy], versions: Versions) -> Result<()> {
     let mut targets: Vec<&str> = copies.iter().map(|c| c.target.as_str()).collect();
     targets.sort_unstable();
     targets.dedup();
-    let blank = copies
-        .iter()
-        .any(|c| c.target.is_empty() || c.object_id.is_empty() || c.version_id.is_empty());
+    let blank = copies.iter().any(|c| {
+        c.target.is_empty()
+            || c.object_id.is_empty()
+            || (versions == Versions::Written && c.version_id.is_empty())
+    });
     if copies.is_empty() || blank || targets.len() != copies.len() {
         return Err(ObjectError::InvalidArgument(
-            "remote copies must be non-empty, fully named (target, object, version), and at \
-             distinct targets"
+            "remote copies must be non-empty, named (target, object, and once written \
+             version), and at distinct targets"
                 .into(),
         ));
     }

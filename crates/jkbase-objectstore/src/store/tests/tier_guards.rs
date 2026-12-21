@@ -58,25 +58,69 @@ async fn a_remote_pending_id_never_reuses_a_segment_id() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Every copy must be fully named: a delete at a versioned target needs the version id.
+/// A pending copy may not know its version yet (the upload mints it), but a manifest must
+/// name one: the swap is refused until the versions are recorded, and only versions for the
+/// row's own copies are taken.
 #[tokio::test]
-async fn a_copy_without_a_version_id_is_refused() {
+async fn versions_are_recorded_after_the_upload_and_required_by_the_swap() {
     let dir = root("tier-version");
+    let remote = MemRemote::default();
     let s = ObjectStore::open(&dir).unwrap();
+    s.create_bucket("bkt").await.unwrap();
+    put_class(&s, "bkt", "cold", b"cold", StorageClass::StandardIa).await;
+    let job = s.next_to_move(None, 10).await.unwrap().remove(0);
+    let expected: Vec<String> = job.segments.iter().map(|g| g.id.clone()).collect();
     let id = new_segment_id();
-    let mut copies = copies_for(&id);
-    copies[1].version_id.clear();
+    let unwritten: Vec<RemoteCopy> = copies_for(&id)
+        .into_iter()
+        .map(|c| RemoteCopy {
+            version_id: String::new(),
+            ..c
+        })
+        .collect();
+    s.add_remote_pending(&id, 4, &unwritten).await.unwrap();
+    remote
+        .0
+        .lock()
+        .unwrap()
+        .insert(copies_for(&id)[0].object_id.clone(), b"cold".to_vec());
+    let placed = |copies: Vec<RemoteCopy>| SegRef {
+        id: id.clone(),
+        size: 4,
+        remote: Some(RemotePlacement {
+            copies,
+            written: now_secs(),
+        }),
+    };
+    // Not yet: the manifest would name no version.
     assert!(matches!(
-        s.add_remote_pending(&id, 1, &copies).await,
+        s.swap_to_remote("bkt", "cold", &expected, &[placed(unwritten.clone())])
+            .await,
         Err(ObjectError::InvalidArgument(_))
     ));
-    s.add_remote_pending(&id, 1, &copies_for(&id))
-        .await
-        .unwrap();
-    let rec = s.all_remote_ids().await.unwrap();
+    // Versions for copies the row doesn't have, or still missing one, are refused.
+    let mut wrong = copies_for(&id);
+    wrong[1].object_id.push('x');
+    assert!(s.record_remote_versions(&id, &wrong).await.is_err());
+    let mut half = copies_for(&id);
+    half[1].version_id.clear();
+    assert!(s.record_remote_versions(&id, &half).await.is_err());
+    assert!(
+        s.record_remote_versions(&id, &copies_for(&id))
+            .await
+            .unwrap()
+    );
     assert_eq!(
-        rec[0].copies[1].version_id,
-        format!("v-{id}-{}", TARGETS[1])
+        s.swap_to_remote("bkt", "cold", &expected, &[placed(copies_for(&id))])
+            .await
+            .unwrap(),
+        SwapOutcome::Swapped
+    );
+    // Gone from pending: nothing more is recorded.
+    assert!(
+        !s.record_remote_versions(&id, &copies_for(&id))
+            .await
+            .unwrap()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

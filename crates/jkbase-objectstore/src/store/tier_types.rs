@@ -28,7 +28,8 @@ pub struct RemoteCopy {
     /// The object's name at that target (the per-copy encryption object id, hex).
     pub object_id: String,
     /// The provider's version of that object. Targets are versioned buckets, where only a
-    /// delete naming the version removes the bytes (a plain delete just hides them).
+    /// delete naming the version removes the bytes (a plain delete just hides them). Empty
+    /// in a pending row until the upload has minted it; a manifest always names one.
     pub version_id: String,
     /// Ciphertext bytes stored there; the segment's own size is the plaintext's.
     pub sealed_len: u64,
@@ -76,6 +77,19 @@ pub enum SwapOutcome {
     Changed,
 }
 
+/// What [`restore_local`](crate::ObjectStore::restore_local) did about a lost remote copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The object reads from its local segments again and is queued to move afresh; its
+    /// remote segments became garbage.
+    Restored,
+    /// The object still reads from the remote segment, but its local segments were already
+    /// freed. Only the remaining copies hold it: if none is left, the object is lost.
+    LocalGone,
+    /// No live object reads from that segment (overwritten, deleted, or never swapped).
+    NotLive,
+}
+
 /// A remote segment to delete at every listed target: retired from a manifest, or
 /// written by a mover that never committed it. Its row stays until each target confirms.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +102,12 @@ pub struct RemoteGarbage {
     /// Unix secs it became unreachable. `retired - written` under the provider's minimum
     /// storage period is an early delete, billed as if kept.
     pub retired: u64,
+    /// Written by a move that never swapped in: it failed, timed out, was abandoned by a
+    /// dead mover, or lost to the customer's own overwrite (`SwapOutcome::Changed`). No
+    /// object ever read from these copies and the object never left local disk, so they are
+    /// deleted like any garbage but never charged to anyone's early-delete ledger: the
+    /// provider's minimum-storage fee for them is the host's cost of moving, not the tenant's.
+    pub never_live: bool,
     /// The copies not yet confirmed deleted.
     pub copies: Vec<RemoteCopy>,
 }
@@ -111,6 +131,8 @@ pub struct RemoteRecord {
     pub size: u64,
     pub written: u64,
     pub state: RemoteState,
+    /// Garbage (or pending) no object ever read from: see [`RemoteGarbage::never_live`].
+    pub never_live: bool,
     /// The copies still to delete (for garbage, those not yet confirmed).
     pub copies: Vec<RemoteCopy>,
 }

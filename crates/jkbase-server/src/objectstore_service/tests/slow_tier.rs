@@ -535,3 +535,21 @@ async fn the_console_applies_the_same_class_budget_and_read_cap() {
     assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
     assert!(!body.contains("12345"), "{body}");
 }
+
+/// Slow bytes waiting for the mover are capped per project, with a retryable refusal; a write
+/// is never refused while nothing waits, so an object over the cap still goes in alone.
+#[tokio::test]
+async fn slow_writes_pause_while_too_much_waits_to_move() {
+    let rig = rig("slow-waiting", 1000, 0).await;
+    rig.svc.slow_budgets.set_waiting_cap(5);
+    assert_eq!(
+        rig.put("/bkt/big", "12345678", Some("STANDARD_IA")).await.0,
+        StatusCode::OK,
+        "nothing waited"
+    );
+    let (st, body) = rig.put("/bkt/b", "1", Some("STANDARD_IA")).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("SlowDown"), "{body}");
+    // Standard writes are not the slow tier's to pause.
+    assert_eq!(rig.put("/bkt/std", "1", None).await.0, StatusCode::OK);
+}

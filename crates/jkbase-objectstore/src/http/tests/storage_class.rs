@@ -132,3 +132,64 @@ async fn tier_errors_map_to_s3_codes() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert!(xml.contains("<Code>InvalidStorageClass</Code>"), "{xml}");
 }
+
+/// A remote copy that can't be read: the reader's error.
+struct LostRemote;
+
+#[async_trait::async_trait]
+impl crate::RemoteReader for LostRemote {
+    async fn read(
+        &self,
+        _id: &str,
+        _placement: &crate::RemotePlacement,
+        _offset: u64,
+        _len: u64,
+    ) -> std::io::Result<crate::segments::ByteStream> {
+        Err(std::io::Error::other("every copy failed"))
+    }
+}
+
+/// A slow object whose remote copies all fail is a 500 InternalError before any byte, for a
+/// whole read and a range alike: never a 200 with an empty or short body.
+#[tokio::test]
+async fn a_lost_remote_copy_is_an_internal_error_not_an_empty_body() {
+    let dir = std::env::temp_dir().join(format!("jkb-objhttp-lost-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = crate::OpenOptions {
+        remote_reader: Some(Arc::new(LostRemote)),
+        on_remote_retired: None,
+    };
+    let s = Arc::new(ObjectStore::open_with(&dir, opts).unwrap());
+    let app = router(s.clone());
+    send(&app, put("/bkt", None, "")).await;
+    send(&app, put("/bkt/k", Some("STANDARD_IA"), "cold bytes")).await;
+    let job = s.next_to_move(None, 1).await.unwrap().remove(0);
+    let id = crate::new_segment_id();
+    let copies = vec![crate::RemoteCopy {
+        target: "use".into(),
+        object_id: "0".repeat(32),
+        version_id: "1".into(),
+        sealed_len: 1,
+    }];
+    s.add_remote_pending(&id, 10, &copies).await.unwrap();
+    let new = crate::SegRef {
+        id,
+        size: 10,
+        remote: Some(crate::RemotePlacement { copies, written: 1 }),
+    };
+    let expected: Vec<String> = job.segments.iter().map(|g| g.id.clone()).collect();
+    s.swap_to_remote("bkt", "k", &expected, &[new])
+        .await
+        .unwrap();
+
+    for range in [None, Some("bytes=2-4")] {
+        let mut req = Request::get("/bkt/k");
+        if let Some(r) = range {
+            req = req.header(header::RANGE, r);
+        }
+        let (st, _, body) = send(&app, req.body(Body::empty()).unwrap()).await;
+        assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{range:?}");
+        assert!(body.contains("<Code>InternalError</Code>"), "{body}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -106,8 +106,8 @@ pub(crate) async fn reap_orphan_roots(
     }
 }
 
-/// Charge the early deletes (live objects and garbage: pending copies were never the tenant's
-/// object), then queue every copy of every segment in one transaction. Both are idempotent, so
+/// Charge the early deletes (live objects and garbage; pending copies, and garbage of moves that
+/// never swapped in, were never the tenant's object on the slow tier), then queue every copy of every segment in one transaction. Both are idempotent, so
 /// a pass that fails after either is simply run again.
 fn queue_and_charge(
     control: &Store,
@@ -117,7 +117,7 @@ fn queue_and_charge(
 ) -> anyhow::Result<()> {
     let charged: Vec<Retired<'_>> = records
         .iter()
-        .filter(|r| r.state != RemoteState::Pending)
+        .filter(|r| r.state != RemoteState::Pending && !r.never_live)
         .map(|r| Retired {
             id: &r.id,
             size: r.size,

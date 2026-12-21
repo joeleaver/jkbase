@@ -23,6 +23,9 @@ struct RemoteGarbageRow {
     /// Targets that confirmed the delete. The row goes when every copy's target is here.
     #[serde(default)]
     done: Vec<String>,
+    /// Copies of a move that never swapped in (see [`RemoteGarbage::never_live`]).
+    #[serde(default)]
+    never_live: bool,
 }
 
 impl RemoteGarbageRow {
@@ -33,6 +36,7 @@ impl RemoteGarbageRow {
             size: self.size,
             written: self.written,
             retired: self.retired,
+            never_live: self.never_live,
             copies: self
                 .copies
                 .into_iter()
@@ -133,8 +137,28 @@ impl Index {
     /// fails the whole listing: its remote bytes can't be named, and a partial list would
     /// let the caller delete the directory that is their only record.
     pub fn all_remote_ids(&self) -> Result<Vec<RemoteRecord>> {
-        let r = self.db.begin_read()?;
         let mut out = Vec::new();
+        self.for_each_remote(&mut |r| out.push(r))?;
+        Ok(out)
+    }
+
+    /// The remote segments of [`all_remote_ids`](Self::all_remote_ids) with a copy whose
+    /// object id starts with `prefix`, each keeping only those copies: one slice of the id
+    /// space, so a caller walking every slice in turn (the provider check) holds a fraction of
+    /// a large index at a time. Fails on an unreadable row, as `all_remote_ids` does.
+    pub fn remote_ids_with_prefix(&self, prefix: &str) -> Result<Vec<RemoteRecord>> {
+        let mut out = Vec::new();
+        self.for_each_remote(&mut |mut r| {
+            r.copies.retain(|c| c.object_id.starts_with(prefix));
+            if !r.copies.is_empty() {
+                out.push(r);
+            }
+        })?;
+        Ok(out)
+    }
+
+    fn for_each_remote(&self, f: &mut dyn FnMut(RemoteRecord)) -> Result<()> {
+        let r = self.db.begin_read()?;
         let corrupt = |what: &str| ObjectError::CorruptMeta(what.to_string());
         for item in r.open_table(MANIFESTS)?.iter()? {
             let (k, v) = item?;
@@ -142,11 +166,12 @@ impl Index {
                 .ok_or_else(|| corrupt(&String::from_utf8_lossy(k.value())))?;
             for s in segments {
                 if let Some(p) = s.remote {
-                    out.push(RemoteRecord {
+                    f(RemoteRecord {
                         id: s.id,
                         size: s.size,
                         written: p.written,
                         state: RemoteState::Live,
+                        never_live: false,
                         copies: p.copies,
                     });
                 }
@@ -156,11 +181,12 @@ impl Index {
             let (id, v) = item?;
             let row = serde_json::from_slice::<RemotePendingRow>(v.value())
                 .map_err(|_| corrupt(id.value()))?;
-            out.push(RemoteRecord {
+            f(RemoteRecord {
                 id: id.value().to_string(),
                 size: row.size,
                 written: row.since,
                 state: RemoteState::Pending,
+                never_live: true,
                 copies: row.copies,
             });
         }
@@ -169,15 +195,16 @@ impl Index {
             let row = serde_json::from_slice::<RemoteGarbageRow>(v.value())
                 .map_err(|_| corrupt(id.value()))?;
             let g = row.into_garbage(id.value().to_string());
-            out.push(RemoteRecord {
+            f(RemoteRecord {
                 id: g.id,
                 size: g.size,
                 written: g.written,
                 state: RemoteState::Garbage,
+                never_live: g.never_live,
                 copies: g.copies,
             });
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Remote garbage rows, read without retiring stale pending ones.
@@ -225,6 +252,7 @@ pub(super) fn add_remote_garbage(w: &WriteTransaction, g: &RemoteGarbage) -> Res
         retired: g.retired,
         copies: g.copies.clone(),
         done: Vec::new(),
+        never_live: g.never_live,
     };
     let mut t = w.open_table(REMOTE_GARBAGE)?;
     if t.get(g.id.as_str())?.is_some() {
@@ -238,7 +266,9 @@ pub(super) fn add_remote_garbage(w: &WriteTransaction, g: &RemoteGarbage) -> Res
 }
 
 /// Move remote pending `id` to remote garbage; `None` if it wasn't pending. Its copies
-/// count from when the write began: the provider bills from the first byte.
+/// count from when the write began (the provider bills from the first byte), and are marked
+/// [`never_live`](RemoteGarbage::never_live): no object ever read from them, so no tenant is
+/// charged their early delete.
 pub(super) fn discard_remote_pending_in(
     w: &WriteTransaction,
     id: &str,
@@ -259,6 +289,7 @@ pub(super) fn discard_remote_pending_in(
         size: row.size,
         written: row.since,
         retired: now,
+        never_live: true,
         copies: row.copies,
     };
     add_remote_garbage(w, &g)?;

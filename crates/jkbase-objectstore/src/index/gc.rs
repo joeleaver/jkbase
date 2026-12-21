@@ -90,6 +90,7 @@ pub(super) fn retire_segments(
                     size: s.size,
                     written: p.written,
                     retired: now,
+                    never_live: false,
                     copies: p.copies.clone(),
                 };
                 remote_gc::add_remote_garbage(w, &g)?;

@@ -17,7 +17,7 @@ use tracing::warn;
 
 use crate::objectstore_service::request::now_secs;
 
-/// One retired remote segment, as the ledger takes it.
+/// One retired remote segment, as the ledger takes it. Build from garbage with [`charged`].
 pub(crate) struct Retired<'a> {
     pub id: &'a str,
     pub size: u64,
@@ -32,6 +32,12 @@ impl<'a> From<&'a RemoteGarbage> for Retired<'a> {
             written: g.written,
         }
     }
+}
+
+/// The garbage that is charged: everything but copies of a move that never swapped in
+/// ([`RemoteGarbage::never_live`]). Those were never the tenant's object on the slow tier.
+pub(crate) fn charged(g: &[RemoteGarbage]) -> impl Iterator<Item = Retired<'_>> {
+    g.iter().filter(|g| !g.never_live).map(Retired::from)
 }
 
 /// Record `retired` segments of `project_id` (owned by `tenant`) as early deletions. Those past
@@ -74,7 +80,7 @@ pub(crate) fn retired_hook(control: Store, project_id: String) -> RemoteRetiredH
                 Ok(Some(p)) => p.tenant_id,
                 _ => return,
             };
-            let rows: Vec<Retired<'_>> = retired.iter().map(Retired::from).collect();
+            let rows: Vec<Retired<'_>> = charged(&retired).collect();
             if let Err(e) = record_retired(&control, &project_id, tenant.as_deref(), &rows) {
                 warn!(project = %project_id, error = %e, "slow ledger: notice not recorded; the sweep will");
             }
@@ -94,7 +100,7 @@ pub(crate) async fn catch_up(
         .all_remote_ids()
         .await?
         .into_iter()
-        .filter(|r| r.state == RemoteState::Garbage)
+        .filter(|r| r.state == RemoteState::Garbage && !r.never_live)
         .map(|r| (r.id, r.size, r.written))
         .collect();
     let control = control.clone();

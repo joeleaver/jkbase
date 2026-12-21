@@ -4,6 +4,7 @@
 //! for why each step is crash- and race-safe.
 
 use super::*;
+use crate::index::ReleaseCandidate;
 use crate::segments::ByteStream;
 use futures_util::StreamExt;
 
@@ -48,8 +49,9 @@ impl ObjectStore {
     }
 
     /// Record remote segment `id` (from [`new_segment_id`]) as being written to `copies`.
-    /// Must return before the first byte reaches any target. The caller must bound the
-    /// copy well under [`PENDING_ORPHAN_AGE`](crate::index::PENDING_ORPHAN_AGE): past it
+    /// Must return before the first byte reaches any target, so the copies' versions may
+    /// be empty until [`record_remote_versions`](Self::record_remote_versions). The caller
+    /// must bound the copy well under [`PENDING_ORPHAN_AGE`](crate::index::PENDING_ORPHAN_AGE): past it
     /// the remote sweep treats the row as a dead mover's and deletes the copies. An id
     /// already naming any segment, local or remote, is refused.
     pub async fn add_remote_pending(
@@ -67,6 +69,16 @@ impl ObjectStore {
         let (id, copies) = (id.to_string(), copies.to_vec());
         self.inner
             .ixw(move |ix| ix.add_remote_pending(&id, size, &copies, now_secs()))
+            .await
+    }
+
+    /// The uploads of remote pending `id` are done: record the version each target
+    /// returned (`copies` = the pending copies, same order, versions filled in). Returns
+    /// false if `id` is no longer pending (the sweep took it): give up the move.
+    pub async fn record_remote_versions(&self, id: &str, copies: &[RemoteCopy]) -> Result<bool> {
+        let (id, copies) = (id.to_string(), copies.to_vec());
+        self.inner
+            .ixw(move |ix| ix.record_remote_versions(&id, &copies))
             .await
     }
 
@@ -143,6 +155,43 @@ impl ObjectStore {
         }
     }
 
+    /// Up to `limit` swaps numbered at or below `backup_seq` (an off-host index backup's)
+    /// whose local segments still await release, with the remote segments to check first.
+    /// See `index::release`.
+    pub async fn release_candidates(
+        &self,
+        backup_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<ReleaseCandidate>> {
+        self.inner
+            .ix(move |ix| ix.release_candidates(backup_seq, limit))
+            .await
+    }
+
+    /// Free the local segments of swaps `seqs` (from
+    /// [`release_candidates`](Self::release_candidates)), whose remote copies the caller has
+    /// just checked. Returns how many segments were deleted now.
+    pub async fn release_swaps(&self, seqs: &[u64], backup_seq: u64) -> Result<usize> {
+        let seqs = seqs.to_vec();
+        let retired = self
+            .inner
+            .ixw(move |ix| ix.release_swaps(&seqs, backup_seq, now_secs()))
+            .await?;
+        self.inner.reclaim(retired).await
+    }
+
+    /// A copy of remote segment `remote_id` is lost: put its object back on the local
+    /// segments the swap displaced, if they are still here, and queue it to move again.
+    pub async fn restore_local(&self, remote_id: &str) -> Result<RestoreOutcome> {
+        let id = remote_id.to_string();
+        let (outcome, retired) = self
+            .inner
+            .ixw(move |ix| ix.restore_local(&id, now_secs()))
+            .await?;
+        self.inner.reclaim(retired).await?;
+        Ok(outcome)
+    }
+
     /// Up to `limit` remote segments to delete at their listed targets (stale remote
     /// pending first becomes garbage). A segment a GET in this process is still streaming
     /// is held back until a later call, without taking a place in `limit`.
@@ -167,5 +216,15 @@ impl ObjectStore {
     /// server stops the project's mover first, or a swap could land after the listing.
     pub async fn all_remote_ids(&self) -> Result<Vec<RemoteRecord>> {
         self.inner.ix(|ix| ix.all_remote_ids()).await
+    }
+
+    /// The remote segments with a copy whose object id starts with `prefix`, each with only
+    /// those copies: one slice of [`all_remote_ids`](Self::all_remote_ids), for a walk that
+    /// must not hold a large index at once (the server's provider check).
+    pub async fn remote_ids_with_prefix(&self, prefix: &str) -> Result<Vec<RemoteRecord>> {
+        let prefix = prefix.to_string();
+        self.inner
+            .ix(move |ix| ix.remote_ids_with_prefix(&prefix))
+            .await
     }
 }
