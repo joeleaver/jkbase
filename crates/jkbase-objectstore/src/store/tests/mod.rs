@@ -21,6 +21,7 @@ mod lifecycle;
 mod listing;
 mod migration;
 mod multipart;
+mod restore;
 mod snapshot;
 mod tier;
 mod tier_guards;

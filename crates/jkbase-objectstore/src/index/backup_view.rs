@@ -248,7 +248,7 @@ fn fill(r: &ReadTransaction, w: &WriteTransaction) -> Result<BackupView> {
     copy_table(r, w, REMOTE_PENDING)?;
     copy_table(r, w, REMOTE_GARBAGE)?;
     let named = copy_objects(r, w)?;
-    check_remote_rows(r, &named)?;
+    check_remote_rows(r, &named.remote_ids, &named.remote_copies)?;
     // The counters are what the ledger is told the copies hold; a copy naming anything
     // else would misstate the tenant's off-host bytes, so it is refused, never shipped.
     // They move only by `move_named`, which clamps rather than wraps: once clamped they
@@ -416,7 +416,11 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
 /// restore, with that version's only bytes. By segment id and by `(target, object)` (one
 /// name per copy, so any delete there, of any version, touches it). A row that doesn't
 /// parse can't be judged, so it refuses too.
-fn check_remote_rows(r: &ReadTransaction, named: &Named) -> Result<()> {
+pub(super) fn check_remote_rows(
+    r: &ReadTransaction,
+    remote_ids: &BTreeSet<String>,
+    remote_copies: &BTreeSet<(String, String)>,
+) -> Result<()> {
     for (t, garbage) in [(REMOTE_PENDING, false), (REMOTE_GARBAGE, true)] {
         for item in r.open_table(t)?.iter()? {
             let (id, raw) = item?;
@@ -424,12 +428,10 @@ fn check_remote_rows(r: &ReadTransaction, named: &Named) -> Result<()> {
             let what = || format!("remote {} row {id}", t.name());
             let copies = remote_gc::row_copies(raw.value(), garbage)
                 .ok_or_else(|| invalid(format!("{} does not parse", what())))?;
-            let shared = named.remote_ids.contains(id)
-                || copies.iter().any(|c| {
-                    named
-                        .remote_copies
-                        .contains(&(c.target.clone(), c.object_id.clone()))
-                });
+            let shared = remote_ids.contains(id)
+                || copies
+                    .iter()
+                    .any(|c| remote_copies.contains(&(c.target.clone(), c.object_id.clone())));
             if shared {
                 return Err(invalid(format!(
                     "{} names a copied version's bytes",

@@ -138,6 +138,18 @@ impl PartsByFile {
         })
     }
 
+    /// The part held by file `file_id`, if the copy names it.
+    pub fn get(&self, file_id: &str) -> Result<Option<ViewPart>> {
+        let r = self.db.begin_read()?;
+        let t = r.open_table(BY_FILE)?;
+        t.get(file_id)?
+            .map(|v| {
+                serde_json::from_slice(v.value())
+                    .map_err(|_| ObjectError::CorruptMeta(format!("scratch part {file_id}")))
+            })
+            .transpose()
+    }
+
     /// Up to `limit` parts after file id `after`, in file-id order.
     pub fn page(&self, after: Option<&str>, limit: usize) -> Result<Vec<ViewPart>> {
         let r = self.db.begin_read()?;
@@ -160,9 +172,12 @@ impl PartsByFile {
 }
 
 /// Reads the parts an index copy names from the copy file itself, a page at a time, so no
-/// caller holds them all. For the copy's maker only: the file is one this engine wrote
+/// caller holds them all. For the copy's maker: the file is one this engine wrote
 /// ([`Index::backup_snapshot`]); opening it does write redb's own header flags, so read it
 /// before sealing it, never after.
+///
+/// A hand restore reads a copy it fetched the same way (once [`super::check_backup_copy`] passed
+/// it), and a closed root's index: every sent file it knows of, named by its versions or not.
 pub struct BackupCopyReader {
     db: Database,
 }
@@ -171,7 +186,7 @@ impl BackupCopyReader {
     /// Open the copy at `path`; never creates one.
     pub fn open(path: &Path) -> Result<Self> {
         Ok(Self {
-            db: db_builder().open(path)?,
+            db: once_closed(|| db_builder().open(path))?,
         })
     }
 
