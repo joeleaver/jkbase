@@ -1500,7 +1500,7 @@ One compromised or misbehaving instance reaches only its own project's mail, and
 AGPL is needed. Because we modify it, AGPL §13 makes us offer the **complete source of the running
 version** to *everyone who uses it over the network*. That includes someone who only has a mailbox
 and never sees the console, so the offer goes where they meet the service: the IMAP, SMTP and JMAP
-greetings or capabilities, the console's Mail pages, and the mailbox setup instructions.
+greetings or capabilities and the mailbox setup instructions (and the console's Mail pages, for project admins).
 Spike S2 confirms the Community edition has everything a single-tenant instance needs (accounts,
 aliases, quotas, the filter, JMAP) and its memory footprint per idle instance.
 
