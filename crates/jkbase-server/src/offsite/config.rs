@@ -12,6 +12,11 @@
 //! recovery_recipient = "age1pq1…"
 //! work_dir = "/var/jkbase/offsite"                 # ours alone: boot refuses one holding other files
 //! storage_class = "infrequent-access"              # or "standard"
+//!
+//! [hourly]                                         # optional: no section, no hourly copies
+//! bucket = "jkbase-backups-hourly-…"               # Standard class, a 2-day default lock
+//! credentials_file = "/etc/jkbase/backup-hourly-s3.env"
+//! # endpoint, region: default to the nightly bucket's
 //! ```
 //!
 //! - **The file is trusted config** (P0-OFF-CFG-1): it names where every project's data goes.
@@ -20,6 +25,10 @@
 //!   else may read it, and never logged: nothing here prints a key or the config's values.
 //! - **Never our own object store**: the endpoint may not be `storage.<domain>` (backing the
 //!   store up into itself is circular).
+//! - **The hourly bucket is another bucket with another key** (design, "The life of a
+//!   copy"): its 2-day lock is the bucket's own default, which the server can't choose, so
+//!   the same bucket (or a key that can write the nightly one) would put short-lived copies
+//!   among the 30-day ones. Its copies are always sent as Standard (no minimum storage).
 
 use super::keys::BackupKeys;
 use crate::key_pair_file::read_key_pair;
@@ -45,6 +54,17 @@ struct ConfigFile {
     work_dir: PathBuf,
     #[serde(default)]
     storage_class: Class,
+    #[serde(default)]
+    hourly: Option<HourlyFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HourlyFile {
+    endpoint: Option<String>,
+    region: Option<String>,
+    bucket: String,
+    credentials_file: PathBuf,
 }
 
 #[derive(Deserialize, Default, Clone, Copy)]
@@ -59,6 +79,8 @@ enum Class {
 /// Everything the backup job needs, checked.
 pub(crate) struct Setup {
     pub(crate) sender: Sender,
+    /// The `[hourly]` bucket's, if configured: hourly index and control-store copies.
+    pub(crate) hourly: Option<Sender>,
     /// Shared with the rest of the server ([`super::Offsite::keys`]): one load, one copy.
     pub(crate) keys: Arc<BackupKeys>,
     pub(crate) work_dir: PathBuf,
@@ -67,6 +89,9 @@ pub(crate) struct Setup {
 /// Names of the files the job leaves in `work_dir` (snapshots, and the temp files
 /// `jkbase-backup` seals into): the only ones it may hold at start-up, which removes them.
 pub(crate) const SNAPSHOT_PREFIX: &str = "control-store-";
+/// Index copies staged for sending; the engine builds each in `.<name>.tmp-…` beside it.
+pub(crate) const INDEX_PREFIX: &str = "index-";
+const INDEX_TEMP_PREFIX: &str = ".index-";
 const TEMPFILE_PREFIX: &str = ".tmp";
 
 fn euid() -> u32 {
@@ -104,6 +129,11 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
             bail!("{name} must be an absolute path");
         }
     }
+    if let Some(h) = &cfg.hourly
+        && !h.credentials_file.is_absolute()
+    {
+        bail!("hourly credentials_file must be an absolute path");
+    }
     let keys = read_key_pair(&cfg.credentials_file, "backup S3")?;
     let host_key = HostKey::load(&cfg.host_key_file)
         .with_context(|| format!("host key {}", cfg.host_key_file.display()))?;
@@ -116,6 +146,36 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
         bail!("keeper_recipient and recovery_recipient must be different keys");
     }
     prepare_work_dir(&cfg.work_dir)?;
+    let hourly = match cfg.hourly {
+        None => None,
+        Some(h) => {
+            let endpoint = h.endpoint.unwrap_or_else(|| cfg.endpoint.clone());
+            if endpoint == cfg.endpoint && h.bucket == cfg.bucket {
+                bail!("the hourly bucket must not be the nightly one");
+            }
+            let hkeys = read_key_pair(&h.credentials_file, "hourly backup S3")?;
+            if hkeys.access_key_id == keys.access_key_id {
+                bail!("the hourly bucket needs credentials of its own");
+            }
+            let s3 = S3Client::new(S3Config {
+                endpoint,
+                region: h.region.unwrap_or_else(|| cfg.region.clone()),
+                bucket: h.bucket,
+                access_key: hkeys.access_key_id,
+                secret_key: hkeys.secret_access_key.to_string(),
+                allow_http: false,
+                forbid_host: Some(format!("storage.{domain}")),
+            })
+            .context("hourly backup S3 endpoint")?;
+            let recipients = vec![keeper.clone(), recovery.clone()];
+            Some(Sender::new(
+                s3,
+                recipients,
+                StorageClass::Standard,
+                cfg.work_dir.clone(),
+            )?)
+        }
+    };
     let s3 = S3Client::new(S3Config {
         endpoint: cfg.endpoint,
         region: cfg.region,
@@ -138,6 +198,7 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
     )?;
     Ok(Setup {
         sender,
+        hourly,
         keys: Arc::new(BackupKeys { host_key, recovery }),
         work_dir: cfg.work_dir,
     })
@@ -163,9 +224,16 @@ fn prepare_work_dir(dir: &Path) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        let named_ours = name
-            .to_str()
-            .is_some_and(|n| n.starts_with(SNAPSHOT_PREFIX) || n.starts_with(TEMPFILE_PREFIX));
+        let named_ours = name.to_str().is_some_and(|n| {
+            [
+                SNAPSHOT_PREFIX,
+                TEMPFILE_PREFIX,
+                INDEX_PREFIX,
+                INDEX_TEMP_PREFIX,
+            ]
+            .iter()
+            .any(|p| n.starts_with(p))
+        });
         if !named_ours || !entry.file_type()?.is_file() {
             bail!(
                 "work_dir {} holds {:?}, which the backup job didn't make; give it a directory \
