@@ -235,14 +235,17 @@ async fn release_one(
     retries: &mut Retries,
 ) -> anyhow::Result<()> {
     let control = svc.control();
-    // No confirmed index backup: nothing may be freed, and nothing is opened.
-    let Some(confirmed) = control.confirmed_index_seq(pid)? else {
-        return Ok(());
-    };
     let Some(_gate) = svc.gates().try_enter(pid) else {
         return Ok(());
     };
+    // Read under the gate, with the generation: a delete can't run between these reads and
+    // the release, so a project deleted and re-created under the same id is never released
+    // against its old incarnation's confirmed sequence.
     let Some(generation) = control.project_generation(pid)? else {
+        return Ok(());
+    };
+    // No confirmed index backup: nothing may be freed, and nothing is opened.
+    let Some(confirmed) = control.confirmed_index_seq(pid)? else {
         return Ok(());
     };
     let Some(store) = svc.pass_store(pid).await? else {
