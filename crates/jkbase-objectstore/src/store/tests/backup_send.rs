@@ -119,7 +119,7 @@ async fn settle_moves_a_dead_senders_orphans_to_the_outbox() {
         .await
         .unwrap();
     assert_eq!(s.settle_uploads().await.unwrap(), 1);
-    assert_eq!(outbox(&s).await[0].0, j.segments[0].id);
+    assert_eq!(outbox(&s).await[0].1.segment, j.segments[0].id);
     assert_eq!(s.settle_uploads().await.unwrap(), 0);
     let newer = job(&s, "bkt", "k").await;
     assert!(newer.uploaded.is_empty());
@@ -174,7 +174,11 @@ async fn an_overwrite_during_a_send_names_the_older_version() {
     assert_backup_exact(&s);
 
     assert_eq!(send(&s, "bkt", "k").await, MarkOutcome::Named);
-    let ids: Vec<_> = outbox(&s).await.into_iter().map(|(id, _)| id).collect();
+    let ids: Vec<_> = outbox(&s)
+        .await
+        .into_iter()
+        .map(|(_, u)| u.segment)
+        .collect();
     assert!(ids.contains(&j.segments[0].id), "first unnamed: {ids:?}");
     assert!(queued(&s).await.is_empty());
     assert_backup_exact(&s);
@@ -268,6 +272,145 @@ async fn an_older_send_never_replaces_a_newer_named_one() {
     let named = sent_change(&s, "bkt", "k");
     assert_eq!(s.mark_sent(&old).await.unwrap(), MarkOutcome::Stale);
     assert_eq!(sent_change(&s, "bkt", "k"), named);
+    assert_backup_exact(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The sender gives up on a version its mark already named (the reply was lost, or a
+/// duplicate job got "already named") after a customer overwrote it: its files are what
+/// names it, so they stay.
+#[tokio::test]
+async fn releasing_the_named_version_keeps_its_files() {
+    let (dir, s) = one_object("bk-release-named").await;
+    let j = job(&s, "bkt", "k").await;
+    upload(&s, &j).await;
+    assert_eq!(s.mark_sent(&j).await.unwrap(), MarkOutcome::Named);
+    s.put_object("bkt", "k", &b"newer"[..], "text/plain", None)
+        .await
+        .unwrap();
+    assert_eq!(s.release_job(&j).await.unwrap(), 0);
+    assert!(outbox(&s).await.is_empty());
+    assert_eq!(sent_change(&s, "bkt", "k"), Some(j.change));
+    assert_eq!(s.backup_named().await.unwrap(), (7 + 40, 1));
+    assert_backup_exact(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A send that finishes after the key's swap to remote is not named: the remote version is
+/// its own off-host copy, and the swap had just unnamed the key.
+#[tokio::test]
+async fn a_send_finishing_after_a_swap_to_remote_is_stale() {
+    let (dir, s) = one_object("bk-mark-remote").await;
+    let remote = MemRemote::default();
+    let j = job(&s, "bkt", "k").await;
+    upload(&s, &j).await;
+    put_class(&s, "bkt", "k", b"slow bytes", StorageClass::StandardIa).await;
+    assert_eq!(
+        move_object(&s, &remote, "bkt", "k").await,
+        SwapOutcome::Swapped
+    );
+    assert_eq!(s.mark_sent(&j).await.unwrap(), MarkOutcome::Stale);
+    assert_eq!(sent_change(&s, "bkt", "k"), None);
+    assert_eq!(s.backup_named().await.unwrap(), (0, 0));
+    assert_eq!(outbox(&s).await.len(), 1);
+    assert_backup_exact(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Settle keeps the files of a version that is named though no longer live.
+#[tokio::test]
+async fn settle_keeps_a_named_older_version() {
+    let (dir, s) = one_object("bk-settle-named").await;
+    let j = job(&s, "bkt", "k").await;
+    upload(&s, &j).await;
+    s.put_object("bkt", "k", &b"newer"[..], "text/plain", None)
+        .await
+        .unwrap();
+    assert_eq!(s.mark_sent(&j).await.unwrap(), MarkOutcome::Named);
+    let s = restart(s, &dir);
+    assert_eq!(s.settle_uploads().await.unwrap(), 0);
+    assert!(outbox(&s).await.is_empty());
+    assert_eq!(sent_change(&s, "bkt", "k"), Some(j.change));
+    assert_backup_exact(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A segment sent again, as a second file, after its first file went to the outbox: two
+/// files at the provider, two outbox rows, each counted once.
+#[tokio::test]
+async fn a_segment_sent_twice_is_two_outbox_rows() {
+    let (dir, s) = one_object("bk-twice").await;
+    let j = job(&s, "bkt", "k").await;
+    upload(&s, &j).await;
+    s.put_object("bkt", "k", &b"newer"[..], "text/plain", None)
+        .await
+        .unwrap();
+    assert_eq!(s.release_job(&j).await.unwrap(), 1);
+    // A stale copy of the job, sent again under a new file id.
+    let seg = &j.segments[0];
+    let again = SentSegment {
+        file_id: "f-again".into(),
+        ..sent_for(seg)
+    };
+    s.begin_segment_send(&j, &seg.id, &again.file_id)
+        .await
+        .unwrap();
+    s.finish_segment_send(&seg.id, &again).await.unwrap();
+    assert_eq!(s.release_job(&j).await.unwrap(), 1);
+    let out = outbox(&s).await;
+    let mut files: Vec<_> = out
+        .iter()
+        .map(|(f, u)| (f.as_str(), u.segment.as_str()))
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            (sent_for(seg).file_id.as_str(), seg.id.as_str()),
+            ("f-again", seg.id.as_str())
+        ]
+    );
+    assert_eq!(
+        out.iter().map(|(_, u)| u.sealed_bytes).sum::<u64>(),
+        2 * (7 + 40)
+    );
+    assert_eq!(out.iter().map(|(_, u)| u.files).sum::<u64>(), 2);
+    s.forget_unnamed(&[out[0].0.clone()]).await.unwrap();
+    assert_eq!(
+        outbox(&s).await.len(),
+        1,
+        "forgetting one file keeps the other"
+    );
+    assert_backup_exact(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Naming an older version moves the key's queue place to the change after it: the newer
+/// version waits behind what was queued before that send, not at the head for good.
+#[tokio::test]
+async fn naming_an_older_version_moves_the_key_behind_earlier_waiters() {
+    let dir = root("bk-requeue");
+    let s = ObjectStore::open(&dir).unwrap();
+    s.create_bucket("bkt").await.unwrap();
+    s.put_object("bkt", "z", &b"one"[..], "text/plain", None)
+        .await
+        .unwrap();
+    s.put_object("bkt", "a", &b"other"[..], "text/plain", None)
+        .await
+        .unwrap();
+    let j = job(&s, "bkt", "z").await;
+    upload(&s, &j).await;
+    s.put_object("bkt", "z", &b"two"[..], "text/plain", None)
+        .await
+        .unwrap();
+    let order = |q: Vec<BackupJob>| q.into_iter().map(|j| j.key).collect::<Vec<_>>();
+    assert_eq!(
+        order(queued(&s).await),
+        ["z", "a"],
+        "an overwrite keeps the place"
+    );
+    assert_eq!(s.mark_sent(&j).await.unwrap(), MarkOutcome::Named);
+    assert_eq!(order(queued(&s).await), ["a", "z"]);
     assert_backup_exact(&s);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -69,6 +69,9 @@ pub struct PendingSend {
 /// provider until their lock runs out, so they still count against the tenant's limit.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct UnnamedSegment {
+    /// The local segment the file held (by then possibly reclaimed). The row's key is the
+    /// file id: a segment sent twice is two files.
+    pub segment: String,
     pub sealed_bytes: u64,
     /// 1 on a version's first segment, else 0: the limit counts versions, as
     /// `max_objects` does, and bytes bound the rest (`MIN_PART_SIZE`).

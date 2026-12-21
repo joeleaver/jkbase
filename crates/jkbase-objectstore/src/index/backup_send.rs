@@ -10,7 +10,8 @@
 //! 3. [`Index::mark_sent`] names the version iff it is still this incarnation of the key
 //!    (`born <= change`), no newer one is named, and the live one is not remote. A version
 //!    a customer overwrote meanwhile is still named: it is the newest one off-host, and
-//!    the newer one stays queued. Otherwise its files go to the outbox.
+//!    the newer one stays queued, from the change after the named one. Otherwise its
+//!    files go to the outbox.
 //!
 //! Uploads of a version that is never named (the sender gave up, or died, while a newer
 //! version replaced it) go to the outbox through [`Index::release_job`] or, after a
@@ -21,12 +22,12 @@ use super::*;
 use crate::store::{BackupJob, MarkOutcome, PendingSend, SentSegment, UnnamedSegment};
 
 impl Index {
-    /// Up to `limit` queued versions, oldest change first, each with its live row read in
+    /// Up to `limit` queued keys, longest waiting first, each as its live version, read in
     /// the same transaction as the queue.
     pub fn next_backup_batch(&self, limit: usize) -> Result<Vec<BackupJob>> {
         let r = self.db.begin_read()?;
         let (objects, manifests) = (r.open_table(OBJECTS)?, r.open_table(MANIFESTS)?);
-        let seg_sent = r.open_table(SEGMENT_SENT)?;
+        let (seg_sent, ks) = (r.open_table(SEGMENT_SENT)?, r.open_table(KEY_STATE)?);
         let mut out = Vec::new();
         for item in r.open_table(BACKUP_QUEUE)?.iter()? {
             if out.len() == limit {
@@ -35,10 +36,17 @@ impl Index {
             let (q, _) = item?;
             // Every queued key has a readable row (`track` checks before queueing); one
             // that doesn't is passed over rather than wedging the queue.
-            let Some((change, k)) = split_queue_key(q.value()) else {
+            let Some((_, k)) = split_queue_key(q.value()) else {
                 continue;
             };
             let Some((bucket, key)) = split_obj_key(k) else {
+                continue;
+            };
+            let Some(change) = ks
+                .get(k)?
+                .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok())
+                .map(|s| s.change)
+            else {
                 continue;
             };
             let meta = objects
@@ -170,7 +178,8 @@ impl Index {
 
     /// Every segment of `job` is off-host: name it as its key's sent version if it still
     /// may be (module docs), unnaming the one it replaces; else its files go to the outbox.
-    /// Dequeues the key if `job` is still its live version.
+    /// Dequeues the key if `job` is still its live version; else the live one waits from
+    /// the change after `job`, its first unsent one as far as the queue is concerned.
     pub fn mark_sent(&self, job: &BackupJob) -> Result<MarkOutcome> {
         let k = obj_key(&job.bucket, &job.key);
         self.write(|w| {
@@ -213,21 +222,30 @@ impl Index {
                 manifest: job.segments.clone(),
             };
             name_sent(w, &k, &row)?;
-            if state.is_some_and(|s| s.change == job.change) {
-                w.open_table(BACKUP_QUEUE)?
-                    .remove(queue_key(job.change, &k).as_slice())?;
+            if let Some(s) = state {
+                // `job.change < s.change` in the else arm, so `+ 1` can't overflow. A place
+                // taken after `job` (a slow-class gap) is kept: the wait began there.
+                let queued_at = if s.change == job.change {
+                    None
+                } else {
+                    s.queued_at.map(|at| at.max(job.change + 1))
+                };
+                set_state(w, &k, state, Some(KeyState { queued_at, ..s }))?;
             }
             Ok(MarkOutcome::Named)
         })
     }
 
     /// The sender gives up on `job` for now. If it is still its key's live version it stays
-    /// queued and keeps its uploads for the retry; otherwise nothing will name them, and
-    /// they go to the outbox. Returns how many did.
+    /// queued and keeps its uploads for the retry; if it is the named one (its mark landed
+    /// and the reply was lost, or a duplicate job) they are what names it; otherwise
+    /// nothing will name them, and they go to the outbox. Returns how many did.
     pub fn release_job(&self, job: &BackupJob) -> Result<usize> {
         let k = obj_key(&job.bucket, &job.key);
         self.write(|w| {
-            if key_state(w, &k)?.is_some_and(|s| s.change == job.change) {
+            let live = key_state(w, &k)?.is_some_and(|s| s.change == job.change);
+            let named = sent_row(w, &k)?.is_some_and(|s| s.change == job.change);
+            if live || named {
                 return Ok(0);
             }
             let mut n = 0;
@@ -280,9 +298,10 @@ impl Index {
         })
     }
 
-    /// Up to `n` outbox rows, in segment-id order, for the ledger to record before
-    /// [`forget_unnamed`](Self::forget_unnamed). A repeat after a crash hands out the same
-    /// rows again: the ledger keys them by segment id.
+    /// Up to `n` outbox rows `(file id, row)`, in file-id order, for the ledger to record
+    /// before [`forget_unnamed`](Self::forget_unnamed). A repeat after a crash hands out
+    /// the same rows again: the ledger keys them by file id, unique per upload, so each
+    /// off-host file is counted exactly once even if its segment was sent twice.
     pub fn drain_unnamed(&self, n: usize) -> Result<Vec<(String, UnnamedSegment)>> {
         let r = self.db.begin_read()?;
         let mut out = Vec::new();
@@ -295,7 +314,7 @@ impl Index {
         Ok(out)
     }
 
-    /// The ledger has recorded outbox rows `ids`: drop them.
+    /// The ledger has recorded the outbox rows of file ids `ids`: drop them.
     pub fn forget_unnamed(&self, ids: &[String]) -> Result<()> {
         self.write(|w| {
             let mut t = w.open_table(BACKUP_UNNAMED)?;

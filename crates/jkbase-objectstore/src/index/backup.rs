@@ -5,16 +5,23 @@
 //!   from `backup.change_seq`, which every live-row change bumps. A delete removes it, so
 //!   a recreated key is born later than any send of its old self, and
 //!   [`Index::mark_sent`] can refuse to bring an old version back.
-//! - `backup_queue` holds the live versions still to send: standard-class, all local, and
-//!   not the one already sent. A slow-class object is never sent: the slow tier is its
-//!   off-host copy (it reaches it by the mover), and remote storage is never backed up.
+//! - `backup_queue` holds the keys whose live version is still to send: standard-class,
+//!   all local, and not the one already sent. A slow-class object is never sent: the slow
+//!   tier is its off-host copy (it reaches it by the mover), and remote storage is never
+//!   backed up.
+//! - A key keeps its queue place from the change it began waiting (`queued_at`), not its
+//!   latest one: under a standing backlog, a key overwritten faster than the backlog drains
+//!   would otherwise never reach the front. The sender sends whatever is live at its turn.
 //! - `backup_sent` names the newest version of a key whose every segment is off-host, and
 //!   `segment_sent` the file holding each such segment. That version stays named until a
 //!   newer one is, so a key overwritten faster than it uploads still has one backed up.
-//!   A delete, or a swap to remote, unnames it.
+//!   A delete, or a swap to remote, unnames it. So does nothing else: a standard version
+//!   overwritten as slow class stays named while the slow bytes wait locally, until their
+//!   swap.
 //! - Unnamed files go to `backup_unnamed`, the outbox the server's ledger drains: their
 //!   bytes stay at the provider, locked, and still count against the tenant's limit.
-//!   `backup.named_bytes` and `backup.named_files` count what the named rows hold.
+//!   `backup.named_bytes` counts what the named rows' files hold, `backup.named_files` the
+//!   named versions.
 //!
 //! Segment ids are unique per version (no CopyObject; [`Index::restore_local`] reuses ids,
 //! but only of slow-class objects, which are never sent), so one key's rows alone can name
@@ -33,6 +40,10 @@ pub(super) const NAMED_FILES: &str = "backup.named_files";
 pub(super) struct KeyState {
     pub(super) born: u64,
     pub(super) change: u64,
+    /// The key's queue place, iff its live version waits to be sent: the change since which
+    /// some version of it has waited unsent. Overwrites keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) queued_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -67,13 +78,13 @@ pub(super) struct SegmentSentRow {
     pub(super) owner: Owner,
 }
 
-/// `{change:020} \0 bucket \0 key`: fixed-width, so numeric order is byte order and the
+/// `{queued_at:020} \0 bucket \0 key`: fixed-width, so numeric order is byte order and the
 /// tenant's key after it can't reach into the number.
-pub(super) fn queue_key(change: u64, k: &[u8]) -> Vec<u8> {
-    [format!("{change:020}").as_bytes(), &[0], k].concat()
+pub(super) fn queue_key(queued_at: u64, k: &[u8]) -> Vec<u8> {
+    [format!("{queued_at:020}").as_bytes(), &[0], k].concat()
 }
 
-/// The change and `bucket \0 key` of a queue key; `None` for one this code never wrote.
+/// The place and `bucket \0 key` of a queue key; `None` for one this code never wrote.
 pub(super) fn split_queue_key(q: &[u8]) -> Option<(u64, &[u8])> {
     let (num, rest) = (q.get(..20)?, q.get(20..)?);
     let (0, k) = rest.split_first().map(|(b, k)| (*b, k))? else {
@@ -140,40 +151,47 @@ pub(super) fn track(
 ) -> Result<()> {
     let seq = next_change(w)?;
     let prev = key_state(w, k)?;
-    let unname = {
-        let mut ks = w.open_table(KEY_STATE)?;
-        let mut queue = w.open_table(BACKUP_QUEUE)?;
-        if let Some(p) = prev {
-            queue.remove(queue_key(p.change, k).as_slice())?;
-        }
-        match new {
-            None => {
-                ks.remove(k)?;
-                true
-            }
-            Some((meta, segments)) => {
-                let state = KeyState {
-                    born: prev.map_or(seq, |p| p.born),
-                    change: seq,
-                };
-                ks.insert(k, json(&state).as_slice())?;
-                drop((ks, queue));
-                if segments.iter().any(|s| s.remote.is_some()) {
-                    true
-                } else {
-                    let sent = sent_row(w, k)?;
-                    let same = sent.is_some_and(|s| s.meta == *meta && s.manifest == segments);
-                    if queueable(meta, segments) && !same {
-                        w.open_table(BACKUP_QUEUE)?
-                            .insert(queue_key(seq, k).as_slice(), ())?;
-                    }
-                    false
-                }
-            }
-        }
+    let Some((meta, segments)) = new else {
+        set_state(w, k, prev, None)?;
+        return unname_sent(w, k);
     };
-    if unname {
+    let same = sent_row(w, k)?.is_some_and(|s| s.meta == *meta && s.manifest == segments);
+    let waits = queueable(meta, segments) && !same;
+    let state = KeyState {
+        born: prev.map_or(seq, |p| p.born),
+        change: seq,
+        queued_at: waits.then(|| prev.and_then(|p| p.queued_at).unwrap_or(seq)),
+    };
+    set_state(w, k, prev, Some(state))?;
+    if segments.iter().any(|s| s.remote.is_some()) {
         unname_sent(w, k)?;
+    }
+    Ok(())
+}
+
+/// Replace `k`'s state `old` with `new` (`None`: the key is gone), moving its one queue
+/// entry along with `queued_at`.
+pub(super) fn set_state(
+    w: &WriteTransaction,
+    k: &[u8],
+    old: Option<KeyState>,
+    new: Option<KeyState>,
+) -> Result<()> {
+    let mut queue = w.open_table(BACKUP_QUEUE)?;
+    if let Some(at) = old.and_then(|s| s.queued_at) {
+        queue.remove(queue_key(at, k).as_slice())?;
+    }
+    if let Some(at) = new.and_then(|s| s.queued_at) {
+        queue.insert(queue_key(at, k).as_slice(), ())?;
+    }
+    let mut ks = w.open_table(KEY_STATE)?;
+    match new {
+        Some(s) => {
+            ks.insert(k, json(&s).as_slice())?;
+        }
+        None => {
+            ks.remove(k)?;
+        }
     }
     Ok(())
 }
@@ -202,7 +220,8 @@ pub(super) fn name_sent(w: &WriteTransaction, k: &[u8], row: &SentRow) -> Result
     move_named(w, share, true)
 }
 
-/// Move one sent file to the outbox. A segment never sent is left alone.
+/// Move one sent file to the outbox, keyed by its file id. A segment never sent is left
+/// alone.
 pub(super) fn unname_segment(w: &WriteTransaction, id: &str) -> Result<()> {
     let Some(row) = w
         .open_table(SEGMENT_SENT)?
@@ -212,17 +231,19 @@ pub(super) fn unname_segment(w: &WriteTransaction, id: &str) -> Result<()> {
         return Ok(());
     };
     let out = UnnamedSegment {
+        segment: id.to_string(),
         sealed_bytes: row.sent.sealed_size,
         files: u64::from(row.owner.first),
         sent_unix: row.sent_unix,
     };
     w.open_table(BACKUP_UNNAMED)?
-        .insert(id, json(&out).as_slice())?;
+        .insert(row.sent.file_id.as_str(), json(&out).as_slice())?;
     Ok(())
 }
 
-/// What a named manifest adds to the counters, from its files' rows: one function for the
-/// running update and the recount, so the two agree exactly.
+/// What a named manifest adds to the counters: its files' sealed bytes, and one version.
+/// One function for the running update and the recount, so the two
+/// agree exactly.
 fn named_share(w: &WriteTransaction, manifest: &[SegRef]) -> Result<(u64, u64)> {
     let t = w.open_table(SEGMENT_SENT)?;
     share_of(&t, manifest)
@@ -232,17 +253,16 @@ fn share_of(
     t: &impl ReadableTable<&'static str, &'static [u8]>,
     manifest: &[SegRef],
 ) -> Result<(u64, u64)> {
-    let (mut bytes, mut files) = (0u64, 0u64);
+    let mut bytes = 0u64;
     for s in manifest {
         if let Some(row) = t
             .get(s.id.as_str())?
             .and_then(|v| parse::<SegmentSentRow>(v.value()))
         {
             bytes = bytes.saturating_add(row.sent.sealed_size);
-            files += u64::from(row.owner.first);
         }
     }
-    Ok((bytes, files))
+    Ok((bytes, 1))
 }
 
 /// The counters only ever lose what an earlier add gave them: below zero is a bookkeeping
@@ -273,19 +293,19 @@ pub(super) fn queue_all(w: &WriteTransaction) -> Result<()> {
     queue.retain(|_, _| false)?;
     let objects = w.open_table(OBJECTS)?;
     let manifests = w.open_table(MANIFESTS)?;
-    let state = json(&KeyState {
-        born: seq,
-        change: seq,
-    });
     for item in objects.iter()? {
         let (k, meta) = item?;
         let k = k.value();
-        ks.insert(k, state.as_slice())?;
         let meta = parse::<ObjectMeta>(meta.value());
         let segments = manifests.get(k)?.and_then(|v| segments_of(v.value()));
-        if let (Some(meta), Some(segments)) = (meta, segments)
-            && queueable(&meta, &segments)
-        {
+        let waits = matches!((meta, segments), (Some(m), Some(s)) if queueable(&m, &s));
+        let state = KeyState {
+            born: seq,
+            change: seq,
+            queued_at: waits.then_some(seq),
+        };
+        ks.insert(k, json(&state).as_slice())?;
+        if waits {
             queue.insert(queue_key(seq, k).as_slice(), ())?;
         }
     }
@@ -300,8 +320,8 @@ pub(crate) struct BackupDerived {
     pub named_files: u64,
     /// Queue keys, sorted.
     pub queue: Vec<Vec<u8>>,
-    /// Keys with a `key_state` row, sorted.
-    pub keys: Vec<Vec<u8>>,
+    /// Keys with a `key_state` row, sorted, and whether it holds a queue place.
+    pub keys: Vec<(Vec<u8>, bool)>,
 }
 
 #[cfg(test)]
@@ -327,7 +347,6 @@ impl Index {
         for item in objects.iter()? {
             let (k, meta) = item?;
             let k = k.value();
-            want.keys.push(k.to_vec());
             let meta: ObjectMeta = parse(meta.value()).expect("meta parses");
             let segments = segments_of(manifests.get(k)?.unwrap().value()).unwrap();
             let state: KeyState = parse(ks.get(k)?.expect("every live key").value()).unwrap();
@@ -335,8 +354,13 @@ impl Index {
                 .get(k)?
                 .and_then(|v| parse::<SentRow>(v.value()))
                 .is_some_and(|s| s.meta == meta && s.manifest == segments);
-            if queueable(&meta, &segments) && !is_sent {
-                want.queue.push(queue_key(state.change, k));
+            let waits = queueable(&meta, &segments) && !is_sent;
+            want.keys.push((k.to_vec(), waits));
+            if waits {
+                // Where it should wait is history the rows don't keep; that it waits, by
+                // `queued_at`, from no later than its live change, they do.
+                let at = state.queued_at.filter(|&at| at <= state.change);
+                want.queue.push(queue_key(at.unwrap_or(0), k));
             }
         }
         let m = r.open_table(META)?;
@@ -351,7 +375,14 @@ impl Index {
             have.queue.push(item?.0.value().to_vec());
         }
         for item in ks.iter()? {
-            have.keys.push(item?.0.value().to_vec());
+            let (k, v) = item?;
+            let state: KeyState = parse(v.value()).expect("key_state parses");
+            have.keys
+                .push((k.value().to_vec(), state.queued_at.is_some()));
+        }
+        for d in [&mut want, &mut have] {
+            d.queue.sort();
+            d.keys.sort();
         }
         Ok((want, have))
     }

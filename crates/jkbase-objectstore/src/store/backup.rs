@@ -87,12 +87,12 @@ impl ObjectStore {
         self.inner.ixw(|ix| ix.settle_uploads()).await
     }
 
-    /// Up to `n` outbox rows, by segment id, for the ledger.
+    /// Up to `n` outbox rows `(file id, row)`, for the ledger to key by file id.
     pub async fn drain_unnamed(&self, n: usize) -> Result<Vec<(String, UnnamedSegment)>> {
         self.inner.ix(move |ix| ix.drain_unnamed(n)).await
     }
 
-    /// The ledger has recorded outbox rows `ids`.
+    /// The ledger has recorded the outbox rows of file ids `ids`.
     pub async fn forget_unnamed(&self, ids: &[String]) -> Result<()> {
         let ids = ids.to_vec();
         self.inner.ixw(move |ix| ix.forget_unnamed(&ids)).await

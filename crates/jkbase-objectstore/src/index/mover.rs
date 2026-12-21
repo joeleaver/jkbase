@@ -56,8 +56,7 @@ impl Index {
                 || w.open_table(GARBAGE)?.get(id)?.is_some()
                 || w.open_table(AWAITING_BACKUP)?.get(id)?.is_some()
                 || w.open_table(SEGMENT_SENT)?.get(id)?.is_some()
-                || w.open_table(SEND_PENDING)?.get(id)?.is_some()
-                || w.open_table(BACKUP_UNNAMED)?.get(id)?.is_some();
+                || w.open_table(SEND_PENDING)?.get(id)?.is_some();
             if clash {
                 return Err(ObjectError::InvalidArgument(format!(
                     "segment id {id} is already in use"

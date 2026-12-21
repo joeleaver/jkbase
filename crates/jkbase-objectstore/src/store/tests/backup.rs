@@ -124,12 +124,92 @@ async fn sending_names_a_version_and_an_overwrite_waits_its_turn() {
     assert_eq!(s.backup_named().await.unwrap(), (4 + 40, 1));
     let out = outbox(&s).await;
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].0, first.segments[0].id);
+    assert_eq!(out[0].1.segment, first.segments[0].id);
     assert_eq!((out[0].1.sealed_bytes, out[0].1.files), (3 + 40, 1));
     assert_backup_exact(&s);
 
     s.forget_unnamed(&[out[0].0.clone()]).await.unwrap();
     assert!(outbox(&s).await.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key overwritten every step, behind a backlog that grows every step, keeps the place
+/// it first queued at and is sent within one pass of the backlog ahead of it; the queue
+/// holds one entry per key throughout.
+#[tokio::test]
+async fn a_key_overwritten_every_step_still_reaches_the_front() {
+    let dir = root("bk-starve");
+    let s = ObjectStore::open(&dir).unwrap();
+    s.create_bucket("bkt").await.unwrap();
+    let ahead = 4;
+    for i in 0..ahead {
+        s.put_object("bkt", &format!("b{i}"), &b"backlog"[..], "text/plain", None)
+            .await
+            .unwrap();
+    }
+    s.put_object("bkt", "hot", &b"v0"[..], "text/plain", None)
+        .await
+        .unwrap();
+    let mut named_at = None;
+    for step in 0..ahead + 3 {
+        let front = s.next_backup_batch(1).await.unwrap().remove(0);
+        upload(&s, &front).await;
+        assert_eq!(s.mark_sent(&front).await.unwrap(), MarkOutcome::Named);
+        if front.key == "hot" && named_at.is_none() {
+            named_at = Some(step);
+        }
+        // Steady ingest, then the hot key changes again: both behind it, were it requeued.
+        s.put_object(
+            "bkt",
+            &format!("n{step}"),
+            &b"ingest"[..],
+            "text/plain",
+            None,
+        )
+        .await
+        .unwrap();
+        s.put_object(
+            "bkt",
+            "hot",
+            format!("v{}", step + 1).as_bytes(),
+            "text/plain",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_backup_exact(&s);
+    }
+    assert_eq!(
+        named_at,
+        Some(ahead),
+        "sent right after the backlog ahead of it"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An empty object is one empty segment, never an empty manifest (a multipart needs a
+/// part): one version, one file of only its seal's bytes, and the same row in the outbox.
+#[tokio::test]
+async fn an_empty_object_is_one_version_and_one_file() {
+    let dir = root("bk-empty");
+    let s = ObjectStore::open(&dir).unwrap();
+    s.create_bucket("bkt").await.unwrap();
+    s.put_object("bkt", "e", &b""[..], "text/plain", None)
+        .await
+        .unwrap();
+    let j = job(&s, "bkt", "e").await;
+    assert_eq!(j.segments.len(), 1);
+    assert_eq!(j.segments[0].size, 0);
+    assert_eq!(send(&s, "bkt", "e").await, MarkOutcome::Named);
+    assert!(queued(&s).await.is_empty());
+    assert_eq!(s.backup_named().await.unwrap(), (40, 1));
+    assert_backup_exact(&s);
+    s.delete_object("bkt", "e").await.unwrap();
+    assert_eq!(s.backup_named().await.unwrap(), (0, 0));
+    let out = outbox(&s).await;
+    assert_eq!(out.len(), 1);
+    assert_eq!((out[0].1.sealed_bytes, out[0].1.files), (40, 1));
+    assert_backup_exact(&s);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -196,7 +276,7 @@ async fn a_swap_to_remote_unnames_and_restore_local_stays_unqueued() {
     assert_eq!(s.backup_named().await.unwrap(), (0, 0));
     let out = outbox(&s).await;
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].0, first.segments[0].id);
+    assert_eq!(out[0].1.segment, first.segments[0].id);
     assert!(queued(&s).await.is_empty());
     assert_backup_exact(&s);
 

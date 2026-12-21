@@ -106,12 +106,14 @@ const MOVED: TableDefinition<u64, &[u8]> = TableDefinition::new("moved");
 /// remote segment id → the `moved` row (swap sequence number) that installed it, kept in step
 /// with `moved`, so a lost copy finds its swap without a scan ([`Index::restore_local`]).
 const MOVED_BY_REMOTE: TableDefinition<&str, u64> = TableDefinition::new("moved_by_remote");
-/// `bucket \0 key` → [`backup::KeyState`]: when the key's current incarnation was born and
-/// last changed, in `backup.change_seq` numbers. Gone with the key, so a recreated key is
-/// born anew and no send of an older incarnation can be named for it.
+/// `bucket \0 key` → [`backup::KeyState`]: when the key's current incarnation was born,
+/// last changed and began waiting to be sent, in `backup.change_seq` numbers. Gone with the
+/// key, so a recreated key is born anew and no send of an older incarnation can be named
+/// for it.
 const KEY_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("key_state");
-/// `{change:020} \0 bucket \0 key` → `()`: live versions waiting to go off-host, oldest
-/// change first. The fixed-width number frames the tenant's key, which follows it.
+/// `{queued_at:020} \0 bucket \0 key` → `()`: keys whose live version waits to go off-host,
+/// one entry each, longest waiting first. The fixed-width number frames the tenant's key,
+/// which follows it.
 const BACKUP_QUEUE: TableDefinition<&[u8], ()> = TableDefinition::new("backup_queue");
 /// `bucket \0 key` → [`backup::SentRow`]: the newest version of the key whose every
 /// segment is off-host. Local manifests only; a remote one is its own off-host copy.
@@ -121,8 +123,9 @@ const SEGMENT_SENT: TableDefinition<&str, &[u8]> = TableDefinition::new("segment
 /// local segment id → [`backup::SendPendingRow`]: an upload begun, recorded before its
 /// first byte, so a crash leaves a name to resolve at the provider.
 const SEND_PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("send_pending");
-/// local segment id → [`crate::store::UnnamedSegment`]: sent files no `backup_sent` row
-/// names any more, waiting for the server's ledger to take them (its outbox).
+/// off-host file id → [`crate::store::UnnamedSegment`]: sent files no `backup_sent` row
+/// names any more, waiting for the server's ledger to take them (its outbox). By file, not
+/// segment: a segment sent twice is two files, each locked and counted once.
 const BACKUP_UNNAMED: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_unnamed");
 
 /// Every table of the index, listed once: [`Index::open`] creates each and
