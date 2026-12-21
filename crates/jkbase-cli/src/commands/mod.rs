@@ -15,6 +15,7 @@ mod quota;
 mod release_sig;
 mod repo;
 mod secret;
+mod slow_tier;
 mod upgrade;
 mod usage;
 
@@ -88,6 +89,16 @@ pub enum Command {
     },
     /// Show month-to-date metered usage (CPU, bandwidth, storage, build-minutes)
     Usage {
+        /// Project name (inferred from jkbase.toml if not specified)
+        #[arg(long)]
+        project: Option<String>,
+        /// Platform API URL
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Show the slow storage tier: what is stored (and not yet moved), the budget, reads
+    /// against the cap, and this month's estimated cost
+    SlowTier {
         /// Project name (inferred from jkbase.toml if not specified)
         #[arg(long)]
         project: Option<String>,
@@ -256,6 +267,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
         } => run_restart(force, project, api, json).await,
         Command::Deployments { project, api } => run_deployments(project, api).await,
         Command::Usage { project, api } => run_usage(project, api).await,
+        Command::SlowTier { project, api } => slow_tier::run_slow_tier(project, api).await,
         Command::Quota {
             project,
             set_storage_gib,
