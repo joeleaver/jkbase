@@ -712,8 +712,8 @@ the mover and are already billed as slow), files not yet moved, your budget, rea
 early-delete charges still to come, and this month's estimated cost.
 
 **Moved files are billed twice for a short while.** After a file moves to the slow tier, its local
-copy stays on our disk until the next confirmed backup of the storage index, which is usually
-nightly, and is then freed. Until then the file is billed as slow storage and also as standard
+copy stays on our disk until the remote copy has been read back whole and the next confirmed
+backup of the storage index, which is usually nightly, covers the move. Only then is it freed. Until then the file is billed as slow storage and also as standard
 storage, because it really does take up disk on both. `jkbase slow-tier` and the console show these
 bytes on their own "Awaiting release" line, apart from the slow estimate.
 

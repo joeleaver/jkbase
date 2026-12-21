@@ -176,8 +176,8 @@ pub struct SlowStored {
     pub objects: u64,
     /// Of `objects`, those not yet moved.
     pub pending_objects: u64,
-    /// The waiting window: moved objects' local copies, still on this host's disk until the next
-    /// confirmed index backup (nightly) frees them. Billed BOTH ways meanwhile (Joe, 2026-12-21):
+    /// The waiting window: moved objects' local copies, still on this host's disk until every
+    /// remote copy reads back whole and the next confirmed index backup (nightly) covers the move. Billed BOTH ways meanwhile (Joe, 2026-12-21):
     /// as slow, inside `moved_bytes`, and as standard storage, since the disk really is used. Not
     /// in `estimate`, which is the slow bill only. Absent (0) from servers that predate it.
     #[serde(default)]
