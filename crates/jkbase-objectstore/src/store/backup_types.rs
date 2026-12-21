@@ -63,6 +63,10 @@ pub struct PendingSend {
     pub key: String,
     /// The version it was sent for ([`BackupJob::change`]).
     pub change: u64,
+    /// The segment as that version's manifest holds it, if the version is still the key's
+    /// live one and the segment still local: the bytes a check of the upload reseals. `None`
+    /// once the version is gone: its file is only to be counted, never named.
+    pub live: Option<SegRef>,
 }
 
 /// A sent file no index copy will name again, for the ledger: its bytes stay at the

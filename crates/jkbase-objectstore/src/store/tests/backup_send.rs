@@ -38,6 +38,7 @@ async fn a_crash_after_begin_leaves_a_send_to_resolve() {
         (seg.id.as_str(), "f1", j.change)
     );
     assert_eq!((p[0].bucket.as_str(), p[0].key.as_str()), ("bkt", "k"));
+    assert_eq!(p[0].live.as_ref(), Some(seg), "still the live version's");
     assert!(s.abandon_segment_send(&seg.id).await.unwrap());
     assert!(!s.abandon_segment_send(&seg.id).await.unwrap());
     assert!(s.pending_sends().await.unwrap().is_empty());
@@ -79,6 +80,37 @@ async fn a_crash_mid_upload_is_finished_from_the_journal() {
     );
     assert_eq!(s.mark_sent(&j).await.unwrap(), MarkOutcome::Named);
     assert_backup_exact(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pending send names its segment only while the version it was sent for is live: an
+/// overwrite or a delete since leaves a file to count, never one to check and name.
+#[tokio::test]
+async fn a_pending_send_names_its_segment_only_while_live() {
+    let (dir, s) = one_object("bk-pending-live").await;
+    for change in ["overwrite", "delete"] {
+        let j = job(&s, "bkt", "k").await;
+        s.begin_segment_send(&j, &j.segments[0].id, &format!("f-{change}"))
+            .await
+            .unwrap();
+        let live = |p: Vec<PendingSend>| p.into_iter().map(|p| p.live).collect::<Vec<_>>();
+        assert_eq!(
+            live(s.pending_sends().await.unwrap()),
+            [Some(j.segments[0].clone())]
+        );
+        if change == "overwrite" {
+            s.put_object("bkt", "k", &b"newer"[..], "text/plain", None)
+                .await
+                .unwrap();
+        } else {
+            s.delete_object("bkt", "k").await.unwrap();
+        }
+        assert_eq!(live(s.pending_sends().await.unwrap()), [None], "{change}");
+        assert!(s.abandon_segment_send(&j.segments[0].id).await.unwrap());
+        s.put_object("bkt", "k", &b"again"[..], "text/plain", None)
+            .await
+            .unwrap();
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

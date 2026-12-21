@@ -164,18 +164,30 @@ impl Index {
     /// Every upload begun and not finished, for the server to resolve after a restart.
     pub fn pending_sends(&self) -> Result<Vec<PendingSend>> {
         let r = self.db.begin_read()?;
+        let (manifests, ks) = (r.open_table(MANIFESTS)?, r.open_table(KEY_STATE)?);
         let mut out = Vec::new();
         for item in r.open_table(SEND_PENDING)?.iter()? {
             let (id, v) = item?;
             let row: SendPendingRow = serde_json::from_slice(v.value())
                 .map_err(|_| ObjectError::CorruptMeta(id.value().to_string()))?;
+            let segment = id.value().to_string();
+            let k = obj_key(&row.owner.bucket, &row.owner.key);
+            let live = ks
+                .get(k.as_slice())?
+                .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok())
+                .filter(|s| s.change == row.owner.change)
+                .and_then(|_| manifests.get(k.as_slice()).ok().flatten())
+                .and_then(|m| segments_of(m.value()))
+                .and_then(|segs| segs.into_iter().find(|s| s.id == segment))
+                .filter(|s| s.remote.is_none());
             out.push(PendingSend {
-                segment: id.value().to_string(),
+                segment,
                 file_id: row.file_id,
                 since: row.since,
                 bucket: row.owner.bucket,
                 key: row.owner.key,
                 change: row.owner.change,
+                live,
             });
         }
         Ok(out)
