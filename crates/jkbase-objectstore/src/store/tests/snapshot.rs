@@ -1,10 +1,12 @@
 //! Index snapshots for the off-host backup, and the sequence bump after a restore.
 
+use super::backup::{job, send};
 use super::*;
 
 /// A store with rows in every table: buckets, objects, manifests, an open upload and its
 /// part, a moved object (remote live, awaiting backup), a queued one (to move), local
-/// pending and garbage, remote pending and garbage, and the meta counters.
+/// pending and garbage, remote pending and garbage, the meta counters, and the backup
+/// state: a named version, one queued with a send in flight, and an unnamed file.
 async fn populated(dir: &Path) -> (ObjectStore, MemRemote) {
     let remote = MemRemote::default();
     let s = ObjectStore::open(dir).unwrap();
@@ -13,10 +15,19 @@ async fn populated(dir: &Path) -> (ObjectStore, MemRemote) {
     s.put_object("bkt", "plain", &b"hello"[..], "text/plain", None)
         .await
         .unwrap();
+    assert_eq!(send(&s, "bkt", "plain").await, MarkOutcome::Named);
     s.put_object("bkt", "gone", &b"bye"[..], "text/plain", None)
         .await
         .unwrap();
+    assert_eq!(send(&s, "bkt", "gone").await, MarkOutcome::Named);
     s.delete_object("bkt", "gone").await.unwrap();
+    s.put_object("other", "sending", &b"in flight"[..], "text/plain", None)
+        .await
+        .unwrap();
+    let j = job(&s, "other", "sending").await;
+    s.begin_segment_send(&j, &j.segments[0].id, "f-sending")
+        .await
+        .unwrap();
     put_class(&s, "bkt", "moved", b"0123456789", StorageClass::StandardIa).await;
     put_class(&s, "other", "queued", b"later", StorageClass::StandardIa).await;
     assert_eq!(
@@ -73,6 +84,12 @@ async fn snapshot_copies_every_table_and_reopens_as_a_store() {
         "uploads",
         "parts",
         "meta",
+        "key_state",
+        "backup_queue",
+        "backup_sent",
+        "segment_sent",
+        "send_pending",
+        "backup_unnamed",
     ] {
         let rows = &live.iter().find(|(n, _)| n == table).unwrap().1;
         assert!(!rows.is_empty(), "{table} populated");

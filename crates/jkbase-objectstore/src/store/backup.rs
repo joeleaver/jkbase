@@ -1,0 +1,105 @@
+//! The off-host backup's engine API for the embedding server's sender and ledger: the
+//! queue of versions to send, the journal of each upload, naming a sent version, and the
+//! outbox of files no index copy names any more. Each call is one index transaction; see
+//! `index::backup_send` for why a crash between any two is safe.
+
+use super::*;
+use crate::segments::ByteStream;
+use futures_util::StreamExt;
+
+impl ObjectStore {
+    /// Up to `limit` versions waiting to go off-host, oldest change first.
+    pub async fn next_backup_batch(&self, limit: usize) -> Result<Vec<BackupJob>> {
+        self.inner.ix(move |ix| ix.next_backup_batch(limit)).await
+    }
+
+    /// Stream a local segment's bytes for a sender (the backup's or the mover). The segment
+    /// is pinned while the stream lives, so a customer's overwrite or delete meanwhile
+    /// can't delete it mid-copy; one already reclaimed fails the read (`NotFound`), and the
+    /// version it belonged to can no longer be named anyway.
+    pub async fn local_source(&self, seg: &SegRef) -> Result<ByteStream> {
+        if seg.remote.is_some() {
+            return Err(ObjectError::InvalidArgument(format!(
+                "segment {} is remote",
+                seg.id
+            )));
+        }
+        let pin = PinGuard::new(&self.inner, std::slice::from_ref(seg));
+        let s = self.inner.segments.read(&seg.id, 0, seg.size).await?;
+        Ok(Box::pin(s.map(move |chunk| {
+            let _ = &pin;
+            chunk
+        })))
+    }
+
+    /// Journal that segment `seg` of `job` is about to go off-host as file `file_id`.
+    /// Returns before the first byte may leave.
+    pub async fn begin_segment_send(
+        &self,
+        job: &BackupJob,
+        seg: &str,
+        file_id: &str,
+    ) -> Result<()> {
+        let (job, seg, file_id) = (job.clone(), seg.to_string(), file_id.to_string());
+        self.inner
+            .ixw(move |ix| ix.begin_segment_send(&job, &seg, &file_id, now_secs()))
+            .await
+    }
+
+    /// `seg`'s upload is at the provider as `sent`: record it and end its journal row.
+    pub async fn finish_segment_send(&self, seg: &str, sent: &SentSegment) -> Result<()> {
+        let (seg, sent) = (seg.to_string(), sent.clone());
+        self.inner
+            .ixw(move |ix| ix.finish_segment_send(&seg, &sent, now_secs()))
+            .await
+    }
+
+    /// `seg`'s file is known not to be at the provider: drop its journal row. Returns
+    /// whether it was pending.
+    pub async fn abandon_segment_send(&self, seg: &str) -> Result<bool> {
+        let seg = seg.to_string();
+        self.inner
+            .ixw(move |ix| ix.abandon_segment_send(&seg))
+            .await
+    }
+
+    /// Uploads begun and not finished, for resolving at the provider after a restart.
+    pub async fn pending_sends(&self) -> Result<Vec<PendingSend>> {
+        self.inner.ix(|ix| ix.pending_sends()).await
+    }
+
+    /// Every segment of `job` is off-host: name it, if it still may be. See [`MarkOutcome`].
+    pub async fn mark_sent(&self, job: &BackupJob) -> Result<MarkOutcome> {
+        let job = job.clone();
+        self.inner.ixw(move |ix| ix.mark_sent(&job)).await
+    }
+
+    /// Give up on `job` for now; its uploads go to the outbox unless it is still live.
+    pub async fn release_job(&self, job: &BackupJob) -> Result<usize> {
+        let job = job.clone();
+        self.inner.ixw(move |ix| ix.release_job(&job)).await
+    }
+
+    /// At the sender's start, once [`pending_sends`](Self::pending_sends) are resolved and
+    /// before any send: move the files of versions a dead sender left neither named nor
+    /// live to the outbox.
+    pub async fn settle_uploads(&self) -> Result<usize> {
+        self.inner.ixw(|ix| ix.settle_uploads()).await
+    }
+
+    /// Up to `n` outbox rows `(file id, row)`, for the ledger to key by file id.
+    pub async fn drain_unnamed(&self, n: usize) -> Result<Vec<(String, UnnamedSegment)>> {
+        self.inner.ix(move |ix| ix.drain_unnamed(n)).await
+    }
+
+    /// The ledger has recorded the outbox rows of file ids `ids`.
+    pub async fn forget_unnamed(&self, ids: &[String]) -> Result<()> {
+        let ids = ids.to_vec();
+        self.inner.ixw(move |ix| ix.forget_unnamed(&ids)).await
+    }
+
+    /// `(sealed bytes, versions)` the sent rows name. O(1).
+    pub async fn backup_named(&self) -> Result<(u64, u64)> {
+        self.inner.ix(|ix| ix.backup_named()).await
+    }
+}

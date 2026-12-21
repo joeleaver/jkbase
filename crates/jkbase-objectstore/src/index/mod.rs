@@ -22,13 +22,20 @@
 //! Every function here is blocking; the store calls them on the blocking pool. Values are
 //! JSON so a field added later reads back from an older row (`#[serde(default)]`).
 //!
+//! Off-host backup of local files keeps its own state beside the live rows (see
+//! `backup`): which version of each key last reached the backup bucket, which are queued
+//! to go, which uploads are in flight, and which sent files nothing names any more.
+//!
 //! Split by responsibility: `buckets` (bucket rows + CORS), `gc` (pending/garbage segment
 //! lifecycle), `objects` (object rows and manifests), `list` (ListObjectsV2 scans),
 //! `multipart` (uploads and parts), `keys` (row-key encodings and small codecs),
 //! `tier` (per-tier totals and the move queue, kept in step with every manifest),
 //! `mover` (remote pending, the swap, release after backup), `remote_gc` (remote garbage
-//! and the project-delete handover).
+//! and the project-delete handover), `backup` (the backup state every live-row change
+//! keeps), `backup_send` (the sender's journal and what it reads).
 
+mod backup;
+mod backup_send;
 mod buckets;
 mod gc;
 mod keys;
@@ -99,6 +106,27 @@ const MOVED: TableDefinition<u64, &[u8]> = TableDefinition::new("moved");
 /// remote segment id → the `moved` row (swap sequence number) that installed it, kept in step
 /// with `moved`, so a lost copy finds its swap without a scan ([`Index::restore_local`]).
 const MOVED_BY_REMOTE: TableDefinition<&str, u64> = TableDefinition::new("moved_by_remote");
+/// `bucket \0 key` → [`backup::KeyState`]: when the key's current incarnation was born,
+/// last changed and began waiting to be sent, in `backup.change_seq` numbers. Gone with the
+/// key, so a recreated key is born anew and no send of an older incarnation can be named
+/// for it.
+const KEY_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("key_state");
+/// `{queued_at:020} \0 bucket \0 key` → `()`: keys whose live version waits to go off-host,
+/// one entry each, longest waiting first. The fixed-width number frames the tenant's key,
+/// which follows it.
+const BACKUP_QUEUE: TableDefinition<&[u8], ()> = TableDefinition::new("backup_queue");
+/// `bucket \0 key` → [`backup::SentRow`]: the newest version of the key whose every
+/// segment is off-host. Local manifests only; a remote one is its own off-host copy.
+const BACKUP_SENT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("backup_sent");
+/// local segment id → [`backup::SegmentSentRow`]: the off-host file holding it.
+const SEGMENT_SENT: TableDefinition<&str, &[u8]> = TableDefinition::new("segment_sent");
+/// local segment id → [`backup::SendPendingRow`]: an upload begun, recorded before its
+/// first byte, so a crash leaves a name to resolve at the provider.
+const SEND_PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("send_pending");
+/// off-host file id → [`crate::store::UnnamedSegment`]: sent files no `backup_sent` row
+/// names any more, waiting for the server's ledger to take them (its outbox). By file, not
+/// segment: a segment sent twice is two files, each locked and counted once.
+const BACKUP_UNNAMED: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_unnamed");
 
 /// Every table of the index, listed once: [`Index::open`] creates each and
 /// [`Index::snapshot_to`] copies each, so a table added here is in every snapshot. A table
@@ -108,7 +136,8 @@ macro_rules! for_each_table {
     ($m:ident!($($arg:tt)*)) => {
         $m!($($arg)*; BUCKETS, OBJECTS, MANIFESTS, UPLOADS, PARTS, PENDING, GARBAGE, META,
             REMOTE_PENDING, REMOTE_GARBAGE, AWAITING_BACKUP, TO_MOVE, REMOTE_LIVE, MOVED,
-            MOVED_BY_REMOTE)
+            MOVED_BY_REMOTE, KEY_STATE, BACKUP_QUEUE, BACKUP_SENT, SEGMENT_SENT, SEND_PENDING,
+            BACKUP_UNNAMED)
     };
 }
 // After the macro: `macro_rules!` is in scope only for text that follows it.
@@ -156,9 +185,14 @@ pub(crate) const LAYOUT_V2: u64 = 2;
 /// with their marker still set, so a later roll-forward would not recount them. Any
 /// rollback must therefore restore an index backup from before the upgrade.
 pub(crate) const LAYOUT_V3: u64 = 3;
+/// Layout 3 plus the off-host backup state (`key_state` to `backup_unnamed`). On the first
+/// open of an older index every live local standard object is queued ([`backup::queue_all`]).
+/// Rollback-safe: a layout-3 binary refuses it (it checks `> 3`), so it can never change a
+/// live row without moving the queue and counters with it.
+pub(crate) const LAYOUT_V4: u64 = 4;
 /// The layout this binary writes, and the newest it will open: [`Index::open`] refuses
 /// a newer one, so the next bump can't be silently misread by this binary.
-pub(crate) const LAYOUT: u64 = LAYOUT_V3;
+pub(crate) const LAYOUT: u64 = LAYOUT_V4;
 
 #[derive(Serialize, Deserialize, Default)]
 struct BucketRow {
@@ -283,8 +317,12 @@ impl Index {
             ))));
         }
         tier::ensure_totals(&w)?;
-        // A layout-1 root (no stamp) is stamped by its migration, which must still run.
-        if layout == Some(LAYOUT_V2) {
+        // A layout-1 root (no stamp) is stamped by its migration, which must still run;
+        // its objects arrive through `replace_object`, which queues them.
+        if let Some(v) = layout.filter(|&v| (LAYOUT_V2..LAYOUT).contains(&v)) {
+            if v <= LAYOUT_V3 {
+                backup::queue_all(&w)?;
+            }
             w.open_table(META)?.insert("layout", LAYOUT)?;
         }
         w.commit()?;

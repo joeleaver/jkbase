@@ -118,10 +118,11 @@ impl Index {
 }
 
 /// The one place a live object's row changes: set (or with `None`, remove) the object at
-/// `k`, moving the tier totals by the difference and queueing or dequeuing it for the
-/// mover and keeping [`REMOTE_LIVE`]. Returns the segments the old manifest named, for the caller to retire (or, for a
-/// move, to hold until a backup). The caller must not hold `objects`, `manifests`,
-/// `to_move`, `remote_live` or `meta` open.
+/// `k`, moving the tier totals by the difference, queueing or dequeuing it for the
+/// mover, keeping [`REMOTE_LIVE`], and keeping the off-host backup state
+/// ([`track`](super::backup::track)). Returns the segments the old manifest named, for the
+/// caller to retire (or, for a move, to hold until a backup). The caller must not hold
+/// `objects`, `manifests`, `to_move`, `remote_live`, `meta` or any backup table open.
 pub(super) fn replace_object(
     w: &WriteTransaction,
     k: &[u8],
@@ -172,6 +173,7 @@ pub(super) fn replace_object(
     }
     drop(live);
     write_totals(w, &totals)?;
+    super::backup::track(w, k, new)?;
     Ok(old.unwrap_or_default())
 }
 

@@ -1,0 +1,353 @@
+//! The index side of sending local files off-host. The server's sender takes a queued
+//! version, uploads each segment as its own file and then names the version; each step is
+//! one transaction, so a crash between any two leaves state the next start resolves:
+//!
+//! 1. [`Index::begin_segment_send`] journals the file's id in `send_pending` BEFORE its
+//!    first byte, so a crash leaves a name to look up at the provider
+//!    ([`Index::pending_sends`]): there, it is finished or abandoned.
+//! 2. [`Index::finish_segment_send`] records the file in `segment_sent` and drops the
+//!    journal row in one transaction.
+//! 3. [`Index::mark_sent`] names the version iff it is still this incarnation of the key
+//!    (`born <= change`), no newer one is named, and the live one is not remote. A version
+//!    a customer overwrote meanwhile is still named: it is the newest one off-host, and
+//!    the newer one stays queued, from the change after the named one. Otherwise its
+//!    files go to the outbox.
+//!
+//! Uploads of a version that is never named (the sender gave up, or died, while a newer
+//! version replaced it) go to the outbox through [`Index::release_job`] or, after a
+//! restart, [`Index::settle_uploads`].
+
+use super::backup::*;
+use super::*;
+use crate::store::{BackupJob, MarkOutcome, PendingSend, SentSegment, UnnamedSegment};
+
+impl Index {
+    /// Up to `limit` queued keys, longest waiting first, each as its live version, read in
+    /// the same transaction as the queue.
+    pub fn next_backup_batch(&self, limit: usize) -> Result<Vec<BackupJob>> {
+        let r = self.db.begin_read()?;
+        let (objects, manifests) = (r.open_table(OBJECTS)?, r.open_table(MANIFESTS)?);
+        let (seg_sent, ks) = (r.open_table(SEGMENT_SENT)?, r.open_table(KEY_STATE)?);
+        let mut out = Vec::new();
+        for item in r.open_table(BACKUP_QUEUE)?.iter()? {
+            if out.len() == limit {
+                break;
+            }
+            let (q, _) = item?;
+            // Every queued key has a readable row (`track` checks before queueing); one
+            // that doesn't is passed over rather than wedging the queue.
+            let Some((_, k)) = split_queue_key(q.value()) else {
+                continue;
+            };
+            let Some((bucket, key)) = split_obj_key(k) else {
+                continue;
+            };
+            let Some(change) = ks
+                .get(k)?
+                .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok())
+                .map(|s| s.change)
+            else {
+                continue;
+            };
+            let meta = objects
+                .get(k)?
+                .and_then(|v| serde_json::from_slice::<ObjectMeta>(v.value()).ok());
+            let segments = manifests.get(k)?.and_then(|v| segments_of(v.value()));
+            let (Some(meta), Some(segments)) = (meta, segments) else {
+                continue;
+            };
+            let mut uploaded = Vec::new();
+            for s in &segments {
+                let row = seg_sent
+                    .get(s.id.as_str())?
+                    .and_then(|v| serde_json::from_slice::<SegmentSentRow>(v.value()).ok());
+                if row.is_some_and(|r| r.owner.change == change) {
+                    uploaded.push(s.id.clone());
+                }
+            }
+            out.push(BackupJob {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                change,
+                meta,
+                segments,
+                uploaded,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Journal that segment `seg` of `job` is about to be uploaded as file `file_id`. Must
+    /// commit before the first byte leaves. A repeat with the same file id is a no-op; a
+    /// different one is refused (the earlier upload would be lost track of), as is a
+    /// segment already sent.
+    pub fn begin_segment_send(
+        &self,
+        job: &BackupJob,
+        seg: &str,
+        file_id: &str,
+        now: u64,
+    ) -> Result<()> {
+        let bad = |why: String| Err(ObjectError::InvalidArgument(why));
+        if file_id.is_empty() {
+            return bad("an upload needs a file id".into());
+        }
+        let Some(pos) = job.segments.iter().position(|s| s.id == seg) else {
+            return bad(format!("segment {seg} is not in the version being sent"));
+        };
+        if job.segments[pos].remote.is_some() {
+            return bad(format!("segment {seg} is remote"));
+        }
+        self.write(|w| {
+            if segment_sent(w, seg)?.is_some() {
+                return bad(format!("segment {seg} is already sent"));
+            }
+            // The outbox is keyed by file id: a reused id would overwrite a sent file's row
+            // and its locked bytes would go uncounted. The sender mints a fresh id per upload.
+            if w.open_table(BACKUP_UNNAMED)?.get(file_id)?.is_some() {
+                return bad(format!("file id {file_id} was already used"));
+            }
+            let mut p = w.open_table(SEND_PENDING)?;
+            if let Some(v) = p.get(seg)? {
+                let row = serde_json::from_slice::<SendPendingRow>(v.value()).ok();
+                return match row {
+                    Some(r) if r.file_id == file_id => Ok(()),
+                    _ => bad(format!("segment {seg} is already being sent")),
+                };
+            }
+            let row = SendPendingRow {
+                file_id: file_id.to_string(),
+                since: now,
+                owner: Owner {
+                    bucket: job.bucket.clone(),
+                    key: job.key.clone(),
+                    change: job.change,
+                    first: pos == 0,
+                },
+            };
+            p.insert(seg, json(&row).as_slice())?;
+            Ok(())
+        })
+    }
+
+    /// The upload of `seg` is at the provider as `sent`: record the file and drop the
+    /// journal row, in one transaction. Refused unless `seg` is pending as `sent.file_id`.
+    pub fn finish_segment_send(&self, seg: &str, sent: &SentSegment, now: u64) -> Result<()> {
+        self.write(|w| {
+            let pending = w
+                .open_table(SEND_PENDING)?
+                .remove(seg)?
+                .and_then(|v| serde_json::from_slice::<SendPendingRow>(v.value()).ok());
+            let Some(pending) = pending.filter(|p| p.file_id == sent.file_id) else {
+                return Err(ObjectError::InvalidArgument(format!(
+                    "segment {seg} is not pending as file {}",
+                    sent.file_id
+                )));
+            };
+            let row = SegmentSentRow {
+                sent: sent.clone(),
+                sent_unix: now,
+                owner: pending.owner,
+            };
+            w.open_table(SEGMENT_SENT)?
+                .insert(seg, json(&row).as_slice())?;
+            Ok(())
+        })
+    }
+
+    /// Drop `seg`'s journal row: its file is known not to be at the provider. Returns
+    /// whether it was pending.
+    pub fn abandon_segment_send(&self, seg: &str) -> Result<bool> {
+        self.write(|w| Ok(w.open_table(SEND_PENDING)?.remove(seg)?.is_some()))
+    }
+
+    /// Every upload begun and not finished, for the server to resolve after a restart.
+    pub fn pending_sends(&self) -> Result<Vec<PendingSend>> {
+        let r = self.db.begin_read()?;
+        let mut out = Vec::new();
+        for item in r.open_table(SEND_PENDING)?.iter()? {
+            let (id, v) = item?;
+            let row: SendPendingRow = serde_json::from_slice(v.value())
+                .map_err(|_| ObjectError::CorruptMeta(id.value().to_string()))?;
+            out.push(PendingSend {
+                segment: id.value().to_string(),
+                file_id: row.file_id,
+                since: row.since,
+                bucket: row.owner.bucket,
+                key: row.owner.key,
+                change: row.owner.change,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every segment of `job` is off-host: name it as its key's sent version if it still
+    /// may be (module docs), unnaming the one it replaces; else its files go to the outbox.
+    /// Dequeues the key if `job` is still its live version; else the live one waits from
+    /// the change after `job`, its first unsent one as far as the queue is concerned.
+    pub fn mark_sent(&self, job: &BackupJob) -> Result<MarkOutcome> {
+        let k = obj_key(&job.bucket, &job.key);
+        self.write(|w| {
+            let sent = sent_row(w, &k)?;
+            if sent.as_ref().is_some_and(|s| s.change == job.change) {
+                return Ok(MarkOutcome::AlreadyNamed);
+            }
+            for s in &job.segments {
+                let ours = segment_sent(w, &s.id)?.is_some_and(|r| {
+                    r.owner.change == job.change
+                        && r.owner.bucket == job.bucket
+                        && r.owner.key == job.key
+                });
+                if s.remote.is_some() || !ours {
+                    return Err(ObjectError::InvalidArgument(format!(
+                        "{}/{}: segment {} was not sent for change {}",
+                        job.bucket, job.key, s.id, job.change
+                    )));
+                }
+            }
+            let state = key_state(w, &k)?;
+            let live_remote = w
+                .open_table(MANIFESTS)?
+                .get(k.as_slice())?
+                .and_then(|v| segments_of(v.value()))
+                .is_some_and(|m| m.iter().any(|s| s.remote.is_some()));
+            let may = state.is_some_and(|s| s.born <= job.change && job.change <= s.change)
+                && sent.as_ref().is_none_or(|s| s.change < job.change)
+                && !live_remote;
+            if !may {
+                for s in &job.segments {
+                    unname_segment(w, &s.id)?;
+                }
+                return Ok(MarkOutcome::Stale);
+            }
+            unname_sent(w, &k)?;
+            let row = SentRow {
+                change: job.change,
+                meta: job.meta.clone(),
+                manifest: job.segments.clone(),
+            };
+            name_sent(w, &k, &row)?;
+            if let Some(s) = state {
+                // `job.change < s.change` in the else arm, so `+ 1` can't overflow. A place
+                // taken after `job` (a slow-class gap) is kept: the wait began there.
+                let queued_at = if s.change == job.change {
+                    None
+                } else {
+                    s.queued_at.map(|at| at.max(job.change + 1))
+                };
+                set_state(w, &k, state, Some(KeyState { queued_at, ..s }))?;
+            }
+            Ok(MarkOutcome::Named)
+        })
+    }
+
+    /// The sender gives up on `job` for now. If it is still its key's live version it stays
+    /// queued and keeps its uploads for the retry; if it is the named one (its mark landed
+    /// and the reply was lost, or a duplicate job) they are what names it; otherwise
+    /// nothing will name them, and they go to the outbox. Returns how many did.
+    pub fn release_job(&self, job: &BackupJob) -> Result<usize> {
+        let k = obj_key(&job.bucket, &job.key);
+        self.write(|w| {
+            let live = key_state(w, &k)?.is_some_and(|s| s.change == job.change);
+            let named = sent_row(w, &k)?.is_some_and(|s| s.change == job.change);
+            if live || named {
+                return Ok(0);
+            }
+            let mut n = 0;
+            for s in &job.segments {
+                if segment_sent(w, &s.id)?.is_some_and(|r| r.owner.change == job.change) {
+                    unname_segment(w, &s.id)?;
+                    n += 1;
+                }
+            }
+            Ok(n)
+        })
+    }
+
+    /// Move to the outbox every sent file of a version that is neither named nor live: what
+    /// a sender that died mid-version leaves once the key changed. Only while no send is
+    /// in flight (at the sender's start): a version being sent for is in neither state yet.
+    /// One pass over `segment_sent`. Returns how many moved.
+    pub fn settle_uploads(&self) -> Result<usize> {
+        self.write(|w| {
+            let mut orphans = Vec::new();
+            {
+                let (ss, ks, sent) = (
+                    w.open_table(SEGMENT_SENT)?,
+                    w.open_table(KEY_STATE)?,
+                    w.open_table(BACKUP_SENT)?,
+                );
+                for item in ss.iter()? {
+                    let (id, v) = item?;
+                    let Ok(row) = serde_json::from_slice::<SegmentSentRow>(v.value()) else {
+                        continue;
+                    };
+                    let k = obj_key(&row.owner.bucket, &row.owner.key);
+                    let named = sent
+                        .get(k.as_slice())?
+                        .and_then(|v| serde_json::from_slice::<SentRow>(v.value()).ok())
+                        .is_some_and(|s| s.change == row.owner.change);
+                    let live = ks
+                        .get(k.as_slice())?
+                        .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok())
+                        .is_some_and(|s| s.change == row.owner.change);
+                    if !named && !live {
+                        orphans.push(id.value().to_string());
+                    }
+                }
+            }
+            for id in &orphans {
+                unname_segment(w, id)?;
+            }
+            Ok(orphans.len())
+        })
+    }
+
+    /// Up to `n` outbox rows `(file id, row)`, in file-id order, for the ledger to record
+    /// before [`forget_unnamed`](Self::forget_unnamed). A repeat after a crash hands out
+    /// the same rows again: the ledger keys them by file id, unique per upload, so each
+    /// off-host file is counted exactly once even if its segment was sent twice.
+    pub fn drain_unnamed(&self, n: usize) -> Result<Vec<(String, UnnamedSegment)>> {
+        let r = self.db.begin_read()?;
+        let mut out = Vec::new();
+        for item in r.open_table(BACKUP_UNNAMED)?.iter()?.take(n) {
+            let (id, v) = item?;
+            let row = serde_json::from_slice(v.value())
+                .map_err(|_| ObjectError::CorruptMeta(id.value().to_string()))?;
+            out.push((id.value().to_string(), row));
+        }
+        Ok(out)
+    }
+
+    /// The ledger has recorded the outbox rows of file ids `ids`: drop them.
+    pub fn forget_unnamed(&self, ids: &[String]) -> Result<()> {
+        self.write(|w| {
+            let mut t = w.open_table(BACKUP_UNNAMED)?;
+            for id in ids {
+                t.remove(id.as_str())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Sealed bytes and versions the sent rows name: what the index copies hold off-host.
+    pub fn backup_named(&self) -> Result<(u64, u64)> {
+        let r = self.db.begin_read()?;
+        let m = r.open_table(META)?;
+        let get = |n: &str| -> Result<u64> { Ok(m.get(n)?.map_or(0, |v| v.value())) };
+        Ok((get(NAMED_BYTES)?, get(NAMED_FILES)?))
+    }
+
+    /// The key's sent version's change, if any.
+    #[cfg(test)]
+    pub fn sent_change(&self, bucket: &str, key: &str) -> Result<Option<u64>> {
+        let r = self.db.begin_read()?;
+        let v = r
+            .open_table(BACKUP_SENT)?
+            .get(obj_key(bucket, key).as_slice())?;
+        Ok(
+            v.and_then(|v| serde_json::from_slice::<SentRow>(v.value()).ok())
+                .map(|s| s.change),
+        )
+    }
+}

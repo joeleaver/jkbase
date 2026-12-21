@@ -9,7 +9,11 @@
 //! - `multipart`: the multipart-upload operations (a second `impl ObjectStore`).
 //! - `upload`: the streaming write loop and its time budgets.
 //! - `ids`, `validate`: id/time helpers and bucket/key/upload-id validation.
+//! - `tier`, `tier_types`: the slow tier's API and types; `backup`, `backup_types`: the
+//!   off-host backup's.
 
+mod backup;
+mod backup_types;
 mod body;
 mod error;
 mod ids;
@@ -24,6 +28,7 @@ mod types;
 mod upload;
 mod validate;
 
+pub use backup_types::{BackupJob, MarkOutcome, PendingSend, SentSegment, UnnamedSegment};
 pub use body::ObjectBody;
 pub use error::ObjectError;
 pub(crate) use ids::{new_id, now_secs};
