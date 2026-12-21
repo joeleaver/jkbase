@@ -286,7 +286,8 @@ pub(super) const BACKUP_COPIES_SENT: TableDefinition<&str, &[u8]> =
 /// Retired items whose retire note is not yet off-host, item → empty. The backup job drains it.
 pub(super) const BACKUP_RETIRE_PENDING: TableDefinition<&str, &[u8]> =
     TableDefinition::new("backup_retire_pending");
-/// The backup job's own clocks (`control_store_sent_unix`), name → unix seconds.
+/// The backup job's own clocks (`control_store_sent_unix`), name → unix seconds; also the
+/// limit-notice counter (`limit_notice_seq`).
 pub(super) const BACKUP_STATE: TableDefinition<&str, u64> = TableDefinition::new("backup_state");
 /// Per-project managed-DB **incarnation** (`project_id` → JSON [`super::DbIncarnation`]): minted
 /// when a deploy first commits a managed DB, removed in the transaction that records its drop
@@ -297,6 +298,35 @@ pub(super) const DB_INCARNATIONS: TableDefinition<&str, &[u8]> =
 /// Only ever raised (max). Deleted with the project.
 pub(super) const INDEX_BACKUP_CONFIRMED: TableDefinition<&str, u64> =
     TableDefinition::new("index_backup_confirmed");
+/// Copies by record name, `{record name}` → its [`BACKUP_COPIES`] key: how a keeper verdict,
+/// which names only the record, finds its copy. Written with the copy (backfilled at open).
+pub(super) const BACKUP_COPIES_BY_RECORD: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("backup_copies_by_record");
+
+// -- The files limit (docs/cold-storage-tier-design.md, "A limit on files that keep changing").
+// Keyed by OWNER (`t:`/`p:`, [`super::LedgerOwner`]) so a delete/recreate never resets it.
+/// What each project's current copies name off-host, `{owner}\0{project_id}` →
+/// [`super::NamedRow`]. Set by the sender from the index's counters; moved into the owner's
+/// tail in the transaction that deletes the project.
+pub(super) const BACKUP_NAMED: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_named");
+/// Versions no longer named but still locked off-host, `{owner}\0{sent_day:010}` →
+/// [`super::Usage`]. Rows count until `(sent_day + 30)` days and leave only by expiry.
+pub(super) const BACKUP_TAIL: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_tail");
+/// Segments already counted in [`BACKUP_TAIL`], `{project}\0{generation}\0{segment}` → expiry
+/// (unix secs): what makes a replayed outbox a no-op. Swept at expiry.
+pub(super) const BACKUP_TAIL_SEEN: TableDefinition<&str, u64> =
+    TableDefinition::new("backup_tail_seen");
+/// Bytes and files in flight, owner → [`super::Usage`]. Cleared at start-up: one worker, so
+/// nothing is in flight before it runs.
+pub(super) const BACKUP_RESERVED: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("backup_reserved");
+/// Each owner's last limit level, owner → [`super::LimitState`]: a transition fires once.
+pub(super) const BACKUP_LIMIT_STATE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("backup_limit_state");
+/// Level transitions not yet delivered, `{seq:020}` → [`super::LimitNotice`]; the seq is
+/// `limit_notice_seq` in [`BACKUP_STATE`].
+pub(super) const BACKUP_LIMIT_NOTICES: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("backup_limit_notices");
 
 // -- Slow storage tier (docs/cold-storage-tier-design.md) --
 
@@ -410,6 +440,12 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     BACKUP_COPIES,
     BACKUP_COPIES_SENT,
     BACKUP_RETIRE_PENDING,
+    BACKUP_COPIES_BY_RECORD,
+    BACKUP_NAMED,
+    BACKUP_TAIL,
+    BACKUP_RESERVED,
+    BACKUP_LIMIT_STATE,
+    BACKUP_LIMIT_NOTICES,
     DB_INCARNATIONS,
 ];
 
@@ -420,4 +456,5 @@ pub(super) const U64_TABLES: &[TableDefinition<&str, u64>] = &[
     SLOW_LEDGER_SEEN,
     BACKUP_STATE,
     INDEX_BACKUP_CONFIRMED,
+    BACKUP_TAIL_SEEN,
 ];

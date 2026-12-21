@@ -15,6 +15,8 @@ use std::sync::Arc;
 mod access_keys;
 mod auth_keys;
 mod backup_catalogue;
+mod backup_ledger;
+mod backup_verdict;
 mod builds;
 mod data_keys;
 mod db_access;
@@ -64,6 +66,8 @@ mod vm_slots;
 pub use access_keys::*;
 pub use auth_keys::*;
 pub use backup_catalogue::*;
+pub use backup_ledger::*;
+pub use backup_verdict::*;
 pub use builds::*;
 pub use data_keys::*;
 pub use db_access::*;
@@ -127,12 +131,19 @@ impl Store {
         let backfilled = projects::backfill_generations(&txn)?;
         let mail_approved = Store::backfill_mail_approvals_in(&txn)?;
         let incarnations = db_incarnation::backfill(&txn)?;
+        let copies_indexed = backup_catalogue::backfill_copies_by_record(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
             tracing::info!(count = backfilled, "minted generations for legacy project rows");
         }
         if incarnations > 0 {
             tracing::info!(count = incarnations, "minted incarnations for existing managed DBs");
+        }
+        if copies_indexed > 0 {
+            tracing::info!(
+                count = copies_indexed,
+                "indexed existing backup copies by record"
+            );
         }
         if mail_approved > 0 {
             tracing::info!(

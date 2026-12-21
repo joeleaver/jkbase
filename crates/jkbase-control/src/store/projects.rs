@@ -384,12 +384,16 @@ impl Store {
     /// has succeeded.
     pub fn delete_project(&self, id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;
-        let existed = {
+        let removed = {
             let mut table = txn.open_table(PROJECTS)?;
-            table.remove(id)?.is_some()
+            let row = table.remove(id)?;
+            row.map(|v| serde_json::from_slice::<Project>(v.value()))
+                .transpose()?
         };
-        if existed {
+        let existed = removed.is_some();
+        if let Some(project) = removed {
             backup_catalogue::retire_in(&txn, id, None)?;
+            backup_ledger::retire_named_in(&txn, &project)?;
             db_incarnation::forget_in(&txn, id)?;
         }
         txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;

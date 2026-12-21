@@ -4,6 +4,8 @@ use crate::jose::{self, Claims, VerifyOptions};
 mod access_keys;
 mod auth_keys;
 mod backup_catalogue;
+mod backup_ledger;
+mod backup_verdict;
 mod data_keys;
 mod db_access;
 mod db_backups;

@@ -32,7 +32,7 @@ use super::*;
 /// The minimum a slow object is billed for, from its write.
 pub const SLOW_MIN_RETENTION_SECS: u64 = 30 * 86_400;
 /// Longest segment id accepted (engine ids are short hex; this is a sanity bound).
-const MAX_SEGMENT_ID: usize = 128;
+pub(super) const MAX_SEGMENT_ID: usize = 128;
 const DAY: u64 = 86_400;
 
 /// Who an early deletion is charged to. See the module doc for the tenantless fallback.
@@ -52,7 +52,7 @@ impl<'a> LedgerOwner<'a> {
         }
     }
 
-    fn key(&self) -> Result<String> {
+    pub(super) fn key(&self) -> Result<String> {
         let (tag, id) = match self {
             Self::Tenant(t) => ("t", *t),
             Self::Project(p) => ("p", *p),
@@ -93,10 +93,10 @@ pub struct EarlyDelete<'a> {
 }
 
 /// Longest tenant or project id accepted in a key.
-const MAX_ID: usize = 256;
+pub(super) const MAX_ID: usize = 256;
 
 /// A non-empty id of at most `max` bytes without NUL (the key separator).
-fn ensure_plain(what: &str, s: &str, max: usize) -> Result<()> {
+pub(super) fn ensure_plain(what: &str, s: &str, max: usize) -> Result<()> {
     anyhow::ensure!(
         !s.is_empty() && s.len() <= max && !s.contains('\0'),
         "invalid {what} {s:?}"
@@ -105,7 +105,7 @@ fn ensure_plain(what: &str, s: &str, max: usize) -> Result<()> {
 }
 
 /// `[lo, hi)` covering every key that starts with `{prefix}\0`.
-fn prefix_range(prefix: &str) -> (String, String) {
+pub(super) fn prefix_range(prefix: &str) -> (String, String) {
     (format!("{prefix}\0"), format!("{prefix}\u{1}"))
 }
 
