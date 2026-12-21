@@ -23,7 +23,7 @@ async fn put(s: &ObjectStore, bucket: &str, key: &str, body: &[u8]) {
 /// - `fresh` never sent, `slow` slow class still local, `half` with its file sent but the
 ///   version not yet named: none in the copy;
 /// - `deleted` sent, then deleted; and an unfinished multipart upload.
-async fn mixed(dir: &Path) -> (ObjectStore, MemRemote, Named) {
+pub(super) async fn mixed(dir: &Path) -> (ObjectStore, MemRemote, Named) {
     let remote = MemRemote::default();
     let s = ObjectStore::open(dir).unwrap();
     let mut want = Vec::new();
@@ -134,7 +134,7 @@ async fn listed(s: &ObjectStore) -> Named {
 }
 
 /// A fresh directory for a copy, and the copy's path in it as a root's index.
-fn copy_root(tag: &str) -> (PathBuf, PathBuf) {
+pub(super) fn copy_root(tag: &str) -> (PathBuf, PathBuf) {
     let d = root(tag);
     std::fs::create_dir_all(&d).unwrap();
     let ix = d.join(".index.redb");

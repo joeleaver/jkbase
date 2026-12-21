@@ -14,6 +14,20 @@ pub(super) struct RemotePendingRow {
     pub copies: Vec<RemoteCopy>,
 }
 
+/// The copies a `remote_pending` (`garbage` false) or `remote_garbage` row names; `None`
+/// for a row this code never wrote.
+pub(super) fn row_copies(raw: &[u8], garbage: bool) -> Option<Vec<RemoteCopy>> {
+    if garbage {
+        serde_json::from_slice::<RemoteGarbageRow>(raw)
+            .ok()
+            .map(|r| r.copies)
+    } else {
+        serde_json::from_slice::<RemotePendingRow>(raw)
+            .ok()
+            .map(|r| r.copies)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct RemoteGarbageRow {
     size: u64,

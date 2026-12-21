@@ -25,6 +25,7 @@ use super::snapshot::{check_tables, copy_table, publish};
 use super::*;
 use crate::store::{BackupView, NotBackedUp, SentSegment, ViewPart};
 use redb::{ReadTransaction, TableHandle};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 
@@ -121,6 +122,58 @@ impl Index {
         })
     }
 
+    /// Rewrite one JSON row as a bookkeeping bug would: `f` gets the row (`Null` if
+    /// absent) and returns its new value, `Null` to remove it. `at` is `bucket/key` for a
+    /// per-key table, the segment id for the rest.
+    #[cfg(test)]
+    pub fn poke_row(
+        &self,
+        table: &str,
+        at: &str,
+        f: impl FnOnce(serde_json::Value) -> serde_json::Value,
+    ) -> Result<()> {
+        fn edit<K: redb::Key + 'static>(
+            w: &WriteTransaction,
+            t: TableDefinition<K, &'static [u8]>,
+            k: K::SelfType<'_>,
+            f: impl FnOnce(serde_json::Value) -> serde_json::Value,
+        ) -> Result<()>
+        where
+            for<'a> K::SelfType<'a>: Copy,
+        {
+            let mut t = w.open_table(t)?;
+            let old = t
+                .get(k)?
+                .map(|v| serde_json::from_slice(v.value()).unwrap());
+            match f(old.unwrap_or_default()) {
+                serde_json::Value::Null => drop(t.remove(k)?),
+                new => drop(t.insert(k, serde_json::to_vec(&new).unwrap().as_slice())?),
+            }
+            Ok(())
+        }
+        let k = at.split_once('/').map(|(b, k)| obj_key(b, k));
+        self.write(|w| match (table, &k) {
+            ("backup_sent", Some(k)) => edit(w, BACKUP_SENT, k.as_slice(), f),
+            ("key_state", Some(k)) => edit(w, KEY_STATE, k.as_slice(), f),
+            ("segment_sent", _) => edit(w, SEGMENT_SENT, at, f),
+            ("remote_pending", _) => edit(w, REMOTE_PENDING, at, f),
+            ("remote_garbage", _) => edit(w, REMOTE_GARBAGE, at, f),
+            _ => panic!("no row {table} {at}"),
+        })
+    }
+
+    /// One JSON row, as [`poke_row`](Self::poke_row) names it.
+    #[cfg(test)]
+    pub fn peek_row(&self, table: &str, at: &str) -> Option<serde_json::Value> {
+        let mut out = None;
+        self.poke_row(table, at, |v| {
+            out = Some(v.clone());
+            v
+        })
+        .unwrap();
+        out.filter(|v| !v.is_null())
+    }
+
     /// [`backup_snapshot`](Self::backup_snapshot) of the state `r` reads.
     #[cfg(test)]
     pub fn backup_snapshot_from(&self, r: ReadTransaction, dst: &Path) -> Result<BackupView> {
@@ -154,6 +207,10 @@ struct Named {
     not_backed_up: Vec<NotBackedUp>,
     bytes: u64,
     files: u64,
+    /// The remote segments of the slow-tier versions copied, and each copy's `(target,
+    /// object)`: what [`check_remote_rows`] holds the remote tables against.
+    remote_ids: BTreeSet<String>,
+    remote_copies: BTreeSet<(String, String)>,
 }
 
 fn fill(r: &ReadTransaction, w: &WriteTransaction) -> Result<BackupView> {
@@ -183,8 +240,12 @@ fn fill(r: &ReadTransaction, w: &WriteTransaction) -> Result<BackupView> {
     copy_table(r, w, REMOTE_PENDING)?;
     copy_table(r, w, REMOTE_GARBAGE)?;
     let named = copy_objects(r, w)?;
+    check_remote_rows(r, &named)?;
     // The counters are what the ledger is told the copies hold; a copy naming anything
     // else would misstate the tenant's off-host bytes, so it is refused, never shipped.
+    // They move only by `move_named`, which clamps rather than wraps: once clamped they
+    // stay wrong, and every copy is refused, until they are recounted. Nothing recounts
+    // them outside tests (`backup_recount` only compares), so that repair is by hand.
     if (named.bytes, named.files) != counters {
         return Err(invalid(format!(
             "names {} bytes in {} versions, the counters say {} in {}",
@@ -257,6 +318,14 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
             if sent.is_some() {
                 return Err(invalid(format!("{} is remote and also named", at())));
             }
+            for s in &segments {
+                named.remote_ids.insert(s.id.clone());
+                for c in s.remote.iter().flat_map(|p| &p.copies) {
+                    named
+                        .remote_copies
+                        .insert((c.target.clone(), c.object_id.clone()));
+                }
+            }
             objects_w.insert(k, meta_raw)?;
             manifests_w.insert(k, manifest_raw.value())?;
             let s = KeyState {
@@ -284,7 +353,12 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
                 at()
             )));
         }
-        for s in &sent.manifest {
+        for (pos, s) in sent.manifest.iter().enumerate() {
+            // Before the owner check, which a repeat within one manifest would also fail
+            // (`first`), so each refusal says what is wrong.
+            if named.parts.contains_key(&s.id) {
+                return Err(invalid(format!("segment {} named twice", s.id)));
+            }
             let row = seg_t
                 .get(s.id.as_str())?
                 .and_then(|v| serde_json::from_slice::<SegmentSentRow>(v.value()).ok());
@@ -295,6 +369,21 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
                     s.id
                 )));
             };
+            // The file is this version's, sent for this place in it: a row of another key or
+            // incarnation is another version's file, and `first` carries the file count.
+            let owner = Owner {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                change: sent.change,
+                first: pos == 0,
+            };
+            if row.owner != owner {
+                return Err(invalid(format!(
+                    "{}: segment {} was sent for another version",
+                    at(),
+                    s.id
+                )));
+            }
             if row.sent.data_size != s.size {
                 return Err(invalid(format!(
                     "{}: segment {} sent at another size",
@@ -304,9 +393,7 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
             }
             seg_w.insert(s.id.as_str(), json(&row).as_slice())?;
             named.bytes = named.bytes.saturating_add(row.sent.sealed_size);
-            if named.parts.insert(s.id.clone(), row.sent).is_some() {
-                return Err(invalid(format!("segment {} named twice", s.id)));
-            }
+            named.parts.insert(s.id.clone(), row.sent);
         }
         named.files += 1;
         objects_w.insert(k, json(&sent.meta).as_slice())?;
@@ -322,6 +409,36 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
     Ok(named)
 }
 
+/// The copy keeps `remote_pending` and `remote_garbage` so a restore still deletes what
+/// they list; a copy they share with a version the copy names would be deleted after a
+/// restore, with that version's only bytes. By segment id and by `(target, object)` (one
+/// name per copy, so any delete there, of any version, touches it). A row that doesn't
+/// parse can't be judged, so it refuses too.
+fn check_remote_rows(r: &ReadTransaction, named: &Named) -> Result<()> {
+    for (t, garbage) in [(REMOTE_PENDING, false), (REMOTE_GARBAGE, true)] {
+        for item in r.open_table(t)?.iter()? {
+            let (id, raw) = item?;
+            let id = id.value();
+            let what = || format!("remote {} row {id}", t.name());
+            let copies = remote_gc::row_copies(raw.value(), garbage)
+                .ok_or_else(|| invalid(format!("{} does not parse", what())))?;
+            let shared = named.remote_ids.contains(id)
+                || copies.iter().any(|c| {
+                    named
+                        .remote_copies
+                        .contains(&(c.target.clone(), c.object_id.clone()))
+                });
+            if shared {
+                return Err(invalid(format!(
+                    "{} names a copied version's bytes",
+                    what()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn not_backed_up(bucket: &str, key: &str, meta: &ObjectMeta, older_named: bool) -> NotBackedUp {
     NotBackedUp {
         bucket: bucket.to_string(),
@@ -335,7 +452,6 @@ fn not_backed_up(bucket: &str, key: &str, meta: &ObjectMeta, older_named: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     /// A table added to [`for_each_table!`] needs a decision here before any copy is made;
     /// each table has exactly one.
