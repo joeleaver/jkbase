@@ -467,6 +467,14 @@ directory, so the index keeps a running total per tier, updated in the same tran
 - **Reads are metered as bytes fetched from the provider**, not bytes sent to the client. Otherwise many
   tiny ranged reads would cost us more than we count. Past a monthly cap, reads are refused until it
   resets, the same way the bandwidth quota works.
+- **Bill both during the waiting window** (decided by Joe, 2026-12-21: "Bill both."). After a move, the
+  object's local copy stays on our disk until an index backup that names the move is confirmed and the
+  copy is released: usually until the next nightly backup. Meanwhile the object is billed twice, as slow
+  storage for the remote copy and as standard storage for the local bytes, because the local disk really
+  is in use. The metering already works this way. `GET /projects/{id}/slow-tier` shows the window as
+  `stored.awaiting_release_bytes`; the CLI and console list it apart from the slow estimate, noting
+  that it is also billed as standard storage. No standard storage price is defined in code, so that
+  line shows bytes only.
 - The providers' own usage figures are compared with our totals daily. A gap means leaked segments or a
   metering bug.
 

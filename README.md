@@ -711,6 +711,12 @@ Storage tab: bytes stored (moved to the slow tier, and not yet moved — those w
 the mover and are already billed as slow), files not yet moved, your budget, reads against the cap,
 early-delete charges still to come, and this month's estimated cost.
 
+**Moved files are billed twice for a short while.** After a file moves to the slow tier, its local
+copy stays on our disk until the next confirmed backup of the storage index, which is usually
+nightly, and is then freed. Until then the file is billed as slow storage and also as standard
+storage, because it really does take up disk on both. `jkbase slow-tier` and the console show these
+bytes on their own "Awaiting release" line, apart from the slow estimate.
+
 **What we promise:** encrypted with a per-project key, and **one copy**, at OVH in Virginia. Once a
 file's local copy is freed, losing the provider copy loses the file. Deleting is final, and the slow
 tier is not a backup of itself.
