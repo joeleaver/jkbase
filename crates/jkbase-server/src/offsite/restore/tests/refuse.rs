@@ -174,17 +174,125 @@ async fn malformed_slow_copies_refuse_the_index() {
     }
 }
 
+/// Free space at exactly what is needed, and one byte short of it.
 #[tokio::test]
 async fn a_copy_the_disk_cant_hold_is_refused() {
     let (d, _copy) = copied(&["a"], CopySchedule::Nightly).await;
-    let st = Staging {
-        root: d.data.clone(),
-        scratch: d.data.clone(),
-    };
     let ix = BackupCopyReader::open(&ObjectStore::index_path(&d.live())).unwrap();
-    fetch::check_space(&ix, &st, 1).unwrap();
-    let e = fetch::check_space(&ix, &st, 1 << 60).unwrap_err();
-    assert!(e.to_string().contains("bytes free"), "{e:#}");
+    let parts = ix.parts(None, usize::MAX).unwrap();
+    assert_eq!(parts.len(), 2);
+    let (data, sealed) = parts.iter().fold((0, 0), |(d, s), p| {
+        (d + p.sent.data_size, s + p.sent.sealed_size)
+    });
+    let index = 10 << 20;
+    let empty = tempfile::tempdir().unwrap();
+    let at = |root: &Path| Staging {
+        root: root.to_path_buf(),
+        scratch: root.to_path_buf(),
+    };
+    // In the live root every part is already there: only refetching could need room.
+    for (st, opened) in [(at(empty.path()), data), (at(&d.live()), 0)] {
+        let need = opened + sealed + 2 * index + (1 << 30);
+        fetch::check_space(&ix, &st, index, need).unwrap();
+        let e = fetch::check_space(&ix, &st, index, need - 1).unwrap_err();
+        assert!(e.to_string().contains("bytes free"), "{e:#}");
+    }
+}
+
+/// Eight parts of up to 5 GiB are fetched at once, each on disk sealed and opened.
+#[test]
+fn the_disk_check_covers_the_parts_in_flight() {
+    const GIB: u64 = 1 << 30;
+    const PART: u64 = 5 * GIB;
+    let sealed = jkbase_seal::sealed_len(PART).unwrap();
+    let mut p = fetch::Peak::default();
+    for _ in 0..3 {
+        p.add(PART, sealed, 0);
+    }
+    assert_eq!(p.bytes(), 3 * (PART + sealed));
+    for _ in 0..97 {
+        p.add(PART, sealed, 0);
+    }
+    assert_eq!(p.bytes(), 100 * PART + 8 * sealed);
+    // Small ones are never the worst eight, wherever they come.
+    let mut mixed = fetch::Peak::default();
+    for n in 0..100 {
+        let size = if n % 10 == 0 { PART } else { GIB };
+        mixed.add(size, size, 0);
+    }
+    assert_eq!(mixed.bytes(), 10 * PART + 90 * GIB + 8 * PART);
+    // A rerun with 60 already staged, one of them cut short.
+    let mut rerun = fetch::Peak::default();
+    for n in 0..100 {
+        let staged = match n {
+            0 => GIB,
+            1..60 => PART,
+            _ => 0,
+        };
+        rerun.add(PART, sealed, staged);
+    }
+    assert_eq!(rerun.bytes(), 4 * GIB + 40 * PART + 8 * sealed);
+    fetch::fits(p.bytes(), p.bytes() + GIB).unwrap();
+    fetch::fits(p.bytes(), p.bytes() + GIB - 1).unwrap_err();
+    // Sizes out of a copy can't wrap it round to little.
+    p.add(u64::MAX, u64::MAX, 0);
+    fetch::fits(p.bytes(), u64::MAX - 1).unwrap_err();
+}
+
+/// Only the provider saying it has no such file, or sending it whole and wrong, loses a part.
+#[tokio::test]
+async fn an_answer_that_says_nothing_of_the_part_is_no_lost_part() {
+    let (d, copy) = copied(&["a", "b"], CopySchedule::Hourly).await;
+    let allow = || Request {
+        allow_missing: true,
+        ..request(&copy)
+    };
+    let name = d.part_name("a");
+    // More bytes than the part has, every time: an S3 protocol error.
+    let more = |s3: &FakeS3| {
+        s3.state()
+            .only_version(&name)
+            .data
+            .as_mut()
+            .unwrap()
+            .push(0)
+    };
+    more(&d.s3);
+    let e = d.refused(&d.host(), allow()).await;
+    assert!(e.contains("fetching part"), "{e}");
+    d.s3.state()
+        .only_version(&name)
+        .data
+        .as_mut()
+        .unwrap()
+        .pop();
+    // A 404, but for the bucket: a mistyped config, not 2 lost parts.
+    let (nightly, hourly) = (FakeS3::start("other").await, d.hourly_s3.client());
+    let nightly = jkbase_s3::S3Client::new(jkbase_s3::S3Config {
+        endpoint: nightly.endpoint.clone(),
+        region: "test".into(),
+        bucket: "mistyped".into(),
+        access_key: "AK".into(),
+        secret_key: "SK".into(),
+        allow_http: true,
+        forbid_host: None,
+    })
+    .map(|c| (c, nightly))
+    .unwrap();
+    let from = Sources {
+        nightly: &nightly.0,
+        hourly: Some(&hourly),
+        slow: None,
+    };
+    let before = contents(&d.live()).await;
+    let e = restore(&d.control, &d.data, from, &d.host(), allow()).await;
+    let e = format!("{:#}", e.unwrap_err());
+    assert!(
+        e.contains("fetching part") && e.contains("NoSuchBucket"),
+        "{e}"
+    );
+    assert_eq!(contents(&d.live()).await, before);
+    d.restored(&d.host(), &copy).await;
 }
 
 #[test]

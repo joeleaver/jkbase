@@ -1,7 +1,10 @@
 //! Hand restores of real copies (the files sender's and the index copier's) from in-process
 //! versioned buckets, into a real data dir, with made-up data.
 
+mod abandon;
+mod command;
 mod crash;
+mod damaged;
 mod refuse;
 mod round_trip;
 
@@ -20,7 +23,7 @@ use jkbase_backup::names::OBJECTS;
 use jkbase_backup::record::open_record;
 use jkbase_backup::{CopyRecord, FileRole, ItemId, ItemKind, Sender, fetch_envelope};
 use jkbase_control::backup_keys::BackupKeys;
-use jkbase_control::store::{BackupCopy, CopySchedule, Project, ProjectState};
+use jkbase_control::store::{BackupCopy, BackupUsage, CopySchedule, Project, ProjectState};
 use jkbase_objectstore::{BackupCopyReader, StorageClass};
 use jkbase_s3::StorageClass as S3Class;
 use jkbase_seal::DataKey;
@@ -277,17 +280,18 @@ impl Down {
         self.control.create_project(&p).unwrap();
     }
 
+    fn usage(&self) -> BackupUsage {
+        let owner = jkbase_control::store::LedgerOwner::Tenant(TENANT);
+        self.control.backup_usage(owner, now_unix()).unwrap()
+    }
+
     /// What the ledger says `PROJECT` keeps off-host, against the live index's own count.
     async fn assert_named_total(&self) {
-        let usage = self
-            .control
-            .backup_usage(
-                jkbase_control::store::LedgerOwner::Tenant(TENANT),
-                now_unix(),
-            )
-            .unwrap();
         let store = ObjectStore::open(self.live()).unwrap();
-        assert_eq!(usage.named.bytes, store.backup_named().await.unwrap().0);
+        assert_eq!(
+            self.usage().named.bytes,
+            store.backup_named().await.unwrap().0
+        );
     }
 }
 
@@ -297,8 +301,18 @@ fn request(copy: &BackupCopy) -> Request<'_> {
         record: &copy.record.name,
         allow_missing: false,
         now: now_unix(),
+        confirm: &|_| Ok(()),
         crash_after: None,
     }
+}
+
+async fn crash(d: &Down, copy: &BackupCopy, at: Step) {
+    let req = Request {
+        crash_after: Some(at),
+        ..request(copy)
+    };
+    let e = d.run(&d.host(), req).await.unwrap_err();
+    assert!(e.to_string().contains("crashed after"), "{e:#}");
 }
 
 /// Flip a byte in the middle of `name`'s only version: same size, so only a hash can tell.

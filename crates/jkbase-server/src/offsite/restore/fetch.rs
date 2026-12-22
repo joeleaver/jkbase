@@ -29,16 +29,17 @@ use jkbase_objectstore::{
 use jkbase_s3::S3Client;
 use jkbase_seal::{DataKey, ObjectId, SealError};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Parts fetched at once. Each is at most a multipart part (5 GiB) on disk twice.
+/// Parts fetched at once: each is on disk sealed until it is opened, beside what it opened to.
 const FETCHES: usize = 8;
 const PAGE: usize = 1024;
 /// Tries per file: a million-part restore must not start over for one dropped connection.
 const TRIES: u32 = 4;
-/// Left free beyond what the parts need: the index, scratch copies, the control store.
+/// Left free beyond what the restore needs: part lists, the control store.
 const SPARE_BYTES: u64 = 1 << 30;
 
 /// Where one restore builds: `root` becomes the project's object store.
@@ -65,13 +66,17 @@ enum Failed {
     Abort(anyhow::Error),
 }
 
+/// Lost is what `--allow-missing` drops objects for, so only two answers are: the provider says
+/// it has no such key or version (a 404 for the bucket, or from something in between, doesn't
+/// say that), or it sent the whole file, every time, and its hash or seal is wrong.
 fn judge(e: BackupError) -> Failed {
-    use jkbase_s3::Error as S3;
     match e {
-        BackupError::S3(S3::Api { ref status, .. }) if status.as_u16() == 404 => {
+        BackupError::S3(ref s3)
+            if s3.status().is_some_and(|s| s.as_u16() == 404)
+                && matches!(s3.code(), Some("NoSuchKey" | "NoSuchVersion")) =>
+        {
             Failed::Lost("gone from the backup bucket".into())
         }
-        BackupError::S3(S3::Protocol(why)) => Failed::Lost(format!("damaged: {why}")),
         BackupError::Mismatch { why, .. } => Failed::Lost(format!("damaged: {why}")),
         BackupError::BadRecord(why) => Failed::Lost(format!("damaged: {why}")),
         BackupError::Seal(SealError::Io(e)) => Failed::Abort(e.into()),
@@ -96,6 +101,9 @@ where
             BackupError::S3(jkbase_s3::Error::Api { status, .. }) => {
                 status.is_server_error() || status.as_u16() == 429
             }
+            // Perhaps one bad read of a good file.
+            BackupError::Seal(SealError::Io(_)) => false,
+            BackupError::Mismatch { .. } | BackupError::Seal(_) => true,
             _ => false,
         };
         if !passing || n == TRIES {
@@ -131,7 +139,10 @@ pub(super) async fn fetch(
     let (main, record, key) = open_copy(control, own, opener, picked).await?;
     let copy = st.scratch.join("index.redb");
     // Sealed and opened both on disk at once.
-    room_for(st, main.data_size.saturating_add(main.sealed_size))?;
+    fits(
+        main.data_size.saturating_add(main.sealed_size),
+        free_bytes(st)?,
+    )?;
     tries(|| fetch_file(own, &main, &st.scratch, &copy))
         .await
         .map_err(needed("index"))?;
@@ -147,7 +158,7 @@ pub(super) async fn fetch(
 
     let mut lost = BTreeMap::new();
     let parts = BackupCopyReader::open(&copy)?;
-    check_space(&parts, st, checked.part_bytes)?;
+    check_space(&parts, st, main.data_size, free_bytes(st)?)?;
     match (&key, &record) {
         (Some(key), _) => {
             let mut after: Option<String> = None;
@@ -396,25 +407,62 @@ async fn holds(dst: &Path, f: &FileRef) -> Result<bool> {
     .await?
 }
 
-/// Refuse before the first part if they can't all fit: a full disk stops every project.
-pub(super) fn check_space(parts: &BackupCopyReader, st: &Staging, need: u64) -> Result<()> {
-    let mut have = 0u64;
+/// The most a restore's parts take on disk at once, from their sizes.
+#[derive(Default)]
+pub(super) struct Peak {
+    /// Opened parts, less what staging already holds of them.
+    opened: u64,
+    /// The [`FETCHES`] largest sealed parts, smallest first: the worst that can be in flight.
+    sealed: BinaryHeap<Reverse<u64>>,
+}
+
+impl Peak {
+    /// A part of `data` bytes, `sealed` as sent, of which staging has a file of `staged`. That
+    /// file may prove damaged and be fetched again, so it still counts as one in flight.
+    pub(super) fn add(&mut self, data: u64, sealed: u64, staged: u64) {
+        self.opened = self.opened.saturating_add(data.saturating_sub(staged));
+        self.sealed.push(Reverse(sealed));
+        if self.sealed.len() > FETCHES {
+            self.sealed.pop();
+        }
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        let sealed = self.sealed.iter().map(|s| s.0);
+        sealed.fold(self.opened, u64::saturating_add)
+    }
+}
+
+/// Refuse before the first part if they can't all fit in `free` bytes: a full disk stops every
+/// project. `index` is the index's size, needed twice more: its parts by file id, and what it
+/// grows by when its rows are rewritten for another incarnation.
+pub(super) fn check_space(
+    parts: &BackupCopyReader,
+    st: &Staging,
+    index: u64,
+    free: u64,
+) -> Result<()> {
+    let mut peak = Peak::default();
     let mut after: Option<String> = None;
     loop {
         let page = parts.parts(after.as_deref(), PAGE)?;
         let Some(last) = page.last() else { break };
         after = Some(last.segment.clone());
         for p in &page {
-            if let Ok(m) = std::fs::metadata(ObjectStore::segment_path(&st.root, &p.segment)?) {
-                have += m.len();
-            }
+            let staged = std::fs::metadata(ObjectStore::segment_path(&st.root, &p.segment)?);
+            let staged = staged.map_or(0, |m| m.len());
+            peak.add(p.sent.data_size, p.sent.sealed_size, staged);
         }
     }
-    room_for(st, need.saturating_sub(have))
+    fits(peak.bytes().saturating_add(index.saturating_mul(2)), free)
 }
 
-fn room_for(st: &Staging, bytes: u64) -> Result<()> {
-    let free = crate::build_disk_budget::statvfs_free_bytes(&st.root)?;
+fn free_bytes(st: &Staging) -> Result<u64> {
+    Ok(crate::build_disk_budget::statvfs_free_bytes(&st.root)?)
+}
+
+/// Whether `bytes`, and [`SPARE_BYTES`] more, fit in `free`.
+pub(super) fn fits(bytes: u64, free: u64) -> Result<()> {
     let need = bytes.saturating_add(SPARE_BYTES);
     ensure!(
         free >= need,

@@ -81,16 +81,23 @@ pub(super) async fn check(
     Ok(report)
 }
 
-/// Drop from the delete queue every slow-tier object the restored `store` names again: the index
-/// it replaces may have let go of one since the copy, and the drainer would delete its bytes.
-pub(super) async fn keep_named(control: &Store, store: &ObjectStore) -> Result<()> {
-    for r in store.all_remote_ids().await? {
-        if r.state != RemoteState::Live {
-            continue;
-        }
-        for c in &r.copies {
-            control.remote_delete_done(&c.target, &c.object_id)?;
-        }
+/// Every live slow-tier copy `store` names: target and object id.
+pub(super) async fn live_names(store: &ObjectStore) -> Result<Vec<(String, String)>> {
+    let all = store.all_remote_ids().await?;
+    let live = all.into_iter().filter(|r| r.state == RemoteState::Live);
+    Ok(live
+        .flat_map(|r| r.copies)
+        .map(|c| (c.target, c.object_id))
+        .collect())
+}
+
+/// Drop from the delete queue every slow-tier object of `names`, which the restored index names
+/// again: the index it replaces may have let go of one since the copy, and the drainer would
+/// delete its bytes. If the restore is then given up, the provider check queues again what no
+/// index names; its ledger row was written when it was first queued.
+pub(super) fn keep(control: &Store, names: &[(String, String)]) -> Result<()> {
+    for (target, object) in names {
+        control.remote_delete_done(target, object)?;
     }
     Ok(())
 }

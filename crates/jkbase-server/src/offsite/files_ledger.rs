@@ -17,7 +17,7 @@
 use super::files_send::Incarnation;
 use super::now_unix;
 use anyhow::{Result, bail};
-use jkbase_control::store::{LedgerOwner, Reserve, Store, TailEntry};
+use jkbase_control::store::{LedgerOwner, Reserve, Store, TailEntry, Usage};
 use jkbase_objectstore::{BackupCopyReader, BackupJob, ObjectStore, UnnamedSegment};
 use tracing::warn;
 
@@ -256,6 +256,31 @@ pub(super) async fn count_replaced(
     }
     while !drain_outbox(control, &store, inc).await?.1 {}
     Ok(())
+}
+
+/// Bytes and files off-host that a replaced root at `old_root` may alone have known of, when its
+/// index can't be read to say (P0-LED: never less than is locked).
+///
+/// `held` is the ledger's own account from before the exchange ([`Store::backup_held`]): all the
+/// index named or had yet to hand over. It misses what a send cut off by a crash had uploaded, once
+/// the next start dropped its booking; those are sealed copies of segments still on disk, so
+/// every one there the restored index doesn't name (`kept`, segment ids) counts too. Files both
+/// indexes name count twice until the lock runs out.
+pub(super) fn unread_bound(
+    old_root: &std::path::Path,
+    kept: &std::collections::HashSet<String>,
+    held: Usage,
+) -> Result<Usage> {
+    let mut on_disk = Usage::default();
+    ObjectStore::local_segments(old_root, |id, size| {
+        if !kept.contains(id) {
+            on_disk = on_disk.plus(Usage {
+                bytes: jkbase_seal::sealed_len(size).unwrap_or(u64::MAX),
+                files: 1,
+            });
+        }
+    })?;
+    Ok(held.plus(on_disk))
 }
 
 /// Move `store`'s outbox to the tail of `inc`, then set its named total. The total is read

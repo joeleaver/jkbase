@@ -3,8 +3,8 @@
 use super::*;
 use Step::*;
 
-const STEPS: [Step; 7] = [
-    Fetched, Staged, Marked, MovedAside, Exchanged, Counted, Settled,
+const STEPS: [Step; 8] = [
+    Fetched, Staged, Marked, Kept, MovedAside, Exchanged, Counted, Settled,
 ];
 
 /// Past the exchange: the live store is the restored one.
@@ -21,15 +21,6 @@ async fn written_to() -> (Down, BackupCopy, Contents, Contents) {
     u.put_sent(&["d"]).await;
     let old = contents(&u.root()).await;
     (u.stop(), copy, want, old)
-}
-
-async fn crash(d: &Down, copy: &BackupCopy, at: Step) {
-    let req = Request {
-        crash_after: Some(at),
-        ..request(copy)
-    };
-    let e = d.run(&d.host(), req).await.unwrap_err();
-    assert!(e.to_string().contains("crashed after"), "{e:#}");
 }
 
 #[tokio::test]

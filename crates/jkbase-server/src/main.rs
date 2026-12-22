@@ -117,7 +117,7 @@ async fn async_main() -> Result<()> {
     }
     // `jkbase-server restore-files …`: a hand restore, with the server stopped.
     if std::env::args().nth(1).as_deref() == Some("restore-files") {
-        return offsite::restore::cli::run().await;
+        std::process::exit(offsite::restore::cli::run().await);
     }
 
     tracing_subscriber::fmt::init();

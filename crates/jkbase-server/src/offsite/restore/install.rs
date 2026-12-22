@@ -12,13 +12,16 @@
 //!   restored root may have taken writes by then and is never replaced again.
 //! - The index's sequence number is raised while it is still in staging: no index is ever live
 //!   that could reuse a number an earlier backup released local files by.
+//! - **A damaged index panics its reader** as often as it errs, so every index that has been live
+//!   is read under [`contained`]. The replaced one may be past reading: its off-host files are
+//!   then counted by a bound (P0-LED), and the restore finishes.
 
-use super::super::files_ledger::{count_replaced, named_total};
+use super::super::files_ledger::{count_replaced, named_total, unread_bound};
 use super::super::files_send::Incarnation;
-use super::{Request, Step, slow};
+use super::{Request, Step};
 use crate::slow_remote::provider_check::RESTORE_MARKER;
 use anyhow::{Context, Result, bail, ensure};
-use jkbase_control::store::Store;
+use jkbase_control::store::{LedgerOwner, Store, Usage};
 use jkbase_objectstore::{BackupCopyReader, ObjectStore};
 use jkbase_seal::ObjectId;
 use serde::{Deserialize, Serialize};
@@ -32,7 +35,7 @@ use std::path::{Path, PathBuf};
 use tracing::warn;
 
 /// In a restored root until its restore is finished: the marker's nonce.
-const STAMP: &str = ".index-restore-stamp";
+pub(super) const STAMP: &str = ".index-restore-stamp";
 /// A marker is a few hundred bytes; nothing longer is ours.
 const MAX_MARKER: u64 = 4096;
 
@@ -42,7 +45,27 @@ const MAX_MARKER: u64 = 4096;
 pub(super) struct Marker {
     pub(super) project: String,
     pub(super) record: String,
-    nonce: String,
+    pub(super) nonce: String,
+    /// Whose the live store was, and what the ledger held for it, before the exchange: the
+    /// server may run, and the project be deleted, before the replaced files are counted.
+    pub(super) generation: String,
+    tenant: Option<String>,
+    held: Usage,
+}
+
+impl Marker {
+    fn owner(&self) -> LedgerOwner<'_> {
+        LedgerOwner::of(self.tenant.as_deref(), &self.project)
+    }
+}
+
+/// Run `f` as a task of its own, so that a panic in it is an error here.
+pub(super) async fn contained<T: Send + 'static>(
+    f: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(f)
+        .await
+        .context("the index broke its reader")?
 }
 
 /// Every path a restore of one project uses.
@@ -55,39 +78,49 @@ pub(super) struct Places {
 }
 
 impl Places {
-    /// `project` must be a valid project id: it becomes a path. Makes the directories.
-    pub(super) fn of(data_dir: &Path, project: &str) -> Result<Self> {
+    /// `project` must be a valid project id: it becomes a path. Makes nothing.
+    pub(super) fn of(data_dir: &Path, project: &str) -> Self {
         let objectstore = data_dir.join("objectstore");
         let restore = data_dir.join("objectstore-restore");
-        let p = Self {
+        Self {
             live: objectstore.join(project),
             staging: restore.join("staging").join(project),
             replaced: restore.join("replaced"),
             objectstore,
-        };
-        for d in [&p.objectstore, &p.staging, &p.replaced] {
+        }
+    }
+
+    /// Make the directories, and check that a root can be swapped between them.
+    pub(super) fn make(&self) -> Result<()> {
+        for d in [&self.objectstore, &self.staging, &self.replaced] {
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(d)
                 .with_context(|| format!("creating {}", d.display()))?;
         }
-        check_owner(&p.objectstore)?;
+        check_owner(&self.objectstore)?;
         ensure!(
-            p.objectstore.metadata()?.dev() == p.staging.metadata()?.dev(),
+            self.objectstore.metadata()?.dev() == self.staging.metadata()?.dev(),
             "{} and {} are on different filesystems, so no rename can swap them",
-            p.objectstore.display(),
-            restore.display()
+            self.objectstore.display(),
+            self.staging.display()
         );
-        Ok(p)
+        Ok(())
     }
 
     fn marker_path(&self) -> PathBuf {
         self.objectstore.join(RESTORE_MARKER)
     }
 
+    /// End the restore: its marker goes, durably.
+    pub(super) fn lower_marker(&self) -> Result<()> {
+        remove_file(&self.marker_path())?;
+        sync_dir(&self.objectstore)
+    }
+
     /// Where `m`'s staged root waits for the exchange, and the replaced one stays after it.
-    fn aside(&self, m: &Marker) -> PathBuf {
+    pub(super) fn aside(&self, m: &Marker) -> PathBuf {
         self.replaced.join(format!("{}-{}", m.project, m.nonce))
     }
 
@@ -135,7 +168,8 @@ impl Places {
             if aside.exists() {
                 ensure!(
                     stamp_of(&aside)?.as_deref() == Some(&m.nonce),
-                    "{} is in the way",
+                    "{} is a store that restore replaced, and what it put in place is gone; \
+                     end it with --abandon, then restore again",
                     aside.display()
                 );
                 remove_tree(&root)?;
@@ -167,12 +201,26 @@ pub(super) fn check_owner(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The marker for `project` and `record`: the one under way, or a new one (not yet written).
-pub(super) fn marker_for(under_way: Option<Marker>, project: &str, record: &str) -> Marker {
-    under_way.unwrap_or_else(|| Marker {
-        project: project.to_string(),
+/// The marker for a restore of `record` to `project` (not yet written): a new one, or the one
+/// under way holding the most the ledger ever did.
+pub(super) fn marker_for(
+    control: &Store,
+    under_way: Option<Marker>,
+    project: &Incarnation,
+    record: &str,
+) -> Result<Marker> {
+    let mut held = control.backup_held(project.owner(), &project.id)?;
+    if let Some(m) = &under_way {
+        held.bytes = held.bytes.max(m.held.bytes);
+        held.files = held.files.max(m.held.files);
+    }
+    Ok(Marker {
+        project: project.id.clone(),
         record: record.to_string(),
-        nonce: ObjectId::random().to_hex(),
+        nonce: under_way.map_or_else(|| ObjectId::random().to_hex(), |m| m.nonce),
+        generation: project.generation.clone(),
+        tenant: project.tenant.clone(),
+        held,
     })
 }
 
@@ -211,9 +259,8 @@ pub(super) fn exchange_roots(p: &Places, m: &Marker) -> Result<()> {
     sync_dir(&p.replaced)
 }
 
-/// Everything after the exchange, each step safe to repeat: the ledger, the delete queue, then
-/// the marker, whose removal ends the restore. Returns where the replaced store is, if there was
-/// one.
+/// Everything after the exchange, each step safe to repeat: the ledger, then the marker, whose
+/// removal ends the restore. Returns where the replaced store is, if there was one.
 pub(super) async fn finish(
     control: &Store,
     p: &Places,
@@ -221,45 +268,83 @@ pub(super) async fn finish(
     m: &Marker,
     req: &Request<'_>,
 ) -> Result<Option<PathBuf>> {
-    let kept = file_ids(&ObjectStore::index_path(&p.live))?;
+    let unreadable = "the restored store, already live, can't be read; \
+                      end this restore with --abandon, then restore again";
+    let kept = Named::by(&p.live).await.context(unreadable)?;
     let replaced = Some(p.aside(m)).filter(|d| d.exists());
-    if let Some(old) = &replaced
-        && ObjectStore::index_path(old).exists()
-        // A broken index may be why we are here. The files it knew of stay locked, and unmetered.
-        && let Err(e) = count_replaced(control, old, &kept, project, req.now).await
-    {
-        warn!(project = %project.id, error = format!("{e:#}"),
-            "couldn't count the replaced store's off-host files");
+    let counted = {
+        let (control, old, now) = (control.clone(), p.aside(m), req.now);
+        let (files, project) = (kept.files, project.clone());
+        contained(async move { count_replaced(&control, &old, &files, &project, now).await }).await
+    };
+    match counted {
+        Ok(()) => settle(control, m, Usage::default(), req.now)?,
+        Err(e) => {
+            warn!(project = %project.id, error = format!("{e:#}"),
+                "the replaced index can't be read; counting its off-host files by a bound");
+            settle_unread(control, p, m, &kept.segments, req.now)?;
+        }
     }
     req.done(Step::Counted)?;
-    let store = ObjectStore::open(&p.live)?;
-    slow::keep_named(control, &store).await?;
-    named_total(control, &store, project).await?;
-    drop(store);
+    let (c, live, inc) = (control.clone(), p.live.clone(), project.clone());
+    contained(async move { named_total(&c, &ObjectStore::open(live)?, &inc).await })
+        .await
+        .context(unreadable)?;
     remove_tree(&p.staging)?;
     req.done(Step::Settled)?;
     // Before the stamp: a marker without one would read as not yet exchanged.
-    remove_file(&p.marker_path())?;
-    sync_dir(&p.objectstore)?;
+    p.lower_marker()?;
     req.done(Step::Unmarked)?;
     remove_file(&p.live.join(STAMP))?;
     Ok(replaced)
 }
 
-/// The off-host file of every segment the index at `path` names.
-fn file_ids(path: &Path) -> Result<HashSet<String>> {
-    let index = BackupCopyReader::open(path)?;
-    let (mut out, mut after) = (HashSet::new(), None::<String>);
-    loop {
-        let page = index.parts(after.as_deref(), 4096)?;
-        let Some(last) = page.last() else { break };
-        after = Some(last.segment.clone());
-        out.extend(page.into_iter().map(|p| p.sent.file_id));
-    }
-    Ok(out)
+/// Count what `m`'s replaced store may alone have named, its index unread or gone.
+pub(super) fn settle_unread(
+    control: &Store,
+    p: &Places,
+    m: &Marker,
+    kept: &HashSet<String>,
+    now: u64,
+) -> Result<()> {
+    settle(control, m, unread_bound(&p.aside(m), kept, m.held)?, now)
 }
 
-fn stamp_of(root: &Path) -> Result<Option<String>> {
+/// Once per restore, whoever finishes it.
+fn settle(control: &Store, m: &Marker, unread: Usage, now: u64) -> Result<()> {
+    control.settle_replaced(m.owner(), &m.project, &m.generation, &m.nonce, unread, now)?;
+    Ok(())
+}
+
+/// What a root's index says is off-host: its segments and the files they are in.
+#[derive(Default)]
+pub(super) struct Named {
+    files: HashSet<String>,
+    pub(super) segments: HashSet<String>,
+}
+
+impl Named {
+    pub(super) async fn by(root: &Path) -> Result<Self> {
+        let path = ObjectStore::index_path(root);
+        contained(async move {
+            let index = BackupCopyReader::open(&path)?;
+            let (mut out, mut after) = (Self::default(), None::<String>);
+            loop {
+                let page = index.parts(after.as_deref(), 4096)?;
+                let Some(last) = page.last() else { break };
+                after = Some(last.segment.clone());
+                for part in page {
+                    out.files.insert(part.sent.file_id);
+                    out.segments.insert(part.segment);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+pub(super) fn stamp_of(root: &Path) -> Result<Option<String>> {
     read_or_none(&root.join(STAMP))
 }
 
@@ -271,7 +356,7 @@ fn read_or_none(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn remove_file(path: &Path) -> Result<()> {
+pub(super) fn remove_file(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => {
             Err(e).with_context(|| format!("removing {}", path.display()))
@@ -280,7 +365,7 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
-fn remove_tree(path: &Path) -> Result<()> {
+pub(super) fn remove_tree(path: &Path) -> Result<()> {
     match std::fs::remove_dir_all(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => {
             Err(e).with_context(|| format!("removing {}", path.display()))
@@ -289,7 +374,7 @@ fn remove_tree(path: &Path) -> Result<()> {
     }
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)
         .and_then(|d| d.sync_all())
         .with_context(|| format!("syncing {}", dir.display()))

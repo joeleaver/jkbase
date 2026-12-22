@@ -124,11 +124,15 @@ pub(crate) struct RestoreSetup {
     pub(crate) host_key_file: PathBuf,
 }
 
-/// [`load`] for a hand restore.
-pub(crate) fn load_for_restore(path: &Path, domain: &str) -> Result<RestoreSetup> {
+/// [`load`] for a hand restore. `allow_http` is for tests, whose provider is in-process.
+pub(crate) fn load_for_restore(
+    path: &Path,
+    domain: &str,
+    allow_http: bool,
+) -> Result<RestoreSetup> {
     let cfg = read_file(path)?;
     let (nightly, hourly) = check_paths(&cfg)
-        .and_then(|()| clients(&cfg, domain))
+        .and_then(|()| clients(&cfg, domain, allow_http))
         .with_context(|| format!("backup config {}", path.display()))?;
     Ok(RestoreSetup {
         nightly,
@@ -173,7 +177,11 @@ fn check_paths(cfg: &ConfigFile) -> Result<()> {
 }
 
 /// The nightly bucket's client, and the hourly one's if configured.
-fn clients(cfg: &ConfigFile, domain: &str) -> Result<(S3Client, Option<S3Client>)> {
+fn clients(
+    cfg: &ConfigFile,
+    domain: &str,
+    allow_http: bool,
+) -> Result<(S3Client, Option<S3Client>)> {
     let forbid_host = Some(format!("storage.{domain}"));
     let keys = read_key_pair(&cfg.credentials_file, "backup S3")?;
     let hourly = match &cfg.hourly {
@@ -193,7 +201,7 @@ fn clients(cfg: &ConfigFile, domain: &str) -> Result<(S3Client, Option<S3Client>
                 bucket: h.bucket.clone(),
                 access_key: hkeys.access_key_id,
                 secret_key: hkeys.secret_access_key.to_string(),
-                allow_http: false,
+                allow_http,
                 forbid_host: forbid_host.clone(),
             })
             .context("hourly backup S3 endpoint")?;
@@ -206,7 +214,7 @@ fn clients(cfg: &ConfigFile, domain: &str) -> Result<(S3Client, Option<S3Client>
         bucket: cfg.bucket.clone(),
         access_key: keys.access_key_id,
         secret_key: keys.secret_access_key.to_string(),
-        allow_http: false,
+        allow_http,
         forbid_host,
     })
     .context("backup S3 endpoint")?;
@@ -225,7 +233,7 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
     if keeper.to_string() == recovery.to_string() {
         bail!("keeper_recipient and recovery_recipient must be different keys");
     }
-    let (nightly, hourly) = clients(&cfg, domain)?;
+    let (nightly, hourly) = clients(&cfg, domain, false)?;
     prepare_work_dir(&cfg.work_dir)?;
     let hourly = hourly
         .map(|s3| {

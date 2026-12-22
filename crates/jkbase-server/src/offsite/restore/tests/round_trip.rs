@@ -235,13 +235,9 @@ async fn files_only_the_replaced_store_named_go_to_the_tail() {
     let copy = u.copy(CopySchedule::Nightly).await;
     u.put_sent(&["a-much-longer-key-written-later"]).await;
     let d = u.stop();
-    let usage = || {
-        let owner = jkbase_control::store::LedgerOwner::Tenant(TENANT);
-        d.control.backup_usage(owner, now_unix()).unwrap()
-    };
-    let before = usage();
+    let before = d.usage();
     d.restored(&d.host(), &copy).await;
-    let after = usage();
+    let after = d.usage();
     assert!(after.named.bytes < before.named.bytes);
     assert_eq!(after.used().bytes, before.used().bytes);
 }

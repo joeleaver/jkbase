@@ -13,7 +13,10 @@ after the copy was taken is only in the replaced store, which is kept.
   they are. If the host is lost, restore the control store first.
 - If the project was deleted, create it again under the same name and owner first. If its deletion is
   still finishing, start the server and let it.
-- Disk: the copy's whole size and 1 GiB more, on the filesystem of `<data-dir>/objectstore`.
+- Disk, on the filesystem of `<data-dir>/objectstore`: the copy's whole size, its 8 largest files again (8 are
+  fetched at once, each sealed and opened: up to 40 GiB if objects were uploaded in 5 GiB parts), twice its
+  index, and 1 GiB. The command checks before fetching any object data; what an earlier run already fetched
+  counts as there.
 - Run it as the server's user (root in production), with the server's own configuration files.
 
 ## Which key
@@ -47,6 +50,10 @@ in an argument. Don't leave it on the server afterwards.
    ```
 
    Also pass `--data-dir` and `--domain` if the server's aren't the defaults.
+
+   It first says how old the copy is, and that anything written after it will be missing from the live store,
+   then asks you to type the project's id. `--yes` skips the question; without a terminal on standard input (a
+   script, or a key piped in) it refuses unless `--yes` is given.
 4. Read the report (below), then start the server: `sudo systemctl start jkbase` (its
    sockets start with it).
 5. Check the project's files. Then delete the replaced store, whose path the report gives. Nothing deletes
@@ -55,8 +62,9 @@ in an argument. Don't leave it on the server afterwards.
 ## What it reports
 
 - **"can't be restored":** files of the copy are gone or damaged off-host. Nothing was changed. Try another
-  copy, or add `--allow-missing` to restore without the objects listed. A missing or damaged index
-  always refuses the copy.
+  copy, or add `--allow-missing` to restore without the objects listed. A missing or damaged index always
+  refuses the copy. Only two things count as gone or damaged: the provider saying it has no such file, or
+  sending it whole with the wrong contents, 4 times. Any other failure stops the restore; run it again.
 - **"MISSING their slow-tier copy":** the object is listed again but can't be read. The backup never held slow-tier
   bytes, so no other copy will help unless it is from before the object moved. The restore goes on.
 - **"slow-tier copy not checked":** no `--slow-tier-config`, or the target didn't answer. The restore goes on.
@@ -71,8 +79,21 @@ While `<data-dir>/objectstore/.index-restore` exists, a restore is unfinished, t
 know, and only that same restore can run. Don't remove the file by hand: run the command again. It is safe even
 if the server has run in between, because a store already switched in is never replaced by a rerun.
 
-A restore refused or given up leaves what it fetched in `<data-dir>/objectstore-restore/staging/<id>`. Once
-no `.index-restore` is left, that directory can be deleted.
+**If it can't go on** (the project was deleted meanwhile, the copy is gone, or the store it put in place
+broke), end it:
+
+```bash
+jkbase-server restore-files --project <id> --backup-config <file> --abandon
+```
+
+That leaves the live store as it is: the old one if the switch hadn't happened, else the restored one, with
+the replaced one kept where the report says. It then removes `.index-restore`, so another restore can run. It
+works for a project that no longer exists. If the marker is another project's, the error names it; one this
+command didn't write is never touched.
+
+A restore refused before `.index-restore` was made leaves what it fetched in
+`<data-dir>/objectstore-restore/staging/<id>`. Once no `.index-restore` is left, that directory can be
+deleted.
 
 ## Undoing a restore
 
@@ -82,6 +103,11 @@ store, slow-tier objects that only the replaced one named may already be deleted
 
 ## Afterwards
 
-- Files that only the replaced store named stay locked off-host, so the owner is still charged for them for up to 30 days.
-  A file the ledger already counted as leaving, and that the copy names again, counts twice until then.
+- Files that only the replaced store named stay locked off-host, so the owner is still charged for them for up
+  to 30 days. If the replaced index can't be read (you may see redb's own panic message; the restore goes on),
+  or there was no store, or the restore was ended with `--abandon` after the switch, they can't be told apart
+  from the restored store's. All the ledger held for the project is then counted for 30 days, and every
+  segment on the replaced store's disk that the restored one doesn't name. That can be more than is really
+  locked, never less, and may hold up new backups of a project near its limit. A file the ledger already
+  counted as leaving, and that the copy names again, counts twice until then.
 - A project made again has nothing off-host under its new key, so the next rounds send all of it again.

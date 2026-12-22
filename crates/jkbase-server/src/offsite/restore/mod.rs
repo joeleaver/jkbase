@@ -9,9 +9,11 @@
 //!    is kept, never deleted.
 //!
 //! The control store stays open throughout: its lock is what proves no server runs, and keeps one
-//! from starting meanwhile. All tenants are hostile, and so is whoever may write the backup
-//! bucket: ids and names from a copy are checked before they become paths or requests.
+//! from starting meanwhile. A restore that can't be finished is ended by [`abandon`]. All tenants
+//! are hostile, and so is whoever may write the backup bucket: ids and names from a copy are
+//! checked before they become paths or requests.
 
+mod abandon;
 pub(crate) mod cli;
 mod fetch;
 mod install;
@@ -25,8 +27,8 @@ use crate::slow_remote::config::SlowTargets;
 use anyhow::{Context, Result, ensure};
 use fetch::Staging;
 use install::Places;
-use jkbase_control::store::Store;
-use jkbase_objectstore::{NamedObject, ObjectStore};
+use jkbase_control::store::{BackupCopy, Store};
+use jkbase_objectstore::{BackupCopyReader, NamedObject, ObjectStore};
 use jkbase_s3::S3Client;
 use jkbase_seal::{HostKey, Identity};
 use slow::SlowReport;
@@ -59,6 +61,9 @@ pub(crate) struct Request<'a> {
     /// Go on without the objects whose parts are lost.
     pub(crate) allow_missing: bool,
     pub(crate) now: u64,
+    /// Asked before anything of a restore is written, with the copy it would go back to: an
+    /// error calls it off. Not asked again to finish one whose store is already in place.
+    pub(crate) confirm: &'a dyn Fn(&BackupCopy) -> Result<()>,
     /// Fail right after this step, as a crash there would.
     #[cfg(test)]
     pub(crate) crash_after: Option<Step>,
@@ -70,6 +75,8 @@ pub(crate) enum Step {
     Fetched,
     Staged,
     Marked,
+    /// The slow-tier copies the restored index names are off the delete queue.
+    Kept,
     MovedAside,
     Exchanged,
     /// The replaced store's files are in the ledger.
@@ -141,15 +148,26 @@ pub(crate) async fn restore(
 ) -> Result<Outcome> {
     let (pid, record) = (req.project, req.record);
     ensure!(is_valid_project_id(pid), "{pid:?} is not a project id");
-    let picked = pick::pick(control, pid, record)?;
-    let places = Places::of(data_dir, pid)?;
+    let places = Places::of(data_dir, pid);
     let under_way = places.marker()?;
     if let Some(m) = &under_way {
         ensure!(
             m.project == pid && m.record == record,
-            "a restore of project {} from {} is unfinished: run that one again first",
+            "a restore of project {} from {} is unfinished: run that one again first, \
+             or end it with --abandon",
             m.project,
             m.record
+        );
+    }
+    let stuck = "this restore is unfinished and can't go on; --abandon ends it";
+    let picked = match pick::pick(control, pid, record) {
+        Err(e) if under_way.is_some() => return Err(e.context(stuck)),
+        r => r?,
+    };
+    if let Some(m) = &under_way {
+        ensure!(
+            m.generation == picked.project.generation,
+            "{stuck}: project {pid} was deleted and made again since"
         );
         if places.swapped(m)? {
             let replaced = install::finish(control, &places, &picked.project, m, &req).await?;
@@ -163,6 +181,8 @@ pub(crate) async fn restore(
         warn!("the keeper found that copy bad when it checked it");
     }
 
+    (req.confirm)(&picked.copy)?;
+    places.make()?;
     let (root, scratch) = places.prepare(record, under_way.as_ref())?;
     let st = Staging { root, scratch };
     let fetched = fetch::fetch(control, &from, opener, &picked, &st).await?;
@@ -201,13 +221,18 @@ pub(crate) async fn restore(
         .checked_add(SEQ_MARGIN)
         .context("sequence numbers exhausted")?;
     store.bump_seq_past(past).await?;
+    let slow_names = slow::live_names(&store).await?;
     drop(store);
 
-    let marker = install::marker_for(under_way, pid, record);
+    let marker = install::marker_for(control, under_way, &picked.project, record)?;
     install::seal_staged(&st.root, &marker)?;
     req.done(Step::Staged)?;
     install::raise_marker(&places, &marker)?;
     req.done(Step::Marked)?;
+    // Before the restored index is live: the drainer doesn't look at the marker, so a server
+    // started after a crash would delete bytes that index names.
+    slow::keep(control, &slow_names)?;
+    req.done(Step::Kept)?;
     install::move_aside(&places, &st.root, &marker)?;
     req.done(Step::MovedAside)?;
     install::exchange_roots(&places, &marker)?;
@@ -229,10 +254,10 @@ async fn live_seq(live: &Path) -> u64 {
         return 0;
     }
     let root = live.to_path_buf();
-    let read = async {
-        let store = tokio::task::spawn_blocking(move || ObjectStore::open(root)).await??;
-        anyhow::Ok(store.index_seq().await?)
-    };
+    // Not by opening the store, which would make a new index of an empty file.
+    let read = install::contained(async move {
+        Ok(BackupCopyReader::open(&ObjectStore::index_path(&root))?.index_seq()?)
+    });
     read.await.unwrap_or_else(|e| {
         warn!(
             error = format!("{e:#}"),
