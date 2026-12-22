@@ -10,7 +10,8 @@ after the copy was taken is only in the replaced store, which is kept.
   while a server holds it, and keeps a server from starting meanwhile. Listing the copies needs that too. Every
   project is down meanwhile, and in-flight builds are lost.
 - The control store (`jkbase.redb`) and the project must exist: they say which copies there are and whose
-  they are. If the host is lost, restore the control store first.
+  they are. If the host is lost, restore the control store first
+  (`docs/restore-control.md`).
 - If the project was deleted, create it again under the same name and owner first. If its deletion is
   still finishing, start the server and let it.
 - Disk, on the filesystem of `<data-dir>/objectstore`. The replaced store is kept, so there must be room for the
