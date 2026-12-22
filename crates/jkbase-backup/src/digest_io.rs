@@ -38,20 +38,29 @@ impl<R: Read> Read for HashingReader<R> {
 
 /// Yields exactly `len` bytes of `inner`, failing as soon as it proves shorter or longer: a
 /// streamed source (a segment the engine may reclaim mid-read) can't seal into a file that
-/// differs from the size the caller will name.
+/// differs from the size the caller will name. It remembers failing, which tells its errors
+/// from those of whatever the bytes are written to.
 pub(crate) struct ExactReader<R> {
     inner: R,
     left: u64,
+    failed: bool,
 }
 
 impl<R: Read> ExactReader<R> {
     pub(crate) fn new(inner: R, len: u64) -> Self {
-        Self { inner, left: len }
+        Self {
+            inner,
+            left: len,
+            failed: false,
+        }
     }
-}
 
-impl<R: Read> Read for ExactReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    /// Whether a read failed for good (an interrupted one is only repeated).
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    fn read_exactly(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -74,6 +83,14 @@ impl<R: Read> Read for ExactReader<R> {
         }
         self.left -= n as u64;
         Ok(n)
+    }
+}
+
+impl<R: Read> Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let got = self.read_exactly(buf);
+        self.failed |= matches!(&got, Err(e) if e.kind() != io::ErrorKind::Interrupted);
+        got
     }
 }
 

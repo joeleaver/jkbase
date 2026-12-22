@@ -93,27 +93,42 @@ async fn a_stream_of_the_wrong_length_is_never_sent() {
                 FileRole::Part,
             )
             .await;
-        assert!(r.is_err(), "{len} bytes sent as {stated}");
+        assert!(
+            matches!(r, Err(Error::Source(_))),
+            "{len} bytes sent as {stated}"
+        );
     }
     // And a failing source fails the send.
     let broken = tokio_util::io::StreamReader::new(futures_util::stream::iter(vec![
         Ok(axum::body::Bytes::from_static(b"abc")),
         Err(std::io::Error::other("segment reclaimed")),
     ]));
-    assert!(
-        s.send_stream(
+    let r = s
+        .send_stream(
             &key,
             ObjectId::random(),
             broken,
             10,
             Encoding::Zstd,
-            FileRole::Part
+            FileRole::Part,
         )
-        .await
-        .is_err()
-    );
+        .await;
+    assert!(matches!(r, Err(Error::Source(e)) if e.to_string().contains("reclaimed")));
     assert!(provider.puts.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // A work dir that can't be written to is not the source's fault.
+    std::fs::remove_dir(dir.path()).unwrap();
+    let r = s
+        .send_stream(
+            &key,
+            ObjectId::random(),
+            chunks(sample(10), 10),
+            10,
+            Encoding::None,
+            FileRole::Part,
+        )
+        .await;
+    assert!(matches!(r, Err(Error::Io(_))));
 }
 
 #[tokio::test]
