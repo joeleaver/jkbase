@@ -2,7 +2,8 @@
 //! ([`super::files_copy`] for when and whose; module docs there for the steps). A copy is
 //! bounded in time per turn, not in size: a project of a million objects checks and lists
 //! its parts over as many turns as it takes, keeping its staged index, its sorted parts and
-//! every list it sent, and never starts again from nothing.
+//! every list it sent. Dropped before its end (too old, failed, a restart), it leaves only the
+//! nightly lists it recorded, for the next copy to name; everything else is done again.
 //!
 //! - **Stops only at safe points, between steps**: the snapshot, the sort, each page of the
 //!   walk, the index's upload, and the end (listing check, record, row), which runs whole. No
@@ -10,9 +11,12 @@
 //! - **What a turn can't bound is one step.** Each turn takes at least one, and one begun in
 //!   time runs on past the deadline: the snapshot and the sort are one redb pass each, and an
 //!   upload cut off would only start again from its first byte. They grow with the project's
-//!   index alone, which its object quota limits (1,000,000 objects unless an admin raises it),
-//!   about a gigabyte: a minute or so, an estimate not measured at that size. The owner pays for a turn that runs
-//!   far over ([`super::copy_turns`]).
+//!   index alone, which its object quota limits (1,000,000 objects unless an admin raises it).
+//!   Measured on an NVMe disk with no network: at that size a 4.3 GB index, 150-240 s for the
+//!   snapshot, 24-56 s for the sort, 7-8 min for a whole first copy and 4-5.5 for a repeat; at
+//!   100,000 objects 270-540 MB and 8 s in all. Production's hard disks and the upload over a
+//!   real network are not measured. The owner pays for a turn that runs far over
+//!   ([`super::copy_turns`]).
 //! - **Nothing named on a guess.** Parts are checked as they are listed
 //!   ([`super::part_lists`]); the end checks the index and every list the record
 //!   names, by listing, at their exact versions and sizes. The index is sent once more if
@@ -31,7 +35,7 @@ use jkbase_control::store::{CopyFile, CopySchedule, SentObject};
 use jkbase_objectstore::{BackupView, ObjectStore};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use tokio::time::Instant;
 use tracing::{error, info};
 
 /// Parts the provider lost: the copy that found them failed, and their versions wait to be

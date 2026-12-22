@@ -17,9 +17,15 @@
 //! - **Missing copies never mean deleted; only a retire note does.** Retiring queues the item
 //!   in `BACKUP_RETIRE_PENDING`; the backup job writes the note off-host and then marks it sent,
 //!   so a crash in between only sends the note again.
+//!   An item only noted as due ([`Store::note_backup_item`]) is unknown off-host: the delete
+//!   removes it, so a tenant's empty projects, made and deleted, cost no uploads. Its first copy
+//!   makes it a full item before anything is sent, so one cut off anywhere still gets its note.
 //! - **Copies are bounded per tenant** ([`Store::may_send_backup_copy`]), counted by when they
 //!   were sent: sent copies are locked for 30 days in Compliance mode, so an on-demand loop
 //!   would otherwise be cost nobody can undo.
+//! - **A time still to come says nothing** ([`is_to_come`]): rows written while the clock was
+//!   ahead put off no copy and use up no allowance once it is right. A correction so buys at
+//!   most one more day's copies; counting those rows would stop all copies till their day came.
 
 use super::*;
 use jkbase_backup::{ItemId, ItemKind};
@@ -49,6 +55,9 @@ pub struct BackupItem {
     pub retired_unix: Option<u64>,
     /// The retire note, once it is off-host.
     pub retire_note: Option<SentObject>,
+    /// Only noted as due: no copy was ever started, so nothing off-host names it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noted: bool,
 }
 
 /// One copy sent: its record, exactly.
@@ -108,6 +117,15 @@ pub struct CopyVerdict {
 
 pub(super) const CONTROL_STORE_SENT: &str = "control_store_sent_unix";
 const DAY_SECS: u64 = 24 * 60 * 60;
+/// How far ahead of now a recorded time may be and still be believed: more than a clock kept by
+/// NTP is ever corrected by.
+const CLOCK_SLACK_SECS: u64 = 10 * 60;
+
+/// Whether `unix`, recorded as past, is still to come at `now`: the clock was ahead when it was
+/// written, so it says nothing about how long ago that was.
+pub fn is_to_come(unix: u64, now: u64) -> bool {
+    unix > now.saturating_add(CLOCK_SLACK_SECS)
+}
 
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
@@ -167,15 +185,23 @@ fn project_items(txn: &impl ReadTxn, project_id: &str) -> Result<Vec<ItemId>> {
     Ok(out)
 }
 
-/// Copies of `item` sent at or after `since`.
-fn copies_since(txn: &impl ReadTxn, item: &ItemId, since: u64) -> Result<usize> {
+/// Copies of `item` sent in the day before `now`, none that [`is_to_come`].
+fn copies_today(txn: &impl ReadTxn, item: &ItemId, now: u64) -> Result<usize> {
     let table = txn.read_table(BACKUP_COPIES_SENT)?;
-    let (lo, hi) = (format!("{item}:{since:020}"), format!("{item};"));
+    let (since, until) = (
+        now.saturating_sub(DAY_SECS),
+        now.saturating_add(CLOCK_SLACK_SECS),
+    );
+    let (lo, hi) = (
+        format!("{item}:{since:020}"),
+        format!("{item}:{until:020};"),
+    );
     Ok(table.range(lo.as_str()..hi.as_str())?.count())
 }
 
 /// Retire `project_id`'s live items (only those of `kind`, if given) inside `txn`, queueing
-/// their retire notes. Returns how many were retired. Called by the delete transactions and
+/// their retire notes; one only [`BackupItem::noted`] is removed instead. Returns how many were
+/// retired. Called by the delete transactions and
 /// [`Store::record_db_dropped`].
 pub(super) fn retire_in(
     txn: &redb::WriteTransaction,
@@ -194,8 +220,14 @@ pub(super) fn retire_in(
         if item.retired_unix.is_some() || kind.is_some_and(|k| k != item.kind) {
             continue;
         }
-        item.retired_unix = Some(now);
         let key = id.to_hex();
+        if item.noted {
+            items.remove(key.as_str())?;
+            txn.open_table(BACKUP_ITEMS_BY_PROJECT)?
+                .remove(by_project_key(project_id, &id).as_str())?;
+            continue;
+        }
+        item.retired_unix = Some(now);
         items.insert(key.as_str(), serde_json::to_vec(&item)?.as_slice())?;
         pending.insert(key.as_str(), &[][..])?;
         retired += 1;
@@ -205,13 +237,15 @@ pub(super) fn retire_in(
 
 /// The live item for `what` of `kind` in `project_id`, incarnation `generation`, made inside
 /// `txn` if there is none. Refuses unless the project is registered under exactly that
-/// generation (P0-CAT-1).
+/// generation (P0-CAT-1). `noted`: only to note it ([`BackupItem::noted`]); otherwise a copy is
+/// about to start, and one found noted no longer is.
 fn find_or_make(
     txn: &redb::WriteTransaction,
     project_id: &str,
     generation: &str,
     kind: ItemKind,
     what: &str,
+    noted: bool,
 ) -> Result<ItemId> {
     let project = match txn.open_table(PROJECTS)?.get(project_id)? {
         Some(v) => serde_json::from_slice::<Project>(v.value())?,
@@ -221,13 +255,17 @@ fn find_or_make(
         anyhow::bail!("project {project_id} was re-registered since its data was taken");
     }
     for id in project_items(txn, project_id)? {
-        let items = txn.open_table(BACKUP_ITEMS)?;
-        if let Some(item) = read_item(&items, &id)?
+        let mut items = txn.open_table(BACKUP_ITEMS)?;
+        if let Some(mut item) = read_item(&items, &id)?
             && item.retired_unix.is_none()
             && item.project_generation == generation
             && item.kind == kind
             && item.what == what
         {
+            if item.noted && !noted {
+                item.noted = false;
+                items.insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;
+            }
             return Ok(id);
         }
     }
@@ -241,6 +279,7 @@ fn find_or_make(
         created_unix: now_unix(),
         retired_unix: None,
         retire_note: None,
+        noted,
     };
     txn.open_table(BACKUP_ITEMS)?
         .insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;
@@ -255,7 +294,8 @@ impl Store {
     /// The live item for `what` of `kind` in project `project_id`, incarnation `generation`,
     /// made if there is none. Refuses unless the project is registered under exactly that
     /// generation (P0-CAT-1): pass the generation read before the data was taken. Not for
-    /// databases: they go through [`Self::db_backup_item`].
+    /// databases: they go through [`Self::db_backup_item`]. Call it before anything is sent for
+    /// the item: from then on its delete queues a retire note.
     pub fn backup_item(
         &self,
         project_id: &str,
@@ -268,7 +308,22 @@ impl Store {
             "a database's item is made by db_backup_item, against its incarnation"
         );
         let txn = self.db.begin_write()?;
-        let id = find_or_make(&txn, project_id, generation, kind, what)?;
+        let id = find_or_make(&txn, project_id, generation, kind, what, false)?;
+        txn.commit()?;
+        Ok(id)
+    }
+
+    /// As [`Self::backup_item`], but only to record since when a copy is due: none is starting,
+    /// so an item made here goes without a trace if the project does first.
+    pub fn note_backup_item(
+        &self,
+        project_id: &str,
+        generation: &str,
+        kind: ItemKind,
+        what: &str,
+    ) -> Result<ItemId> {
+        let txn = self.db.begin_write()?;
+        let id = find_or_make(&txn, project_id, generation, kind, what, true)?;
         txn.commit()?;
         Ok(id)
     }
@@ -298,6 +353,7 @@ impl Store {
             generation,
             ItemKind::Database,
             &db_item_what(incarnation),
+            false,
         )?;
         txn.commit()?;
         Ok(id)
@@ -392,9 +448,13 @@ impl Store {
         let sent_unix = now_unix();
         let txn = self.db.begin_write()?;
         {
-            let kind = read_item(&txn.open_table(BACKUP_ITEMS)?, item)?
-                .with_context(|| format!("no backup item {item}"))?
-                .kind;
+            let row = read_item(&txn.open_table(BACKUP_ITEMS)?, item)?
+                .with_context(|| format!("no backup item {item}"))?;
+            anyhow::ensure!(
+                !row.noted,
+                "backup item {item} was only noted: its delete would send no retire note"
+            );
+            let kind = row.kind;
             anyhow::ensure!(
                 (kind == ItemKind::Files) == index_seq.is_some(),
                 "a Files copy carries its index seq, and only a Files copy does"
@@ -447,12 +507,13 @@ impl Store {
         Ok(out)
     }
 
-    /// `item`'s copy taken last, of `schedule` if given. Reads back from the newest only as
-    /// far as the first match.
+    /// `item`'s copy taken last, of `schedule` if given, passing over any whose time
+    /// [`is_to_come`] at `now`. Reads back from the newest only as far as the first match.
     pub fn latest_backup_copy(
         &self,
         item: &ItemId,
         schedule: Option<CopySchedule>,
+        now: u64,
     ) -> Result<Option<BackupCopy>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(BACKUP_COPIES)?;
@@ -460,7 +521,7 @@ impl Store {
         for entry in table.range(lo.as_str()..hi.as_str())?.rev() {
             let (_, v) = entry?;
             let copy: BackupCopy = serde_json::from_slice(v.value())?;
-            if schedule.is_none_or(|s| s == copy.schedule) {
+            if schedule.is_none_or(|s| s == copy.schedule) && !is_to_come(copy.taken_unix, now) {
                 return Ok(Some(copy));
             }
         }
@@ -472,13 +533,13 @@ impl Store {
     /// all its projects — retired items' copies still count, so deleting and recreating a
     /// project (or database) buys no extra copies. A retired item gets none.
     pub fn may_send_backup_copy(&self, item: &ItemId, per_item_per_day: usize) -> Result<bool> {
-        let since = now_unix().saturating_sub(DAY_SECS);
+        let now = now_unix();
         let txn = self.db.begin_read()?;
         let items = txn.open_table(BACKUP_ITEMS)?;
         let Some(this) = read_item(&items, item)? else {
             return Ok(false);
         };
-        if this.retired_unix.is_some() || copies_since(&txn, item, since)? >= per_item_per_day {
+        if this.retired_unix.is_some() || copies_today(&txn, item, now)? >= per_item_per_day {
             return Ok(false);
         }
         let (mut live, mut sent) = (0usize, 0usize);
@@ -491,7 +552,7 @@ impl Store {
             if other.retired_unix.is_none() {
                 live += 1;
             }
-            sent += copies_since(&txn, &ItemId::from_hex(k.value())?, since)?;
+            sent += copies_today(&txn, &ItemId::from_hex(k.value())?, now)?;
         }
         Ok(sent < live.saturating_mul(per_item_per_day))
     }

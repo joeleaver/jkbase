@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub(super) struct CopyRig {
-    pub(super) r: Rig,
+pub(in crate::offsite) struct CopyRig {
+    pub(in crate::offsite) r: Rig,
     recovery: Identity,
     pub(super) hourly_s3: FakeS3,
     pub(super) hourly: Option<Sender>,
@@ -34,7 +34,7 @@ pub(super) struct CopyRig {
 
 /// The files rig, its sender sealing records to keys the test holds, and an hourly bucket
 /// (configured unless `hourly` is false).
-pub(super) async fn copy_rig(hourly: bool) -> CopyRig {
+pub(in crate::offsite) async fn copy_rig(hourly: bool) -> CopyRig {
     let mut r = rig().await;
     let (keeper, recovery) = (Identity::generate(), Identity::generate());
     let work = r.data_dir().with_file_name("work");
@@ -89,7 +89,7 @@ impl CopyRig {
         }
     }
 
-    pub(super) fn item(&self) -> ItemId {
+    pub(in crate::offsite) fn item(&self) -> ItemId {
         let generation = self.r.inc().generation;
         self.r
             .control
@@ -157,7 +157,7 @@ impl CopyRig {
             .unwrap()
     }
 
-    pub(super) fn copies(&self) -> Vec<BackupCopy> {
+    pub(in crate::offsite) fn copies(&self) -> Vec<BackupCopy> {
         self.r.control.list_backup_copies(&self.item()).unwrap()
     }
 
@@ -304,7 +304,13 @@ async fn a_nightly_copy_restores_with_the_recovery_key() {
 }
 
 /// A catalogue row for `item`, taken `age` seconds ago, as a copy sent then would leave.
-pub(super) fn backdated(c: &CopyRig, item: &ItemId, name: &str, age: u64, schedule: CopySchedule) {
+pub(in crate::offsite) fn backdated(
+    c: &CopyRig,
+    item: &ItemId,
+    name: &str,
+    age: u64,
+    schedule: CopySchedule,
+) {
     let sent = SentObject {
         name: name.into(),
         version_id: "v".into(),
@@ -421,7 +427,7 @@ async fn an_hourly_copy_names_the_nightly_lists_and_its_own() {
 
     let row =
         c.r.control
-            .latest_backup_copy(&item, Some(CopySchedule::Hourly))
+            .latest_backup_copy(&item, Some(CopySchedule::Hourly), now_unix())
             .unwrap()
             .unwrap();
     assert!(CopyRig::bucket_names(&c.hourly_s3, RECORDS).contains(&row.record.name));

@@ -5,9 +5,8 @@
 use super::round_tests::{copies_of, project_of, sent_project_of};
 use super::tests::{CopyRig, copy_rig};
 use super::*;
-use crate::offsite::files_send::tests::{PROJECT, TENANT};
+use crate::offsite::files_send::tests::{PROJECT, TENANT, with_held_put};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 /// Sorts before the rig's tenant.
 const HOSTILE: &str = "a-hostile";
@@ -31,30 +30,6 @@ fn work_files(c: &CopyRig) -> Vec<PathBuf> {
 /// As if `pid`'s copy under way had started `age` ago.
 fn age(state: &mut CopyState, pid: &str, age: Duration) {
     state.turns.job_mut(pid).unwrap().1 = Instant::now().checked_sub(age).unwrap();
-}
-
-/// Hold the next upload for `held` while a round runs.
-async fn round_with_a_held_put(
-    c: &CopyRig,
-    state: &mut CopyState,
-    held: Duration,
-) -> CopyRoundReport {
-    let (arrived, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    c.r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
-    let late = async {
-        arrived.notified().await;
-        tokio::time::sleep(held).await;
-        release.notify_one();
-    };
-    // Bounded: if nothing is ever sent, the test must fail, not hang.
-    let both = async { tokio::join!(c.copy_round(state), late) };
-    let (r, ()) = tokio::time::timeout(Duration::from_secs(60), both)
-        .await
-        .expect("nothing was sent");
-    r
 }
 
 #[test]
@@ -115,7 +90,7 @@ async fn a_place_freed_between_turns_is_used_in_the_same_round() {
     // The waiting one is passed over, z1's upload outlasts its turn, and a1's copy its day.
     (c.round_wall, c.budget) = (wall, budget);
     age(&mut state, "a1", DAY - Duration::from_secs(4));
-    let r = round_with_a_held_put(&c, &mut state, budget).await;
+    let r = with_held_put(&c.r.s3, 0, budget, c.copy_round(&mut state)).await;
     assert!(staged.iter().all(|f| !f.exists()), "{staged:?}");
     assert_eq!((r.nightly, r.queued, r.failed), (3, 1, 0));
     // a1 was dropped, not carried on: it was copied afresh, after the one that waited.
@@ -218,29 +193,13 @@ async fn an_owner_whose_turn_ran_over_sits_out_the_next() {
     c.r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
     sent_project_of(&mut c, "a1", HOSTILE, &["a"]).await;
     drop(project_of(&c, "z1", "z-other").await); // a turn every time: a key to confirm
-    (c.round_wall, c.budget) = (Duration::ZERO, Duration::from_millis(200));
-    let (arrived, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    c.r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
-    let held = 6 * c.budget;
-    tokio::spawn(async move {
-        arrived.notified().await;
-        tokio::time::sleep(held).await;
-        release.notify_one();
-    });
-    // a1's upload may take it more than one turn to come to, on a slow machine.
+    (c.round_wall, c.budget) = (Duration::ZERO, Duration::from_secs(10));
     let mut state = CopyState::default();
-    let mut rounds = 0;
-    while c.r.s3.state().hold_put.is_some() {
-        rounds += 1;
-        assert!(rounds < 200, "nothing was sent");
-        c.copy_round(&mut state).await;
-    }
+    let round = c.copy_round(&mut state);
+    with_held_put(&c.r.s3, 0, 6 * c.budget, round).await;
     assert!(state.turns.job("a1").is_some(), "a1's turn, held up");
 
-    // Six budgets at least, so five turns to sit out.
+    // Six budgets, so five turns to sit out.
     c.budget = COPY_BUDGET;
     for turn in 0..5 {
         let r = c.copy_round(&mut state).await;
@@ -252,4 +211,26 @@ async fn an_owner_whose_turn_ran_over_sits_out_the_next() {
         assert!(rounds < 200, "never forgiven");
         c.copy_round(&mut state).await;
     }
+}
+
+/// A turn that ran over with nobody left waiting is forgiven: the next round, others with work
+/// again, its owner sits nothing out.
+#[tokio::test]
+async fn a_turn_that_ran_over_is_forgiven_once_nobody_has_work() {
+    let mut c = copy_rig(false).await;
+    c.r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
+    sent_project_of(&mut c, "a1", HOSTILE, &["a"]).await;
+    c.budget = Duration::from_secs(10);
+    let mut state = CopyState::default();
+    // The record, past the list and the index: the copy ends in the turn it holds up, so the
+    // round ends with that turn unpaid.
+    let round = c.copy_round(&mut state);
+    let r = with_held_put(&c.r.s3, 2, 6 * c.budget, round).await;
+    assert_eq!((r.nightly, r.paused), (1, 0));
+
+    sent_project_of(&mut c, "a2", HOSTILE, &["a"]).await;
+    drop(project_of(&c, "z1", "z-other").await); // a turn every time: a key to confirm
+    (c.round_wall, c.budget) = (Duration::ZERO, COPY_BUDGET);
+    assert!(c.copy_round(&mut state).await.keys_pending, "z1's turn");
+    assert_eq!(c.copy_round(&mut state).await.nightly, 1, "a2's");
 }

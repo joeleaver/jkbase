@@ -34,8 +34,9 @@
 //! an owner (each keeps its staged index on disk and an unfinished list in memory); an owner
 //! with one more that needs longer than a turn queues, first come first served, for the next
 //! of those places, that project taking no turns meanwhile. A copy too old ([`overdue`]) is
-//! dropped before the next turn, whoever's that is, and its project queues again. Its finished
-//! nightly lists are kept, so little is redone.
+//! dropped before the next turn, whoever's that is, and its project queues again. Only the
+//! nightly lists it recorded are kept: the next copy names them, but its snapshot, sort, walk
+//! (every part is checked again), index upload and end check are all done anew.
 //!
 //! **Backoff.** A failed copy backs off ([`backoff`]), so one failing every time costs a turn
 //! every few hours, not every round. One that failed because parts were lost, and queued them
@@ -52,8 +53,9 @@
 //! **When.** A nightly copy once about every day, whatever changed; an hourly one about every
 //! hour, only if the engine's copy sequence moved since the last copy of either kind (a named
 //! version, a write, a delete). Both are bounded per item and per tenant
-//! ([`FILES_COPIES_PER_DAY`]), so no tenant's churn buys more copies. A round is bounded in
-//! time and resumes at the owner after the last it served.
+//! ([`FILES_COPIES_PER_DAY`]), so no tenant's churn buys more copies. A copy dated in the future
+//! (the clock was ahead, then set right) puts off neither: the next is taken now, and counts.
+//! A round is bounded in time and resumes at the owner after the last it served.
 //!
 //! **Hostile tenants.** The index's bytes are the tenant's: it is sealed, never opened here
 //! beyond the engine's own reader of a copy it just wrote. Remote names are random
@@ -73,7 +75,8 @@ use jkbase_objectstore::ObjectStore;
 use jkbase_seal::DataKey;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 /// What a project's Files item is called in its catalogue.
@@ -514,7 +517,7 @@ async fn due(ctx: CopyCtx<'_>, store: &ObjectStore, item: &ItemId) -> Result<Opt
     };
     let nightly = ctx
         .control
-        .latest_backup_copy(item, Some(CopySchedule::Nightly))?;
+        .latest_backup_copy(item, Some(CopySchedule::Nightly), now)?;
     if older(nightly, NIGHTLY_EVERY_SECS) {
         return Ok(Some(CopySchedule::Nightly));
     }
@@ -525,7 +528,7 @@ async fn due(ctx: CopyCtx<'_>, store: &ObjectStore, item: &ItemId) -> Result<Opt
     if copied == Some(seq) {
         return Ok(None);
     }
-    let latest = ctx.control.latest_backup_copy(item, None)?;
+    let latest = ctx.control.latest_backup_copy(item, None, now)?;
     Ok(older(latest, HOURLY_EVERY_SECS).then_some(CopySchedule::Hourly))
 }
 
@@ -562,4 +565,4 @@ mod place_tests;
 mod round_tests;
 #[cfg(test)]
 #[path = "files_copy_tests.rs"]
-mod tests;
+pub(in crate::offsite) mod tests;

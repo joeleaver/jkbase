@@ -17,6 +17,8 @@ fn sent(name: &str) -> SentObject {
     }
 }
 
+const DAY: u64 = 24 * 3600;
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -183,7 +185,7 @@ fn the_latest_copy_is_by_taken_time_and_schedule() {
         .backup_item("alpha", &g, ItemKind::Files, "files")
         .unwrap();
     let other = s.backup_item("alpha", &g, ItemKind::Mail, "mail").unwrap();
-    assert!(s.latest_backup_copy(&files, None).unwrap().is_none());
+    assert!(s.latest_backup_copy(&files, None, 40).unwrap().is_none());
     s.record_backup_copy(&other, sent("r/m"), 99).unwrap();
     s.record_files_copy(&files, sent("r/n1"), 10, 1, CopySchedule::Nightly, None)
         .unwrap();
@@ -194,7 +196,7 @@ fn the_latest_copy_is_by_taken_time_and_schedule() {
     s.record_files_copy(&files, sent("r/h0"), 20, 2, CopySchedule::Hourly, None)
         .unwrap();
     let name = |sch| {
-        s.latest_backup_copy(&files, sch)
+        s.latest_backup_copy(&files, sch, 40)
             .unwrap()
             .map(|c| c.record.name)
     };
@@ -317,4 +319,90 @@ fn the_opt_in_is_set_on_the_stored_row_and_only_there() {
     )
     .unwrap();
     assert!(!legacy.offsite_backup);
+}
+
+/// An item only noted as due is unknown off-host: a delete removes it and queues no note. Once a
+/// copy starts it is the same item, since the same time, and is retired like any other, though
+/// no copy of it was ever recorded: one may have been sent.
+#[test]
+fn an_item_only_noted_needs_no_retire_note() {
+    let (s, _d) = store();
+    let note = |g: &str| s.note_backup_item("alpha", g, ItemKind::Files, "files");
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    let a = note(&g).unwrap();
+    assert_eq!(note(&g).unwrap(), a);
+    let row = s.get_backup_item(&a).unwrap().unwrap();
+    assert!(row.noted);
+    assert!(
+        s.record_files_copy(&a, sent("r/a"), 1, 1, CopySchedule::Nightly, None)
+            .is_err(),
+        "its copy never started"
+    );
+    s.tombstone_project("alpha").unwrap().unwrap();
+    assert!(s.pending_retire_notes().unwrap().is_empty());
+    assert!(s.list_backup_items("alpha").unwrap().is_empty());
+    assert_eq!(s.get_backup_item(&a).unwrap(), None);
+    assert!(note(&g).is_err(), "its project is gone");
+
+    assert!(s.clear_project_tombstone("alpha").unwrap());
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    let b = note(&g).unwrap();
+    let noted = s.get_backup_item(&b).unwrap().unwrap();
+    let full = s.backup_item("alpha", &g, ItemKind::Files, "files");
+    assert_eq!(full.unwrap(), b);
+    assert_eq!(note(&g).unwrap(), b);
+    let want = BackupItem {
+        noted: false,
+        ..noted
+    };
+    assert_eq!(s.get_backup_item(&b).unwrap(), Some(want));
+    s.tombstone_project("alpha").unwrap().unwrap();
+    assert_eq!(s.pending_retire_notes().unwrap(), vec![b]);
+}
+
+/// Rows written while the clock was ahead, once it is right: they are no item's latest copy,
+/// whatever came before or after them is, and they use up no allowance. A little ahead is only
+/// a clock being corrected.
+#[test]
+fn copies_dated_in_the_future_neither_count_nor_come_last() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let a = s
+        .backup_item("alpha", &generation(&s, "alpha"), ItemKind::Mail, "mail")
+        .unwrap();
+    let ahead = now() + 30 * DAY;
+    let latest = || {
+        let c = s.latest_backup_copy(&a, None, now()).unwrap();
+        c.map(|c| c.record.name)
+    };
+    s.record_backup_copy(&a, sent("r/ahead"), ahead).unwrap();
+    assert_eq!(latest(), None);
+    s.record_backup_copy(&a, sent("r/now"), now()).unwrap();
+    assert_eq!(latest().as_deref(), Some("r/now"));
+    s.record_backup_copy(&a, sent("r/slack"), now() + 60)
+        .unwrap();
+    assert_eq!(latest().as_deref(), Some("r/slack"));
+    let then = s.latest_backup_copy(&a, None, ahead).unwrap();
+    assert_eq!(then.unwrap().record.name, "r/ahead", "its day came");
+
+    project(&s, "beta", "u");
+    let b = s
+        .backup_item("beta", &generation(&s, "beta"), ItemKind::Mail, "mail")
+        .unwrap();
+    let send_at = |unix: u64, name: &str| {
+        let txn = s.db.begin_write().unwrap();
+        let key = format!("{b}:{unix:020}:{name}");
+        txn.open_table(BACKUP_COPIES_SENT)
+            .unwrap()
+            .insert(key.as_str(), &[][..])
+            .unwrap();
+        txn.commit().unwrap();
+    };
+    send_at(ahead, "r/1");
+    send_at(ahead + 1, "r/2");
+    assert!(s.may_send_backup_copy(&b, 1).unwrap());
+    send_at(now() + 60, "r/3");
+    assert!(!s.may_send_backup_copy(&b, 1).unwrap());
 }

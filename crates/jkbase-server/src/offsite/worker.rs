@@ -28,6 +28,9 @@
 //! - **The hourly control store** (`[hourly]` only) is a version of the same fixed name in
 //!   the hourly bucket, at most about hourly and only when its snapshot's bytes changed. It
 //!   confirms no data key: a key is safe only once a copy that is kept 30 days holds it.
+//! - **No project goes without a nightly index copy in silence** ([`super::late_copies`]): each
+//!   round starts by noting whose first is due and logging an error for each two days late,
+//!   whatever then keeps the round from sending.
 //! - **Nothing goes to a bucket whose lock is wrong** or can't be read ([`check_lock`]): each is
 //!   checked before the first round, and before each round until it passes. Without the nightly
 //!   bucket a round sends nothing (hourly copies name files in it) and keeps its database
@@ -37,11 +40,12 @@ use super::FilesSource;
 use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, SNAPSHOT_PREFIX, Setup, check_lock};
 use super::files_copy::{CopyCtx, CopyState, copy_round};
 use super::files_send::{FilesCtx, FilesState, SendLimits, files_round};
+use super::late_copies::{LateCopy, LateReports, late_copies, note_due};
 use super::queue::Queue;
 use crate::slow_remote::keys::MoverKeys;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{CopyRecord, FileRole, ItemKind, RetireNote};
-use jkbase_control::store::{DataKeyState, SentObject, Store, stamp_snapshot};
+use jkbase_control::store::{DataKeyState, SentObject, Store, is_to_come, stamp_snapshot};
 use jkbase_seal::{Encoding, ObjectId};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -77,6 +81,7 @@ pub(crate) struct Worker {
     files: FilesSource,
     files_state: FilesState,
     copy_state: CopyState,
+    late: LateReports,
     /// When the hourly control store last went, and the SHA-256 of what it sent.
     hourly_sent: Option<(Instant, [u8; 32])>,
     /// The bucket's Object Lock was found as it must be.
@@ -111,6 +116,7 @@ impl Worker {
             files,
             files_state: FilesState::default(),
             copy_state: CopyState::default(),
+            late: LateReports::default(),
             hourly_sent: None,
             nightly_locked: false,
             hourly_locked: false,
@@ -130,6 +136,7 @@ impl Worker {
         for job in jobs {
             self.held.offer(job);
         }
+        self.report_late(now_unix()).await;
         self.check_locks().await;
         if !self.nightly_locked {
             return;
@@ -152,7 +159,10 @@ impl Worker {
             }
         }
         let due = match self.store.control_store_sent_unix() {
-            Ok(Some(t)) => now_unix().saturating_sub(t) >= CONTROL_STORE_EVERY_SECS,
+            Ok(Some(t)) => {
+                let now = now_unix();
+                is_to_come(t, now) || now.saturating_sub(t) >= CONTROL_STORE_EVERY_SECS
+            }
             Ok(None) => true,
             Err(e) => {
                 warn!(error = %e, "reading the control-store backup clock failed");
@@ -166,6 +176,23 @@ impl Worker {
         }
         if let Err(e) = self.send_hourly_control_store().await {
             warn!(error = %format!("{e:#}"), "hourly control-store copy failed; retried next round");
+        }
+    }
+
+    /// Note whose first index copy is due and report the late ones, about once a day each
+    /// (module docs). Returns those reported.
+    async fn report_late(&mut self, now: u64) -> Vec<LateCopy> {
+        if let Some(svc) = self.files.get()
+            && let Err(e) = note_due(&self.store, svc).await
+        {
+            warn!(error = %format!("{e:#}"), "off-host index copies: couldn't note which are due");
+        }
+        match late_copies(&self.store, now) {
+            Ok(late) => self.late.report(late, now),
+            Err(e) => {
+                error!(error = %format!("{e:#}"), "off-host index copies: can't tell which are late");
+                Vec::new()
+            }
         }
     }
 

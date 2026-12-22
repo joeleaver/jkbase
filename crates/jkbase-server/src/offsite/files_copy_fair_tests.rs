@@ -5,9 +5,8 @@
 use super::round_tests::{copies_of, project_of, sent_project_of};
 use super::tests::{CopyRig, copy_rig};
 use super::*;
-use crate::offsite::files_send::tests::{PROJECT, TENANT};
+use crate::offsite::files_send::tests::{PROJECT, TENANT, with_held_put};
 use jkbase_backup::names::OBJECTS;
-use std::sync::Arc;
 
 /// Sorts before every other tenant: it gets the first turn, the worst case for the rest.
 const HOSTILE: &str = "a-hostile";
@@ -119,25 +118,10 @@ async fn a_copy_cut_off_by_its_owners_others_goes_first_next_turn() {
     c.put_sent(&["a"]).await;
     c.copy(CopySchedule::Nightly).await.unwrap(); // no longer due, yet it takes the turn's start
     sent_project_of(&mut c, "proj2", TENANT, &["a"]).await;
-    (c.budget, c.round_wall) = (Duration::from_secs(5), Duration::ZERO);
-    let (arrived, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    c.r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
+    (c.budget, c.round_wall) = (Duration::from_secs(60), Duration::ZERO);
     let mut state = CopyState::default();
-    let budget = c.budget;
-    let late = async {
-        arrived.notified().await;
-        tokio::time::sleep(budget).await;
-        release.notify_one();
-    };
-    // Bounded: if the copy never starts, the test must fail, not hang.
-    let both = async { tokio::join!(c.copy_round(&mut state), late) };
-    let (r, ()) = tokio::time::timeout(Duration::from_secs(60), both)
-        .await
-        .expect("the copy never sent anything");
-    c.r.s3.state().hold_put = None;
+    let round = c.copy_round(&mut state);
+    let r = with_held_put(&c.r.s3, 0, c.budget, round).await;
     assert_eq!(r, CopyRoundReport::default(), "cut off, not queued");
     assert!(state.turns.is_clear());
     // One turn a round, and it starts with the copy cut off.
