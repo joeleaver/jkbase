@@ -10,7 +10,34 @@ use futures_util::StreamExt;
 impl ObjectStore {
     /// Up to `limit` versions waiting to go off-host, oldest change first.
     pub async fn next_backup_batch(&self, limit: usize) -> Result<Vec<BackupJob>> {
-        self.inner.ix(move |ix| ix.next_backup_batch(limit)).await
+        self.next_backup_batch_except(limit, |_| false).await
+    }
+
+    /// As [`Self::next_backup_batch`], but for files marked unreadable at a time `held` says so
+    /// of.
+    pub async fn next_backup_batch_except(
+        &self,
+        limit: usize,
+        held: impl Fn(u64) -> bool + Send + 'static,
+    ) -> Result<Vec<BackupJob>> {
+        self.inner
+            .ix(move |ix| ix.next_backup_batch(limit, held))
+            .await
+    }
+
+    /// The bytes of `job` couldn't be read here at `at` (unix secs), or could after all (`None`).
+    /// It goes on waiting; the mark outlives a restart and ends with any change to the file.
+    /// Returns whether `job` is still live and waiting: else nothing is marked, and a segment not
+    /// found is one the tenant's change reclaimed.
+    pub async fn note_unreadable(&self, job: &BackupJob, at: Option<u64>) -> Result<bool> {
+        let job = job.clone();
+        self.inner.ixw(move |ix| ix.note_unreadable(&job, at)).await
+    }
+
+    /// When the `n`-th longest untried of the files marked unreadable was last tried (the last,
+    /// if there are fewer), a time after `now` being 0; `None` if there are none.
+    pub async fn unreadable_tried(&self, n: usize, now: u64) -> Result<Option<u64>> {
+        self.inner.ix(move |ix| ix.unreadable_tried(n, now)).await
     }
 
     /// Stream a local segment's bytes for a sender (the backup's or the mover). The segment
@@ -141,6 +168,11 @@ impl ObjectStore {
     /// How many live versions wait to go off-host, their bytes, and since about when. O(1).
     pub async fn waiting_files(&self) -> Result<WaitingFiles> {
         self.inner.ix(|ix| ix.waiting_files()).await
+    }
+
+    /// That, the slow tier's totals and [`Self::backup_copy_seq`], as of one instant. O(1).
+    pub async fn backup_standing(&self) -> Result<BackupStanding> {
+        self.inner.ix(|ix| ix.backup_standing()).await
     }
 
     /// Up to `limit` of them after `cursor`, a page's `next`.

@@ -301,7 +301,7 @@ fn fields(t: &mut TierUsage) -> [(&'static str, &mut u64); 5] {
     ]
 }
 
-fn read_totals(meta: &impl ReadableTable<&'static str, u64>) -> Result<TierUsage> {
+pub(super) fn read_totals(meta: &impl ReadableTable<&'static str, u64>) -> Result<TierUsage> {
     let mut t = TierUsage::default();
     for (k, v) in fields(&mut t) {
         *v = meta.get(k)?.map_or(0, |g| g.value());

@@ -25,6 +25,8 @@ pub struct BackupJob {
     /// Segments already off-host for this version (a send cut short by a restart or a
     /// failure): the sender skips them.
     pub uploaded: Vec<String>,
+    /// Unix secs its bytes last couldn't be read here, if the last try found so.
+    pub unreadable_unix: Option<u64>,
 }
 
 /// One sent file, in the sender's format's terms. Plain fields, so the engine needn't
@@ -171,6 +173,19 @@ pub struct WaitingFiles {
     pub bytes: u64,
     /// Unix secs since about when the longest waiting has; `None` with nothing waiting.
     pub since_unix: Option<u64>,
+    /// Of `files`, those whose bytes couldn't be read here when last tried.
+    pub unreadable: u64,
+}
+
+/// How a root's backup stands, read as of one instant, so no figure knows of a change another
+/// doesn't.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackupStanding {
+    pub waiting: WaitingFiles,
+    pub tier: crate::TierUsage,
+    /// See [`backup_copy_seq`](crate::ObjectStore::backup_copy_seq).
+    pub copy_seq: u64,
+    pub copied_seq: Option<u64>,
 }
 
 /// One of them. The names are the tenant's: escape them before a terminal, a log or a mail.
@@ -185,6 +200,8 @@ pub struct WaitingFile {
     /// An older version was sent. A restore brings that one back only from an index copy that
     /// names it, and none may yet.
     pub older_sent: bool,
+    /// Its bytes couldn't be read here when last tried.
+    pub unreadable: bool,
 }
 
 /// One page of them, first to be sent first.
@@ -203,4 +220,6 @@ pub struct OverdueFiles {
     pub since_unix: Option<u64>,
     /// Every queued file was looked at; else these are only the least there are.
     pub all_read: bool,
+    /// All the queued whose bytes couldn't be read here when last tried, overdue or not.
+    pub unreadable: u64,
 }
