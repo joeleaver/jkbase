@@ -577,3 +577,35 @@ async fn a_refused_lock_check_names_the_permission() {
     h.worker.round(vec![]).await;
     assert_eq!(h.provider.bodies("r/").len(), 1, "the kept database copy");
 }
+
+/// A round that may send nothing still notes that a project's first index copy is due, and one
+/// two days on reports it, once: whatever is wrong, the missing copies are not silent.
+#[tokio::test]
+async fn a_round_that_sends_nothing_still_notes_and_reports_late_copies() {
+    let mut h = harness().await;
+    h.provider.lock_days.store(0, Ordering::SeqCst); // the wrong lock
+    h.project_with_tar("p");
+    let data = h.dir.path().join("data");
+    drop(jkbase_objectstore::ObjectStore::open(data.join("objectstore/p")).unwrap());
+    let svc = Arc::new(crate::objectstore_service::ObjectStoreService::new(
+        data,
+        h.store.clone(),
+        "storage.test".into(),
+        Default::default(),
+    ));
+    assert!(h.worker.files.set(svc).is_ok());
+
+    h.worker.round(vec![]).await;
+    assert!(h.provider.keys().is_empty(), "nothing sent");
+    let items = h.store.list_backup_items("p").unwrap();
+    assert_eq!(items.len(), 1, "its first copy is due");
+    let later = items[0].1.created_unix + super::super::late_copies::LATE_AFTER_SECS;
+    assert!(h.worker.report_late(later - 1).await.is_empty());
+    let reported = h.worker.report_late(later).await;
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].project_id, "p");
+    assert!(
+        h.worker.report_late(later + 900).await.is_empty(),
+        "once a day"
+    );
+}

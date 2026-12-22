@@ -564,4 +564,4 @@ mod place_tests;
 mod round_tests;
 #[cfg(test)]
 #[path = "files_copy_tests.rs"]
-mod tests;
+pub(in crate::offsite) mod tests;

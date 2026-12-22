@@ -360,7 +360,11 @@ With `A` owners that have files to send, and `L` the longest a turn runs over:
 Another tenant's number of projects doesn't appear here either, but the number of accounts does. `L` is mostly the upload of one object, so only its owner's storage quota limits it.
 We haven't measured it.
 
-A restart forgets all of this: half-done copies start again, and the bounds count from the restart.
+**No project goes without a nightly copy in silence.** The server logs an error, about once a day for each project, when one with an object store has had no nightly copy finished for
+two days, or none within two days of its first falling due. Both times are in the catalogue, so restarts don't reset them. `late_copies` returns the same list for a later alert or the console.
+It doesn't cover files that wait to be sent: nothing records since when one has waited, only in which order.
+
+A restart forgets the turns, the places and the queue: half-done copies start again, and the bounds count from the restart.
 
 At start-up the server checks that each bucket locks in Compliance mode, 30 days nightly and 2 days hourly, and sends a bucket nothing until it does.
 A wrong nightly lock stops everything, and database copies wait for the first round that may send them. A wrong hourly lock stops only the hourly copies.
