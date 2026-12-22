@@ -92,6 +92,8 @@ pub(super) fn meta_fate(k: &str) -> Option<Fate> {
         "layout" | SWAP_SEQ | CHANGE_SEQ | COPY_SEQ => Some(Fate::Kept),
         // A restored root has made no copy of its own yet.
         COPIED_SEQ => Some(Fate::Emptied),
+        // Nothing in a copy waits.
+        WAITING_BYTES => Some(Fate::Emptied),
         NAMED_BYTES | NAMED_FILES => Some(Fate::Rebuilt),
         _ if tier::TOTALS_META.contains(&k) => Some(Fate::Rebuilt),
         _ => None,
@@ -161,6 +163,7 @@ impl Index {
         self.write(|w| match (table, &k) {
             ("backup_sent", Some(k)) => edit(w, BACKUP_SENT, k.as_slice(), f),
             ("key_state", Some(k)) => edit(w, KEY_STATE, k.as_slice(), f),
+            ("objects", Some(k)) => edit(w, OBJECTS, k.as_slice(), f),
             ("segment_sent", _) => edit(w, SEGMENT_SENT, at, f),
             ("remote_pending", _) => edit(w, REMOTE_PENDING, at, f),
             ("remote_garbage", _) => edit(w, REMOTE_GARBAGE, at, f),
@@ -334,10 +337,7 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
             }
             objects_w.insert(k, meta_raw)?;
             manifests_w.insert(k, manifest_raw.value())?;
-            let s = KeyState {
-                queued_at: None,
-                ..state
-            };
+            let s = KeyState::settled(state.born, state.change);
             ks_w.insert(k, json(&s).as_slice())?;
             continue;
         }
@@ -401,11 +401,7 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
         objects_w.insert(k, json(&sent.meta).as_slice())?;
         manifests_w.insert(k, json(&sent.manifest).as_slice())?;
         sent_w.insert(k, sent_raw.as_slice())?;
-        let s = KeyState {
-            born: state.born,
-            change: sent.change,
-            queued_at: None,
-        };
+        let s = KeyState::settled(state.born, sent.change);
         ks_w.insert(k, json(&s).as_slice())?;
     }
     Ok(named)
@@ -489,6 +485,7 @@ mod tests {
             NAMED_FILES,
             COPY_SEQ,
             COPIED_SEQ,
+            WAITING_BYTES,
         ]
         .into_iter()
         .chain(tier::TOTALS_META)

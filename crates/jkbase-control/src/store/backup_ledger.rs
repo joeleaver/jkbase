@@ -21,10 +21,16 @@
 //!   [`BACKUP_TAIL_SEEN`] remembers it (per project generation) until its tail runs out, after
 //!   which a replay is skipped as expired anyway.
 //! - **Reserve before sending.** [`Store::reserve_backup`] checks and books in one transaction,
-//!   so two sends can't both fit in the last room. The same transaction moves the owner's level
-//!   (ok / 80% / 100%) and queues a notice per transition: each fires once, with hysteresis so a
-//!   usage hovering at a threshold doesn't mail the tenant every pass. The level is usage only;
-//!   a refused send is recorded apart ([`LimitState::last_refused`]) and queues no notice.
+//!   so two sends can't both fit in the last room.
+//! - **The level** (ok / 80% / 100%) queues a notice per transition: each fires once, with
+//!   hysteresis so a usage hovering at a threshold doesn't mail the tenant every pass
+//!   (`backup_notices`). It follows what is used with no booking of its own in it: as a send
+//!   asks, before its booking, so room that came free since is seen even if this send takes it
+//!   all again; and as the booking is given back, which is when what the send landed counts by
+//!   itself. A send that fails at the limit each round thus moves it neither up nor down.
+//!   It is for alerts and since-when only: whether an owner is at its limit now is
+//!   [`BackupUsage`]'s to say. A refused send is recorded apart ([`LimitState::last_refused`])
+//!   and queues no notice.
 
 use super::slow_ledger::{MAX_ID, ensure_plain, prefix_range};
 use super::txn::ReadTxn;
@@ -34,7 +40,6 @@ use redb::ReadableTableMetadata;
 /// How long a sent version stays locked off-host (Compliance mode).
 pub const BACKUP_LOCK_DAYS: u64 = 30;
 const DAY: u64 = 86_400;
-const NOTICE_SEQ: &str = "limit_notice_seq";
 
 /// Bytes and files, counted together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,17 +126,6 @@ impl From<LedgerOwner<'_>> for BackupOwner {
     }
 }
 
-/// One level transition, for the operator alert and the tenant's notice.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LimitNotice {
-    pub owner: BackupOwner,
-    pub from: LimitLevel,
-    pub to: LimitLevel,
-    pub at: u64,
-    pub used: Usage,
-    pub limit: Usage,
-}
-
 /// An off-host file that left a project's named set: still locked from its upload.
 #[derive(Debug, Clone)]
 pub struct TailEntry<'a> {
@@ -165,6 +159,26 @@ pub struct BackupUsage {
 impl BackupUsage {
     pub fn used(&self) -> Usage {
         self.named.plus(self.tail).plus(self.reserved)
+    }
+
+    /// Whether a send of `bytes` more, as one file, would be refused now.
+    pub fn refuses(&self, bytes: u64) -> bool {
+        over(self.used().plus(Usage { bytes, files: 1 }), self.limit)
+    }
+
+    /// Whether every send would: no file seals to nothing. From usage, not [`Self::state`],
+    /// which only moves with a send and is sticky.
+    pub fn is_full(&self) -> bool {
+        self.refuses(1)
+    }
+
+    /// How much of the limit is used, in percent, rounded down: the fuller of bytes and files.
+    /// Past 100 if the quota it is twice of went down since.
+    pub fn percent(&self) -> u64 {
+        match permille(self.used(), self.limit) {
+            u64::MAX => 100, // no limit to be a share of: nothing fits
+            pm => pm / 10,
+        }
     }
 }
 
@@ -346,6 +360,10 @@ fn limit_in(txn: &impl ReadTxn, owner: &str) -> Result<Usage> {
     Ok(limit)
 }
 
+fn over(want: Usage, limit: Usage) -> bool {
+    want.bytes > limit.bytes || want.files > limit.files
+}
+
 /// The fuller of the two dimensions, in permille (a used dimension with no limit is full).
 fn permille(used: Usage, limit: Usage) -> u64 {
     let dim = |u: u64, l: u64| -> u64 {
@@ -410,9 +428,6 @@ fn update_level_in(
     if to == current.level {
         return Ok(());
     }
-    let mut clocks = txn.open_table(BACKUP_STATE)?;
-    let seq = clocks.get(NOTICE_SEQ)?.map_or(0, |v| v.value()) + 1;
-    clocks.insert(NOTICE_SEQ, seq)?;
     let notice = LimitNotice {
         owner: owner.into(),
         from: current.level,
@@ -420,12 +435,9 @@ fn update_level_in(
         at: now,
         used,
         limit,
+        alerted: false,
     };
-    txn.open_table(BACKUP_LIMIT_NOTICES)?.insert(
-        format!("{seq:020}").as_str(),
-        serde_json::to_vec(&notice)?.as_slice(),
-    )?;
-    Ok(())
+    backup_notices::queue_in(txn, &notice)
 }
 
 impl Store {
@@ -522,8 +534,8 @@ impl Store {
 
     /// Book `bytes` and `files` for a send by `owner`, if used + this fits its limit; else
     /// [`Reserve::Refused`] and nothing booked, so the caller waits. Either way the owner's
-    /// level follows its usage in the same transaction, queueing a notice on a transition; a
-    /// refusal only stamps [`LimitState::last_refused`].
+    /// level follows its usage before this in the same transaction (module docs), queueing a
+    /// notice on a transition; a refusal also stamps [`LimitState::last_refused`].
     pub fn reserve_backup(
         &self,
         owner: LedgerOwner<'_>,
@@ -538,17 +550,15 @@ impl Store {
             let (named, tail, reserved) = used_parts(&txn, &key, now)?;
             let limit = limit_in(&txn, &key)?;
             let used = named.plus(tail).plus(reserved);
-            let want = used.plus(ask);
-            let refused = want.bytes > limit.bytes || want.files > limit.files;
+            let refused = over(used.plus(ask), limit);
+            update_level_in(&txn, owner, used, limit, refused, now)?;
             if refused {
-                update_level_in(&txn, owner, used, limit, true, now)?;
                 Reserve::Refused
             } else {
                 txn.open_table(BACKUP_RESERVED)?.insert(
                     key.as_str(),
                     serde_json::to_vec(&reserved.plus(ask))?.as_slice(),
                 )?;
-                update_level_in(&txn, owner, want, limit, false, now)?;
                 Reserve::Granted
             }
         };
@@ -557,8 +567,15 @@ impl Store {
     }
 
     /// Give back a reservation once its send is done (or abandoned). Set the named totals
-    /// first, so used never dips below what is off-host.
-    pub fn release_backup(&self, owner: LedgerOwner<'_>, bytes: u64, files: u64) -> Result<()> {
+    /// first, so used never dips below what is off-host. What the send landed counts by itself
+    /// now, so the owner's level follows (module docs).
+    pub fn release_backup(
+        &self,
+        owner: LedgerOwner<'_>,
+        bytes: u64,
+        files: u64,
+        now: u64,
+    ) -> Result<()> {
         let key = owner.key()?;
         let txn = self.db.begin_write()?;
         {
@@ -571,6 +588,9 @@ impl Store {
                 table.insert(key.as_str(), serde_json::to_vec(&left)?.as_slice())?;
             }
         }
+        let (named, tail, reserved) = used_parts(&txn, &key, now)?;
+        let used = named.plus(tail).plus(reserved);
+        update_level_in(&txn, owner, used, limit_in(&txn, &key)?, false, now)?;
         txn.commit()?;
         Ok(())
     }
@@ -603,28 +623,6 @@ impl Store {
             limit: limit_in(&txn, &key)?,
             state,
         })
-    }
-
-    /// Take up to `max` queued level notices, oldest first, removing them in the same
-    /// transaction.
-    pub fn drain_backup_notices(&self, max: usize) -> Result<Vec<LimitNotice>> {
-        let txn = self.db.begin_write()?;
-        let out = {
-            let mut table = txn.open_table(BACKUP_LIMIT_NOTICES)?;
-            let mut keys = Vec::new();
-            let mut out = Vec::new();
-            for e in table.iter()?.take(max) {
-                let (k, v) = e?;
-                keys.push(k.value().to_string());
-                out.push(serde_json::from_slice(v.value())?);
-            }
-            for k in &keys {
-                table.remove(k.as_str())?;
-            }
-            out
-        };
-        txn.commit()?;
-        Ok(out)
     }
 
     /// Drop tail rows and remembered files that ran out by `now`. Returns (rows, ids).

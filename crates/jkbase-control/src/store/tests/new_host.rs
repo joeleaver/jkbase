@@ -277,6 +277,7 @@ const FATES: &[(&str, Fate)] = {
         ("index_backup_confirmed", Kept),
         ("backup_tail_seen", Kept),
         ("backup_copies_by_record", Kept),
+        // What an owner used stays used, so its level holds, and who was told of it.
         ("backup_limit_state", Kept),
         ("backup_limit_notices", Kept),
         ("projects_by_owner", Kept),
@@ -380,6 +381,47 @@ fn an_item_noted_as_due_gets_a_retire_note_after_a_move() {
     assert_eq!(store.get_backup_item(&sent).unwrap(), before);
     store.delete_project("a").unwrap();
     assert_eq!(store.pending_retire_notes().unwrap(), [noted]);
+}
+
+/// What was used stays used, so a move crosses no level: whoever was told isn't told again, and
+/// whoever wasn't still is.
+#[test]
+fn a_limit_reached_before_a_move_is_told_once() {
+    let (store, _p) = tmp_db();
+    let warned = |tenant: &'static str| {
+        project(&store, tenant, tenant);
+        let quota = QuotaLimits {
+            storage_bytes_max: 100,
+            ..DEFAULT_QUOTA
+        };
+        store.set_quota(tenant, &quota).unwrap();
+        let g = store.project_generation(tenant).unwrap().unwrap();
+        store.set_backup_named(tenant, &g, 170, 1).unwrap();
+        reserve(&store, tenant);
+    };
+    fn reserve(store: &Store, tenant: &str) {
+        let owner = LedgerOwner::Tenant(tenant);
+        let r = store.reserve_backup(owner, 1, 1, now()).unwrap();
+        assert_eq!(r, Reserve::Granted);
+    }
+    warned("told");
+    let (keys, told): (Vec<_>, Vec<_>) = store.backup_alerts().unwrap().into_iter().unzip();
+    assert_eq!(told.len(), 1);
+    store.backup_alerted(&keys).unwrap();
+    warned("untold");
+    let untold = store.backup_alerts().unwrap();
+    assert_eq!(untold.len(), 1);
+
+    store
+        .move_to_new_host(&Identity::generate(), || Ok(HostKey::generate()))
+        .unwrap();
+    for tenant in ["told", "untold"] {
+        reserve(&store, tenant);
+    }
+    assert_eq!(store.backup_alerts().unwrap(), untold);
+    let for_owners = store.drain_backup_notices(9).unwrap();
+    assert_eq!(for_owners.len(), 1);
+    assert_eq!(for_owners[0].owner, told[0].owner);
 }
 
 #[test]

@@ -406,3 +406,121 @@ fn copies_dated_in_the_future_neither_count_nor_come_last() {
     send_at(now() + 60, "r/3");
     assert!(!s.may_send_backup_copy(&b, 1).unwrap());
 }
+
+/// Only `db_backup_item` makes a database's item, against its incarnation: one merely noted
+/// would be handed out as a live one later.
+#[test]
+fn a_database_item_is_not_noted_without_its_incarnation() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    let noted = s.note_backup_item("alpha", &g, ItemKind::Database, "db");
+    assert!(noted.unwrap_err().to_string().contains("db_backup_item"));
+    assert!(s.list_backup_items("alpha").unwrap().is_empty());
+}
+
+/// The last good copy is the newest of its schedule not found bad, checked or not.
+#[test]
+fn a_copy_found_bad_is_not_the_last_good_one() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    let item = s
+        .backup_item("alpha", &g, ItemKind::Files, "files")
+        .unwrap();
+    let good = || {
+        s.good_backup_copy(&item, CopySchedule::Nightly, now())
+            .unwrap()
+            .map(|c| c.record.name)
+    };
+    assert_eq!(good(), None);
+    for (name, age, schedule) in [
+        ("r/1", 3 * DAY, CopySchedule::Nightly),
+        ("r/2", 2 * DAY, CopySchedule::Nightly),
+        ("r/h", DAY, CopySchedule::Hourly),
+    ] {
+        s.record_files_copy(&item, sent(name), now() - age, 1, schedule, None)
+            .unwrap();
+    }
+    assert_eq!(good().as_deref(), Some("r/2"));
+    s.record_copy_verdict("r/2", "v", false, now()).unwrap();
+    assert_eq!(good().as_deref(), Some("r/1"));
+    s.record_copy_verdict("r/1", "v", true, now()).unwrap();
+    assert_eq!(good().as_deref(), Some("r/1"));
+}
+
+/// An hourly copy goes when its bucket's lock ends, though its row stays; a nightly one is kept.
+#[test]
+fn a_copy_no_longer_kept_is_not_the_last_good_one() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    let item = s
+        .backup_item("alpha", &g, ItemKind::Files, "files")
+        .unwrap();
+    for (name, schedule) in [
+        ("r/n", CopySchedule::Nightly),
+        ("r/h", CopySchedule::Hourly),
+    ] {
+        s.record_files_copy(&item, sent(name), now(), 1, schedule, None)
+            .unwrap();
+    }
+    let copy = |schedule| s.good_backup_copy(&item, schedule, now()).unwrap();
+    let hourly = copy(CopySchedule::Hourly).unwrap();
+    let end = hourly.sent_unix + 2 * DAY;
+    let kept = |schedule, at| s.good_backup_copy(&item, schedule, at).unwrap().is_some();
+    assert!(kept(CopySchedule::Hourly, end - 1) && !kept(CopySchedule::Hourly, end));
+    assert!(kept(CopySchedule::Nightly, end + 90 * DAY));
+}
+
+/// The items a project has now, by what they are of.
+fn live(s: &Store, id: &str) -> Vec<String> {
+    let p = s.get_project(id).unwrap().unwrap();
+    let items = s.live_backup_items(&p).unwrap();
+    items.into_iter().map(|(_, i)| i.what).collect()
+}
+
+/// A dropped database's item is of the project as it is now, and still not one of its things.
+#[test]
+fn a_dropped_databases_item_is_not_live() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    s.set_deployed_tier("alpha", "shared").unwrap();
+    let db = s.db_incarnation("alpha").unwrap().unwrap();
+    let g = generation(&s, "alpha");
+    s.db_backup_item("alpha", &g, &db.incarnation).unwrap();
+    assert_eq!(live(&s, "alpha"), [db_item_what(&db.incarnation)]);
+    assert_eq!(s.record_db_dropped("alpha").unwrap(), 1);
+    let (_, row) = &s.list_backup_items("alpha").unwrap()[0];
+    assert_eq!(row.project_generation, g);
+    assert!(live(&s, "alpha").is_empty());
+}
+
+/// P0-CAT-1: an item another incarnation left unretired, another tenant's perhaps, isn't the
+/// project's of the same name.
+#[test]
+fn an_unretired_item_of_another_incarnation_is_not_live() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    let id = s
+        .backup_item("alpha", &g, ItemKind::Files, "files")
+        .unwrap();
+    assert_eq!(live(&s, "alpha"), ["files"]);
+    let mut row = s.get_backup_item(&id).unwrap().unwrap();
+    row.project_generation = "an-earlier-one".into();
+    let txn = s.db.begin_write().unwrap();
+    txn.open_table(BACKUP_ITEMS)
+        .unwrap()
+        .insert(
+            id.to_string().as_str(),
+            serde_json::to_vec(&row).unwrap().as_slice(),
+        )
+        .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(
+        s.list_backup_items("alpha").unwrap()[0].1.retired_unix,
+        None
+    );
+    assert!(live(&s, "alpha").is_empty());
+}

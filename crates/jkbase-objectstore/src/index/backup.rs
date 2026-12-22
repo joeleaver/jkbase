@@ -14,6 +14,11 @@
 //! - A key keeps its queue place from the change it began waiting (`queued_at`), not its
 //!   latest one: under a standing backlog, a key overwritten faster than the backlog drains
 //!   would otherwise never reach the front. The sender sends whatever is live at its turn.
+//! - `waiting_unix` says when that wait began, by the clock: since then some version of the
+//!   key has been off-host nowhere. Overwrites keep it, or an object overwritten every hour
+//!   and never sent would look an hour old for good; so does a slow-class version waiting
+//!   for the mover. It ends with the live version off-host, or the key. A clock set back
+//!   pulls it back too, so it is never later than the last change's own time.
 //! - `backup_sent` names the newest version of a key whose every segment is off-host, and
 //!   `segment_sent` the file holding each such segment. That version stays named until a
 //!   newer one is, so a key overwritten faster than it uploads still has one backed up.
@@ -32,13 +37,15 @@
 //! no `segment_sent` row.
 
 use super::*;
-use crate::store::{SentSegment, UnnamedSegment};
+use crate::store::{SentSegment, UnnamedSegment, now_secs};
 
 /// `meta` key: the number of the last live-row change. Only ever grows.
 pub(super) const CHANGE_SEQ: &str = "backup.change_seq";
 /// `meta` keys: sealed bytes, and versions, that `backup_sent` rows name.
 pub(super) const NAMED_BYTES: &str = "backup.named_bytes";
 pub(super) const NAMED_FILES: &str = "backup.named_files";
+/// `meta` key: plaintext bytes of the live versions queued. Their number is the queue's length.
+pub(super) const WAITING_BYTES: &str = "backup.waiting_bytes";
 /// `meta` key: bumped by every change to what an index copy holds or lists, each live-row
 /// change and each naming or unnaming, so an unchanged root is told apart in O(1) and its
 /// hourly copy skipped. Only ever grows.
@@ -59,6 +66,40 @@ pub(super) struct KeyState {
     /// some version of it has waited unsent. Overwrites keep it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) queued_at: Option<u64>,
+    /// Unix secs since which some version of the key has been off-host nowhere, iff its live
+    /// one is not (module docs): of every queued key, and of a slow-class one still local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) waiting_unix: Option<u64>,
+    /// The live version's size iff it is queued, else 0: its share of [`WAITING_BYTES`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) queued_bytes: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl KeyState {
+    /// The state of a key whose live version, made by `change`, is off-host.
+    pub(super) fn settled(born: u64, change: u64) -> Self {
+        Self {
+            born,
+            change,
+            queued_at: None,
+            waiting_unix: None,
+            queued_bytes: 0,
+        }
+    }
+
+    /// Whether it waits for nothing, as every state in a copy does.
+    pub(super) fn is_settled(&self) -> bool {
+        *self == Self::settled(self.born, self.change)
+    }
+}
+
+/// When a wait that began at `since` (`None`: now) began, as far as a clock at `now` can say.
+pub(super) fn waiting_from(since: Option<u64>, now: u64) -> Option<u64> {
+    Some(since.map_or(now, |t| t.min(now)))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -175,21 +216,24 @@ pub(super) fn track(
         return unname_sent(w, k);
     };
     let same = sent_row(w, k)?.is_some_and(|s| s.meta == *meta && s.manifest == segments);
-    let waits = queueable(meta, segments) && !same;
-    let state = KeyState {
-        born: prev.map_or(seq, |p| p.born),
-        change: seq,
-        queued_at: waits.then(|| prev.and_then(|p| p.queued_at).unwrap_or(seq)),
-    };
+    let remote = segments.iter().any(|s| s.remote.is_some());
+    let mut state = KeyState::settled(prev.map_or(seq, |p| p.born), seq);
+    if !same && !remote {
+        state.waiting_unix = waiting_from(prev.and_then(|p| p.waiting_unix), now_secs());
+        if queueable(meta, segments) {
+            state.queued_at = Some(prev.and_then(|p| p.queued_at).unwrap_or(seq));
+            state.queued_bytes = meta.size;
+        }
+    }
     set_state(w, k, prev, Some(state))?;
-    if segments.iter().any(|s| s.remote.is_some()) {
+    if remote {
         unname_sent(w, k)?;
     }
     Ok(())
 }
 
 /// Replace `k`'s state `old` with `new` (`None`: the key is gone), moving its one queue
-/// entry along with `queued_at`.
+/// entry along with `queued_at` and its share of [`WAITING_BYTES`].
 pub(super) fn set_state(
     w: &WriteTransaction,
     k: &[u8],
@@ -203,6 +247,8 @@ pub(super) fn set_state(
     if let Some(at) = new.and_then(|s| s.queued_at) {
         queue.insert(queue_key(at, k).as_slice(), ())?;
     }
+    let bytes = |s: Option<KeyState>| s.map_or(0, |s| s.queued_bytes);
+    move_waiting(w, bytes(old), bytes(new))?;
     let mut ks = w.open_table(KEY_STATE)?;
     match new {
         Some(s) => {
@@ -212,6 +258,18 @@ pub(super) fn set_state(
             ks.remove(k)?;
         }
     }
+    Ok(())
+}
+
+/// Take `off` from [`WAITING_BYTES`] and add `on`, clamped as [`move_named`] is.
+pub(super) fn move_waiting(w: &WriteTransaction, off: u64, on: u64) -> Result<()> {
+    if off == on {
+        return Ok(());
+    }
+    let mut m = w.open_table(META)?;
+    let cur = m.get(WAITING_BYTES)?.map_or(0, |v| v.value());
+    debug_assert!(cur >= off, "{WAITING_BYTES} would go below zero");
+    m.insert(WAITING_BYTES, cur.saturating_sub(off).saturating_add(on))?;
     Ok(())
 }
 
@@ -291,7 +349,11 @@ fn share_of(
 
 /// The counters only ever lose what an earlier add gave them: below zero is a bookkeeping
 /// bug, loud in tests and clamped in production (as the tier totals are).
-pub(super) fn move_named(w: &WriteTransaction, (bytes, files): (u64, u64), add: bool) -> Result<()> {
+pub(super) fn move_named(
+    w: &WriteTransaction,
+    (bytes, files): (u64, u64),
+    add: bool,
+) -> Result<()> {
     let mut m = w.open_table(META)?;
     for (name, d) in [(NAMED_BYTES, bytes), (NAMED_FILES, files)] {
         let cur = m.get(name)?.map_or(0, |v| v.value());
@@ -308,9 +370,11 @@ pub(super) fn move_named(w: &WriteTransaction, (bytes, files): (u64, u64), add: 
 
 /// On the first open of a layout-3 (or older) index: number every live key with one fresh
 /// change and queue every local standard object, in the open transaction. No version of an
-/// older index was ever sent, so every one is queued.
+/// older index was ever sent, so every one is queued, waiting from now: how long it has is
+/// not known.
 pub(super) fn queue_all(w: &WriteTransaction) -> Result<()> {
-    let seq = next_change(w)?;
+    let (seq, now) = (next_change(w)?, now_secs());
+    let mut bytes = 0u64;
     let mut ks = w.open_table(KEY_STATE)?;
     let mut queue = w.open_table(BACKUP_QUEUE)?;
     ks.retain(|_, _| false)?;
@@ -322,17 +386,21 @@ pub(super) fn queue_all(w: &WriteTransaction) -> Result<()> {
         let k = k.value();
         let meta = parse::<ObjectMeta>(meta.value());
         let segments = manifests.get(k)?.and_then(|v| segments_of(v.value()));
-        let waits = matches!((meta, segments), (Some(m), Some(s)) if queueable(&m, &s));
-        let state = KeyState {
-            born: seq,
-            change: seq,
-            queued_at: waits.then_some(seq),
-        };
-        ks.insert(k, json(&state).as_slice())?;
-        if waits {
-            queue.insert(queue_key(seq, k).as_slice(), ())?;
+        let mut state = KeyState::settled(seq, seq);
+        if let (Some(m), Some(s)) = (meta, segments) {
+            if s.iter().all(|s| s.remote.is_none()) {
+                state.waiting_unix = Some(now);
+            }
+            if queueable(&m, &s) {
+                state.queued_at = Some(seq);
+                state.queued_bytes = m.size;
+                bytes = bytes.saturating_add(m.size);
+                queue.insert(queue_key(seq, k).as_slice(), ())?;
+            }
         }
+        ks.insert(k, json(&state).as_slice())?;
     }
+    w.open_table(META)?.insert(WAITING_BYTES, bytes)?;
     Ok(())
 }
 
@@ -342,10 +410,12 @@ pub(super) fn queue_all(w: &WriteTransaction) -> Result<()> {
 pub(crate) struct BackupDerived {
     pub named_bytes: u64,
     pub named_files: u64,
+    pub waiting_bytes: u64,
     /// Queue keys, sorted.
     pub queue: Vec<Vec<u8>>,
-    /// Keys with a `key_state` row, sorted, and whether it holds a queue place.
-    pub keys: Vec<(Vec<u8>, bool)>,
+    /// Keys with a `key_state` row, sorted: whether it holds a queue place, the size it
+    /// queued with, and whether it says since when it waits.
+    pub keys: Vec<(Vec<u8>, bool, u64, bool)>,
 }
 
 #[cfg(test)]
@@ -359,6 +429,7 @@ impl Index {
         let mut want = BackupDerived {
             named_bytes: 0,
             named_files: 0,
+            waiting_bytes: 0,
             queue: Vec::new(),
             keys: Vec::new(),
         };
@@ -379,7 +450,10 @@ impl Index {
                 .and_then(|v| parse::<SentRow>(v.value()))
                 .is_some_and(|s| s.meta == meta && s.manifest == segments);
             let waits = queueable(&meta, &segments) && !is_sent;
-            want.keys.push((k.to_vec(), waits));
+            let size = if waits { meta.size } else { 0 };
+            let off_host = is_sent || segments.iter().any(|s| s.remote.is_some());
+            want.keys.push((k.to_vec(), waits, size, !off_host));
+            want.waiting_bytes += size;
             if waits {
                 // Where it should wait is history the rows don't keep; that it waits, by
                 // `queued_at`, from no later than its live change, they do.
@@ -392,6 +466,7 @@ impl Index {
         let mut have = BackupDerived {
             named_bytes: counter(NAMED_BYTES)?,
             named_files: counter(NAMED_FILES)?,
+            waiting_bytes: counter(WAITING_BYTES)?,
             queue: Vec::new(),
             keys: Vec::new(),
         };
@@ -401,8 +476,12 @@ impl Index {
         for item in ks.iter()? {
             let (k, v) = item?;
             let state: KeyState = parse(v.value()).expect("key_state parses");
-            have.keys
-                .push((k.value().to_vec(), state.queued_at.is_some()));
+            have.keys.push((
+                k.value().to_vec(),
+                state.queued_at.is_some(),
+                state.queued_bytes,
+                state.waiting_unix.is_some(),
+            ));
         }
         for d in [&mut want, &mut have] {
             d.queue.sort();
@@ -432,6 +511,7 @@ impl Index {
                 NAMED_BYTES,
                 NAMED_FILES,
                 COPY_SEQ,
+                WAITING_BYTES,
                 super::backup_copy::COPIED_SEQ,
             ] {
                 m.remove(k)?;

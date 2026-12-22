@@ -13,9 +13,10 @@
 //! **An empty object store counts:** its index is copied like any other. A project without one
 //! has nothing to copy.
 //!
-//! **A time still to come** ([`is_to_come`]: the clock was ahead, then set right) hides nothing.
-//! A copy so dated is passed over for the last one that isn't, or for the item's own start; if
-//! that too is to come, the project is late at once, as nothing says since when.
+//! **A time still to come** ([`jkbase_control::store::is_to_come`]: the clock was ahead, then set
+//! right) hides nothing. A copy so dated is passed over for the last one that isn't, or for the
+//! item's own start; if that too is to come, the project is late at once, as nothing says since
+//! when.
 //!
 //! Hourly copies don't count. They sit in a bucket that keeps them two days, and name nightly
 //! part lists.
@@ -24,15 +25,13 @@ use super::files_copy::FILES_ITEM;
 use crate::objectstore_service::ObjectStoreService;
 use anyhow::Result;
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_control::store::{BackupItem, CopySchedule, Project, Store, is_to_come};
+use jkbase_control::store::{BackupItem, Project, Store};
 use std::collections::HashMap;
 use tracing::{error, warn};
 
-/// A nightly copy is late once none was finished for this long: one is due after a day and has
-/// a day to finish.
-pub(crate) const LATE_AFTER_SECS: u64 = 2 * 24 * 60 * 60;
+pub(crate) use jkbase_common::backup::LATE_AFTER_SECS;
 /// A late project is reported again after this long.
-const REPORT_EVERY_SECS: u64 = 24 * 60 * 60;
+pub(super) const REPORT_EVERY_SECS: u64 = 24 * 60 * 60;
 
 /// A live project with no nightly index copy finished for [`LATE_AFTER_SECS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,14 +46,14 @@ pub(crate) struct LateCopy {
 }
 
 /// `project`'s live Files item, if one was made.
-fn files_item(control: &Store, project: &Project) -> Result<Option<(ItemId, BackupItem)>> {
-    let items = control.list_backup_items(&project.id)?;
-    Ok(items.into_iter().find(|(_, i)| {
-        i.retired_unix.is_none()
-            && Some(&i.project_generation) == project.generation.as_ref()
-            && i.kind == ItemKind::Files
-            && i.what == FILES_ITEM
-    }))
+pub(super) fn files_item(
+    control: &Store,
+    project: &Project,
+) -> Result<Option<(ItemId, BackupItem)>> {
+    let items = control.live_backup_items(project)?;
+    Ok(items
+        .into_iter()
+        .find(|(_, i)| i.kind == ItemKind::Files && i.what == FILES_ITEM))
 }
 
 /// Make the Files item of every live project that has an object store and no item yet: from now
@@ -100,19 +99,12 @@ fn late_copy(control: &Store, project: &Project, now: u64) -> Result<Option<Late
     let Some((id, item)) = files_item(control, project)? else {
         return Ok(None);
     };
-    let last = control.latest_backup_copy(&id, Some(CopySchedule::Nightly), now)?;
-    // Its data's time is no later than its end: the safe side if only the end is to come.
-    let last_unix = last.map(|c| match is_to_come(c.sent_unix, now) {
-        true => c.taken_unix,
-        false => c.sent_unix,
-    });
-    let since_unix = last_unix.unwrap_or(item.created_unix);
-    let late = is_to_come(since_unix, now) || now.saturating_sub(since_unix) >= LATE_AFTER_SECS;
-    Ok(late.then(|| LateCopy {
+    let age = control.nightly_age(&id, &item, now)?;
+    Ok(age.late.then(|| LateCopy {
         project_id: project.id.clone(),
         item: id,
-        last_unix,
-        since_unix,
+        last_unix: age.last_unix,
+        since_unix: age.since_unix,
     }))
 }
 

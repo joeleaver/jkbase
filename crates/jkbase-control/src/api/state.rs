@@ -311,9 +311,12 @@ pub struct AppState {
     /// Per-tenant ACME order budget. The server's cert manager charges it on every
     /// order; the API only reads it (re-verify refuses to re-arm past it).
     pub acme_budget: crate::store::AcmeOrderBudget,
-    /// Per-tenant bound on domain verifies: each costs outbound DNS the tenant chooses
-    /// the timing of (and may target another tenant's pending wildcard).
-    pub verify_limiter: VerifyLimiter,
+    /// Per-tenant bound on domain verifies: each spends 1–3 outbound DNS lookups on the
+    /// platform's resolver, whose throttling would push OTHER tenants' certs into backoff, and
+    /// may target another tenant's pending wildcard.
+    pub verify_limiter: TenantBucket,
+    /// Per-tenant bound on reading backup states: each may open a project's object index.
+    pub backup_limiter: TenantBucket,
     /// Per-project write gates shared with the object-store service (P0-DEL-1, see
     /// [`crate::project_gate`]): git receive-pack enters it; delete drains it before removing
     /// per-id trees. The server MUST set this to the same `Arc` it hands the object-store
@@ -386,7 +389,8 @@ impl AppState {
             wildcard_support: WildcardSupport::Unsupported,
             wildcard_limits: crate::store::WildcardLimits::default(),
             acme_budget: crate::store::AcmeOrderBudget::default(),
-            verify_limiter: VerifyLimiter::default(),
+            verify_limiter: TenantBucket::new(20, 6),
+            backup_limiter: TenantBucket::new(60, 1),
             project_gates: Arc::new(crate::project_gate::ProjectWriteGates::default()),
             objectstore: None,
             db_revoke_callback: None,

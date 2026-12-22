@@ -31,6 +31,8 @@
 //! - **No project goes without a nightly index copy in silence** ([`super::late_copies`]): each
 //!   round starts by noting whose first is due and logging an error for each two days late,
 //!   whatever then keeps the round from sending.
+//! - **Nor do files that wait, or a limit reached** ([`super::waiting_files`], [`report_limits`]):
+//!   said at the same point of the round, the first about daily, the second once a crossing.
 //! - **Nothing goes to a bucket whose lock is wrong** or can't be read ([`check_lock`]): each is
 //!   checked before the first round, and before each round until it passes. Without the nightly
 //!   bucket a round sends nothing (hourly copies name files in it) and keeps its database
@@ -41,12 +43,15 @@ use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, SNAPSHOT_PREFIX, Setup,
 use super::copy_job::catalogue_file;
 use super::files_copy::{CopyCtx, CopyState, copy_round};
 use super::files_send::{FilesCtx, FilesState, SendLimits, files_round};
-use super::late_copies::{LateCopy, LateReports, late_copies, note_due};
+use super::late_copies::{LateCopy, LateReports, REPORT_EVERY_SECS, late_copies, note_due};
 use super::queue::Queue;
+use super::waiting_files::WaitingReports;
 use crate::slow_remote::keys::MoverKeys;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{CopyRecord, FileRole, ItemKind, RetireNote};
-use jkbase_control::store::{DataKeyState, SentObject, Store, is_to_come, stamp_snapshot};
+use jkbase_control::store::{
+    DataKeyState, LimitLevel, LimitNotice, SentObject, Store, is_to_come, stamp_snapshot,
+};
 use jkbase_seal::{Encoding, ObjectId};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -83,6 +88,9 @@ pub(crate) struct Worker {
     files_state: FilesState,
     copy_state: CopyState,
     late: LateReports,
+    waiting: WaitingReports,
+    /// When the ledger's expired rows were last dropped.
+    pruned_unix: Option<u64>,
     /// When the hourly control store last went, and the SHA-256 of what it sent.
     hourly_sent: Option<(Instant, [u8; 32])>,
     /// The bucket's Object Lock was found as it must be.
@@ -97,6 +105,31 @@ pub(crate) fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Log each limit transition not logged yet, then mark it: a crash in between logs it twice.
+/// Returns them. The owner is an id the server minted, never a name a tenant chose.
+pub(super) fn report_limits(store: &Store) -> Result<Vec<LimitNotice>> {
+    let (keys, notices): (Vec<_>, Vec<_>) = store.backup_alerts()?.into_iter().unzip();
+    if keys.is_empty() {
+        return Ok(notices);
+    }
+    for n in &notices {
+        let (used, limit) = (n.used, n.limit);
+        match n.to {
+            LimitLevel::Full => error!(owner = ?n.owner, at = n.at, used_bytes = used.bytes,
+                limit_bytes = limit.bytes, used_files = used.files, limit_files = limit.files,
+                "off-host backups: an owner's limit is reached; its new and changed files are NOT backed up until room frees or it is raised"),
+            LimitLevel::Warn if n.from == LimitLevel::Ok => error!(owner = ?n.owner, at = n.at,
+                used_bytes = used.bytes, limit_bytes = limit.bytes, used_files = used.files,
+                limit_files = limit.files,
+                "off-host backups: an owner has used 80% of its limit; at 100% its files stop being backed up"),
+            _ => info!(owner = ?n.owner, at = n.at, from = ?n.from, to = ?n.to,
+                "off-host backups: an owner's use of its limit went down a level"),
+        }
+    }
+    store.backup_alerted(&keys)?;
+    Ok(notices)
 }
 
 /// Removes a snapshot however its send ends.
@@ -118,6 +151,8 @@ impl Worker {
             files_state: FilesState::default(),
             copy_state: CopyState::default(),
             late: LateReports::default(),
+            waiting: WaitingReports::default(),
+            pruned_unix: None,
             hourly_sent: None,
             nightly_locked: false,
             hourly_locked: false,
@@ -137,8 +172,16 @@ impl Worker {
         for job in jobs {
             self.held.offer(job);
         }
-        self.report_late(now_unix()).await;
+        let now = now_unix();
+        self.report_late(now).await;
+        if let Some(svc) = self.files.get() {
+            self.waiting.report(&self.store, svc, now).await;
+        }
+        self.tend_ledger(now);
         self.check_locks().await;
+        if let Some(svc) = self.files.get() {
+            svc.backups_stopped(!self.nightly_locked);
+        }
         if !self.nightly_locked {
             return;
         }
@@ -194,6 +237,25 @@ impl Worker {
                 error!(error = %format!("{e:#}"), "off-host index copies: can't tell which are late");
                 Vec::new()
             }
+        }
+    }
+
+    /// Tell the operator of each owner's limit crossed since the last round, whatever then keeps
+    /// this one from sending, and about daily drop what no longer counts.
+    fn tend_ledger(&mut self, now: u64) {
+        if let Err(e) = report_limits(&self.store) {
+            error!(error = %format!("{e:#}"), "off-host backups: can't tell whose limit is reached");
+        }
+        if self
+            .pruned_unix
+            .is_some_and(|t| now.abs_diff(t) < REPORT_EVERY_SECS)
+        {
+            return;
+        }
+        match self.store.prune_backup_ledger(now) {
+            Ok(_) => self.pruned_unix = Some(now),
+            Err(e) => warn!(error = %format!("{e:#}"),
+                "off-host backups: dropping expired ledger rows failed; retried next round"),
         }
     }
 

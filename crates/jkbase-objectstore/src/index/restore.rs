@@ -164,7 +164,7 @@ fn check_objects(r: &ReadTransaction, buckets: &HashSet<String>) -> Result<(Chec
             .get(k)?
             .and_then(|v| serde_json::from_slice(v.value()).ok())
             .ok_or_else(|| bad("no key state"))?;
-        if state.queued_at.is_some() || state.born > state.change || state.change > last_change {
+        if !state.is_settled() || state.born > state.change || state.change > last_change {
             return Err(bad("key state no copy holds"));
         }
         for s in &segments {

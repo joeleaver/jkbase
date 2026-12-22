@@ -1,5 +1,6 @@
 mod access_key;
 mod auth;
+mod backup;
 mod db;
 mod db_proxy;
 mod deploy;
@@ -19,11 +20,11 @@ mod slow_tier;
 mod upgrade;
 mod usage;
 
+use access_key::run_access_key;
 use anyhow::Context;
+use auth::run_auth;
 use clap::Subcommand;
 use db::{DbCommand, run_db};
-use access_key::run_access_key;
-use auth::run_auth;
 use deployments::{run_deployments, run_restart, run_rollback};
 use domain::run_domain;
 use l4::run_l4;
@@ -89,6 +90,29 @@ pub enum Command {
     },
     /// Show month-to-date metered usage (CPU, bandwidth, storage, build-minutes)
     Usage {
+        /// Project name (inferred from jkbase.toml if not specified)
+        #[arg(long)]
+        project: Option<String>,
+        /// Platform API URL
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Show the project's backups off the server: the last good copies, whether they have every
+    /// file as it is now, what waits to be sent and why, and how much of the account's limit is
+    /// used
+    Backup {
+        /// List the files not sent yet instead, a page at a time
+        #[arg(long)]
+        files: bool,
+        /// With --files: go on after the page that ended with this value
+        #[arg(long, requires = "files")]
+        after: Option<String>,
+        /// With --files: how many to list (at most 500)
+        #[arg(long, requires = "files", default_value_t = jkbase_common::backup::WAITING_PAGE_DEFAULT)]
+        limit: usize,
+        /// Print the server's JSON
+        #[arg(long)]
+        json: bool,
         /// Project name (inferred from jkbase.toml if not specified)
         #[arg(long)]
         project: Option<String>,
@@ -267,6 +291,17 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
         } => run_restart(force, project, api, json).await,
         Command::Deployments { project, api } => run_deployments(project, api).await,
         Command::Usage { project, api } => run_usage(project, api).await,
+        Command::Backup {
+            files,
+            after,
+            limit,
+            json,
+            project,
+            api,
+        } => {
+            let list = files.then_some(backup::ListFiles { after, limit });
+            backup::run_backup(project, list, json, api).await
+        }
         Command::SlowTier { project, api } => slow_tier::run_slow_tier(project, api).await,
         Command::Quota {
             project,

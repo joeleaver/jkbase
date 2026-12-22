@@ -22,7 +22,9 @@
 
 use super::backup::*;
 use super::*;
-use crate::store::{BackupJob, MarkOutcome, PendingSend, SentSegment, SettlePage, UnnamedSegment};
+use crate::store::{
+    BackupJob, MarkOutcome, PendingSend, SentSegment, SettlePage, UnnamedSegment, now_secs,
+};
 use std::ops::Bound;
 
 /// Rows from `after` (exclusive), or from the start.
@@ -261,13 +263,24 @@ impl Index {
             name_sent(w, &k, &row)?;
             if let Some(s) = state {
                 // `job.change < s.change` in the else arm, so `+ 1` can't overflow. A place
-                // taken after `job` (a slow-class gap) is kept: the wait began there.
-                let queued_at = if s.change == job.change {
-                    None
+                // taken after `job` (a slow-class gap) is kept: the wait began there. By the
+                // clock it began with the first version after `job`, whose time nothing
+                // keeps: the live one's is at most this send too late.
+                let next = if s.change == job.change {
+                    KeyState::settled(s.born, s.change)
                 } else {
-                    s.queued_at.map(|at| at.max(job.change + 1))
+                    let live = w
+                        .open_table(OBJECTS)?
+                        .get(k.as_slice())?
+                        .and_then(|v| serde_json::from_slice::<ObjectMeta>(v.value()).ok());
+                    let since = live.map(|m| m.last_modified);
+                    KeyState {
+                        queued_at: s.queued_at.map(|at| at.max(job.change + 1)),
+                        waiting_unix: waiting_from(since, now_secs()),
+                        ..s
+                    }
                 };
-                set_state(w, &k, state, Some(KeyState { queued_at, ..s }))?;
+                set_state(w, &k, state, Some(next))?;
             }
             Ok(MarkOutcome::Named)
         })

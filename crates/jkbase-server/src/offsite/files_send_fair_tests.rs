@@ -5,6 +5,7 @@
 
 use super::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
 use super::*;
+use crate::offsite::files_ledger::tests::three_segments;
 use jkbase_objectstore::StorageClass;
 use std::path::Path;
 
@@ -358,4 +359,176 @@ async fn a_round_goes_on_until_a_project_is_swept_and_resolved() {
     assert_eq!(r.round().await.passes, 2);
     assert_eq!(left(&r, PROJECT).await, 0);
     r.assert_settled().await;
+}
+
+/// The provider refuses every upload, the one after `pass` more only after `by`.
+async fn round_refused(r: &mut Rig, limits: SendLimits, pass: usize, by: Duration) -> RoundReport {
+    r.s3.state().refuse_puts_after = true;
+    let report = round_held(r, limits, pass, by).await;
+    r.s3.state().refuse_puts_after = false;
+    report
+}
+
+/// An upload that fails for longer than its turn is tried once a round, not until the round's
+/// time is up, whether its turn was a whole one or what its owner's others left. The others'
+/// files get the rest of the round.
+#[tokio::test]
+async fn a_stalled_pass_waits_for_the_next_round() {
+    let limits = SendLimits {
+        wall: Duration::from_secs(10),
+        ..SendLimits::default()
+    };
+    for before in [0, 1] {
+        let mut r = rig().await;
+        r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
+        if before > 0 {
+            r.project("a0", HOSTILE).await; // passed over first, with nothing to send
+            mint_key(&r, "a0");
+        }
+        waiting(&r, "a1", HOSTILE, 5).await;
+        confirm_keys(&r);
+        // The second round resolves what the first left pending: that is no headway either.
+        for round in 1..=2 {
+            let report = round_refused(&mut r, limits, 0, 6 * limits.wall).await;
+            assert_eq!(report.passes, before + 1);
+            let puts = r.s3.state().puts;
+            assert_eq!((puts, left(&r, "a1").await), (round, 5));
+            let store = r.svc.pass_store("a1").await.unwrap().unwrap();
+            assert_eq!(store.pending_sends(None, 9).await.unwrap().len(), 1);
+            r.svc.close_store(store).await;
+        }
+        assert_eq!(r.round_with(limits).await.passes, before + 1);
+        assert_eq!(left(&r, "a1").await, 0);
+    }
+}
+
+/// The turns an upload took that failed are still owed in the next round while others have files,
+/// whether it cut its pass or, after two that failed quickly, ended it.
+#[tokio::test]
+async fn a_failed_overrun_is_paid_for_in_the_next_round() {
+    for quick in [0, 2] {
+        let mut r = rig().await;
+        r.confirm_key();
+        waiting(&r, "a1", HOSTILE, 4).await;
+        oldest_unreadable(&r, "a1", quick).await;
+        confirm_keys(&r);
+        for i in 0..10 {
+            r.put(&format!("k{i}"), b"x", StorageClass::Standard).await;
+        }
+        let limits = SendLimits {
+            wall: Duration::from_secs(10),
+            ..SendLimits::default()
+        };
+        // Both owners' uploads fail, so the round ends with files of both left.
+        round_refused(&mut r, limits, 0, 6 * limits.wall).await;
+        assert_eq!((left(&r, "a1").await, left(&r, PROJECT).await), (4, 10));
+        for turn in 1..=5 {
+            r.round_with(one_turn_a_round(1)).await;
+            let now = (left(&r, "a1").await, left(&r, PROJECT).await);
+            assert_eq!(now, (4, 10 - turn), "the other's turn, {quick} quick");
+        }
+        r.round_with(one_turn_a_round(1)).await;
+        r.round_with(one_turn_a_round(1)).await;
+        assert_eq!(
+            left(&r, PROJECT).await,
+            4,
+            "paid: one was a1's, {quick} quick"
+        );
+    }
+}
+
+/// `id`'s `n` oldest files can't be read: every try to send one fails, at once.
+async fn oldest_unreadable(r: &Rig, id: &str, n: usize) {
+    fn find(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+        std::fs::read_dir(dir).unwrap().find_map(|e| {
+            let path = e.unwrap().path();
+            match path.is_dir() {
+                true => find(&path, name),
+                false => path.ends_with(name).then_some(path),
+            }
+        })
+    }
+    let store = r.svc.pass_store(id).await.unwrap().unwrap();
+    let jobs = store.next_backup_batch(n).await.unwrap();
+    assert_eq!(jobs.len(), n);
+    r.svc.close_store(store).await;
+    let root = r.data_dir().join("objectstore").join(id);
+    for job in jobs {
+        let segment = find(&root, &job.segments[0].id).unwrap();
+        std::fs::File::create(segment).unwrap(); // emptied: shorter than it is known to be
+    }
+}
+
+/// Rounds under `limits` in which a1, first in its owner's order, writes two files each, until
+/// all others' files are sent but the unreadable oldest each has.
+async fn rounds_behind_a_busy_one(limits: SendLimits, others: &[&str]) -> usize {
+    let mut r = rig().await;
+    r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
+    waiting(&r, "a1", HOSTILE, 0).await;
+    for id in others {
+        waiting(&r, id, HOSTILE, 4).await;
+        oldest_unreadable(&r, id, 1).await;
+    }
+    confirm_keys(&r);
+    for round in 1..=12 {
+        let store = r.svc.pass_store("a1").await.unwrap().unwrap();
+        for k in 0..2 {
+            let key = format!("r{round}-{k}");
+            store
+                .put_object_with("bkt", &key, &b"x"[..], Default::default())
+                .await
+                .unwrap();
+        }
+        r.svc.close_store(store).await;
+        r.round_with(limits).await;
+        let mut most = 0;
+        for id in others {
+            most = most.max(left(&r, id).await);
+        }
+        if most == 1 {
+            return round;
+        }
+    }
+    panic!("starved");
+}
+
+/// A project whose oldest file keeps failing, and which comes last in turns its owner's busy one
+/// starts, gets a whole turn too: its other files are sent. So with several such, and with
+/// several turns a round, where the last one reached isn't the one that got nowhere.
+#[tokio::test]
+async fn a_failing_oldest_file_behind_a_busy_project_starves_no_other_file() {
+    let one = one_turn_a_round(3);
+    let several = SendLimits {
+        versions: 3,
+        ..SendLimits::default()
+    };
+    // Every other round starts with the whole turn it is owed, and sends two.
+    assert_eq!(rounds_behind_a_busy_one(one, &["a2"]).await, 4);
+    assert!(rounds_behind_a_busy_one(one, &["a2", "a3"]).await <= 8);
+    assert!(rounds_behind_a_busy_one(several, &["a2"]).await <= 4);
+    assert!(rounds_behind_a_busy_one(several, &["a2", "a3"]).await <= 4);
+}
+
+/// A pass cut off that did send part of a version goes on in the same round: the retry needs
+/// only the rest.
+#[tokio::test]
+async fn a_cut_pass_that_sent_a_segment_goes_on_in_its_round() {
+    let mut r = rig().await;
+    r.confirm_key();
+    three_segments(&r).await;
+    r.put("z", b"last", StorageClass::Standard).await;
+    r.s3.state().refuse_puts_after = true;
+    let limits = SendLimits {
+        wall: Duration::from_secs(10),
+        ..SendLimits::default()
+    };
+    // One segment lands, the second fails after two turns' time; the next pass fails at once
+    // and isn't cut.
+    let report = round_held(&mut r, limits, 1, 2 * limits.wall).await;
+    assert_eq!(report.passes, 2);
+    r.s3.state().refuse_puts_after = false;
+    r.round().await;
+    assert_eq!(left(&r, PROJECT).await, 0);
+    r.assert_settled().await;
+    assert_eq!(r.versions(), 4, "no segment twice");
 }

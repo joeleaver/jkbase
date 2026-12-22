@@ -295,37 +295,6 @@ pub(super) fn claim_wildcard(state: &AppState, record: &DomainRecord) -> Option<
     }
 }
 
-/// Per-tenant token bucket on `POST …/domains/{d}/verify`: [`Self::BURST`] back-to-back,
-/// then one per [`Self::REFILL_SECS`]. Every verify spends 1–3 outbound DNS lookups on
-/// the platform's resolver, whose throttling would push OTHER tenants' certs into
-/// backoff. In memory (a restart refilling it is not tenant-triggerable); entries for
-/// tenants back at full burst are pruned so the map stays bounded by active tenants.
-#[derive(Default)]
-pub struct VerifyLimiter(std::sync::Mutex<HashMap<String, (f64, std::time::Instant)>>);
-
-impl VerifyLimiter {
-    const BURST: f64 = 20.0;
-    const REFILL_SECS: f64 = 6.0;
-
-    /// Take one verify for `tenant`; `false` = over the limit.
-    pub(super) fn try_take(&self, tenant: &str) -> bool {
-        let now = std::time::Instant::now();
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let refill = |(tokens, last): (f64, std::time::Instant)| {
-            (tokens + now.duration_since(last).as_secs_f64() / Self::REFILL_SECS).min(Self::BURST)
-        };
-        if map.len() > 4096 {
-            map.retain(|_, v| refill(*v) < Self::BURST);
-        }
-        let tokens = map.get(tenant).copied().map_or(Self::BURST, refill);
-        if tokens < 1.0 {
-            return false;
-        }
-        map.insert(tenant.to_string(), (tokens - 1.0, now));
-        true
-    }
-}
-
 pub(super) fn too_many(msg: String) -> axum::response::Response {
     (
         StatusCode::TOO_MANY_REQUESTS,

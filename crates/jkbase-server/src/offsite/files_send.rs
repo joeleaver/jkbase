@@ -37,14 +37,19 @@
 //! done). An owner's turn is one [`SendLimits`], spent on passes over as many of its projects as
 //! fit, from the one after the last it reached. A pass cut short because the others had used
 //! some of it goes first in the next turn, with all of it; one that used a whole turn up goes
-//! after its owner's others. A round goes round the owners until no pass left more to do or
+//! after its owner's others; one that got no further at all (a stalled provider: one upload can
+//! fail for longer than a turn) waits for the next round, or trying again would make up most
+//! of this one. If it had only what others left, it starts that round's turn with all of it
+//! ([`Turns::owe_whole`]): its oldest file may be all that fails, and the rest fit only in a
+//! whole turn. A round goes round the owners until no pass left more to do or
 //! [`SendLimits::round`] is up, and the next goes on after the owner served last. So no
 //! tenant's churn, or thousand projects, cost another more than one turn a time round.
 //!
 //! **An overrun is paid for** ([`Turns::charge`]) in turns the others take meanwhile: an owner
 //! with files left stays in the round, so the debt can't run down against nobody. It is
-//! forgiven only when nobody was kept waiting. An owner whose files can't go now (its key is
-//! pending, its limit reached, its uploads failing) isn't: no turn would help it this round.
+//! forgiven only when nobody was kept waiting. An owner whose key is pending or whose limit is
+//! reached isn't: a turn sends it nothing. One whose uploads fail is, whether that cut its pass
+//! or ended it early: the round forgives nothing, as files a turn is due are left.
 //!
 //! **Worst delays.** `B` is a turn's time, `L` how far one runs past it, `W` a round's, `P` the
 //! time from one round to the next, `A` the owners with files to send (or so many projects that
@@ -69,6 +74,7 @@ use crate::slow_remote::keys::{self, MoverKeys};
 use anyhow::{Context, Result};
 use jkbase_backup::record::encoding_name;
 use jkbase_backup::{FileRef, FileRole, Sender};
+use jkbase_common::backup::WaitingWhy;
 use jkbase_control::project_gate::ProjectWriteGuard;
 use jkbase_control::store::{LedgerOwner, Store};
 use jkbase_objectstore::{BackupJob, MarkOutcome, ObjectError, ObjectStore, SegRef, SentSegment};
@@ -158,22 +164,42 @@ pub(crate) struct SendReport {
     pub(crate) resolved: Resolved,
     /// Versions begun, however they ended.
     pub(crate) tried: u64,
-    /// Versions named, and the files and sealed bytes sent for them.
     pub(crate) named: u64,
+    /// Files sent, and their sealed bytes, whether or not their version could be named yet.
     pub(crate) files: u64,
     pub(crate) bytes: u64,
     /// Versions a tenant's change made unnameable mid-send: their files went to the outbox.
     pub(crate) stale: u64,
     pub(crate) failed: u64,
-    /// The owner's limit refused the next version.
-    pub(crate) refused: bool,
-    /// The pass's limits ended it with more to send, sweep or resolve. What it did stays done,
-    /// so another pass gets further.
+    /// The owner's limit refused the next version, of this many sealed bytes.
+    pub(crate) refused: Option<u64>,
+    /// The pass's limits ended it with more to send, sweep or resolve. What it did stays done;
+    /// whether another would do better is [`SendReport::stalled`]'s to say.
     pub(crate) cut: bool,
     /// A delete began draining the project.
     pub(crate) interrupted: bool,
     /// The ledger's tail or named total moved: its control-store copy is due.
     pub(crate) ledger: bool,
+}
+
+impl SendReport {
+    /// Cut with nothing to show but failed uploads: another pass this round would only fail
+    /// again. One cut while it swept or resolved never is, as it came to no upload. Uploads
+    /// resolved as not there, or no use, are none the fewer to send: each failed try leaves
+    /// one, so counting them would keep a stalled provider's pass going.
+    fn stalled(&self) -> bool {
+        let further = self.resolved.finished + self.named + self.stale + self.files > 0;
+        self.cut && self.failed > 0 && !further
+    }
+
+    /// What kept files waiting that a mere turn wouldn't have sent.
+    fn held_up(&self) -> Option<WaitingWhy> {
+        if self.refused.is_some() {
+            Some(WaitingWhy::LimitReached)
+        } else {
+            (self.failed > 0).then_some(WaitingWhy::SendingFailing)
+        }
+    }
 }
 
 /// The sender's memory across rounds.
@@ -220,6 +246,8 @@ pub(crate) async fn files_round(
     let began = Instant::now();
     let mut report = RoundReport::default();
     let mut turns = 0u64;
+    // Projects whose last pass had uploads fail.
+    let mut failing = HashSet::new();
     while let Some((owner, mut todo)) = ring.pop_front() {
         // At least one turn a round, so a round always moves on.
         if turns > 0 && began.elapsed() >= ctx.limits.round {
@@ -243,17 +271,34 @@ pub(crate) async fn files_round(
                     pass = done;
                 }
                 Ok(None) => report.keys_pending = true,
-                Err(e) => warn!(project = %pid, error = %format!("{e:#}"),
-                    "off-host files: pass failed; retried next round"),
+                Err(e) => {
+                    warn!(project = %pid, error = %format!("{e:#}"),
+                        "off-host files: pass failed; retried next round");
+                    pass.failed = 1;
+                }
             }
-            if pass.cut && !whole {
+            // Files that failed wait for the next round, and their owners' debts with them.
+            if pass.failed > 0 {
+                failing.insert(pid.clone());
+            } else {
+                failing.remove(&pid);
+            }
+            let again = pass.cut && !pass.stalled();
+            if again && !whole {
                 // Cut off by its owner's other projects: first in the next turn, a whole one.
                 todo.push_front(pid);
                 break;
             }
+            if !state.turns.is_owed_whole(&owner, &pid) {
+                state.turns.reach(&owner, &pid);
+            }
+            if pass.stalled() && !whole {
+                state.turns.owe_whole(&owner, &pid);
+            } else {
+                state.turns.had_whole(&owner, &pid);
+            }
             whole = false;
-            state.turns.reach(&owner, &pid);
-            if pass.cut {
+            if again {
                 todo.push_back(pid); // still in the round, so a debt to it is paid in it
             }
             match limits.after(&pass, ctx.limits, start.elapsed()) {
@@ -266,7 +311,9 @@ pub(crate) async fn files_round(
             ring.push_back((owner, todo));
         }
     }
-    state.turns.idle();
+    if failing.is_empty() {
+        state.turns.idle();
+    }
     Ok(report)
 }
 
@@ -305,6 +352,12 @@ async fn project_pass(
         Err(e) => Err(e),
     };
     svc.close_store(store).await;
+    let (why, refused) = match &out {
+        Ok(Some(done)) => (done.held_up(), done.refused),
+        Ok(None) => (Some(WaitingWhy::KeyPending), None),
+        Err(_) => (Some(WaitingWhy::SendingFailing), None),
+    };
+    svc.backup_held_up(pid, why, refused);
     out
 }
 
@@ -436,7 +489,7 @@ pub(crate) async fn send_project(
                 match Held::take(ctx.control, inc.owner(), bytes, 1)? {
                     Some(h) => Some(h),
                     None => {
-                        report.refused = true;
+                        report.refused = Some(bytes);
                         break 'pass;
                     }
                 }
@@ -446,7 +499,7 @@ pub(crate) async fn send_project(
                 // A delete is waiting: let go now. An upload cut off here stays journalled;
                 // the let-go below counts it and every file sent for the version.
                 _ = gate.draining() => None,
-                s = send_version(ctx.sender, store, key, &job, &todo) => Some(s),
+                s = send_version(ctx.sender, store, key, &job, &todo, &mut report) => Some(s),
             };
             if let Some(Ok(Sent::Marked(outcome))) = sent {
                 match hand_over(ctx.control, store, inc).await {
@@ -461,8 +514,6 @@ pub(crate) async fn send_project(
                 }
                 drop(held);
                 in_a_row = 0;
-                report.files += todo.len() as u64;
-                report.bytes += bytes;
                 match outcome {
                     MarkOutcome::Named => report.named += 1,
                     MarkOutcome::AlreadyNamed => {}
@@ -526,18 +577,22 @@ enum Sent {
 }
 
 /// Send `todo`, the segments of `job` not yet off-host, then name it (module docs, steps 3
-/// and 4). The caller holds the booking and hands over or lets go after.
+/// and 4), counting each in `report`. The caller holds the booking and hands over or lets go
+/// after.
 async fn send_version(
     sender: &Sender,
     store: &ObjectStore,
     key: &DataKey,
     job: &BackupJob,
     todo: &[&SegRef],
+    report: &mut SendReport,
 ) -> Result<Sent> {
     for seg in todo {
         if !send_segment(sender, store, key, job, seg).await? {
             return Ok(Sent::Gone);
         }
+        report.files += 1;
+        report.bytes += jkbase_seal::sealed_len(seg.size)?;
     }
     Ok(Sent::Marked(store.mark_sent(job).await?))
 }
@@ -601,9 +656,9 @@ pub(crate) fn sent_segment(f: &FileRef) -> SentSegment {
 }
 
 fn log_pass(pid: &str, r: &SendReport) {
-    if r.named + r.stale + r.failed > 0 || r.refused || r.resolved.any() {
+    if r.named + r.stale + r.failed > 0 || r.refused.is_some() || r.resolved.any() {
         info!(project = %pid, named = r.named, files = r.files, bytes = r.bytes,
-            stale = r.stale, failed = r.failed, refused = r.refused,
+            stale = r.stale, failed = r.failed, refused = ?r.refused,
             resolved = ?r.resolved, "off-host files: pass");
     }
 }

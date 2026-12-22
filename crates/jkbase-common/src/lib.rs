@@ -1,4 +1,5 @@
 /// The CLI ⇄ API version contract (`GET /cli`, `jkbase upgrade`).
+pub mod backup;
 pub mod cli_version;
 pub mod config;
 /// Shared wire contract for the managed-DB reach-plane connection preamble — the ONE

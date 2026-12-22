@@ -31,8 +31,9 @@ mod upload;
 mod validate;
 
 pub use backup_types::{
-    BackupJob, BackupView, MAX_NOT_BACKED_UP_LISTED, MarkOutcome, NotBackedUp, PendingSend,
-    SentSegment, SettlePage, UnnamedSegment, ViewPart,
+    BackupJob, BackupView, MAX_NOT_BACKED_UP_LISTED, MarkOutcome, NotBackedUp, OverdueFiles,
+    PendingSend, SentSegment, SettlePage, UnnamedSegment, ViewPart, WaitingFile, WaitingFiles,
+    WaitingPage,
 };
 pub use body::ObjectBody;
 pub use error::ObjectError;

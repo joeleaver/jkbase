@@ -126,7 +126,12 @@ async fn the_copy_seq_moves_with_what_a_copy_holds() {
     assert!(copy.part_lists().await.unwrap().is_empty());
 
     s.delete_object("bkt", "k").await.unwrap();
-    assert!(seq().await.0 > s2, "a delete");
+    let s3 = seq().await;
+    assert!(s3.0 > s2, "a delete");
+    for gone in ["k", "never"] {
+        s.delete_object("bkt", gone).await.unwrap();
+    }
+    assert_eq!(seq().await, s3, "a delete of what isn't there");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&out);
 }

@@ -4,6 +4,7 @@
 use super::*;
 use crate::offsite::files_copy::tests::{backdated, copy_rig};
 use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig};
+use jkbase_control::store::CopySchedule;
 
 const HOUR: u64 = 60 * 60;
 

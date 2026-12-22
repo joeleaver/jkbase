@@ -11,6 +11,9 @@
 //!   off with less than a whole turn starts again, first of these in the next. A turn that ran
 //!   over (one step can't be cut short) is charged: its owner sits out one turn per whole
 //!   further budget it took ([`Turns::charge`]), forgiven once nobody has work left.
+//! - **A whole turn owed** ([`Turns::owe_whole`]): files' passes only. A project that got nowhere
+//!   in what its owner's others left of a turn starts that owner's next round, before the others
+//!   and out of their order. That moves turns between projects of one owner, never to an owner.
 //! - **Places.** A copy that outlasts a whole turn waits half done, its staged index on disk. An
 //!   owner has at most one such copy, and all owners together `max`. One not finished in time is
 //!   dropped before the next turn, whoever's that is ([`Turns::drop_overdue`]), so a place is
@@ -96,6 +99,8 @@ pub(crate) struct Turns<J> {
     big_last: HashSet<Owner>,
     /// Turns an owner sits out for one that ran over.
     owed: HashMap<Owner, u32>,
+    /// Projects an owner's next turns start with, longest owed first.
+    whole: HashMap<Owner, VecDeque<String>>,
     /// The one copy each owner may have half done, and whose it is.
     half_done: HashMap<Owner, (String, J)>,
     /// Projects whose copy outlasts a turn and has no place, longest waiting first.
@@ -111,6 +116,7 @@ impl<J> Default for Turns<J> {
             reached: HashMap::new(),
             big_last: HashSet::new(),
             owed: HashMap::new(),
+            whole: HashMap::new(),
             half_done: HashMap::new(),
             big: HashMap::new(),
             queue: VecDeque::new(),
@@ -143,6 +149,10 @@ impl<J> Turns<J> {
         self.reached.retain(|o, _| owners.contains_key(o));
         self.big_last.retain(|o| owners.contains_key(o));
         self.owed.retain(|o, _| owners.contains_key(o));
+        self.whole.retain(|o, pids| {
+            pids.retain(|pid| has(o, pid));
+            !pids.is_empty()
+        });
         self.half_done.retain(|o, (pid, _)| has(o, pid));
         self.big.retain(|o, pids| {
             let first = pids.front().cloned();
@@ -162,8 +172,12 @@ impl<J> Turns<J> {
         );
         ring.into_iter()
             .map(|(o, ids)| {
-                let ids = rotate(ids, self.reached.get(&o), |id| id);
-                (o, ids)
+                let mut todo = rotate(ids, self.reached.get(&o), |id| id);
+                if let Some(first) = self.whole.get(&o) {
+                    todo.retain(|id| !first.contains(id));
+                    todo = first.iter().cloned().chain(todo).collect();
+                }
+                (o, todo)
             })
             .collect()
     }
@@ -252,6 +266,30 @@ impl<J> Turns<J> {
     /// `owner`'s turn reached `pid`: the next one goes on after it.
     pub(crate) fn reach(&mut self, owner: &Owner, pid: &str) {
         self.reached.insert(owner.clone(), pid.to_string());
+    }
+
+    /// `pid` is to start a turn of `owner`'s: the next round's, or after those owed one before.
+    pub(crate) fn owe_whole(&mut self, owner: &Owner, pid: &str) {
+        if !self.is_owed_whole(owner, pid) {
+            let owed = self.whole.entry(owner.clone()).or_default();
+            owed.push_back(pid.to_string());
+        }
+    }
+
+    /// Whether it is owed that: out of order, so not to be [`Turns::reach`]ed.
+    pub(crate) fn is_owed_whole(&self, owner: &Owner, pid: &str) -> bool {
+        let owed = self.whole.get(owner);
+        owed.is_some_and(|w| w.iter().any(|p| p == pid))
+    }
+
+    /// `pid` had its whole turn, or needs none.
+    pub(crate) fn had_whole(&mut self, owner: &Owner, pid: &str) {
+        if let Some(owed) = self.whole.get_mut(owner) {
+            owed.retain(|p| p != pid);
+            if owed.is_empty() {
+                self.whole.remove(owner);
+            }
+        }
     }
 
     /// `owner`'s turn took `took` of a `budget`: past two, it owes the whole ones beyond the
