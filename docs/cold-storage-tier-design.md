@@ -271,7 +271,7 @@ uses nothing else on the machine, so it can move to another one later by moving 
    newest copy if none has ever passed. So backups that fail, stop or turn out bad never push out the last good one. (Today's
    `prune_db_backups` also ignores age, but it counts backups nobody has checked.) Each day the keeper
    extends the lock on the record and every file a kept copy names, to the day that copy may go. For the newest good copy that is always 30 days ahead.
-4. **Retired.** When a project, database or disk is deleted, the host writes a **retire note** for the item. Missing copies never
+4. **Retired.** When a project, database or disk is deleted, the host writes a **retire note** for the item, unless no copy of it was ever started. Missing copies never
    mean "deleted"; only a note does. Extension stops at once, and 30 days later every copy goes, the last good one included.
 5. **Gone.** The keeper deletes a file when its lock has run out and no kept copy names it. It deletes each version by its id. Because a
    segment lives exactly as long as the copies that name it, an old index can always be restored with its files.
@@ -345,11 +345,14 @@ So another tenant's number of projects doesn't matter, and up to four owners wit
   with enough accounts keeping the turns full, **a very large project's copy may never finish**, only be dropped and started again. Simulated at 85-minute rounds,
   that takes about 60 owners for a copy of 15 minutes' work, 20 for one of 30 minutes, and 9 for one of an hour. Nor is the number of projects per account capped, but that only slows their own owner.
 - **The rest of the round**, which is part of `P`. Sending files takes up to about 35 minutes, copies about the same, and the pause between rounds up to 15, so `P` is
-  about 85 minutes plus the database copies. Those go first and all of them go, so a tenant with many databases makes every round longer.
+  about 85 minutes plus the database copies and the retire notes. The database copies go first and all of them go, so a tenant with many databases makes every round longer.
+  The notes all go too, one small upload for each deleted project, or dropped database, that a copy was ever started for. One deleted before that needs none, so making
+  and deleting empty projects adds nothing.
 
 **Sending files is shared by owner too**, in the same way, as a copy names only files already sent. An owner's turn is 5 minutes, 4 GB or 1,000 versions, whichever is used up
 first, and its projects share it. A version already uploading when the turn ends is finished, and an owner whose turn takes two whole turns or more sits out the extra ones. A project
-cut short because its owner's others had used part of the turn goes first in the next, with a whole one. A round goes round the owners until every project had its pass, or 30 minutes are up.
+cut short because its owner's others had used part of the turn goes first in the next, with a whole one. A round goes round the owners until nobody has files left that can go, or 30 minutes are up.
+Turns sat out count only while others take theirs, and are forgiven only when a round ends with nobody left waiting.
 With `A` owners that have files to send, and `L` the longest a turn runs over:
 
 | | Worst case |
@@ -361,7 +364,9 @@ Another tenant's number of projects doesn't appear here either, but the number o
 We haven't measured it.
 
 **No project goes without a nightly copy in silence.** The server logs an error, about once a day for each project, when one with an object store has had no nightly copy finished for
-two days, or none within two days of its first falling due. Both times are in the catalogue, so restarts don't reset them. `late_copies` returns the same list for a later alert or the console.
+two days, or none within two days of its first falling due. Both times are in the catalogue, so restarts don't reset them.
+A time more than 10 minutes in the future, from a clock that was ahead and then set right, is ignored: it puts off neither the report nor the next copy, and doesn't count against the
+copies allowed a day. So one such correction allows at most one more day's copies. `late_copies` returns the same list for a later alert or the console.
 It doesn't cover files that wait to be sent: nothing records since when one has waited, only in which order.
 
 A restart forgets the turns, the places and the queue: half-done copies start again, and the bounds count from the restart.
@@ -578,7 +583,7 @@ directory, so the index keeps a running total per tier, updated in the same tran
   project's mover stops first, or an upload in flight could land after its delete. The boot-time clean-up of
   unregistered projects and the purge that runs when a project is created must do the same. If the handover fails, they keep the directory. Without this we would pay for unreadable bytes forever.
 - If MEGA is ever used, it removes deleted files at its next purge, not at once. What remains is ciphertext.
-- **Backups follow their own rule.** Deleting a project writes a retire note for each of its items: databases, mail, disks and files. Dropping
+- **Backups follow their own rule.** Deleting a project writes a retire note for each of its items that a copy was ever started for: databases, mail, disks and files. Dropping
   one database or disk writes one for that item, while the project carries on. The notes wait in the same deletion queue until Virginia has
   them, so an outage can't lose one. The item's backup job stops first. A deleted file or mailbox simply isn't in the next copy.
 - Deleting a project also destroys its data key on the host. Copies of the key survive in control-store backups and copy records, and the

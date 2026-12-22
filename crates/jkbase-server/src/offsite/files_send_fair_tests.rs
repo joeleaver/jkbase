@@ -1,5 +1,6 @@
 //! One tenant's many projects against everyone else's files: whose turn it is to send, and
-//! what a turn may do. With no time for a second turn, rounds count turns. The rig is
+//! what a turn may do. With no time for a second turn, rounds count turns; where a round has
+//! several, an upload held till the round's time is up shows how far it got. The rig is
 //! `files_send_tests`'.
 
 use super::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
@@ -153,9 +154,9 @@ async fn an_owners_projects_share_its_turn() {
     assert_eq!(left(&r, "b1").await + left(&r, "b2").await, 1);
 }
 
-/// With time for more turns, a round still gives each project one whole pass and ends.
+/// With time for more turns, a round goes round until every file is sent, and then ends.
 #[tokio::test]
-async fn a_round_ends_when_every_project_had_its_pass() {
+async fn a_round_goes_round_until_no_files_are_left() {
     let mut r = rig().await;
     r.confirm_key();
     for k in ["a", "b", "c"] {
@@ -170,11 +171,8 @@ async fn a_round_ends_when_every_project_had_its_pass() {
         ..SendLimits::default()
     };
     let report = r.round_with(limits).await;
-    assert_eq!(report.passes, 3);
-    for id in ["a1", "a2", PROJECT] {
-        assert_eq!(left(&r, id).await, 1, "{id}");
-    }
-    r.round_with(limits).await;
+    // Two for each, the second for its last file; a2's shares a turn with a1's.
+    assert_eq!(report.passes, 6);
     for id in ["a1", "a2", PROJECT] {
         assert_eq!(left(&r, id).await, 0, "{id}");
     }
@@ -193,15 +191,7 @@ async fn turns_after_an_overrun(round: Duration) -> usize {
         round,
         ..one_turn_a_round(1)
     };
-    let ctx = FilesCtx {
-        control: &r.control,
-        sender: &r.sender,
-        limits,
-    };
-    let held = files_round(ctx, MoverKeys::of(&r.keys), &r.svc, &mut r.state);
-    with_held_put(&r.s3, 0, 6 * limits.wall, held)
-        .await
-        .unwrap();
+    round_held(&mut r, limits, 0, 6 * limits.wall).await;
     assert_eq!(left(&r, "a1").await, 0);
 
     waiting(&r, "a2", HOSTILE, 1).await;
@@ -226,4 +216,146 @@ async fn an_upload_that_ran_over_is_paid_for_unless_nobody_waited() {
     // The other's own turn, and the five the hostile one owes.
     assert_eq!(turns_after_an_overrun(Duration::ZERO).await, 6);
     assert_eq!(turns_after_an_overrun(Duration::from_secs(600)).await, 0);
+}
+
+/// One round under `limits`, its clock standing still but for the upload after `pass` more,
+/// which takes `by`.
+async fn round_held(r: &mut Rig, limits: SendLimits, pass: usize, by: Duration) -> RoundReport {
+    let ctx = FilesCtx {
+        control: &r.control,
+        sender: &r.sender,
+        limits,
+    };
+    let round = files_round(ctx, MoverKeys::of(&r.keys), &r.svc, &mut r.state);
+    with_held_put(&r.s3, pass, by, round).await.unwrap()
+}
+
+/// In rounds of several turns, too, an overrun is paid for in turns the others take, not in
+/// visits to a round nobody else is left in: they had one turn each, with more to send.
+#[tokio::test]
+async fn an_overrun_is_paid_for_while_others_still_have_files() {
+    let mut r = rig().await;
+    r.confirm_key();
+    waiting(&r, "a1", HOSTILE, 1).await;
+    confirm_keys(&r);
+    for i in 0..12 {
+        r.put(&format!("k{i:02}"), b"x", StorageClass::Standard)
+            .await;
+    }
+    let limits = SendLimits {
+        versions: 1,
+        wall: Duration::from_secs(10),
+        round: Duration::from_secs(60),
+        ..SendLimits::default()
+    };
+    round_held(&mut r, limits, 0, 6 * limits.wall).await;
+    assert_eq!((left(&r, "a1").await, left(&r, PROJECT).await), (0, 12));
+
+    waiting(&r, "a2", HOSTILE, 1).await;
+    confirm_keys(&r);
+    // The round's time is up in its sixth upload: the other's own turn and the five owed.
+    round_held(&mut r, limits, 5, limits.round).await;
+    assert_eq!((left(&r, "a2").await, left(&r, PROJECT).await), (1, 6));
+    // That one ran over as well: nothing is left owing to a2, which is next.
+    round_held(&mut r, limits, 0, limits.round).await;
+    assert_eq!((left(&r, "a2").await, left(&r, PROJECT).await), (0, 6));
+}
+
+/// A turn goes on after the project the last one reached, so one with files always waiting
+/// doesn't keep its owner's others from ever being sent.
+#[tokio::test]
+async fn a_busy_project_does_not_starve_its_owners_next() {
+    let mut r = rig().await;
+    r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
+    waiting(&r, "a1", HOSTILE, 8).await;
+    waiting(&r, "a2", HOSTILE, 1).await;
+    confirm_keys(&r);
+    r.round_with(one_turn_a_round(2)).await;
+    assert_eq!((left(&r, "a1").await, left(&r, "a2").await), (6, 1));
+    r.round_with(one_turn_a_round(2)).await;
+    assert_eq!((left(&r, "a1").await, left(&r, "a2").await), (5, 0));
+}
+
+/// A turn's time is shared too: once one project's upload used it up, none of its owner's
+/// others is passed over in the same turn.
+#[tokio::test]
+async fn an_owners_projects_share_its_turns_time() {
+    let mut r = rig().await;
+    r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
+    for id in ["a1", "a2", "a3", "a4"] {
+        waiting(&r, id, HOSTILE, 1).await;
+    }
+    confirm_keys(&r);
+    let limits = SendLimits {
+        wall: Duration::from_secs(60),
+        ..one_turn_a_round(1_000)
+    };
+    let report = round_held(&mut r, limits, 0, limits.wall).await;
+    assert_eq!(report.passes, 1);
+    for (id, want) in [("a1", 0), ("a2", 1), ("a3", 1), ("a4", 1)] {
+        assert_eq!(left(&r, id).await, want, "{id}");
+    }
+}
+
+/// A project cut short by its owner's others is first in the owner's next turn within a round
+/// as well, before those it hasn't come to.
+#[tokio::test]
+async fn a_project_cut_short_is_first_in_the_rounds_next_turn() {
+    let mut r = rig().await;
+    r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
+    for (id, files) in [("a1", 1), ("a2", 4), ("a3", 1)] {
+        waiting(&r, id, HOSTILE, files).await;
+    }
+    confirm_keys(&r);
+    let limits = SendLimits {
+        versions: 3,
+        wall: Duration::from_secs(60),
+        round: Duration::from_secs(60),
+        ..SendLimits::default()
+    };
+    // The first turn sends three. The second's first upload lasts till its time, and the
+    // round's, is up.
+    round_held(&mut r, limits, 3, limits.round).await;
+    let now = [
+        left(&r, "a1").await,
+        left(&r, "a2").await,
+        left(&r, "a3").await,
+    ];
+    assert_eq!(now, [0, 1, 1]);
+}
+
+/// A sweep its turn's time cut off goes on in the same round, a page a turn here; so do
+/// uploads a dead sender left, more than one pass looks up. Then files are sent.
+#[tokio::test]
+async fn a_round_goes_on_until_a_project_is_swept_and_resolved() {
+    let mut r = rig().await;
+    r.confirm_key();
+    for k in ["a", "b", "c"] {
+        r.put(k, b"x", StorageClass::Standard).await;
+    }
+    r.round().await;
+    r.state = FilesState::default(); // a restart
+    let a_page_a_turn = SendLimits {
+        wall: Duration::ZERO,
+        sweep: 1,
+        ..SendLimits::default()
+    };
+    // The page after the last file finds the end.
+    assert_eq!(r.round_with(a_page_a_turn).await.passes, 4);
+    assert!(r.state.settled.contains(&r.inc().tag()));
+
+    for i in 0..65 {
+        r.put(&format!("k{i:02}"), b"x", StorageClass::Standard)
+            .await;
+    }
+    for job in r.store.next_backup_batch(100).await.unwrap() {
+        let id = ObjectId::random().to_hex();
+        r.store
+            .begin_segment_send(&job, &job.segments[0].id, &id, 1)
+            .await
+            .unwrap();
+    }
+    assert_eq!(r.round().await.passes, 2);
+    assert_eq!(left(&r, PROJECT).await, 0);
+    r.assert_settled().await;
 }

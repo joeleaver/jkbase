@@ -89,7 +89,7 @@ impl CopyRig {
         }
     }
 
-    pub(super) fn item(&self) -> ItemId {
+    pub(in crate::offsite) fn item(&self) -> ItemId {
         let generation = self.r.inc().generation;
         self.r
             .control
@@ -427,7 +427,7 @@ async fn an_hourly_copy_names_the_nightly_lists_and_its_own() {
 
     let row =
         c.r.control
-            .latest_backup_copy(&item, Some(CopySchedule::Hourly))
+            .latest_backup_copy(&item, Some(CopySchedule::Hourly), now_unix())
             .unwrap()
             .unwrap();
     assert!(CopyRig::bucket_names(&c.hourly_s3, RECORDS).contains(&row.record.name));

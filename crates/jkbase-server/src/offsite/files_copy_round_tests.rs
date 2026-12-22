@@ -1,12 +1,13 @@
 //! Index copies across rounds: the per-project time budget and the resume, the round's limit
 //! and where the next starts, a delete's drain mid-copy, the per-item and per-tenant caps, and
-//! the backoff after a failure. Each project has a tenant of its own unless a test says so;
+//! the backoff after a failure, and copies dated in the future. Each project has a tenant of its own unless a test says so;
 //! one tenant's many are `files_copy_fair_tests`'. The rig is `files_copy_tests`'.
 
 use super::tests::{CopyRig, backdated, copy_rig, ids};
 use super::*;
 use crate::offsite::files_send::tests::{PROJECT, TENANT};
 use jkbase_backup::names::{OBJECTS, RECORDS};
+use jkbase_control::store::SentObject;
 use std::sync::Arc;
 
 const OTHER: &str = "proj2";
@@ -306,4 +307,31 @@ async fn a_failed_copy_backs_off() {
     assert_eq!((r.failed, r.nightly), (0, 1));
     assert!(state.failures.is_empty());
     assert_eq!(CopyRig::bucket_names(&c.r.s3, RECORDS).len(), 1);
+}
+
+/// A copy dated a month ahead, by a clock since set right, puts off neither the next nightly
+/// copy nor the next hourly one; the next nightly copy does, dated ahead or not.
+#[tokio::test]
+async fn a_copy_dated_in_the_future_puts_off_no_other() {
+    let mut c = copy_rig(true).await;
+    c.put_sent(&["a"]).await;
+    let item = c.item();
+    let ahead = |name: &str, schedule| {
+        let sent = SentObject {
+            name: name.into(),
+            version_id: "v".into(),
+        };
+        let taken = now_unix() + 30 * 24 * 3600;
+        c.r.control
+            .record_files_copy(&item, sent, taken, 1, schedule, None)
+            .unwrap();
+    };
+    let due_now = async || due(c.ctx(), &c.r.store, &item).await.unwrap();
+    ahead("r/n+", CopySchedule::Nightly);
+    assert_eq!(due_now().await, Some(CopySchedule::Nightly));
+    backdated(&c, &item, "r/n", 2 * 3600, CopySchedule::Nightly);
+    ahead("r/h+", CopySchedule::Hourly);
+    assert_eq!(due_now().await, Some(CopySchedule::Hourly));
+    backdated(&c, &item, "r/h", 0, CopySchedule::Hourly);
+    assert_eq!(due_now().await, None);
 }

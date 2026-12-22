@@ -45,7 +45,7 @@ use super::queue::Queue;
 use crate::slow_remote::keys::MoverKeys;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{CopyRecord, FileRole, ItemKind, RetireNote};
-use jkbase_control::store::{DataKeyState, SentObject, Store};
+use jkbase_control::store::{DataKeyState, SentObject, Store, is_to_come};
 use jkbase_seal::{Encoding, ObjectId};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -159,7 +159,10 @@ impl Worker {
             }
         }
         let due = match self.store.control_store_sent_unix() {
-            Ok(Some(t)) => now_unix().saturating_sub(t) >= CONTROL_STORE_EVERY_SECS,
+            Ok(Some(t)) => {
+                let now = now_unix();
+                is_to_come(t, now) || now.saturating_sub(t) >= CONTROL_STORE_EVERY_SECS
+            }
             Ok(None) => true,
             Err(e) => {
                 warn!(error = %e, "reading the control-store backup clock failed");

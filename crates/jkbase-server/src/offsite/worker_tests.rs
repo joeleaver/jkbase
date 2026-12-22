@@ -308,6 +308,19 @@ async fn a_delete_sends_a_retire_note_then_the_control_store_once() {
     assert_eq!(h.provider.keys().len(), before + 2);
 }
 
+/// A control-store copy dated a month ahead, by a clock since set right, doesn't put off the
+/// next; that one is dated right, so it does.
+#[tokio::test]
+async fn a_control_store_copy_dated_in_the_future_puts_off_no_other() {
+    let mut h = harness().await;
+    let ahead = super::now_unix() + 30 * 24 * 3600;
+    h.store.record_control_store_sent(ahead).unwrap();
+    for _ in 0..2 {
+        h.worker.round(vec![]).await;
+        assert_eq!(h.provider.keys(), ["control-store"]);
+    }
+}
+
 #[tokio::test]
 async fn a_failing_provider_changes_nothing_and_the_next_round_catches_up() {
     let mut h = harness().await;

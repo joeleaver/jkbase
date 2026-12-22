@@ -5,12 +5,17 @@
 //! **Read from the catalogue alone**, so a restart loses nothing: the newest nightly copy's row
 //! says when one was last finished, and for a project that never had one its Files item says
 //! since when one is due. [`note_due`] makes that item as soon as the project has an object
-//! store, not only when its first copy starts, so one whose turn never comes counts too. The
-//! item goes with the project's incarnation: a deleted project is not late, and one recreated
-//! counts from its own start.
+//! store, not only when its first copy starts, so one whose turn never comes counts too; until
+//! a copy starts it needs no retire note ([`Store::note_backup_item`]). The item goes with the
+//! project's incarnation: a deleted project is not late, and one recreated counts from its own
+//! start.
 //!
 //! **An empty object store counts:** its index is copied like any other. A project without one
 //! has nothing to copy.
+//!
+//! **A time still to come** ([`is_to_come`]: the clock was ahead, then set right) hides nothing.
+//! A copy so dated is passed over for the last one that isn't, or for the item's own start; if
+//! that too is to come, the project is late at once, as nothing says since when.
 //!
 //! Hourly copies don't count. They sit in a bucket that keeps them two days, and name nightly
 //! part lists.
@@ -19,7 +24,7 @@ use super::files_copy::FILES_ITEM;
 use crate::objectstore_service::ObjectStoreService;
 use anyhow::Result;
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_control::store::{BackupItem, CopySchedule, Project, Store};
+use jkbase_control::store::{BackupItem, CopySchedule, Project, Store, is_to_come};
 use std::collections::HashMap;
 use tracing::{error, warn};
 
@@ -36,7 +41,8 @@ pub(crate) struct LateCopy {
     pub(crate) item: ItemId,
     /// When the last one was finished; `None` if there never was one.
     pub(crate) last_unix: Option<u64>,
-    /// Since when it has gone without: `last_unix`, or when its first was due.
+    /// Since when it has gone without: `last_unix`, or when its first was due. Later than now
+    /// if the clock was set back since: how long is then unknown.
     pub(crate) since_unix: u64,
 }
 
@@ -69,7 +75,7 @@ async fn note_project(control: &Store, svc: &ObjectStoreService, project: &Proje
     };
     if files_item(control, project)?.is_none() && svc.root_in_use(&project.id).await? {
         // Refused if the project was deleted or recreated since it was listed.
-        control.backup_item(&project.id, generation, ItemKind::Files, FILES_ITEM)?;
+        control.note_backup_item(&project.id, generation, ItemKind::Files, FILES_ITEM)?;
     }
     Ok(())
 }
@@ -94,10 +100,14 @@ fn late_copy(control: &Store, project: &Project, now: u64) -> Result<Option<Late
     let Some((id, item)) = files_item(control, project)? else {
         return Ok(None);
     };
-    let last = control.latest_backup_copy(&id, Some(CopySchedule::Nightly))?;
-    let last_unix = last.map(|c| c.sent_unix);
+    let last = control.latest_backup_copy(&id, Some(CopySchedule::Nightly), now)?;
+    // Its data's time is no later than its end: the safe side if only the end is to come.
+    let last_unix = last.map(|c| match is_to_come(c.sent_unix, now) {
+        true => c.taken_unix,
+        false => c.sent_unix,
+    });
     let since_unix = last_unix.unwrap_or(item.created_unix);
-    let late = now.saturating_sub(since_unix) >= LATE_AFTER_SECS;
+    let late = is_to_come(since_unix, now) || now.saturating_sub(since_unix) >= LATE_AFTER_SECS;
     Ok(late.then(|| LateCopy {
         project_id: project.id.clone(),
         item: id,

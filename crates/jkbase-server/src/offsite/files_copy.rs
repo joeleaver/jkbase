@@ -53,8 +53,9 @@
 //! **When.** A nightly copy once about every day, whatever changed; an hourly one about every
 //! hour, only if the engine's copy sequence moved since the last copy of either kind (a named
 //! version, a write, a delete). Both are bounded per item and per tenant
-//! ([`FILES_COPIES_PER_DAY`]), so no tenant's churn buys more copies. A round is bounded in
-//! time and resumes at the owner after the last it served.
+//! ([`FILES_COPIES_PER_DAY`]), so no tenant's churn buys more copies. A copy dated in the future
+//! (the clock was ahead, then set right) puts off neither: the next is taken now, and counts.
+//! A round is bounded in time and resumes at the owner after the last it served.
 //!
 //! **Hostile tenants.** The index's bytes are the tenant's: it is sealed, never opened here
 //! beyond the engine's own reader of a copy it just wrote. Remote names are random
@@ -516,7 +517,7 @@ async fn due(ctx: CopyCtx<'_>, store: &ObjectStore, item: &ItemId) -> Result<Opt
     };
     let nightly = ctx
         .control
-        .latest_backup_copy(item, Some(CopySchedule::Nightly))?;
+        .latest_backup_copy(item, Some(CopySchedule::Nightly), now)?;
     if older(nightly, NIGHTLY_EVERY_SECS) {
         return Ok(Some(CopySchedule::Nightly));
     }
@@ -527,7 +528,7 @@ async fn due(ctx: CopyCtx<'_>, store: &ObjectStore, item: &ItemId) -> Result<Opt
     if copied == Some(seq) {
         return Ok(None);
     }
-    let latest = ctx.control.latest_backup_copy(item, None)?;
+    let latest = ctx.control.latest_backup_copy(item, None, now)?;
     Ok(older(latest, HOURLY_EVERY_SECS).then_some(CopySchedule::Hourly))
 }
 

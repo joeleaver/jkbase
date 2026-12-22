@@ -123,7 +123,7 @@ pub(super) async fn let_go(
     Ok(hand_over(control, store, inc).await? | counted)
 }
 
-/// One page of the sweep after segment `after`: orphans to the outbox, live versions' unnamed
+/// One page of the sweep, `rows` sent files after segment `after`: orphans to the outbox, live versions' unnamed
 /// files to the tail. Returns where the next page starts (`None`: done) and whether the
 /// ledger changed. Only with no send in flight.
 pub(super) async fn sweep_page(
@@ -131,8 +131,9 @@ pub(super) async fn sweep_page(
     store: &ObjectStore,
     inc: &Incarnation,
     after: Option<&str>,
+    rows: usize,
 ) -> Result<(Option<String>, bool)> {
-    let page = store.settle_uploads(after, SWEEP).await?;
+    let page = store.settle_uploads(after, rows).await?;
     let counted = count_files(control, inc, &page.unnamed, now_unix())?;
     Ok((page.next, counted))
 }
@@ -196,7 +197,7 @@ async fn count_all(
     }
     let mut after: Option<String> = None;
     loop {
-        let (next, _) = sweep_page(control, store, inc, after.as_deref()).await?;
+        let (next, _) = sweep_page(control, store, inc, after.as_deref(), SWEEP).await?;
         match next {
             Some(n) => after = Some(n),
             None => break,

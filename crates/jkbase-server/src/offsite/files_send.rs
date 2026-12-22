@@ -36,10 +36,15 @@
 //! ([`super::copy_turns`]; not their places, as a pass keeps all it did and nothing waits half
 //! done). An owner's turn is one [`SendLimits`], spent on passes over as many of its projects as
 //! fit, from the one after the last it reached. A pass cut short because the others had used
-//! some of it goes first in the next turn, with all of it. A round goes round the owners until
-//! each project had its pass or [`SendLimits::round`] is up, and the next goes on after the
-//! owner served last. So no tenant's churn, or thousand projects, cost another more than one
-//! turn a time round.
+//! some of it goes first in the next turn, with all of it; one that used a whole turn up goes
+//! after its owner's others. A round goes round the owners until no pass left more to do or
+//! [`SendLimits::round`] is up, and the next goes on after the owner served last. So no
+//! tenant's churn, or thousand projects, cost another more than one turn a time round.
+//!
+//! **An overrun is paid for** ([`Turns::charge`]) in turns the others take meanwhile: an owner
+//! with files left stays in the round, so the debt can't run down against nobody. It is
+//! forgiven only when nobody was kept waiting. An owner whose files can't go now (its key is
+//! pending, its limit reached, its uploads failing) isn't: no turn would help it this round.
 //!
 //! **Worst delays.** `B` is a turn's time, `L` how far one runs past it, `W` a round's, `P` the
 //! time from one round to the next, `A` the owners with files to send (or so many projects that
@@ -56,7 +61,7 @@
 //! steps: up to `B` more of sweeping, and the uploads [`files_resolve`] looks up.
 
 use super::copy_turns::Turns;
-use super::files_ledger::{Held, hand_over, let_go, sweep_page};
+use super::files_ledger::{Held, SWEEP, hand_over, let_go, sweep_page};
 use super::files_resolve::{Resolved, resolve};
 use super::now_unix;
 use crate::objectstore_service::ObjectStoreService;
@@ -92,6 +97,8 @@ pub(crate) struct SendLimits {
     pub(crate) wall: Duration,
     /// Longest one round's turns take, all owners together; the next round resumes after.
     pub(crate) round: Duration,
+    /// Sent files per page of a sweep: [`SWEEP`], smaller in tests.
+    pub(crate) sweep: usize,
 }
 
 impl SendLimits {
@@ -114,6 +121,7 @@ impl Default for SendLimits {
             bytes: 4 << 30,
             wall: Duration::from_secs(5 * 60),
             round: Duration::from_secs(30 * 60),
+            sweep: SWEEP,
         }
     }
 }
@@ -159,7 +167,8 @@ pub(crate) struct SendReport {
     pub(crate) failed: u64,
     /// The owner's limit refused the next version.
     pub(crate) refused: bool,
-    /// The pass's limits ended it with more to do.
+    /// The pass's limits ended it with more to send, sweep or resolve. What it did stays done,
+    /// so another pass gets further.
     pub(crate) cut: bool,
     /// A delete began draining the project.
     pub(crate) interrupted: bool,
@@ -192,8 +201,8 @@ pub(crate) struct RoundReport {
     pub(crate) ledger_changed: bool,
 }
 
-/// One round of turns, going on after the owner the previous round served last, until every
-/// project had its pass (module docs, "Shared by owner first").
+/// One round of turns, going on after the owner the previous round served last, until no pass
+/// left more to do (module docs, "Shared by owner first").
 pub(crate) async fn files_round(
     ctx: FilesCtx<'_>,
     keys: MoverKeys<'_>,
@@ -244,6 +253,9 @@ pub(crate) async fn files_round(
             }
             whole = false;
             state.turns.reach(&owner, &pid);
+            if pass.cut {
+                todo.push_back(pid); // still in the round, so a debt to it is paid in it
+            }
             match limits.after(&pass, ctx.limits, start.elapsed()) {
                 Some(left) => limits = left,
                 None => break,
@@ -302,8 +314,6 @@ struct Prepared {
     ledger: bool,
     /// Nothing is left to resolve or sweep: versions may be sent.
     ready: bool,
-    /// The pass's time ended the sweep.
-    cut: bool,
 }
 
 /// Step 2: resolve, sweep, release, hand over. Cut anywhere by a delete's drain: each step is
@@ -318,13 +328,14 @@ async fn prepare(
     let resolved = resolve(ctx.control, ctx.sender, store, inc, key)
         .await
         .context("resolving pending uploads")?;
-    let (mut ledger, mut cut) = (resolved.counted > 0, false);
+    let mut ledger = resolved.counted > 0;
     let tag = inc.tag();
     if !state.settled.contains(&tag) {
         let began = Instant::now();
         let mut after = state.sweeps.remove(&tag);
         loop {
-            let (next, counted) = sweep_page(ctx.control, store, inc, after.as_deref()).await?;
+            let (next, counted) =
+                sweep_page(ctx.control, store, inc, after.as_deref(), ctx.limits.sweep).await?;
             ledger |= counted;
             match next {
                 None => {
@@ -333,7 +344,6 @@ async fn prepare(
                 }
                 Some(n) if began.elapsed() >= ctx.limits.wall => {
                     state.sweeps.insert(tag.clone(), n);
-                    cut = true;
                     break;
                 }
                 Some(n) => after = Some(n),
@@ -350,15 +360,14 @@ async fn prepare(
             }
         }
         if !kept.is_empty() {
-            state.loose.insert(tag, kept);
+            state.loose.insert(tag.clone(), kept);
         }
     }
     ledger |= hand_over(ctx.control, store, inc).await?;
     Ok(Prepared {
         resolved,
         ledger,
-        ready: !resolved.more && !cut,
-        cut,
+        ready: !resolved.more && state.settled.contains(&tag),
     })
 }
 
@@ -382,8 +391,8 @@ pub(crate) async fn send_project(
     };
     report.resolved = prepared.resolved;
     report.ledger = prepared.ledger;
-    report.cut = prepared.cut;
     if !prepared.ready {
+        report.cut = true;
         return Ok(report);
     }
 
