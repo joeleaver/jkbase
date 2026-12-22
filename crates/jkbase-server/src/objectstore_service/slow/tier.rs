@@ -174,7 +174,7 @@ impl ObjectStoreService {
     }
 
     /// The project is registered and its root exists.
-    async fn root_in_use(&self, project_id: &str) -> Result<bool> {
+    pub(crate) async fn root_in_use(&self, project_id: &str) -> Result<bool> {
         if !is_valid_project_id(project_id) || self.control.get_project(project_id)?.is_none() {
             return Ok(false);
         }

@@ -30,11 +30,38 @@
 //!    ([`files_ledger::let_go`], P0-LED-2); if that fails the booking is kept.
 //!
 //! **Who sends.** One sender, on the off-host job's own low-priority thread, one pass at a
-//! time; reservations are reset at its start ([`FilesState`]). Passes are bounded
-//! ([`SendLimits`]) and a round resumes at the project after the last it reached, so no
-//! tenant's churn holds every other project's files back.
+//! time; reservations are reset at its start ([`FilesState`]).
+//!
+//! **Shared by owner first**, then among that owner's projects, with the index copies' turns
+//! ([`super::copy_turns`]; not their places, as a pass keeps all it did and nothing waits half
+//! done). An owner's turn is one [`SendLimits`], spent on passes over as many of its projects as
+//! fit, from the one after the last it reached. A pass cut short because the others had used
+//! some of it goes first in the next turn, with all of it; one that used a whole turn up goes
+//! after its owner's others. A round goes round the owners until no pass left more to do or
+//! [`SendLimits::round`] is up, and the next goes on after the owner served last. So no
+//! tenant's churn, or thousand projects, cost another more than one turn a time round.
+//!
+//! **An overrun is paid for** ([`Turns::charge`]) in turns the others take meanwhile: an owner
+//! with files left stays in the round, so the debt can't run down against nobody. It is
+//! forgiven only when nobody was kept waiting. An owner whose files can't go now (its key is
+//! pending, its limit reached, its uploads failing) isn't: no turn would help it this round.
+//!
+//! **Worst delays.** `B` is a turn's time, `L` how far one runs past it, `W` a round's, `P` the
+//! time from one round to the next, `A` the owners with files to send (or so many projects that
+//! looking through them takes a turn):
+//!
+//! - an owner's next turn starts within `R = ceil(A * (B + L) / W) * P`, and `1 + floor(L / B)`
+//!   times that if its last ran over: such a turn is charged ([`Turns::charge`]);
+//! - a project's next pass starts within `R * (1 + 2 * own)`, `own` being the turns' worth its
+//!   owner's other projects have to send, one each at most: twice, as each may be cut short
+//!   once before its whole turn. If its own is cut short, a whole turn is the owner's next.
+//!
+//! No other owner's number of projects appears. `A` does, and nothing caps it, as for copies.
+//! `L` is one version's upload, which only its owner's storage quota limits, or a pass's first
+//! steps: up to `B` more of sweeping, and the uploads [`files_resolve`] looks up.
 
-use super::files_ledger::{Held, hand_over, let_go, sweep_page};
+use super::copy_turns::Turns;
+use super::files_ledger::{Held, SWEEP, hand_over, let_go, sweep_page};
 use super::files_resolve::{Resolved, resolve};
 use super::now_unix;
 use crate::objectstore_service::ObjectStoreService;
@@ -47,7 +74,8 @@ use jkbase_control::store::{LedgerOwner, Store};
 use jkbase_objectstore::{BackupJob, MarkOutcome, ObjectError, ObjectStore, SegRef, SentSegment};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use tokio_util::io::StreamReader;
 use tracing::{info, warn};
 
@@ -55,20 +83,35 @@ use tracing::{info, warn};
 const BATCH: usize = 64;
 /// Versions failing in a row that end a pass: the provider is likely down.
 const MAX_FAILURES_IN_A_ROW: u64 = 3;
-/// Longest one round's passes take, all projects together; the next round resumes after.
-const ROUND_WALL: Duration = Duration::from_secs(30 * 60);
 /// Versions let go of while live, per incarnation, kept to release once they no longer are;
 /// past it the incarnation is swept again instead.
 const MAX_LOOSE: usize = 256;
 
-/// How much one project's pass may do before the next project's turn. Checked between
-/// versions: one already sending finishes.
+/// How much one owner's turn may do before the next owner's, its projects' passes together, so
+/// also the most one pass may. Checked between versions: one already sending finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SendLimits {
     pub(crate) versions: u64,
     /// Sealed bytes sent.
     pub(crate) bytes: u64,
     pub(crate) wall: Duration,
+    /// Longest one round's turns take, all owners together; the next round resumes after.
+    pub(crate) round: Duration,
+    /// Sent files per page of a sweep: [`SWEEP`], smaller in tests.
+    pub(crate) sweep: usize,
+}
+
+impl SendLimits {
+    /// What `pass` left of the turn, `took` long so far; `None` if any of it is used up.
+    fn after(self, pass: &SendReport, turn: Self, took: Duration) -> Option<Self> {
+        let left = Self {
+            versions: self.versions.saturating_sub(pass.tried),
+            bytes: self.bytes.saturating_sub(pass.bytes),
+            wall: turn.wall.saturating_sub(took),
+            ..turn
+        };
+        (left.versions > 0 && left.bytes > 0 && !left.wall.is_zero()).then_some(left)
+    }
 }
 
 impl Default for SendLimits {
@@ -77,6 +120,8 @@ impl Default for SendLimits {
             versions: 1_000,
             bytes: 4 << 30,
             wall: Duration::from_secs(5 * 60),
+            round: Duration::from_secs(30 * 60),
+            sweep: SWEEP,
         }
     }
 }
@@ -111,6 +156,8 @@ pub(crate) struct FilesCtx<'a> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct SendReport {
     pub(crate) resolved: Resolved,
+    /// Versions begun, however they ended.
+    pub(crate) tried: u64,
     /// Versions named, and the files and sealed bytes sent for them.
     pub(crate) named: u64,
     pub(crate) files: u64,
@@ -120,6 +167,9 @@ pub(crate) struct SendReport {
     pub(crate) failed: u64,
     /// The owner's limit refused the next version.
     pub(crate) refused: bool,
+    /// The pass's limits ended it with more to send, sweep or resolve. What it did stays done,
+    /// so another pass gets further.
+    pub(crate) cut: bool,
     /// A delete began draining the project.
     pub(crate) interrupted: bool,
     /// The ledger's tail or named total moved: its control-store copy is due.
@@ -127,7 +177,7 @@ pub(crate) struct SendReport {
 }
 
 /// The sender's memory across rounds.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct FilesState {
     started: bool,
     /// Incarnations ([`Incarnation::tag`]) swept this process.
@@ -137,8 +187,8 @@ pub(crate) struct FilesState {
     /// Versions let go of while live, by incarnation: their files stay for the retry, and go
     /// to the outbox once the version is neither live nor named.
     loose: HashMap<String, Vec<BackupJob>>,
-    /// Where the next round starts: the first project id after this one.
-    after: Option<String>,
+    /// Whose turn is next. Nothing is ever half done: its places stay empty.
+    turns: Turns<()>,
 }
 
 /// Why a round left a project for later.
@@ -151,8 +201,8 @@ pub(crate) struct RoundReport {
     pub(crate) ledger_changed: bool,
 }
 
-/// One round over every project, one bounded pass each, resuming after the last project the
-/// previous round reached.
+/// One round of turns, going on after the owner the previous round served last, until no pass
+/// left more to do (module docs, "Shared by owner first").
 pub(crate) async fn files_round(
     ctx: FilesCtx<'_>,
     keys: MoverKeys<'_>,
@@ -164,38 +214,59 @@ pub(crate) async fn files_round(
         ctx.control.reset_backup_reservations()?;
         state.started = true;
     }
-    let mut ids: Vec<String> = ctx
-        .control
-        .list_projects()?
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
-    ids.sort_unstable();
-    let start = state
-        .after
-        .as_ref()
-        .map_or(0, |a| ids.partition_point(|id| id <= a));
-    let n = start.min(ids.len());
-    ids.rotate_left(n);
+    // Whose a project is, as of now: one deleted and registered to another since is sent on this
+    // owner's turn, but booked, under its gate, against the new one's limit.
+    let mut ring = state.turns.begin(&ctx.control.list_projects()?);
     let began = Instant::now();
     let mut report = RoundReport::default();
-    for pid in ids {
-        if began.elapsed() >= ROUND_WALL {
+    let mut turns = 0u64;
+    while let Some((owner, mut todo)) = ring.pop_front() {
+        // At least one turn a round, so a round always moves on.
+        if turns > 0 && began.elapsed() >= ctx.limits.round {
             return Ok(report);
         }
-        match project_pass(ctx, keys, svc, state, &pid).await {
-            Ok(Some(pass)) => {
-                report.passes += 1;
-                report.ledger_changed |= pass.ledger;
-                log_pass(&pid, &pass);
-            }
-            Ok(None) => report.keys_pending = true,
-            Err(e) => warn!(project = %pid, error = %format!("{e:#}"),
-                "off-host files: pass failed; retried next round"),
+        if !state.turns.visit(&owner) {
+            ring.push_back((owner, todo));
+            continue;
         }
-        state.after = Some(pid);
+        turns += 1;
+        let start = Instant::now();
+        let mut limits = ctx.limits;
+        let mut whole = true;
+        while let Some(pid) = todo.pop_front() {
+            let mut pass = SendReport::default();
+            match project_pass(FilesCtx { limits, ..ctx }, keys, svc, state, &pid).await {
+                Ok(Some(done)) => {
+                    report.passes += 1;
+                    report.ledger_changed |= done.ledger;
+                    log_pass(&pid, &done);
+                    pass = done;
+                }
+                Ok(None) => report.keys_pending = true,
+                Err(e) => warn!(project = %pid, error = %format!("{e:#}"),
+                    "off-host files: pass failed; retried next round"),
+            }
+            if pass.cut && !whole {
+                // Cut off by its owner's other projects: first in the next turn, a whole one.
+                todo.push_front(pid);
+                break;
+            }
+            whole = false;
+            state.turns.reach(&owner, &pid);
+            if pass.cut {
+                todo.push_back(pid); // still in the round, so a debt to it is paid in it
+            }
+            match limits.after(&pass, ctx.limits, start.elapsed()) {
+                Some(left) => limits = left,
+                None => break,
+            }
+        }
+        state.turns.charge(&owner, start.elapsed(), ctx.limits.wall);
+        if !todo.is_empty() {
+            ring.push_back((owner, todo));
+        }
     }
-    state.after = None;
+    state.turns.idle();
     Ok(report)
 }
 
@@ -257,13 +328,14 @@ async fn prepare(
     let resolved = resolve(ctx.control, ctx.sender, store, inc, key)
         .await
         .context("resolving pending uploads")?;
-    let (mut ledger, mut ready) = (resolved.counted > 0, !resolved.more);
+    let mut ledger = resolved.counted > 0;
     let tag = inc.tag();
     if !state.settled.contains(&tag) {
         let began = Instant::now();
         let mut after = state.sweeps.remove(&tag);
         loop {
-            let (next, counted) = sweep_page(ctx.control, store, inc, after.as_deref()).await?;
+            let (next, counted) =
+                sweep_page(ctx.control, store, inc, after.as_deref(), ctx.limits.sweep).await?;
             ledger |= counted;
             match next {
                 None => {
@@ -272,7 +344,6 @@ async fn prepare(
                 }
                 Some(n) if began.elapsed() >= ctx.limits.wall => {
                     state.sweeps.insert(tag.clone(), n);
-                    ready = false;
                     break;
                 }
                 Some(n) => after = Some(n),
@@ -289,14 +360,14 @@ async fn prepare(
             }
         }
         if !kept.is_empty() {
-            state.loose.insert(tag, kept);
+            state.loose.insert(tag.clone(), kept);
         }
     }
     ledger |= hand_over(ctx.control, store, inc).await?;
     Ok(Prepared {
         resolved,
         ledger,
-        ready,
+        ready: !resolved.more && state.settled.contains(&tag),
     })
 }
 
@@ -321,12 +392,13 @@ pub(crate) async fn send_project(
     report.resolved = prepared.resolved;
     report.ledger = prepared.ledger;
     if !prepared.ready {
+        report.cut = true;
         return Ok(report);
     }
 
     let began = Instant::now();
     let mut passed: HashSet<(String, String, u64)> = HashSet::new();
-    let (mut tried, mut in_a_row) = (0u64, 0u64);
+    let mut in_a_row = 0u64;
     'pass: loop {
         let jobs = store.next_backup_batch(BATCH + passed.len()).await?;
         let fresh: Vec<_> = jobs
@@ -337,14 +409,17 @@ pub(crate) async fn send_project(
             break;
         }
         for job in fresh {
-            if tried >= ctx.limits.versions
-                || report.bytes >= ctx.limits.bytes
-                || began.elapsed() >= ctx.limits.wall
-                || in_a_row >= MAX_FAILURES_IN_A_ROW
-            {
+            if in_a_row >= MAX_FAILURES_IN_A_ROW {
                 break 'pass;
             }
-            tried += 1;
+            if report.tried >= ctx.limits.versions
+                || report.bytes >= ctx.limits.bytes
+                || began.elapsed() >= ctx.limits.wall
+            {
+                report.cut = true;
+                break 'pass;
+            }
+            report.tried += 1;
             passed.insert((job.bucket.clone(), job.key.clone(), job.change));
             let todo: Vec<&SegRef> = job
                 .segments
@@ -533,6 +608,9 @@ fn log_pass(pid: &str, r: &SendReport) {
     }
 }
 
+#[cfg(test)]
+#[path = "files_send_fair_tests.rs"]
+mod fair_tests;
 #[cfg(test)]
 #[path = "files_send_tests.rs"]
 pub(super) mod tests;

@@ -16,6 +16,7 @@ pub(crate) mod files_ledger;
 mod files_resolve;
 pub(crate) mod files_send;
 pub(crate) mod keys;
+mod late_copies;
 mod part_lists;
 mod priority;
 mod queue;
