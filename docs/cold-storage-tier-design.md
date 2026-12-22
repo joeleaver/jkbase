@@ -353,6 +353,7 @@ So another tenant's number of projects doesn't matter, and up to four owners wit
 first, and its projects share it. A version already uploading when the turn ends is finished, and an owner whose turn takes two whole turns or more sits out the extra ones. A project
 cut short because its owner's others had used part of the turn goes first in the next, with a whole one. A round goes round the owners until nobody has files left that can go, or 30 minutes are up.
 Turns sat out count only while others take theirs, and are forgiven only when a round ends with nobody left waiting.
+A turn cut off having got nowhere, because its uploads fail (a stalled provider can hold one for 10 minutes), isn't repeated in the same round: it would make up most of it.
 With `A` owners that have files to send, and `L` the longest a turn runs over:
 
 | | Worst case |
@@ -367,7 +368,15 @@ We haven't measured it.
 two days, or none within two days of its first falling due. Both times are in the catalogue, so restarts don't reset them.
 A time more than 10 minutes in the future, from a clock that was ahead and then set right, is ignored: it puts off neither the report nor the next copy, and doesn't count against the
 copies allowed a day. So one such correction allows at most one more day's copies. `late_copies` returns the same list for a later alert or the console.
-It doesn't cover files that wait to be sent: nothing records since when one has waited, only in which order.
+
+**Nor do files wait in silence.** A nightly copy finishes without the files still queued, so it isn't late however long they wait. The project's index therefore keeps, for each file,
+since when it has held something that is not backed up. Overwriting it doesn't start that anew, so a file that changes too often ever to be sent looks as old as it is. It ends when
+the version that is live has been sent, or the file is deleted. If an older version arrives while a newer one is live, the wait counts from when the newer one was written.
+About once a day the server logs an error for each project with files that have waited two days or more: how many, how large and since when, never a name. A project's files count from when its
+first copy fell due at the earliest, so turning backups on doesn't report everything already there, and a time still to come counts as too long.
+
+That time is **index layout 5**. A layout-4 index is upgraded when first opened: what is already queued then counts from that moment, as nothing says how long it had waited. An older server
+refuses a layout-5 index, so going back needs the index as it was. Copies of either layout can be restored, and the keeper must accept both.
 
 A restart forgets the turns, the places and the queue: half-done copies start again, and the bounds count from the restart.
 
@@ -430,7 +439,12 @@ At a 100 GB quota the worst case is 200 GB: $0.81 a month to keep, and at most t
 - **At the limit, uploads to us still work, but new versions wait to be sent.** The last version that reached Virginia stays, and keeps
   its lock, until a newer one arrives. Waiting files go as older versions expire, within 30 days. Mail can't leave messages out, so its whole copy
   waits and the last good one stays.
-- **Nobody finds out too late.** The tenant sees the files that aren't backed up in the console and CLI, and gets an email. We get an alert at 80% and at the limit.
+- **Nobody finds out too late.** `jkbase backup` shows the project's owner the last good copies, how much of the limit is used, and how many files wait, since when and why
+  (queued, limit reached, key pending, sending failing); `--files` lists them. The limit is shown to the owner alone, as it tells of all their projects. The console is to show the same.
+- **We get an alert at 80% and at the limit,** an error in the server's log, once each time an owner crosses one. A level is only left 5 points below where it was entered, so use that
+  hovers there says nothing twice. A crash can repeat an alert but not lose one.
+- **The tenant is to get an email too, but nothing can send it yet.** It needs a sender for the platform's own mail, apart from any project's, verified account addresses (today's are
+  taken as typed), and managed mail switched on. Until then the notices wait in the control store, joined into at most one for each owner that says from where to where its level went.
 
 Databases, mail trees and disks are limited another way: one copy a night, plus one on demand per tenant per day. Deleting and recreating them doesn't reset that.
 The nightly copies alone come to about 31 full copies: a 100 GB database costs up to about $13 a month to keep, plus weekly checks and any on-demand copies, which database and disk prices must cover.

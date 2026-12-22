@@ -721,6 +721,23 @@ bytes on their own "Awaiting release" line, apart from the slow estimate.
 file's local copy is freed, losing the provider copy loses the file. Deleting is final, and the slow
 tier is not a backup of itself.
 
+### Backups off the server
+
+Where the operator has turned them on, the server sends encrypted copies of what a project stores to
+another provider. `jkbase backup` tells you, as the project's owner, how that stands:
+
+```bash
+jkbase backup                 # last copies, share of the limit used, and what waits and why
+jkbase backup --files         # the files not backed up as they are now, a page at a time
+jkbase backup --json          # the same as JSON (also with --files)
+```
+
+- **It says OFF when the server sends no backups.** `jkbase db backup` is separate: those copies stay
+  on the server.
+- **There is a limit, for all your projects together.** Copies of files you overwrite or delete count
+  until they expire. Once the limit is reached, new and changed files wait until older copies expire.
+- **A file that waits is not backed up as it is now,** whatever the date of the last copy.
+
 ---
 
 ## Routing & custom domains
@@ -1006,6 +1023,7 @@ guest_port   = 9987              # REQUIRED — the loopback port your service b
 | `jkbase logs [-f] [--service X] [-n N] [--json]` | Tail server logs (`-f` to follow) |
 | `jkbase usage` | Month-to-date metered usage (CPU, bandwidth, storage, build-minutes) |
 | `jkbase slow-tier` | Slow storage tier: stored (and not yet moved), budget, reads, estimated cost |
+| `jkbase backup [--files [--after V] [--limit N]] [--json]` | Backups off the server: last copies, share of the account's limit used, and files not backed up yet, and why |
 | `jkbase quota [--set-storage-gib N] [--set-bandwidth-gib N] [--set-build-minutes N]` | Show / restrict per-project quotas |
 | `jkbase secret set\|list\|rm` | Manage secrets |
 | `jkbase access-key issue\|list\|rm` | Manage S3 object-store access keys |
