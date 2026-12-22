@@ -627,14 +627,20 @@ async fn a_round_that_sends_nothing_still_notes_and_reports_late_copies() {
 /// owner's notice then waits for a way to mail it. Expired rows go about daily.
 #[tokio::test]
 async fn a_round_that_sends_nothing_still_tells_of_a_limit_reached() {
-    use jkbase_control::store::{LedgerOwner, LimitLevel, Reserve};
+    use jkbase_control::store::{LedgerOwner, LimitLevel};
     let mut h = harness().await;
     h.provider.lock_days.store(0, Ordering::SeqCst); // the wrong lock
     h.project_with_tar("p");
     let owner = LedgerOwner::Tenant("t1");
     let limit = h.store.backup_usage(owner, now_unix()).unwrap().limit;
-    let all = h.store.reserve_backup(owner, limit.bytes, 1, now_unix());
-    assert_eq!(all.unwrap(), Reserve::Granted);
+    let generation = h.store.project_generation("p").unwrap().unwrap();
+    // As a send ends: what landed is named, then its booking given back.
+    let landed = |bytes| {
+        let named = h.store.set_backup_named("p", &generation, bytes, 1);
+        assert_eq!(named.unwrap(), Some(true));
+        h.store.release_backup(owner, 0, 0, now_unix()).unwrap();
+    };
+    landed(limit.bytes);
     let told = report_limits(&h.store).unwrap();
     assert_eq!(told.len(), 1);
     assert_eq!(
@@ -643,9 +649,7 @@ async fn a_round_that_sends_nothing_still_tells_of_a_limit_reached() {
     );
     assert!(report_limits(&h.store).unwrap().is_empty(), "once");
 
-    h.store.reset_backup_reservations().unwrap();
-    let none = h.store.reserve_backup(owner, 0, 0, now_unix());
-    assert_eq!(none.unwrap(), Reserve::Granted);
+    landed(1);
     assert_eq!(h.store.backup_alerts().unwrap().len(), 1, "back down");
     h.worker.round(vec![]).await;
     assert!(h.provider.keys().is_empty(), "nothing sent");
