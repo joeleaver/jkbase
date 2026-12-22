@@ -8,10 +8,13 @@
 //! the delete queue that no index names are queued again by the provider check, which runs once
 //! the marker is gone.
 
-use super::install::{self, Named, Places};
+use super::super::files_ledger::drained_total;
+use super::super::files_send::Incarnation;
+use super::install::{self, Named, Places, contained};
 use crate::objectstore_service::is_valid_project_id;
 use anyhow::{Context, Result, ensure};
 use jkbase_control::store::Store;
+use jkbase_objectstore::ObjectStore;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -55,8 +58,14 @@ pub(crate) async fn abandon(
     }
     if exchanged {
         // Unread, the live index vouches for nothing, and more is counted.
-        let kept = Named::by(&p.live).await.unwrap_or_default();
-        install::settle_unread(control, &p, &m, &kept.segments, now)?;
+        let was = m.incarnation();
+        let (kept, total) = named(control, &p.live, &was).await.unwrap_or_default();
+        install::count(control, &p, &m, &was, kept, now).await?;
+        // After the tail (P0-LED-1). Left at the replaced store's, it would be counted again by the
+        // next restore that has to go by a bound. Nothing to set for a project that is gone.
+        if let Some((bytes, files)) = total {
+            control.set_backup_named(&was.id, &was.generation, bytes, files)?;
+        }
     }
     p.lower_marker()?;
     if p.swapped(&m)? {
@@ -68,4 +77,18 @@ pub(crate) async fn abandon(
         exchanged,
         replaced: Some(aside).filter(|d| exchanged && d.exists()),
     })
+}
+
+/// What the store at `live` names off-host: which files, and the total to set for `inc`, its
+/// outbox handed over first. The server may have run on it since the exchange.
+async fn named(
+    control: &Store,
+    live: &Path,
+    inc: &Incarnation,
+) -> Result<(Named, Option<(u64, u64)>)> {
+    let kept = Named::by(live).await?;
+    let (control, root, inc) = (control.clone(), live.to_path_buf(), inc.clone());
+    let total =
+        contained(async move { drained_total(&control, &ObjectStore::open(root)?, &inc).await });
+    Ok((kept, total.await?.0))
 }

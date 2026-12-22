@@ -259,13 +259,19 @@ pub(super) async fn count_replaced(
 }
 
 /// Bytes and files off-host that a replaced root at `old_root` may alone have known of, when its
-/// index can't be read to say (P0-LED: never less than is locked).
+/// index can't be read to say.
 ///
 /// `held` is the ledger's own account from before the exchange ([`Store::backup_held`]): all the
 /// index named or had yet to hand over. It misses what a send cut off by a crash had uploaded, once
 /// the next start dropped its booking; those are sealed copies of segments still on disk, so
 /// every one there the restored index doesn't name (`kept`, segment ids) counts too. Files both
 /// indexes name count twice until the lock runs out.
+///
+/// **Never less than is locked (P0-LED), but for one case:** a crash cuts off a send, the next
+/// start drops its booking, and its object is deleted or overwritten (the segment files go too)
+/// before that start's passes have resolved and swept the project. Only the index knew of those
+/// uploads then: if it breaks before they are swept, they are counted nowhere until their lock
+/// runs out. At most what one version's send had uploaded, per such crash.
 pub(super) fn unread_bound(
     old_root: &std::path::Path,
     kept: &std::collections::HashSet<String>,
@@ -283,22 +289,33 @@ pub(super) fn unread_bound(
     Ok(held.plus(on_disk))
 }
 
-/// Move `store`'s outbox to the tail of `inc`, then set its named total. The total is read
-/// FIRST: a version a tenant unnames meanwhile is then in both, never in neither. With rows
-/// left over (a tenant unnaming faster than [`MAX_DRAINS`] reads), the total is left as it
-/// was: it may still name what the left-over rows hold, which errs toward counting them twice.
+/// Move `store`'s outbox to the tail of `inc`, then set its named total ([`drained_total`]).
 /// `Ok(changed)`: whether the tail or the named total moved.
 pub(super) async fn hand_over(
     control: &Store,
     store: &ObjectStore,
     inc: &Incarnation,
 ) -> Result<bool> {
+    let (named, counted) = drained_total(control, store, inc).await?;
+    Ok(match named {
+        Some(named) => set_named(control, inc, named)? | counted,
+        None => counted,
+    })
+}
+
+/// Move `store`'s outbox to the tail of `inc`; returns the named total that may be set now, and
+/// whether the tail moved. The total is read FIRST: a version a tenant unnames meanwhile is then
+/// in both, never in neither. With rows left over (a tenant unnaming faster than [`MAX_DRAINS`]
+/// reads) there is none to set: the old one may still name what those rows hold, which errs
+/// toward counting them twice.
+pub(super) async fn drained_total(
+    control: &Store,
+    store: &ObjectStore,
+    inc: &Incarnation,
+) -> Result<(Option<(u64, u64)>, bool)> {
     let named = store.backup_named().await?;
     let (counted, done) = drain_outbox(control, store, inc).await?;
-    if !done {
-        return Ok(counted);
-    }
-    Ok(set_named(control, inc, named)? | counted)
+    Ok((done.then_some(named), counted))
 }
 
 /// Up to [`MAX_DRAINS`] outbox reads into the tail: `(any counted, outbox empty)`.
@@ -321,11 +338,7 @@ async fn drain_outbox(
     Ok((counted, false))
 }
 
-pub(super) async fn named_total(
-    control: &Store,
-    store: &ObjectStore,
-    inc: &Incarnation,
-) -> Result<bool> {
+async fn named_total(control: &Store, store: &ObjectStore, inc: &Incarnation) -> Result<bool> {
     let named = store.backup_named().await?;
     set_named(control, inc, named)
 }

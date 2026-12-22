@@ -16,7 +16,7 @@
 //!   is read under [`contained`]. The replaced one may be past reading: its off-host files are
 //!   then counted by a bound (P0-LED), and the restore finishes.
 
-use super::super::files_ledger::{count_replaced, named_total, unread_bound};
+use super::super::files_ledger::{count_replaced, hand_over, unread_bound};
 use super::super::files_send::Incarnation;
 use super::{Request, Step};
 use crate::slow_remote::provider_check::RESTORE_MARKER;
@@ -56,6 +56,15 @@ pub(super) struct Marker {
 impl Marker {
     fn owner(&self) -> LedgerOwner<'_> {
         LedgerOwner::of(self.tenant.as_deref(), &self.project)
+    }
+
+    /// Whose store was replaced; it may be gone.
+    pub(super) fn incarnation(&self) -> Incarnation {
+        Incarnation {
+            id: self.project.clone(),
+            generation: self.generation.clone(),
+            tenant: self.tenant.clone(),
+        }
     }
 }
 
@@ -272,22 +281,10 @@ pub(super) async fn finish(
                       end this restore with --abandon, then restore again";
     let kept = Named::by(&p.live).await.context(unreadable)?;
     let replaced = Some(p.aside(m)).filter(|d| d.exists());
-    let counted = {
-        let (control, old, now) = (control.clone(), p.aside(m), req.now);
-        let (files, project) = (kept.files, project.clone());
-        contained(async move { count_replaced(&control, &old, &files, &project, now).await }).await
-    };
-    match counted {
-        Ok(()) => settle(control, m, Usage::default(), req.now)?,
-        Err(e) => {
-            warn!(project = %project.id, error = format!("{e:#}"),
-                "the replaced index can't be read; counting its off-host files by a bound");
-            settle_unread(control, p, m, &kept.segments, req.now)?;
-        }
-    }
+    count(control, p, m, project, kept, req.now).await?;
     req.done(Step::Counted)?;
     let (c, live, inc) = (control.clone(), p.live.clone(), project.clone());
-    contained(async move { named_total(&c, &ObjectStore::open(live)?, &inc).await })
+    contained(async move { hand_over(&c, &ObjectStore::open(live)?, &inc).await })
         .await
         .context(unreadable)?;
     remove_tree(&p.staging)?;
@@ -299,15 +296,31 @@ pub(super) async fn finish(
     Ok(replaced)
 }
 
-/// Count what `m`'s replaced store may alone have named, its index unread or gone.
-pub(super) fn settle_unread(
+/// Count the off-host files only `m`'s replaced store knew of, `kept` being what the live one
+/// names: by file id, which counts each once however many restores replace a store naming it, or
+/// by a bound if that index can't be read or `project` is gone.
+pub(super) async fn count(
     control: &Store,
     p: &Places,
     m: &Marker,
-    kept: &HashSet<String>,
+    project: &Incarnation,
+    kept: Named,
     now: u64,
 ) -> Result<()> {
-    settle(control, m, unread_bound(&p.aside(m), kept, m.held)?, now)
+    let counted = {
+        let (control, old, project) = (control.clone(), p.aside(m), project.clone());
+        let files = kept.files;
+        contained(async move { count_replaced(&control, &old, &files, &project, now).await }).await
+    };
+    match counted {
+        Ok(()) => settle(control, m, Usage::default(), now),
+        Err(e) => {
+            warn!(project = %project.id, error = format!("{e:#}"),
+                "can't count the replaced store's off-host files one by one; using a bound");
+            let unread = unread_bound(&p.aside(m), &kept.segments, m.held)?;
+            settle(control, m, unread, now)
+        }
+    }
 }
 
 /// Once per restore, whoever finishes it.
@@ -320,7 +333,7 @@ fn settle(control: &Store, m: &Marker, unread: Usage, now: u64) -> Result<()> {
 #[derive(Default)]
 pub(super) struct Named {
     files: HashSet<String>,
-    pub(super) segments: HashSet<String>,
+    segments: HashSet<String>,
 }
 
 impl Named {

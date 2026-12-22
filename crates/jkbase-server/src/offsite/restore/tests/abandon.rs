@@ -52,17 +52,34 @@ async fn one_given_up_after_the_exchange_keeps_both_stores_and_counts_once() {
         let (old, used) = (contents(&d.live()).await, d.usage().used());
         crash(&d, &one, at).await;
         let live = contents(&d.live()).await;
-        let counted = d.usage().used();
         let a = d.abandon().await.unwrap();
         assert!(a.exchanged && !d.marker().exists());
         assert_eq!(contents(&a.replaced.unwrap()).await, old, "{at:?}");
         assert_eq!(contents(&d.live()).await, live, "{at:?}");
-        assert!(d.usage().used().bytes >= used.bytes, "{at:?}");
-        if at != Step::Exchanged {
-            assert_eq!(d.usage().used(), counted, "{at:?}");
-        }
+        assert_eq!(d.usage().used(), used, "{at:?}");
+        d.assert_named_total().await;
         assert!(d.abandon().await.is_err(), "ended");
     }
+}
+
+/// Each round's restore has its own nonce, so only file ids can tell what was counted before.
+#[tokio::test]
+async fn restores_given_up_again_and_again_count_a_file_once() {
+    let (d, one, two) = two_copies().await;
+    let used = d.usage().used();
+    for at in [Step::Exchanged, Step::Counted, Step::Settled] {
+        crash(&d, &one, at).await;
+        d.abandon().await.unwrap();
+        // "c", which only the first replaced store named, is in the tail; the rest are named.
+        assert_eq!(d.usage().used(), used, "{at:?}");
+    }
+    // Named again, it counts there too, and still once in the tail.
+    crash(&d, &two, Step::Exchanged).await;
+    d.abandon().await.unwrap();
+    let both = d.usage();
+    assert_eq!((both.named, both.tail.files), (used, 1));
+    d.restored(&d.host(), &one).await;
+    assert_eq!(d.usage().used(), used);
 }
 
 /// Nothing the project's own restore can do applies any more, and its marker stops every other.

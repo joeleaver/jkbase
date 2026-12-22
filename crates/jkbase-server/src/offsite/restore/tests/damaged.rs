@@ -99,18 +99,21 @@ async fn files_of_a_lost_store_stay_counted() {
     d.assert_named_total().await;
 }
 
-/// The restored store is live and then breaks: finishing says so, and there is a way on.
+/// The restored store is live and then breaks: finishing says so, and there is a way on. The
+/// replaced index can still be read, so its files are counted one by one: all but "e", which no
+/// journal says was ever sent.
 #[tokio::test]
 async fn a_restored_store_that_breaks_before_the_end_can_be_restored_again() {
     for (what, how) in HARMS {
-        let (d, copy, want, locked) = since().await;
+        let (d, copy, want, _) = since().await;
+        let locked = d.usage().used();
         crash(&d, &copy, Step::Exchanged).await;
         harm(&d.live(), how);
         let e = d.run(&d.host(), request(&copy)).await.unwrap_err();
         assert!(e.to_string().contains("--abandon"), "{what}: {e:#}");
         let a = super::super::abandon::abandon(&d.control, &d.data, PROJECT, now_unix());
         assert!(a.await.unwrap().exchanged);
-        assert!(d.usage().tail.bytes >= locked, "{what}");
+        assert_eq!(d.usage().tail, locked, "{what}");
         d.restored(&d.host(), &copy).await;
         assert_eq!(contents(&d.live()).await, want, "{what}");
     }
