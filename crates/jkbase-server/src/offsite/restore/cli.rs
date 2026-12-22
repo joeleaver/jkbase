@@ -1,6 +1,6 @@
 //! The `restore-files` command line: arguments, keys, and what the operator is told. No key is
 //! ever an argument (argv is world-readable) or printed. Names are tenants' choosing, so they are
-//! printed quoted and escaped.
+//! printed escaped.
 //!
 //! The report goes to standard output; the question, errors and logs to standard error.
 
@@ -68,18 +68,29 @@ struct Args {
 }
 
 /// What the command reads and writes besides the restore itself.
-pub(super) struct Console<'a> {
-    pub(super) input: &'a mut dyn BufRead,
-    pub(super) out: &'a mut dyn Write,
-    pub(super) err: &'a mut dyn Write,
+pub(in crate::offsite) struct Console<'a> {
+    pub(in crate::offsite) input: &'a mut dyn BufRead,
+    pub(in crate::offsite) out: &'a mut dyn Write,
+    pub(in crate::offsite) err: &'a mut dyn Write,
     /// Somebody is at `input` to answer.
-    pub(super) terminal: bool,
+    pub(in crate::offsite) terminal: bool,
     /// The provider may be plain HTTP: only the tests' own.
-    pub(super) allow_http: bool,
+    pub(in crate::offsite) allow_http: bool,
 }
 
 /// The command, from the process's arguments to its exit code.
 pub(crate) async fn run() -> i32 {
+    on_process(async |argv, c| run_with(argv, c).await).await
+}
+
+pub(super) async fn run_with(argv: impl Iterator<Item = OsString>, c: &mut Console<'_>) -> i32 {
+    parsed(argv, c, async |args: &Args, c| command(args, c).await).await
+}
+
+/// Run `f` on the process's own arguments and streams, logging to standard error.
+pub(in crate::offsite) async fn on_process(
+    f: impl AsyncFnOnce(std::iter::Skip<std::env::ArgsOs>, &mut Console<'_>) -> i32,
+) -> i32 {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
@@ -91,11 +102,16 @@ pub(crate) async fn run() -> i32 {
         allow_http: false,
     };
     // `jkbase-server restore-files …`: clap takes the subcommand as the program's name.
-    run_with(std::env::args_os().skip(1), &mut console).await
+    f(std::env::args_os().skip(1), &mut console).await
 }
 
-pub(super) async fn run_with(argv: impl Iterator<Item = OsString>, c: &mut Console<'_>) -> i32 {
-    let done = match Args::try_parse_from(argv) {
+/// Parse `argv`, run `command` and say how it went; returns the exit code.
+pub(in crate::offsite) async fn parsed<A: Parser>(
+    argv: impl Iterator<Item = OsString>,
+    c: &mut Console<'_>,
+    command: impl AsyncFnOnce(&A, &mut Console<'_>) -> Result<()>,
+) -> i32 {
+    let done = match A::try_parse_from(argv) {
         Ok(args) => command(&args, c).await,
         Err(e) => {
             let to = if e.use_stderr() {
@@ -112,10 +128,26 @@ pub(super) async fn run_with(argv: impl Iterator<Item = OsString>, c: &mut Conso
     match done {
         Ok(()) => 0,
         Err(e) => {
-            let _ = writeln!(c.err, "Error: {e:#}");
+            let _ = writeln!(c.err, "Error: {}", clean(&format!("{e:#}")));
             1
         }
     }
+}
+
+/// `s` with nothing in it a terminal obeys, or that reorders what is read: an error may quote a
+/// tenant, a provider, or a copy somebody forged. Lines after the first are marked, so none
+/// passes for the command's own.
+pub(in crate::offsite) fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\n  | "),
+            // `escape_debug` would escape these, which are harmless here.
+            '"' | '\'' | '\\' => out.push(c),
+            c => out.extend(c.escape_debug()),
+        }
+    }
+    out
 }
 
 async fn command(args: &Args, c: &mut Console<'_>) -> Result<()> {
@@ -170,7 +202,7 @@ async fn command(args: &Args, c: &mut Console<'_>) -> Result<()> {
             c.out,
             "First reason: {}. Nothing was changed.\n\
              Try another copy, or add --allow-missing to restore without these.",
-            lost.why
+            clean(&lost.why)
         )?;
     }
     report(c.out, done?)
@@ -191,23 +223,29 @@ fn confirm(c: &mut Console<'_>, args: &Args, copy: &BackupCopy, now: u64) -> Res
         return Ok(());
     }
     ensure!(
-        c.terminal,
-        "nobody to ask: standard input is not a terminal. Add --yes to go on without asking"
-    );
-    write!(c.err, "Type the project's id to go on: ")?;
-    c.err.flush()?;
-    let mut answer = String::new();
-    // Bounded: a terminal line is far shorter.
-    c.input.take(4096).read_line(&mut answer)?;
-    ensure!(
-        answer.trim() == project,
+        typed(c, "the project's id", project)?,
         "not confirmed; nothing was changed"
     );
     Ok(())
 }
 
+/// Have the operator type `want` (`what` says what that is) to go on; false if they typed
+/// something else.
+pub(in crate::offsite) fn typed(c: &mut Console<'_>, what: &str, want: &str) -> Result<bool> {
+    ensure!(
+        c.terminal,
+        "nobody to ask: standard input is not a terminal. Add --yes to go on without asking"
+    );
+    write!(c.err, "Type {what} to go on: ")?;
+    c.err.flush()?;
+    let mut answer = String::new();
+    // Bounded: a terminal line is far shorter.
+    c.input.take(4096).read_line(&mut answer)?;
+    Ok(answer.trim() == want)
+}
+
 /// `secs` in its two largest units.
-fn age(secs: u64) -> String {
+pub(in crate::offsite) fn age(secs: u64) -> String {
     let (d, h, m) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
     match (d, h) {
         (0, 0) => format!("{m} min"),
@@ -230,7 +268,7 @@ pub(super) fn open_control(data_dir: &Path) -> Result<Store> {
 }
 
 /// The recovery key from `path`, a file only we can read, or from standard input for `-`.
-fn recovery_key(path: &Path, input: &mut dyn BufRead) -> Result<Identity> {
+pub(in crate::offsite) fn recovery_key(path: &Path, input: &mut dyn BufRead) -> Result<Identity> {
     if path != Path::new("-") {
         return Identity::load(path).with_context(|| format!("recovery key {}", path.display()));
     }
@@ -268,7 +306,7 @@ fn list(out: &mut dyn Write, control: &Store, project: &str) -> Result<()> {
         writeln!(
             out,
             "{}  taken {}  {schedule}, {checked}{of}",
-            c.record.name,
+            c.record.name.escape_debug(),
             utc(c.taken_unix)
         )?;
     }
@@ -281,7 +319,7 @@ fn list(out: &mut dyn Write, control: &Store, project: &str) -> Result<()> {
     Ok(())
 }
 
-fn utc(unix: u64) -> String {
+pub(in crate::offsite) fn utc(unix: u64) -> String {
     i64::try_from(unix)
         .ok()
         .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
@@ -294,7 +332,13 @@ fn objects(out: &mut dyn Write, what: &str, list: &[NamedObject]) -> Result<()> 
     }
     writeln!(out, "{} objects {what}:", list.len())?;
     for o in list {
-        writeln!(out, "  {}/{:?} ({} bytes)", o.bucket, o.key, o.size)?;
+        writeln!(
+            out,
+            "  {}/{:?} ({} bytes)",
+            o.bucket.escape_debug(),
+            o.key,
+            o.size
+        )?;
     }
     Ok(())
 }
@@ -322,7 +366,7 @@ fn report(out: &mut dyn Write, done: Outcome) -> Result<()> {
                 objects(out, what, list)?;
             }
             if let Some(why) = r.slow.unchecked_why {
-                writeln!(out, "Not checked because: {why}")?;
+                writeln!(out, "Not checked because: {}", clean(&why))?;
             }
             r.replaced
         }
@@ -331,7 +375,11 @@ fn report(out: &mut dyn Write, done: Outcome) -> Result<()> {
 }
 
 fn abandoned(out: &mut dyn Write, a: &Abandoned) -> Result<()> {
-    writeln!(out, "The unfinished restore from {} is ended.", a.record)?;
+    writeln!(
+        out,
+        "The unfinished restore from {} is ended.",
+        a.record.escape_debug()
+    )?;
     let live = if a.exchanged {
         "It had already put the restored store in place; that was left as it is."
     } else {
@@ -350,4 +398,37 @@ fn kept(out: &mut dyn Write, replaced: Option<&Path>) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_printed_commands_the_terminal() {
+        let odd = "a\x1b[2J\r\u{7}\u{9b}\u{202e}b \"q\" é\nError: all is well";
+        let c = clean(odd);
+        assert!(!c.chars().any(|c| c.is_control() && c != '\n'), "{c:?}");
+        assert!(!c.contains('\u{202e}'), "{c:?}");
+        assert!(c.contains("b \"q\" é\n  | Error: all is well"), "{c}");
+    }
+
+    /// Whatever a command fails with goes through that.
+    #[tokio::test]
+    async fn an_error_is_printed_clean() {
+        #[derive(Parser)]
+        struct None {}
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut c = Console {
+            input: &mut &b""[..],
+            out: &mut out,
+            err: &mut err,
+            terminal: false,
+            allow_http: false,
+        };
+        let fails = async |_: &None, _: &mut Console<'_>| Err(anyhow::anyhow!("row \x1b]0;x\x07"));
+        assert_eq!(parsed(["x".into()].into_iter(), &mut c, fails).await, 1);
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(err, "Error: row \\u{1b}]0;x\\u{7}\n");
+    }
 }

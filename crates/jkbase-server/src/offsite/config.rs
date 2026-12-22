@@ -122,6 +122,8 @@ pub(crate) struct RestoreSetup {
     pub(crate) nightly: S3Client,
     pub(crate) hourly: Option<S3Client>,
     pub(crate) host_key_file: PathBuf,
+    /// The public half of the recovery key the copies were made for.
+    pub(crate) recovery: Recipient,
 }
 
 /// [`load`] for a hand restore. `allow_http` is for tests, whose provider is in-process.
@@ -134,10 +136,15 @@ pub(crate) fn load_for_restore(
     let (nightly, hourly) = check_paths(&cfg)
         .and_then(|()| clients(&cfg, domain, allow_http))
         .with_context(|| format!("backup config {}", path.display()))?;
+    let recovery = cfg
+        .recovery_recipient
+        .parse()
+        .context("recovery_recipient")?;
     Ok(RestoreSetup {
         nightly,
         hourly,
         host_key_file: cfg.host_key_file,
+        recovery,
     })
 }
 

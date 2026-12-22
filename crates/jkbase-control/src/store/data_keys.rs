@@ -80,21 +80,31 @@ fn decode_row(project_id: &str, bytes: &[u8]) -> Result<(StoredDataKey, DataKeyI
     Ok((row, id))
 }
 
-/// Unwrap `row` with the host key — pending rows too, so a key wrapped under a stale or wrong
-/// host key is caught before it is ever confirmed, not after.
+/// Unwrap `row` with the host key.
+fn open_host_wrapping(
+    project_id: &str,
+    row: &StoredDataKey,
+    key_id: &DataKeyId,
+    host: &HostKey,
+) -> Result<DataKey> {
+    let wrapped = B64
+        .decode(&row.host_wrapped)
+        .with_context(|| format!("data key for {project_id}: host wrapping is not base64"))?;
+    // A failure here means the host key file changed or the row was tampered with: never fall
+    // back to anything, surface it.
+    wrap::from_host(host, &wrapped, context(project_id, row, key_id))
+        .with_context(|| format!("data key for {project_id} does not unwrap with this host key"))
+}
+
+/// The state of `row`'s key. Pending rows are unwrapped too, so a key wrapped under a stale or
+/// wrong host key is caught before it is ever confirmed, not after.
 fn state_of(
     project_id: &str,
     row: &StoredDataKey,
     key_id: DataKeyId,
     host: &HostKey,
 ) -> Result<DataKeyState> {
-    let wrapped = B64
-        .decode(&row.host_wrapped)
-        .with_context(|| format!("data key for {project_id}: host wrapping is not base64"))?;
-    // A failure here means the host key file changed or the row was tampered with: never fall
-    // back to anything, surface it.
-    let key = wrap::from_host(host, &wrapped, context(project_id, row, &key_id))
-        .with_context(|| format!("data key for {project_id} does not unwrap with this host key"))?;
+    let key = open_host_wrapping(project_id, row, &key_id, host)?;
     Ok(match row.confirmed_unix {
         None => DataKeyState::Pending { key_id },
         Some(_) => DataKeyState::Confirmed { key_id, key },
@@ -111,6 +121,58 @@ fn context<'a>(
         project_generation: &row.project_generation,
         key_id,
     }
+}
+
+/// Unwrap `row` with the recovery identity.
+fn recover_row(
+    project_id: &str,
+    row: &StoredDataKey,
+    key_id: &DataKeyId,
+    recovery: &Identity,
+) -> Result<DataKey> {
+    let wrapped = B64
+        .decode(&row.recovery_wrapped)
+        .with_context(|| format!("data key for {project_id}: recovery wrapping is not base64"))?;
+    wrap::from_recovery(recovery, &wrapped, context(project_id, row, key_id))
+        .with_context(|| format!("data key for {project_id} does not open with this recovery key"))
+}
+
+/// Wrap every key again under a new host key, from its recovery wrapping: rows left by an
+/// unfinished delete too, as everything in the store stays openable. Pending keys stay pending
+/// (P0-KEY-1 asks for a copy confirmed off-host, which the next one is). `host` is asked only
+/// once every key has opened; if any doesn't, all that don't are named and nothing is written.
+pub(super) fn rewrap_in(
+    txn: &redb::WriteTransaction,
+    recovery: &Identity,
+    host: impl FnOnce() -> Result<HostKey>,
+) -> Result<usize> {
+    let mut table = txn.open_table(PROJECT_DATA_KEYS)?;
+    let (mut keys, mut failed) = (Vec::new(), Vec::new());
+    for entry in table.iter()? {
+        let (k, v) = entry?;
+        let id = k.value().to_string();
+        let opened = decode_row(&id, v.value()).and_then(|(row, key_id)| {
+            let key = recover_row(&id, &row, &key_id, recovery)?;
+            Ok((row, key_id, key))
+        });
+        match opened {
+            Ok((row, key_id, key)) => keys.push((id, row, key_id, key)),
+            Err(e) => failed.push(format!("{e:#}")),
+        }
+    }
+    anyhow::ensure!(
+        failed.is_empty(),
+        "{} of {} data keys can't be recovered: {}",
+        failed.len(),
+        failed.len() + keys.len(),
+        failed.join("; ")
+    );
+    let host = host()?;
+    for (id, row, key_id, key) in &mut keys {
+        row.host_wrapped = B64.encode(wrap::for_host(&host, key, context(id, row, key_id)));
+        table.insert(id.as_str(), serde_json::to_vec(row)?.as_slice())?;
+    }
+    Ok(keys.len())
 }
 
 fn other_incarnation(project_id: &str) -> anyhow::Error {
@@ -283,18 +345,35 @@ impl Store {
             return Ok(None);
         };
         let (row, key_id) = decode_row(project_id, v.value())?;
-        let wrapped = B64.decode(&row.recovery_wrapped).with_context(|| {
-            format!("data key for {project_id}: recovery wrapping is not base64")
-        })?;
-        let key = wrap::from_recovery(recovery, &wrapped, context(project_id, &row, &key_id))
-            .with_context(|| {
-                format!("data key for {project_id} does not open with this recovery key")
-            })?;
+        let key = recover_row(project_id, &row, &key_id, recovery)?;
         Ok(Some(RecoveredDataKey {
             key_id,
             project_generation: row.project_generation,
             key,
         }))
+    }
+
+    /// Check that every data key opens with `host` to the very key `recovery` opens, pending ones
+    /// included; returns how many there are. For a store about to go live on a new machine: a key
+    /// that didn't would be found out at the first backup or read, the recovery key long put away.
+    pub fn verify_host_wrappings(&self, recovery: &Identity, host: &HostKey) -> Result<usize> {
+        // Derived from the whole key, so equal only if the keys are.
+        let probe = jkbase_seal::ObjectId::from_bytes([0; 16]);
+        let txn = self.db.begin_read()?;
+        let mut checked = 0;
+        for entry in txn.open_table(PROJECT_DATA_KEYS)?.iter()? {
+            let (k, v) = entry?;
+            let id = k.value();
+            let (row, key_id) = decode_row(id, v.value())?;
+            let ours = open_host_wrapping(id, &row, &key_id, host)?;
+            let theirs = recover_row(id, &row, &key_id, recovery)?;
+            anyhow::ensure!(
+                ours.object_key(&probe) == theirs.object_key(&probe),
+                "data key for {id}: the host key opens another key than the recovery key does"
+            );
+            checked += 1;
+        }
+        Ok(checked)
     }
 }
 

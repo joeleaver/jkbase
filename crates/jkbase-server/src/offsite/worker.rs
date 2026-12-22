@@ -48,7 +48,9 @@ use super::waiting_files::WaitingReports;
 use crate::slow_remote::keys::MoverKeys;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{CopyRecord, FileRole, ItemKind, RetireNote};
-use jkbase_control::store::{DataKeyState, LimitLevel, LimitNotice, SentObject, Store, is_to_come};
+use jkbase_control::store::{
+    DataKeyState, LimitLevel, LimitNotice, SentObject, Store, is_to_come, stamp_snapshot,
+};
 use jkbase_seal::{Encoding, ObjectId};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -315,6 +317,7 @@ impl Worker {
         ));
         let scratch = Scratch(path.clone());
         let store = self.store.clone();
+        let taken = now_unix();
         let hash = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
             store.snapshot_to(&path)?;
             let mut h = Sha256::new();
@@ -327,6 +330,10 @@ impl Worker {
             self.hourly_sent = Some((Instant::now(), hash));
             return Ok(());
         }
+        let snapshot = scratch.0.clone();
+        tokio::task::spawn_blocking(move || stamp_snapshot(&snapshot, taken))
+            .await
+            .context("snapshot stamp task")??;
         let put = hourly.send_control_store(&scratch.0).await?;
         drop(scratch);
         self.hourly_sent = Some((Instant::now(), hash));
@@ -367,9 +374,13 @@ impl Worker {
         ));
         let scratch = Scratch(path.clone());
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.snapshot_to(&path))
-            .await
-            .context("snapshot task")??;
+        let taken = now_unix();
+        tokio::task::spawn_blocking(move || {
+            store.snapshot_to(&path)?;
+            stamp_snapshot(&path, taken)
+        })
+        .await
+        .context("snapshot task")??;
         let put = self.setup.sender.send_control_store(&scratch.0).await?;
         drop(scratch);
         let confirmed = self.store.confirm_project_data_keys(&pending)?;

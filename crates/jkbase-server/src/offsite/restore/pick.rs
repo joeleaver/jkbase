@@ -26,7 +26,7 @@ pub(super) fn in_date(copy: &BackupCopy, now: u64) -> bool {
 }
 
 /// `project`'s file copies of every incarnation, oldest first, each with its item.
-pub(super) fn copies(
+pub(in crate::offsite) fn copies(
     control: &Store,
     project: &str,
 ) -> Result<Vec<(ItemId, BackupItem, BackupCopy)>> {
@@ -80,7 +80,7 @@ pub(super) fn pick(control: &Store, project: &str, record: &str) -> Result<Picke
 }
 
 /// The highest index sequence number any record or confirmation of `project` holds.
-pub(super) fn highest_seq(control: &Store, project: &str) -> Result<u64> {
+pub(in crate::offsite) fn highest_seq(control: &Store, project: &str) -> Result<u64> {
     let confirmed = control.confirmed_index_seq(project)?.unwrap_or(0);
     let copied = copies(control, project)?
         .into_iter()

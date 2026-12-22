@@ -1,7 +1,7 @@
 use super::*;
 use crate::slow_remote::now_secs;
 use crate::slow_remote::provider_check::{
-    CheckReport, ORPHAN_GRACE, ProjectStores, RESTORE_MARKER, check,
+    CheckReport, NEW_HOST_HOLD, ORPHAN_GRACE, ProjectStores, RESTORE_MARKER, check,
 };
 
 /// The host's stores as the wiring would open them; `broken` ones fail to open.
@@ -121,11 +121,13 @@ async fn a_store_that_wont_open_fails_the_check() {
 async fn an_index_restore_stops_the_check() {
     let r = rig("check-restoring", 1).await;
     plant_orphan(&r);
-    let marker = r.dir.join("objectstore").join(RESTORE_MARKER);
-    std::fs::write(&marker, b"").unwrap();
-    assert!(run(&r, &stores(&r)).await.is_err());
-    assert_eq!(r.control.remote_delete_pending("use").unwrap().0, 0);
-    std::fs::remove_file(&marker).unwrap();
+    for name in [RESTORE_MARKER, NEW_HOST_HOLD] {
+        let marker = r.dir.join("objectstore").join(name);
+        std::fs::write(&marker, b"").unwrap();
+        assert!(run(&r, &stores(&r)).await.is_err());
+        assert_eq!(r.control.remote_delete_pending("use").unwrap().0, 0);
+        std::fs::remove_file(&marker).unwrap();
+    }
     assert_eq!(run(&r, &stores(&r)).await.unwrap().orphans_queued, 1);
 }
 
