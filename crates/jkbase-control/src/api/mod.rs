@@ -36,6 +36,7 @@ mod accounts;
 mod access_keys;
 mod activation;
 mod auth_keys;
+mod backup;
 mod builds;
 mod deploy;
 mod dns;
@@ -61,6 +62,7 @@ mod served;
 mod slow_tier_stats;
 mod slow_tier_usage;
 mod state;
+mod tenant_bucket;
 
 pub use accounts::*;
 pub use access_keys::*;
@@ -72,6 +74,7 @@ pub use domains::*;
 pub use errors::*;
 pub use objectstore_hooks::{
     HookFuture, LoopStatus, ObjectStoreHooks, SlowTierLoops, SlowTierStats, SlowUsage,
+    WaitingRefused,
 };
 pub use project_delete::retry_pending_project_deletes;
 pub use projects::*;
@@ -84,6 +87,7 @@ pub use secrets::*;
 pub use served::{DeployCommit, rebuild_served_deployments};
 use served::*;
 pub use state::*;
+pub use tenant_bucket::TenantBucket;
 use activation::*;
 use domain_routing::*;
 use git::*;
@@ -183,6 +187,11 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route(
             "/projects/{id}/slow-tier",
             get(slow_tier_usage::get_project_slow_tier),
+        )
+        .route("/projects/{id}/backup", get(backup::get_project_backup))
+        .route(
+            "/projects/{id}/backup/waiting",
+            get(backup::get_project_backup_waiting),
         )
         .route(
             "/projects/{id}/quota",

@@ -3,6 +3,7 @@
 //! goes through [`ObjectStoreHooks`], which the server provides.
 
 use super::*;
+use jkbase_common::backup::{FilesWaiting, WaitingFilesPage};
 
 /// A boxed future borrowing its hook, as the other server-provided callbacks return.
 pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -34,11 +35,38 @@ pub trait ObjectStoreHooks: Send + Sync {
         project_id: &'a str,
     ) -> HookFuture<'a, std::result::Result<SlowUsage, String>>;
 
+    /// The project's files not backed up off this server yet; `None` where backups are off. Of
+    /// constant cost, but it may open the project's index.
+    fn backup_files<'a>(
+        &'a self,
+        _project_id: &'a str,
+    ) -> HookFuture<'a, std::result::Result<Option<FilesWaiting>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Up to `limit` of them after `cursor`, the page before's `next`.
+    fn backup_waiting<'a>(
+        &'a self,
+        _project_id: &'a str,
+        _cursor: Option<&'a str>,
+        _limit: usize,
+    ) -> HookFuture<'a, std::result::Result<WaitingFilesPage, WaitingRefused>> {
+        Box::pin(async { Ok(WaitingFilesPage::default()) })
+    }
+
     /// The host's slow-tier counters for the operator (`GET /slow-tier/stats`); `None` while
     /// the tier's remote side is off.
     fn slow_tier_stats(&self) -> Option<SlowTierStats> {
         None
     }
+}
+
+/// Why a page of waiting files wasn't given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitingRefused {
+    /// The cursor is no page's `next`.
+    BadCursor,
+    Failed(String),
 }
 
 /// The slow tier's remote side on this host since the server started (process-lifetime

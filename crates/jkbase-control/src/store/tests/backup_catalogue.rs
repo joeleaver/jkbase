@@ -418,3 +418,33 @@ fn a_database_item_is_not_noted_without_its_incarnation() {
     assert!(noted.unwrap_err().to_string().contains("db_backup_item"));
     assert!(s.list_backup_items("alpha").unwrap().is_empty());
 }
+
+/// The last good copy is the newest of its schedule not found bad, checked or not.
+#[test]
+fn a_copy_found_bad_is_not_the_last_good_one() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    let item = s
+        .backup_item("alpha", &g, ItemKind::Files, "files")
+        .unwrap();
+    let good = || {
+        s.good_backup_copy(&item, CopySchedule::Nightly, now())
+            .unwrap()
+            .map(|c| c.record.name)
+    };
+    assert_eq!(good(), None);
+    for (name, age, schedule) in [
+        ("r/1", 3 * DAY, CopySchedule::Nightly),
+        ("r/2", 2 * DAY, CopySchedule::Nightly),
+        ("r/h", DAY, CopySchedule::Hourly),
+    ] {
+        s.record_files_copy(&item, sent(name), now() - age, 1, schedule, None)
+            .unwrap();
+    }
+    assert_eq!(good().as_deref(), Some("r/2"));
+    s.record_copy_verdict("r/2", "v", false, now()).unwrap();
+    assert_eq!(good().as_deref(), Some("r/1"));
+    s.record_copy_verdict("r/1", "v", true, now()).unwrap();
+    assert_eq!(good().as_deref(), Some("r/1"));
+}

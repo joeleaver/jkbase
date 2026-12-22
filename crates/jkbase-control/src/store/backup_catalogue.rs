@@ -522,13 +522,34 @@ impl Store {
         schedule: Option<CopySchedule>,
         now: u64,
     ) -> Result<Option<BackupCopy>> {
+        self.newest_copy(item, now, |c| schedule.is_none_or(|s| s == c.schedule))
+    }
+
+    /// [`Self::latest_backup_copy`] of `schedule`, passing over those checked and found bad.
+    pub fn good_backup_copy(
+        &self,
+        item: &ItemId,
+        schedule: CopySchedule,
+        now: u64,
+    ) -> Result<Option<BackupCopy>> {
+        self.newest_copy(item, now, |c| {
+            c.schedule == schedule && c.verdict.as_ref().is_none_or(|v| v.good)
+        })
+    }
+
+    fn newest_copy(
+        &self,
+        item: &ItemId,
+        now: u64,
+        wanted: impl Fn(&BackupCopy) -> bool,
+    ) -> Result<Option<BackupCopy>> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(BACKUP_COPIES)?;
         let (lo, hi) = (format!("{item}:"), format!("{item};"));
         for entry in table.range(lo.as_str()..hi.as_str())?.rev() {
             let (_, v) = entry?;
             let copy: BackupCopy = serde_json::from_slice(v.value())?;
-            if schedule.is_none_or(|s| s == copy.schedule) && !is_to_come(copy.taken_unix, now) {
+            if wanted(&copy) && !is_to_come(copy.taken_unix, now) {
                 return Ok(Some(copy));
             }
         }
