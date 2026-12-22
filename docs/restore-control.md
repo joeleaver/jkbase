@@ -9,13 +9,17 @@ only the recovery key; the lost machine's host key is not needed.
 
 1. **Shut the old machine out** (step 1 below), even if it looks dead.
 2. **The control store**, with this guide. Everything else is found through it.
-3. **Databases.** There is **no command for this yet**: see "Databases" below.
-4. **Files**, one project at a time, with `restore-files` (`docs/restore-files.md`).
+3. **Databases**, all at once, with `restore-db`: it puts their backups on this machine (step 6 and "Databases" below).
+4. **Files**, one project at a time, with `restore-files` (step 6 and `docs/restore-files.md`).
 5. Move DNS, start the server, and have projects deployed again.
+6. **Each project's owner** then restores its database from the backup that waits for it (step 11).
 
 **Restore the files before the server starts if you can.** Once it runs, it backs up the empty stores too, and
 the old copies age out: files can be restored for 30 days from their last nightly copy, 2 days for an hourly
 one. If you must start sooner, stop it again for each `restore-files`.
+
+**Databases: count on 30 days from a copy's upload,** so a little under 30 from the loss. Until then the provider deletes it for
+nobody; after that it may be gone. A backup that `restore-db` has put on this machine has no such limit.
 
 ## What you need
 
@@ -68,10 +72,28 @@ Run every command as the server's user (root in production).
    **Go on only if it printed "Restored the control store".** Whatever else happens, it says which control store the
    machine has now and what to do next; see also "If it stops halfway". Don't start the server meanwhile: on an
    empty control store it deletes the project files it finds.
-5. Keep the report: it lists the projects with database copies, those with files to restore, and those that
+5. Keep the report: it lists the projects that lost a database, those with files to restore, and those that
    must be deployed again.
-6. Restore each listed project's files (`docs/restore-files.md`). The new host key opens the copies: no recovery key.
-   Where that guide says to start the server, don't yet: come back here.
+6. With the server still stopped, bring back the databases' backups and the files. The new host key opens the
+   copies: no recovery key. Pass `--data-dir` and `--domain` as before if the server's aren't the defaults.
+
+   **Databases**, all of them. Keep what it prints: the last part has one command per project, for step 11.
+
+   ```bash
+   jkbase-server restore-db --backup-config <file> --all
+   ```
+
+   If it says that one failed, see "Databases" below, and run it again. What is placed already is left as it is.
+
+   **Files**, for each project the report lists: first list the copies, then restore one, the newest that isn't "checked BAD".
+
+   ```bash
+   jkbase-server restore-files --project <id> --backup-config <file>
+   jkbase-server restore-files --project <id> --backup-config <file> --slow-tier-config <file> --record <name>
+   ```
+
+   What it asks and reports is in `docs/restore-files.md`. Where that guide says to start the server, don't yet: come
+   back here.
 7. **Lift the hold** once every project's files are back, or given up:
 
    ```bash
@@ -96,8 +118,19 @@ Run every command as the server's user (root in production).
    dig +short <domain> @1.1.1.1
    ```
 9. Start the server: `sudo systemctl start jkbase` (its sockets start with it).
-10. Have the listed projects deployed again. Their built images were on the lost disk.
-11. Make sure a new control-store copy appears within a day (run step 3 again).
+10. Have the listed projects deployed again. Their built images were on the lost disk. A database starts **empty**.
+11. Have each project's **owner** restore its database, logged in as the owner, with the command that step 6 printed for it.
+    You can't do it for them: these commands take only the owner's login.
+
+    ```bash
+    jkbase db backups --project <id>
+    jkbase db restore <backup-id> --project <id>
+    ```
+
+    The backup was taken when the lost server took it, so `db backups` lists it by that date. Restoring replaces what the new
+    database holds by then: do it before the project is used.
+12. Make sure a new control-store copy appears within a day. Listing them (step 3) changes nothing and may be done while the
+    server runs.
 
 ## What the recovery key proves
 
@@ -137,7 +170,7 @@ is none, readable only by its owner; an existing one is used and never overwritt
 | VM addresses, VM snapshots, list of machines, what each was serving | dropped |
 | Deployment history | dropped, as its files are gone; version numbers go on, none is used twice |
 | Unfinished builds | marked failed |
-| Local database backups | dropped, as their files are gone |
+| Local database backups | dropped, as their files are gone; `restore-db` brings them back from off-host |
 | Which database a project has | a new one, so an empty database's backups never push out the lost one's |
 | Backup ledger | what the lost indexes named stays counted for 30 days, as it is still locked off-host |
 
@@ -156,10 +189,37 @@ backup's confirmation could be taken for a new one, and local files be deleted t
 
 ## Databases
 
-A managed database's copies are off-host and stay listed in the restored control store, but **no command brings one
-back to a new machine yet**. `jkbase db restore` reads only backups on the server's own disk. Until there is one:
-a project deployed again starts with an **empty** database. Don't delete a project or its database while its
-copies matter: that marks them for removal. Copies are locked for 30 days.
+`jkbase db restore` reads only backups on the server's own disk. `jkbase-server restore-db` puts an off-host copy there,
+checked against its hashes. It never opens it and never touches a database, so it replaces and deletes nothing and
+asks no question. The server must be stopped, also to list the copies: the command takes the control store's lock.
+
+```bash
+jkbase-server restore-db --backup-config <file>                                  # projects that lost a database
+jkbase-server restore-db --backup-config <file> --all                            # the newest copy of each
+jkbase-server restore-db --backup-config <file> --project <id>                   # one project's copies
+jkbase-server restore-db --backup-config <file> --project <id> --newest
+jkbase-server restore-db --backup-config <file> --project <id> --record <name>   # that one
+```
+
+- **`--newest` and `--all` pass over** copies that a check found BAD or that are dated in the future, and say so if a newer
+  one was. `--record` takes a BAD one only with `--accept-bad`: it is still refused if it isn't whole.
+- **"There are copies of 2 databases":** the project lost more than one, or has a new one with copies of its own; the newest copy
+  may be of an empty one. List them, look at dates and sizes, and choose with `--record`.
+- **"Use the recovery key":** copies made before the catalogue recorded their file, and those of a deleted project,
+  open only with it. Add `--recovery-key-file <file or ->`. A deleted project's copy goes only to a project of the same
+  name **and owner**, only by `--record`.
+- **Room:** the copy's size, once more for its sealed form, and 1 GiB to spare, where the data directory is.
+- **The backup waits.** The new database's nightly backups don't push it out, it takes none of the project's 30 places,
+  and no quota counts it. Once restored, it is kept as long as a backup taken that day. If nobody wants it, delete it:
+  `jkbase-server restore-db --backup-config <file> --project <id> --discard <backup-id>`.
+- **Don't drop the new database or delete the project while the lost one's copies matter.** `jkbase db drop` and deleting the
+  project mark every copy of the project's databases for removal, the lost one's too. Dropping leaves a backup that is
+  already placed; deleting the project removes that as well.
+- **If `restore-control --replace` is run again afterwards,** run `restore-db` again too: the new control store doesn't
+  know the backups. Their files are still there and are used again, not fetched.
+- **If it stops halfway:** run the same command again. Nothing counts as a backup until all of it is in place. While it fetches, the
+  opened copy is in `<data-dir>/db-backups/.restore`: a tenant's whole database. Every run deletes that first, also one that only lists;
+  if you won't run it again, delete it yourself.
 
 ## If it stops halfway
 
@@ -192,8 +252,9 @@ any, stays in use; that step is one rename or link, so it is the old one or the 
 
 It is refused unless you add `--replace`. The server must be stopped: the command checks the store's lock. Restart
 the machine first, so that no VM of the old server is still running. The old store is kept beside the new one as
-`jkbase.redb.replaced-<time>-<n>`, and the report says where. It holds secrets: delete it when you no longer need it.
-If files were set aside, keep it as long as them: it may have the only keys to what they have in the slow tier.
+`jkbase.redb.replaced-<time>-<n>`, and the report says where. The report also names those that earlier runs kept: if a run
+was cut off, the server's own store is one of these. They hold secrets: delete them when you no longer need them.
+If files were set aside, keep all of them as long as those: one may have the only keys to what they have in the slow tier.
 
 **What happens to project files on this disk.** A project id can be deleted and taken again by somebody else. If that
 happened after the copy was made, the files here under that id are the new owner's, and the copy gives the id back
@@ -229,3 +290,6 @@ Then restore them from their copies like any others.
    `mv <data-dir>/set-aside-<time>-<n>/objectstore/<id> <data-dir>/objectstore/<id>`.
 3. **Run the restore again with `--replace`** and the same copy (without `--set-all-aside`). It numbers the index
    that came back past the old copies; without that the server could delete local files no backup has.
+
+**Not if you used `--set-all-aside` because the copy lacks a project's data key** (above). The command doesn't refuse
+then, but what that project's object store has in the slow tier can't be read: only the store that is kept has the key.

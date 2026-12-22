@@ -297,7 +297,7 @@ and sends it again under a new random name, and the next copy names that one. A 
 is tried 10 minutes later each time. Any other failure doubles the wait, up to 6 hours.
 
 **After losing the whole server:** `docs/restore-control.md` puts the control store back with only the recovery key.
-Restoring a managed database on a new machine isn't built yet.
+Then `restore-db` brings managed databases' copies back as local backups, which their owners restore.
 
 **Restoring one project's index and files by hand:** `docs/restore-files.md`. A copy that lacks a part is refused, unless the operator says to go on
 without the objects it held; a slow-tier copy that is gone is only reported, because the backup never held it. With the project's data key each
