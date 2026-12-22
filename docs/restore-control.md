@@ -122,7 +122,7 @@ is none, readable only by its owner; an existing one is used and never overwritt
 | In the restored store | What happens |
 |---|---|
 | Projects, owners, domains, secrets, settings, quotas, usage, API tokens, mail records | kept |
-| Backup catalogue, retire notes, deletions still to do, confirmations of index copies | kept |
+| Backup catalogue, retire notes, deletions still to do, confirmations of index copies | kept; an item marked "no copy yet" loses the mark, as one may have been made since |
 | Public UDP/TCP ports | kept, but no longer tied to the old machine |
 | Running and sleeping projects | "needs redeploy"; no VM address |
 | VM addresses, VM snapshots, list of machines, what each was serving | dropped |

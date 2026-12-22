@@ -206,6 +206,8 @@ impl Store {
     ///   old one, its copies would become the newest good ones and those holding the data expire.
     /// - What each project had off-host counts from now, until its lock has run out: the index that
     ///   named it is gone (P0-LED).
+    /// - A backup item [`BackupItem::noted`] no longer is: its first copy may be younger than this
+    ///   store, and a delete without a retire note would leave that off-host for ever.
     /// - The next control-store copy is due at once.
     pub fn move_to_new_host(
         &self,
@@ -252,6 +254,9 @@ impl Store {
         // Empty: this host, whatever it is called. The public port numbers are tenants' to keep.
         rewrite(&txn, PORT_ALLOCATIONS, |_, a: &mut PortAllocation| {
             Ok(!std::mem::take(&mut a.host_id).is_empty())
+        })?;
+        rewrite(&txn, BACKUP_ITEMS, |_, i: &mut BackupItem| {
+            Ok(std::mem::take(&mut i.noted))
         })?;
         clear(&txn, DB_INCARNATIONS)?;
         db_incarnation::backfill(&txn)?;

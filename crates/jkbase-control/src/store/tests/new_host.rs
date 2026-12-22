@@ -1,4 +1,5 @@
 use super::*;
+use jkbase_backup::ItemKind;
 use jkbase_seal::{HostKey, Identity};
 use redb::TableHandle;
 use std::collections::HashMap;
@@ -200,6 +201,7 @@ const FATES: &[(&str, Fate)] = {
         ("project_data_keys", Rewritten),
         ("db_incarnations", Rewritten),
         ("backup_state", Rewritten),
+        ("backup_items", Rewritten),
         ("backup_named", Rewritten),
         ("backup_tail", Rewritten),
         // The tenants' own, the platform's, or about what a provider holds.
@@ -268,7 +270,6 @@ const FATES: &[(&str, Fate)] = {
         ("mail_tenant_event_seq", Kept),
         ("port_quarantine", Kept),
         ("project_tombstones", Kept),
-        ("backup_items", Kept),
         ("backup_items_by_project", Kept),
         ("backup_copies", Kept),
         ("backup_copies_sent", Kept),
@@ -354,6 +355,31 @@ fn every_table_is_cleared_kept_or_rewritten_on_purpose() {
             Fate::Rewritten => {}
         }
     }
+}
+
+/// Noted when the copy was taken, sent since: the restored store can't know, so its delete says so.
+#[test]
+fn an_item_noted_as_due_gets_a_retire_note_after_a_move() {
+    let (store, _p) = tmp_db();
+    for id in ["a", "b"] {
+        project(&store, id, "t");
+    }
+    let of = |id: &str| store.project_generation(id).unwrap().unwrap();
+    let noted = store
+        .note_backup_item("a", &of("a"), ItemKind::Files, "files")
+        .unwrap();
+    let sent = store
+        .backup_item("b", &of("b"), ItemKind::Files, "files")
+        .unwrap();
+    assert!(store.get_backup_item(&noted).unwrap().unwrap().noted);
+    let before = store.get_backup_item(&sent).unwrap();
+    store
+        .move_to_new_host(&Identity::generate(), || Ok(HostKey::generate()))
+        .unwrap();
+    assert!(!store.get_backup_item(&noted).unwrap().unwrap().noted);
+    assert_eq!(store.get_backup_item(&sent).unwrap(), before);
+    store.delete_project("a").unwrap();
+    assert_eq!(store.pending_retire_notes().unwrap(), [noted]);
 }
 
 #[test]
