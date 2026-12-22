@@ -5,16 +5,22 @@
 mod command;
 mod crash;
 mod refuse;
+mod replace;
 mod round_trip;
 
 use super::super::now_unix;
+use super::super::restore::live_seq;
+use super::super::restore::room::{SPARE_BYTES, on_disk};
 use super::super::restore::tests::{Contents, Up, contents, up};
+use super::fetch::MAX_AGE_GAP;
 use super::*;
+use crate::slow_remote::provider_check::NEW_HOST_HOLD;
 use crate::slow_remote::tests::fake_s3::FakeS3;
 use jkbase_backup::Sender;
 use jkbase_backup::names::CONTROL_STORE;
 use jkbase_control::store::{BackupCopy, CopySchedule, DataKeyState, stamp_snapshot};
 use jkbase_seal::{DataKey, ObjectId};
+use std::os::unix::fs::PermissionsExt;
 
 const PROJECT: &str = super::super::files_send::tests::PROJECT;
 
@@ -76,9 +82,11 @@ fn lose(u: Up, want: Contents, files: BackupCopy) -> Lost {
 /// What a test may ask for other than the usual.
 struct Ask<'a> {
     replace: bool,
+    set_all_aside: bool,
     accept_age: bool,
-    confirm: &'a dyn Fn(&SnapshotFacts) -> Result<()>,
+    confirm: &'a dyn Fn(&SnapshotFacts, &[String]) -> Result<()>,
     disk: &'a dyn Fn(&Path) -> Result<Free>,
+    interrupt: Option<&'a Interrupt>,
     after: &'a dyn Fn(Step) -> Result<()>,
 }
 
@@ -87,6 +95,27 @@ async fn lost() -> Lost {
     let (u, want, files) = before().await;
     send(&u, &u.r.sender, Some(now_unix())).await;
     lose(u, want, files)
+}
+
+/// Every file under `dir` and what is in it, but for `but` at its top.
+fn tree(dir: &Path, but: &[&str]) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for f in std::fs::read_dir(&d).unwrap() {
+            let p = f.unwrap().path();
+            let rel = p.strip_prefix(dir).unwrap().to_path_buf();
+            if but.iter().any(|b| rel == Path::new(b)) {
+                continue;
+            }
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                out.insert(rel, std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
 }
 
 fn same(a: &DataKey, b: &DataKey) -> bool {
@@ -138,23 +167,32 @@ impl Lost {
         };
         let mut ask = Ask {
             replace: false,
+            set_all_aside: false,
             accept_age: false,
-            confirm: &|_| Ok(()),
+            confirm: &|_, _| Ok(()),
             disk: &Free::at,
+            interrupt: None,
             after: &|_| Ok(()),
         };
         change(&mut ask);
+        let idle = Interrupt::default();
+        let after = |s| {
+            self.assert_step(s);
+            (ask.after)(s)
+        };
         let req = Request {
             data_dir: &self.data(),
             s3: &s3,
             copy: &copy,
             host_key_file: &self.host_key(),
             replace: ask.replace,
+            set_all_aside: ask.set_all_aside,
             accept_age: ask.accept_age,
             now: now_unix(),
             confirm: ask.confirm,
             disk: ask.disk,
-            after: ask.after,
+            interrupt: ask.interrupt.unwrap_or(&idle),
+            after: &after,
         };
         restore(req, key).await
     }
@@ -172,13 +210,42 @@ impl Lost {
             copy,
             host_key_file: &self.host_key(),
             replace,
+            set_all_aside: false,
             accept_age: false,
             now: now_unix(),
-            confirm: &|_| Ok(()),
+            confirm: &|_, _| Ok(()),
             disk: &Free::at,
-            after: &|_| Ok(()),
+            interrupt: &Interrupt::default(),
+            after: &|s| {
+                self.assert_step(s);
+                Ok(())
+            },
         };
         restore(req, self.key()).await
+    }
+
+    fn root(&self, project: &str) -> PathBuf {
+        self.data().join("objectstore").join(project)
+    }
+
+    /// At every step staging is ours alone. And before the restored store can go live, the hold is
+    /// up and the index its project had is there: a server started a moment after would delete
+    /// slow-tier copies, or number from zero.
+    fn assert_step(&self, at: Step) {
+        let staging = self.data().join(STAGING);
+        let mode = staging.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{at:?}");
+        if !matches!(at, Step::Guarded | Step::Kept | Step::Installed) {
+            return;
+        }
+        assert!(self.hold().exists(), "no hold at {at:?}");
+        let staged = staging.join(install::LIVE);
+        let at_now = if staged.exists() { staged } else { self.live() };
+        let s = Store::open(&at_now).unwrap();
+        if !files_copies(&s, PROJECT).unwrap().is_empty() {
+            let index = ObjectStore::index_path(&self.root(PROJECT));
+            assert!(index.exists(), "no index at {at:?}");
+        }
     }
 
     /// A refused restore: why, having left the machine as empty as it was.

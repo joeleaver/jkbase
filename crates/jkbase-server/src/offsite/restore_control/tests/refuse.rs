@@ -215,9 +215,29 @@ async fn a_control_store_that_is_there_or_in_use() {
 async fn a_damaged_control_store_is_replaced_and_kept() {
     let l = lost().await;
     std::fs::write(l.live(), b"rubble").unwrap();
-    let r = l.run(|r| r.replace = true).await.unwrap();
+    let e = format!("{:#}", l.run(|r| r.replace = true).await.unwrap_err());
+    assert!(e.contains("--set-all-aside"), "{e}");
+    let r = l.run(|r| {
+        r.replace = true;
+        r.set_all_aside = true;
+    });
+    let r = r.await.unwrap();
     l.assert_restored();
     assert_eq!(std::fs::read(r.replaced.unwrap()).unwrap(), b"rubble");
+}
+
+/// A header whose size of a region is nonsense, which has no checksum, breaks redb's reader.
+#[tokio::test]
+async fn a_forged_database_that_breaks_its_reader() {
+    let l = lost().await;
+    let file = l.dir.path().join("file");
+    Store::open(&file).unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[20..24].copy_from_slice(&[0; 4]);
+    std::fs::write(&file, bytes).unwrap();
+    forge(&l, &l.recovery, &file).await;
+    let e = l.refused(|r| r.accept_age = true).await;
+    assert!(e.contains("not a usable control store"), "{e}");
 }
 
 /// The server, started while the copy was fetched, made itself an empty store.
@@ -271,7 +291,7 @@ async fn a_full_disk_and_a_copy_too_large_for_it() {
 async fn an_operator_who_says_no() {
     let l = lost().await;
     let asked = std::cell::Cell::new(None);
-    let no = |f: &SnapshotFacts| {
+    let no = |f: &SnapshotFacts, _: &[String]| {
         asked.set(Some(f.projects));
         anyhow::bail!("no")
     };
@@ -290,8 +310,15 @@ async fn strangers_names_and_delete_markers_are_not_copies() {
         s.put("control-store-2", vec![1; 9], now_unix() + 50);
         s.put("control-store/x", vec![1; 9], now_unix() + 50);
         s.delete_marker(CONTROL_STORE);
+        for i in 0..50 {
+            s.put(&format!("control-store/{i}"), vec![1], now_unix() + 50);
+        }
+        s.lists = 0;
     }
     assert_eq!(l.copies().await, was);
+    // One name a page: not a walk through all of them.
+    let lists = l.s3.state().lists;
+    assert!(lists < 10, "{lists} pages");
     l.run(|_| {}).await.unwrap();
 }
 

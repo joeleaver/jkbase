@@ -20,7 +20,7 @@ mod fetch;
 pub(in crate::offsite) mod install;
 pub(in crate::offsite) mod pick;
 pub(in crate::offsite) mod room;
-mod slow;
+pub(in crate::offsite) mod slow;
 #[cfg(test)]
 pub(in crate::offsite) mod tests;
 

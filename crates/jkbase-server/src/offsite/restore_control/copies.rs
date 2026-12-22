@@ -30,19 +30,9 @@ pub(super) async fn list(
     ];
     for (s3, schedule) in buckets {
         let Some(s3) = s3 else { continue };
-        // A page at a time: whatever else a stranger filed under this prefix isn't held.
-        s3.for_each_version_page(CONTROL_STORE, |page| {
-            let ours = page
-                .into_iter()
-                .filter(|v| v.key == CONTROL_STORE && v.kind == VersionKind::Object);
-            out.extend(ours.map(|v| ControlCopy {
-                version_id: v.version_id,
-                size: v.size,
-                uploaded_unix: v.last_modified,
-                schedule,
-            }));
-            Ok(())
-        })
+        // This very key, and no further: whatever else a stranger filed under it costs nothing.
+        let found = s3
+            .versions_of(CONTROL_STORE, &[CONTROL_STORE.to_string()])
         .await
         .with_context(|| match schedule {
             CopySchedule::Nightly => "listing the nightly bucket's control-store copies",
@@ -50,6 +40,13 @@ pub(super) async fn list(
                 "listing the hourly bucket's control-store copies (--nightly-only leaves it out)"
             }
         })?;
+        let copies = found.into_iter().filter(|v| v.kind == VersionKind::Object);
+        out.extend(copies.map(|v| ControlCopy {
+            version_id: v.version_id,
+            size: v.size,
+            uploaded_unix: v.last_modified,
+            schedule,
+        }));
     }
     // Stable: a bucket lists the newer of two in one second first.
     out.sort_by_key(|c| std::cmp::Reverse(c.uploaded_unix));

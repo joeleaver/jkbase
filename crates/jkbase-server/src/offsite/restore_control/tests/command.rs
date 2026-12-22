@@ -3,6 +3,7 @@
 use super::super::super::restore::cli::Console;
 use super::super::super::restore::tests::command::{Logs, private};
 use super::super::cli::run_with;
+use super::super::interrupt::Interrupt;
 use super::*;
 
 const SECRETS: [&str; 2] = ["nightly-secret-5b1d", "hourly-secret-9c7e"];
@@ -66,7 +67,7 @@ async fn run(l: &Lost, more: &[&str], input: &str, terminal: bool) -> Ran {
         terminal,
         allow_http: true,
     };
-    let code = run_with(argv, &mut console).await;
+    let code = run_with(argv, &mut console, &Interrupt::default()).await;
     let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
     let ran = Ran {
         code,
@@ -118,6 +119,7 @@ async fn a_restore_confirmed_at_a_terminal() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(r.err.contains("1 projects"), "{}", r.err);
     assert!(r.err.contains("does not prove"), "{}", r.err);
+    assert!(r.err.contains("is not its own"), "{}", r.err);
     assert!(r.out.contains("which was made now"), "{}", r.out);
     assert!(r.out.contains(&format!("\n  {PROJECT}\n")), "{}", r.out);
     l.assert_restored();
@@ -135,6 +137,40 @@ async fn the_recovery_key_comes_from_standard_input() {
     l.assert_untouched();
     let args = [&args[..], &["--yes"]].concat();
     let r = run(&l, &args, &key, false).await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    l.assert_restored();
+}
+
+#[tokio::test]
+async fn what_is_set_aside_is_said_before_and_after() {
+    let l = lost().await;
+    Store::open(&l.live()).unwrap();
+    std::fs::create_dir_all(l.data().join("hosting/other")).unwrap();
+    let key = key_file(&l, &l.recovery);
+    let args = ["--newest", "--recovery-key-file", &key];
+    let r = run(&l, &args, "restore\n", true).await;
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("--replace"), "{}", r.err);
+    let args = [&args[..], &["--replace"]].concat();
+    let r = run(&l, &args, "no\n", true).await;
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("files of 1 projects"), "{}", r.err);
+    assert!(r.err.contains("\n  other\n"), "{}", r.err);
+    assert!(l.data().join("hosting/other").exists());
+    let r = run(&l, &args, "restore\n", true).await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    let aside = &disk::set_aside(&l.data()).unwrap()[0];
+    assert!(r.out.contains(aside.to_str().unwrap()), "{}", r.out);
+    assert!(aside.join("hosting/other").exists());
+
+    // Nothing to ask which is whose.
+    std::fs::write(l.live(), b"rubble").unwrap();
+    let args = [&args[..], &["--yes"]].concat();
+    std::fs::create_dir_all(l.data().join("hosting/other")).unwrap();
+    let r = run(&l, &args, "", false).await;
+    assert_eq!(r.code, 1);
+    let args = [&args[..], &["--set-all-aside"]].concat();
+    let r = run(&l, &args, "", false).await;
     assert_eq!(r.code, 0, "{}", r.err);
     l.assert_restored();
 }

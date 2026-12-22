@@ -2,17 +2,16 @@
 
 use super::super::super::restore::tests::Up;
 use super::super::super::restore::{
-    self as files, Opener, Outcome, Report as FilesReport, Sources, live_seq,
+    self as files, Opener, Outcome, Report as FilesReport, Sources,
 };
 use super::*;
 use crate::offsite::config::Setup;
 use crate::offsite::worker::Worker;
 use crate::slow_remote::config::{SlowTargets, Target};
 use jkbase_control::store::{Project, ProjectState};
-use std::os::unix::fs::PermissionsExt;
 
 /// Bring back the project's files with `restore-files`, by the restored catalogue.
-async fn restore_files(l: &Lost, control: &Store, opener: Opener) -> FilesReport {
+pub(super) async fn restore_files(l: &Lost, control: &Store, opener: Opener) -> FilesReport {
     let work = l.dir.path().join("slow-work");
     std::fs::create_dir_all(&work).unwrap();
     let slow = Target {
@@ -186,26 +185,6 @@ async fn a_control_store_without_projects_comes_back() {
     let r = l.run(|_| {}).await.unwrap();
     assert_eq!((r.facts.projects, r.moved.data_keys), (0, 0));
     assert!(r.host_key_made && l.live().exists() && l.hold().exists());
-}
-
-/// An index already here goes on from where it is, never back.
-#[tokio::test]
-async fn files_already_on_the_machine_stay() {
-    let l = lost().await;
-    let live = l.data().join("objectstore").join(PROJECT);
-    let store = ObjectStore::open(&live).unwrap();
-    store.create_bucket("here").await.unwrap();
-    let body = &b"body"[..];
-    store
-        .put_object("here", "k", body, "text/plain", None)
-        .await
-        .unwrap();
-    store.bump_seq_past(5 * SEQ_MARGIN).await.unwrap();
-    drop(store);
-    let had = contents(&live).await;
-    l.run(|_| {}).await.unwrap();
-    assert_eq!(contents(&live).await, had);
-    assert!(live_seq(&live).await > 5 * SEQ_MARGIN);
 }
 
 /// What the lost index named is locked at the provider still, and so still counts.

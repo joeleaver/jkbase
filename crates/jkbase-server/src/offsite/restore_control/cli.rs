@@ -5,6 +5,7 @@ use super::super::restore::cli::{Console, age, on_process, parsed, recovery_key,
 use super::super::restore::room::Free;
 use super::super::{config, now_unix};
 use super::copies::{self, ControlCopy};
+use super::interrupt::{self, Interrupt};
 use super::{Report, Request, restore};
 use anyhow::{Result, ensure};
 use clap::Parser;
@@ -13,6 +14,7 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Restore the server's control store on a new machine, from an off-host copy and the recovery
 /// key. Without --newest or --version, the copies are listed. See docs/restore-control.md.
@@ -50,6 +52,11 @@ struct Args {
     #[arg(long)]
     replace: bool,
 
+    /// Move every project's files that are on this disk out of the way, to a directory beside
+    /// them, instead of asking the control store there which are the same projects as the copy's.
+    #[arg(long)]
+    set_all_aside: bool,
+
     /// Take a copy that doesn't say when it was taken, or says another day than its upload.
     #[arg(long)]
     accept_age: bool,
@@ -61,14 +68,27 @@ struct Args {
 
 /// The command, from the process's arguments to its exit code.
 pub(crate) async fn run() -> i32 {
-    on_process(async |argv, c| run_with(argv, c).await).await
+    let stop = Arc::new(Interrupt::default());
+    on_process(async |argv, c| {
+        if let Err(e) = interrupt::watch(stop.clone()) {
+            // Nowhere left to say that this failed.
+            let _ = writeln!(c.err, "Error: listening for signals: {e}");
+            return 1;
+        }
+        run_with(argv, c, &stop).await
+    })
+    .await
 }
 
-pub(super) async fn run_with(argv: impl Iterator<Item = OsString>, c: &mut Console<'_>) -> i32 {
-    parsed(argv, c, async |args: &Args, c| command(args, c).await).await
+pub(super) async fn run_with(
+    argv: impl Iterator<Item = OsString>,
+    c: &mut Console<'_>,
+    stop: &Interrupt,
+) -> i32 {
+    parsed(argv, c, async |args: &Args, c| command(args, c, stop).await).await
 }
 
-async fn command(args: &Args, c: &mut Console<'_>) -> Result<()> {
+async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<()> {
     let setup = config::load_for_restore(&args.backup_config, &args.domain, c.allow_http)?;
     let hourly = setup.hourly.as_ref().filter(|_| !args.nightly_only);
     let now = now_unix();
@@ -99,10 +119,12 @@ async fn command(args: &Args, c: &mut Console<'_>) -> Result<()> {
             copy: &copy,
             host_key_file: &setup.host_key_file,
             replace: args.replace,
+            set_all_aside: args.set_all_aside,
             accept_age: args.accept_age,
             now,
-            confirm: &|facts| confirm(&mut c.borrow_mut(), args, &copy, facts, now),
+            confirm: &|facts, aside| confirm(&mut c.borrow_mut(), args, &copy, facts, aside, now),
             disk: &Free::at,
+            interrupt: stop,
             #[cfg(test)]
             after: &|_| Ok(()),
         };
@@ -142,6 +164,7 @@ fn confirm(
     args: &Args,
     copy: &ControlCopy,
     facts: &SnapshotFacts,
+    aside: &[String],
     now: u64,
 ) -> Result<()> {
     let taken = facts
@@ -151,8 +174,9 @@ fn confirm(
         c.err,
         "This {} copy was uploaded {}, {} ago. By its own account it was taken: {taken}.\n\
          It has {} projects of {} owners, and {} data keys.\n\
-         It opens with the recovery key and is whole. That does not prove this server made it: \
-         check that these numbers and dates are what you expect.\n\
+         It opens with the recovery key and is whole. That does not prove this server made it, \
+         and neither do these numbers: somebody who changed one of its copies would keep them. \
+         A copy uploaded after the server was lost is not its own.\n\
          Everything changed after it was taken is lost: keys and tokens revoked since work again.",
         schedule(copy),
         utc(copy.uploaded_unix),
@@ -164,9 +188,19 @@ fn confirm(
     if args.replace {
         writeln!(
             c.err,
-            "It replaces the control store there is, if any. At its next start the server deletes \
-             the local files of every project the copy doesn't have."
+            "It replaces the control store there is, if any, which is kept."
         )?;
+    }
+    if !aside.is_empty() {
+        writeln!(
+            c.err,
+            "On this disk are files of {} projects that are not the copy's, or not known to be. \
+             They are moved out of the way, not deleted:",
+            aside.len()
+        )?;
+        for id in aside {
+            writeln!(c.err, "  {id}")?;
+        }
     }
     if args.yes {
         return Ok(());
@@ -189,6 +223,15 @@ fn report(out: &mut dyn Write, r: &Report) -> Result<()> {
     )?;
     if let Some(p) = &r.replaced {
         writeln!(out, "The one that was here is kept: {}", p.display())?;
+    }
+    if !r.set_aside.is_empty() {
+        writeln!(
+            out,
+            "Files of other projects, set aside now or before, are in:"
+        )?;
+        for dir in &r.set_aside {
+            writeln!(out, "  {}", dir.display())?;
+        }
     }
     for (what, ids) in [
         ("have a database copy off-host", &r.databases),

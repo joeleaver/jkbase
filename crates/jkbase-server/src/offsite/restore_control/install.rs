@@ -11,7 +11,8 @@
 use super::super::restore::install::{remove_file, sync_dir};
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::{File, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Seek};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// The server's control store, in its data dir.
@@ -20,7 +21,26 @@ pub(super) const LIVE: &str = "jkbase.redb";
 /// The control store there is, locked as a running server would.
 #[derive(Debug)]
 pub(super) struct Existing {
-    _lock: File,
+    locked: File,
+}
+
+impl Existing {
+    pub(super) fn len(&self) -> Result<u64> {
+        Ok(self.locked.metadata()?.len())
+    }
+
+    /// Its bytes, to a new file only we can read. By the descriptor the lock is on.
+    pub(super) fn copy_to(&self, path: &Path) -> Result<()> {
+        let mut to = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        let mut from = &self.locked;
+        from.rewind()?;
+        std::io::copy(&mut from, &mut to).context("copying the control store that is here")?;
+        Ok(())
+    }
 }
 
 /// `f`'s lock, or `busy` if somebody has it.
@@ -33,7 +53,7 @@ pub(super) fn lock(f: File, busy: &str) -> Result<File> {
 }
 
 /// Lock the control store in `data_dir`, if there is one; without `replace`, refuse one. Its
-/// content isn't read: a damaged one may be why it is replaced.
+/// content isn't looked at: a damaged one may be why it is replaced.
 pub(super) fn existing(data_dir: &Path, replace: bool) -> Result<Option<Existing>> {
     let live = data_dir.join(LIVE);
     let meta = match live.symlink_metadata() {
@@ -56,8 +76,8 @@ pub(super) fn existing(data_dir: &Path, replace: bool) -> Result<Option<Existing
         "{} is in use: is jkbase-server still running? Stop it first",
         live.display()
     );
-    let _lock = lock(f, &busy)?;
-    Ok(Some(Existing { _lock }))
+    let locked = lock(f, &busy)?;
+    Ok(Some(Existing { locked }))
 }
 
 /// A name for the replaced store that nothing has.

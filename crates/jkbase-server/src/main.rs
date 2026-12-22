@@ -140,6 +140,7 @@ async fn async_main() -> Result<()> {
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(resolve_hostname);
+    offsite::restore_control::hold::watch(&args.data_dir);
     info!(
         host_id = %host_id,
         region = %args.region,
