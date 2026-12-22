@@ -72,17 +72,9 @@ impl Places {
                 .create(d)
                 .with_context(|| format!("creating {}", d.display()))?;
         }
-        // SAFETY: geteuid has no preconditions and can't fail.
-        let euid = unsafe { libc::geteuid() };
-        let (live, staged) = (p.objectstore.metadata()?, p.staging.metadata()?);
+        check_owner(&p.objectstore)?;
         ensure!(
-            live.uid() == euid,
-            "{} belongs to uid {}, not to you ({euid}): run this as the server's user",
-            p.objectstore.display(),
-            live.uid()
-        );
-        ensure!(
-            live.dev() == staged.dev(),
+            p.objectstore.metadata()?.dev() == p.staging.metadata()?.dev(),
             "{} and {} are on different filesystems, so no rename can swap them",
             p.objectstore.display(),
             restore.display()
@@ -160,6 +152,19 @@ impl Places {
         probe_exchange(&scratch)?;
         Ok((root, scratch))
     }
+}
+
+/// Files another user makes here would be ones the server can't open.
+pub(super) fn check_owner(dir: &Path) -> Result<()> {
+    // SAFETY: geteuid has no preconditions and can't fail.
+    let euid = unsafe { libc::geteuid() };
+    let uid = dir.metadata()?.uid();
+    ensure!(
+        uid == euid,
+        "{} belongs to uid {uid}, not to you ({euid}): run this as the server's user",
+        dir.display()
+    );
+    Ok(())
 }
 
 /// The marker for `project` and `record`: the one under way, or a new one (not yet written).

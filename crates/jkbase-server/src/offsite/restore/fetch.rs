@@ -397,7 +397,7 @@ async fn holds(dst: &Path, f: &FileRef) -> Result<bool> {
 }
 
 /// Refuse before the first part if they can't all fit: a full disk stops every project.
-fn check_space(parts: &BackupCopyReader, st: &Staging, need: u64) -> Result<()> {
+pub(super) fn check_space(parts: &BackupCopyReader, st: &Staging, need: u64) -> Result<()> {
     let mut have = 0u64;
     let mut after: Option<String> = None;
     loop {

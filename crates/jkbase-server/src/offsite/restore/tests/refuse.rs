@@ -2,6 +2,7 @@
 
 use super::*;
 use jkbase_control::store::SentObject;
+use jkbase_objectstore::RemoteCopy;
 
 async fn copied(keys: &[&str], schedule: CopySchedule) -> (Down, BackupCopy) {
     let mut u = up().await;
@@ -146,7 +147,53 @@ async fn unknown_records_projects_and_path_like_ids_are_refused() {
         assert!(e.contains("is not a project id"), "{e}");
     }
     d.control.tombstone_project(PROJECT).unwrap();
-    d.refused(&d.host(), request(&copy)).await;
+    let e = d.refused(&d.host(), request(&copy)).await;
+    assert!(e.contains("deletion hasn't finished"), "{e}");
+}
+
+/// The server deletes by these names later, so rows no mover writes refuse the index.
+#[tokio::test]
+async fn malformed_slow_copies_refuse_the_index() {
+    let id = "00000000000000000000000000000001";
+    for (target, object, ok) in [
+        ("use", id, true),
+        ("../use", id, false),
+        ("use", "../../o/x", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = ObjectStore::open(dir.path()).unwrap();
+        let c = RemoteCopy {
+            target: target.into(),
+            object_id: object.into(),
+            version_id: "1".into(),
+            sealed_len: 1,
+        };
+        s.add_remote_pending("abcd", 1, &[c]).await.unwrap();
+        let r = slow::check(&s, None).await;
+        assert_eq!(r.is_ok(), ok, "{target} {object}: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_the_disk_cant_hold_is_refused() {
+    let (d, _copy) = copied(&["a"], CopySchedule::Nightly).await;
+    let st = Staging {
+        root: d.data.clone(),
+        scratch: d.data.clone(),
+    };
+    let ix = BackupCopyReader::open(&ObjectStore::index_path(&d.live())).unwrap();
+    fetch::check_space(&ix, &st, 1).unwrap();
+    let e = fetch::check_space(&ix, &st, 1 << 60).unwrap_err();
+    assert!(e.to_string().contains("bytes free"), "{e:#}");
+}
+
+#[test]
+fn only_the_servers_user_may_restore() {
+    // SAFETY: geteuid has no preconditions and can't fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    assert_eq!(install::check_owner(Path::new("/")).is_ok(), root);
+    let own = tempfile::tempdir().unwrap();
+    install::check_owner(own.path()).unwrap();
 }
 
 /// Anyone who can write the bucket can seal a record to our public keys, but not under the

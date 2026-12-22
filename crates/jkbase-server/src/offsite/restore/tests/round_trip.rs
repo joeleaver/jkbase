@@ -37,6 +37,8 @@ async fn gives_back(d: &Down, opener: &Opener, copy: &BackupCopy, want: &Content
 }
 
 async fn written_since(u: &mut Up) {
+    // Swaps no copy or confirmation has seen: only the live index knows.
+    u.r.store.bump_seq_past(3 * SEQ_MARGIN).await.unwrap();
     u.r.store.delete_object("bkt", "a").await.unwrap();
     u.put_sent(&["b", "z"]).await;
     u.r.put("b", b"overwritten", StorageClass::Standard).await;

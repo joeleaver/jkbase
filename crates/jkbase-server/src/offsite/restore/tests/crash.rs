@@ -133,6 +133,28 @@ async fn another_restores_marker_refuses_this_one() {
     assert!(d.marker().exists());
 }
 
+/// Parts staged for one copy and not wanted by the next would be files no index names.
+#[tokio::test]
+async fn another_copy_starts_from_an_empty_staging() {
+    let mut u = up().await;
+    u.put_sent(&["a"]).await;
+    let one = u.copy(CopySchedule::Nightly).await;
+    u.put_sent(&["b"]).await;
+    let two = u.copy(CopySchedule::Nightly).await;
+    let d = u.stop();
+    let b = d.part_name("b");
+    crash(&d, &two, Fetched).await;
+    d.restored(&d.host(), &one).await;
+    let ix = BackupCopyReader::open(&ObjectStore::index_path(&d.live())).unwrap();
+    assert_eq!(ix.parts(None, usize::MAX).unwrap().len(), 1);
+    drop(ix);
+    let mut files = 0;
+    for fan in std::fs::read_dir(d.live().join(".segments")).unwrap() {
+        files += std::fs::read_dir(fan.unwrap().path()).unwrap().count();
+    }
+    assert_eq!(files, 1, "{b} is still there");
+}
+
 /// Parts an earlier run staged are reused only if they still hash right.
 #[tokio::test]
 async fn staged_parts_are_hashed_again_and_good_ones_not_fetched_again() {

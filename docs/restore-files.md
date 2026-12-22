@@ -71,6 +71,9 @@ While `<data-dir>/objectstore/.index-restore` exists, a restore is unfinished, t
 know, and only that same restore can run. Don't remove the file by hand: run the command again. It is safe even
 if the server has run in between, because a store already switched in is never replaced by a rerun.
 
+A restore refused or given up leaves what it fetched in `<data-dir>/objectstore-restore/staging/<id>`. Once
+no `.index-restore` is left, that directory can be deleted.
+
 ## Undoing a restore
 
 Only **before the server starts again**, and only if no `.index-restore` is left. Move the restored

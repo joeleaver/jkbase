@@ -47,15 +47,16 @@ pub(super) fn copies(
 /// an object store no project owns at its next start. A copy of a deleted project may go only to
 /// the same owner's project (P0-RST-1): a freed name can be anyone's.
 pub(super) fn pick(control: &Store, project: &str, record: &str) -> Result<Picked> {
+    // Before the lookup, which would say to create a project nobody can yet.
+    if control.get_project_tombstone(project)?.is_some() {
+        bail!("project {project}'s deletion hasn't finished; start the server and let it");
+    }
     let row = control
         .get_project(project)?
         .with_context(|| format!("no project {project}: create it again first, as its owner"))?;
     let generation = control
         .project_generation(project)?
         .with_context(|| format!("project {project} has no generation"))?;
-    if control.get_project_tombstone(project)?.is_some() {
-        bail!("project {project}'s deletion hasn't finished; start the server and let it");
-    }
     let (item, of, copy) = copies(control, project)?
         .into_iter()
         .find(|(_, _, c)| c.record.name == record)
