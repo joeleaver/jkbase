@@ -290,6 +290,15 @@ fn find_or_make(
     Ok(id)
 }
 
+/// An item made for a database without its incarnation could be a dropped one's (P0-CAT-2).
+fn ensure_not_db(kind: ItemKind) -> Result<()> {
+    anyhow::ensure!(
+        kind != ItemKind::Database,
+        "a database's item is made by db_backup_item, against its incarnation"
+    );
+    Ok(())
+}
+
 impl Store {
     /// The live item for `what` of `kind` in project `project_id`, incarnation `generation`,
     /// made if there is none. Refuses unless the project is registered under exactly that
@@ -303,10 +312,7 @@ impl Store {
         kind: ItemKind,
         what: &str,
     ) -> Result<ItemId> {
-        anyhow::ensure!(
-            kind != ItemKind::Database,
-            "a database's item is made by db_backup_item, against its incarnation"
-        );
+        ensure_not_db(kind)?;
         let txn = self.db.begin_write()?;
         let id = find_or_make(&txn, project_id, generation, kind, what, false)?;
         txn.commit()?;
@@ -322,6 +328,7 @@ impl Store {
         kind: ItemKind,
         what: &str,
     ) -> Result<ItemId> {
+        ensure_not_db(kind)?;
         let txn = self.db.begin_write()?;
         let id = find_or_make(&txn, project_id, generation, kind, what, true)?;
         txn.commit()?;

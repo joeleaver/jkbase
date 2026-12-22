@@ -245,10 +245,16 @@ fn the_limit_spans_every_project_of_the_tenant() {
     );
 }
 
-/// The (from, to) of every queued notice, drained.
+/// Every transition the operator wasn't told of, now told.
+fn told(s: &Store) -> Vec<LimitNotice> {
+    let (keys, notices): (Vec<_>, Vec<_>) = s.backup_alerts().unwrap().into_iter().unzip();
+    s.backup_alerted(&keys).unwrap();
+    notices
+}
+
+/// The (from, to) of each.
 fn levels(s: &Store) -> Vec<(LimitLevel, LimitLevel)> {
-    s.drain_backup_notices(100)
-        .unwrap()
+    told(s)
         .into_iter()
         .map(|n| {
             assert_eq!(n.owner, BackupOwner::Tenant("t".into()));
@@ -288,12 +294,16 @@ fn each_level_transition_fires_once() {
     assert_eq!(s.reserve_backup(T, 1, 1, NOW).unwrap(), Reserve::Granted);
     assert_eq!(s.reserve_backup(T, 1, 1, NOW).unwrap(), Reserve::Granted);
     assert_eq!(levels(&s), [(LimitLevel::Warn, LimitLevel::Ok)]);
-    // Straight from ok to full, and drained notices are gone.
+    assert!(
+        s.drain_backup_notices(100).unwrap().is_empty(),
+        "back at ok"
+    );
+    // Straight from ok to full.
     assert_eq!(s.reserve_backup(T, 998, 1, NOW).unwrap(), Reserve::Granted);
-    let n = s.drain_backup_notices(100).unwrap();
+    let n = told(&s);
     assert_eq!((n[0].from, n[0].to), (LimitLevel::Ok, LimitLevel::Full));
     assert_eq!((n[0].used, n[0].limit), (u(1_000, 3), u(1_000, 2_000)));
-    assert!(s.drain_backup_notices(100).unwrap().is_empty());
+    assert!(told(&s).is_empty());
 }
 
 #[test]
@@ -320,20 +330,85 @@ fn a_big_send_refused_between_granted_ones_queues_no_notice() {
     assert!(levels(&s).is_empty());
 }
 
+/// Every transition is told the operator, in order, and again after a crash before it was
+/// marked; its owner is owed one notice however many there were, and none if it is back where
+/// it was. All of it survives a restart, and nothing is taken for the owner unlogged.
 #[test]
-fn notices_drain_in_order_and_in_batches() {
-    let (s, _d) = store();
+fn an_owner_is_owed_at_most_one_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(&dir.path().join("c.redb")).unwrap();
+    let mut s = open();
     quota_project(&s, "alpha", "t", 50, 1_000);
-    for _ in 0..3 {
-        assert_eq!(s.reserve_backup(T, 100, 1, NOW).unwrap(), Reserve::Granted);
+    quota_project(&s, "beta", "u", 50, 1_000);
+    let other = LedgerOwner::Tenant("u");
+    let to = |s: &Store, owner, want: u64| {
         s.reset_backup_reservations().unwrap();
-        assert_eq!(s.reserve_backup(T, 0, 0, NOW).unwrap(), Reserve::Granted);
+        assert_eq!(
+            s.reserve_backup(owner, want, 1, NOW).unwrap(),
+            Reserve::Granted
+        );
+    };
+    use LimitLevel::{Full, Ok as Under, Warn};
+    for _ in 0..3 {
+        to(&s, T, 100);
+        to(&s, T, 0);
     }
-    let first = s.drain_backup_notices(4).unwrap();
-    assert_eq!(first.len(), 4);
-    assert_eq!(first[0].to, LimitLevel::Full);
-    assert_eq!(first[1].to, LimitLevel::Ok);
-    assert_eq!(s.drain_backup_notices(4).unwrap().len(), 2);
+    to(&s, T, 85);
+    to(&s, other, 100);
+    drop(s);
+    s = open();
+    let alerts = s.backup_alerts().unwrap();
+    let steps: Vec<_> = alerts.iter().map(|(_, n)| (n.from, n.to)).collect();
+    let up_down = [(Under, Full), (Full, Under)];
+    let want = [
+        &up_down[..],
+        &up_down,
+        &up_down,
+        &[(Under, Warn), (Under, Full)],
+    ]
+    .concat();
+    assert_eq!(steps, want);
+    assert!(
+        s.drain_backup_notices(9).unwrap().is_empty(),
+        "not logged yet"
+    );
+    assert_eq!(s.backup_alerts().unwrap(), alerts, "nor marked");
+    let keys: Vec<String> = alerts.into_iter().map(|(k, _)| k).collect();
+    s.backup_alerted(&keys).unwrap();
+    s.backup_alerted(&keys).unwrap();
+    assert!(s.backup_alerts().unwrap().is_empty());
+
+    // Undelivered, the next one joins it.
+    to(&s, T, 100);
+    assert_eq!(levels(&s), [(Warn, Full)]);
+    drop(s);
+    s = open();
+    assert!(s.backup_alerts().unwrap().is_empty());
+    assert!(s.drain_backup_notices(0).unwrap().is_empty());
+    let first = s.drain_backup_notices(1).unwrap();
+    assert_eq!(first[0].owner, BackupOwner::Tenant("u".into()));
+    let second = s.drain_backup_notices(9).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!((second[0].from, second[0].to), (Under, Full));
+    assert_eq!(second[0].used, u(100, 1));
+    assert!(s.drain_backup_notices(9).unwrap().is_empty());
+}
+
+/// The share used is the fuller dimension's; with no limit at all nothing fits.
+#[test]
+fn the_share_used_is_the_fuller_of_bytes_and_files() {
+    let (s, _d) = store();
+    let percent = || s.backup_usage(T, NOW).unwrap().percent();
+    assert_eq!(percent(), 0, "no project, nothing sent");
+    quota_project(&s, "alpha", "t", 500, 50);
+    assert_eq!(s.reserve_backup(T, 799, 10, NOW).unwrap(), Reserve::Granted);
+    assert_eq!(percent(), 79);
+    assert_eq!(s.reserve_backup(T, 0, 80, NOW).unwrap(), Reserve::Granted);
+    assert_eq!(percent(), 90);
+    set_limits(&s, "alpha", 100, 50);
+    assert_eq!(percent(), 399);
+    set_limits(&s, "alpha", 0, 0);
+    assert_eq!(percent(), 100);
 }
 
 #[test]

@@ -406,3 +406,15 @@ fn copies_dated_in_the_future_neither_count_nor_come_last() {
     send_at(now() + 60, "r/3");
     assert!(!s.may_send_backup_copy(&b, 1).unwrap());
 }
+
+/// Only `db_backup_item` makes a database's item, against its incarnation: one merely noted
+/// would be handed out as a live one later.
+#[test]
+fn a_database_item_is_not_noted_without_its_incarnation() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    let noted = s.note_backup_item("alpha", &g, ItemKind::Database, "db");
+    assert!(noted.unwrap_err().to_string().contains("db_backup_item"));
+    assert!(s.list_backup_items("alpha").unwrap().is_empty());
+}

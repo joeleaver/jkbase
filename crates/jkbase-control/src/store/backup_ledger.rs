@@ -23,7 +23,7 @@
 //! - **Reserve before sending.** [`Store::reserve_backup`] checks and books in one transaction,
 //!   so two sends can't both fit in the last room. The same transaction moves the owner's level
 //!   (ok / 80% / 100%) and queues a notice per transition: each fires once, with hysteresis so a
-//!   usage hovering at a threshold doesn't mail the tenant every pass. The level is usage only;
+//!   usage hovering at a threshold doesn't mail the tenant every pass (`backup_notices`). The level is usage only;
 //!   a refused send is recorded apart ([`LimitState::last_refused`]) and queues no notice.
 
 use super::slow_ledger::{MAX_ID, ensure_plain, prefix_range};
@@ -34,7 +34,6 @@ use redb::ReadableTableMetadata;
 /// How long a sent version stays locked off-host (Compliance mode).
 pub const BACKUP_LOCK_DAYS: u64 = 30;
 const DAY: u64 = 86_400;
-const NOTICE_SEQ: &str = "limit_notice_seq";
 
 /// Bytes and files, counted together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,17 +120,6 @@ impl From<LedgerOwner<'_>> for BackupOwner {
     }
 }
 
-/// One level transition, for the operator alert and the tenant's notice.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LimitNotice {
-    pub owner: BackupOwner,
-    pub from: LimitLevel,
-    pub to: LimitLevel,
-    pub at: u64,
-    pub used: Usage,
-    pub limit: Usage,
-}
-
 /// An off-host file that left a project's named set: still locked from its upload.
 #[derive(Debug, Clone)]
 pub struct TailEntry<'a> {
@@ -165,6 +153,15 @@ pub struct BackupUsage {
 impl BackupUsage {
     pub fn used(&self) -> Usage {
         self.named.plus(self.tail).plus(self.reserved)
+    }
+
+    /// How much of the limit is used, in percent, rounded down: the fuller of bytes and files.
+    /// Past 100 if the quota it is twice of went down since.
+    pub fn percent(&self) -> u64 {
+        match permille(self.used(), self.limit) {
+            u64::MAX => 100, // no limit to be a share of: nothing fits
+            pm => pm / 10,
+        }
     }
 }
 
@@ -410,9 +407,6 @@ fn update_level_in(
     if to == current.level {
         return Ok(());
     }
-    let mut clocks = txn.open_table(BACKUP_STATE)?;
-    let seq = clocks.get(NOTICE_SEQ)?.map_or(0, |v| v.value()) + 1;
-    clocks.insert(NOTICE_SEQ, seq)?;
     let notice = LimitNotice {
         owner: owner.into(),
         from: current.level,
@@ -420,12 +414,9 @@ fn update_level_in(
         at: now,
         used,
         limit,
+        alerted: false,
     };
-    txn.open_table(BACKUP_LIMIT_NOTICES)?.insert(
-        format!("{seq:020}").as_str(),
-        serde_json::to_vec(&notice)?.as_slice(),
-    )?;
-    Ok(())
+    backup_notices::queue_in(txn, &notice)
 }
 
 impl Store {
@@ -603,28 +594,6 @@ impl Store {
             limit: limit_in(&txn, &key)?,
             state,
         })
-    }
-
-    /// Take up to `max` queued level notices, oldest first, removing them in the same
-    /// transaction.
-    pub fn drain_backup_notices(&self, max: usize) -> Result<Vec<LimitNotice>> {
-        let txn = self.db.begin_write()?;
-        let out = {
-            let mut table = txn.open_table(BACKUP_LIMIT_NOTICES)?;
-            let mut keys = Vec::new();
-            let mut out = Vec::new();
-            for e in table.iter()?.take(max) {
-                let (k, v) = e?;
-                keys.push(k.value().to_string());
-                out.push(serde_json::from_slice(v.value())?);
-            }
-            for k in &keys {
-                table.remove(k.as_str())?;
-            }
-            out
-        };
-        txn.commit()?;
-        Ok(out)
     }
 
     /// Drop tail rows and remembered files that ran out by `now`. Returns (rows, ids).
