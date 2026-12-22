@@ -35,12 +35,14 @@
 //! keeps), `backup_send` (the sender's journal and what it reads), `snapshot` (raw
 //! consistent copies), `backup_view` (the copy a backup ships: only what is off-host),
 //! `backup_copy` (the part lists copies name, and reading a copy back), `backup_lost` (a part
-//! the provider lost: unnamed and sent again).
+//! the provider lost: unnamed and sent again), `backup_waiting` (what waits to go off-host,
+//! and since when).
 
 mod backup;
 mod backup_copy;
 mod backup_lost;
 mod backup_send;
+mod backup_waiting;
 mod buckets;
 mod gc;
 mod keys;
@@ -213,9 +215,15 @@ pub(crate) const LAYOUT_V3: u64 = 3;
 /// Rollback-safe: a layout-3 binary refuses it (it checks `> 3`), so it can never change a
 /// live row without moving the queue and counters with it.
 pub(crate) const LAYOUT_V4: u64 = 4;
+/// Layout 4 plus since when each key waits to go off-host, and how many bytes do. On the first
+/// open of a layout-4 index the wait of every queued key starts then
+/// ([`backup_waiting::date_queue`]). A layout-4 binary refuses it: its overwrites would drop
+/// the times and leave the bytes wrong. No copy holds either, so one of layout 4 still
+/// restores ([`check_backup_copy`]); whatever checks copies must take both.
+pub(crate) const LAYOUT_V5: u64 = 5;
 /// The layout this binary writes, and the newest it will open: [`Index::open`] refuses
 /// a newer one, so the next bump can't be silently misread by this binary.
-pub(crate) const LAYOUT: u64 = LAYOUT_V4;
+pub(crate) const LAYOUT: u64 = LAYOUT_V5;
 
 #[derive(Serialize, Deserialize, Default)]
 struct BucketRow {
@@ -349,6 +357,8 @@ impl Index {
         if let Some(v) = layout.filter(|&v| (LAYOUT_V2..LAYOUT).contains(&v)) {
             if v <= LAYOUT_V3 {
                 backup::queue_all(&w)?;
+            } else {
+                backup_waiting::date_queue(&w)?;
             }
             w.open_table(META)?.insert("layout", LAYOUT)?;
         }

@@ -16,6 +16,7 @@ mod backup_send;
 mod backup_settle;
 mod backup_view;
 mod backup_view_refusals;
+mod backup_waiting;
 mod basic;
 mod lifecycle;
 mod listing;

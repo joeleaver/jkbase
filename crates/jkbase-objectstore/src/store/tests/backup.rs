@@ -1,5 +1,5 @@
 //! The off-host backup state every live-row change keeps: the queue, the sent rows, the
-//! outbox and their counters; the layout-4 migration. The sender's own steps, and races
+//! outbox and their counters; the layout-3 migration. The sender's own steps, and races
 //! against them, are in `backup_send`.
 
 use super::*;
@@ -302,7 +302,7 @@ async fn a_swap_to_remote_unnames_and_restore_local_stays_unqueued() {
 }
 
 /// The first open of a layout-3 index numbers every live key and queues exactly its local
-/// standard objects (not slow-class ones, local or remote), and stamps layout 4.
+/// standard objects (not slow-class ones, local or remote), and stamps this layout.
 #[tokio::test]
 async fn opening_a_layout_3_index_queues_every_local_standard_object() {
     let dir = root("bk-layout");
@@ -323,7 +323,7 @@ async fn opening_a_layout_3_index_queues_every_local_standard_object() {
         s.inner.index.set_layout(crate::index::LAYOUT_V3).unwrap();
     }
     let s = ObjectStore::open(&dir).unwrap();
-    assert_eq!(s.inner.index.layout().unwrap(), crate::index::LAYOUT_V4);
+    assert_eq!(s.inner.index.layout().unwrap(), crate::index::LAYOUT);
     let mut names: Vec<_> = queued(&s)
         .await
         .into_iter()
@@ -335,7 +335,7 @@ async fn opening_a_layout_3_index_queues_every_local_standard_object() {
     assert_eq!(want.keys.len(), 5, "every live key numbered");
     assert_backup_exact(&s);
 
-    // Reopening a layout-4 index changes nothing.
+    // Reopening it changes nothing.
     let before = s.inner.index.dump_tables().unwrap();
     drop(s);
     let s = ObjectStore::open(&dir).unwrap();
