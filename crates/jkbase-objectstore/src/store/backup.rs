@@ -125,7 +125,7 @@ impl ObjectStore {
     /// Write the index copy an off-host backup ships to `dst` (which must not exist) and
     /// return what it names. Unlike [`snapshot_index`](Self::snapshot_index) the copy holds
     /// only versions already off-host: each key's sent version, or its slow-tier one;
-    /// live versions not yet sent are listed in [`BackupView::not_backed_up`]. One read
+    /// live versions not yet sent are counted in [`BackupView::not_backed_up_count`]. One read
     /// transaction, so reads and writes carry on meanwhile; see `index::backup_view`. The
     /// copy opens as the index of a root with [`open`](Self::open).
     pub async fn backup_snapshot(&self, dst: &Path) -> Result<BackupView> {
@@ -136,5 +136,49 @@ impl ObjectStore {
     /// `(sealed bytes, versions)` the sent rows name. O(1).
     pub async fn backup_named(&self) -> Result<(u64, u64)> {
         self.inner.ix(|ix| ix.backup_named()).await
+    }
+
+    /// `(copy seq, the one the last off-host copy held)`: equal means an index copy now would
+    /// hold exactly what the last one did. O(1).
+    pub async fn backup_copy_seq(&self) -> Result<(u64, Option<u64>)> {
+        self.inner.ix(|ix| ix.backup_copy_seq()).await
+    }
+
+    /// A copy holding [`BackupView::copy_seq`] `seq` is off-host. Only ever raised.
+    pub async fn record_backup_copied(&self, seq: u64) -> Result<()> {
+        self.inner.ixw(move |ix| ix.record_backup_copied(seq)).await
+    }
+
+    /// Every sealed part list the engine knows, by list file id.
+    pub async fn part_lists(&self) -> Result<Vec<(String, crate::PartListRow)>> {
+        self.inner.ix(|ix| ix.part_lists()).await
+    }
+
+    /// Part list `row` is off-host: record it and point `members`, `(segment, file id)`, at
+    /// it. Returns how many still held that file and now point at it.
+    pub async fn record_part_list(
+        &self,
+        row: &crate::PartListRow,
+        members: Vec<(String, String)>,
+    ) -> Result<u64> {
+        let row = row.clone();
+        self.inner
+            .ixw(move |ix| ix.record_part_list(&row, &members))
+            .await
+    }
+
+    /// The provider lost the files of `lost`, `(segment, file id)`: unname their versions and
+    /// queue them to be sent again, and forget the lists holding them, in one transaction.
+    /// Returns how many were still the engine's. See `index::backup_lost`.
+    pub async fn lost_parts(&self, lost: &[(String, String)]) -> Result<u64> {
+        let lost = lost.to_vec();
+        self.inner.ixw(move |ix| ix.lost_parts(&lost)).await
+    }
+
+    /// Forget part lists `ids` (compacted, or missing at the provider): their members read
+    /// as unlisted.
+    pub async fn forget_part_lists(&self, ids: &[String]) -> Result<()> {
+        let ids = ids.to_vec();
+        self.inner.ixw(move |ix| ix.forget_part_lists(&ids)).await
     }
 }

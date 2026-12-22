@@ -122,11 +122,70 @@ fn the_work_dir_sweep_removes_our_leftovers() {
     let f = fixture();
     let work = f.dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    for name in ["control-store-abc.redb", ".tmpXYZ"] {
+    // A staged index copy, and the temp the engine builds one in, left by a crash.
+    for name in [
+        "control-store-abc.redb",
+        ".tmpXYZ",
+        "index-abc.redb",
+        ".index-abc.redb.tmp-1-0",
+    ] {
         std::fs::write(work.join(name), b"x").unwrap();
     }
     f.load(&f.toml("https://s3.example.com", "")).unwrap();
     assert!(std::fs::read_dir(&work).unwrap().next().is_none());
+}
+
+/// Writes `name` as a second key pair, 0600, and returns the `[hourly]` section using it.
+fn hourly_creds(f: &Fixture, name: &str, key_id: &str) -> String {
+    let p = f.dir.path().join(name);
+    std::fs::write(
+        &p,
+        format!("AWS_ACCESS_KEY_ID={key_id}\nAWS_SECRET_ACCESS_KEY={SECRET}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    format!("credentials_file = \"{}\"\n", p.display())
+}
+
+/// No `[hourly]`, no hourly sender; one with its own bucket and key is a Standard sender to
+/// that bucket; the nightly bucket, the nightly key, or a relative path fails the boot.
+#[test]
+fn the_hourly_bucket_is_optional_and_its_own() {
+    let f = fixture();
+    let ok = "https://s3.example.com";
+    assert!(f.load(&f.toml(ok, "")).unwrap().hourly.is_none());
+    let own = hourly_creds(&f, "hourly.env", "AK-HOURLY");
+    let setup = f
+        .load(&f.toml(ok, &format!("[hourly]\nbucket = \"h\"\n{own}")))
+        .unwrap();
+    let hourly = setup.hourly.expect("an hourly sender");
+    assert_eq!(hourly.bucket(), "h");
+    assert_eq!(hourly.storage_class(), StorageClass::Standard);
+    assert_eq!(setup.sender.bucket(), "b");
+    // Another endpoint may reuse the bucket name.
+    f.load(&f.toml(
+        ok,
+        &format!("[hourly]\nendpoint = \"https://other.example.com\"\nbucket = \"b\"\n{own}"),
+    ))
+    .unwrap();
+    let same_key = hourly_creds(&f, "same.env", "AK");
+    for bad in [
+        format!("[hourly]\nbucket = \"b\"\n{own}"),
+        format!("[hourly]\nbucket = \"h\"\n{same_key}"),
+        "[hourly]\nbucket = \"h\"\ncredentials_file = \"hourly.env\"\n".to_string(),
+        format!("[hourly]\nbucket = \"h\"\nstorage_class = \"standard\"\n{own}"),
+    ] {
+        assert!(f.load(&f.toml(ok, &bad)).is_err(), "{bad}");
+    }
+    // The nightly bucket however its endpoint is spelt.
+    for endpoint in ["HTTPS://S3.Example.COM/", "https://s3.example.com:443"] {
+        let bad = format!("[hourly]\nendpoint = \"{endpoint}\"\nbucket = \"B\"\n{own}");
+        let e = f.load(&f.toml(ok, &bad)).err().expect(endpoint);
+        assert!(
+            format!("{e:#}").contains("must not be the nightly one"),
+            "{e:#}"
+        );
+    }
 }
 
 #[test]

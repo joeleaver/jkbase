@@ -26,7 +26,7 @@ mod xml;
 
 pub use error::{Error, Result};
 pub use objects::{ObjectHead, PutResult};
-pub use retention::Retention;
+pub use retention::{BucketLock, Retention};
 pub use versions::{VersionEntry, VersionKind};
 
 /// Connection settings. Credentials are the caller's to load (the server's add-and-read key,

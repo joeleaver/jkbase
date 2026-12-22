@@ -8,6 +8,14 @@ pub enum Error {
     S3(#[from] jkbase_s3::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The provider refused the call itself (403): says nothing about what the bucket holds or
+    /// how it locks, only that this key's policy lacks a permission there.
+    #[error("bucket {bucket} refused {permission} to this server's key; allow it on that bucket")]
+    Denied {
+        bucket: String,
+        permission: &'static str,
+        source: jkbase_s3::Error,
+    },
     /// A record or note no honest server writes, or one that doesn't parse.
     #[error("bad copy record: {0}")]
     BadRecord(String),

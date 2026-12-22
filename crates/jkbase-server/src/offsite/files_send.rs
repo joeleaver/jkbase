@@ -1,7 +1,7 @@
 //! Sending a project's local object-store files off-host (docs/cold-storage-tier-design.md,
 //! "The life of a copy"): each queued version's segments, one sealed file each, then naming
-//! the version in the engine. The index copies that make them restorable are a later step;
-//! this only gets the bytes there, under the limit, crash-safe. Every project's local files
+//! the version in the engine. The index copies that make them restorable are
+//! [`super::files_copy`]'s; this only gets the bytes there, under the limit, crash-safe. Every project's local files
 //! are sent: the object store is always backed up, opted in or not (`offsite_backup` gates
 //! only the data disks).
 //!

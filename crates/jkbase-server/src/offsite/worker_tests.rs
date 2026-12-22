@@ -9,16 +9,20 @@ use jkbase_backup::record::{open_record, open_retire_note};
 use jkbase_control::store::{Project, ProjectState};
 use jkbase_s3::{S3Client, S3Config, StorageClass};
 use jkbase_seal::{HostKey, Identity};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Every PUT in order, as (key, version, body); `fail` makes every request a 500, and
-/// `miss_heads` makes that many HEADs of data files (`o/`) answer 404 as if never stored.
+/// `miss_heads` makes that many HEADs of data files (`o/`) answer 404 as if never stored;
+/// `lock_days` is the bucket's Compliance default retention (0: no Object Lock), and
+/// `deny_lock` refuses to say (403).
 #[derive(Default)]
 struct Provider {
     puts: Mutex<Vec<(String, String, Vec<u8>)>>,
     fail: AtomicBool,
     miss_heads: AtomicUsize,
+    lock_days: AtomicU64,
+    deny_lock: AtomicBool,
 }
 
 impl Provider {
@@ -52,6 +56,31 @@ async fn serve(p: Arc<Provider>) -> String {
                         HeaderMap::new(),
                         Vec::new(),
                     );
+                }
+                if matches!(uri.query(), Some("object-lock" | "object-lock=")) {
+                    if p.deny_lock.load(Ordering::SeqCst) {
+                        let body = b"<Error><Code>AccessDenied</Code></Error>".to_vec();
+                        return (StatusCode::FORBIDDEN, HeaderMap::new(), body);
+                    }
+                    return match p.lock_days.load(Ordering::SeqCst) {
+                        0 => (
+                            StatusCode::NOT_FOUND,
+                            HeaderMap::new(),
+                            b"<Error><Code>ObjectLockConfigurationNotFoundError</Code></Error>"
+                                .to_vec(),
+                        ),
+                        days => (
+                            StatusCode::OK,
+                            HeaderMap::new(),
+                            format!(
+                                "<ObjectLockConfiguration><ObjectLockEnabled>Enabled\
+                                 </ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE\
+                                 </Mode><Days>{days}</Days></DefaultRetention></Rule>\
+                                 </ObjectLockConfiguration>"
+                            )
+                            .into_bytes(),
+                        ),
+                    };
                 }
                 let key = uri.path().trim_start_matches("/b/").to_string();
                 let version = uri
@@ -108,6 +137,7 @@ async fn harness() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("ctl.redb")).unwrap();
     let provider = Arc::<Provider>::default();
+    provider.lock_days.store(30, Ordering::SeqCst);
     let s3 = S3Client::new(S3Config {
         endpoint: serve(provider.clone()).await,
         region: "r".into(),
@@ -131,6 +161,7 @@ async fn harness() -> Harness {
     .unwrap();
     let setup = Setup {
         sender,
+        hourly: None,
         keys: Arc::new(BackupKeys {
             host_key: HostKey::create_file(&dir.path().join("host.key")).unwrap(),
             recovery,
@@ -281,6 +312,8 @@ async fn a_delete_sends_a_retire_note_then_the_control_store_once() {
 async fn a_failing_provider_changes_nothing_and_the_next_round_catches_up() {
     let mut h = harness().await;
     let job = h.project_with_tar("p1");
+    // The locks were found right before the provider started failing.
+    h.worker.nightly_locked = true;
     h.provider.fail.store(true, Ordering::SeqCst);
     h.worker.round(vec![job.clone()]).await;
     assert!(h.provider.keys().is_empty());
@@ -439,4 +472,108 @@ async fn a_bad_retire_queue_entry_does_not_hold_up_the_rest() {
     assert_eq!(h.worker.send_retire_notes().await.unwrap(), 1);
     let note = open_retire_note(&h.keeper, &h.provider.bodies("t/")[0]).unwrap();
     assert_eq!(note.item, item);
+}
+
+/// With `[hourly]`, the control store also goes to the hourly bucket: at most once in the
+/// hour, again after it only if its bytes changed, and never as the nightly copy (its clock
+/// and the pending keys are untouched: a key is safe only in a copy kept 30 days).
+#[tokio::test]
+async fn the_hourly_control_store_goes_hourly_and_only_when_changed() {
+    let mut h = harness().await;
+    let hourly = Arc::<Provider>::default();
+    hourly.lock_days.store(2, Ordering::SeqCst);
+    let s3 = S3Client::new(S3Config {
+        endpoint: serve(hourly.clone()).await,
+        region: "r".into(),
+        bucket: "b".into(),
+        access_key: "AK-H".into(),
+        secret_key: "SK".into(),
+        allow_http: true,
+        forbid_host: None,
+    })
+    .unwrap();
+    h.worker.hourly_locked = true;
+    h.worker.setup.hourly = Some(
+        jkbase_backup::Sender::new(
+            s3,
+            vec![h.keeper.to_public()],
+            StorageClass::Standard,
+            h.worker.setup.work_dir.clone(),
+        )
+        .unwrap(),
+    );
+    let job = h.project_with_tar("p1");
+    let keys = &h.worker.setup.keys;
+    h.store
+        .ensure_project_data_key("p1", &job.generation, &keys.host_key, &keys.recovery)
+        .unwrap();
+
+    h.worker.send_hourly_control_store().await.unwrap();
+    assert_eq!(hourly.keys(), ["control-store"]);
+    assert!(
+        h.provider.keys().is_empty(),
+        "nothing in the nightly bucket"
+    );
+    assert_eq!(h.store.control_store_sent_unix().unwrap(), None);
+    assert_eq!(h.store.pending_project_data_keys().unwrap().len(), 1);
+    assert!(h.work_dir_is_empty());
+
+    h.worker.send_hourly_control_store().await.unwrap();
+    assert_eq!(hourly.keys().len(), 1, "not again within the hour");
+    let rewind = |w: &mut Worker| {
+        let (_, hash) = w.hourly_sent.unwrap();
+        w.hourly_sent = Some((Instant::now() - HOURLY_CONTROL_STORE_EVERY, hash));
+    };
+    rewind(&mut h.worker);
+    h.worker.send_hourly_control_store().await.unwrap();
+    assert_eq!(hourly.keys().len(), 1, "unchanged");
+    h.project_with_tar("p2");
+    rewind(&mut h.worker);
+    h.worker.send_hourly_control_store().await.unwrap();
+    assert_eq!(hourly.keys().len(), 2, "changed, an hour on");
+    assert!(h.work_dir_is_empty());
+}
+
+/// A bucket whose Object Lock isn't on, or keeps copies the wrong number of days, gets
+/// nothing, and no key is minted for it. The database copies offered meanwhile are kept, the
+/// newest of each project: fixed, the next round sends them, with none offered again.
+#[tokio::test]
+async fn a_bucket_with_the_wrong_lock_gets_nothing() {
+    let mut h = harness().await;
+    let job = h.project_with_tar("p1");
+    for days in [0, 1, 31] {
+        h.provider.lock_days.store(days, Ordering::SeqCst);
+        h.worker.round(vec![job.clone()]).await;
+        assert!(h.provider.keys().is_empty(), "{days} days");
+        assert_eq!(h.store.control_store_sent_unix().unwrap(), None);
+    }
+    h.provider.lock_days.store(30, Ordering::SeqCst);
+    h.worker.round(vec![]).await;
+    assert_eq!(
+        h.provider.keys(),
+        ["control-store", "o/", "r/", "control-store"]
+    );
+}
+
+/// A lock the key may not read is refused like a wrong one, but reported as what it is: the
+/// permission and the bucket, not a lock to fix.
+#[tokio::test]
+async fn a_refused_lock_check_names_the_permission() {
+    let mut h = harness().await;
+    let job = h.project_with_tar("p1");
+    h.provider.deny_lock.store(true, Ordering::SeqCst);
+    let err = check_lock(&h.worker.setup.sender, NIGHTLY_LOCK_DAYS).await;
+    let text = format!("{:#}", err.unwrap_err());
+    assert!(
+        text.contains("s3:GetBucketObjectLockConfiguration"),
+        "{text}"
+    );
+    assert!(text.contains("bucket b "), "{text}");
+    assert!(!text.contains("must have Object Lock"), "{text}");
+    h.worker.round(vec![job]).await;
+    assert!(h.provider.keys().is_empty(), "nothing sent unchecked");
+
+    h.provider.deny_lock.store(false, Ordering::SeqCst);
+    h.worker.round(vec![]).await;
+    assert_eq!(h.provider.bodies("r/").len(), 1, "the kept database copy");
 }

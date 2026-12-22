@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use upload::{MAX_UPLOAD_DEADLINE, MIN_UPLOAD_DEADLINE, MIN_UPLOAD_RATE, upload_deadline};
 
 mod backup;
+mod backup_copy;
 mod backup_empty_remote;
+mod backup_lost;
 mod backup_send;
 mod backup_settle;
 mod backup_view;

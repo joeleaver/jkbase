@@ -15,6 +15,9 @@ use redb::{MultimapTableHandle, ReadableTableMetadata, TableError, TableHandle};
 use std::collections::HashSet;
 use std::os::unix::fs::OpenOptionsExt;
 
+/// The copy's page cache: redb's default is 1 GiB, and a copy is written once, front to back.
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Removes a half-written snapshot unless [`Partial::keep`] is called.
 struct Partial<'a>(Option<&'a Path>);
 
@@ -78,6 +81,7 @@ impl Store {
             .with_context(|| format!("creating snapshot {}", dst.display()))?;
         let partial = Partial(Some(dst));
         let out = Database::builder()
+            .set_cache_size(CACHE_BYTES)
             .create_file(file)
             .context("initializing snapshot database")?;
         let txn = out.begin_write()?;

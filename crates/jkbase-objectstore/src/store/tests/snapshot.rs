@@ -52,6 +52,12 @@ pub(super) async fn populated(dir: &Path) -> (ObjectStore, MemRemote) {
             .unwrap();
     }
     assert!(ix.discard_remote_pending(&rgarbage, now_secs()).unwrap());
+    // A part list an index copy sent, naming nothing live (it is only a row to copy).
+    let list = crate::PartListRow {
+        sent: super::backup::sent_for(&SegRef::local("list", 1)),
+        entries: 1,
+    };
+    ix.record_part_list(&list, &[]).unwrap();
     (s, remote)
 }
 

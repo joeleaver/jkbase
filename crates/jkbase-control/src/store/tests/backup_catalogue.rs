@@ -172,6 +172,37 @@ fn copies_are_recorded_in_taken_order() {
     );
 }
 
+/// The latest copy is the one taken last, of any schedule or of the one asked for; another
+/// item's copies never answer.
+#[test]
+fn the_latest_copy_is_by_taken_time_and_schedule() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    let files = s
+        .backup_item("alpha", &g, ItemKind::Files, "files")
+        .unwrap();
+    let other = s.backup_item("alpha", &g, ItemKind::Mail, "mail").unwrap();
+    assert!(s.latest_backup_copy(&files, None).unwrap().is_none());
+    s.record_backup_copy(&other, sent("r/m"), 99).unwrap();
+    s.record_files_copy(&files, sent("r/n1"), 10, 1, CopySchedule::Nightly)
+        .unwrap();
+    s.record_files_copy(&files, sent("r/n2"), 30, 3, CopySchedule::Nightly)
+        .unwrap();
+    s.record_files_copy(&files, sent("r/h"), 40, 4, CopySchedule::Hourly)
+        .unwrap();
+    s.record_files_copy(&files, sent("r/h0"), 20, 2, CopySchedule::Hourly)
+        .unwrap();
+    let name = |sch| {
+        s.latest_backup_copy(&files, sch)
+            .unwrap()
+            .map(|c| c.record.name)
+    };
+    assert_eq!(name(None).as_deref(), Some("r/h"));
+    assert_eq!(name(Some(CopySchedule::Nightly)).as_deref(), Some("r/n2"));
+    assert_eq!(name(Some(CopySchedule::Hourly)).as_deref(), Some("r/h"));
+}
+
 #[test]
 fn copies_per_day_are_bounded_per_item_and_per_tenant() {
     let (s, _d) = store();

@@ -21,23 +21,41 @@
 //!   bounded, but a round over many projects is long, and a database copy is due now. A data
 //!   key a files pass minted or found pending makes the round end with the control store,
 //!   which confirms it for the next round.
+//! - **Index copies follow the files** ([`super::files_copy`]), so a round's copies name what
+//!   its passes sent, and go before retire notes and the control store. A nightly copy's
+//!   catalogue row makes the nightly control store due; an hourly one's goes in the hourly
+//!   control-store copy.
+//! - **The hourly control store** (`[hourly]` only) is a version of the same fixed name in
+//!   the hourly bucket, at most about hourly and only when its snapshot's bytes changed. It
+//!   confirms no data key: a key is safe only once a copy that is kept 30 days holds it.
+//! - **Nothing goes to a bucket whose lock is wrong** or can't be read ([`check_lock`]): each is
+//!   checked before the first round, and before each round until it passes. Without the nightly
+//!   bucket a round sends nothing (hourly copies name files in it) and keeps its database
+//!   copies for the next; without the hourly one only the hourly copies wait.
 
 use super::FilesSource;
-use super::config::{SNAPSHOT_PREFIX, Setup};
+use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, SNAPSHOT_PREFIX, Setup, check_lock};
+use super::files_copy::{CopyCtx, CopyState, copy_round};
 use super::files_send::{FilesCtx, FilesState, SendLimits, files_round};
+use super::queue::Queue;
 use crate::slow_remote::keys::MoverKeys;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{CopyRecord, FileRole, ItemKind, RetireNote};
 use jkbase_control::store::{DataKeyState, SentObject, Store};
 use jkbase_seal::{Encoding, ObjectId};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use tracing::{info, warn};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
 
 /// Copies a day per database (one nightly, one on demand), and per tenant that many per live
 /// database: sent copies are locked for 30 days and nobody can undo that.
 pub(crate) const DB_COPIES_PER_DAY: usize = 2;
 /// The control store goes off-host at least this often, changed or not.
 pub(crate) const CONTROL_STORE_EVERY_SECS: u64 = 24 * 60 * 60;
+/// The hourly control store goes at most this often (rounds wake every 15 minutes).
+const HOURLY_CONTROL_STORE_EVERY: Duration = Duration::from_secs(55 * 60);
 
 /// A completed local database backup to copy off-host.
 #[derive(Debug, Clone)]
@@ -58,6 +76,14 @@ pub(crate) struct Worker {
     dirty: bool,
     files: FilesSource,
     files_state: FilesState,
+    copy_state: CopyState,
+    /// When the hourly control store last went, and the SHA-256 of what it sent.
+    hourly_sent: Option<(Instant, [u8; 32])>,
+    /// The bucket's Object Lock was found as it must be.
+    nightly_locked: bool,
+    hourly_locked: bool,
+    /// Database copies no round could send yet: one a project, newest wins, as in the job's queue.
+    held: Arc<Queue>,
 }
 
 pub(crate) fn now_unix() -> u64 {
@@ -68,7 +94,7 @@ pub(crate) fn now_unix() -> u64 {
 }
 
 /// Removes a snapshot however its send ends.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -84,6 +110,11 @@ impl Worker {
             dirty: false,
             files,
             files_state: FilesState::default(),
+            copy_state: CopyState::default(),
+            hourly_sent: None,
+            nightly_locked: false,
+            hourly_locked: false,
+            held: Queue::new(),
         }
     }
 
@@ -92,11 +123,18 @@ impl Worker {
         &self.setup.keys
     }
 
-    /// One round: `jobs`, then local files, then retire notes, then the control store if
-    /// anything was sent, a data key waits for it, it is due, or an earlier round's final copy
-    /// failed.
+    /// One round: `jobs`, then local files, then index copies, then retire notes, then the
+    /// control store if anything was sent, a data key waits for it, it is due, or an earlier
+    /// round's final copy failed; then the hourly control store, if configured and due.
     pub(crate) async fn round(&mut self, jobs: Vec<DbCopy>) {
         for job in jobs {
+            self.held.offer(job);
+        }
+        self.check_locks().await;
+        if !self.nightly_locked {
+            return;
+        }
+        for job in self.held.drain() {
             match self.send_db_copy(&job).await {
                 Ok(true) => self.dirty = true,
                 Ok(false) => {}
@@ -105,6 +143,7 @@ impl Worker {
             }
         }
         self.send_files().await;
+        self.send_copies().await;
         match self.send_retire_notes().await {
             Ok(0) => {}
             Ok(_) => self.dirty = true,
@@ -125,6 +164,87 @@ impl Worker {
         {
             warn!(error = %format!("{e:#}"), "off-host control-store copy failed; retried next round");
         }
+        if let Err(e) = self.send_hourly_control_store().await {
+            warn!(error = %format!("{e:#}"), "hourly control-store copy failed; retried next round");
+        }
+    }
+
+    /// Check each bucket not yet found locked as it must be (module docs).
+    async fn check_locks(&mut self) {
+        if !self.nightly_locked {
+            match check_lock(&self.setup.sender, NIGHTLY_LOCK_DAYS).await {
+                Ok(()) => self.nightly_locked = true,
+                Err(e) => error!(error = %format!("{e:#}"),
+                    "off-host backups: the nightly bucket's lock check failed; nothing is sent until it passes"),
+            }
+        }
+        if let Some(hourly) = &self.setup.hourly
+            && !self.hourly_locked
+        {
+            match check_lock(hourly, HOURLY_LOCK_DAYS).await {
+                Ok(()) => self.hourly_locked = true,
+                Err(e) => error!(error = %format!("{e:#}"),
+                    "off-host backups: the hourly bucket's lock check failed; no hourly copies until it passes"),
+            }
+        }
+    }
+
+    /// One round of index copies, if boot has handed over the object-store service.
+    async fn send_copies(&mut self) {
+        let Some(svc) = self.files.get().cloned() else {
+            return;
+        };
+        let ctx = CopyCtx::new(
+            &self.store,
+            &self.setup.sender,
+            self.setup.hourly.as_ref().filter(|_| self.hourly_locked),
+            &self.setup.work_dir,
+        );
+        let keys = MoverKeys::of(&self.setup.keys);
+        match copy_round(ctx, keys, &svc, &mut self.copy_state).await {
+            Ok(r) if r.keys_pending || r.nightly > 0 => self.dirty = true,
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "off-host index copies: round failed; retried next round")
+            }
+        }
+    }
+
+    /// Send the control store to the hourly bucket, if there is one whose lock is right, it is due, and its
+    /// snapshot differs from the last one sent there (module docs).
+    pub(crate) async fn send_hourly_control_store(&mut self) -> Result<()> {
+        let Some(hourly) = self.setup.hourly.as_ref().filter(|_| self.hourly_locked) else {
+            return Ok(());
+        };
+        if self
+            .hourly_sent
+            .is_some_and(|(t, _)| t.elapsed() < HOURLY_CONTROL_STORE_EVERY)
+        {
+            return Ok(());
+        }
+        let path = self.setup.work_dir.join(format!(
+            "{SNAPSHOT_PREFIX}{}.redb",
+            ObjectId::random().to_hex()
+        ));
+        let scratch = Scratch(path.clone());
+        let store = self.store.clone();
+        let hash = tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
+            store.snapshot_to(&path)?;
+            let mut h = Sha256::new();
+            std::io::copy(&mut std::fs::File::open(&path)?, &mut h)?;
+            Ok(h.finalize().into())
+        })
+        .await
+        .context("snapshot task")??;
+        if self.hourly_sent.is_some_and(|(_, h)| h == hash) {
+            self.hourly_sent = Some((Instant::now(), hash));
+            return Ok(());
+        }
+        let put = hourly.send_control_store(&scratch.0).await?;
+        drop(scratch);
+        self.hourly_sent = Some((Instant::now(), hash));
+        info!(version = %put.version_id, size = put.size, "control store copied to the hourly bucket");
+        Ok(())
     }
 
     /// One round of local files, if boot has handed over the object-store service.

@@ -158,7 +158,27 @@ async fn a_copy_names_exactly_what_is_off_host() {
     );
     assert_eq!(view.named_files, 5, "named, x, over, demoted, mp");
     assert_eq!(not_backed_up(&view), mixed_not_backed_up());
-    assert!(view.part_lists().is_empty(), "no part list yet");
+    assert_eq!(view.not_backed_up_count, view.not_backed_up.len() as u64);
+    // Read back from the copy a page of two at a time: every page resumes after the last.
+    let view_parts = {
+        let reader = crate::BackupCopyReader::open(&dst).unwrap();
+        let mut all: Vec<crate::ViewPart> = Vec::new();
+        loop {
+            let page = reader
+                .parts(all.last().map(|p| p.segment.as_str()), 2)
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            all.extend(page);
+        }
+        all
+    };
+    assert_eq!(view_parts.len() as u64, view.parts);
+    assert!(
+        view_parts.iter().all(|p| p.sent.list.is_none()),
+        "no part list yet"
+    );
 
     let copy = ObjectStore::open(&out).unwrap();
     assert_eq!(copy.inner.index.layout().unwrap(), LAYOUT_V4);
@@ -170,7 +190,7 @@ async fn a_copy_names_exactly_what_is_off_host() {
     let mut local = Vec::new();
     for (b, k, _) in &want {
         for seg in row(&copy, b, k).segments {
-            let part = view.parts.iter().find(|p| p.segment == seg.id);
+            let part = view_parts.iter().find(|p| p.segment == seg.id);
             if seg.remote.is_some() {
                 assert!(part.is_none(), "remote {b}/{k} is no part");
                 continue;
@@ -182,9 +202,9 @@ async fn a_copy_names_exactly_what_is_off_host() {
         }
     }
     local.sort();
-    let parts: Vec<_> = view.parts.iter().map(|p| p.segment.clone()).collect();
+    let parts: Vec<_> = view_parts.iter().map(|p| p.segment.clone()).collect();
     assert_eq!(parts, local, "one part per named local segment, sorted");
-    let sealed: u64 = view.parts.iter().map(|p| p.sent.sealed_size).sum();
+    let sealed: u64 = view_parts.iter().map(|p| p.sent.sealed_size).sum();
     assert_eq!(sealed, view.named_bytes);
 
     assert_eq!(

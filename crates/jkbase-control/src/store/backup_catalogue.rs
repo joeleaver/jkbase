@@ -424,6 +424,26 @@ impl Store {
         Ok(out)
     }
 
+    /// `item`'s copy taken last, of `schedule` if given. Reads back from the newest only as
+    /// far as the first match.
+    pub fn latest_backup_copy(
+        &self,
+        item: &ItemId,
+        schedule: Option<CopySchedule>,
+    ) -> Result<Option<BackupCopy>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(BACKUP_COPIES)?;
+        let (lo, hi) = (format!("{item}:"), format!("{item};"));
+        for entry in table.range(lo.as_str()..hi.as_str())?.rev() {
+            let (_, v) = entry?;
+            let copy: BackupCopy = serde_json::from_slice(v.value())?;
+            if schedule.is_none_or(|s| s == copy.schedule) {
+                return Ok(Some(copy));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether another copy of `item` may be sent now: at most `per_item_per_day` copies of it
     /// sent in the last 24 h (whenever their data was taken), and its tenant at most that many per live item of the same kind across
     /// all its projects — retired items' copies still count, so deleting and recreating a

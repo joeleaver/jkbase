@@ -33,9 +33,13 @@
 //! `mover` (remote pending, the swap, release after backup), `remote_gc` (remote garbage
 //! and the project-delete handover), `backup` (the backup state every live-row change
 //! keeps), `backup_send` (the sender's journal and what it reads), `snapshot` (raw
-//! consistent copies), `backup_view` (the copy a backup ships: only what is off-host).
+//! consistent copies), `backup_view` (the copy a backup ships: only what is off-host),
+//! `backup_copy` (the part lists copies name, and reading a copy back), `backup_lost` (a part
+//! the provider lost: unnamed and sent again).
 
 mod backup;
+mod backup_copy;
+mod backup_lost;
 mod backup_send;
 mod buckets;
 mod gc;
@@ -59,6 +63,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub use backup_copy::{BackupCopyReader, PartListRow, PartsByFile};
 #[cfg(test)]
 pub(crate) use backup_view::{Fate, TABLE_FATES};
 use gc::{retire_local, retire_segments};
@@ -130,6 +135,10 @@ const SEND_PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("send_pe
 /// names any more, waiting for the server's ledger to take them (its outbox). By file, not
 /// segment: a segment sent twice is two files, each locked and counted once.
 const BACKUP_UNNAMED: TableDefinition<&str, &[u8]> = TableDefinition::new("backup_unnamed");
+/// off-host file id → [`backup_copy::PartListRow`]: the sealed part lists index copies
+/// name, each immutable once sent. A `segment_sent` row's `list` names one; a list with no
+/// row here lists nothing (see `backup_copy`).
+const PART_LISTS: TableDefinition<&str, &[u8]> = TableDefinition::new("part_lists");
 
 /// Every table of the index, listed once: [`Index::open`] creates each and
 /// [`Index::snapshot_to`] copies each, so a table added here is in every snapshot. A table
@@ -140,7 +149,7 @@ macro_rules! for_each_table {
         $m!($($arg)*; BUCKETS, OBJECTS, MANIFESTS, UPLOADS, PARTS, PENDING, GARBAGE, META,
             REMOTE_PENDING, REMOTE_GARBAGE, AWAITING_BACKUP, TO_MOVE, REMOTE_LIVE, MOVED,
             MOVED_BY_REMOTE, KEY_STATE, BACKUP_QUEUE, BACKUP_SENT, SEGMENT_SENT, SEND_PENDING,
-            BACKUP_UNNAMED)
+            BACKUP_UNNAMED, PART_LISTS)
     };
 }
 // After the macro: `macro_rules!` is in scope only for text that follows it.
@@ -178,6 +187,14 @@ const SWEEP_PART_ROWS: usize = 20;
 /// Page cache per open index. redb's default (1 GiB) is per database, and the server keeps
 /// thousands of project stores open.
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// How every redb file here is opened, copies and scratch files included: a tenant decides how
+/// big its index is, so none may fill redb's default cache.
+fn db_builder() -> redb::Builder {
+    let mut b = redb::Builder::new();
+    b.set_cache_size(CACHE_BYTES);
+    b
+}
 
 /// The first index layout; the legacy directory layout is 1 (see `legacy`).
 pub(crate) const LAYOUT_V2: u64 = 2;
@@ -297,10 +314,7 @@ impl Index {
         // flush, so a reopen racing a close can briefly see "already open": wait it out.
         let mut tries = 0;
         let db = loop {
-            match redb::Builder::new()
-                .set_cache_size(CACHE_BYTES)
-                .create(path)
-            {
+            match db_builder().create(path) {
                 Err(redb::DatabaseError::DatabaseAlreadyOpen) if tries < 100 => {
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(20));

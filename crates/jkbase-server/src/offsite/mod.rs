@@ -9,10 +9,14 @@
 //! the local backup is never held up or failed by anything off-host.
 
 mod config;
+mod copy_job;
+mod copy_turns;
+mod files_copy;
 pub(crate) mod files_ledger;
 mod files_resolve;
 pub(crate) mod files_send;
 pub(crate) mod keys;
+mod part_lists;
 mod priority;
 mod queue;
 mod worker;

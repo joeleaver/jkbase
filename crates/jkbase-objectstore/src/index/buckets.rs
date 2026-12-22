@@ -1,6 +1,12 @@
-//! Bucket rows and their CORS config.
+//! Bucket rows and their CORS config. Each change bumps the copy seq: a copy holds the bucket
+//! rows, so an hourly copy must not be skipped as unchanged after one.
 
+use super::backup::bump_copy_seq;
 use super::*;
+
+fn bump(w: &WriteTransaction) -> Result<()> {
+    bump_copy_seq(&mut w.open_table(META)?)
+}
 
 impl Index {
     pub fn create_bucket(&self, bucket: &str, now: u64) -> Result<()> {
@@ -14,7 +20,7 @@ impl Index {
                 cors: None,
             };
             t.insert(bucket, json(&row).as_slice())?;
-            Ok(())
+            bump(w)
         })
     }
 
@@ -28,6 +34,7 @@ impl Index {
                     cors: None,
                 };
                 t.insert(bucket, json(&row).as_slice())?;
+                bump(w)?;
             }
             Ok(())
         })
@@ -53,7 +60,7 @@ impl Index {
             if occupied {
                 return Err(ObjectError::BucketNotEmpty(bucket.to_string()));
             }
-            Ok(())
+            bump(w)
         })
     }
 
@@ -96,7 +103,7 @@ impl Index {
             };
             row.cors = cors;
             t.insert(bucket, json(&row).as_slice())?;
-            Ok(())
+            bump(w)
         })
     }
 }

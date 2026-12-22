@@ -30,12 +30,12 @@ pub mod segments;
 mod store;
 pub use cors::{CorsConfig, cors_config_to_xml, parse_cors_config_xml};
 pub use http::{SlowAllowance, router};
-pub use index::{ReleaseCandidate, SegRef};
+pub use index::{BackupCopyReader, PartListRow, PartsByFile, ReleaseCandidate, SegRef};
 pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 pub use store::{
-    BackupJob, BackupView, ListPage, ListV2Page, MarkOutcome, MoveJob, MultipartUpload,
-    NotBackedUp, ObjectBody, ObjectError, ObjectMeta, ObjectStore, OpenOptions, PendingSend,
-    PutOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
-    RemoteRetiredHook, RemoteState, RestoreOutcome, SentSegment, SettlePage, StorageClass,
-    SwapOutcome, TierUsage, UnnamedSegment, ViewPart, new_segment_id,
+    BackupJob, BackupView, ListPage, ListV2Page, MAX_NOT_BACKED_UP_LISTED, MarkOutcome, MoveJob,
+    MultipartUpload, NotBackedUp, ObjectBody, ObjectError, ObjectMeta, ObjectStore, OpenOptions,
+    PendingSend, PutOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader,
+    RemoteRecord, RemoteRetiredHook, RemoteState, RestoreOutcome, SentSegment, SettlePage,
+    StorageClass, SwapOutcome, TierUsage, UnnamedSegment, ViewPart, new_segment_id,
 };

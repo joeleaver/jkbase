@@ -83,6 +83,14 @@ pub(crate) async fn rig() -> Rig {
     }
 }
 
+/// Every part an index copy at `path` names, read back from it.
+pub(crate) fn copy_parts(path: &std::path::Path) -> Vec<jkbase_objectstore::ViewPart> {
+    jkbase_objectstore::BackupCopyReader::open(path)
+        .unwrap()
+        .parts(None, usize::MAX)
+        .unwrap()
+}
+
 impl Rig {
     /// The service's data dir (object-store roots under `objectstore/`).
     pub(crate) fn data_dir(&self) -> std::path::PathBuf {
@@ -177,13 +185,13 @@ impl Rig {
             .path()
             .join(format!("view-{}", ObjectId::random().to_hex()));
         std::fs::create_dir(&dst).unwrap();
-        let view = self
-            .store
+        self.store
             .backup_snapshot(&dst.join("ix.redb"))
             .await
             .unwrap();
+        let parts = copy_parts(&dst.join("ix.redb"));
         std::fs::remove_dir_all(&dst).unwrap();
-        view.parts
+        parts
             .into_iter()
             .map(|p| (p.segment, p.sent.file_id))
             .collect()
@@ -250,12 +258,11 @@ async fn a_round_sends_and_names_every_queued_version() {
     // The provider holds what the segment seals to, byte for byte.
     let view = r._dir.path().join("check");
     std::fs::create_dir(&view).unwrap();
-    let v = r
-        .store
+    r.store
         .backup_snapshot(&view.join("ix.redb"))
         .await
         .unwrap();
-    for p in &v.parts {
+    for p in &copy_parts(&view.join("ix.redb")) {
         let seg = SegRef::local(p.segment.clone(), p.sent.data_size);
         let src = StreamReader::new(r.store.local_source(&seg).await.unwrap());
         let id = ObjectId::from_hex(&p.sent.file_id).unwrap();

@@ -111,9 +111,14 @@ pub enum MarkOutcome {
     Stale,
 }
 
+/// Live versions a [`BackupView`] lists by name; past it they are only counted.
+pub const MAX_NOT_BACKED_UP_LISTED: usize = 1000;
+
 /// What an index copy for the off-host backup names, read in the same transaction as the
 /// copy ([`backup_snapshot`](crate::ObjectStore::backup_snapshot)). The copy holds only
-/// versions already off-host: a key's sent version, or a slow-tier (all-remote) one.
+/// versions already off-host: a key's sent version, or a slow-tier (all-remote) one. Small
+/// whatever the root holds: the parts are read from the copy itself
+/// ([`BackupCopyReader`](crate::BackupCopyReader)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackupView {
     /// The swap sequence number the copy holds: once a check of the copy confirms it,
@@ -121,34 +126,27 @@ pub struct BackupView {
     pub seq: u64,
     /// The `backup.change_seq` number of the last live-row change the copy reflects.
     pub change: u64,
-    /// Every sent file the copy's local segments are in, one per segment, in segment-id
-    /// order. Slow-tier segments are never parts: the slow tier is their off-host copy.
-    pub parts: Vec<ViewPart>,
-    /// Live versions the copy doesn't hold, in key order: never sent yet, or slow-class
-    /// with bytes still local (the mover's to take, never the sender's).
+    /// The `backup.copy_seq` the copy holds: what
+    /// [`record_backup_copied`](crate::ObjectStore::record_backup_copied) takes once it is
+    /// off-host.
+    pub copy_seq: u64,
+    /// Sent files the copy's local segments are in, one per segment (its `segment_sent`).
+    /// Slow-tier segments are never parts: the slow tier is their off-host copy.
+    pub parts: u64,
+    /// The first [`MAX_NOT_BACKED_UP_LISTED`] live versions the copy doesn't hold, in key
+    /// order: never sent yet, or slow-class with bytes still local (the mover's to take,
+    /// never the sender's).
     pub not_backed_up: Vec<NotBackedUp>,
-    /// Sealed bytes of `parts`, and versions they make up: equal to
+    /// All of them.
+    pub not_backed_up_count: u64,
+    /// Sealed bytes of the parts, and versions they make up: equal to
     /// [`backup_named`](crate::ObjectStore::backup_named) at the same instant.
     pub named_bytes: u64,
     pub named_files: u64,
 }
 
-impl BackupView {
-    /// Named parts per sealed part list that lists them, by list id. A part whose
-    /// [`SentSegment::list`] is `None` is in no list yet.
-    pub fn part_lists(&self) -> std::collections::BTreeMap<&str, u64> {
-        let mut out = std::collections::BTreeMap::new();
-        for p in &self.parts {
-            if let Some(l) = p.sent.list.as_deref() {
-                *out.entry(l).or_insert(0) += 1;
-            }
-        }
-        out
-    }
-}
-
 /// One local segment a copy names, and the off-host file holding it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ViewPart {
     pub segment: String,
     pub sent: SentSegment,

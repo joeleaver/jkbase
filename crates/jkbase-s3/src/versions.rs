@@ -32,8 +32,12 @@ const MAX_PAGES: usize = 1_000_000;
 /// Where the next page starts: `(key-marker, version-id-marker)`.
 type Marker = (String, String);
 
+/// One page. A key it doesn't name is taken as not held, so a body that isn't a whole listing
+/// (empty, another document, cut off, or not saying whether more follows) is refused, never
+/// read as "nothing there".
 pub(crate) fn parse_page(xml: &str) -> Result<(Vec<VersionEntry>, Option<Marker>)> {
     let bad = |m: String| Error::Protocol(format!("version listing: {m}"));
+    crate::xml::whole_document(xml, "ListVersionsResult").map_err(bad)?;
     let recs = crate::xml::records(xml, &["Version", "DeleteMarker"]).map_err(bad)?;
     let mut out = Vec::with_capacity(recs.len());
     for r in recs {
@@ -70,7 +74,11 @@ pub(crate) fn parse_page(xml: &str) -> Result<(Vec<VersionEntry>, Option<Marker>
             },
         });
     }
-    let truncated = crate::xml::first_text(xml, "IsTruncated").as_deref() == Some("true");
+    let truncated = match crate::xml::first_text(xml, "IsTruncated").as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        other => return Err(bad(format!("IsTruncated {other:?}"))),
+    };
     let next = if truncated {
         let k = crate::xml::first_text(xml, "NextKeyMarker").unwrap_or_default();
         let v = crate::xml::first_text(xml, "NextVersionIdMarker").unwrap_or_default();
@@ -116,30 +124,7 @@ impl S3Client {
     ) -> Result<()> {
         let mut walk = Walk::default();
         for _ in 0..MAX_PAGES {
-            let mut query = vec![
-                ("versions".to_string(), String::new()),
-                ("prefix".into(), prefix.to_string()),
-                ("max-keys".into(), PAGE.into()),
-            ];
-            if let Some((k, v)) = &walk.marker {
-                query.push(("key-marker".into(), k.clone()));
-                if !v.is_empty() {
-                    query.push(("version-id-marker".into(), v.clone()));
-                }
-            }
-            let resp = self
-                .send(Req {
-                    method: Method::GET,
-                    key: None,
-                    query,
-                    headers: vec![],
-                    payload_sha256: EMPTY_SHA256.into(),
-                    body: Body::Empty,
-                })
-                .await?;
-            let text =
-                crate::body::capped_text(resp, crate::body::LIST_PAGE_MAX, "listing").await?;
-            let (page, next) = parse_page(&text)?;
+            let (page, next) = self.version_page(prefix, walk.marker.as_ref()).await?;
             f(page)?;
             match next {
                 Some(m) => walk.advance(m)?,
@@ -148,6 +133,94 @@ impl S3Client {
         }
         Err(Error::Protocol("version listing never ended".into()))
     }
+
+    /// The versions of exactly `keys` (sorted, unique, all under `prefix`), found by listing
+    /// rather than a `HEAD` each: each request seeks to the next key not yet settled, so a
+    /// dense set costs a page per 1000 bucket entries and a sparse one about a request per
+    /// key, whichever is less. Entries for other keys are dropped as they are read.
+    pub async fn versions_of(&self, prefix: &str, keys: &[String]) -> Result<Vec<VersionEntry>> {
+        if keys.windows(2).any(|w| w[0] >= w[1]) || keys.iter().any(|k| !k.starts_with(prefix)) {
+            return Err(Error::Config(
+                "versions_of needs sorted, unique keys under the prefix".into(),
+            ));
+        }
+        let mut found = Vec::new();
+        let (mut i, mut walk) = (0, Walk::default());
+        if let Some(first) = keys.first().map(|k| before(k)).filter(|b| !b.is_empty()) {
+            walk.advance((first, String::new()))?;
+        }
+        while i < keys.len() {
+            let (page, next) = self.version_page(prefix, walk.marker.as_ref()).await?;
+            // Every key below the page's end has been listed in full; the end key itself may
+            // have versions on the next page.
+            let end = next.as_ref().map(|(k, _)| k.as_str());
+            let mut entries = page.into_iter().peekable();
+            while i < keys.len() && end.is_none_or(|e| keys[i].as_str() < e) {
+                while entries.next_if(|v| v.key < keys[i]).is_some() {}
+                while let Some(v) = entries.next_if(|v| v.key == keys[i]) {
+                    found.push(v);
+                }
+                i += 1;
+            }
+            let Some((k, v)) = next else {
+                return Ok(found);
+            };
+            if i < keys.len() && keys[i] == k {
+                found.extend(entries.filter(|e| e.key == k));
+            }
+            // Go on within the end key while it is still wanted, else seek to the next key
+            // wanted: just below it, as markers are exclusive.
+            let seek = keys.get(i).map(|w| before(w)).filter(|b| *b > k);
+            walk.advance(match seek {
+                Some(b) => (b, String::new()),
+                None => (k, v),
+            })?;
+        }
+        Ok(found)
+    }
+
+    /// One page of versions under `prefix`, after `marker` (`(key, version id)`; with an
+    /// empty version id, after every version of the key), and where the next one starts.
+    async fn version_page(
+        &self,
+        prefix: &str,
+        marker: Option<&Marker>,
+    ) -> Result<(Vec<VersionEntry>, Option<Marker>)> {
+        let mut query = vec![
+            ("versions".to_string(), String::new()),
+            ("prefix".into(), prefix.to_string()),
+            ("max-keys".into(), PAGE.into()),
+        ];
+        if let Some((k, v)) = marker {
+            query.push(("key-marker".into(), k.clone()));
+            if !v.is_empty() {
+                query.push(("version-id-marker".into(), v.clone()));
+            }
+        }
+        let resp = self
+            .send(Req {
+                method: Method::GET,
+                key: None,
+                query,
+                headers: vec![],
+                payload_sha256: EMPTY_SHA256.into(),
+                body: Body::Empty,
+            })
+            .await?;
+        let text = crate::body::capped_text(resp, crate::body::LIST_PAGE_MAX, "listing").await?;
+        parse_page(&text)
+    }
+}
+
+/// A marker just below `key`: its last byte one less. Listing after it starts at `key`, or
+/// at a key no name of ours can be (ours are fixed-length).
+fn before(key: &str) -> String {
+    let mut b = key.as_bytes().to_vec();
+    match b.last_mut() {
+        Some(last) if *last > 0 => *last -= 1,
+        _ => return String::new(),
+    }
+    String::from_utf8(b).unwrap_or_default()
 }
 
 /// Longest marker accepted: S3 keys are at most 1 KiB, and version ids are far shorter.
@@ -216,19 +289,39 @@ mod tests {
 
     #[test]
     fn refuses_unversioned_and_malformed_pages() {
-        let null = "<R><Version><Key>k</Key><VersionId>null</VersionId><Size>1</Size>\
-                    <LastModified>2026-12-17T10:00:00Z</LastModified></Version></R>";
-        assert!(parse_page(null).is_err());
-        let nosize = "<R><Version><Key>k</Key><VersionId>v</VersionId>\
-                      <LastModified>2026-12-17T10:00:00Z</LastModified></Version></R>";
-        assert!(parse_page(nosize).is_err());
-        assert!(parse_page("<R><IsTruncated>true</IsTruncated></R>").is_err());
-        assert_eq!(
-            parse_page("<R><IsTruncated>false</IsTruncated></R>")
-                .unwrap()
-                .0,
-            vec![]
-        );
+        let page = |inner: &str| {
+            let end = "<IsTruncated>false</IsTruncated></ListVersionsResult>";
+            parse_page(&format!("<ListVersionsResult>{inner}{end}"))
+        };
+        let null = "<Version><Key>k</Key><VersionId>null</VersionId><Size>1</Size>\
+                    <LastModified>2026-12-17T10:00:00Z</LastModified></Version>";
+        let whole = null.replace("null", "v");
+        assert_eq!(page(&whole).unwrap().0.len(), 1);
+        assert!(page(null).is_err());
+        let nosize = "<Version><Key>k</Key><VersionId>v</VersionId>\
+                      <LastModified>2026-12-17T10:00:00Z</LastModified></Version>";
+        assert!(page(nosize).is_err());
+        let no_marker = "<ListVersionsResult><IsTruncated>true</IsTruncated></ListVersionsResult>";
+        assert!(parse_page(no_marker).is_err());
+        assert_eq!(page("").unwrap(), (vec![], None));
+    }
+
+    /// A 200 whose body isn't a whole listing must not read as an empty one.
+    #[test]
+    fn refuses_a_body_that_is_not_a_whole_listing() {
+        for body in [
+            "",
+            "OK",
+            "<html><body>maintenance</body></html>",
+            "<Error><Code>InternalError</Code></Error>",
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            "<ListVersionsResult/>",
+            "<ListVersionsResult></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated></IsTruncated></ListVersionsResult>",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated>",
+        ] {
+            assert!(parse_page(body).is_err(), "{body:?}");
+        }
     }
 
     #[test]

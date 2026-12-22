@@ -15,6 +15,7 @@ mod digest_io;
 mod error;
 #[cfg(test)]
 mod fake_s3;
+mod listing_check;
 pub mod names;
 pub mod part_list;
 pub mod record;

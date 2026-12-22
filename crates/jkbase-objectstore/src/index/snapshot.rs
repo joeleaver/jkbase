@@ -44,7 +44,7 @@ impl Index {
     }
 
     fn copy_into(&self, file: File) -> Result<u64> {
-        let copy = redb::Builder::new().create_file(file)?;
+        let copy = db_builder().create_file(file)?;
         let r = self.db.begin_read()?;
         check_tables(&r)?;
         let seq = r.open_table(META)?.get(SWAP_SEQ)?.map_or(0, |v| v.value());
