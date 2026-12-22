@@ -29,11 +29,13 @@
 //! gets [`COPY_BUDGET`], spent on as many of its projects as fit, and a round goes round until
 //! no owner has work left or [`ROUND_WALL`] is up. So no tenant's million objects, or thousand
 //! projects, cost another more than one turn a time round. A copy that needs longer stops at a
-//! safe point and carries on at a later turn. At most [`MAX_PAUSED`] copies wait half done, one
+//! safe point and carries on at a later turn, every other one of its owner's starting with it.
+//! At most [`MAX_PAUSED`] copies wait half done, one
 //! an owner (each keeps its staged index on disk and an unfinished list in memory); an owner
 //! with one more that needs longer than a turn queues, first come first served, for the next
-//! of those places, that project taking no turns meanwhile. Its finished nightly lists are
-//! kept, so little is redone.
+//! of those places, that project taking no turns meanwhile. A copy too old ([`overdue`]) is
+//! dropped before the next turn, whoever's that is, and its project queues again. Its finished
+//! nightly lists are kept, so little is redone.
 //!
 //! **Backoff.** A failed copy backs off ([`backoff`]), so one failing every time costs a turn
 //! every few hours, not every round. One that failed because parts were lost, and queued them
@@ -101,6 +103,11 @@ fn max_age(schedule: CopySchedule) -> Duration {
         CopySchedule::Nightly => 24 * 60 * 60,
         CopySchedule::Hourly => 6 * 60 * 60,
     })
+}
+
+/// Whether a copy under way, snapshotted at `at`, is past its [`max_age`].
+fn overdue((job, at): &(CopyJob, Instant)) -> bool {
+    at.elapsed() >= max_age(job.schedule)
 }
 
 /// What a copy round needs.
@@ -237,7 +244,16 @@ pub(crate) async fn copy_round(
     let began = Instant::now();
     let mut tally = Tally::default();
     let mut turns = 0u64;
-    while let Some((owner, mut todo)) = ring.pop_front() {
+    loop {
+        // Before every turn, not in the late copy's own: its owner may have many projects to get
+        // round first. A place that came free, so or otherwise, is used this round.
+        for (_, pid) in state.turns.drop_overdue(overdue) {
+            warn!(project = %pid, "off-host index copy dropped: not finished in time; it starts again");
+        }
+        state.turns.rejoin(&mut ring, ctx.max_paused);
+        let Some((owner, mut todo)) = ring.pop_front() else {
+            break;
+        };
         // At least one turn a round, so a round always moves on.
         if turns > 0 && began.elapsed() >= ctx.round_wall {
             ring.push_front((owner, todo));
@@ -249,14 +265,21 @@ pub(crate) async fn copy_round(
         }
         let start = Instant::now();
         let deadline = start + ctx.budget;
+        let big = state.turns.start(&owner, &mut todo, ctx.max_paused);
         let mut worked = false;
         while let Some(pid) = todo.pop_front() {
+            let in_order = big.as_ref() != Some(&pid);
             let backing_off = state
                 .failures
                 .get(&pid)
                 .is_some_and(|(_, until)| Instant::now() < *until);
+            if backing_off {
+                state.turns.ended(&owner, &pid); // no place is kept free for it meanwhile
+            }
             if backing_off || state.turns.waits(&owner, &pid, ctx.max_paused) {
-                state.turns.reach(&owner, &pid);
+                if in_order {
+                    state.turns.reach(&owner, &pid);
+                }
                 continue;
             }
             let whole = !worked;
@@ -273,7 +296,9 @@ pub(crate) async fn copy_round(
                 todo.push_front(pid);
                 break;
             }
-            state.turns.reach(&owner, &pid);
+            if in_order {
+                state.turns.reach(&owner, &pid);
+            }
             match outcome {
                 Ok(Outcome::NoPlace) => {
                     tally.report.queued += 1;
@@ -400,11 +425,12 @@ pub(crate) async fn project_copy(
         return Ok(Outcome::Skipped);
     };
     // Under the gate: the generation as of now, before any data is taken (P0-KEY-2). A copy
-    // under way of an earlier incarnation, or too old, is dropped.
+    // under way of an earlier incarnation is dropped; one too old was, before this turn.
     let generation = ctx.control.project_generation(pid)?;
-    let held = state.turns.take(owner, pid).filter(|(job, at)| {
-        Some(&job.generation) == generation.as_ref() && at.elapsed() < max_age(job.schedule)
-    });
+    let held = state
+        .turns
+        .take(owner, pid)
+        .filter(|(job, _)| Some(&job.generation) == generation.as_ref());
     // A copy under way keeps its place; any other needs one free if it is to wait half done.
     let may_pause = held.is_some() || (whole && state.turns.has_place(owner, pid, ctx.max_paused));
     let Some(generation) = generation else {
@@ -528,6 +554,9 @@ mod check_tests;
 #[cfg(test)]
 #[path = "files_copy_fair_tests.rs"]
 mod fair_tests;
+#[cfg(test)]
+#[path = "files_copy_place_tests.rs"]
+mod place_tests;
 #[cfg(test)]
 #[path = "files_copy_round_tests.rs"]
 mod round_tests;
