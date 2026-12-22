@@ -353,4 +353,4 @@ fn set_named(control: &Store, inc: &Incarnation, (bytes, files): (u64, u64)) -> 
 
 #[cfg(test)]
 #[path = "files_ledger_tests.rs"]
-mod tests;
+pub(super) mod tests;

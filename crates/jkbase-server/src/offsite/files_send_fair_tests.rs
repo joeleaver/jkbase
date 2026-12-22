@@ -5,6 +5,7 @@
 
 use super::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
 use super::*;
+use crate::offsite::files_ledger::tests::three_segments;
 use jkbase_objectstore::StorageClass;
 use std::path::Path;
 
@@ -358,4 +359,96 @@ async fn a_round_goes_on_until_a_project_is_swept_and_resolved() {
     assert_eq!(r.round().await.passes, 2);
     assert_eq!(left(&r, PROJECT).await, 0);
     r.assert_settled().await;
+}
+
+/// The provider refuses every upload, the first only after `by`.
+async fn round_refused(r: &mut Rig, limits: SendLimits, by: Duration) -> RoundReport {
+    r.s3.state().refuse_puts_after = true;
+    let report = round_held(r, limits, 0, by).await;
+    r.s3.state().refuse_puts_after = false;
+    report
+}
+
+/// An upload that fails for longer than its turn is tried once a round, not until the round's
+/// time is up, whether its turn was a whole one or what its owner's others left. The others'
+/// files get the rest of the round.
+#[tokio::test]
+async fn a_stalled_pass_waits_for_the_next_round() {
+    let limits = SendLimits {
+        wall: Duration::from_secs(10),
+        ..SendLimits::default()
+    };
+    for before in [0, 1] {
+        let mut r = rig().await;
+        r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
+        if before > 0 {
+            r.project("a0", HOSTILE).await; // passed over first, with nothing to send
+            mint_key(&r, "a0");
+        }
+        waiting(&r, "a1", HOSTILE, 5).await;
+        confirm_keys(&r);
+        // The second round resolves what the first left pending: that is no headway either.
+        for round in 1..=2 {
+            let report = round_refused(&mut r, limits, 6 * limits.wall).await;
+            assert_eq!(report.passes, before + 1);
+            let puts = r.s3.state().puts;
+            assert_eq!((puts, left(&r, "a1").await), (round, 5));
+            let store = r.svc.pass_store("a1").await.unwrap().unwrap();
+            assert_eq!(store.pending_sends(None, 9).await.unwrap().len(), 1);
+            r.svc.close_store(store).await;
+        }
+        assert_eq!(r.round_with(limits).await.passes, before + 1);
+        assert_eq!(left(&r, "a1").await, 0);
+    }
+}
+
+/// The turns a stalled pass took are still owed in the next round while others have files.
+#[tokio::test]
+async fn a_stalled_pass_is_paid_for_in_the_next_round() {
+    let mut r = rig().await;
+    r.confirm_key();
+    waiting(&r, "a1", HOSTILE, 2).await;
+    confirm_keys(&r);
+    for i in 0..10 {
+        r.put(&format!("k{i}"), b"x", StorageClass::Standard).await;
+    }
+    let limits = SendLimits {
+        wall: Duration::from_secs(10),
+        ..SendLimits::default()
+    };
+    // Both owners' uploads fail, so the round ends with files of both left.
+    round_refused(&mut r, limits, 6 * limits.wall).await;
+    assert_eq!((left(&r, "a1").await, left(&r, PROJECT).await), (2, 10));
+    for turn in 1..=5 {
+        r.round_with(one_turn_a_round(1)).await;
+        let now = (left(&r, "a1").await, left(&r, PROJECT).await);
+        assert_eq!(now, (2, 10 - turn), "the other's turn");
+    }
+    r.round_with(one_turn_a_round(1)).await;
+    r.round_with(one_turn_a_round(1)).await;
+    assert_eq!(left(&r, "a1").await, 1, "paid");
+}
+
+/// A pass cut off that did send part of a version goes on in the same round: the retry needs
+/// only the rest.
+#[tokio::test]
+async fn a_cut_pass_that_sent_a_segment_goes_on_in_its_round() {
+    let mut r = rig().await;
+    r.confirm_key();
+    three_segments(&r).await;
+    r.put("z", b"last", StorageClass::Standard).await;
+    r.s3.state().refuse_puts_after = true;
+    let limits = SendLimits {
+        wall: Duration::from_secs(10),
+        ..SendLimits::default()
+    };
+    // One segment lands, the second fails after two turns' time; the next pass fails at once
+    // and isn't cut.
+    let report = round_held(&mut r, limits, 1, 2 * limits.wall).await;
+    assert_eq!(report.passes, 2);
+    r.s3.state().refuse_puts_after = false;
+    r.round().await;
+    assert_eq!(left(&r, PROJECT).await, 0);
+    r.assert_settled().await;
+    assert_eq!(r.versions(), 4, "no segment twice");
 }

@@ -32,7 +32,7 @@ use tracing::{error, warn};
 /// a day to finish.
 pub(crate) const LATE_AFTER_SECS: u64 = 2 * 24 * 60 * 60;
 /// A late project is reported again after this long.
-const REPORT_EVERY_SECS: u64 = 24 * 60 * 60;
+pub(super) const REPORT_EVERY_SECS: u64 = 24 * 60 * 60;
 
 /// A live project with no nightly index copy finished for [`LATE_AFTER_SECS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +47,10 @@ pub(crate) struct LateCopy {
 }
 
 /// `project`'s live Files item, if one was made.
-fn files_item(control: &Store, project: &Project) -> Result<Option<(ItemId, BackupItem)>> {
+pub(super) fn files_item(
+    control: &Store,
+    project: &Project,
+) -> Result<Option<(ItemId, BackupItem)>> {
     let items = control.list_backup_items(&project.id)?;
     Ok(items.into_iter().find(|(_, i)| {
         i.retired_unix.is_none()
