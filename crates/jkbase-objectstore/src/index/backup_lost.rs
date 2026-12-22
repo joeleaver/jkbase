@@ -18,6 +18,7 @@
 
 use super::backup::*;
 use super::*;
+use crate::store::now_secs;
 
 impl Index {
     /// The provider lost the files of `lost`, `(segment, file id)` pairs (module docs). Returns
@@ -77,8 +78,17 @@ fn unname_lost(w: &WriteTransaction, k: &[u8], sent: &SentRow, lost: &str) -> Re
         .open_table(MANIFESTS)?
         .get(k)?
         .and_then(|v| segments_of(v.value()));
-    // With no sent row left, the live version waits iff the sender takes it at all.
-    let waits = matches!((meta, segments), (Some(m), Some(s)) if queueable(&m, &s));
-    let queued_at = waits.then(|| prev.queued_at.unwrap_or(prev.change));
-    set_state(w, k, Some(prev), Some(KeyState { queued_at, ..prev }))
+    // With no sent row left, the live version is off-host nowhere, since when nobody can say:
+    // known from now. It is queued iff the sender takes it at all.
+    let mut next = KeyState {
+        waiting_unix: waiting_from(prev.waiting_unix, now_secs()),
+        ..KeyState::settled(prev.born, prev.change)
+    };
+    if let (Some(m), Some(s)) = (meta, segments)
+        && queueable(&m, &s)
+    {
+        next.queued_at = Some(prev.queued_at.unwrap_or(prev.change));
+        next.queued_bytes = m.size;
+    }
+    set_state(w, k, Some(prev), Some(next))
 }

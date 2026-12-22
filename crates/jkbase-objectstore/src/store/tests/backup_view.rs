@@ -4,7 +4,7 @@
 use super::backup::*;
 use super::snapshot::populated;
 use super::*;
-use crate::index::{Fate, LAYOUT_V4, TABLE_FATES};
+use crate::index::{Fate, LAYOUT, TABLE_FATES};
 
 /// A copy's expected objects: `(bucket, key, meta)`, in key order.
 type Named = Vec<(String, String, ObjectMeta)>;
@@ -143,7 +143,7 @@ pub(super) fn copy_root(tag: &str) -> (PathBuf, PathBuf) {
 
 /// The copy lists exactly the off-host versions; every local segment it names is a
 /// part at its size, no remote one is; its numbers equal the counters and its own
-/// recount; it reopens at layout 4 with nothing to send or move.
+/// recount; it reopens at this layout with nothing to send or move.
 #[tokio::test]
 async fn a_copy_names_exactly_what_is_off_host() {
     let dir = root("view-mixed");
@@ -181,7 +181,7 @@ async fn a_copy_names_exactly_what_is_off_host() {
     );
 
     let copy = ObjectStore::open(&out).unwrap();
-    assert_eq!(copy.inner.index.layout().unwrap(), LAYOUT_V4);
+    assert_eq!(copy.inner.index.layout().unwrap(), LAYOUT);
     assert_eq!(listed(&copy).await, want);
     assert_eq!(
         row(&copy, "bkt", "remote").segments,

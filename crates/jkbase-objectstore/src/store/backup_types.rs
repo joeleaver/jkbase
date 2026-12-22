@@ -162,3 +162,45 @@ pub struct NotBackedUp {
     /// An older version of the key is in the copy in its place.
     pub older_named: bool,
 }
+
+/// Live versions queued to go off-host. Slow-class ones still local are not among them: the
+/// slow tier is their off-host copy ([`TierUsage`](crate::TierUsage) counts them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaitingFiles {
+    pub files: u64,
+    pub bytes: u64,
+    /// Unix secs since about when the longest waiting has; `None` with nothing waiting.
+    pub since_unix: Option<u64>,
+}
+
+/// One of them. The names are the tenant's: escape them before a terminal, a log or a mail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingFile {
+    pub bucket: String,
+    pub key: String,
+    pub bytes: u64,
+    /// Unix secs since which some version of it has been off-host nowhere, not when the live
+    /// one was written: overwriting a file doesn't make its backup any newer.
+    pub since_unix: Option<u64>,
+    /// An older version was sent. A restore brings that one back only from an index copy that
+    /// names it, and none may yet.
+    pub older_sent: bool,
+}
+
+/// One page of them, first to be sent first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WaitingPage {
+    pub files: Vec<WaitingFile>,
+    /// What to pass for the next page; `None` after the last.
+    pub next: Option<String>,
+}
+
+/// The queued files that have waited too long.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverdueFiles {
+    pub files: u64,
+    pub bytes: u64,
+    pub since_unix: Option<u64>,
+    /// Every queued file was looked at; else these are only the least there are.
+    pub all_read: bool,
+}

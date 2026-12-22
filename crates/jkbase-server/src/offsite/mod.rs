@@ -22,6 +22,7 @@ mod priority;
 mod queue;
 pub(crate) mod restore;
 pub(crate) mod restore_control;
+mod waiting_files;
 mod worker;
 
 use crate::objectstore_service::ObjectStoreService;
@@ -66,6 +67,7 @@ impl Offsite {
     /// Start sending `svc`'s projects' local files from the next round on. Only the first
     /// call counts: one service per process.
     pub(crate) fn serve_files(&self, svc: Arc<ObjectStoreService>) {
+        svc.backups_on();
         let _ = self.files.set(svc);
     }
 }

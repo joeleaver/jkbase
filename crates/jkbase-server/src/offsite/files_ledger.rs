@@ -75,7 +75,7 @@ impl Drop for Held<'_> {
     fn drop(&mut self) {
         if let Err(e) = self
             .control
-            .release_backup(self.owner, self.bytes, self.files)
+            .release_backup(self.owner, self.bytes, self.files, now_unix())
         {
             // Left booked until the next start resets it: refuses early, never over-sends.
             warn!(error = %e, "off-host files: giving back a reservation failed");
@@ -353,4 +353,4 @@ fn set_named(control: &Store, inc: &Incarnation, (bytes, files): (u64, u64)) -> 
 
 #[cfg(test)]
 #[path = "files_ledger_tests.rs"]
-mod tests;
+pub(super) mod tests;

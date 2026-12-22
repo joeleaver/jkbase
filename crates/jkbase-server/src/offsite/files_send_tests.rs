@@ -401,7 +401,7 @@ async fn a_version_over_the_limit_sends_nothing() {
     r.put("big", &vec![1u8; 500], StorageClass::Standard).await;
     r.put("tiny", b"t", StorageClass::Standard).await;
     let report = r.pass(&key).await;
-    assert!(report.refused);
+    assert_eq!(report.refused, Some(jkbase_seal::sealed_len(500).unwrap()));
     assert_eq!((report.named, report.files), (0, 0));
     assert!(r.names().is_empty(), "nothing sent");
     let u = r.usage();
@@ -415,7 +415,7 @@ async fn a_version_over_the_limit_sends_nothing() {
 
     r.control.set_quota(PROJECT, &DEFAULT_QUOTA).unwrap();
     let report = r.pass(&key).await;
-    assert_eq!((report.refused, report.named), (false, 2));
+    assert_eq!((report.refused, report.named), (None, 2));
     r.assert_settled().await;
 }
 
@@ -430,8 +430,10 @@ async fn a_reclaimed_segment_is_gone_not_failed() {
     let job = r.store.next_backup_batch(1).await.unwrap().remove(0);
     r.put("a", b"newer", StorageClass::Standard).await;
     let todo: Vec<&SegRef> = job.segments.iter().collect();
-    let sent = send_version(&r.sender, &r.store, &key, &job, &todo).await;
+    let mut report = SendReport::default();
+    let sent = send_version(&r.sender, &r.store, &key, &job, &todo, &mut report).await;
     assert!(matches!(sent, Ok(Sent::Gone)), "{:?}", sent.err());
+    assert_eq!(report, SendReport::default(), "nothing was sent");
     assert!(r.names().is_empty());
     assert!(r.store.pending_sends(None, 10).await.unwrap().is_empty());
 }

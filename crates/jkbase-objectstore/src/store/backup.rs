@@ -138,6 +138,30 @@ impl ObjectStore {
         self.inner.ix(|ix| ix.backup_named()).await
     }
 
+    /// How many live versions wait to go off-host, their bytes, and since about when. O(1).
+    pub async fn waiting_files(&self) -> Result<WaitingFiles> {
+        self.inner.ix(|ix| ix.waiting_files()).await
+    }
+
+    /// Up to `limit` of them after `cursor`, a page's `next`.
+    pub async fn waiting_page(&self, cursor: Option<&str>, limit: usize) -> Result<WaitingPage> {
+        let cursor = cursor.map(str::to_string);
+        self.inner
+            .ix(move |ix| ix.waiting_page(cursor.as_deref(), limit))
+            .await
+    }
+
+    /// Those whose `since_unix` `overdue` says is too long ago, among the first `limit`.
+    pub async fn overdue_files(
+        &self,
+        overdue: impl Fn(Option<u64>) -> bool + Send + 'static,
+        limit: usize,
+    ) -> Result<OverdueFiles> {
+        self.inner
+            .ix(move |ix| ix.overdue_files(overdue, limit))
+            .await
+    }
+
     /// `(copy seq, the one the last off-host copy held)`: equal means an index copy now would
     /// hold exactly what the last one did. O(1).
     pub async fn backup_copy_seq(&self) -> Result<(u64, Option<u64>)> {

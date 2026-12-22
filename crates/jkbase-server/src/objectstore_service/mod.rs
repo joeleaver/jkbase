@@ -41,6 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
+mod backup_state;
 mod bucket_cors;
 mod console;
 mod quota;
@@ -122,6 +123,8 @@ pub struct ObjectStoreService {
     slow_tier: Option<slow::tier::SlowTier>,
     /// One remote reader per project (see `slow::tier`).
     readers: Mutex<HashMap<String, Arc<crate::slow_remote::reader::RemoteSegments>>>,
+    /// Why files wait to go off-host.
+    backup_state: backup_state::BackupState,
 }
 
 impl ObjectStoreService {
@@ -142,6 +145,7 @@ impl ObjectStoreService {
             slow_months: Arc::new(slow::read_meter::SlowReadMonths::new(control.clone())),
             slow_tier: None,
             readers: Mutex::new(HashMap::new()),
+            backup_state: Default::default(),
             control,
         }
     }
@@ -316,6 +320,7 @@ impl ObjectStoreService {
     pub fn invalidate(&self, project_id: &str) {
         let stale = self.projects.lock().unwrap().remove(project_id);
         self.forget_slow(project_id);
+        self.backup_state.forget(project_id);
         close_off_runtime(stale);
     }
 
@@ -332,6 +337,7 @@ impl ObjectStoreService {
     pub(crate) async fn evict_now(&self, project_id: &str) {
         let stale = self.projects.lock().unwrap().remove(project_id);
         self.forget_slow(project_id);
+        self.backup_state.forget(project_id);
         if let Some(entry) = stale {
             let _ = tokio::task::spawn_blocking(move || drop(entry)).await;
         }

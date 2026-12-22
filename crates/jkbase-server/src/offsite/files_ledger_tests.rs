@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 const PART: usize = 5 * 1024 * 1024;
 
 /// Key `big` as three segments: two full parts and a short tail.
-async fn three_segments(r: &Rig) -> Usage {
+pub(in crate::offsite) async fn three_segments(r: &Rig) -> Usage {
     let s = &r.store;
     let up = s
         .create_multipart("bkt", "big", "application/octet-stream", None)

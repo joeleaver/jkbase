@@ -104,6 +104,21 @@ async fn an_honest_copy_passes_and_opens_as_a_store() {
     assert_backup_exact(&s);
 }
 
+/// Copies made before keys said since when they wait still restore.
+#[tokio::test]
+async fn a_layout_4_copy_passes_and_opens_as_a_store() {
+    let (out, dst, seq) = copied("restore-layout-4").await;
+    let db = Database::open(&dst).unwrap();
+    set(&db, META, "layout", crate::index::LAYOUT_V4);
+    drop(db);
+    assert_eq!(check_backup_copy(&dst, seq).unwrap().objects, 6);
+    let s = ObjectStore::open(&out).unwrap();
+    assert_eq!(s.inner.index.layout().unwrap(), crate::index::LAYOUT);
+    assert_eq!(s.waiting_files().await.unwrap(), WaitingFiles::default());
+    assert_totals_exact(&s);
+    assert_backup_exact(&s);
+}
+
 #[tokio::test]
 async fn an_empty_copy_passes() {
     let s = ObjectStore::open(root("restore-empty")).unwrap();
@@ -150,6 +165,9 @@ const HARMS: &[(&str, Harm)] = &[
     ("change_seq is", |db| {
         set(db, META, "backup.change_seq", u64::MAX)
     }),
+    ("meta key \"backup.waiting_bytes\"", |db| {
+        set(db, META, "backup.waiting_bytes", 1)
+    }),
     ("layout Some(99)", |db| set(db, META, "layout", 99)),
     ("layout Some(1)", |db| set(db, META, "layout", 1)),
     ("bucket name", |db| set(db, BUCKETS, "../up", b"{}")),
@@ -188,6 +206,12 @@ const HARMS: &[(&str, Harm)] = &[
     ("no key state", |db| unset(db, KEY_STATE, NAMED)),
     ("key state no copy holds", |db| {
         edit(db, KEY_STATE, NAMED, |v| v["queued_at"] = json!(1))
+    }),
+    ("key state no copy holds", |db| {
+        edit(db, KEY_STATE, NAMED, |v| v["waiting_unix"] = json!(1))
+    }),
+    ("key state no copy holds", |db| {
+        edit(db, KEY_STATE, NAMED, |v| v["queued_bytes"] = json!(1))
     }),
     ("key state no copy holds", |db| {
         edit(db, KEY_STATE, NAMED, |v| v["change"] = json!(1u64 << 40))

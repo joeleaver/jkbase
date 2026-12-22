@@ -140,6 +140,7 @@ is none, readable only by its owner; an existing one is used and never overwritt
 | Local database backups | dropped, as their files are gone |
 | Which database a project has | a new one, so an empty database's backups never push out the lost one's |
 | Backup ledger | what the lost indexes named stays counted for 30 days, as it is still locked off-host |
+| Backup-limit alerts and notices not yet sent | kept, with who was already told: a limit reached before is not reported twice |
 
 A project whose files were backed up also gets an empty index, numbered past the lost one's. Without that, an old
 backup's confirmation could be taken for a new one, and local files be deleted that no backup has.

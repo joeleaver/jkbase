@@ -721,6 +721,26 @@ bytes on their own "Awaiting release" line, apart from the slow estimate.
 file's local copy is freed, losing the provider copy loses the file. Deleting is final, and the slow
 tier is not a backup of itself.
 
+### Backups off the server
+
+Where the operator has turned them on, the server sends encrypted copies of what a project stores to
+another provider. `jkbase backup` tells you, as the project's owner, how that stands:
+
+```bash
+jkbase backup                 # last copies and what they lack, what waits and why, the limit used
+jkbase backup --files         # the files not sent yet as they are now, a page at a time
+jkbase backup --json          # the server's answer as JSON (also with --files)
+```
+
+- **It covers your object store and your managed database.** Mailboxes and servers' data disks are not
+  copied off the server. Slow-tier files are off it already, but kept in that one place only.
+- **It says OFF when the server sends no backups.** `jkbase db backup` is separate: those copies stay
+  on the server.
+- **There is a limit, for all your projects together.** Copies of files you overwrite or delete count
+  until they expire. When the next file doesn't fit, it and those after it wait until older copies expire.
+- **A file is backed up once it was sent and a later copy names it.** A restore brings your files
+  back as the last good copy has them. `jkbase backup` says whether that is how they are now.
+
 ---
 
 ## Routing & custom domains
@@ -1006,6 +1026,7 @@ guest_port   = 9987              # REQUIRED — the loopback port your service b
 | `jkbase logs [-f] [--service X] [-n N] [--json]` | Tail server logs (`-f` to follow) |
 | `jkbase usage` | Month-to-date metered usage (CPU, bandwidth, storage, build-minutes) |
 | `jkbase slow-tier` | Slow storage tier: stored (and not yet moved), budget, reads, estimated cost |
+| `jkbase backup [--files [--after V] [--limit N]] [--json]` | Backups off the server: last copies and whether they have every file as it is now, files not sent yet and why, and share of the account's limit used |
 | `jkbase quota [--set-storage-gib N] [--set-bandwidth-gib N] [--set-build-minutes N]` | Show / restrict per-project quotas |
 | `jkbase secret set\|list\|rm` | Manage secrets |
 | `jkbase access-key issue\|list\|rm` | Manage S3 object-store access keys |
