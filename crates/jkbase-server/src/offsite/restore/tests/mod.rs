@@ -2,7 +2,7 @@
 //! versioned buckets, into a real data dir, with made-up data.
 
 mod abandon;
-mod command;
+pub(in crate::offsite) mod command;
 mod crash;
 mod damaged;
 mod disk;
@@ -32,33 +32,33 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Every object of a root: `bucket/key` to its ETag and bytes.
-type Contents = BTreeMap<String, (String, Vec<u8>)>;
+pub(in crate::offsite) type Contents = BTreeMap<String, (String, Vec<u8>)>;
 
 /// A project as its server runs it, copied to a nightly and an hourly bucket and moving its slow
 /// objects to a slow target.
-struct Up {
-    r: Rig,
-    hourly: Sender,
-    hourly_s3: FakeS3,
-    slow_s3: FakeS3,
-    recovery: Identity,
+pub(in crate::offsite) struct Up {
+    pub(in crate::offsite) r: Rig,
+    pub(in crate::offsite) hourly: Sender,
+    pub(in crate::offsite) hourly_s3: FakeS3,
+    pub(in crate::offsite) slow_s3: FakeS3,
+    pub(in crate::offsite) recovery: Identity,
 }
 
 /// The same host with its server stopped: only files, the control store and the buckets.
-struct Down {
+pub(in crate::offsite) struct Down {
     _dir: tempfile::TempDir,
     data: PathBuf,
     control: Store,
     s3: FakeS3,
-    hourly_s3: FakeS3,
-    slow_s3: FakeS3,
+    pub(in crate::offsite) hourly_s3: FakeS3,
+    pub(in crate::offsite) slow_s3: FakeS3,
     keys: Arc<BackupKeys>,
-    recovery: Identity,
+    pub(in crate::offsite) recovery: Identity,
     sender: Sender,
     work: PathBuf,
 }
 
-async fn up() -> Up {
+pub(in crate::offsite) async fn up() -> Up {
     let mut r = rig().await;
     let recovery = Identity::generate();
     r.keys = Arc::new(BackupKeys {
@@ -88,12 +88,12 @@ fn slow_targets(s3: &FakeS3, work: &Path) -> SlowTargets {
 }
 
 impl Up {
-    fn work(&self) -> PathBuf {
+    pub(in crate::offsite) fn work(&self) -> PathBuf {
         self.r.data_dir().with_file_name("work")
     }
 
     /// The live root.
-    fn root(&self) -> PathBuf {
+    pub(in crate::offsite) fn root(&self) -> PathBuf {
         self.r.data_dir().join("objectstore").join(PROJECT)
     }
 
@@ -106,7 +106,7 @@ impl Up {
     }
 
     /// Put `keys` and send their files, so a copy names them.
-    async fn put_sent(&mut self, keys: &[&str]) {
+    pub(in crate::offsite) async fn put_sent(&mut self, keys: &[&str]) {
         self.r.confirm_key();
         for k in keys {
             let body = format!("body of {k}");
@@ -116,7 +116,7 @@ impl Up {
     }
 
     /// Put `key` in the slow class and move it to the slow target.
-    async fn put_moved(&self, key: &str, body: &[u8]) {
+    pub(in crate::offsite) async fn put_moved(&self, key: &str, body: &[u8]) {
         self.r.confirm_key();
         self.r.put(key, body, StorageClass::StandardIa).await;
         let ctx = MoverCtx {
@@ -154,7 +154,7 @@ impl Up {
         new.remove(0)
     }
 
-    async fn copy(&self, schedule: CopySchedule) -> BackupCopy {
+    pub(in crate::offsite) async fn copy(&self, schedule: CopySchedule) -> BackupCopy {
         self.copy_under(&self.r.confirm_key(), schedule).await
     }
 
@@ -330,7 +330,7 @@ fn lose(s3: &FakeS3, name: &str) {
 }
 
 /// Everything local in the root at `root` (empty if there is none).
-async fn contents(root: &Path) -> Contents {
+pub(in crate::offsite) async fn contents(root: &Path) -> Contents {
     let mut out = Contents::new();
     if !ObjectStore::index_path(root).exists() {
         return out;
@@ -355,6 +355,6 @@ async fn contents(root: &Path) -> Contents {
     out
 }
 
-fn keys(c: &Contents) -> Vec<&str> {
+pub(in crate::offsite) fn keys(c: &Contents) -> Vec<&str> {
     c.keys().map(String::as_str).collect()
 }

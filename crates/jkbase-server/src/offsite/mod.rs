@@ -20,6 +20,7 @@ mod part_lists;
 mod priority;
 mod queue;
 pub(crate) mod restore;
+pub(crate) mod restore_control;
 mod worker;
 
 use crate::objectstore_service::ObjectStoreService;

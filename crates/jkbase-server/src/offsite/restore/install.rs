@@ -69,7 +69,7 @@ impl Marker {
 }
 
 /// Run `f` as a task of its own, so that a panic in it is an error here.
-pub(super) async fn contained<T: Send + 'static>(
+pub(in crate::offsite) async fn contained<T: Send + 'static>(
     f: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     tokio::spawn(f)
@@ -198,7 +198,7 @@ impl Places {
 }
 
 /// Files another user makes here would be ones the server can't open.
-pub(super) fn check_owner(dir: &Path) -> Result<()> {
+pub(in crate::offsite) fn check_owner(dir: &Path) -> Result<()> {
     // SAFETY: geteuid has no preconditions and can't fail.
     let euid = unsafe { libc::geteuid() };
     let uid = dir.metadata()?.uid();
@@ -369,7 +369,7 @@ fn read_or_none(path: &Path) -> Result<Option<String>> {
     }
 }
 
-pub(super) fn remove_file(path: &Path) -> Result<()> {
+pub(in crate::offsite) fn remove_file(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => {
             Err(e).with_context(|| format!("removing {}", path.display()))
@@ -378,7 +378,7 @@ pub(super) fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn remove_tree(path: &Path) -> Result<()> {
+pub(in crate::offsite) fn remove_tree(path: &Path) -> Result<()> {
     match std::fs::remove_dir_all(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => {
             Err(e).with_context(|| format!("removing {}", path.display()))
@@ -387,14 +387,14 @@ pub(super) fn remove_tree(path: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn sync_dir(dir: &Path) -> Result<()> {
+pub(in crate::offsite) fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)
         .and_then(|d| d.sync_all())
         .with_context(|| format!("syncing {}", dir.display()))
 }
 
 /// `text` at `path`, whole or not at all, and durable.
-fn write_durable(path: &Path, text: &str) -> Result<()> {
+pub(in crate::offsite) fn write_durable(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().context("a path with no directory")?;
     let tmp = path.with_extension("tmp");
     let mut f = std::fs::OpenOptions::new()

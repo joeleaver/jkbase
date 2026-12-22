@@ -1,0 +1,99 @@
+//! Putting the staged control store in place, whole or not at all.
+//!
+//! - **Nothing to replace:** the staged file is linked at the live name, which fails if anything
+//!   appeared there meanwhile.
+//! - **A store to replace:** it first gets a second name, then the staged one is renamed over the
+//!   live name. A crash leaves the old store live or the new one, and the old one kept
+//!   (P0-RSTC-2).
+//! - The lock redb takes on its file is held on the old one throughout, so no server has it open,
+//!   and none can open it before the new one is in its place.
+
+use super::super::restore::install::{remove_file, sync_dir};
+use anyhow::{Context, Result, bail, ensure};
+use std::fs::{File, TryLockError};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+/// The server's control store, in its data dir.
+pub(super) const LIVE: &str = "jkbase.redb";
+
+/// The control store there is, locked as a running server would.
+#[derive(Debug)]
+pub(super) struct Existing {
+    _lock: File,
+}
+
+/// `f`'s lock, or `busy` if somebody has it.
+pub(super) fn lock(f: File, busy: &str) -> Result<File> {
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(TryLockError::WouldBlock) => bail!("{busy}"),
+        Err(TryLockError::Error(e)) => Err(e).context("locking"),
+    }
+}
+
+/// Lock the control store in `data_dir`, if there is one; without `replace`, refuse one. Its
+/// content isn't read: a damaged one may be why it is replaced.
+pub(super) fn existing(data_dir: &Path, replace: bool) -> Result<Option<Existing>> {
+    let live = data_dir.join(LIVE);
+    let meta = match live.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        m => m.with_context(|| live.display().to_string())?,
+    };
+    ensure!(
+        replace,
+        "there is a control store at {}: this is for a machine that lost its own. \
+         Add --replace to put the copy in its place (the one there is kept)",
+        live.display()
+    );
+    ensure!(
+        meta.file_type().is_file(),
+        "{} is not a regular file",
+        live.display()
+    );
+    let f = File::open(&live).with_context(|| live.display().to_string())?;
+    let busy = format!(
+        "{} is in use: is jkbase-server still running? Stop it first",
+        live.display()
+    );
+    let _lock = lock(f, &busy)?;
+    Ok(Some(Existing { _lock }))
+}
+
+/// A name for the replaced store that nothing has.
+fn aside(data_dir: &Path, now: u64) -> Result<PathBuf> {
+    for n in 0..1000 {
+        let p = data_dir.join(format!("{LIVE}.replaced-{now}-{n}"));
+        if p.symlink_metadata().is_err() {
+            return Ok(p);
+        }
+    }
+    bail!("too many replaced control stores in {}", data_dir.display())
+}
+
+/// Keep the live store under a second name. Returns it.
+pub(super) fn keep(data_dir: &Path, _lock: &Existing, now: u64) -> Result<PathBuf> {
+    let kept = aside(data_dir, now)?;
+    std::fs::hard_link(data_dir.join(LIVE), &kept)
+        .with_context(|| format!("keeping the old control store as {}", kept.display()))?;
+    sync_dir(data_dir)?;
+    Ok(kept)
+}
+
+/// Make `staged`, closed, the live store; `replacing`: over the one locked and kept.
+pub(super) fn install(data_dir: &Path, staged: &Path, replacing: bool) -> Result<()> {
+    File::open(staged)?.sync_all()?;
+    let live = data_dir.join(LIVE);
+    if replacing {
+        std::fs::rename(staged, &live)?;
+    } else {
+        std::fs::hard_link(staged, &live).with_context(|| {
+            format!(
+                "putting the control store at {} (was jkbase-server started meanwhile?)",
+                live.display()
+            )
+        })?;
+        remove_file(staged)?;
+    }
+    sync_dir(data_dir)
+}

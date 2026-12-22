@@ -20,12 +20,12 @@ use std::time::Duration;
 
 /// Never the restore's to use: the control store grows while the replaced files are counted, and
 /// the server needs room to start.
-pub(super) const SPARE_BYTES: u64 = 1 << 30;
+pub(in crate::offsite) const SPARE_BYTES: u64 = 1 << 30;
 /// The same for inodes, which run out by themselves on ext4.
-pub(super) const SPARE_FILES: u64 = 16 << 10;
+pub(in crate::offsite) const SPARE_FILES: u64 = 16 << 10;
 /// A file's inode and directory entry, rounded up: 200,000 segments took 691 bytes each on xfs
 /// besides their blocks.
-pub(super) const PER_FILE: u64 = 1 << 10;
+pub(in crate::offsite) const PER_FILE: u64 = 1 << 10;
 /// Files a part has while it is fetched: itself, its sealed copy and that one's directory.
 const FILES_IN_FLIGHT: u64 = 3;
 /// How often the watch looks.
@@ -54,20 +54,20 @@ impl Free {
 
 /// Bytes on disk, and files. Sizes come out of a copy, so sums saturate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Need {
-    pub(super) bytes: u64,
-    pub(super) files: u64,
+pub(in crate::offsite) struct Need {
+    pub(in crate::offsite) bytes: u64,
+    pub(in crate::offsite) files: u64,
 }
 
 impl Need {
-    pub(super) fn plus(self, o: Need) -> Need {
+    pub(in crate::offsite) fn plus(self, o: Need) -> Need {
         Need {
             bytes: self.bytes.saturating_add(o.bytes),
             files: self.files.saturating_add(o.files),
         }
     }
 
-    pub(super) fn minus(self, o: Need) -> Need {
+    pub(in crate::offsite) fn minus(self, o: Need) -> Need {
         Need {
             bytes: self.bytes.saturating_sub(o.bytes),
             files: self.files.saturating_sub(o.files),
@@ -76,7 +76,7 @@ impl Need {
 }
 
 /// What a file of `len` bytes takes, in blocks of `block`.
-pub(super) fn on_disk(len: u64, block: u64) -> u64 {
+pub(in crate::offsite) fn on_disk(len: u64, block: u64) -> u64 {
     len.div_ceil(block)
         .saturating_mul(block)
         .saturating_add(PER_FILE)
@@ -84,14 +84,14 @@ pub(super) fn on_disk(len: u64, block: u64) -> u64 {
 
 /// What the parts still to fetch need, fetched one by one if there is no room for more at once.
 #[derive(Debug, Default)]
-pub(super) struct Estimate {
+pub(in crate::offsite) struct Estimate {
     opened: Need,
     /// The largest sealed copy: each is on disk until its part is opened.
     sealed: u64,
 }
 
 impl Estimate {
-    pub(super) fn add(&mut self, data: u64, sealed: u64, block: u64) {
+    pub(in crate::offsite) fn add(&mut self, data: u64, sealed: u64, block: u64) {
         self.opened = self.opened.plus(Need {
             bytes: on_disk(data, block),
             files: 1,
@@ -99,7 +99,7 @@ impl Estimate {
         self.sealed = self.sealed.max(on_disk(sealed, block));
     }
 
-    pub(super) fn total(&self) -> Need {
+    pub(in crate::offsite) fn total(&self) -> Need {
         if self.opened.files == 0 {
             return Need::default();
         }
@@ -112,16 +112,19 @@ impl Estimate {
 
 /// The disk a restore stages on.
 #[derive(Clone, Copy)]
-pub(super) struct Room<'a> {
+pub(in crate::offsite) struct Room<'a> {
     probe: &'a dyn Fn(&Path) -> Result<Free>,
     root: &'a Path,
     /// What the restore itself writes after the parts.
     later: u64,
-    pub(super) block: u64,
+    pub(in crate::offsite) block: u64,
 }
 
 impl<'a> Room<'a> {
-    pub(super) fn new(probe: &'a dyn Fn(&Path) -> Result<Free>, root: &'a Path) -> Result<Self> {
+    pub(in crate::offsite) fn new(
+        probe: &'a dyn Fn(&Path) -> Result<Free>,
+        root: &'a Path,
+    ) -> Result<Self> {
         Ok(Self {
             probe,
             root,
@@ -131,12 +134,12 @@ impl<'a> Room<'a> {
     }
 
     /// The same disk, `later` bytes of it spoken for.
-    pub(super) fn keeping(self, later: u64) -> Self {
+    pub(in crate::offsite) fn keeping(self, later: u64) -> Self {
         Self { later, ..self }
     }
 
     /// What fetching a file takes at its height: sealed and opened, both on disk.
-    pub(super) fn to_fetch(self, data: u64, sealed: u64) -> Need {
+    pub(in crate::offsite) fn to_fetch(self, data: u64, sealed: u64) -> Need {
         Need {
             bytes: on_disk(data, self.block).saturating_add(on_disk(sealed, self.block)),
             files: FILES_IN_FLIGHT,
@@ -160,12 +163,12 @@ impl<'a> Room<'a> {
         })
     }
 
-    pub(super) fn has(&self, need: Need) -> Result<bool> {
+    pub(in crate::offsite) fn has(&self, need: Need) -> Result<bool> {
         Ok(self.short(need)?.is_none())
     }
 
     /// Refuse if `need` doesn't fit.
-    pub(super) fn ensure(&self, need: Need) -> Result<()> {
+    pub(in crate::offsite) fn ensure(&self, need: Need) -> Result<()> {
         if let Some(short) = self.short(need)? {
             bail!(
                 "the restore needs {short}. Nothing live was changed: make room and run it again"
@@ -176,7 +179,7 @@ impl<'a> Room<'a> {
 
     /// Refuse once others have taken half the spare. Not sooner: at the limit, what the estimate
     /// is off by would stop a restore that fits.
-    pub(super) fn not_low(&self) -> Result<()> {
+    pub(in crate::offsite) fn not_low(&self) -> Result<()> {
         let free = (self.probe)(self.root)?;
         if free.bytes < self.later.saturating_add(SPARE_BYTES / 2)
             || free.files.is_some_and(|f| f < SPARE_FILES / 2)
@@ -190,7 +193,7 @@ impl<'a> Room<'a> {
     }
 
     /// Look until the disk runs low; returns why to stop.
-    pub(super) async fn watch(&self) -> anyhow::Error {
+    pub(in crate::offsite) async fn watch(&self) -> anyhow::Error {
         loop {
             tokio::time::sleep(LOOK).await;
             if let Err(e) = self.not_low() {
