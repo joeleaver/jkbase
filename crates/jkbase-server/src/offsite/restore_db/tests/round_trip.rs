@@ -166,3 +166,17 @@ async fn the_new_databases_nights_do_not_push_it_out() {
     assert_eq!(gone.len(), Store::MAX_DB_BACKUPS_PER_PROJECT - 14);
     assert!(gone.iter().all(|b| b.backup_id != id));
 }
+
+/// Taken by a clock that was ahead, it would else be kept, once restored, for as long.
+#[tokio::test]
+async fn a_date_to_come_is_not_kept() {
+    let l = lost().await;
+    let control = l.control();
+    let (host, stop) = (Opener::Host(l.host_key()), Interrupt::default());
+    let n = super::super::choose::newest(&control, PROJECT, true, now_unix()).unwrap();
+    let s3 = l.s3.client();
+    let mut p = placer(&l, &control, &s3, &host, &stop, &|_| Ok(()));
+    p.now = n.picked.copy.taken_unix - 1000;
+    let row = p.place(&n.picked).await.unwrap().row;
+    assert_eq!(row.created_at_ms, p.now * 1000);
+}
