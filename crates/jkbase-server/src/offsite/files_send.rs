@@ -39,15 +39,17 @@
 //! some of it goes first in the next turn, with all of it; one that used a whole turn up goes
 //! after its owner's others; one that got no further at all (a stalled provider: one upload can
 //! fail for longer than a turn) waits for the next round, or trying again would make up most
-//! of this one. A round goes round the owners until no pass left more to do or
+//! of this one. If it had only what others left, it starts that round's turn with all of it
+//! ([`Turns::owe_whole`]): its oldest file may be all that fails, and the rest fit only in a
+//! whole turn. A round goes round the owners until no pass left more to do or
 //! [`SendLimits::round`] is up, and the next goes on after the owner served last. So no
 //! tenant's churn, or thousand projects, cost another more than one turn a time round.
 //!
 //! **An overrun is paid for** ([`Turns::charge`]) in turns the others take meanwhile: an owner
 //! with files left stays in the round, so the debt can't run down against nobody. It is
-//! forgiven only when nobody was kept waiting. An owner whose files can't go now (its key is
-//! pending, its limit reached, its uploads failing) isn't: no turn would help it this round.
-//! A round that dropped a stalled pass forgives nothing, as files a turn is due are left.
+//! forgiven only when nobody was kept waiting. An owner whose key is pending or whose limit is
+//! reached isn't: a turn sends it nothing. One whose uploads fail is, whether that cut its pass
+//! or ended it early: the round forgives nothing, as files a turn is due are left.
 //!
 //! **Worst delays.** `B` is a turn's time, `L` how far one runs past it, `W` a round's, `P` the
 //! time from one round to the next, `A` the owners with files to send (or so many projects that
@@ -244,7 +246,8 @@ pub(crate) async fn files_round(
     let began = Instant::now();
     let mut report = RoundReport::default();
     let mut turns = 0u64;
-    let mut stalled = false;
+    // Projects whose last pass had uploads fail.
+    let mut failing = HashSet::new();
     while let Some((owner, mut todo)) = ring.pop_front() {
         // At least one turn a round, so a round always moves on.
         if turns > 0 && began.elapsed() >= ctx.limits.round {
@@ -268,19 +271,33 @@ pub(crate) async fn files_round(
                     pass = done;
                 }
                 Ok(None) => report.keys_pending = true,
-                Err(e) => warn!(project = %pid, error = %format!("{e:#}"),
-                    "off-host files: pass failed; retried next round"),
+                Err(e) => {
+                    warn!(project = %pid, error = %format!("{e:#}"),
+                        "off-host files: pass failed; retried next round");
+                    pass.failed = 1;
+                }
             }
-            // A stalled one's files wait for the next round, and its owner's debt with them.
+            // Files that failed wait for the next round, and their owners' debts with them.
+            if pass.failed > 0 {
+                failing.insert(pid.clone());
+            } else {
+                failing.remove(&pid);
+            }
             let again = pass.cut && !pass.stalled();
-            stalled |= pass.stalled();
             if again && !whole {
                 // Cut off by its owner's other projects: first in the next turn, a whole one.
                 todo.push_front(pid);
                 break;
             }
+            if !state.turns.is_owed_whole(&owner, &pid) {
+                state.turns.reach(&owner, &pid);
+            }
+            if pass.stalled() && !whole {
+                state.turns.owe_whole(&owner, &pid);
+            } else {
+                state.turns.had_whole(&owner, &pid);
+            }
             whole = false;
-            state.turns.reach(&owner, &pid);
             if again {
                 todo.push_back(pid); // still in the round, so a debt to it is paid in it
             }
@@ -294,7 +311,7 @@ pub(crate) async fn files_round(
             ring.push_back((owner, todo));
         }
     }
-    if !stalled {
+    if failing.is_empty() {
         state.turns.idle();
     }
     Ok(report)

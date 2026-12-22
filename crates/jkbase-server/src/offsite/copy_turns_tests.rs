@@ -270,3 +270,31 @@ fn whoever_a_place_is_free_for_rejoins_in_its_turn() {
     turns.rejoin(&mut ring, 9);
     assert_eq!(ids(&ring)[0], ["b2", "b1"]);
 }
+
+/// Projects owed a whole turn start their owner's next rounds, longest owed first, until they
+/// had one; the others go on in their order, and no other owner's turn moves.
+#[test]
+fn a_project_owed_a_whole_turn_starts_its_owners_next() {
+    let projects = [of("a", &["a1", "a2", "a3", "a4"]), of("b", &["b1"])].concat();
+    let mut turns = Turns::<()>::default();
+    turns.reach(&t("a"), "a3");
+    turns.owe_whole(&t("a"), "a3");
+    turns.owe_whole(&t("a"), "a2");
+    turns.owe_whole(&t("a"), "a3");
+    assert_eq!(
+        ids(&turns.begin(&projects)),
+        [vec!["a3", "a2", "a4", "a1"], vec!["b1"]]
+    );
+    assert!(turns.is_owed_whole(&t("a"), "a3") && !turns.is_owed_whole(&t("b"), "a3"));
+    turns.had_whole(&t("a"), "a3");
+    turns.had_whole(&t("a"), "a1");
+    assert_eq!(ids(&turns.begin(&projects))[0], ["a2", "a4", "a1", "a3"]);
+
+    // Deleted, or now another's: nothing is owed it, nor its new owner.
+    let moved = [of("a", &["a1", "a3"]), of("b", &["a2", "b1"])].concat();
+    assert_eq!(
+        ids(&turns.begin(&moved)),
+        [vec!["a1", "a3"], vec!["a2", "b1"]]
+    );
+    assert!(turns.whole.is_empty());
+}
