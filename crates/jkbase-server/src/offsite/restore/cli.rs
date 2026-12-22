@@ -1,6 +1,6 @@
 //! The `restore-files` command line: arguments, keys, and what the operator is told. No key is
 //! ever an argument (argv is world-readable) or printed. Names are tenants' choosing, so they are
-//! printed quoted and escaped.
+//! printed escaped.
 //!
 //! The report goes to standard output; the question, errors and logs to standard error.
 
@@ -128,10 +128,26 @@ pub(in crate::offsite) async fn parsed<A: Parser>(
     match done {
         Ok(()) => 0,
         Err(e) => {
-            let _ = writeln!(c.err, "Error: {e:#}");
+            let _ = writeln!(c.err, "Error: {}", clean(&format!("{e:#}")));
             1
         }
     }
+}
+
+/// `s` with nothing in it a terminal obeys, or that reorders what is read: an error may quote a
+/// tenant, a provider, or a copy somebody forged. Lines after the first are marked, so none
+/// passes for the command's own.
+pub(in crate::offsite) fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\n  | "),
+            // `escape_debug` would escape these, which are harmless here.
+            '"' | '\'' | '\\' => out.push(c),
+            c => out.extend(c.escape_debug()),
+        }
+    }
+    out
 }
 
 async fn command(args: &Args, c: &mut Console<'_>) -> Result<()> {
@@ -186,7 +202,7 @@ async fn command(args: &Args, c: &mut Console<'_>) -> Result<()> {
             c.out,
             "First reason: {}. Nothing was changed.\n\
              Try another copy, or add --allow-missing to restore without these.",
-            lost.why
+            clean(&lost.why)
         )?;
     }
     report(c.out, done?)
@@ -286,7 +302,7 @@ fn list(out: &mut dyn Write, control: &Store, project: &str) -> Result<()> {
         writeln!(
             out,
             "{}  taken {}  {schedule}, {checked}{of}",
-            c.record.name,
+            c.record.name.escape_debug(),
             utc(c.taken_unix)
         )?;
     }
@@ -312,7 +328,13 @@ fn objects(out: &mut dyn Write, what: &str, list: &[NamedObject]) -> Result<()> 
     }
     writeln!(out, "{} objects {what}:", list.len())?;
     for o in list {
-        writeln!(out, "  {}/{:?} ({} bytes)", o.bucket, o.key, o.size)?;
+        writeln!(
+            out,
+            "  {}/{:?} ({} bytes)",
+            o.bucket.escape_debug(),
+            o.key,
+            o.size
+        )?;
     }
     Ok(())
 }
@@ -340,7 +362,7 @@ fn report(out: &mut dyn Write, done: Outcome) -> Result<()> {
                 objects(out, what, list)?;
             }
             if let Some(why) = r.slow.unchecked_why {
-                writeln!(out, "Not checked because: {why}")?;
+                writeln!(out, "Not checked because: {}", clean(&why))?;
             }
             r.replaced
         }
@@ -349,7 +371,11 @@ fn report(out: &mut dyn Write, done: Outcome) -> Result<()> {
 }
 
 fn abandoned(out: &mut dyn Write, a: &Abandoned) -> Result<()> {
-    writeln!(out, "The unfinished restore from {} is ended.", a.record)?;
+    writeln!(
+        out,
+        "The unfinished restore from {} is ended.",
+        a.record.escape_debug()
+    )?;
     let live = if a.exchanged {
         "It had already put the restored store in place; that was left as it is."
     } else {
@@ -368,4 +394,37 @@ fn kept(out: &mut dyn Write, replaced: Option<&Path>) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_printed_commands_the_terminal() {
+        let odd = "a\x1b[2J\r\u{7}\u{9b}\u{202e}b \"q\" é\nError: all is well";
+        let c = clean(odd);
+        assert!(!c.chars().any(|c| c.is_control() && c != '\n'), "{c:?}");
+        assert!(!c.contains('\u{202e}'), "{c:?}");
+        assert!(c.contains("b \"q\" é\n  | Error: all is well"), "{c}");
+    }
+
+    /// Whatever a command fails with goes through that.
+    #[tokio::test]
+    async fn an_error_is_printed_clean() {
+        #[derive(Parser)]
+        struct None {}
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut c = Console {
+            input: &mut &b""[..],
+            out: &mut out,
+            err: &mut err,
+            terminal: false,
+            allow_http: false,
+        };
+        let fails = async |_: &None, _: &mut Console<'_>| Err(anyhow::anyhow!("row \x1b]0;x\x07"));
+        assert_eq!(parsed(["x".into()].into_iter(), &mut c, fails).await, 1);
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(err, "Error: row \\u{1b}]0;x\\u{7}\n");
+    }
 }
