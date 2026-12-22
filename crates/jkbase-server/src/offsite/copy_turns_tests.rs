@@ -3,7 +3,7 @@
 use super::*;
 use jkbase_control::store::ProjectState;
 
-fn project(id: &str, tenant: Option<&str>) -> Project {
+pub(super) fn project(id: &str, tenant: Option<&str>) -> Project {
     Project {
         id: id.into(),
         name: id.into(),
@@ -18,11 +18,11 @@ fn project(id: &str, tenant: Option<&str>) -> Project {
 }
 
 /// Projects `ids` of tenant `t`.
-fn of(t: &str, ids: &[&str]) -> Vec<Project> {
+pub(super) fn of(t: &str, ids: &[&str]) -> Vec<Project> {
     ids.iter().map(|id| project(id, Some(t))).collect()
 }
 
-fn t(id: &str) -> Owner {
+pub(super) fn t(id: &str) -> Owner {
     Owner::Tenant(id.into())
 }
 
@@ -134,4 +134,139 @@ fn a_turn_that_ran_over_is_paid_back() {
     turns.charge(&a, 23 * min, 5 * min);
     turns.idle();
     assert_eq!(visits(&mut turns), [true; 5]);
+}
+
+/// A copy dropped as overdue frees its place for whoever waits, its owner queueing at the back,
+/// for the project dropped after its others; one still in time stays.
+#[test]
+fn an_overdue_copy_is_dropped_and_queues_at_the_back() {
+    let mut turns = Turns::<u32>::default();
+    turns.keep(&t("a"), "a1", 30);
+    turns.keep(&t("b"), "b1", 10);
+    turns.want_place(&t("a"), "a2");
+    turns.want_place(&t("c"), "c1");
+    assert_eq!(turns.drop_overdue(|age| *age > 30), []);
+    let late = turns.drop_overdue(|age| *age >= 30);
+    assert_eq!(late, [(t("a"), "a1".to_string())]);
+    assert!(turns.job("a1").is_none() && turns.job("b1").is_some());
+    assert!(turns.has_place(&t("c"), "c1", 2) && !turns.has_place(&t("a"), "a2", 2));
+    assert!(turns.has_place(&t("a"), "a2", 3) && !turns.has_place(&t("a"), "a1", 3));
+    assert!(turns.waits(&t("a"), "a1", 3), "in line all the same");
+    // With nobody else waiting it may start again at once.
+    let mut turns = Turns::<u32>::default();
+    turns.keep(&t("a"), "a1", 30);
+    turns.drop_overdue(|_| true);
+    assert!(turns.has_place(&t("a"), "a1", 1));
+}
+
+/// A spot in the queue is for the first project in line alone: when that one ends without a
+/// place, or is deleted, its owner goes to the back, however many more it has. Another of its
+/// projects ending changes nothing.
+#[test]
+fn a_free_place_is_kept_for_one_project_not_for_its_owners_next() {
+    let fresh = || {
+        let mut turns = Turns::<()>::default();
+        for (o, p) in [("a", "a1"), ("a", "a2"), ("b", "b1")] {
+            turns.want_place(&t(o), p);
+        }
+        turns
+    };
+    let mut turns = fresh();
+    turns.ended(&t("a"), "a0");
+    assert!(turns.has_place(&t("a"), "a1", 1), "a0 wasn't in line");
+    turns.ended(&t("a"), "a1");
+    assert!(turns.has_place(&t("b"), "b1", 1) && !turns.has_place(&t("a"), "a2", 1));
+    assert!(turns.has_place(&t("a"), "a2", 2), "behind b");
+
+    let mut turns = fresh();
+    let mut projects = of("a", &["a1"]);
+    projects.extend(of("b", &["b1"]));
+    turns.begin(&projects);
+    assert!(turns.has_place(&t("a"), "a1", 1), "a2 wasn't first");
+    let mut turns = fresh();
+    let mut projects = of("a", &["a2"]);
+    projects.extend(of("b", &["b1"]));
+    turns.begin(&projects);
+    assert!(turns.has_place(&t("b"), "b1", 1) && turns.has_place(&t("a"), "a2", 2));
+}
+
+/// Every other turn starts with the project that holds the place, or may take it, and the ones
+/// between end with it; with no other project every turn is its.
+#[test]
+fn every_other_turn_starts_with_the_big_copy() {
+    let mut turns = Turns::<()>::default();
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<VecDeque<_>>();
+    let mut todo = ids(&["a1", "a2", "a3"]);
+    assert_eq!(turns.start(&t("a"), &mut todo, 1), None, "none is big");
+    turns.want_place(&t("a"), "a2");
+    assert_eq!(turns.start(&t("a"), &mut todo, 0), None, "no place free");
+    assert_eq!(todo, ids(&["a1", "a2", "a3"]));
+    let big = Some("a2".to_string());
+    for held in [false, true] {
+        if held {
+            turns.keep(&t("a"), "a2", ());
+        }
+        let mut todo = ids(&["a1", "a2", "a3"]);
+        assert_eq!(turns.start(&t("a"), &mut todo, 1), big);
+        assert_eq!(todo, ids(&["a2", "a1", "a3"]), "held: {held}");
+        assert_eq!(turns.start(&t("a"), &mut todo, 1), big);
+        assert_eq!(todo, ids(&["a1", "a3", "a2"]), "held: {held}");
+    }
+    for _ in 0..2 {
+        assert_eq!(turns.start(&t("a"), &mut ids(&["a2"]), 1), big);
+    }
+    // Not to try this round, or nothing left to: nothing moves.
+    assert_eq!(turns.start(&t("a"), &mut ids(&["a1"]), 1), None);
+    assert_eq!(turns.start(&t("a"), &mut VecDeque::new(), 1), None);
+}
+
+/// Owners a place is free for, and only those, come back into a round where their turn would
+/// have been, once, with the one project in line.
+#[test]
+fn whoever_a_place_is_free_for_rejoins_in_its_turn() {
+    let mut projects = of("a", &["a1"]);
+    for o in ["b", "c", "d"] {
+        projects.extend(of(o, &[&format!("{o}1"), &format!("{o}2")]));
+    }
+    let mut turns = Turns::<()>::default();
+    let mut ring = turns.begin(&projects);
+    // a, b and c had their turns; b and c found one too big and have nothing else left.
+    for o in ["a", "b", "c"] {
+        let (owner, todo) = ring.pop_front().unwrap();
+        assert!(turns.visit(&owner));
+        if o == "a" {
+            ring.push_back((owner, todo));
+        } else {
+            turns.want_place(&owner, &format!("{o}1"));
+        }
+    }
+    turns.want_place(&t("d"), "d1");
+    turns.rejoin(&mut ring, 0);
+    assert_eq!(ids(&ring), [vec!["d1", "d2"], vec!["a1"]]);
+    for _ in 0..2 {
+        turns.rejoin(&mut ring, 1);
+        assert_eq!(ids(&ring), [vec!["d1", "d2"], vec!["a1"], vec!["b1"]]);
+    }
+    turns.rejoin(&mut ring, 9);
+    let all = [vec!["d1", "d2"], vec!["a1"], vec!["b1"], vec!["c1"]];
+    assert_eq!(ids(&ring), all);
+    // Before an owner that had its turn after it, not at the end.
+    let mut turns = Turns::<()>::default();
+    let mut ring = turns.begin(&projects);
+    ring.pop_front();
+    turns.visit(&t("a"));
+    turns.want_place(&t("a"), "a1");
+    let b = ring.pop_front().unwrap();
+    turns.visit(&b.0);
+    ring.push_back(b);
+    turns.rejoin(&mut ring, 1);
+    let firsts: Vec<&str> = ids(&ring).iter().map(|todo| todo[0]).collect();
+    assert_eq!(firsts, ["c1", "d1", "a1", "b1"]);
+    // In the round, but past that project.
+    let mut turns = Turns::<()>::default();
+    let mut ring = turns.begin(&projects[1..]);
+    turns.want_place(&t("b"), "b1");
+    ring[0].1.pop_front();
+    turns.rejoin(&mut ring, 9);
+    assert_eq!(ids(&ring)[0], ["b2", "b1"]);
 }

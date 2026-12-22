@@ -301,9 +301,13 @@ tenant, or the project itself if it has none), then among that owner's projects:
 
 - Turns go round the owners. A turn is 5 minutes, spent on as many of the owner's projects as fit. A round makes turns for up to 30 minutes, or until there is no work left.
 - A copy that needs longer stops at a safe point and carries on at a later turn. At most four copies wait half done, **one per owner**. An owner who needs
-  a place joins a queue, once, however many big projects it has, and goes to the back when its copy ends.
-- Only a copy that outlasts a whole turn takes a place. One cut off because its owner's other projects used up the turn starts again, first in the next turn.
-- A nightly copy not finished in a day (an hourly one, in 6 hours) is dropped and starts again.
+  a place joins a queue, once, however many big projects it has, and its spot is for the first of them alone:
+  when that project's copy ends, fails, is dropped or isn't due after all, or the project is deleted, the owner goes to the back. So nobody keeps a free place waiting for one project after another.
+- While an owner has a place, or one is free for it, every other turn of its starts with that copy, and the turns between start with its other projects. So neither
+  the big copy nor the small ones wait for all the others.
+- Only a copy that outlasts a whole turn takes a place. One cut off because its owner's other projects used up the turn starts again, first of these in the next turn.
+- A nightly copy not finished in a day (an hourly one, in 6 hours) is dropped, with its staged index, before the next turn, whoever's turn that is. Its place goes to
+  the next in the queue, in the same round, and its owner queues again at the back.
 - One step of a copy can't be cut short: writing the staged index, sorting its parts, or uploading it. An upload cut off would only start again. These steps grow
   with the project's index, which its object quota limits (1,000,000 by default). We estimate a minute or so each at that size, but haven't measured it. An owner whose turn takes
   two whole turns or more sits out the extra ones.
@@ -312,15 +316,15 @@ The worst delays, with `A` owners that have a copy due or under way (or so many 
 
 | | Worst case |
 |---|---|
-| An owner's next turn, `R` | `ceil(A × (5 min + L) / 30 min) × P` |
-| A project whose copy fits in a turn | `R × (2 + 2 × own / 5 min)`, where `own` is the work its own owner has ahead of it |
-| A bigger one, needing `t` of work: the wait for a place | `ceil(max(0, G − 4) / 4) × (24 h + R + P)` |
-| ... and then the copy itself | `ceil(t / 5 min) × R` if it is its owner's only work, else that many passes over the owner's projects. It must end within 24 h |
+| An owner's next turn, `R` | `ceil(A × (5 min + L) / 30 min) × P`, and `1 + floor(L / 5 min)` times that if its last ran over (for those behind it in the queue too) |
+| A project whose copy fits in a turn | `R × (4 + 4 × own / 5 min)`, where `own` is the work its own owner has ahead of it, the big copy in its place aside. Half that if the owner has no big one |
+| A bigger one, needing `t` of work: the wait to start in a place, once found to be bigger (the row above) | `2 × R + ceil(max(0, G − 4) / 4) × (24 h + P + R)`. An owner's several go one at a time, each waiting anew |
+| ... and then the copy itself | `2 × ceil(t / 5 min) × R`, however many projects its owner has. It must end within 24 h, so `t` up to about `5 min × 24 h / (2 × R)` can finish |
 
-So another tenant's number of projects doesn't matter, and up to four owners with big copies never wait for a place. **Three things in these bounds have no cap:**
+So another tenant's number of projects doesn't matter, and up to four owners with big copies wait only for their own turn. **Three things in these bounds have no cap:**
 
 - **Accounts.** Registration is open, so one person with many accounts counts as many owners. With 17 accounts, each keeping a copy going for a whole day, they could
-  still make another tenant's big project wait about four days. Nor is the number of projects per account capped, but that only slows their own owner.
+  still make another tenant's big project wait five to six days. Nor is the number of projects per account capped, but that only slows their own owner.
 - **The rest of the round**, which is part of `P`. Sending files takes up to about 35 minutes, copies about the same, and the pause between rounds up to 15, so `P` is
   about 85 minutes plus the database copies. Those go first and all of them go, so a tenant with many databases makes every round longer.
 - **Sending files goes round projects, not owners**, so a tenant with many projects still delays when others' new files are sent. A copy names only files already sent.
