@@ -4,11 +4,12 @@
 
 use super::*;
 use crate::slow_remote::config::Target;
+use crate::slow_remote::provider_check::NEW_HOST_HOLD;
 use crate::slow_remote::runner::Schedule;
 use crate::slow_remote::tests::fake_s3::FakeS3;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::project_gate::ProjectWriteGates;
-use jkbase_control::store::{Project, ProjectState, Store};
+use jkbase_control::store::{Project, ProjectState, RemoteDeleteRequest, Store};
 use jkbase_objectstore::{PutOptions, StorageClass};
 use jkbase_seal::{HostKey, Identity};
 use std::os::unix::fs::PermissionsExt;
@@ -243,6 +244,43 @@ async fn with_backup_keys_the_started_tier_moves_a_slow_upload() {
         );
         assert_eq!(moved_objects(&svc).await.unwrap(), (1, 1));
     }
+}
+
+/// On a machine whose control store was restored, the drainer leaves the delete queue alone until
+/// the operator lifts the hold: an index still to be restored may name what is in it.
+#[tokio::test]
+async fn a_new_hosts_hold_keeps_what_is_queued_for_deletion() {
+    let mut b = boot(false).await;
+    let id = jkbase_seal::ObjectId::random().to_hex();
+    b.s3.state().put(&format!("seg/{id}"), vec![1; 9], 1);
+    let entry = RemoteDeleteRequest {
+        target: "use",
+        object: &id,
+        bytes: 9,
+        project_id: PROJECT,
+        tenant_id: None,
+    };
+    b.state.store.enqueue_remote_deletes(&[entry], 1).unwrap();
+    let dir = b.svc.objectstore_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let hold = dir.join(NEW_HOST_HOLD);
+    std::fs::write(&hold, b"").unwrap();
+    let stop = CancellationToken::new();
+    let draining = Schedule {
+        drain_every: Duration::from_millis(20),
+        ..fast()
+    };
+    let passes = b.install(draining, &stop);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(b.provider_objects(), 1, "held");
+    std::fs::remove_file(&hold).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while b.provider_objects() > 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never drained");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.cancel();
+    stopped(passes).await;
 }
 
 /// Without a backup config: no keys, no reader, and the passes start but move nothing (and
