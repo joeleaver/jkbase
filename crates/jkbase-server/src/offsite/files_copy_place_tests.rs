@@ -1,5 +1,5 @@
 //! The places copies wait half done in: given up when overdue, used by whoever waits, taken up
-//! before its owner's other projects yet not instead of them.
+//! before its owner's other projects yet not instead of them; and turns that ran over paid for.
 //! The rig is `files_copy_tests`'.
 
 use super::round_tests::{copies_of, project_of, sent_project_of};
@@ -207,5 +207,49 @@ async fn a_place_is_not_kept_for_a_project_that_cannot_use_it() {
         assert_eq!(c.copy_round(&mut state).await.paused, 1);
         assert!(state.turns.job(PROJECT).is_some());
         assert!(!state.turns.waits(&owner(HOSTILE), "a1", 1), "not queued");
+    }
+}
+
+/// A turn that ran several budgets over is paid for: its owner sits out as many turns while
+/// another has work, and then carries on.
+#[tokio::test]
+async fn an_owner_whose_turn_ran_over_sits_out_the_next() {
+    let mut c = copy_rig(false).await;
+    c.r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
+    sent_project_of(&mut c, "a1", HOSTILE, &["a"]).await;
+    drop(project_of(&c, "z1", "z-other").await); // a turn every time: a key to confirm
+    (c.round_wall, c.budget) = (Duration::ZERO, Duration::from_millis(200));
+    let (arrived, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    c.r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
+    let held = 6 * c.budget;
+    tokio::spawn(async move {
+        arrived.notified().await;
+        tokio::time::sleep(held).await;
+        release.notify_one();
+    });
+    // a1's upload may take it more than one turn to come to, on a slow machine.
+    let mut state = CopyState::default();
+    let mut rounds = 0;
+    while c.r.s3.state().hold_put.is_some() {
+        rounds += 1;
+        assert!(rounds < 200, "nothing was sent");
+        c.copy_round(&mut state).await;
+    }
+    assert!(state.turns.job("a1").is_some(), "a1's turn, held up");
+
+    // Six budgets at least, so five turns to sit out.
+    c.budget = COPY_BUDGET;
+    for turn in 0..5 {
+        let r = c.copy_round(&mut state).await;
+        assert_eq!((r.nightly, r.keys_pending), (0, true), "z1's turn {turn}");
+    }
+    let mut rounds = 0;
+    while copies_of(&c, "a1") == 0 {
+        rounds += 1;
+        assert!(rounds < 200, "never forgiven");
+        c.copy_round(&mut state).await;
     }
 }
