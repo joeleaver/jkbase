@@ -6,6 +6,7 @@
 
 use super::super::{config, now_unix};
 use super::abandon::{Abandoned, abandon};
+use super::room::Free;
 use super::{Opener, Outcome, PartsLost, Request, Sources, pick, restore};
 use crate::slow_remote::config as slow_config;
 use anyhow::{Context, Result, ensure};
@@ -153,6 +154,7 @@ async fn command(args: &Args, c: &mut Console<'_>) -> Result<()> {
             allow_missing: args.allow_missing,
             now,
             confirm: &|copy| confirm(&mut c.borrow_mut(), args, copy, now),
+            disk: &Free::at,
             #[cfg(test)]
             crash_after: None,
         };

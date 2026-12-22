@@ -3,7 +3,8 @@
 //!
 //! 1. **Pick** ([`pick`]) the copy by its record's name in the catalogue.
 //! 2. **Fetch** ([`fetch`]) its index and every part into staging, checking each against hashes
-//!    that lead back to the catalogue. All of it, before anything live is touched.
+//!    that lead back to the catalogue. All of it, before anything live is touched, and never
+//!    more than the disk has [`room`] for.
 //! 3. **Look** ([`slow`]) for the slow-tier copies the index names. Missing ones are reported.
 //! 4. **Install** ([`install`]) under the marker the provider check honours. The replaced store
 //!    is kept, never deleted.
@@ -18,6 +19,7 @@ pub(crate) mod cli;
 mod fetch;
 mod install;
 mod pick;
+mod room;
 mod slow;
 #[cfg(test)]
 mod tests;
@@ -31,6 +33,7 @@ use jkbase_control::store::{BackupCopy, Store};
 use jkbase_objectstore::{BackupCopyReader, NamedObject, ObjectStore};
 use jkbase_s3::S3Client;
 use jkbase_seal::{HostKey, Identity};
+use room::Free;
 use slow::SlowReport;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -64,6 +67,8 @@ pub(crate) struct Request<'a> {
     /// Asked before anything of a restore is written, with the copy it would go back to: an
     /// error calls it off. Not asked again to finish one whose store is already in place.
     pub(crate) confirm: &'a dyn Fn(&BackupCopy) -> Result<()>,
+    /// What is free on the disk a path is on: [`Free::at`], but for tests.
+    pub(crate) disk: &'a dyn Fn(&Path) -> Result<Free>,
     /// Fail right after this step, as a crash there would.
     #[cfg(test)]
     pub(crate) crash_after: Option<Step>,
@@ -185,7 +190,7 @@ pub(crate) async fn restore(
     places.make()?;
     let (root, scratch) = places.prepare(record, under_way.as_ref())?;
     let st = Staging { root, scratch };
-    let fetched = fetch::fetch(control, &from, opener, &picked, &st).await?;
+    let fetched = fetch::fetch(control, &from, opener, &picked, &st, req.disk).await?;
     info!(
         objects = fetched.checked.objects,
         parts = fetched.checked.parts,

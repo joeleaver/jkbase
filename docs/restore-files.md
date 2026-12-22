@@ -13,11 +13,24 @@ after the copy was taken is only in the replaced store, which is kept.
   they are. If the host is lost, restore the control store first.
 - If the project was deleted, create it again under the same name and owner first. If its deletion is
   still finishing, start the server and let it.
-- Disk, on the filesystem of `<data-dir>/objectstore`: the copy's whole size, its 8 largest files again (8 are
-  fetched at once, each sealed and opened: up to 40 GiB if objects were uploaded in 5 GiB parts), twice its
-  index, and 1 GiB. The command checks before fetching any object data; what an earlier run already fetched
-  counts as there.
+- Disk, on the filesystem of `<data-dir>/objectstore`. The replaced store is kept, so there must be room for the
+  copy beside it. See "Disk" below.
 - Run it as the server's user (root in production), with the server's own configuration files.
+
+## Disk
+
+The command never takes the last 1 GiB, or the last 16,384 inodes. Above that it needs:
+
+- every file of the copy, in whole blocks plus 1 KiB: a one-byte object takes 5 KiB with 4 KiB blocks, so a
+  million of them about 5 GB;
+- its largest file once more, sealed (up to 5 GiB). With more room it fetches up to 8 files at once;
+- its index, or twice that when only the recovery key opens it (a deleted project's copy).
+
+It checks this before fetching any object data; what an earlier run already fetched counts as there. That is an
+estimate, so it also checks the free space before each file, and every second while files are arriving. If
+something else is using up the disk, it stops, with the live store unchanged. What it fetched stays in staging and
+takes room: free some elsewhere and run the same command again, or delete staging (see "If it stops
+halfway") before starting the server.
 
 ## Which key
 
@@ -104,10 +117,13 @@ store, slow-tier objects that only the replaced one named may already be deleted
 ## Afterwards
 
 - Files that only the replaced store named stay locked off-host, so the owner is still charged for them for up
-  to 30 days. If the replaced index can't be read (you may see redb's own panic message; the restore goes on),
-  or there was no store, or the restore was ended with `--abandon` after the switch, they can't be told apart
-  from the restored store's. All the ledger held for the project is then counted for 30 days, and every
-  segment on the replaced store's disk that the restored one doesn't name. That can be more than is really
-  locked, never less, and may hold up new backups of a project near its limit. A file the ledger already
+  to 30 days. Each is counted once, however many restores are made or ended with `--abandon`. A file already
   counted as leaving, and that the copy names again, counts twice until then.
+- If they can't be counted one by one, because the replaced index can't be read (you may see redb's own panic
+  message; the restore goes on), there was no store, or the project was deleted before `--abandon`, a bound is
+  counted for 30 days instead: all the ledger held for the project, and every segment on the replaced store's
+  disk that the restored one doesn't name. That can be more than is really locked, is added again by each such
+  restore, and may hold up new backups of a project near its limit. It can be less in one case: a crash cut off an
+  upload, the server started again, and the object was deleted or overwritten before the first backup passes
+  after that start had checked the project. That upload is then counted nowhere until its lock runs out.
 - A project made again has nothing off-host under its new key, so the next rounds send all of it again.

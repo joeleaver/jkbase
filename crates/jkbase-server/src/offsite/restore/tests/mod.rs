@@ -5,6 +5,7 @@ mod abandon;
 mod command;
 mod crash;
 mod damaged;
+mod disk;
 mod refuse;
 mod round_trip;
 
@@ -302,6 +303,7 @@ fn request(copy: &BackupCopy) -> Request<'_> {
         allow_missing: false,
         now: now_unix(),
         confirm: &|_| Ok(()),
+        disk: &Free::at,
         crash_after: None,
     }
 }

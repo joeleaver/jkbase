@@ -174,71 +174,6 @@ async fn malformed_slow_copies_refuse_the_index() {
     }
 }
 
-/// Free space at exactly what is needed, and one byte short of it.
-#[tokio::test]
-async fn a_copy_the_disk_cant_hold_is_refused() {
-    let (d, _copy) = copied(&["a"], CopySchedule::Nightly).await;
-    let ix = BackupCopyReader::open(&ObjectStore::index_path(&d.live())).unwrap();
-    let parts = ix.parts(None, usize::MAX).unwrap();
-    assert_eq!(parts.len(), 2);
-    let (data, sealed) = parts.iter().fold((0, 0), |(d, s), p| {
-        (d + p.sent.data_size, s + p.sent.sealed_size)
-    });
-    let index = 10 << 20;
-    let empty = tempfile::tempdir().unwrap();
-    let at = |root: &Path| Staging {
-        root: root.to_path_buf(),
-        scratch: root.to_path_buf(),
-    };
-    // In the live root every part is already there: only refetching could need room.
-    for (st, opened) in [(at(empty.path()), data), (at(&d.live()), 0)] {
-        let need = opened + sealed + 2 * index + (1 << 30);
-        fetch::check_space(&ix, &st, index, need).unwrap();
-        let e = fetch::check_space(&ix, &st, index, need - 1).unwrap_err();
-        assert!(e.to_string().contains("bytes free"), "{e:#}");
-    }
-}
-
-/// Eight parts of up to 5 GiB are fetched at once, each on disk sealed and opened.
-#[test]
-fn the_disk_check_covers_the_parts_in_flight() {
-    const GIB: u64 = 1 << 30;
-    const PART: u64 = 5 * GIB;
-    let sealed = jkbase_seal::sealed_len(PART).unwrap();
-    let mut p = fetch::Peak::default();
-    for _ in 0..3 {
-        p.add(PART, sealed, 0);
-    }
-    assert_eq!(p.bytes(), 3 * (PART + sealed));
-    for _ in 0..97 {
-        p.add(PART, sealed, 0);
-    }
-    assert_eq!(p.bytes(), 100 * PART + 8 * sealed);
-    // Small ones are never the worst eight, wherever they come.
-    let mut mixed = fetch::Peak::default();
-    for n in 0..100 {
-        let size = if n % 10 == 0 { PART } else { GIB };
-        mixed.add(size, size, 0);
-    }
-    assert_eq!(mixed.bytes(), 10 * PART + 90 * GIB + 8 * PART);
-    // A rerun with 60 already staged, one of them cut short.
-    let mut rerun = fetch::Peak::default();
-    for n in 0..100 {
-        let staged = match n {
-            0 => GIB,
-            1..60 => PART,
-            _ => 0,
-        };
-        rerun.add(PART, sealed, staged);
-    }
-    assert_eq!(rerun.bytes(), 4 * GIB + 40 * PART + 8 * sealed);
-    fetch::fits(p.bytes(), p.bytes() + GIB).unwrap();
-    fetch::fits(p.bytes(), p.bytes() + GIB - 1).unwrap_err();
-    // Sizes out of a copy can't wrap it round to little.
-    p.add(u64::MAX, u64::MAX, 0);
-    fetch::fits(p.bytes(), u64::MAX - 1).unwrap_err();
-}
-
 /// Only the provider saying it has no such file, or sending it whole and wrong, loses a part.
 #[tokio::test]
 async fn an_answer_that_says_nothing_of_the_part_is_no_lost_part() {
@@ -322,7 +257,7 @@ async fn a_copy_sealed_under_another_data_key_is_refused() {
 
 impl Down {
     /// `rec` sent as another record, and `copy`'s row as it would be for it.
-    async fn forge(&self, copy: &BackupCopy, rec: &CopyRecord) -> BackupCopy {
+    pub(super) async fn forge(&self, copy: &BackupCopy, rec: &CopyRecord) -> BackupCopy {
         let (name, put) = self.sender.send_record(rec).await.unwrap();
         let record = SentObject {
             name: name.clone(),

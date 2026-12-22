@@ -49,6 +49,8 @@ pub(crate) struct FakeState {
     pub(crate) range_gets: usize,
     /// GET and HEAD requests received, refused ones included.
     pub(crate) gets: usize,
+    /// GETs past this many are never answered.
+    pub(crate) hang_gets_past: Option<usize>,
     /// The next ranged GET sends this many body bytes, signals the `Notify`, then stalls
     /// forever (a read cut off mid-body by whoever drops it).
     pub(crate) stall_get_body: Option<(usize, Arc<tokio::sync::Notify>)>,
@@ -254,10 +256,15 @@ async fn handle(
         tokio::time::sleep(d).await;
         state.lock().unwrap().gets_in_flight -= 1;
     }
-    let mut s = state.lock().unwrap();
-    if matches!(method, Method::GET | Method::HEAD) {
-        s.gets += 1;
+    let hang = {
+        let mut s = state.lock().unwrap();
+        s.gets += usize::from(matches!(method, Method::GET | Method::HEAD));
+        method == Method::GET && s.hang_gets_past.is_some_and(|n| s.gets > n)
+    };
+    if hang {
+        std::future::pending::<()>().await;
     }
+    let mut s = state.lock().unwrap();
     if method == Method::HEAD {
         s.heads += 1;
     }

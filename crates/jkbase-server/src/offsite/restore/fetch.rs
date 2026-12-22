@@ -14,8 +14,10 @@ use super::super::copy_job::{catalogue_file, record_schedule};
 use super::super::files_send::sent_segment;
 use super::super::part_lists::file_ref;
 use super::pick::Picked;
+use super::room::{Estimate, Free, Need, Room};
 use super::{Opener, Sources};
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryStreamExt};
 use jkbase_backup::record::open_record;
 use jkbase_backup::{
@@ -29,18 +31,15 @@ use jkbase_objectstore::{
 use jkbase_s3::S3Client;
 use jkbase_seal::{DataKey, ObjectId, SealError};
 use sha2::{Digest, Sha256};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Parts fetched at once: each is on disk sealed until it is opened, beside what it opened to.
+/// Most parts fetched at once: each is on disk sealed until it is opened, beside what it opened to.
 const FETCHES: usize = 8;
 const PAGE: usize = 1024;
 /// Tries per file: a million-part restore must not start over for one dropped connection.
 const TRIES: u32 = 4;
-/// Left free beyond what the restore needs: part lists, the control store.
-const SPARE_BYTES: u64 = 1 << 30;
 
 /// Where one restore builds: `root` becomes the project's object store.
 pub(super) struct Staging {
@@ -123,12 +122,14 @@ fn needed(what: &str) -> impl Fn(Failed) -> anyhow::Error + '_ {
 }
 
 /// Fetch and check the picked copy into `st`, reusing parts an earlier run of it left there.
+/// `disk` says what is free where `st` is.
 pub(super) async fn fetch(
     control: &Store,
     from: &Sources<'_>,
     opener: &Opener,
     picked: &Picked,
     st: &Staging,
+    disk: &dyn Fn(&Path) -> Result<Free>,
 ) -> Result<Fetched> {
     let own = match picked.copy.schedule {
         CopySchedule::Nightly => from.nightly,
@@ -138,11 +139,8 @@ pub(super) async fn fetch(
     };
     let (main, record, key) = open_copy(control, own, opener, picked).await?;
     let copy = st.scratch.join("index.redb");
-    // Sealed and opened both on disk at once.
-    fits(
-        main.data_size.saturating_add(main.sealed_size),
-        free_bytes(st)?,
-    )?;
+    let room = Room::new(disk, &st.root)?;
+    room.ensure(room.to_fetch(main.data_size, main.sealed_size))?;
     tries(|| fetch_file(own, &main, &st.scratch, &copy))
         .await
         .map_err(needed("index"))?;
@@ -158,7 +156,13 @@ pub(super) async fn fetch(
 
     let mut lost = BTreeMap::new();
     let parts = BackupCopyReader::open(&copy)?;
-    check_space(&parts, st, main.data_size, free_bytes(st)?)?;
+    // The index grows by up to its size when its rows are rewritten for another incarnation; the
+    // lists need its parts by file id beside it, at most as large again.
+    let index = main.data_size;
+    let by_file = if key.is_some() { 0 } else { index };
+    room.keeping(index.saturating_add(by_file))
+        .ensure(still_needed(&parts, st, room.block)?)?;
+    let room = room.keeping(index);
     match (&key, &record) {
         (Some(key), _) => {
             let mut after: Option<String> = None;
@@ -172,13 +176,14 @@ pub(super) async fn fetch(
                         .context("the copy's index names a part no sender made")?;
                     files.push((p.segment, f));
                 }
-                fetch_parts(from.nightly, st, files, &mut lost).await?;
+                fetch_parts(from.nightly, st, room, files, &mut lost).await?;
             }
         }
-        (None, Some(record)) => by_lists(from, record, &parts, st, &mut lost).await?,
+        (None, Some(record)) => by_lists(from, record, &parts, st, room, &mut lost).await?,
         (None, None) => bail!("no key opens this copy"),
     }
     drop(parts);
+    room.not_low()?;
     std::fs::rename(&copy, ObjectStore::index_path(&st.root)).context("staging the index")?;
     Ok(Fetched {
         checked,
@@ -267,6 +272,7 @@ async fn by_lists(
     record: &CopyRecord,
     parts: &BackupCopyReader,
     st: &Staging,
+    room: Room<'_>,
     lost: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let (by_file, _) = parts.order_by_file(&st.scratch.join("by-file.redb"), &HashSet::new())?;
@@ -278,6 +284,8 @@ async fn by_lists(
             l.role == FileRole::PartList,
             "a files record names a loose part"
         );
+        // Its size is the record's word, and anyone can seal a record.
+        room.ensure(room.to_fetch(0, l.sealed_size))?;
         let entries = match fetch_list(from, record.schedule, l, &st.scratch).await {
             Ok(e) => e,
             Err(Failed::Lost(_)) => {
@@ -308,7 +316,7 @@ async fn by_lists(
                 );
                 files.push((p.segment, f.clone()));
             }
-            fetch_parts(from.nightly, st, files, lost).await?;
+            fetch_parts(from.nightly, st, room, files, lost).await?;
         }
     }
     let mut after: Option<String> = None;
@@ -349,39 +357,73 @@ async fn fetch_list(
     tries(|| fetch_part_list(from.nightly, l, scratch)).await
 }
 
+/// Fetch `files` into the staged root, as many at once as the disk has room for ([`FETCHES`] at
+/// most). An error drops what is in flight; whole parts stay for a rerun.
 async fn fetch_parts(
     s3: &S3Client,
     st: &Staging,
+    room: Room<'_>,
     files: Vec<(String, FileRef)>,
     lost: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let done: Vec<_> = futures_util::stream::iter(files)
+    // Looked for first: a part already staged needs no room, and a damaged one gives its back.
+    let missing: Vec<_> = futures_util::stream::iter(files)
         .map(|(segment, f)| async move {
-            match fetch_part(s3, st, &segment, &f).await {
-                Ok(()) => Ok(None),
-                Err(Failed::Lost(why)) => Ok(Some((segment, why))),
-                Err(Failed::Abort(e)) => Err(e.context(format!("fetching part {}", f.id))),
-            }
+            let there = holds(&ObjectStore::segment_path(&st.root, &segment)?, &f).await?;
+            anyhow::Ok((!there).then_some((segment, f)))
         })
         .buffer_unordered(FETCHES)
         .try_collect()
         .await?;
-    lost.extend(done.into_iter().flatten());
-    Ok(())
+    let mut running = FuturesUnordered::new();
+    // Counted whole though part of it is written: that only makes the next one wait.
+    let mut in_flight = Need::default();
+    let mut todo = missing.into_iter().flatten().peekable();
+    loop {
+        if let Some((_, f)) = todo.peek()
+            && running.len() < FETCHES
+        {
+            let need = room.to_fetch(f.data_size, f.sealed_size);
+            if running.is_empty() {
+                room.ensure(need)?;
+            }
+            if running.is_empty() || room.has(in_flight.plus(need))? {
+                let (segment, f) = todo.next().context("peeked")?;
+                in_flight = in_flight.plus(need);
+                running.push(async move {
+                    let r = fetch_part(s3, st, &segment, &f).await;
+                    (segment, f.id, need, r)
+                });
+                continue;
+            }
+        }
+        let (segment, id, need, r) = tokio::select! {
+            done = running.next() => match done {
+                Some(done) => done,
+                None => return Ok(()),
+            },
+            low = room.watch() => return Err(low),
+        };
+        in_flight = in_flight.minus(need);
+        match r {
+            Ok(()) => {}
+            Err(Failed::Lost(why)) => drop(lost.insert(segment, why)),
+            Err(Failed::Abort(e)) => return Err(e.context(format!("fetching part {id}"))),
+        }
+    }
 }
 
-/// Part `f` at its segment's place in the staged root, whole: `fetch_file` puts it there only
-/// once its hash matched, and one already there is hashed again.
+/// Part `f` at its segment's place in the staged root, whole. It is opened in scratch and moved
+/// from there: the pieces of one cut off must not end up in the restored store.
 async fn fetch_part(s3: &S3Client, st: &Staging, segment: &str, f: &FileRef) -> Result<(), Failed> {
     let abort = |e: anyhow::Error| Failed::Abort(e);
     let dst = ObjectStore::segment_path(&st.root, segment).map_err(|e| abort(e.into()))?;
-    if holds(&dst, f).await.map_err(abort)? {
-        return Ok(());
-    }
+    let opened = st.scratch.join(segment);
+    tries(|| fetch_file(s3, f, &st.scratch, &opened)).await?;
     if let Some(fan) = dst.parent() {
         std::fs::create_dir_all(fan).map_err(|e| abort(e.into()))?;
     }
-    tries(|| fetch_file(s3, f, &st.scratch, &dst)).await
+    std::fs::rename(&opened, &dst).map_err(|e| abort(e.into()))
 }
 
 /// Whether `dst` is already `f`'s data. Anything else there is removed.
@@ -407,42 +449,10 @@ async fn holds(dst: &Path, f: &FileRef) -> Result<bool> {
     .await?
 }
 
-/// The most a restore's parts take on disk at once, from their sizes.
-#[derive(Default)]
-pub(super) struct Peak {
-    /// Opened parts, less what staging already holds of them.
-    opened: u64,
-    /// The [`FETCHES`] largest sealed parts, smallest first: the worst that can be in flight.
-    sealed: BinaryHeap<Reverse<u64>>,
-}
-
-impl Peak {
-    /// A part of `data` bytes, `sealed` as sent, of which staging has a file of `staged`. That
-    /// file may prove damaged and be fetched again, so it still counts as one in flight.
-    pub(super) fn add(&mut self, data: u64, sealed: u64, staged: u64) {
-        self.opened = self.opened.saturating_add(data.saturating_sub(staged));
-        self.sealed.push(Reverse(sealed));
-        if self.sealed.len() > FETCHES {
-            self.sealed.pop();
-        }
-    }
-
-    pub(super) fn bytes(&self) -> u64 {
-        let sealed = self.sealed.iter().map(|s| s.0);
-        sealed.fold(self.opened, u64::saturating_add)
-    }
-}
-
-/// Refuse before the first part if they can't all fit in `free` bytes: a full disk stops every
-/// project. `index` is the index's size, needed twice more: its parts by file id, and what it
-/// grows by when its rows are rewritten for another incarnation.
-pub(super) fn check_space(
-    parts: &BackupCopyReader,
-    st: &Staging,
-    index: u64,
-    free: u64,
-) -> Result<()> {
-    let mut peak = Peak::default();
+/// What the parts not yet staged need. One staged at its full size counts as there: should it
+/// prove damaged it is fetched again, if there is room then.
+pub(super) fn still_needed(parts: &BackupCopyReader, st: &Staging, block: u64) -> Result<Need> {
+    let mut sum = Estimate::default();
     let mut after: Option<String> = None;
     loop {
         let page = parts.parts(after.as_deref(), PAGE)?;
@@ -450,23 +460,10 @@ pub(super) fn check_space(
         after = Some(last.segment.clone());
         for p in &page {
             let staged = std::fs::metadata(ObjectStore::segment_path(&st.root, &p.segment)?);
-            let staged = staged.map_or(0, |m| m.len());
-            peak.add(p.sent.data_size, p.sent.sealed_size, staged);
+            if !staged.is_ok_and(|m| m.len() == p.sent.data_size) {
+                sum.add(p.sent.data_size, p.sent.sealed_size, block);
+            }
         }
     }
-    fits(peak.bytes().saturating_add(index.saturating_mul(2)), free)
-}
-
-fn free_bytes(st: &Staging) -> Result<u64> {
-    Ok(crate::build_disk_budget::statvfs_free_bytes(&st.root)?)
-}
-
-/// Whether `bytes`, and [`SPARE_BYTES`] more, fit in `free`.
-pub(super) fn fits(bytes: u64, free: u64) -> Result<()> {
-    let need = bytes.saturating_add(SPARE_BYTES);
-    ensure!(
-        free >= need,
-        "the restore needs {need} bytes free, there are {free}"
-    );
-    Ok(())
+    Ok(sum.total())
 }
