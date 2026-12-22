@@ -7,10 +7,11 @@ only the recovery key; the lost machine's host key is not needed.
 
 ## The order
 
-1. **The control store**, with this guide. Everything else is found through it.
-2. **Databases.** There is **no command for this yet**: see "Databases" below.
-3. **Files**, one project at a time, with `restore-files` (`docs/restore-files.md`).
-4. Start the server, and have projects deployed again.
+1. **Shut the old machine out** (step 1 below), even if it looks dead.
+2. **The control store**, with this guide. Everything else is found through it.
+3. **Databases.** There is **no command for this yet**: see "Databases" below.
+4. **Files**, one project at a time, with `restore-files` (`docs/restore-files.md`).
+5. Move DNS, start the server, and have projects deployed again.
 
 **Restore the files before the server starts if you can.** Once it runs, it backs up the empty stores too, and
 the old copies age out: files can be restored for 30 days from their last nightly copy, 2 days for an hourly
@@ -20,9 +21,10 @@ one. If you must start sooner, stop it again for each `restore-files`.
 
 - A machine set up as a jkbase server, with the server **stopped and never
   started** on this data directory. If it has run, see "If there is a control store already".
-- The backup config file and the bucket credentials it names. Keep a copy of both off the server. The config must
-  have the same `recovery_recipient`; `host_key_file` names where the new host key goes.
+- The backup config file. Keep a copy off the server. It must have the same `recovery_recipient`;
+  `host_key_file` names where the new host key goes.
 - The slow tier's config, if one was used.
+- **New** credentials for the buckets both name, made at the provider for this machine.
 - The **recovery key**, as a file only you can read (mode 0600), or on standard input with `-`. Never put it in
   an argument. Delete it from the server when you are done.
 - More than 1 GiB free where the data directory is, plus a few times the size of the control store.
@@ -31,17 +33,25 @@ Run every command as the server's user (root in production).
 
 ## Steps
 
-1. Make sure nothing starts the server meanwhile:
+1. **Shut the old machine out, for good.** At the provider, make new credentials for this machine, for the backup
+   buckets and the slow tier's, and put them in the files the configs name. Then **revoke the old machine's**. Keep
+   the old machine off: cancel it, or at least disable its `jkbase` services before it can start.
+
+   Why: once a day the server deletes slow-tier objects that no index on *its* disk names and that are more than
+   24 hours old. If the old machine comes back with working credentials, the files this one has moved to the slow
+   tier are such objects, and it **deletes the only copy of them**. It would also run every project a second time.
+2. Make sure nothing starts the server here meanwhile:
 
    ```bash
    sudo systemctl stop jkbase-proxy-http.socket jkbase-proxy-https.socket jkbase.service
    ```
-2. List the copies, newest first. This changes nothing and needs no key.
+3. List the copies, newest first. This changes nothing and needs no key.
 
    ```bash
    jkbase-server restore-control --backup-config <file>
    ```
-3. Restore the newest, or another by the version id in the list:
+4. Restore the newest, or another by the version id in the list. **Don't take one uploaded after the server was
+   lost:** the server didn't make it.
 
    ```bash
    jkbase-server restore-control --backup-config <file> --recovery-key-file <file or -> --newest
@@ -51,13 +61,13 @@ Run every command as the server's user (root in production).
    Also pass `--data-dir` and `--domain` if the server's aren't the defaults. `--nightly-only` leaves the hourly
    bucket out if it can't be reached.
 
-   It says when the copy was uploaded and taken and how much is in it, and asks you to type `restore`. **Check
-   those numbers** (next section). `--yes` skips the question; without a terminal on standard input (a script,
-   or a key piped in) it refuses unless `--yes` is given.
-4. Keep the report: it lists the projects with database copies, those with files to restore, and those that
+   It says when the copy was uploaded and taken and how much is in it, and asks you to type `restore`. Check the
+   dates and numbers, and know what they can't show (next section). `--yes` skips the question; without a terminal
+   on standard input (a script, or a key piped in) it refuses unless `--yes` is given.
+5. Keep the report: it lists the projects with database copies, those with files to restore, and those that
    must be deployed again.
-5. Restore each listed project's files (`docs/restore-files.md`). The new host key opens the copies: no recovery key.
-6. **Lift the hold** once every project's files are back, or given up:
+6. Restore each listed project's files (`docs/restore-files.md`). The new host key opens the copies: no recovery key.
+7. **Lift the hold** once every project's files are back, or given up:
 
    ```bash
    sudo rm <data-dir>/objectstore/.new-host-hold
@@ -65,10 +75,20 @@ Run every command as the server's user (root in production).
 
    While that file is there, the slow tier deletes nothing for being unknown or queued for deletion. Without an index,
    every slow-tier object looks unknown, and removing the file early can delete the only copy of some. Leaving it
-   costs only storage.
-7. Start the server: `sudo systemctl start jkbase` (its sockets start with it). Point DNS at the new machine.
-8. Have the listed projects deployed again. Their built images were on the lost disk.
-9. Make sure a new control-store copy appears within a day (run step 2 again).
+   costs only storage. A server that runs with it warns in its log at every start and once a day, and after a week
+   logs an error.
+8. **Move DNS to this machine, and wait until it is seen, before starting the server.** That is the platform's own
+   names, and the domains tenants pointed at the old address: keep that address if the provider can move it, else
+   tell the tenants. The certificates were on the lost disk, so the server asks for new ones as soon as it starts. For
+   a name that still points at the old machine that fails, and each failure uses up the certificate issuer's
+   limits, and the tenant's own allowance, for hours or days.
+
+   ```bash
+   dig +short <domain> @1.1.1.1
+   ```
+9. Start the server: `sudo systemctl start jkbase` (its sockets start with it).
+10. Have the listed projects deployed again. Their built images were on the lost disk.
+11. Make sure a new control-store copy appears within a day (run step 3 again).
 
 ## What the recovery key proves
 
@@ -80,8 +100,10 @@ It does **not** prove:
 
 - **Who made it.** Anybody with the public keys and a credential that can write to the bucket could upload a
   control store of their own making, with their own projects, keys and domains in it. Bucket names, dates and
-  version ids prove nothing either. That is why the command shows what is in a copy and asks. If the server may have
-  been broken into, choose a copy from before that, by its upload date, which the provider sets.
+  version ids prove nothing either, and nor do the numbers the command shows: somebody who can open a genuine
+  copy, or read the server, can change one key in it and leave every count as it was. What does help is the upload
+  date, which the provider sets: a copy uploaded **after the server was lost** isn't the server's, and if the server
+  may have been broken into, choose one from before that.
 - **How old it is.** The server writes the time into each copy, and the command refuses one whose own date is
   more than a day from its upload: an old genuine copy uploaded again would bring back deleted projects and
   revoked keys. `--accept-age` overrides that. Copies made before the server wrote the time need it too. A
@@ -117,6 +139,9 @@ backup's confirmation could be taken for a new one, and local files be deleted t
 
 - Everything changed after the copy was taken. **Keys and tokens revoked since then work again:** revoke them again.
 - Mail that was waiting to be sent on the lost machine.
+- **Restored files count twice against their owner's backup limit for up to 30 days:** once as the lost index's
+  copies, still locked off-host, and once as the new one's. New backups of an owner near the limit may wait until
+  then. Nothing is lost by it, and it ends by itself.
 - What is only on the server's disk: TLS certificates (requested again; mind the issuer's limits with many
   domains), git repositories of push-to-deploy, logs, build caches, server configuration.
 
@@ -129,26 +154,52 @@ copies matter: that marks them for removal. Copies are locked for 30 days.
 
 ## If it stops halfway
 
-**Run the same command again.** Until the last step nothing is live; that step is one rename or link, so the
-control store is the old one or the restored one, never a mix. What a crash leaves in
-`<data-dir>/control-restore` holds every secret of the platform. The next run deletes it; if there won't be one,
-delete that directory yourself. If you give up after `.new-host-hold` was made, remove that too.
+**Run the same command again.** Until the last step the control store that was there, if any, stays in use; that
+step is one rename or link, so it is the old one or the restored one, never a mix.
 
-If it says a control store is there after a crash, the restore had finished: go on with step 5. The lists of
-the report are gone then; run it again with `--replace` to see them.
-
-If a project's index can't be numbered, there is a damaged one on this disk. Move that project's directory out
-of `<data-dir>/objectstore` and run it again.
+- **An error, or Ctrl-C**, before that step puts back whatever was moved. If the error says that `.new-host-hold` is there
+  and you give up on the restore, remove that file. The new host key stays, and the next run uses it.
+- **A crash or a lost machine** leaves `<data-dir>/control-restore`, which holds every secret of the platform. The next
+  run deletes it first; if there won't be one, delete that directory yourself, and `.new-host-hold`. If it was
+  replacing a store, project files may be in `<data-dir>/set-aside-*`: run it again, or move them back.
+- **If it says a control store is there after a crash**, the restore had finished: go on with step 6. The lists of
+  the report are gone then; run it again with `--replace` to see them. That is safe after some files are
+  restored too.
+- **If a project's index can't be read**, there is a damaged one on this disk. Move that project's directory out of
+  `<data-dir>/objectstore` and run it again.
+- **If it dies without an error, or for want of memory, with `--replace`**, the store being replaced may be too
+  damaged to read. Try `--set-all-aside` (next section). If it dies without `--replace`, the copy may be
+  forged: choose another.
 
 ## If there is a control store already
 
-It is refused unless you add `--replace`. The server must be stopped: the command checks the store's lock. The
-old one is kept beside it as `jkbase.redb.replaced-<time>-<n>`, and the report says where. It holds secrets:
-delete it when you no longer need it.
+It is refused unless you add `--replace`. The server must be stopped: the command checks the store's lock. Restart
+the machine first, so that no VM of the old server is still running. The old store is kept beside the new one as
+`jkbase.redb.replaced-<time>-<n>`, and the report says where. It holds secrets: delete it when you no longer need it.
 
-Use `--replace` with care where project data is still on the disk:
+**What happens to project files on this disk.** A project id can be deleted and taken again by somebody else. If that
+happened after the copy was made, the files here under that id are the new owner's, and the copy gives the id back
+to the old one. So for each project:
 
-- **At its next start the server deletes the local files of every project the copy doesn't have.** Copy
-  `<data-dir>` elsewhere first if in doubt.
-- Restart the machine first, so that no VM of the old server is still running.
-- Local files of projects the copy has are left alone, and their indexes go on from where they were.
+| The project is | Its files, database, git repository, images and logs here |
+|---|---|
+| in both stores, and the same one | stay; its index goes on from where it was |
+| in both under the same id, but registered anew in between | set aside |
+| in only one of the stores, or in neither | set aside |
+
+**Set aside** means moved, never deleted, to `<data-dir>/set-aside-<time>-<n>/`, under the path each had. The question
+lists the ids first, and the report says where they are. The server doesn't look there, and nothing deletes them:
+they are other people's data, so delete them once nobody can need them. They count against no quota. Slow-tier objects that
+only a set-aside index names are **deleted after the hold is lifted**.
+
+**If the old store can't be read, or is gone while project files are here,** nothing says whose the files are, and the
+command refuses. Add `--set-all-aside` to have every project's files set aside, without reading the old store.
+Then restore them from their copies like any others.
+
+**To give a project its files back** from there, only if you know they are that very project's, before the server starts:
+
+1. For its object store, move the empty one out of `<data-dir>/objectstore/<id>` first.
+2. Move each thing back to its old path, as in
+   `mv <data-dir>/set-aside-<time>-<n>/objectstore/<id> <data-dir>/objectstore/<id>`.
+3. **Run the restore again with `--replace`** and the same copy (without `--set-all-aside`). It numbers the index
+   that came back past the old copies; without that the server could delete local files no backup has.
