@@ -1,6 +1,7 @@
 use super::*;
 use jkbase_seal::{HostKey, Identity};
 use redb::TableHandle;
+use std::collections::HashMap;
 
 fn row(store: &Store, id: &str) -> StoredDataKey {
     let txn = store.db.begin_read().unwrap();
@@ -167,6 +168,218 @@ fn build(id: u64, phase: BuildPhase) -> BuildRecord {
     .unwrap()
 }
 
+/// What a move does to a table's rows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fate {
+    /// Every row goes.
+    Cleared,
+    /// Every row stays as it is.
+    Kept,
+    /// Some rows change, as the tests below say.
+    Rewritten,
+}
+
+/// Every table there is, by name. A new one is put here by hand, whoever adds it having asked
+/// whether its rows still hold on another machine.
+const FATES: &[(&str, Fate)] = {
+    use Fate::*;
+    &[
+        // About the lost machine, or files that were only there.
+        ("vm_allocations", Cleared),
+        ("hosts", Cleared),
+        ("snapshots", Cleared),
+        ("served_deployments", Cleared),
+        ("deployments", Cleared),
+        ("db_backups", Cleared),
+        ("db_backups_by_project", Cleared),
+        ("backup_reserved", Cleared),
+        ("projects", Rewritten),
+        ("builds", Rewritten),
+        ("port_allocations", Rewritten),
+        ("deploy_version_hwm", Rewritten),
+        ("project_data_keys", Rewritten),
+        ("db_incarnations", Rewritten),
+        ("backup_state", Rewritten),
+        ("backup_named", Rewritten),
+        ("backup_tail", Rewritten),
+        // The tenants' own, the platform's, or about what a provider holds.
+        ("tenants", Kept),
+        ("api_tokens", Kept),
+        ("secrets", Kept),
+        ("domains", Kept),
+        ("wildcard_domains", Kept),
+        ("platform_secrets", Kept),
+        ("tenant_acme_orders", Kept),
+        ("claim_generations", Kept),
+        ("schedules", Kept),
+        ("usage", Kept),
+        ("quotas", Kept),
+        ("quota_status", Kept),
+        ("tenant_quotas", Kept),
+        ("l4_egress_limits", Kept),
+        ("repo_triggers", Kept),
+        ("access_keys", Kept),
+        ("access_keys_by_project", Kept),
+        ("db_access_keys", Kept),
+        ("db_access_keys_by_project", Kept),
+        ("db_splice_secret", Kept),
+        ("l4_transit_secret", Kept),
+        ("db_admin_token", Kept),
+        ("db_deployed_tier", Kept),
+        ("auth_signing_keys", Kept),
+        ("auth_issuer_keys", Kept),
+        ("auth_issuer_keys_by_project", Kept),
+        ("mail_domains", Kept),
+        ("mail_domains_by_project", Kept),
+        ("mail_dkim_keys", Kept),
+        ("mail_keys", Kept),
+        ("mail_keys_by_project", Kept),
+        ("mail_outbound", Kept),
+        ("mail_approvals", Kept),
+        ("mail_global", Kept),
+        ("mail_provisioned", Kept),
+        ("mail_sends", Kept),
+        ("mail_sends_by_project", Kept),
+        ("mail_provider_ids", Kept),
+        ("mail_daily", Kept),
+        ("mail_suppression", Kept),
+        ("mail_sns_seen", Kept),
+        ("mail_inbound", Kept),
+        ("mail_inbound_by_project", Kept),
+        ("mail_inbound_daily", Kept),
+        ("mail_inbound_reserved", Kept),
+        ("mail_inbound_secrets", Kept),
+        ("mail_mk_state", Kept),
+        ("mail_unsub_tokens", Kept),
+        ("mail_unsub_token_index", Kept),
+        ("mail_unsub", Kept),
+        ("mail_mk_lists", Kept),
+        ("mail_mk_reach", Kept),
+        ("mail_mk_reach_by_time", Kept),
+        ("mail_resub_queue", Kept),
+        ("mail_resub_pending", Kept),
+        ("mail_confirms", Kept),
+        ("mail_conf_provider_ids", Kept),
+        ("mail_confirm_tokens", Kept),
+        ("mail_conf_block", Kept),
+        ("mail_body_counts", Kept),
+        ("mail_admin_flags", Kept),
+        ("mail_tenant_events", Kept),
+        ("mail_tenant_event_seq", Kept),
+        ("port_quarantine", Kept),
+        ("project_tombstones", Kept),
+        ("backup_items", Kept),
+        ("backup_items_by_project", Kept),
+        ("backup_copies", Kept),
+        ("backup_copies_sent", Kept),
+        ("backup_retire_pending", Kept),
+        ("index_backup_confirmed", Kept),
+        ("backup_tail_seen", Kept),
+        ("backup_copies_by_record", Kept),
+        ("backup_limit_state", Kept),
+        ("backup_limit_notices", Kept),
+        ("projects_by_owner", Kept),
+        ("slow_sets", Kept),
+        ("slow_ledger", Kept),
+        ("slow_ledger_seen", Kept),
+        ("remote_delete_queue", Kept),
+        ("remote_delete_due", Kept),
+    ]
+};
+
+fn dump(store: &Store) -> std::collections::BTreeMap<String, Vec<(String, Vec<u8>)>> {
+    let txn = store.db.begin_read().unwrap();
+    let mut out = std::collections::BTreeMap::new();
+    for def in BYTES_TABLES {
+        let t = txn.open_table(*def).unwrap();
+        let rows = t.iter().unwrap().map(|r| r.unwrap());
+        let rows = rows.map(|(k, v)| (k.value().to_string(), v.value().to_vec()));
+        out.insert(def.name().to_string(), rows.collect());
+    }
+    for def in U64_TABLES {
+        let t = txn.open_table(*def).unwrap();
+        let rows = t.iter().unwrap().map(|r| r.unwrap());
+        let rows = rows.map(|(k, v)| (k.value().to_string(), v.value().to_le_bytes().to_vec()));
+        out.insert(def.name().to_string(), rows.collect());
+    }
+    out
+}
+
+/// A row in every table, then a move: each is cleared or kept as listed, and none is unlisted.
+#[test]
+fn every_table_is_cleared_kept_or_rewritten_on_purpose() {
+    let (store, _p) = tmp_db();
+    let fates: HashMap<&str, Fate> = FATES.iter().copied().collect();
+    assert_eq!(fates.len(), FATES.len(), "a table is listed twice");
+    let tables = dump(&store);
+    for name in tables.keys() {
+        assert!(
+            fates.contains_key(name.as_str()),
+            "table {name} is new: does what it holds outlive the machine it was written on?"
+        );
+    }
+    assert_eq!(fates.len(), tables.len(), "a listed table is gone");
+    // Rows no code reads, but for those of rewritten tables, whose own tests fill them, and the
+    // deployment history, which is read for its version numbers.
+    store.save_deployment(&meta("ran", 7)).unwrap();
+    let txn = store.db.begin_write().unwrap();
+    for def in BYTES_TABLES {
+        if fates[def.name()] != Fate::Rewritten && def.name() != "deployments" {
+            let mut t = txn.open_table(*def).unwrap();
+            t.insert("x", &b"{}"[..]).unwrap();
+        }
+    }
+    for def in U64_TABLES {
+        if fates[def.name()] != Fate::Rewritten {
+            txn.open_table(*def).unwrap().insert("x", 7).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+
+    let before = dump(&store);
+    store
+        .move_to_new_host(&Identity::generate(), || Ok(HostKey::generate()))
+        .unwrap();
+    let after = dump(&store);
+    for (name, fate) in FATES {
+        match fate {
+            Fate::Cleared => {
+                assert!(!before[*name].is_empty());
+                assert!(after[*name].is_empty(), "{name} was kept");
+            }
+            Fate::Kept => {
+                assert!(!before[*name].is_empty());
+                assert_eq!(after[*name], before[*name], "{name} was changed");
+            }
+            Fate::Rewritten => {}
+        }
+    }
+}
+
+#[test]
+fn the_generations_in_a_store_are_read_from_a_copy_a_crash_left_too() {
+    let (store, p) = tmp_db();
+    project(&store, "a", "t");
+    project(&store, "b", "t");
+    let want: HashMap<_, _> = ["a", "b"]
+        .map(|id| (id.to_string(), store.project_generation(id).unwrap()))
+        .into();
+    assert!(want.values().all(Option::is_some));
+    let dir = tempfile::tempdir().unwrap();
+    // Copied while open: as a machine that lost its power leaves it.
+    let copy = dir.path().join("copy");
+    std::fs::copy(&*p, &copy).unwrap();
+    assert_eq!(project_generations(&copy).unwrap(), want);
+    drop(store);
+    std::fs::copy(&*p, &copy).unwrap();
+    assert_eq!(project_generations(&copy).unwrap(), want);
+
+    std::fs::write(&copy, b"rubble").unwrap();
+    project_generations(&copy).unwrap_err();
+    std::fs::write(&copy, b"").unwrap();
+    project_generations(&copy).unwrap_err();
+}
+
 #[test]
 fn what_was_true_only_of_the_lost_machine_goes_and_the_rest_stays() {
     let (store, _p) = tmp_db();
@@ -186,12 +399,6 @@ fn what_was_true_only_of_the_lost_machine_goes_and_the_rest_stays() {
         store.update_project(&p).unwrap();
     }
     store.save_deployment(&meta("ran", 7)).unwrap();
-    for def in OF_THE_OLD_HOST {
-        // Deployments are read, for their numbers.
-        if def.name() != DEPLOYMENTS.name() {
-            put_raw(&store, *def, "x", b"{}");
-        }
-    }
     store.save_build(&build(1, BuildPhase::Succeeded)).unwrap();
     store.save_build(&build(2, BuildPhase::Building)).unwrap();
     store.set_secret("ran", "KEY", "value").unwrap();
@@ -228,9 +435,6 @@ fn what_was_true_only_of_the_lost_machine_goes_and_the_rest_stays() {
     let host = || Ok(HostKey::generate());
     let moved = store.move_to_new_host(&recovery, host).unwrap();
     assert_eq!(moved.to_redeploy, ["ran", "slept"]);
-    for def in OF_THE_OLD_HOST {
-        assert_eq!(rows_in(&store, *def), 0, "{}", def.name());
-    }
     let state = |id: &str| store.get_project(id).unwrap().unwrap().state;
     assert_eq!(state("ran"), ProjectState::NeedsRedeploy);
     assert_eq!(state("slept"), ProjectState::NeedsRedeploy);

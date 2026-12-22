@@ -114,6 +114,23 @@ pub fn inspect_snapshot(path: &Path) -> Result<SnapshotFacts> {
     })
 }
 
+/// Every project registered in the control store at `path`, with its generation (`None`: a row
+/// from before there were any). For a copy, or a **copy** of a store that is being replaced:
+/// opening a database a crash left open repairs it in place. A damaged one can panic redb.
+pub fn project_generations(path: &Path) -> Result<HashMap<String, Option<String>>> {
+    let mut db = Database::builder().set_cache_size(CACHE_BYTES).open(path)?;
+    // Half a list would pass for the projects it lacks having been deleted.
+    anyhow::ensure!(db.check_integrity()?, "the database is damaged");
+    let mut out = HashMap::new();
+    for entry in db.begin_read()?.open_table(PROJECTS)?.iter()? {
+        let (k, v) = entry?;
+        let row: Project = serde_json::from_slice(v.value())
+            .with_context(|| format!("project row {:?} is corrupt", k.value()))?;
+        out.insert(k.value().to_string(), row.generation);
+    }
+    Ok(out)
+}
+
 /// What [`Store::move_to_new_host`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MovedToNewHost {
