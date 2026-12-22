@@ -222,11 +222,16 @@ fn confirm(c: &mut Console<'_>, args: &Args, copy: &BackupCopy, now: u64) -> Res
     if args.yes {
         return Ok(());
     }
-    typed(c, "the project's id", project)
+    ensure!(
+        typed(c, "the project's id", project)?,
+        "not confirmed; nothing was changed"
+    );
+    Ok(())
 }
 
-/// Have the operator type `want` (`what` says what that is) to go on.
-pub(in crate::offsite) fn typed(c: &mut Console<'_>, what: &str, want: &str) -> Result<()> {
+/// Have the operator type `want` (`what` says what that is) to go on; false if they typed
+/// something else.
+pub(in crate::offsite) fn typed(c: &mut Console<'_>, what: &str, want: &str) -> Result<bool> {
     ensure!(
         c.terminal,
         "nobody to ask: standard input is not a terminal. Add --yes to go on without asking"
@@ -236,8 +241,7 @@ pub(in crate::offsite) fn typed(c: &mut Console<'_>, what: &str, want: &str) -> 
     let mut answer = String::new();
     // Bounded: a terminal line is far shorter.
     c.input.take(4096).read_line(&mut answer)?;
-    ensure!(answer.trim() == want, "not confirmed; nothing was changed");
-    Ok(())
+    Ok(answer.trim() == want)
 }
 
 /// `secs` in its two largest units.

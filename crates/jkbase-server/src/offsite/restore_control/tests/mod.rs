@@ -4,6 +4,7 @@
 
 mod command;
 mod crash;
+mod endings;
 mod refuse;
 mod replace;
 mod round_trip;
@@ -13,6 +14,8 @@ use super::super::restore::live_seq;
 use super::super::restore::room::{SPARE_BYTES, on_disk};
 use super::super::restore::tests::{Contents, Up, contents, up};
 use super::fetch::MAX_AGE_GAP;
+use super::interrupt::Interrupt;
+use super::machine::run_on;
 use super::*;
 use crate::slow_remote::provider_check::NEW_HOST_HOLD;
 use crate::slow_remote::tests::fake_s3::FakeS3;
@@ -20,6 +23,7 @@ use jkbase_backup::Sender;
 use jkbase_backup::names::CONTROL_STORE;
 use jkbase_control::store::{BackupCopy, CopySchedule, DataKeyState, stamp_snapshot};
 use jkbase_seal::{DataKey, ObjectId};
+use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 
 const PROJECT: &str = super::super::files_send::tests::PROJECT;
@@ -81,6 +85,8 @@ fn lose(u: Up, want: Contents, files: BackupCopy) -> Lost {
 
 /// What a test may ask for other than the usual.
 struct Ask<'a> {
+    /// Not the newest.
+    copy: Option<ControlCopy>,
     replace: bool,
     set_all_aside: bool,
     accept_age: bool,
@@ -160,12 +166,8 @@ impl Lost {
         key: Identity,
         change: impl FnOnce(&mut Ask<'a>),
     ) -> Result<Report> {
-        let copy = copies::pick(self.copies().await, None)?;
-        let s3 = match copy.schedule {
-            CopySchedule::Nightly => self.s3.client(),
-            CopySchedule::Hourly => self.hourly_s3.client(),
-        };
         let mut ask = Ask {
+            copy: None,
             replace: false,
             set_all_aside: false,
             accept_age: false,
@@ -175,70 +177,52 @@ impl Lost {
             after: &|_| Ok(()),
         };
         change(&mut ask);
+        let copy = match ask.copy {
+            Some(c) => c,
+            None => copies::pick(self.copies().await, None)?,
+        };
+        let s3 = match copy.schedule {
+            CopySchedule::Nightly => self.s3.client(),
+            CopySchedule::Hourly => self.hourly_s3.client(),
+        };
         let idle = Interrupt::default();
         let after = |s| {
             self.assert_step(s);
             (ask.after)(s)
         };
         let req = Request {
-            data_dir: &self.data(),
             s3: &s3,
             copy: &copy,
             host_key_file: &self.host_key(),
-            replace: ask.replace,
             set_all_aside: ask.set_all_aside,
             accept_age: ask.accept_age,
             now: now_unix(),
             confirm: ask.confirm,
             disk: ask.disk,
-            interrupt: ask.interrupt.unwrap_or(&idle),
             after: &after,
         };
-        restore(req, key).await
-    }
-
-    /// Restore exactly `copy`.
-    async fn restore_copy(
-        &self,
-        copy: &ControlCopy,
-        s3: &S3Client,
-        replace: bool,
-    ) -> Result<Report> {
-        let req = Request {
-            data_dir: &self.data(),
-            s3,
-            copy,
-            host_key_file: &self.host_key(),
-            replace,
-            set_all_aside: false,
-            accept_age: false,
-            now: now_unix(),
-            confirm: &|_, _| Ok(()),
-            disk: &Free::at,
-            interrupt: &Interrupt::default(),
-            after: &|s| {
-                self.assert_step(s);
-                Ok(())
-            },
-        };
-        restore(req, self.key()).await
+        let interrupt = ask.interrupt.unwrap_or(&idle);
+        let work = async |m: &mut Machine<'_>| restore(req, key, m).await;
+        run_on(&self.data(), ask.replace, interrupt, work)
+            .await
+            .map_err(|f| anyhow::anyhow!("{:#}\n{}", f.cause, f.ending))
     }
 
     fn root(&self, project: &str) -> PathBuf {
         self.data().join("objectstore").join(project)
     }
 
-    /// At every step staging is ours alone. And before the restored store can go live, the hold is
-    /// up and the index its project had is there: a server started a moment after would delete
-    /// slow-tier copies, or number from zero.
+    /// At every step staging is ours alone, and the hold is up: a server started a moment after
+    /// would delete slow-tier copies. And before the restored store can go live, the index its
+    /// project had is there: it would number from zero.
     fn assert_step(&self, at: Step) {
         let staging = self.data().join(STAGING);
         let mode = staging.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "{at:?}");
+        assert!(self.hold().exists(), "no hold at {at:?}");
         if !matches!(at, Step::Guarded | Step::Kept | Step::Installed) {
             return;
         }
-        assert!(self.hold().exists(), "no hold at {at:?}");
         let staged = staging.join(install::LIVE);
         let at_now = if staged.exists() { staged } else { self.live() };
         let s = Store::open(&at_now).unwrap();
@@ -248,11 +232,17 @@ impl Lost {
         }
     }
 
-    /// A refused restore: why, having left the machine as empty as it was.
+    /// A refused restore: why, having left the empty machine with nothing but the hold.
     async fn refused<'a>(&self, change: impl FnOnce(&mut Ask<'a>)) -> String {
         let e = format!("{:#}", self.run(change).await.unwrap_err());
-        self.assert_untouched();
+        self.assert_only_held();
         e
+    }
+
+    fn assert_only_held(&self) {
+        let left: Vec<_> = tree(&self.data(), &[]).into_keys().collect();
+        assert_eq!(left, [Path::new("objectstore").join(NEW_HOST_HOLD)]);
+        assert!(!self.host_key().exists(), "a host key was made");
     }
 
     fn assert_untouched(&self) {

@@ -94,12 +94,12 @@ async fn the_backup_jobs_own_copies_restore() {
     let l = lose(u, want, files);
     let copies = l.copies().await;
     assert_eq!(copies.len(), 2);
-    for (n, copy) in copies.iter().enumerate() {
-        let s3 = match copy.schedule {
-            CopySchedule::Nightly => l.s3.client(),
-            CopySchedule::Hourly => l.hourly_s3.client(),
-        };
-        let r = l.restore_copy(copy, &s3, n > 0).await.unwrap();
+    for (n, copy) in copies.into_iter().enumerate() {
+        let r = l.run(|r| {
+            r.copy = Some(copy);
+            r.replace = n > 0;
+        });
+        let r = r.await.unwrap();
         let taken = r.facts.taken_unix.unwrap();
         assert!(taken.abs_diff(now_unix()) < 600);
         l.assert_restored();

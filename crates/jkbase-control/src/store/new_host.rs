@@ -114,19 +114,53 @@ pub fn inspect_snapshot(path: &Path) -> Result<SnapshotFacts> {
     })
 }
 
-/// Every project registered in the control store at `path`, with its generation (`None`: a row
-/// from before there were any). For a copy, or a **copy** of a store that is being replaced:
-/// opening a database a crash left open repairs it in place. A damaged one can panic redb.
-pub fn project_generations(path: &Path) -> Result<HashMap<String, Option<String>>> {
+/// Which project an id is in some control store, and what its data is sealed under.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Registered {
+    /// `None`: a row from before there were any.
+    pub generation: Option<String>,
+    /// The id of this generation's data key.
+    pub data_key: Option<String>,
+    /// That key was confirmed off-host, so something may be sealed under it (P0-KEY-1).
+    pub key_used: bool,
+}
+
+/// Every project registered in the control store at `path`, by id. For a copy, or a **copy** of a
+/// store that is being replaced: opening a database a crash left open repairs it in place. A
+/// damaged one can panic redb.
+pub fn registered_projects(path: &Path) -> Result<HashMap<String, Registered>> {
     let mut db = Database::builder().set_cache_size(CACHE_BYTES).open(path)?;
     // Half a list would pass for the projects it lacks having been deleted.
     anyhow::ensure!(db.check_integrity()?, "the database is damaged");
     let mut out = HashMap::new();
-    for entry in db.begin_read()?.open_table(PROJECTS)?.iter()? {
+    let txn = db.begin_read()?;
+    let keys = match txn.open_table(PROJECT_DATA_KEYS) {
+        Ok(t) => Some(t),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    for entry in txn.open_table(PROJECTS)?.iter()? {
         let (k, v) = entry?;
         let row: Project = serde_json::from_slice(v.value())
             .with_context(|| format!("project row {:?} is corrupt", k.value()))?;
-        out.insert(k.value().to_string(), row.generation);
+        let mut of = Registered {
+            generation: row.generation,
+            ..Default::default()
+        };
+        let key = match &keys {
+            Some(t) => t.get(k.value())?,
+            None => None,
+        };
+        if let Some(v) = key {
+            let key: StoredDataKey = serde_json::from_slice(v.value())
+                .with_context(|| format!("data key row {:?} is corrupt", k.value()))?;
+            // Another generation's opens nothing of this one.
+            if Some(&key.project_generation) == of.generation.as_ref() {
+                of.key_used = key.confirmed_unix.is_some();
+                of.data_key = Some(key.key_id);
+            }
+        }
+        out.insert(k.value().to_string(), of);
     }
     Ok(out)
 }

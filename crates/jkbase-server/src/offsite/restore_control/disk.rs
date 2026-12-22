@@ -15,10 +15,11 @@ use super::super::restore::install::{contained, remove_tree, sync_dir};
 use crate::objectstore_service::is_valid_project_id;
 use crate::vm_identity::base_project_id;
 use anyhow::{Context, Result, bail, ensure};
+use jkbase_control::store::Registered;
 use jkbase_objectstore::ObjectStore;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 /// Where things are kept under a project's id, or its database VM's (`<id>.db`), and what follows
@@ -38,7 +39,7 @@ const PER_PROJECT: &[(&str, &[&str])] = &[
     ("data-disks", &[".img", ".holder", ".ext4"]),
 ];
 /// A directory of things set aside, in the data dir: this and when.
-const ASIDE: &str = "set-aside-";
+pub(super) const ASIDE: &str = "set-aside-";
 /// The index of a store nothing was ever put in is far smaller.
 const MAX_EMPTY_INDEX: u64 = 64 * 1024 * 1024;
 
@@ -50,14 +51,65 @@ fn owner<'a>(name: &'a str, suffixes: &[&str]) -> Option<&'a str> {
 
 /// The ids whose files may stay: in the store being replaced and in the copy, and the same project.
 pub(super) fn same_projects(
-    was: &HashMap<String, Option<String>>,
-    copy: &HashMap<String, Option<String>>,
+    was: &HashMap<String, Registered>,
+    copy: &HashMap<String, Registered>,
 ) -> HashSet<String> {
-    let same = copy.iter().filter(|(id, g)| {
+    let same = copy.iter().filter(|(id, now)| {
         // Two rows without a generation say nothing of each other.
-        g.is_some() && was.get(*id) == Some(g)
+        let was = was.get(*id).and_then(|w| w.generation.as_ref());
+        was.is_some() && was == now.generation.as_ref()
     });
     same.map(|(id, _)| id.clone()).collect()
+}
+
+/// Of `same`, those whose data may be sealed under a key the copy doesn't have: one made after it
+/// was taken. Kept with the restored store, what their index names in the slow tier could never
+/// be read again.
+pub(super) fn without_their_key(
+    same: &HashSet<String>,
+    was: &HashMap<String, Registered>,
+    copy: &HashMap<String, Registered>,
+) -> HashSet<String> {
+    let lost = same
+        .iter()
+        .filter(|id| match (was.get(*id), copy.get(*id)) {
+            (Some(w), Some(c)) => w.key_used && w.data_key != c.data_key,
+            _ => false,
+        });
+    lost.cloned().collect()
+}
+
+/// Whether a rename can move things between directories `a` and `b`.
+pub(super) fn one_filesystem(a: &Path, b: &Path) -> Result<bool> {
+    let dev = |p: &Path| p.metadata().with_context(|| p.display().to_string());
+    if dev(a)?.dev() != dev(b)?.dev() {
+        return Ok(false);
+    }
+    // A bind mount is the same device, yet no rename crosses it. The kernel says so before it
+    // looks for the name, so none is needed.
+    let nothing = "restore-control-no-such-file";
+    let r = std::fs::rename(a.join(nothing), b.join(nothing));
+    Ok(!r.is_err_and(|e| e.kind() == ErrorKind::CrossesDevices))
+}
+
+/// Refuse if one of `strangers` is where no rename can set it aside.
+pub(super) fn check_movable(data: &Path, strangers: &[Stranger]) -> Result<()> {
+    let mut stuck = Vec::new();
+    for s in strangers {
+        let path = data.join(&s.path);
+        if !one_filesystem(data, path.parent().context("no directory")?)? {
+            stuck.push(path.display().to_string());
+        }
+    }
+    ensure!(
+        stuck.is_empty(),
+        "these files must be set aside, but are on another filesystem than {} (mounted there, or \
+         a symbolic link), so no rename can do it: {}. Move them out of the data directory \
+         yourself, and keep them: they may be the only ones",
+        data.display(),
+        stuck.join(", ")
+    );
+    Ok(())
 }
 
 /// Something on the disk that isn't the copy's project's.
@@ -257,10 +309,15 @@ mod tests {
 
     #[test]
     fn a_project_is_the_same_only_in_the_same_generation() {
-        let of = |all: &[(&str, Option<&str>)]| -> HashMap<String, Option<String>> {
-            let all = all.iter();
-            all.map(|(id, g)| (id.to_string(), g.map(str::to_string)))
-                .collect()
+        let of = |all: &[(&str, Option<&str>)]| -> HashMap<String, Registered> {
+            let all = all.iter().map(|(id, g)| {
+                let r = Registered {
+                    generation: g.map(str::to_string),
+                    ..Default::default()
+                };
+                (id.to_string(), r)
+            });
+            all.collect()
         };
         let was = of(&[("a", Some("1")), ("b", Some("1")), ("c", None), ("d", None)]);
         let copy = of(&[
@@ -272,6 +329,31 @@ mod tests {
         ]);
         let same = same_projects(&was, &copy);
         assert_eq!(same, HashSet::from(["a".to_string()]));
+    }
+
+    #[test]
+    fn a_key_the_copy_lacks_matters_once_something_may_be_sealed_under_it() {
+        for (was, used, copy, lost) in [
+            (Some("1"), true, Some("1"), false),
+            (Some("1"), true, Some("2"), true),
+            (Some("1"), true, None, true),
+            (Some("1"), false, Some("2"), false),
+            (Some("1"), false, None, false),
+            (None, false, Some("1"), false),
+            (None, false, None, false),
+        ] {
+            let of = |key: Option<&str>, key_used| {
+                let r = Registered {
+                    generation: Some("g".into()),
+                    data_key: key.map(str::to_string),
+                    key_used,
+                };
+                HashMap::from([("a".to_string(), r)])
+            };
+            let (w, c) = (of(was, used), of(copy, true));
+            let got = without_their_key(&same_projects(&w, &c), &w, &c);
+            assert_eq!(!got.is_empty(), lost, "{was:?} {used} {copy:?}");
+        }
     }
 
     #[test]

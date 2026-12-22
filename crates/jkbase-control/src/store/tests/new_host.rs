@@ -383,27 +383,44 @@ fn an_item_noted_as_due_gets_a_retire_note_after_a_move() {
 }
 
 #[test]
-fn the_generations_in_a_store_are_read_from_a_copy_a_crash_left_too() {
+fn who_is_registered_is_read_from_a_copy_a_crash_left_too() {
     let (store, p) = tmp_db();
-    project(&store, "a", "t");
-    project(&store, "b", "t");
-    let want: HashMap<_, _> = ["a", "b"]
-        .map(|id| (id.to_string(), store.project_generation(id).unwrap()))
-        .into();
-    assert!(want.values().all(Option::is_some));
+    let (host, recovery) = (HostKey::generate(), Identity::generate());
+    project(&store, "none", "t");
+    for id in ["pending", "used", "stale"] {
+        keyed(&store, id, &host, &recovery);
+    }
+    let used = store.pending_project_data_keys().unwrap();
+    let used: Vec<_> = used.into_iter().filter(|(id, _)| id != "pending").collect();
+    assert_eq!(store.confirm_project_data_keys(&used).unwrap(), 2);
+    let mut other = row(&store, "stale");
+    other.project_generation = "another".into();
+    put_row(&store, "stale", &other);
+    let of = |id: &str, key: bool, key_used| Registered {
+        generation: Some(store.project_generation(id).unwrap().unwrap()),
+        data_key: key.then(|| row(&store, id).key_id),
+        key_used,
+    };
+    let want: HashMap<_, _> = [
+        ("none".to_string(), of("none", false, false)),
+        ("pending".to_string(), of("pending", true, false)),
+        ("used".to_string(), of("used", true, true)),
+        ("stale".to_string(), of("stale", false, false)),
+    ]
+    .into();
     let dir = tempfile::tempdir().unwrap();
     // Copied while open: as a machine that lost its power leaves it.
     let copy = dir.path().join("copy");
     std::fs::copy(&*p, &copy).unwrap();
-    assert_eq!(project_generations(&copy).unwrap(), want);
+    assert_eq!(registered_projects(&copy).unwrap(), want);
     drop(store);
     std::fs::copy(&*p, &copy).unwrap();
-    assert_eq!(project_generations(&copy).unwrap(), want);
+    assert_eq!(registered_projects(&copy).unwrap(), want);
 
     std::fs::write(&copy, b"rubble").unwrap();
-    project_generations(&copy).unwrap_err();
+    registered_projects(&copy).unwrap_err();
     std::fs::write(&copy, b"").unwrap();
-    project_generations(&copy).unwrap_err();
+    registered_projects(&copy).unwrap_err();
 }
 
 #[test]

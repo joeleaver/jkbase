@@ -4,7 +4,7 @@
 use super::*;
 use anyhow::bail;
 
-const STEPS: [Step; 5] = [
+pub(super) const STEPS: [Step; 5] = [
     Step::Fetched,
     Step::Moved,
     Step::Guarded,
@@ -14,7 +14,7 @@ const STEPS: [Step; 5] = [
 
 /// Leave the machine as a crash at `at` does: an error there cleans up, so the data dir as it was
 /// at the step is put back.
-async fn crash(l: &Lost, at: Step, replace: bool) {
+pub(super) async fn crash(l: &Lost, at: Step, replace: bool) {
     let left = l.dir.path().join("left");
     let copy = |from: &Path, to: &Path| {
         let done = std::process::Command::new("cp")
@@ -94,7 +94,7 @@ async fn over_an_existing_store() {
 }
 
 /// Whatever the step, a restore that fails or panics leaves the disk as it was, but for the host
-/// key; only once the new store is in place does the rest stay with it.
+/// key and the hold; only once the new store is in place does the rest stay with it.
 #[tokio::test]
 async fn an_error_or_a_panic_takes_everything_back() {
     for (at, panics) in STEPS.into_iter().flat_map(|s| [(s, false), (s, true)]) {
@@ -124,39 +124,15 @@ async fn an_error_or_a_panic_takes_everything_back() {
         );
         assert!(!l.data().join(STAGING).exists());
         if at == Step::Installed {
-            assert!(
-                e.contains("is in place") && e.contains(NEW_HOST_HOLD),
-                "{e}"
-            );
             l.assert_restored();
             continue;
         }
         let mut now = tree(&l.data(), &[]);
-        // The old store's second name goes on to be the only one of a store replaced later.
-        now.retain(|p, _| !p.to_string_lossy().contains(".replaced-"));
+        now.remove(&Path::new("objectstore").join(NEW_HOST_HOLD))
+            .expect("the hold");
         assert!(now == was, "{at:?}: {:?}", now.keys());
-        assert!(!e.contains(NEW_HOST_HOLD), "{e}");
         assert_eq!(disk::set_aside(&l.data()).unwrap(), [] as [PathBuf; 0]);
     }
-}
-
-/// One an earlier run or crash left isn't this run's to remove, but is told of.
-#[tokio::test]
-async fn a_hold_that_was_there_stays_and_the_error_says_so() {
-    let l = lost().await;
-    crash(&l, Step::Guarded, false).await;
-    let fail = |s| {
-        if s == Step::Kept {
-            bail!("failed")
-        } else {
-            Ok(())
-        }
-    };
-    let e = format!("{:#}", l.run(|r| r.after = &fail).await.unwrap_err());
-    assert!(e.contains("failed") && e.contains(NEW_HOST_HOLD), "{e}");
-    assert!(l.hold().exists() && !l.live().exists());
-    l.run(|_| {}).await.unwrap();
-    l.assert_restored();
 }
 
 /// Ctrl-C at the question takes the opened store along; while things are put in place, it waits.
@@ -167,7 +143,7 @@ async fn a_signal_cleans_up_or_waits() {
     let staging = l.data().join(STAGING);
     let at_question = |_: &SnapshotFacts, _: &[String]| {
         assert!(staging.join(install::LIVE).exists());
-        assert_eq!(stop.hit(|| 7), Some(7));
+        assert_eq!(stop.hit(&mut Vec::new(), || 7), Some(7));
         assert!(!staging.exists());
         bail!("the process ended")
     };
@@ -178,7 +154,7 @@ async fn a_signal_cleans_up_or_waits() {
     .await;
     let placing = |s| {
         if matches!(s, Step::Guarded | Step::Kept | Step::Installed) {
-            assert_eq!(stop.hit(|| 7), None, "{s:?}");
+            assert_eq!(stop.hit(&mut Vec::new(), || 7), None, "{s:?}");
             assert!(staging.exists());
         }
         Ok(())
@@ -190,5 +166,5 @@ async fn a_signal_cleans_up_or_waits() {
     .await
     .unwrap();
     l.assert_restored();
-    assert_eq!(stop.hit(|| 7), Some(7));
+    assert_eq!(stop.hit(&mut Vec::new(), || 7), Some(7));
 }

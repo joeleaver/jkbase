@@ -3,8 +3,10 @@
 use super::super::super::restore::cli::Console;
 use super::super::super::restore::tests::command::{Logs, private};
 use super::super::cli::run_with;
+use super::super::ending::UNTOUCHED;
 use super::super::interrupt::Interrupt;
 use super::*;
+use std::io::ErrorKind;
 
 const SECRETS: [&str; 2] = ["nightly-secret-5b1d", "hourly-secret-9c7e"];
 
@@ -42,6 +44,29 @@ fn configure(l: &Lost) -> PathBuf {
 
 /// Run it; no run may print a key.
 async fn run(l: &Lost, more: &[&str], input: &str, terminal: bool) -> Ran {
+    let mut out = Vec::new();
+    let mut ran = run_to(l, more, input, terminal, &mut out).await;
+    ran.out = String::from_utf8(out).unwrap();
+    assert_no_key(l, &ran.out);
+    ran
+}
+
+fn assert_no_key(l: &Lost, text: &str) {
+    let recovery = l.recovery.to_secret_string();
+    let host = std::fs::read_to_string(l.host_key()).unwrap_or_default();
+    let keys = recovery.lines().chain(host.lines()).chain(SECRETS);
+    for secret in keys.filter(|k| k.len() > 8 && !k.starts_with('#')) {
+        assert!(!text.contains(secret), "a key was printed");
+    }
+}
+
+async fn run_to(
+    l: &Lost,
+    more: &[&str],
+    input: &str,
+    terminal: bool,
+    out: &mut dyn std::io::Write,
+) -> Ran {
     let config = configure(l);
     let logs = Logs::default();
     let to = logs.clone();
@@ -59,10 +84,10 @@ async fn run(l: &Lost, more: &[&str], input: &str, terminal: bool) -> Ran {
         config.to_str().unwrap(),
     ];
     let argv = own.iter().chain(more).map(Into::into);
-    let (mut input, mut out, mut err) = (input.as_bytes(), Vec::new(), Vec::new());
+    let (mut input, mut err) = (input.as_bytes(), Vec::new());
     let mut console = Console {
         input: &mut input,
-        out: &mut out,
+        out,
         err: &mut err,
         terminal,
         allow_http: true,
@@ -71,17 +96,11 @@ async fn run(l: &Lost, more: &[&str], input: &str, terminal: bool) -> Ran {
     let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
     let ran = Ran {
         code,
-        out: text(out),
+        out: String::new(),
         err: text(err),
     };
     let logged = text(logs.0.lock().unwrap().clone());
-    let all = format!("{}{}{logged}", ran.out, ran.err);
-    let recovery = l.recovery.to_secret_string();
-    let host = std::fs::read_to_string(l.host_key()).unwrap_or_default();
-    let keys = recovery.lines().chain(host.lines()).chain(SECRETS);
-    for secret in keys.filter(|k| k.len() > 8 && !k.starts_with('#')) {
-        assert!(!all.contains(secret), "a key was printed");
-    }
+    assert_no_key(l, &format!("{}{logged}", ran.err));
     ran
 }
 
@@ -113,8 +132,8 @@ async fn a_restore_confirmed_at_a_terminal() {
     let args = ["--newest", "--recovery-key-file", &key];
     let r = run(&l, &args, "yes\n", true).await;
     assert_eq!((r.code, r.out.as_str()), (1, ""));
-    assert!(r.err.contains("not confirmed"), "{}", r.err);
-    l.assert_untouched();
+    assert!(r.err.ends_with("Error: not confirmed\n"), "{}", r.err);
+    l.assert_only_held();
     let r = run(&l, &args, "restore\n", true).await;
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(r.err.contains("1 projects"), "{}", r.err);
@@ -134,7 +153,7 @@ async fn the_recovery_key_comes_from_standard_input() {
     let r = run(&l, &args, &key, false).await;
     assert_eq!(r.code, 1);
     assert!(r.err.contains("Add --yes"), "{}", r.err);
-    l.assert_untouched();
+    l.assert_only_held();
     let args = [&args[..], &["--yes"]].concat();
     let r = run(&l, &args, &key, false).await;
     assert_eq!(r.code, 0, "{}", r.err);
@@ -156,11 +175,27 @@ async fn what_is_set_aside_is_said_before_and_after() {
     assert_eq!(r.code, 1);
     assert!(r.err.contains("files of 1 projects"), "{}", r.err);
     assert!(r.err.contains("\n  other\n"), "{}", r.err);
+    assert!(
+        r.err
+            .contains("slow tier is deleted there once the hold is lifted"),
+        "{}",
+        r.err
+    );
+    assert!(!r.err.contains("not deleted"), "{}", r.err);
     assert!(l.data().join("hosting/other").exists());
     let r = run(&l, &args, "restore\n", true).await;
     assert_eq!(r.code, 0, "{}", r.err);
     let aside = &disk::set_aside(&l.data()).unwrap()[0];
     assert!(r.out.contains(aside.to_str().unwrap()), "{}", r.out);
+    assert!(
+        r.out
+            .contains("slow tier is deleted there once the hold is lifted"),
+        "{}",
+        r.out
+    );
+    assert!(r.out.contains("may have the only keys to it"), "{}", r.out);
+    let hold = std::fs::read_to_string(l.hold()).unwrap();
+    assert!(hold.contains("set-aside-* directory"), "{hold}");
     assert!(aside.join("hosting/other").exists());
 
     // Nothing to ask which is whose.
@@ -183,9 +218,13 @@ async fn a_key_that_is_not_the_configs_is_refused_before_fetching() {
     let args = ["--newest", "--yes", "--recovery-key-file", &key];
     let r = run(&l, &args, "", false).await;
     assert_eq!(r.code, 1);
-    assert!(r.err.contains("recovery_recipient"), "{}", r.err);
+    // How things stand, then the error.
+    let (ending, error) = r.err.split_once("\n\nError: ").unwrap();
+    assert!(error.contains("recovery_recipient"), "{error}");
+    assert!(ending.starts_with("\nNothing is restored: this machine has no control store. Don't"));
+    assert!(ending.ends_with("\"If it stops halfway\"."), "{ending}");
     assert_eq!(l.s3.state().gets, gets);
-    l.assert_untouched();
+    l.assert_only_held();
 }
 
 #[tokio::test]
@@ -213,4 +252,48 @@ async fn a_bucket_that_cannot_be_listed_is_said_and_may_be_left_out() {
     let r = run(&l, &["--nightly-only"], "", false).await;
     assert_eq!(r.code, 0, "{}", r.err);
     assert_eq!(r.out.lines().count(), 1);
+}
+
+/// Nobody reads the report, but the restore is done, and said to be.
+#[tokio::test]
+async fn a_report_that_cannot_be_printed_is_no_failed_restore() {
+    struct Closed;
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let l = lost().await;
+    let key = key_file(&l, &l.recovery);
+    let args = ["--newest", "--yes", "--recovery-key-file", &key];
+    let r = run_to(&l, &args, "", false, &mut Closed).await;
+    assert_eq!(r.code, 1);
+    assert!(
+        r.err
+            .contains("\nThe restored control store is in place and whole"),
+        "{}",
+        r.err
+    );
+    assert!(r.err.contains("Error: printing the report"), "{}", r.err);
+    assert!(!r.err.contains("Nothing is restored"), "{}", r.err);
+    l.assert_restored();
+    let args = [&args[..], &["--replace"]].concat();
+    let r = run(&l, &args, "", false).await;
+    assert!(r.out.contains("Restored the control store"), "{}", r.out);
+}
+
+#[tokio::test]
+async fn an_error_before_the_machine_is_looked_at_says_so() {
+    let l = lost().await;
+    let key = key_file(&l, &l.recovery);
+    let args = ["--newest", "--recovery-key-file", &key, "--domain", "x"];
+    let gone = l.dir.path().join("gone");
+    std::fs::rename(l.data(), &gone).unwrap();
+    let r = run(&l, &args, "", false).await;
+    assert_eq!(r.code, 1);
+    let want = format!("\n{UNTOUCHED}\n\nError: data dir ");
+    assert!(r.err.starts_with(&want), "{}", r.err);
 }

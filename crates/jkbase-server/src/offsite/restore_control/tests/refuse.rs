@@ -1,5 +1,6 @@
 //! What must not be restored, or not without being told to; and that nothing was written then.
 
+use super::super::ending::UNTOUCHED;
 use super::*;
 use jkbase_control::store::Project;
 
@@ -22,7 +23,7 @@ async fn forge(l: &Lost, to: &Identity, path: &Path) {
         .last_modified += 1;
 }
 
-fn newest(l: &Lost, f: impl FnOnce(&mut Vec<u8>)) {
+pub(super) fn newest(l: &Lost, f: impl FnOnce(&mut Vec<u8>)) {
     let mut s = l.s3.state();
     let last = s.objects.get_mut(CONTROL_STORE).unwrap().last_mut();
     f(last.unwrap().data.as_mut().unwrap());
@@ -33,7 +34,7 @@ async fn a_wrong_recovery_key() {
     let l = lost().await;
     let e = l.run_with(Identity::generate(), |_| {}).await.unwrap_err();
     assert!(format!("{e:#}").contains("this recovery key"), "{e:#}");
-    l.assert_untouched();
+    l.assert_only_held();
 }
 
 #[tokio::test]
@@ -172,7 +173,7 @@ async fn a_host_key_file_that_is_not_the_key_used() {
     let e = l.run(|r| r.after = &swap).await.unwrap_err();
     let e = format!("{e:#}");
     assert!(e.contains("under this machine's host key"), "{e}");
-    assert!(!l.live().exists() && !l.hold().exists());
+    assert!(!l.live().exists() && l.hold().exists());
 }
 
 #[tokio::test]
@@ -203,6 +204,7 @@ async fn a_control_store_that_is_there_or_in_use() {
     assert!(e.contains("still running"), "{e}");
     assert_eq!(running.control_store_sent_unix().unwrap(), Some(4242));
     drop(running);
+    // It may be a machine that lost nothing.
     assert!(!l.host_key().exists() && !l.hold().exists());
     let r = l.run(|r| r.replace = true).await.unwrap();
     l.assert_restored();
@@ -251,7 +253,17 @@ async fn a_control_store_that_appears_meanwhile() {
         Ok(())
     };
     let e = l.run(|r| r.after = &appear).await.unwrap_err();
-    assert!(format!("{e:#}").contains("started meanwhile"), "{e:#}");
+    let e = format!("{e:#}");
+    assert!(e.contains("started meanwhile?"), "{e}");
+    assert!(
+        e.contains("Nothing is restored. A control store that this run didn't make"),
+        "{e}"
+    );
+    assert!(e.contains("Next: stop the server and its sockets"), "{e}");
+    assert!(
+        !e.contains("has no control store") && !e.contains("in place"),
+        "{e}"
+    );
     let live = Store::open(&l.live()).unwrap();
     assert_eq!(live.control_store_sent_unix().unwrap(), Some(4242));
 }
@@ -261,8 +273,11 @@ async fn a_second_run_at_the_same_time() {
     let l = lost().await;
     let dir = File::open(l.data()).unwrap();
     dir.lock().unwrap();
-    let e = l.refused(|_| {}).await;
+    let e = format!("{:#}", l.run(|_| {}).await.unwrap_err());
     assert!(e.contains("another restore-control"), "{e}");
+    // The other one's doings aren't this one's to tell.
+    assert!(e.ends_with(&format!("\n{UNTOUCHED}")), "{e}");
+    l.assert_untouched();
 }
 
 #[tokio::test]

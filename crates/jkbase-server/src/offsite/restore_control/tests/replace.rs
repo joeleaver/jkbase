@@ -28,7 +28,7 @@ fn places(id: &str) -> Vec<String> {
 }
 
 /// Put files of `id` in all of them, each saying what it is.
-fn fill(l: &Lost, id: &str) {
+pub(super) fn fill(l: &Lost, id: &str) {
     for p in places(id) {
         let at = l.data().join(&p);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
@@ -37,7 +37,7 @@ fn fill(l: &Lost, id: &str) {
 }
 
 /// Whether all of `id`'s are in `dir`, as [`fill`] made them; none is anything in between.
-fn all_in(dir: &Path, id: &str) -> bool {
+pub(super) fn all_in(dir: &Path, id: &str) -> bool {
     let found = places(id).into_iter().map(|p| {
         let was = std::fs::read(dir.join(&p)).ok()?;
         assert_eq!(was, format!("{p} of before").as_bytes());
@@ -49,7 +49,7 @@ fn all_in(dir: &Path, id: &str) -> bool {
     n > 0
 }
 
-fn register(s: &Store, id: &str, like: &Project) {
+pub(super) fn register(s: &Store, id: &str, like: &Project) {
     let p = Project {
         id: id.into(),
         generation: None,
@@ -208,7 +208,10 @@ async fn a_store_that_cannot_be_read_or_is_not_there_needs_consent() {
         let replace = old.is_some();
         let e = l.run(|r| r.replace = replace).await.unwrap_err();
         assert!(format!("{e:#}").contains("--set-all-aside"), "{e:#}");
-        assert!(tree(&l.data(), &[]) == was);
+        let mut now = tree(&l.data(), &[]);
+        now.remove(&Path::new("objectstore").join(NEW_HOST_HOLD))
+            .expect("the hold");
+        assert!(now == was);
         assert!(!l.host_key().exists());
         let r = l.run(|r| {
             r.replace = replace;
@@ -260,4 +263,130 @@ async fn files_set_aside_can_be_put_back() {
     let control = l.assert_restored();
     let confirmed = control.confirmed_index_seq(PROJECT).unwrap().unwrap();
     assert!(live_seq(&live).await > confirmed + SEQ_MARGIN);
+}
+
+/// A copy from before the project's key was made, and a later one with it. The files here are of
+/// the same project, and what they have in the slow tier only that key opens.
+#[tokio::test]
+async fn a_copy_without_the_key_a_projects_files_need_is_refused() {
+    let (u, want, files) = before().await;
+    let path = u.work().join("early");
+    u.r.control.snapshot_to(&path).unwrap();
+    let early = Store::open(&path).unwrap();
+    early.delete_project_data_key(PROJECT).unwrap();
+    drop(early);
+    stamp_snapshot(&path, now_unix()).unwrap();
+    let early = u.r.sender.send_control_store(&path).await.unwrap();
+    let late = send(&u, &u.r.sender, Some(now_unix())).await;
+    let l = lose(u, want, files);
+    let all = l.copies().await;
+    let copy = |id: &str| copies::pick(all.clone(), Some(id)).ok();
+    l.run(|r| r.copy = copy(&late)).await.unwrap();
+    let control = l.assert_restored();
+    restore_files(&l, &control, Opener::Recovery(l.key())).await;
+    drop(control);
+    let was = tree(&l.data(), &[]);
+
+    let e = l.run(|r| {
+        r.copy = copy(&early.version_id);
+        r.replace = true;
+        r.confirm = &|_, _| panic!("asked");
+    });
+    let e = format!("{:#}", e.await.unwrap_err());
+    assert!(
+        e.contains(&format!("and the copy doesn't: {PROJECT}.")),
+        "{e}"
+    );
+    assert!(
+        e.contains("Choose a copy uploaded later (--version)"),
+        "{e}"
+    );
+    assert!(tree(&l.data(), &[]) == was);
+
+    // As it says: a later copy keeps all.
+    let r = l.run(|r| {
+        r.copy = copy(&late);
+        r.replace = true;
+    });
+    assert_eq!(r.await.unwrap().set_aside, [] as [PathBuf; 0]);
+    assert_eq!(contents(&l.root(PROJECT)).await, l.want);
+    l.assert_restored();
+    // Or everything goes aside, and the store that is kept has the key.
+    let r = l.run(|r| {
+        r.copy = copy(&early.version_id);
+        r.replace = true;
+        r.set_all_aside = true;
+    });
+    let r = r.await.unwrap();
+    let aside = r.set_aside[0].join("objectstore").join(PROJECT);
+    assert_eq!(contents(&aside).await, l.want);
+    let kept = Store::open(&r.replaced.unwrap()).unwrap();
+    let key = kept.recover_project_data_key(PROJECT, &l.key()).unwrap();
+    assert!(same(&key.unwrap().key, &l.key));
+}
+
+/// A project of which nothing is here has nothing to lose with its key.
+#[tokio::test]
+async fn a_key_made_since_doesnt_matter_without_files_here() {
+    let l = lost().await;
+    l.run(|_| {}).await.unwrap();
+    std::fs::remove_dir_all(l.root(PROJECT)).unwrap();
+    let live = Store::open(&l.live()).unwrap();
+    let g = live.project_generation(PROJECT).unwrap().unwrap();
+    live.delete_project_data_key(PROJECT).unwrap();
+    let host = HostKey::load(&l.host_key()).unwrap();
+    let to = l.recovery.to_public();
+    live.ensure_project_data_key(PROJECT, &g, &host, &to)
+        .unwrap();
+    let new = live.pending_project_data_keys().unwrap();
+    live.confirm_project_data_keys(&new).unwrap();
+    drop(live);
+    l.run(|r| r.replace = true).await.unwrap();
+    l.assert_restored();
+}
+
+/// Directories that are elsewhere: said before the question, and only if something must be moved.
+#[tokio::test]
+async fn what_no_rename_reaches_is_said_before_the_question() {
+    let elsewhere = tempfile::tempdir_in("/dev/shm").unwrap();
+    let at = |name: &str| {
+        let p = elsewhere.path().join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    };
+    let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+    let l = lost().await;
+    assert!(!disk::one_filesystem(&l.data(), elsewhere.path()).unwrap());
+    link(at("objectstore"), l.data().join("objectstore")).unwrap();
+    let asked = |_: &SnapshotFacts, _: &[String]| panic!("asked");
+    let e = l.run(|r| r.confirm = &asked).await.unwrap_err();
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("objectstore is on another filesystem than"),
+        "{e}"
+    );
+    assert!(!e.contains("cross-device"), "{e}");
+    assert!(l.hold().exists() && !l.live().exists());
+
+    // On the same one a symbolic link does no harm.
+    std::fs::remove_file(l.data().join("objectstore")).unwrap();
+    let near = l.dir.path().join("near");
+    std::fs::create_dir(&near).unwrap();
+    link(near, l.data().join("objectstore")).unwrap();
+    link(at("hosting"), l.data().join("hosting")).unwrap();
+    std::fs::create_dir(at("hosting").join("other")).unwrap();
+    let e = l.run(|r| {
+        r.set_all_aside = true;
+        r.confirm = &asked;
+    });
+    let e = format!("{:#}", e.await.unwrap_err());
+    let other = l.data().join("hosting/other");
+    assert!(
+        e.contains(&format!("no rename can do it: {}.", other.display())),
+        "{e}"
+    );
+    assert!(other.exists());
+    std::fs::rename(&other, elsewhere.path().join("mine")).unwrap();
+    l.run(|_| {}).await.unwrap();
+    l.assert_restored();
 }

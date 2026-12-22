@@ -5,7 +5,9 @@ use super::super::restore::cli::{Console, age, on_process, parsed, recovery_key,
 use super::super::restore::room::Free;
 use super::super::{config, now_unix};
 use super::copies::{self, ControlCopy};
+use super::ending::{Ending, Failed, Live, UNTOUCHED};
 use super::interrupt::{self, Interrupt};
+use super::machine::run_on;
 use super::{Report, Request, restore};
 use anyhow::{Result, ensure};
 use clap::Parser;
@@ -13,7 +15,7 @@ use jkbase_control::store::{CopySchedule, SnapshotFacts};
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Restore the server's control store on a new machine, from an off-host copy and the recovery
@@ -89,48 +91,63 @@ pub(super) async fn run_with(
 }
 
 async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<()> {
+    let key_file = args.recovery_key_file.as_deref();
+    let Some(key_file) = key_file.filter(|_| args.newest || args.version.is_some()) else {
+        let setup = config::load_for_restore(&args.backup_config, &args.domain, c.allow_http)?;
+        let hourly = setup.hourly.as_ref().filter(|_| !args.nightly_only);
+        let found = copies::list(&setup.nightly, hourly).await?;
+        return list(c.out, &found, now_unix());
+    };
+    stop.idle(UNTOUCHED.into());
+    restoring(args, key_file, c, stop).await.map_err(|e| {
+        // Nowhere left to say that this failed.
+        let _ = writeln!(c.err, "\n{}\n", e.ending);
+        e.cause
+    })
+}
+
+async fn restoring(
+    args: &Args,
+    key_file: &Path,
+    c: &mut Console<'_>,
+    stop: &Interrupt,
+) -> Result<(), Failed> {
     let setup = config::load_for_restore(&args.backup_config, &args.domain, c.allow_http)?;
     let hourly = setup.hourly.as_ref().filter(|_| !args.nightly_only);
     let now = now_unix();
-    let Some(key_file) = args
-        .recovery_key_file
-        .as_deref()
-        .filter(|_| args.newest || args.version.is_some())
-    else {
+    let console = &mut *c;
+    let done = run_on(&args.data_dir, args.replace, stop, async |m| {
+        let recovery = recovery_key(key_file, console.input)?;
+        ensure!(
+            recovery.to_public().to_string() == setup.recovery.to_string(),
+            "that is not the private half of the backup config's recovery_recipient"
+        );
         let found = copies::list(&setup.nightly, hourly).await?;
-        return list(c.out, &found, now);
-    };
-    let recovery = recovery_key(key_file, c.input)?;
-    ensure!(
-        recovery.to_public().to_string() == setup.recovery.to_string(),
-        "that is not the private half of the backup config's recovery_recipient"
-    );
-    let found = copies::list(&setup.nightly, hourly).await?;
-    let copy = copies::pick(found, args.version.as_deref())?;
-    let s3 = match copy.schedule {
-        CopySchedule::Hourly => hourly.unwrap_or(&setup.nightly),
-        CopySchedule::Nightly => &setup.nightly,
-    };
-    let done = {
-        let c = RefCell::new(&mut *c);
+        let copy = copies::pick(found, args.version.as_deref())?;
+        let s3 = match copy.schedule {
+            CopySchedule::Hourly => hourly.unwrap_or(&setup.nightly),
+            CopySchedule::Nightly => &setup.nightly,
+        };
+        let c = RefCell::new(console);
         let req = Request {
-            data_dir: &args.data_dir,
             s3,
             copy: &copy,
             host_key_file: &setup.host_key_file,
-            replace: args.replace,
             set_all_aside: args.set_all_aside,
             accept_age: args.accept_age,
             now,
             confirm: &|facts, aside| confirm(&mut c.borrow_mut(), args, &copy, facts, aside, now),
             disk: &Free::at,
-            interrupt: stop,
             #[cfg(test)]
             after: &|_| Ok(()),
         };
-        restore(req, recovery).await
-    };
-    report(c.out, &done?)
+        restore(req, recovery, m).await
+    })
+    .await?;
+    report(c.out, &done).map_err(|e| Failed {
+        cause: e.context("printing the report"),
+        ending: Ending::look(&args.data_dir, Live::Restored, Vec::new()).to_string(),
+    })
 }
 
 fn schedule(c: &ControlCopy) -> &'static str {
@@ -195,7 +212,9 @@ fn confirm(
         writeln!(
             c.err,
             "On this disk are files of {} projects that are not the copy's, or not known to be. \
-             They are moved out of the way, not deleted:",
+             They are moved out of the way, and stay on this disk. But what only they name in the \
+             slow tier is deleted there once the hold is lifted (docs/restore-control.md, step 7), \
+             unless they are put back first:",
             aside.len()
         )?;
         for id in aside {
@@ -205,7 +224,8 @@ fn confirm(
     if args.yes {
         return Ok(());
     }
-    typed(c, "the word restore", "restore")
+    ensure!(typed(c, "the word restore", "restore")?, "not confirmed");
+    Ok(())
 }
 
 fn report(out: &mut dyn Write, r: &Report) -> Result<()> {
@@ -232,6 +252,12 @@ fn report(out: &mut dyn Write, r: &Report) -> Result<()> {
         for dir in &r.set_aside {
             writeln!(out, "  {}", dir.display())?;
         }
+        writeln!(
+            out,
+            "Nothing deletes them. But what only they name in the slow tier is deleted there once \
+             the hold is lifted (docs/restore-control.md, step 7), unless they are put back first. \
+             A replaced control store may have the only keys to it: keep that as long as them."
+        )?;
     }
     for (what, ids) in [
         ("have a database copy off-host", &r.databases),
@@ -247,5 +273,5 @@ fn report(out: &mut dyn Write, r: &Report) -> Result<()> {
         out,
         "Don't start the server yet: docs/restore-control.md says what comes next."
     )?;
-    Ok(())
+    Ok(out.flush()?)
 }

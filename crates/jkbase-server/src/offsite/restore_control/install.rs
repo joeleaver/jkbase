@@ -9,10 +9,11 @@
 //!   and none can open it before the new one is in its place.
 
 use super::super::restore::install::{remove_file, sync_dir};
+use super::ending::Live;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Seek};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// The server's control store, in its data dir.
@@ -49,6 +50,16 @@ pub(super) fn lock(f: File, busy: &str) -> Result<File> {
         Ok(()) => Ok(f),
         Err(TryLockError::WouldBlock) => bail!("{busy}"),
         Err(TryLockError::Error(e)) => Err(e).context("locking"),
+    }
+}
+
+/// Whether there is a control store in `data_dir`, whatever it is.
+pub(super) fn there(data_dir: &Path) -> Result<Live> {
+    let live = data_dir.join(LIVE);
+    match live.symlink_metadata() {
+        Ok(_) => Ok(Live::Old),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Live::Nothing),
+        Err(e) => Err(e).with_context(|| live.display().to_string()),
     }
 }
 
@@ -91,16 +102,28 @@ fn aside(data_dir: &Path, now: u64) -> Result<PathBuf> {
     bail!("too many replaced control stores in {}", data_dir.display())
 }
 
-/// Keep the live store under a second name. Returns it.
+/// Keep the live store under a second name, not yet durable. Returns it.
 pub(super) fn keep(data_dir: &Path, _lock: &Existing, now: u64) -> Result<PathBuf> {
     let kept = aside(data_dir, now)?;
     std::fs::hard_link(data_dir.join(LIVE), &kept)
         .with_context(|| format!("keeping the old control store as {}", kept.display()))?;
-    sync_dir(data_dir)?;
     Ok(kept)
 }
 
-/// Make `staged`, closed, the live store; `replacing`: over the one locked and kept.
+/// Take [`keep`] back: `kept` is still another name of the live store.
+pub(super) fn unkeep(data_dir: &Path, kept: &Path) -> Result<()> {
+    let id = |p: &Path| p.symlink_metadata().map(|m| (m.dev(), m.ino()));
+    ensure!(
+        id(kept)? == id(&data_dir.join(LIVE))?,
+        "{} is not the live control store",
+        kept.display()
+    );
+    remove_file(kept)?;
+    sync_dir(data_dir)
+}
+
+/// Make `staged`, closed, the live store; `replacing`: over the one locked and kept. An error
+/// means that it isn't. [`settle`] comes next.
 pub(super) fn install(data_dir: &Path, staged: &Path, replacing: bool) -> Result<()> {
     File::open(staged)?.sync_all()?;
     let live = data_dir.join(LIVE);
@@ -113,7 +136,12 @@ pub(super) fn install(data_dir: &Path, staged: &Path, replacing: bool) -> Result
                 live.display()
             )
         })?;
-        remove_file(staged)?;
     }
+    Ok(())
+}
+
+/// After [`install`]: the live name is its only one, durably.
+pub(super) fn settle(data_dir: &Path, staged: &Path) -> Result<()> {
+    remove_file(staged)?;
     sync_dir(data_dir)
 }

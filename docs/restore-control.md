@@ -27,6 +27,7 @@ one. If you must start sooner, stop it again for each `restore-files`.
 - **New** credentials for the buckets both name, made at the provider for this machine.
 - The **recovery key**, as a file only you can read (mode 0600), or on standard input with `-`. Never put it in
   an argument. Delete it from the server when you are done.
+- The data directory on one filesystem, `objectstore/` in it included: things are put in place by renames.
 - More than 1 GiB free where the data directory is, plus a few times the size of the control store.
 
 Run every command as the server's user (root in production).
@@ -64,16 +65,24 @@ Run every command as the server's user (root in production).
    It says when the copy was uploaded and taken and how much is in it, and asks you to type `restore`. Check the
    dates and numbers, and know what they can't show (next section). `--yes` skips the question; without a terminal
    on standard input (a script, or a key piped in) it refuses unless `--yes` is given.
+   **Go on only if it printed "Restored the control store".** Whatever else happens, it says which control store the
+   machine has now and what to do next; see also "If it stops halfway". Don't start the server meanwhile: on an
+   empty control store it deletes the project files it finds.
 5. Keep the report: it lists the projects with database copies, those with files to restore, and those that
    must be deployed again.
 6. Restore each listed project's files (`docs/restore-files.md`). The new host key opens the copies: no recovery key.
+   Where that guide says to start the server, don't yet: come back here.
 7. **Lift the hold** once every project's files are back, or given up:
 
    ```bash
    sudo rm <data-dir>/objectstore/.new-host-hold
    ```
 
-   While that file is there, the slow tier deletes nothing for being unknown or queued for deletion. Without an index,
+   **If files were set aside** (the report says so), first put back what is still needed of them ("If there is a control
+   store already"). Slow-tier objects that only a set-aside index names are deleted once the hold is lifted.
+
+   Every run of the command puts that file there first, and only you remove it, also when the run fails.
+   While it is there, the slow tier deletes nothing for being unknown or queued for deletion. Without an index,
    every slow-tier object looks unknown, and removing the file early can delete the only copy of some. Leaving it
    costs only storage. A server that runs with it warns in its log at every start and once a day, and after a week
    logs an error.
@@ -154,17 +163,25 @@ copies matter: that marks them for removal. Copies are locked for 30 days.
 
 ## If it stops halfway
 
-**Run the same command again.** Until the last step the control store that was there, if any, stays in use; that
-step is one rename or link, so it is the old one or the restored one, never a mix.
+**Keep the server stopped and run the same command again.** Until the last step the control store that was there, if
+any, stays in use; that step is one rename or link, so it is the old one or the restored one, never a mix.
 
-- **An error, or Ctrl-C**, before that step puts back whatever was moved. If the error says that `.new-host-hold` is there
-  and you give up on the restore, remove that file. The new host key stays, and the next run uses it.
-- **A crash or a lost machine** leaves `<data-dir>/control-restore`, which holds every secret of the platform. The next
-  run deletes it first; if there won't be one, delete that directory yourself, and `.new-host-hold`. If it was
-  replacing a store, project files may be in `<data-dir>/set-aside-*`: run it again, or move them back.
-- **If it says a control store is there after a crash**, the restore had finished: go on with step 6. The lists of
-  the report are gone then; run it again with `--replace` to see them. That is safe after some files are
-  restored too.
+- **An error, or Ctrl-C:** it says which control store is there now. "Nothing is restored" means that it put back
+  whatever it had moved, or names what it couldn't. Put right what the error says, and run it again. The new host key
+  stays, and the next run uses it.
+- **A crash, a kill or a lost machine** says nothing. Run it again. It first deletes `<data-dir>/control-restore`,
+  which holds every secret of the platform; if you won't run it again, delete that directory yourself.
+- **If it says a control store is there already, after a run that was cut off:** either that run had finished, or a server
+  was started here and made an empty one. Don't guess: run it again with `--replace` and the same copy
+  (`--version <id>`). Both end in the restored store with a new report. That is safe after some files are restored,
+  too. But if a server has run on the restored store since, what it recorded is then only in the store that is kept.
+- **Leave `.new-host-hold` where it is.** It is there from the first run on, so a server started by mistake deletes nothing
+  from the slow tier. Remove it before step 7 only if you give up on the restore to go on with the control store that
+  was there, that store is this server's real one, and its projects' files are all in place (next point).
+- **Files in `<data-dir>/set-aside-*`** after a run that was cut off may belong to projects of the store that is there now:
+  a run takes back only what it moved itself, but names every such directory. If you restore, leave them: the report
+  names them again. If you go on with the old store, move each back to its old path before the server starts, an empty
+  object store that is in the way first moved out.
 - **If a project's index can't be read**, there is a damaged one on this disk. Move that project's directory out of
   `<data-dir>/objectstore` and run it again.
 - **If it dies without an error, or for want of memory, with `--replace`**, the store being replaced may be too
@@ -176,6 +193,7 @@ step is one rename or link, so it is the old one or the restored one, never a mi
 It is refused unless you add `--replace`. The server must be stopped: the command checks the store's lock. Restart
 the machine first, so that no VM of the old server is still running. The old store is kept beside the new one as
 `jkbase.redb.replaced-<time>-<n>`, and the report says where. It holds secrets: delete it when you no longer need it.
+If files were set aside, keep it as long as them: it may have the only keys to what they have in the slow tier.
 
 **What happens to project files on this disk.** A project id can be deleted and taken again by somebody else. If that
 happened after the copy was made, the files here under that id are the new owner's, and the copy gives the id back
@@ -184,6 +202,7 @@ to the old one. So for each project:
 | The project is | Its files, database, git repository, images and logs here |
 |---|---|
 | in both stores, and the same one | stay; its index goes on from where it was |
+| the same one, but its data key was made after the copy | the command refuses: see below |
 | in both under the same id, but registered anew in between | set aside |
 | in only one of the stores, or in neither | set aside |
 
@@ -191,6 +210,13 @@ to the old one. So for each project:
 lists the ids first, and the report says where they are. The server doesn't look there, and nothing deletes them:
 they are other people's data, so delete them once nobody can need them. They count against no quota. Slow-tier objects that
 only a set-aside index names are **deleted after the hold is lifted**.
+
+**If the copy lacks a data key that files here need,** what those files have in the slow tier could never be read again, so
+the command refuses and names the projects. Choose a copy uploaded later: a key is used only once a copy has it. If
+no such copy is left and the store that is here doesn't work, add `--set-all-aside`; the store that is kept has the key.
+
+**If files that must be set aside are on another filesystem** (a mount or a symbolic link in the data directory), the command
+refuses and names them. Move them out of the data directory yourself, and keep them as you would keep those set aside.
 
 **If the old store can't be read, or is gone while project files are here,** nothing says whose the files are, and the
 command refuses. Add `--set-all-aside` to have every project's files set aside, without reading the old store.

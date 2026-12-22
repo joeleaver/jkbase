@@ -78,7 +78,8 @@ in an argument. Don't leave it on the server afterwards.
    It first says how old the copy is, and that anything written after it will be missing from the live store,
    then asks you to type the project's id. `--yes` skips the question; without a terminal on standard input (a
    script, or a key piped in) it refuses unless `--yes` is given.
-4. Read the report (below), then start the server: `sudo systemctl start jkbase` (its
+4. Read the report (below). After losing the whole server, go back to `docs/restore-control.md` now: other projects'
+   files and DNS come before the server. Otherwise start it: `sudo systemctl start jkbase` (its
    sockets start with it).
 5. Check the project's files. Then delete the replaced store, whose path the report gives. Nothing deletes
    it for you, and it isn't counted in anyone's quota.
