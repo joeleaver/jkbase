@@ -31,7 +31,7 @@ use jkbase_control::store::{CopyFile, CopySchedule, SentObject};
 use jkbase_objectstore::{BackupView, ObjectStore};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use tokio::time::Instant;
 use tracing::{error, info};
 
 /// Parts the provider lost: the copy that found them failed, and their versions wait to be

@@ -42,7 +42,7 @@ use jkbase_seal::{DataKey, ObjectId};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use tokio::time::Instant;
 
 /// Parts a copy asks the provider for one by one after a listing left them out: a `HEAD` each,
 /// about half a minute's worth. A bucket that lost more is repaired over several copies, and a

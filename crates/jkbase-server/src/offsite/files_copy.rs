@@ -73,7 +73,8 @@ use jkbase_objectstore::ObjectStore;
 use jkbase_seal::DataKey;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 /// What a project's Files item is called in its catalogue.

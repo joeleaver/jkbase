@@ -12,6 +12,7 @@ use jkbase_objectstore::{PutOptions, StorageClass};
 use jkbase_s3::StorageClass as S3Class;
 use jkbase_seal::{HostKey, Identity};
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 pub(crate) const PROJECT: &str = "proj";
 pub(crate) const TENANT: &str = "tenant-f";
@@ -89,6 +90,45 @@ pub(crate) fn copy_parts(path: &std::path::Path) -> Vec<jkbase_objectstore::View
         .unwrap()
         .parts(None, usize::MAX)
         .unwrap()
+}
+
+/// Run `work` with the clock stopped, and moved on by `by` while the provider holds an upload:
+/// the first one after `pass` more. So what outlasts what is the test's to say, however slow
+/// the machine. Fails if `work` ends with nothing held. `by` stays under the client's two-minute
+/// read timeout, which runs on the same clock.
+pub(crate) async fn with_held_put<T>(
+    s3: &FakeS3,
+    pass: usize,
+    by: Duration,
+    work: impl Future<Output = T>,
+) -> T {
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    {
+        let mut s = s3.state();
+        s.puts_allowed = s.puts + pass;
+        s.hold_put = Some((arrived.clone(), release.clone()));
+    }
+    tokio::time::pause();
+    let late = async {
+        arrived.notified().await;
+        tokio::time::advance(by).await;
+        release.notify_one();
+        std::future::pending().await
+    };
+    // A stopped clock jumps to the next timer whenever every task waits: this one never does.
+    let awake = async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    };
+    let out = tokio::select! {
+        out = work => out,
+        () = late => unreachable!(),
+        () = awake => unreachable!(),
+    };
+    tokio::time::resume();
+    assert!(s3.state().hold_put.is_none(), "nothing was sent");
+    out
 }
 
 impl Rig {
