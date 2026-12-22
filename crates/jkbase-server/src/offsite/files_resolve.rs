@@ -12,13 +12,17 @@
 //!   the size the provider reports, then the row is abandoned. A crash in between re-adds it,
 //!   which the tail skips by file id.
 //!
+//! Local bytes that can't be read prove nothing either, whatever is wrong with them: such an upload
+//! is counted, so one damaged file never keeps the project's others from being sent.
+//!
 //! The size alone never finishes a send: any bytes of that length would pass, and a record
 //! naming them would restore whatever they are.
 
 use super::files_send::{Incarnation, sent_segment};
 use super::now_unix;
+use super::send_version::is_the_files;
 use anyhow::{Context, Result, bail};
-use jkbase_backup::{FileRole, Sender};
+use jkbase_backup::{Error as BackupError, FileRole, Sender};
 use jkbase_control::store::{Store, TailEntry};
 use jkbase_objectstore::{ObjectError, ObjectStore, PendingSend, SentSegment};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
@@ -96,8 +100,8 @@ pub(super) async fn resolve(
 }
 
 /// The sent file `p`'s upload is, if version `version_id` holds exactly what its live segment
-/// seals to under `id`. `None` when the version is no longer live, or its segment's bytes are
-/// gone (a read that fails as reclaimed) or differ.
+/// seals to under `id`. `None` when the version is no longer live, or its segment's bytes can't be
+/// read here or differ.
 async fn verify(
     sender: &Sender,
     store: &ObjectStore,
@@ -111,10 +115,10 @@ async fn verify(
     };
     let src = match store.local_source(seg).await {
         Ok(src) => src,
-        Err(ObjectError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(ObjectError::Io(e)) if is_the_files(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let f = sender
+    let found = sender
         .verify_stream(
             key,
             id,
@@ -124,8 +128,12 @@ async fn verify(
             Encoding::None,
             FileRole::Part,
         )
-        .await?;
-    Ok(f.as_ref().map(sent_segment))
+        .await;
+    match found {
+        Ok(f) => Ok(f.as_ref().map(sent_segment)),
+        Err(BackupError::Source(e)) if is_the_files(&e) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]

@@ -248,6 +248,10 @@ fn copies(item: &BackedUp, on: bool, now: u64, out: &mut Vec<String>) {
     }
 }
 
+/// After saying which files the server can't read.
+const UNREAD: &str = "What it can't read may be damaged or lost there, and no backup has it as it \
+    is now. It keeps trying; uploading a file again replaces it.";
+
 /// How the files stand, `last` being the time of the last good copy's data.
 fn waiting(f: &FilesWaiting, last: Option<u64>, now: u64, out: &mut Vec<String>) {
     if f.copy == LastCopy::NoStore {
@@ -294,10 +298,20 @@ fn waiting(f: &FilesWaiting, last: Option<u64>, now: u64, out: &mut Vec<String>)
                     "The project's encryption key is being secured first; they go after that.",
                 Some(WaitingWhy::SendingFailing) =>
                     "Sending them is FAILING; the server keeps trying.",
+                Some(WaitingWhy::Unreadable) => "The server CAN'T READ them from its own disk.",
                 Some(WaitingWhy::Unknown) | None =>
                     "The server gives a reason this version of jkbase doesn't know.",
             }
         ));
+        if f.unreadable_files > 0 {
+            if f.why != Some(WaitingWhy::Unreadable) {
+                out.push(format!(
+                    "{INDENT}But {} of them the server CAN'T READ from its own disk.",
+                    f.unreadable_files
+                ));
+            }
+            out.push(format!("{INDENT}{UNREAD}"));
+        }
         out.push(format!("{INDENT}List them with `jkbase backup --files`."));
     }
     // A file sent can be restored only once a copy names it.
@@ -356,8 +370,12 @@ fn render_files(page: &WaitingFilesPage, more: bool, now: u64) -> Vec<String> {
             true => "an older version was sent",
             false => "no version was sent",
         };
+        let unreadable = match f.unreadable {
+            true => "; the server CAN'T READ it from its own disk: uploading it again replaces it",
+            false => "",
+        };
         out.push(format!(
-            "{}/{}  {}  waiting since {since}; {older}",
+            "{}/{}  {}  waiting since {since}; {older}{unreadable}",
             printable(&f.bucket),
             printable(&f.key),
             b(f.bytes)
@@ -460,6 +478,7 @@ mod tests {
             bytes: 2_000,
             since_unix: Some(NOW - 60),
             why: Some(WaitingWhy::LimitReached),
+            unreadable_files: 0,
             slow_pending_files: 3,
             slow_pending_bytes: 9_000,
             slow_files: 2,
@@ -486,6 +505,39 @@ mod tests {
             s.files.as_mut().unwrap().why = Some(why);
             assert!(text(&s).contains(want), "{why:?}");
         }
+    }
+
+    /// Files the server can't read are told of beside whatever holds the others up, alone if all
+    /// are such, and marked in the list; never as backed up or merely waiting.
+    #[test]
+    fn unreadable_files_are_said() {
+        let mut s = summary();
+        let f = s.files.as_mut().unwrap();
+        (f.files, f.why) = (3, Some(WaitingWhy::Queued));
+        assert!(!text(&s).contains("READ"));
+        s.files.as_mut().unwrap().unreadable_files = 2;
+        let out = text(&s);
+        for want in [
+            "They wait their turn.",
+            "But 2 of them the server CAN'T READ from its own disk.",
+            "no backup has it as it is now",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        let f = s.files.as_mut().unwrap();
+        (f.unreadable_files, f.why) = (3, Some(WaitingWhy::Unreadable));
+        let out = text(&s);
+        for want in [
+            "The server CAN'T READ them from its own disk.",
+            "no backup has it as it is now",
+        ] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        assert!(!out.contains("turn") && !out.contains("But"), "{out}");
+
+        let mut p = page();
+        p.files[0].unreadable = true;
+        assert!(render_files(&p, false, NOW)[0].contains("was sent; the server CAN'T READ it"));
     }
 
     /// "Reached" is said while it holds a file back, and not before.
@@ -580,6 +632,7 @@ mod tests {
                 bytes: 5,
                 since_unix: None,
                 older_sent: true,
+                unreadable: false,
             }],
             next: Some("ab12".into()),
         }

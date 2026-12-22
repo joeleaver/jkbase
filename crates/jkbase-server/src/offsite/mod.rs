@@ -22,6 +22,7 @@ mod priority;
 mod queue;
 pub(crate) mod restore;
 pub(crate) mod restore_control;
+mod send_version;
 mod waiting_files;
 mod worker;
 

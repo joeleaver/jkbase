@@ -359,6 +359,12 @@ Turns sat out count only while others take theirs, and are forgiven only when a 
 A turn cut off having got nowhere, because its uploads fail (a stalled provider can hold one for 10 minutes), isn't repeated in the same round: it would make up most of it.
 If it had only what its owner's others left of a turn, that project starts its owner's turn in the next round, with a whole one: otherwise one file that can never be sent, being the
 oldest, could keep the project's others from ever being tried. A round in which uploads failed forgives no turns sat out, as files a turn is due are left.
+
+**A file this server can't read stops no other.** A file whose bytes are lost, cut short or unreadable on our own disk is marked so in the project's index and passed over, and the files behind it
+are sent. It keeps its place in the queue and is tried again an hour later at the earliest, at most 64 failed tries a pass, those longest untried first; replacing the file ends the mark.
+Marks outlast restarts. Any other failure is taken for the provider's: three in a row end the project's pass, however many unreadable files lie between, and those cost the provider no request.
+What a file holds isn't checked against its hash: bytes that changed on our disk without changing in number are sent as they are.
+
 With `A` owners that have files to send, and `L` the longest a turn runs over:
 
 | | Worst case |
@@ -380,6 +386,7 @@ the version that is live has been sent, or the file is deleted. If an older vers
 About once a day the server logs an error for each project with files that have waited two days or more: how many, how large and since when, never a name. A project's files count from when its
 first copy fell due at the earliest, so turning backups on doesn't report everything already there, and a time still to come counts as too long.
 It looks at the first 100,000 queued files of a project. If none of those has waited too long but there are more, the error says that they couldn't all be checked.
+Files this server can't read get an error of their own, also about daily and with only their number, from the first day: waiting won't send them, and the disk may be failing.
 
 That time is **index layout 5**. A layout-4 index is upgraded when first opened: what is already queued then counts from that moment, as nothing says how long it had waited, and so do
 slow-class files still on our disk. An older server
@@ -447,7 +454,7 @@ At a 100 GB quota the worst case is 200 GB: $0.81 a month to keep, and at most t
   its lock, until a newer one arrives. Waiting files go as older versions expire, within 30 days. Mail can't leave messages out, so its whole copy
   waits and the last good one stays.
 - **Nobody finds out too late.** `jkbase backup` shows the project's owner the last good copies, how much of the limit is used, and how many files wait, since when and why
-  (queued, limit reached, key pending, sending failing); `--files` lists them. The limit is shown to the owner alone, as it tells of all their projects. The console is to show the same.
+  (queued, limit reached, key pending, sending failing, unreadable on our disk), and how many are unreadable whatever holds up the rest; `--files` lists them. The limit is shown to the owner alone, as it tells of all their projects. The console is to show the same.
   - **A file sent is not yet backed up:** a restore brings back only what an index copy names. So "all backed up" is said only when nothing waits and the last good copy holds every change
     since (the index counts changes, and keeps the count its last copy was taken at). Otherwise it says there is no good copy, or from when a restore would bring the files back.
   - **What the project has is listed, copied yet or not:** its object store and its database. Mailboxes and data disks are named as not covered until they are.
