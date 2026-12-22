@@ -27,6 +27,29 @@ impl ObjectStore {
         Ok(local_path(&root.join(SEGMENTS_DIR), id)?)
     }
 
+    /// Every committed segment file under the root at `root`, by id and size, going by the
+    /// directory alone: for a root whose index can't be read. None if there is no root.
+    pub fn local_segments(root: &Path, mut each: impl FnMut(&str, u64)) -> Result<()> {
+        let fans = match std::fs::read_dir(root.join(SEGMENTS_DIR)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            r => r?,
+        };
+        for fan in fans {
+            let fan = fan?;
+            // `.tmp` holds writes that never finished.
+            if fan.file_name() == ".tmp" || !fan.file_type()?.is_dir() {
+                continue;
+            }
+            for f in std::fs::read_dir(fan.path())? {
+                let f = f?;
+                if let (Some(id), true) = (f.file_name().to_str(), f.file_type()?.is_file()) {
+                    each(id, f.metadata()?.len());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The live objects naming any of segments `ids`, in key order. A full scan.
     pub async fn objects_naming(&self, ids: HashSet<String>) -> Result<Vec<NamedObject>> {
         self.inner.ix(move |ix| ix.objects_naming(&ids)).await

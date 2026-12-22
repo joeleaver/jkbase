@@ -190,6 +190,14 @@ impl BackupCopyReader {
         })
     }
 
+    /// The swap sequence the index holds ([`Index::index_seq`]). Unlike opening the store,
+    /// reading it here changes no row and never makes an index of an empty file.
+    pub fn index_seq(&self) -> Result<u64> {
+        let r = self.db.begin_read()?;
+        let seq = r.open_table(META)?.get(super::mover::SWAP_SEQ)?;
+        Ok(seq.map_or(0, |v| v.value()))
+    }
+
     /// Write the copy's parts into a new scratch file at `dst`, by file id, leaving out those
     /// whose list is in `skip`; and count, per list any part points at, the parts that do. One
     /// pass, one transaction. A file id named twice is refused: a copy names each file once.
