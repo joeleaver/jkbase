@@ -34,8 +34,9 @@
 //! an owner (each keeps its staged index on disk and an unfinished list in memory); an owner
 //! with one more that needs longer than a turn queues, first come first served, for the next
 //! of those places, that project taking no turns meanwhile. A copy too old ([`overdue`]) is
-//! dropped before the next turn, whoever's that is, and its project queues again. Its finished
-//! nightly lists are kept, so little is redone.
+//! dropped before the next turn, whoever's that is, and its project queues again. Only the
+//! nightly lists it recorded are kept: the next copy names them, but its snapshot, sort, walk
+//! (every part is checked again), index upload and end check are all done anew.
 //!
 //! **Backoff.** A failed copy backs off ([`backoff`]), so one failing every time costs a turn
 //! every few hours, not every round. One that failed because parts were lost, and queued them

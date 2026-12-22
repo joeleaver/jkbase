@@ -311,10 +311,20 @@ tenant, or the project itself if it has none), then among that owner's projects:
   the big copy nor the small ones wait for all the others.
 - Only a copy that outlasts a whole turn takes a place. One cut off because its owner's other projects used up the turn starts again, first of these in the next turn.
 - A nightly copy not finished in a day (an hourly one, in 6 hours) is dropped, with its staged index, before the next turn, whoever's turn that is. Its place goes to
-  the next in the queue, in the same round, and its owner queues again at the back.
+  the next in the queue, in the same round, and its owner queues again at the back. All that is left of it are the nightly part lists it had already sent and
+  recorded, which the next copy names. The snapshot, the sort, the check of every part, the index's upload and the check at the end are all done again.
 - One step of a copy can't be cut short: writing the staged index, sorting its parts, or uploading it. An upload cut off would only start again. These steps grow
-  with the project's index, which its object quota limits (1,000,000 by default). We estimate a minute or so each at that size, but haven't measured it. An owner whose turn takes
+  with the project's index, which its object quota limits (1,000,000 by default); [how long they take](#index-copy-times) is below. An owner whose turn takes
   two whole turns or more sits out the extra ones.
+
+<a id="index-copy-times"></a>Measured on a development machine with an NVMe disk, and no network between it and the provider's stand-in:
+
+| Objects | Index | Whole copy | Longest steps | Listing requests |
+|---|---|---|---|---|
+| 100,000 | 270 to 540 MB | 8 s | | 1,603, 16 at a time |
+| 1,000,000 | 4.3 GB | 7 to 8 min the first, 4 to 5.5 min a repeat | snapshot 150 to 240 s, sort 24 to 56 s | 16,021, 16 at a time |
+
+**Not measured:** production's hard disks, which are likely slower, and the index's upload over the real network.
 
 The worst delays, with `A` owners that have a copy due or under way (or so many projects that looking through them takes a turn), `G` of them with one that outlasts a turn, `L` the longest single step, and `P` the time from one round to the next:
 
@@ -325,10 +335,15 @@ The worst delays, with `A` owners that have a copy due or under way (or so many 
 | A bigger one, needing `t` of work: the wait to start in a place, once found to be bigger (the row above) | `2 × R + ceil(max(0, G − 4) / 4) × (24 h + P + R)`. An owner's several go one at a time, each waiting anew |
 | ... and then the copy itself | `2 × ceil(t / 5 min) × R`, however many projects its owner has. It must end within 24 h, so `t` up to about `5 min × 24 h / (2 × R)` can finish |
 
+With the measured 4 minutes for `L`, one turn in the worst case is 9 minutes, so three owners fit in a round. A million-object copy needs 8 minutes, the network aside.
+At an 85-minute `P` it is then sure to finish while at most 13 owners have copies to make. On production's disks `L` and `t` are unknown, so that number is too.
+
 So another tenant's number of projects doesn't matter, and up to four owners with big copies wait only for their own turn. **Three things in these bounds have no cap:**
 
 - **Accounts.** Registration is open, so one person with many accounts counts as many owners. With 17 accounts, each keeping a copy going for a whole day, they could
-  still make another tenant's big project wait five to six days. Nor is the number of projects per account capped, but that only slows their own owner.
+  make another tenant's big project wait up to about six and a half days for a place (from the table, at `L` of 4 minutes). A place is then no use without enough turns in its 24 hours:
+  with enough accounts keeping the turns full, **a very large project's copy may never finish**, only be dropped and started again. Simulated at 85-minute rounds,
+  that takes about 60 owners for a copy of 15 minutes' work, 20 for one of 30 minutes, and 9 for one of an hour. Nor is the number of projects per account capped, but that only slows their own owner.
 - **The rest of the round**, which is part of `P`. Sending files takes up to about 35 minutes, copies about the same, and the pause between rounds up to 15, so `P` is
   about 85 minutes plus the database copies. Those go first and all of them go, so a tenant with many databases makes every round longer.
 - **Sending files goes round projects, not owners**, so a tenant with many projects still delays when others' new files are sent. A copy names only files already sent.

@@ -46,11 +46,15 @@
 //!   several go one at a time, each waiting anew;
 //! - then `t` of work takes at most `2 * ceil(t / B)` turns, `R` each, however many other
 //!   projects its owner has. It must end within `H`, so `t` up to about `B * H / (2 * R)` can
-//!   finish.
+//!   finish. One that needs more is dropped at `H` each time and may never be copied.
+//!
+//! `L` was 4 minutes for a million objects on an NVMe disk, and `t` 8 ([`super::copy_job`]);
+//! production's disks are not measured.
 //!
 //! No other owner's number of projects appears, and an owner's own only in `own`. `A` and `G` do,
 //! and **nothing caps them**: registration is open, so one person with many accounts is many
-//! owners, each worth one share. `P` holds the rest of the round, whose database copies are not
+//! owners, each worth one share, and enough of them keep a very large project's copy from ever
+//! ending in time. `P` holds the rest of the round, whose database copies are not
 //! capped either.
 //!
 //! **Changes under way.** [`Turns::begin`] drops whatever belongs to a project that is gone or
