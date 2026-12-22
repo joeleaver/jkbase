@@ -106,7 +106,7 @@ pub struct CopyVerdict {
     pub checked_unix: u64,
 }
 
-const CONTROL_STORE_SENT: &str = "control_store_sent_unix";
+pub(super) const CONTROL_STORE_SENT: &str = "control_store_sent_unix";
 const DAY_SECS: u64 = 24 * 60 * 60;
 
 fn now_unix() -> u64 {
