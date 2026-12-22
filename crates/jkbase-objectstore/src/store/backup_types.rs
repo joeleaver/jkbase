@@ -182,8 +182,9 @@ pub struct WaitingFile {
     /// Unix secs since which some version of it has been off-host nowhere, not when the live
     /// one was written: overwriting a file doesn't make its backup any newer.
     pub since_unix: Option<u64>,
-    /// An older version is off-host, and a restore would bring that one back.
-    pub older_backed_up: bool,
+    /// An older version was sent. A restore brings that one back only from an index copy that
+    /// names it, and none may yet.
+    pub older_sent: bool,
 }
 
 /// One page of them, first to be sent first.

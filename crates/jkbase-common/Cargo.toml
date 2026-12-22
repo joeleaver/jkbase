@@ -21,3 +21,5 @@ globset = "0.4"
 jkbuild-types = { workspace = true }
 # The canonical mail domain (`mail_address`): IDNA → A-labels, the form mail domains are stored in.
 idna = "1"
+# Which characters show nothing (`backup::printable`), by Unicode property. In the tree through `idna`.
+icu_properties = "2"

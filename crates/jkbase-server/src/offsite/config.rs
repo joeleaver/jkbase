@@ -285,7 +285,7 @@ fn same_bucket(a: (&str, &str), b: (&str, &str)) -> Result<bool> {
 
 /// Default retention each bucket must hold its copies for (design, "The life of a copy").
 pub(crate) const NIGHTLY_LOCK_DAYS: u64 = 30;
-pub(crate) const HOURLY_LOCK_DAYS: u64 = 2;
+pub(crate) use jkbase_control::store::HOURLY_LOCK_DAYS;
 
 /// Refuse `sender`'s bucket unless its Object Lock is on, in Compliance mode, with a default
 /// retention of `days`: what every copy's safety rests on (module docs). Asked of the provider,

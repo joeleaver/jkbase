@@ -18,7 +18,8 @@ use jkbase_control::store::{Project, Store, is_to_come};
 use jkbase_objectstore::OverdueFiles;
 use tracing::error;
 
-/// Queued files looked at per project: past it the figures are only the least there are.
+/// Queued files looked at per project: past it the figures are only the least there are, and
+/// none found is not none: that is said too.
 const MAX_READ: usize = 100_000;
 
 /// `at` was [`LATE_AFTER_SECS`] ago or more, or says nothing.
@@ -26,13 +27,15 @@ fn overdue(at: Option<u64>, now: u64) -> bool {
     at.is_none_or(|t| is_to_come(t, now) || now.saturating_sub(t) >= LATE_AFTER_SECS)
 }
 
-/// `project`'s files overdue at `now`; `None` if none are. Reads its index, so opens it: a
-/// project being deleted, or without an object store, has none.
+/// `project`'s files overdue at `now` among the first `max_read` queued; `None` if none are, and
+/// those were all. Reads its index, so opens it: a project being deleted, or without an object
+/// store, has none.
 async fn overdue_files(
     control: &Store,
     svc: &ObjectStoreService,
     project: &Project,
     now: u64,
+    max_read: usize,
 ) -> Result<Option<OverdueFiles>> {
     let Some((_, item)) = files_item(control, project)? else {
         return Ok(None); // not due yet
@@ -47,19 +50,32 @@ async fn overdue_files(
         return Ok(None);
     };
     let found = store
-        .overdue_files(move |t| overdue(t, now), MAX_READ)
+        .overdue_files(move |t| overdue(t, now), max_read)
         .await;
     svc.close_store(store).await;
-    Ok(Some(found?).filter(|f| f.files > 0))
+    Ok(Some(found?).filter(|f| f.files > 0 || !f.all_read))
 }
 
 /// When that was last looked into. In memory only: a restart does once more.
-#[derive(Default)]
-pub(crate) struct WaitingReports(Option<u64>);
+pub(crate) struct WaitingReports {
+    last: Option<u64>,
+    /// [`MAX_READ`], smaller in tests.
+    max_read: usize,
+}
+
+impl Default for WaitingReports {
+    fn default() -> Self {
+        Self {
+            last: None,
+            max_read: MAX_READ,
+        }
+    }
+}
 
 impl WaitingReports {
-    /// Log an error for every project with files overdue at `now`, unless that was done in the
-    /// last [`REPORT_EVERY_SECS`]. Returns them. One that can't be read hides no other.
+    /// Log an error for every project with files overdue at `now`, or too many to tell, unless
+    /// that was done in the last [`REPORT_EVERY_SECS`]. Returns them. One that can't be
+    /// read hides no other.
     pub(crate) async fn report(
         &mut self,
         control: &Store,
@@ -67,7 +83,10 @@ impl WaitingReports {
         now: u64,
     ) -> Vec<(String, OverdueFiles)> {
         // A clock set back must not silence it: any distance counts.
-        if self.0.is_some_and(|t| now.abs_diff(t) < REPORT_EVERY_SECS) {
+        if self
+            .last
+            .is_some_and(|t| now.abs_diff(t) < REPORT_EVERY_SECS)
+        {
             return Vec::new();
         }
         let projects = match control.list_projects() {
@@ -77,11 +96,16 @@ impl WaitingReports {
                 return Vec::new();
             }
         };
-        self.0 = Some(now);
+        self.last = Some(now);
         let mut reported = Vec::new();
         for project in projects {
-            match overdue_files(control, svc, &project, now).await {
+            match overdue_files(control, svc, &project, now, self.max_read).await {
                 Ok(None) => {}
+                Ok(Some(f)) if f.files == 0 => {
+                    error!(project = %project.id, checked = self.max_read,
+                        "off-host files: the project has too many files waiting to check them all; none of those checked has waited two days, others may have");
+                    reported.push((project.id, f));
+                }
                 Ok(Some(f)) => {
                     error!(project = %project.id, files = f.files, bytes = f.bytes,
                         at_least = !f.all_read,

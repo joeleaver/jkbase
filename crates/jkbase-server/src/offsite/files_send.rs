@@ -169,8 +169,8 @@ pub(crate) struct SendReport {
     /// Versions a tenant's change made unnameable mid-send: their files went to the outbox.
     pub(crate) stale: u64,
     pub(crate) failed: u64,
-    /// The owner's limit refused the next version.
-    pub(crate) refused: bool,
+    /// The owner's limit refused the next version, of this many sealed bytes.
+    pub(crate) refused: Option<u64>,
     /// The pass's limits ended it with more to send, sweep or resolve. What it did stays done;
     /// whether another would do better is [`SendReport::stalled`]'s to say.
     pub(crate) cut: bool,
@@ -192,7 +192,7 @@ impl SendReport {
 
     /// What kept files waiting that a mere turn wouldn't have sent.
     fn held_up(&self) -> Option<WaitingWhy> {
-        if self.refused {
+        if self.refused.is_some() {
             Some(WaitingWhy::LimitReached)
         } else {
             (self.failed > 0).then_some(WaitingWhy::SendingFailing)
@@ -335,14 +335,12 @@ async fn project_pass(
         Err(e) => Err(e),
     };
     svc.close_store(store).await;
-    svc.backup_held_up(
-        pid,
-        match &out {
-            Ok(Some(done)) => done.held_up(),
-            Ok(None) => Some(WaitingWhy::KeyPending),
-            Err(_) => Some(WaitingWhy::SendingFailing),
-        },
-    );
+    let (why, refused) = match &out {
+        Ok(Some(done)) => (done.held_up(), done.refused),
+        Ok(None) => (Some(WaitingWhy::KeyPending), None),
+        Err(_) => (Some(WaitingWhy::SendingFailing), None),
+    };
+    svc.backup_held_up(pid, why, refused);
     out
 }
 
@@ -474,7 +472,7 @@ pub(crate) async fn send_project(
                 match Held::take(ctx.control, inc.owner(), bytes, 1)? {
                     Some(h) => Some(h),
                     None => {
-                        report.refused = true;
+                        report.refused = Some(bytes);
                         break 'pass;
                     }
                 }
@@ -641,9 +639,9 @@ pub(crate) fn sent_segment(f: &FileRef) -> SentSegment {
 }
 
 fn log_pass(pid: &str, r: &SendReport) {
-    if r.named + r.stale + r.failed > 0 || r.refused || r.resolved.any() {
+    if r.named + r.stale + r.failed > 0 || r.refused.is_some() || r.resolved.any() {
         info!(project = %pid, named = r.named, files = r.files, bytes = r.bytes,
-            stale = r.stale, failed = r.failed, refused = r.refused,
+            stale = r.stale, failed = r.failed, refused = ?r.refused,
             resolved = ?r.resolved, "off-host files: pass");
     }
 }

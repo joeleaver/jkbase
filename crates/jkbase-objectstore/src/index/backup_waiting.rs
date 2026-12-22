@@ -45,8 +45,9 @@ fn queued<'a>(
     Ok(state.map(|s| (k, s)))
 }
 
-/// On the first open of a layout-4 index: every queued key waits from now, at its size. How
-/// long it already had is not known, and none may look older than it is known to be.
+/// On the first open of a layout-4 index: every key whose live version is off-host nowhere
+/// waits from now, a queued one at its size. How long it already had is not known, and none
+/// may look older than it is known to be.
 pub(super) fn date_queue(w: &WriteTransaction) -> Result<()> {
     let (now, mut bytes) = (now_secs(), 0u64);
     let mut ks = w.open_table(KEY_STATE)?;
@@ -67,6 +68,37 @@ pub(super) fn date_queue(w: &WriteTransaction) -> Result<()> {
         };
         ks.insert(k, json(&dated).as_slice())?;
         bytes = bytes.saturating_add(size);
+    }
+    // The mover's: slow-class ones still local, never queued but for an empty one. That one
+    // may also have been sent already, and then waits for nothing.
+    let sent = w.open_table(BACKUP_SENT)?;
+    let manifests = w.open_table(MANIFESTS)?;
+    for item in w.open_table(TO_MOVE)?.iter()? {
+        let (k, _) = item?;
+        let k = k.value();
+        let state = ks
+            .get(k)?
+            .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok());
+        let Some(state) = state.filter(|s| s.waiting_unix.is_none()) else {
+            continue;
+        };
+        let row = sent
+            .get(k)?
+            .and_then(|v| serde_json::from_slice::<SentRow>(v.value()).ok());
+        let live = (
+            objects
+                .get(k)?
+                .and_then(|v| serde_json::from_slice::<ObjectMeta>(v.value()).ok()),
+            manifests.get(k)?.and_then(|v| segments_of(v.value())),
+        );
+        if row.is_some_and(|s| live == (Some(s.meta), Some(s.manifest))) {
+            continue;
+        }
+        let dated = KeyState {
+            waiting_unix: Some(now),
+            ..state
+        };
+        ks.insert(k, json(&dated).as_slice())?;
     }
     w.open_table(META)?.insert(WAITING_BYTES, bytes)?;
     Ok(())
@@ -125,7 +157,7 @@ impl Index {
                 key: key.to_string(),
                 bytes: state.queued_bytes,
                 since_unix: state.waiting_unix,
-                older_backed_up: sent.get(k)?.is_some(),
+                older_sent: sent.get(k)?.is_some(),
             });
         }
         if rows.next().transpose()?.is_some() {

@@ -2983,6 +2983,7 @@ dependencies = [
  "anyhow",
  "globset",
  "hmac 0.12.1",
+ "icu_properties",
  "idna",
  "jkbase-sigv4",
  "jkbuild-types",

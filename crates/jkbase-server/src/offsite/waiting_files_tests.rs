@@ -4,8 +4,8 @@
 use super::*;
 use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig};
 use crate::offsite::late_copies::note_due;
-use jkbase_common::backup::{FilesWaiting, WaitingWhy};
-use jkbase_control::api::{ObjectStoreHooks, WaitingRefused};
+use jkbase_common::backup::{FilesWaiting, LastCopy, WaitingWhy};
+use jkbase_control::api::{FilesBackup, ObjectStoreHooks, WaitingRefused};
 use jkbase_control::store::DEFAULT_QUOTA;
 use jkbase_objectstore::StorageClass::Standard;
 
@@ -19,6 +19,10 @@ fn due(r: &Rig, id: &str) -> u64 {
 }
 
 async fn told(r: &Rig, id: &str) -> Option<FilesWaiting> {
+    said(r, id).await.map(|f| f.files)
+}
+
+async fn said(r: &Rig, id: &str) -> Option<FilesBackup> {
     r.svc.backup_files(id).await.unwrap()
 }
 
@@ -78,12 +82,12 @@ async fn a_project_counts_from_when_its_first_copy_was_due() {
     assert!(since < due(&r, PROJECT));
     let project = r.control.get_project(PROJECT).unwrap().unwrap();
     let at = due(&r, PROJECT) + LATE_AFTER_SECS;
-    let found = overdue_files(&r.control, &r.svc, &project, at - 1).await;
+    let found = overdue_files(&r.control, &r.svc, &project, at - 1, 9).await;
     assert_eq!(found.unwrap(), None);
-    let found = overdue_files(&r.control, &r.svc, &project, at + 60).await;
+    let found = overdue_files(&r.control, &r.svc, &project, at + 60, 9).await;
     assert_eq!(found.unwrap().map(|f| f.files), Some(1));
     r.control.tombstone_project(PROJECT).unwrap().unwrap();
-    let found = overdue_files(&r.control, &r.svc, &project, at + 60).await;
+    let found = overdue_files(&r.control, &r.svc, &project, at + 60, 9).await;
     assert_eq!(found.unwrap(), None);
 }
 
@@ -98,7 +102,11 @@ async fn an_owner_is_told_why_files_wait() {
     assert!(!r.svc.backup_waiting(PROJECT, None, 9).await.unwrap().on);
 
     r.svc.backups_on();
-    assert_eq!(told(&r, "bare").await, Some(FilesWaiting::default()));
+    let nothing = |copy| FilesWaiting {
+        copy,
+        ..FilesWaiting::default()
+    };
+    assert_eq!(told(&r, "bare").await, Some(nothing(LastCopy::NoStore)));
     assert!(!r.data_dir().join("objectstore/bare").exists());
     let why = async |r: &Rig| told(r, PROJECT).await.unwrap().why;
     assert_eq!(why(&r).await, Some(WaitingWhy::Queued));
@@ -119,6 +127,8 @@ async fn an_owner_is_told_why_files_wait() {
     }
     r.round().await;
     assert_eq!(why(&r).await, Some(WaitingWhy::LimitReached));
+    let refused = said(&r, PROJECT).await.unwrap().refused_bytes;
+    assert_eq!(refused, Some(jkbase_seal::sealed_len(5).unwrap()));
     r.svc.backups_stopped(true);
     assert_eq!(why(&r).await, Some(WaitingWhy::SendingFailing));
     r.svc.backups_stopped(false);
@@ -127,7 +137,59 @@ async fn an_owner_is_told_why_files_wait() {
 
     r.control.set_quota(PROJECT, &DEFAULT_QUOTA).unwrap();
     r.round().await;
-    assert_eq!(told(&r, PROJECT).await, Some(FilesWaiting::default()));
+    // Sent, but in no copy yet; then in one, until something changes.
+    assert_eq!(told(&r, PROJECT).await, Some(nothing(LastCopy::Behind)));
+    let (seq, _) = r.store.backup_copy_seq().await.unwrap();
+    r.store.record_backup_copied(seq).await.unwrap();
+    assert_eq!(told(&r, PROJECT).await, Some(nothing(LastCopy::Current)));
+    r.put("b", b"be", Standard).await;
+    assert_eq!(told(&r, PROJECT).await.unwrap().copy, LastCopy::Behind);
+}
+
+/// Slow-class files are told apart: those still to be moved, which no copy holds, and those in
+/// the slow tier. An empty one has nothing to move, and waits to be sent like any other.
+#[tokio::test]
+async fn slow_files_still_to_move_are_told() {
+    use jkbase_objectstore::StorageClass::StandardIa as Slow;
+    let r = rig().await;
+    r.svc.backups_on();
+    r.put("empty", b"", Slow).await;
+    let f = told(&r, PROJECT).await.unwrap();
+    assert_eq!((f.files, f.slow_pending_files, f.slow_files), (1, 0, 0));
+    r.put("slow", b"alpha", Slow).await;
+    let f = told(&r, PROJECT).await.unwrap();
+    assert_eq!((f.files, f.slow_pending_bytes), (1, 5));
+    assert!(f.slow_pending_files > 0 && !f.all_backed_up());
+}
+
+/// Too many queued to look at them all, and none of those looked at overdue: that is said, once
+/// a day, not taken for none.
+#[tokio::test]
+async fn a_queue_too_long_to_check_is_said() {
+    let r = rig().await;
+    note_due(&r.control, &r.svc).await.unwrap();
+    // Whole seconds: the files must come later than their project's copy fell due.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    for k in ["a", "b", "c"] {
+        r.put(k, b"x", Standard).await;
+    }
+    let at = due(&r, PROJECT) + LATE_AFTER_SECS;
+    let up_to = |max_read| WaitingReports {
+        max_read,
+        ..WaitingReports::default()
+    };
+    assert!(up_to(3).report(&r.control, &r.svc, at).await.is_empty());
+    let mut reports = up_to(2);
+    let got = reports.report(&r.control, &r.svc, at).await;
+    let want = OverdueFiles {
+        all_read: false,
+        ..OverdueFiles::default()
+    };
+    assert_eq!(got, [(PROJECT.to_string(), want)]);
+    let soon = at + REPORT_EVERY_SECS - 1;
+    assert!(reports.report(&r.control, &r.svc, soon).await.is_empty());
+    let got = reports.report(&r.control, &r.svc, soon + 1).await;
+    assert_eq!(got[0].1.files, 2, "overdue by now, and at least");
 }
 
 /// The list goes on where a page ended, and a cursor nobody gave is refused, not read past.

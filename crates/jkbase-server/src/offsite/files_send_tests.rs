@@ -401,7 +401,7 @@ async fn a_version_over_the_limit_sends_nothing() {
     r.put("big", &vec![1u8; 500], StorageClass::Standard).await;
     r.put("tiny", b"t", StorageClass::Standard).await;
     let report = r.pass(&key).await;
-    assert!(report.refused);
+    assert_eq!(report.refused, Some(jkbase_seal::sealed_len(500).unwrap()));
     assert_eq!((report.named, report.files), (0, 0));
     assert!(r.names().is_empty(), "nothing sent");
     let u = r.usage();
@@ -415,7 +415,7 @@ async fn a_version_over_the_limit_sends_nothing() {
 
     r.control.set_quota(PROJECT, &DEFAULT_QUOTA).unwrap();
     let report = r.pass(&key).await;
-    assert_eq!((report.refused, report.named), (false, 2));
+    assert_eq!((report.refused, report.named), (None, 2));
     r.assert_settled().await;
 }
 

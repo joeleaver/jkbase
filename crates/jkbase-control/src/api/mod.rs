@@ -73,7 +73,7 @@ pub use dns::*;
 pub use domains::*;
 pub use errors::*;
 pub use objectstore_hooks::{
-    HookFuture, LoopStatus, ObjectStoreHooks, SlowTierLoops, SlowTierStats, SlowUsage,
+    FilesBackup, HookFuture, LoopStatus, ObjectStoreHooks, SlowTierLoops, SlowTierStats, SlowUsage,
     WaitingRefused,
 };
 pub use project_delete::retry_pending_project_deletes;

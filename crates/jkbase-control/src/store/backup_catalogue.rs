@@ -29,6 +29,7 @@
 
 use super::*;
 use jkbase_backup::{ItemId, ItemKind};
+use jkbase_common::backup::LATE_AFTER_SECS;
 
 /// A remote object, exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +114,29 @@ pub enum CopySchedule {
 pub struct CopyVerdict {
     pub good: bool,
     pub checked_unix: u64,
+}
+
+/// How long the hourly bucket keeps a copy. Its row here outlives it.
+pub const HOURLY_LOCK_DAYS: u64 = 2;
+
+impl BackupCopy {
+    /// Whether it should still be at the provider at `now`: the keeper keeps an item's last
+    /// good nightly copy, but an hourly one goes when its lock ends, whatever came after it.
+    pub fn is_kept(&self, now: u64) -> bool {
+        self.schedule == CopySchedule::Nightly
+            || now.saturating_sub(self.sent_unix) < HOURLY_LOCK_DAYS * DAY_SECS
+    }
+}
+
+/// See [`Store::nightly_age`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NightlyAge {
+    /// When the last one was finished; `None` if there never was one.
+    pub last_unix: Option<u64>,
+    /// `last_unix`, or when its first was due. May be later than now if the clock was set back.
+    pub since_unix: u64,
+    /// That is [`LATE_AFTER_SECS`] ago or more, or says nothing.
+    pub late: bool,
 }
 
 pub(super) const CONTROL_STORE_SENT: &str = "control_store_sent_unix";
@@ -384,6 +408,17 @@ impl Store {
         Ok(out)
     }
 
+    /// The items of `project` as it is now: neither a dropped thing's nor another incarnation's,
+    /// which under the same name may have been another tenant's (P0-CAT-1). Each is checked by
+    /// itself: a dropped database is of this incarnation, and an item missed by the delete
+    /// that should have retired it is still not this project's.
+    pub fn live_backup_items(&self, project: &Project) -> Result<Vec<(ItemId, BackupItem)>> {
+        let mut items = self.list_backup_items(&project.id)?;
+        items.retain(|(_, i)| i.retired_unix.is_none());
+        items.retain(|(_, i)| Some(&i.project_generation) == project.generation.as_ref());
+        Ok(items)
+    }
+
     /// Items retired whose note isn't off-host yet.
     pub fn pending_retire_notes(&self) -> Result<Vec<ItemId>> {
         let txn = self.db.begin_read()?;
@@ -525,7 +560,8 @@ impl Store {
         self.newest_copy(item, now, |c| schedule.is_none_or(|s| s == c.schedule))
     }
 
-    /// [`Self::latest_backup_copy`] of `schedule`, passing over those checked and found bad.
+    /// [`Self::latest_backup_copy`] of `schedule`, passing over those checked and found bad, or
+    /// no longer kept.
     pub fn good_backup_copy(
         &self,
         item: &ItemId,
@@ -533,7 +569,26 @@ impl Store {
         now: u64,
     ) -> Result<Option<BackupCopy>> {
         self.newest_copy(item, now, |c| {
-            c.schedule == schedule && c.verdict.as_ref().is_none_or(|v| v.good)
+            c.schedule == schedule && c.verdict.as_ref().is_none_or(|v| v.good) && c.is_kept(now)
+        })
+    }
+
+    /// How long `item`, whose row is `row`, has gone without a finished nightly copy at `now`.
+    /// A time still to come hides nothing: that copy is passed over for the last that isn't, or
+    /// for the item's start, and if that is to come too it is late, as nothing says since when.
+    pub fn nightly_age(&self, item: &ItemId, row: &BackupItem, now: u64) -> Result<NightlyAge> {
+        let last = self.latest_backup_copy(item, Some(CopySchedule::Nightly), now)?;
+        // Its data's time is no later than its end: the safe side if only the end is to come.
+        let last_unix = last.map(|c| match is_to_come(c.sent_unix, now) {
+            true => c.taken_unix,
+            false => c.sent_unix,
+        });
+        let since_unix = last_unix.unwrap_or(row.created_unix);
+        let late = is_to_come(since_unix, now) || now.saturating_sub(since_unix) >= LATE_AFTER_SECS;
+        Ok(NightlyAge {
+            last_unix,
+            since_unix,
+            late,
         })
     }
 

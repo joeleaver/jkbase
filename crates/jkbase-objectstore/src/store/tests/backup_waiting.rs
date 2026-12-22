@@ -191,7 +191,7 @@ async fn pages_list_every_waiting_file_once() {
     let all: Vec<_> = [&first, &second, &third]
         .iter()
         .flat_map(|p| &p.files)
-        .map(|f| (f.key.as_str(), f.bytes, f.older_backed_up))
+        .map(|f| (f.key.as_str(), f.bytes, f.older_sent))
         .collect();
     let want = [
         ("b", 1, false),
@@ -241,8 +241,9 @@ async fn overdue_files_are_counted_up_to_a_limit() {
     assert!(!got.all_read);
 }
 
-/// The first open of a layout-4 index dates every queued key from then, once: what waited
-/// before is unknown, and a restart doesn't start the wait again.
+/// The first open of a layout-4 index dates from then, once, every key off-host nowhere: the
+/// queued ones and the slow-class ones the mover hasn't taken, but not one already sent. What
+/// waited before is unknown, and a restart doesn't start the wait again.
 #[tokio::test]
 async fn opening_a_layout_4_index_dates_what_is_queued() {
     let (dir, s) = store("wait-layout").await;
@@ -250,6 +251,14 @@ async fn opening_a_layout_4_index_dates_what_is_queued() {
         put(&s, k, k.as_bytes()).await;
     }
     send(&s, "bkt", "sent").await;
+    for (k, body) in [
+        ("slow", &b"cold"[..]),
+        ("slow-empty", b""),
+        ("slow-sent", b""),
+    ] {
+        put_class(&s, "bkt", k, body, StorageClass::StandardIa).await;
+    }
+    send(&s, "bkt", "slow-sent").await;
     let places = s.inner.index.backup_recount().unwrap().1.queue;
     s.inner.index.forget_waits().unwrap();
     drop(s);
@@ -260,8 +269,10 @@ async fn opening_a_layout_4_index_dates_what_is_queued() {
     assert_backup_exact(&s);
     assert_eq!(s.inner.index.backup_recount().unwrap().1.queue, places);
     let w = s.waiting_files().await.unwrap();
-    assert_eq!((w.files, w.bytes), (2, 2));
+    assert_eq!((w.files, w.bytes), (3, 2), "a, b and slow-empty");
     assert!(w.since_unix.unwrap() >= before);
+    assert!(since(&s, "slow").unwrap() >= before);
+    assert_eq!((since(&s, "sent"), since(&s, "slow-sent")), (None, None));
 
     wait_since(&s, "a", 1_000);
     drop(s);

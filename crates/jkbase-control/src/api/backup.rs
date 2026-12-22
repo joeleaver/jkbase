@@ -11,11 +11,13 @@
 //! ([`AppState::backup_limiter`]), whichever of its projects they name, or none.
 
 use super::*;
-use crate::store::{BackupCopy, CopySchedule, LedgerOwner, LimitLevel};
-use jkbase_backup::ItemKind;
+use crate::store::{
+    BackupCopy, BackupItem, BackupUsage, CopySchedule, LedgerOwner, LimitLevel, db_item_what,
+};
+use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup::{
-    BackedUp, BackupLimit, BackupSummary, CopyTimes, WAITING_PAGE_DEFAULT, WAITING_PAGE_MAX,
-    WaitingWhy,
+    BackedUp, BackupLimit, BackupSummary, CopyTimes, LastCopy, WAITING_PAGE_DEFAULT,
+    WAITING_PAGE_MAX, WaitingWhy,
 };
 
 pub(super) async fn get_project_backup(
@@ -98,17 +100,38 @@ async fn summary(state: &AppState, project: &Project, now: u64) -> anyhow::Resul
         tracing::warn!(project_id = %id, error = %e, "waiting files' figures unavailable");
         None
     });
+    // Read after the files' figures: a copy they know of is in the catalogue by now.
+    let live = state.store.live_backup_items(project)?;
+    let mut items = Vec::new();
+    let mut last = LastGood::None;
+    for (item, row) in &live {
+        let (shown, good) = item_state(state, item, row, now)?;
+        if row.kind == ItemKind::Files {
+            last = good;
+        }
+        items.push(shown);
+    }
+    if let Some(f) = files.as_mut() {
+        f.files.copy = last_copy(f.files.copy, last);
+    }
     let mut limit = None;
     if on {
+        let has_store = files.is_none_or(|f| f.files.copy != LastCopy::NoStore);
+        // Told from what the project has, not only from what a copy was tried of.
+        if has_store && !live.iter().any(|(_, i)| i.kind == ItemKind::Files) {
+            items.push(uncopied(ItemKind::Files));
+        }
+        let db = state.store.db_incarnation(id)?;
+        let what = db.map(|d| db_item_what(&d.incarnation));
+        if what.is_some_and(|w| !live.iter().any(|(_, i)| i.what == w)) {
+            items.push(uncopied(ItemKind::Database));
+        }
         let owner = LedgerOwner::of(project.tenant_id.as_deref(), id);
         let u = state.store.backup_usage(owner, now)?;
-        let full = u.state.level == LimitLevel::Full;
-        // Since a restart no pass may have asked for room yet, but there is none.
-        if let Some(f) = files.as_mut().filter(|_| full)
-            && f.why == Some(WaitingWhy::Queued)
-        {
-            f.why = Some(WaitingWhy::LimitReached);
+        if let Some(f) = files.as_mut() {
+            f.files.why = why(f.files.why, f.refused_bytes, &u);
         }
+        let full = u.is_full();
         limit = Some(BackupLimit {
             used_bytes: u.used().bytes,
             used_files: u.used().files,
@@ -116,51 +139,107 @@ async fn summary(state: &AppState, project: &Project, now: u64) -> anyhow::Resul
             limit_bytes: u.limit.bytes,
             limit_files: u.limit.files,
             used_percent: u.percent(),
-            full_since_unix: full.then_some(u.state.since),
+            full,
+            full_since_unix: (full && u.state.level == LimitLevel::Full).then_some(u.state.since),
         });
     }
+    items.sort_by(|a, b| a.kind.cmp(&b.kind));
     Ok(BackupSummary {
         project_id: id.to_string(),
         on,
-        items: items(state, project, now)?,
+        not_covered: [ItemKind::Mail, ItemKind::Disk]
+            .map(kind_name)
+            .into_iter()
+            .filter(|k| items.iter().all(|i| i.kind != *k))
+            .map(str::to_string)
+            .collect(),
+        items,
         limit,
-        files,
+        files: files.map(|f| f.files),
     })
 }
 
-/// The live items of the project's own incarnation: one deleted under the same name may have
-/// been another tenant's.
-fn items(state: &AppState, project: &Project, now: u64) -> anyhow::Result<Vec<BackedUp>> {
-    let mut out = Vec::new();
-    for (id, item) in state.store.list_backup_items(&project.id)? {
-        if item.retired_unix.is_some()
-            || Some(&item.project_generation) != project.generation.as_ref()
-        {
-            continue;
+/// Why files wait now, the sender's last word being `said`: that the limit holds them back only
+/// if it would refuse what it refused then (`refused` sealed bytes), as copies may have expired
+/// or the quota gone up since; and that it does if nothing fits, though no pass has said so
+/// since a restart.
+fn why(said: Option<WaitingWhy>, refused: Option<u64>, u: &BackupUsage) -> Option<WaitingWhy> {
+    match said? {
+        WaitingWhy::Queued | WaitingWhy::LimitReached => {
+            Some(match u.refuses(refused.unwrap_or(1)) {
+                true => WaitingWhy::LimitReached,
+                false => WaitingWhy::Queued,
+            })
         }
-        let nightly = state
-            .store
-            .good_backup_copy(&id, CopySchedule::Nightly, now)?;
-        let hourly = state
-            .store
-            .good_backup_copy(&id, CopySchedule::Hourly, now)?;
-        let newest = state.store.latest_backup_copy(&id, None, now)?;
-        out.push(BackedUp {
-            kind: match item.kind {
-                ItemKind::Database => "database",
-                ItemKind::Mail => "mail",
-                ItemKind::Disk => "disk",
-                ItemKind::Files => "files",
-            }
-            .into(),
-            since_unix: item.created_unix,
-            nightly: nightly.as_ref().map(times),
-            hourly: hourly.as_ref().map(times),
-            newer_copy_bad: newest.is_some_and(|c| c.verdict.is_some_and(|v| !v.good)),
-        });
+        other => Some(other),
     }
-    out.sort_by(|a, b| a.kind.cmp(&b.kind));
-    Ok(out)
+}
+
+/// What good copies an item has, bad ones and ones no longer kept passed over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LastGood {
+    None,
+    /// Some, but a newer one is of no use.
+    Older,
+    Newest,
+}
+
+/// Whether the last copy knows of every change, `sent` being the engine's word on the last one
+/// sent, good or not.
+fn last_copy(sent: LastCopy, good: LastGood) -> LastCopy {
+    match (sent, good) {
+        (LastCopy::NoStore, _) => LastCopy::NoStore,
+        (_, LastGood::None) => LastCopy::Missing,
+        (LastCopy::Current, LastGood::Older) => LastCopy::Behind,
+        (sent, _) => sent,
+    }
+}
+
+fn kind_name(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Database => "database",
+        ItemKind::Mail => "mail",
+        ItemKind::Disk => "disk",
+        ItemKind::Files => "files",
+    }
+}
+
+/// Something the project has that is to be copied, and no copy was ever begun of.
+fn uncopied(kind: ItemKind) -> BackedUp {
+    BackedUp {
+        kind: kind_name(kind).into(),
+        since_unix: None,
+        nightly: None,
+        hourly: None,
+        newer_copy_bad: false,
+        late: false,
+    }
+}
+
+fn item_state(
+    state: &AppState,
+    id: &ItemId,
+    item: &BackupItem,
+    now: u64,
+) -> anyhow::Result<(BackedUp, LastGood)> {
+    let good = |schedule| state.store.good_backup_copy(id, schedule, now);
+    let (nightly, hourly) = (good(CopySchedule::Nightly)?, good(CopySchedule::Hourly)?);
+    let newest = state.store.latest_backup_copy(id, None, now)?;
+    let found_bad = |c: &BackupCopy| c.verdict.is_some_and(|v| !v.good);
+    let last = match (&newest, nightly.is_some() || hourly.is_some()) {
+        (_, false) => LastGood::None,
+        (Some(c), true) if !found_bad(c) && c.is_kept(now) => LastGood::Newest,
+        _ => LastGood::Older,
+    };
+    let shown = BackedUp {
+        kind: kind_name(item.kind).into(),
+        since_unix: Some(item.created_unix),
+        nightly: nightly.as_ref().map(times),
+        hourly: hourly.as_ref().map(times),
+        newer_copy_bad: newest.as_ref().is_some_and(found_bad),
+        late: state.store.nightly_age(id, item, now)?.late,
+    };
+    Ok((shown, last))
 }
 
 fn times(c: &BackupCopy) -> CopyTimes {

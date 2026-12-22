@@ -4,8 +4,8 @@
 //! the first pass finds out more.
 
 use super::ObjectStoreService;
-use jkbase_common::backup::{FilesWaiting, WaitingFile, WaitingFilesPage, WaitingWhy};
-use jkbase_control::api::WaitingRefused;
+use jkbase_common::backup::{FilesWaiting, LastCopy, WaitingFile, WaitingFilesPage, WaitingWhy};
+use jkbase_control::api::{FilesBackup, WaitingRefused};
 use jkbase_objectstore::{ObjectError, ObjectStore};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,9 +19,10 @@ pub(super) struct BackupState {
     on: AtomicBool,
     /// Nothing can be sent, for any project.
     stopped: AtomicBool,
-    /// What held each project's last pass up, if something did. Written under the project's
-    /// write gate, so a delete, which drains it, forgets the last word.
-    held_up: Mutex<HashMap<String, WaitingWhy>>,
+    /// What held each project's last pass up, if something did, and the sealed bytes the
+    /// owner's limit refused, if it was that. Written under the project's write gate, so a
+    /// delete, which drains it, forgets the last word.
+    held_up: Mutex<HashMap<String, (WaitingWhy, Option<u64>)>>,
 }
 
 impl BackupState {
@@ -29,15 +30,15 @@ impl BackupState {
         self.held_up.lock().unwrap().remove(project_id);
     }
 
-    fn why(&self, project_id: &str) -> WaitingWhy {
+    fn why(&self, project_id: &str) -> (WaitingWhy, Option<u64>) {
         if self.stopped.load(Relaxed) {
-            return WaitingWhy::SendingFailing;
+            return (WaitingWhy::SendingFailing, None);
         }
         let held_up = self.held_up.lock().unwrap();
         held_up
             .get(project_id)
             .copied()
-            .unwrap_or(WaitingWhy::Queued)
+            .unwrap_or((WaitingWhy::Queued, None))
     }
 }
 
@@ -52,11 +53,17 @@ impl ObjectStoreService {
         self.backup_state.stopped.store(stopped, Relaxed);
     }
 
-    /// `project_id`'s pass ended, held up by `why` if it was. The caller is still in its gate.
-    pub(crate) fn backup_held_up(&self, project_id: &str, why: Option<WaitingWhy>) {
+    /// `project_id`'s pass ended, held up by `why` if it was, `refused` being the sealed bytes
+    /// that didn't fit in its owner's limit. The caller is still in its gate.
+    pub(crate) fn backup_held_up(
+        &self,
+        project_id: &str,
+        why: Option<WaitingWhy>,
+        refused: Option<u64>,
+    ) {
         let mut held_up = self.backup_state.held_up.lock().unwrap();
         match why {
-            Some(why) => held_up.insert(project_id.to_string(), why),
+            Some(why) => held_up.insert(project_id.to_string(), (why, refused)),
             None => held_up.remove(project_id),
         };
     }
@@ -92,23 +99,56 @@ impl ObjectStoreService {
     pub(super) async fn files_waiting(
         &self,
         project_id: &str,
-    ) -> Result<Option<FilesWaiting>, String> {
+    ) -> Result<Option<FilesBackup>, String> {
         if !self.backup_state.on.load(Relaxed) {
             return Ok(None);
         }
+        // Its counters one by one, while files are written: the copy's last, so none that came
+        // since is taken for one it holds.
         let read = self.read_store(project_id, |s| async move {
-            Ok((s.waiting_files().await?, s.tier_usage().await?))
+            let (waiting, tier) = (s.waiting_files().await?, s.tier_usage().await?);
+            Ok((waiting, tier, s.backup_copy_seq().await?))
         });
-        let Some((w, tier)) = read.await.map_err(|e| format!("{e:?}"))? else {
-            return Ok(Some(FilesWaiting::default()));
+        let Some((w, tier, (seq, copied))) = read.await.map_err(|e| format!("{e:?}"))? else {
+            let files = FilesWaiting {
+                copy: LastCopy::NoStore,
+                ..FilesWaiting::default()
+            };
+            return Ok(Some(FilesBackup {
+                files,
+                refused_bytes: None,
+            }));
         };
-        Ok(Some(FilesWaiting {
+        let (why, refused_bytes) = match w.files {
+            0 => (None, None),
+            _ => {
+                let (why, refused) = self.backup_state.why(project_id);
+                (Some(why), refused)
+            }
+        };
+        // With no bytes to move they are empty files, which are sent like any other.
+        let to_move = tier.slow_pending_bytes > 0;
+        let files = FilesWaiting {
+            copy: match copied == Some(seq) {
+                true => LastCopy::Current,
+                false => LastCopy::Behind,
+            },
             files: w.files,
             bytes: w.bytes,
             since_unix: w.since_unix,
-            why: (w.files > 0).then(|| self.backup_state.why(project_id)),
-            slow_pending_files: tier.slow_pending_objects,
+            why,
+            slow_pending_files: if to_move {
+                tier.slow_pending_objects
+            } else {
+                0
+            },
             slow_pending_bytes: tier.slow_pending_bytes,
+            slow_files: tier.slow_objects.saturating_sub(tier.slow_pending_objects),
+            slow_bytes: tier.slow_bytes,
+        };
+        Ok(Some(FilesBackup {
+            files,
+            refused_bytes,
         }))
     }
 
@@ -130,7 +170,7 @@ impl ObjectStoreService {
             key: f.key,
             bytes: f.bytes,
             since_unix: f.since_unix,
-            older_backed_up: f.older_backed_up,
+            older_sent: f.older_sent,
         });
         Ok(WaitingFilesPage {
             on: true,

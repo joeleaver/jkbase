@@ -20,11 +20,11 @@ mod slow_tier;
 mod upgrade;
 mod usage;
 
+use access_key::run_access_key;
 use anyhow::Context;
+use auth::run_auth;
 use clap::Subcommand;
 use db::{DbCommand, run_db};
-use access_key::run_access_key;
-use auth::run_auth;
 use deployments::{run_deployments, run_restart, run_rollback};
 use domain::run_domain;
 use l4::run_l4;
@@ -97,10 +97,11 @@ pub enum Command {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
-    /// Show the project's backups off the server: the last good copies, how much of the
-    /// account's limit is used, and whether files wait to be backed up, and why
+    /// Show the project's backups off the server: the last good copies, whether they have every
+    /// file as it is now, what waits to be sent and why, and how much of the account's limit is
+    /// used
     Backup {
-        /// List the files that wait instead, a page at a time
+        /// List the files not sent yet instead, a page at a time
         #[arg(long)]
         files: bool,
         /// With --files: go on after the page that ended with this value
@@ -109,7 +110,7 @@ pub enum Command {
         /// With --files: how many to list (at most 500)
         #[arg(long, requires = "files", default_value_t = jkbase_common::backup::WAITING_PAGE_DEFAULT)]
         limit: usize,
-        /// Print JSON
+        /// Print the server's JSON
         #[arg(long)]
         json: bool,
         /// Project name (inferred from jkbase.toml if not specified)

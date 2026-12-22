@@ -35,12 +35,12 @@ pub trait ObjectStoreHooks: Send + Sync {
         project_id: &'a str,
     ) -> HookFuture<'a, std::result::Result<SlowUsage, String>>;
 
-    /// The project's files not backed up off this server yet; `None` where backups are off. Of
-    /// constant cost, but it may open the project's index.
+    /// How the project's files stand off this server; `None` where backups are off. Of constant
+    /// cost, but it may open the project's index.
     fn backup_files<'a>(
         &'a self,
         _project_id: &'a str,
-    ) -> HookFuture<'a, std::result::Result<Option<FilesWaiting>, String>> {
+    ) -> HookFuture<'a, std::result::Result<Option<FilesBackup>, String>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -59,6 +59,17 @@ pub trait ObjectStoreHooks: Send + Sync {
     fn slow_tier_stats(&self) -> Option<SlowTierStats> {
         None
     }
+}
+
+/// What the object-store service knows of a project's backed-up files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FilesBackup {
+    /// `copy` says only whether the last copy sent holds every change: whether that copy is any
+    /// good is the catalogue's to say.
+    pub files: FilesWaiting,
+    /// Sealed bytes of the version the owner's limit refused when it last stopped the sender,
+    /// if that is why files wait. It may fit by now.
+    pub refused_bytes: Option<u64>,
 }
 
 /// Why a page of waiting files wasn't given.

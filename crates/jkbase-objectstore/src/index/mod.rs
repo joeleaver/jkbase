@@ -216,7 +216,7 @@ pub(crate) const LAYOUT_V3: u64 = 3;
 /// live row without moving the queue and counters with it.
 pub(crate) const LAYOUT_V4: u64 = 4;
 /// Layout 4 plus since when each key waits to go off-host, and how many bytes do. On the first
-/// open of a layout-4 index the wait of every queued key starts then
+/// open of a layout-4 index the wait of every key off-host nowhere starts then
 /// ([`backup_waiting::date_queue`]). A layout-4 binary refuses it: its overwrites would drop
 /// the times and leave the bytes wrong. No copy holds either, so one of layout 4 still
 /// restores ([`check_backup_copy`]); whatever checks copies must take both.

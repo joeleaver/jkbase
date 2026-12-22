@@ -12,8 +12,10 @@
 //! project's drained write gate — what stops the mover) and the boot sweep of unregistered,
 //! untombstoned roots ([`reap_orphan_roots`], before any service runs).
 
-use jkbase_common::backup::{FilesWaiting, WaitingFilesPage};
-use jkbase_control::api::{HookFuture, ObjectStoreHooks, SlowTierStats, SlowUsage, WaitingRefused};
+use jkbase_common::backup::WaitingFilesPage;
+use jkbase_control::api::{
+    FilesBackup, HookFuture, ObjectStoreHooks, SlowTierStats, SlowUsage, WaitingRefused,
+};
 use jkbase_control::store::{LedgerOwner, RemoteDeleteRequest, Store};
 use jkbase_objectstore::{ObjectStore, RemoteRecord, RemoteState};
 use std::collections::HashSet;
@@ -197,7 +199,7 @@ impl ObjectStoreHooks for ObjectStoreService {
     fn backup_files<'a>(
         &'a self,
         project_id: &'a str,
-    ) -> HookFuture<'a, Result<Option<FilesWaiting>, String>> {
+    ) -> HookFuture<'a, Result<Option<FilesBackup>, String>> {
         Box::pin(self.files_waiting(project_id))
     }
 
