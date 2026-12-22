@@ -17,12 +17,12 @@
 mod abandon;
 pub(crate) mod cli;
 mod fetch;
-mod install;
-mod pick;
-mod room;
-mod slow;
+pub(in crate::offsite) mod install;
+pub(in crate::offsite) mod pick;
+pub(in crate::offsite) mod room;
+pub(in crate::offsite) mod slow;
 #[cfg(test)]
-mod tests;
+pub(in crate::offsite) mod tests;
 
 use crate::objectstore_service::is_valid_project_id;
 use crate::slow_remote::config::SlowTargets;
@@ -41,7 +41,7 @@ use tracing::{info, warn};
 
 /// How far past every sequence number known the restored index starts: swaps the lost index made
 /// after its last copy are known to nobody, and no project makes this many.
-const SEQ_MARGIN: u64 = 1 << 32;
+pub(in crate::offsite) const SEQ_MARGIN: u64 = 1 << 32;
 
 /// The key that opens the copy.
 pub(crate) enum Opener {
@@ -254,7 +254,7 @@ pub(crate) async fn restore(
 
 /// The live index's sequence number, 0 if there is none to read: the store may be lost or
 /// broken, which is what restores are for, and [`SEQ_MARGIN`] covers what it alone knew.
-async fn live_seq(live: &Path) -> u64 {
+pub(in crate::offsite) async fn live_seq(live: &Path) -> u64 {
     if !ObjectStore::index_path(live).exists() {
         return 0;
     }

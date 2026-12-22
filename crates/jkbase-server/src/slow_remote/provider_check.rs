@@ -52,6 +52,12 @@ pub(crate) const ORPHAN_GRACE: u64 = 24 * 3600;
 pub(crate) const ORPHAN_PROJECT: &str = "-";
 /// In the object-store directory while any index is being restored from a backup.
 pub(crate) const RESTORE_MARKER: &str = ".index-restore";
+/// In the object-store directory of a machine whose control store was restored from its off-host
+/// copy (`restore-control`), until an operator removes it: the projects' indexes are lost too, so
+/// every slow-tier copy looks unknown, and the restored delete queue may name objects that an
+/// index still to be restored names again. While it is there nothing in the slow tier is deleted
+/// for being unknown or queued.
+pub(crate) const NEW_HOST_HOLD: &str = ".new-host-hold";
 /// Slices of the object-id space, one hex digit each.
 const SHARDS: [char; 16] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
@@ -94,8 +100,16 @@ struct Inventory {
     expected: HashMap<(String, String), Expected>,
 }
 
-fn restoring(objectstore_dir: &Path) -> Result<bool> {
-    std::fs::exists(objectstore_dir.join(RESTORE_MARKER)).context("checking for an index restore")
+/// Whether an index is being restored, or many have yet to be. Not knowing is an error.
+pub(crate) fn restoring(objectstore_dir: &Path) -> Result<bool> {
+    let marked = std::fs::exists(objectstore_dir.join(RESTORE_MARKER))
+        .context("checking for an index restore")?;
+    Ok(marked || new_host_hold(objectstore_dir)?)
+}
+
+/// Whether [`NEW_HOST_HOLD`] is up. Not knowing is an error.
+pub(crate) fn new_host_hold(objectstore_dir: &Path) -> Result<bool> {
+    std::fs::exists(objectstore_dir.join(NEW_HOST_HOLD)).context("checking for a new host's hold")
 }
 
 /// Run the check over every target, for every project the control store lists.

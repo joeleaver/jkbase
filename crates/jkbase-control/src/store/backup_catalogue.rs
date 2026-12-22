@@ -115,7 +115,7 @@ pub struct CopyVerdict {
     pub checked_unix: u64,
 }
 
-const CONTROL_STORE_SENT: &str = "control_store_sent_unix";
+pub(super) const CONTROL_STORE_SENT: &str = "control_store_sent_unix";
 const DAY_SECS: u64 = 24 * 60 * 60;
 /// How far ahead of now a recorded time may be and still be believed: more than a clock kept by
 /// NTP is ever corrected by.

@@ -296,6 +296,9 @@ by itself before it counts as lost, at most 10,000 of them a copy. A part the bu
 and sends it again under a new random name, and the next copy names that one. A copy that failed this way got something done, so the next
 is tried 10 minutes later each time. Any other failure doubles the wait, up to 6 hours.
 
+**After losing the whole server:** `docs/restore-control.md` puts the control store back with only the recovery key.
+Restoring a managed database on a new machine isn't built yet.
+
 **Restoring one project's index and files by hand:** `docs/restore-files.md`. A copy that lacks a part is refused, unless the operator says to go on
 without the objects it held; a slow-tier copy that is gone is only reported, because the backup never held it. With the project's data key each
 part's own key derives from its id, so the part lists are read only for a project that was deleted, whose data key went with it.

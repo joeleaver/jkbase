@@ -28,7 +28,7 @@ struct Ran {
     err: String,
 }
 
-fn private(path: &Path, text: &str) {
+pub(in crate::offsite) fn private(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
@@ -81,7 +81,7 @@ async fn host() -> Host {
 }
 
 #[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(in crate::offsite) struct Logs(pub(in crate::offsite) Arc<Mutex<Vec<u8>>>);
 
 impl Write for Logs {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {

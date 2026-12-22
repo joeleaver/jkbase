@@ -82,7 +82,7 @@ pub(super) async fn check(
 }
 
 /// Every live slow-tier copy `store` names: target and object id.
-pub(super) async fn live_names(store: &ObjectStore) -> Result<Vec<(String, String)>> {
+pub(in crate::offsite) async fn live_names(store: &ObjectStore) -> Result<Vec<(String, String)>> {
     let all = store.all_remote_ids().await?;
     let live = all.into_iter().filter(|r| r.state == RemoteState::Live);
     Ok(live
@@ -92,10 +92,11 @@ pub(super) async fn live_names(store: &ObjectStore) -> Result<Vec<(String, Strin
 }
 
 /// Drop from the delete queue every slow-tier object of `names`, which the restored index names
-/// again: the index it replaces may have let go of one since the copy, and the drainer would
+/// again (or, for `restore-control`, the index here still names, the queue being the restored
+/// part): the index it replaces may have let go of one since the copy, and the drainer would
 /// delete its bytes. If the restore is then given up, the provider check queues again what no
 /// index names; its ledger row was written when it was first queued.
-pub(super) fn keep(control: &Store, names: &[(String, String)]) -> Result<()> {
+pub(in crate::offsite) fn keep(control: &Store, names: &[(String, String)]) -> Result<()> {
     for (target, object) in names {
         control.remote_delete_done(target, object)?;
     }

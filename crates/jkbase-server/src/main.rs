@@ -120,6 +120,11 @@ async fn async_main() -> Result<()> {
         std::process::exit(offsite::restore::cli::run().await);
     }
 
+    // `jkbase-server restore-control …`: the control store itself, onto a new machine.
+    if std::env::args().nth(1).as_deref() == Some("restore-control") {
+        std::process::exit(offsite::restore_control::cli::run().await);
+    }
+
     tracing_subscriber::fmt::init();
 
     let args = Args::parse();
@@ -135,6 +140,7 @@ async fn async_main() -> Result<()> {
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(resolve_hostname);
+    offsite::restore_control::hold::watch(&args.data_dir);
     info!(
         host_id = %host_id,
         region = %args.region,

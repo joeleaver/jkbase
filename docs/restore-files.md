@@ -10,7 +10,8 @@ after the copy was taken is only in the replaced store, which is kept.
   while a server holds it, and keeps a server from starting meanwhile. Listing the copies needs that too. Every
   project is down meanwhile, and in-flight builds are lost.
 - The control store (`jkbase.redb`) and the project must exist: they say which copies there are and whose
-  they are. If the host is lost, restore the control store first.
+  they are. If the host is lost, restore the control store first
+  (`docs/restore-control.md`).
 - If the project was deleted, create it again under the same name and owner first. If its deletion is
   still finishing, start the server and let it.
 - Disk, on the filesystem of `<data-dir>/objectstore`. The replaced store is kept, so there must be room for the
@@ -77,7 +78,8 @@ in an argument. Don't leave it on the server afterwards.
    It first says how old the copy is, and that anything written after it will be missing from the live store,
    then asks you to type the project's id. `--yes` skips the question; without a terminal on standard input (a
    script, or a key piped in) it refuses unless `--yes` is given.
-4. Read the report (below), then start the server: `sudo systemctl start jkbase` (its
+4. Read the report (below). After losing the whole server, go back to `docs/restore-control.md` now: other projects'
+   files and DNS come before the server. Otherwise start it: `sudo systemctl start jkbase` (its
    sockets start with it).
 5. Check the project's files. Then delete the replaced store, whose path the report gives. Nothing deletes
    it for you, and it isn't counted in anyone's quota.

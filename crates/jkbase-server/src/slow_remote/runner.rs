@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 use super::drainer::{drain_project, drain_queue};
 use super::keys::{MoverKeys, reading_key};
 use super::mover::{MoverCtx, PassLimits, Rotation, move_project};
-use super::provider_check::{RESTORE_MARKER, check};
+use super::provider_check::{check, new_host_hold, restoring};
 use super::release::{ReleaseCtx, ReleaseRetries, release_confirmed};
 use super::{now_secs, stats::SlowStats};
 use crate::boot::supervise::supervise_until;
@@ -334,6 +334,11 @@ async fn drain_loop(svc: Arc<ObjectStoreService>, every: Duration, stop: Cancell
             }
             svc.close_store(store).await;
         }
+        // After the projects' own garbage, which no other index names.
+        if new_host_hold(&svc.objectstore_dir()).unwrap_or(true) {
+            info!("slow tier: files are still to be restored on this new host; delete queue held");
+            continue;
+        }
         match drain_queue(svc.control(), targets, stats).await {
             Ok(r) if r.deleted + r.left > 0 => {
                 info!(
@@ -356,11 +361,8 @@ async fn check_loop(svc: Arc<ObjectStoreService>, schedule: Schedule, stop: Canc
     let mut next = schedule.check_first;
     while wait(&stop, next).await {
         next = schedule.check_every;
-        if tokio::fs::try_exists(dir.join(RESTORE_MARKER))
-            .await
-            .unwrap_or(true)
-        {
-            info!("slow tier: an index restore is in progress; provider check skipped");
+        if restoring(&dir).unwrap_or(true) {
+            info!("slow tier: indexes are being restored; provider check skipped");
             continue;
         }
         let run = check(svc.control(), targets, stats, svc.as_ref(), &dir);
