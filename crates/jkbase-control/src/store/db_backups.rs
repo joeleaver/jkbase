@@ -19,7 +19,7 @@ pub enum BackupStatus {
 /// server-authored (derived from `project_id` + `backup_id`); restore resolves an opaque
 /// `backup_id` through the per-project index to this key, so a caller can never point restore
 /// at an arbitrary storage path ([RB6]).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbBackup {
     pub backup_id: String,
     pub project_id: String,
@@ -39,6 +39,69 @@ pub struct DbBackup {
     #[serde(default)]
     pub manifest_summary: String,
     pub status: BackupStatus,
+    /// Set on one that `restore-db` placed from an off-host copy, `None` on every backup taken here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_host: Option<OffHostCopy>,
+}
+
+/// Where a placed backup came from, and whether it has served its purpose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OffHostCopy {
+    /// The name of the copy's record.
+    pub record: String,
+    /// When it was last restored into the project's database; `None`: not yet.
+    #[serde(default)]
+    pub restored_at_ms: Option<u64>,
+}
+
+impl DbBackup {
+    /// Placed from off-host and not restored yet: it may be all that is left of a lost database,
+    /// so nothing prunes it and no limit counts it.
+    pub fn is_waiting(&self) -> bool {
+        (self.off_host.as_ref()).is_some_and(|o| o.restored_at_ms.is_none())
+    }
+
+    /// What retention goes by: a placed backup's data is old, but it was wanted only now.
+    pub fn retained_from_ms(&self) -> u64 {
+        let restored = self.off_host.as_ref().and_then(|o| o.restored_at_ms);
+        self.created_at_ms.max(restored.unwrap_or(0))
+    }
+}
+
+/// A backup to be placed: what [`Store::place_db_backup`] records.
+#[derive(Debug, Clone, Copy)]
+pub struct PlacedBackup<'a> {
+    pub project_id: &'a str,
+    /// The generation it was picked for (P0-CAT-1).
+    pub generation: &'a str,
+    pub backup_id: &'a str,
+    /// The copy's record.
+    pub record: &'a str,
+    pub taken_unix: u64,
+    pub size_bytes: u64,
+    pub summary: &'a str,
+}
+
+fn object_key(project_id: &str, backup_id: &str) -> String {
+    format!("{project_id}/{backup_id}.tar")
+}
+
+/// How many of `project_id`'s backups count towards the cap.
+fn counted(txn: &redb::WriteTransaction, project_id: &str) -> Result<usize> {
+    let index = txn.open_table(DB_BACKUPS_BY_PROJECT)?;
+    let primary = txn.open_table(DB_BACKUPS)?;
+    let (lo, hi) = (format!("{project_id}:"), format!("{project_id};"));
+    let mut n = 0;
+    for entry in index.range(lo.as_str()..hi.as_str())? {
+        let (_, id) = entry?;
+        let row = primary.get(std::str::from_utf8(id.value())?)?;
+        let waiting = match row {
+            Some(v) => serde_json::from_slice::<DbBackup>(v.value())?.is_waiting(),
+            None => false,
+        };
+        n += usize::from(!waiting);
+    }
+    Ok(n)
 }
 
 impl Store {
@@ -46,6 +109,7 @@ impl Store {
 
     /// Hard cap on retained backups per project (retention bound). The nightly loop prunes to
     /// this; on-demand backups past it are refused (mirrors [`Self::MAX_DB_ACCESS_KEYS_PER_PROJECT`]).
+    /// Backups that wait for their restore ([`DbBackup::is_waiting`]) don't count.
     pub const MAX_DB_BACKUPS_PER_PROJECT: usize = 30;
 
     /// Record a new `Pending` backup row (primary + per-project index in one txn). The caller
@@ -67,19 +131,18 @@ impl Store {
             object_key: object_key.to_string(),
             manifest_summary: String::new(),
             status: BackupStatus::Pending,
+            off_host: None,
         };
         let index_key = format!("{project_id}:{backup_id}");
         let txn = self.db.begin_write()?;
         {
-            let lo = format!("{project_id}:");
-            let hi = format!("{project_id};");
-            let mut index = txn.open_table(DB_BACKUPS_BY_PROJECT)?;
-            if index.range(lo.as_str()..hi.as_str())?.count() >= Self::MAX_DB_BACKUPS_PER_PROJECT {
+            if counted(&txn, project_id)? >= Self::MAX_DB_BACKUPS_PER_PROJECT {
                 return Err(anyhow::anyhow!(
                     "backup limit reached ({} per project); prune older backups first",
                     Self::MAX_DB_BACKUPS_PER_PROJECT
                 ));
             }
+            let mut index = txn.open_table(DB_BACKUPS_BY_PROJECT)?;
             let mut primary = txn.open_table(DB_BACKUPS)?;
             if primary.get(backup_id)?.is_some() {
                 return Err(anyhow::anyhow!("backup id collision; retry"));
@@ -104,6 +167,7 @@ impl Store {
         let now = auth::timestamp_ms();
         Ok(self.list_db_backups(project_id)?.iter().any(|b| {
             b.status == BackupStatus::Pending
+                && b.off_host.is_none()
                 && now.saturating_sub(b.created_at_ms) < Self::BACKUP_STALE_MS
         }))
     }
@@ -113,8 +177,82 @@ impl Store {
     /// is never caller-influenced.
     pub fn create_db_backup_auto(&self, project_id: &str, tenant_id: &str) -> Result<DbBackup> {
         let backup_id = auth::generate_backup_id();
-        let object_key = format!("{project_id}/{backup_id}.tar");
+        let object_key = object_key(project_id, &backup_id);
         self.create_db_backup(project_id, tenant_id, &backup_id, &object_key)
+    }
+
+    /// Record a backup that `restore-db` is about to put in the local store: `Pending` until
+    /// [`Self::set_db_backup_status`], owned by the project's present owner. One already recorded
+    /// from the same copy starts over, waiting again. Refuses unless the project is registered
+    /// under `b.generation`, in the same transaction (P0-CAT-1).
+    pub fn place_db_backup(&self, b: PlacedBackup<'_>) -> Result<DbBackup> {
+        let pid = b.project_id;
+        let txn = self.db.begin_write()?;
+        let project = match txn.open_table(PROJECTS)?.get(pid)? {
+            Some(v) => serde_json::from_slice::<Project>(v.value())?,
+            None => anyhow::bail!("no project {pid}"),
+        };
+        anyhow::ensure!(
+            project.generation.as_deref() == Some(b.generation),
+            "project {pid} was re-registered since its copy was picked"
+        );
+        let rec = DbBackup {
+            backup_id: b.backup_id.to_string(),
+            project_id: pid.to_string(),
+            tenant_id: project.tenant_id.unwrap_or_default(),
+            created_at_ms: b.taken_unix.saturating_mul(1000),
+            size_bytes: b.size_bytes,
+            object_key: object_key(pid, b.backup_id),
+            manifest_summary: b.summary.to_string(),
+            status: BackupStatus::Pending,
+            off_host: Some(OffHostCopy {
+                record: b.record.to_string(),
+                restored_at_ms: None,
+            }),
+        };
+        {
+            let mut primary = txn.open_table(DB_BACKUPS)?;
+            if let Some(v) = primary.get(b.backup_id)? {
+                let was: DbBackup = serde_json::from_slice(v.value())?;
+                anyhow::ensure!(
+                    was.project_id == pid
+                        && was.off_host.as_ref().is_some_and(|o| o.record == b.record),
+                    "backup id {} is another backup's",
+                    b.backup_id
+                );
+            }
+            primary.insert(b.backup_id, serde_json::to_vec(&rec)?.as_slice())?;
+            txn.open_table(DB_BACKUPS_BY_PROJECT)?.insert(
+                format!("{pid}:{}", b.backup_id).as_str(),
+                b.backup_id.as_bytes(),
+            )?;
+        }
+        txn.commit()?;
+        Ok(rec)
+    }
+
+    /// The project's database was restored from this backup. A placed one has then served its
+    /// purpose, and ordinary retention applies, from now on; for any other this is a no-op.
+    pub fn record_db_restored(&self, project_id: &str, backup_id: &str) -> Result<()> {
+        if self.get_db_backup(project_id, backup_id)?.is_none() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut primary = txn.open_table(DB_BACKUPS)?;
+            let row = primary
+                .get(backup_id)?
+                .map(|v| serde_json::from_slice::<DbBackup>(v.value()))
+                .transpose()?;
+            if let Some(mut rec) = row.filter(|r| r.project_id == project_id)
+                && let Some(from) = &mut rec.off_host
+            {
+                from.restored_at_ms = Some(auth::timestamp_ms());
+                primary.insert(backup_id, serde_json::to_vec(&rec)?.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Resolve a backup by (`project_id`, `backup_id`) via the per-project index key, so a

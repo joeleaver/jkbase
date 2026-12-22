@@ -6,6 +6,7 @@
 //! secret. The DB stays loopback-only and the admin token never leaves the guest.
 
 use crate::db_backup_store;
+use crate::db_retention::{nightly_due, to_prune};
 use crate::log_shipper::LogShipper;
 use crate::platform::PlatformState;
 use crate::wake::wake_db_reach;
@@ -21,17 +22,9 @@ use tracing::{info, warn};
 /// Hard cap on a backup tar the agent may relay + the host stages ([RB3]). The tar is roughly
 /// the DB's on-disk size (bounded by the RWO data disk); this ceiling fails a runaway/garbage
 /// stream fast, well before it could exhaust host disk under the concurrency bound below.
-const MAX_DB_BACKUP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-/// Retained COMPLETE backups per project (retention bound; the store cap
-/// [`Store::MAX_DB_BACKUPS_PER_PROJECT`] is the backstop).
-const DB_BACKUP_KEEP: usize = 14;
-/// Retained Failed rows per project — enough for the nightly loop's failure backoff to see the
-/// last failure time (so a persistently-failing project retries once per interval, not per tick),
-/// and for the owner to see recent failures, without letting Failed rows wedge the cap.
-const DB_BACKUP_FAILED_KEEP: usize = 3;
-/// Nightly-loop cadence + the age at which a managed DB is due for an automatic backup.
+pub(crate) const MAX_DB_BACKUP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Nightly-loop cadence.
 const DB_BACKUP_TICK: Duration = Duration::from_secs(30 * 60);
-const DB_BACKUP_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Max concurrent backup PULLS across the WHOLE host (on-demand AND nightly share this), so a
 /// tenant spamming on-demand backups — or the nightly fan-out — can't stage many full-DB tars
 /// into off-quota host disk at once (adversarial-review finding).
@@ -459,58 +452,40 @@ async fn do_db_restore(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> 
 
 pub(crate) async fn run_db_restore(ctx: DbBackupCtx, project_id: String, backup_id: String) {
     match do_db_restore(&ctx, &project_id, &backup_id).await {
-        Ok(()) => info!(project = %project_id, backup = %backup_id, "managed-db restore complete"),
+        Ok(()) => {
+            info!(project = %project_id, backup = %backup_id, "managed-db restore complete");
+            if let Err(e) = ctx.store.record_db_restored(&project_id, &backup_id) {
+                warn!(project = %project_id, backup = %backup_id, error = %e, "restore not recorded: a backup placed by restore-db stays until it is restored again");
+            }
+        }
         Err(e) => {
             warn!(project = %project_id, backup = %backup_id, error = %e, "managed-db restore failed")
         }
     }
 }
 
-/// Bound the per-project catalog: keep the newest [`DB_BACKUP_KEEP`] COMPLETE backups + any fresh
-/// (in-flight) Pending row, and delete everything else — all Failed rows, stale Pending rows
-/// (a crashed backup), and Complete rows beyond the retention bound — along with their blobs. Run
-/// after every attempt, so a run of failures can't wedge the row cap and disable backups.
-async fn prune_db_backups(ctx: &DbBackupCtx, project_id: &str) {
-    let backups = match ctx.store.list_db_backups(project_id) {
-        Ok(b) => b, // newest-first
-        Err(_) => return,
-    };
-    let now_ms = std::time::SystemTime::now()
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let mut kept_complete = 0usize;
-    let mut kept_failed = 0usize;
-    for b in backups {
-        use jkbase_control::store::BackupStatus;
-        let keep = match b.status {
-            BackupStatus::Complete => {
-                kept_complete += 1;
-                kept_complete <= DB_BACKUP_KEEP
-            }
-            // A fresh Pending is an in-flight backup — never delete it out from under a running
-            // pull; a stale one (crashed) is swept.
-            BackupStatus::Pending => {
-                now_ms.saturating_sub(b.created_at_ms)
-                    < jkbase_control::store::Store::BACKUP_STALE_MS
-            }
-            // Keep the newest few Failed rows so the nightly backoff can see the last failure;
-            // drop the rest so they can't wedge the cap.
-            BackupStatus::Failed => {
-                kept_failed += 1;
-                kept_failed <= DB_BACKUP_FAILED_KEEP
-            }
-        };
-        if !keep {
-            let _ = ctx.backups.delete(project_id, &b.backup_id).await;
-            let _ = ctx.store.delete_db_backup(project_id, &b.backup_id);
-        }
+        .unwrap_or(0)
+}
+
+/// Bound the per-project catalog ([`to_prune`]), deleting rows along with their blobs. Run after
+/// every attempt, so a run of failures can't wedge the row cap and disable backups.
+async fn prune_db_backups(ctx: &DbBackupCtx, project_id: &str) {
+    let Ok(backups) = ctx.store.list_db_backups(project_id) else {
+        return;
+    };
+    for b in to_prune(backups, now_ms()) {
+        let _ = ctx.backups.delete(project_id, &b.backup_id).await;
+        let _ = ctx.store.delete_db_backup(project_id, &b.backup_id);
     }
 }
 
 /// Nightly automatic backups ([RB12]): each tick, back up every managed-DB project whose newest
-/// TERMINAL (Complete or Failed) backup is older than [`DB_BACKUP_INTERVAL_MS`] (or has none),
-/// skipping any project with a backup already in flight. Concurrency is bounded inside
+/// TERMINAL (Complete or Failed) backup is a day old (or has none, [`nightly_due`]), skipping any
+/// project with a backup already in flight. Concurrency is bounded inside
 /// `run_db_backup` by the host-wide `backup_sem` (shared with on-demand). Considering Failed too
 /// gives a failing project a full interval of backoff instead of re-firing every 30-min tick.
 /// Single-host owns all projects today (mirrors `scheduler_loop`); a future HA layer gates on
@@ -518,10 +493,7 @@ async fn prune_db_backups(ctx: &DbBackupCtx, project_id: &str) {
 pub(crate) async fn db_backup_nightly_loop(ctx: DbBackupCtx) {
     loop {
         tokio::time::sleep(DB_BACKUP_TICK).await;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = now_ms();
         let projects = match ctx.store.list_projects() {
             Ok(p) => p,
             Err(e) => {
@@ -539,19 +511,10 @@ pub(crate) async fn db_backup_nightly_loop(ctx: DbBackupCtx) {
             if matches!(ctx.store.has_active_backup(&pid), Ok(true)) {
                 continue;
             }
-            let due = match ctx.store.list_db_backups(&pid) {
-                Ok(list) => match list.iter().find(|b| {
-                    matches!(
-                        b.status,
-                        jkbase_control::store::BackupStatus::Complete
-                            | jkbase_control::store::BackupStatus::Failed
-                    )
-                }) {
-                    Some(b) => now_ms.saturating_sub(b.created_at_ms) >= DB_BACKUP_INTERVAL_MS,
-                    None => true,
-                },
-                Err(_) => false,
-            };
+            let due = ctx
+                .store
+                .list_db_backups(&pid)
+                .is_ok_and(|all| nightly_due(&all, now_ms));
             if !due {
                 continue;
             }
