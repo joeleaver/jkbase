@@ -58,7 +58,7 @@ impl Usage {
         }
     }
 
-    fn is_zero(&self) -> bool {
+    pub(super) fn is_zero(&self) -> bool {
         self.bytes == 0 && self.files == 0
     }
 }
@@ -175,7 +175,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(
+pub(super) fn decode<T: serde::de::DeserializeOwned>(
     v: Option<redb::AccessGuard<'_, &[u8]>>,
 ) -> Result<Option<T>> {
     v.map(|v| serde_json::from_slice(v.value()))
@@ -232,12 +232,17 @@ fn tail_key(owner: &str, day: u64) -> String {
 /// The tail row of a version sent at `sent`: the first UTC day boundary at or after its lock
 /// runs out. Rounding up costs at most a day of room; rounding down would let an owner at its
 /// limit send again while the old versions are still locked.
-fn expiry_day(sent: u64) -> u64 {
+pub(super) fn expiry_day(sent: u64) -> u64 {
     sent.saturating_add(BACKUP_LOCK_DAYS * DAY).div_ceil(DAY)
 }
 
 /// Add `u` to the owner's tail row expiring on `day`.
-fn add_tail_in(txn: &redb::WriteTransaction, owner: &str, day: u64, u: Usage) -> Result<()> {
+pub(super) fn add_tail_in(
+    txn: &redb::WriteTransaction,
+    owner: &str,
+    day: u64,
+    u: Usage,
+) -> Result<()> {
     let mut tail = txn.open_table(BACKUP_TAIL)?;
     let key = tail_key(owner, day);
     let row: Usage = decode(tail.get(key.as_str())?)?.unwrap_or_default();
@@ -246,7 +251,7 @@ fn add_tail_in(txn: &redb::WriteTransaction, owner: &str, day: u64, u: Usage) ->
 }
 
 /// When the tail row of expiry `day` stops counting (unix secs).
-fn tail_expiry(day: u64) -> u64 {
+pub(super) fn tail_expiry(day: u64) -> u64 {
     day.saturating_mul(DAY)
 }
 

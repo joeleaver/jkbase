@@ -9,6 +9,7 @@
 //! - `multipart`: the multipart-upload operations (a second `impl ObjectStore`).
 //! - `upload`: the streaming write loop and its time budgets.
 //! - `ids`, `validate`: id/time helpers and bucket/key/upload-id validation.
+//! - `restore`: what a hand restore from the off-host backup asks of a staged root.
 //! - `tier`, `tier_types`: the slow tier's API and types; `backup`, `backup_types`: the
 //!   off-host backup's.
 
@@ -19,6 +20,7 @@ mod error;
 mod ids;
 mod multipart;
 mod pending;
+mod restore;
 mod shared;
 #[cfg(test)]
 mod tests;
@@ -35,6 +37,7 @@ pub use backup_types::{
 pub use body::ObjectBody;
 pub use error::ObjectError;
 pub(crate) use ids::{new_id, now_secs};
+pub use restore::NamedObject;
 pub use tier_types::{
     MoveJob, OpenOptions, RemoteCopy, RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord,
     RemoteRetiredHook, RemoteState, RestoreOutcome, SwapOutcome, TierUsage,

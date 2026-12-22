@@ -185,13 +185,13 @@ fn the_latest_copy_is_by_taken_time_and_schedule() {
     let other = s.backup_item("alpha", &g, ItemKind::Mail, "mail").unwrap();
     assert!(s.latest_backup_copy(&files, None).unwrap().is_none());
     s.record_backup_copy(&other, sent("r/m"), 99).unwrap();
-    s.record_files_copy(&files, sent("r/n1"), 10, 1, CopySchedule::Nightly)
+    s.record_files_copy(&files, sent("r/n1"), 10, 1, CopySchedule::Nightly, None)
         .unwrap();
-    s.record_files_copy(&files, sent("r/n2"), 30, 3, CopySchedule::Nightly)
+    s.record_files_copy(&files, sent("r/n2"), 30, 3, CopySchedule::Nightly, None)
         .unwrap();
-    s.record_files_copy(&files, sent("r/h"), 40, 4, CopySchedule::Hourly)
+    s.record_files_copy(&files, sent("r/h"), 40, 4, CopySchedule::Hourly, None)
         .unwrap();
-    s.record_files_copy(&files, sent("r/h0"), 20, 2, CopySchedule::Hourly)
+    s.record_files_copy(&files, sent("r/h0"), 20, 2, CopySchedule::Hourly, None)
         .unwrap();
     let name = |sch| {
         s.latest_backup_copy(&files, sch)

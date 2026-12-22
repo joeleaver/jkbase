@@ -20,9 +20,9 @@ fn files_copies(s: &Store) -> ItemId {
     let item = s
         .backup_item("alpha", &g, ItemKind::Files, "files")
         .unwrap();
-    s.record_files_copy(&item, sent("r/n"), 10, 42, CopySchedule::Nightly)
+    s.record_files_copy(&item, sent("r/n"), 10, 42, CopySchedule::Nightly, None)
         .unwrap();
-    s.record_files_copy(&item, sent("r/h"), 11, 50, CopySchedule::Hourly)
+    s.record_files_copy(&item, sent("r/h"), 11, 50, CopySchedule::Hourly, None)
         .unwrap();
     item
 }
@@ -149,14 +149,14 @@ fn only_files_copies_carry_a_seq_and_only_they_confirm() {
         .backup_item("alpha", &g, ItemKind::Files, "files")
         .unwrap();
     assert!(
-        s.record_files_copy(&mail, sent("r/a"), 1, 7, CopySchedule::Nightly)
+        s.record_files_copy(&mail, sent("r/a"), 1, 7, CopySchedule::Nightly, None)
             .is_err()
     );
     assert!(s.record_backup_copy(&files, sent("r/b"), 1).is_err());
     s.record_backup_copy(&mail, sent("r/m"), 1).unwrap();
     // One record name is one copy.
     assert!(
-        s.record_files_copy(&files, sent("r/m"), 2, 7, CopySchedule::Nightly)
+        s.record_files_copy(&files, sent("r/m"), 2, 7, CopySchedule::Nightly, None)
             .is_err()
     );
     assert_eq!(

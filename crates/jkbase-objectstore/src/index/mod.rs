@@ -50,6 +50,7 @@ mod multipart;
 mod objects;
 mod release;
 mod remote_gc;
+mod restore;
 mod tier;
 
 use crate::cors::CorsConfig;
@@ -71,6 +72,7 @@ use keys::*;
 pub(crate) use mover::RELEASE_BATCH;
 pub use release::ReleaseCandidate;
 use remote_gc::RemotePendingRow;
+pub use restore::{CheckedCopy, check_backup_copy};
 use tier::{replace_object, segments_of};
 
 type Result<T> = std::result::Result<T, ObjectError>;
@@ -306,22 +308,29 @@ via_redb_error!(
     redb::CommitError
 );
 
+/// Run `open` until the file's last user is done with it. The redb file lock outlives the last
+/// handle by the moment its `Drop` takes to flush, so a reopen racing a close can briefly see
+/// "already open": wait it out, up to 2 s.
+fn once_closed(
+    open: impl Fn() -> std::result::Result<Database, redb::DatabaseError>,
+) -> Result<Database> {
+    let mut tries = 0;
+    loop {
+        match open() {
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) if tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return Ok(r?),
+        }
+    }
+}
+
 impl Index {
     /// Open (creating if absent) the index at `path`, with every table present so reads
     /// never meet a missing one.
     pub fn open(path: &Path) -> Result<Self> {
-        // The redb file lock outlives the last handle by the moment its `Drop` takes to
-        // flush, so a reopen racing a close can briefly see "already open": wait it out.
-        let mut tries = 0;
-        let db = loop {
-            match db_builder().create(path) {
-                Err(redb::DatabaseError::DatabaseAlreadyOpen) if tries < 100 => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                r => break r?,
-            }
-        };
+        let db = once_closed(|| db_builder().create(path))?;
         let w = db.begin_write()?;
         macro_rules! open_tables {
             ($w:ident; $($t:ident),*) => {$( $w.open_table($t)?; )*};

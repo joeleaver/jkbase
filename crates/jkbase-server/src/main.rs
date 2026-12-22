@@ -115,6 +115,10 @@ async fn async_main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("gen-build-ca") {
         return boot::gen_build_ca::run();
     }
+    // `jkbase-server restore-files …`: a hand restore, with the server stopped.
+    if std::env::args().nth(1).as_deref() == Some("restore-files") {
+        std::process::exit(offsite::restore::cli::run().await);
+    }
 
     tracing_subscriber::fmt::init();
 

@@ -310,7 +310,7 @@ pub(super) fn backdated(c: &CopyRig, item: &ItemId, name: &str, age: u64, schedu
         version_id: "v".into(),
     };
     c.r.control
-        .record_files_copy(item, sent, now_unix() - age, 1, schedule)
+        .record_files_copy(item, sent, now_unix() - age, 1, schedule, None)
         .unwrap();
 }
 

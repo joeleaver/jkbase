@@ -113,10 +113,15 @@ impl LocalSegments {
     }
 
     fn path(&self, id: &str) -> io::Result<PathBuf> {
-        check_id(id)?;
-        let fan = &hex(&Sha256::digest(id.as_bytes()))[..2];
-        Ok(self.dir.join(fan).join(id))
+        local_path(&self.dir, id)
     }
+}
+
+/// Where a [`LocalSegments`] at `dir` keeps segment `id`.
+pub(crate) fn local_path(dir: &Path, id: &str) -> io::Result<PathBuf> {
+    check_id(id)?;
+    let fan = &hex(&Sha256::digest(id.as_bytes()))[..2];
+    Ok(dir.join(fan).join(id))
 }
 
 #[async_trait]

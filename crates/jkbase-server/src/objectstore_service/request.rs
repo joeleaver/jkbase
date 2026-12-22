@@ -42,7 +42,7 @@ pub(super) fn object_key(path: &str) -> Option<(&str, &str)> {
 /// A valid project id = the slug the control plane mints (`[a-z0-9-]`, 1..=63). Used
 /// both as the store-root path component (must never be empty → the shared parent)
 /// and to skip junk dirs in the multipart sweeper.
-pub(super) fn is_valid_project_id(id: &str) -> bool {
+pub(crate) fn is_valid_project_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 63
         && id

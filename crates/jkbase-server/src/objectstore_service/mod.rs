@@ -54,7 +54,7 @@ use console::{
     console_create_bucket, console_delete_bucket, console_delete_object, console_get_object,
     console_list_buckets, console_list_objects, console_put_object,
 };
-use request::is_valid_project_id;
+pub(crate) use request::is_valid_project_id;
 
 /// How often a project's authoritative on-disk footprint is re-walked. Between
 /// refreshes, write reservations accumulate so the cap holds within the window;

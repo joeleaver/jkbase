@@ -113,6 +113,35 @@ fn euid() -> u32 {
 
 /// Load and check the config at `path`. `domain` is the platform's (`--domain`).
 pub(crate) fn load(path: &Path, domain: &str) -> Result<Setup> {
+    from_file(read_file(path)?, domain).with_context(|| format!("backup config {}", path.display()))
+}
+
+/// What a hand restore reads of the config: the buckets, and where the host key is. Neither the
+/// host key (a restore with the recovery key may have none) nor the work dir is touched.
+pub(crate) struct RestoreSetup {
+    pub(crate) nightly: S3Client,
+    pub(crate) hourly: Option<S3Client>,
+    pub(crate) host_key_file: PathBuf,
+}
+
+/// [`load`] for a hand restore. `allow_http` is for tests, whose provider is in-process.
+pub(crate) fn load_for_restore(
+    path: &Path,
+    domain: &str,
+    allow_http: bool,
+) -> Result<RestoreSetup> {
+    let cfg = read_file(path)?;
+    let (nightly, hourly) = check_paths(&cfg)
+        .and_then(|()| clients(&cfg, domain, allow_http))
+        .with_context(|| format!("backup config {}", path.display()))?;
+    Ok(RestoreSetup {
+        nightly,
+        hourly,
+        host_key_file: cfg.host_key_file,
+    })
+}
+
+fn read_file(path: &Path) -> Result<ConfigFile> {
     let meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("backup config {}", path.display()))?;
     if !meta.file_type().is_file() {
@@ -126,12 +155,10 @@ pub(crate) fn load(path: &Path, domain: &str) -> Result<Setup> {
     }
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading backup config {}", path.display()))?;
-    let cfg: ConfigFile = toml::from_str(&text)
-        .with_context(|| format!("parsing backup config {}", path.display()))?;
-    from_file(cfg, domain).with_context(|| format!("backup config {}", path.display()))
+    toml::from_str(&text).with_context(|| format!("parsing backup config {}", path.display()))
 }
 
-fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
+fn check_paths(cfg: &ConfigFile) -> Result<()> {
     for (name, p) in [
         ("credentials_file", &cfg.credentials_file),
         ("host_key_file", &cfg.host_key_file),
@@ -146,7 +173,56 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
     {
         bail!("hourly credentials_file must be an absolute path");
     }
+    Ok(())
+}
+
+/// The nightly bucket's client, and the hourly one's if configured.
+fn clients(
+    cfg: &ConfigFile,
+    domain: &str,
+    allow_http: bool,
+) -> Result<(S3Client, Option<S3Client>)> {
+    let forbid_host = Some(format!("storage.{domain}"));
     let keys = read_key_pair(&cfg.credentials_file, "backup S3")?;
+    let hourly = match &cfg.hourly {
+        None => None,
+        Some(h) => {
+            let endpoint = h.endpoint.as_ref().unwrap_or(&cfg.endpoint);
+            if same_bucket((endpoint, &h.bucket), (&cfg.endpoint, &cfg.bucket))? {
+                bail!("the hourly bucket must not be the nightly one");
+            }
+            let hkeys = read_key_pair(&h.credentials_file, "hourly backup S3")?;
+            if hkeys.access_key_id == keys.access_key_id {
+                bail!("the hourly bucket needs credentials of its own");
+            }
+            let s3 = S3Client::new(S3Config {
+                endpoint: endpoint.clone(),
+                region: h.region.as_ref().unwrap_or(&cfg.region).clone(),
+                bucket: h.bucket.clone(),
+                access_key: hkeys.access_key_id,
+                secret_key: hkeys.secret_access_key.to_string(),
+                allow_http,
+                forbid_host: forbid_host.clone(),
+            })
+            .context("hourly backup S3 endpoint")?;
+            Some(s3)
+        }
+    };
+    let nightly = S3Client::new(S3Config {
+        endpoint: cfg.endpoint.clone(),
+        region: cfg.region.clone(),
+        bucket: cfg.bucket.clone(),
+        access_key: keys.access_key_id,
+        secret_key: keys.secret_access_key.to_string(),
+        allow_http,
+        forbid_host,
+    })
+    .context("backup S3 endpoint")?;
+    Ok((nightly, hourly))
+}
+
+fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
+    check_paths(&cfg)?;
     let host_key = HostKey::load(&cfg.host_key_file)
         .with_context(|| format!("host key {}", cfg.host_key_file.display()))?;
     let keeper: Recipient = cfg.keeper_recipient.parse().context("keeper_recipient")?;
@@ -157,53 +233,20 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
     if keeper.to_string() == recovery.to_string() {
         bail!("keeper_recipient and recovery_recipient must be different keys");
     }
+    let (nightly, hourly) = clients(&cfg, domain, false)?;
     prepare_work_dir(&cfg.work_dir)?;
-    let hourly = match cfg.hourly {
-        None => None,
-        Some(h) => {
-            let endpoint = h.endpoint.unwrap_or_else(|| cfg.endpoint.clone());
-            if same_bucket((&endpoint, &h.bucket), (&cfg.endpoint, &cfg.bucket))? {
-                bail!("the hourly bucket must not be the nightly one");
-            }
-            let hkeys = read_key_pair(&h.credentials_file, "hourly backup S3")?;
-            if hkeys.access_key_id == keys.access_key_id {
-                bail!("the hourly bucket needs credentials of its own");
-            }
-            let s3 = S3Client::new(S3Config {
-                endpoint,
-                region: h.region.unwrap_or_else(|| cfg.region.clone()),
-                bucket: h.bucket,
-                access_key: hkeys.access_key_id,
-                secret_key: hkeys.secret_access_key.to_string(),
-                allow_http: false,
-                forbid_host: Some(format!("storage.{domain}")),
-            })
-            .context("hourly backup S3 endpoint")?;
+    let hourly = hourly
+        .map(|s3| {
             let recipients = vec![keeper.clone(), recovery.clone()];
-            Some(Sender::new(
-                s3,
-                recipients,
-                StorageClass::Standard,
-                cfg.work_dir.clone(),
-            )?)
-        }
-    };
-    let s3 = S3Client::new(S3Config {
-        endpoint: cfg.endpoint,
-        region: cfg.region,
-        bucket: cfg.bucket,
-        access_key: keys.access_key_id,
-        secret_key: keys.secret_access_key.to_string(),
-        allow_http: false,
-        forbid_host: Some(format!("storage.{domain}")),
-    })
-    .context("backup S3 endpoint")?;
+            Sender::new(s3, recipients, StorageClass::Standard, cfg.work_dir.clone())
+        })
+        .transpose()?;
     let class = match cfg.storage_class {
         Class::InfrequentAccess => StorageClass::InfrequentAccess,
         Class::Standard => StorageClass::Standard,
     };
     let sender = Sender::new(
-        s3,
+        nightly,
         vec![keeper, recovery.clone()],
         class,
         cfg.work_dir.clone(),

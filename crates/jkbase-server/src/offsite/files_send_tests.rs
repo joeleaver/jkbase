@@ -17,7 +17,7 @@ pub(crate) const PROJECT: &str = "proj";
 pub(crate) const TENANT: &str = "tenant-f";
 
 pub(crate) struct Rig {
-    _dir: tempfile::TempDir,
+    pub(crate) _dir: tempfile::TempDir,
     pub(crate) control: Store,
     pub(crate) gates: Arc<ProjectWriteGates>,
     pub(crate) svc: Arc<ObjectStoreService>,

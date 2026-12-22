@@ -19,6 +19,7 @@ pub(crate) mod keys;
 mod part_lists;
 mod priority;
 mod queue;
+pub(crate) mod restore;
 mod worker;
 
 use crate::objectstore_service::ObjectStoreService;
