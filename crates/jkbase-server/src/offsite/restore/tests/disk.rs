@@ -160,6 +160,19 @@ fn room_is_what_is_left_above_the_spare() {
     }
 }
 
+/// btrfs reports zero inodes in all, having no fixed number: none to run out of, not none left.
+/// `/proc` reports the same.
+#[test]
+fn a_filesystem_without_a_number_of_inodes_is_not_short_of_them() {
+    assert_eq!(Free::at(Path::new("/proc")).unwrap().files, None);
+    let here = tempfile::tempdir().unwrap();
+    let st = crate::build_disk_budget::statvfs(here.path()).unwrap();
+    assert_eq!(
+        Free::at(here.path()).unwrap().files.is_some(),
+        st.f_files > 0
+    );
+}
+
 /// The estimate against what this machine's filesystem says the same files take.
 #[tokio::test]
 async fn the_estimate_covers_what_real_files_take() {

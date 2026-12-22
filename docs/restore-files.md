@@ -32,6 +32,16 @@ something else is using up the disk, it stops, with the live store unchanged. Wh
 takes room: free some elsewhere and run the same command again, or delete staging (see "If it stops
 halfway") before starting the server.
 
+A stop with files arriving can also leave scratch behind: up to 8 parts, sealed and partly or wholly opened,
+and the copy's index, all in `<data-dir>/objectstore-restore/staging/<id>/scratch`. The next run empties it.
+To get that room back sooner, delete that `scratch` directory, and only it, while the command isn't running;
+that is safe whether or not `.index-restore` exists.
+
+The 1 GiB is also what the control store grows into when the replaced files are counted, after the switch,
+when nothing checks free space any more: about 156 MiB per million files of the replaced store. That fits up
+to about 6 million (the default limit is 1 million objects per project). A project with more needs extra free
+space on the filesystem of `<data-dir>`: keep about 160 MiB free per million files, so 1.6 GiB for 10 million.
+
 ## Which key
 
 | Copy | Key |

@@ -169,3 +169,79 @@ async fn staged_parts_are_hashed_again_and_good_ones_not_fetched_again() {
     d.restored(&d.host(), &copy).await;
     assert_eq!(contents(&d.live()).await, want);
 }
+
+/// What appears in watched directories, by inotify: each name, and whether it was made there
+/// rather than moved in.
+struct Watch(std::fs::File);
+
+impl Watch {
+    fn on<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> Self {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: no pointers; the descriptor is checked and then owned by the `File`.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: just made, and nothing else holds it.
+        let f = unsafe { std::fs::File::from_raw_fd(fd) };
+        for d in dirs {
+            let path = std::ffi::CString::new(d.as_os_str().as_bytes()).unwrap();
+            let mask = libc::IN_CREATE | libc::IN_MOVED_TO;
+            // SAFETY: a live descriptor and a terminated path.
+            let wd = unsafe { libc::inotify_add_watch(f.as_raw_fd(), path.as_ptr(), mask) };
+            assert!(wd >= 0, "{}", d.display());
+        }
+        Self(f)
+    }
+
+    fn seen(mut self) -> Vec<(String, bool)> {
+        use std::io::Read;
+        let (mut out, mut buf) = (Vec::new(), [0; 64 << 10]);
+        loop {
+            let n = match self.0.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return out,
+                r => r.unwrap(),
+            };
+            // Each event: wd, mask, cookie, the name's length, then the name, zero-padded.
+            let mut at = 0;
+            while at < n {
+                let word = |i: usize| u32::from_ne_bytes(buf[at + i..][..4].try_into().unwrap());
+                let (mask, len) = (word(4), word(12) as usize);
+                assert_eq!(mask & libc::IN_Q_OVERFLOW, 0);
+                let name = buf[at + 16..][..len].split(|&b| b == 0).next().unwrap();
+                let name = String::from_utf8_lossy(name).into_owned();
+                out.push((name, mask & libc::IN_CREATE != 0));
+                at += 16 + len;
+            }
+        }
+    }
+}
+
+/// A part is opened in scratch: one cut off midway leaves no piece in the store being restored.
+/// So nothing is ever made in the staged root, whole files are only moved in.
+#[tokio::test]
+async fn parts_only_ever_arrive_whole_in_the_staged_root() {
+    let (d, copy, _, _) = written_to().await;
+    crash(&d, &copy, Fetched).await;
+    let root = d
+        .data
+        .join("objectstore-restore/staging")
+        .join(PROJECT)
+        .join("root");
+    let mut ids = Vec::new();
+    ObjectStore::local_segments(&root, |id, _| ids.push(id.to_string())).unwrap();
+    assert_eq!(ids.len(), 3);
+    let mut dirs = vec![root.clone()];
+    for id in &ids {
+        let part = ObjectStore::segment_path(&root, id).unwrap();
+        std::fs::remove_file(&part).unwrap();
+        dirs.push(part.parent().unwrap().to_path_buf());
+    }
+    let watch = Watch::on(dirs.iter().map(PathBuf::as_path));
+    // Fetched again, into the same staging.
+    crash(&d, &copy, Fetched).await;
+    let seen = watch.seen();
+    assert!(seen.iter().all(|(_, made)| !made), "{seen:?}");
+    for id in &ids {
+        assert!(seen.iter().any(|(name, _)| name == id), "{id}: {seen:?}");
+    }
+}
