@@ -7,7 +7,6 @@ use super::tests::{CopyRig, copy_rig};
 use super::*;
 use crate::offsite::files_send::tests::{PROJECT, TENANT, with_held_put};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 /// Sorts before the rig's tenant.
 const HOSTILE: &str = "a-hostile";
@@ -194,29 +193,13 @@ async fn an_owner_whose_turn_ran_over_sits_out_the_next() {
     c.r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
     sent_project_of(&mut c, "a1", HOSTILE, &["a"]).await;
     drop(project_of(&c, "z1", "z-other").await); // a turn every time: a key to confirm
-    (c.round_wall, c.budget) = (Duration::ZERO, Duration::from_millis(200));
-    let (arrived, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    c.r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
-    let held = 6 * c.budget;
-    tokio::spawn(async move {
-        arrived.notified().await;
-        tokio::time::sleep(held).await;
-        release.notify_one();
-    });
-    // a1's upload may take it more than one turn to come to, on a slow machine.
+    (c.round_wall, c.budget) = (Duration::ZERO, Duration::from_secs(10));
     let mut state = CopyState::default();
-    let mut rounds = 0;
-    while c.r.s3.state().hold_put.is_some() {
-        rounds += 1;
-        assert!(rounds < 200, "nothing was sent");
-        c.copy_round(&mut state).await;
-    }
+    let round = c.copy_round(&mut state);
+    with_held_put(&c.r.s3, 0, 6 * c.budget, round).await;
     assert!(state.turns.job("a1").is_some(), "a1's turn, held up");
 
-    // Six budgets at least, so five turns to sit out.
+    // Six budgets, so five turns to sit out.
     c.budget = COPY_BUDGET;
     for turn in 0..5 {
         let r = c.copy_round(&mut state).await;
