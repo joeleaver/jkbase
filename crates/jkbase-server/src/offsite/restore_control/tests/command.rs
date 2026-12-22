@@ -1,10 +1,10 @@
 //! The command as typed: arguments, standard input, what is printed, exit code.
 
 use super::super::super::restore::cli::Console;
+use super::super::super::restore::interrupt::Interrupt;
 use super::super::super::restore::tests::command::{Logs, private};
 use super::super::cli::run_with;
 use super::super::ending::UNTOUCHED;
-use super::super::interrupt::Interrupt;
 use super::*;
 use std::io::ErrorKind;
 
@@ -296,4 +296,39 @@ async fn an_error_before_the_machine_is_looked_at_says_so() {
     assert_eq!(r.code, 1);
     let want = format!("\n{UNTOUCHED}\n\nError: data dir ");
     assert!(r.err.starts_with(&want), "{}", r.err);
+}
+
+/// A run over the server's own store is cut off once the new one is in place; the next one keeps
+/// that new one. Both are named, and which it was that a cut-off run replaced.
+#[tokio::test]
+async fn every_store_kept_is_named() {
+    let l = lost().await;
+    let old = Store::open(&l.live()).unwrap();
+    old.record_control_store_sent(4242).unwrap();
+    drop(old);
+    super::crash::crash(&l, Step::Installed, true).await;
+    let first = install::all_kept(&l.data()).unwrap().remove(0);
+    let key = key_file(&l, &l.key());
+    let args = [
+        "--newest",
+        "--yes",
+        "--replace",
+        "--recovery-key-file",
+        &key,
+    ];
+    let r = run(&l, &args, "", false).await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    let mut kept = install::all_kept(&l.data()).unwrap();
+    kept.retain(|p| *p != first);
+    let second = kept.remove(0);
+    assert!(kept.is_empty());
+    let want = format!(
+        "The one that was here is kept: {}\nKept by earlier runs. If one was cut off, the server's \
+         own is among these:\n  {}\n",
+        second.display(),
+        first.display()
+    );
+    assert!(r.out.contains(&want), "{}", r.out);
+    let first = Store::open(&first).unwrap();
+    assert_eq!(first.control_store_sent_unix().unwrap(), Some(4242));
 }

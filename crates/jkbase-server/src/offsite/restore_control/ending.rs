@@ -4,7 +4,7 @@
 //! What this run knows, it recorded as it did it ([`Live`]): a file that is or isn't there has more
 //! than one story. What others may have left or taken is looked at when the run ends.
 
-use super::install::LIVE;
+use super::install::{self, LIVE, REPLACED};
 use super::{STAGING, disk, hold};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,12 @@ const GUIDE: &str = "docs/restore-control.md";
 /// The ending of a run that stopped before it had the data dir to itself.
 pub(super) const UNTOUCHED: &str =
     "This run changed nothing. Don't start the server until a restore has finished.";
+
+/// Said when a second signal ends a run while it puts things in place.
+pub(super) const HALFWAY: &str = "Stopped halfway, as by a crash. Don't start the server.\n\
+    Next: run this again; if it says that a control store is there, with --replace. If you don't, \
+    delete control-restore in the data directory: it holds every secret of the platform.\n\
+    See docs/restore-control.md, \"If it stops halfway\".";
 
 /// Which control store is the live one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +58,8 @@ pub(super) struct Ending {
     staging: Option<PathBuf>,
     /// By any run.
     set_aside: Vec<PathBuf>,
+    /// Stores kept beside the live one, by any run.
+    kept: Vec<PathBuf>,
     /// What this run couldn't take back or find out.
     problems: Vec<String>,
 }
@@ -65,6 +73,10 @@ impl Ending {
             problems.push(format!("looking for {}*: {e:#}", disk::ASIDE));
             Vec::new()
         });
+        let kept = install::all_kept(data).unwrap_or_else(|e| {
+            problems.push(format!("looking for {REPLACED}*: {e:#}"));
+            Vec::new()
+        });
         Self {
             live,
             appeared: live == Live::Nothing && there(&data.join(LIVE)),
@@ -72,6 +84,7 @@ impl Ending {
             hold,
             staging: Some(staging).filter(|s| there(s)),
             set_aside,
+            kept,
             problems,
         }
     }
@@ -125,6 +138,16 @@ impl fmt::Display for Ending {
                 "Nothing deletes them. If a run was cut off, files of projects that belong here may be \
                  among them: put those back before the hold is removed (the guide says how)."
             )?;
+        }
+        if !self.kept.is_empty() {
+            writeln!(
+                f,
+                "Control stores that this run or an earlier one kept, any of which may have the only \
+                 keys to some files, are:"
+            )?;
+            for store in &self.kept {
+                writeln!(f, "  {}", store.display())?;
+            }
         }
         if let Some(s) = &self.staging {
             writeln!(

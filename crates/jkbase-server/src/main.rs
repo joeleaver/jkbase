@@ -121,6 +121,11 @@ async fn async_main() -> Result<()> {
         std::process::exit(offsite::restore::cli::run().await);
     }
 
+    // `jkbase-server restore-db …`: managed databases' backups, from their off-host copies.
+    if std::env::args().nth(1).as_deref() == Some("restore-db") {
+        std::process::exit(offsite::restore_db::cli::run().await);
+    }
+
     // `jkbase-server restore-control …`: the control store itself, onto a new machine.
     if std::env::args().nth(1).as_deref() == Some("restore-control") {
         std::process::exit(offsite::restore_control::cli::run().await);

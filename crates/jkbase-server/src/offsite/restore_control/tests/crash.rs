@@ -141,9 +141,10 @@ async fn a_signal_cleans_up_or_waits() {
     let l = lost().await;
     let stop = Interrupt::default();
     let staging = l.data().join(STAGING);
+    let said = std::cell::RefCell::new(Vec::new());
     let at_question = |_: &SnapshotFacts, _: &[String]| {
         assert!(staging.join(install::LIVE).exists());
-        assert_eq!(stop.hit(&mut Vec::new(), || 7), Some(7));
+        assert_eq!(stop.hit(&mut *said.borrow_mut(), || 7), Some(7));
         assert!(!staging.exists());
         bail!("the process ended")
     };
@@ -152,19 +153,64 @@ async fn a_signal_cleans_up_or_waits() {
         r.confirm = &at_question;
     })
     .await;
-    let placing = |s| {
-        if matches!(s, Step::Guarded | Step::Kept | Step::Installed) {
-            assert_eq!(stop.hit(&mut Vec::new(), || 7), None, "{s:?}");
-            assert!(staging.exists());
-        }
-        Ok(())
-    };
-    l.run(|r| {
-        r.interrupt = Some(&stop);
-        r.after = &placing;
-    })
-    .await
-    .unwrap();
-    l.assert_restored();
-    assert_eq!(stop.hit(&mut Vec::new(), || 7), Some(7));
+    let nothing = endings::said(&l, Live::Nothing, true);
+    let said = String::from_utf8(said.take()).unwrap();
+    assert_eq!(said, format!("\nStopped.\n{nothing}\n"));
+    for at in [Step::Guarded, Step::Kept, Step::Installed] {
+        let l = lost().await;
+        let stop = Interrupt::default();
+        let placing = |s| {
+            if s == at {
+                let mut said = Vec::new();
+                assert_eq!(stop.hit(&mut said, || 7), None, "{s:?}");
+                let said = String::from_utf8(said).unwrap();
+                assert!(said.contains("wait a moment"), "{said}");
+                assert!(l.data().join(STAGING).exists());
+            }
+            Ok(())
+        };
+        l.run(|r| {
+            r.interrupt = Some(&stop);
+            r.after = &placing;
+        })
+        .await
+        .unwrap();
+        l.assert_restored();
+        // Done, and its report not yet out.
+        let mut said = Vec::new();
+        assert_eq!(stop.hit(&mut said, || 7), Some(7));
+        let restored = endings::said(&l, Live::Restored, true);
+        let said = String::from_utf8(said).unwrap();
+        assert_eq!(said, format!("\nStopped.\n{restored}\n"));
+    }
+}
+
+/// Whenever a signal falls while a run begins, it never says that nothing was changed once the
+/// hold is up.
+#[tokio::test]
+async fn a_signal_at_the_start_never_denies_the_hold() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let untouched = format!("\nStopped.\n{}\n", ending::UNTOUCHED);
+    for _ in 0..100 {
+        let dir = tempfile::tempdir().unwrap();
+        let hold = hold::path(&dir.path().join("objectstore"));
+        let (stop, done) = (Interrupt::default(), AtomicBool::new(false));
+        stop.idle(ending::UNTOUCHED.into());
+        std::thread::scope(|s| {
+            let signals = s.spawn(|| {
+                while !done.load(Relaxed) {
+                    let mut said = Vec::new();
+                    let up = stop.hit(&mut said, || hold.exists()).unwrap();
+                    assert!(!up || said != untouched.as_bytes());
+                }
+            });
+            // It awaits nothing.
+            let run = run_on(dir.path(), false, &stop, async |_| bail!("enough"));
+            let ended = futures_util::FutureExt::now_or_never(run);
+            done.store(true, Relaxed);
+            assert!(ended.unwrap().is_err());
+            signals.join().unwrap();
+        });
+        assert!(hold.exists());
+    }
 }

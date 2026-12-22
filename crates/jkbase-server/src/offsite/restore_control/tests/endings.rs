@@ -48,7 +48,7 @@ fn aside_dirs(l: &Lost) -> Vec<PathBuf> {
 }
 
 /// All that is said, for the control store that is `live`.
-fn said(l: &Lost, live: Live, hold_up: bool) -> String {
+pub(super) fn said(l: &Lost, live: Live, hold_up: bool) -> String {
     let hold = l.hold();
     let hold = hold.display();
     let mut s = String::from(match live {
@@ -78,6 +78,14 @@ fn said(l: &Lost, live: Live, hold_up: bool) -> String {
         }
         s += "Nothing deletes them. If a run was cut off, files of projects that belong here may \
               be among them: put those back before the hold is removed (the guide says how).\n";
+    }
+    let kept = install::all_kept(&l.data()).unwrap();
+    if !kept.is_empty() {
+        s += "Control stores that this run or an earlier one kept, any of which may have the only \
+              keys to some files, are:\n";
+        for p in kept {
+            s += &format!("  {}\n", p.display());
+        }
     }
     if hold_up {
         s += &format!(

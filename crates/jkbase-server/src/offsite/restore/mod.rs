@@ -16,8 +16,9 @@
 
 mod abandon;
 pub(crate) mod cli;
-mod fetch;
+pub(in crate::offsite) mod fetch;
 pub(in crate::offsite) mod install;
+pub(in crate::offsite) mod interrupt;
 pub(in crate::offsite) mod pick;
 pub(in crate::offsite) mod room;
 pub(in crate::offsite) mod slow;

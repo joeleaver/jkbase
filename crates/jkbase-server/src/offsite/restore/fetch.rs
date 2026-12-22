@@ -21,7 +21,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryStreamExt};
 use jkbase_backup::record::open_record;
 use jkbase_backup::{
-    CopyRecord, Error as BackupError, FileRef, FileRole, ItemKind, fetch_envelope, fetch_file,
+    CopyRecord, Error as BackupError, FileRef, FileRole, fetch_envelope, fetch_file,
     fetch_part_list,
 };
 use jkbase_control::store::{CopySchedule, DataKeyState, Store};
@@ -140,10 +140,7 @@ pub(super) async fn fetch(
     let (main, record, key) = open_copy(control, own, opener, picked).await?;
     let copy = st.scratch.join("index.redb");
     let room = Room::new(disk, &st.root)?;
-    room.ensure(room.to_fetch(main.data_size, main.sealed_size))?;
-    tries(|| fetch_file(own, &main, &st.scratch, &copy))
-        .await
-        .map_err(needed("index"))?;
+    fetch_main(own, &main, &st.scratch, &copy, room, "index").await?;
     let seq = picked
         .copy
         .index_seq
@@ -192,9 +189,26 @@ pub(super) async fn fetch(
     })
 }
 
-/// The copy's index file, its record (with the recovery key) and the data key that seals its
-/// parts (when it is the project's present one).
-async fn open_copy(
+/// Fetch the copy's main file, `what` it is, to `dst` by way of `scratch`: whole, and checked
+/// against its hash. Readable only by us, as is all in `scratch`.
+pub(in crate::offsite) async fn fetch_main(
+    own: &S3Client,
+    main: &FileRef,
+    scratch: &Path,
+    dst: &Path,
+    room: Room<'_>,
+    what: &str,
+) -> Result<()> {
+    room.ensure(room.to_fetch(main.data_size, main.sealed_size))?;
+    tokio::select! {
+        done = tries(|| fetch_file(own, main, scratch, dst)) => done.map_err(needed(what)),
+        low = room.watch() => Err(low),
+    }
+}
+
+/// The copy's main file, its record (with the recovery key) and the data key that seals its
+/// files (when it is the project's present one).
+pub(in crate::offsite) async fn open_copy(
     control: &Store,
     own: &S3Client,
     opener: &Opener,
@@ -237,9 +251,9 @@ async fn open_copy(
                 .map_err(needed("record"))?;
             let record = open_record(identity, &sealed)
                 .context("opening the copy's record (is this the recovery key?)")?;
-            let main = record.main().context("a record with no index")?.clone();
+            let main = record.main().context("a record with no main file")?.clone();
             let as_recorded = record.item == picked.item
-                && record.kind == ItemKind::Files
+                && record.kind == picked.kind
                 && record.schedule == record_schedule(row.schedule)
                 && record.index_seq == row.index_seq
                 && record.taken_unix == row.taken_unix
@@ -428,23 +442,29 @@ async fn fetch_part(s3: &S3Client, st: &Staging, segment: &str, f: &FileRef) -> 
 
 /// Whether `dst` is already `f`'s data. Anything else there is removed.
 async fn holds(dst: &Path, f: &FileRef) -> Result<bool> {
+    let there = same(dst, f).await?;
+    if there == Some(false) {
+        std::fs::remove_file(dst)?;
+    }
+    Ok(there == Some(true))
+}
+
+/// Whether the file at `dst` is `f`'s data; `None`: there is no file.
+pub(in crate::offsite) async fn same(dst: &Path, f: &FileRef) -> Result<Option<bool>> {
     let (dst, size, sha) = (dst.to_path_buf(), f.data_size, f.data_sha256.clone());
     tokio::task::spawn_blocking(move || {
         let mut file = match std::fs::File::open(&dst) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        if file.metadata()?.len() == size {
-            let mut h = Sha256::new();
-            std::io::copy(&mut file, &mut h)?;
-            let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            if got == sha {
-                return Ok(true);
-            }
+        if file.metadata()?.len() != size {
+            return Ok(Some(false));
         }
-        std::fs::remove_file(&dst)?;
-        Ok(false)
+        let mut h = Sha256::new();
+        std::io::copy(&mut file, &mut h)?;
+        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok(Some(got == sha))
     })
     .await?
 }
