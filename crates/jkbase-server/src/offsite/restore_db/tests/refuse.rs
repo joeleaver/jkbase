@@ -27,6 +27,8 @@ async fn another_projects_database() {
         assert!(e.contains("no copy of a database"), "{e}");
         let out = l.done(&["--all"]).await;
         assert!(!out.contains(&format!("Project {PROJECT}:")), "{out}");
+        let out = l.done(&["--project", PROJECT]).await;
+        assert!(out.contains("of a deleted project of this name"), "{out}");
         let named = ["--project", PROJECT, "--record", &record];
         let e = l.refused(&named).await;
         let why = if tenant == TENANT {
