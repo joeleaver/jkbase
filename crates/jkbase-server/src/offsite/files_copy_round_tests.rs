@@ -7,7 +7,6 @@ use super::tests::{CopyRig, backdated, copy_rig, ids};
 use super::*;
 use crate::offsite::files_send::tests::{PROJECT, TENANT};
 use jkbase_backup::names::{OBJECTS, RECORDS};
-use jkbase_control::store::{Project, ProjectState};
 use std::sync::Arc;
 
 const OTHER: &str = "proj2";
@@ -19,22 +18,7 @@ async fn project(c: &CopyRig, id: &str) -> ObjectStore {
 }
 
 pub(super) async fn project_of(c: &CopyRig, id: &str, tenant: &str) -> ObjectStore {
-    c.r.control
-        .create_project(&Project {
-            id: id.into(),
-            name: id.into(),
-            tenant_id: Some(tenant.into()),
-            current_version: None,
-            state: ProjectState::Stopped,
-            vm_ip: None,
-            domains: Vec::new(),
-            generation: None,
-            offsite_backup: false,
-        })
-        .unwrap();
-    let store = ObjectStore::open(c.r.data_dir().join("objectstore").join(id)).unwrap();
-    store.create_bucket("bkt").await.unwrap();
-    store
+    c.r.project(id, tenant).await
 }
 
 /// Project `id` with `keys` sent off-host under its confirmed data key, ready to copy.

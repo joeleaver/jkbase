@@ -29,16 +29,13 @@ pub(crate) struct Rig {
     pub(crate) state: FilesState,
 }
 
-/// A project (not opted in to off-host backups: its object store is sent regardless) with
-/// bucket `bkt`, its service, and a backup bucket.
-pub(crate) async fn rig() -> Rig {
-    let dir = tempfile::tempdir().unwrap();
-    let control = Store::open(&dir.path().join("ctl.redb")).unwrap();
+/// Register project `id` of `tenant`, not opted in to off-host backups.
+fn add_project(control: &Store, id: &str, tenant: &str) {
     control
         .create_project(&Project {
-            id: PROJECT.into(),
-            name: PROJECT.into(),
-            tenant_id: Some(TENANT.into()),
+            id: id.into(),
+            name: id.into(),
+            tenant_id: Some(tenant.into()),
             current_version: None,
             state: ProjectState::Stopped,
             vm_ip: None,
@@ -47,6 +44,14 @@ pub(crate) async fn rig() -> Rig {
             offsite_backup: false,
         })
         .unwrap();
+}
+
+/// A project (not opted in to off-host backups: its object store is sent regardless) with
+/// bucket `bkt`, its service, and a backup bucket.
+pub(crate) async fn rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let control = Store::open(&dir.path().join("ctl.redb")).unwrap();
+    add_project(&control, PROJECT, TENANT);
     let gates = Arc::new(ProjectWriteGates::default());
     let svc = Arc::new(ObjectStoreService::new(
         dir.path().join("data"),
@@ -176,12 +181,29 @@ impl Rig {
             .unwrap();
     }
 
+    /// Project `id` of `tenant`, with no object store.
+    pub(crate) fn add_project(&self, id: &str, tenant: &str) {
+        add_project(&self.control, id, tenant);
+    }
+
+    /// Project `id` of `tenant`, with an object store and no data key.
+    pub(crate) async fn project(&self, id: &str, tenant: &str) -> ObjectStore {
+        self.add_project(id, tenant);
+        let store = ObjectStore::open(self.data_dir().join("objectstore").join(id)).unwrap();
+        store.create_bucket("bkt").await.unwrap();
+        store
+    }
+
     pub(crate) async fn round(&mut self) -> RoundReport {
+        self.round_with(SendLimits::default()).await
+    }
+
+    pub(crate) async fn round_with(&mut self, limits: SendLimits) -> RoundReport {
         let keys = MoverKeys::of(&self.keys);
         let ctx = FilesCtx {
             control: &self.control,
             sender: &self.sender,
-            limits: SendLimits::default(),
+            limits,
         };
         files_round(ctx, keys, &self.svc, &mut self.state)
             .await

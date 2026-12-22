@@ -1,5 +1,6 @@
 //! Whose turn it is to copy an index, and who may keep a copy half done
-//! ([`super::files_copy`] does the copying). Pure bookkeeping, in memory only.
+//! ([`super::files_copy`] does the copying). Pure bookkeeping, in memory only. Sending files
+//! shares its turns the same way, without the places ([`super::files_send`]).
 //!
 //! **Everything is shared by owner first** ([`Owner`]), then among that owner's projects:
 //! turns, places and the queue for a place. A tenant is untrusted and may hold any number of

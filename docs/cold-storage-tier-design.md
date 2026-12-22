@@ -338,7 +338,7 @@ The worst delays, with `A` owners that have a copy due or under way (or so many 
 With the measured 4 minutes for `L`, one turn in the worst case is 9 minutes, so three owners fit in a round. A million-object copy needs 8 minutes, the network aside.
 At an 85-minute `P` it is then sure to finish while at most 13 owners have copies to make. On production's disks `L` and `t` are unknown, so that number is too.
 
-So another tenant's number of projects doesn't matter, and up to four owners with big copies wait only for their own turn. **Three things in these bounds have no cap:**
+So another tenant's number of projects doesn't matter, and up to four owners with big copies wait only for their own turn. **Two things in these bounds have no cap:**
 
 - **Accounts.** Registration is open, so one person with many accounts counts as many owners. With 17 accounts, each keeping a copy going for a whole day, they could
   make another tenant's big project wait up to about six and a half days for a place (from the table, at `L` of 4 minutes). A place is then no use without enough turns in its 24 hours:
@@ -346,7 +346,19 @@ So another tenant's number of projects doesn't matter, and up to four owners wit
   that takes about 60 owners for a copy of 15 minutes' work, 20 for one of 30 minutes, and 9 for one of an hour. Nor is the number of projects per account capped, but that only slows their own owner.
 - **The rest of the round**, which is part of `P`. Sending files takes up to about 35 minutes, copies about the same, and the pause between rounds up to 15, so `P` is
   about 85 minutes plus the database copies. Those go first and all of them go, so a tenant with many databases makes every round longer.
-- **Sending files goes round projects, not owners**, so a tenant with many projects still delays when others' new files are sent. A copy names only files already sent.
+
+**Sending files is shared by owner too**, in the same way, as a copy names only files already sent. An owner's turn is 5 minutes, 4 GB or 1,000 versions, whichever is used up
+first, and its projects share it. A version already uploading when the turn ends is finished, and an owner whose turn takes two whole turns or more sits out the extra ones. A project
+cut short because its owner's others had used part of the turn goes first in the next, with a whole one. A round goes round the owners until every project had its pass, or 30 minutes are up.
+With `A` owners that have files to send, and `L` the longest a turn runs over:
+
+| | Worst case |
+|---|---|
+| An owner's next turn, `R` | `ceil(A × (5 min + L) / 30 min) × P`, and `1 + floor(L / 5 min)` times that if its last ran over |
+| A project's next pass | `R × (1 + 2 × own)`, where `own` is how many turns' worth its owner's other projects have to send, one each at most |
+
+Another tenant's number of projects doesn't appear here either, but the number of accounts does. `L` is mostly the upload of one object, so only its owner's storage quota limits it.
+We haven't measured it.
 
 A restart forgets all of this: half-done copies start again, and the bounds count from the restart.
 
