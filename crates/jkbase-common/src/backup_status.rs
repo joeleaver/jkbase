@@ -110,8 +110,10 @@ pub enum ProblemKind {
     NoGoodCopy,
     /// The copy checked last was found bad.
     BadCopy,
-    /// The newest copy isn't at the provider any more, or may not be.
+    /// The newest copy isn't at the provider any more.
     CopyGone,
+    /// The newest copy, or part of it, may not be at the provider any more.
+    CopyInDoubt,
     /// It was deleted, but copies of it still arrive.
     CopiedAfterDelete,
     /// The keeper has alerts about it, and the server's catalogue doesn't know it.

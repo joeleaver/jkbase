@@ -7,11 +7,13 @@
 //!   since is there again, whatever was said before.
 //! - **What a report doesn't say changes nothing**: with no list of files, or for a copy sent since
 //!   that run began.
+//! - **But good is only what the last report calls good.** It has a verdict on every nightly copy it
+//!   can vouch for; one it leaves out is unchecked again, until a report says more.
 
 use super::*;
 use jkbase_backup::report::{CopyName, FileIds, KeeperReport};
 use jkbase_seal::ObjectId;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Why a copy doesn't count as there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +32,8 @@ pub struct CopyAbsent {
     pub why: Absence,
     /// The run that said so first.
     pub since_unix: u64,
+    /// And the last to say so: a check since then that found the copy good read its files.
+    pub said_unix: u64,
 }
 
 impl BackupCopy {
@@ -49,13 +53,13 @@ impl BackupCopy {
     }
 }
 
-/// What one report says of copies being there.
+/// What one report says of copies being there, and of which it says nothing any more.
 struct Said<'a> {
     report: &'a KeeperReport,
     gone: HashSet<&'a CopyName>,
     may_be: HashSet<&'a CopyName>,
-    /// Those with a verdict: they were listed.
-    seen: HashSet<&'a CopyName>,
+    /// Those with a verdict: they were listed. With when they were last found good, if they were.
+    seen: HashMap<&'a CopyName, Option<u64>>,
 }
 
 impl<'a> Said<'a> {
@@ -64,34 +68,60 @@ impl<'a> Said<'a> {
             report,
             gone: report.gone_copies.iter().collect(),
             may_be: report.deleting.copies.iter().collect(),
-            seen: report.verdicts.iter().map(|v| &v.copy).collect(),
+            seen: { report.verdicts.iter() }
+                .map(|v| (&v.copy, v.good.then_some(v.checked_unix)))
+                .collect(),
         }
     }
 
-    /// What `c` is after this report.
-    fn after(&self, c: &BackupCopy) -> Option<CopyAbsent> {
+    /// What `c` is after this report: whether it is there, and what is known of it.
+    fn after(&self, c: &BackupCopy) -> (Option<CopyAbsent>, Option<CopyVerdict>) {
         let name = CopyName {
             record: c.record.name.clone(),
             version_id: c.record.version_id.clone(),
         };
-        let was = c.absent.map(|a| a.why);
-        let why = if self.gone.contains(&name) {
-            Some(Absence::Gone)
-        } else if self.may_be.contains(&name) {
-            Some(Absence::MayBeGone)
-        } else {
-            let seen = self.seen.contains(&name);
-            let was = was.filter(|w| *w == Absence::FileMissing || !seen);
-            match (was, self.main_file(c)) {
-                (None, Some(false)) => Some(Absence::FileMissing),
-                (Some(Absence::FileMissing), Some(true)) => None,
-                _ => was,
-            }
+        let seen = self.seen.get(&name);
+        // Only nightly copies are checked.
+        let left_out = c.schedule == CopySchedule::Nightly && seen.is_none();
+        let verdict = c.verdict.filter(|v| !(v.good && left_out));
+        (self.absent(c, &name, seen.copied()), verdict)
+    }
+
+    fn absent(
+        &self,
+        c: &BackupCopy,
+        name: &CopyName,
+        seen: Option<Option<u64>>,
+    ) -> Option<CopyAbsent> {
+        let run = self.report.run_unix;
+        let say = |why| {
+            Some(CopyAbsent {
+                why,
+                since_unix: c.absent.map_or(run, |a| a.since_unix),
+                said_unix: run,
+            })
         };
-        why.map(|why| CopyAbsent {
-            why,
-            since_unix: c.absent.map_or(self.report.run_unix, |a| a.since_unix),
-        })
+        if self.gone.contains(name) {
+            return say(Absence::Gone);
+        }
+        let file = self.main_file(c);
+        let missing = c.absent.filter(|a| a.why == Absence::FileMissing);
+        if self.may_be.contains(name) {
+            // The file is what the next run may still not see, so that is what stays noted.
+            return say(missing.map_or(Absence::MayBeGone, |a| a.why));
+        }
+        if file == Some(false) {
+            return match c.absent {
+                Some(a) if a.why != Absence::FileMissing && seen.is_none() => c.absent,
+                _ => say(Absence::FileMissing),
+            };
+        }
+        let read_since = |a: CopyAbsent| seen.flatten().is_some_and(|good| good > a.said_unix);
+        match missing {
+            Some(a) if file == Some(true) || read_since(a) => None,
+            Some(_) => c.absent,
+            None => c.absent.filter(|_| seen.is_none()),
+        }
     }
 
     /// Whether `c`'s main file is there for sure, or isn't or may not be; `None` if this says
@@ -118,7 +148,7 @@ impl<'a> Said<'a> {
 }
 
 impl Store {
-    /// Note what `report` says of each copy being there. All of it or, on an error, nothing; the
+    /// Note what `report` says of each copy being there, and which it no longer calls good. All of it or, on an error, nothing; the
     /// same report again changes nothing. A row that can't be read is passed over: it counts as
     /// no copy anywhere. Returns how many copies changed.
     pub fn record_copies_there(&self, report: &KeeperReport) -> Result<usize> {
@@ -129,7 +159,9 @@ impl Store {
             for entry in txn.open_table(BACKUP_COPIES)?.iter()? {
                 let (k, v) = entry?;
                 match serde_json::from_slice::<BackupCopy>(v.value()) {
-                    Ok(c) if said.after(&c) != c.absent => changed.push(k.value().to_string()),
+                    Ok(c) if said.after(&c) != (c.absent, c.verdict) => {
+                        changed.push(k.value().to_string())
+                    }
                     Ok(_) => {}
                     Err(e) => {
                         tracing::error!(copy = k.value(), error = %e, "a backup copy's row can't be read")
@@ -147,7 +179,7 @@ impl Store {
                 let row = copies.get(key.as_str())?.map(|v| v.value().to_vec());
                 let Some(row) = row else { continue };
                 let mut copy: BackupCopy = serde_json::from_slice(&row)?;
-                copy.absent = said.after(&copy);
+                (copy.absent, copy.verdict) = said.after(&copy);
                 copies.insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
             }
         }

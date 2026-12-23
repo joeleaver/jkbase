@@ -16,6 +16,8 @@
 //!   became of it, which takes the first one's place. We may see either or both, or only the first
 //!   if the run was cut off. Its email is told once; what may have gone counts as not there from the
 //!   first on, and as gone once a report says so ([`Store::record_copies_there`]).
+//! - **An unfinished deletion may be carried on for days**, and its email may come with every run:
+//!   it is still told once.
 //! - **How a person hears**: the lines go to the board, where a check outside the server reads
 //!   them and sends an email, and to the log, each about once a day. The server itself sends none.
 
@@ -31,7 +33,7 @@ use intake::{Outbox, Seen};
 use jkbase_backup::ItemId;
 use jkbase_backup::names;
 use jkbase_backup::report::{
-    Alert, Deletion, FileIds, Held, KeeperReport, ReportVerifier, Verdict,
+    Alert, Deletion, Email, FileIds, Held, KeeperReport, ReportVerifier, Verdict,
 };
 use jkbase_common::backup::printable;
 use jkbase_common::backup_status::{BackupStatus, LargeDeletion, ReportSeen, Stored, Went};
@@ -218,9 +220,10 @@ impl Watch {
         let svc = self.files.get().cloned();
         let svc = svc.as_deref();
         let looked = items::look(&self.store, svc, &mut state, &self.set_aside, now).await?;
-        state
-            .emails
-            .retain(|(received, ..)| now.abs_diff(*received) < EMAIL_TOLD_SECS);
+        // Kept for as long as the same one may come again.
+        let unfinished = state.last.as_ref().is_some_and(|l| !l.deleting.is_none());
+        let fresh = |(received, ..): &(u64, u64, Email)| now.abs_diff(*received) < EMAIL_TOLD_SECS;
+        state.emails.retain(|e| unfinished || fresh(e));
         if state != before {
             self.store.put_keeper_state(&state)?;
         }
@@ -236,7 +239,12 @@ impl Watch {
             problems,
             problems_left_out,
             set_aside: looked.set_aside,
-            large_deletions: state.emails.iter().map(large).collect(),
+            large_deletions: state
+                .emails
+                .iter()
+                .filter(|e| fresh(e))
+                .map(large)
+                .collect(),
             ..BackupStatus::default()
         };
         Ok((status, lines))
@@ -330,9 +338,12 @@ impl Watch {
             why.truncate(MOST_OWN);
             why.iter_mut().for_each(|w| clip(w, MESSAGE_BYTES));
         }
-        // Both reports of a run carry its email.
+        // Both reports of a run carry its email, and so may each run until the deletion is done.
+        let unfinished = state.last.as_ref().is_some_and(|l| !l.deleting.is_none());
         if let Some(email) = r.large_deletion {
-            let told = |(_, run, e): &(u64, u64, _)| (*run, e) == (r.run_unix, &email);
+            let told = |(_, run, e): &(u64, u64, Email)| {
+                (*run == r.run_unix && *e == email) || (unfinished && same_but_dates(e, &email))
+            };
             if !state.emails.iter().any(told) {
                 state.emails.push((now, r.run_unix, email));
             }
@@ -420,6 +431,22 @@ impl Recorded {
             _ => {}
         }
     }
+}
+
+/// Whether two emails tell of the same: the keeper writes the day into each.
+fn same_but_dates(a: &Email, b: &Email) -> bool {
+    fn words(text: &str) -> impl Iterator<Item = &str> {
+        let date = |w: &str| {
+            let w = w.trim_end_matches(|c: char| c.is_ascii_punctuation());
+            let shape = |(i, c): (usize, u8)| match i {
+                4 | 7 => c == b'-',
+                _ => c.is_ascii_digit(),
+            };
+            w.len() == 10 && w.bytes().enumerate().all(shape)
+        };
+        text.split_whitespace().filter(move |w| !date(w))
+    }
+    a.subject == b.subject && words(&a.body).eq(words(&b.body))
 }
 
 fn seen(r: &TakenReport) -> ReportSeen {

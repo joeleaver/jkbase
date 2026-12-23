@@ -287,3 +287,46 @@ fn a_databases_newest_copy_gone_is_told() {
     b.s.record_backup_copy(&item, sent("r/2"), 20).unwrap();
     assert_eq!(b.s.db_copy_found_bad(&p, b.now).unwrap(), None);
 }
+
+/// With more files than a report can list, a check that found the copy good after its file was last
+/// missed shows that it is back; an older check doesn't.
+#[test]
+fn a_later_check_brings_a_missing_file_back_without_a_list() {
+    let b = bench();
+    let id = b.copy("r/a", 10, CopySchedule::Nightly);
+    let good = |run, checked| {
+        let mut r = report(run);
+        r.verdicts = vec![verdict("r/a", true, checked)];
+        r
+    };
+    let mut r = good(b.now, b.now);
+    r.gone = FileIds::new([id]);
+    b.take(&r);
+    r.run_unix = b.now + 2 * DAY;
+    b.take(&r);
+    b.take(&good(b.now + 3 * DAY, b.now + DAY));
+    assert_eq!(b.absent("r/a"), Some(Absence::FileMissing));
+    b.take(&good(b.now + 3 * DAY, b.now + 3 * DAY));
+    assert_eq!(b.absent("r/a"), None);
+}
+
+/// Of a name used again only an earlier version went, and is told in words: the file is there.
+#[test]
+fn an_earlier_version_that_went_is_not_the_copy() {
+    let b = bench();
+    let id = b.copy("r/a", 10, CopySchedule::Nightly);
+    let earlier = vec![format!("o/{}: an earlier version", id.to_hex())];
+    let mut r = report(b.now + DAY);
+    r.gone_others = earlier.clone();
+    assert_eq!(b.take(&r), 0);
+    // It was in doubt while only the id was told.
+    r.gone_others = vec![];
+    r.deleting.files = FileIds::new([id]);
+    b.take(&r);
+    assert_eq!(b.absent("r/a"), Some(Absence::FileMissing));
+    let mut r = report(b.now + 2 * DAY);
+    r.gone_others = earlier;
+    r.listed = Some(FileIds::new([id]));
+    b.take(&r);
+    assert_eq!(b.absent("r/a"), None);
+}

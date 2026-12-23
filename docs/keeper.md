@@ -187,8 +187,10 @@ passed over in silence could be the one you meant. The error names the entry.
 - **A copy counts as there until a report gives cause to doubt it:** it was deleted, it was about to be, or its main file isn't
   among those listed. From then on it is nobody's last good copy, and the restore commands' lists say so. It is called gone only
   once a report says it went. If the keeper has seen it since, it counts again.
+- **Good is what the last report calls good.** A copy it gives no verdict on, because the clock was wrong or a listing was cut
+  short, is unknown until the next one does. One found bad stays bad until a later check finds it good.
 - **A run that deletes writes two reports.** The server may see both, only the second, or, if the run was cut off, only the
-  first. Its email is told once. If the first is still the last word after 36 hours, that is an alert.
+  first. Its email is told once, also if the deletion takes several runs. If the first is still the last word after 36 hours, that is an alert.
 - **A copy found bad, or gone while it was the newest, leads to a new one**: the next round sends one, within the day's
   limit. The owner sees it in `jkbase backup`, the operator below. The new copy leaves out files already stored, so if one of *those* is what is
   damaged, the next copy is found bad too, and it needs a person.
@@ -197,7 +199,7 @@ passed over in silence could be the one you meant. The error names the entry.
 what has no good copy, how much each bucket holds, what stops deletion, large deletions, and every alert.
 
 **What is an alert:** no valid report for 3 days; something never copied two days after it was due, with no new copy for two
-days, or no good one for ten; a bad copy; a newest copy that is gone or may be; whatever the keeper itself reports; a
+days, or no good one for ten; a bad copy; a newest copy that is gone, or may be; whatever the keeper itself reports; a
 large deletion (for three days); a report refused; the server not having looked for two hours, or having failed to. Each goes away by itself once its cause is gone, but
 for the next section's.
 

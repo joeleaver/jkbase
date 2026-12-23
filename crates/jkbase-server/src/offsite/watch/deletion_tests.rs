@@ -169,3 +169,85 @@ async fn a_copy_in_doubt_confirms_nothing() {
     b.look(b.now).await;
     assert_eq!(b.confirmed(), Some(42));
 }
+
+/// A deletion that isn't settled is carried on from run to run, its email with it, dated anew each
+/// day: told once, however long that takes. Another email in between is told, and so is the same one
+/// of a later deletion.
+#[tokio::test]
+async fn an_unfinished_deletion_is_told_once() {
+    let mut b = bench().await;
+    let item = copied(&b.r.control, PROJECT, "r/a", 42);
+    let body = |day: u64| {
+        format!(
+            "On 2026-01-{day:02} much was due: 3 of 9. Not before 2026-02-{day:02}; some today."
+        )
+    };
+    let start = b.now;
+    for day in 0..6 {
+        let now = start + day * DAY;
+        let mut r = report(day + 1, now);
+        r.large_deletion = email(&body(day + 1));
+        r.deleting.copies = vec![name("r/a")];
+        b.leave(&r);
+        let s = b.look(now).await;
+        assert_eq!(s.large_deletions.len(), usize::from(day < 3), "{day}");
+        assert_eq!(says(&s, "a large deletion"), day < 3);
+        assert!(!says(&s, "never what became of it"));
+        assert_eq!(absent(&b, &item), Some(Absence::MayBeGone));
+    }
+    let now = start + 6 * DAY;
+    let mut r = report(7, now);
+    r.large_deletion = email("On 2026-01-07 much was due: 4 of 9.");
+    b.leave(&r);
+    assert_eq!(b.look(now).await.large_deletions.len(), 1);
+    let now = now + DAY;
+    let mut r = report(8, now);
+    r.large_deletion = email(&body(8));
+    b.leave(&r);
+    assert_eq!(b.look(now).await.large_deletions.len(), 2);
+}
+
+/// Bad by the listing alone, then the file is back: bad until it is checked again, then good.
+#[tokio::test]
+async fn a_copy_called_bad_by_the_listing_is_good_after_its_next_check() {
+    let mut b = bench().await;
+    let item = copied(&b.r.control, PROJECT, "r/a", 42);
+    let start = b.now;
+    // Each run's day, its verdict, and the day of the check behind it.
+    let runs = [(0, true, 0), (1, false, 1), (2, true, 0), (3, true, 3)];
+    for (seq, (day, good, checked)) in (1..).zip(runs) {
+        let now = start + day * DAY;
+        let mut r = report(seq, now);
+        r.verdicts = vec![verdict("r/a", good, start + checked * DAY)];
+        b.leave(&r);
+        b.look(now).await;
+        assert_eq!(
+            b.verdict_of(&item).unwrap().good,
+            day == 0 || day == 3,
+            "{day}"
+        );
+    }
+}
+
+/// With a wrong clock or a listing cut short the keeper gives no verdict: then nobody knows, and
+/// what was good isn't. The next that has one says so again, from the same check.
+#[tokio::test]
+async fn a_copy_without_a_verdict_is_no_longer_good() {
+    let mut b = bench().await;
+    let item = copied(&b.r.control, PROJECT, "r/a", 42);
+    let checked = b.now;
+    for (seq, has) in [(1, true), (2, false), (3, true)] {
+        let mut r = report(seq, b.now + seq);
+        r.verdicts
+            .extend(has.then(|| verdict("r/a", true, checked)));
+        b.leave(&r);
+        b.look(b.now + seq).await;
+        assert_eq!(b.verdict_of(&item).map(|v| v.good), has.then_some(true));
+    }
+    let mut r = report(4, b.now + 4);
+    r.verdicts = vec![verdict("r/a", false, b.now + 4)];
+    b.leave(&r);
+    b.leave(&report(5, b.now + 5));
+    b.look(b.now + 5).await;
+    assert!(!b.verdict_of(&item).unwrap().good, "a bad one stays bad");
+}

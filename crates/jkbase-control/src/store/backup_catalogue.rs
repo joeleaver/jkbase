@@ -592,12 +592,13 @@ impl Store {
     }
 
     /// How long `item`, whose row is `row`, has gone without a finished nightly copy at `now`;
-    /// one that is no longer there, or may not be, counts for nothing.
+    /// one that isn't there whole counts for nothing, one that only may be gone still does.
     /// A time still to come hides nothing: that copy is passed over for the last that isn't, or
     /// for the item's start, and if that is to come too it is late, as nothing says since when.
     pub fn nightly_age(&self, item: &ItemId, row: &BackupItem, now: u64) -> Result<NightlyAge> {
         let nightly = |c: &BackupCopy| c.schedule == CopySchedule::Nightly;
-        let last = self.newest_copy(item, now, |c| nightly(c) && c.is_kept(now))?;
+        let there = |c: &BackupCopy| c.absent.is_none_or(|a| a.why == Absence::MayBeGone);
+        let last = self.newest_copy(item, now, |c| nightly(c) && there(c))?;
         let ever = last.is_some() || self.newest_copy(item, now, nightly)?.is_some();
         // Its data's time is no later than its end: the safe side if only the end is to come.
         let last_unix = last.map(|c| match is_to_come(c.sent_unix, now) {

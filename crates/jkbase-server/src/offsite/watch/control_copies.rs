@@ -9,9 +9,11 @@ use jkbase_backup::report::{Alert, KeeperReport, Subject, Verdict};
 /// come left out.
 ///
 /// All of it is replaced: a copy the report no longer has a verdict on has gone, or nobody knows any
-/// more that it was good. But if the report has none and the listing was cut short, nothing was seen.
+/// more that it was good. But if the report has none and the listing was cut short, a bad one may
+/// still be there: only the good one is forgotten.
 pub(super) fn note(state: &mut KeeperState, r: &KeeperReport, verdicts: &[&Verdict]) {
     if verdicts.is_empty() && r.kept.is_none() {
+        state.control_good_unix = None;
         return;
     }
     let newest = |good: bool| {

@@ -315,8 +315,8 @@ async fn an_older_bad_control_store_of_the_same_run_is_no_alert() {
     assert!(has(&b.look(b.now).await, ProblemKind::BadCopy, None));
 }
 
-/// A good control-store copy counts only while the reports have it. With nothing listed they say
-/// nothing of it.
+/// A good control-store copy counts only while the reports call it good: left out of a listing cut
+/// short, nobody knows. A bad one stays bad then.
 #[tokio::test]
 async fn a_good_control_store_that_is_gone_counts_no_more() {
     let mut b = bench().await;
@@ -329,7 +329,7 @@ async fn a_good_control_store_that_is_gone_counts_no_more() {
     assert_eq!(known(&b), Some(b.now));
     b.leave(&report(2, b.now));
     b.look(b.now).await;
-    assert_eq!(known(&b), Some(b.now));
+    assert_eq!(known(&b), None);
 
     let mut r = report(3, b.now);
     r.deleting.copies = vec![good.copy.clone()];
@@ -347,6 +347,12 @@ async fn a_good_control_store_that_is_gone_counts_no_more() {
     b.leave(&r);
     b.look(b.now).await;
     assert_eq!(known(&b), None);
+    let mut r = report(6, b.now);
+    r.verdicts = vec![verdict(names::CONTROL_STORE, false, b.now)];
+    b.leave(&r);
+    b.look(b.now).await;
+    b.leave(&report(7, b.now));
+    assert!(has(&b.look(b.now).await, ProblemKind::BadCopy, None));
 }
 
 /// Another copy may first be good and fresh, of which the keeper says nothing: the alert is back once
@@ -376,7 +382,7 @@ async fn a_newest_copy_that_is_gone_is_said_until_the_next() {
     b.leave(&r);
     let s = b.look(b.now).await;
     assert!(has(&s, ProblemKind::CopyGone, Some(PROJECT)), "{s:?}");
-    assert!(says(&s, "gone from the provider, or may be"));
+    assert!(says(&s, "the newest backup is gone from the provider"));
     let g = b.r.control.project_generation(PROJECT).unwrap().unwrap();
     let item =
         b.r.control
@@ -391,4 +397,18 @@ async fn a_newest_copy_that_is_gone_is_said_until_the_next() {
         .record_files_copy(&item, sent, b.now + 1, 43, nightly, None)
         .unwrap();
     assert!(b.look(b.now + 1).await.alerts.is_empty());
+}
+
+/// Named as about to go, it is not said to be gone, nor that no new one came.
+#[tokio::test]
+async fn a_newest_copy_that_may_be_gone_is_not_called_gone() {
+    let mut b = bench().await;
+    copied(&b.r.control, PROJECT, "r/a", 42);
+    let mut r = report(1, b.now);
+    r.deleting.copies = vec![verdict("r/a", true, b.now).copy];
+    b.leave(&r);
+    let s = b.look(b.now).await;
+    let kinds: Vec<_> = s.problems.iter().map(|p| p.what).collect();
+    assert_eq!(kinds, [ProblemKind::CopyInDoubt]);
+    assert!(says(&s, "may be gone from the provider"));
 }

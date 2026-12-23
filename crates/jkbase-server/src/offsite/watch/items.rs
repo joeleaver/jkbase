@@ -24,7 +24,7 @@ use jkbase_backup::report::{Alert, Subject};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup_status::{Problem, ProblemKind};
 use jkbase_control::store::{
-    BackupItem, CopySchedule, KeeperState, Project, Store, db_item_what, is_to_come,
+    Absence, BackupItem, CopySchedule, KeeperState, Project, Store, db_item_what, is_to_come,
 };
 use std::collections::BTreeMap;
 use tracing::{error, warn};
@@ -215,7 +215,11 @@ fn problems(
     }
     let newest = store.latest_backup_copy(id, Some(CopySchedule::Nightly), now)?;
     if let Some(gone) = newest.and_then(|c| c.absent) {
-        add(ProblemKind::CopyGone, gone.since_unix);
+        let what = match gone.why {
+            Absence::Gone => ProblemKind::CopyGone,
+            Absence::MayBeGone | Absence::FileMissing => ProblemKind::CopyInDoubt,
+        };
+        add(what, gone.since_unix);
     }
     // One never copied has said so already.
     let good = store.newest_checked_copy(id, true, now)?;
