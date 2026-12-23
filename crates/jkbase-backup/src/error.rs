@@ -25,4 +25,27 @@ pub enum Error {
     /// What the provider holds isn't what a record says: missing, another size or hash.
     #[error("remote file {name} doesn't match its record: {why}")]
     Mismatch { name: String, why: String },
+    /// The thread doing the work died: says nothing about the data.
+    #[error("a worker thread failed: {0}")]
+    Worker(String),
+}
+
+impl Error {
+    /// Whether the copy itself is at fault: its files were read, and aren't what its record
+    /// says or don't open. Anything else (the provider, this machine's disk or memory) says
+    /// nothing about the copy, so must never count against it.
+    pub fn is_copy_fault(&self) -> bool {
+        use jkbase_seal::SealError;
+        // The operating system's errors carry its number. One without is a decoder's: bytes
+        // that match their hash but don't decompress, or decompress past their named size.
+        let decoder = |e: &std::io::Error| {
+            e.raw_os_error().is_none() && e.kind() != std::io::ErrorKind::OutOfMemory
+        };
+        match self {
+            Self::BadRecord(_) | Self::Mismatch { .. } => true,
+            Self::Seal(SealError::Auth | SealError::Malformed(_) | SealError::Range(_)) => true,
+            Self::Seal(SealError::Io(e)) | Self::Io(e) => decoder(e),
+            _ => false,
+        }
+    }
 }

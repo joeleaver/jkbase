@@ -205,10 +205,16 @@ impl HostKey {
     /// mid-write leaves no file at `path`, so a retry starts clean. The parent must exist.
     pub fn create_file(path: &Path) -> Result<Self> {
         let key = Self::generate();
-        let mut line = Zeroizing::new(B64.encode(key.0));
-        line.push('\n');
+        let line = key.to_secret_line();
         crate::fsio::write_new(path, 0o400, |w| Ok(w.write_all(line.as_bytes())?))?;
         Ok(key)
+    }
+
+    /// The secret as [`HostKey::load`] reads it, for writing a key file once.
+    pub fn to_secret_line(&self) -> Zeroizing<String> {
+        let mut line = Zeroizing::new(B64.encode(self.0));
+        line.push('\n');
+        line
     }
 
     /// Load the key file, refusing one that anyone but its owner could read, a symlink, or

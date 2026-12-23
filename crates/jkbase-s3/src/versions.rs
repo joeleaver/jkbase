@@ -179,6 +179,26 @@ impl S3Client {
         Ok(found)
     }
 
+    /// The provider's own clock (Unix seconds), from the `Date` of a one-entry listing: what a
+    /// caller about to set a lock nobody can shorten checks its clock against.
+    pub async fn provider_time(&self) -> Result<u64> {
+        let resp = self
+            .send(Req {
+                method: Method::GET,
+                key: None,
+                query: vec![
+                    ("versions".into(), String::new()),
+                    ("max-keys".into(), "1".into()),
+                ],
+                headers: vec![],
+                payload_sha256: EMPTY_SHA256.into(),
+                body: Body::Empty,
+            })
+            .await?;
+        let date = crate::objects::header(resp.headers(), "date");
+        crate::time::from_http_date(date.unwrap_or_default())
+    }
+
     /// One page of versions under `prefix`, after `marker` (`(key, version id)`; with an
     /// empty version id, after every version of the key), and where the next one starts.
     async fn version_page(

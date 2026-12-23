@@ -291,3 +291,57 @@ fn debug_output_never_shows_file_keys() {
     let shown = format!("{r:?}");
     assert!(!shown.contains(f.key.to_secret_base64().as_str()));
 }
+
+/// A verdict on a copy may rest only on its bytes: a full disk or a provider that is down must
+/// never make the keeper call a good copy bad.
+#[test]
+fn only_wrong_bytes_are_the_copys_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tmp, f) = sealed(dir.path(), &sample(100_000), Encoding::Zstd);
+    let dst = dir.path().join("out");
+    let fault = |f: &FileRef, src: &Path| open_local(f, src, &dst).unwrap_err().is_copy_fault();
+    let bad = dir.path().join("bad");
+    std::fs::write(&bad, vec![0; f.sealed_size as usize]).unwrap();
+    assert!(fault(&f, &bad));
+    let mut wrong_key = f.clone();
+    wrong_key.key = DataKey::generate().object_key(&f.id);
+    assert!(fault(&wrong_key, tmp.path()));
+    // Sealed as it should be, but what is inside isn't zstd.
+    let (junk, mut not_zstd) = sealed(dir.path(), b"not a zstd frame", Encoding::None);
+    not_zstd.encoding = Encoding::Zstd;
+    assert!(fault(&not_zstd, junk.path()));
+
+    assert!(!fault(&f, &dir.path().join("not there")));
+    // ENOSPC, EIO, EMFILE.
+    for errno in [28, 5, 24] {
+        let e = || std::io::Error::from_raw_os_error(errno);
+        assert!(!Error::Io(e()).is_copy_fault());
+        assert!(!Error::Seal(jkbase_seal::SealError::Io(e())).is_copy_fault());
+    }
+    assert!(!Error::Worker("x".into()).is_copy_fault());
+}
+
+#[tokio::test]
+async fn verify_file_reads_all_and_leaves_nothing() {
+    let (_fake, url) = crate::fake_s3::Provider::serve().await;
+    let s3 = crate::fake_s3::client(&url, "b");
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (tmp, mut f) = sealed(dir.path(), &sample(100_000), Encoding::Zstd);
+    let bytes = std::fs::read(tmp.path()).unwrap();
+    let key = names::object(&f.id);
+    let put = |b: Vec<u8>| s3.put_bytes(&key, b.into(), jkbase_s3::StorageClass::Standard);
+    let good = put(bytes.clone()).await.unwrap().version_id;
+    let mut changed = bytes;
+    *changed.last_mut().unwrap() ^= 1;
+    let bad = put(changed).await.unwrap().version_id;
+    f.version_id = good;
+    verify_file(&s3, &f, work.path()).await.unwrap();
+    f.version_id = bad;
+    let e = verify_file(&s3, &f, work.path()).await.unwrap_err();
+    assert!(e.is_copy_fault(), "{e}");
+    f.version_id = "none".into();
+    let e = verify_file(&s3, &f, work.path()).await.unwrap_err();
+    assert!(!e.is_copy_fault(), "{e}");
+    assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
+}
