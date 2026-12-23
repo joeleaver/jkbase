@@ -213,6 +213,7 @@ fn uncopied(kind: ItemKind) -> BackedUp {
         hourly: None,
         newer_copy_bad: false,
         late: false,
+        out_of_time: None,
     }
 }
 
@@ -238,6 +239,7 @@ fn item_state(
         hourly: hourly.as_ref().map(times),
         newer_copy_bad: newest.as_ref().is_some_and(found_bad),
         late: state.store.nightly_age(id, item, now)?.late,
+        out_of_time: item.out_of_time,
     };
     Ok((shown, last))
 }

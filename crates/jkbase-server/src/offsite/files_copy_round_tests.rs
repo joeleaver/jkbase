@@ -5,7 +5,7 @@
 
 use super::tests::{CopyRig, backdated, copy_rig, ids};
 use super::*;
-use crate::offsite::files_send::tests::{PROJECT, TENANT};
+use crate::offsite::files_send::tests::{PROJECT, TENANT, with_held_put};
 use jkbase_backup::names::{OBJECTS, RECORDS};
 use jkbase_control::store::SentObject;
 use std::sync::Arc;
@@ -249,6 +249,40 @@ async fn a_drain_ends_a_copy_under_way() {
     assert!(c.recorded_lists().await.is_empty());
     c.assert_work_dir_empty();
     drop(drained);
+}
+
+/// The index is read ahead of a new copy's snapshot while its turn lasts; with no time left the
+/// copy starts without.
+#[tokio::test]
+async fn the_index_is_read_before_the_snapshot_if_there_is_time() {
+    let mut c = copy_rig(false).await;
+    c.put_sent(&["a"]).await;
+    c.budget = Duration::from_secs(10);
+    let warmed = |state: &CopyState| state.turns.job(PROJECT).unwrap().0.warmed;
+    let mut state = CopyState::default();
+    // Its first upload outlasts the turn, so the copy is there to be looked at.
+    let outcome = with_held_put(&c.r.s3, 0, c.budget, c.turn(&mut state)).await;
+    assert_eq!(outcome.unwrap(), Outcome::Paused);
+    assert!(warmed(&state).is_some_and(|read| read > 0));
+
+    c.budget = Duration::ZERO;
+    let mut state = CopyState::default();
+    assert_eq!(c.turn(&mut state).await.unwrap(), Outcome::Paused);
+    assert_eq!(warmed(&state), None);
+}
+
+/// A delete that drains the project ends a copy before its snapshot: here one that would fail.
+#[tokio::test]
+async fn a_drain_before_the_snapshot_skips_it() {
+    let mut c = copy_rig(false).await;
+    c.put_sent(&["a"]).await;
+    std::fs::remove_dir_all(&c.work).unwrap();
+    let mut state = CopyState::default();
+    let drain = c.r.gates.drain(PROJECT, Duration::from_secs(30));
+    let (outcome, drained) = tokio::join!(c.turn(&mut state), drain);
+    assert_eq!(outcome.unwrap(), Outcome::Skipped);
+    drop(drained.unwrap());
+    assert!(c.turn(&mut state).await.is_err(), "nowhere to put it");
 }
 
 /// A day's copies are capped per item, and per tenant at that many per live item: either

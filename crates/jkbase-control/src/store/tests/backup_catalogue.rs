@@ -362,6 +362,41 @@ fn an_item_only_noted_needs_no_retire_note() {
     assert_eq!(s.pending_retire_notes().unwrap(), vec![b]);
 }
 
+/// Copies dropped for want of time add up, with the project's files as of the last, until a
+/// nightly one is finished: an hourly one is no nightly. A retired item's, or one's that is gone,
+/// are nobody's to note.
+#[test]
+fn copies_out_of_time_count_until_a_nightly_is_finished() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    let g = generation(&s, "alpha");
+    let a = s
+        .backup_item("alpha", &g, ItemKind::Files, "files")
+        .unwrap();
+    let noted = || {
+        let item = s.get_backup_item(&a).unwrap().unwrap();
+        item.out_of_time.map(|o| (o.copies, o.files))
+    };
+    let finish = |name, schedule| {
+        s.record_files_copy(&a, sent(name), now(), 1, schedule, None)
+            .unwrap()
+    };
+    assert_eq!(noted(), None);
+    for (files, want) in [(7, (1, 7)), (9, (2, 9))] {
+        s.note_copy_out_of_time(&a, files).unwrap();
+        assert_eq!(noted(), Some(want));
+    }
+    finish("r/h", CopySchedule::Hourly);
+    assert_eq!(noted(), Some((2, 9)));
+    finish("r/n", CopySchedule::Nightly);
+    assert_eq!(noted(), None);
+
+    s.tombstone_project("alpha").unwrap().unwrap();
+    s.note_copy_out_of_time(&a, 9).unwrap();
+    assert_eq!(noted(), None);
+    s.note_copy_out_of_time(&ItemId::random(), 9).unwrap();
+}
+
 /// Rows written while the clock was ahead, once it is right: they are no item's latest copy,
 /// whatever came before or after them is, and they use up no allowance. A little ahead is only
 /// a clock being corrected.

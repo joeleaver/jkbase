@@ -1,7 +1,7 @@
 //! What `jkbase backup` prints, for made-up answers of the server.
 
 use super::*;
-use jkbase_common::backup::{BackupLimit, WaitingFile};
+use jkbase_common::backup::{BackupLimit, OutOfTime, WaitingFile};
 
 const NOW: u64 = 1_000_000_000;
 const HOUR: u64 = 3_600;
@@ -21,6 +21,7 @@ fn summary() -> BackupSummary {
             hourly: None,
             newer_copy_bad: false,
             late: false,
+            out_of_time: None,
         }],
         not_covered: vec!["mail".into(), "disk".into()],
         limit: Some(BackupLimit {
@@ -214,6 +215,16 @@ fn missing_late_and_bad_copies_are_said() {
     assert!(text(&s).contains("found bad"));
     s.items[0].late = true;
     assert!(text(&s).contains("LATE: no nightly copy"));
+    assert!(!text(&s).contains("FINISH"));
+    for (copies, want) in [(1, "One was begun"), (3, "3 were begun")] {
+        let files = 512_000;
+        s.items[0].out_of_time = Some(OutOfTime { copies, files });
+        let out = text(&s);
+        assert!(out.contains(want), "{out}");
+        assert!(
+            out.contains("DIDN'T FINISH within the time a copy has: the project had 512000 files")
+        );
+    }
     s.items[0].nightly = None;
     assert!(text(&s).contains("NO good copy yet, first due 3 days ago"));
     s.items[0].kind = "database".into();
