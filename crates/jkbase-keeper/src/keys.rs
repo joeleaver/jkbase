@@ -35,6 +35,14 @@ fn public_line(kind: KeyKind, public: &str) -> String {
     format!("{setting} = \"{public}\"")
 }
 
+/// How the file of a keeper or recovery key begins.
+fn title(kind: KeyKind) -> &'static str {
+    match kind {
+        KeyKind::Keeper => "# jkbase keeper key.",
+        _ => "# jkbase recovery key.",
+    }
+}
+
 const NO_PUBLIC: &str = "a host key has no public half: nothing to put in a config but its path";
 
 /// Make a key of `kind` at `out` (0600, never over an existing file, on disk before this
@@ -46,14 +54,8 @@ pub fn new_key(kind: KeyKind, out: &Path) -> Result<String> {
             let id = Identity::generate();
             let public = id.to_public().to_string();
             // The age form allows comments: a file found years later says what it is.
-            let mut text = Zeroizing::new(format!(
-                "# jkbase {} key. Its public half is\n# {public}\n",
-                if kind == KeyKind::Keeper {
-                    "keeper"
-                } else {
-                    "recovery"
-                }
-            ));
+            let mut text =
+                Zeroizing::new(format!("{} Its public half is\n# {public}\n", title(kind)));
             let secret = id.to_secret_string();
             // Grown once, up front: a reallocation would leave the secret in freed memory.
             text.reserve_exact(secret.len() + 1);
@@ -86,10 +88,23 @@ pub fn public_key(kind: KeyKind, path: &Path) -> Result<String> {
             HostKey::load(path).with_context(ctx)?;
             String::new()
         }
-        KeyKind::Keeper | KeyKind::Recovery => Identity::load(path)
-            .with_context(ctx)?
-            .to_public()
-            .to_string(),
+        KeyKind::Keeper | KeyKind::Recovery => {
+            let id = Identity::load(path).with_context(ctx)?;
+            // Both are the same sort of key; what its file says it is, is all that tells them
+            // apart. One mixed up would put the recovery key's other half in the wrong place.
+            let other = match kind {
+                KeyKind::Keeper => KeyKind::Recovery,
+                _ => KeyKind::Keeper,
+            };
+            let text = jkbase_seal::read_private_file(path).with_context(ctx)?;
+            let says = title(other);
+            anyhow::ensure!(
+                !text.lines().any(|l| l.starts_with(says)),
+                "key file {} says it is another kind of key: \"{says}\"",
+                path.display()
+            );
+            id.to_public().to_string()
+        }
         KeyKind::Signing => ReportKey::load(path)
             .with_context(ctx)?
             .verifier()
@@ -145,5 +160,13 @@ mod tests {
         assert!(public_key(KeyKind::Recovery, &host).is_err());
         assert!(public_key(KeyKind::Host, &rec).is_err());
         assert!(public_key(KeyKind::Signing, &rec).is_err());
+        // The same sort of key, told apart by what the file says; one that says nothing passes.
+        let keeper = dir.path().join("k");
+        new_key(KeyKind::Keeper, &keeper).unwrap();
+        assert!(public_key(KeyKind::Keeper, &rec).is_err());
+        assert!(public_key(KeyKind::Recovery, &keeper).is_err());
+        let text = std::fs::read_to_string(&rec).unwrap();
+        std::fs::write(&rec, text.lines().last().unwrap()).unwrap();
+        public_key(KeyKind::Keeper, &rec).unwrap();
     }
 }

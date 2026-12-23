@@ -16,8 +16,13 @@
 //! **Deleted.** A copy past its keeping whose own lock has run out. A file only when *no copy
 //! still listed names it*, kept or not: so a copy's files go only after the copy itself has
 //! really gone, and a crash or a refused delete in between leaves nothing naming a missing file.
+//!
+//! **Not sure what a copy names, no deletion** ([`blocks`]). That must end, or one damaged
+//! object would stop deletion for good. A copy naming a *damaged* part list is waited for
+//! [`UNREAD_WAIT`]: no program could restore it, so nothing a good copy needs hangs on it. All
+//! else waits for a person, who can give the copy up by name (`discard_records`).
 
-use crate::view::{CLOCK_SLACK, CopyView, DAY, FileVersion, Inventory, Side};
+use crate::view::{CLOCK_SLACK, CopyView, DAY, FileVersion, Inventory, ListState, Side, at};
 use jkbase_backup::report::{CopyName, Subject};
 use std::collections::{BTreeMap, HashMap};
 
@@ -25,6 +30,9 @@ use std::collections::{BTreeMap, HashMap};
 pub const MAX_AHEAD: u64 = 30 * DAY;
 /// Not worth a request: a lock this close to its target is left until tomorrow.
 const CLOSE_ENOUGH: u64 = 3600;
+/// How long a part list must have been found damaged, by every run, before deletion goes on
+/// without it: time for a person to hear and look, should the fault be this machine's.
+pub const UNREAD_WAIT: u64 = 7 * DAY;
 /// Unreadable records named one by one: whoever can write one can write a million.
 const NAMED: usize = 20;
 
@@ -35,6 +43,8 @@ pub struct Known {
     pub good: Option<bool>,
     /// Any check ever called it good.
     pub ever_good: bool,
+    /// Since when a part list it names has been found damaged, every time.
+    pub unread_since: Option<u64>,
 }
 
 pub type Verdicts = HashMap<CopyName, Known>;
@@ -100,7 +110,8 @@ pub fn plan(inv: &Inventory, verdicts: &Verdicts, now: u64) -> Plan {
     p
 }
 
-fn items(inv: &Inventory, verdicts: &Verdicts) -> BTreeMap<Subject, Item> {
+/// Every item with a copy listed.
+pub fn items(inv: &Inventory, verdicts: &Verdicts) -> BTreeMap<Subject, Item> {
     let mut items = BTreeMap::<Subject, Item>::new();
     for (i, c) in copies(inv) {
         let item = items.entry(c.subject).or_default();
@@ -257,7 +268,8 @@ fn due(inv: &Inventory, p: &mut Plan, now: u64) {
 }
 
 /// Why nothing may be deleted on this inventory, however sure the plan looks. Empty means it
-/// may. (The switch, lost notes and the clock are the run's to add.)
+/// may. (The switch, lost notes and the clock are the run's to add.) `now` is the time now, not
+/// the run's start: a copy that arrived since isn't from the future.
 pub fn blocks(inv: &Inventory, verdicts: &Verdicts, now: u64) -> Vec<String> {
     let mut why = inv.gaps.clone();
     // A damaged record, or one of a kind or format newer than this program, could name any file.
@@ -270,34 +282,24 @@ pub fn blocks(inv: &Inventory, verdicts: &Verdicts, now: u64) -> Vec<String> {
     for (_, u) in unknown.into_iter().take(NAMED) {
         why.push(format!(
             "{} can't be opened ({}), so what it names is unknown",
-            crate::view::at(&u.key, &u.at.version),
+            at(&u.key, &u.at.version),
             u.why
         ));
     }
     if inv.copies.iter().all(|c| c.gone) {
         why.push("no copies at all were found".into());
     }
-    for (_, c) in copies(inv) {
-        // Nobody knows what an unreadable part list names. Once a check has found its copy bad
-        // that no longer matters; until then the fault may have been in this one download.
-        let bad = |l: &u32| inv.lists[*l as usize].bad.is_some();
-        let known_bad = verdicts.get(&c.name).is_some_and(|k| k.good == Some(false));
-        if !known_bad && c.lists.iter().any(bad) {
-            why.push(format!(
-                "{} names a part list that can't be read, and hasn't been checked",
-                crate::view::at(&c.name.record, &c.name.version_id)
-            ));
-            continue;
-        }
+    for (_, c) in copies(inv).filter(|(_, c)| !c.discarded) {
         // Once good, files and all, and now not whole: something is deleting, or the listing
         // isn't the bucket's.
         if verdicts.get(&c.name).is_some_and(|k| k.ever_good)
             && let Some(fault) = inv.fault(c)
         {
-            let name = crate::view::at(&c.name.record, &c.name.version_id);
+            let name = at(&c.name.record, &c.name.version_id);
             why.push(format!("{name} was good before, and now {fault}"));
         }
     }
+    why.extend(unread(inv, verdicts, now).waiting);
     let ahead = |t: u64| t > now + CLOCK_SLACK;
     let files = inv.files.iter().filter(|f| ahead(f.at.uploaded)).count();
     let copies = inv.copies.iter().filter(|c| ahead(c.at.uploaded)).count();
@@ -308,6 +310,72 @@ pub fn blocks(inv: &Inventory, verdicts: &Verdicts, now: u64) -> Vec<String> {
         ));
     }
     why
+}
+
+/// Copies naming a part list that can't be read, in words, the first [`NAMED`] by name.
+#[derive(Debug, Default)]
+pub struct Unread {
+    /// What they name is unknown, so nothing may be deleted.
+    pub waiting: Vec<String>,
+    /// Waited for long enough ([`UNREAD_WAIT`]): they go in their time, like any copy.
+    pub given_up: Vec<String>,
+}
+
+pub fn unread(inv: &Inventory, verdicts: &Verdicts, now: u64) -> Unread {
+    let mut out = Unread::default();
+    for (_, c) in copies(inv).filter(|(_, c)| !c.discarded) {
+        // One that was good and now has a fault is never given up without a person ([`blocks`]).
+        if verdicts.get(&c.name).is_some_and(|k| k.ever_good) && inv.fault(c).is_some() {
+            continue;
+        }
+        let lists = || c.lists.iter().map(|l| &inv.lists[*l as usize].state);
+        let name = at(&c.name.record, &c.name.version_id);
+        if lists().any(|s| *s == ListState::Unlisted) {
+            out.waiting.push(format!(
+                "{name} names a part list that is there and wasn't listed: the listing isn't whole"
+            ));
+            continue;
+        }
+        let unknown = lists().find_map(|s| match s {
+            ListState::Unknown(why) => Some(why),
+            _ => None,
+        });
+        if let Some(why) = unknown {
+            out.waiting.push(format!(
+                "{name} names a part list this keeper doesn't understand ({why}): update the \
+                 keeper, or give the copy up in discard_records"
+            ));
+            continue;
+        }
+        let damaged = lists().find_map(|s| match s {
+            ListState::Damaged(why) => Some(why),
+            _ => None,
+        });
+        let Some(why) = damaged else { continue };
+        let since = verdicts.get(&c.name).and_then(|k| k.unread_since);
+        let left = (since.unwrap_or(now) + UNREAD_WAIT).saturating_sub(now);
+        if left == 0 {
+            out.given_up.push(format!(
+                "{name} names a damaged part list ({why}): deletion no longer waits for it"
+            ));
+        } else {
+            out.waiting.push(format!(
+                "{name} names a damaged part list ({why}): deletion waits {} more days for it, \
+                 or until the copy is given up in discard_records",
+                left.div_ceil(DAY)
+            ));
+        }
+    }
+    for all in [&mut out.waiting, &mut out.given_up] {
+        if all.len() > NAMED {
+            let more = all.len() - NAMED;
+            all.truncate(NAMED);
+            all.push(format!(
+                "{more} more copies name part lists that can't be read"
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

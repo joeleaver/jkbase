@@ -83,6 +83,8 @@ fn refuses_what_no_keeper_writes() {
     let cases: Vec<fn(&mut KeeperReport)> = vec![
         |r| r.format = 2,
         |r| r.verdicts[0].copy.record = "o/abc".into(),
+        |r| r.verdicts[0].copy.record = "r/".into(),
+        |r| r.verdicts[0].copy.record = "r/..".into(),
         |r| r.verdicts[0].copy.version_id = String::new(),
         |r| r.verdicts[0].copy.version_id = "a b".into(),
         |r| r.verdicts[0].why = Some("line\nline".into()),

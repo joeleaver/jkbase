@@ -1,15 +1,19 @@
-//! A keeper, a server and a provider, run for many days on a made-up clock. The world knows
+//! A keeper, a server and a provider, run for many days on a made-up clock, which goes on
+//! during a run with every request the provider gets. The world knows
 //! what is true (which copies open, which items live), and after every run checks what must hold
 //! whatever happened: [`World::check`].
 
+mod arrivals;
 mod daily;
+mod damage;
 mod faults;
 mod hostile;
 
 use crate::checker::{Checker, CopyFiles, CopyKind, Outcome as Answer};
+use crate::clock::Clock;
 use crate::config::Setup;
 use crate::fake_s3::{Provider, client};
-use crate::run::{Outcome, run};
+use crate::run::{Outcome, run, run_by};
 use crate::view::DAY;
 use async_trait::async_trait;
 use jkbase_backup::report::{CopyName, KeeperReport, ReportKey, Subject};
@@ -60,7 +64,13 @@ pub struct Sent {
     pub files: Vec<(String, String)>,
 }
 
+/// Each request of a run takes this long, so that all but the shortest last longer than two
+/// clocks may differ.
+const PACE: u64 = 7;
+
 pub struct World {
+    /// When the last run or tick was: days are counted from there, however long the run took.
+    began: u64,
     pub now: u64,
     pub provider: Arc<Provider>,
     pub setup: Setup,
@@ -89,6 +99,7 @@ impl World {
         let state = dir.path().join("state");
         std::fs::create_dir_all(state.join("reports")).unwrap();
         Self {
+            began: START,
             now: START,
             nightly: sender("nightly", StorageClass::InfrequentAccess),
             hourly: sender("hourly", StorageClass::Standard),
@@ -117,8 +128,10 @@ impl World {
     }
 
     pub fn tick(&mut self, secs: u64) {
-        self.now += secs;
-        self.provider.lock().now = self.now;
+        let mut s = self.provider.lock();
+        s.now = s.now.max(self.began + secs);
+        self.now = s.now;
+        self.began = s.now;
     }
 
     pub async fn file(&self, text: &str, role: FileRole) -> FileRef {
@@ -199,12 +212,31 @@ impl World {
         (key, put.version_id)
     }
 
+    /// One keeper run, on the provider's clock, which goes on meanwhile.
+    pub async fn go(&self) -> anyhow::Result<Outcome> {
+        struct Paced<'a>(&'a Provider);
+        impl Drop for Paced<'_> {
+            fn drop(&mut self) {
+                self.0.lock().pace = 0;
+            }
+        }
+        let start = {
+            let mut s = self.provider.lock();
+            s.pace = PACE;
+            s.now
+        };
+        let _paced = Paced(&self.provider);
+        let p = self.provider.clone();
+        let clock = Clock::reading(start, move || p.lock().now);
+        run_by(&self.setup, Some(&self.reader), &clock).await
+    }
+
     /// One keeper run, everything that must hold checked after it.
     pub async fn keep(&mut self) -> Outcome {
-        let done = run(&self.setup, Some(&self.reader), self.now)
-            .await
-            .unwrap();
+        self.began = self.provider.lock().now;
+        let done = self.go().await.unwrap();
         self.check();
+        self.now = self.provider.lock().now;
         done
     }
 
@@ -242,7 +274,7 @@ impl World {
                 "{} lost files",
                 c.name.record
             );
-            if c.uploaded + 30 * DAY > self.now {
+            if c.uploaded + 30 * DAY > self.began {
                 assert!(self.whole(c), "{} went early", c.name.record);
             }
             let newer = |o: &&Sent| o.item == c.item && o.opens && o.uploaded > c.uploaded;

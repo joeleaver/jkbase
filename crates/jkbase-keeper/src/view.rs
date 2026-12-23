@@ -41,6 +41,14 @@ pub struct Lock {
     pub compliance: bool,
 }
 
+impl Lock {
+    /// Of something that can't be asked about: taken as one that never ends.
+    pub const UNKNOWN: Self = Self {
+        until: u64::MAX,
+        compliance: false,
+    };
+}
+
 /// One listed version, whatever it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
@@ -80,9 +88,12 @@ pub struct CopyView {
     pub lists: Vec<u32>,
     /// Files its record names that aren't listed at that version and size.
     pub missing: u32,
-    /// Found after the files were listed, so what it names may be newer than the listing:
-    /// nothing is "missing" yet, and it isn't checked this run.
+    /// It may have arrived after the files were listed, so what it names may be newer than the
+    /// listing: nothing is "missing" yet, and it isn't checked this run.
     pub late: bool,
+    /// A person gave it up (`discard_records`): a fault of its own blocks nothing. It is kept,
+    /// and protects what it is seen to name, like any other.
+    pub discarded: bool,
     pub gone: bool,
 }
 
@@ -91,9 +102,32 @@ pub struct CopyView {
 pub struct ListView {
     pub files: Vec<u32>,
     pub missing: u32,
-    /// Why it can't be read, if its own bytes are at fault. (One the provider wouldn't serve is
-    /// a gap in the inventory instead.)
-    pub bad: Option<String>,
+    pub state: ListState,
+}
+
+/// Whether a part list could be read. (One the provider wouldn't serve is a gap in the
+/// inventory instead.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListState {
+    Read,
+    /// Read, though the listing that should show it doesn't: so that isn't whole.
+    Unlisted,
+    /// It isn't there, or its bytes aren't the ones its record names, or the record's key
+    /// doesn't open it. No program can ever restore from it.
+    Damaged(String),
+    /// Its bytes are what its writer meant, and still no list this program knows: maybe a newer
+    /// server's, and then what it names matters.
+    Unknown(String),
+}
+
+impl ListView {
+    /// Why it can't be read, if so.
+    pub fn bad(&self) -> Option<&str> {
+        match &self.state {
+            ListState::Damaged(why) | ListState::Unknown(why) => Some(why),
+            ListState::Read | ListState::Unlisted => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -173,8 +207,15 @@ impl Inventory {
         if missing > 0 {
             return Some(format!("{missing} of the files it names aren't there"));
         }
-        lists().find_map(|l| l.bad.clone())
+        lists().find_map(|l| Some(format!("a part list can't be read: {}", l.bad()?)))
     }
+}
+
+/// Printable ASCII and not too long: it may quote names a hostile server made up.
+pub fn plain(s: &str) -> String {
+    let c = s.chars().take(1500);
+    c.map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .collect()
 }
 
 /// `name@version`: how a copy is written in notes, logs and `discard_records`.

@@ -7,9 +7,13 @@ separate program that extends their locks, checks them and deletes the old ones.
 Checking a copy opens tenants' data, which only ever happens in a throwaway microVM: "The check VM" below. It checks
 databases, files indexes and the control store. Disks and mail aren't in the backups yet.
 
+**The server doesn't read the reports yet**, and the unit has no `OnFailure=`. Until it does, nobody is told unless
+someone looks: check `systemctl status jkbase-keeper` or the log, or add an `OnFailure=` of your own.
+
 ## What one run does
 
-1. Lists both buckets: every version, its lock, every record, note and part list.
+1. Lists both buckets: every version, its lock, every record, note and part list. Records come first, then everything,
+   so that a copy arriving meanwhile is told from one with files missing.
 2. Extends locks: every kept copy, and all it names, to the day it may go. Never more than 30 days ahead.
 3. Deletes what is due, **if `deletion = true`** and nothing below blocks it.
 4. Checks copies, within the day's limits, the item that has waited longest first.
@@ -27,10 +31,18 @@ lock is over and no copy still in the bucket names it.
 |---|---|
 | not every item has been checked since the notes began | Wait. On the first run, or after its notes were lost, it checks every item first. |
 | part of a listing or a lock couldn't be read | Nothing, if it is gone the next day. Otherwise check the key's permissions. |
-| a record can't be opened | It is damaged, junk, or written by a newer server: then **update the keeper**. Nobody knows what it names, so nothing at all is deleted. If you are sure it is worthless, add `name@version`, as the report gives it, to `discard_records`. |
-| a copy that was good now lacks files, or copies are gone whose locks still run | **Someone or something else is deleting.** Look into it before anything else. |
+| a record can't be opened | It is damaged, junk, or written by a newer server: then **update the keeper**. Nobody knows what it names, so nothing at all is deleted. If you are sure it is worthless, add `name@version`, as the report gives it, to `discard_records`. The same goes for a retire note (`t/…`) and for an odd name. |
+| a copy names a **damaged** part list: it isn't there, or its bytes aren't what was sent | Nobody can restore that copy. Look for the cause. Deletion goes on by itself once every run for 7 days has found it so, or sooner if you add the copy to `discard_records`. The report names it daily for as long as the copy is there. |
+| a copy names a part list this keeper **doesn't understand** | Perhaps a newer server's: **update the keeper**. This has no end of its own. If you are sure the copy is worthless, add it to `discard_records`. |
+| a part list is there and wasn't listed | The provider's listing isn't whole. Nothing, if it is gone the next day; otherwise ask the provider. |
+| a copy that was good now lacks files, or copies are gone whose locks still run | **Someone or something else is deleting.** Look into it before anything else. Once you know why a copy lost files and can do without it, add it to `discard_records`. |
+| a report of what goes couldn't be written | Make room on the disk, or see who owns the report directory. |
 | no copies at all were found | Wrong bucket, or worse. |
 | the clock disagrees with the provider's, or is before the last run | Set the clock. If a past run had a clock set in the future, move the `notes` file away: everything is then checked again. |
+
+**What `discard_records` does:** that object's own faults no longer stop deletion. A record or note that can't be opened is
+then deleted when 30 days old. A copy that could be opened is still kept by the same rules as any other, with all it can be
+seen to name.
 
 **Junk can stop deletion.** The server's key can upload anything, so a broken or broken-into server can write records nobody
 can open. That costs money, as old copies stay, but loses nothing. The alert names each object (the first 20, and how many).
@@ -46,7 +58,7 @@ Five secrets, none shared with the server:
 | File | Made with | Its other half |
 |---|---|---|
 | `identity` | `new-key --kind keeper` | `keeper_recipient` in the server's backup config |
-| `signing` | `new-key --kind signing` | `keeper_report_key` for the server, which checks reports with it |
+| `signing` | `new-key --kind signing` | `keeper_report_key` for the server, which checks reports with it. **Not yet:** today's server refuses to start with a setting it doesn't know, so add this line only once a server that reads reports is installed |
 | the recovery key, **never on the server** | `new-key --kind recovery` | `recovery_recipient` in the server's backup config |
 | `nightly`, `hourly` | at the provider | one key per bucket, below |
 
@@ -57,15 +69,17 @@ half, as the line for the config. It needs no config, no network and no root.
 
 ```bash
 cargo build --release -p jkbase-keeper
-target/release/jkbase-keeper new-key --kind recovery --out recovery.key
+target/release/jkbase-keeper new-key --kind recovery --out ~/jkbase-recovery.key   # never inside the checkout
 ```
 
 Put the printed line in the server's backup config and store the file as the design says ("Encryption and keys"). To check
 a stored one against the config later:
 
 ```bash
-jkbase-keeper public-key --kind recovery recovery.key
+jkbase-keeper public-key --kind recovery ~/jkbase-recovery.key
 ```
+
+A keeper's key given as a recovery key, or the other way round, is refused.
 
 The same file is what `restore-control`, `restore-db` and `restore-files` take as `--recovery-key-file`.
 
@@ -120,6 +134,8 @@ deletion = false          # the switch
 bucket = "hourly-bucket"
 credentials_file = "/etc/jkbase-keeper/keys/hourly"
 ```
+
+Without `[hourly]` the keeper never looks at an hourly bucket: if the server has one, its copies pile up. The log says so.
 
 Then look before turning it on. A dry run lists what would be extended and deleted, and changes nothing. The unit makes its
 state directory, so run it once first:

@@ -205,12 +205,11 @@ pub fn clean_why(s: &str) -> String {
 }
 
 impl CopyName {
-    fn validate(&self) -> Result<()> {
-        let name_ok = self.record == names::CONTROL_STORE
-            || self
-                .record
-                .strip_prefix(names::RECORDS)
-                .is_some_and(|r| !r.is_empty() && r.len() <= 1024 && plain(r));
+    /// Refuse a name no report may hold. The keeper holds every record it lists to this before
+    /// it counts as a copy, so that none can make its report impossible to sign.
+    pub fn validate(&self) -> Result<()> {
+        let name_ok =
+            self.record == names::CONTROL_STORE || names::is_plain(&self.record, names::RECORDS);
         if !name_ok || self.version_id.is_empty() || self.version_id.len() > MAX_VERSION_ID {
             return Err(bad("a copy that no record names"));
         }

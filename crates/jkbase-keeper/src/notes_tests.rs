@@ -135,3 +135,14 @@ fn a_copy_that_went_while_locked_is_remembered_until_the_lock_ends() {
     follow(&mut n, &left, &[], later);
     assert!(!n.copies.contains_key(&copy(1)));
 }
+
+/// What couldn't be put in place isn't left lying about: on a full disk it is what fills it.
+#[test]
+fn a_failed_replace_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes");
+    std::fs::create_dir(&path).unwrap();
+    assert!(replace(&path, 0o600, b"new").is_err());
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(left.len(), 1);
+}

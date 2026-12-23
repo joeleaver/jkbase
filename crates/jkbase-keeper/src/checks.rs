@@ -85,9 +85,8 @@ pub async fn run(
         until: Instant::now() + Duration::from_secs(s.check_secs),
     };
     let mut line: Vec<Subject> = {
-        let plan = rules::plan(inv, &notes.verdicts(), now);
-        let due = plan
-            .items
+        let items = rules::items(inv, &notes.verdicts());
+        let due = items
             .iter()
             .filter(|(_, item)| due::next(inv, item, notes, now).is_some());
         due.map(|(s, _)| *s).collect()
@@ -107,8 +106,8 @@ pub async fn run(
             };
             // More than one copy only while nothing is good: then back through the older ones.
             loop {
-                let plan = rules::plan(inv, &notes.verdicts(), now);
-                let item = &plan.items[&subject];
+                let items = rules::items(inv, &notes.verdicts());
+                let item = &items[&subject];
                 let Some((i, depth)) = due::next(inv, item, notes, now) else {
                     break;
                 };
