@@ -18,6 +18,7 @@ cleanup() {
     sudo rm -rf /run/systemd/system/"$ID".{service,timer}{,.d} \
         /run/systemd/system/"$ID"-check{.socket,@.service}{,.d} "$DIR"
     sudo systemctl daemon-reload
+    sudo systemctl reset-failed "$ID*" 2>/dev/null || true
     sudo userdel "$ID" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -30,7 +31,7 @@ for u in .service .timer -check.socket -check@.service; do
 done
 # The keeper's stand-in takes its lock and holds it until told.
 sed -i -e "s|^ExecStart=.*|ExecStart=/bin/sh -c 'exec 9>>$DIR/state/run.lock \&\& flock -n 9 \&\& while [ ! -e $DIR/state/done ]; do sleep 0.1; done'|" \
-    -e "s|^ReadWritePaths=.*|ReadWritePaths=$DIR/state|" -e '/^StateDirectory/d' "$DIR/units/$ID.service"
+    -e "s|^ReadWritePaths=.*|BindPaths=$DIR/state|" -e '/^StateDirectory/d' "$DIR/units/$ID.service"
 install -m0755 "$KEEPER" "$DIR/built/jkbase-keeper"
 fill() { for f in start firecracker vmlinux check.ext4; do echo "$1 $f" >"$DIR/built/$f"; done; }
 
@@ -44,6 +45,18 @@ fail() {
     echo "FAIL $*" >&2
     exit 1
 }
+# until_so <what> <command...>: within 20 s.
+until_so() {
+    local what="$1" i
+    shift
+    for i in $(seq 200); do
+        if "$@"; then return; fi
+        sleep 0.1
+    done
+    fail "it never came to this ($i): $what"
+}
+state_is() { [ "$(systemctl show -P ActiveState "$ID.service")" = "$1" ]; }
+locked() { ! sudo flock -n "$DIR/state/run.lock" true; }
 installed() {
     for f in start firecracker vmlinux check.ext4; do
         [ "$(cat "$DIR/lib/$f")" = "$1 $f" ] || fail "$f isn't the $1 one"
@@ -73,16 +86,16 @@ echo "ok   a first install"
 fill second
 sudo systemctl start "$ID.timer"
 sudo systemctl start --no-block "$ID.service"
-until [ "$(systemctl show -P ActiveState "$ID.service")" = activating ] &&
-    ! sudo flock -n "$DIR/state/run.lock" true; do sleep 0.1; done
+until_so "a run holds the lock" locked
+state_is activating || fail "a run isn't activating"
 refused "a run that goes on (activating)" first
 sudo touch "$DIR/state/done"
-while [ "$(systemctl show -P ActiveState "$ID.service")" = activating ]; do sleep 0.1; done
+until_so "the run ends" state_is inactive
 [ "$(systemctl show -P Result "$ID.service")" = success ] || fail "the stand-in keeper failed"
 
 # A run that began after the unit was looked at, or one not started by systemd.
 sudo flock "$DIR/state/run.lock" sh -c "touch '$DIR/held'; while [ ! -e '$DIR/let-go' ]; do sleep 0.1; done" &
-until [ -e "$DIR/held" ]; do sleep 0.1; done
+until_so "the lock is held" [ -e "$DIR/held" ]
 refused "a run that began meanwhile" first
 systemctl is-active --quiet "$ID.timer" || fail "the timer stayed off after a refusal"
 touch "$DIR/let-go"

@@ -49,7 +49,7 @@ fn restore(at: &Path, recovery: &Identity) -> Result<()> {
     registered_projects(&to)?;
     let store = Store::open(&to)?;
     store.list_projects()?;
-    let dir = tempfile::tempdir()?;
+    let dir = tempfile::tempdir_in(at.parent().unwrap())?;
     let key = dir.path().join("host.key");
     let host = HostKey::create_file(&key)?;
     store.move_to_new_host(recovery, || Ok(HostKey::load(&key)?))?;
@@ -80,7 +80,9 @@ fn a_snapshot_is_good_and_restores() {
 /// stops a restore is never in a good copy. The restore itself says which those are.
 #[test]
 fn a_row_no_restore_can_read_is_never_in_a_good_copy() {
-    let dir = tempfile::tempdir().unwrap();
+    // In memory where there is such a place: hundreds of restores, each syncing all it writes.
+    let dir = tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir());
+    let dir = dir.unwrap();
     let (at, recovery) = copy(dir.path());
     let one = dir.path().join("one");
     let owner = LedgerOwner::of(Some("t"), "p").key().unwrap();
