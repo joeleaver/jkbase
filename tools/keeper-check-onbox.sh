@@ -123,7 +123,9 @@ limits_of_hang() {
     for _ in $(seq 9000); do
         for procs in /sys/fs/cgroup/system.slice/system-*"${ID}"*hang*.slice/*/cgroup.procs; do
             cg="$(dirname "$procs")"
-            [ -s "$procs" ] || continue
+            # (A cgroup's files have no size to go by.) Once its VM runs, so past systemd's own setting up.
+            while read -r p; do cat "/proc/$p/comm"; done 2>/dev/null <"$procs" |
+                grep -q '^firecracker' || continue
             {
                 echo "io.max $(cat "$cg/io.max")"
                 while read -r p; do echo "oom $(cat "/proc/$p/oom_score_adj")"; done <"$procs"
