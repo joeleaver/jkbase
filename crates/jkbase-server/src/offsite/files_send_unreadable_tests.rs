@@ -541,6 +541,31 @@ async fn a_long_read_again_neither_starves_others_nor_is_lost() {
     assert_eq!(r.pass(&key).await.tried, 1);
 }
 
+/// Overwritten while it is read again, a file that wouldn't fit the limit refuses no pass: what
+/// replaced it does fit, and goes in this one.
+#[tokio::test]
+async fn a_file_replaced_during_its_read_again_does_not_stand_at_the_limit() {
+    let mut r = repaired_at_the_limit().await;
+    let key = r.confirm_key();
+    let (held, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let hold = ReadFault::Hold(held.clone(), go_on.clone(), None);
+    fault(&r, "big", Some(hold)).await;
+    let store = r.store.clone();
+    let overwrite = async {
+        held.notified().await;
+        store
+            .put_object("bkt", "big", &b"small"[..], "text/plain", None)
+            .await
+            .unwrap();
+        go_on.notify_one();
+    };
+    let (pass, ()) = tokio::join!(r.pass(&key), overwrite);
+    assert_eq!((pass.stale, pass.named, pass.refused), (1, 1, None));
+    assert_eq!((pass.unreadable, pass.failed), (0, 0));
+    assert!(left(&r).await.is_empty());
+    r.assert_settled().await;
+}
+
 /// A delete waits for no read again.
 #[tokio::test]
 async fn a_delete_cuts_a_read_again() {

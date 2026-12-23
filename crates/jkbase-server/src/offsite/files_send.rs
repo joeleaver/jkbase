@@ -71,8 +71,9 @@
 //!   once before its whole turn. If its own is cut short, a whole turn is the owner's next.
 //!
 //! No other owner's number of projects appears. `A` does, and nothing caps it, as for copies.
-//! `L` is one version's upload, which only its owner's storage quota limits, or a pass's first
-//! steps: up to `B` more of sweeping, and the uploads [`files_resolve`] looks up.
+//! `L` is one version's upload, which only its owner's storage quota limits, after one read as
+//! long, if a marked file's ended in vain past the time: one version more is tried then. Or it is a
+//! pass's first steps: up to `B` more of sweeping, and the uploads [`files_resolve`] looks up.
 
 use super::copy_turns::Turns;
 use super::files_ledger::{Held, SWEEP, hand_over, let_go, sweep_page};
@@ -511,14 +512,19 @@ pub(crate) async fn send_project(
                 _ = gate.draining() => None,
                 o = unreadable(store, &mut job) => Some(o),
             };
+            let read_again = marked && matches!(opened, Some(Ok(None)));
+            let gone = read_again && !store.note_unreadable(&job, None).await?;
             let mut held = None;
             let sent = match opened {
                 None => None,
                 Some(Err(e)) => Some(Err(e)),
                 Some(Ok(Some(unread))) => Some(Ok(Sent::Unread(unread))),
+                Some(Ok(None)) if gone => {
+                    retries.readable();
+                    Some(Ok(Sent::Gone)) // and stands at no limit
+                }
                 Some(Ok(None)) => {
                     if marked {
-                        store.note_unreadable(&job, None).await?;
                         retries.readable();
                         if began.elapsed() >= ctx.limits.wall {
                             report.cut = true; // it goes in the next, in its old place
@@ -562,7 +568,8 @@ pub(crate) async fn send_project(
                     in_a_row = 0;
                     continue;
                 }
-                Some(Ok(Sent::Unread(u))) => Some(Ok(u)),
+                Some(Ok(Sent::Unread(u))) => Some(Ok(Some(u))),
+                Some(Ok(Sent::Gone)) => Some(Ok(None)),
                 Some(Err(e)) => Some(Err(e)),
                 None => None,
             };
@@ -589,11 +596,14 @@ pub(crate) async fn send_project(
                     break 'pass;
                 }
                 Some(Ok(u)) => {
-                    if !u.note(store, &job, retries.now).await? {
-                        // An overwrite or a delete reclaimed it: the tenant's change, no failure.
-                        report.stale += 1;
-                        continue;
-                    }
+                    let u = match u {
+                        Some(u) if u.note(store, &job, retries.now).await? => u,
+                        // An overwrite or a delete replaced it: the tenant's change, no failure.
+                        _ => {
+                            report.stale += 1;
+                            continue;
+                        }
+                    };
                     if marked {
                         retries.failed(start.elapsed());
                     }

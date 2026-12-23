@@ -87,6 +87,11 @@ async fn an_altered_part_keeps_its_file_from_being_named() {
         assert_eq!(counts(&r.pass(&key).await), (1, 0, 0, 0), "part {n}");
         let again = usize::from(n < 2); // the last was never uploaded
         assert_eq!(r.versions(), 3 + again);
+        assert_eq!(
+            r.usage().tail.files,
+            2,
+            "each counted once, until its lock ends"
+        );
         let parts = r.parts().await;
         assert_eq!(parts.len(), 3);
         let (_, file) = parts.iter().find(|(s, _)| *s == segment).unwrap();
@@ -172,14 +177,11 @@ async fn an_altered_file_changed_during_its_send_is_never_named() {
         r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
         let meddle = async {
             arrived.notified().await;
-            match delete {
-                true => drop(store.delete_object("bkt", "big").await.unwrap()),
-                false => drop(
-                    store
-                        .put_object("bkt", "big", &b"new"[..], "text/plain", None)
-                        .await
-                        .unwrap(),
-                ),
+            if delete {
+                store.delete_object("bkt", "big").await.unwrap();
+            } else {
+                let put = store.put_object("bkt", "big", &b"new"[..], "text/plain", None);
+                put.await.unwrap();
             }
             release.notify_one();
         };
@@ -195,6 +197,53 @@ async fn an_altered_file_changed_during_its_send_is_never_named() {
         );
         assert_eq!(r.store.waiting_files().await.unwrap().files, 0);
         r.assert_settled().await;
+    }
+}
+
+/// Nor if every byte of it is off-host by then, where a version read right would be named still, as
+/// the newest there is.
+#[tokio::test]
+async fn an_altered_file_wholly_sent_then_replaced_is_never_named() {
+    for wrong in [true, false] {
+        let r = rig().await;
+        let key = r.confirm_key();
+        r.put("a", b"alpha", Standard).await;
+        if wrong {
+            flip(&r, "a", 0).await;
+        }
+        let queued = job(&r.store, "a").await;
+        let (seg, id) = (&queued.segments[0], ObjectId::random());
+        let sealed = jkbase_seal::sealed_len(seg.size).unwrap();
+        r.store
+            .begin_segment_send(&queued, &seg.id, &id.to_hex(), sealed)
+            .await
+            .unwrap();
+        let (src, md5) = r.store.hashed_source(seg).await.unwrap();
+        let src = StreamReader::new(src);
+        let f = r
+            .sender
+            .send_stream(&key, id, src, seg.size, Encoding::None, FileRole::Part)
+            .await
+            .unwrap();
+        r.store
+            .finish_segment_send(&seg.id, &sent_segment(&f), md5.await.unwrap())
+            .await
+            .unwrap();
+        let sent = job(&r.store, "a").await;
+        r.put("a", b"newer", Standard).await;
+        let mut report = SendReport::default();
+        let end = send_version(&r.sender, &r.store, &key, sent, &mut report)
+            .await
+            .unwrap();
+        assert_eq!(matches!(end, Sent::Unread(_)), wrong);
+        assert_eq!(
+            (report.named, r.parts().await.len()),
+            match wrong {
+                true => (0, 0),
+                false => (1, 1),
+            }
+        );
+        assert_eq!(left(&r).await, ["a"], "the newer waits");
     }
 }
 

@@ -93,6 +93,8 @@ pub(super) enum Sent {
     /// Damage, or the tenant overwrote or deleted the key and its bytes were reclaimed: only the
     /// engine can tell ([`ObjectStore::note_unreadable`]).
     Unread(Unread),
+    /// Read well, but the tenant overwrote or deleted the key meanwhile: nothing was sent.
+    Gone,
 }
 
 /// Whether failing to read a local segment with `e` is that segment's trouble, not that of a

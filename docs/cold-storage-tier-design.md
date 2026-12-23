@@ -390,7 +390,7 @@ With `A` owners that have files to send, and `L` the longest a turn runs over:
 | An owner's next turn, `R` | `ceil(A × (5 min + L) / 30 min) × P`, and `1 + floor(L / 5 min)` times that if its last ran over |
 | A project's next pass | `R × (1 + 2 × own)`, where `own` is how many turns' worth its owner's other projects have to send, one each at most |
 
-Another tenant's number of projects doesn't appear here either, but the number of accounts does. `L` is mostly the upload of one object, so only its owner's storage quota limits it.
+Another tenant's number of projects doesn't appear here either, but the number of accounts does. `L` is mostly the upload of one object, after a failed read of another at worst, so only its owner's storage quota limits it.
 We haven't measured it.
 
 **No project goes without a nightly copy in silence.** The server logs an error, about once a day for each project, when one with an object store has had no nightly copy finished for
