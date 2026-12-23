@@ -265,6 +265,71 @@ async fn a_plan_that_breaks_the_rules_locks_nothing() {
     assert_eq!(w.provider.lock().extended.len(), 2);
 }
 
+/// A copy the provider won't delete is still there: its files stay, and it isn't reported gone.
+#[tokio::test]
+async fn a_refused_delete_leaves_the_copy_whole() {
+    let (mut w, old, _) = busy().await;
+    w.provider.lock().faults = Some(Box::new(|_, m, p, _| {
+        (m == Method::DELETE && p.contains("/r/")).then_some(Fault::Refuse)
+    }));
+    let done = w.keep().await;
+    assert!(w.whole(&old));
+    let said = |p: &String| p.contains("deletions were refused");
+    assert!(done.problems.iter().any(said), "{:?}", done.problems);
+    assert!(done.report.gone_copies.is_empty() && done.report.gone.is_empty());
+    w.provider.lock().faults = None;
+    w.keep().await;
+    assert!(!w.there(&old));
+}
+
+/// A download the provider refuses says nothing about the copy: no verdict, and tried again.
+#[tokio::test]
+async fn a_provider_error_is_no_verdict() {
+    let mut w = World::new().await;
+    let c = w.database(ItemId::random(), "good").await;
+    let main = format!("/{}", c.files[0].0);
+    w.provider.lock().faults = Some(Box::new(move |_, m, p, q| {
+        (m == Method::GET && p.ends_with(&main) && !q.contains("retention"))
+            .then_some(Fault::Refuse)
+    }));
+    let done = w.keep().await;
+    assert!(
+        done.report.verdicts.is_empty(),
+        "{:?}",
+        done.report.verdicts
+    );
+    let said = |p: &String| p.contains("couldn't be checked");
+    assert!(done.problems.iter().any(said), "{:?}", done.problems);
+    w.provider.lock().faults = None;
+    let done = w.quiet(1).await;
+    assert!(done.report.verdicts.iter().all(|v| v.good) && done.report.verdicts.len() == 1);
+}
+
+/// A part read back last week isn't read again, but it must still be there.
+#[tokio::test]
+async fn a_copy_naming_a_vanished_file_is_bad() {
+    let mut w = World::new().await;
+    let item = ItemId::random();
+    let part = w.file("part", FileRole::Part).await;
+    let list = w.list(std::slice::from_ref(&part)).await;
+    w.files(item, 1, list, std::slice::from_ref(&part)).await;
+    w.keep().await;
+    w.tick(8 * DAY);
+    let list = w.list(std::slice::from_ref(&part)).await;
+    let new = w.files(item, 2, list, std::slice::from_ref(&part)).await;
+    let key = names::object(&part.id);
+    w.provider.lock().objects.retain(|o| o.key != key);
+    // Not `keep`: this world has lost a file, which is the point.
+    let done = run(&w.setup, Some(&w.reader), w.now).await.unwrap();
+    let of_new = done.report.verdicts.iter().find(|v| v.copy == new.name);
+    assert!(
+        of_new.is_some_and(|v| !v.good),
+        "{:?}",
+        done.report.verdicts
+    );
+    assert!(matches!(done.report.deletion, Deletion::Blocked(_)));
+}
+
 /// Files of a copy once good are gone, or a locked copy is: someone else deletes.
 #[tokio::test]
 async fn losing_what_was_good_stops_deletion() {
