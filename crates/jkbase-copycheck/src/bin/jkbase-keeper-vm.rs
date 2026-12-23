@@ -1,11 +1,11 @@
 //! Starts the microVM in which a copy of a backup is opened, once per connection, for the
 //! keeper (docs/keeper.md, "The check VM").
 //!
-//! systemd is the jailer: `jkbase-keeper-check@.service` runs this as a throwaway user in a
-//! tmpfs root holding only what the VM is made of, with `/dev/kvm`, no network and no
-//! capability. Nothing here is root, and nothing here holds a key. The keeper passes the VM's
-//! drives as open descriptors, so there is no path to hand over or to get wrong, and what a
-//! hostile guest could reach if it broke out of Firecracker is this one copy.
+//! systemd is the jailer: `jkbase-keeper-check@.service` runs this as a throwaway user in an
+//! empty root directory, into which it binds only what the VM is made of, with `/dev/kvm`, no
+//! network and no capability. Nothing here is root, and nothing here holds a key. The keeper
+//! passes the VM's drives as open descriptors, so there is no path to hand over or to get wrong,
+//! and what a hostile guest could reach if it broke out of Firecracker is this one copy.
 
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_common::copy_check::{CONSOLE_MAX, End, Order, Reply};
@@ -15,8 +15,9 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// Where the unit puts them.
@@ -24,6 +25,9 @@ const FIRECRACKER: &str = "/check/firecracker";
 const KERNEL: &str = "/check/vmlinux";
 const IMAGE: &str = "/check/check.ext4";
 const LAYERS: &str = "/layers";
+
+/// How long Firecracker may take to be gone once its console is closed.
+const GOING: Duration = Duration::from_secs(30);
 
 /// `reboot=k` ends the VM when the guest restarts, `panic=1` when it dies.
 const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=3 init=/init";
@@ -166,6 +170,42 @@ fn in_memory(bytes: &[u8]) -> Result<OwnedFd> {
     Ok(f.into())
 }
 
+/// No file Firecracker writes may grow past what the keeper made it: the drives are open to
+/// it, and a guest that broke out could else fill the keeper's disk.
+fn largest(drives: &Drives) -> Result<u64> {
+    let len = |fd: &OwnedFd| Ok::<_, std::io::Error>(File::from(fd.try_clone()?).metadata()?.len());
+    Ok(len(&drives.answer)?.max(len(&drives.scratch)?))
+}
+
+fn limit_files(cmd: &mut Command, len: u64) {
+    let limit = libc::rlimit {
+        rlim_cur: len,
+        rlim_max: len,
+    };
+    // SAFETY: setrlimit is async-signal-safe, and `limit` is moved into the closure.
+    unsafe {
+        cmd.pre_exec(move || match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+}
+
+/// Reap `child`, killing it if it is still there after `wait` (`None`): a process can close its
+/// console and stay.
+fn reap(child: &mut Child, wait: Duration) -> Result<Option<ExitStatus>> {
+    let end = Instant::now() + wait;
+    while Instant::now() < end {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    child.wait()?;
+    Ok(None)
+}
+
 fn run(keeper: &UnixStream, order: &Order, drives: &Drives) -> Result<(End, String)> {
     let config = in_memory(&serde_json::to_vec(&vm(order, drives)?)?)?;
     let (mut console, out) = std::io::pipe()?;
@@ -176,6 +216,7 @@ fn run(keeper: &UnixStream, order: &Order, drives: &Drives) -> Result<(End, Stri
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
+    limit_files(&mut cmd, largest(drives)?);
     let mut child = cmd.spawn().context(FIRECRACKER)?;
     // Ours of the pipe, else it never ends.
     drop(cmd);
@@ -184,11 +225,12 @@ fn run(keeper: &UnixStream, order: &Order, drives: &Drives) -> Result<(End, Stri
     if !matches!(cut, Ok(None)) {
         let _ = child.kill();
     }
-    let status = child.wait()?;
-    let end = match cut? {
-        Some(end) => end,
-        None if status.success() => End::Exited,
-        None => End::Failed(format!("Firecracker ended with {status}")),
+    let status = reap(&mut child, GOING)?;
+    let end = match (cut?, status) {
+        (Some(end), _) => end,
+        (None, Some(status)) if status.success() => End::Exited,
+        (None, Some(status)) => End::Failed(format!("Firecracker ended with {status}")),
+        (None, None) => End::Failed("Firecracker closed its console and stayed".into()),
     };
     let console = String::from_utf8_lossy(tail.make_contiguous()).into_owned();
     Ok((end, console))
@@ -271,6 +313,52 @@ mod tests {
         let far = Instant::now() + Duration::from_secs(60);
         let end = watch(&keeper, &mut r, &mut tail, far).unwrap();
         assert!(matches!(end, Some(End::Failed(_))));
+    }
+
+    #[test]
+    fn a_vm_that_only_closes_its_console_is_ended() {
+        let run = |script: &str, wait| {
+            let mut child = Command::new("sh").args(["-c", script]).spawn().unwrap();
+            let status = reap(&mut child, wait).unwrap();
+            assert!(child.try_wait().unwrap().is_some(), "it is reaped");
+            status
+        };
+        let long = Duration::from_secs(60);
+        assert!(run("exit 0", long).unwrap().success());
+        assert_eq!(run("exit 3", long).unwrap().code(), Some(3));
+        let began = Instant::now();
+        assert!(run("exec sleep 600", Duration::from_millis(100)).is_none());
+        assert!(began.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_drive_cannot_grow() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |name: &str, len: u64| {
+            let f = File::create(dir.path().join(name)).unwrap();
+            f.set_len(len).unwrap();
+            OwnedFd::from(f)
+        };
+        let drives = Drives {
+            copy: of("copy", 1 << 20),
+            question: of("question", 1 << 20),
+            answer: of("answer", 4096),
+            scratch: of("scratch", 8192),
+        };
+        let max = largest(&drives).unwrap();
+        assert_eq!(max, 8192);
+        let write = |blocks: u32| {
+            let mut cmd = Command::new("dd");
+            cmd.args(["if=/dev/zero", "bs=4096", "conv=notrunc"])
+                .arg(format!("count={blocks}"))
+                .arg(format!("of={}", dir.path().join("scratch").display()));
+            limit_files(&mut cmd, max);
+            cmd.stderr(Stdio::null()).status().unwrap().success()
+        };
+        assert!(write(2));
+        assert!(!write(3));
+        let len = std::fs::metadata(dir.path().join("scratch")).unwrap().len();
+        assert_eq!(len, 8192);
     }
 
     #[test]

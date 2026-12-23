@@ -4,7 +4,7 @@ use crate::database;
 use crate::overlay::{DRIVE_FAILED, Overlay};
 use anyhow::{Context, Result, ensure};
 use jkbase_common::copy_check::{
-    Answer, DEV_COPY, DEV_QUESTION, Kind, PART_LEN, Question, part_size,
+    Answer, DEV_COPY, DEV_QUESTION, Kind, PART_LEN, Question, part_facts,
 };
 use std::fs::File;
 use std::io::Read;
@@ -78,13 +78,13 @@ fn judge_redb(q: &Question, parts: &[u8], copy: File, top: File) -> Result<(), S
         let db = redb::Builder::new()
             .set_cache_size(CACHE_BYTES)
             .create_with_backend(Overlay::new(copy, len, top))
-            .map_err(|e| Stop::Bad(format!("it doesn't open as a database: {e}")))?;
+            .map_err(|e| not_opened(&e.to_string()))?;
         match q.kind {
             Kind::Files => {
                 use jkbase_objectstore::{CopyFault, judge_backup_copy};
                 let seq = seq.ok_or(Stop::Bad("its record has no index sequence".into()))?;
-                let size = |id: &str| part_size(parts, &file_id(id)?);
-                match judge_backup_copy(db, seq, size) {
+                let listed = |id: &str| part_facts(parts, &file_id(id)?);
+                match judge_backup_copy(db, seq, listed) {
                     Ok(_) => Ok(()),
                     Err(CopyFault::Bad(why)) => Err(Stop::Bad(why)),
                     Err(CopyFault::Unknown(why)) => Err(Stop::CouldNotTell(why)),
@@ -101,6 +101,15 @@ fn judge_redb(q: &Question, parts: &[u8], copy: File, top: File) -> Result<(), S
         }
     });
     catch_unwind(run).unwrap_or_else(|_| Err(Stop::Bad("reading it as a database panicked".into())))
+}
+
+/// Redb names the format of a file it is too old for; there is no error of its own for it.
+fn not_opened(said: &str) -> Stop {
+    let why = format!("it doesn't open as a database: {said}");
+    match said.contains("Expected file format version <=") {
+        true => Stop::CouldNotTell(why),
+        false => Stop::Bad(why),
+    }
 }
 
 /// A file id as we write it: 32 lowercase hex digits. Any other spelling could name one twice.
@@ -130,6 +139,29 @@ mod tests {
             "+0ff0000000000000000000000000abc",
         ] {
             assert_eq!(file_id(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_later_file_format_is_not_judged() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        drop(redb::Database::create(f.path()).unwrap());
+        let mut bytes = std::fs::read(f.path()).unwrap();
+        // The format's number, first in both commit slots (redb's own, after its header).
+        bytes[64] = 9;
+        bytes[192] = 9;
+        let q = Question {
+            kind: Kind::ControlStore,
+            len: bytes.len() as u64,
+            index_seq: None,
+            parts: 0,
+        };
+        std::fs::write(f.path(), &bytes).unwrap();
+        let r = judge_redb(&q, &[], f.reopen().unwrap(), tempfile::tempfile().unwrap());
+        match r {
+            Err(Stop::CouldNotTell(why)) => assert!(why.contains("format version"), "{why}"),
+            Err(Stop::Bad(why)) => panic!("bad: {why}"),
+            Ok(()) => panic!("good"),
         }
     }
 

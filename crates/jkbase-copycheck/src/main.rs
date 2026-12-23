@@ -10,6 +10,7 @@
 //! of memory, a crash) still gets an answer: it says nothing about the copy.
 
 mod database;
+mod engine;
 mod judge;
 mod overlay;
 

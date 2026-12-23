@@ -1,38 +1,11 @@
 use super::*;
 
-fn why(r: Result<(), Stop>) -> (&'static str, String) {
+pub fn why(r: Result<(), Stop>) -> (&'static str, String) {
     match r {
         Ok(()) => ("good", String::new()),
         Err(Stop::Bad(w)) => ("bad", w),
         Err(Stop::CouldNotTell(w)) => ("could not tell", w),
     }
-}
-
-fn export(lines: &[&str]) -> &'static str {
-    why(whole_export(lines.join("\n").as_bytes())).0
-}
-
-#[test]
-fn an_export_counts_only_whole() {
-    let head = r#"{"kind":"header"}"#;
-    let row = r#"{"kind":"object","type":"T","id":1}"#;
-    let end = |n: u64| {
-        format!(
-            r#"{{"kind":"trailer","complete":true,"counts":{{"T":{{"objects":{n}}},"U":{{}}}}}}"#
-        )
-    };
-    assert_eq!(export(&[head, row, row, &end(2)]), "good");
-    assert_eq!(export(&[head, &end(0)]), "good");
-    assert_eq!(export(&[head, row, &end(2)]), "bad");
-    assert_eq!(export(&[head, row, row, &end(1)]), "bad");
-    assert_eq!(export(&[head, row]), "bad");
-    assert_eq!(export(&[head, &row[..9]]), "bad");
-    assert_eq!(export(&[]), "bad");
-    let halted = end(1).replace("true", "false");
-    assert_eq!(export(&[head, row, &halted]), "bad");
-    assert_eq!(export(&[row, &end(1)]), "could not tell");
-    let newer = r#"{"kind":"blob"}"#;
-    assert_eq!(export(&[head, newer, &end(0)]), "could not tell");
 }
 
 fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -77,6 +50,12 @@ fn a_backup_must_hold_what_its_manifest_names() {
         let (verdict, why) = check(&tar_of(&left));
         assert!(verdict == "bad" && why.contains(said), "{said}: {why}");
     }
+    // A restore loads a table whether or not the manifest knows it.
+    let (verdict, why) = check(&tar_of(&[sst, ("sst/2.sst", b"more"), wal, schema, m]));
+    assert!(
+        verdict == "could not tell" && why.contains("doesn't list"),
+        "{why}"
+    );
     let v2 = String::from_utf8_lossy(MANIFEST).replace("backup-v1", "backup-v2");
     let newer = tar_of(&[sst, wal, schema, ("MANIFEST.json", v2.as_bytes())]);
     assert_eq!(check(&newer).0, "could not tell");
