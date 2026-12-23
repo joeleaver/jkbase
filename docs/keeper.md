@@ -35,8 +35,14 @@ the rest goes in later runs. Verdicts and alerts about the items known longest c
 
 **A copy that lost a file is bad the same day.** The report says so from the first run whose listing lacks the file, without
 waiting for the copy's next check. What is kept doesn't change by that: it goes by the checks, and deletion stops (below).
-Once the file is there again, the copy is checked in the next run that can, ahead of all others, and is good again if it opens. Until
-then it stays bad, as of the last run that missed something. A check that comes to nothing is tried again daily, in turn.
+Once the file is there again, the copy is due for a check and is good again if that opens it. The check takes its turn in the ordinary
+line, by how long the item has waited, so a sound copy may stay bad for some days longer; behind other copies of its item that are due,
+a week or more. Going first would let files that come and go keep everyone else's copies unchecked. Until that check the copy stays bad, as of the
+last run that missed something (or, if that run's clock was wrong, as of its last check). A check that comes to nothing is tried again.
+Meanwhile the newest copy that is still called good is kept as well, however old, and if there is none, every copy that was good.
+
+This is remembered in the keeper's notes, and where those are lost or couldn't be saved, taken from the last report. Only if neither
+could be written on the day of the loss, and the file is back the next day, is the loss forgotten.
 
 **A copy of more than 3 million files** is more than this keeper has the memory to check. It gets no verdict, and the report says so.
 Waiting doesn't help. Its newest copy is kept, and nothing else hangs on it, unless the project has no good copy when the notes are new
@@ -45,7 +51,7 @@ Nothing is lost by it, but old copies pile up. Build a keeper with a higher `MAX
 400 bytes a file) and raise `MemoryMax=` in its unit to match.
 
 **What it deletes:** a copy 30 days after its upload (2 days in the hourly bucket), but never the newest good copy of an
-item, or the newest if none has passed. A deleted project's copies go 30 days after its retire note. A file goes when its
+item, or the newest if none has passed. (And if that good copy lost a file: above.) A deleted project's copies go 30 days after its retire note. A file goes when its
 lock is over and no copy still in the bucket names it.
 
 **What stops all deletion** (locks are still extended, except when the clock is in doubt):

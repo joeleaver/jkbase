@@ -84,7 +84,7 @@ impl Server {
 #[derive(Default)]
 struct Moody {
     reader: Reader,
-    stuck: &'static str,
+    stuck: &'static [&'static str],
     on: AtomicBool,
     seen: Mutex<Vec<String>>,
 }
@@ -98,7 +98,7 @@ impl Checker for Moody {
     async fn check(&self, c: CopyFiles<'_>, limit: Duration) -> Answer {
         let main = std::fs::read_to_string(c.main).unwrap();
         self.seen.lock().unwrap().push(main.clone());
-        if self.on.load(Relaxed) && main == self.stuck {
+        if self.on.load(Relaxed) && self.stuck.contains(&&*main) {
             return Answer::CouldNotTell("it hangs".into());
         }
         self.reader.check(c, limit).await
@@ -244,7 +244,7 @@ async fn a_check_that_cannot_tell_leaves_it_bad() {
         unreachable!()
     };
     let checker = Moody {
-        stuck: "good 1",
+        stuck: &["good 1"],
         ..Moody::default()
     };
     let lost = take(&c.w, &c.key);
@@ -262,47 +262,233 @@ async fn a_check_that_cannot_tell_leaves_it_bad() {
         let took = checker.took();
         let tries = took.iter().filter(|t| *t == "good 1").count();
         assert_eq!(tries, 1, "day {n}: {took:?}");
-        // The first try goes first; from then on the new copy does, and none is left out.
-        let new = format!("good {n}");
-        assert_eq!(took.contains(&new), n > 3, "day {n}: {took:?}");
+        assert!(took.contains(&format!("good {n}")), "day {n}: {took:?}");
     }
     checker.on.store(false, Relaxed);
     c.day(Some(&checker)).await;
     assert!(c.server.good());
 }
 
-/// Its first try is ahead of an item that has waited longer; the next one, had the first come to
-/// nothing, isn't. There is time for one check a day.
+/// The loss is seen by a clock that is wrong, and the file is back before the next run: it is
+/// good only by a check made since, and then it is. Also if only the report of that run was kept.
 #[tokio::test]
-async fn a_copy_whole_again_goes_first_once() {
-    let mut c = Case::new(false).await;
+async fn a_loss_on_a_day_with_a_wrong_clock_counts() {
+    for older in [false, true] {
+        for (wrong, saved) in [(400 * DAY, true), (3600, true), (3600, false)] {
+            let mut c = Case::new(older).await;
+            let notes = c.w.setup.state_dir.join("notes");
+            let before = std::fs::read(&notes).unwrap();
+            let lost = take(&c.w, &c.key);
+            let o = run(&c.w.setup, None, c.w.now + wrong).await.unwrap();
+            let clock = |p: &String| p.contains("the clock says");
+            assert!(o.problems.iter().any(clock), "{:?}", o.problems);
+            if !saved {
+                std::fs::write(&notes, before).unwrap();
+            }
+            give(&c.w, &lost);
+            let o = c.day(None).await;
+            assert!(!c.told(&o).unwrap().0 && c.server.bad());
+            c.day(Some(&Reader::default())).await;
+            assert!(c.server.good());
+        }
+    }
+}
+
+/// Eight databases lose a file and get it back again and again, half of them each day, with
+/// bytes for four checks a day: one that is well has its first check and its weekly ones.
+#[tokio::test]
+async fn losses_that_keep_coming_keep_nobody_from_a_check() {
+    let mut w = World::new().await;
+    let mut all = Vec::new();
+    for n in 0..8 {
+        let c = w.database(ItemId::random(), &format!("good {n}")).await;
+        all.push(c.files[0].0.clone());
+    }
+    w.keep().await;
+    w.tick(DAY);
+    w.database(ItemId::random(), "good and well").await;
+    let size = |key: &String| {
+        let s = w.provider.lock();
+        let o = s.objects.iter().find(|o| o.key == *key);
+        o.unwrap().body.len() as u64
+    };
+    w.setup.check_bytes = 4 * all.iter().map(size).max().unwrap();
+    let checker = Moody::default();
+    let mut out: Vec<Option<Object>> = vec![None; all.len()];
+    let (mut well, mut others) = (Vec::new(), 0);
+    for day in 0..36 {
+        for (i, key) in all.iter().enumerate() {
+            match out[i].take() {
+                Some(o) => give(&w, &o),
+                None if i % 2 == day % 2 => out[i] = Some(take(&w, key)),
+                None => {}
+            }
+        }
+        run(&w.setup, Some(&checker), w.now).await.unwrap();
+        for t in checker.took() {
+            match t == "good and well" {
+                true => well.push(day),
+                false => others += 1,
+            }
+        }
+        w.tick(DAY);
+    }
+    assert!(others > 60, "only {others} checks of the others");
+    assert!(well[0] <= 2, "{well:?}");
+    assert!(well.windows(2).all(|d| d[1] - d[0] <= 10), "{well:?}");
+    assert!(well.len() >= 4, "{well:?}");
+}
+
+/// Ten copies of one item lost the same part, and there is time for one check a day: another item
+/// waits for none of them.
+#[tokio::test]
+async fn many_copies_whole_again_have_one_turn() {
+    let mut w = World::new().await;
+    let item = ItemId::random();
+    let part = w.file("part", FileRole::Part).await;
+    let list = w.list(std::slice::from_ref(&part)).await;
+    for n in 0..10 {
+        let parts = std::slice::from_ref(&part);
+        w.files(item, n, list.clone(), parts).await;
+        w.keep().await;
+        w.tick(DAY);
+    }
+    let lost = take(&w, &names::object(&part.id));
+    w.go().await.unwrap();
+    give(&w, &lost);
+    w.tick(DAY);
+    w.setup.check_secs = 0;
+    w.database(ItemId::random(), "good other").await;
+    let checker = Moody::default();
+    let mut left = 10;
+    // The other has its weekly check besides.
+    for day in 0..12 {
+        let o = run(&w.setup, Some(&checker), w.now).await.unwrap();
+        let took = checker.took();
+        assert_eq!(took.len(), 1, "day {day}: {took:?}");
+        let other = took[0] == "good other";
+        assert_eq!(other, day % 7 == 0, "day {day}: {took:?}");
+        let bad = o.report.verdicts.iter().filter(|v| !v.good).count();
+        left -= usize::from(!other);
+        assert_eq!(bad, left, "day {day}");
+        w.tick(DAY);
+    }
+    assert_eq!(left, 0);
+}
+
+/// Neither an item's new copy whose check never ends nor its older ones that are whole again,
+/// and whose checks don't end either, keep each other from being tried.
+#[tokio::test]
+async fn checks_that_never_end_share_the_items_turns() {
+    let mut w = World::new().await;
+    let item = ItemId::random();
+    let part = w.file("part", FileRole::Part).await;
+    let list = w.list(std::slice::from_ref(&part)).await;
+    let own = w.file("another part", FileRole::Part).await;
+    let new = w.list(std::slice::from_ref(&own)).await;
+    for n in 0..9 {
+        let parts = std::slice::from_ref(&part);
+        w.files(item, n, list.clone(), parts).await;
+        w.keep().await;
+        w.tick(DAY);
+    }
+    let lost = take(&w, &names::object(&part.id));
+    w.go().await.unwrap();
+    give(&w, &lost);
+    w.tick(DAY);
+    w.files(item, 9, new, &[own]).await;
     let checker = Moody {
-        stuck: "good 1",
+        stuck: &[
+            "good 0", "good 1", "good 2", "good 3", "good 4", "good 5", "good 6", "good 7",
+            "good 8", "good 9",
+        ],
+        on: true.into(),
         ..Moody::default()
     };
+    let mut older = Vec::new();
+    for day in 1..=28 {
+        run(&w.setup, Some(&checker), w.now).await.unwrap();
+        let took = checker.took();
+        assert_eq!(took.len(), 1, "day {day}: {took:?}");
+        if took[0] != "good 9" {
+            older.push((day, took[0].clone()));
+        }
+        w.tick(DAY);
+    }
+    // One a week, each time another.
+    let days: Vec<u64> = older.iter().map(|o| o.0).collect();
+    assert_eq!(days, [7, 14, 21, 28], "{older:?}");
+    let which: BTreeSet<&String> = older.iter().map(|o| &o.1).collect();
+    assert_eq!(which.len(), 4, "{older:?}");
+}
+
+/// Every day the item's new copy takes all the time there is: within the week the older one, whole
+/// again, has the day.
+#[tokio::test]
+async fn new_copies_leave_an_older_one_its_turn() {
+    let mut c = Case::new(true).await;
+    let Subject::Item(item) = c.copy.item else {
+        unreachable!()
+    };
+    let part = c.w.file("part", FileRole::Part).await;
+    let list = c.w.list(std::slice::from_ref(&part)).await;
+    let mut n = 3;
     let lost = take(&c.w, &c.key);
-    c.day(Some(&checker)).await;
+    c.w.files(item, n, list.clone(), std::slice::from_ref(&part))
+        .await;
+    c.day(Some(&Reader::default())).await;
     give(&c.w, &lost);
     c.w.setup.check_secs = 0;
-    checker.on.store(true, Relaxed);
-    checker.took();
-    for n in 0..2 {
-        c.w.database(ItemId::random(), &format!("good db {n}"))
+    let checker = Moody::default();
+    let mut days = 0;
+    while !c.server.good() {
+        days += 1;
+        assert!(days <= 7, "still bad");
+        n += 1;
+        c.w.files(item, n, list.clone(), std::slice::from_ref(&part))
             .await;
-    }
-    c.day(Some(&checker)).await;
-    assert_eq!(checker.took(), ["good 1"]);
-    for _ in 0..2 {
         c.day(Some(&checker)).await;
-        let took = checker.took();
-        assert!(
-            took.len() == 1 && took[0].starts_with("good db"),
-            "{took:?}"
-        );
+        assert_eq!(checker.took().len(), 1);
+    }
+    assert!(days > 1);
+}
+
+/// The newer copy is told bad and its check can't tell: the older, the only one told good, stays
+/// until it can.
+#[tokio::test]
+async fn the_only_copy_told_good_is_kept() {
+    let mut w = World::new().await;
+    let db = ItemId::random();
+    let old = w.database(db, "good old").await;
+    w.keep().await;
+    w.tick(DAY);
+    let new = w.database(db, "good new").await;
+    for _ in 0..29 {
+        w.keep().await;
+        w.tick(DAY);
+    }
+    assert!(w.there(&old));
+    let checker = Moody {
+        stuck: &["good new"],
+        ..Moody::default()
+    };
+    let lost = take(&w, &new.files[0].0);
+    run(&w.setup, Some(&checker), w.now).await.unwrap();
+    give(&w, &lost);
+    checker.on.store(true, Relaxed);
+    for day in 0..40 {
+        w.tick(DAY);
+        let o = run(&w.setup, Some(&checker), w.now).await.unwrap();
+        assert_eq!(o.report.deletion, Deletion::On);
+        let told = |c: &Sent| o.report.verdicts.iter().any(|v| v.copy == c.name && v.good);
+        assert!(told(&old) && !told(&new) && w.whole(&old), "day {day}");
     }
     checker.on.store(false, Relaxed);
-    c.day(Some(&checker)).await;
-    assert!(c.server.good());
+    for _ in 0..32 {
+        w.tick(DAY);
+        w.keep().await;
+    }
+    assert!(!w.there(&old) && w.whole(&new));
 }
 
 /// The notes are lost, or damaged, while the server holds the copy for bad: the last report
@@ -418,8 +604,8 @@ async fn a_copy_never_good_is_checked_once_whole() {
     assert!(server.good());
 }
 
-/// No copy has two tries in a run, whatever came of the first; and a check by a clock put back
-/// a little, so dated before the loss, doesn't end it: the server would ignore it.
+/// It is due from the first run after the loss; and a check by a clock put back a little, so dated
+/// before the loss, doesn't end it: the server would ignore it.
 #[tokio::test]
 async fn a_loss_ends_only_by_a_later_check() {
     use crate::{losses, notes::Checked, rules, scan};
@@ -437,10 +623,12 @@ async fn a_loss_ends_only_by_a_later_check() {
     assert!(!due(&n, t));
     losses::seen(&mut n, name, t, "gone");
     assert!(!due(&n, t) && due(&n, t + 1));
-    losses::trying(&mut n, name, t + 1, false);
-    assert!(!due(&n, t + 1) && due(&n, t + 2));
-    losses::trying(&mut n, name, t + 2, true);
-    assert!(due(&n, t + 2));
+    // Where the newer copy is due too, that goes first until this one has waited a week; and one
+    // whose try that very run cut short goes on, but only then.
+    let week = t + 7 * DAY;
+    assert!(!due(&n, week - DAY) && due(&n, week));
+    losses::tried(&mut n, name, Some(week));
+    assert!(due(&n, week) && !due(&n, week + 1) && due(&n, week + 7 * DAY));
     let mut check = |unix| {
         let why = None;
         n.record(

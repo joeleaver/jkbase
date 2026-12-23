@@ -43,7 +43,7 @@ pub struct Lost {
     /// The last run that saw it so: what the server was told, and when.
     pub seen: u64,
     pub why: String,
-    /// The last try to check it since.
+    /// The last try to check it that came to nothing, or is under way.
     pub tried: Option<u64>,
 }
 
@@ -125,6 +125,7 @@ impl Notes {
         let known = |n: &CopyNote| Known {
             good: n.checked.as_ref().map(|c| c.good),
             ever_good: n.ever_good,
+            lost: n.lost.is_some(),
             unread: None,
         };
         let copies = self.copies.iter();

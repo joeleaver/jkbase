@@ -3,8 +3,8 @@
 //! **Order.** The item longest without a try goes first, and none may take more than a quarter
 //! of the day's bytes until every other due one had its turn, so one huge project can't keep
 //! the rest from being checked. What is left over then goes to those cut short. The first in
-//! line may read one file larger than the whole allowance: otherwise it never would be. Ahead of
-//! all go items with a copy that lost files and is whole again, once ([`crate::losses`]).
+//! line may read one file larger than the whole allowance: otherwise it never would be. A copy
+//! that lost files and is whole again makes its item due, and no more ([`crate::losses`]).
 //!
 //! **Progress is kept.** Each part read back is noted at once, so a project larger than a day's
 //! allowance is checked over several days. A verdict is saved before the next check starts.
@@ -117,11 +117,7 @@ async fn check_all(
             .filter(|(_, item)| losses::next(inv, item, notes, now).is_some());
         due.map(|(s, _)| *s).collect()
     };
-    let ahead = losses::ahead(inv, notes);
-    line.sort_by_key(|s| {
-        let tried = notes.tried.get(s).copied().unwrap_or(0);
-        (!ahead.contains(s), tried, *s)
-    });
+    line.sort_by_key(|s| (notes.tried.get(s).copied().unwrap_or(0), *s));
     for pass in 0..2 {
         let mut again = Vec::new();
         for (n, subject) in line.into_iter().enumerate() {
@@ -155,7 +151,7 @@ async fn check_all(
                     c,
                     depth,
                 };
-                notes.tried.insert(subject, now);
+                let went = notes.tried.insert(subject, now) == Some(now);
                 if !checker.knows(c.kind) {
                     heard.push(format!(
                         "{at} couldn't be checked: this keeper can't check copies of its kind ({:?})",
@@ -165,6 +161,7 @@ async fn check_all(
                 }
                 let fault = inv.fault(c);
                 let opened = fault.is_none();
+                let mut before = None;
                 let step = match fault {
                     Some(why) => {
                         losses::seen(notes, &c.name, now, &why);
@@ -172,7 +169,7 @@ async fn check_all(
                     }
                     None => {
                         // Should it get this run killed, it isn't first in line again tomorrow.
-                        losses::trying(notes, &c.name, now, false);
+                        before = losses::tried(notes, &c.name, Some(now));
                         store.save(notes)?;
                         job.run(&mut parts, &mut budget, &mut turn).await?
                     }
@@ -185,7 +182,10 @@ async fn check_all(
                         break;
                     }
                     Step::Later => {
-                        losses::trying(notes, &c.name, now, true);
+                        // What others of the item left no room for has still to wait its turn.
+                        if went {
+                            losses::tried(notes, &c.name, before);
+                        }
                         again.push(subject);
                         break;
                     }

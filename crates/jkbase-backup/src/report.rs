@@ -67,7 +67,8 @@ pub struct KeeperReport {
     /// The last verdict on every nightly copy that has one and is still at the provider;
     /// if they are too many, those of the items known the longest, and an alert says how many
     /// were left out. A copy without one is unchecked, never bad. One found good that has since
-    /// lost a file is bad from the first run that sees it, `checked_unix` being that run's time.
+    /// lost a file is bad from the first run that sees it, `checked_unix` being that run's time,
+    /// or the second after its last check if that run's clock was in doubt.
     pub verdicts: Vec<Verdict>,
     /// Files (`o/<id>`, nightly bucket) this run deleted the last version of. Here and in the
     /// next three: or an earlier run did, which was cut off before it could say so.

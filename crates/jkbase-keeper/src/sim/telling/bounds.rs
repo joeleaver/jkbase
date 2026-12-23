@@ -21,7 +21,7 @@ async fn only_what_was_told_is_deleted() {
     let good = crate::rules::Known {
         good: Some(true),
         ever_good: true,
-        unread: None,
+        ..Default::default()
     };
     let v: Verdicts = [(newest.name.clone(), good)].into();
     let mut inv = scan::scan(&w.setup, w.dir.path()).await;
@@ -97,9 +97,10 @@ async fn a_loss_is_told_the_same_day() {
         let mut all = o.report.verdicts.iter();
         all.find(|v| v.copy == c.name).cloned()
     };
-    // By a clock that is wrong it is neither: a verdict from the future would outlast all others.
+    // By a clock that is wrong too, but not as of then: that would outlast all other verdicts.
     let o = run(&w.setup, Some(&w.reader), w.now + 400 * DAY);
-    assert_eq!(of(&o.await.unwrap()), None);
+    let v = of(&o.await.unwrap()).unwrap();
+    assert!(!v.good && v.checked_unix <= w.now, "{v:?}");
     for day in 1..=10 {
         w.tick(DAY);
         let checker: Option<&dyn Checker> = (day % 2 == 0).then_some(&w.reader);

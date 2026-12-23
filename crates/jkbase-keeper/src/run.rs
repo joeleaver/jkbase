@@ -63,7 +63,7 @@ pub(crate) async fn run_by(
         ));
         None
     });
-    if let Some(r) = last_report.as_ref().filter(|_| lost.is_some()) {
+    if let Some(r) = &last_report {
         losses::recall(&mut notes, r);
     }
     let before = last_report.map_or_else(Versions::default, |r| r.deleting);
@@ -83,19 +83,14 @@ pub(crate) async fn run_by(
         tracing::warn!("no [hourly] in the config: if there is such a bucket, nobody clears it");
     }
     let mut done = Done::default();
+    if inv.nightly_listed {
+        // Not saved here: if this run gets no further than its report, the next takes it from there.
+        losses::note(&mut notes, &inv, sure_now);
+    }
     if clock.is_none() {
         notes::follow_unread(&mut notes, &inv, now);
         let plan = rules::plan(&inv, &notes.verdicts(), now);
         act::extend(s, &mut inv, &plan, now, &mut done).await;
-        if inv.nightly_listed {
-            let mut noted = notes.clone();
-            if losses::note(&mut noted, &inv, now) {
-                match store.save(&noted) {
-                    Ok(()) => notes = noted,
-                    Err(e) => problems.push(format!("a loss couldn't be noted: {e:#}")),
-                }
-            }
-        }
     }
 
     // What is deleted below goes by what was known up to here.
