@@ -1,6 +1,12 @@
-# jkbase manages its disks itself: udev neither probes them for filesystem metadata (ID_FS_*,
-# which the LVM, RAID, btrfs and udisks rules act on) nor watches them for writers closing.
-# Installed by tools/install-loop-rules.sh, which fills in @DATA_DIR@.
+# jkbase manages its disks itself: udev neither reads them nor watches them for writers closing.
+# Installed by tools/install-loop-rules.sh, which fills in the resolved data directory and the
+# resolved directory of the data disks in it (which may be a link to another filesystem).
+#
+# Two flags, because the distribution's rules honour different ones. The BLKID flag skips blkid,
+# so ID_FS_* stays empty and the RAID, btrfs, LVM, ZFS and udisks rules have nothing to act on.
+# DM_UDEV_DISABLE_OTHER_RULES_FLAG skips 69-bcache, which probes by itself when ID_FS_TYPE is
+# empty, and the LVM and udisks rules; despite its name no rule limits it to dm devices. Its only
+# other effect: after an "add" event systemd holds the device's .device unit as not ready.
 #
 # Order matters: after 55-dm (sets the dm flags' defaults), before 60-persistent-storage*
 # (probes). `nowatch` is assigned with := so 60-block.rules can't turn the watch back on.
@@ -10,15 +16,16 @@ SUBSYSTEM!="block", GOTO="jkbase_disks_end"
 
 # Loop devices (and their partitions) backed by a file in the data directory. sysfs shows the
 # file's resolved path, with " (deleted)" appended once it is unlinked.
-KERNEL=="loop[0-9]*", ATTRS{loop/backing_file}=="@DATA_DIR@/*", \
-  ENV{UDEV_DISABLE_PERSISTENT_STORAGE_BLKID_FLAG}="1", OPTIONS:="nowatch"
+KERNEL=="loop[0-9]*", ATTRS{loop/backing_file}=="@DATA_DIR@/*|@DISKS_DIR@/*", \
+  ENV{UDEV_DISABLE_PERSISTENT_STORAGE_BLKID_FLAG}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1", \
+  OPTIONS:="nowatch"
 
 # A loop device with no file attached has nothing to probe. Skipping it keeps a late detach event
 # from probing whatever file has taken over the number since; that file's own event decides.
 KERNEL=="loop[0-9]*", ENV{DEVTYPE}=="disk", TEST!="loop/backing_file", \
-  ENV{UDEV_DISABLE_PERSISTENT_STORAGE_BLKID_FLAG}="1"
+  ENV{UDEV_DISABLE_PERSISTENT_STORAGE_BLKID_FLAG}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"
 KERNEL=="loop[0-9]*", ENV{DEVTYPE}=="disk", ATTR{loop/backing_file}=="", \
-  ENV{UDEV_DISABLE_PERSISTENT_STORAGE_BLKID_FLAG}="1"
+  ENV{UDEV_DISABLE_PERSISTENT_STORAGE_BLKID_FLAG}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"
 
 # Device-mapper devices jkbase creates. The dm rules have their own switches.
 KERNEL=="dm-[0-9]*", ATTR{dm/name}=="jkbdisk-*", \
