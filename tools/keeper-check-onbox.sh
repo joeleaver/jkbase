@@ -17,19 +17,20 @@ FC_DIR="${FC_DIR:-$REPO_ROOT/.firecracker}"
 LAYERS="${LAYERS:-$FC_DIR/baselayers}"
 ENGINE="${ENGINE:-$FC_DIR/assets/rhypedb-server}"
 # Layers with an engine that can't read what $ENGINE writes.
-OLD_LAYERS="${OLD_LAYERS:-$FC_DIR/baselayers-prev}"
+OLD_LAYERS="${OLD_LAYERS:-$FC_DIR/baselayers-prev-19cb1645}"
 CARGO="${CARGO:-cargo}"
 TEST=copies_are_judged_in_a_real_vm
 [ "${1:-}" = --measure ] && TEST=what_a_large_copy_costs
 
 ID="jkchk$$"
 DIR="$(mktemp -d "${TMPDIR:-/var/tmp}/$ID.XXXXXX")"
+LIVE="$(mktemp -d "/dev/shm/$ID.XXXXXX")"
 SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
 cleanup() {
     sudo systemctl stop "$ID-*.socket" "$ID-*.service" 2>/dev/null || true
     sudo rm -f /run/systemd/system/"$ID"-*
     sudo systemctl daemon-reload
-    rm -rf "$DIR"
+    rm -rf "$DIR" "$LIVE"
 }
 trap cleanup EXIT
 
@@ -67,10 +68,11 @@ sudo systemctl daemon-reload
 for u in "${units[@]}"; do sudo systemctl start "$ID-$u.socket"; done
 
 rc=0
-KEEPER_ONBOX="$DIR" KEEPER_ONBOX_ENGINE="$ENGINE" $CARGO test -p jkbase-keeper --lib "$TEST" -- \
+KEEPER_ONBOX="$DIR" KEEPER_ONBOX_LIVE="$LIVE" KEEPER_ONBOX_ENGINE="$ENGINE" \
+    $CARGO test -p jkbase-keeper --lib "$TEST" -- \
     --ignored --nocapture || rc=$?
 echo "What the units used:"
-journalctl -q --no-pager -o cat --since "$SINCE" -u "$ID-real@*" 2>/dev/null |
+sudo journalctl -q --no-pager -o cat --since "$SINCE" -u "$ID-real@*" 2>/dev/null |
     grep -i consumed | tail -5 || true
 if [ "$rc" != 0 ]; then
     journalctl -q --no-pager -o cat --since "$SINCE" -u "$ID-*" 2>/dev/null | tail -40 || true

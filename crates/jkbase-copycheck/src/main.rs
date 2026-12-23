@@ -44,7 +44,10 @@ fn main() {
 }
 
 fn supervise() -> Result<Answer> {
-    mount("devtmpfs", "/dev", "devtmpfs", 0, "")?;
+    // The kernel may have done it itself (CONFIG_DEVTMPFS_MOUNT).
+    if !std::path::Path::new(DEV_ANSWER).exists() {
+        mount("devtmpfs", "/dev", "devtmpfs", 0, "")?;
+    }
     mount("proc", "/proc", "proc", 0, "")?;
     mount(DEV_SCRATCH, SCRATCH, "ext4", libc::MS_NOATIME, "")?;
     let mut judge = Command::new("/proc/self/exe")

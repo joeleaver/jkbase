@@ -171,7 +171,8 @@ fn run(keeper: &UnixStream, order: &Order, drives: &Drives) -> Result<(End, Stri
     let (mut console, out) = std::io::pipe()?;
     let deadline = Instant::now() + Duration::from_secs(order.seconds);
     let mut cmd = Command::new(FIRECRACKER);
-    cmd.args(["--no-api", "--config-file", &pass(&config)?])
+    cmd.args(["--level", "Error", "--no-api"])
+        .args(["--config-file", &pass(&config)?])
         .stdin(Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);

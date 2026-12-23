@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::checker::Checker;
-use jkbase_control::models::{Project, ProjectState};
+use jkbase_control::store::{Project, ProjectState};
 use jkbase_control::store::{Store, stamp_snapshot};
 use jkbase_objectstore::{ObjectStore, SentSegment};
 use jkbase_seal::ObjectId;
@@ -82,19 +82,11 @@ fn env(name: &str, or: u64) -> u64 {
     std::env::var(name).map_or(or, |v| v.parse().unwrap())
 }
 
-/// Turn one bit of the first (`last`: the last) place `what` stands in the file.
-fn flip(at: &Path, what: &[u8], last: bool) {
+/// Turn one bit of the first place `what` stands in the file.
+fn flip(at: &Path, what: &[u8]) {
     let mut b = std::fs::read(at).unwrap();
-    let mut found = b
-        .windows(what.len())
-        .enumerate()
-        .filter(|(_, w)| *w == what);
-    let i = match last {
-        true => found.last(),
-        false => found.next(),
-    };
-    let i = i.expect("the bytes to harm").0;
-    b[i] ^= 1;
+    let i = b.windows(what.len()).position(|w| w == what);
+    b[i.expect("the bytes to harm")] ^= 1;
     std::fs::write(at, b).unwrap();
 }
 
@@ -109,6 +101,11 @@ fn cut(at: &Path, to: u64) {
 
 fn len(at: &Path) -> u64 {
     std::fs::metadata(at).unwrap().len()
+}
+
+/// Where the stores copies are made of live: in memory, as they sync every write.
+fn live(dir: &Path) -> PathBuf {
+    std::env::var_os("KEEPER_ONBOX_LIVE").map_or(dir.join("live"), PathBuf::from)
 }
 
 fn control(dir: &Path) -> Sample {
@@ -139,7 +136,7 @@ fn control(dir: &Path) -> Sample {
 }
 
 async fn index(dir: &Path, objects: u64) -> Sample {
-    let live = dir.join(format!("index-live-{objects}"));
+    let live = live(dir).join(format!("index-{objects}"));
     let s = ObjectStore::open(&live).unwrap();
     s.create_bucket("made-up").await.unwrap();
     let mut parts = Vec::new();
@@ -176,7 +173,8 @@ async fn index(dir: &Path, objects: u64) -> Sample {
                 s.begin_segment_send(&job, &seg.id, &sent.file_id, sent.sealed_size)
                     .await
                     .unwrap();
-                s.finish_segment_send(&seg.id, &sent).await.unwrap();
+                let md5 = s.local_md5(seg).await.unwrap();
+                s.finish_segment_send(&seg.id, &sent, md5).await.unwrap();
             }
             s.mark_sent(&job).await.unwrap();
         }
@@ -257,9 +255,8 @@ impl Engine {
     }
 }
 
-/// `tables` of posts written out as tables, and a few left in the log.
 fn database(dir: &Path, posts: u64) -> Sample {
-    let e = Engine::start(&dir.join(format!("db-live-{posts}")));
+    let e = Engine::start(&live(dir).join(format!("db-{posts}")));
     let post = |i: u64| {
         let q = format!(
             "Post.create({{ title: \"made up {i:08}\", body: \"{}\" }})",
@@ -283,6 +280,13 @@ fn database(dir: &Path, posts: u64) -> Sample {
         parts: vec![],
         seq: None,
     }
+}
+
+/// A manifest whose `key` is `by` higher.
+fn more(manifest: &[u8], key: &str, by: u64) -> Vec<u8> {
+    let mut v: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+    v[key] = (v[key].as_u64().unwrap() + by).into();
+    v.to_string().into_bytes()
 }
 
 /// Take the tar apart, let `change` have each file, and put it together again.
@@ -313,7 +317,7 @@ async fn control_cases(b: &mut Bench) {
     use Want::*;
     let c = control(&b.dir);
     b.check("control store", "real", &c, Good, DAY).await;
-    let h = b.harmed(&c, |p| flip(p, b"made-up-3", false));
+    let h = b.harmed(&c, |p| flip(p, b"made-up-3"));
     b.check("  a flipped bit", "real", &h, Bad(""), DAY).await;
     let h = b.harmed(&c, |p| cut(p, len(p) / 2 / 4096 * 4096));
     b.check("  cut in half", "real", &h, Bad(""), DAY).await;
@@ -358,7 +362,7 @@ async fn index_cases(b: &mut Bench) {
         b.check(&format!("  layout {v}"), "real", &h, want, DAY)
             .await;
     }
-    let h = b.harmed(&c, |p| flip(p, b"key/00000150", false));
+    let h = b.harmed(&c, |p| flip(p, b"key/00000150"));
     b.check("  a flipped bit", "real", &h, Bad(""), DAY).await;
     let h = b.harmed(&c, |p| cut(p, len(p) / 2 / 4096 * 4096));
     b.check("  cut in half", "real", &h, Bad(""), DAY).await;
@@ -392,23 +396,21 @@ async fn database_cases(b: &mut Bench) {
     use Want::*;
     let c = database(&b.dir, 3000);
     b.check("database", "real", &c, Good, DAY).await;
+    // The engine writes its log out before a backup, so little is left in it to harm: a record
+    // that makes no sense at its end is what a torn one looks like.
+    let torn = [0xa5; 300];
     let h = b.harmed(&c, |p| {
-        retar(p, |n, mut f| {
-            if n == "wal.log" {
-                let i = f.len() - 100;
-                f[i] ^= 1;
+        retar(p, |n, mut f| match n {
+            "wal.log" => {
+                f.extend(torn);
+                Some(f)
             }
-            Some(f)
+            "MANIFEST.json" => Some(more(&f, "wal_bytes", torn.len() as u64)),
+            _ => Some(f),
         })
     });
-    b.check(
-        "  a flipped bit in the log's last record",
-        "real",
-        &h,
-        Bad("log"),
-        DAY,
-    )
-    .await;
+    b.check("  a damaged log", "real", &h, Bad("log is damaged"), DAY)
+        .await;
     let h = b.harmed(&c, |p| {
         retar(p, |n, mut f| {
             if n.ends_with(".sst") {
@@ -434,11 +436,7 @@ async fn database_cases(b: &mut Bench) {
         .await;
     let h = b.harmed(&c, |p| {
         retar(p, |n, f| match n {
-            "MANIFEST.json" => {
-                let mut v: serde_json::Value = serde_json::from_slice(&f).unwrap();
-                v["max_version"] = (v["max_version"].as_u64().unwrap() + 1000).into();
-                Some(v.to_string().into_bytes())
-            }
+            "MANIFEST.json" => Some(more(&f, "max_version", 1000)),
             _ => Some(f),
         })
     });
