@@ -331,7 +331,7 @@ pub(crate) async fn run_permitted_backup(
                 0,
                 "",
             );
-            let _ = ctx.backups.delete(project_id, &backup_id).await;
+            let _ = ctx.backups.delete(project_id, backup_id).await;
         }
     }
     // Prune on EVERY outcome so a run of failures can't fill the per-project row cap and
