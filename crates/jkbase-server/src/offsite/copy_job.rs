@@ -250,7 +250,8 @@ impl CopyJob {
         info!(item = %self.item, schedule = ?schedule, seq, checked = lists.checked,
             lists_kept = lists.kept.len(), lists_sent = lists.written.len(),
             lists_compacted = lists.compacted,
-            not_backed_up = self.view.not_backed_up_count, "index copied off-host");
+            not_backed_up = self.view.not_backed_up_count,
+            unchecked = self.view.unchecked_files, "index copied off-host");
         Ok(())
     }
 }

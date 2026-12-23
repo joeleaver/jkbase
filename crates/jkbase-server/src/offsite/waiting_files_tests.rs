@@ -56,6 +56,7 @@ async fn files_waiting_two_days_are_reported_daily() {
         since_unix: Some(since),
         all_read: true,
         unreadable: 0,
+        altered: 0,
     };
     assert_eq!(got, [(PROJECT.to_string(), want)]);
     let mut again = async |at| reports.report(&r.control, &r.svc, at).await.len();

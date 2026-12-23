@@ -19,7 +19,9 @@ async fn upload_as(s: &ObjectStore, job: &BackupJob, tag: &str) {
         s.begin_segment_send(job, &seg.id, &sent.file_id, sent.sealed_size)
             .await
             .unwrap();
-        s.finish_segment_send(&seg.id, &sent).await.unwrap();
+        s.finish_segment_send(&seg.id, &sent, md5(s, seg).await)
+            .await
+            .unwrap();
     }
 }
 
@@ -145,7 +147,10 @@ async fn a_lost_part_of_an_unnamed_send_is_sent_again() {
     let j = job(&s, "bkt", "k").await;
     upload_as(&s, &j, "1").await;
     let seg = j.segments[0].id.clone();
-    assert_eq!(job(&s, "bkt", "k").await.uploaded, std::slice::from_ref(&seg));
+    assert_eq!(
+        job(&s, "bkt", "k").await.uploaded,
+        std::slice::from_ref(&seg)
+    );
     assert_eq!(
         s.lost_parts(&[(seg.clone(), format!("f1-{seg}"))])
             .await

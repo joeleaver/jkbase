@@ -298,7 +298,8 @@ fn waiting(f: &FilesWaiting, last: Option<u64>, now: u64, out: &mut Vec<String>)
                     "The project's encryption key is being secured first; they go after that.",
                 Some(WaitingWhy::SendingFailing) =>
                     "Sending them is FAILING; the server keeps trying.",
-                Some(WaitingWhy::Unreadable) => "The server CAN'T READ them from its own disk.",
+                Some(WaitingWhy::Unreadable) =>
+                    "The server CAN'T READ them from its own disk as they were stored.",
                 Some(WaitingWhy::Unknown) | None =>
                     "The server gives a reason this version of jkbase doesn't know.",
             }
@@ -306,7 +307,7 @@ fn waiting(f: &FilesWaiting, last: Option<u64>, now: u64, out: &mut Vec<String>)
         if f.unreadable_files > 0 {
             if f.why != Some(WaitingWhy::Unreadable) {
                 out.push(format!(
-                    "{INDENT}But {} of them the server CAN'T READ from its own disk.",
+                    "{INDENT}But {} of them the server CAN'T READ from its own disk as they were stored.",
                     f.unreadable_files
                 ));
             }
@@ -370,9 +371,15 @@ fn render_files(page: &WaitingFilesPage, more: bool, now: u64) -> Vec<String> {
             true => "an older version was sent",
             false => "no version was sent",
         };
-        let unreadable = match f.unreadable {
-            true => "; the server CAN'T READ it from its own disk: uploading it again replaces it",
-            false => "",
+        let unreadable = match (f.unreadable, f.altered) {
+            (_, true) => {
+                "; its bytes on the server's own disk are NOT THOSE STORED: uploading it again \
+                 replaces it"
+            }
+            (true, false) => {
+                "; the server CAN'T READ it from its own disk: uploading it again replaces it"
+            }
+            (false, false) => "",
         };
         out.push(format!(
             "{}/{}  {}  waiting since {since}; {older}{unreadable}",
