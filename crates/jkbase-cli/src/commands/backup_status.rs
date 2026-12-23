@@ -4,7 +4,7 @@
 
 use super::backup::{ago, ascii_json};
 use jkbase_common::backup::printable;
-use jkbase_common::backup_status::{BackupStatus, ProblemKind, Stored};
+use jkbase_common::backup_status::{BackupStatus, Problem, ProblemKind, Stored};
 use jkbase_common::slow_tier::fmt_decimal_bytes as b;
 
 pub(super) async fn run_backup_status(
@@ -66,8 +66,18 @@ fn what(kind: ProblemKind) -> &'static str {
         ProblemKind::NoGoodCopy => "no good copy",
         ProblemKind::BadCopy => "last copy checked is BAD",
         ProblemKind::CopiedAfterDelete => "deleted, but copies still arrive",
+        ProblemKind::NotInCatalogue => "not in the server's catalogue",
         ProblemKind::Unreadable => "can't tell: see the server's log",
         ProblemKind::Unknown => "something this program is too old to name",
+    }
+}
+
+/// An item the server's catalogue doesn't have, as `set_aside_items` takes it if it can.
+fn unknown(p: &Problem) -> String {
+    let (item, not) = (p.item.as_deref().unwrap_or("-"), what(p.what));
+    match p.since_unix {
+        Some(t) => format!("  {}@{t}  {not}, no copy arrives any more", printable(item)),
+        None => format!("  {}  {not}, and copies still arrive", printable(item)),
     }
 }
 
@@ -111,6 +121,13 @@ fn render(s: &BackupStatus, now: u64) -> Vec<String> {
                 other => format!("Deleting:       {}", printable(other)),
             });
             out.extend(r.blocked_by.iter().map(|w| format!("  - {}", printable(w))));
+            if !r.says.is_empty() || r.says_left_out > 0 {
+                out.push("The keeper says:".into());
+            }
+            out.extend(r.says.iter().map(|w| format!("  - {}", printable(w))));
+            if r.says_left_out > 0 {
+                out.push(format!("  and {} more alerts", r.says_left_out));
+            }
         }
     }
     for r in &s.refused {
@@ -124,6 +141,10 @@ fn render(s: &BackupStatus, now: u64) -> Vec<String> {
         _ => format!("Things to back up: {}. Not as they should be:", s.items),
     });
     for p in &s.problems {
+        if p.what == ProblemKind::NotInCatalogue {
+            out.push(unknown(p));
+            continue;
+        }
         let whose = p.project_id.as_deref().unwrap_or("-");
         let since = p
             .since_unix
@@ -139,6 +160,12 @@ fn render(s: &BackupStatus, now: u64) -> Vec<String> {
     if s.problems_left_out > 0 {
         out.push(format!("  and {} more", s.problems_left_out));
     }
+    if s.set_aside > 0 {
+        out.push(format!(
+            "Set aside by the server's config, not in its catalogue: {}",
+            s.set_aside
+        ));
+    }
     for d in &s.large_deletions {
         out.push(format!(
             "Large deletion, from the keeper's run {}: {}",
@@ -153,9 +180,19 @@ fn render(s: &BackupStatus, now: u64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jkbase_common::backup_status::{LargeDeletion, Problem, ReportSeen};
+    use jkbase_common::backup_status::{LargeDeletion, ReportSeen};
 
     const NOW: u64 = 1_800_000_000;
+
+    fn stray(item: &str, since_unix: Option<u64>) -> Problem {
+        Problem {
+            what: ProblemKind::NotInCatalogue,
+            project_id: None,
+            kind: "unknown".into(),
+            item: Some(item.into()),
+            since_unix,
+        }
+    }
 
     #[test]
     fn it_says_what_is_wrong_first_and_what_stops_deleting() {
@@ -174,16 +211,23 @@ mod tests {
                 blocked_by: vec!["a listing was cut off\x1b[2J".into()],
                 nightly: Some(held),
                 hourly: None,
+                says: vec!["12 names no program of ours writes\x1b".into()],
+                says_left_out: 3,
             }),
             items: 9,
-            problems: vec![Problem {
-                what: ProblemKind::NoGoodCopy,
-                project_id: Some("shop".into()),
-                kind: "files".into(),
-                item: None,
-                since_unix: Some(NOW - 11 * 86_400),
-            }],
+            problems: vec![
+                Problem {
+                    what: ProblemKind::NoGoodCopy,
+                    project_id: Some("shop".into()),
+                    kind: "files".into(),
+                    item: None,
+                    since_unix: Some(NOW - 11 * 86_400),
+                },
+                stray("aa", Some(1_700_000_000)),
+                stray("bb", None),
+            ],
             problems_left_out: 4,
+            set_aside: 6,
             large_deletions: vec![LargeDeletion {
                 run_unix: NOW - 7_200,
                 subject: "many".into(),
@@ -203,6 +247,11 @@ mod tests {
             "STOPPED by:\n  - a listing was cut off",
             "shop  files  no good copy, since 11 days ago",
             "and 4 more",
+            "The keeper says:\n  - 12 names no program of ours writes",
+            "and 3 more alerts",
+            "  aa@1700000000  not in the server's catalogue, no copy arrives any more",
+            "  bb  not in the server's catalogue, and copies still arrive",
+            "not in its catalogue: 6",
             "  | one\n  | two",
         ] {
             assert!(text.contains(want), "{want}\n{text}");

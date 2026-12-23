@@ -5,7 +5,8 @@
 //! - **Nothing in it is believed before its signature** ([`KeeperReport::verify`]), its own number
 //!   being the one it is filed under, its bucket ours, and its time neither long past nor to come.
 //! - **Only what is new is read**: files numbered above the last report taken, the newest
-//!   [`MOST`] of them, each refused one once.
+//!   [`MOST`] of them. What a refused one says is read once; one that couldn't be read is tried
+//!   again at every look, as the cause may be mended.
 
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_backup::report::{KeeperReport, MAX_REPORT, ReportVerifier};
@@ -25,11 +26,20 @@ pub(super) const TOO_OLD_SECS: u64 = 14 * 24 * 60 * 60;
 /// Why a report was refused.
 struct Refused {
     why: String,
-    /// Set if only its time was at fault: this clock may be the wrong one, so it is weighed again.
-    run_unix: Option<u64>,
+    fault: Fault,
 }
 
-/// The outbox, and what in it was refused: those files are not read again.
+#[derive(Clone, Copy)]
+enum Fault {
+    /// Its bytes couldn't be had: tried again.
+    Unread,
+    /// Only its time, this one: the clock here may be the wrong one, so it is weighed again.
+    Time(u64),
+    /// What it says: never read again.
+    Content,
+}
+
+/// The outbox, and what in it was refused.
 pub(super) struct Outbox {
     dir: PathBuf,
     refused: BTreeMap<u64, Refused>,
@@ -71,16 +81,19 @@ impl Outbox {
         bucket: &str,
         now: u64,
     ) -> Option<KeeperReport> {
-        match self.refused.get(&seq) {
-            Some(r) if r.run_unix.is_none_or(|t| timely(t, now).is_err()) => return None,
-            _ => {}
+        match self.refused.get(&seq).map(|r| r.fault) {
+            Some(Fault::Content) => return None,
+            Some(Fault::Time(t)) if timely(t, now).is_err() => return None,
+            Some(Fault::Time(_) | Fault::Unread) | None => {}
         }
-        let mut run_unix = None;
+        let mut fault = Fault::Unread;
         let mut read = || {
-            let r = KeeperReport::verify(key, &bytes(&self.dir.join(file_name(seq)))?)?;
+            let bytes = bytes(&self.dir.join(file_name(seq)))?;
+            fault = Fault::Content;
+            let r = KeeperReport::verify(key, &bytes)?;
             ensure!(r.seq == seq, "it is number {}, filed under another", r.seq);
             ensure!(r.bucket == bucket, "it is about another bucket");
-            run_unix = Some(r.run_unix);
+            fault = Fault::Time(r.run_unix);
             timely(r.run_unix, now)?;
             anyhow::Ok(r)
         };
@@ -91,8 +104,10 @@ impl Outbox {
             }
             Err(e) => {
                 let why = format!("{e:#}");
-                tracing::error!(report = seq, error = %why, "off-host backups: a keeper report is refused");
-                self.refused.insert(seq, Refused { why, run_unix });
+                if self.refused.get(&seq).is_none_or(|r| r.why != why) {
+                    tracing::error!(report = seq, error = %why, "off-host backups: a keeper report is refused");
+                }
+                self.refused.insert(seq, Refused { why, fault });
                 None
             }
         }

@@ -7,8 +7,16 @@
 //! its first copy starts.
 //!
 //! **A time still to come hides nothing** ([`is_to_come`]): such a thing is late at once.
+//!
+//! **An item the keeper names and our catalogue doesn't** is told of as that
+//! ([`ProblemKind::NotInCatalogue`]), never as something of ours. After an older control store is
+//! restored, whatever was first copied since is such a one, and its data may exist nowhere else;
+//! or somebody else writes to the bucket. Only a person can tell, so it stays an alert until the
+//! config sets it aside *as of its newest copy*: another copy arriving makes it one again.
 
+use super::super::files_copy::FILES_ITEM;
 use super::super::late_copies::{LATE_AFTER_SECS, note_due};
+use super::SetAside;
 use crate::objectstore_service::ObjectStoreService;
 use anyhow::Result;
 use jkbase_backup::report::{Alert, Subject};
@@ -25,6 +33,16 @@ pub(super) const NO_GOOD_AFTER_SECS: u64 = 10 * 24 * 60 * 60;
 pub(super) type Owned = (String, Problem);
 
 pub(super) const PLATFORM: &str = "platform";
+/// Whose the items are that the catalogue doesn't know.
+pub(super) const NOBODY: &str = "nobody";
+
+pub(super) struct Looked {
+    /// How many things should be backed up.
+    pub(super) items: u64,
+    pub(super) problems: Vec<Owned>,
+    /// Of the items not in the catalogue, how many the config sets aside.
+    pub(super) set_aside: u64,
+}
 
 struct Thing<'a> {
     project: &'a Project,
@@ -39,13 +57,14 @@ pub(super) fn over(since: u64, limit: u64, now: u64) -> bool {
     is_to_come(since, now) || now.saturating_sub(since) >= limit
 }
 
-/// How many things should be backed up, and what is wrong with them.
+/// What should be backed up, and what is wrong with it.
 pub(super) async fn look(
     store: &Store,
     svc: Option<&ObjectStoreService>,
     state: &mut KeeperState,
+    aside: &SetAside,
     now: u64,
-) -> Result<(u64, Vec<Owned>)> {
+) -> Result<Looked> {
     if let Some(svc) = svc
         && let Err(e) = note_due(store, svc).await
     {
@@ -91,8 +110,12 @@ pub(super) async fn look(
         }
     }
     state.uncopied = uncopied;
-    keepers(store, state, &mut out)?;
-    Ok((count, out))
+    let set_aside = keepers(store, state, aside, &mut out)?;
+    Ok(Looked {
+        items: count,
+        problems: out,
+        set_aside,
+    })
 }
 
 fn owner(tenant: Option<&str>, project: &str) -> String {
@@ -131,7 +154,7 @@ async fn things<'a>(
     }
     if let Some(svc) = svc {
         if !has(ItemKind::Files) && svc.root_in_use(&project.id).await? {
-            out.push(thing(ItemKind::Files, "files", None));
+            out.push(thing(ItemKind::Files, FILES_ITEM, None));
         }
         let disks = svc.objectstore_dir().with_file_name("data-disks");
         if project.offsite_backup
@@ -218,8 +241,10 @@ fn control_store(store: &Store, state: &KeeperState, now: u64) -> Result<Vec<Own
         add(what, since);
     }
     if state.key.is_some() {
+        // The keeper gives all of a run's verdicts one time, and goes on from a bad copy to the ones
+        // before it until one is good: of two at once, the bad one is the newer copy.
         if let Some(bad) = state.control_bad_unix
-            && state.control_good_unix.is_none_or(|good| good < bad)
+            && state.control_good_unix.is_none_or(|good| good <= bad)
         {
             add(ProblemKind::BadCopy, bad);
         }
@@ -232,11 +257,19 @@ fn control_store(store: &Store, state: &KeeperState, now: u64) -> Result<Vec<Own
 }
 
 /// Add what the keeper's last report says of single things and the server didn't find itself:
-/// where the two differ, the provider may not hold what the server sent.
-fn keepers(store: &Store, state: &KeeperState, out: &mut Vec<Owned>) -> Result<()> {
+/// where the two differ, the provider may not hold what the server sent. Returns how many items
+/// `aside` kept out.
+fn keepers(
+    store: &Store,
+    state: &KeeperState,
+    aside: &SetAside,
+    out: &mut Vec<Owned>,
+) -> Result<u64> {
     let Some(last) = &state.last else {
-        return Ok(());
+        return Ok(0);
     };
+    // Each with when its newest copy arrived, which the keeper says once that is two days ago.
+    let mut unknown = BTreeMap::<ItemId, Option<u64>>::new();
     for alert in &last.alerts {
         let (subject, what, since_unix) = match alert {
             Alert::NoNewCopy { subject, last_unix } => {
@@ -272,7 +305,13 @@ fn keepers(store: &Store, state: &KeeperState, out: &mut Vec<Owned>) -> Result<(
                     p.kind = kind_name(row.kind).into();
                     p.project_id = Some(row.project_id);
                 }
-                None => p.kind = "unknown".into(),
+                None => {
+                    let newest = unknown.entry(*id).or_default();
+                    if what == ProblemKind::NoNewCopy {
+                        *newest = since_unix;
+                    }
+                    continue;
+                }
             }
         }
         let same = |(_, o): &Owned| (o.what, &o.kind, &o.item) == (p.what, &p.kind, &p.item);
@@ -280,5 +319,24 @@ fn keepers(store: &Store, state: &KeeperState, out: &mut Vec<Owned>) -> Result<(
             out.push((whose, p));
         }
     }
-    Ok(())
+    let mut set_aside = 0;
+    for (id, newest) in unknown {
+        if newest.is_some_and(|t| aside.contains(&(id, t))) {
+            set_aside += 1;
+            continue;
+        }
+        let p = Problem {
+            what: ProblemKind::NotInCatalogue,
+            project_id: None,
+            kind: "unknown".into(),
+            item: Some(id.to_hex()),
+            since_unix: newest,
+        };
+        out.push((NOBODY.to_string(), p));
+    }
+    Ok(set_aside)
 }
+
+#[cfg(test)]
+#[path = "items_tests.rs"]
+mod tests;

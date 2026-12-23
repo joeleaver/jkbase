@@ -15,6 +15,7 @@
 //! keeper_report_key = "…"                          # optional: `jkbase-keeper new-key --kind signing`
 //! keeper_report_dir = "/var/lib/jkbase-keeper/reports" # the default
 //! watch_token_sha256 = "…"                         # optional: lets the outside check read the alerts
+//! set_aside_items = []                             # `<item>@<time>`: docs/keeper.md, "Not in the catalogue"
 //!
 //! [hourly]                                         # optional: no section, no hourly copies
 //! bucket = "jkbase-backups-hourly-…"               # Standard class, a 2-day default lock
@@ -53,7 +54,7 @@ use super::keys::BackupKeys;
 use super::watch::ReportsSetup;
 use crate::key_pair_file::read_key_pair;
 use anyhow::{Context, Result, bail};
-use jkbase_backup::Sender;
+use jkbase_backup::{ItemId, Sender};
 use jkbase_s3::{S3Client, S3Config, StorageClass};
 use jkbase_seal::{HostKey, Recipient};
 use serde::Deserialize;
@@ -77,6 +78,8 @@ struct ConfigFile {
     keeper_report_key: Option<String>,
     keeper_report_dir: Option<PathBuf>,
     watch_token_sha256: Option<String>,
+    #[serde(default)]
+    set_aside_items: Vec<String>,
     #[serde(default)]
     hourly: Option<HourlyFile>,
 }
@@ -311,11 +314,19 @@ fn reports(cfg: &ConfigFile) -> Result<ReportsSetup> {
     let token = cfg.watch_token_sha256.as_deref().map(|t| {
         sha256_from_hex(t).context("watch_token_sha256 must be the 64 hex digits of a SHA-256")
     });
+    let set_aside = cfg.set_aside_items.iter().map(|text| {
+        let (item, at) = text.split_once('@').unwrap_or_default();
+        let item = ItemId::from_hex(item).ok();
+        item.zip(at.parse().ok()).with_context(|| {
+            format!("set_aside_items: {text:?} is not `<item>@<time>` as `jkbase backup-status` gives it")
+        })
+    });
     Ok(ReportsSetup {
         key,
         dir,
         bucket: cfg.bucket.clone(),
         watch_token_sha256: token.transpose()?,
+        set_aside: set_aside.collect::<Result<_>>()?,
     })
 }
 

@@ -2,6 +2,7 @@
 //! signs them.
 
 use super::*;
+use crate::offsite::files_copy::FILES_ITEM;
 use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig};
 use jkbase_backup::report::{CopyName, Email, FileIds, Kept, ReportKey, Subject};
 use jkbase_backup::{ItemId, ItemKind};
@@ -9,18 +10,18 @@ use jkbase_common::backup_status::ProblemKind;
 use jkbase_control::store::{CopySchedule, CopyVerdict, Project, SentObject};
 
 const HOUR: u64 = 60 * 60;
-const DAY: u64 = 24 * HOUR;
+pub(super) const DAY: u64 = 24 * HOUR;
 
-struct Bench {
-    r: Rig,
+pub(super) struct Bench {
+    pub(super) r: Rig,
     dir: tempfile::TempDir,
     key: ReportKey,
     board: Arc<BackupBoard>,
-    watch: Watch,
-    now: u64,
+    pub(super) watch: Watch,
+    pub(super) now: u64,
 }
 
-async fn bench() -> Bench {
+pub(super) async fn bench() -> Bench {
     let (r, dir, key) = (
         rig().await,
         tempfile::tempdir().unwrap(),
@@ -53,11 +54,12 @@ fn watch(
         dir: dir.into(),
         bucket: "nightly".into(),
         watch_token_sha256: None,
+        set_aside: SetAside::new(),
     };
     Watch::new(setup, r.control.clone(), files, board.clone())
 }
 
-fn report(seq: u64, run_unix: u64) -> KeeperReport {
+pub(super) fn report(seq: u64, run_unix: u64) -> KeeperReport {
     KeeperReport {
         format: KeeperReport::FORMAT,
         seq,
@@ -74,7 +76,7 @@ fn report(seq: u64, run_unix: u64) -> KeeperReport {
     }
 }
 
-fn verdict(record: &str, good: bool, checked_unix: u64) -> Verdict {
+pub(super) fn verdict(record: &str, good: bool, checked_unix: u64) -> Verdict {
     Verdict {
         copy: CopyName {
             record: record.into(),
@@ -86,10 +88,10 @@ fn verdict(record: &str, good: bool, checked_unix: u64) -> Verdict {
     }
 }
 
-fn copied(control: &Store, project: &str, record: &str, seq: u64) -> ItemId {
+pub(super) fn copied(control: &Store, project: &str, record: &str, seq: u64) -> ItemId {
     let g = control.project_generation(project).unwrap().unwrap();
     let item = control
-        .backup_item(project, &g, ItemKind::Files, "files")
+        .backup_item(project, &g, ItemKind::Files, FILES_ITEM)
         .unwrap();
     let sent = SentObject {
         name: record.into(),
@@ -106,11 +108,11 @@ impl Bench {
         self.dir.path().join(format!("{seq:020}.report"))
     }
 
-    fn leave(&self, r: &KeeperReport) {
+    pub(super) fn leave(&self, r: &KeeperReport) {
         std::fs::write(self.path(r.seq), r.sign(&self.key).unwrap()).unwrap();
     }
 
-    async fn look(&mut self, now: u64) -> BackupStatus {
+    pub(super) async fn look(&mut self, now: u64) -> BackupStatus {
         self.watch.look(now).await;
         self.board.get()
     }
@@ -128,12 +130,12 @@ impl Bench {
     }
 }
 
-fn has(status: &BackupStatus, what: ProblemKind, project: Option<&str>) -> bool {
+pub(super) fn has(status: &BackupStatus, what: ProblemKind, project: Option<&str>) -> bool {
     let mut all = status.problems.iter();
     all.any(|p| p.what == what && p.project_id.as_deref() == project)
 }
 
-fn says(status: &BackupStatus, text: &str) -> bool {
+pub(super) fn says(status: &BackupStatus, text: &str) -> bool {
     status.alerts.iter().any(|a| a.contains(text))
 }
 
@@ -369,16 +371,16 @@ async fn a_slug_registered_again_owes_nothing_to_the_old_copies() {
     assert!(s.problems.is_empty(), "{:?}", s.problems);
 }
 
-/// The keeper's own alerts, a large deletion (for three days) and what stops deleting all show;
-/// the control bytes of none do.
+/// The keeper's own alerts, a large deletion (for three days) and what stops deleting are told
+/// outside as counts and times alone; the operator's status has the words, but no control bytes.
 #[tokio::test]
-async fn what_the_keeper_says_is_passed_on() {
+async fn the_keepers_words_stay_here_and_their_number_goes_out() {
     let mut b = bench().await;
     let mut r = report(1, b.now);
-    r.deletion = Deletion::Blocked(vec!["the listing was cut off".into()]);
+    r.deletion = Deletion::Blocked(vec!["SECRET listing".into()]);
     r.alerts = (0..150)
         .map(|n| Alert::Keeper {
-            message: format!("trouble {n}\x1b{}", "é".repeat(MESSAGE_BYTES)),
+            message: format!("SECRET {n}\x1b{}", "é".repeat(MESSAGE_BYTES)),
         })
         .collect();
     r.kept = Some(Kept {
@@ -390,20 +392,56 @@ async fn what_the_keeper_says_is_passed_on() {
         hourly: Held::default(),
     });
     r.large_deletion = Some(Email {
-        subject: "40% of all files".into(),
-        body: "why".into(),
+        subject: "SECRET subject".into(),
+        body: "SECRET body".into(),
     });
     b.leave(&r);
+    std::fs::write(b.path(2), "SECRET junk").unwrap();
     let s = b.look(b.now).await;
-    assert!(says(&s, "trouble 0") && says(&s, "130 more things"));
-    assert!(!says(&s, "\x1b") && !says(&s, "trouble 20"));
-    assert!(says(&s, "40% of all files"));
-    assert_eq!(s.large_deletions[0].body, "why");
+    assert_eq!(s.alerts.len(), 3, "{:?}", s.alerts);
+    assert!(says(&s, "the keeper reports 150 things"));
+    assert!(says(&s, "a large deletion 0 hours ago"));
+    assert!(says(&s, "1 at fault"));
+    assert!(!says(&s, "SECRET"), "{:?}", s.alerts);
+
+    assert_eq!(s.large_deletions[0].body, "SECRET body");
     let seen = s.last_report.unwrap();
-    assert_eq!(seen.blocked_by, ["the listing was cut off"]);
+    assert_eq!(seen.blocked_by, ["SECRET listing"]);
+    assert_eq!((seen.says.len(), seen.says_left_out), (MOST_OWN, 50));
+    assert!(seen.says[7].starts_with("SECRET 7") && !seen.says[7].contains('\x1b'));
     assert_eq!(seen.nightly.unwrap().bytes, 3);
-    assert!(says(&b.look(b.now + 2 * DAY).await, "40% of all files"));
-    assert!(!says(&b.look(b.now + 3 * DAY).await, "40% of all files"));
+    let logged: Vec<_> = b.watch.said.keys().collect();
+    assert!(logged.iter().any(|k| k.starts_with("keeper SECRET 7")));
+
+    assert!(says(&b.look(b.now + 2 * DAY).await, "a large deletion"));
+    assert!(!says(&b.look(b.now + 3 * DAY).await, "a large deletion"));
+}
+
+/// A file that couldn't be opened is tried at every look, so that mending it is enough.
+#[tokio::test]
+async fn a_report_that_could_not_be_opened_is_taken_once_it_can_be() {
+    let mut b = bench().await;
+    let real = b.dir.path().join("real");
+    std::fs::write(&real, report(7, b.now).sign(&b.key).unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real, b.path(7)).unwrap();
+    assert!(says(&b.look(b.now).await, "1 at fault"));
+    std::fs::rename(&real, b.path(7)).unwrap();
+    let s = b.look(b.now).await;
+    assert_eq!(b.last(), Some(7));
+    assert!(s.refused.is_empty() && s.alerts.is_empty());
+}
+
+/// A look that panics, the first too, is an alert at once, and the next one's result replaces it.
+#[tokio::test]
+async fn a_look_that_panics_is_said_until_the_next() {
+    let mut b = bench().await;
+    guarded(&b.board, async { panic!("in a test") }).await;
+    let s = b.board.get();
+    assert_eq!(s.looked_unix, None);
+    assert!(says(&s, "failed while looking"));
+    guarded(&b.board, b.watch.look(b.now)).await;
+    let s = b.board.get();
+    assert!(s.looked_unix.is_some() && s.alerts.is_empty());
 }
 
 /// One owner's many things wrong neither push another's out of the list nor out of the count.
@@ -421,7 +459,7 @@ async fn one_owner_hides_no_other() {
         b.r.control.create_project(&p).unwrap();
         let g = b.r.control.project_generation(&p.id).unwrap().unwrap();
         b.r.control
-            .note_backup_item(&p.id, &g, ItemKind::Files, "files")
+            .note_backup_item(&p.id, &g, ItemKind::Files, FILES_ITEM)
             .unwrap();
     }
     b.look(b.now).await;

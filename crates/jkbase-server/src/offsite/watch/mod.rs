@@ -3,7 +3,8 @@
 //! "What the server does with a report").
 //!
 //! - **On a thread of its own**, so an upload that hangs doesn't silence it. If it hangs itself,
-//!   the board it writes says so ([`BackupBoard`]).
+//!   the board it writes says so ([`BackupBoard`]); a look that panics is an alert, and the next
+//!   one starts as usual.
 //! - **A report counts once, in order** (P0-RPT-2): its number must be above the last taken, which
 //!   is kept in the control store. What is older, repeated or not the keeper's changes nothing.
 //! - **A verdict is only as good as its copy** (P0-RPT-3): it names a record and version, and the
@@ -20,7 +21,9 @@ mod lines;
 
 use super::{FilesSource, TICK, now_unix, priority};
 use anyhow::{Context, Result};
+use futures_util::FutureExt;
 use intake::Outbox;
+use jkbase_backup::ItemId;
 use jkbase_backup::names;
 use jkbase_backup::report::{Alert, Deletion, Held, KeeperReport, ReportVerifier, Verdict};
 use jkbase_common::backup::printable;
@@ -28,7 +31,8 @@ use jkbase_common::backup_status::{BackupStatus, LargeDeletion, ReportSeen, Stor
 use jkbase_control::api::BackupBoard;
 use jkbase_control::store::{KeeperState, Store, TakenReport, VerdictOutcome, is_to_come};
 use lines::Line;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,6 +58,10 @@ const MOST_BAD_LOGGED: usize = 50;
 /// Long enough for boot to hand over the object stores.
 const FIRST_LOOK: Duration = Duration::from_secs(60);
 
+/// Items not in our catalogue that the config says are known of, each with when its newest copy
+/// arrived.
+pub(crate) type SetAside = BTreeSet<(ItemId, u64)>;
+
 /// What the config says of the keeper's reports, checked.
 #[derive(Default)]
 pub(crate) struct ReportsSetup {
@@ -63,6 +71,7 @@ pub(crate) struct ReportsSetup {
     /// The nightly bucket: a report about another isn't about our copies.
     pub(crate) bucket: String,
     pub(crate) watch_token_sha256: Option<[u8; 32]>,
+    pub(crate) set_aside: SetAside,
 }
 
 pub(super) struct Watch {
@@ -71,6 +80,7 @@ pub(super) struct Watch {
     key: Option<ReportVerifier>,
     bucket: String,
     outbox: Outbox,
+    set_aside: SetAside,
     board: Arc<BackupBoard>,
     /// When each line was last logged.
     said: HashMap<String, u64>,
@@ -88,6 +98,7 @@ pub(super) fn start(mut watch: Watch) -> Result<()> {
         if let Err(e) = priority::lower_this_thread() {
             warn!(error = %e, "couldn't lower the backup watch's priority");
         }
+        let board = watch.board.clone();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(2)
@@ -96,11 +107,16 @@ pub(super) fn start(mut watch: Watch) -> Result<()> {
             Ok(rt) => rt.block_on(async move {
                 tokio::time::sleep(FIRST_LOOK).await;
                 loop {
-                    watch.look(now_unix()).await;
+                    guarded(&board, watch.look(now_unix())).await;
                     tokio::time::sleep(TICK).await;
                 }
             }),
-            Err(e) => error!(error = %e, "off-host backups aren't watched: no runtime"),
+            Err(e) => {
+                error!(error = %e, "off-host backups aren't watched: no runtime");
+                board.put(failed(
+                    "the server isn't watching its backups; its log says why",
+                ));
+            }
         }
     };
     std::thread::Builder::new()
@@ -108,6 +124,24 @@ pub(super) fn start(mut watch: Watch) -> Result<()> {
         .spawn(run)
         .context("starting the backup watch")?;
     Ok(())
+}
+
+/// Run `look`; if it panics, that is what the board says until the next.
+async fn guarded(board: &BackupBoard, look: impl Future<Output = ()>) {
+    if AssertUnwindSafe(look).catch_unwind().await.is_err() {
+        error!("off-host backups: looking at them failed in the server");
+        board.put(failed(
+            "the server failed while looking at its backups; its log says why",
+        ));
+    }
+}
+
+/// Nothing was seen, but `why`.
+fn failed(why: &str) -> BackupStatus {
+    BackupStatus {
+        alerts: vec![why.into()],
+        ..BackupStatus::default()
+    }
 }
 
 impl Watch {
@@ -123,6 +157,7 @@ impl Watch {
             key: setup.key,
             bucket: setup.bucket,
             outbox: Outbox::new(setup.dir),
+            set_aside: setup.set_aside,
             board,
             said: HashMap::new(),
         }
@@ -132,17 +167,13 @@ impl Watch {
     pub(super) async fn look(&mut self, now: u64) {
         let (status, lines) = self.see(now).await.unwrap_or_else(|e| {
             error!(error = %format!("{e:#}"), "off-host backups: can't tell how they stand");
-            let l = Line {
-                key: "unseen".into(),
-                text: "the server can't tell how its backups stand; its log says why".into(),
-            };
-            (BackupStatus::default(), vec![l])
+            let text = "the server can't tell how its backups stand; its log says why";
+            (BackupStatus::default(), vec![lines::line("unseen", text)])
         });
         self.say(&lines, now);
+        let told = lines.into_iter().filter(|l| l.outside);
         self.board.put(BackupStatus {
-            looked_unix: Some(now),
-            reports_on: self.key.is_some(),
-            alerts: lines.into_iter().map(|l| l.text).collect(),
+            alerts: told.map(|l| l.text).collect(),
             ..status
         });
     }
@@ -173,22 +204,26 @@ impl Watch {
             }
         }
         let svc = self.files.get().cloned();
-        let (items, problems) = items::look(&self.store, svc.as_deref(), &mut state, now).await?;
+        let svc = svc.as_deref();
+        let looked = items::look(&self.store, svc, &mut state, &self.set_aside, now).await?;
         state
             .emails
             .retain(|(received, ..)| now.abs_diff(*received) < EMAIL_TOLD_SECS);
         if state != before {
             self.store.put_keeper_state(&state)?;
         }
-        let lines = lines::lines(&state, &refused, &problems, now);
-        let (problems, problems_left_out) = lines::shared(problems, MOST_PROBLEMS);
+        let lines = lines::lines(&state, &refused, &looked.problems, now);
+        let (problems, problems_left_out) = lines::shared(looked.problems, MOST_PROBLEMS);
         let status = BackupStatus {
+            looked_unix: Some(now),
+            reports_on: self.key.is_some(),
             last_report: state.last.as_ref().map(seen),
             refused,
             control_store_sent_unix: self.store.control_store_sent_unix()?,
-            items,
+            items: looked.items,
             problems,
             problems_left_out,
+            set_aside: looked.set_aside,
             large_deletions: state.emails.iter().map(large).collect(),
             ..BackupStatus::default()
         };
@@ -342,6 +377,10 @@ fn seen(r: &TakenReport) -> ReportSeen {
         Deletion::Off => ("off", vec![]),
         Deletion::Blocked(why) => ("blocked", why.iter().map(|w| printable(w)).collect()),
     };
+    let says = r.alerts.iter().filter_map(|a| match a {
+        Alert::Keeper { message } => Some(message),
+        _ => None,
+    });
     let stored = |h: Held| Stored {
         copies: h.copies,
         files: h.files,
@@ -354,6 +393,8 @@ fn seen(r: &TakenReport) -> ReportSeen {
         blocked_by,
         nightly: r.kept.map(|k| stored(k.nightly)),
         hourly: r.kept.map(|k| stored(k.hourly)),
+        says: says.map(|m| printable(m)).collect(),
+        says_left_out: r.alerts_left_out,
     }
 }
 

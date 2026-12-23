@@ -76,8 +76,10 @@ fn the_keepers_reports_are_taken_only_with_a_sound_key() {
     assert!(off.key.is_none() && off.watch_token_sha256.is_none());
     let key = jkbase_backup::report::ReportKey::generate().verifier();
     let hash = "ab".repeat(32);
+    let item = jkbase_backup::ItemId::random();
     let on = with(&format!(
-        "keeper_report_key = \"{key}\"\nwatch_token_sha256 = \"{hash}\"\n"
+        "keeper_report_key = \"{key}\"\nwatch_token_sha256 = \"{hash}\"\n\
+         set_aside_items = [\"{item}@77\"]\n"
     ));
     let on = on.unwrap().reports;
     assert!(on.key == Some(key.clone()));
@@ -86,7 +88,10 @@ fn the_keepers_reports_are_taken_only_with_a_sound_key() {
         (on.bucket.as_str(), on.watch_token_sha256),
         ("b", Some([0xab; 32]))
     );
+    assert!(on.set_aside.into_iter().eq([(item, 77)]));
     for bad in [
+        format!("set_aside_items = [\"{item}\"]\n"),
+        "set_aside_items = [\"shop@77\"]\n".into(),
         "keeper_report_key = \"\"\n".to_string(),
         format!("keeper_report_key = \"{}\"\n", f.keeper),
         format!("keeper_report_key = \"{key}\"\nkeeper_report_dir = \"reports\"\n"),

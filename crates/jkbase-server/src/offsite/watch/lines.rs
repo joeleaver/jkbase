@@ -1,11 +1,13 @@
-//! What a person is told. The lines leave the server (`GET /backup/watch`), so they hold counts
-//! and times: the operator's status has the projects.
+//! What a person is told. The lines go to another company's log (`GET /backup/watch`), so they are
+//! our own fixed words with counts and times in them, never the keeper's text: it may quote names,
+//! a provider's error, or what a hostile server wrote. That is in the log here ([`Line::outside`])
+//! and in the operator's status, with the projects.
 //!
 //! **No owner hides another:** things are counted by kind of trouble, with how many owners have it
 //! and how long the latest has, so one more shows whoever's many are already there; and the list
 //! the operator gets is shared out by owner ([`shared`]).
 
-use super::items::{Owned, PLATFORM, over};
+use super::items::{NOBODY, Owned, PLATFORM, over};
 use super::{EMAIL_TOLD_SECS, SILENT_AFTER_SECS};
 use jkbase_backup::report::Alert;
 use jkbase_common::backup::printable;
@@ -13,20 +15,27 @@ use jkbase_common::backup_status::{Problem, ProblemKind};
 use jkbase_control::store::{KeeperState, is_to_come};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// The keeper's own messages passed on, and how much of each.
-const MOST_MESSAGES: usize = 20;
-const MESSAGE_CHARS: usize = 300;
-
 /// One thing to say; `key` is what stays the same of it from day to day.
 pub(super) struct Line {
     pub(super) key: String,
     pub(super) text: String,
+    /// For whoever asks from outside too; if not, for the log alone.
+    pub(super) outside: bool,
 }
 
-fn line(key: impl Into<String>, text: impl Into<String>) -> Line {
+pub(super) fn line(key: impl Into<String>, text: impl Into<String>) -> Line {
     Line {
         key: key.into(),
         text: text.into(),
+        outside: true,
+    }
+}
+
+/// The keeper's own words.
+fn logged(key: String, words: String) -> Line {
+    Line {
+        outside: false,
+        ..line(key, format!("the keeper says: {words}"))
     }
 }
 
@@ -38,10 +47,6 @@ fn ago(since: Option<u64>, now: u64) -> String {
         },
         _ => "nobody knows how long".into(),
     }
-}
-
-fn cut(text: &str) -> String {
-    printable(&text.chars().take(MESSAGE_CHARS).collect::<String>())
 }
 
 /// Everything to say at `now`, what concerns all first.
@@ -67,13 +72,16 @@ pub(super) fn lines(
             out.push(line(
                 format!("deletion {run_unix}"),
                 format!(
-                    "a large deletion is coming: {}; `jkbase backup-status` has the keeper's whole email",
-                    cut(&email.subject)
+                    "the keeper told of a large deletion {} ago; `jkbase backup-status` has its email",
+                    ago(Some(*received), now)
                 ),
             ));
+            let words = format!("{}: {}", email.subject, email.body);
+            out.push(logged(format!("email {run_unix}"), printable(&words)));
         }
     }
-    let (ours, theirs): (Vec<_>, Vec<_>) = problems.iter().partition(|(o, _)| o == PLATFORM);
+    let (ours, others): (Vec<_>, Vec<_>) = problems.iter().partition(|(o, _)| o == PLATFORM);
+    let (unknown, theirs): (Vec<_>, Vec<_>) = others.into_iter().partition(|(o, _)| o == NOBODY);
     for (_, p) in ours {
         out.push(line(
             format!("control {:?}", p.what),
@@ -84,21 +92,34 @@ pub(super) fn lines(
             ),
         ));
     }
+    if !unknown.is_empty() {
+        let n = unknown.len();
+        out.push(line(
+            "not in the catalogue",
+            format!(
+                "the keeper has alerts about {n} things that aren't in the server's catalogue, as after \
+                 an older control store was restored; `jkbase backup-status` lists them, and \
+                 docs/keeper.md, \"Not in the catalogue\", says what to do"
+            ),
+        ));
+    }
     if let Some(last) = &state.last {
         let messages = last.alerts.iter().filter_map(|a| match a {
             Alert::Keeper { message } => Some(message),
             _ => None,
         });
-        let messages: Vec<_> = messages.collect();
-        for m in messages.iter().take(MOST_MESSAGES) {
-            out.push(line(
-                format!("keeper {m}"),
-                format!("the keeper says: {}", cut(m)),
-            ));
+        let mut n = last.alerts_left_out;
+        for m in messages {
+            n += 1;
+            out.push(logged(format!("keeper {m}"), printable(m)));
         }
-        let more = messages.len().saturating_sub(MOST_MESSAGES) as u64 + last.alerts_left_out;
-        if more > 0 {
-            out.push(line("more", format!("the keeper says {more} more things")));
+        if n > 0 {
+            out.push(line(
+                "keeper",
+                format!(
+                    "the keeper reports {n} things to look at; `jkbase backup-status` has them"
+                ),
+            ));
         }
     }
     let mut kinds: BTreeMap<ProblemKind, Vec<&Owned>> = BTreeMap::new();
@@ -154,6 +175,7 @@ fn said(what: ProblemKind) -> &'static str {
         ProblemKind::NoGoodCopy => "no backup of the last ten days was found good",
         ProblemKind::BadCopy => "the backup checked last is bad",
         ProblemKind::CopiedAfterDelete => "deleted here, but backups still arrive",
+        ProblemKind::NotInCatalogue => "not in the server's catalogue",
         ProblemKind::Unreadable => "the server can't tell how its backups stand",
         ProblemKind::Unknown => "something is wrong",
     }

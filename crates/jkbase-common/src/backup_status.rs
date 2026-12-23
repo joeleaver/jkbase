@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 /// All off-server backups at one look.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupStatus {
-    /// When the server last looked (unix secs, as every time here). `None`: not since it started.
+    /// When the server last looked (unix secs, as every time here). `None`: not since it started,
+    /// or the last look failed; then only `alerts` says anything.
     pub looked_unix: Option<u64>,
     /// Reports are taken in: the config has `keeper_report_key`. If not, no copy is ever called
     /// good, and a keeper that stopped goes unnoticed here.
@@ -25,6 +26,9 @@ pub struct BackupStatus {
     /// Those with something wrong, shared out by owner if there are many.
     pub problems: Vec<Problem>,
     pub problems_left_out: u64,
+    /// Things not in the server's catalogue that its config sets aside: no alert, and still stored.
+    #[serde(default)]
+    pub set_aside: u64,
     /// The keeper's emails about large deletions of the last days, as it wrote them.
     pub large_deletions: Vec<LargeDeletion>,
     /// What a person must hear now: what the check outside the server is told.
@@ -43,6 +47,12 @@ pub struct ReportSeen {
     /// `None`: the keeper couldn't list everything.
     pub nightly: Option<Stored>,
     pub hourly: Option<Stored>,
+    /// What the keeper says of itself and the buckets, in its own words: the first of them, and how
+    /// many more alerts its report had than the server keeps.
+    #[serde(default)]
+    pub says: Vec<String>,
+    #[serde(default)]
+    pub says_left_out: u64,
 }
 
 /// What one bucket holds.
@@ -63,7 +73,8 @@ pub struct Problem {
     pub kind: String,
     /// Its random id, if a copy was ever due.
     pub item: Option<String>,
-    /// Since when; `None` if nothing says.
+    /// Since when; `None` if nothing says. For [`ProblemKind::NotInCatalogue`], when its newest copy
+    /// arrived; `None` if that is less than two days ago.
     pub since_unix: Option<u64>,
 }
 
@@ -80,6 +91,8 @@ pub enum ProblemKind {
     BadCopy,
     /// It was deleted, but copies of it still arrive.
     CopiedAfterDelete,
+    /// The keeper has alerts about it, and the server's catalogue doesn't know it.
+    NotInCatalogue,
     /// The server couldn't tell how it stands.
     Unreadable,
     #[serde(other)]
@@ -93,7 +106,8 @@ pub struct LargeDeletion {
     pub body: String,
 }
 
-/// `GET /backup/watch`: anything in `alerts` needs a person.
+/// `GET /backup/watch`: anything in `alerts` needs a person. With status 503, the server hasn't
+/// looked since it started: ask again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchAnswer {
     pub alerts: Vec<String>,

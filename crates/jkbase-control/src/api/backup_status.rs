@@ -7,7 +7,9 @@
 //! proxy lets them.
 //!
 //! **A look that stopped is an alert**: the answer is what the backup watch last saw, and one that
-//! hangs would otherwise say "all fine" for ever.
+//! hangs would otherwise say "all fine" for ever. **Nor is "not looked yet" fine:** until the first
+//! look has ended the outside check gets a 503 to try again on, and after [`FIRST_LOOK_WITHIN`] an
+//! alert.
 
 use super::*;
 use jkbase_common::backup_status::{BackupStatus, WatchAnswer};
@@ -16,25 +18,29 @@ use std::time::{Duration, Instant};
 
 /// Looks are 15 minutes apart; one takes far less than this.
 const STALLED_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
+/// The first look starts a minute after the server does.
+const FIRST_LOOK_WITHIN: Duration = Duration::from_secs(15 * 60);
+/// When to ask again before the first look, in seconds.
+const ASK_AGAIN_SECS: &str = "60";
 
 /// The last look at the backups, shared by whoever looks and whoever asks.
 pub struct BackupBoard {
     watch_token_sha256: Option<[u8; 32]>,
-    /// When the last look ended (at first, when the server started). Not the wall clock, which
-    /// can jump.
-    at: std::sync::Mutex<(Instant, BackupStatus)>,
+    /// When the last look ended and what it saw; before the first, when the server started and
+    /// `None`. Not the wall clock, which can jump.
+    at: std::sync::Mutex<(Instant, Option<BackupStatus>)>,
 }
 
 impl BackupBoard {
     pub fn new(watch_token_sha256: Option<[u8; 32]>) -> Self {
         Self {
             watch_token_sha256,
-            at: std::sync::Mutex::new((Instant::now(), BackupStatus::default())),
+            at: std::sync::Mutex::new((Instant::now(), None)),
         }
     }
 
     pub fn put(&self, status: BackupStatus) {
-        *self.at.lock().unwrap_or_else(|e| e.into_inner()) = (Instant::now(), status);
+        *self.at.lock().unwrap_or_else(|e| e.into_inner()) = (Instant::now(), Some(status));
     }
 
     pub fn get(&self) -> BackupStatus {
@@ -42,8 +48,18 @@ impl BackupBoard {
     }
 
     fn after(&self, now: Instant) -> BackupStatus {
-        let (at, mut status) = self.at.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (at, seen) = self.at.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let since = now.saturating_duration_since(at);
+        let Some(mut status) = seen else {
+            let mut never = BackupStatus::default();
+            if since >= FIRST_LOOK_WITHIN {
+                never.alerts.push(format!(
+                    "the server started {} minutes ago and still hasn't looked at its backups",
+                    since.as_secs() / 60
+                ));
+            }
+            return never;
+        };
         if since >= STALLED_AFTER {
             status.alerts.insert(
                 0,
@@ -54,6 +70,23 @@ impl BackupBoard {
             );
         }
         status
+    }
+
+    /// What the outside check is told.
+    fn answer(&self, now: Instant) -> Response {
+        let status = self.after(now);
+        if status.looked_unix.is_some() || !status.alerts.is_empty() {
+            let alerts = status.alerts;
+            return Json(WatchAnswer { alerts }).into_response();
+        }
+        // An alert too, for a check that reads only the body.
+        let alerts = vec!["the server just started and hasn't looked at its backups yet".into()];
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, ASK_AGAIN_SECS)],
+            Json(WatchAnswer { alerts }),
+        )
+            .into_response()
     }
 
     fn admits(&self, headers: &axum::http::HeaderMap) -> bool {
@@ -78,16 +111,13 @@ pub(super) async fn admin_backup_status(
     }
 }
 
-/// `GET /backup/watch`. 404 without the token, and while there is none.
+/// `GET /backup/watch`. 404 without the token, and while there is none; 503 before the first look.
 pub(super) async fn backup_watch(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     match &state.backup_board {
-        Some(b) if b.admits(&headers) => Json(WatchAnswer {
-            alerts: b.get().alerts,
-        })
-        .into_response(),
+        Some(b) if b.admits(&headers) => b.answer(Instant::now()),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -161,7 +191,35 @@ mod tests {
         }
     }
 
-    /// Whoever looks having stopped, or never begun, is said before anything it last saw.
+    /// Before the first look nothing is known, so nothing is called fine: a 503 to ask again on,
+    /// then, if the look hangs, an alert. Once one has ended, all quiet is a 200.
+    #[tokio::test]
+    async fn before_the_first_look_the_answer_is_try_again_then_an_alert() {
+        let token = Some(Sha256::digest(b"outside").into());
+        let (status, body) = ask(Some(BackupBoard::new(token)), Some("outside")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            r#"{"alerts":["the server just started and hasn't looked at its backups yet"]}"#
+        );
+        let b = BackupBoard::new(token);
+        let start = Instant::now();
+        let r = b.answer(start + FIRST_LOOK_WITHIN - Duration::from_secs(60));
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()["retry-after"], "60");
+        let late = start + FIRST_LOOK_WITHIN + Duration::from_secs(1);
+        assert_eq!(b.answer(late).status(), StatusCode::OK);
+        assert!(b.after(late).alerts[0].contains("still hasn't looked"));
+
+        b.put(BackupStatus {
+            looked_unix: Some(1),
+            ..BackupStatus::default()
+        });
+        let quiet = ask(Some(b), Some("outside")).await;
+        assert_eq!(quiet, (StatusCode::OK, r#"{"alerts":[]}"#.into()));
+    }
+
+    /// Whoever looks having stopped is said before anything it last saw.
     #[test]
     fn a_look_that_stopped_is_an_alert() {
         let b = board();
@@ -170,8 +228,5 @@ mod tests {
         let late = b.after(now + STALLED_AFTER + Duration::from_secs(1)).alerts;
         assert_eq!(late.len(), 2);
         assert!(late[0].contains("hasn't looked"), "{late:?}");
-        let never = BackupBoard::new(None);
-        let later = Instant::now() + STALLED_AFTER;
-        assert_eq!(never.after(later).alerts.len(), 1);
     }
 }
