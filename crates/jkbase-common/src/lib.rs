@@ -8,16 +8,19 @@ pub mod copy_check;
 /// definition used by both the `jkbase db proxy` sidecar (encode) and the edge (parse),
 /// so client and server can never drift on a security seam.
 pub mod db_preamble;
+/// The cap on low-priority work's disk I/O, and the device it is set on (Linux sysfs).
+#[cfg(unix)]
+pub mod disk_limits;
 pub mod egress;
 pub mod l4_transit;
 pub mod layers;
 pub mod logs;
+/// The canonical form of a mail address (suppression, events, inbound rows, dedup).
+pub mod mail_address;
 /// Submission peer attestation (M3): the accepted socket over `SCM_RIGHTS`, never an address.
 pub mod mail_attest;
 /// The `jkbase-mail` ⇄ `jkbase-server` local-socket protocol (managed mail, M2).
 pub mod mail_edge;
-/// The canonical form of a mail address (suppression, events, inbound rows, dedup).
-pub mod mail_address;
 /// Inbound mail (M4): the MX's edge ⇄ server calls and the app's signed POST.
 pub mod mail_inbound;
 pub mod mail_marketing;
