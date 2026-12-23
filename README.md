@@ -504,8 +504,9 @@ ceiling 30 per project):
 
 ```bash
 jkbase db backup                 # take one now (blocks until complete)
-jkbase db backups                # list: id, created, size, status
-jkbase db restore <backup_id>    # DESTRUCTIVE overwrite — prompts for the project name (--force to skip)
+jkbase db backups                # list: id, created, size, status; and how the last restore ended
+jkbase db restore <backup_id>    # DESTRUCTIVE overwrite — prompts for the project name (--force to skip),
+                                 # then waits and says how it ended
 ```
 
 ### End-user auth & rules (the Firestore-style path)

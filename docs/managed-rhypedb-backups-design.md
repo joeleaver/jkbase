@@ -78,7 +78,7 @@ guard. The host never parses the tar and never writes the guest FS.
                                      ── stop rhypedb (supervisor-coordinated)
                                      ── respawn rhypedb with RHYPEDB_RESTORE_FROM=<dir> (+_FORCE)
                                         │  rhypedb restore-on-boot: validate → clear → copy → sentinel
-                        ▼            ── 200 ⇒ status recorded
+                        ▼            ── 200 ⇒ `db_restores` row Done, else Failed + reason
 ```
 
 The **admin token** and the **splice secret** ride the same host-only reserved channel
@@ -116,7 +116,9 @@ file of the same name can't forge it. The token is injected only into rhypedb's 
   - `POST /projects/{id}/db/backups` → owner-check → `db_backup_callback` → `{backup_id, status}`.
   - `GET  /projects/{id}/db/backups` → owner-check → `list_db_backups`.
   - `POST /projects/{id}/db/restore` `{backup_id}` → owner-check → resolve backup via catalog (**not**
-    a caller-supplied key) → `db_restore_callback` → `{status:"started"}`.
+    a caller-supplied key) → `db_restore_callback` → `{status:"started", backup_id, restore_id}`; 409 while another runs.
+  - `GET  /projects/{id}/db/restore` → owner-check → the last restore (running / done / failed, times, a short printable
+    reason), or `null`. One row per project (`DB_RESTORES`), which is also the claim; a boot fails one left running.
 - Teardown (`delete_project` / transfer) also purges `delete_db_admin_token` + `delete_all_db_backups`
   **and** the backup blobs (via a callback to the platform store) — a recreated same-slug project must
   not inherit a prior tenant's snapshots.
@@ -166,7 +168,8 @@ file of the same name can't forge it. The token is injected only into rhypedb's 
 - `DbCommand` gains `Backup`, `Backups`, `Restore { backup_id }` (mirror `DbKeyCommand`: `--project`
   inference + `--api`). Handlers call the control API with the stored Bearer token (mirror
   `run_db_key`). `db backup` polls `db backups` until the row is Complete/Failed (bounded) and prints
-  the result; `db restore` prints a destructive-op warning (consider `--force`).
+  the result; `db restore` asks for the project's name (`--force` skips it), then polls
+  `GET db/restore` until its own restore ended and exits non-zero if it failed.
 
 ---
 
