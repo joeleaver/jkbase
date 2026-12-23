@@ -23,6 +23,7 @@
 //! anyone, so one person with many is many owners, as in the server's own turns.
 
 use crate::due;
+use crate::losses;
 use crate::notes::Notes;
 use crate::rules::Item;
 use crate::view::Inventory;
@@ -79,11 +80,11 @@ pub fn up(
 ) -> VecDeque<Entry> {
     let mut spots: BTreeMap<Spot, Vec<(u64, Subject)>> = BTreeMap::new();
     for (subject, item) in items {
-        if due::next(inv, item, notes, now).is_none() {
+        let Some((next, _)) = losses::next(inv, item, notes, now) else {
             continue;
-        }
+        };
         let owner = owner(inv, *subject, item);
-        let stuck = owner != Owner::Platform && due::stuck(inv, item, notes, now);
+        let stuck = owner != Owner::Platform && due::stuck(inv, item, notes, now, next);
         let spot = Spot { owner, stuck };
         let came = item.copies.first();
         let came = came.map_or(now, |i| inv.copies[*i as usize].at.uploaded);

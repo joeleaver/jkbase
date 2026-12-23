@@ -18,7 +18,7 @@ StateDirectory=jkbase-keeper
 StateDirectoryMode=0700
 ExecStart=/usr/local/bin/jkbase-keeper run --config /etc/jkbase-keeper/config.toml
 # Reading a million locks and extending them takes about an hour, and checks up to
-# check_hours_per_day (20 at most). Killed at any point, the next run goes on.
+# check_hours_per_day (16 at most, and a quarter more for the first copy in line). Killed at any point, the next run goes on.
 TimeoutStartSec=23h
 
 # --- Low priority: tenants' disks and CPUs come first ---

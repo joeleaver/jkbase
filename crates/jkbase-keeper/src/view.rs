@@ -179,6 +179,8 @@ pub struct Inventory {
     pub strangers: Vec<String>,
     /// What couldn't be read. Any at all, and nothing is deleted.
     pub gaps: Vec<String>,
+    /// Records and notes among the gaps: listed, and the provider wouldn't serve them.
+    pub unfetched: Vec<CopyName>,
     /// Whether every file of the nightly bucket was listed, so that absent means gone.
     pub nightly_listed: bool,
     /// The same of the hourly bucket; true if there is none.

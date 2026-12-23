@@ -28,9 +28,10 @@ tracing-subscriber = { workspace = true }
 zeroize = "1"
 
 [dev-dependencies]
+# The server's own rules for a report, in the tests of what a run tells it.
+jkbase-control = { workspace = true }
 axum = { workspace = true }
 # Made-up copies for the on-box test of the check VM.
-jkbase-control = { workspace = true }
 jkbase-objectstore = { workspace = true }
 proptest = "1"
 redb = { workspace = true }

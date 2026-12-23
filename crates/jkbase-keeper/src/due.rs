@@ -22,7 +22,7 @@ use crate::view::{CopyView, DAY, Inventory};
 use jkbase_backup::ItemKind;
 
 /// A little under a week and a day, so that a run starting earlier than the last isn't too soon.
-const WEEK: u64 = 7 * DAY - DAY / 2;
+pub const WEEK: u64 = 7 * DAY - DAY / 2;
 const NEXT_DAY: u64 = DAY - DAY / 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,15 +118,17 @@ pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u3
     let copies: Vec<u32> = item.copies.iter().copied().filter(usable).collect();
     let newest = *copies.last()?;
     let whole = |i: u32| Some((i, Depth::Whole));
-    let since = &copies[after(item, &copies)..];
+    let since = &copies[after(item, item.newest_good, &copies)..];
 
     let unsure = item.copies.iter().filter(|i| t.tried_now(**i)).count();
     if unsure >= UNSURE_A_DAY {
         return None;
     }
     if unsure > 0 {
+        // Back to the one told good: one that lost a file since may be what came to nothing.
+        let since = &copies[after(item, item.told_good, &copies)..];
         // Found today: that will do.
-        let good = item.newest_good.and_then(|i| t.checked(i));
+        let good = item.told_good.and_then(|i| t.checked(i));
         let wanted = item.retired.is_none() || (notes.rebuilding && good.is_none());
         let wanted = wanted && good.is_none_or(|c| c.unix != now);
         return t.longest(since).filter(|_| wanted).and_then(whole);
@@ -154,9 +156,13 @@ pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u3
     );
     let undecided = since.iter().any(|i| t.unsure(*i).is_some());
     // While newer ones come to nothing it is what a restore would use: once a week it goes before
-    // them, or their tries would take its turn for good.
+    // them, or their tries would take its turn for good. If it is whole again after a loss, it
+    // has its turn among such copies instead, or it would always take theirs ([`crate::losses`]).
     let untried = |u: &Unsure| u.last + WEEK <= now;
-    if undecided && older(t.checked(good), WEEK, now) && t.unsure(good).is_none_or(untried) {
+    let note = notes.copies.get(&t.copy(good).name);
+    let back = note.is_some_and(|n| n.lost.is_some()) && inv.fault(t.copy(good)).is_none();
+    if undecided && !back && older(t.checked(good), WEEK, now) && t.unsure(good).is_none_or(untried)
+    {
         return whole(good);
     }
     let due = match t.checked(newest) {
@@ -173,21 +179,21 @@ pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u3
     (mail && t.checked(newest).is_none()).then_some((newest, Depth::Parts))
 }
 
-/// Where in `copies`, some of the item's in their order, those newer than its good one begin.
-fn after(item: &Item, copies: &[u32]) -> usize {
+/// Where in `copies`, some of the item's in their order, those newer than `good` begin.
+fn after(item: &Item, good: Option<u32>, copies: &[u32]) -> usize {
     let place = |i: u32| item.copies.iter().position(|o| *o == i);
-    match item.newest_good {
+    match good {
         Some(good) => copies.partition_point(|i| place(*i) <= place(good)),
         None => 0,
     }
 }
 
-/// Whether the last checks of what `item` would be restored from came to nothing. Such items
-/// share a part of the day's time ([`crate::line`]).
-pub fn stuck(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> bool {
+/// Whether the last checks of what `item` would be restored from came to nothing, or of `next`,
+/// the copy whose turn it is. Such items share a part of the day's time ([`crate::line`]).
+pub fn stuck(inv: &Inventory, item: &Item, notes: &Notes, now: u64, next: u32) -> bool {
     let t = Tries { inv, notes, now };
-    let copies = &item.copies[after(item, &item.copies)..];
-    let mut all = copies.iter().chain(item.newest_good.as_ref());
+    let copies = &item.copies[after(item, item.newest_good, &item.copies)..];
+    let mut all = copies.iter().chain(&item.newest_good).chain([&next]);
     all.any(|i| t.unsure(*i).is_some())
 }
 

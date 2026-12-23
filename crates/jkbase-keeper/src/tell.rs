@@ -13,7 +13,7 @@ use crate::alerts;
 use crate::config::Setup;
 use crate::notes::Notes;
 use crate::rules::{self, Plan, Verdicts};
-use crate::view::{Inventory, Side, label, plain};
+use crate::view::{CLOCK_SLACK, DAY, FileVersion, Inventory, Side, label, plain};
 use jkbase_backup::names;
 use jkbase_backup::report::{
     Alert, CopyName, Deletion, Email, FileIds, Held, KeeperReport, Kept, MAX_REPORT, Verdict,
@@ -151,6 +151,10 @@ fn length(v: &impl Serialize) -> usize {
     serde_json::to_vec(v).map_or(usize::MAX, |b| b.len() + 1)
 }
 
+fn lengths(all: &[impl Serialize]) -> usize {
+    all.iter().map(length).fold(0, usize::saturating_add)
+}
+
 /// All a run is going to delete. Only [`Intent::take`] lets anything be deleted.
 #[derive(Debug, Default)]
 pub struct Intent {
@@ -202,10 +206,9 @@ impl Intent {
     fn allow(&mut self, inv: &Inventory, w: What, room: &mut (usize, usize, usize)) -> bool {
         let mut one = Names::default();
         one.add(inv, w);
-        let sum = |all: Vec<usize>| all.into_iter().fold(0usize, usize::saturating_add);
-        let copies = sum(one.copies.iter().map(length).collect());
+        let copies = lengths(&one.copies);
         let files = one.files.len() + one.hourly_files.len();
-        let others = sum(one.others.iter().map(length).collect());
+        let others = lengths(&one.others);
         if copies > room.0 || files > room.1 || others > room.2 {
             self.cut = true;
             return false;
@@ -238,13 +241,15 @@ impl Intent {
 }
 
 /// What became of the versions the last report wasn't sure of: those no longer listed have gone,
-/// and are told by this run. Not sure still if not everything was listed.
-pub fn settle(before: Versions, inv: &Inventory) -> (Names, Versions) {
-    if before.is_empty() || !(inv.nightly_listed && inv.hourly_listed) {
+/// and are told by this run. Still not sure, and returned as they were: one the provider listed
+/// and wouldn't serve, as it may be on its way out; and all of them if not everything was
+/// listed, or without a time `now` to rely on.
+pub fn settle(before: Versions, inv: &Inventory, now: Option<u64>) -> (Names, Versions) {
+    let whole = inv.nightly_listed && inv.hourly_listed;
+    let Some(now) = now.filter(|_| whole && !before.is_empty()) else {
         return (Names::default(), before);
-    }
-    let copies = inv.copies.iter().map(|c| &c.name);
-    let copies: HashSet<&CopyName> = copies.collect();
+    };
+    let copies: HashSet<&CopyName> = inv.copies.iter().map(|c| &c.name).collect();
     // By name also what couldn't be opened today, copy or not.
     let mut others: HashSet<String> = HashSet::new();
     others.extend(inv.unreadable.iter().map(|u| label(&u.key, &u.at.version)));
@@ -255,25 +260,60 @@ pub fn settle(before: Versions, inv: &Inventory) -> (Names, Versions) {
         let files = inv.files.iter();
         others.extend(files.map(|f| label(&names::object(&f.id), &f.at.version)));
     }
-    let ids = |side| {
-        let files = inv.files.iter().filter(move |f| f.side == side);
-        files.map(|f| f.id).collect::<HashSet<ObjectId>>()
+    let unfetched = inv.unfetched.iter();
+    let unfetched: HashSet<String> = unfetched.map(|c| label(&c.record, &c.version_id)).collect();
+    let (mut gone, mut unsure) = (Names::default(), Versions::default());
+    for c in before.copies {
+        let name = label(&c.record, &c.version_id);
+        if unfetched.contains(&name) {
+            unsure.copies.push(c);
+        } else if !copies.contains(&c) && !others.contains(&name) {
+            gone.copies.push(c);
+        }
+    }
+    for o in before.others {
+        if unfetched.contains(&o) {
+            unsure.others.push(o);
+        } else if !others.contains(&o) {
+            gone.others.push(o);
+        }
+    }
+    let mut room = OTHERS.saturating_sub(lengths(&gone.others));
+    let mut files = |side: Side, before: FileIds, gone_files: &mut Vec<ObjectId>| {
+        let mut unsure = Vec::new();
+        for id in before.iter() {
+            let there = versions_of(inv, side, &id);
+            // Only the id was told. What was due then was old enough, and still is; a version
+            // too young for that came since.
+            let due = |f: &FileVersion| f.at.uploaded + side.days() * DAY <= now + 2 * CLOCK_SLACK;
+            if there.is_empty() {
+                gone_files.push(id);
+            } else if !there.iter().any(due) {
+                let line = format!("{}: an earlier version", names::object(&id));
+                match room.checked_sub(length(&line)) {
+                    Some(left) => {
+                        room = left;
+                        gone.others.push(line);
+                    }
+                    // Told tomorrow.
+                    None => unsure.push(id),
+                }
+            }
+        }
+        FileIds::new(unsure)
     };
-    let (nightly, hourly) = (ids(Side::Nightly), ids(Side::Hourly));
-    let there =
-        |c: &CopyName| copies.contains(c) || others.contains(&label(&c.record, &c.version_id));
-    let files = before.files.iter().filter(|id| !nightly.contains(id));
-    let hourly_files = before.hourly_files.iter().filter(|id| !hourly.contains(id));
-    let gone = Names {
-        files: files.collect(),
-        hourly_files: hourly_files.collect(),
-        others: { before.others.iter() }
-            .filter(|o| !others.contains(*o))
-            .cloned()
-            .collect(),
-        copies: before.copies.into_iter().filter(|c| !there(c)).collect(),
-    };
-    (gone, Versions::default())
+    unsure.files = files(Side::Nightly, before.files, &mut gone.files);
+    unsure.hourly_files = files(Side::Hourly, before.hourly_files, &mut gone.hourly_files);
+    (gone, unsure)
+}
+
+/// Every version listed of one file name.
+fn versions_of<'a>(inv: &'a Inventory, side: Side, id: &ObjectId) -> &'a [FileVersion] {
+    let key = (side, id.as_bytes());
+    let name = |f: &FileVersion| (f.side, *f.id.as_bytes());
+    let start = inv.files.partition_point(|f| name(f) < (key.0, *key.1));
+    let rest = &inv.files[start..];
+    &rest[..rest.partition_point(|f| name(f) == (key.0, *key.1))]
 }
 
 /// What a report says besides what is there and what went.

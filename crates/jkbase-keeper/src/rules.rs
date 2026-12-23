@@ -8,6 +8,8 @@
 //! verdict ([`Item::held`]): any of them may be the only one that restores. A later good copy
 //! lets them all go; so does a person, one by one, in `discard_records`. Not held are copies of
 //! a kind this keeper can't check, or each new kind would pile up until the next update.
+//! A good copy seen without a file since its check ([`crate::losses`]) is told bad, and may be:
+//! until a new check says, it is kept, and so is what would be if it were not there.
 //!
 //! **Extended.** Nightly copies only, with every file they name, to the day each may go; never
 //! beyond 30 days from now ([`MAX_AHEAD`]), as nobody can undo a lock.
@@ -53,6 +55,8 @@ pub struct Known {
     pub ever_good: bool,
     /// Its last check came to nothing.
     pub unsure: bool,
+    /// Seen without a file it needs since its check, and so told bad.
+    pub lost: bool,
     /// If a part list it names was found damaged, every time it could be read since the first.
     pub unread: Option<Looks>,
 }
@@ -94,7 +98,7 @@ pub type Verdicts = HashMap<CopyName, Known>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Keep {
     Until(u64),
-    /// For want of a verdict ([`Item::held`]), until one of the item is good.
+    /// For want of a verdict ([`Item::held`]), until one of the item is told good.
     Held,
     Always,
 }
@@ -112,9 +116,11 @@ pub struct Item {
     /// A note is older than its newest copy, and so is ignored: whether or not a later one holds.
     pub note_ignored: bool,
     pub newest_good: Option<u32>,
+    /// The newest that is told good: it has lost nothing since its check.
+    pub told_good: Option<u32>,
     /// The newest ever called good: what the item would be restored from if all else failed.
     pub fallback: Option<u32>,
-    /// While none is good: every copy without a verdict that may yet get one, oldest first.
+    /// While none is told good: every copy without a verdict that may yet get one, oldest first.
     pub held: Vec<u32>,
     /// A check of one of its copies came to nothing. Until then the held ones only await their
     /// turn, and their locks aren't extended: after lost notes that would be every copy there
@@ -179,8 +185,9 @@ pub fn items(inv: &Inventory, verdicts: &Verdicts) -> BTreeMap<Subject, Item> {
         let known = |i: &u32| verdicts.get(name(i)).copied().unwrap_or_default();
         let last = |f: &dyn Fn(&u32) -> bool| item.copies.iter().rev().copied().find(|i| f(i));
         item.newest_good = last(&|i| known(i).good == Some(true));
+        item.told_good = last(&|i| known(i).good == Some(true) && !known(i).lost);
         item.fallback = last(&|i| known(i).ever_good);
-        if item.newest_good.is_none() {
+        if item.told_good.is_none() {
             let open = |i: &u32| {
                 let c = &inv.copies[*i as usize];
                 known(i).good.is_none() && !c.discarded && !c.uncheckable
@@ -215,22 +222,20 @@ fn keep(
         keep[i as usize] = Some(Keep::Until(c.at.uploaded + c.side.days() * DAY));
     }
     for (subject, item) in items.iter() {
-        let bad = |i: &u32| {
+        let good = |i: &u32| {
             let known = verdicts.get(&inv.copies[*i as usize].name);
-            known.is_some_and(|k| k.good == Some(false))
+            known.and_then(|k| k.good)
         };
-        let special = match item.newest_good {
-            Some(g) => vec![g],
-            None => {
-                let not_bad = item.copies.iter().rev().find(|i| !bad(i));
-                let newest = item.copies.last();
-                [newest, not_bad, item.fallback.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect()
-            }
-        };
+        let newest = item.copies.iter().rev().copied();
+        // Back to the one told good; the good ones before it have lost something.
+        let since = newest.clone().take_while(|i| Some(*i) != item.told_good);
+        let mut special: Vec<u32> = since.filter(|i| good(i) == Some(true)).collect();
+        special.extend(item.told_good);
+        if item.told_good.is_none() {
+            let not_bad = newest.clone().find(|i| good(i) != Some(false));
+            special.extend(newest.clone().next());
+            special.extend(not_bad.into_iter().chain(item.fallback));
+        }
         let special = special.into_iter().map(|i| (i, Keep::Always));
         let held = item.held.iter().map(|i| (*i, Keep::Held));
         for (i, kept) in special.chain(held) {

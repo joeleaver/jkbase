@@ -7,8 +7,8 @@
 //! - [`rules`] decides, from that, the verdicts and the time alone, what is kept, extended and
 //!   deleted. Pure; everything that matters is tested there.
 //! - [`act`] carries it out, no more than [`tell`] has put in a report first. [`checks`] reads
-//!   copies back ([`due`] says which, [`line`] in what order) and has a [`checker::Checker`] ([`vm`]) open them; its
-//!   answers are [`notes`], the next run's verdicts.
+//!   copies back ([`due`] and [`losses`] say which, [`line`] in what order) and has a
+//!   [`checker::Checker`] ([`vm`]) open them; its answers are [`notes`], the next run's verdicts.
 //! - [`run`] puts a day together and writes the reports ([`alerts`], [`growth`], [`outbox`]).
 
 pub mod act;
@@ -22,6 +22,7 @@ pub mod due;
 pub mod growth;
 pub mod keys;
 pub mod line;
+pub mod losses;
 pub mod notes;
 pub mod outbox;
 pub mod rules;

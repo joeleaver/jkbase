@@ -3,7 +3,8 @@
 //! **Order** is [`crate::line`]'s. None may take more than a quarter of the day's bytes, or one
 //! check more than a quarter of its hours, until every other due one had its turn. The first in
 //! line may read one file larger than the whole allowance, and has all the time there is:
-//! otherwise what needs that never would be checked.
+//! otherwise what needs that never would be checked. A copy that lost files and is whole again
+//! makes its item due, and no more ([`crate::losses`]).
 //!
 //! **Progress is kept.** Each part read back is noted at once, so a project larger than a day's
 //! allowance is checked over several days. A verdict is saved before the next check starts.
@@ -15,8 +16,9 @@
 
 use crate::checker::{Checker, CopyFiles, CopyKind, Outcome, Part};
 use crate::config::Setup;
-use crate::due::{self, Depth};
+use crate::due::Depth;
 use crate::line::{self, Entry, Owner, Spot, TURNS};
+use crate::losses;
 use crate::notes::{Checked, Notes, PartLog, Store};
 use crate::rules;
 use crate::scan::ref_id;
@@ -37,6 +39,9 @@ const SMALL_PART: u64 = 8 << 20;
 const PARTS: usize = 8;
 /// The control store carries no size of its own; no honest one is near this.
 const MAX_CONTROL: u64 = 16 << 30;
+/// Parts one copy may name: about 1.2 GiB of entries, where the unit allows 2 GiB in all, and
+/// several times the files there are. More would get every run killed, before any report.
+const MAX_PARTS: usize = 3_000_000;
 /// Beyond its limit, how long a checker may take to say so.
 const GRACE: Duration = Duration::from_secs(300);
 
@@ -63,7 +68,9 @@ struct Turn {
     first: bool,
     /// That one may still exceed its allowance by one file.
     over: bool,
-    /// It read parts that needn't be read again.
+    /// What came to nothing last time waits until all others had their turn.
+    calm: bool,
+    /// Its last check read parts that needn't be read again.
     progress: bool,
 }
 
@@ -75,6 +82,8 @@ enum End {
     More,
     /// It didn't fit. `idle`: it came to nothing at all, so its owner keeps the place.
     Aside { idle: bool },
+    /// Next is a copy whose last check came to nothing, behind one in whose place it stood.
+    Hangs,
 }
 
 enum Step {
@@ -177,6 +186,7 @@ impl Day<'_> {
                         },
                         first: whole,
                         over: whole,
+                        calm: shared && !e.spot.stuck,
                         progress: false,
                     };
                     whole = false;
@@ -197,6 +207,10 @@ impl Day<'_> {
                         End::Done => {}
                         End::More => e.items.push_back(subject),
                         End::Aside { .. } => aside.push((e.spot, subject)),
+                        End::Hangs => {
+                            let owner = e.spot.owner;
+                            aside.push((Spot { owner, stuck: true }, subject));
+                        }
                     }
                     if self.used_up(began) {
                         break;
@@ -240,7 +254,8 @@ impl Day<'_> {
         // check that came to nothing.
         loop {
             let items = rules::items(inv, &self.notes.verdicts());
-            let Some((i, depth)) = due::next(inv, &items[&subject], self.notes, now) else {
+            let item = &items[&subject];
+            let Some((i, depth)) = losses::next(inv, item, self.notes, now) else {
                 return Ok(End::Done);
             };
             // But the second try of the day comes with the first.
@@ -248,6 +263,12 @@ impl Day<'_> {
                 return Ok(End::More);
             }
             let c = &inv.copies[i as usize];
+            let note = self.notes.copies.get(&c.name);
+            let hung = note.is_some_and(|n| n.unsure.is_some());
+            // Or an older one whole again would hang daily in the turn its newer one is due in.
+            if hung && turn.calm && !unsure && (had || subject != Subject::ControlStore) {
+                return Ok(End::Hangs);
+            }
             let at = crate::view::at(&c.name.record, &c.name.version_id);
             self.notes.tried.insert(subject, now);
             if !self.checker.knows(c.kind) {
@@ -256,12 +277,18 @@ impl Day<'_> {
                 self.open.remove(&subject);
                 return Ok(End::Done);
             }
+            let mut before = None;
             let fault = inv.fault(c);
             let opened = fault.is_none();
             let step = match fault {
-                Some(why) => Step::Bad(why),
+                Some(why) => {
+                    losses::seen(self.notes, &c.name, now, &why);
+                    Step::Bad(why)
+                }
                 None => {
                     // Should it get this run killed, neither it nor its owner is first tomorrow.
+                    let returned = losses::is_turn(inv, item, self.notes, now, i);
+                    before = Some(self.notes.begin(subject, &c.name, returned, now));
                     self.store.save(self.notes)?;
                     let job = Job {
                         s: self.s,
@@ -270,12 +297,17 @@ impl Day<'_> {
                         c,
                         depth,
                     };
+                    turn.progress = false;
                     let step = job.run(log, &mut self.budget, turn).await?;
                     turn.first = false;
                     turn.over = false;
                     step
                 }
             };
+            if let (Some(b), Step::Later | Step::Read) = (before, &step) {
+                // One that has read something had its turn; the rest is for the next.
+                self.notes.undo(subject, &c.name, b, !turn.progress);
+            }
             let (good, why) = match step {
                 Step::Good => (true, None),
                 Step::Bad(why) => (false, Some(clean_why(&why))),
@@ -411,6 +443,11 @@ impl Job<'_> {
                         .await
                         .map_err(judge)?,
                 ),
+            }
+            if parts.len() > MAX_PARTS {
+                let why = "it names more files than this keeper has memory to check: it stays \
+                           unchecked until a keeper with a higher MAX_PARTS runs (docs/keeper.md)";
+                return Err(Step::CouldNotTell(why.into()));
             }
         }
         let own = r.files.iter().filter(|f| f.role != FileRole::Part);

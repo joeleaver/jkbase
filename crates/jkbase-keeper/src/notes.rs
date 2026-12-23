@@ -37,13 +37,23 @@ pub struct Checked {
     pub why: Option<String>,
 }
 
-/// Checks of a copy that came to nothing, with none since that came to a verdict.
+/// Checks of a copy that came to nothing, with none since that came to a verdict. Noted before each
+/// begins ([`Notes::begin`]), as one that gets the run killed has no other way to be known.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Unsure {
     pub since: u64,
     pub last: u64,
     /// Why the last did.
+    pub why: String,
+}
+
+/// A copy a listing showed without something it needs ([`crate::losses`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lost {
+    /// The last run that saw it so: what the server was told, and when.
+    pub seen: u64,
     pub why: String,
 }
 
@@ -57,6 +67,9 @@ pub struct CopyNote {
     pub locked_until: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsure: Option<Unsure>,
+    /// Until a later check ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<Lost>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +95,9 @@ pub struct Notes {
     /// Items whose check was due and not done, and the first run that didn't get to it.
     #[serde(with = "as_list", default)]
     pub waiting: HashMap<Subject, u64>,
+    /// When one of each item's copies that are whole again last had a turn ([`crate::losses`]).
+    #[serde(with = "as_list", default)]
+    pub returned: HashMap<Subject, u64>,
     pub growth: Growth,
     /// Copies in either bucket that name a damaged part list, and how often that was seen.
     #[serde(with = "as_list", default)]
@@ -126,6 +142,7 @@ impl Notes {
             line: HashMap::new(),
             places: 0,
             waiting: HashMap::new(),
+            returned: HashMap::new(),
             growth: Growth::default(),
             unread: HashMap::new(),
             since: HashMap::new(),
@@ -137,6 +154,7 @@ impl Notes {
             good: n.checked.as_ref().map(|c| c.good),
             ever_good: n.ever_good,
             unsure: n.unsure.is_some(),
+            lost: n.lost.is_some(),
             unread: None,
         };
         let copies = self.copies.iter();
@@ -153,6 +171,7 @@ impl Notes {
         }
         let n = self.copies.entry(copy.clone()).or_default();
         n.ever_good |= checked.good;
+        n.lost.take_if(|l| l.seen < checked.unix);
         n.checked = Some(checked);
         n.unsure = None;
     }
@@ -164,6 +183,37 @@ impl Notes {
         let last = now;
         n.unsure = Some(Unsure { since, last, why });
     }
+
+    /// A check of `copy` begins: it came to nothing, until it ends otherwise. `returned`: it is
+    /// its item's turn for one that is whole again.
+    pub fn begin(&mut self, subject: Subject, copy: &CopyName, returned: bool, now: u64) -> Before {
+        let note = self.copies.get(copy);
+        let before = Before {
+            unsure: note.and_then(|n| n.unsure.clone()),
+            returned: returned.then(|| self.returned.insert(subject, now)),
+        };
+        self.unsure(copy, now, "the keeper was stopped while checking it".into());
+        before
+    }
+
+    /// The check [`begin`](Self::begin) noted was no try of the copy; and with `turn`, no turn.
+    pub fn undo(&mut self, subject: Subject, copy: &CopyName, before: Before, turn: bool) {
+        if let Some(n) = self.copies.get_mut(copy) {
+            n.unsure = before.unsure;
+        }
+        if let Some(was) = before.returned.filter(|_| turn) {
+            match was {
+                Some(t) => self.returned.insert(subject, t),
+                None => self.returned.remove(&subject),
+            };
+        }
+    }
+}
+
+/// What the notes said before a check began.
+pub struct Before {
+    unsure: Option<Unsure>,
+    returned: Option<Option<u64>>,
 }
 
 /// The state directory's files.
@@ -297,6 +347,8 @@ fn write_synced(path: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .mode(mode)
         .open(path)?;
+    // Whatever the umask takes away.
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
     // As on a disk that fills up: the file is there, and not what was to be in it.
     step("write a file")?;
     f.write_all(bytes)?;
@@ -397,6 +449,7 @@ pub fn follow(n: &mut Notes, listed: &HashMap<CopyName, u64>, subjects: &[Subjec
     let subjects: HashSet<&Subject> = subjects.iter().collect();
     n.tried.retain(|s, _| subjects.contains(s));
     n.since.retain(|s, _| subjects.contains(s));
+    n.returned.retain(|s, _| subjects.contains(s));
 }
 
 /// Count this look at the copies that name a damaged part list. Lists that could be read end

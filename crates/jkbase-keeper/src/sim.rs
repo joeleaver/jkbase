@@ -9,6 +9,7 @@ mod damage;
 mod fair;
 mod faults;
 mod hostile;
+mod returned;
 mod telling;
 mod unsure;
 
@@ -40,6 +41,8 @@ pub struct Reader {
     pub hangs: Duration,
     /// And of one that starts with `good slow`: with less than that it can't be told.
     pub slow: Duration,
+    /// Copies that start with this are like a `late` one for now.
+    pub moody: Option<&'static str>,
 }
 
 #[async_trait]
@@ -52,17 +55,18 @@ impl Checker for Reader {
         let seen = (c.kind, c.parts.len(), c.index_seq);
         self.seen.lock().unwrap().push(seen);
         let main = std::fs::read(c.main).unwrap();
+        let late = self.moody.is_some_and(|m| main.starts_with(m.as_bytes()));
         if self.down.contains(&c.kind) {
             Answer::CouldNotTell("no socket".into())
+        } else if late || main.starts_with(b"late") {
+            spend(self.hangs, limit).await;
+            Answer::CouldNotTell("no room for a VM".into())
         } else if main.starts_with(b"good slow") && !spend(self.slow, limit).await {
             Answer::CouldNotTell("out of time".into())
         } else if main.starts_with(b"kills") {
             panic!("killed")
         } else if main.starts_with(b"good") {
             Answer::Good
-        } else if main.starts_with(b"late") {
-            spend(self.hangs, limit).await;
-            Answer::CouldNotTell("no room for a VM".into())
         } else {
             Answer::Bad("it doesn't open\u{1b}".into())
         }
@@ -104,6 +108,8 @@ pub struct World {
     pub hourly: Sender,
     pub key: DataKey,
     pub reader: Reader,
+    /// Its runs have no checker.
+    pub unchecked: bool,
     pub sent: Vec<Sent>,
     /// Items the world retired, or that a hostile server managed to: no longer owed anything.
     pub retired: BTreeSet<Subject>,
@@ -152,6 +158,7 @@ impl World {
             provider,
             key: DataKey::generate(),
             reader: Reader::default(),
+            unchecked: false,
             sent: vec![],
             retired: BTreeSet::new(),
             dir,
@@ -263,7 +270,8 @@ impl World {
         let _paced = Paced(&self.provider);
         let p = self.provider.clone();
         let clock = Clock::reading(start, move || p.lock().now);
-        run_by(&self.setup, Some(&self.reader), &clock).await
+        let checker: Option<&dyn Checker> = (!self.unchecked).then_some(&self.reader);
+        run_by(&self.setup, checker, &clock).await
     }
 
     /// One keeper run, everything that must hold checked after it.

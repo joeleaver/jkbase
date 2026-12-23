@@ -26,14 +26,34 @@ With nothing to delete there is one report. Killed at any point, the next run ca
 
 **Nothing goes untold.** Nothing is deleted before a report naming it is safely on disk, so no failure after that can hide it.
 If the second report is never written, the first one stays, and the next run looks which of the versions it names have gone and
-says so. If the first can't be written, or the notes can't be saved, nothing is deleted that day.
+says so. One that is listed but can't be fetched is never said to have gone: it stays under `deleting` until a run can tell.
+If the first can't be written, or the notes can't be saved, nothing is deleted that day.
 
 **A report always fits,** whatever is in the buckets, or a server that was broken into could stop the reports with a million
 junk copies. Each part has a size of its own: a run deletes at most a million files and what else it has room to name, and
 the rest goes in later runs. Verdicts and alerts about the items known longest come first; the others are only counted.
 
+**A copy that lost a file is bad the same day.** The report says so from the first run whose listing lacks the file, without
+waiting for the copy's next check. What is kept still goes by the checks, and deletion stops (below).
+Once the file is there again, the copy is due for a check and is good again if that opens it. The check waits for its owner's turn like any
+other ("Whose copies are checked first"), so a sound copy may stay bad for some days longer; behind other copies of its item that are due,
+a week or more. Going first would let files that come and go keep everyone else's copies unchecked. Until that check the copy stays bad, as of the
+last run that missed something (or, if that run's clock was wrong, as of its last check). A check that comes to nothing is tried again
+another day. Meanwhile the newest copy that is still called good is kept as well, however old, and if there is none, every copy that was
+good and every one without a verdict.
+The copies of an item that is retired aren't checked again: one that lost a file stays bad until it is deleted.
+
+This is remembered in the keeper's notes, and where those are lost or couldn't be saved, taken from the last report. Only if neither
+could be written on the day of the loss, and the file is back the next day, is the loss forgotten.
+
+**A copy of more than 3 million files** is more than this keeper has the memory to check. It gets no verdict, and the report says so.
+Waiting doesn't help. It is a copy that never gets a verdict (below): nothing is lost by it and nobody else's deletions wait, but while the
+project has no good copy its copies pile up. Build a keeper with a higher `MAX_PARTS` (`crates/jkbase-keeper/src/checks.rs`; about
+400 bytes a file) and raise `MemoryMax=` in its unit to match.
+
 **What it deletes:** a copy 30 days after its upload (2 days in the hourly bucket), but never the newest good copy of an
-item. While none has passed, it keeps the newest and every copy that has had no verdict. A deleted project's copies go 30 days after its retire note. A file goes when its
+item. While none has passed, or each that did has lost a file since, it keeps the newest and every copy that has had no verdict. A deleted
+project's copies go 30 days after its retire note. A file goes when its
 lock is over and no copy still in the bucket names it.
 
 **What stops all deletion** (locks are still extended, except when the clock is in doubt):
@@ -49,9 +69,9 @@ lock is over and no copy still in the bucket names it.
 | a part list is there and wasn't listed | The provider's listing isn't whole. Nothing, if it is gone the next day; otherwise ask the provider. |
 | a copy that was good now lacks files, or copies are gone whose locks still run | **Someone or something else is deleting.** Look into it before anything else. Once you know why a copy lost files and can do without it, add it to `discard_records`. |
 | a report of what goes couldn't be written, or the keeper's notes couldn't be saved | Make room on the disk, or see who owns the report and state directories. |
-| what an earlier run deleted isn't known yet | Nothing: it is settled by the next run that can list both buckets. |
+| what an earlier run deleted isn't known yet | Nothing: it is settled by the next run whose clock is right, that can list both buckets and fetch the records in question. |
 | no copies at all were found | Wrong bucket, or worse. |
-| the clock disagrees with the provider's, or is before the last run | Set the clock. If a past run had a clock set in the future, move the `notes` file away: everything is then checked again. |
+| the clock disagrees with the provider's, or is before the last run | Set the clock. Until then no lock is extended either. The next run whose clock is right goes on as usual. Only if it still says "before the last run" with the clock right (the provider's was wrong too, or an older keeper noted a wrong time): move the `notes` file away, and everything is checked again. |
 
 **What `discard_records` does:** that object's own faults no longer stop deletion. A record or note that can't be opened is
 then deleted when 30 days old, unless the provider wouldn't serve it, as then it may be sound. A copy that could be opened is still kept by the same rules as any other, with all it can be
@@ -68,7 +88,7 @@ keeper. It is never called good or bad, and nothing is concluded from how often 
 
 - **Told:** the report has a line for each such item every day, with the newest such copy, the reason and since when, until a copy
   of the item is good or you give those up.
-- **Kept:** while the item has no good copy, all its copies without a verdict stay, also past their 30 days, as any of them may be
+- **Kept:** while the item has no good copy, or only ones that lost a file since, all its copies without a verdict stay, also past their 30 days, as any of them may be
   the only one that restores. The report says how many. Nobody else's deletions wait for that.
 - **It ends** when a check works: once a copy is good, the older ones go at their time, or up to 30 days later, when their locks run out:
   a kept copy's lock is extended like the newest good one's, from the day a check of the item first came to nothing.
@@ -87,10 +107,12 @@ Customers may have any number of databases, and a check that comes to nothing ca
 - **Then the owners in turn, not their databases.** Everyone with something due stands in one line. A turn is 1/24 of the day's hours
   or bytes, and what was under way at its end; then its owner goes to the back. New owners join at the back. An owner's items go by
   how long they have waited.
+- **Within an item,** a copy that lost a file and is whole again comes after the others that are due. Once it has waited a week it goes
+  before them, one such copy a week.
 - **Large copies get through.** One item gets no more than a quarter of the day until the others had their turn. If it needs more, its
   owner keeps the place in line, and the first in line each day has the whole day.
 - **Copies that hang wait for the others.** Items whose last check came to nothing stand in a place of their own, and share a quarter
-  of the day's hours until all others had their turn.
+  of the day's hours until all others had their turn. So does an older copy that is whole again and hangs, behind a newer one that doesn't.
 - **The day is used up** while anything is due.
 
 So how long an owner waits depends on how many others have something due, and never on how many databases those have: usually it is the
@@ -176,7 +198,7 @@ deletion = false          # the switch
 # state_dir = "/var/lib/jkbase-keeper"
 # report_dir = "/var/lib/jkbase-keeper/reports"
 # check_gib_per_day = 200
-# check_hours_per_day = 6
+# check_hours_per_day = 6   # more than 16 counts as 16, and the log says so
 # keep_free_gib = 20      # left free on the state directory's disk
 # check_mem_mib = 2048    # the check VM's memory; see "The check VM" before raising it
 # check_socket = "/run/jkbase-keeper-check.sock"

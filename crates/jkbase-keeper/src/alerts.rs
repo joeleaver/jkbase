@@ -13,7 +13,7 @@ const NO_GOOD: u64 = 10 * DAY;
 pub const MOST: usize = 2000;
 
 /// Items with copies nobody could judge, in words, a line each, the first [`crate::rules::NAMED`]: every day,
-/// whether or not one was tried today. Only copies that matter: newer than the good one, if any.
+/// whether or not one was tried today. Only copies that matter: newer than the one told good, if any.
 pub fn unsure(inv: &Inventory, plan: &Plan, notes: &Notes, now: u64) -> Vec<String> {
     let mut out = Vec::new();
     for subject in by_standing(plan, notes) {
@@ -30,7 +30,7 @@ pub fn unsure(inv: &Inventory, plan: &Plan, notes: &Notes, now: u64) -> Vec<Stri
             if let Some(u) = unsure.filter(|_| !c.gone && !c.discarded) {
                 stuck.push((c, u));
             }
-            if Some(*i) == item.newest_good {
+            if Some(*i) == item.told_good {
                 break;
             }
             let past = c.at.uploaded + Side::Nightly.days() * DAY <= now;

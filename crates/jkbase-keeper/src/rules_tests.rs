@@ -52,8 +52,7 @@ impl Make {
         let known = Known {
             good,
             ever_good,
-            unsure: false,
-            unread: None,
+            ..Known::default()
         };
         self.verdicts.insert(name.clone(), known);
         self.inv.copies.push(CopyView {
@@ -180,6 +179,41 @@ fn while_none_is_good_no_copy_goes_unjudged() {
     assert!(m.plan().due_copies.is_empty());
     m.nightly(item, 28, Some(true));
     assert!(m.plan().due_copies.contains(&old));
+}
+
+/// A good copy that lost a file since its check is told bad: the one told good is kept with it.
+#[test]
+fn what_is_told_good_is_kept_beside_newer_ones_told_bad() {
+    let (mut m, item) = (Make::default(), ItemId::random());
+    let oldest = m.nightly(item, 90, Some(true));
+    let unchecked = m.nightly(item, 85, None);
+    let older = m.nightly(item, 80, Some(true));
+    let bad = m.nightly(item, 75, Some(false));
+    let newer = m.nightly(item, 70, Some(true));
+    let newest = m.nightly(item, 60, Some(true));
+    let lose = |m: &mut Make, i: u32| {
+        let name = m.inv.copies[i as usize].name.clone();
+        m.verdicts.get_mut(&name).unwrap().lost = true;
+        m.plan().due_copies
+    };
+    assert_eq!(lose(&mut m, newest), [oldest, unchecked, older, bad]);
+    assert_eq!(lose(&mut m, newer), [oldest, unchecked, bad]);
+    // None is told good any more: as if there were none, and none of the good ones goes, nor the
+    // one without a verdict.
+    lose(&mut m, older);
+    assert_eq!(lose(&mut m, oldest), [bad]);
+    let after = m.nightly(item, 50, None);
+    let last = m.nightly(item, 40, Some(false));
+    let p = m.plan();
+    assert_eq!(p.due_copies, [bad]);
+    assert_eq!(p.keep[unchecked as usize], Some(Keep::Held));
+    for i in [after, last] {
+        assert_eq!(p.keep[i as usize], Some(Keep::Always));
+    }
+    // One of them is told good again: nothing is held for want of a verdict.
+    let name = m.inv.copies[older as usize].name.clone();
+    m.verdicts.get_mut(&name).unwrap().lost = false;
+    assert_eq!(m.plan().due_copies, [oldest, unchecked, bad, after, last]);
 }
 
 #[test]
