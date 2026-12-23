@@ -271,7 +271,7 @@ async fn an_item_of_ours_cannot_be_set_aside() {
 }
 
 /// One run finds the newest control store bad and an older one good, and stamps both alike: the
-/// newest is bad. A good one of a later run ends it.
+/// newest is bad, as the keeper says. A good one of a later run ends it.
 #[tokio::test]
 async fn a_bad_control_store_is_not_hidden_by_an_older_good_one_of_the_same_run() {
     let mut b = bench().await;
@@ -279,6 +279,10 @@ async fn a_bad_control_store_is_not_hidden_by_an_older_good_one_of_the_same_run(
     let older = verdict(names::CONTROL_STORE, true, b.now);
     let mut newest = verdict(names::CONTROL_STORE, false, b.now);
     newest.copy.version_id = "v2".into();
+    r.alerts = vec![Alert::BadCopy {
+        subject: Subject::ControlStore,
+        copy: newest.copy.clone(),
+    }];
     r.verdicts = vec![older, newest];
     b.leave(&r);
     let s = b.look(b.now).await;
@@ -288,4 +292,103 @@ async fn a_bad_control_store_is_not_hidden_by_an_older_good_one_of_the_same_run(
     r.verdicts = vec![verdict(names::CONTROL_STORE, true, b.now + DAY)];
     b.leave(&r);
     assert!(!has(&b.on_day(1).await, ProblemKind::BadCopy, None));
+}
+
+/// The other way round, as after a run cut short: the older one is checked first and is bad, then the
+/// newest is good. The keeper has nothing to say, so nor have we; if it couldn't see all, we do.
+#[tokio::test]
+async fn an_older_bad_control_store_of_the_same_run_is_no_alert() {
+    let mut b = bench().await;
+    let mut both = report(1, b.now);
+    let mut older = verdict(names::CONTROL_STORE, false, b.now);
+    older.copy.version_id = "v0".into();
+    both.verdicts = vec![older, verdict(names::CONTROL_STORE, true, b.now)];
+    b.leave(&both);
+    let s = b.look(b.now).await;
+    assert!(s.problems.is_empty() && s.alerts.is_empty(), "{s:?}");
+
+    both.seq = 2;
+    both.alerts = vec![Alert::Keeper {
+        message: "part of a listing couldn't be read".into(),
+    }];
+    b.leave(&both);
+    assert!(has(&b.look(b.now).await, ProblemKind::BadCopy, None));
+}
+
+/// A good control-store copy counts only while the reports have it. With nothing listed they say
+/// nothing of it.
+#[tokio::test]
+async fn a_good_control_store_that_is_gone_counts_no_more() {
+    let mut b = bench().await;
+    let good = verdict(names::CONTROL_STORE, true, b.now);
+    let mut r = report(1, b.now);
+    r.verdicts = vec![good.clone()];
+    b.leave(&r);
+    b.look(b.now).await;
+    let known = |b: &Bench| b.r.control.keeper_state().unwrap().control_good_unix;
+    assert_eq!(known(&b), Some(b.now));
+    b.leave(&report(2, b.now));
+    b.look(b.now).await;
+    assert_eq!(known(&b), Some(b.now));
+
+    let mut r = report(3, b.now);
+    r.deleting.copies = vec![good.copy.clone()];
+    r.verdicts = vec![good.clone()];
+    b.leave(&r);
+    b.look(b.now).await;
+    assert_eq!(known(&b), None);
+    let mut r = report(4, b.now);
+    r.verdicts = vec![good];
+    b.leave(&r);
+    b.look(b.now).await;
+    assert_eq!(known(&b), Some(b.now));
+    let mut r = report(5, b.now);
+    r.kept = Some(Default::default());
+    b.leave(&r);
+    b.look(b.now).await;
+    assert_eq!(known(&b), None);
+}
+
+/// Another copy may first be good and fresh, of which the keeper says nothing: the alert is back once
+/// that one is two days old.
+#[tokio::test]
+async fn a_good_new_copy_of_an_item_set_aside_is_an_alert_two_days_later() {
+    let mut b = bench().await;
+    let subject = Subject::Item(ItemId::random());
+    let Subject::Item(id) = subject else {
+        unreachable!()
+    };
+    let stopped = |last_unix| vec![Alert::NoNewCopy { subject, last_unix }];
+    b.known_of(&[(id, 77)]);
+    assert_eq!(b.told(1, stopped(77)).await.set_aside, 1);
+    let s = b.told(2, vec![]).await;
+    assert!(s.alerts.is_empty() && s.set_aside == 0);
+    assert!(says(&b.told(3, stopped(99)).await, "about 1 things"));
+}
+
+/// The newest copy gone, or about to be: said at once, and until another is sent.
+#[tokio::test]
+async fn a_newest_copy_that_is_gone_is_said_until_the_next() {
+    let mut b = bench().await;
+    copied(&b.r.control, PROJECT, "r/a", 42);
+    let mut r = report(1, b.now);
+    r.gone_copies = vec![verdict("r/a", true, b.now).copy];
+    b.leave(&r);
+    let s = b.look(b.now).await;
+    assert!(has(&s, ProblemKind::CopyGone, Some(PROJECT)), "{s:?}");
+    assert!(says(&s, "gone from the provider, or may be"));
+    let g = b.r.control.project_generation(PROJECT).unwrap().unwrap();
+    let item =
+        b.r.control
+            .backup_item(PROJECT, &g, ItemKind::Files, super::FILES_ITEM)
+            .unwrap();
+    let sent = jkbase_control::store::SentObject {
+        name: "r/b".into(),
+        version_id: "v1".into(),
+    };
+    let nightly = CopySchedule::Nightly;
+    b.r.control
+        .record_files_copy(&item, sent, b.now + 1, 43, nightly, None)
+        .unwrap();
+    assert!(b.look(b.now + 1).await.alerts.is_empty());
 }

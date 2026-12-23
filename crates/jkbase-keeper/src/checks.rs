@@ -18,6 +18,7 @@ use crate::due::{self, Depth};
 use crate::notes::{Checked, Notes, PartLog, Store};
 use crate::rules;
 use crate::scan::ref_id;
+use crate::steps::step;
 use crate::view::{CopyView, Inventory};
 use anyhow::Result;
 use futures_util::StreamExt;
@@ -68,7 +69,8 @@ enum Step {
     Read,
 }
 
-/// Check what is due. Returns what a person should hear, besides the verdicts.
+/// Check what is due. Returns what a person should hear, besides the verdicts; that a failure
+/// here cut it short is part of that, as the run must go on to its report.
 pub async fn run(
     s: &Setup,
     work: &Path,
@@ -77,17 +79,35 @@ pub async fn run(
     store: &Store,
     checker: &dyn Checker,
     now: u64,
-) -> Result<Vec<String>> {
-    let mut parts = store.parts(now)?;
+) -> Vec<String> {
     let mut heard = Vec::new();
+    let ran = check_all(s, work, inv, notes, store, checker, now, &mut heard).await;
+    let mut out = rules::shorten(heard, "copies couldn't be checked");
+    if let Err(e) = ran {
+        out.insert(0, format!("checking was cut short: {e:#}"));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_all(
+    s: &Setup,
+    work: &Path,
+    inv: &Inventory,
+    notes: &mut Notes,
+    store: &Store,
+    checker: &dyn Checker,
+    now: u64,
+    heard: &mut Vec<String>,
+) -> Result<()> {
+    let mut parts = store.parts(now)?;
     let mut budget = Budget {
         bytes: s.check_bytes,
         until: Instant::now() + Duration::from_secs(s.check_secs),
     };
     let mut line: Vec<Subject> = {
-        let plan = rules::plan(inv, &notes.verdicts(), now);
-        let due = plan
-            .items
+        let items = rules::items(inv, &notes.verdicts());
+        let due = items
             .iter()
             .filter(|(_, item)| due::next(inv, item, notes, now).is_some());
         due.map(|(s, _)| *s).collect()
@@ -97,6 +117,11 @@ pub async fn run(
         let mut again = Vec::new();
         for (n, subject) in line.into_iter().enumerate() {
             let first = pass == 0 && n == 0;
+            // Also a verdict that needs no download takes its time, and there may be a million.
+            if !first && budget.left().is_zero() {
+                again.push(subject);
+                continue;
+            }
             let mut turn = Turn {
                 allowance: match pass {
                     0 => s.check_bytes / 4,
@@ -107,8 +132,8 @@ pub async fn run(
             };
             // More than one copy only while nothing is good: then back through the older ones.
             loop {
-                let plan = rules::plan(inv, &notes.verdicts(), now);
-                let item = &plan.items[&subject];
+                let items = rules::items(inv, &notes.verdicts());
+                let item = &items[&subject];
                 let Some((i, depth)) = due::next(inv, item, notes, now) else {
                     break;
                 };
@@ -129,7 +154,9 @@ pub async fn run(
                     ));
                     break;
                 }
-                let step = match inv.fault(c) {
+                let fault = inv.fault(c);
+                let opened = fault.is_none();
+                let step = match fault {
                     Some(why) => Step::Bad(why),
                     None => job.run(&mut parts, &mut budget, &mut turn).await?,
                 };
@@ -148,8 +175,11 @@ pub async fn run(
                 };
                 tracing::info!(copy = %at, good, why, "checked");
                 let unix = now;
-                notes.record(&c.name, Checked { good, unix, why });
-                store.save(notes)?;
+                notes.record(subject, &c.name, Checked { good, unix, why });
+                // What the listing alone shows costs nothing to find again.
+                if opened {
+                    store.save(notes)?;
+                }
             }
         }
         line = again;
@@ -157,8 +187,7 @@ pub async fn run(
     if !line.is_empty() {
         tracing::info!(items = line.len(), "checks left for another day");
     }
-    store.save(notes)?;
-    Ok(heard)
+    store.save(notes)
 }
 
 struct Job<'a> {
@@ -372,7 +401,9 @@ impl Job<'_> {
     }
 
     fn scratch(&self) -> Go<tempfile::TempDir> {
-        tempfile::TempDir::new_in(self.work).map_err(|e| Step::CouldNotTell(e.to_string()))
+        step("make room for a copy")
+            .and_then(|()| tempfile::TempDir::new_in(self.work))
+            .map_err(|e| Step::CouldNotTell(e.to_string()))
     }
 
     /// Bytes the state directory's disk can spare: customers' data may be on the same one.

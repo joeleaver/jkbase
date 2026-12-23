@@ -8,15 +8,29 @@ separate program that extends their locks, checks them and deletes the old ones.
 microVM, and that part isn't in the program. Until it is, every run extends locks, deletes nothing, says so in its
 report, and ends with an error.
 
+**Nobody is told by the keeper itself**, and the unit has no `OnFailure=`. The server reads the reports once it has
+`keeper_report_key`, and a check outside it must ask what it found: "What the server does with a report", below. Until both
+are set up, look at `systemctl status jkbase-keeper` or the log, or add an `OnFailure=` of your own.
+
 ## What one run does
 
-1. Lists both buckets: every version, its lock, every record, note and part list.
+1. Lists both buckets: every version, its lock, every record, note and part list. Records come first, then everything,
+   so that a copy arriving meanwhile is told from one with files missing.
 2. Extends locks: every kept copy, and all it names, to the day it may go. Never more than 30 days ahead.
-3. Deletes what is due, **if `deletion = true`** and nothing below blocks it.
-4. Checks copies, within the day's limits, the item that has waited longest first.
-5. Writes a signed report for the server, then its own notes.
+3. Checks copies, within the day's limits, the item that has waited longest first.
+4. Writes a signed report naming everything it is about to delete, with the day's alerts and email, then its own notes.
+5. Deletes what that report names, **if `deletion = true`** and nothing below blocks it.
+6. Writes a second report, of what really went, in place of the first.
 
-Killed at any point, the next run carries on. Two runs at once are refused.
+With nothing to delete there is one report. Killed at any point, the next run carries on. Two runs at once are refused.
+
+**Nothing goes untold.** Nothing is deleted before a report naming it is safely on disk, so no failure after that can hide it.
+If the second report is never written, the first one stays, and the next run looks which of the versions it names have gone and
+says so. If the first can't be written, or the notes can't be saved, nothing is deleted that day.
+
+**A report always fits,** whatever is in the buckets, or a server that was broken into could stop the reports with a million
+junk copies. Each part has a size of its own: a run deletes at most a million files and what else it has room to name, and
+the rest goes in later runs. Verdicts and alerts about the items known longest come first; the others are only counted.
 
 **What it deletes:** a copy 30 days after its upload (2 days in the hourly bucket), but never the newest good copy of an
 item, or the newest if none has passed. A deleted project's copies go 30 days after its retire note. A file goes when its
@@ -28,10 +42,20 @@ lock is over and no copy still in the bucket names it.
 |---|---|
 | not every item has been checked since the notes began | Wait. On the first run, or after its notes were lost, it checks every item first. |
 | part of a listing or a lock couldn't be read | Nothing, if it is gone the next day. Otherwise check the key's permissions. |
-| a record can't be opened | It is damaged, junk, or written by a newer server: then **update the keeper**. Nobody knows what it names, so nothing at all is deleted. If you are sure it is worthless, add `name@version`, as the report gives it, to `discard_records`. |
-| a copy that was good now lacks files, or copies are gone whose locks still run | **Someone or something else is deleting.** Look into it before anything else. |
+| a record can't be opened | It is damaged, junk, or written by a newer server: then **update the keeper**. Nobody knows what it names, so nothing at all is deleted. If you are sure it is worthless, add `name@version`, as the report gives it, to `discard_records`. The same goes for a retire note (`t/…`) and for an odd name. |
+| a copy names a **damaged** part list: it isn't there, or its bytes aren't what was sent | Nobody can restore that copy. Look for the cause. Deletion goes on by itself after 7 days in which at least 5 daily runs found it so and none could read it, or sooner if you add the copy to `discard_records`. The report names it daily for as long as the copy is there. |
+| a copy names a part list this keeper **doesn't understand** | Perhaps a newer server's: **update the keeper**. This has no end of its own. If you are sure the copy is worthless, add it to `discard_records`. |
+| a copy names a part list that **couldn't be fetched**, or the copies name too many files | Nothing, if it is gone the next day. If it lasts, check the key's permissions; if the copy is worthless, add it to `discard_records`. |
+| a part list is there and wasn't listed | The provider's listing isn't whole. Nothing, if it is gone the next day; otherwise ask the provider. |
+| a copy that was good now lacks files, or copies are gone whose locks still run | **Someone or something else is deleting.** Look into it before anything else. Once you know why a copy lost files and can do without it, add it to `discard_records`. |
+| a report of what goes couldn't be written, or the keeper's notes couldn't be saved | Make room on the disk, or see who owns the report and state directories. |
+| what an earlier run deleted isn't known yet | Nothing: it is settled by the next run that can list both buckets. |
 | no copies at all were found | Wrong bucket, or worse. |
 | the clock disagrees with the provider's, or is before the last run | Set the clock. If a past run had a clock set in the future, move the `notes` file away: everything is then checked again. |
+
+**What `discard_records` does:** that object's own faults no longer stop deletion. A record or note that can't be opened is
+then deleted when 30 days old, unless the provider wouldn't serve it, as then it may be sound. A copy that could be opened is still kept by the same rules as any other, with all it can be
+seen to name.
 
 **Junk can stop deletion.** The server's key can upload anything, so a broken or broken-into server can write records nobody
 can open. That costs money, as old copies stay, but loses nothing. The alert names each object (the first 20, and how many).
@@ -58,15 +82,17 @@ half, as the line for the config. It needs no config, no network and no root.
 
 ```bash
 cargo build --release -p jkbase-keeper
-target/release/jkbase-keeper new-key --kind recovery --out recovery.key
+target/release/jkbase-keeper new-key --kind recovery --out ~/jkbase-recovery.key   # never inside the checkout
 ```
 
 Put the printed line in the server's backup config and store the file as the design says ("Encryption and keys"). To check
 a stored one against the config later:
 
 ```bash
-jkbase-keeper public-key --kind recovery recovery.key
+jkbase-keeper public-key --kind recovery ~/jkbase-recovery.key
 ```
+
+A keeper's key given as a recovery key, or the other way round, is refused.
 
 The same file is what `restore-control`, `restore-db` and `restore-files` take as `--recovery-key-file`.
 
@@ -119,6 +145,8 @@ bucket = "hourly-bucket"
 credentials_file = "/etc/jkbase-keeper/keys/hourly"
 ```
 
+Without `[hourly]` the keeper never looks at an hourly bucket: if the server has one, its copies pile up. The log says so.
+
 Then look before turning it on. A dry run lists what would be extended and deleted, and changes nothing. The unit makes its
 state directory, so run it once first:
 
@@ -147,7 +175,8 @@ watch_token_sha256 = "…"                                # for the check outsid
 
 Without `keeper_report_key` the server starts, says so in its log and status, and reads no reports: no copy is ever called
 good, so slow storage never frees a local file on the strength of a backup, and nobody is told if the keeper stops. A key,
-path or hash that can't be right stops the start.
+path or hash that can't be right stops the start, and so does any entry of `set_aside_items` that isn't `<item>@<time>`: one
+passed over in silence could be the one you meant. The error names the entry.
 
 - **A report counts once, in order.** The signature, the bucket, the number (above the last one taken, also after a restart)
   and the time (at most 14 days old, not to come) must be right. Anything else changes nothing and is shown as refused.
@@ -155,16 +184,21 @@ path or hash that can't be right stops the start.
   so half a gigabyte for the largest it takes (256 MiB, some ten million files).
 - **A verdict counts for the very copy it names:** its record and version must be in the server's own catalogue, of the
   project as it is registered now. Which index sequence that copy held comes from the catalogue, never from the report.
-- **A copy found bad leads to a new one**: the next round sends one, within the day's limit. The owner sees it in
-  `jkbase backup`, the operator below. The new copy leaves out files already stored, so if one of *those* is what is
+- **A copy counts as there until a report gives cause to doubt it:** it was deleted, it was about to be, or its main file isn't
+  among those listed. From then on it is nobody's last good copy, and the restore commands' lists say so. It is called gone only
+  once a report says it went. If the keeper has seen it since, it counts again.
+- **A run that deletes writes two reports.** The server may see both, only the second, or, if the run was cut off, only the
+  first. Its email is told once. If the first is still the last word after 36 hours, that is an alert.
+- **A copy found bad, or gone while it was the newest, leads to a new one**: the next round sends one, within the day's
+  limit. The owner sees it in `jkbase backup`, the operator below. The new copy leaves out files already stored, so if one of *those* is what is
   damaged, the next copy is found bad too, and it needs a person.
 
 **Seeing how it stands**, for the operator: `jkbase backup-status --admin-token …` (`GET /backup/status`). The last report,
 what has no good copy, how much each bucket holds, what stops deletion, large deletions, and every alert.
 
 **What is an alert:** no valid report for 3 days; something never copied two days after it was due, with no new copy for two
-days, or no good one for ten; a bad copy; whatever the keeper itself reports; a large deletion (for three days); a report
-refused; the server not having looked for two hours, or having failed to. Each goes away by itself once its cause is gone, but
+days, or no good one for ten; a bad copy; a newest copy that is gone or may be; whatever the keeper itself reports; a
+large deletion (for three days); a report refused; the server not having looked for two hours, or having failed to. Each goes away by itself once its cause is gone, but
 for the next section's.
 
 **Mail isn't covered yet:** the server has no list of what mail to back up, so mail never copied is no alert. Once a
@@ -187,8 +221,9 @@ begun new copies of what still exists, and the old ones stopped. Otherwise someb
    set_aside_items = ["0123456789abcdef0123456789abcdef@1790000000"]
    ```
 
-It is then no alert, but still counted in the status, and an alert again if another copy arrives. Nothing is deleted: the
-keeper goes on keeping the last good copy.
+It is then no alert, but still counted in the status. If another copy arrives it is an alert again, though maybe not that day:
+as soon as the keeper has anything to say of it, such as no good copy, and at the latest two days after that copy, if no newer
+one came. Nothing is deleted: the keeper goes on keeping the last good copy.
 
 ### How a person hears
 
@@ -218,8 +253,10 @@ check runs, and give the server its hash (`printf %s "$WATCH_TOKEN" | sha256sum`
 - `systemctl status jkbase-keeper` and `journalctl -u jkbase-keeper`. A run ends with an error if there is anything to look
   at, and each reason is one line in the log and in the report.
 - **Large deletions** go through without asking, but the report carries an email the same day, which the server shows and
-  the outside check is told of, up to 30 days before anything
-  goes: over 10% of the items or bytes, or over twice the usual day's growth.
+  the outside check is told of, up to 30 days before anything goes: over 10% of the items or bytes, or over twice the usual
+  day's growth. No email is lost to a crash; it may come twice, of two runs.
+- "An earlier run was cut off, or got no clear answer" means the report before didn't have the last word on what was deleted.
+  This one has.
 - **Moving it to another machine:** its keys and `/var/lib/jkbase-keeper`. Without the notes it deletes nothing until it
   has checked every item again.
 - `/var/lib/jkbase-keeper/work` holds a copy's plaintext while it is checked. The next run clears what a killed one left.

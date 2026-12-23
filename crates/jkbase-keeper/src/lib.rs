@@ -6,14 +6,15 @@
 //! - [`scan`] reads the buckets into a [`view`]; what couldn't be read is a gap in it.
 //! - [`rules`] decides, from that, the verdicts and the time alone, what is kept, extended and
 //!   deleted. Pure; everything that matters is tested there.
-//! - [`act`] carries it out. [`checks`] reads copies back ([`due`] says which) and has a
+//! - [`act`] carries it out, no more than [`tell`] has put in a report first. [`checks`] reads copies back ([`due`] says which) and has a
 //!   [`checker::Checker`] open them; its answers are [`notes`], the next run's verdicts.
-//! - [`run`] puts a day together and writes the report ([`alerts`], [`growth`], [`outbox`]).
+//! - [`run`] puts a day together and writes the reports ([`alerts`], [`growth`], [`outbox`]).
 
 pub mod act;
 pub mod alerts;
 pub mod checker;
 pub mod checks;
+pub mod clock;
 pub mod config;
 pub mod due;
 pub mod growth;
@@ -23,6 +24,8 @@ pub mod outbox;
 pub mod rules;
 pub mod run;
 pub mod scan;
+mod steps;
+pub mod tell;
 pub mod view;
 
 #[cfg(test)]

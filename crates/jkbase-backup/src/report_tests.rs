@@ -22,6 +22,14 @@ fn report() -> KeeperReport {
             record: names::CONTROL_STORE.into(),
             version_id: "v9".into(),
         }],
+        gone_hourly: FileIds::new([ObjectId::random()]),
+        gone_others: vec!["t/a@v1".into()],
+        deleting: Versions {
+            copies: vec![copy.clone()],
+            files: FileIds::new([ObjectId::random()]),
+            hourly_files: FileIds::default(),
+            others: vec!["o/a b@v1".into()],
+        },
         listed: Some(FileIds::new((0..100).map(|_| ObjectId::random()))),
         kept: Some(Kept {
             nightly: Held {
@@ -91,10 +99,15 @@ fn refuses_what_no_keeper_writes() {
     let cases: Vec<fn(&mut KeeperReport)> = vec![
         |r| r.format = 2,
         |r| r.verdicts[0].copy.record = "o/abc".into(),
+        |r| r.verdicts[0].copy.record = "r/".into(),
+        |r| r.verdicts[0].copy.record = "r/..".into(),
         |r| r.verdicts[0].copy.version_id = String::new(),
         |r| r.verdicts[0].copy.version_id = "a b".into(),
         |r| r.verdicts[0].why = Some("line\nline".into()),
         |r| r.verdicts[0].why = Some("x".repeat(MAX_WHY + 1)),
+        |r| r.deleting.copies[0].record = "r/".into(),
+        |r| r.gone_others[0] = "a\nb".into(),
+        |r| r.deleting.others[0] = "x".repeat(MAX_LINE + 1),
         |r| r.large_deletion.as_mut().unwrap().subject = "a\r\nBcc: x".into(),
     ];
     for (i, f) in cases.into_iter().enumerate() {
@@ -139,4 +152,18 @@ fn a_key_file_is_read_back_and_must_be_private() {
     let mut weak = [0u8; 32];
     weak[0] = 1;
     assert!(B64.encode(weak).parse::<ReportVerifier>().is_err());
+}
+
+/// What was added since the first format may be missing, and then isn't there.
+#[test]
+fn a_report_without_the_later_fields_is_read() {
+    let mut r = report();
+    r.gone_hourly = FileIds::default();
+    r.gone_others.clear();
+    r.deleting = Versions::default();
+    let json = serde_json::to_string(&r).unwrap();
+    for field in ["gone_hourly", "gone_others", "deleting"] {
+        assert!(!json.contains(field), "{field}");
+    }
+    assert_eq!(serde_json::from_str::<KeeperReport>(&json).unwrap(), r);
 }

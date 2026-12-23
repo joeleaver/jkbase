@@ -4,7 +4,7 @@
 use super::*;
 use crate::offsite::files_copy::FILES_ITEM;
 use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig};
-use jkbase_backup::report::{CopyName, Email, FileIds, Kept, ReportKey, Subject};
+use jkbase_backup::report::{CopyName, Email, Kept, ReportKey, Subject, Versions};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup_status::ProblemKind;
 use jkbase_control::store::{CopySchedule, CopyVerdict, Project, SentObject};
@@ -14,7 +14,7 @@ pub(super) const DAY: u64 = 24 * HOUR;
 
 pub(super) struct Bench {
     pub(super) r: Rig,
-    dir: tempfile::TempDir,
+    pub(super) dir: tempfile::TempDir,
     key: ReportKey,
     board: Arc<BackupBoard>,
     pub(super) watch: Watch,
@@ -59,7 +59,7 @@ fn watch(
     Watch::new(setup, r.control.clone(), files, board.clone())
 }
 
-pub(super) fn report(seq: u64, run_unix: u64) -> KeeperReport {
+pub(in crate::offsite) fn report(seq: u64, run_unix: u64) -> KeeperReport {
     KeeperReport {
         format: KeeperReport::FORMAT,
         seq,
@@ -69,6 +69,9 @@ pub(super) fn report(seq: u64, run_unix: u64) -> KeeperReport {
         verdicts: vec![],
         gone: FileIds::new([]),
         gone_copies: vec![],
+        gone_hourly: FileIds::new([]),
+        gone_others: vec![],
+        deleting: Versions::default(),
         listed: None,
         kept: None,
         alerts: vec![],
@@ -104,7 +107,7 @@ pub(super) fn copied(control: &Store, project: &str, record: &str, seq: u64) -> 
 }
 
 impl Bench {
-    fn path(&self, seq: u64) -> PathBuf {
+    pub(super) fn path(&self, seq: u64) -> PathBuf {
         self.dir.path().join(format!("{seq:020}.report"))
     }
 
@@ -117,15 +120,15 @@ impl Bench {
         self.board.get()
     }
 
-    fn last(&self) -> Option<u64> {
+    pub(super) fn last(&self) -> Option<u64> {
         self.r.control.keeper_state().unwrap().last.map(|l| l.seq)
     }
 
-    fn verdict_of(&self, item: &ItemId) -> Option<CopyVerdict> {
+    pub(super) fn verdict_of(&self, item: &ItemId) -> Option<CopyVerdict> {
         self.r.control.list_backup_copies(item).unwrap()[0].verdict
     }
 
-    fn confirmed(&self) -> Option<u64> {
+    pub(super) fn confirmed(&self) -> Option<u64> {
         self.r.control.confirmed_index_seq(PROJECT).unwrap()
     }
 }

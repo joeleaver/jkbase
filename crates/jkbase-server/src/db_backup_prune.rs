@@ -3,13 +3,14 @@
 //! **Nothing is deleted on the strength of a mark alone.** A mark of damage may be out of date, and
 //! deleting is for good. So a damaged backup is looked at again right before, bytes included:
 //! - found good, its mark goes, and it is kept or not as any good one;
-//! - found damaged, it goes;
+//! - found damaged, it goes, unless its file changed or came back since that look: others may have
+//!   been read meanwhile;
 //! - if that can't be told (it can't be read, or all of its project's files are away), it stays, as
 //!   does one whose file can't be deleted. A disk that fails like that isn't filled up for it: at
 //!   [`Store::MAX_DB_BACKUPS_PER_PROJECT`] no new backup is made, which the log says, until the
 //!   disk is well or the project's files are put right.
 
-use crate::db_backup_check::{Found, Look, look, record};
+use crate::db_backup_check::{Found, Look, changed_ms, look, record};
 use crate::db_backup_store::BackupStore;
 use crate::db_ops::now_ms;
 use crate::db_retention::to_prune;
@@ -24,8 +25,22 @@ const READS: usize = 1;
 /// Bound `project_id`'s backups. Run after every attempt, so a run of failures can't reach the cap
 /// and end backups.
 pub(crate) async fn prune(store: &Store, files: &BackupStore, project_id: &str) {
+    let past = past_bound(store, files, project_id).await;
+    delete(store, files, past).await;
+}
+
+/// A backup to delete.
+struct Past {
+    backup: DbBackup,
+    /// When its file last changed, as of before it was looked at. Of a damaged one; `None` if gone.
+    changed: Option<u64>,
+}
+
+/// The backups of `project_id` past their bound, but for those marked damaged that aren't known to
+/// be so now.
+async fn past_bound(store: &Store, files: &BackupStore, project_id: &str) -> Vec<Past> {
     let has_file = |b: &DbBackup| files.has_file(project_id, &b.backup_id);
-    // Of the damaged ones looked at: whether they still are.
+    // The damaged ones looked at; `Some` if they still are, with [`Past::changed`].
     let mut damaged = HashMap::new();
     let mut reads = READS;
     let past = loop {
@@ -33,7 +48,7 @@ pub(crate) async fn prune(store: &Store, files: &BackupStore, project_id: &str) 
             Ok(b) => b,
             Err(e) => {
                 warn!(project = %project_id, error = %e, "old db backups are not deleted: they can't be listed");
-                return;
+                return Vec::new();
             }
         };
         let past = to_prune(backups, now_ms(), has_file);
@@ -41,12 +56,26 @@ pub(crate) async fn prune(store: &Store, files: &BackupStore, project_id: &str) 
         let next = (past.iter()).rfind(|b| b.is_damaged() && !damaged.contains_key(&b.backup_id));
         let Some(b) = next else { break past };
         // One found good changes which others are past their bound.
+        let changed = changed_ms(files, b).await;
         let still = still_damaged(store, files, b, &mut reads).await;
-        damaged.insert(b.backup_id.clone(), still);
+        damaged.insert(b.backup_id.clone(), still.then_some(changed));
     };
-    for b in past {
-        let id = &b.backup_id;
-        if b.is_damaged() && damaged.get(id) != Some(&true) {
+    past.into_iter()
+        .filter_map(|backup| {
+            let changed = match backup.is_damaged() {
+                true => damaged.get(&backup.backup_id).copied().flatten()?,
+                false => None,
+            };
+            Some(Past { backup, changed })
+        })
+        .collect()
+}
+
+async fn delete(store: &Store, files: &BackupStore, past: Vec<Past>) {
+    for Past { backup: b, changed } in past {
+        let (project_id, id) = (&b.project_id, &b.backup_id);
+        if b.is_damaged() && !is_as_seen(files, &b, changed).await {
+            warn!(project = %project_id, backup = %id, "a damaged db backup past its time is kept: its file changed since it was looked at");
             continue;
         }
         // The file first: one without a row is a tenant's database nobody knows of.
@@ -57,6 +86,15 @@ pub(crate) async fn prune(store: &Store, files: &BackupStore, project_id: &str) 
         if let Err(e) = store.delete_db_backup(project_id, id) {
             warn!(project = %project_id, backup = %id, error = %e, "a deleted db backup is still listed");
         }
+    }
+}
+
+/// Whether the file of `backup`, found damaged when it had last `changed` then, is that file still,
+/// or still gone.
+async fn is_as_seen(files: &BackupStore, backup: &DbBackup, changed: Option<u64>) -> bool {
+    match look(files, backup, Look::Length).await {
+        Ok(Found::Damaged(_) | Found::Sound(_)) => changed_ms(files, backup).await == changed,
+        Ok(Found::Away(_)) | Err(_) => false,
     }
 }
 

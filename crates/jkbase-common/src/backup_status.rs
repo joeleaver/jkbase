@@ -53,6 +53,27 @@ pub struct ReportSeen {
     pub says: Vec<String>,
     #[serde(default)]
     pub says_left_out: u64,
+    /// What that run deleted, or found an earlier one had.
+    #[serde(default)]
+    pub gone: Went,
+    /// What it was about to delete, or isn't sure it did.
+    #[serde(default)]
+    pub deleting: Went,
+}
+
+/// How much went, of both buckets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Went {
+    pub copies: u64,
+    pub files: u64,
+    /// Whatever else is stored there.
+    pub others: u64,
+}
+
+impl Went {
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// What one bucket holds.
@@ -89,6 +110,8 @@ pub enum ProblemKind {
     NoGoodCopy,
     /// The copy checked last was found bad.
     BadCopy,
+    /// The newest copy isn't at the provider any more, or may not be.
+    CopyGone,
     /// It was deleted, but copies of it still arrive.
     CopiedAfterDelete,
     /// The keeper has alerts about it, and the server's catalogue doesn't know it.

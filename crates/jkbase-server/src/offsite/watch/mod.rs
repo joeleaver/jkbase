@@ -10,11 +10,16 @@
 //! - **A verdict is only as good as its copy** (P0-RPT-3): it names a record and version, and the
 //!   catalogue says whose copy that is and which index sequence it held
 //!   ([`Store::record_copy_verdicts`]). The slow tier frees local files by it.
-//! - **Verdicts first, then the number**: cut off between them, the report is read again, and its
-//!   verdicts are already known.
+//! - **What it says first, then the number**: cut off between them, the report is read again, and
+//!   changes nothing it had changed already.
+//! - **A run that deletes makes two reports**, one of what it is about to delete and one of what
+//!   became of it, which takes the first one's place. We may see either or both, or only the first
+//!   if the run was cut off. Its email is told once; what may have gone counts as not there from the
+//!   first on, and as gone once a report says so ([`Store::record_copies_there`]).
 //! - **How a person hears**: the lines go to the board, where a check outside the server reads
 //!   them and sends an email, and to the log, each about once a day. The server itself sends none.
 
+mod control_copies;
 mod intake;
 mod items;
 mod lines;
@@ -22,16 +27,18 @@ mod lines;
 use super::{FilesSource, TICK, now_unix, priority};
 use anyhow::{Context, Result};
 use futures_util::FutureExt;
-use intake::Outbox;
+use intake::{Outbox, Seen};
 use jkbase_backup::ItemId;
 use jkbase_backup::names;
-use jkbase_backup::report::{Alert, Deletion, Held, KeeperReport, ReportVerifier, Verdict};
+use jkbase_backup::report::{
+    Alert, Deletion, FileIds, Held, KeeperReport, ReportVerifier, Verdict,
+};
 use jkbase_common::backup::printable;
-use jkbase_common::backup_status::{BackupStatus, LargeDeletion, ReportSeen, Stored};
+use jkbase_common::backup_status::{BackupStatus, LargeDeletion, ReportSeen, Stored, Went};
 use jkbase_control::api::BackupBoard;
 use jkbase_control::store::{KeeperState, Store, TakenReport, VerdictOutcome, is_to_come};
 use lines::Line;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,6 +49,11 @@ use tracing::{error, info, warn};
 const SILENT_AFTER_SECS: u64 = 3 * 24 * 60 * 60;
 /// How long a large deletion is told of: the outside check looks once a day, and may miss one.
 const EMAIL_TOLD_SECS: u64 = 3 * 24 * 60 * 60;
+/// A run says what became of its deletions as it ends, and the next if it was cut off: the day until
+/// then, and the time it may take, over.
+const UNSETTLED_AFTER_SECS: u64 = 36 * 60 * 60;
+/// Times the outbox is listed again in one look, for files that went meanwhile.
+const LISTINGS: usize = 4;
 const SAY_AGAIN_SECS: u64 = 24 * 60 * 60;
 /// Verdicts recorded in one transaction.
 const VERDICTS_AT_ONCE: usize = 500;
@@ -230,33 +242,62 @@ impl Watch {
         Ok((status, lines))
     }
 
-    /// Take every report not yet taken, oldest first.
+    /// Take every report not yet taken, oldest first. One that went before it was read was replaced
+    /// or cleared away, so a later one is there.
     fn take_in(&mut self, key: &ReportVerifier, state: &mut KeeperState, now: u64) -> Result<()> {
-        for seq in self.outbox.newer(state.last.as_ref().map(|l| l.seq))? {
-            let Some(report) = self.outbox.read(seq, key, &self.bucket, now) else {
-                continue;
-            };
-            self.take(report, state, now);
-            self.store.put_keeper_state(state)?;
+        let mut vanished = None;
+        for _ in 0..LISTINGS {
+            let before = vanished;
+            for seq in self.outbox.newer(state.last.as_ref().map(|l| l.seq))? {
+                match self.outbox.read(seq, key, &self.bucket, now) {
+                    Seen::Taken(report) => {
+                        self.take(*report, state, now)?;
+                        self.store.put_keeper_state(state)?;
+                    }
+                    Seen::Refused => {}
+                    Seen::Vanished => vanished = vanished.max(Some(seq)),
+                }
+            }
+            if vanished == before {
+                break;
+            }
+        }
+        let taken = state.last.as_ref().map(|l| l.seq);
+        if let Some(seq) = vanished.filter(|_| taken < vanished) {
+            anyhow::bail!(
+                "report {seq} went from the outbox unread, and no later one could be taken"
+            );
         }
         Ok(())
     }
 
-    fn take(&self, r: KeeperReport, state: &mut KeeperState, now: u64) {
+    /// An error means the report isn't taken, and is to be read again.
+    fn take(&self, r: KeeperReport, state: &mut KeeperState, now: u64) -> Result<()> {
+        // Which copies are there comes first: a good verdict counts only for one that is.
+        let changed = self.store.record_copies_there(&r)?;
         // One checked at a time to come would outlast every later verdict.
         let known = r
             .verdicts
             .iter()
             .filter(|v| !is_to_come(v.checked_unix, now));
-        let (control, copies): (Vec<_>, Vec<_>) =
+        let (control, mut copies): (Vec<_>, Vec<_>) =
             known.partition(|v| v.copy.record == names::CONTROL_STORE);
-        for v in control {
-            let at = match v.good {
-                true => &mut state.control_good_unix,
-                false => &mut state.control_bad_unix,
-            };
-            *at = (*at).max(Some(v.checked_unix));
-        }
+        control_copies::note(state, &r, &control);
+        // Called both good and bad, it is bad.
+        let bad: HashSet<_> = copies.iter().filter(|v| !v.good).map(|v| &v.copy).collect();
+        copies.retain(|v| !v.good || !bad.contains(&v.copy));
+        let went = |copies: usize, files: [&FileIds; 2], others: usize| Went {
+            copies: copies as u64,
+            files: files.iter().map(|f| f.len() as u64).sum(),
+            others: others as u64,
+        };
+        let gone = went(
+            r.gone_copies.len(),
+            [&r.gone, &r.gone_hourly],
+            r.gone_others.len(),
+        );
+        let d = &r.deleting;
+        let deleting = went(d.copies.len(), [&d.files, &d.hourly_files], d.others.len());
         let mut recorded = Recorded::default();
         for some in copies.chunks(VERDICTS_AT_ONCE) {
             self.record(some, &mut recorded);
@@ -266,6 +307,9 @@ impl Watch {
             good = recorded.good,
             bad = recorded.bad,
             unknown = recorded.unknown,
+            ?gone,
+            ?deleting,
+            copies_changed = changed,
             "off-host backups: a keeper report taken in"
         );
         let (mut own, mut about): (Vec<_>, Vec<_>) = r
@@ -286,8 +330,12 @@ impl Watch {
             why.truncate(MOST_OWN);
             why.iter_mut().for_each(|w| clip(w, MESSAGE_BYTES));
         }
+        // Both reports of a run carry its email.
         if let Some(email) = r.large_deletion {
-            state.emails.push((now, r.run_unix, email));
+            let told = |(_, run, e): &(u64, u64, _)| (*run, e) == (r.run_unix, &email);
+            if !state.emails.iter().any(told) {
+                state.emails.push((now, r.run_unix, email));
+            }
         }
         state.last = Some(TakenReport {
             seq: r.seq,
@@ -295,9 +343,12 @@ impl Watch {
             received_unix: now,
             deletion,
             kept: r.kept,
+            gone,
+            deleting,
             alerts_left_out: (all - own.len()) as u64,
             alerts: own,
         });
+        Ok(())
     }
 
     /// Record `verdicts` together; if that fails, one by one, so that a row which can't be read
@@ -395,6 +446,8 @@ fn seen(r: &TakenReport) -> ReportSeen {
         hourly: r.kept.map(|k| stored(k.hourly)),
         says: says.map(|m| printable(m)).collect(),
         says_left_out: r.alerts_left_out,
+        gone: r.gone,
+        deleting: r.deleting,
     }
 }
 
@@ -407,4 +460,6 @@ fn large((_, run_unix, email): &(u64, u64, jkbase_backup::report::Email)) -> Lar
 }
 
 #[cfg(test)]
-mod tests;
+mod deletion_tests;
+#[cfg(test)]
+pub(super) mod tests;

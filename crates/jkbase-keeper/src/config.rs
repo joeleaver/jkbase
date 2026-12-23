@@ -3,6 +3,7 @@
 //! symlink), and the config must be one only we or root can change, since it turns deletion on.
 
 use anyhow::{Context, Result, bail, ensure};
+use jkbase_backup::names;
 use jkbase_backup::report::ReportKey;
 use jkbase_s3::{S3Client, S3Config};
 use jkbase_seal::{Identity, read_private_file};
@@ -41,8 +42,9 @@ struct File {
     /// Left free on the state directory's disk: a copy that needs more isn't checked.
     #[serde(default = "keep_free")]
     keep_free_gib: u64,
-    /// Records (`name@version`) that can't be opened and that a person has decided to give up:
-    /// each otherwise stops all deletion, as nobody knows what it names.
+    /// Records and retire notes (`name@version`, as a report gives them) that a person has
+    /// decided to give up: those that can't be opened, and copies that are damaged. Each may
+    /// otherwise stop all deletion, as nobody knows what it names or why it is so.
     #[serde(default)]
     discard_records: BTreeSet<String>,
 }
@@ -136,9 +138,11 @@ fn resolve(f: File) -> Result<Setup> {
     for d in &f.discard_records {
         ensure!(
             d.split_once('@')
-                .is_some_and(|(n, v)| n.starts_with(jkbase_backup::names::RECORDS)
+                .is_some_and(|(n, v)| [names::RECORDS, names::RETIRE_NOTES]
+                    .iter()
+                    .any(|p| n.starts_with(p))
                     && !v.is_empty()),
-            "discard_records: {d:?} isn't r/<name>@<version>"
+            "discard_records: {d:?} isn't r/<name>@<version> or t/<name>@<version>"
         );
     }
     private_dir(&f.state_dir, 0o077)?;
@@ -171,7 +175,7 @@ fn read_config(path: &Path) -> Result<String> {
     let m = f.metadata()?;
     ensure!(m.is_file(), "not a regular file");
     ensure!(
-        m.uid() == 0 || m.uid() == euid(),
+        may_own(m.uid(), euid()),
         "must belong to root or the keeper's user"
     );
     ensure!(
@@ -182,6 +186,11 @@ fn read_config(path: &Path) -> Result<String> {
     let mut text = String::new();
     f.take(1 << 20).read_to_string(&mut text)?;
     Ok(text)
+}
+
+/// Whether a config of `owner`'s may be believed by a keeper running as `us`.
+fn may_own(owner: u32, us: u32) -> bool {
+    owner == 0 || owner == us
 }
 
 /// `dir`, made if missing (0700, or 0750 if only `022` is refused), and refused if it is
@@ -250,6 +259,7 @@ impl RunLock {
     pub fn take(state_dir: &Path) -> Result<Self> {
         use std::os::fd::AsRawFd;
         let path = state_dir.join("run.lock");
+        crate::steps::step("take the lock")?;
         let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)

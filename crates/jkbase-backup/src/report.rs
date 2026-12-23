@@ -15,8 +15,13 @@
 //!
 //! **State, not events, wherever it can be:** [`KeeperReport::verdicts`] is every verdict on a
 //! copy still listed and [`KeeperReport::listed`] every file, so a lost report costs nothing.
-//! `gone`, `gone_copies` and `large_deletion` are this run's alone; the keeper keeps the last
-//! few reports on disk for a server that was down.
+//! What went and `large_deletion` are this run's alone; the keeper keeps the last few reports on
+//! disk for a server that was down.
+//!
+//! **Told before it is done.** A run that deletes first writes a whole report naming all it is
+//! about to delete ([`KeeperReport::deleting`]), and after deleting a second one of the same
+//! [`KeeperReport::run_unix`], which says all the first did and takes its place. If the first is
+//! the last there is, that run was cut off, and the next one tells what became of it.
 //!
 //! On disk: `jkbase-keeper-report 1\n`, the signature in base64, `\n`, then the body as JSON.
 
@@ -41,6 +46,8 @@ const SIG_LEN: usize = 88;
 pub const MAX_REPORT: u64 = 256 << 20;
 /// Longest [`Verdict::why`], in bytes of printable ASCII.
 pub const MAX_WHY: usize = 200;
+/// Longest entry of [`Versions::others`], in bytes of printable ASCII.
+pub const MAX_LINE: usize = 1500;
 /// Longest subject and body of a [`Email`].
 const MAX_EMAIL: usize = 16 << 10;
 
@@ -57,18 +64,32 @@ pub struct KeeperReport {
     pub run_unix: u64,
     /// Whether this run could delete.
     pub deletion: Deletion,
-    /// The last verdict on every nightly copy that has one and is still at the provider. A
-    /// copy without one is unchecked, never bad.
+    /// The last verdict on every nightly copy that has one and is still at the provider;
+    /// if they are too many, those of the items known the longest, and an alert says how many
+    /// were left out. A copy without one is unchecked, never bad.
     pub verdicts: Vec<Verdict>,
-    /// Files (`o/<id>`, nightly bucket) this run deleted the last version of.
+    /// Files (`o/<id>`, nightly bucket) this run deleted the last version of. Here and in the
+    /// next three: or an earlier run did, which was cut off before it could say so.
     pub gone: FileIds,
     /// Copies this run deleted: their records, or control-store versions.
     pub gone_copies: Vec<CopyName>,
+    /// Files this run deleted the last version of in the hourly bucket.
+    #[serde(default, skip_serializing_if = "FileIds::is_empty")]
+    pub gone_hourly: FileIds,
+    /// All else this run deleted, as in [`Versions::others`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone_others: Vec<String>,
+    /// What may have gone, and isn't known to have: all a run is about to delete, in the report
+    /// before it starts; in the one after, only what the provider answered with an error.
+    /// A later report says which of it went.
+    #[serde(default, skip_serializing_if = "Versions::is_empty")]
+    pub deleting: Versions,
     /// Every file (`o/<id>`, nightly bucket) still at the provider: a file that left the
     /// server's index but is in here is still locked or kept, and still counts. `None` if the
-    /// listing was incomplete, which says nothing about any file.
+    /// listing was incomplete, or there are more than fit, which says nothing about any file.
     pub listed: Option<FileIds>,
-    /// What both buckets hold after this run, for the operator. `None` if a listing was incomplete.
+    /// What both buckets hold as this is written, for the operator: what is in `deleting` counts
+    /// still. `None` if a listing was incomplete.
     #[serde(default)]
     pub kept: Option<Kept>,
     pub alerts: Vec<Alert>,
@@ -92,6 +113,29 @@ pub struct Held {
     pub files: u64,
     /// Of both.
     pub bytes: u64,
+}
+
+/// Versions of every kind a keeper deletes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Versions {
+    /// Records and control-store versions, in either bucket.
+    pub copies: Vec<CopyName>,
+    /// Files (`o/<id>`) in the nightly bucket, and in the hourly one.
+    pub files: FileIds,
+    pub hourly_files: FileIds,
+    /// `name@version` of retire notes, records given up, delete markers, and files of whose name
+    /// there is more than one version. Printable ASCII, at most [`MAX_LINE`]; text for a person.
+    pub others: Vec<String>,
+}
+
+impl Versions {
+    pub fn is_empty(&self) -> bool {
+        self.copies.is_empty()
+            && self.files.is_empty()
+            && self.hourly_files.is_empty()
+            && self.others.is_empty()
+    }
 }
 
 /// Whether a run deleted what was due.
@@ -243,12 +287,11 @@ pub fn clean_why(s: &str) -> String {
 }
 
 impl CopyName {
-    fn validate(&self) -> Result<()> {
-        let name_ok = self.record == names::CONTROL_STORE
-            || self
-                .record
-                .strip_prefix(names::RECORDS)
-                .is_some_and(|r| !r.is_empty() && r.len() <= 1024 && plain(r));
+    /// Refuse a name no report may hold. The keeper holds every record it lists to this before
+    /// it counts as a copy, so that none can make its report impossible to sign.
+    pub fn validate(&self) -> Result<()> {
+        let name_ok =
+            self.record == names::CONTROL_STORE || names::is_plain(&self.record, names::RECORDS);
         if !name_ok || self.version_id.is_empty() || self.version_id.len() > MAX_VERSION_ID {
             return Err(bad("a copy that no record names"));
         }
@@ -280,8 +323,18 @@ impl KeeperReport {
                 return Err(bad("a reason that is too long or isn't plain text"));
             }
         }
-        for c in &self.gone_copies {
+        for c in self.gone_copies.iter().chain(&self.deleting.copies) {
             c.validate()?;
+        }
+        let line =
+            |s: &String| s.len() <= MAX_LINE && s.bytes().all(|b| (b' '..=b'~').contains(&b));
+        if !self
+            .gone_others
+            .iter()
+            .chain(&self.deleting.others)
+            .all(line)
+        {
+            return Err(bad("a name that is too long or isn't plain text"));
         }
         if let Some(e) = &self.large_deletion
             && (e.subject.contains(['\r', '\n']) || e.subject.len() + e.body.len() > MAX_EMAIL)

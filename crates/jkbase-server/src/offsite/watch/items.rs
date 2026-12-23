@@ -12,7 +12,8 @@
 //! ([`ProblemKind::NotInCatalogue`]), never as something of ours. After an older control store is
 //! restored, whatever was first copied since is such a one, and its data may exist nowhere else;
 //! or somebody else writes to the bucket. Only a person can tell, so it stays an alert until the
-//! config sets it aside *as of its newest copy*: another copy arriving makes it one again.
+//! config sets it aside *as of its newest copy*. If another copy arrives it is an alert again as soon
+//! as the keeper has anything to say of it, at the latest two days after, when no newer one came.
 
 use super::super::files_copy::FILES_ITEM;
 use super::super::late_copies::{LATE_AFTER_SECS, note_due};
@@ -22,7 +23,9 @@ use anyhow::Result;
 use jkbase_backup::report::{Alert, Subject};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_common::backup_status::{Problem, ProblemKind};
-use jkbase_control::store::{BackupItem, KeeperState, Project, Store, db_item_what, is_to_come};
+use jkbase_control::store::{
+    BackupItem, CopySchedule, KeeperState, Project, Store, db_item_what, is_to_come,
+};
 use std::collections::BTreeMap;
 use tracing::{error, warn};
 
@@ -210,6 +213,10 @@ fn problems(
     {
         add(ProblemKind::BadCopy, v.checked_unix);
     }
+    let newest = store.latest_backup_copy(id, Some(CopySchedule::Nightly), now)?;
+    if let Some(gone) = newest.and_then(|c| c.absent) {
+        add(ProblemKind::CopyGone, gone.since_unix);
+    }
     // One never copied has said so already.
     let good = store.newest_checked_copy(id, true, now)?;
     let since = good.map_or(row.created_unix.max(state.on_since), |c| c.sent_unix);
@@ -241,11 +248,7 @@ fn control_store(store: &Store, state: &KeeperState, now: u64) -> Result<Vec<Own
         add(what, since);
     }
     if state.key.is_some() {
-        // The keeper gives all of a run's verdicts one time, and goes on from a bad copy to the ones
-        // before it until one is good: of two at once, the bad one is the newer copy.
-        if let Some(bad) = state.control_bad_unix
-            && state.control_good_unix.is_none_or(|good| good <= bad)
-        {
+        if let Some(bad) = state.control_bad_unix {
             add(ProblemKind::BadCopy, bad);
         }
         let since = state.control_good_unix.unwrap_or(state.on_since);

@@ -7,6 +7,7 @@ mod backup_catalogue;
 mod backup_ledger;
 mod backup_replaced;
 mod backup_verdict;
+mod copy_presence;
 mod data_keys;
 mod db_access;
 mod db_backups;

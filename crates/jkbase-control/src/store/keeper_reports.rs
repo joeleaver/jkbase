@@ -7,6 +7,7 @@ use super::backup_verdict::record_in;
 use super::*;
 use jkbase_backup::report::{Alert, Deletion, Email, Kept};
 use jkbase_backup::{ItemId, ItemKind};
+use jkbase_common::backup_status::Went;
 use std::collections::BTreeMap;
 
 const ROW: &str = "state";
@@ -23,7 +24,8 @@ pub struct KeeperState {
     pub emails: Vec<(u64, u64, Email)>,
     /// Since when each thing that should be backed up was seen to have no copy at all.
     pub uncopied: BTreeMap<String, u64>,
-    /// When the keeper last checked a control-store copy and found it good, and bad.
+    /// When the newest good control-store copy still there was checked; and the newest of all, if
+    /// that is bad.
     pub control_good_unix: Option<u64>,
     pub control_bad_unix: Option<u64>,
 }
@@ -36,6 +38,10 @@ pub struct TakenReport {
     pub received_unix: u64,
     pub deletion: Deletion,
     pub kept: Option<Kept>,
+    /// What went, and what may have: with anything there the run was going to delete it, was cut
+    /// off, or got no clear answer.
+    pub gone: Went,
+    pub deleting: Went,
     /// The first of them, and how many more there were.
     pub alerts: Vec<Alert>,
     pub alerts_left_out: u64,
@@ -75,7 +81,8 @@ impl Store {
         Ok(out)
     }
 
-    /// `item`'s nightly copy taken last of those the keeper checked (`good_only`: and found good).
+    /// `item`'s nightly copy taken last of those still there that the keeper checked (`good_only`:
+    /// and found good).
     pub fn newest_checked_copy(
         &self,
         item: &ItemId,
@@ -83,21 +90,23 @@ impl Store {
         now: u64,
     ) -> Result<Option<BackupCopy>> {
         self.newest_copy(item, now, |c| {
-            c.schedule == CopySchedule::Nightly && c.verdict.is_some_and(|v| v.good || !good_only)
+            c.schedule == CopySchedule::Nightly
+                && c.is_kept(now)
+                && c.verdict.is_some_and(|v| v.good || !good_only)
         })
     }
 
-    /// When the newest off-host copy of `project`'s database was found bad, if it was: a new one is
-    /// due then.
+    /// When the newest off-host copy of `project`'s database was found bad or no longer there, if
+    /// it was: a new one is due then.
     pub fn db_copy_found_bad(&self, project: &Project, now: u64) -> Result<Option<u64>> {
         for (id, item) in self.live_backup_items(project)? {
             if item.kind != ItemKind::Database {
                 continue;
             }
             let newest = self.latest_backup_copy(&id, Some(CopySchedule::Nightly), now)?;
-            let bad = newest.and_then(|c| c.verdict).filter(|v| !v.good);
-            if let Some(v) = bad.filter(|v| !is_to_come(v.checked_unix, now)) {
-                return Ok(Some(v.checked_unix));
+            let unfit = newest.and_then(|c| c.unfit_since());
+            if let Some(since) = unfit.filter(|t| !is_to_come(*t, now)) {
+                return Ok(Some(since));
             }
         }
         Ok(None)

@@ -20,8 +20,8 @@ fn some() -> Notes {
         unix: NOW,
         why: None,
     };
-    n.record(&copy(1), checked(true));
-    n.record(&copy(2), checked(false));
+    n.record(Subject::ControlStore, &copy(1), checked(true));
+    n.record(Subject::ControlStore, &copy(2), checked(false));
     n
 }
 
@@ -37,9 +37,11 @@ fn notes_come_back_as_written() {
         parts: vec![([1; 16], 5), ([10; 16], u64::MAX)],
         mains: [(Subject::ControlStore, 9)].into(),
     };
-    assert!(store.load_baseline().is_none());
+    assert!(store.load_baseline().unwrap().is_none());
     store.save_baseline(&b).unwrap();
-    assert_eq!(store.load_baseline(), Some(b));
+    assert_eq!(store.load_baseline().unwrap(), Some(b));
+    std::fs::write(d.path().join("baseline"), "torn").unwrap();
+    assert!(store.load_baseline().unwrap().is_none());
 }
 
 /// Cut short anywhere, or one bit changed anywhere: lost, never other facts.
@@ -80,7 +82,7 @@ fn a_verdict_replaces_the_last_but_once_good_is_remembered() {
         unix: NOW,
         why: Some("x".into()),
     };
-    n.record(&copy(1), bad);
+    n.record(Subject::ControlStore, &copy(1), bad);
     let known = n.verdicts()[&copy(1)];
     assert_eq!((known.good, known.ever_good), (Some(false), true));
 }
@@ -134,4 +136,15 @@ fn a_copy_that_went_while_locked_is_remembered_until_the_lock_ends() {
     assert_eq!(vanished(&n, &left, later), 0);
     follow(&mut n, &left, &[], later);
     assert!(!n.copies.contains_key(&copy(1)));
+}
+
+/// What couldn't be put in place isn't left lying about: on a full disk it is what fills it.
+#[test]
+fn a_failed_replace_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes");
+    std::fs::create_dir(&path).unwrap();
+    assert!(replace(&path, 0o600, b"new").is_err());
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(left.len(), 1);
 }

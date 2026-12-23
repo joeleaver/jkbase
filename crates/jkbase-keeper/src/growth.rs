@@ -14,7 +14,7 @@ use crate::rules::{Item, Plan};
 use crate::view::{DAY, Inventory};
 use jkbase_backup::report::{Email, Subject};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 const MIN_HISTORY: usize = 7;
 const HISTORY: usize = 30;
@@ -82,11 +82,13 @@ fn only_in(a: &[Part], b: &[Part]) -> u64 {
 
 /// Compare `was` (`None` on the first count) with `is` at `now`: the day's email if one is due,
 /// and `growth` brought up to date. `None` if this day has been counted: then the baseline must
-/// stay as it is.
+/// stay as it is. The email names the items known the longest first (`since`): made-up ones
+/// retired with them mustn't hide them.
 pub fn count(
     was: Option<&Baseline>,
     is: &Baseline,
     growth: &mut Growth,
+    since: &HashMap<Subject, u64>,
     now: u64,
 ) -> Option<Option<Email>> {
     let today = now / DAY;
@@ -97,12 +99,13 @@ pub fn count(
     let Some(was) = was else {
         return Some(None);
     };
-    let gone: Vec<Subject> = was
+    let mut gone: Vec<Subject> = was
         .mains
         .keys()
         .filter(|s| !is.mains.contains_key(s))
         .copied()
         .collect();
+    gone.sort_by_key(|s| (since.get(s).copied().unwrap_or(u64::MAX), *s));
     let shrunk: u64 = was
         .mains
         .iter()
@@ -147,7 +150,9 @@ fn email(gone: &[Subject], bytes: u64, all: (u64, u64), why: &[&str], now: u64) 
     let mut body = format!(
         "On {} the backup keeper found much more than usual newly due to be deleted:\n\n\
          - {} of {} items, and {} of {}\n- that is {}\n\n\
-         Nothing of it goes before {}. If this is a mistake or a break-in, set \
+         What changed in the last day doesn't go before {}; what changed earlier, while no \
+         copies came or the keeper didn't run, may go sooner, some of it today. If this is a \
+         mistake or a break-in, set \
          `deletion = false` in the keeper's config now: locks are still extended, and nothing \
          is deleted while you look (docs/keeper.md).\n",
         date(now),

@@ -8,7 +8,7 @@
 //! the operator gets is shared out by owner ([`shared`]).
 
 use super::items::{NOBODY, Owned, PLATFORM, over};
-use super::{EMAIL_TOLD_SECS, SILENT_AFTER_SECS};
+use super::{EMAIL_TOLD_SECS, SILENT_AFTER_SECS, UNSETTLED_AFTER_SECS};
 use jkbase_backup::report::Alert;
 use jkbase_common::backup::printable;
 use jkbase_common::backup_status::{Problem, ProblemKind};
@@ -59,6 +59,7 @@ pub(super) fn lines(
     let mut out = Vec::new();
     if state.key.is_some() {
         silence(state, now, &mut out);
+        unsettled(state, now, &mut out);
     }
     if !refused.is_empty() {
         let n = refused.len();
@@ -168,12 +169,27 @@ fn silence(state: &KeeperState, now: u64, out: &mut Vec<Line>) {
     }
 }
 
+/// Whether the last word on some deletion is still that it was about to be made.
+fn unsettled(state: &KeeperState, now: u64, out: &mut Vec<Line>) {
+    let last = state.last.as_ref().filter(|r| !r.deleting.is_none());
+    if let Some(r) = last.filter(|r| over(r.run_unix, UNSETTLED_AFTER_SECS, now)) {
+        out.push(line(
+            "unsettled",
+            format!(
+                "the keeper said {} ago what it was going to delete, and never what became of it",
+                ago(Some(r.run_unix), now)
+            ),
+        ));
+    }
+}
+
 fn said(what: ProblemKind) -> &'static str {
     match what {
         ProblemKind::NeverCopied => "never backed up, though due",
         ProblemKind::NoNewCopy => "no new backup for two days or more",
         ProblemKind::NoGoodCopy => "no backup of the last ten days was found good",
         ProblemKind::BadCopy => "the backup checked last is bad",
+        ProblemKind::CopyGone => "the newest backup is gone from the provider, or may be",
         ProblemKind::CopiedAfterDelete => "deleted here, but backups still arrive",
         ProblemKind::NotInCatalogue => "not in the server's catalogue",
         ProblemKind::Unreadable => "the server can't tell how its backups stand",

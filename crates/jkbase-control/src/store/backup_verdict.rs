@@ -21,7 +21,9 @@ pub enum VerdictOutcome {
     StaleGeneration,
     /// An hourly copy: never checked, so never confirms.
     NotNightly,
-    /// A verdict checked at the same time or later is already recorded.
+    /// Good, of a copy that isn't there whole, or may not be ([`BackupCopy::absent`]).
+    NotThere,
+    /// The same verdict, or one checked later, is already recorded.
     Superseded,
 }
 
@@ -91,10 +93,17 @@ pub(super) fn record_in(
     if copy.schedule != CopySchedule::Nightly {
         return Ok(VerdictOutcome::NotNightly);
     }
-    if copy.verdict.is_some_and(|v| v.checked_unix >= checked_unix) {
+    if good && copy.absent.is_some() {
+        return Ok(VerdictOutcome::NotThere);
+    }
+    let verdict = CopyVerdict { good, checked_unix };
+    // Of one time but another mind, the keeper has seen more since: it says so of a copy it
+    // checked before whose file is missing now. Reports come in order, so this one is the later.
+    let later = |v: CopyVerdict| v.checked_unix > checked_unix;
+    if copy.verdict.is_some_and(|v| later(v) || v == verdict) {
         return Ok(VerdictOutcome::Superseded);
     }
-    copy.verdict = Some(CopyVerdict { good, checked_unix });
+    copy.verdict = Some(verdict);
     copies.insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
     if good && item.kind == jkbase_backup::ItemKind::Files {
         let seq = copy

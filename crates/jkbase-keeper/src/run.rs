@@ -1,21 +1,22 @@
-//! One day's run: list, extend, delete, check, report, note.
+//! One day's run: list, extend, check, tell, delete, report.
 //!
-//! Locks are extended first, as that is what can't wait. Deletion uses the verdicts of earlier
-//! runs only. The report is written before the notes that count its email as sent, so a crash
-//! between them sends it twice rather than never.
+//! Locks are extended first, as that is what can't wait. Deletion comes last, and only of what
+//! a report on disk already names ([`crate::tell`]): so from the first deletion on, nothing that
+//! fails can leave one untold. It uses no verdict a person hasn't had since the run before.
 
 use crate::act::{self, Done};
 use crate::checker::Checker;
+use crate::clock::Clock;
 use crate::config::{RunLock, Setup};
 use crate::notes::{self, Notes, Store};
 use crate::rules::{self, Plan};
-use crate::view::{CLOCK_SLACK, Inventory, Side};
+use crate::steps::step;
+use crate::tell::{self, Intent, Said};
+use crate::view::{CLOCK_SLACK, Inventory, Side, plain};
 use crate::{alerts, checks, due, growth, outbox, scan};
 use anyhow::{Context, Result, ensure};
-use jkbase_backup::report::{
-    Alert, CopyName, Deletion, Email, FileIds, Held, KeeperReport, Kept, Subject, Verdict,
-};
-use std::collections::{HashMap, HashSet};
+use jkbase_backup::report::{CopyName, Deletion, KeeperReport, Subject, Versions};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// What a run came to.
@@ -31,100 +32,231 @@ pub struct Outcome {
 /// Run once, `now` being this machine's clock. Without a `checker` nothing is checked, so
 /// nothing new is ever called good, and a person is told; locks are still extended.
 pub async fn run(s: &Setup, checker: Option<&dyn Checker>, now: u64) -> Result<Outcome> {
+    run_by(s, checker, &Clock::from(now)).await
+}
+
+pub(crate) async fn run_by(
+    s: &Setup,
+    checker: Option<&dyn Checker>,
+    timer: &Clock,
+) -> Result<Outcome> {
+    let now = timer.start();
     let _lock = RunLock::take(&s.state_dir)?;
-    let work = work_dir(&s.state_dir)?;
+    let mut problems = Vec::new();
+    // Without scratch no part list can be read and no copy checked, but locks can't wait.
+    let (scratch, no_scratch) = match work_dir(&s.state_dir) {
+        Ok(dir) => (Some(dir), None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
+    let work = scratch.as_ref().map_or(s.state_dir.as_path(), |d| d.path());
     let store = Store::new(&s.state_dir);
     let (mut notes, lost) = store.load(true)?;
-    let mut problems = Vec::new();
     if let Some(why) = &lost {
         problems.push(format!(
             "the keeper's notes are lost ({why}): nothing is deleted until every item is checked again"
         ));
     }
+    let before = outbox::unsettled(&s.report_dir, &s.signing).unwrap_or_else(|e| {
+        problems.push(format!(
+            "the last report can't be read ({e:#}): if that run was cut off, what it deleted is \
+             only told there"
+        ));
+        Versions::default()
+    });
     let clock = clock_fault(s, &notes, now).await;
-    let mut inv = scan::scan(s, work.path()).await;
+    let mut inv = scan::scan(s, work).await;
+    inv.gaps.extend(no_scratch);
+    let (earlier, unsettled) = tell::settle(before, &inv);
+    if !earlier.is_empty() {
+        let [copies, files, others] = earlier.count();
+        problems.push(format!(
+            "an earlier run was cut off, or got no clear answer: of what it had said it would \
+             delete, {copies} copies, {files} files and {others} other versions have gone"
+        ));
+    }
+    if s.hourly.is_none() {
+        tracing::warn!("no [hourly] in the config: if there is such a bucket, nobody clears it");
+    }
     let mut done = Done::default();
     if clock.is_none() {
+        notes::follow_unread(&mut notes, &inv, now);
         let plan = rules::plan(&inv, &notes.verdicts(), now);
         act::extend(s, &mut inv, &plan, now, &mut done).await;
     }
 
-    done.blocked = blocks(&inv, &notes, clock.as_ref(), now);
-    if s.deletion && done.blocked.is_empty() {
-        act::delete(s, work.path(), &mut inv, &notes.verdicts(), now, &mut done).await;
-    }
-    problems.append(&mut done.failures);
-
+    // What is deleted below goes by what was known up to here.
+    let (known, rebuilding) = (notes.verdicts(), notes.rebuilding);
+    let mut heard = Vec::new();
     match checker {
         None => problems.push(
             "this keeper was built without a checker: no copy is checked, so none is called good"
                 .into(),
         ),
         // Without the whole listing a file could look missing that isn't.
-        Some(_) if clock.is_some() || !inv.nightly_listed => {}
-        Some(c) => {
-            let ran = checks::run(s, work.path(), &inv, &mut notes, &store, c, now).await;
-            problems.append(&mut ran.context("checking")?);
-        }
+        Some(_) if clock.is_some() || !inv.nightly_listed || scratch.is_none() => {}
+        Some(c) => heard = checks::run(s, work, &inv, &mut notes, &store, c, now).await,
     }
 
-    let plan = rules::plan(&inv, &notes.verdicts(), now);
-    let whole = clock.is_none() && inv.gaps.is_empty() && inv.nightly_listed;
-    let mut email = None;
-    let mut baseline = None;
-    let mut alerts = Vec::new();
-    if whole {
+    let verdicts = notes.verdicts();
+    let plan = rules::plan(&inv, &verdicts, now);
+    let mut said = Said::default();
+    let (mut counted, mut uncounted) = (None, None);
+    let mut last = Vec::new();
+    if clock.is_none() && inv.whole() {
         notes::follow(&mut notes, &listed(&inv), &subjects(&plan), now);
         let opened = inv.unreadable.iter().all(|u| u.discarded);
         if notes.rebuilding && opened && due::all_checked(&inv, &plan, &notes) {
             notes.rebuilding = false;
         }
         if !notes.rebuilding {
-            let is = growth::current(&inv, &plan);
-            let was = store.load_baseline();
-            if let Some(found) = growth::count(was.as_ref(), &is, &mut notes.growth, now) {
-                email = found;
-                baseline = Some(is);
+            match store.load_baseline() {
+                Ok(was) => {
+                    if was.is_none() && notes.growth.counted.is_some() {
+                        problems.push(
+                            "the last count of what is kept is lost: if much was retired since, \
+                             this is all that is said of it"
+                                .into(),
+                        );
+                    }
+                    let is = growth::current(&inv, &plan);
+                    let mut growth = notes.growth.clone();
+                    let found = growth::count(was.as_ref(), &is, &mut growth, &notes.since, now);
+                    if let Some(email) = found {
+                        said.email = email;
+                        counted = Some((growth, is));
+                    }
+                }
+                Err(e) => uncounted = Some(format!("the last count of what is kept: {e:#}")),
             }
         }
-        alerts = alerts::about_copies(&inv, &plan, &notes, now);
+        let more;
+        (said.alerts, more) = alerts::about_copies(&inv, &plan, &notes, now);
+        last.extend(more);
     }
-    problems.extend(
-        done.blocked
-            .iter()
-            .map(|b| format!("nothing was deleted: {b}")),
-    );
-    problems.extend(odd_locks(&inv, now));
+    let mut blocked = blocks(&inv, &notes, clock.as_ref(), timer);
+    blocked.extend(uncounted);
+    if rebuilding && !notes.rebuilding {
+        blocked.push("every item has been checked again only now".into());
+    }
+    if !unsettled.is_empty() {
+        blocked.push("what an earlier run deleted isn't known yet".into());
+    }
+    let mut intent = Intent::default();
+    if s.deletion && blocked.is_empty() {
+        intent = Intent::of(&mut inv, &known, &verdicts, now);
+        if intent.cut {
+            last.push("more is due than one run may delete: the rest goes in later runs".into());
+        }
+    }
+    last.extend(rules::unread(&inv, &verdicts, now).given_up);
+    last.extend(odd_locks(&inv, now));
     if !inv.strangers.is_empty() {
-        problems.push(format!(
+        last.push(format!(
             "{} names no program of ours writes, left alone; the first is {}",
             inv.strangers.len(),
             inv.strangers[0]
         ));
     }
-    for p in problems.iter_mut().chain(&mut done.blocked) {
-        *p = plain(p);
-    }
-    let said = problems
-        .iter()
-        .map(|p| Alert::Keeper { message: p.clone() });
-    alerts.extend(said);
+    last.append(&mut heard);
 
-    notes.seq = outbox::next_seq(&s.report_dir, notes.seq, now)?;
+    // From here on the order is what matters. Nothing goes, and no email counts as sent, before
+    // the report that says so is on disk.
+    let first = outbox::next_seq(&s.report_dir, notes.seq, now)?;
+    notes.seq = first + 1;
     notes.last_run = notes.last_run.max(now);
-    let report = report(s, &inv, &notes, done, alerts, email, now);
-    outbox::put(&s.report_dir, &s.signing, &report.0)?;
-    store.save(&notes)?;
-    if let Some(b) = baseline {
-        store.save_baseline(&b)?;
+    if let Err(e) = outbox::prune(&s.report_dir) {
+        last.push(format!("old reports couldn't be cleared away: {e:#}"));
     }
-    let (report, extended, deleted_files) = report;
+    let write = |inv: &Inventory, notes: &Notes, done: &Done, blocked: &[String], names, seq| {
+        let (gone, deleting) = names;
+        let nothing = blocked.iter().map(|b| match done.gone.is_empty() {
+            true => format!("nothing was deleted: {b}"),
+            false => format!("deletion stopped: {b}"),
+        });
+        let problems = problems.iter().chain(&done.failures).cloned();
+        let said = Said {
+            deletion: Some(match (s.deletion, blocked.is_empty()) {
+                (false, _) => Deletion::Off,
+                (true, true) => Deletion::On,
+                (true, false) => Deletion::Blocked(blocked.to_vec()),
+            }),
+            problems: problems
+                .chain(nothing)
+                .chain(last.iter().cloned())
+                .collect(),
+            ..said.clone()
+        };
+        let there = (inv, &plan, notes);
+        let (report, all) = tell::report(s, there, said, gone, deleting, (seq, now));
+        outbox::put(&s.report_dir, &s.signing, &report)?;
+        anyhow::Ok((report, all))
+    };
+    let mut down = None;
+    let mut kept = false;
+    let announce = !intent.is_empty() || said.email.is_some();
+    if announce {
+        let deleting = match intent.is_empty() {
+            true => unsettled.clone(),
+            false => intent.versions(),
+        };
+        let names = (earlier.clone(), deleting);
+        match write(&inv, &notes, &done, &blocked, names, first) {
+            Ok(r) => down = Some(r),
+            Err(e) => blocked.push(format!("a report of what goes couldn't be written: {e:#}")),
+        }
+    }
+    if down.is_some() || !announce {
+        match keep(&store, &mut notes, &mut counted) {
+            Ok(()) => kept = true,
+            Err(e) => blocked.push(format!("the keeper's notes couldn't be saved: {e:#}")),
+        }
+    }
+    let delete = !intent.is_empty() && blocked.is_empty();
+    if delete {
+        act::delete(s, work, &mut inv, &verdicts, intent, timer, &mut done).await;
+        blocked = done.blocked.clone();
+    }
+    let (report, all) = match down {
+        Some(r) if kept && !delete => r,
+        _ => {
+            let deleting = match unsettled.is_empty() {
+                true => done.unsure.clone().versions(),
+                false => unsettled,
+            };
+            let names = (earlier.join(done.gone.clone()), deleting);
+            let mut r = write(&inv, &notes, &done, &blocked, names, first + 1)?;
+            // It may be there also if writing it ended in an error.
+            if announce && let Err(e) = outbox::replaced(&s.report_dir, first) {
+                tracing::warn!("the report before deletion stays: {e:#}");
+            }
+            if !kept && let Err(e) = keep(&store, &mut notes, &mut counted) {
+                r.1.push(format!("the keeper's notes couldn't be saved: {e:#}"));
+            }
+            r
+        }
+    };
     Ok(Outcome {
         report,
-        extended,
-        deleted_files,
-        problems,
+        extended: done.extended,
+        deleted_files: done.deleted_files,
+        problems: all.iter().map(|p| plain(p)).collect(),
     })
+}
+
+/// Save the notes, with the day's count if there is one: what it found has been told.
+fn keep(
+    store: &Store,
+    notes: &mut Notes,
+    counted: &mut Option<(growth::Growth, growth::Baseline)>,
+) -> Result<()> {
+    if let Some((growth, _)) = counted {
+        notes.growth = growth.clone();
+    }
+    store.save(notes)?;
+    if let Some((_, baseline)) = counted {
+        store.save_baseline(baseline)?;
+    }
+    Ok(())
 }
 
 /// What a run would extend and delete now, as lines to print. Changes nothing, here or there.
@@ -132,12 +264,13 @@ pub async fn dry_run(s: &Setup, now: u64) -> Result<Vec<String>> {
     let _lock = RunLock::take(&s.state_dir)?;
     let work = work_dir(&s.state_dir)?;
     let (notes, _) = Store::new(&s.state_dir).load(false)?;
+    let timer = Clock::from(now);
     let clock = clock_fault(s, &notes, now).await;
     let mut inv = scan::scan(s, work.path()).await;
     let verdicts = notes.verdicts();
     let plan = rules::plan(&inv, &verdicts, now);
     let mut out: Vec<String> = Vec::new();
-    for b in blocks(&inv, &notes, clock.as_ref(), now) {
+    for b in blocks(&inv, &notes, clock.as_ref(), &timer) {
         out.push(format!("deletion is blocked: {b}"));
     }
     if !s.deletion {
@@ -153,32 +286,16 @@ pub async fn dry_run(s: &Setup, now: u64) -> Result<Vec<String>> {
     for (i, until) in &plan.extend_files {
         out.push(format!("extend {} to {until}", file(&inv, *i)));
     }
-    for m in &inv.markers {
-        out.push(format!(
-            "delete marker {}",
-            crate::view::at(&m.key, &m.version)
-        ));
-    }
-    for i in &plan.due_notes {
-        let n = &inv.notes[*i as usize];
-        out.push(format!("delete {}", crate::view::at(&n.key, &n.at.version)));
-    }
-    for i in &plan.due_unreadable {
-        let u = &inv.unreadable[*i as usize];
-        out.push(format!("delete {}", crate::view::at(&u.key, &u.at.version)));
-    }
-    out.extend(
-        plan.due_copies
-            .iter()
-            .map(|i| format!("delete {}", copy(i))),
-    );
-    // The files that go once those copies have gone.
-    for i in &plan.due_copies {
-        inv.copies[*i as usize].gone = true;
-    }
-    let after = rules::plan(&inv, &verdicts, now);
-    let files = after.due_files.iter();
-    out.extend(files.map(|i| format!("delete {}", file(&inv, *i))));
+    let intent = Intent::of(&mut inv, &verdicts, &verdicts, now);
+    out.extend(intent.all().into_iter().map(|w| {
+        let marker = if matches!(w, tell::What::Marker(_)) {
+            "marker "
+        } else {
+            ""
+        };
+        let (_, key, version) = tell::locate(&inv, w);
+        format!("delete {marker}{}", crate::view::at(&key, version))
+    }));
     Ok(out)
 }
 
@@ -189,6 +306,7 @@ fn file(inv: &Inventory, i: u32) -> String {
 
 /// Scratch for one run, emptied of what a killed run left: it may hold tenants' plaintext.
 fn work_dir(state: &Path) -> Result<tempfile::TempDir> {
+    step("make the scratch directory")?;
     let dir = state.join("work");
     if let Err(e) = std::fs::remove_dir_all(&dir)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -219,28 +337,21 @@ async fn clock_fault(s: &Setup, notes: &Notes, now: u64) -> Option<String> {
 }
 
 /// Every reason to delete nothing, but the switch.
-fn blocks(inv: &Inventory, notes: &Notes, clock: Option<&String>, now: u64) -> Vec<String> {
-    let mut why = rules::blocks(inv, &notes.verdicts(), now);
-    if let Some(c) = clock {
+fn blocks(inv: &Inventory, notes: &Notes, fault: Option<&String>, clock: &Clock) -> Vec<String> {
+    let mut why = rules::blocks(inv, &notes.verdicts(), clock.now());
+    if let Some(c) = fault {
         why.push(format!("{c}; no lock was extended either"));
     }
     if notes.rebuilding {
         why.push("not every item has been checked since the notes began".into());
     }
-    let vanished = notes::vanished(notes, &listed(inv), now);
+    let vanished = notes::vanished(notes, &listed(inv), clock.start());
     if vanished > 0 {
         why.push(format!(
             "{vanished} copies are gone whose locks still run, which nobody can have deleted"
         ));
     }
     why
-}
-
-/// Printable ASCII and not too long: it may quote names a hostile server made up.
-fn plain(s: &str) -> String {
-    let c = s.chars().take(1500);
-    c.map(|c| if (' '..='~').contains(&c) { c } else { '?' })
-        .collect()
 }
 
 fn listed(inv: &Inventory) -> HashMap<CopyName, u64> {
@@ -262,71 +373,6 @@ fn odd_locks(inv: &Inventory, now: u64) -> Option<String> {
     let all = files.chain(copies).chain(notes);
     let n = all.filter(|t| *t > far).count();
     (n > 0).then(|| format!("{n} locks run more than 31 days ahead, which the keeper never sets"))
-}
-
-fn report(
-    s: &Setup,
-    inv: &Inventory,
-    notes: &Notes,
-    done: Done,
-    alerts: Vec<Alert>,
-    large_deletion: Option<Email>,
-    now: u64,
-) -> (KeeperReport, u64, u64) {
-    let there = |side| inv.files.iter().filter(move |f| f.side == side && !f.gone);
-    let left: HashSet<_> = there(Side::Nightly).map(|f| f.id).collect();
-    let copies = inv.copies.iter();
-    let mut verdicts: Vec<Verdict> = copies
-        .filter(|c| c.side == Side::Nightly && !c.gone)
-        .filter_map(|c| {
-            let checked = notes.copies.get(&c.name)?.checked.as_ref()?;
-            Some(Verdict {
-                copy: c.name.clone(),
-                good: checked.good,
-                checked_unix: checked.unix,
-                why: checked.why.clone(),
-            })
-        })
-        .collect();
-    verdicts.sort_by(|a, b| a.copy.cmp(&b.copy));
-    let report = KeeperReport {
-        format: KeeperReport::FORMAT,
-        seq: notes.seq,
-        bucket: s.nightly.bucket().into(),
-        run_unix: now,
-        deletion: match (s.deletion, done.blocked.is_empty()) {
-            (false, _) => Deletion::Off,
-            (true, true) => Deletion::On,
-            (true, false) => Deletion::Blocked(done.blocked),
-        },
-        verdicts,
-        gone: FileIds::new(done.files.into_iter().filter(|id| !left.contains(id))),
-        gone_copies: done.gone_copies,
-        listed: inv.nightly_listed.then(|| FileIds::new(left)),
-        kept: (inv.nightly_listed && inv.gaps.is_empty()).then(|| Kept {
-            nightly: held(inv, Side::Nightly),
-            hourly: held(inv, Side::Hourly),
-        }),
-        alerts,
-        large_deletion,
-    };
-    (report, done.extended, done.deleted_files)
-}
-
-/// What `side` still holds.
-fn held(inv: &Inventory, side: Side) -> Held {
-    let files = inv.files.iter().filter(|f| f.side == side && !f.gone);
-    let copies = inv.copies.iter().filter(|c| c.side == side && !c.gone);
-    let mut h = Held::default();
-    for f in files {
-        h.files += 1;
-        h.bytes += f.at.size;
-    }
-    for c in copies {
-        h.copies += 1;
-        h.bytes += c.at.size;
-    }
-    h
 }
 
 /// The keeper reads tenants' data and holds the only key that deletes: never as root.

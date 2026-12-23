@@ -53,7 +53,8 @@ async fn a_folder_away_for_a_while_costs_no_backup() {
             std::fs::create_dir(&dir).unwrap();
             k.add_after_the_last(b"new")
         });
-        let now = now_ms();
+        // Long after the files last changed, which their return leaves as it is.
+        let now = now_ms() + HOUR_MS;
         k.round(now).await;
         for id in &ids {
             assert_eq!(k.row(id).is_damaged(), begun_anew);
@@ -112,7 +113,41 @@ async fn one_still_damaged_goes_with_its_file() {
     assert!(!k.file(&ids[1]).exists() && k.file(&ids[2]).exists());
 }
 
-/// A file that opens, and of which no read works.
+/// Put back between the look and the deletion, as while another is read; then the folder goes in
+/// between.
+#[tokio::test]
+async fn one_put_back_after_it_was_looked_at_stays() {
+    let k = Kept::new();
+    let ids: Vec<_> = (0..16).map(|_| k.add_after_the_last(b"tar")).collect();
+    let aside = k.dir.path().join("aside");
+    std::fs::rename(k.file(&ids[0]), &aside).unwrap();
+    std::fs::remove_file(k.file(&ids[1])).unwrap();
+    k.mark(&ids[0], FileFound::GoneOrResized);
+    k.mark(&ids[1], FileFound::GoneOrResized);
+    let past = async || past_bound(&k.store, &k.files, "p").await;
+    let seen = past().await;
+    assert_eq!(seen.len(), 2);
+    std::fs::rename(&aside, k.file(&ids[0])).unwrap();
+    delete(&k.store, &k.files, seen).await;
+    assert!(k.file(&ids[0]).exists() && k.row(&ids[0]).is_damaged());
+    assert!(k.store.get_db_backup("p", &ids[1]).unwrap().is_none());
+
+    // Gone among others, then all are.
+    std::fs::remove_file(k.file(&ids[0])).unwrap();
+    let seen = past().await;
+    assert_eq!(seen.len(), 1);
+    std::fs::rename(k.dir.path().join("db-backups/p"), &aside).unwrap();
+    delete(&k.store, &k.files, seen).await;
+    assert!(k.row(&ids[0]).is_damaged());
+}
+
+/// Have the file of `id` not even open, but be one that could be deleted.
+fn unopenable(k: &Kept, id: &str) {
+    std::fs::remove_file(k.file(id)).unwrap();
+    std::os::unix::fs::symlink(k.file(id), k.file(id)).unwrap();
+}
+
+/// Have the file of `id` open, and no read of it work.
 fn unreadable(k: &Kept, id: &str) {
     let file = k.file(id);
     std::fs::remove_file(&file).unwrap();
@@ -128,14 +163,14 @@ async fn one_that_cannot_be_read_stays_up_to_the_cap() {
     let k = Kept::new();
     let ids = k.marked(9, b"tax");
     unreadable(&k, &ids[0]);
-    unreadable(&k, &ids[1]);
+    unopenable(&k, &ids[1]);
     k.prune().await;
     assert!(k.row(&ids[0]).is_damaged() && k.row(&ids[1]).is_damaged());
     assert!(k.store.get_db_backup("p", &ids[2]).unwrap().is_none());
 
     let k = Kept::new();
     for id in k.marked(Store::MAX_DB_BACKUPS_PER_PROJECT, b"tax") {
-        unreadable(&k, &id);
+        unopenable(&k, &id);
     }
     k.prune().await;
     assert_eq!(k.listed(), Store::MAX_DB_BACKUPS_PER_PROJECT);

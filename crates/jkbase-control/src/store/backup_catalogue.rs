@@ -87,6 +87,9 @@ pub struct BackupCopy {
     /// The keeper's last verdict on this copy.
     #[serde(default)]
     pub verdict: Option<CopyVerdict>,
+    /// Since when, by the keeper's reports, it is not there whole, or may not be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absent: Option<CopyAbsent>,
 }
 
 /// One sealed off-host file, exactly, as its copy record names it but for its key, which is
@@ -123,19 +126,11 @@ pub struct CopyVerdict {
 /// How long the hourly bucket keeps a copy. Its row here outlives it.
 pub const HOURLY_LOCK_DAYS: u64 = 2;
 
-impl BackupCopy {
-    /// Whether it should still be at the provider at `now`: the keeper keeps an item's last
-    /// good nightly copy, but an hourly one goes when its lock ends, whatever came after it.
-    pub fn is_kept(&self, now: u64) -> bool {
-        self.schedule == CopySchedule::Nightly
-            || now.saturating_sub(self.sent_unix) < HOURLY_LOCK_DAYS * DAY_SECS
-    }
-}
-
 /// See [`Store::nightly_age`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NightlyAge {
-    /// When the last one was finished; `None` if there never was one.
+    /// When the last one still there was finished, or when its first was due if all have gone;
+    /// `None` if there never was one.
     pub last_unix: Option<u64>,
     /// `last_unix`, or when its first was due. May be later than now if the clock was set back.
     pub since_unix: u64,
@@ -144,10 +139,10 @@ pub struct NightlyAge {
 }
 
 pub(super) const CONTROL_STORE_SENT: &str = "control_store_sent_unix";
-const DAY_SECS: u64 = 24 * 60 * 60;
+pub(super) const DAY_SECS: u64 = 24 * 60 * 60;
 /// How far ahead of now a recorded time may be and still be believed: more than a clock kept by
 /// NTP is ever corrected by.
-const CLOCK_SLACK_SECS: u64 = 10 * 60;
+pub(super) const CLOCK_SLACK_SECS: u64 = 10 * 60;
 
 /// Whether `unix`, recorded as past, is still to come at `now`: the clock was ahead when it was
 /// written, so it says nothing about how long ago that was.
@@ -546,6 +541,7 @@ impl Store {
                 schedule,
                 main,
                 verdict: None,
+                absent: None,
             };
             copies.insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
             txn.open_table(BACKUP_COPIES_SENT)?
@@ -595,16 +591,20 @@ impl Store {
         })
     }
 
-    /// How long `item`, whose row is `row`, has gone without a finished nightly copy at `now`.
+    /// How long `item`, whose row is `row`, has gone without a finished nightly copy at `now`;
+    /// one that is no longer there, or may not be, counts for nothing.
     /// A time still to come hides nothing: that copy is passed over for the last that isn't, or
     /// for the item's start, and if that is to come too it is late, as nothing says since when.
     pub fn nightly_age(&self, item: &ItemId, row: &BackupItem, now: u64) -> Result<NightlyAge> {
-        let last = self.latest_backup_copy(item, Some(CopySchedule::Nightly), now)?;
+        let nightly = |c: &BackupCopy| c.schedule == CopySchedule::Nightly;
+        let last = self.newest_copy(item, now, |c| nightly(c) && c.is_kept(now))?;
+        let ever = last.is_some() || self.newest_copy(item, now, nightly)?.is_some();
         // Its data's time is no later than its end: the safe side if only the end is to come.
         let last_unix = last.map(|c| match is_to_come(c.sent_unix, now) {
             true => c.taken_unix,
             false => c.sent_unix,
         });
+        let last_unix = last_unix.or(ever.then_some(row.created_unix));
         let since_unix = last_unix.unwrap_or(row.created_unix);
         let late = is_to_come(since_unix, now) || now.saturating_sub(since_unix) >= LATE_AFTER_SECS;
         Ok(NightlyAge {

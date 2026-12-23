@@ -4,7 +4,7 @@
 
 use super::backup::{ago, ascii_json};
 use jkbase_common::backup::printable;
-use jkbase_common::backup_status::{BackupStatus, Problem, ProblemKind, Stored};
+use jkbase_common::backup_status::{BackupStatus, Problem, ProblemKind, Stored, Went};
 use jkbase_common::slow_tier::fmt_decimal_bytes as b;
 
 pub(super) async fn run_backup_status(
@@ -59,12 +59,22 @@ fn stored(name: &str, s: Option<Stored>) -> String {
     }
 }
 
+fn went(name: &str, w: Went) -> Option<String> {
+    let Went {
+        copies,
+        files,
+        others,
+    } = w;
+    (!w.is_none()).then(|| format!("{name} {copies} copies, {files} files, {others} others"))
+}
+
 fn what(kind: ProblemKind) -> &'static str {
     match kind {
         ProblemKind::NeverCopied => "never backed up",
         ProblemKind::NoNewCopy => "no new copy",
         ProblemKind::NoGoodCopy => "no good copy",
         ProblemKind::BadCopy => "last copy checked is BAD",
+        ProblemKind::CopyGone => "newest copy is GONE from the provider, or may be",
         ProblemKind::CopiedAfterDelete => "deleted, but copies still arrive",
         ProblemKind::NotInCatalogue => "not in the server's catalogue",
         ProblemKind::Unreadable => "can't tell: see the server's log",
@@ -121,6 +131,8 @@ fn render(s: &BackupStatus, now: u64) -> Vec<String> {
                 other => format!("Deleting:       {}", printable(other)),
             });
             out.extend(r.blocked_by.iter().map(|w| format!("  - {}", printable(w))));
+            out.extend(went("Deleted:       ", r.gone));
+            out.extend(went("May be deleted:", r.deleting));
             if !r.says.is_empty() || r.says_left_out > 0 {
                 out.push("The keeper says:".into());
             }
@@ -213,6 +225,12 @@ mod tests {
                 hourly: None,
                 says: vec!["12 names no program of ours writes\x1b".into()],
                 says_left_out: 3,
+                gone: Went {
+                    copies: 7,
+                    files: 8,
+                    others: 9,
+                },
+                deleting: Went::default(),
             }),
             items: 9,
             problems: vec![
@@ -245,6 +263,7 @@ mod tests {
             "nightly bucket: 3 copies, 40 files, 5",
             "hourly bucket: unknown",
             "STOPPED by:\n  - a listing was cut off",
+            "Deleted:        7 copies, 8 files, 9 others",
             "shop  files  no good copy, since 11 days ago",
             "and 4 more",
             "The keeper says:\n  - 12 names no program of ours writes",
@@ -256,7 +275,28 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want}\n{text}");
         }
-        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x1b') && !text.contains("May be deleted"));
+    }
+
+    /// A run cut off left only what it was about to do.
+    #[test]
+    fn it_says_what_may_have_been_deleted() {
+        let deleting = Went {
+            files: 2,
+            ..Went::default()
+        };
+        let s = BackupStatus {
+            looked_unix: Some(NOW),
+            reports_on: true,
+            last_report: Some(ReportSeen {
+                deleting,
+                ..ReportSeen::default()
+            }),
+            ..BackupStatus::default()
+        };
+        let text = render(&s, NOW).join("\n");
+        assert!(text.contains("May be deleted: 0 copies, 2 files, 0 others"));
+        assert!(!text.contains("Deleted:  "), "{text}");
     }
 
     /// All quiet without the keeper's key is not all well.
