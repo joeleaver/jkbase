@@ -93,22 +93,8 @@ pub(crate) async fn reconcile_orphans_on_boot(platform: &Arc<Mutex<PlatformState
                 continue;
             }
             let path = entry.path();
-            if name.ends_with(".img")
-                && let Ok(out) = tokio::process::Command::new("losetup")
-                    .args(["-j", &path.to_string_lossy()])
-                    .output()
-                    .await
-            {
-                for dev in String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter_map(|l| l.split(':').next())
-                    .filter(|d| !d.is_empty())
-                {
-                    let _ = tokio::process::Command::new("losetup")
-                        .args(["-d", dev])
-                        .status()
-                        .await;
-                }
+            if name.ends_with(".img") {
+                let _ = jkbase_substrate::release_image(&path).await;
             }
             let _ = std::fs::remove_file(&path);
             info!(project = %id, artifact = "data-disks", "reaped orphaned artifact");

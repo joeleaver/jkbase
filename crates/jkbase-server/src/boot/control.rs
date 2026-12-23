@@ -6,7 +6,9 @@ use super::tls::Tls;
 use crate::cli::Args;
 use crate::deploy::handle_deploy;
 use crate::deploy_gate::deploy_refusal;
+use crate::platform::settle_failed_deploy;
 use crate::teardown::{drop_dedicated_db, handle_teardown};
+use crate::vm_identity::{VmRole, vm_id};
 use jkbase_control::api::{AppState, DeployCommit};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
@@ -80,7 +82,21 @@ pub(crate) fn wire_lifecycle_callbacks(state: &mut AppState, planes: &Planes) {
             let domains = domain_for_cb.clone();
             let shipper = shipper_for_cb.clone();
             Box::pin(async move {
-                handle_deploy(&project_id, platform, routing, domains, shipper, commit).await
+                let done = handle_deploy(
+                    &project_id,
+                    platform.clone(),
+                    routing.clone(),
+                    domains,
+                    shipper,
+                    commit,
+                )
+                .await;
+                if done.is_err() {
+                    for id in [vm_id(&project_id, VmRole::Db), project_id] {
+                        settle_failed_deploy(&platform, &routing, &id).await;
+                    }
+                }
+                done
             })
         },
     ));
