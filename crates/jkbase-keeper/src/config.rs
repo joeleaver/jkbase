@@ -41,6 +41,12 @@ struct File {
     /// Left free on the state directory's disk: a copy that needs more isn't checked.
     #[serde(default = "keep_free")]
     keep_free_gib: u64,
+    /// Where a check VM is asked for (`jkbase-keeper-check.socket`).
+    #[serde(default = "check_socket")]
+    check_socket: PathBuf,
+    /// The check VM's memory. The unit that runs it allows a little more (docs/keeper.md).
+    #[serde(default = "check_mem")]
+    check_mem_mib: u32,
     /// Records (`name@version`) that can't be opened and that a person has decided to give up:
     /// each otherwise stops all deletion, as nobody knows what it names.
     #[serde(default)]
@@ -71,6 +77,12 @@ fn check_hours() -> u64 {
 fn keep_free() -> u64 {
     20
 }
+fn check_socket() -> PathBuf {
+    "/run/jkbase-keeper-check.sock".into()
+}
+fn check_mem() -> u32 {
+    2048
+}
 
 /// What a run needs, with every key loaded.
 pub struct Setup {
@@ -84,6 +96,8 @@ pub struct Setup {
     pub check_bytes: u64,
     pub check_secs: u64,
     pub keep_free: u64,
+    pub check_socket: PathBuf,
+    pub check_mem_mib: u32,
     pub discard: BTreeSet<String>,
 }
 
@@ -133,6 +147,7 @@ fn resolve(f: File) -> Result<Setup> {
         f.check_gib_per_day > 0 && (1..=20).contains(&f.check_hours_per_day),
         "check_gib_per_day must be above 0, and check_hours_per_day 1 to 20"
     );
+    ensure!(f.check_mem_mib >= 256, "check_mem_mib must be 256 or more");
     for d in &f.discard_records {
         ensure!(
             d.split_once('@')
@@ -157,6 +172,8 @@ fn resolve(f: File) -> Result<Setup> {
         check_bytes: f.check_gib_per_day.saturating_mul(1 << 30),
         check_secs: f.check_hours_per_day * 3600,
         keep_free: f.keep_free_gib.saturating_mul(1 << 30),
+        check_socket: f.check_socket,
+        check_mem_mib: f.check_mem_mib,
         discard: f.discard_records,
     })
 }

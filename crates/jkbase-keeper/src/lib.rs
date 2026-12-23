@@ -7,7 +7,7 @@
 //! - [`rules`] decides, from that, the verdicts and the time alone, what is kept, extended and
 //!   deleted. Pure; everything that matters is tested there.
 //! - [`act`] carries it out. [`checks`] reads copies back ([`due`] says which) and has a
-//!   [`checker::Checker`] open them; its answers are [`notes`], the next run's verdicts.
+//!   [`checker::Checker`] ([`vm`]) open them; its answers are [`notes`], the next run's verdicts.
 //! - [`run`] puts a day together and writes the report ([`alerts`], [`growth`], [`outbox`]).
 
 pub mod act;
@@ -24,6 +24,7 @@ pub mod rules;
 pub mod run;
 pub mod scan;
 pub mod view;
+pub mod vm;
 
 #[cfg(test)]
 mod fake_s3;

@@ -324,6 +324,8 @@ cmd_rust() {
     run_or_capture cargo build --release -p jkbase-agent --target "$MUSL_TARGET" || die "agent (musl) build failed"
     say "cargo build (musl: jkbuild-init)…"
     run_or_capture cargo build --release -p jkbuild --bin jkbuild-init --target "$MUSL_TARGET" || die "jkbuild-init build failed"
+    say "cargo build (musl: the backup keeper's check VM)…"
+    run_or_capture cargo build --release -p jkbase-copycheck --target "$MUSL_TARGET" || die "jkbase-copycheck build failed"
     # Defensive: the agent/init are PID1 in a VM — a dynamic link = no loader = no boot.
     is_static "$AGENT_BIN" || die "jkbase-agent is NOT statically linked (musl link regression)"
     is_static "$INIT_BIN"  || die "jkbuild-init is NOT statically linked"
@@ -505,6 +507,10 @@ rootfs_desired_stamp() {
 cmd_rootfs() {
     banner "rootfs"
     [ -f "$AGENT_BIN" ] || die "agent binary missing at $AGENT_BIN — run \`tools/dev rust\` first"
+    if [ "$CHECK" = 1 ]; then verdict "WOULD put together the backup keeper's check VM"; else
+        run_or_capture env FC_DIR="$FC_DIR" FC_VERSION="$FC_VERSION" "$REPO_ROOT/tools/build-keeper-check.sh" \
+            || die "the backup keeper's check VM: build failed"
+    fi
     local desired; desired="$(rootfs_desired_stamp)"
     if [ -f "$RUNTIME_ROOTFS" ] && fresh rootfs "$desired"; then
         verdict "runtime rootfs present + stamp matches (agent unchanged) — SKIP"; RAN[rootfs]=SKIP; return 0

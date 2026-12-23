@@ -31,8 +31,8 @@ mod store;
 pub use cors::{CorsConfig, cors_config_to_xml, parse_cors_config_xml};
 pub use http::{SlowAllowance, router};
 pub use index::{
-    BackupCopyReader, CheckedCopy, PartListRow, PartsByFile, ReleaseCandidate, SegRef,
-    check_backup_copy,
+    BackupCopyReader, CheckedCopy, CopyFault, PartListRow, PartsByFile, ReleaseCandidate, SegRef,
+    check_backup_copy, judge_backup_copy,
 };
 pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 #[cfg(feature = "test-support")]

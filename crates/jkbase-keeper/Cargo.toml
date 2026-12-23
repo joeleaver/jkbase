@@ -9,6 +9,7 @@ license.workspace = true
 # (docs/keeper.md; design: docs/cold-storage-tier-design.md, "The life of a copy").
 [dependencies]
 jkbase-backup = { workspace = true }
+jkbase-common = { workspace = true }
 jkbase-s3 = { workspace = true }
 jkbase-seal = { workspace = true }
 anyhow = { workspace = true }
@@ -28,4 +29,9 @@ zeroize = "1"
 
 [dev-dependencies]
 axum = { workspace = true }
+# Made-up copies for the on-box test of the check VM.
+jkbase-control = { workspace = true }
+jkbase-objectstore = { workspace = true }
 proptest = "1"
+redb = { workspace = true }
+tar = { workspace = true }

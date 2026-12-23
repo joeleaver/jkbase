@@ -226,6 +226,14 @@ while :; do
     sleep 5
 done
 
+# The backup keeper's check VM knows the index layouts and tables of the version it was built from
+# (docs/keeper.md). Not essential to the deploy: an old one answers "could not tell".
+if [ -x /usr/local/bin/jkbase-keeper ]; then
+    echo "Updating the backup keeper and its check VM..."
+    (cd "$HOME/jkbase" && FC_DIR="$HOME/.firecracker" ./tools/install-keeper-check.sh) ||
+        echo "WARNING: the backup keeper was not updated; run tools/install-keeper-check.sh by hand" >&2
+fi
+
 # Deploy www and console if credentials exist
 if [ -f "$HOME/.jkbase/credentials" ]; then
     CLI="$HOME/jkbase/target/release/jkbase"

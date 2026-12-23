@@ -27,7 +27,7 @@ const NAMED: &[u8] = b"bkt\0named";
 const REMOTE: &[u8] = b"bkt\0remote";
 
 /// The mixed store's copy: its root, the copy in it, and its sequence.
-async fn copied(tag: &str) -> (PathBuf, PathBuf, u64) {
+pub(super) async fn copied(tag: &str) -> (PathBuf, PathBuf, u64) {
     let (s, _remote, _) = mixed(&root(tag)).await;
     let (out, dst) = copy_root(&format!("{tag}-out"));
     let view = s.backup_snapshot(&dst).await.unwrap();
@@ -153,10 +153,10 @@ async fn a_copys_own_totals_are_not_believed() {
     assert_backup_exact(&s);
 }
 
-type Harm = fn(&Database);
+pub(super) type Harm = fn(&Database);
 
 /// One rule broken each, and what the refusal says.
-const HARMS: &[(&str, Harm)] = &[
+pub(super) const HARMS: &[(&str, Harm)] = &[
     ("unknown", |db| {
         set(db, TableDefinition::<&str, u64>::new("unknown"), "k", 1)
     }),

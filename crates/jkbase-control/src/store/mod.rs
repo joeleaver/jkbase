@@ -20,6 +20,7 @@ mod backup_notices;
 mod backup_replaced;
 mod backup_verdict;
 mod builds;
+mod copy_check;
 mod data_keys;
 mod db_access;
 mod db_backups;
@@ -99,6 +100,7 @@ pub use mail_tenant_events::*;
 pub use mail_unsub::*;
 pub use mail_outbound::*;
 pub use mail_sends::*;
+pub use copy_check::{CopyFault, judge_control_copy};
 pub use new_host::*;
 pub use projects::*;
 pub use tombstones::*;
@@ -126,8 +128,10 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Database::create(path).context("failed to open database")?;
+        Self::start(Database::create(path).context("failed to open database")?)
+    }
 
+    fn start(db: Database) -> Result<Self> {
         let txn = db.begin_write()?;
         // Every table, so a read never meets a missing one and a snapshot copies them all.
         for def in BYTES_TABLES {

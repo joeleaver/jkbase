@@ -103,6 +103,8 @@ impl World {
                 check_bytes: 1 << 30,
                 check_secs: 3600,
                 keep_free: 0,
+                check_socket: "/nonexistent".into(),
+                check_mem_mib: 0,
                 discard: BTreeSet::new(),
             },
             provider,

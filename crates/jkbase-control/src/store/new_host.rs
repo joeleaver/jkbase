@@ -78,6 +78,10 @@ pub fn inspect_snapshot(path: &Path) -> Result<SnapshotFacts> {
         .set_cache_size(CACHE_BYTES)
         .open(path)
         .context("not a control store: not a database")?;
+    inspect(&mut db)
+}
+
+pub(super) fn inspect(db: &mut Database) -> Result<SnapshotFacts> {
     anyhow::ensure!(
         db.check_integrity().context("the database is damaged")?,
         "the database is damaged"

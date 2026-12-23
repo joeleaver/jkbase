@@ -2,6 +2,8 @@
 pub mod backup;
 pub mod cli_version;
 pub mod config;
+/// What passes between the backup keeper and the microVM that opens a copy.
+pub mod copy_check;
 /// Shared wire contract for the managed-DB reach-plane connection preamble — the ONE
 /// definition used by both the `jkbase db proxy` sidecar (encode) and the edge (parse),
 /// so client and server can never drift on a security seam.

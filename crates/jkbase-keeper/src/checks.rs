@@ -401,7 +401,7 @@ fn spend(b: &mut Budget, t: &mut Turn, bytes: u64) -> Go<()> {
     Ok(())
 }
 
-fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+pub(crate) fn free_bytes(dir: &Path) -> std::io::Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
     // SAFETY: an all-zero statvfs is a valid value; the path is NUL-terminated and both outlive

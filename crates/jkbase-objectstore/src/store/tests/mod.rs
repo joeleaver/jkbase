@@ -19,6 +19,7 @@ mod backup_view;
 mod backup_view_refusals;
 mod backup_waiting;
 mod basic;
+mod copy_check;
 mod lifecycle;
 mod listing;
 mod migration;

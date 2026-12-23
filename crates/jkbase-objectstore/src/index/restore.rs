@@ -46,7 +46,10 @@ fn refuse(why: impl std::fmt::Display) -> ObjectError {
 /// rewrite its derived rows from what it names. `path` is the caller's own scratch file: it is
 /// opened for writing and changed only once every check passed. Blocking.
 pub fn check_backup_copy(path: &Path, seq: u64) -> Result<CheckedCopy> {
-    let db = db_builder().open(path)?;
+    check_copy(&db_builder().open(path)?, seq)
+}
+
+pub(super) fn check_copy(db: &Database, seq: u64) -> Result<CheckedCopy> {
     let r = db.begin_read()?;
     check_tables(&r)?;
     check_meta(&r, seq)?;

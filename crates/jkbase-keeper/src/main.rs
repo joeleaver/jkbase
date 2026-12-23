@@ -3,6 +3,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use jkbase_keeper::keys::{KeyKind, new_key, public_key};
+use jkbase_keeper::vm::VmChecker;
 use jkbase_keeper::{config, run};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -77,9 +78,12 @@ async fn daily(config: &std::path::Path, dry_run: bool) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    // The checker that opens copies in a throwaway microVM isn't part of this program yet, and
-    // nothing may stand in for it: `run` says so in its report and ends with an error.
-    let done = run::run(&setup, None, now).await?;
+    let checker = VmChecker {
+        socket: setup.check_socket.clone(),
+        mem_mib: setup.check_mem_mib,
+        keep_free: setup.keep_free,
+    };
+    let done = run::run(&setup, Some(&checker), now).await?;
     tracing::info!(
         seq = done.report.seq,
         extended = done.extended,

@@ -3084,6 +3084,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "jkbase-copycheck"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jkbase-common",
+ "jkbase-control",
+ "jkbase-objectstore",
+ "libc",
+ "redb",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
 name = "jkbase-keeper"
 version = "0.1.0"
 dependencies = [
@@ -3093,13 +3110,18 @@ dependencies = [
  "clap",
  "futures-util",
  "jkbase-backup",
+ "jkbase-common",
+ "jkbase-control",
+ "jkbase-objectstore",
  "jkbase-s3",
  "jkbase-seal",
  "libc",
  "proptest",
+ "redb",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "tokio",
  "toml 0.8.23",

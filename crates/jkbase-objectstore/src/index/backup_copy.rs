@@ -193,6 +193,10 @@ impl BackupCopyReader {
         })
     }
 
+    pub(super) fn of(db: Database) -> Self {
+        Self { db }
+    }
+
     /// The swap sequence the index holds ([`Index::index_seq`]). Unlike opening the store,
     /// reading it here changes no row and never makes an index of an empty file.
     pub fn index_seq(&self) -> Result<u64> {

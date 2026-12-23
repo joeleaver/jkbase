@@ -4,9 +4,8 @@ The server sends encrypted copies to the backup buckets and can only add to them
 separate program that extends their locks, checks them and deletes the old ones. Why it is built this way:
 [cold-storage-tier-design.md](cold-storage-tier-design.md), "The life of a copy" and "What the keeper trusts".
 
-**Status:** this version can't check copies yet. Checking opens tenants' data, which must happen in a throwaway
-microVM, and that part isn't in the program. Until it is, every run extends locks, deletes nothing, says so in its
-report, and ends with an error.
+Checking a copy opens tenants' data, which only ever happens in a throwaway microVM: "The check VM" below. It checks
+databases, files indexes and the control store. Disks and mail aren't in the backups yet.
 
 ## What one run does
 
@@ -83,7 +82,7 @@ Nothing installs or enables the keeper for you.
 
 ```bash
 sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin jkbase-keeper
-sudo install -m 0755 target/release/jkbase-keeper /usr/local/bin/
+tools/install-keeper-check.sh      # builds and installs the keeper, the check VM and the units
 sudo install -d -m 0750 -o root -g jkbase-keeper /etc/jkbase-keeper
 sudo install -d -m 0700 -o jkbase-keeper -g jkbase-keeper /etc/jkbase-keeper/keys
 sudo -u jkbase-keeper jkbase-keeper new-key --kind keeper --out /etc/jkbase-keeper/keys/identity
@@ -91,8 +90,9 @@ sudo -u jkbase-keeper jkbase-keeper new-key --kind signing --out /etc/jkbase-kee
 # The provider's two keys: AWS_ACCESS_KEY_ID=… and AWS_SECRET_ACCESS_KEY=…, one per line.
 sudo install -m 0600 -o jkbase-keeper -g jkbase-keeper /dev/null /etc/jkbase-keeper/keys/nightly
 sudo install -m 0600 -o jkbase-keeper -g jkbase-keeper /dev/null /etc/jkbase-keeper/keys/hourly
-sudo install -m 0644 tools/units/jkbase-keeper.service tools/units/jkbase-keeper.timer /etc/systemd/system/
 ```
+
+The script also turns on the check VM's socket. It starts nothing else, and doesn't enable the keeper.
 
 `/etc/jkbase-keeper/config.toml`, owned by root, mode 0644:
 
@@ -112,6 +112,8 @@ deletion = false          # the switch
 # check_gib_per_day = 200
 # check_hours_per_day = 6
 # keep_free_gib = 20      # left free on the state directory's disk
+# check_mem_mib = 2048    # the check VM's memory; see "The check VM" before raising it
+# check_socket = "/run/jkbase-keeper-check.sock"
 # discard_records = []
 
 [hourly]                  # endpoint and region default to the ones above
@@ -132,6 +134,31 @@ sudo systemctl enable --now jkbase-keeper.timer
 **Turning deletion on:** wait until the reports no longer say that items are unchecked, read a dry run, then set
 `deletion = true`. **Turning it off** again is the thing to do whenever something looks wrong: locks are still extended, and
 nothing goes. It takes effect at the next run; to stop one that is going, also `systemctl stop jkbase-keeper.service`.
+
+## The check VM
+
+Each copy is opened in a Firecracker microVM of its own, which has no network and ends with the check. Why it is safe:
+[cold-storage-tier-design.md](cold-storage-tier-design.md), "How a copy is opened". The keeper asks for one on
+`/run/jkbase-keeper-check.sock`; systemd then starts `jkbase-keeper-check@.service`, which runs it as a throwaway user.
+
+`/usr/local/lib/jkbase-keeper-check` holds all it is made of, owned by root: `start` (the helper the unit runs), `check.ext4`
+(the guest, one static binary), `firecracker` and `vmlinux`. A database is opened by the engine in
+`/var/jkbase/baselayers`, the one a restore on this machine would use, so shipping a new engine needs nothing here.
+
+**After every update of jkbase, run `tools/install-keeper-check.sh` again:** the guest only knows the index layouts and control-store
+tables of the version it was built from, and answers "could not tell" about newer ones. `tools/deploy-server.sh` does it by itself on a
+machine that has the keeper, and warns if the keeper is running at that moment: then run it by hand afterwards.
+
+**Disk:** while a copy is checked, `/var/lib/jkbase-keeper/work` holds the copy and the VM's scratch disk: three times the copy and
+512 MiB for a database, a quarter of it and 256 MiB for the others. Without that much above `keep_free_gib` the copy isn't checked.
+
+**Memory:** if the report says a check ran out of memory, raise `check_mem_mib`, and `MemoryMax` with it, to 256 MiB more:
+`sudo systemctl edit jkbase-keeper-check@.service`.
+
+**Time:** a check gets 10 minutes and another second for every 2 MiB, at one processor's worth of work and idle disk priority.
+
+**What went wrong** is in the keeper's report, and in `journalctl -u 'jkbase-keeper-check@*'`. `tools/keeper-check-onbox.sh` tries good
+and damaged copies of every kind, and misbehaving guests, in real VMs on a development machine.
 
 ## Living with it
 
