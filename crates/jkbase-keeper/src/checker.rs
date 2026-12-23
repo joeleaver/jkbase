@@ -58,13 +58,20 @@ pub enum Outcome {
     /// The copy itself is at fault, and would be again. A short reason; the keeper strips it to
     /// plain text, as it may quote hostile bytes.
     Bad(String),
-    /// The check couldn't be finished (no microVM, no memory, out of time): says nothing about
-    /// the copy, is never recorded as bad, and is tried again.
+    /// The check couldn't be finished (no microVM, no memory, out of time), or this checker
+    /// doesn't know the copy's kind or index layout (a newer server's): says nothing about the
+    /// copy, is never recorded as good or bad, is told to a person, and is tried again.
     CouldNotTell(String),
 }
 
 #[async_trait]
 pub trait Checker: Send + Sync {
+    /// Whether it can check copies of `kind` at all. One it can't is never downloaded for it,
+    /// gets no verdict, and a person is told every day.
+    fn knows(&self, _kind: CopyKind) -> bool {
+        true
+    }
+
     /// Look at one copy, within about `limit`. Called for one copy at a time.
     async fn check(&self, copy: CopyFiles<'_>, limit: Duration) -> Outcome;
 }

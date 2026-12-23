@@ -2,5 +2,30 @@
 //! this program, run once a day under its own user and keys, is the only one that extends
 //! their locks, checks them and deletes them, so a mistake here loses backups for good.
 //! Design: docs/cold-storage-tier-design.md, "The life of a copy"; operator: docs/keeper.md.
+//!
+//! - [`scan`] reads the buckets into a [`view`]; what couldn't be read is a gap in it.
+//! - [`rules`] decides, from that, the verdicts and the time alone, what is kept, extended and
+//!   deleted. Pure; everything that matters is tested there.
+//! - [`act`] carries it out. [`checks`] reads copies back ([`due`] says which) and has a
+//!   [`checker::Checker`] open them; its answers are [`notes`], the next run's verdicts.
+//! - [`run`] puts a day together and writes the report ([`alerts`], [`growth`], [`outbox`]).
 
+pub mod act;
+pub mod alerts;
 pub mod checker;
+pub mod checks;
+pub mod config;
+pub mod due;
+pub mod growth;
+pub mod keys;
+pub mod notes;
+pub mod outbox;
+pub mod rules;
+pub mod run;
+pub mod scan;
+pub mod view;
+
+#[cfg(test)]
+mod fake_s3;
+#[cfg(test)]
+mod sim;

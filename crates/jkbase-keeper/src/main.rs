@@ -1,1 +1,98 @@
-fn main() {}
+//! The command line: `run` for the daily timer, `new-key` and `public-key` for a person.
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use jkbase_keeper::keys::{KeyKind, new_key, public_key};
+use jkbase_keeper::{config, run};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "jkbase-keeper",
+    about = "Looks after jkbase's off-host backups"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Extend locks, delete what is due (if the config turns that on), check copies, report.
+    Run {
+        #[arg(long, default_value = "/etc/jkbase-keeper/config.toml")]
+        config: PathBuf,
+        /// Print what would be extended and deleted, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Make a key: the private half goes to a new file, the public half is printed. Needs no
+    /// config; the recovery key is made on your own computer, never on the server.
+    NewKey {
+        #[arg(long, value_enum)]
+        kind: KeyKind,
+        /// A file that doesn't exist yet.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Print the public half of a key file, to compare with a config.
+    PublicKey {
+        #[arg(long, value_enum)]
+        kind: KeyKind,
+        file: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    match start(Cli::parse().command) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start(command: Command) -> Result<ExitCode> {
+    match command {
+        Command::NewKey { kind, out } => println!("{}", new_key(kind, &out)?),
+        Command::PublicKey { kind, file } => println!("{}", public_key(kind, &file)?),
+        Command::Run { config, dry_run } => return daily(&config, dry_run),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn daily(config: &std::path::Path, dry_run: bool) -> Result<ExitCode> {
+    tracing_subscriber::fmt().with_ansi(false).init();
+    run::refuse_root(config::euid())?;
+    let setup = config::load(config)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    if dry_run {
+        for line in run::dry_run(&setup, now).await? {
+            println!("{line}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    // The checker that opens copies in a throwaway microVM isn't part of this program yet, and
+    // nothing may stand in for it: `run` says so in its report and ends with an error.
+    let done = run::run(&setup, None, now).await?;
+    tracing::info!(
+        seq = done.report.seq,
+        extended = done.extended,
+        deleted_files = done.deleted_files,
+        deleted_copies = done.report.gone_copies.len(),
+        verdicts = done.report.verdicts.len(),
+        "run ended"
+    );
+    for p in &done.problems {
+        tracing::error!("{p}");
+    }
+    Ok(match done.problems.is_empty() {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
+    })
+}
