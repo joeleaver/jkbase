@@ -8,15 +8,15 @@ use super::super::restore::cli::{
 };
 use super::super::restore::install::check_owner;
 use super::super::restore::interrupt::{self, Interrupt};
-use super::super::restore::pick::{Picked, registered};
+use super::super::restore::pick::registered;
 use super::super::restore::room::Free;
 use super::super::{config, now_unix};
 use super::choose::{self, Newest, Whose};
-use super::place::{Placed, Placer, backup_id, clear, discard, not_placed};
+use super::place::{Placed, Placer, backup_id, clear, discard, not_placed, restore_command};
 use crate::db_backup_store::BackupStore;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use jkbase_control::store::{BackupCopy, Store};
+use jkbase_control::store::{BackupCopy, BackupStatus, DbBackup, Store};
 use jkbase_seal::HostKey;
 use std::ffi::OsString;
 use std::io::Write;
@@ -73,6 +73,25 @@ struct Args {
     discard: Option<String>,
 }
 
+impl Args {
+    /// What to type for the same machine and keys, for messages that say what to run next.
+    fn command(&self) -> String {
+        let mut c = format!(
+            "jkbase-server restore-db --data-dir {} --domain {} --backup-config {}",
+            self.data_dir.display(),
+            self.domain,
+            self.backup_config.display()
+        );
+        if let Some(key) = &self.recovery_key_file {
+            c += &format!(" --recovery-key-file {}", key.display());
+        }
+        c
+    }
+}
+
+/// How many copies passed over are named.
+const NAMED: usize = 5;
+
 /// The command, from the process's arguments to its exit code.
 pub(crate) async fn run() -> i32 {
     let stop = Arc::new(Interrupt::default());
@@ -118,7 +137,7 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
         return Ok(());
     }
     if !args.newest && args.record.is_none() {
-        return list(c.out, &control, project);
+        return list(c.out, &control, &backups, project);
     }
     let now = now_unix();
     stop.idle(not_placed(project));
@@ -127,8 +146,9 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
         Err(e) => return Err(ended(c, &not_placed(project), e)),
     };
     let placer = with.placer(&control, backups, stop, now);
-    let row = one(c, &placer, &newest).await?;
-    next(c.out, &[(project.to_string(), row)])
+    let (placed, done) = one(c, &placer, &newest).await;
+    next(c.out, placed.as_slice())?;
+    done
 }
 
 /// The copy asked for, and what opens it.
@@ -142,9 +162,9 @@ fn chosen(
     let newest = match &args.record {
         Some(record) => Newest {
             picked: choose::by_record(control, project, record, args.accept_bad)?,
-            passed_over: 0,
+            passed_over: Vec::new(),
         },
-        None => choose::newest(control, project, false, now)?,
+        None => choose::newest(control, project, false, now, &args.command())?,
     };
     Ok((newest, Opened::new(args, c)?))
 }
@@ -185,7 +205,7 @@ impl Opened {
             now,
             disk: &Free::at,
             #[cfg(test)]
-            after: &|_| Ok(()),
+            after: &super::tests::after,
         }
     }
 }
@@ -197,15 +217,19 @@ fn ended(c: &mut Console<'_>, ending: &str, cause: anyhow::Error) -> anyhow::Err
     cause
 }
 
-/// Place one and say so; returns its id.
-async fn one(c: &mut Console<'_>, placer: &Placer<'_>, newest: &Newest) -> Result<String> {
-    let picked = &newest.picked;
-    let placed = match placer.place(picked).await {
-        Ok(p) => p,
-        Err(f) => return Err(ended(c, &f.ending, f.cause)),
-    };
-    report(c.out, picked, &placed, newest.passed_over, placer.now)?;
-    Ok(placed.row.backup_id)
+/// Place one and say so; returns it if it is in place, whatever failed after that.
+async fn one(
+    c: &mut Console<'_>,
+    placer: &Placer<'_>,
+    newest: &Newest,
+) -> (Option<DbBackup>, Result<()>) {
+    match placer.place(&newest.picked).await {
+        Ok(p) => {
+            let said = report(c.out, newest, &p, placer.now);
+            (Some(p.row), said)
+        }
+        Err(f) => (f.placed, Err(ended(c, &f.ending, f.cause))),
+    }
 }
 
 /// Every one of `projects`, whatever becomes of the others.
@@ -220,29 +244,37 @@ async fn all(
     let now = now_unix();
     let with = Opened::new(args, c)?;
     let placer = with.placer(control, backups, stop, now);
-    let (mut placed, mut failed) = (Vec::new(), Vec::new());
-    for project in projects {
+    let (mut placed, mut failed, mut untidy) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, project) in projects.iter().enumerate() {
         stop.idle(not_placed(project));
-        let done = match choose::newest(control, project, true, now) {
+        let (row, done) = match choose::newest(control, project, true, now, &args.command()) {
             Ok(newest) => one(c, &placer, &newest).await,
-            Err(e) => Err(ended(c, &not_placed(project), e)),
+            Err(e) => (None, Err(ended(c, &not_placed(project), e))),
         };
-        match done {
-            Ok(id) => placed.push((project.clone(), id)),
-            Err(e) => {
-                writeln!(
-                    c.err,
-                    "Project {project} failed: {}",
-                    clean(&format!("{e:#}"))
-                )?;
-                failed.push(project.as_str());
+        if let Err(e) = done {
+            // Nowhere left to say that this failed.
+            let _ = writeln!(
+                c.err,
+                "Project {project} failed: {}",
+                clean(&format!("{e:#}"))
+            );
+            match row {
+                Some(_) => untidy.push(project.as_str()),
+                None => failed.push(project.as_str()),
             }
+        }
+        if let Some(row) = row {
+            placed.push(row);
+            // A signal may end the run while the next is fetched.
+            let mut so_far = Vec::new();
+            next(&mut so_far, &placed)?;
+            stop.also(String::from_utf8(so_far)?);
         }
         if stop.asked() {
             next(c.out, &placed)?;
             bail!(
                 "stopped as told, after {} of {} projects: run this again for the rest",
-                placed.len() + failed.len(),
+                i + 1,
                 projects.len()
             );
         }
@@ -255,6 +287,12 @@ async fn all(
             failed.len(),
             projects.len(),
             failed.join(", ")
+        );
+    }
+    if !untidy.is_empty() {
+        bail!(
+            "every backup is placed, but not all went well for {}: see above",
+            untidy.join(", ")
         );
     }
     Ok(())
@@ -270,9 +308,11 @@ fn checked(c: &BackupCopy) -> &'static str {
 
 fn report(
     out: &mut dyn Write,
-    picked: &Picked,
+    Newest {
+        picked,
+        passed_over,
+    }: &Newest,
     placed: &Placed,
-    passed_over: usize,
     now: u64,
 ) -> Result<()> {
     let (project, copy, row) = (&picked.project.id, &picked.copy, &placed.row);
@@ -303,18 +343,37 @@ fn report(
         age(now.saturating_sub(copy.taken_unix)),
         checked(copy)
     )?;
-    if passed_over > 0 {
+    if !passed_over.is_empty() {
         writeln!(
             out,
-            "  NOT the newest: {passed_over} newer were passed over, found BAD or dated in the \
-             future."
+            "  NOT the newest: {} newer passed over:",
+            passed_over.len()
         )?;
+        for (record, why) in passed_over.iter().take(NAMED) {
+            writeln!(out, "    {}  {why}", record.escape_debug())?;
+        }
+        if passed_over.len() > NAMED {
+            writeln!(
+                out,
+                "    and {} older ones: list them with --project {project}",
+                passed_over.len() - NAMED
+            )?;
+        }
     }
     Ok(())
 }
 
-/// What to do once these (project, backup) are placed.
-fn next(out: &mut dyn Write, placed: &[(String, String)]) -> Result<()> {
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// The data disk, in GiB, that restoring a backup of `bytes` takes: the guest holds it twice over
+/// while it does (the tar and what it unpacks to, then that and the database made of it), and the
+/// file system and the new database need some.
+pub(super) fn disk_gib(bytes: u64) -> u64 {
+    (bytes.saturating_mul(5) / 2).div_ceil(GIB)
+}
+
+/// What to do once these are placed.
+pub(super) fn next(out: &mut dyn Write, placed: &[DbBackup]) -> Result<()> {
     if placed.is_empty() {
         return Ok(());
     }
@@ -323,14 +382,33 @@ fn next(out: &mut dyn Write, placed: &[(String, String)]) -> Result<()> {
         "\nNo database is restored yet. Once the server runs and the project has been deployed \
          again, its owner, logged in as such, runs:"
     )?;
-    for (project, id) in placed {
-        writeln!(out, "  jkbase db restore {id} --project {project}")?;
+    for b in placed {
+        writeln!(out, "  {}", restore_command(&b.project_id, &b.backup_id))?;
     }
     writeln!(
         out,
         "That replaces what the project's database holds by then. The backup is kept until it is \
          done, unless the project is deleted."
     )?;
+    let default_gib = crate::data_disk::DATA_DISK_MIB / 1024;
+    let large = |b: &&DbBackup| disk_gib(b.size_bytes) > default_gib;
+    let mut large = placed.iter().filter(large).peekable();
+    if large.peek().is_some() {
+        writeln!(
+            out,
+            "\nBEFORE they are deployed: these don't fit the disk a database has by default, and \
+             the restore would fail. In jkbase.toml, under [database], set at least:"
+        )?;
+    }
+    for b in large {
+        writeln!(
+            out,
+            "  size = \"{}GiB\"  for {}, whose backup is of {} bytes",
+            disk_gib(b.size_bytes),
+            b.project_id,
+            b.size_bytes
+        )?;
+    }
     Ok(())
 }
 
@@ -353,7 +431,7 @@ fn lost(out: &mut dyn Write, projects: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn list(out: &mut dyn Write, control: &Store, project: &str) -> Result<()> {
+fn list(out: &mut dyn Write, control: &Store, backups: &BackupStore, project: &str) -> Result<()> {
     let now = now_unix();
     registered(control, project)?;
     let found = choose::copies(control, project)?;
@@ -374,10 +452,15 @@ fn list(out: &mut dyn Write, control: &Store, project: &str) -> Result<()> {
             Whose::Lost => "of the database it LOST",
             Whose::Dropped => "of a database its owner dropped",
             Whose::Deleted => "of a deleted project of this name (needs the recovery key)",
+            Whose::Others => "of a deleted project of this name, of another owner: always refused",
         };
         let id = backup_id(c);
+        let file = backups.committed_path(project, &id)?;
         let here = match control.get_db_backup(project, &id)? {
-            Some(_) => format!(", here as {id}"),
+            Some(b) if b.status == BackupStatus::Complete && file.exists() => {
+                format!(", here as {id}")
+            }
+            Some(_) => format!(", here as {id} but NOT whole: bring it back again"),
             None => String::new(),
         };
         writeln!(

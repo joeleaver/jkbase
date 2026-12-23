@@ -1,6 +1,6 @@
 //! Which copy is taken unasked, from rows alone.
 
-use super::super::choose::{Whose, copies, lost_one, newest, that_lost_one};
+use super::super::choose::{Whose, by_record, copies, lost_one, newest, that_lost_one};
 use super::*;
 use jkbase_control::store::{Project, ProjectState, SentObject};
 
@@ -12,12 +12,16 @@ struct Rows {
 }
 
 fn rows() -> Rows {
+    rows_of(Some("t"))
+}
+
+fn rows_of(tenant: Option<&str>) -> Rows {
     let dir = tempfile::tempdir().unwrap();
     let control = Store::open(&dir.path().join("c.redb")).unwrap();
     let project = Project {
         id: "p".into(),
         name: "p".into(),
-        tenant_id: Some("t".into()),
+        tenant_id: tenant.map(Into::into),
         current_version: None,
         state: ProjectState::Stopped,
         vm_ip: None,
@@ -60,9 +64,21 @@ impl Rows {
         self.control.move_to_new_host(&key, host).unwrap();
     }
 
-    fn newest(&self, lost: bool) -> Result<(String, usize), String> {
-        newest(&self.control, "p", lost, NOW)
-            .map(|n| (n.picked.copy.record.name, n.passed_over))
+    /// The project is deleted, and one of the same name and owner made.
+    fn make_again(&self) {
+        let mut p = self.control.get_project("p").unwrap().unwrap();
+        self.control.delete_project("p").unwrap();
+        p.generation = None;
+        self.control.create_project(&p).unwrap();
+    }
+
+    fn newest(&self, lost: bool) -> Result<(String, Vec<String>), String> {
+        let named = |(name, why)| format!("{name} {why}");
+        newest(&self.control, "p", lost, NOW, "again")
+            .map(|n| {
+                let passed_over = n.passed_over.into_iter().map(named).collect();
+                (n.picked.copy.record.name, passed_over)
+            })
             .map_err(|e| format!("{e:#}"))
     }
 
@@ -83,10 +99,16 @@ fn the_newest_that_is_not_known_bad() {
     r.copy("b", NOW - 20);
     r.copy("a", NOW - 30);
     r.copy("c", NOW - 10);
-    assert_eq!(r.newest(false).unwrap(), ("c".into(), 0));
+    assert_eq!(r.newest(false).unwrap(), ("c".into(), vec![]));
     r.bad("c");
     r.copy("ahead", NOW + 100_000);
-    assert_eq!(r.newest(false).unwrap(), ("b".into(), 2));
+    assert_eq!(
+        r.newest(false).unwrap(),
+        (
+            "b".into(),
+            vec!["ahead dated in the future".into(), "c found BAD".into()]
+        )
+    );
     r.bad("a");
     r.bad("b");
     assert!(r.newest(false).unwrap_err().contains("every copy"));
@@ -121,13 +143,41 @@ fn between_two_databases_the_operator_chooses() {
             .unwrap_err()
             .contains("copies of 2 databases")
     );
-    // And if that one is lost too.
+    // And if that one is lost too. Each one's newest that is fit is named.
+    r.copy("later-but-bad", NOW - 5);
+    r.bad("later-but-bad");
     r.lose();
     let e = r.newest(true).unwrap_err();
+    assert!(e.contains("copies of 2 databases"), "{e}");
+    let (full, empty) = (
+        e.find("\nagain --project p --record full\n"),
+        e.find("\nagain --project p --record empty\n"),
+    );
+    assert!(full.unwrap() < empty.unwrap(), "{e}");
     assert!(
-        e.contains("copies of 2 databases") && e.contains("--record"),
+        e.contains("  taken 2027-01-15 07:59:30 UTC, 0 min ago, "),
         "{e}"
     );
+    assert!(!e.contains("later-but-bad"), "{e}");
+    assert!(e.ends_with("\nagain --project p"), "{e}");
+}
+
+/// Two projects of nobody's have no owner in common.
+#[test]
+fn a_deleted_projects_database_is_its_owners_alone() {
+    for (tenant, whose) in [(Some("t"), Whose::Deleted), (None, Whose::Others)] {
+        let r = rows_of(tenant);
+        r.copy("a", NOW - 30);
+        r.make_again();
+        assert_eq!(r.whose(), [whose]);
+        match by_record(&r.control, "p", "a", false) {
+            Ok(p) => assert!(tenant.is_some() && !p.same_project),
+            Err(e) => {
+                assert!(tenant.is_none());
+                assert!(format!("{e:#}").contains("of another owner"), "{e:#}");
+            }
+        }
+    }
 }
 
 #[test]

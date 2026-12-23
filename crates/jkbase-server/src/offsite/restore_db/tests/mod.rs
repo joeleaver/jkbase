@@ -30,6 +30,17 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const SECRET: &str = "nightly-secret-5b1d";
+type After = Box<dyn Fn(Step) -> anyhow::Result<()>>;
+
+thread_local! {
+    /// What a step does in a run from the command line; [`New::run_after`] sets it.
+    static AFTER: std::cell::RefCell<Option<After>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn after(s: Step) -> anyhow::Result<()> {
+    AFTER.with_borrow(|f| f.as_ref().map_or(Ok(()), |f| f(s)))
+}
+
 /// Another tenant's.
 const OTHER: &str = "other-project";
 
@@ -188,6 +199,14 @@ impl New {
 
     async fn run(&self, args: &[&str]) -> Ran {
         self.typed("restore-db", args, &Interrupt::default()).await
+    }
+
+    /// Run it with `after` done at each step.
+    async fn run_after(&self, args: &[&str], stop: &Interrupt, after: After) -> Ran {
+        AFTER.set(Some(after));
+        let r = self.typed("restore-db", args, stop).await;
+        AFTER.set(None);
+        r
     }
 
     /// It went well; returns what was printed.

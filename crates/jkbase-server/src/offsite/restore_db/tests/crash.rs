@@ -2,6 +2,7 @@
 //! finishes.
 
 use super::super::choose::newest;
+use super::super::place::{not_placed, unfinished};
 use super::*;
 use anyhow::{Result, bail};
 
@@ -15,7 +16,7 @@ async fn place(
 ) -> Result<(), String> {
     let control = l.control();
     let host = Opener::Host(l.host_key());
-    let n = newest(&control, PROJECT, true, now_unix()).unwrap();
+    let n = newest(&control, PROJECT, true, now_unix(), "again").unwrap();
     let s3 = l.s3.client();
     let done = placer(l, &control, &s3, &host, stop, after)
         .place(&n.picked)
@@ -23,8 +24,28 @@ async fn place(
     done.map(|_| ()).map_err(|f| f.ending)
 }
 
+impl New {
+    /// The id [`PROJECT`]'s one copy has as a backup, and its file.
+    fn one(&self) -> (String, PathBuf) {
+        let id = backup_id(&copies(&self.control(), PROJECT)[0]);
+        let file = self.backups().committed_path(PROJECT, &id).unwrap();
+        (id, file)
+    }
+
+    /// The backup is there, whole, for a rerun to finish, and `ending` says so.
+    fn assert_unfinished(&self, ending: &str) {
+        let (id, file) = self.one();
+        assert_eq!(ending, unfinished(PROJECT, &id));
+        assert!(std::fs::read(file).unwrap() == database(PROJECT, 1));
+        let rows = self.control().list_db_backups(PROJECT).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, BackupStatus::Pending);
+        assert!(!self.staging().exists());
+    }
+}
+
 #[tokio::test]
-async fn an_error_takes_everything_back() {
+async fn after_an_error_file_row_and_ending_agree() {
     for at in STEPS {
         let l = lost().await;
         let fails = |s| if s == at { bail!("failed") } else { Ok(()) };
@@ -32,8 +53,13 @@ async fn an_error_takes_everything_back() {
         assert!(!l.staging().exists(), "{at:?}");
         if at == Step::Completed {
             assert!(ending.contains("is in place and whole"), "{ending}");
+            let (id, _) = l.one();
+            let command = format!("\n  jkbase db restore {id} --project {PROJECT}");
+            assert!(ending.ends_with(&command), "{ending}");
+        } else if at == Step::Linked {
+            l.assert_unfinished(&ending);
         } else {
-            assert_eq!(ending, super::super::place::not_placed(PROJECT), "{at:?}");
+            assert_eq!(ending, not_placed(PROJECT), "{at:?}");
             assert!(l.stored().is_empty(), "{at:?}");
         }
         l.done(&["--project", PROJECT, "--newest"]).await;
@@ -89,7 +115,7 @@ async fn a_signal_cleans_up_or_waits() {
         bail!("the process ended")
     };
     place(&l, &stop, &fetched).await.unwrap_err();
-    let want = super::super::place::not_placed(PROJECT);
+    let want = not_placed(PROJECT);
     assert_eq!(
         String::from_utf8(said).unwrap(),
         format!("\nStopped.\n{want}\n")
@@ -112,6 +138,130 @@ async fn a_signal_cleans_up_or_waits() {
         assert_eq!(stop.hit(&mut said, || 7), Some(7));
         let said = String::from_utf8(said).unwrap();
         assert!(said.contains("is in place and whole"), "{said}");
+    }
+}
+
+/// A file that is the copy may be the only one left: no failing rerun deletes it, and it can still
+/// be deleted by hand.
+#[tokio::test]
+async fn a_whole_file_outlives_a_failing_rerun() {
+    let l = lost().await;
+    let fails_at = |at| move |s| if s == at { bail!("failed") } else { Ok(()) };
+    let stop = Interrupt::default();
+    place(&l, &stop, &fails_at(Step::Linked)).await.unwrap_err();
+    for at in [Step::Fetched, Step::Noted, Step::Linked] {
+        let ending = place(&l, &stop, &fails_at(at)).await.unwrap_err();
+        l.assert_unfinished(&ending);
+    }
+    let (id, file) = l.one();
+    let out = l.done(&["--project", PROJECT]).await;
+    let not_whole = format!(", here as {id} but NOT whole: bring it back again\n");
+    assert!(out.ends_with(&not_whole), "{out}");
+    // Also one no row knew of, as `restore-control --replace` leaves them.
+    l.control().delete_db_backup(PROJECT, &id).unwrap();
+    let ending = place(&l, &stop, &fails_at(Step::Noted)).await.unwrap_err();
+    l.assert_unfinished(&ending);
+    l.done(&["--project", PROJECT, "--discard", &id]).await;
+    assert!(!file.exists() && l.stored().is_empty());
+}
+
+/// It restores nothing, so it doesn't stay to be taken for a backup.
+#[tokio::test]
+async fn a_row_whose_file_is_gone_goes_too() {
+    for at in [Step::Fetched, Step::Noted] {
+        let l = lost().await;
+        l.done(&["--project", PROJECT, "--newest"]).await;
+        let (_, file) = l.one();
+        std::fs::remove_file(file).unwrap();
+        let out = l.done(&["--project", PROJECT]).await;
+        assert!(out.contains("but NOT whole"), "{out}");
+        let stop = Interrupt::default();
+        let rows_then = std::cell::Cell::new(9);
+        let fails = |s| {
+            rows_then.set(files(&l.backups().root().join(PROJECT)).len());
+            if s == at { bail!("failed") } else { Ok(()) }
+        };
+        let ending = place(&l, &stop, &fails).await.unwrap_err();
+        assert_eq!(rows_then.get(), 0);
+        assert_eq!(ending, not_placed(PROJECT));
+        assert!(l.stored().is_empty(), "{at:?}");
+    }
+}
+
+/// `--all`, ended by a signal while the second is fetched: the first's owner needs its command.
+#[tokio::test]
+async fn a_signal_in_all_says_what_is_placed_already() {
+    let l = lost().await;
+    let stop = std::rc::Rc::new(Interrupt::default());
+    let said = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (at, to, fetched) = (stop.clone(), said.clone(), std::cell::Cell::new(0));
+    let second = move |s| {
+        fetched.set(fetched.get() + usize::from(s == Step::Fetched));
+        if fetched.get() == 2 {
+            at.hit(&mut *to.borrow_mut(), || ()).unwrap();
+            bail!("the process ended");
+        }
+        Ok(())
+    };
+    let r = l.run_after(&["--all"], &stop, Box::new(second)).await;
+    assert_eq!(r.code, 1);
+    let id = l.assert_placed(OTHER, "tenant-other", 1);
+    let said = String::from_utf8(said.take()).unwrap();
+    assert!(said.contains(&not_placed(PROJECT)), "{said}");
+    let command = format!("\n  jkbase db restore {id} --project {OTHER}\n");
+    assert!(said.contains(&command), "{said}");
+}
+
+/// The next project's choice fails: what is said if the run ends then is of that one.
+#[tokio::test]
+async fn what_is_said_at_a_signal_is_of_the_project_in_hand() {
+    let l = lost().await;
+    let copy = copies(&l.control(), PROJECT).remove(0).record;
+    l.control()
+        .record_copy_verdict(&copy.name, &copy.version_id, false, now_unix())
+        .unwrap();
+    let stop = Interrupt::default();
+    let r = l.typed("restore-db", &["--all"], &stop).await;
+    assert!(r.err.contains("found BAD"), "{}", r.err);
+    let mut said = Vec::new();
+    stop.hit(&mut said, || ()).unwrap();
+    let said = String::from_utf8(said).unwrap();
+    let start = format!("\nStopped.\n{}\n", not_placed(PROJECT));
+    assert!(said.starts_with(&start), "{said}");
+}
+
+/// What can't be cleaned up is an error, but the backups count as what they are: placed.
+#[tokio::test]
+async fn placed_but_not_cleaned_up() {
+    let l = lost().await;
+    let stuck = l.staging().join("stuck");
+    let dir = stuck.clone();
+    let mode = |m| std::fs::Permissions::from_mode(m);
+    let stick = move |s| {
+        if s == Step::Completed && !dir.exists() {
+            std::fs::create_dir(&dir)?;
+            std::fs::write(dir.join("f"), b"")?;
+            std::fs::set_permissions(&dir, mode(0o500))?;
+        }
+        Ok(())
+    };
+    for args in [&["--project", PROJECT, "--newest"][..], &["--all"]] {
+        let stop = Interrupt::default();
+        let r = l.run_after(args, &stop, Box::new(stick.clone())).await;
+        std::fs::set_permissions(&stuck, mode(0o700)).unwrap();
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("Not put right by this run: "), "{}", r.err);
+        assert!(!r.err.contains("no backup was placed"), "{}", r.err);
+        let id = l.one().0;
+        let command = format!("\n  jkbase db restore {id} --project {PROJECT}\n");
+        assert!(r.out.contains(&command), "{}", r.out);
+        if args == ["--all"] {
+            let e =
+                format!("every backup is placed, but not all went well for {OTHER}, {PROJECT}:");
+            assert!(r.err.contains(&e), "{}", r.err);
+        }
+        std::fs::remove_dir_all(l.staging()).unwrap();
+        assert_eq!(l.stored().len(), if args == ["--all"] { 2 } else { 1 });
     }
 }
 

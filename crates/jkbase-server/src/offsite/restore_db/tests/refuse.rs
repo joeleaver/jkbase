@@ -28,7 +28,12 @@ async fn another_projects_database() {
         let out = l.done(&["--all"]).await;
         assert!(!out.contains(&format!("Project {PROJECT}:")), "{out}");
         let out = l.done(&["--project", PROJECT]).await;
-        assert!(out.contains("of a deleted project of this name"), "{out}");
+        let whose = if tenant == TENANT {
+            "of a deleted project of this name (needs the recovery key)\n"
+        } else {
+            "of a deleted project of this name, of another owner: always refused\n"
+        };
+        assert!(out.ends_with(whose), "{out}");
         let named = ["--project", PROJECT, "--record", &record];
         let e = l.refused(&named).await;
         let why = if tenant == TENANT {
@@ -70,7 +75,11 @@ async fn a_copy_found_bad() {
     let e = l.refused(&named).await;
     assert!(e.contains("found BAD") && e.contains("--accept-bad"), "{e}");
     let out = l.done(&["--project", PROJECT, "--newest"]).await;
-    assert!(out.contains("NOT the newest: 1 newer"), "{out}");
+    let passed = format!(
+        "NOT the newest: 1 newer passed over:\n    {}  found BAD\n",
+        bad.record.name
+    );
+    assert!(out.contains(&passed), "{out}");
     l.assert_placed(PROJECT, TENANT, 1);
     // Whole all the same, which is checked.
     let out = l.done(&[&named[..], &["--accept-bad"]].concat()).await;
@@ -144,7 +153,7 @@ async fn something_else_in_its_place() {
     // One that comes there meanwhile.
     let control = l.control();
     let (host, stop) = (Opener::Host(l.host_key()), Interrupt::default());
-    let n = newest(&control, PROJECT, true, now_unix()).unwrap();
+    let n = newest(&control, PROJECT, true, now_unix(), "again").unwrap();
     let meanwhile = |s| {
         if s == Step::Noted {
             std::fs::write(&file, b"new")?;
@@ -163,7 +172,7 @@ async fn no_room_or_too_large() {
     let l = lost().await;
     let control = l.control();
     let (host, stop) = (Opener::Host(l.host_key()), Interrupt::default());
-    let mut n = newest(&control, PROJECT, true, now_unix()).unwrap();
+    let mut n = newest(&control, PROJECT, true, now_unix(), "again").unwrap();
     let gets = l.s3.state().gets;
     let full = |_: &Path| {
         Ok(Free {

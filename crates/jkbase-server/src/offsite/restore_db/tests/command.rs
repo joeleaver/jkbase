@@ -1,6 +1,8 @@
 //! What is listed, what may be asked together, and deleting a placed backup.
 
+use super::super::cli::next;
 use super::*;
+use jkbase_control::store::SentObject;
 
 #[tokio::test]
 async fn copies_are_listed_and_change_nothing() {
@@ -26,6 +28,83 @@ async fn copies_are_listed_and_change_nothing() {
     assert!(
         out.ends_with(&format!(", here as {}\n", backup_id(&copy))),
         "{out}"
+    );
+}
+
+/// The new machine ran a while: `--all` still brings back what was lost, not what it has.
+#[tokio::test]
+async fn all_is_of_the_lost_databases() {
+    let l = lost().await;
+    let lost = copies(&l.control(), PROJECT).remove(0).record.name;
+    {
+        let control = l.control();
+        control.set_deployed_tier(PROJECT, "colocated").unwrap();
+        let db = control.db_incarnation(PROJECT).unwrap().unwrap();
+        let item = control
+            .db_backup_item(PROJECT, &db.project_generation, &db.incarnation)
+            .unwrap();
+        let record = SentObject {
+            name: "newer-but-empty".into(),
+            version_id: "1".into(),
+        };
+        control
+            .record_backup_copy(&item, record, now_unix())
+            .unwrap();
+    }
+    let e = l.refused(&["--project", PROJECT, "--newest"]).await;
+    assert!(e.contains("copies of 2 databases"), "{e}");
+    // What it says to run, but for what `done` adds itself.
+    let named = format!(" --record {lost}");
+    let line = e.lines().find(|l| l.ends_with(&named)).unwrap();
+    let config = l.dir.path().join("backup.toml");
+    let (machine, typed) = line.split_once(" --project ").unwrap();
+    assert!(
+        machine.contains("jkbase-server restore-db --data-dir "),
+        "{e}"
+    );
+    let with_config = format!(" --backup-config {}", config.display());
+    assert!(machine.ends_with(&with_config), "{e}");
+    let typed: Vec<_> = ["--project"].into_iter().chain(typed.split(' ')).collect();
+    l.done(&typed).await;
+    l.assert_placed(PROJECT, TENANT, 1);
+    l.done(&["--all"]).await;
+    l.assert_placed(PROJECT, TENANT, 1);
+}
+
+/// Said before the owner deploys, while the disk can still be made large enough.
+#[test]
+fn a_large_databases_disk_is_named() {
+    const MIB: u64 = 1024 * 1024;
+    let said = |mib: &[u64]| {
+        let placed: Vec<DbBackup> = mib
+            .iter()
+            .map(|n| DbBackup {
+                backup_id: "b".into(),
+                project_id: format!("p{n}"),
+                tenant_id: "t".into(),
+                created_at_ms: 1,
+                size_bytes: n * MIB,
+                object_key: "k".into(),
+                manifest_summary: String::new(),
+                status: BackupStatus::Complete,
+                off_host: None,
+            })
+            .collect();
+        let mut out = Vec::new();
+        next(&mut out, &placed).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let small = said(&[1, 409]);
+    assert!(!small.contains("size ="), "{small}");
+    let out = said(&[409, 410, 4096]);
+    assert!(out.contains("\nBEFORE they are deployed"), "{out}");
+    let sizes: Vec<_> = out.lines().filter(|l| l.contains("size =")).collect();
+    assert_eq!(
+        sizes,
+        [
+            "  size = \"2GiB\"  for p410, whose backup is of 429916160 bytes",
+            "  size = \"10GiB\"  for p4096, whose backup is of 4294967296 bytes",
+        ]
     );
 }
 

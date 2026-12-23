@@ -64,6 +64,11 @@ pub(in crate::offsite) fn registered(control: &Store, project: &str) -> Result<I
     })
 }
 
+/// Whether `of` was made for a project of `tenant`'s. Nobody's is not the same as nobody's.
+pub(in crate::offsite) fn same_owner(of: &BackupItem, tenant: Option<&str>) -> bool {
+    tenant.is_some() && of.tenant_id.as_deref() == tenant
+}
+
 /// `copy`, of the item `of`, for `project`. One of a deleted project may go only to the same
 /// owner's project (P0-RST-1): a freed name can be anyone's.
 pub(in crate::offsite) fn owned(
@@ -71,7 +76,7 @@ pub(in crate::offsite) fn owned(
     (item, of, copy): (ItemId, BackupItem, BackupCopy),
 ) -> Result<Picked> {
     let same_project = of.project_generation == project.generation;
-    if !same_project && (project.tenant.is_none() || of.tenant_id != project.tenant) {
+    if !same_project && !same_owner(&of, project.tenant.as_deref()) {
         bail!(
             "that copy is of a deleted project {} of another owner",
             project.id

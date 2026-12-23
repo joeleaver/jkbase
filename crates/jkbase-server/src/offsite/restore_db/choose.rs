@@ -2,11 +2,12 @@
 //! are ours, never from what a copy says.
 
 use super::super::files_send::Incarnation;
-use super::super::restore::pick::{Picked, owned, registered};
+use super::super::restore::cli::{age, utc};
+use super::super::restore::pick::{Picked, owned, registered, same_owner};
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_control::store::{BackupCopy, BackupItem, Store, db_item_what, is_to_come};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 /// What the database a copy was taken of is to the project registered under its name now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,8 +18,10 @@ pub(super) enum Whose {
     Lost,
     /// One its owner dropped.
     Dropped,
-    /// One of a deleted project of the same name, perhaps somebody else's.
+    /// One of a deleted project of the same name and owner.
     Deleted,
+    /// One of a deleted project of the same name and another owner, who alone may have it.
+    Others,
 }
 
 pub(super) struct Found {
@@ -36,11 +39,23 @@ impl Found {
     fn bad(&self) -> bool {
         self.copy.verdict.is_some_and(|v| !v.good)
     }
+
+    /// Why it isn't taken unasked, if it isn't.
+    fn unfit(&self, now: u64) -> Option<&'static str> {
+        if self.bad() {
+            Some("found BAD")
+        } else if is_to_come(self.copy.taken_unix, now) {
+            Some("dated in the future")
+        } else {
+            None
+        }
+    }
 }
 
 /// `project`'s database copies of every incarnation, oldest first.
 pub(super) fn copies(control: &Store, project: &str) -> Result<Vec<Found>> {
     let generation = control.project_generation(project)?;
+    let tenant = control.get_project(project)?.and_then(|p| p.tenant_id);
     let current = control
         .db_incarnation(project)?
         .map(|i| db_item_what(&i.incarnation));
@@ -50,7 +65,10 @@ pub(super) fn copies(control: &Store, project: &str) -> Result<Vec<Found>> {
             continue;
         }
         let whose = if generation.as_ref() != Some(&item.project_generation) {
-            Whose::Deleted
+            match same_owner(&item, tenant.as_deref()) {
+                true => Whose::Deleted,
+                false => Whose::Others,
+            }
         } else if item.retired_unix.is_some() {
             Whose::Dropped
         } else if current.as_ref() == Some(&item.what) {
@@ -117,14 +135,22 @@ pub(super) fn by_record(
 /// The newest copy to be had without a choice.
 pub(super) struct Newest {
     pub(super) picked: Picked,
-    /// How many newer ones were passed over: found bad, or dated in the future.
-    pub(super) passed_over: usize,
+    /// The newer ones passed over, newest first: the record's name, and why.
+    pub(super) passed_over: Vec<(String, &'static str)>,
 }
 
 /// The newest good or unchecked copy of the project's one database: with `lost`, of the one it
 /// lost; else of whichever it has or lost. Not of a dropped one, and if there are two to choose
-/// between, the operator must: the newer may be the empty one of a machine that ran in between.
-pub(super) fn newest(control: &Store, project: &str, lost: bool, now: u64) -> Result<Newest> {
+/// between, the operator must: the newer may be the empty one of a machine that ran in between,
+/// and nothing here says whether the older was ever restored into it. `command` is what they
+/// typed, for the message to say what to type next.
+pub(super) fn newest(
+    control: &Store,
+    project: &str,
+    lost: bool,
+    now: u64,
+    command: &str,
+) -> Result<Newest> {
     let to = registered(control, project)?;
     let mut found = copies(control, project)?;
     found.retain(|f| {
@@ -134,22 +160,38 @@ pub(super) fn newest(control: &Store, project: &str, lost: bool, now: u64) -> Re
             f.live()
         }
     });
-    let databases: BTreeSet<_> = found.iter().map(|f| f.id.to_string()).collect();
+    // The last one put in for each is its newest that is fit, or else its newest.
+    let mut databases: BTreeMap<String, &Found> = BTreeMap::new();
+    for f in &found {
+        let of = databases.entry(f.id.to_string()).or_insert(f);
+        if f.unfit(now).is_none() || of.unfit(now).is_some() {
+            *of = f;
+        }
+    }
     match databases.len() {
         0 => bail!(
             "the catalogue has no copy of a database that {project} has or lost; run without \
              --newest for a list of all there are"
         ),
         1 => {}
-        n => bail!(
-            "there are copies of {n} databases of {project}: list them \
-             (jkbase-server restore-db --project {project}) and choose one with --record"
-        ),
+        n => {
+            let mut each: Vec<_> = databases.into_values().collect();
+            each.sort_by_key(|f| f.copy.taken_unix);
+            let each: String = each
+                .iter()
+                .map(|f| each_command(f, project, now, command))
+                .collect();
+            bail!(
+                "there are copies of {n} databases of {project}, and the latest may be of an empty \
+                 one. Run one of these, each for the newest copy of one:{each}\n\
+                 or, for a list of all copies:\n{command} --project {project}"
+            )
+        }
     }
-    let mut passed_over = 0;
+    let mut passed_over = Vec::new();
     while let Some(f) = found.pop() {
-        if f.bad() || is_to_come(f.copy.taken_unix, now) {
-            passed_over += 1;
+        if let Some(why) = f.unfit(now) {
+            passed_over.push((f.copy.record.name, why));
             continue;
         }
         return Ok(Newest {
@@ -159,7 +201,23 @@ pub(super) fn newest(control: &Store, project: &str, lost: bool, now: u64) -> Re
     }
     bail!(
         "every copy of {project}'s database was found BAD or is dated in the future: list them \
-         (jkbase-server restore-db --project {project}) and choose one with --record"
+         ({command} --project {project}) and choose one with --record"
+    )
+}
+
+/// The line that brings back `f`, and one to know it by.
+fn each_command(f: &Found, project: &str, now: u64, command: &str) -> String {
+    let c = &f.copy;
+    let size = c.main.as_ref().map_or_else(
+        || "opens only with the recovery key".to_string(),
+        |m| format!("{} bytes", m.data_size),
+    );
+    let unfit = f.unfit(now).map_or(String::new(), |why| format!(", {why}"));
+    format!(
+        "\n{command} --project {project} --record {}\n  taken {}, {} ago, {size}{unfit}",
+        c.record.name,
+        utc(c.taken_unix),
+        age(now.saturating_sub(c.taken_unix)),
     )
 }
 

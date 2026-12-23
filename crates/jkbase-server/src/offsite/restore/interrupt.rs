@@ -24,6 +24,8 @@ struct State {
     at: At,
     /// How things stand if the run ends now.
     ending: String,
+    /// What earlier work of this run leaves to do, however it ends.
+    also: String,
     /// A signal came while things were put in place.
     asked: bool,
 }
@@ -68,6 +70,11 @@ impl Interrupt {
         self.set(At::Idle, ending);
     }
 
+    /// Say `also` too, if a signal ends the run from now on.
+    pub(in crate::offsite) fn also(&self, also: String) {
+        self.state().also = also;
+    }
+
     /// Whether a signal was put off while things were put in place: stop before anything else.
     pub(in crate::offsite) fn asked(&self) -> bool {
         self.state().asked
@@ -86,6 +93,7 @@ impl Interrupt {
         match &s.at {
             At::Placing(halfway) if s.asked => {
                 let _ = writeln!(err, "\n{halfway}");
+                let _ = err.write_all(s.also.as_bytes());
                 return Some(then());
             }
             At::Placing(_) => {
@@ -113,6 +121,7 @@ impl Interrupt {
         if !s.ending.is_empty() {
             let _ = writeln!(err, "\nStopped.\n{}", s.ending);
         }
+        let _ = err.write_all(s.also.as_bytes());
         Some(then())
     }
 }

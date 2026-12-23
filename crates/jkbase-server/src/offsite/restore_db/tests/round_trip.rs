@@ -122,7 +122,8 @@ async fn with_the_recovery_key() {
     let l = lost().await;
     let control = l.control();
     let host = Opener::Host(l.host_key());
-    let mut newest = super::super::choose::newest(&control, PROJECT, true, now_unix()).unwrap();
+    let mut newest =
+        super::super::choose::newest(&control, PROJECT, true, now_unix(), "again").unwrap();
     newest.picked.copy.main = None;
     let stop = Interrupt::default();
     let s3 = l.s3.client();
@@ -173,7 +174,7 @@ async fn a_date_to_come_is_not_kept() {
     let l = lost().await;
     let control = l.control();
     let (host, stop) = (Opener::Host(l.host_key()), Interrupt::default());
-    let n = super::super::choose::newest(&control, PROJECT, true, now_unix()).unwrap();
+    let n = super::super::choose::newest(&control, PROJECT, true, now_unix(), "again").unwrap();
     let s3 = l.s3.client();
     let mut p = placer(&l, &control, &s3, &host, &stop, &|_| Ok(()));
     p.now = n.picked.copy.taken_unix - 1000;

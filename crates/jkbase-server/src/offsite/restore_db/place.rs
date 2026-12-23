@@ -5,13 +5,17 @@
 //! ([`backup_id`]), so a rerun finds what a run that was cut off left. What it finds counts only if
 //! it is, byte for byte, the copy's; nothing is ever overwritten.
 //!
+//! **A row stays only with its file, and a file that is the copy always stays,** if need be with a
+//! `Pending` row, which a rerun finishes: once the provider's copy has expired, it may be the only
+//! one.
+//!
 //! A copy holds a tenant's secrets: staging and store are readable only by us, and staging goes
 //! at every start, error, Ctrl-C and end.
 
 use super::super::restore::Opener;
 use super::super::restore::cli::utc;
 use super::super::restore::fetch::{fetch_main, open_copy, same};
-use super::super::restore::install::{remove_file, remove_tree, sync_dir};
+use super::super::restore::install::{remove_tree, sync_dir};
 use super::super::restore::interrupt::Interrupt;
 use super::super::restore::pick::Picked;
 use super::super::restore::room::{Free, Room};
@@ -72,6 +76,8 @@ pub(super) struct Failed {
     /// How things stand. Not part of the error: that may quote a copy or the provider, and must
     /// not pass for what the command itself says.
     pub(super) ending: String,
+    /// It is in place all the same: only something after that failed.
+    pub(super) placed: Option<DbBackup>,
 }
 
 /// The id the backup made of `copy` has here, the same at every try.
@@ -102,10 +108,11 @@ pub(super) fn clear(backups: &BackupStore) -> Result<()> {
 /// What placing one has done so far.
 #[derive(Default)]
 struct Done {
+    /// This run wrote the row.
     noted: bool,
-    /// The file this run gave its name.
-    linked: Option<PathBuf>,
-    completed: bool,
+    /// What has the backup's name is this very copy.
+    whole: bool,
+    completed: Option<DbBackup>,
 }
 
 impl Placer<'_> {
@@ -115,32 +122,37 @@ impl Placer<'_> {
         Ok(())
     }
 
-    /// Bring `picked` into the store. On an error, what this run did is taken back.
+    /// Bring `picked` into the store. On an error, a row without its file goes, and a file that is
+    /// the copy waits for a rerun.
     pub(super) async fn place(&self, picked: &Picked) -> Result<Placed, Failed> {
         let (pid, id) = (&picked.project.id, backup_id(&picked.copy));
         let mut done = Done::default();
         let placed = self.steps(picked, &id, &mut done).await;
         let mut problems = Vec::new();
-        if placed.is_err() && !done.completed {
-            if let Some(file) = &done.linked
-                && let Err(e) = remove_file(file)
-            {
-                problems.push(format!("{} is left: {e:#}", file.display()));
-            }
-            if done.noted
-                && let Err(e) = self.control.delete_db_backup(pid, &id)
-            {
-                problems.push(format!("the unfinished backup {id} is still listed: {e:#}"));
-            }
+        if placed.is_err()
+            && done.noted
+            && !done.whole
+            && let Err(e) = self.control.delete_db_backup(pid, &id)
+        {
+            problems.push(format!("the unfinished backup {id} is still listed: {e:#}"));
         }
         if let Err(e) = clear(&self.backups) {
             problems.push(format!("{e:#}"));
         }
-        let in_place = placed.is_ok() || done.completed;
-        let mut ending = match (in_place, problems.is_empty()) {
-            (true, _) => format!("Backup {id} of project {pid} is in place and whole."),
-            (false, true) => not_placed(pid),
-            (false, false) => format!("No backup was placed for project {pid}."),
+        let in_place = placed.as_ref().ok().map(|p| p.row.clone());
+        let in_place = in_place.or(done.completed);
+        let mut ending = if in_place.is_some() {
+            format!(
+                "Backup {id} of project {pid} is in place and whole. Its owner restores it with:\n  \
+                 {}",
+                restore_command(pid, &id)
+            )
+        } else if done.whole {
+            unfinished(pid, &id)
+        } else if problems.is_empty() {
+            not_placed(pid)
+        } else {
+            format!("No backup was placed for project {pid}.")
         };
         if !problems.is_empty() {
             ending += &format!(
@@ -155,34 +167,48 @@ impl Placer<'_> {
             Ok(_) => anyhow!("not all could be cleaned up"),
             Err(e) => e,
         };
-        Err(Failed { cause, ending })
+        Err(Failed {
+            cause,
+            ending,
+            placed: in_place,
+        })
     }
 
     async fn steps(&self, picked: &Picked, id: &str, done: &mut Done) -> Result<Placed> {
         let pid = picked.project.id.as_str();
         let file = &self.backups.committed_path(pid, id)?;
+        let there = match file.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            m => m.map(|_| true)?,
+        };
+        let record = &picked.copy.record.name;
+        let mut row = self.control.get_db_backup(pid, id)?;
+        // Before anything can stop this run: a row without its file restores nothing.
+        if !there
+            && row
+                .take_if(|r| r.off_host.as_ref().is_some_and(|o| &o.record == record))
+                .is_some()
+        {
+            self.control.delete_db_backup(pid, id)?;
+        }
         let (main, _, _) = open_copy(self.control, self.s3, self.opener, picked).await?;
         ensure!(
             main.data_size <= MAX_DB_BACKUP_BYTES,
             "the copy is of {} bytes, and no database backup is larger than {MAX_DB_BACKUP_BYTES}",
             main.data_size
         );
-        let there = match file.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            m => {
-                let whole = m?.file_type().is_file() && same(file, &main).await? == Some(true);
-                ensure!(
-                    whole,
-                    "{} is there and is not this copy: move it away",
-                    file.display()
-                );
-                true
-            }
-        };
-        let row = self.control.get_db_backup(pid, id)?;
+        if there {
+            let is_file = file.symlink_metadata()?.file_type().is_file();
+            ensure!(
+                is_file && same(file, &main).await? == Some(true),
+                "{} is there and is not this copy: move it away",
+                file.display()
+            );
+        }
         if let Some(row) = row.filter(|r| there && r.status == BackupStatus::Complete) {
             return Ok(Placed { row, already: true });
         }
+        done.whole = there;
 
         private_dir(self.backups.root())?;
         let staging = staging(&self.backups);
@@ -203,7 +229,7 @@ impl Placer<'_> {
             project_id: pid,
             generation: &picked.project.generation,
             backup_id: id,
-            record: &copy.record.name,
+            record,
             // A clock that was ahead: retention would keep it for as long.
             taken_unix: copy.taken_unix.min(self.now),
             size_bytes: main.data_size,
@@ -218,7 +244,7 @@ impl Placer<'_> {
             // Not a rename, which would replace what came there meanwhile.
             std::fs::hard_link(&staged, file)
                 .with_context(|| format!("putting the backup at {}", file.display()))?;
-            done.linked = Some(file.clone());
+            done.whole = true;
         }
         self.done(Step::Linked)?;
         sync_dir(&dir)?;
@@ -226,7 +252,7 @@ impl Placer<'_> {
         row.status = BackupStatus::Complete;
         self.control
             .set_db_backup_status(pid, id, row.status, row.size_bytes, "")?;
-        done.completed = true;
+        done.completed = Some(row.clone());
         self.done(Step::Completed)?;
         Ok(Placed {
             row,
@@ -238,9 +264,24 @@ impl Placer<'_> {
 /// How things stand for `project` when nothing was placed.
 pub(super) fn not_placed(project: &str) -> String {
     format!(
-        "No backup was placed for project {project}, and what was here is unchanged.\n\
+        "No backup was placed for project {project}, and none that was here is changed.\n\
          Next: run this again, once what stopped it is put right."
     )
+}
+
+/// How things stand when the file is there and its row doesn't say `Complete`.
+pub(super) fn unfinished(project: &str, id: &str) -> String {
+    format!(
+        "Backup {id} of project {project} is here, whole, but not finished: it can't be restored \
+         yet.\n\
+         Next: run this again with the same copy, which finishes it. Do so before the server \
+         starts, which may delete it."
+    )
+}
+
+/// What the owner of `project` runs to restore its backup `id`.
+pub(super) fn restore_command(project: &str, id: &str) -> String {
+    format!("jkbase db restore {id} --project {project}")
 }
 
 /// Remove the placed backup `id` of `project`, file first: a row without one restores nothing, but
