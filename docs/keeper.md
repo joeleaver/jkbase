@@ -34,12 +34,13 @@ junk copies. Each part has a size of its own: a run deletes at most a million fi
 the rest goes in later runs. Verdicts and alerts about the items known longest come first; the others are only counted.
 
 **A copy that lost a file is bad the same day.** The report says so from the first run whose listing lacks the file, without
-waiting for the copy's next check. What is kept doesn't change by that: it goes by the checks, and deletion stops (below).
+waiting for the copy's next check. What is kept still goes by the checks, and deletion stops (below).
 Once the file is there again, the copy is due for a check and is good again if that opens it. The check takes its turn in the ordinary
 line, by how long the item has waited, so a sound copy may stay bad for some days longer; behind other copies of its item that are due,
 a week or more. Going first would let files that come and go keep everyone else's copies unchecked. Until that check the copy stays bad, as of the
 last run that missed something (or, if that run's clock was wrong, as of its last check). A check that comes to nothing is tried again.
 Meanwhile the newest copy that is still called good is kept as well, however old, and if there is none, every copy that was good.
+The copies of an item that is retired aren't checked again: one that lost a file stays bad until it is deleted.
 
 This is remembered in the keeper's notes, and where those are lost or couldn't be saved, taken from the last report. Only if neither
 could be written on the day of the loss, and the file is back the next day, is the loss forgotten.

@@ -422,6 +422,48 @@ async fn checks_that_never_end_share_the_items_turns() {
     assert_eq!(which.len(), 4, "{older:?}");
 }
 
+/// Two copies lost the same file. It is back, but the newer copy's check never ends and no copy
+/// follows: the older one is tried within the week all the same, and good again.
+#[tokio::test]
+async fn a_newer_copy_tried_daily_does_not_put_off_the_older_ones_check() {
+    for newer_was_checked in [false, true] {
+        let mut w = World::new().await;
+        let item = ItemId::random();
+        let part = w.file("part", FileRole::Part).await;
+        let list = w.list(std::slice::from_ref(&part)).await;
+        for n in 0..2 {
+            let parts = std::slice::from_ref(&part);
+            w.files(item, n, list.clone(), parts).await;
+            if n == 0 || newer_was_checked {
+                w.keep().await;
+            }
+            w.tick(DAY);
+        }
+        let lost = take(&w, &names::object(&part.id));
+        w.go().await.unwrap();
+        give(&w, &lost);
+        w.tick(DAY);
+        let checker = Moody {
+            stuck: &["good 1"],
+            on: true.into(),
+            ..Moody::default()
+        };
+        let mut older = None;
+        for day in 1..=20 {
+            let o = run(&w.setup, Some(&checker), w.now).await.unwrap();
+            if checker.took().iter().any(|t| t == "good 0") {
+                older = older.or(Some(day));
+                assert!(o.report.verdicts.iter().any(|v| v.good));
+            }
+            w.tick(DAY);
+        }
+        assert!(
+            older.is_some_and(|d| d <= 8),
+            "{newer_was_checked} {older:?}"
+        );
+    }
+}
+
 /// Every day the item's new copy takes all the time there is: within the week the older one, whole
 /// again, has the day.
 #[tokio::test]

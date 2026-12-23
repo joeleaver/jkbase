@@ -90,7 +90,10 @@ pub fn next(inv: &Inventory, item: &Item, n: &Notes, now: u64) -> Option<(u32, D
     let Some((i, l)) = back.min_by_key(|(_, l)| (l.tried != Some(now), since(l))) else {
         return other;
     };
-    let last = item.copies.iter().filter_map(lost).filter_map(|l| l.tried);
+    // Without the tries of the item's due copy: it may be tried daily, and have lost a file too.
+    let due = other.map(|(o, _)| o);
+    let backs = item.copies.iter().filter(|c| Some(**c) != due);
+    let last = backs.filter_map(lost).filter_map(|l| l.tried);
     let waited = since(l).max(last.max().unwrap_or(0)) + WEEK <= now;
     match other {
         Some(o) if !waited && l.tried != Some(now) => Some(o),
