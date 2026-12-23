@@ -140,6 +140,7 @@ async fn db_ops_reach_a_vm_their_wake_deployed_onbox() {
         backups: Arc::new(BackupStore::new(data_dir)),
         backup_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         offsite: None,
+        relays: jkbase_proxy::db_relay::DbRelayRegistry::new(),
     };
     let query = DbQueryCtx {
         platform: platform.clone(),

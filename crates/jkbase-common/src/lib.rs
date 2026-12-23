@@ -54,6 +54,9 @@ pub const AGENT_PROTOCOL_HEADER: &str = "X-Jkbase-Agent-Proto";
 /// On the agent's answer to `/_jkbase/db/restore`: its `ok` means that the backup was restored, also
 /// if it is the one restored last. An agent without it says `ok` too when the engine skipped that.
 pub const DB_RESTORE_REPEATS_HEADER: &str = "x-jkbase-db-restore-repeats";
+/// In the query of the host's request to `/_jkbase/db/restore`: the length of the archive that
+/// follows, whose end alone doesn't show that it is whole. Not sent by an older server.
+pub const DB_RESTORE_BYTES_QUERY: &str = "bytes=";
 
 /// The path segment that names the agent's host-only control namespace (`/_jkbase/health`,
 /// `/logs`, `/sync`, `/resync-clock`, `/db*`). The host reaches these by connecting straight to

@@ -14,7 +14,7 @@ use super::*;
 /// loopback `/admin/backup/stream` with the injected admin token) into the platform
 /// `BackupStore` + validates it, MUTATES the DB (adds `beta`), then pushes the snapshot to
 /// `/_jkbase/db/restore` (agent untars in-guest + respawns rhypedb via `RHYPEDB_RESTORE_FROM`)
-/// and observes the DB REVERT to the backup state (`alpha` only) — proving admin-token
+/// and observes the DB REVERT to the backup state (`alpha` only), twice with the same snapshot — proving admin-token
 /// injection, the pull, tar validation, and a real in-guest restore respawn.
 ///
 /// It orchestrates the REAL binaries as subprocesses (like the other on-box tests locate
@@ -313,8 +313,9 @@ async fn managed_db_reach_plane_e2e() {
     // rhypedb, the pull of `/admin/backup/stream`, tar validation, and a real restore
     // (mutate the DB, restore the earlier snapshot, observe it revert).
     let mut backup_summary = String::new();
-    let mut after_beta = String::new();
-    let mut after_restore = String::new();
+    let mut after_beta = Vec::new();
+    let mut after_restore = Vec::new();
+    let mut restore_repeats = false;
     let mut rewrite_out = String::new();
     let mut rewrite_wrong_secret = 0u16;
     if probe_out == "users=alpha count=1" {
@@ -344,53 +345,63 @@ async fn managed_db_reach_plane_e2e() {
             Err(e) => eprintln!("[backup-e2e] backup failed: {e:#}"),
         }
 
-        // Mutate: add `beta`, so the DB (alpha+beta) now differs from the backup (alpha).
-        if let Ok(out) = tokio::process::Command::new(&probe)
-            .args([local.as_str(), "create", "beta"])
-            .output()
-            .await
-        {
-            after_beta = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        }
-
-        // RESTORE the earlier snapshot; the agent untars it in-guest + respawns rhypedb.
-        let restore_status = async {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut tar = backups.open_read("testproj", backup_id).await?;
-            let mut up = crate::db_ops::connect_agent_db_upgrade(
-                &db,
-                "/_jkbase/db/restore",
-                "jkbase-db-restore",
-            )
-            .await?;
-            tokio::io::copy(&mut tar, &mut up).await?;
-            up.shutdown().await?;
-            let mut status = String::new();
-            up.read_to_string(&mut status).await?;
-            Ok::<String, anyhow::Error>(status.trim().to_string())
-        }
-        .await;
-
-        match restore_status {
-            Ok(status) => {
-                // After restore, list the DB (retry across the DB respawn/warmup window).
-                let deadline = std::time::Instant::now() + Duration::from_secs(60);
-                while std::time::Instant::now() < deadline {
-                    if let Ok(out) = tokio::process::Command::new(&probe)
-                        .args([local.as_str(), "list"])
-                        .output()
-                        .await
-                    {
-                        let o = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        if out.status.success() && o.starts_with("users=") {
-                            after_restore = format!("restore={status} {o}");
-                            break;
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
-                }
+        // Twice the SAME backup: the engine skips the snapshot it restored last, so the second
+        // proves that the agent makes it take that again.
+        for _ in 0..2 {
+            // Mutate: add `beta`, so the DB (alpha+beta) now differs from the backup (alpha).
+            let mut mutated = String::new();
+            if let Ok(out) = tokio::process::Command::new(&probe)
+                .args([local.as_str(), "create", "beta"])
+                .output()
+                .await
+            {
+                mutated = String::from_utf8_lossy(&out.stdout).trim().to_string();
             }
-            Err(e) => eprintln!("[backup-e2e] restore failed: {e:#}"),
+            after_beta.push(mutated);
+
+            // RESTORE the snapshot; the agent untars it in-guest + respawns rhypedb.
+            let restore_status = async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut tar = backups.open_read("testproj", backup_id).await?;
+                let bytes = tar.metadata().await?.len();
+                let socket = crate::db_ops::connect_agent_socket((guest_ip, 80)).await?;
+                let (mut up, headers) = crate::db_ops::upgrade_agent(
+                    socket,
+                    &db,
+                    &format!("/_jkbase/db/restore?bytes={bytes}"),
+                    "jkbase-db-restore",
+                )
+                .await?;
+                restore_repeats = headers.contains_key(jkbase_common::DB_RESTORE_REPEATS_HEADER);
+                tokio::io::copy(&mut tar, &mut up).await?;
+                up.shutdown().await?;
+                let mut status = String::new();
+                up.read_to_string(&mut status).await?;
+                Ok::<String, anyhow::Error>(status.trim().to_string())
+            }
+            .await;
+
+            match restore_status {
+                Ok(status) => {
+                    // After restore, list the DB (retry across the DB respawn/warmup window).
+                    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                    while std::time::Instant::now() < deadline {
+                        if let Ok(out) = tokio::process::Command::new(&probe)
+                            .args([local.as_str(), "list"])
+                            .output()
+                            .await
+                        {
+                            let o = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            if out.status.success() && o.starts_with("users=") {
+                                after_restore.push(format!("restore={status} {o}"));
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                    }
+                }
+                Err(e) => eprintln!("[backup-e2e] restore failed: {e:#}"),
+            }
         }
 
         // REWRITE-COVERS over the agent's eth0 admin seam (the server executor's request,
@@ -451,14 +462,15 @@ async fn managed_db_reach_plane_e2e() {
          + host validation); got {backup_summary:?}"
     );
     assert_eq!(
-        after_beta, "users=alpha,beta count=2",
-        "mutation before restore must add `beta` (DB now differs from the backup)"
+        after_beta, ["users=alpha,beta count=2"; 2],
+        "mutation before each restore must add `beta` (DB now differs from the backup)"
     );
     assert_eq!(
-        after_restore, "restore=ok users=alpha count=1",
+        after_restore, ["restore=ok users=alpha count=1"; 2],
         "restore must push the snapshot to the agent, respawn rhypedb from it, and REVERT the \
-         DB to the backup state (alpha only, beta gone)"
+         DB to the backup state (alpha only, beta gone), also when it was the last one restored"
     );
+    assert!(restore_repeats, "the agent must say that its `ok` means that");
     println!(
         "PASS: backup+restore e2e — {backup_summary:?}; post-mutation {after_beta:?}; \
          post-restore {after_restore:?}"
