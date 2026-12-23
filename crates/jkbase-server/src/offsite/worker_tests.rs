@@ -315,19 +315,6 @@ async fn a_delete_sends_a_retire_note_then_the_control_store_once() {
     assert_eq!(h.provider.keys().len(), before + 2);
 }
 
-/// A control-store copy dated a month ahead, by a clock since set right, doesn't put off the
-/// next; that one is dated right, so it does.
-#[tokio::test]
-async fn a_control_store_copy_dated_in_the_future_puts_off_no_other() {
-    let mut h = harness().await;
-    let ahead = super::now_unix() + 30 * 24 * 3600;
-    h.store.record_control_store_sent(ahead).unwrap();
-    for _ in 0..2 {
-        h.worker.round(vec![]).await;
-        assert_eq!(h.provider.keys(), ["control-store"]);
-    }
-}
-
 #[tokio::test]
 async fn a_failing_provider_changes_nothing_and_the_next_round_catches_up() {
     let mut h = harness().await;
@@ -393,38 +380,6 @@ async fn a_tar_altered_on_disk_is_not_sent() {
     assert_eq!(h.provider.bodies("o/").len(), 1, "nothing uploaded");
     assert_eq!(h.store.list_backup_copies(&item).unwrap(), copies);
     assert!(h.work_dir_is_empty());
-}
-
-#[tokio::test]
-async fn the_control_store_goes_when_due_even_with_nothing_new() {
-    let mut h = harness().await;
-    h.worker.round(vec![]).await;
-    assert_eq!(h.provider.keys(), ["control-store"]);
-    h.worker.round(vec![]).await;
-    assert_eq!(h.provider.keys().len(), 1, "not again within the day");
-    h.store
-        .record_control_store_sent(now_unix() - CONTROL_STORE_EVERY_SECS)
-        .unwrap();
-    h.worker.round(vec![]).await;
-    assert_eq!(h.provider.keys().len(), 2);
-}
-
-/// One the keeper found bad is sent again at once, and once.
-#[tokio::test]
-async fn a_control_store_copy_found_bad_is_sent_again() {
-    let mut h = harness().await;
-    h.store.record_control_store_sent(now_unix() - 60).unwrap();
-    h.worker.round(vec![]).await;
-    assert!(h.provider.keys().is_empty());
-    let state = jkbase_control::store::KeeperState {
-        control_bad_unix: Some(now_unix() - 30),
-        ..Default::default()
-    };
-    h.store.put_keeper_state(&state).unwrap();
-    for _ in 0..2 {
-        h.worker.round(vec![]).await;
-        assert_eq!(h.provider.keys(), ["control-store"]);
-    }
 }
 
 #[tokio::test]
@@ -531,66 +486,6 @@ async fn a_bad_retire_queue_entry_does_not_hold_up_the_rest() {
     assert_eq!(h.worker.send_retire_notes().await.unwrap(), 1);
     let note = open_retire_note(&h.keeper, &h.provider.bodies("t/")[0]).unwrap();
     assert_eq!(note.item, item);
-}
-
-/// With `[hourly]`, the control store also goes to the hourly bucket: at most once in the
-/// hour, again after it only if its bytes changed, and never as the nightly copy (its clock
-/// and the pending keys are untouched: a key is safe only in a copy kept 30 days).
-#[tokio::test]
-async fn the_hourly_control_store_goes_hourly_and_only_when_changed() {
-    let mut h = harness().await;
-    let hourly = Arc::<Provider>::default();
-    hourly.lock_days.store(2, Ordering::SeqCst);
-    let s3 = S3Client::new(S3Config {
-        endpoint: serve(hourly.clone()).await,
-        region: "r".into(),
-        bucket: "b".into(),
-        access_key: "AK-H".into(),
-        secret_key: "SK".into(),
-        allow_http: true,
-        forbid_host: None,
-    })
-    .unwrap();
-    h.worker.hourly_locked = true;
-    h.worker.setup.hourly = Some(
-        jkbase_backup::Sender::new(
-            s3,
-            vec![h.keeper.to_public()],
-            StorageClass::Standard,
-            h.worker.setup.work_dir.clone(),
-        )
-        .unwrap(),
-    );
-    let job = h.project_with_tar("p1");
-    let keys = &h.worker.setup.keys;
-    h.store
-        .ensure_project_data_key("p1", &job.generation, &keys.host_key, &keys.recovery)
-        .unwrap();
-
-    h.worker.send_hourly_control_store().await.unwrap();
-    assert_eq!(hourly.keys(), ["control-store"]);
-    assert!(
-        h.provider.keys().is_empty(),
-        "nothing in the nightly bucket"
-    );
-    assert_eq!(h.store.control_store_sent_unix().unwrap(), None);
-    assert_eq!(h.store.pending_project_data_keys().unwrap().len(), 1);
-    assert!(h.work_dir_is_empty());
-
-    h.worker.send_hourly_control_store().await.unwrap();
-    assert_eq!(hourly.keys().len(), 1, "not again within the hour");
-    let rewind = |w: &mut Worker| {
-        let (_, hash) = w.hourly_sent.unwrap();
-        w.hourly_sent = Some((Instant::now() - HOURLY_CONTROL_STORE_EVERY, hash));
-    };
-    rewind(&mut h.worker);
-    h.worker.send_hourly_control_store().await.unwrap();
-    assert_eq!(hourly.keys().len(), 1, "unchanged");
-    h.project_with_tar("p2");
-    rewind(&mut h.worker);
-    h.worker.send_hourly_control_store().await.unwrap();
-    assert_eq!(hourly.keys().len(), 2, "changed, an hour on");
-    assert!(h.work_dir_is_empty());
 }
 
 /// A bucket whose Object Lock isn't on, or keeps copies the wrong number of days, gets
@@ -705,3 +600,6 @@ async fn a_round_that_sends_nothing_still_tells_of_a_limit_reached() {
     );
     assert!(h.worker.pruned_unix.is_some());
 }
+
+#[path = "worker_control_tests.rs"]
+mod control;

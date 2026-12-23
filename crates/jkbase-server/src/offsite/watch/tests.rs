@@ -372,7 +372,7 @@ async fn what_the_keeper_says_is_passed_on() {
     r.deletion = Deletion::Blocked(vec!["the listing was cut off".into()]);
     r.alerts = (0..150)
         .map(|n| Alert::Keeper {
-            message: format!("trouble {n}\x1b"),
+            message: format!("trouble {n}\x1b{}", "é".repeat(MESSAGE_BYTES)),
         })
         .collect();
     r.kept = Some(Kept {
@@ -385,15 +385,14 @@ async fn what_the_keeper_says_is_passed_on() {
     });
     r.large_deletion = Some(Email {
         subject: "40% of all files".into(),
-        body: format!("why{}", "é".repeat(EMAIL_BYTES)),
+        body: "why".into(),
     });
     b.leave(&r);
     let s = b.look(b.now).await;
     assert!(says(&s, "trouble 0") && says(&s, "130 more things"));
     assert!(!says(&s, "\x1b") && !says(&s, "trouble 20"));
     assert!(says(&s, "40% of all files"));
-    let body = &s.large_deletions[0].body;
-    assert!(body.starts_with("why") && body.len() <= EMAIL_BYTES);
+    assert_eq!(s.large_deletions[0].body, "why");
     let seen = s.last_report.unwrap();
     assert_eq!(seen.blocked_by, ["the listing was cut off"]);
     assert_eq!(seen.nightly.unwrap().bytes, 3);

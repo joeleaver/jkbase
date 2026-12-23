@@ -44,9 +44,9 @@ const VERDICTS_AT_ONCE: usize = 500;
 /// Of a report's alerts, how many are remembered: the keeper's own, and those about one thing.
 const MOST_OWN: usize = 100;
 const MOST_ABOUT_THINGS: usize = 2_000;
-/// The longest message and email remembered: this row is written with every report.
+/// The longest message remembered: this row is written with every report. (An email's length is
+/// bounded by [`KeeperReport::verify`].)
 const MESSAGE_BYTES: usize = 1_000;
-const EMAIL_BYTES: usize = 64 << 10;
 /// Problems listed in the status.
 const MOST_PROBLEMS: usize = 500;
 /// Bad copies logged from one report.
@@ -251,9 +251,7 @@ impl Watch {
             why.truncate(MOST_OWN);
             why.iter_mut().for_each(|w| clip(w, MESSAGE_BYTES));
         }
-        if let Some(mut email) = r.large_deletion {
-            clip(&mut email.subject, MESSAGE_BYTES);
-            clip(&mut email.body, EMAIL_BYTES);
+        if let Some(email) = r.large_deletion {
             state.emails.push((now, r.run_unix, email));
         }
         state.last = Some(TakenReport {
