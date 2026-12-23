@@ -259,7 +259,7 @@ separate program that runs once a day. Only it can extend locks and delete, and 
 **For now the keeper runs on the production machine** (Joe, 2026-12-17: there is no other suitable one). It has its own system user, service and
 key file, and the server never loads that key. So an ordinary bug in the server can't delete backups. **A break-in can**, once the locks
 run out: jkbase-server itself runs as root, so anyone running code in it can read every file on the machine, the keeper's key included. The locks are then the only protection: about 30 days to notice. The keeper
-uses nothing else on the machine, so it can move to another one later by moving its key and notes.
+uses nothing else on the machine, so it can move to another one later by moving its key and notes. Running it: [keeper.md](keeper.md).
 
 1. **Sent.** The bucket locks every new file for 30 days in **Compliance mode**: nobody can shorten that, not even
    the account's own credentials. (Governance mode can be bypassed.) The server isn't allowed to choose lock dates.
@@ -268,12 +268,12 @@ uses nothing else on the machine, so it can move to another one later by moving 
    Tenants wrote these bytes, so they are only opened inside a throwaway microVM. Checks run one at a time, at the lowest disk and CPU priority, so
    customers' sites don't slow down.
 3. **Kept.** A copy is kept for 30 days after its upload. **The newest good copy of each item is kept however old it is**, or the
-   newest copy if none has ever passed. So backups that fail, stop or turn out bad never push out the last good one. (Today's
+   newest copy if none has ever passed (then also the newest not found bad). So backups that fail, stop or turn out bad never push out the last good one. (Today's
    `prune_db_backups` also ignores age, but it counts backups nobody has checked.) Each day the keeper
    extends the lock on the record and every file a kept copy names, to the day that copy may go. For the newest good copy that is always 30 days ahead.
 4. **Retired.** When a project, database or disk is deleted, the host writes a **retire note** for the item, unless no copy of it was ever started. Missing copies never
    mean "deleted"; only a note does. Extension stops at once, and 30 days later every copy goes, the last good one included.
-5. **Gone.** The keeper deletes a file when its lock has run out and no kept copy names it. It deletes each version by its id. Because a
+5. **Gone.** The keeper deletes a file when its lock has run out and no copy still in the bucket names it, so a copy goes before its files. It deletes each version by its id. Because a
    segment lives exactly as long as the copies that name it, an old index can always be restored with its files.
 
 A deleted file or mailbox needs no note: the next good copy no longer names it, and the older ones are gone 30 days later.
@@ -404,6 +404,8 @@ The keeper alerts when an item has no new copy for two days, or no good one for 
   An index record also names part lists, sealed like any other file, whose keys are in the record, so the recovery key alone opens them. An hourly record's
   lists are its own, in the hourly bucket, and the nightly ones, in the nightly bucket. The keeper expands every list as if the record named its parts.
 - **Its own notes:** what passed, and when. If it loses them, it deletes nothing until every item has been checked again.
+- **Nothing, when in doubt.** It also deletes nothing if any part of a listing is missing, if a record can't be opened (until a person gives that one up in its config),
+  if a copy that was good has lost files, if a copy is gone whose lock still runs, or if its clock and OVH's differ by over 10 minutes. With the clock in doubt it extends nothing either.
 
 **If the server has a bug,** or someone breaks into a part of it that isn't root, such as the mail service, it can add bad copies and false notes but can't delete anything:
 
@@ -412,7 +414,7 @@ The keeper alerts when an item has no new copy for two days, or no good one for 
 - A mistake must last 30 days to have any effect. If a later good copy names a file again, it stays. If copies still arrive for a retired item,
   the note is ignored and we are alerted.
 - **Large deletions go through without asking, but send an email.** Joe chose not to approve them (2026-12-17). Each day the keeper adds up what is newly due to
-  go. Over 10% of the items or bytes in the newest good copies, or more than double the usual growth, sends one email that day, up to 30 days before anything is deleted.
+  go. Over 10% of the items or bytes in the newest good copies, or more than double the usual growth (a month's mean, at least 1% of what is kept, once there is a week of it), sends one email that day, up to 30 days before anything is deleted.
 - One switch stops all deletion while we investigate. Locks keep being extended.
 
 **If someone breaks into jkbase-server, or gets root any other way,** they can stop new backups, send false emails, read the backups, and delete each file when its lock runs out.
@@ -712,7 +714,8 @@ OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
   - **OVH has no bucket policies** (every call returns 501). Each key is limited by its own user policy alone.
   - **The keeper's key isn't the bucket owner's:** list, read, read and extend locks, and delete. OVH has no `s3:DeleteObjectVersion`, so it needs
     `s3:DeleteObject`, which also lets it add delete markers. Those hide nothing a record names, because records name exact versions,
-    and the keeper removes any marker it finds.
+    and the keeper removes any marker it finds. It also needs `s3:GetBucketObjectLockConfiguration`, to notice a bucket whose default lock was changed;
+    the trial's key didn't have it.
   - **Lock length can't be capped** (above). Extending locks is fast: about 530 files a second at 64 to 128 at once, with no throttling.
   - **The outside check's key works:** it can list and read lock dates, and gets 403 on reads, deletes, uploads and lock changes. Listings carry no lock dates,
     so it reads each file's retention, one request per file.
