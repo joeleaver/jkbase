@@ -63,7 +63,11 @@ async fn a_marked_file_waits_on_and_is_passed_over_when_asked() {
         ("b".to_string(), Some(200)),
         ("c".to_string(), None),
     );
-    assert_eq!(batch(1, 0).await, [c.clone()], "the held take no room");
+    assert_eq!(
+        batch(1, 0).await,
+        std::slice::from_ref(&c),
+        "the held take no room"
+    );
     assert_eq!(batch(9, 100).await, [a.clone(), c.clone()]);
     assert_eq!(batch(9, 200).await, [a, b, c]);
     assert_eq!(s.next_backup_batch(9).await.unwrap().len(), 3);
