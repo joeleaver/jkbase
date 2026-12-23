@@ -6,13 +6,13 @@
 //! VM serving it, then talk to its agent's eth0 `/_jkbase/db/*` seam with the per-deploy splice
 //! secret. The DB stays loopback-only and the admin token never leaves the guest.
 
+use crate::db_backup_prune::prune;
 use crate::db_backup_store::BackupStore;
-use crate::db_retention::to_prune;
 use crate::log_shipper::LogShipper;
 use crate::platform::PlatformState;
 use crate::wake::wake_db_reach;
 use anyhow::{Context, Result};
-use jkbase_control::store::{DbBackup, Store};
+use jkbase_control::store::Store;
 use jkbase_proxy::{DbReach, DomainMap};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -357,7 +357,7 @@ pub(crate) async fn run_permitted_backup(
     }
     // Prune on EVERY outcome so a run of failures can't fill the per-project row cap and
     // permanently disable backups for the project.
-    prune_db_backups(&ctx.store, &ctx.backups, project_id).await;
+    prune(&ctx.store, &ctx.backups, project_id).await;
 }
 
 /// Offer a completed backup to the off-host job. Managed databases are always copied, whatever
@@ -410,67 +410,9 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Bound the per-project catalog ([`to_prune`]), deleting rows along with their blobs. Run after
-/// every attempt, so a run of failures can't wedge the row cap and disable backups.
-async fn prune_db_backups(store: &Store, files: &BackupStore, project_id: &str) {
-    let Ok(backups) = store.list_db_backups(project_id) else {
-        return;
-    };
-    let has_file = |b: &DbBackup| files.has_file(project_id, &b.backup_id);
-    for b in to_prune(backups, now_ms(), has_file) {
-        let _ = files.delete(project_id, &b.backup_id).await;
-        let _ = store.delete_db_backup(project_id, &b.backup_id);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jkbase_control::store::{BackupStatus, PlacedBackup, Project, ProjectState};
-
-    /// Of what `restore-db` was cut off placing, the server deletes only what holds nothing.
-    #[tokio::test]
-    async fn pruning_keeps_an_unfinished_placed_backup_that_is_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("c.redb")).unwrap();
-        let project = Project {
-            id: "p".into(),
-            name: "p".into(),
-            tenant_id: Some("t".into()),
-            current_version: None,
-            state: ProjectState::Stopped,
-            vm_ip: None,
-            domains: Vec::new(),
-            generation: None,
-            offsite_backup: false,
-        };
-        store.create_project(&project).unwrap();
-        let generation = store.project_generation("p").unwrap().unwrap();
-        for backup_id in ["whole", "none"] {
-            store
-                .place_db_backup(PlacedBackup {
-                    project_id: "p",
-                    generation: &generation,
-                    backup_id,
-                    record: backup_id,
-                    taken_unix: 1,
-                    size_bytes: 1,
-                    summary: "",
-                })
-                .unwrap();
-        }
-        let files = BackupStore::new(dir.path());
-        let file = files.committed_path("p", "whole").unwrap();
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, b"x").unwrap();
-
-        prune_db_backups(&store, &files, "p").await;
-        let left = store.list_db_backups("p").unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].backup_id, "whole");
-        assert_eq!(left[0].status, BackupStatus::Pending);
-        assert!(file.exists());
-    }
 
     /// A socket from the shared connect helper (what both host→agent DB paths use) carries the
     /// keepalive with the intended timing.

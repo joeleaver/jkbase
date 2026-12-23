@@ -33,31 +33,42 @@ const PAUSES_MS: [u64; 6] = [
 /// are pauses. They don't take a Complete one's place, nor, with [`KEEP`], reach the cap.
 const FAILED_KEEP: usize = PAUSES_MS.len();
 
-/// Retained damaged ones per project, the newest: they are of no use unless their file is put back,
-/// so they take no good one's place, but their owner sees what became of them.
-const DAMAGED_KEEP: usize = 4;
-const _: () = assert!(KEEP + FAILED_KEEP + DAMAGED_KEEP < Store::MAX_DB_BACKUPS_PER_PROJECT);
+/// Retained damaged ones per project whose file is there, the newest: they take no good one's place,
+/// and are of no use, but their owner sees what became of them, and they too count as failures.
+/// One whose file is gone takes no room, and that may come back: it stays as long as it would have
+/// if it were good, while [`KEEP`] newer ones, good or not, aren't there.
+const DAMAGED_KEEP: usize = PAUSES_MS.len();
+const _: () = assert!(KEEP + KEEP + FAILED_KEEP + DAMAGED_KEEP < Store::MAX_DB_BACKUPS_PER_PROJECT);
 
-/// The backups to delete: Complete, damaged and Failed ones past their bound, and what a crash left
-/// `Pending`. An in-flight one is never deleted out from under its running pull. `has_file`: its
-/// file, which only a whole one gets, is there.
+/// The backups to delete, newest first: Complete, damaged and Failed ones past their bound, and
+/// what a crash left `Pending`. The damaged ones are to be looked at again before: nothing is
+/// deleted for its mark alone (`db_backup_prune`). An in-flight one is never deleted out from under
+/// its running pull. `has_file`: its file, which only a whole one gets, is there.
 pub(crate) fn to_prune(
     mut backups: Vec<DbBackup>,
     now_ms: u64,
     has_file: impl Fn(&DbBackup) -> bool,
 ) -> Vec<DbBackup> {
     backups.sort_by_key(|b| Reverse(b.retained_from_ms()));
-    let (mut complete, mut damaged, mut failed) = (0, 0, 0);
+    let (mut good, mut damaged, mut failed) = (0, 0, 0);
+    // Complete ones, good or damaged.
+    let mut whole = 0;
     backups.retain(|b| {
         let keep = match b.status {
             BackupStatus::Complete if b.is_waiting() => true,
             BackupStatus::Complete if b.is_damaged() => {
-                damaged += 1;
-                damaged <= DAMAGED_KEEP
+                whole += 1;
+                if has_file(b) {
+                    damaged += 1;
+                    damaged <= DAMAGED_KEEP
+                } else {
+                    whole <= KEEP
+                }
             }
             BackupStatus::Complete => {
-                complete += 1;
-                complete <= KEEP
+                whole += 1;
+                good += 1;
+                good <= KEEP
             }
             // `restore-db` runs only while the server doesn't, so it was cut off.
             BackupStatus::Pending if b.off_host.is_some() => has_file(b),
@@ -76,16 +87,27 @@ pub(crate) fn to_prune(
 
 /// Whether an automatic backup is due: a day after the last good one began, or, if attempts failed
 /// since, after a pause that grows with their number ([`PAUSES_MS`]). `Some` if so, with that
-/// number. One damaged since is not good: the next is due as if it had never been. A placed backup
-/// is no attempt: it says nothing of the database the project has now.
+/// number. One damaged since is not good: the next is due as if it had never been. If it was within
+/// a day of being made, it counts as a failure: a disk that spoils each new one would else have
+/// them made without end. One that went bad later says nothing of those made now. A placed backup is
+/// no attempt: it says nothing of the database the project has now.
 pub(crate) fn failures_before(backups: &[DbBackup], now_ms: u64) -> Option<usize> {
-    let began = |is: fn(&DbBackup) -> bool| {
-        let own = backups.iter().filter(|b| b.off_host.is_none());
+    fn began<'a>(
+        of: &'a [DbBackup],
+        is: impl Fn(&DbBackup) -> bool + 'a,
+    ) -> impl Iterator<Item = u64> + 'a {
+        let own = of.iter().filter(|b| b.off_host.is_none());
         own.filter(move |b| is(b)).map(|b| b.created_at_ms)
+    }
+    let good = began(backups, DbBackup::is_good).max();
+    let spoilt = |b: &DbBackup| {
+        let soon = |at: u64| at.saturating_sub(b.created_at_ms) < INTERVAL_MS;
+        b.is_damaged() && b.damaged_at_ms.is_some_and(soon)
     };
-    let good = began(DbBackup::is_good).max();
-    let since =
-        began(|b| b.status == BackupStatus::Failed).filter(|at| good.is_none_or(|g| *at > g));
+    let since = began(backups, move |b| {
+        b.status == BackupStatus::Failed || spoilt(b)
+    })
+    .filter(|at| good.is_none_or(|g| *at > g));
     let (failures, last) = since.fold((0, None), |(n, last), at| (n + 1, last.max(Some(at))));
     let past = |at: Option<u64>, pause| at.is_none_or(|at| now_ms.saturating_sub(at) >= pause);
     let pause = PAUSES_MS[failures.clamp(1, PAUSES_MS.len()) - 1];
@@ -166,18 +188,61 @@ mod tests {
         for bad in &mut all[..6] {
             *bad = damaged(bad.clone());
         }
-        assert_eq!(pruned(&all), ["n04", "n05"]);
+        assert_eq!(pruned(&all), [] as [&str; 0]);
+        for bad in &mut all[6..8] {
+            *bad = damaged(bad.clone());
+        }
+        assert_eq!(pruned(&all), ["n06", "n07"]);
         // All that is left of a lost database, whose file may be brought back.
         all.push(damaged(placed("lost", NOW - 100 * DAY, None)));
-        assert_eq!(pruned(&all), ["n04", "n05"]);
+        assert_eq!(pruned(&all), ["n06", "n07"]);
+    }
+
+    /// As when a folder was away, and a new one was begun in its place.
+    #[test]
+    fn a_backup_whose_file_is_gone_stays_as_long_as_a_good_one() {
+        let mut all = nights(16);
+        for gone in &mut all[2..] {
+            *gone = damaged(gone.clone());
+        }
+        let ids = |of: Vec<DbBackup>| of.into_iter().map(|b| b.backup_id).collect::<Vec<_>>();
+        assert_eq!(ids(to_prune(all, NOW, |_| false)), ["n14", "n15"]);
     }
 
     #[test]
     fn a_backup_is_due_when_the_last_was_damaged() {
         let mut all = nights(2);
         assert_eq!(failures_before(&all, NOW), None);
+        // After a pause, had the damage come at once.
         all[0] = damaged(all[0].clone());
+        assert_eq!(failures_before(&all, NOW), None);
+        assert_eq!(failures_before(&all, NOW + HOUR_MS / 2), Some(1));
+        // At once, if those made now may well stay good.
+        let mut all = nights(14);
+        for (i, bad) in all.iter_mut().enumerate() {
+            *bad = damaged(bad.clone());
+            bad.created_at_ms = NOW - (i as u64 + 1) * DAY;
+        }
         assert_eq!(failures_before(&all, NOW), Some(0));
+    }
+
+    /// Each is found damaged as soon as it is made.
+    #[test]
+    fn a_disk_that_spoils_every_backup_is_given_pauses_that_grow_to_a_day() {
+        let (mut all, mut now, mut gaps) = (nights(2).split_off(1), NOW, Vec::new());
+        for i in 0..9 {
+            let from = now;
+            while failures_before(&all, now).is_none() {
+                now += HOUR_MS / 4;
+            }
+            gaps.push((now - from) as f64 / HOUR_MS as f64);
+            let mut bad = taken_here(&format!("b{i}"), now, BackupStatus::Complete);
+            bad.damaged_at_ms = Some(now + 1);
+            all.push(bad);
+            let gone = to_prune(all.clone(), now, |_| true);
+            all.retain(|b| gone.iter().all(|g| g.backup_id != b.backup_id));
+        }
+        assert_eq!(gaps, [0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 24.0, 24.0, 24.0]);
     }
 
     #[test]

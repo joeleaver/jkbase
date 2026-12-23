@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use jkbase_control::api::{AppState, router};
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
-use jkbase_control::store::{BackupStatus, DbRestore, Project, ProjectState, Store};
+use jkbase_control::store::{BackupStatus, DbRestore, FileFound, Project, ProjectState, Store};
 use serde_json::{Value, json};
 
 struct Harness {
@@ -138,6 +138,8 @@ async fn the_owner_learns_how_a_restore_ended() {
     // What CLIs before `restore_id` go by.
     assert_eq!(started["status"], "started");
     assert_eq!(started["backup_id"], "whole");
+    // What the CLI waits by.
+    assert!(started["limit_secs"].as_u64().unwrap() >= 2 * 60 * 60);
     let id = started["restore_id"].as_str().unwrap().to_string();
     assert_eq!(h.begun.lock().unwrap()[0].restore_id, id);
 
@@ -235,7 +237,9 @@ async fn a_damaged_backup_is_listed_as_that_and_refused() {
     assert_eq!(listed().await, (json!("complete"), json!(false)));
 
     let row = h.store.get_db_backup("app", "whole").unwrap().unwrap();
-    h.store.record_db_backup_check(&row, 1, true).unwrap();
+    h.store
+        .record_db_backup_check(&row, 1, FileFound::OtherBytes)
+        .unwrap();
     assert_eq!(listed().await, (json!("damaged"), json!(false)));
     let (code, refused) = h.start(&h.token, "whole").await;
     assert_eq!(code, 409);
@@ -244,6 +248,8 @@ async fn a_damaged_backup_is_listed_as_that_and_refused() {
     assert_eq!(h.last(&h.token).await.1, Value::Null);
     assert!(h.begun.lock().unwrap().is_empty());
 
-    h.store.record_db_backup_check(&row, 2, false).unwrap();
+    h.store
+        .record_db_backup_check(&row, 2, FileFound::Good)
+        .unwrap();
     assert_eq!(h.start(&h.token, "whole").await.0, 202);
 }

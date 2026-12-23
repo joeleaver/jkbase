@@ -180,10 +180,13 @@ async fn a_restore_that_hangs_or_panics_ends() {
     assert!(hung.told.starts_with("it took too long, and was given up"));
     assert!(hung.told.contains("finishes restoring"), "it may");
     let panics = async { panic!("at the server's internals") };
-    let told = to_an_end(DEADLINE, panics).await.unwrap_err().told;
+    let told = to_an_end(Duration::from_secs(60), panics)
+        .await
+        .unwrap_err()
+        .told;
     assert_eq!(told, "the server failed while restoring");
     assert!(
-        to_an_end(DEADLINE, async { Ok(Restored::Yes) })
+        to_an_end(Duration::from_secs(60), async { Ok(Restored::Yes) })
             .await
             .is_ok()
     );
@@ -334,7 +337,11 @@ async fn a_damaged_file_is_found_before_anything_is_touched() {
     store.create_db_backup("p", "t", "b", "p/b.tar").unwrap();
     let ctx = ctx(dir.path(), &store);
     let file = ctx.backups.committed_path("p", "b").unwrap();
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let folder = file.parent().unwrap();
+    std::fs::create_dir_all(folder).unwrap();
+    // Another backup's: else a missing file would be a missing folder.
+    let other = folder.join("other.tar");
+    std::fs::write(&other, b"x").unwrap();
     let _locked = ctx.platform.clone().lock_owned().await;
     let run = async || {
         let run = run_db_restore(ctx.clone(), "p".into(), begin(&store));
@@ -388,6 +395,11 @@ async fn a_damaged_file_is_found_before_anything_is_touched() {
         }
     }
 
+    // With all others gone too, the disk may just not be mounted.
+    stored(true);
+    std::fs::remove_file(&other).unwrap();
+    assert_eq!(run().await, (Some(UNREADABLE.to_string()), false));
+
     // One that can't be read is not known to be damaged.
     std::fs::create_dir(&file).unwrap();
     let length = file.metadata().unwrap().len();
@@ -436,4 +448,39 @@ async fn a_file_that_changes_as_it_is_sent_does_not_arrive() {
             assert!(got < tar.len().max(1), "its end was sent");
         }
     }
+}
+
+/// Without a connection to reset, which would hide from the guest what had been sent.
+#[tokio::test]
+async fn the_end_of_an_altered_file_is_never_sent() {
+    const CHUNK: usize = 64 * 1024;
+    let good = vec![7u8; 2 * CHUNK + 5];
+    for at in [0, good.len() - 1] {
+        let mut bad = good.clone();
+        bad[at] ^= 1;
+        let (ours, mut guest) = tokio::io::duplex(1 << 20);
+        let sent = push(&bad[..], bad.len() as u64, Some(&sha256(&good)), ours).await;
+        assert!(sent.unwrap_err().cause.is::<Altered>());
+        let mut got = Vec::new();
+        guest.read_to_end(&mut got).await.unwrap();
+        assert!(got.len() < bad.len(), "its end was sent");
+        assert!(bad.starts_with(&got));
+    }
+}
+
+/// Its own checks take none of the guest's two hours, at 4 MiB/s.
+#[test]
+fn a_larger_backup_is_given_the_time_to_check_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("c.redb")).unwrap();
+    project(&store);
+    store.create_db_backup("p", "t", "b", "p/b.tar").unwrap();
+    let minutes = || limit(&store, "p", "b").as_secs() / 60;
+    assert_eq!(minutes(), 120);
+    let largest = crate::db_ops::MAX_DB_BACKUP_BYTES;
+    store
+        .complete_db_backup("p", "b", largest, "aa", "")
+        .unwrap();
+    // Four reads of 68 minutes.
+    assert_eq!(minutes(), 120 + 273);
 }

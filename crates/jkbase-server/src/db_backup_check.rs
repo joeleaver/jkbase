@@ -1,23 +1,32 @@
-//! Whether a local managed-DB backup still is what was stored: asked before each restore, and of
-//! every backup from time to time, so that a damaged one is known while others are left to restore.
+//! Whether a local managed-DB backup still is what was stored: asked before each restore, before a
+//! damaged one is deleted (`db_backup_prune`), and of every backup from time to time, so that a
+//! damaged one is known while others are left to restore.
 //!
 //! - **A file proves its damage, a failed read doesn't**: one that is gone, of another length, or
 //!   of other bytes, twice read from the disk. After an error the row stays as it is.
+//! - **All files of a project gone at once prove nothing of any**: their folder is away, not mounted
+//!   yet or moved, and may come back. That is a fault of the machine, for the log
+//!   ([`Found::Away`]).
 //! - **A backup without a checksum** (from before they were kept) can only be missed or be of
 //!   another length.
-//! - **A mark isn't for ever**: a file put back, or read well after all, clears it.
+//! - **A mark isn't for ever**: a file put back, or read well after all, clears it. One that was
+//!   gone, or of another length, is read as soon as it is as long as it should be, whatever its
+//!   times say: a folder that comes back leaves them as they were.
 //! - **The round costs tenants nothing**: its thread is served by the disk only when nobody else
 //!   asks, it reads one file at a time at [`RATE`], and leaves nothing in the page cache.
+//! - **One bad backup hides no other**: a row that can't be read, or a panic, costs that one's check.
 
 use crate::db_backup_store::BackupStore;
 use crate::db_ops::now_ms;
 use anyhow::{Context, Result};
-use jkbase_control::store::{BackupStatus, DbBackup, Store};
+use futures_util::FutureExt;
+use jkbase_control::store::{BackupStatus, DbBackup, FileFound, Store};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs::File;
@@ -51,8 +60,24 @@ pub(crate) enum Look {
 pub(crate) enum Found {
     /// Nothing is wrong with it as far as was looked. At its start.
     Sound(File),
-    /// Why it can't be what was stored. For the log.
-    Damaged(String),
+    Damaged(Damage),
+    /// Neither it nor any other of its project's is there. Why, for the log.
+    Away(String),
+}
+
+/// How a file isn't what was stored.
+#[derive(Debug)]
+pub(crate) struct Damage {
+    found: FileFound,
+    /// For the log.
+    pub(crate) why: String,
+}
+
+impl Found {
+    fn misfit(why: String) -> Self {
+        let found = FileFound::GoneOrResized;
+        Self::Damaged(Damage { found, why })
+    }
 }
 
 /// Look at `backup`'s file. An error says nothing of the file.
@@ -60,14 +85,24 @@ pub(crate) async fn look(files: &BackupStore, backup: &DbBackup, how: Look) -> R
     let opened = files.open_read(&backup.project_id, &backup.backup_id).await;
     let mut file = match opened {
         Ok(f) => f,
-        Err(e) if is_not_found(&e) => return Ok(Found::Damaged("its file is gone".into())),
+        Err(e) if is_not_found(&e) => {
+            return Ok(match files.committed(&backup.project_id).await {
+                // It came back as we looked.
+                Ok(there) if there.contains(&backup.backup_id) => {
+                    Found::Away("its file comes and goes".into())
+                }
+                Ok(there) if !there.is_empty() => Found::misfit("its file is gone".into()),
+                Ok(_) => Found::Away("no backup file is in the project's folder".into()),
+                Err(e) => Found::Away(format!("{e:#}")),
+            });
+        }
         Err(e) => return Err(e),
     };
     let is = file.metadata().await.context("look at the backup")?.len();
     // A row that has a checksum has the length; older ones may not.
     if is != backup.size_bytes && (backup.size_bytes > 0 || backup.sha256.is_some()) {
         let was = backup.size_bytes;
-        return Ok(Found::Damaged(format!("{is} bytes long, stored as {was}")));
+        return Ok(Found::misfit(format!("{is} bytes long, stored as {was}")));
     }
     let (Some(stored), true) = (&backup.sha256, how != Look::Length) else {
         return Ok(Found::Sound(file));
@@ -86,7 +121,10 @@ pub(crate) async fn look(files: &BackupStore, backup: &DbBackup, how: Look) -> R
             return Ok(Found::Sound(file));
         }
     }
-    Ok(Found::Damaged("its bytes are not those stored".into()))
+    Ok(Found::Damaged(Damage {
+        found: FileFound::OtherBytes,
+        why: "its bytes are not those stored".into(),
+    }))
 }
 
 fn is_not_found(e: &anyhow::Error) -> bool {
@@ -123,15 +161,16 @@ fn forget_cached(file: &File) {
 }
 
 /// Put on record what a look begun at `at_ms` found of `backup`'s file.
-pub(crate) fn record(store: &Store, backup: &DbBackup, at_ms: u64, damaged: Option<&str>) {
+pub(crate) fn record(store: &Store, backup: &DbBackup, at_ms: u64, damaged: Option<&Damage>) {
     // One without a checksum has nothing to note but a change.
     if backup.is_damaged() == damaged.is_some() && backup.sha256.is_none() {
         return;
     }
     let (project, id) = (&backup.project_id, &backup.backup_id);
-    match store.record_db_backup_check(backup, at_ms, damaged.is_some()) {
+    let found = damaged.map_or(FileFound::Good, |d| d.found);
+    match store.record_db_backup_check(backup, at_ms, found) {
         Ok(true) => match damaged {
-            Some(why) if !backup.is_damaged() => {
+            Some(Damage { why, .. }) if !backup.is_damaged() => {
                 error!(%project, backup = %id, why, "a managed-db backup is damaged: it can't be restored any more")
             }
             None if backup.is_damaged() => {
@@ -139,7 +178,7 @@ pub(crate) fn record(store: &Store, backup: &DbBackup, at_ms: u64, damaged: Opti
             }
             _ => {}
         },
-        // Deleted, or stored anew, meanwhile.
+        // Nothing new; or deleted, or stored anew, meanwhile.
         Ok(false) => {}
         Err(e) => {
             warn!(%project, backup = %id, error = %e, "what a check of a managed-db backup found is not on record")
@@ -158,7 +197,8 @@ pub(crate) fn start(store: Store, files: Arc<BackupStore>) -> std::io::Result<()
             .max_blocking_threads(1)
             .build();
         match rt {
-            Ok(rt) => rt.block_on(rounds(&store, &files)),
+            // It sleeps before each round, so one that always panics doesn't spin.
+            Ok(rt) => outlive_panics(|| rt.block_on(rounds(&store, &files))),
             Err(e) => error!(error = %e, "db backups are not checked: no runtime"),
         }
     };
@@ -166,6 +206,13 @@ pub(crate) fn start(store: Store, files: Arc<BackupStore>) -> std::io::Result<()
         .name("db-backup-check".into())
         .spawn(run)
         .map(|_| ())
+}
+
+/// Run `run` until it returns.
+fn outlive_panics(mut run: impl FnMut()) {
+    while catch_unwind(AssertUnwindSafe(&mut run)).is_err() {
+        error!("checking db backups failed in the server; it starts over");
+    }
 }
 
 async fn rounds(store: &Store, files: &BackupStore) {
@@ -187,40 +234,76 @@ async fn round(
     rate: u64,
 ) -> Result<()> {
     unread.retain(|_, at| clock().abs_diff(*at) < RETRY_MS);
-    for project in store.list_projects()? {
-        for listed in store.list_db_backups(&project.id)? {
-            // As it is by now: those before it may have taken hours.
-            let row = store.get_db_backup(&project.id, &listed.backup_id)?;
-            let Some(row) = row.filter(|r| r.status == BackupStatus::Complete) else {
-                continue;
-            };
-            let at = clock();
-            let read = !unread.contains_key(&row.backup_id)
-                && bytes_due(&row, changed_ms(files, &row).await, at);
-            let how = match read {
-                true => Look::Slowly(rate),
-                false => Look::Length,
-            };
-            match look(files, &row, how).await {
-                Ok(Found::Damaged(why)) if read || !row.is_damaged() => {
-                    record(store, &row, at, Some(&why));
-                }
-                // Its length alone clears only one that nothing more is known of.
-                Ok(Found::Sound(_)) if read || row.is_unchecked() => record(store, &row, at, None),
-                Ok(_) => {}
-                Err(e) => {
-                    unread.insert(row.backup_id.clone(), at);
-                    warn!(project = %project.id, backup = %row.backup_id, error = %format!("{e:#}"),
-                        "a managed-db backup could not be read, which says nothing of it; tried again later");
-                }
+    // The project whose files are away: once told is enough.
+    let mut away = None;
+    for (project, id) in store.db_backup_ids()? {
+        if away.as_ref() == Some(&project) {
+            continue;
+        }
+        let one = check(store, files, (&project, &id), unread, &clock, rate);
+        match AssertUnwindSafe(one).catch_unwind().await {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(why))) => {
+                error!(%project, why, "the managed-db backups of a project are not where they were stored: is their disk mounted? None is marked damaged for that, and none can be restored until they are back");
+                away = Some(project);
+            }
+            Ok(Err(e)) => {
+                warn!(%project, backup = %id, error = %format!("{e:#}"),
+                    "a managed-db backup could not be read, which says nothing of it; tried again later");
+            }
+            Err(_) => {
+                unread.insert(id.clone(), now_ms());
+                error!(%project, backup = %id, "checking a managed-db backup failed in the server; the others are checked");
             }
         }
     }
     Ok(())
 }
 
+/// Look at one backup, and put on record what is found. `Some`, and nothing on record, if all of
+/// its project's files are away.
+async fn check(
+    store: &Store,
+    files: &BackupStore,
+    (project, id): (&str, &str),
+    unread: &mut HashMap<String, u64>,
+    clock: &impl Fn() -> u64,
+    rate: u64,
+) -> Result<Option<String>> {
+    // As it is by now: those before it may have taken hours.
+    let row = store.get_db_backup(project, id).context("its record")?;
+    let Some(row) = row.filter(|r| r.status == BackupStatus::Complete) else {
+        return Ok(None);
+    };
+    let at = clock();
+    let read = !unread.contains_key(id) && bytes_due(&row, changed_ms(files, &row).await, at);
+    let how = match read {
+        true => Look::Slowly(rate),
+        false => Look::Length,
+    };
+    match look(files, &row, how).await {
+        Ok(Found::Damaged(damage)) => {
+            if damage.found == FileFound::GoneOrResized {
+                // What comes back is another file.
+                unread.remove(id);
+            }
+            record(store, &row, at, Some(&damage));
+        }
+        // Its length alone clears only one that nothing more is known of.
+        Ok(Found::Sound(_)) if read || row.is_unchecked() => record(store, &row, at, None),
+        Ok(Found::Sound(_)) => {}
+        Ok(Found::Away(why)) => return Ok(Some(why)),
+        Err(e) => {
+            unread.insert(id.to_string(), at);
+            return Err(e);
+        }
+    }
+    Ok(None)
+}
+
 /// Whether `backup`'s file, last `changed` then, is to be read whole at `now`: a week after it last
-/// was, or when one found damaged was changed since.
+/// was, when one found to be of other bytes was changed since, or when that is not on record: one
+/// that was gone or of another length ([`look`] reads none that still is).
 fn bytes_due(backup: &DbBackup, changed: Option<u64>, now: u64) -> bool {
     let Some(at) = backup.checked_at_ms else {
         return backup.sha256.is_some();
@@ -240,4 +323,4 @@ async fn changed_ms(files: &BackupStore, backup: &DbBackup) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

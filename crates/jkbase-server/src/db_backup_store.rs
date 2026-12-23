@@ -17,6 +17,7 @@
 
 use crate::db_backup_tar::validate_and_summarize;
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// A validated project id path component: non-empty, ≤63, `[a-z0-9-]` only — matches the
@@ -205,6 +206,20 @@ impl BackupStore {
     pub(crate) fn has_file(&self, project_id: &str, backup_id: &str) -> bool {
         let path = self.object_path(project_id, backup_id);
         path.is_ok_and(|p| p.try_exists().unwrap_or(true))
+    }
+
+    /// The ids of the backups whose tars are in the project's folder. An error if there is none.
+    pub(crate) async fn committed(&self, project_id: &str) -> Result<HashSet<String>> {
+        let dir = self.project_dir(project_id)?;
+        let listing = || format!("list the backups in {}", dir.display());
+        let mut entries = tokio::fs::read_dir(&dir).await.with_context(listing)?;
+        let mut ids = HashSet::new();
+        while let Some(e) = entries.next_entry().await.with_context(listing)? {
+            let name = e.file_name();
+            let id = name.to_str().and_then(|n| n.strip_suffix(".tar"));
+            ids.extend(id.filter(|id| is_valid_backup_id(id)).map(String::from));
+        }
+        Ok(ids)
     }
 
     /// Delete one committed backup (retention / on-demand prune).

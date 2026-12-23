@@ -244,12 +244,13 @@ fn a_backup_taken_here_is_stored_as_before() {
 /// What a row of today says of its file, an older server passes over.
 #[test]
 fn a_damaged_backup_is_not_good_until_its_file_is() {
+    use FileFound::*;
     let (store, path) = tmp_db();
     let id = store.create_db_backup_auto("p", "t").unwrap().backup_id;
     let row = || store.get_db_backup("p", &id).unwrap().unwrap();
     assert!(!row().is_good() && !row().is_unchecked());
     // A row still being written holds no file to speak of.
-    assert!(!store.record_db_backup_check(&row(), 5, true).unwrap());
+    assert!(!store.record_db_backup_check(&row(), 5, OtherBytes).unwrap());
 
     store.complete_db_backup("p", &id, 7, "aa", "sum").unwrap();
     let whole = row();
@@ -260,25 +261,39 @@ fn a_damaged_backup_is_not_good_until_its_file_is() {
     );
     assert!(whole.checked_at_ms.is_some());
 
-    assert!(store.record_db_backup_check(&whole, 5, true).unwrap());
-    assert!(store.record_db_backup_check(&whole, 9, true).unwrap());
+    assert!(store.record_db_backup_check(&whole, 5, OtherBytes).unwrap());
+    assert!(store.record_db_backup_check(&whole, 9, OtherBytes).unwrap());
     let bad = row();
     assert!(bad.is_damaged() && !bad.is_good());
     assert_eq!((bad.damaged_at_ms, bad.checked_at_ms), (Some(5), Some(9)));
     let stored = serde_json::to_value(&bad).unwrap();
     assert_eq!(stored["status"], "complete");
 
-    assert!(store.record_db_backup_check(&whole, 11, false).unwrap());
+    // Gone: its bytes are due as soon as it is back.
+    let gone = |at| store.record_db_backup_check(&whole, at, GoneOrResized);
+    assert!(gone(10).unwrap());
+    assert_eq!((row().damaged_at_ms, row().checked_at_ms), (Some(5), None));
+    assert!(!gone(11).unwrap(), "nothing new");
+
+    assert!(store.record_db_backup_check(&whole, 11, Good).unwrap());
     assert!(row().is_good());
     store.recheck_db_backup("p", &id).unwrap();
     assert_eq!(row().checked_at_ms, None);
 
     // Stored anew, or deleted, since it was looked at.
     store.complete_db_backup("p", &id, 7, "bb", "").unwrap();
-    assert!(!store.record_db_backup_check(&whole, 12, true).unwrap());
+    assert!(
+        !store
+            .record_db_backup_check(&whole, 12, OtherBytes)
+            .unwrap()
+    );
     assert!(row().is_good());
     store.delete_db_backup("p", &id).unwrap();
-    assert!(!store.record_db_backup_check(&whole, 12, true).unwrap());
+    assert!(
+        !store
+            .record_db_backup_check(&whole, 12, OtherBytes)
+            .unwrap()
+    );
     assert!(store.get_db_backup("p", &id).unwrap().is_none());
     let _ = std::fs::remove_file(path);
 }
@@ -334,5 +349,19 @@ fn an_off_host_copy_of_a_backup_is_known_by_its_bytes() {
     store.delete_project("p").unwrap();
     project(&store, "p", "t2");
     assert!(!store.has_off_host_copy(&row).unwrap());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn every_backup_is_listed_whatever_its_row_holds() {
+    let (store, path) = tmp_db();
+    for (project, id) in [("a", "bkp_1"), ("b", "bkp_2"), ("b", "bkp_3")] {
+        store.create_db_backup(project, "t", id, "k").unwrap();
+    }
+    store.break_db_backup_row("bkp_2");
+    assert!(store.get_db_backup("b", "bkp_2").is_err());
+    let all = store.db_backup_ids().unwrap();
+    let all: Vec<_> = all.iter().map(|(p, i)| (p.as_str(), i.as_str())).collect();
+    assert_eq!(all, [("b", "bkp_3"), ("b", "bkp_2"), ("a", "bkp_1")]);
     let _ = std::fs::remove_file(path);
 }

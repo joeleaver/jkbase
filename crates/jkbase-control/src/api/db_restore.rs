@@ -107,6 +107,7 @@ pub(super) async fn restore_db_backup(
         "status": "started",
         "backup_id": row.backup_id,
         "restore_id": row.restore_id,
+        "limit_secs": jkbase_common::db_restore_limit(backup.size_bytes).as_secs(),
     });
     cb(id, row);
     (StatusCode::ACCEPTED, Json(answer)).into_response()

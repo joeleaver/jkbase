@@ -31,8 +31,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::{info, warn};
 
-/// Far above what a full-size backup takes. `jkbase db restore` waits a little longer than this.
-const DEADLINE: Duration = Duration::from_secs(2 * 60 * 60);
 /// How much of the agent's answer is read, and how much of that the owner is shown.
 const ANSWER_BYTES: u64 = 4096;
 const ANSWER_SHOWN: usize = 200;
@@ -86,11 +84,17 @@ fn or_tell<T>(result: anyhow::Result<T>, told: &str) -> Result<T, Failed> {
 pub(crate) async fn run_db_restore(ctx: DbBackupCtx, project_id: String, row: DbRestore) {
     let store = ctx.store.clone();
     let (project, backup) = (project_id.clone(), row.backup_id.clone());
-    let done = to_an_end(DEADLINE, async move {
+    let done = to_an_end(limit(&store, &project, &backup), async move {
         held_awake(&ctx, &project, drive(&ctx, &project, &backup)).await
     })
     .await;
     end(&store, &project_id, &row, done);
+}
+
+/// How long restoring the backup may take. One whose row can't be read fails at once.
+fn limit(store: &Store, project_id: &str, backup_id: &str) -> Duration {
+    let row = store.get_db_backup(project_id, backup_id).ok().flatten();
+    jkbase_common::db_restore_limit(row.map_or(0, |b| b.size_bytes))
 }
 
 /// Run `restore` until it ends, by itself or not.
@@ -174,12 +178,13 @@ async fn checked(ctx: &DbBackupCtx, backup: &DbBackup) -> Result<tokio::fs::File
             db_backup_check::record(&ctx.store, backup, at, None);
             Ok(tar)
         }
-        Found::Damaged(why) => {
-            db_backup_check::record(&ctx.store, backup, at, Some(&why));
+        Found::Away(why) => Err(failed(UNREADABLE, Error::msg(why))),
+        Found::Damaged(damage) => {
+            db_backup_check::record(&ctx.store, backup, at, Some(&damage));
             let told = ctx.store.damaged_backup_told(backup);
             Err(failed(
                 format!("{told}. This restore changed nothing"),
-                Error::msg(why),
+                Error::msg(damage.why),
             ))
         }
     }

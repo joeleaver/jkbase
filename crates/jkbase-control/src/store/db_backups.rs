@@ -47,7 +47,8 @@ pub struct DbBackup {
     /// unchecked, and restored as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    /// When the file was last held against `sha256`; storing it counts. `None`: that is due.
+    /// When the file was last held against `sha256`; storing it counts. `None`: that is due, as it
+    /// is as soon as a file that was gone or of another length is as long as it should be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at_ms: Option<u64>,
     /// Since when the file is known not to be what was stored, or gone. Beside `status`, whose
@@ -94,6 +95,17 @@ impl DbBackup {
     }
 }
 
+/// What a look at a backup's file found of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFound {
+    /// What was stored.
+    Good,
+    /// Of the right length, but read whole, and other bytes.
+    OtherBytes,
+    /// Gone, or of another length: its bytes weren't read.
+    GoneOrResized,
+}
+
 /// A backup to be placed: what [`Store::place_db_backup`] records.
 #[derive(Debug, Clone, Copy)]
 pub struct PlacedBackup<'a> {
@@ -133,10 +145,11 @@ fn counted(txn: &redb::WriteTransaction, project_id: &str) -> Result<usize> {
 impl Store {
     // -- Managed-DB backup catalog ([RB6]/[RB8]) --
 
-    /// Hard cap on retained backups per project (retention bound). The nightly loop prunes to
-    /// this; on-demand backups past it are refused (mirrors [`Self::MAX_DB_ACCESS_KEYS_PER_PROJECT`]).
+    /// Hard cap on retained backups per project (retention bound); past it all new ones are refused
+    /// (mirrors [`Self::MAX_DB_ACCESS_KEYS_PER_PROJECT`]). Pruning keeps below it, but for damaged
+    /// ones it can't look at again, or can't delete: it bounds what a failing disk makes us keep.
     /// Backups that wait for their restore ([`DbBackup::is_waiting`]) don't count.
-    pub const MAX_DB_BACKUPS_PER_PROJECT: usize = 30;
+    pub const MAX_DB_BACKUPS_PER_PROJECT: usize = 45;
 
     /// Record a new `Pending` backup row (primary + per-project index in one txn). The caller
     /// (backup executor) then streams the tar and flips status via [`Self::complete_db_backup`].
@@ -167,7 +180,8 @@ impl Store {
         {
             if counted(&txn, project_id)? >= Self::MAX_DB_BACKUPS_PER_PROJECT {
                 return Err(anyhow::anyhow!(
-                    "backup limit reached ({} per project); prune older backups first",
+                    "backup limit reached ({} per project): older ones could not be removed; ask \
+                     the operator of this server",
                     Self::MAX_DB_BACKUPS_PER_PROJECT
                 ));
             }
@@ -352,6 +366,21 @@ impl Store {
         Ok(out)
     }
 
+    /// The (project, id) of every backup on record, a project's together and newest first. No row is
+    /// read, so one that can't be hides no other.
+    pub fn db_backup_ids(&self) -> Result<Vec<(String, String)>> {
+        let txn = self.db.begin_read()?;
+        let index = txn.open_table(DB_BACKUPS_BY_PROJECT)?;
+        let mut ids = Vec::new();
+        for entry in index.iter()?.rev() {
+            let (key, _) = entry?;
+            if let Some((project, id)) = key.value().split_once(':') {
+                ids.push((project.to_string(), id.to_string()));
+            }
+        }
+        Ok(ids)
+    }
+
     /// Update a backup's status (+ size/summary on completion). Scoped to `project_id` via the
     /// index so a stray call can't mutate another project's row. No-op if the row is gone.
     pub fn set_db_backup_status(
@@ -400,12 +429,12 @@ impl Store {
     }
 
     /// Record what a look at `seen`'s file, begun at `at_ms`, found. Only if the row still says of
-    /// the file what `seen` does; whether it was so recorded.
+    /// the file what `seen` does; whether that changed it.
     pub fn record_db_backup_check(
         &self,
         seen: &DbBackup,
         at_ms: u64,
-        damaged: bool,
+        found: FileFound,
     ) -> Result<bool> {
         self.update_db_backup(&seen.project_id, &seen.backup_id, |rec| {
             if rec.status != BackupStatus::Complete
@@ -413,10 +442,23 @@ impl Store {
             {
                 return false;
             }
-            rec.damaged_at_ms = damaged.then(|| rec.damaged_at_ms.unwrap_or(at_ms));
-            rec.checked_at_ms = rec.sha256.is_some().then_some(at_ms);
-            true
+            let was = (rec.damaged_at_ms, rec.checked_at_ms);
+            let read = found != FileFound::GoneOrResized && rec.sha256.is_some();
+            rec.damaged_at_ms =
+                (found != FileFound::Good).then(|| rec.damaged_at_ms.unwrap_or(at_ms));
+            rec.checked_at_ms = read.then_some(at_ms);
+            was != (rec.damaged_at_ms, rec.checked_at_ms)
         })
+    }
+
+    /// Make `backup_id`'s row one that can't be read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn break_db_backup_row(&self, backup_id: &str) {
+        let txn = self.db.begin_write().unwrap();
+        (txn.open_table(DB_BACKUPS).unwrap())
+            .insert(backup_id, &b"{"[..])
+            .unwrap();
+        txn.commit().unwrap();
     }
 
     /// Make the next check of the backup's file due now.

@@ -5,6 +5,7 @@ use super::super::choose::newest;
 use super::super::place::{left_over, not_placed, unfinished};
 use super::*;
 use anyhow::{Result, bail};
+use jkbase_control::store::FileFound;
 
 const STEPS: [Step; 4] = [Step::Fetched, Step::Noted, Step::Linked, Step::Completed];
 
@@ -210,7 +211,9 @@ async fn a_damaged_one_is_brought_back_again() {
     assert!(placed.is_good() && !placed.is_unchecked());
     let mark = || {
         let seen = row();
-        let marked = l.control().record_db_backup_check(&seen, 1, true);
+        let marked = l
+            .control()
+            .record_db_backup_check(&seen, 1, FileFound::OtherBytes);
         assert!(marked.unwrap() && row().is_damaged());
     };
     std::fs::write(&file, vec![0; placed.size_bytes as usize]).unwrap();

@@ -4,16 +4,16 @@ use std::path::PathBuf;
 
 const FAST: u64 = 1 << 40;
 
-struct Kept {
-    dir: tempfile::TempDir,
-    store: Store,
-    files: BackupStore,
+pub(crate) struct Kept {
+    pub(crate) dir: tempfile::TempDir,
+    pub(crate) store: Store,
+    pub(crate) files: BackupStore,
     unread: HashMap<String, u64>,
 }
 
 impl Kept {
     /// A project with no backups.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("c.redb")).unwrap();
         let project = Project {
@@ -38,7 +38,7 @@ impl Kept {
     }
 
     /// A backup of `bytes`, with their checksum or without.
-    fn add(&self, bytes: &[u8], sha: bool) -> String {
+    pub(crate) fn add(&self, bytes: &[u8], sha: bool) -> String {
         let id = self
             .store
             .create_db_backup_auto("p", "t")
@@ -59,15 +59,15 @@ impl Kept {
         id
     }
 
-    fn file(&self, id: &str) -> PathBuf {
+    pub(crate) fn file(&self, id: &str) -> PathBuf {
         self.files.committed_path("p", id).unwrap()
     }
 
-    fn row(&self, id: &str) -> DbBackup {
+    pub(crate) fn row(&self, id: &str) -> DbBackup {
         self.store.get_db_backup("p", id).unwrap().unwrap()
     }
 
-    async fn round(&mut self, at: u64) {
+    pub(crate) async fn round(&mut self, at: u64) {
         round(&self.store, &self.files, &mut self.unread, || at, FAST)
             .await
             .unwrap();
@@ -199,4 +199,86 @@ async fn a_round_reads_no_faster_than_told() {
     let start = tokio::time::Instant::now();
     look(&k.files, &row, Look::Slowly(1 << 18)).await.unwrap();
     assert!(start.elapsed() >= Duration::from_secs(4));
+}
+
+/// Whichever of its folders is missing, or if it is empty. One file missing among others is gone.
+#[tokio::test]
+async fn files_that_are_all_away_are_not_damaged() {
+    let mut k = Kept::new();
+    let ids = [k.add(b"tar", true), k.add(b"tar", false)];
+    let marked = k.add(b"tar", true);
+    k.store
+        .record_db_backup_check(&k.row(&marked), 5, FileFound::GoneOrResized)
+        .unwrap();
+    for id in ids.iter().chain([&marked]) {
+        std::fs::remove_file(k.file(id)).unwrap();
+    }
+    for gone in ["", "db-backups/p", "db-backups"] {
+        if !gone.is_empty() {
+            std::fs::remove_dir(k.dir.path().join(gone)).unwrap();
+        }
+        k.round(now_ms()).await;
+        assert!(ids.iter().all(|id| k.row(id).is_good()), "{gone}");
+        assert!(k.row(&marked).is_damaged());
+        let found = look(&k.files, &k.row(&ids[0]), Look::Bytes).await;
+        assert!(matches!(found.unwrap(), Found::Away(_)));
+        assert!(k.unread.is_empty(), "back, it is read at once");
+    }
+    std::fs::create_dir_all(k.dir.path().join("db-backups/p")).unwrap();
+    std::fs::write(k.file(&ids[0]), b"tar").unwrap();
+    k.round(now_ms()).await;
+    assert!(k.row(&ids[0]).is_good() && k.row(&ids[1]).is_damaged());
+}
+
+/// The first of each two reads gets other bytes than are on the disk by the second.
+#[tokio::test(start_paused = true)]
+async fn other_bytes_read_once_prove_nothing() {
+    let k = Kept::new();
+    let good = vec![7; 512 << 10];
+    let row = k.row(&k.add(&good, true));
+    let file = k.file(&row.backup_id);
+    let mut bad = good.clone();
+    bad[0] ^= 1;
+    std::fs::write(&file, &bad).unwrap();
+    // It reads a quarter of a MiB, then waits a second.
+    let mend = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::write(&file, &good).unwrap();
+    };
+    let (found, ()) = tokio::join!(look(&k.files, &row, Look::Slowly(256 << 10)), mend);
+    assert!(matches!(found.unwrap(), Found::Sound(_)));
+}
+
+#[tokio::test]
+async fn a_row_that_cannot_be_read_and_a_panic_cost_no_other_its_check() {
+    let mut k = Kept::new();
+    let ids = [(); 4].map(|()| k.add(b"tar", true));
+    for id in &ids {
+        std::fs::write(k.file(id), b"ta").unwrap();
+    }
+    // In the order they are looked at.
+    let order = k.store.db_backup_ids().unwrap();
+    let order: Vec<_> = order.into_iter().map(|(_, id)| id).collect();
+    k.store.break_db_backup_row(&order[0]);
+    let asked = std::cell::Cell::new(0);
+    let clock = || {
+        asked.set(asked.get() + 1);
+        assert_ne!(asked.get(), 1, "a panic at the first that is looked at");
+        now_ms()
+    };
+    round(&k.store, &k.files, &mut k.unread, clock, FAST)
+        .await
+        .unwrap();
+    assert!(!k.row(&order[1]).is_damaged());
+    assert!(k.row(&order[2]).is_damaged() && k.row(&order[3]).is_damaged());
+}
+
+#[test]
+fn the_checker_starts_over_after_a_panic() {
+    let mut runs = 0;
+    outlive_panics(|| {
+        runs += 1;
+        assert_eq!(runs, 3);
+    });
+    assert_eq!(runs, 3);
 }
