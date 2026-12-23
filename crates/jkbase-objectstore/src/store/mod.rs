@@ -139,6 +139,8 @@ impl ObjectStore {
             tier: Default::default(),
             #[cfg(feature = "test-support")]
             faults: Default::default(),
+            #[cfg(feature = "test-support")]
+            warm_hold: Default::default(),
         });
         inner.set_tier(opts);
         *slot = Arc::downgrade(&inner);

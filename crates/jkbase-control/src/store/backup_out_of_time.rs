@@ -1,6 +1,7 @@
-//! Copies dropped for not finishing in the time one has: what tells a project too large to be
-//! copied in time from one that is merely late. Kept on the item, so a restart forgets none, until
-//! a nightly copy is finished (`Store::record_copy`).
+//! Copies dropped for not finishing in the time one has: the project may be too large to be
+//! copied in time, or the provider or the server was too slow. Kept on the item until a nightly
+//! copy is finished (`Store::record_copy`), so a restart forgets none counted; the copy under way
+//! that it ends is not.
 
 use super::backup_catalogue::read_item;
 use super::*;

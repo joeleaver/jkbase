@@ -16,7 +16,8 @@
 //!   snapshot, 24-56 s for the sort, 7-8 min for a whole first copy and 4-5.5 for a repeat; at
 //!   100,000 objects 270-540 MB and 8 s in all. Production's hard disks and the upload over a
 //!   real network are not measured. Reading the index ahead ([`super::warm`]) does end at the
-//!   deadline. The owner pays for a turn that runs far over ([`super::copy_turns`]).
+//!   deadline, and then a new copy with no place to wait in takes no step. The owner pays for a
+//!   turn that runs far over ([`super::copy_turns`]).
 //! - **Nothing named on a guess.** Parts are checked as they are listed
 //!   ([`super::part_lists`]); the end checks the index and every list the record
 //!   names, by listing, at their exact versions and sizes. The index is sent once more if

@@ -36,7 +36,7 @@
 //! with one more that needs longer than a turn queues, first come first served, for the next
 //! of those places, that project taking no turns meanwhile. A copy too old ([`overdue`]) is
 //! dropped before the next turn, whoever's that is, and its project queues again; a nightly one
-//! is noted in the catalogue, to be told of with the late ones ([`super::late_copies`]). Only the
+//! is counted in the catalogue, to be told of with the late ones ([`super::late_copies`]). Only the
 //! nightly lists it recorded are kept: the next copy names them, but its snapshot, sort, walk
 //! (every part is checked again), index upload and end check are all done anew.
 //!
@@ -478,6 +478,10 @@ pub(crate) async fn project_copy(
                     _ = gate.draining() => return Ok(Some((None, Outcome::Skipped))),
                     w = warm_index(&store, pid, deadline) => w,
                 };
+                if !may_pause && Instant::now() >= deadline {
+                    // The snapshot would be dropped as soon as it was made.
+                    return Ok(Some((None, Outcome::NoPlace)));
+                }
                 let job = CopyJob::start(ctx, &store, item, &generation, schedule, warmed).await?;
                 let started = (job, Instant::now());
                 if started.1 >= deadline {

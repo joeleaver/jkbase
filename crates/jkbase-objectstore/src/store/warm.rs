@@ -32,13 +32,45 @@ impl ObjectStore {
     pub async fn warm_index(&self, max_bytes: u64) -> Result<Option<u64>> {
         // The path alone: a read given up doesn't keep the store open.
         let path = self.inner.index_path.clone();
+        #[cfg(feature = "test-support")]
+        let hold = self.inner.warm_hold.lock().unwrap().take();
+        #[cfg(feature = "test-support")]
+        if let Some(h) = &hold {
+            h.begun.notify_one();
+        }
         read_through(move || {
+            #[cfg(feature = "test-support")]
+            if let Some(h) = hold {
+                let _ = h.until_dropped.recv();
+            }
             let file = File::open(path)?;
             let len = file.metadata()?.len();
             // No further than it was: it may grow meanwhile.
             Ok((len <= max_bytes).then(|| file.take(len)))
         })
         .await
+    }
+}
+
+/// Holds a read before its first byte ([`ObjectStore::hold_next_warm`]).
+#[cfg(feature = "test-support")]
+pub(super) struct WarmHold {
+    begun: Arc<tokio::sync::Notify>,
+    until_dropped: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl ObjectStore {
+    /// The next [`Self::warm_index`] says it has begun by the `Notify`, before it first waits,
+    /// and reads nothing until the sender is dropped.
+    pub fn hold_next_warm(&self) -> (Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>) {
+        let begun = Arc::new(tokio::sync::Notify::new());
+        let (held, until_dropped) = std::sync::mpsc::channel();
+        *self.inner.warm_hold.lock().unwrap() = Some(WarmHold {
+            begun: begun.clone(),
+            until_dropped,
+        });
+        (begun, held)
     }
 }
 

@@ -6,6 +6,7 @@
 use super::tests::{CopyRig, backdated, copy_rig, ids};
 use super::*;
 use crate::offsite::files_send::tests::{PROJECT, TENANT, with_held_put};
+use futures_util::FutureExt;
 use jkbase_backup::names::{OBJECTS, RECORDS};
 use jkbase_control::store::SentObject;
 use std::sync::Arc;
@@ -251,14 +252,38 @@ async fn a_drain_ends_a_copy_under_way() {
     drop(drained);
 }
 
+/// A turn whose new copy is reading the index ahead when `then` runs, and still is when the turn
+/// ends: however fast the disk, the read is never done first.
+async fn turn_while_reading<T>(
+    c: &CopyRig,
+    state: &mut CopyState,
+    then: impl Future<Output = T>,
+) -> (Result<Outcome>, T) {
+    let (begun, _held) = c.r.store.hold_next_warm();
+    let turn = async {
+        let limit = c.budget + Duration::from_secs(60);
+        let out = tokio::time::timeout(limit, c.turn(state)).await;
+        begun.notify_one(); // if it never read, its outcome says so
+        out.expect("the turn waited for the read")
+    };
+    let then = async {
+        begun.notified().await;
+        then.await
+    };
+    tokio::join!(turn, then)
+}
+
+fn warmed(state: &CopyState) -> Option<u64> {
+    state.turns.job(PROJECT).unwrap().0.warmed
+}
+
 /// The index is read ahead of a new copy's snapshot while its turn lasts; with no time left the
-/// copy starts without.
+/// copy starts without, and no read is begun.
 #[tokio::test]
 async fn the_index_is_read_before_the_snapshot_if_there_is_time() {
     let mut c = copy_rig(false).await;
     c.put_sent(&["a"]).await;
     c.budget = Duration::from_secs(10);
-    let warmed = |state: &CopyState| state.turns.job(PROJECT).unwrap().0.warmed;
     let mut state = CopyState::default();
     // Its first upload outlasts the turn, so the copy is there to be looked at.
     let outcome = with_held_put(&c.r.s3, 0, c.budget, c.turn(&mut state)).await;
@@ -267,11 +292,42 @@ async fn the_index_is_read_before_the_snapshot_if_there_is_time() {
 
     c.budget = Duration::ZERO;
     let mut state = CopyState::default();
+    let (begun, held) = c.r.store.hold_next_warm();
+    drop(held);
     assert_eq!(c.turn(&mut state).await.unwrap(), Outcome::Paused);
     assert_eq!(warmed(&state), None);
+    assert!(begun.notified().now_or_never().is_none());
 }
 
-/// A delete that drains the project ends a copy before its snapshot: here one that would fail.
+/// A turn that ends while the index is read: a copy with a place to wait in is snapshotted all
+/// the same; one without queues for a place, with no snapshot made only to be dropped, and gets
+/// its snapshot with the place.
+#[tokio::test]
+async fn a_turn_ending_in_the_read_makes_no_snapshot_without_a_place() {
+    let mut c = copy_rig(false).await;
+    c.put_sent(&["a"]).await;
+    let turn_ends = async |by| {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+    };
+    let mut state = CopyState::default();
+    let (outcome, ()) = turn_while_reading(&c, &mut state, turn_ends(c.budget)).await;
+    assert_eq!(outcome.unwrap(), Outcome::Paused);
+    assert_eq!(warmed(&state), None);
+
+    std::fs::remove_dir_all(&c.work).unwrap(); // a snapshot fails
+    let mut state = CopyState::default();
+    let places = std::mem::replace(&mut c.max_paused, 0);
+    let (outcome, ()) = turn_while_reading(&c, &mut state, turn_ends(c.budget)).await;
+    assert_eq!(outcome.unwrap(), Outcome::NoPlace);
+    c.max_paused = places;
+    let (outcome, ()) = turn_while_reading(&c, &mut state, turn_ends(c.budget)).await;
+    assert!(outcome.is_err(), "snapshotted");
+}
+
+/// A delete that drains the project while the index is read ends the copy before its snapshot:
+/// here one that would fail.
 #[tokio::test]
 async fn a_drain_before_the_snapshot_skips_it() {
     let mut c = copy_rig(false).await;
@@ -279,7 +335,7 @@ async fn a_drain_before_the_snapshot_skips_it() {
     std::fs::remove_dir_all(&c.work).unwrap();
     let mut state = CopyState::default();
     let drain = c.r.gates.drain(PROJECT, Duration::from_secs(30));
-    let (outcome, drained) = tokio::join!(c.turn(&mut state), drain);
+    let (outcome, drained) = turn_while_reading(&c, &mut state, drain).await;
     assert_eq!(outcome.unwrap(), Outcome::Skipped);
     drop(drained.unwrap());
     assert!(c.turn(&mut state).await.is_err(), "nowhere to put it");

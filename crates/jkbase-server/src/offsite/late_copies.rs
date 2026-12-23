@@ -12,6 +12,7 @@
 //!
 //! **Late, or out of time.** A copy dropped for not finishing in time is counted on the item until
 //! one is finished ([`Store::note_copy_out_of_time`]), with the project's files: said with the rest.
+//! One lost to a restart, or dropped for want of a place to wait in, isn't counted: only late.
 //!
 //! **An empty object store counts:** its index is copied like any other. A project without one
 //! has nothing to copy.
@@ -47,7 +48,7 @@ pub(crate) struct LateCopy {
     /// Since when it has gone without: `last_unix`, or when its first was due. Later than now
     /// if the clock was set back since: how long is then unknown.
     pub(crate) since_unix: u64,
-    /// Copies begun since and dropped, not finished in the time one has; `None` if merely late.
+    /// Copies begun since and dropped, not finished in the time one has; `None` if none was.
     pub(crate) out_of_time: Option<OutOfTime>,
 }
 

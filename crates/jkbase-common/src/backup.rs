@@ -50,13 +50,13 @@ pub struct BackedUp {
     /// No nightly copy, bad or not, was finished in the last [`LATE_AFTER_SECS`], nor did its
     /// first fall due since.
     pub late: bool,
-    /// Why, if it was that. An older server doesn't say.
+    /// Nightly copies that ran out of time since, if any. An older server doesn't say.
     #[serde(default)]
     pub out_of_time: Option<OutOfTime>,
 }
 
 /// Nightly copies begun since the last finished one, or ever, and dropped: they didn't finish in
-/// the time a copy has.
+/// the time a copy has, whatever held them up. One lost to a server restart isn't counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutOfTime {
     pub copies: u64,
