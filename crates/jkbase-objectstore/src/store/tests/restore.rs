@@ -104,19 +104,21 @@ async fn an_honest_copy_passes_and_opens_as_a_store() {
     assert_backup_exact(&s);
 }
 
-/// Copies made before keys said since when they wait still restore.
+/// Copies made before keys said since when they wait, or that they are unreadable, still restore.
 #[tokio::test]
-async fn a_layout_4_copy_passes_and_opens_as_a_store() {
-    let (out, dst, seq) = copied("restore-layout-4").await;
-    let db = Database::open(&dst).unwrap();
-    set(&db, META, "layout", crate::index::LAYOUT_V4);
-    drop(db);
-    assert_eq!(check_backup_copy(&dst, seq).unwrap().objects, 6);
-    let s = ObjectStore::open(&out).unwrap();
-    assert_eq!(s.inner.index.layout().unwrap(), crate::index::LAYOUT);
-    assert_eq!(s.waiting_files().await.unwrap(), WaitingFiles::default());
-    assert_totals_exact(&s);
-    assert_backup_exact(&s);
+async fn copies_of_older_layouts_pass_and_open_as_a_store() {
+    for old in [crate::index::LAYOUT_V4, crate::index::LAYOUT_V5] {
+        let (out, dst, seq) = copied(&format!("restore-layout-{old}")).await;
+        let db = Database::open(&dst).unwrap();
+        set(&db, META, "layout", old);
+        drop(db);
+        assert_eq!(check_backup_copy(&dst, seq).unwrap().objects, 6);
+        let s = ObjectStore::open(&out).unwrap();
+        assert_eq!(s.inner.index.layout().unwrap(), crate::index::LAYOUT);
+        assert_eq!(s.waiting_files().await.unwrap(), WaitingFiles::default());
+        assert_totals_exact(&s);
+        assert_backup_exact(&s);
+    }
 }
 
 #[tokio::test]
@@ -169,6 +171,8 @@ const HARMS: &[(&str, Harm)] = &[
         set(db, META, "backup.waiting_bytes", 1)
     }),
     ("layout Some(99)", |db| set(db, META, "layout", 99)),
+    ("layout Some(7)", |db| set(db, META, "layout", 7)),
+    ("layout Some(3)", |db| set(db, META, "layout", 3)),
     ("layout Some(1)", |db| set(db, META, "layout", 1)),
     ("bucket name", |db| set(db, BUCKETS, "../up", b"{}")),
     ("bucket \"bkt\" does not parse", |db| {

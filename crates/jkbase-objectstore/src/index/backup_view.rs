@@ -93,7 +93,7 @@ pub(super) fn meta_fate(k: &str) -> Option<Fate> {
         // A restored root has made no copy of its own yet.
         COPIED_SEQ => Some(Fate::Emptied),
         // Nothing in a copy waits.
-        WAITING_BYTES => Some(Fate::Emptied),
+        WAITING_BYTES | UNREADABLE_FILES => Some(Fate::Emptied),
         NAMED_BYTES | NAMED_FILES => Some(Fate::Rebuilt),
         _ if tier::TOTALS_META.contains(&k) => Some(Fate::Rebuilt),
         _ => None,
@@ -486,6 +486,7 @@ mod tests {
             COPY_SEQ,
             COPIED_SEQ,
             WAITING_BYTES,
+            UNREADABLE_FILES,
         ]
         .into_iter()
         .chain(tier::TOTALS_META)

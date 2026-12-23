@@ -11,7 +11,7 @@ use crate::record::{self, CopyRecord, FileRef, FileRole, RetireNote};
 use crate::{Error, Result, names};
 use jkbase_s3::{ObjectHead, PutResult, S3Client, StorageClass};
 use jkbase_seal::{
-    DataKey, Encoding, Identity, ObjectId, ObjectKey, Recipient, SealedInfo, envelope,
+    DataKey, Encoding, Identity, ObjectId, ObjectKey, Recipient, SealError, SealedInfo, envelope,
 };
 use sha2::{Digest, Sha256};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -108,7 +108,8 @@ impl Sender {
     /// the caller journals it before calling, so a crash mid-upload leaves a name to look up
     /// ([`Sender::verify_stream`]). Read, sealed and spooled in bounded memory, as a file is. A
     /// source that ends early or runs past `len` fails the send, so the [`FileRef`] can't name
-    /// other bytes than the caller sized. Dropping the future doesn't stop a seal already
+    /// other bytes than the caller sized. The whole of it is sealed before the upload begins: an
+    /// [`Error::Source`] means nothing was sent. Dropping the future doesn't stop a seal already
     /// running: it reads `src` to the end (keeping any pin the source holds that long), then
     /// removes its temp file.
     pub async fn send_stream<R>(
@@ -142,7 +143,15 @@ impl Sender {
         // The bridge must be made on the runtime; it then blocks the sealing thread, not it.
         let input = tokio_util::io::SyncIoBridge::new(src);
         let (work, k) = (self.work_dir.clone(), key.clone());
-        blocking(move || seal_reader(&k, &id, encoding, ExactReader::new(input, len), &work)).await
+        blocking(move || {
+            let mut src = ExactReader::new(input, len);
+            let sealed = seal_reader(&k, &id, encoding, &mut src, &work);
+            sealed.map_err(|e| match e {
+                Error::Io(e) | Error::Seal(SealError::Io(e)) if src.failed() => Error::Source(e),
+                e => e,
+            })
+        })
+        .await
     }
 
     /// The newest version the provider holds as `o/<id>`, if any. Names are never reused, so
