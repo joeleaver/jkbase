@@ -17,6 +17,7 @@ mod db_admin;
 mod db_backup_store;
 mod db_gateway;
 mod db_ops;
+mod db_restore;
 mod db_retention;
 mod db_vm;
 mod deploy;

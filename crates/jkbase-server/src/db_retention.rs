@@ -3,7 +3,10 @@
 //!
 //! **A backup placed by `restore-db`** ([`DbBackup::off_host`]) is kept until it is restored, then
 //! ages like the rest, from that day. Meanwhile the project's new, empty database is backed up
-//! every night: had the placed one counted, those would push the lost data out.
+//! every night: had the placed one counted, those would push the lost data out. That holds from
+//! the moment its file is whole, though its row isn't finished yet: the off-host copy may be gone
+//! by then. There is at most one per off-host copy (its id is made of the copy's), and
+//! `restore-db --discard` or the project's end removes it.
 
 use jkbase_control::store::{BackupStatus, DbBackup, Store};
 use std::cmp::Reverse;
@@ -19,8 +22,13 @@ const FAILED_KEEP: usize = 3;
 const INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The backups to delete: Complete and Failed ones past their bound, and what a crash left
-/// `Pending`. An in-flight one is never deleted out from under its running pull.
-pub(crate) fn to_prune(mut backups: Vec<DbBackup>, now_ms: u64) -> Vec<DbBackup> {
+/// `Pending`. An in-flight one is never deleted out from under its running pull. `has_file`: its
+/// file, which only a whole one gets, is there.
+pub(crate) fn to_prune(
+    mut backups: Vec<DbBackup>,
+    now_ms: u64,
+    has_file: impl Fn(&DbBackup) -> bool,
+) -> Vec<DbBackup> {
     backups.sort_by_key(|b| Reverse(b.retained_from_ms()));
     let (mut complete, mut failed) = (0, 0);
     backups.retain(|b| {
@@ -31,7 +39,7 @@ pub(crate) fn to_prune(mut backups: Vec<DbBackup>, now_ms: u64) -> Vec<DbBackup>
                 complete <= KEEP
             }
             // `restore-db` runs only while the server doesn't, so it was cut off.
-            BackupStatus::Pending if b.off_host.is_some() => false,
+            BackupStatus::Pending if b.off_host.is_some() => has_file(b),
             BackupStatus::Pending => {
                 now_ms.saturating_sub(b.created_at_ms) < Store::BACKUP_STALE_MS
             }
@@ -92,7 +100,7 @@ mod tests {
     }
 
     fn pruned(of: &[DbBackup]) -> Vec<String> {
-        let mut ids: Vec<_> = to_prune(of.to_vec(), NOW)
+        let mut ids: Vec<_> = to_prune(of.to_vec(), NOW, |b| b.backup_id != "cut")
             .into_iter()
             .map(|b| b.backup_id)
             .collect();
@@ -131,9 +139,13 @@ mod tests {
     fn what_was_cut_off_goes_and_what_runs_stays() {
         let mut cut = placed("cut", NOW, None);
         cut.status = BackupStatus::Pending;
+        // Its file is whole: only its row was left to finish.
+        let mut whole = placed("whole", NOW - 100 * DAY, None);
+        whole.status = BackupStatus::Pending;
         let stale = NOW - Store::BACKUP_STALE_MS;
         let all = [
             cut,
+            whole,
             taken_here("runs", stale + 1, BackupStatus::Pending),
             taken_here("stale", stale, BackupStatus::Pending),
             taken_here("f0", NOW, BackupStatus::Failed),

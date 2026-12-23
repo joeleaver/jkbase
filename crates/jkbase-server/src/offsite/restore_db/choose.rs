@@ -132,6 +132,14 @@ pub(super) fn by_record(
     picked(to, found)
 }
 
+/// The command line that was typed, for a message to say what to type next.
+pub(super) struct Typed {
+    /// The command, the machine and the keys, quoted for a shell.
+    pub(super) line: String,
+    /// It names a recovery key.
+    pub(super) recovery_key: bool,
+}
+
 /// The newest copy to be had without a choice.
 pub(super) struct Newest {
     pub(super) picked: Picked,
@@ -142,16 +150,16 @@ pub(super) struct Newest {
 /// The newest good or unchecked copy of the project's one database: with `lost`, of the one it
 /// lost; else of whichever it has or lost. Not of a dropped one, and if there are two to choose
 /// between, the operator must: the newer may be the empty one of a machine that ran in between,
-/// and nothing here says whether the older was ever restored into it. `command` is what they
-/// typed, for the message to say what to type next.
+/// and nothing here says whether the older was ever restored into it.
 pub(super) fn newest(
     control: &Store,
     project: &str,
     lost: bool,
     now: u64,
-    command: &str,
+    typed: &Typed,
 ) -> Result<Newest> {
     let to = registered(control, project)?;
+    let command = &typed.line;
     let mut found = copies(control, project)?;
     found.retain(|f| {
         if lost {
@@ -179,7 +187,7 @@ pub(super) fn newest(
             each.sort_by_key(|f| f.copy.taken_unix);
             let each: String = each
                 .iter()
-                .map(|f| each_command(f, project, now, command))
+                .map(|f| each_command(f, project, now, typed))
                 .collect();
             bail!(
                 "there are copies of {n} databases of {project}, and the latest may be of an empty \
@@ -206,15 +214,24 @@ pub(super) fn newest(
 }
 
 /// The line that brings back `f`, and one to know it by.
-fn each_command(f: &Found, project: &str, now: u64, command: &str) -> String {
+fn each_command(f: &Found, project: &str, now: u64, typed: &Typed) -> String {
     let c = &f.copy;
+    let mut options = String::new();
+    // What it would be refused without.
+    if f.bad() {
+        options += " --accept-bad";
+    }
+    if c.main.is_none() && !typed.recovery_key {
+        options += " --recovery-key-file RECOVERY_KEY_FILE";
+    }
     let size = c.main.as_ref().map_or_else(
         || "opens only with the recovery key".to_string(),
         |m| format!("{} bytes", m.data_size),
     );
     let unfit = f.unfit(now).map_or(String::new(), |why| format!(", {why}"));
     format!(
-        "\n{command} --project {project} --record {}\n  taken {}, {} ago, {size}{unfit}",
+        "\n{} --project {project} --record {}{options}\n  taken {}, {} ago, {size}{unfit}",
+        typed.line,
         c.record.name,
         utc(c.taken_unix),
         age(now.saturating_sub(c.taken_unix)),
