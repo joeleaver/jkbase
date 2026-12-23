@@ -90,11 +90,12 @@ pub(crate) async fn connect_agent_db_upgrade(
 /// Pull a backup: wake the VM, relay the tar out of the agent, validate + store it, return
 /// (size, manifest summary). The admin token never leaves the guest — the agent authorizes the
 /// loopback `/admin/backup/stream` and relays only opaque tar bytes.
+/// Take one backup: its size, manifest summary and SHA-256.
 async fn do_db_backup(
     ctx: &DbBackupCtx,
     project_id: &str,
     backup_id: &str,
-) -> Result<(u64, String)> {
+) -> Result<(u64, String, String)> {
     let secret = ctx
         .store
         .get_db_splice_secret(project_id)?
@@ -114,11 +115,11 @@ async fn do_db_backup(
         .backups
         .stage(project_id, backup_id, &mut upgraded, MAX_DB_BACKUP_BYTES)
         .await?;
-    let size = staged.size_bytes;
+    let (size, sha256) = (staged.size_bytes, staged.sha256.clone());
     match ctx.backups.validate(&staged).await {
         Ok(summary) => {
             ctx.backups.commit(staged).await?;
-            Ok((size, summary))
+            Ok((size, summary, sha256))
         }
         Err(e) => {
             ctx.backups.discard(staged).await;
@@ -298,7 +299,7 @@ pub(crate) async fn run_db_backup(ctx: DbBackupCtx, project_id: String, backup_i
         }
     };
     match do_db_backup(&ctx, &project_id, &backup_id).await {
-        Ok((size, summary)) => {
+        Ok((size, summary, sha256)) => {
             let _ = ctx.store.set_db_backup_status(
                 &project_id,
                 &backup_id,
@@ -313,6 +314,7 @@ pub(crate) async fn run_db_backup(ctx: DbBackupCtx, project_id: String, backup_i
                     offsite,
                     &project_id,
                     &backup_id,
+                    sha256,
                     incarnation,
                     taken_unix,
                 );
@@ -342,6 +344,7 @@ fn offer_offsite_copy(
     offsite: &crate::offsite::Offsite,
     project_id: &str,
     backup_id: &str,
+    tar_sha256: String,
     incarnation: anyhow::Result<Option<jkbase_control::store::DbIncarnation>>,
     taken_unix: u64,
 ) {
@@ -371,6 +374,7 @@ fn offer_offsite_copy(
         generation: incarnation.project_generation,
         db_incarnation: incarnation.incarnation,
         tar,
+        tar_sha256,
         taken_unix,
     });
 }

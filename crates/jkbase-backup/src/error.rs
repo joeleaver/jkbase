@@ -12,6 +12,9 @@ pub enum Error {
     /// nothing was uploaded, and neither the provider nor the work dir is to blame.
     #[error("reading the source: {0}")]
     Source(std::io::Error),
+    /// The caller's file isn't the one it said it was, by its SHA-256: nothing was uploaded.
+    #[error("{0} no longer holds the bytes it was written with")]
+    Altered(String),
     /// The provider refused the call itself (403): says nothing about what the bucket holds or
     /// how it locks, only that this key's policy lacks a permission there.
     #[error("bucket {bucket} refused {permission} to this server's key; allow it on that bucket")]
