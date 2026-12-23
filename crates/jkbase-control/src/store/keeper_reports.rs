@@ -28,6 +28,20 @@ pub struct KeeperState {
     /// that is bad.
     pub control_good_unix: Option<u64>,
     pub control_bad_unix: Option<u64>,
+    /// Which version that good one is (`None` in a row from before it was kept), and the first of
+    /// the reports in a row that left it out and couldn't see everything ([`still_good`]).
+    pub control_good_version: Option<String>,
+    pub control_doubt_unix: Option<u64>,
+    /// The control-store copy sent last, once a report has said anything of it.
+    pub control_newest: Option<NewestControl>,
+}
+
+/// What the reports say of the control-store copy sent last. If it is gone this stays until the next
+/// run's report, though another was sent: the check outside looks only once a day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewestControl {
+    pub version_id: String,
+    pub absent: Option<CopyAbsent>,
 }
 
 /// The last report taken, without its lists.

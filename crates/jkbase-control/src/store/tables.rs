@@ -333,7 +333,8 @@ pub(super) const BACKUP_LIMIT_STATE: TableDefinition<&str, &[u8]> =
 /// `limit_notice_seq` in [`BACKUP_STATE`].
 pub(super) const BACKUP_LIMIT_NOTICES: TableDefinition<&str, &[u8]> =
     TableDefinition::new("backup_limit_notices");
-/// What was taken in of the keeper's reports, one row → [`super::KeeperState`].
+/// What was taken in of the keeper's reports, one row → [`super::KeeperState`]; and the version of
+/// the control-store copy sent last, which has no row in the catalogue.
 pub(super) const KEEPER_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("keeper_state");
 /// Live projects by owner, `{owner}\0{project_id}` → empty: the files limit sums an owner's
 /// quotas without scanning [`PROJECTS`]. Kept with the row's create and remove; reconciled at

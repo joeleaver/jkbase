@@ -192,8 +192,11 @@ watch_token_sha256 = "…"                                # for the check outsid
 ```
 
 Without `keeper_report_key` the server starts, says so in its log and status, and reads no reports: no copy is ever called
-good, so slow storage never frees a local file on the strength of a backup, and nobody is told if the keeper stops. A key,
-path or hash that can't be right stops the start, and so does any entry of `set_aside_items` that isn't `<item>@<time>`: one
+good, so slow storage never frees a local file on the strength of a backup, and nobody is told if the keeper stops. If
+`watch_token_sha256` is set all the same, that is an alert naming the missing setting: the outside check would otherwise hear
+for ever that all is well.
+
+A key, path or hash that can't be right stops the start, and so does any entry of `set_aside_items` that isn't `<item>@<time>`: one
 passed over in silence could be the one you meant. The error names the entry.
 
 - **A report counts once, in order.** The signature, the bucket, the number (above the last one taken, also after a restart)
@@ -204,14 +207,26 @@ passed over in silence could be the one you meant. The error names the entry.
   project as it is registered now. Which index sequence that copy held comes from the catalogue, never from the report.
 - **A copy counts as there until a report gives cause to doubt it:** it was deleted, it was about to be, or its main file isn't
   among those listed. From then on it is nobody's last good copy, and the restore commands' lists say so. It is called gone only
-  once a report says it went. If the keeper has seen it since, it counts again.
-- **Good is what the last report calls good.** A copy it gives no verdict on, because the clock was wrong or a listing was cut
-  short, is unknown until the next one does. One found bad stays bad until a later check finds it good.
+  once a report says it went. If the keeper has seen it since, it counts again. The server can look for the main file only of
+  copies whose row in its catalogue names it. Rows from before that was kept don't: a file lost from such a copy shows only when
+  the keeper finds the copy bad.
+- **Good is what the last whole report calls good.** A copy that one gives no verdict on is unknown until the next one does.
+  **A report that couldn't see everything** (a listing cut short, a record not served) takes nothing back by leaving a copy
+  out: a good one stays good until such reports have gone on for three days, so a copy really missing isn't called good for
+  long. If a report says that it went, or is about to, that ends it at once. One found bad stays bad until a later check finds it good.
 - **A run that deletes writes two reports.** The server may see both, only the second, or, if the run was cut off, only the
-  first. Its email is told once, also if the deletion takes several runs. If the first is still the last word after 36 hours, that is an alert.
+  first. Its email is told once, also if the deletion takes several runs and the email says the same each time but for the date.
+  While the keeper can't save its notes, the email may come every day: a repeat is a nuisance, one left out would be a loss.
+  If the first is still the last word after 36 hours, that is an alert.
 - **A copy found bad, or gone while it was the newest, leads to a new one**: the next round sends one, within the day's
   limit. The owner sees it in `jkbase backup`, the operator below. The new copy leaves out files already stored, so if one of *those* is what is
   damaged, the next copy is found bad too, and it needs a person.
+- **The control store's copies** aren't in the catalogue, so the server remembers which version it sent last. That one counts
+  as gone if a report says so, and as perhaps gone if it is about to be deleted, or if a whole report has no verdict on it any
+  more but has a good one on an older copy. That last check seldom applies: it needs two runs that find the same version sent
+  last, and a new one is sent at least daily. A newest copy that somebody else deleted before a run saw it raises no alert;
+  the next daily copy takes its place. For one that counts as gone or perhaps gone, the next round sends one new copy. The
+  alert stays until the next run's report, so that a check once a day sees it.
 
 **Seeing how it stands**, for the operator: `jkbase backup-status --admin-token …` (`GET /backup/status`). The last report,
 what has no good copy, how much each bucket holds, what stops deletion, large deletions, and every alert.

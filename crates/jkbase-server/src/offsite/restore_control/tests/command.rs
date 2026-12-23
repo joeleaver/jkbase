@@ -355,7 +355,7 @@ async fn an_error_before_the_machine_is_looked_at_says_so() {
 async fn every_store_kept_is_named() {
     let l = lost().await;
     let old = Store::open(&l.live()).unwrap();
-    old.record_control_store_sent(4242).unwrap();
+    old.record_control_store_sent(4242, "v1").unwrap();
     drop(old);
     super::crash::crash(&l, Step::Installed, true).await;
     let first = install::all_kept(&l.data()).unwrap().remove(0);
