@@ -66,6 +66,7 @@ pub(crate) fn wire_db_callbacks(
         backups: Arc::new(backups),
         backup_sem: Arc::new(tokio::sync::Semaphore::new(DB_BACKUP_MAX_CONCURRENT)),
         offsite,
+        relays: db_relay_registry.clone(),
     };
     {
         let ctx = db_backup_ctx.clone();

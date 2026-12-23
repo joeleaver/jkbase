@@ -8,6 +8,10 @@
 //!   engine serves.
 //! - **The marker goes only while no snapshot is staged**: with one there, any respawn would restore
 //!   it over live data.
+//! - **A snapshot is on the disk before anything makes way for it.** The engine deletes its data, then
+//!   copies the snapshot, and starts over from that if the VM is killed in between. It doesn't sync
+//!   what it reads: unsynced, the files could be there and empty.
+//! - **Whole, or refused**: the host says how long the archive is ([`DB_RESTORE_BYTES_QUERY`]).
 //! - **One at a time.** They share the staging directory, and the host may have given up on one that
 //!   still runs here.
 
@@ -22,6 +26,7 @@ use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use jkbase_common::DB_RESTORE_BYTES_QUERY;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +46,12 @@ const SILENCE: Duration = Duration::from_secs(10 * 60);
 
 /// In the engine's data directory: the snapshot it restored last, written once that is durable.
 const TAKEN: &str = "RESTORE_DONE";
+
+/// How long the engine may take over a backup of `bytes`: to copy, sync and open it. 4 MiB/s is what
+/// a busy hard disk leaves it. The largest backup's 73 minutes stay within the host's own deadline.
+fn engine_deadline(bytes: u64) -> Duration {
+    Duration::from_secs(300 + bytes / (4 << 20))
+}
 
 /// The one restore that may run.
 static RUNNING: Mutex<()> = Mutex::const_new(());
@@ -69,6 +80,7 @@ pub(crate) async fn handle_db_restore(
     let Ok(permit) = upgrade_permits().clone().try_acquire_owned() else {
         return too_many_db_connections();
     };
+    let bytes = announced_bytes(req.uri());
     let client_upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         let _permit = permit;
@@ -83,6 +95,8 @@ pub(crate) async fn handle_db_restore(
             staging: PathBuf::from(RHYPEDB_RESTORE_DIR),
             data: PathBuf::from(RHYPEDB_DATA_DIR),
             silence: SILENCE,
+            bytes,
+            sync: on_disk(),
             engine: Supervised {
                 containers: state.containers.clone(),
                 admin_token: state.db_admin_token.clone(),
@@ -100,10 +114,17 @@ pub(crate) async fn handle_db_restore(
         .unwrap()
 }
 
+fn announced_bytes(uri: &hyper::Uri) -> Option<u64> {
+    uri.query()?
+        .strip_prefix(DB_RESTORE_BYTES_QUERY)?
+        .parse()
+        .ok()
+}
+
 /// What a restore asks of the database's process.
 trait Engine {
-    /// Restart it, to restore the staged snapshot; back once it serves.
-    async fn restart_on_snapshot(&self) -> Result<()>;
+    /// Restart it, to restore the staged snapshot; back once it serves, or not `within` that.
+    async fn restart_on_snapshot(&self, within: Duration) -> Result<()>;
     /// It is done with the staged snapshot: delete that.
     async fn forget_snapshot(&self);
 }
@@ -115,10 +136,10 @@ struct Supervised {
 }
 
 impl Engine for Supervised {
-    async fn restart_on_snapshot(&self) -> Result<()> {
+    async fn restart_on_snapshot(&self, within: Duration) -> Result<()> {
         let token = self.admin_token.as_deref();
         self.containers.restore_database(token).await?;
-        if !wait_db_healthy(Duration::from_secs(300)).await {
+        if !wait_db_healthy(within).await {
             anyhow::bail!("managed DB did not become healthy after restore");
         }
         Ok(())
@@ -130,12 +151,22 @@ impl Engine for Supervised {
     }
 }
 
+/// Puts one file or directory on the disk.
+type SyncFn = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
+
+fn on_disk() -> SyncFn {
+    Arc::new(|path| std::fs::File::open(path)?.sync_all())
+}
+
 /// One restore, and where it works.
 struct Restore<E> {
     staging: PathBuf,
     /// The engine's data directory.
     data: PathBuf,
     silence: Duration,
+    /// How long the archive is, if the host said.
+    bytes: Option<u64>,
+    sync: SyncFn,
     engine: E,
 }
 
@@ -160,9 +191,10 @@ impl<E: Engine> Restore<E> {
     }
 
     async fn run(&self, io: &mut (impl AsyncRead + Unpin)) -> Result<()> {
-        let incoming = self.unpack(io).await?;
-        self.stage(&incoming)?;
-        self.engine.restart_on_snapshot().await?;
+        let (incoming, bytes) = self.unpack(io).await?;
+        self.stage(&incoming).await?;
+        let within = engine_deadline(bytes);
+        self.engine.restart_on_snapshot(within).await?;
         let taken = self.data.join(TAKEN).exists();
         self.engine.forget_snapshot().await;
         anyhow::ensure!(taken, "the database started without taking the backup");
@@ -170,17 +202,20 @@ impl<E: Engine> Restore<E> {
     }
 
     /// Stream the tar off `io` to a temp file (bounded, never in RAM) and untar it into a fresh
-    /// directory, which holds a complete snapshot.
-    async fn unpack(&self, io: &mut (impl AsyncRead + Unpin)) -> Result<PathBuf> {
+    /// directory, which holds a complete snapshot. That, and the tar's length.
+    async fn unpack(&self, io: &mut (impl AsyncRead + Unpin)) -> Result<(PathBuf, u64)> {
         let incoming = self.staging.join(".incoming");
         let tar_path = self.staging.join(".incoming.tar");
         std::fs::create_dir_all(&self.staging).context("create restore volume dir")?;
         let _ = std::fs::remove_dir_all(&incoming);
         let _ = std::fs::remove_file(&tar_path);
-        if let Err(e) = self.receive(io, &tar_path).await {
-            let _ = std::fs::remove_file(&tar_path);
-            return Err(e);
-        }
+        let bytes = match self.receive(io, &tar_path).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tar_path);
+                return Err(e);
+            }
+        };
 
         // Untar traversal-safe (the `tar` crate refuses `..`/absolute escapes) on the blocking
         // pool. Then require a complete snapshot before publishing it.
@@ -206,11 +241,11 @@ impl<E: Engine> Restore<E> {
             let _ = std::fs::remove_dir_all(&incoming);
             anyhow::bail!("pushed archive is not a complete backup (truncated / missing files)");
         }
-        Ok(incoming)
+        Ok((incoming, bytes))
     }
 
-    /// `io` to its end (the host half-closes after the archive), into `tar_path`.
-    async fn receive(&self, io: &mut (impl AsyncRead + Unpin), tar_path: &Path) -> Result<()> {
+    /// `io` to its end (the host half-closes after the archive), into `tar_path`. Its length.
+    async fn receive(&self, io: &mut (impl AsyncRead + Unpin), tar_path: &Path) -> Result<u64> {
         let mut f = tokio::fs::File::create(tar_path)
             .await
             .context("create restore tar")?;
@@ -230,18 +265,54 @@ impl<E: Engine> Restore<E> {
             }
             f.write_all(&buf[..n]).await.context("write restore tar")?;
         }
-        f.flush().await.context("flush restore tar")
+        f.flush().await.context("flush restore tar")?;
+        if self.bytes.is_some_and(|all| all != total) {
+            anyhow::bail!("the backup did not arrive whole");
+        }
+        Ok(total)
     }
 
     /// Publish the complete snapshot `incoming` atomically: a partial one can never trigger a
-    /// restore that would brick the DB boot. In this order: see the module's second rule.
-    fn stage(&self, incoming: &Path) -> Result<()> {
+    /// restore that would brick the DB boot. In this order: see the module's second and third rule.
+    async fn stage(&self, incoming: &Path) -> Result<()> {
+        const SYNC: &str = "write the backup to the disk";
+        self.sync(tree(incoming).context(SYNC)?)
+            .await
+            .context(SYNC)?;
         let snapshot = self.staging.join("snapshot");
         gone(std::fs::remove_dir_all(&snapshot)).context("clear the snapshot staged before")?;
         gone(std::fs::remove_file(self.data.join(TAKEN)))
             .context("clear the mark of the last restore")?;
-        std::fs::rename(incoming, &snapshot).context("publish restore snapshot")
+        self.sync(vec![self.data.clone()]).await.context(SYNC)?;
+        std::fs::rename(incoming, &snapshot).context("publish restore snapshot")?;
+        let published = self.sync(vec![self.staging.clone()]).await;
+        if published.is_err() {
+            // Said to have failed: no later respawn may take it.
+            let _ = std::fs::remove_dir_all(&snapshot);
+        }
+        published.context(SYNC)
     }
+
+    async fn sync(&self, paths: Vec<PathBuf>) -> std::io::Result<()> {
+        let sync = self.sync.clone();
+        tokio::task::spawn_blocking(move || paths.iter().try_for_each(|p| sync(p))).await?
+    }
+}
+
+/// The files and directories of `dir`, itself last.
+fn tree(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            paths.extend(tree(&entry.path())?);
+        } else if kind.is_file() {
+            paths.push(entry.path());
+        }
+    }
+    paths.push(dir.to_path_buf());
+    Ok(paths)
 }
 
 /// `removed`, where nothing to remove is fine.
@@ -300,194 +371,4 @@ async fn db_health_probe() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Skips the snapshot its marker names, as rhypedb's `restore.rs` does; its data is `wal.log`.
-    struct Fake {
-        snapshot: PathBuf,
-        data: PathBuf,
-        /// It starts, but doesn't look at the snapshot.
-        blind: bool,
-    }
-
-    impl Engine for Fake {
-        async fn restart_on_snapshot(&self) -> Result<()> {
-            let id = std::fs::read(self.snapshot.join("MANIFEST.json"))?;
-            let marker = self.data.join(TAKEN);
-            if !self.blind && std::fs::read(&marker).ok().as_ref() != Some(&id) {
-                std::fs::copy(self.snapshot.join("wal.log"), self.data.join("wal.log"))?;
-                std::fs::write(marker, id)?;
-            }
-            Ok(())
-        }
-
-        async fn forget_snapshot(&self) {
-            std::fs::remove_dir_all(&self.snapshot).unwrap();
-        }
-    }
-
-    fn restore(dir: &Path) -> Restore<Fake> {
-        let (staging, data) = (dir.join("restore"), dir.join("data"));
-        std::fs::create_dir_all(&data).unwrap();
-        let engine = Fake {
-            snapshot: staging.join("snapshot"),
-            data: data.clone(),
-            blind: false,
-        };
-        Restore {
-            staging,
-            data,
-            silence: SILENCE,
-            engine,
-        }
-    }
-
-    /// A backup whose data is `name`.
-    fn backup(name: &str) -> Vec<u8> {
-        let mut ar = tar::Builder::new(Vec::new());
-        let manifest = format!(r#"{{"created_at_ms":"{name}","ssts":[]}}"#);
-        for (file, body) in [
-            ("MANIFEST.json", manifest.as_str()),
-            ("wal.log", name),
-            ("schema.rhype", ""),
-        ] {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(body.len() as u64);
-            h.set_mode(0o600);
-            h.set_cksum();
-            ar.append_data(&mut h, file, body.as_bytes()).unwrap();
-        }
-        ar.into_inner().unwrap()
-    }
-
-    /// What `r` answers a host that sends `tar`.
-    async fn push(r: &Restore<Fake>, running: &Mutex<()>, tar: &[u8]) -> String {
-        let (mut host, mut guest) = tokio::io::duplex(1 << 20);
-        host.write_all(tar).await.unwrap();
-        host.shutdown().await.unwrap();
-        r.serve(running, &mut guest).await;
-        let mut answer = String::new();
-        host.read_to_string(&mut answer).await.unwrap();
-        answer
-    }
-
-    #[tokio::test]
-    async fn the_backup_restored_last_is_restored_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let r = restore(dir.path());
-        let one = Mutex::new(());
-        let wal = r.data.join("wal.log");
-        for name in ["a", "a", "b", "a", "a"] {
-            std::fs::write(&wal, "bad writes").unwrap();
-            assert_eq!(push(&r, &one, &backup(name)).await, "ok\n");
-            assert_eq!(std::fs::read_to_string(&wal).unwrap(), name);
-            assert!(!r.staging.join("snapshot").exists());
-        }
-        // A respawn after that keeps what is written since: the marker is back.
-        assert!(r.data.join(TAKEN).exists());
-    }
-
-    #[tokio::test]
-    async fn an_engine_that_did_not_take_it_is_no_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut r = restore(dir.path());
-        std::fs::write(r.data.join(TAKEN), "an older one").unwrap();
-        r.engine.blind = true;
-        assert_eq!(
-            push(&r, &Mutex::new(()), &backup("a")).await,
-            "err: the database started without taking the backup\n"
-        );
-        assert!(
-            !r.staging.join("snapshot").exists(),
-            "nor is it taken later"
-        );
-    }
-
-    /// Else the next respawn would restore over live data, long after the owner was told it failed.
-    #[tokio::test]
-    async fn a_marker_that_stays_means_nothing_is_staged() {
-        let dir = tempfile::tempdir().unwrap();
-        let r = restore(dir.path());
-        std::fs::create_dir(r.data.join(TAKEN)).unwrap();
-        let answer = push(&r, &Mutex::new(()), &backup("a")).await;
-        assert_eq!(answer, "err: clear the mark of the last restore\n");
-        assert!(!r.staging.join("snapshot").exists());
-    }
-
-    /// Cut off before it is whole: the engine's marker stays too.
-    #[tokio::test]
-    async fn a_backup_cut_off_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let r = restore(dir.path());
-        std::fs::write(r.data.join(TAKEN), "last").unwrap();
-        // After the manifest: its header and one block.
-        let answer = push(&r, &Mutex::new(()), &backup("a")[..1024]).await;
-        assert!(answer.contains("not a complete backup"), "{answer}");
-        assert!(!r.staging.join("snapshot").exists());
-        assert!(r.data.join(TAKEN).exists());
-    }
-
-    #[tokio::test]
-    async fn one_runs_at_a_time_and_a_silent_host_does_not_hold_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut r = restore(dir.path());
-        r.silence = Duration::from_millis(200);
-        let one = Mutex::new(());
-        let (mut host, mut guest) = tokio::io::duplex(1024);
-        let silent = async {
-            r.serve(&one, &mut guest).await;
-            let mut answer = String::new();
-            host.read_to_string(&mut answer).await.unwrap();
-            answer
-        };
-        let second = async {
-            let half = r.staging.join(".incoming.tar");
-            while !half.exists() {
-                tokio::task::yield_now().await;
-            }
-            let answer = push(&r, &one, &backup("a")).await;
-            assert!(half.exists(), "the first one's is left alone");
-            answer
-        };
-        let (first, second) = tokio::join!(silent, second);
-        assert!(second.starts_with("err: an earlier restore is still running"));
-        assert_eq!(first, "err: the backup stopped arriving\n");
-        assert_eq!(push(&r, &one, &backup("a")).await, "ok\n");
-    }
-
-    #[test]
-    fn a_full_disk_is_said_wherever_it_shows() {
-        let io = |kind| std::io::Error::new(kind, "inner");
-        let full = std::io::ErrorKind::StorageFull;
-        let e = anyhow::Error::from(io(full)).context("write restore tar");
-        assert_eq!(why_failed(&e), "write restore tar: the data disk is full");
-        // Unpacking: the `tar` crate wraps what it met, and keeps its kind.
-        struct Fails(std::io::ErrorKind);
-        impl std::io::Read for Fails {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(self.0, "inner"))
-            }
-        }
-        let mut header = tar::Header::new_gnu();
-        header.set_path("f").unwrap();
-        header.set_size(1000);
-        header.set_mode(0o600);
-        header.set_cksum();
-        let to = tempfile::tempdir().unwrap();
-        let unpack = |kind| {
-            let mut ar =
-                tar::Archive::new(std::io::Read::chain(&header.as_bytes()[..], Fails(kind)));
-            let e = ar.unpack(to.path()).unwrap_err();
-            why_failed(&anyhow::Error::from(e).context("untar restore snapshot"))
-        };
-        assert_eq!(
-            unpack(full),
-            "untar restore snapshot: the data disk is full"
-        );
-        assert_eq!(
-            unpack(std::io::ErrorKind::PermissionDenied),
-            "untar restore snapshot"
-        );
-    }
-}
+mod tests;
