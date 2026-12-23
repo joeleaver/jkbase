@@ -205,6 +205,17 @@ jobs:
       - name: runtime bridge egress policy (netns)
         if: steps.scope.outputs.docs_only != 'true'
         run: sudo tools/setup-bridge.test.sh
+      # Installs the rule on the runner and checks it against that Ubuntu release's own udev rules,
+      # plus bcache-tools' (part of a server install): its rule probes disks by itself. `data-disks` is a
+      # link here, so both of the rule's paths are checked.
+      - name: udev rule for jkbase's disks
+        if: steps.scope.outputs.docs_only != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bcache-tools
+          mkdir "$RUNNER_TEMP/jkbase" "$RUNNER_TEMP/disks"
+          ln -s "$RUNNER_TEMP/disks" "$RUNNER_TEMP/jkbase/data-disks"
+          sudo tools/install-loop-rules.sh "$RUNNER_TEMP/jkbase"
 
   # Per landing: marks the commit as promotable. Runs only for a push to `develop`, and only when
   # every job above succeeded (the implicit `success()` of `needs`: a failed, cancelled or skipped
