@@ -65,6 +65,7 @@ mod tests {
             generation: "g".into(),
             db_incarnation: "i".into(),
             tar: format!("/nowhere/{project}-{taken_unix}.tar").into(),
+            tar_sha256: String::new(),
             taken_unix,
         }
     }

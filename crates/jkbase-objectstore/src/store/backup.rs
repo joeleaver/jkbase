@@ -7,6 +7,7 @@ use super::*;
 use crate::segments::ByteStream;
 use futures_util::StreamExt;
 use md5::{Digest, Md5};
+use tokio::sync::oneshot;
 
 impl ObjectStore {
     /// Up to `limit` versions waiting to go off-host, oldest change first.
@@ -32,7 +33,18 @@ impl ObjectStore {
     /// found is one the tenant's change reclaimed.
     pub async fn note_unreadable(&self, job: &BackupJob, at: Option<u64>) -> Result<bool> {
         let job = job.clone();
-        self.inner.ixw(move |ix| ix.note_unreadable(&job, at)).await
+        self.inner
+            .ixw(move |ix| ix.note_unreadable(&job, at, false))
+            .await
+    }
+
+    /// As [`Self::note_unreadable`]: the bytes of `job` could be read here at `at`, but aren't
+    /// those it was stored with.
+    pub async fn note_altered(&self, job: &BackupJob, at: u64) -> Result<bool> {
+        let job = job.clone();
+        self.inner
+            .ixw(move |ix| ix.note_unreadable(&job, Some(at), true))
+            .await
     }
 
     /// When the `n`-th longest untried of the files marked unreadable was last tried (the last,
@@ -62,6 +74,34 @@ impl ObjectStore {
         })))
     }
 
+    /// [`Self::local_source`] of `seg`, hashing what it yields: once it has ended well, the MD5 is
+    /// in the receiver.
+    pub async fn hashed_source(
+        &self,
+        seg: &SegRef,
+    ) -> Result<(ByteStream, oneshot::Receiver<[u8; 16]>)> {
+        Ok(hashed(self.local_source(seg).await?, |_| true))
+    }
+
+    /// [`Self::hashed_source`] of segment `n` of `job`. If with it every segment of `job` was read
+    /// and they aren't what the file was stored with, it ends with [`Altered`] instead, so a
+    /// sender that reads to the end before it uploads never uploads the last of them.
+    pub async fn checked_source(
+        &self,
+        job: &BackupJob,
+        n: usize,
+    ) -> Result<(ByteStream, oneshot::Receiver<[u8; 16]>)> {
+        let src = self.local_source(&job.segments[n]).await?;
+        let others_read = (0..job.md5s.len()).all(|i| i == n || job.md5s[i].is_some());
+        let last = others_read.then(|| job.clone());
+        Ok(hashed(src, move |md5| {
+            last.is_none_or(|mut job| {
+                job.md5s[n] = Some(md5);
+                job.holds() != Some(false)
+            })
+        }))
+    }
+
     /// Read local segment `seg` to its end, as [`Self::local_source`]'s caller would, for its MD5.
     /// Opening it refuses one that holds less than its size.
     pub async fn local_md5(&self, seg: &SegRef) -> Result<[u8; 16]> {
@@ -88,11 +128,17 @@ impl ObjectStore {
             .await
     }
 
-    /// `seg`'s upload is at the provider as `sent`: record it and end its journal row.
-    pub async fn finish_segment_send(&self, seg: &str, sent: &SentSegment) -> Result<()> {
+    /// `seg`'s upload is at the provider as `sent`, its bytes read with MD5 `md5`: record it and
+    /// end its journal row.
+    pub async fn finish_segment_send(
+        &self,
+        seg: &str,
+        sent: &SentSegment,
+        md5: [u8; 16],
+    ) -> Result<()> {
         let (seg, sent) = (seg.to_string(), sent.clone());
         self.inner
-            .ixw(move |ix| ix.finish_segment_send(&seg, &sent, now_secs()))
+            .ixw(move |ix| ix.finish_segment_send(&seg, &sent, md5, now_secs()))
             .await
     }
 
@@ -115,6 +161,15 @@ impl ObjectStore {
         let after = after.map(str::to_string);
         self.inner
             .ix(move |ix| ix.pending_sends(after.as_deref(), limit))
+            .await
+    }
+
+    /// The uploads of `job`'s segments `segs` hold bytes other than were stored: nothing will name
+    /// them, and the segments may be sent again.
+    pub async fn discard_uploads(&self, job: &BackupJob, segs: &[String]) -> Result<()> {
+        let (job, segs) = (job.clone(), segs.to_vec());
+        self.inner
+            .ixw(move |ix| ix.discard_uploads(&job, &segs))
             .await
     }
 
@@ -251,6 +306,35 @@ impl ObjectStore {
         let ids = ids.to_vec();
         self.inner.ixw(move |ix| ix.forget_part_lists(&ids)).await
     }
+}
+
+/// `src`, and the MD5 of all it yielded once it has ended, if `ok` takes that; else it ends with
+/// [`Altered`].
+fn hashed(
+    src: ByteStream,
+    ok: impl FnOnce([u8; 16]) -> bool + Send + 'static,
+) -> (ByteStream, oneshot::Receiver<[u8; 16]>) {
+    let (tx, rx) = oneshot::channel();
+    let state = Some((src, Md5::new(), ok, tx));
+    let out = futures_util::stream::unfold(state, |state| async move {
+        let (mut src, mut md5, ok, tx) = state?;
+        match src.next().await {
+            Some(Ok(chunk)) => {
+                md5.update(&chunk);
+                Some((Ok(chunk), Some((src, md5, ok, tx))))
+            }
+            Some(Err(e)) => Some((Err(e), None)),
+            None => {
+                let md5 = md5.finalize().into();
+                if !ok(md5) {
+                    return Some((Err(Altered::error()), None));
+                }
+                let _ = tx.send(md5); // a reader that went away wants none
+                None
+            }
+        }
+    });
+    (Box::pin(out), rx)
 }
 
 /// Reads that fail as a disk or a server in trouble makes them, which no file can be made to.

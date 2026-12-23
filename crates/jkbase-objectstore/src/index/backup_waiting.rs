@@ -180,6 +180,7 @@ impl Index {
                 since_unix: state.waiting_unix,
                 older_sent: sent.get(k)?.is_some(),
                 unreadable: state.unreadable_unix.is_some(),
+                altered: state.altered,
             });
         }
         if rows.next().transpose()?.is_some() {
@@ -188,7 +189,8 @@ impl Index {
         Ok(page)
     }
 
-    /// The queued files whose wait `overdue` says is too long, among the first `limit` queued.
+    /// The queued files whose wait `overdue` says is too long, among the first `limit` queued, and
+    /// all marked ones. O(queue) while any are marked.
     pub fn overdue_files(
         &self,
         overdue: impl Fn(Option<u64>) -> bool,
@@ -196,9 +198,19 @@ impl Index {
     ) -> Result<OverdueFiles> {
         let r = self.db.begin_read()?;
         let (queue, ks) = (r.open_table(BACKUP_QUEUE)?, r.open_table(KEY_STATE)?);
+        let marked = counter(&r, UNREADABLE_FILES)?;
+        let mut altered = 0;
+        if marked > 0 {
+            for item in queue.iter()? {
+                let (q, _) = item?;
+                let state = queued(&ks, q.value())?;
+                altered += u64::from(state.is_some_and(|(_, s)| s.altered));
+            }
+        }
         let mut out = OverdueFiles {
             all_read: queue.len()? <= limit as u64,
-            unreadable: counter(&r, UNREADABLE_FILES)?,
+            unreadable: marked.saturating_sub(altered),
+            altered,
             ..OverdueFiles::default()
         };
         for item in queue.iter()?.take(limit) {

@@ -11,6 +11,7 @@
 //!
 //! **Unreadable files** are told of in a line of their own, however short their wait and whenever
 //! the project's first copy is due: no wait will send them, and this server's disk may be failing.
+//! So are, apart, those that read as other bytes than were stored.
 //!
 //! One line of each kind a project, with counts and no name in it: a bucket or key is the
 //! tenant's own text.
@@ -56,7 +57,7 @@ async fn overdue_files(
     svc.close_store(store).await;
     let mut found = found?;
     found.all_read |= !due;
-    Ok(Some(found).filter(|f| f.files > 0 || !f.all_read || f.unreadable > 0))
+    Ok(Some(found).filter(|f| f.files > 0 || !f.all_read || f.unreadable + f.altered > 0))
 }
 
 fn log(project: &str, f: &OverdueFiles, max_read: usize, now: u64) {
@@ -76,6 +77,13 @@ fn log(project: &str, f: &OverdueFiles, max_read: usize, now: u64) {
             project,
             files = f.unreadable,
             "off-host files: the project has files this server can't read from its own disk, so they are in no backup as they are now: check the disk; they are tried again until they can be read or are replaced"
+        );
+    }
+    if f.altered > 0 {
+        error!(
+            project,
+            files = f.altered,
+            "off-host files: the project has files whose bytes on this server's disk are not those they were stored with, so they are in no backup as they are now: check the disk; they are tried again until they read right or are replaced"
         );
     }
 }
