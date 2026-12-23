@@ -1,0 +1,264 @@
+//! A keeper, a server and a provider, run for many days on a made-up clock. The world knows
+//! what is true (which copies open, which items live), and after every run checks what must hold
+//! whatever happened: [`World::check`].
+
+mod daily;
+mod faults;
+mod hostile;
+
+use crate::checker::{Checker, CopyFiles, CopyKind, Outcome as Answer};
+use crate::config::Setup;
+use crate::fake_s3::{Provider, client};
+use crate::run::{Outcome, run};
+use crate::view::DAY;
+use async_trait::async_trait;
+use jkbase_backup::report::{CopyName, KeeperReport, ReportKey, Subject};
+use jkbase_backup::{CopyRecord, CopySchedule, FileRef, FileRole, ItemId, ItemKind, RetireNote};
+use jkbase_backup::{Sender, names};
+use jkbase_s3::StorageClass;
+use jkbase_seal::{DataKey, Encoding, Identity, Recipient};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// A copy opens if its main file starts with `good`; `later` can't be told.
+#[derive(Default)]
+pub struct Reader {
+    pub seen: Mutex<Vec<(CopyKind, usize, Option<u64>)>>,
+    /// A kind it can't check.
+    pub unknown: Option<CopyKind>,
+}
+
+#[async_trait]
+impl Checker for Reader {
+    fn knows(&self, kind: CopyKind) -> bool {
+        self.unknown != Some(kind)
+    }
+
+    async fn check(&self, c: CopyFiles<'_>, _: Duration) -> Answer {
+        let seen = (c.kind, c.parts.len(), c.index_seq);
+        self.seen.lock().unwrap().push(seen);
+        let main = std::fs::read(c.main).unwrap();
+        if main.starts_with(b"good") {
+            Answer::Good
+        } else if main.starts_with(b"late") {
+            Answer::CouldNotTell("no room for a VM".into())
+        } else {
+            Answer::Bad("it doesn't open\u{1b}".into())
+        }
+    }
+}
+
+/// One nightly copy as the world made it.
+#[derive(Clone)]
+pub struct Sent {
+    pub item: Subject,
+    pub name: CopyName,
+    pub uploaded: u64,
+    pub opens: bool,
+    /// Every file a restore of it needs.
+    pub files: Vec<(String, String)>,
+}
+
+pub struct World {
+    pub now: u64,
+    pub provider: Arc<Provider>,
+    pub setup: Setup,
+    pub nightly: Sender,
+    pub hourly: Sender,
+    pub key: DataKey,
+    pub reader: Reader,
+    pub sent: Vec<Sent>,
+    /// Items the world retired, or that a hostile server managed to: no longer owed anything.
+    pub retired: BTreeSet<Subject>,
+    pub dir: tempfile::TempDir,
+}
+
+pub const START: u64 = 20_000 * DAY + 3 * 3600;
+
+impl World {
+    pub async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, url) = Provider::serve(START).await;
+        let identity = Identity::generate();
+        let recovery = Identity::generate().to_public();
+        let to: Vec<Recipient> = vec![identity.to_public(), recovery];
+        let sender = |bucket, class| {
+            Sender::new(client(&url, bucket), to.clone(), class, dir.path().into()).unwrap()
+        };
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(state.join("reports")).unwrap();
+        Self {
+            now: START,
+            nightly: sender("nightly", StorageClass::InfrequentAccess),
+            hourly: sender("hourly", StorageClass::Standard),
+            setup: Setup {
+                nightly: client(&url, "nightly"),
+                hourly: Some(client(&url, "hourly")),
+                identity,
+                signing: ReportKey::generate(),
+                report_dir: state.join("reports"),
+                state_dir: state,
+                deletion: true,
+                check_bytes: 1 << 30,
+                check_secs: 3600,
+                keep_free: 0,
+                discard: BTreeSet::new(),
+            },
+            provider,
+            key: DataKey::generate(),
+            reader: Reader::default(),
+            sent: vec![],
+            retired: BTreeSet::new(),
+            dir,
+        }
+    }
+
+    pub fn tick(&mut self, secs: u64) {
+        self.now += secs;
+        self.provider.lock().now = self.now;
+    }
+
+    pub async fn file(&self, text: &str, role: FileRole) -> FileRef {
+        let src = self.dir.path().join("src");
+        std::fs::write(&src, text).unwrap();
+        let sent = self
+            .nightly
+            .send_file(&self.key, &src, Encoding::Zstd, role);
+        sent.await.unwrap()
+    }
+
+    pub async fn list(&self, parts: &[FileRef]) -> FileRef {
+        let sent = self.nightly.send_part_list(&self.key, parts.to_vec());
+        sent.await.unwrap()
+    }
+
+    /// Send a record as it is and note it as a copy that opens or doesn't.
+    pub async fn record(&mut self, r: &CopyRecord, parts: &[FileRef], opens: bool) -> Sent {
+        let (record, put) = self.nightly.send_record(r).await.unwrap();
+        let files = r.files.iter().chain(parts);
+        let sent = Sent {
+            item: Subject::Item(r.item),
+            name: CopyName {
+                record,
+                version_id: put.version_id,
+            },
+            uploaded: self.now,
+            opens,
+            files: files
+                .map(|f| (names::object(&f.id), f.version_id.clone()))
+                .collect(),
+        };
+        self.sent.push(sent.clone());
+        sent
+    }
+
+    /// A database copy: one main file, `text`.
+    pub async fn database(&mut self, item: ItemId, text: &str) -> Sent {
+        let main = self.file(text, FileRole::Main).await;
+        let r = CopyRecord::new(item, ItemKind::Database, self.now, vec![main]);
+        self.record(&r, &[], text.starts_with("good")).await
+    }
+
+    /// A copy of a project's files: its index, and lists naming `parts`.
+    pub async fn files(
+        &mut self,
+        item: ItemId,
+        seq: u64,
+        list: FileRef,
+        parts: &[FileRef],
+    ) -> Sent {
+        let main = self.file(&format!("good {seq}"), FileRole::Main).await;
+        let r = CopyRecord::new_files(item, seq, CopySchedule::Nightly, self.now, vec![main, list]);
+        self.record(&r, parts, true).await
+    }
+
+    pub async fn control(&mut self, text: &str) -> Sent {
+        let src = self.dir.path().join("src");
+        std::fs::write(&src, text).unwrap();
+        let put = self.nightly.send_control_store(&src).await.unwrap();
+        let sent = Sent {
+            item: Subject::ControlStore,
+            name: CopyName {
+                record: names::CONTROL_STORE.into(),
+                version_id: put.version_id,
+            },
+            uploaded: self.now,
+            opens: text.starts_with("good"),
+            files: vec![],
+        };
+        self.sent.push(sent.clone());
+        sent
+    }
+
+    pub async fn note(&self, item: ItemId) -> (String, String) {
+        let n = RetireNote::new(item, self.now);
+        let (key, put) = self.nightly.send_retire_note(&n).await.unwrap();
+        (key, put.version_id)
+    }
+
+    /// One keeper run, everything that must hold checked after it.
+    pub async fn keep(&mut self) -> Outcome {
+        let done = run(&self.setup, Some(&self.reader), self.now)
+            .await
+            .unwrap();
+        self.check();
+        done
+    }
+
+    /// Run daily for `days` with nothing sent.
+    pub async fn quiet(&mut self, days: u64) -> Outcome {
+        let mut last = None;
+        for _ in 0..days {
+            self.tick(DAY);
+            last = Some(self.keep().await);
+        }
+        last.unwrap()
+    }
+
+    pub fn there(&self, c: &Sent) -> bool {
+        let s = self.provider.lock();
+        s.has(&c.name.record, &c.name.version_id)
+    }
+
+    /// Whether a restore of `c` would work.
+    pub fn whole(&self, c: &Sent) -> bool {
+        let s = self.provider.lock();
+        s.has(&c.name.record, &c.name.version_id) && c.files.iter().all(|(k, v)| s.has(k, v))
+    }
+
+    /// The main rule and its companions, from what the world knows and the provider holds:
+    ///
+    /// - a copy still there is there with every file it names;
+    /// - every copy is there for 30 days, whatever it is;
+    /// - of each live item, the newest copy that opens is there however old it is;
+    /// - no lock was ever set beyond 30 days, nor any in the hourly bucket.
+    pub fn check(&self) {
+        for c in &self.sent {
+            assert!(
+                !self.there(c) || self.whole(c),
+                "{} lost files",
+                c.name.record
+            );
+            if c.uploaded + 30 * DAY > self.now {
+                assert!(self.whole(c), "{} went early", c.name.record);
+            }
+            let newer = |o: &&Sent| o.item == c.item && o.opens && o.uploaded > c.uploaded;
+            if c.opens && !self.retired.contains(&c.item) && !self.sent.iter().any(|o| newer(&o)) {
+                assert!(self.whole(c), "the newest good copy {} went", c.name.record);
+            }
+        }
+        for (key, ahead) in &self.provider.lock().extended {
+            assert!(*ahead <= 30 * DAY, "{key} locked for {ahead} s");
+            assert!(key.starts_with("nightly/"), "{key} was extended");
+        }
+    }
+
+    /// The newest report, as the server reads it.
+    pub fn report(&self) -> KeeperReport {
+        let dir = std::fs::read_dir(&self.setup.report_dir).unwrap();
+        let newest = dir.map(|e| e.unwrap().path()).max().unwrap();
+        let bytes = std::fs::read(newest).unwrap();
+        KeeperReport::verify(&self.setup.signing.verifier(), &bytes).unwrap()
+    }
+}
