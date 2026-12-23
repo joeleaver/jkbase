@@ -63,6 +63,7 @@ async fn a_damaged_or_cut_copy_is_an_error_not_a_reason_to_take_an_older_one() {
         });
         let e = l.refused(|_| {}).await;
         assert!(e.contains("can't be fetched whole and opened"), "{i}: {e}");
+        assert!(!e.contains("disk"), "{i}: {e}");
     }
     newest(&l, |d| *d = good);
     l.run(|_| {}).await.unwrap();
@@ -299,7 +300,7 @@ async fn a_full_disk_and_a_copy_too_large_for_it() {
     // Room for it sealed, twice, but not for what it opens to.
     let tight = free(SPARE_BYTES + 2 * on_disk(sealed, 4096));
     let e = l.refused(|r| r.disk = &tight).await;
-    assert!(e.contains("for want of disk space"), "{e}");
+    assert!(e.contains("too large for the free space"), "{e}");
 }
 
 #[tokio::test]

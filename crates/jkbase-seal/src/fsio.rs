@@ -47,7 +47,7 @@ pub(crate) fn read_private_file(path: &Path) -> Result<Zeroizing<String>> {
     let euid = unsafe { libc::geteuid() };
     if meta.uid() != euid {
         return Err(unsafe_file(format!(
-            "owned by uid {}, not {euid}",
+            "owned by uid {}, but must be owned by the user this runs as, uid {euid}",
             meta.uid()
         )));
     }

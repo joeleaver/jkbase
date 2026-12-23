@@ -10,7 +10,7 @@
 
 use crate::db_preamble::{self, DB_ALPN, EXPORTER_LABEL, EXPORTER_LEN};
 use crate::db_relay::DbRelayRegistry;
-use crate::{ActivityTracker, DbAuthCallback, WakeCallback, WakeError};
+use crate::{ActivityTracker, DbAuthCallback, DbWakeCallback, WakeError};
 use http_body_util::Full;
 use hyper::StatusCode;
 use hyper::body::Bytes;
@@ -100,7 +100,7 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(20);
 pub struct DbIngress {
     pub domain: Arc<String>,
     pub auth: DbAuthCallback,
-    pub wake: WakeCallback,
+    pub wake: DbWakeCallback,
     pub registry: Arc<DbRelayRegistry>,
     pub activity: Option<ActivityTracker>,
     /// TCP port the in-VM agent listens on (`:80`).
@@ -239,10 +239,10 @@ impl DbIngress {
         // [R7] AUTH BEFORE WAKE — a woken VM is a real cost; never on an unauth connection.
         // Selectable on `cancel` so a revocation mid-wake aborts instead of waiting out a
         // full VM restore.
-        let vm_ip = tokio::select! {
+        let db = tokio::select! {
             _ = cancel.cancelled() => return Err("cancelled during wake"),
             woke = (self.wake)(project_id.clone()) => match woke {
-                Ok(ip) => ip,
+                Ok(db) => db,
                 Err(WakeError::OverQuota(m)) => {
                     debug!(project = %project_id, %m, "db wake over quota");
                     return Err("over quota");
@@ -273,7 +273,7 @@ impl DbIngress {
             _ = cancel.cancelled() => return Err("cancelled during agent connect"),
             res = tokio::time::timeout(
                 CONNECT_DEADLINE,
-                self.connect_agent(&vm_ip, &ok.splice_secret),
+                self.connect_agent(&db.vm_ip, &db.splice_secret),
             ) => match res {
                 Ok(Ok(b)) => b,
                 Ok(Err(e)) => return Err(e),
