@@ -176,13 +176,13 @@ async fn a_row_whose_file_is_gone_goes_too() {
         let out = l.done(&["--project", PROJECT]).await;
         assert!(out.contains("but NOT whole"), "{out}");
         let stop = Interrupt::default();
-        let rows_then = std::cell::Cell::new(9);
+        let files_then = std::cell::Cell::new(9);
         let fails = |s| {
-            rows_then.set(files(&l.backups().root().join(PROJECT)).len());
+            files_then.set(files(&l.backups().root().join(PROJECT)).len());
             if s == at { bail!("failed") } else { Ok(()) }
         };
         let ending = place(&l, &stop, &fails).await.unwrap_err();
-        assert_eq!(rows_then.get(), 0);
+        assert_eq!(files_then.get(), 0);
         assert_eq!(ending, not_placed(PROJECT));
         assert!(l.stored().is_empty(), "{at:?}");
     }
