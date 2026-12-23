@@ -38,7 +38,7 @@ async fn a_crash_at_any_request_is_made_good_by_the_next_run() {
         // carries over: it is crash upon crash, not each on a fresh world.
         n += 3;
         let mut left = n;
-        w.provider.lock().faults = Some(Box::new(move |_, _, _| {
+        w.provider.lock().faults = Some(Box::new(move |_, _, _, _| {
             left -= 1;
             (left <= 0).then_some(Fault::Hang)
         }));
@@ -137,7 +137,7 @@ async fn an_incomplete_listing_deletes_nothing() {
         let (mut w, old, _) = busy().await;
         let verdicts = w.report().verdicts.len();
         w.provider.lock().extended.clear();
-        w.provider.lock().faults = Some(Box::new(move |m, p, q| {
+        w.provider.lock().faults = Some(Box::new(move |_, m, p, q| {
             hit(m, p, q).then_some(Fault::Refuse)
         }));
         let done = w.keep().await;
@@ -224,16 +224,12 @@ async fn a_copy_arriving_mid_run_protects_what_it_names() {
         s.objects.retain(|o| !mine(o));
         held
     };
-    let p = Arc::downgrade(&w.provider);
     let mut held = Some(held);
-    w.provider.lock().faults = Some(Box::new(move |m, _, _| {
+    w.provider.lock().faults = Some(Box::new(move |s, m, _, _| {
         if m == Method::DELETE
             && let Some(held) = held.take()
         {
-            let p = p.upgrade().unwrap();
-            // The faults run under the provider's lock.
-            std::thread::spawn(move || p.lock().objects.extend::<Vec<_>>(held));
-            std::thread::sleep(Duration::from_millis(1));
+            s.objects.extend::<Vec<_>>(held);
         }
         None
     }));

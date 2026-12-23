@@ -28,7 +28,8 @@ pub enum Fault {
     Hang,
 }
 
-type Faults = Box<dyn FnMut(&Method, &str, &str) -> Option<Fault> + Send>;
+/// Sees each request before the provider answers it, and may change what the provider holds.
+type Faults = Box<dyn FnMut(&mut State, &Method, &str, &str) -> Option<Fault> + Send>;
 
 #[derive(Default)]
 pub struct State {
@@ -69,7 +70,10 @@ impl Provider {
                     let fault = {
                         let mut s = p.lock();
                         let q = uri.query().unwrap_or("");
-                        s.faults.as_mut().and_then(|f| f(&method, uri.path(), q))
+                        let mut f = s.faults.take();
+                        let hit = f.as_mut().and_then(|f| f(&mut s, &method, uri.path(), q));
+                        s.faults = f;
+                        hit
                     };
                     match fault {
                         Some(Fault::Hang) => {
