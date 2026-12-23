@@ -235,10 +235,31 @@ fn json_error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 }
 
 /// rhypedb's loopback HTTP plane, the only engine address the host-facing handlers dial.
-const ENGINE_HTTP: SocketAddr = SocketAddr::new(
+pub(crate) const ENGINE_HTTP: SocketAddr = SocketAddr::new(
     std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
     RHYPEDB_HTTP_PORT,
 );
+
+/// How long a request waits for rhypedb to listen. The agent serves as soon as it has started it,
+/// and the host asks the moment the agent answers, so the first request after a boot is early. Below
+/// the host's own deadlines for any of them, the shortest being 20 s.
+const ENGINE_LISTENS_WITHIN: Duration = Duration::from_secs(10);
+
+/// Connect to rhypedb on `addr`, waiting for one that doesn't listen yet, as after a boot.
+pub(crate) async fn connect_engine(addr: SocketAddr) -> std::io::Result<tokio::net::TcpStream> {
+    let give_up = tokio::time::Instant::now() + ENGINE_LISTENS_WITHIN;
+    loop {
+        match tokio::net::TcpStream::connect(addr).await {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ConnectionRefused
+                    && tokio::time::Instant::now() < give_up =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            done => return done,
+        }
+    }
+}
 
 /// One request to rhypedb's loopback HTTP plane (`engine`: always [`ENGINE_HTTP`] outside tests): send `method path`
 /// (with `Authorization: Bearer <admin>` only when `admin_bearer` is set), and read the response
@@ -254,7 +275,7 @@ async fn engine_request(
     label: &'static str,
 ) -> std::result::Result<(StatusCode, Bytes), Response<Full<Bytes>>> {
     use http_body_util::Limited;
-    let backend = match tokio::net::TcpStream::connect(engine).await {
+    let backend = match connect_engine(engine).await {
         Ok(s) => s,
         Err(e) => {
             error!(error = %e, op = label, "rhypedb loopback http not available");
@@ -407,8 +428,40 @@ mod tests {
         assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
     }
 
-    /// Nothing listening ⇒ a clean 502 (rhypedb down), not a hang or panic.
+    /// The first request after a boot comes before rhypedb listens.
     #[tokio::test]
+    async fn engine_request_waits_for_an_engine_that_is_starting() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let early = tokio::spawn(engine_request(
+            addr,
+            "GET",
+            "/status",
+            None,
+            Bytes::new(),
+            64,
+            "test",
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!early.is_finished(), "refused, not waited for");
+        let l = TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let svc = hyper::service::service_fn(|_: Request<hyper::body::Incoming>| async {
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from("up"))))
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(s), svc)
+                .await;
+        });
+        let (status, body) = early.await.unwrap().unwrap();
+        assert_eq!((status, &body[..]), (StatusCode::OK, &b"up"[..]));
+    }
+
+    /// Nothing listening ⇒ a clean 502 (rhypedb down), not a hang or panic. Time is paused: the
+    /// wait for one that is starting has an end, and passes at once.
+    #[tokio::test(start_paused = true)]
     async fn engine_request_engine_down_is_bad_gateway() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead = l.local_addr().unwrap();
@@ -521,7 +574,7 @@ mod tests {
     }
 
     /// Engine down ⇒ the claim is released with the 502, never left stuck.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn rewrite_covers_engine_down_releases_the_claim() {
         static RUNNING: AtomicBool = AtomicBool::new(false);
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
