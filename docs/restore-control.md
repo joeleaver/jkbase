@@ -19,7 +19,8 @@ the old copies age out: files can be restored for 30 days from their last nightl
 one. If you must start sooner, stop it again for each `restore-files`.
 
 **Databases: count on 30 days from a copy's upload,** so a little under 30 from the loss. Until then the provider deletes it for
-nobody; after that it may be gone. A backup that `restore-db` has put on this machine has no such limit.
+nobody; after that it may be gone. A backup that `restore-db` has put on this machine has no such limit, but **may then be the
+only copy**, on one disk ("If an owner can't be reached" below).
 
 ## What you need
 
@@ -84,6 +85,7 @@ Run every command as the server's user (root in production).
    ```
 
    If it says that one failed, see "Databases" below, and run it again. What is placed already is left as it is.
+   For a large database it also prints a `size = "<n>GiB"`: step 10 needs it.
 
    **Files**, for each project the report lists: first list the copies, then restore one, the newest that isn't "checked BAD".
 
@@ -119,6 +121,28 @@ Run every command as the server's user (root in production).
    ```
 9. Start the server: `sudo systemctl start jkbase` (its sockets start with it).
 10. Have the listed projects deployed again. Their built images were on the lost disk. A database starts **empty**.
+
+    **First make room for a large database.** While it is restored, its disk holds the backup twice over, and a disk is 1 GiB
+    unless the project says otherwise: a backup of more than about 400 MB doesn't fit, and the restore fails. For
+    each `size` that step 6 printed (2.5 times the backup's size, in whole GiB):
+
+    - Before deploying, the owner sets at least that in `jkbase.toml`, plus what else the app keeps on that disk (with the
+      default tier, database and app share one):
+
+      ```toml
+      [database]
+      size = "5GiB"
+      ```
+    - The project's storage quota (16 GiB by default) must have room for all its disks at full size, and its files. If it hasn't,
+      the disk is made smaller **without a word**. Raise it before the deploy, with the server's admin token in
+      `JKBASE_ADMIN_TOKEN`:
+
+      ```bash
+      jkbase quota --project <id> --set-storage-gib <n>
+      ```
+
+    If it was deployed too small, set both and deploy it again, then restore: the disk grows, and the backup is still there.
+    A disk never shrinks again.
 11. Have each project's **owner** restore its database, logged in as the owner, with the command that step 6 printed for it.
     You can't do it for them: these commands take only the owner's login.
 
@@ -129,6 +153,17 @@ Run every command as the server's user (root in production).
 
     The backup was taken when the lost server took it, so `db backups` lists it by that date. Restoring replaces what the new
     database holds by then: do it before the project is used.
+
+    **Then check that it worked.** The command says only that the restore *started*, and the owner is never told that it failed. The
+    owner looks at the data itself. You look in the server's log, which has one line for each when it ends:
+    "managed-db restore complete", or "managed-db restore failed" with the reason.
+
+    ```bash
+    sudo journalctl -u jkbase | grep "managed-db restore"
+    ```
+
+    After a failure the backup is still there: put the cause right and restore it again. But **restoring the backup that was
+    restored last does nothing**, though it says "complete": what was written since then stays.
 12. Make sure a new control-store copy appears within a day. Listing them (step 3) changes nothing and may be done while the
     server runs.
 
@@ -204,8 +239,9 @@ jkbase-server restore-db --backup-config <file> --project <id> --record <name>  
 
 - **`--newest` and `--all` pass over** copies that a check found BAD or that are dated in the future, and say so if a newer
   one was. `--record` takes a BAD one only with `--accept-bad`: it is still refused if it isn't whole.
-- **"There are copies of 2 databases":** the project lost more than one, or has a new one with copies of its own; the newest copy
-  may be of an empty one. List them, look at dates and sizes, and choose with `--record`.
+- **"There are copies of 2 databases":** the project lost more than one (as after losing a second server), or has a new one with
+  copies of its own; the newest copy may be of an empty one, and nothing recorded says whether the older was ever restored into it. The
+  message has the command for the newest copy of each, with its date and size: choose one and run it.
 - **"Use the recovery key":** copies made before the catalogue recorded their file, and those of a deleted project,
   open only with it. Add `--recovery-key-file <file or ->`. A deleted project's copy goes only to a project of the same
   name **and owner**, only by `--record`.
@@ -213,12 +249,20 @@ jkbase-server restore-db --backup-config <file> --project <id> --record <name>  
 - **The backup waits.** The new database's nightly backups don't push it out, it takes none of the project's 30 places,
   and no quota counts it. Once restored, it is kept as long as a backup taken that day. If nobody wants it, delete it:
   `jkbase-server restore-db --backup-config <file> --project <id> --discard <backup-id>`.
+- **If an owner can't be reached,** you can't restore it for them, and nothing needs doing for the backup to wait. But about 30
+  days after the copy was uploaded the provider may have none left, and **a placed backup is never sent off-host again**: this disk may then
+  hold the only one. Keep a second copy of `<data-dir>/db-backups/<project>/<backup-id>.tar` on another machine, encrypted, since it is the
+  tenant's whole database, until they have restored it. If the file here is lost, put that one back under the same name before
+  they restore it.
 - **Don't drop the new database or delete the project while the lost one's copies matter.** `jkbase db drop` and deleting the
   project mark every copy of the project's databases for removal, the lost one's too. Dropping leaves a backup that is
   already placed; deleting the project removes that as well.
 - **If `restore-control --replace` is run again afterwards,** run `restore-db` again too: the new control store doesn't
-  know the backups. Their files are still there and are used again, not fetched.
-- **If it stops halfway:** run the same command again. Nothing counts as a backup until all of it is in place. While it fetches, the
+  know the backups. Their files are still there and are used again, not fetched. That works only for a copy which the new control
+  store lists: take one uploaded after the databases' copies. A file it doesn't list stays on the disk until the
+  project is deleted, and no command takes it.
+- **If it stops halfway:** run the same command again. Nothing counts as a backup until all of it is in place. If it
+  says that one is here but not finished, do that before the server starts, which may delete it. While it fetches, the
   opened copy is in `<data-dir>/db-backups/.restore`: a tenant's whole database. Every run deletes that first, also one that only lists;
   if you won't run it again, delete it yourself.
 
