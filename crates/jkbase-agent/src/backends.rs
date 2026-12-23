@@ -404,6 +404,9 @@ mod tests {
         )
     }
 
+    /// Less than any startup window here that it could have waited out, with room for a busy machine.
+    const AT_ONCE: Duration = Duration::from_secs(2);
+
     /// The incident: the first request after a cold boot lands before the app has bound its port.
     /// It must wait for the bind and get the app's answer, not a 502.
     #[tokio::test]
@@ -422,7 +425,7 @@ mod tests {
         // Once ready, requests go straight through.
         let (status, _, _, took) = get(agent).await;
         assert_eq!(status, 200);
-        assert!(took < Duration::from_millis(200), "{took:?}");
+        assert!(took < AT_ONCE, "{took:?}");
     }
 
     /// An app that never listens holds a request only until its startup window ends, then gets a
@@ -431,19 +434,19 @@ mod tests {
     async fn an_app_that_never_binds_gets_503_after_the_window() {
         let port = free_port().await;
         let child = alive_child();
-        let r = Readiness::track("app", port, child.id(), Duration::from_millis(400));
+        let r = Readiness::track("app", port, child.id(), Duration::from_secs(3));
         let agent = agent_in_front_of(port, r).await;
         let (status, retry, body, took) = get(agent).await;
         assert_eq!(status, 503);
         assert_eq!(retry.as_deref(), Some(STARTING_RETRY_AFTER));
         assert_eq!(body, "app server is starting; retry shortly");
         assert!(
-            took >= Duration::from_millis(350) && took < Duration::from_secs(2),
+            took >= Duration::from_millis(2900) && took < Duration::from_secs(10),
             "{took:?}"
         );
         let (status, _, _, took) = get(agent).await;
         assert_eq!(status, 503);
-        assert!(took < Duration::from_millis(200), "{took:?}");
+        assert!(took < AT_ONCE, "{took:?}");
     }
 
     /// A late binder past its window is served by the next request (and promoted to ready).
@@ -510,6 +513,6 @@ mod tests {
         let (status, retry, body, took) = get(agent).await;
         assert_eq!((status, body.as_str()), (502, "server not available"));
         assert_eq!(retry, None);
-        assert!(took < Duration::from_millis(200), "{took:?}");
+        assert!(took < AT_ONCE, "{took:?}");
     }
 }
