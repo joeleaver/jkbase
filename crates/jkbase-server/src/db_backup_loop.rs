@@ -97,12 +97,16 @@ pub(crate) async fn db_backup_nightly_loop(ctx: DbBackupCtx) {
 pub(crate) async fn db_backup_retry_loop(ctx: DbBackupCtx) {
     loop {
         tokio::time::sleep(RETRY_TICK).await;
-        retry_round(&ctx, now_ms).await;
+        retry_round(&ctx, now_ms, begin).await;
     }
 }
 
-/// Retry what is due by `clock`, one after the other.
-async fn retry_round(ctx: &DbBackupCtx, clock: impl Fn() -> u64) {
+/// Retry what is due by `clock`, one after the other, each put on record by `begin`.
+async fn retry_round(
+    ctx: &DbBackupCtx,
+    clock: impl Fn() -> u64,
+    begin: impl Fn(&Store, &Project) -> Option<String>,
+) {
     // What the record of each said when it was tried: one whose row can't be written still says
     // that, and must not be tried without end. One that failed again takes its turn anew.
     let mut tried = HashMap::new();
@@ -238,8 +242,26 @@ mod tests {
             looks.set(looks.get() + 1);
             start + if looks.get() == 1 { HOUR } else { HOUR * 3 / 2 }
         };
-        retry_round(&ctx, clock).await;
+        retry_round(&ctx, clock, begin).await;
         assert_eq!(store.list_db_backups("p").unwrap().len(), 3);
+    }
+
+    /// Its record goes on saying that it is due.
+    #[tokio::test]
+    async fn one_whose_row_cannot_be_written_is_tried_once_a_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        project(&store, "p", 1);
+        let ctx = ctx(dir.path(), &store);
+        let tries = std::cell::Cell::new(0);
+        let unwritable = |_: &Store, _: &Project| {
+            tries.set(tries.get() + 1);
+            assert_eq!(tries.get(), 1, "tried without end");
+            None
+        };
+        retry_round(&ctx, || now_ms() + HOUR, unwritable).await;
+        assert_eq!(tries.get(), 1);
+        assert_eq!(ctx.backup_sem.available_permits(), DB_BACKUP_MAX_CONCURRENT);
     }
 
     /// They fail again at once (nothing to back up is deployed), and by this clock aren't due again.
@@ -251,7 +273,7 @@ mod tests {
         project(&store, "p", 1);
         project(&store, "q", 1);
         let ctx = ctx(dir.path(), &store);
-        let round = retry_round(&ctx, || now_ms() + HOUR * 3 / 4);
+        let round = retry_round(&ctx, || now_ms() + HOUR * 3 / 4, begin);
         tokio::time::timeout(Duration::from_secs(20), round)
             .await
             .expect("a round without end");
