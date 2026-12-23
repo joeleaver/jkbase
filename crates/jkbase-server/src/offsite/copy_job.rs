@@ -15,8 +15,9 @@
 //!   Measured on an NVMe disk with no network: at that size a 4.3 GB index, 150-240 s for the
 //!   snapshot, 24-56 s for the sort, 7-8 min for a whole first copy and 4-5.5 for a repeat; at
 //!   100,000 objects 270-540 MB and 8 s in all. Production's hard disks and the upload over a
-//!   real network are not measured. The owner pays for a turn that runs far over
-//!   ([`super::copy_turns`]).
+//!   real network are not measured. Reading the index ahead ([`super::warm`]) does end at the
+//!   deadline, and then a new copy with no place to wait in takes no step. The owner pays for a
+//!   turn that runs far over ([`super::copy_turns`]).
 //! - **Nothing named on a guess.** Parts are checked as they are listed
 //!   ([`super::part_lists`]); the end checks the index and every list the record
 //!   names, by listing, at their exact versions and sizes. The index is sent once more if
@@ -66,6 +67,8 @@ pub(crate) struct CopyJob {
     pub(crate) item: ItemId,
     pub(crate) schedule: CopySchedule,
     taken_unix: u64,
+    /// Bytes of the live index read into the page cache before the snapshot; `None` if it wasn't.
+    pub(crate) warmed: Option<u64>,
     view: BackupView,
     staged: Scratch,
     /// The parts' walk, once the staged copy is sorted.
@@ -82,6 +85,7 @@ impl CopyJob {
         item: ItemId,
         generation: &str,
         schedule: CopySchedule,
+        warmed: Option<u64>,
     ) -> Result<Self> {
         ctx.sender(schedule)?;
         let taken_unix = now_unix();
@@ -96,11 +100,17 @@ impl CopyJob {
             item,
             schedule,
             taken_unix,
+            warmed,
             view,
             staged,
             plan: None,
             main: None,
         })
+    }
+
+    /// The project's files as the snapshot found them, sent or not.
+    pub(crate) fn files(&self) -> u64 {
+        self.view.live_files
     }
 
     /// Carry on until `deadline`, at least one step (module docs). `Ok(true)` once the copy is
@@ -251,7 +261,7 @@ impl CopyJob {
             lists_kept = lists.kept.len(), lists_sent = lists.written.len(),
             lists_compacted = lists.compacted,
             not_backed_up = self.view.not_backed_up_count,
-            unchecked = self.view.unchecked_files, "index copied off-host");
+            unchecked = self.view.unchecked_files, warmed = ?self.warmed, "index copied off-host");
         Ok(())
     }
 }

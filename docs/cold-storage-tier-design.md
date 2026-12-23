@@ -320,6 +320,12 @@ tenant, or the project itself if it has none), then among that owner's projects:
   with the project's index, which its object quota limits (1,000,000 by default); [how long they take](#index-copy-times) is below. An owner whose turn takes
   two whole turns or more sits out the extra ones.
 
+- Just before the snapshot the live index is read once from start to end, so that the snapshot's walk in key order finds it in memory: on a hard disk those random reads are nearly all
+  of a copy's time. Only if the index is at most a quarter of `MemAvailable`, as the snapshot's own copy may take as much again and other tenants' files are cached in the same memory; without
+  a lock, and no longer than the turn lasts. Without it the snapshot is only slower. If the turn ends first and the copy has no place to wait in, it queues for one without a snapshot, which
+  would only be dropped. The job's idle disk priority is little protection from the read: it lets others' queued requests go first, but not before those the disk already has, and
+  [made no measurable difference for builds](build-io-priority-design.md).
+
 <a id="index-copy-times"></a>Measured on a development machine with an NVMe disk, and no network between it and the provider's stand-in:
 
 | Objects | Index | Whole copy | Longest steps | Listing requests |
@@ -400,6 +406,9 @@ We haven't measured it.
 two days, or none within two days of its first falling due. Both times are in the catalogue, so restarts don't reset them.
 A time more than 10 minutes in the future, from a clock that was ahead and then set right, is ignored: it puts off neither the report nor the next copy, and doesn't count against the
 copies allowed a day. So one such correction allows at most one more day's copies. `late_copies` returns the same list for a later alert or the console.
+A nightly copy dropped for not finishing within a day of its snapshot is counted in the catalogue until one is finished: the error and `jkbase backup` then say how many didn't, and how many files
+the project had. The count doesn't say why: the project may be too large, or the provider or the server too slow. Copies lost to a server restart, or dropped for want of a place to wait in, are
+not counted; the project is still reported once late.
 
 **Nor do files wait in silence.** A nightly copy finishes without the files still queued, so it isn't late however long they wait. The project's index therefore keeps, for each file,
 since when it has held something that is not backed up. Overwriting it doesn't start that anew, so a file that changes too often ever to be sent looks as old as it is. It ends when

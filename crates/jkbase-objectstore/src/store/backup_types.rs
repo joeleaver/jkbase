@@ -178,6 +178,8 @@ pub struct BackupView {
     /// Sent files the copy's local segments are in, one per segment (its `segment_sent`).
     /// Slow-tier segments are never parts: the slow tier is their off-host copy.
     pub parts: u64,
+    /// Live versions in the index the copy was made from, whether or not the copy holds them.
+    pub live_files: u64,
     /// The first [`MAX_NOT_BACKED_UP_LISTED`] live versions the copy doesn't hold, in key
     /// order: never sent yet, or slow-class with bytes still local (the mover's to take,
     /// never the sender's).

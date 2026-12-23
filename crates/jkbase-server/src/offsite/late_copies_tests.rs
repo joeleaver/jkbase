@@ -40,6 +40,7 @@ async fn a_project_never_copied_is_late_two_days_after_it_was_due() {
         item: id,
         last_unix: None,
         since_unix: due,
+        out_of_time: None,
     };
     for _restart in 0..2 {
         let late = late_copies(&r.control, now).unwrap();
@@ -166,6 +167,7 @@ fn a_late_project_is_reported_once_a_day() {
         item,
         last_unix: None,
         since_unix: 0,
+        out_of_time: None,
     };
     let (a, b) = (late("a", ItemId::random()), late("b", ItemId::random()));
     let mut reports = LateReports::default();

@@ -10,6 +10,10 @@
 //! project's incarnation: a deleted project is not late, and one recreated counts from its own
 //! start.
 //!
+//! **Late, or out of time.** A copy dropped for not finishing in time is counted on the item until
+//! one is finished ([`Store::note_copy_out_of_time`]), with the project's files: said with the rest.
+//! One lost to a restart, or dropped for want of a place to wait in, isn't counted: only late.
+//!
 //! **An empty object store counts:** its index is copied like any other. A project without one
 //! has nothing to copy.
 //!
@@ -30,6 +34,7 @@ use std::collections::HashMap;
 use tracing::{error, warn};
 
 pub(crate) use jkbase_common::backup::LATE_AFTER_SECS;
+use jkbase_common::backup::OutOfTime;
 /// A late project is reported again after this long.
 pub(super) const REPORT_EVERY_SECS: u64 = 24 * 60 * 60;
 
@@ -43,6 +48,21 @@ pub(crate) struct LateCopy {
     /// Since when it has gone without: `last_unix`, or when its first was due. Later than now
     /// if the clock was set back since: how long is then unknown.
     pub(crate) since_unix: u64,
+    /// Copies begun since and dropped, not finished in the time one has; `None` if none was.
+    pub(crate) out_of_time: Option<OutOfTime>,
+}
+
+impl LateCopy {
+    pub(super) fn message(&self) -> String {
+        let late = "off-host index copies: the project has had no finished nightly copy for two days or more";
+        match self.out_of_time {
+            Some(o) => format!(
+                "{late}: {} begun didn't finish within the time a copy has; it had {} files",
+                o.copies, o.files
+            ),
+            None => late.into(),
+        }
+    }
 }
 
 /// `project`'s live Files item, if one was made.
@@ -105,6 +125,7 @@ fn late_copy(control: &Store, project: &Project, now: u64) -> Result<Option<Late
         item: id,
         last_unix: age.last_unix,
         since_unix: age.since_unix,
+        out_of_time: item.out_of_time,
     }))
 }
 
@@ -127,8 +148,7 @@ impl LateReports {
             }
             self.0.insert(l.item, now);
             error!(project = %l.project_id, item = %l.item, last_finished_unix = ?l.last_unix,
-                hours = now.saturating_sub(l.since_unix) / 3600,
-                "off-host index copies: the project has had no finished nightly copy for two days or more");
+                hours = now.saturating_sub(l.since_unix) / 3600, "{}", l.message());
             reported.push(l);
         }
         reported
