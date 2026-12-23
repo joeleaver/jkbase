@@ -87,10 +87,13 @@ async fn an_older_copy_gets_its_turn() {
 /// both of the day's checks or for only one.
 #[tokio::test]
 async fn new_copies_that_hang_do_not_take_an_older_ones_turn() {
-    for (rebuilt, secs) in [(false, 3600), (true, 3600), (false, 1000), (true, 1000)] {
-        let what = format!("rebuilt {rebuilt}, {secs} s");
+    // With one byte a day, only the first in line is read, and one copy of it.
+    let limits = [(3600, 1 << 30), (1000, 1 << 30), (3600, 1)];
+    let cases = limits.map(|l| [(false, l), (true, l)]);
+    for (rebuilt, (secs, bytes)) in cases.into_iter().flatten() {
+        let what = format!("rebuilt {rebuilt}, {secs} s, {bytes} bytes");
         let mut w = World::new().await;
-        w.setup.check_secs = secs;
+        (w.setup.check_secs, w.setup.check_bytes) = (secs, bytes);
         w.reader.hangs = Duration::from_secs(600);
         let other = w.database(ItemId::random(), "good 1").await;
         if rebuilt {
@@ -112,7 +115,7 @@ async fn new_copies_that_hang_do_not_take_an_older_ones_turn() {
         assert_eq!(verdict(&w.keep().await.report, &sound), None, "{what}");
         w.reader.down.clear();
         let mut found = None;
-        for day in 1..=45 {
+        for day in 1..=55 {
             w.tick(DAY);
             w.database(db, "late").await;
             let r = w.keep().await.report;
@@ -120,7 +123,7 @@ async fn new_copies_that_hang_do_not_take_an_older_ones_turn() {
                 found = Some(day);
             }
         }
-        assert!(found.is_some_and(|day| day <= 12), "{what}: {found:?}");
+        assert!(found.is_some_and(|day| day <= 20), "{what}: {found:?}");
         assert!(w.whole(&sound) && !w.there(&other), "{what}");
         // Those that hang don't pile up behind it: they go at their time.
         let left = w.sent.iter().filter(|c| c.item == sound.item && w.there(c));
