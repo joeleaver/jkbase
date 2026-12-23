@@ -113,6 +113,34 @@ async fn one_still_damaged_goes_with_its_file() {
     assert!(!k.file(&ids[1]).exists() && k.file(&ids[2]).exists());
 }
 
+/// Put back between the look and the deletion, as while another is read; then the folder goes in
+/// between.
+#[tokio::test]
+async fn one_put_back_after_it_was_looked_at_stays() {
+    let k = Kept::new();
+    let ids: Vec<_> = (0..16).map(|_| k.add_after_the_last(b"tar")).collect();
+    let aside = k.dir.path().join("aside");
+    std::fs::rename(k.file(&ids[0]), &aside).unwrap();
+    std::fs::remove_file(k.file(&ids[1])).unwrap();
+    k.mark(&ids[0], FileFound::GoneOrResized);
+    k.mark(&ids[1], FileFound::GoneOrResized);
+    let past = async || past_bound(&k.store, &k.files, "p").await;
+    let seen = past().await;
+    assert_eq!(seen.len(), 2);
+    std::fs::rename(&aside, k.file(&ids[0])).unwrap();
+    delete(&k.store, &k.files, seen).await;
+    assert!(k.file(&ids[0]).exists() && k.row(&ids[0]).is_damaged());
+    assert!(k.store.get_db_backup("p", &ids[1]).unwrap().is_none());
+
+    // Gone among others, then all are.
+    std::fs::remove_file(k.file(&ids[0])).unwrap();
+    let seen = past().await;
+    assert_eq!(seen.len(), 1);
+    std::fs::rename(k.dir.path().join("db-backups/p"), &aside).unwrap();
+    delete(&k.store, &k.files, seen).await;
+    assert!(k.row(&ids[0]).is_damaged());
+}
+
 /// Have the file of `id` not even open, but be one that could be deleted.
 fn unopenable(k: &Kept, id: &str) {
     std::fs::remove_file(k.file(id)).unwrap();

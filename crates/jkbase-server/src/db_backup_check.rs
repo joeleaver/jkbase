@@ -313,7 +313,7 @@ fn bytes_due(backup: &DbBackup, changed: Option<u64>, now: u64) -> bool {
 }
 
 /// When `backup`'s file, or its name, last changed.
-async fn changed_ms(files: &BackupStore, backup: &DbBackup) -> Option<u64> {
+pub(crate) async fn changed_ms(files: &BackupStore, backup: &DbBackup) -> Option<u64> {
     let path = files
         .committed_path(&backup.project_id, &backup.backup_id)
         .ok()?;
