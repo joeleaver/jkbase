@@ -47,8 +47,13 @@ fn all_due(store: &Store, now_ms: u64) -> Vec<Due> {
             return None;
         }
         let all = store.list_db_backups(&project.id).ok()?;
+        let bad = store.db_copy_found_bad(&project, now_ms / 1000);
+        let bad = bad.unwrap_or_else(|e| {
+            warn!(project = %project.id, error = %e, "automatic db-backups: can't tell whether its copy is bad");
+            None
+        });
         Some(Due {
-            failures: failures_before(&all, now_ms)?,
+            failures: failures_before(&all, bad, now_ms)?,
             last_ms: all.iter().map(|b| b.created_at_ms).max().unwrap_or(0),
             project,
         })

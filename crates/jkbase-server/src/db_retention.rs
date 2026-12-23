@@ -69,7 +69,14 @@ pub(crate) fn to_prune(
 /// Whether an automatic backup is due: a day after the last good one began, or, if attempts failed
 /// since, after a pause that grows with their number ([`PAUSES_MS`]). `Some` if so, with that
 /// number. A placed backup is no attempt: it says nothing of the database the project has now.
-pub(crate) fn failures_before(backups: &[DbBackup], now_ms: u64) -> Option<usize> {
+///
+/// `copy_bad_unix`: when the newest copy off this host was found bad, if it was. A backup begun by
+/// then doesn't last its day, so one new one is made for each finding, after the same pauses if it fails.
+pub(crate) fn failures_before(
+    backups: &[DbBackup],
+    copy_bad_unix: Option<u64>,
+    now_ms: u64,
+) -> Option<usize> {
     let ended = |status| {
         let own = backups.iter().filter(|b| b.off_host.is_none());
         own.filter(move |b| b.status == status)
@@ -81,7 +88,8 @@ pub(crate) fn failures_before(backups: &[DbBackup], now_ms: u64) -> Option<usize
     let past = |at: Option<u64>, pause| at.is_none_or(|at| now_ms.saturating_sub(at) >= pause);
     let pause = PAUSES_MS[failures.clamp(1, PAUSES_MS.len()) - 1];
     // A good one lasts its day, though an owner's own attempt failed after it.
-    (past(good, INTERVAL_MS) && past(last, pause)).then_some(failures)
+    let lasting = good.filter(|at| copy_bad_unix.is_none_or(|bad| at / 1000 > bad));
+    (past(lasting, INTERVAL_MS) && past(last, pause)).then_some(failures)
 }
 
 #[cfg(test)]
@@ -179,17 +187,17 @@ mod tests {
 
     #[test]
     fn a_backup_is_due_a_day_after_the_last_whatever_was_placed() {
-        assert_eq!(failures_before(&[], NOW), Some(0));
+        assert_eq!(failures_before(&[], None, NOW), Some(0));
         for restored in [None, Some(NOW)] {
             let placed = [placed("lost", NOW - 1, restored)];
-            assert_eq!(failures_before(&placed, NOW), Some(0));
+            assert_eq!(failures_before(&placed, None, NOW), Some(0));
         }
         let last = |at, status| [taken_here("a", at, status)];
         let good = BackupStatus::Complete;
-        assert_eq!(failures_before(&last(NOW - DAY + 1, good), NOW), None);
-        assert_eq!(failures_before(&last(NOW - DAY, good), NOW), Some(0));
+        assert_eq!(failures_before(&last(NOW - DAY + 1, good), None, NOW), None);
+        assert_eq!(failures_before(&last(NOW - DAY, good), None, NOW), Some(0));
         let pending = last(NOW, BackupStatus::Pending);
-        assert_eq!(failures_before(&pending, NOW), Some(0));
+        assert_eq!(failures_before(&pending, None, NOW), Some(0));
     }
 
     /// Every attempt fails, from a day after a good one on, and each leaves what pruning leaves.
@@ -199,7 +207,7 @@ mod tests {
         let (mut now, mut gaps) = (NOW, Vec::new());
         for i in 0..12 {
             let from = now;
-            while failures_before(&all, now).is_none() {
+            while failures_before(&all, None, now).is_none() {
                 now += HOUR_MS / 4;
             }
             gaps.push((now - from) as f64 / HOUR_MS as f64);
@@ -213,8 +221,8 @@ mod tests {
         assert_eq!(gaps, want);
         // One that works starts the count anew, and lasts its day.
         all.push(taken_here("works", now + 1, BackupStatus::Complete));
-        assert_eq!(failures_before(&all, now + DAY), None);
-        assert_eq!(failures_before(&all, now + 1 + DAY), Some(0));
+        assert_eq!(failures_before(&all, None, now + DAY), None);
+        assert_eq!(failures_before(&all, None, now + 1 + DAY), Some(0));
     }
 
     /// An owner's own, before the nightly one is due.
@@ -224,7 +232,22 @@ mod tests {
             taken_here("good", NOW - DAY + 2 * HOUR_MS, BackupStatus::Complete),
             taken_here("asked", NOW - DAY + 3 * HOUR_MS, BackupStatus::Failed),
         ];
-        assert_eq!(failures_before(&all, NOW), None);
-        assert_eq!(failures_before(&all, NOW + 2 * HOUR_MS), Some(1));
+        assert_eq!(failures_before(&all, None, NOW), None);
+        assert_eq!(failures_before(&all, None, NOW + 2 * HOUR_MS), Some(1));
+    }
+
+    /// A copy found bad asks for one new backup now, and for no more once that is made.
+    #[test]
+    fn a_copy_found_bad_makes_one_new_backup_due() {
+        let mut all = vec![taken_here("good", NOW - HOUR_MS, BackupStatus::Complete)];
+        let bad = Some(NOW / 1000);
+        assert_eq!(failures_before(&all, None, NOW), None);
+        assert_eq!(failures_before(&all, bad, NOW), Some(0));
+        let next = NOW + 2_000;
+        all.push(taken_here("fails", next, BackupStatus::Failed));
+        assert_eq!(failures_before(&all, bad, next), None, "pauses first");
+        assert_eq!(failures_before(&all, bad, next + HOUR_MS), Some(1));
+        all.push(taken_here("new", next + HOUR_MS, BackupStatus::Complete));
+        assert_eq!(failures_before(&all, bad, next + 2 * HOUR_MS), None);
     }
 }
