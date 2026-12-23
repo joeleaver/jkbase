@@ -8,8 +8,9 @@ separate program that extends their locks, checks them and deletes the old ones.
 microVM, and that part isn't in the program. Until it is, every run extends locks, deletes nothing, says so in its
 report, and ends with an error.
 
-**The server doesn't read the reports yet**, and the unit has no `OnFailure=`. Until it does, nobody is told unless
-someone looks: check `systemctl status jkbase-keeper` or the log, or add an `OnFailure=` of your own.
+**Nobody is told by the keeper itself**, and the unit has no `OnFailure=`. The server reads the reports once it has
+`keeper_report_key`, and a check outside it must ask what it found: "What the server does with a report", below. Until both
+are set up, look at `systemctl status jkbase-keeper` or the log, or add an `OnFailure=` of your own.
 
 ## What one run does
 
@@ -70,7 +71,7 @@ Five secrets, none shared with the server:
 | File | Made with | Its other half |
 |---|---|---|
 | `identity` | `new-key --kind keeper` | `keeper_recipient` in the server's backup config |
-| `signing` | `new-key --kind signing` | `keeper_report_key` for the server, which checks reports with it. **Not yet:** today's server refuses to start with a setting it doesn't know, so add this line only once a server that reads reports is installed |
+| `signing` | `new-key --kind signing` | `keeper_report_key` in the server's backup config, which checks reports with it |
 | the recovery key, **never on the server** | `new-key --kind recovery` | `recovery_recipient` in the server's backup config |
 | `nightly`, `hourly` | at the provider | one key per bucket, below |
 
@@ -160,12 +161,102 @@ sudo systemctl enable --now jkbase-keeper.timer
 `deletion = true`. **Turning it off** again is the thing to do whenever something looks wrong: locks are still extended, and
 nothing goes. It takes effect at the next run; to stop one that is going, also `systemctl stop jkbase-keeper.service`.
 
+## What the server does with a report
+
+Every 15 minutes the server reads the keeper's `report_dir` and looks at everything that should be backed up. In its backup
+config (`--backup-config`), before any `[section]`:
+
+```toml
+keeper_report_key = "…"                                 # the line `new-key --kind signing` printed
+# keeper_report_dir = "/var/lib/jkbase-keeper/reports"  # the default
+watch_token_sha256 = "…"                                # for the check outside the server, below
+# set_aside_items = []                                  # "Not in the catalogue", below
+```
+
+Without `keeper_report_key` the server starts, says so in its log and status, and reads no reports: no copy is ever called
+good, so slow storage never frees a local file on the strength of a backup, and nobody is told if the keeper stops. A key,
+path or hash that can't be right stops the start, and so does any entry of `set_aside_items` that isn't `<item>@<time>`: one
+passed over in silence could be the one you meant. The error names the entry.
+
+- **A report counts once, in order.** The signature, the bucket, the number (above the last one taken, also after a restart)
+  and the time (at most 14 days old, not to come) must be right. Anything else changes nothing and is shown as refused.
+  A file that couldn't be read is tried again every time. The server holds a report in memory about twice while it checks it,
+  so half a gigabyte for the largest it takes (256 MiB, some ten million files).
+- **A verdict counts for the very copy it names:** its record and version must be in the server's own catalogue, of the
+  project as it is registered now. Which index sequence that copy held comes from the catalogue, never from the report.
+- **A copy counts as there until a report gives cause to doubt it:** it was deleted, it was about to be, or its main file isn't
+  among those listed. From then on it is nobody's last good copy, and the restore commands' lists say so. It is called gone only
+  once a report says it went. If the keeper has seen it since, it counts again.
+- **Good is what the last report calls good.** A copy it gives no verdict on, because the clock was wrong or a listing was cut
+  short, is unknown until the next one does. One found bad stays bad until a later check finds it good.
+- **A run that deletes writes two reports.** The server may see both, only the second, or, if the run was cut off, only the
+  first. Its email is told once, also if the deletion takes several runs. If the first is still the last word after 36 hours, that is an alert.
+- **A copy found bad, or gone while it was the newest, leads to a new one**: the next round sends one, within the day's
+  limit. The owner sees it in `jkbase backup`, the operator below. The new copy leaves out files already stored, so if one of *those* is what is
+  damaged, the next copy is found bad too, and it needs a person.
+
+**Seeing how it stands**, for the operator: `jkbase backup-status --admin-token …` (`GET /backup/status`). The last report,
+what has no good copy, how much each bucket holds, what stops deletion, large deletions, and every alert.
+
+**What is an alert:** no valid report for 3 days; something never copied two days after it was due, with no new copy for two
+days, or no good one for ten; a bad copy; a newest copy that is gone, or may be; whatever the keeper itself reports; a
+large deletion (for three days); a report refused; the server not having looked for two hours, or having failed to. Each goes away by itself once its cause is gone, but
+for the next section's.
+
+**Mail isn't covered yet:** the server has no list of what mail to back up, so mail never copied is no alert. Once a
+copy of it has been sent it counts like everything else.
+
+### Not in the catalogue
+
+"The keeper has alerts about N things that aren't in the server's catalogue": there are copies of something this server knows
+nothing of. After an older control store was restored that is expected of whatever was first copied since: the server has
+begun new copies of what still exists, and the old ones stopped. Otherwise somebody else writes to the bucket.
+
+`jkbase backup-status` lists each, as `<item>@<when its newest copy arrived>` if none came for two days.
+
+1. **After a restore, look for what is missing here:** a project made after that control store was saved. These copies may be
+   all there is of it. A newer control-store copy, if there is one, knows it: [restore-control.md](restore-control.md).
+2. **If copies still arrive, find out who sends them.** This can't be set aside. If it isn't this server, change the bucket's keys.
+3. **Once nothing is missing,** put the line from the status into the backup config, and restart the server when it suits:
+
+   ```toml
+   set_aside_items = ["0123456789abcdef0123456789abcdef@1790000000"]
+   ```
+
+It is then no alert, but still counted in the status. If another copy arrives it is an alert again, though maybe not that day:
+as soon as the keeper has anything to say of it, such as no good copy, and at the latest two days after that copy, if no newer
+one came. Nothing is deleted: the keeper goes on keeping the last good copy.
+
+### How a person hears
+
+The server sends no email. Each alert is an error in its log about once a day, which nobody is told of. What tells someone is a
+check that runs elsewhere, asks once a day, and fails loudly:
+
+```bash
+curl -sS --max-time 30 -w '\n%{http_code}\n' -H "Authorization: Bearer $WATCH_TOKEN" https://api.example.com/backup/watch
+```
+
+| Answer | Meaning | The check |
+|---|---|---|
+| `200` `{"alerts":[]}` | The server looked, and nothing is wrong. | passes |
+| `200` `{"alerts":["…", …]}` | Each needs a person. | fails, and shows them |
+| `503`, `Retry-After: 60`, `{"alerts":["the server just started and hasn't looked at its backups yet"]}` | It looks a minute after it starts. | asks again every minute; fails if it is still so after 15 |
+| `404` | Wrong token, no `watch_token_sha256`, or backups are off. | fails |
+| anything else, or nothing | | fails; it may ask again first, as for `503` |
+
+Only a `200` with an empty `alerts` is good. A first look that takes over 15 minutes becomes a `200` with an alert.
+
+The alerts are the server's own fixed sentences with counts and times in them, never a project, a name or the keeper's words:
+those are in the server's log and in `jkbase backup-status`. Make the token with `openssl rand -hex 32`, keep it only where the
+check runs, and give the server its hash (`printf %s "$WATCH_TOKEN" | sha256sum`). It opens nothing else.
+
 ## Living with it
 
 - `systemctl status jkbase-keeper` and `journalctl -u jkbase-keeper`. A run ends with an error if there is anything to look
   at, and each reason is one line in the log and in the report.
-- **Large deletions** go through without asking, but the report carries an email the same day, up to 30 days before anything
-  goes: over 10% of the items or bytes, or over twice the usual day's growth. No email is lost to a crash; it may come twice.
+- **Large deletions** go through without asking, but the report carries an email the same day, which the server shows and
+  the outside check is told of, up to 30 days before anything goes: over 10% of the items or bytes, or over twice the usual
+  day's growth. No email is lost to a crash; it may come twice, of two runs.
 - "An earlier run was cut off, or got no clear answer" means the report before didn't have the last word on what was deleted.
   This one has.
 - **Moving it to another machine:** its keys and `/var/lib/jkbase-keeper`. Without the notes it deletes nothing until it

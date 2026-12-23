@@ -86,6 +86,7 @@ async fn the_backup_jobs_own_copies_restore() {
         hourly: Some(sender(&u.hourly_s3)),
         keys: u.r.keys.clone(),
         work_dir: u.work(),
+        reports: Default::default(),
     };
     u.r.s3.state().lock_days = 30;
     u.hourly_s3.state().lock_days = 2;

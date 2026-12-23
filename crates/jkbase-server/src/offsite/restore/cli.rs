@@ -327,11 +327,7 @@ fn list(out: &mut dyn Write, control: &Store, project: &str) -> Result<()> {
             CopySchedule::Nightly => "nightly",
             CopySchedule::Hourly => "hourly",
         };
-        let checked = match c.verdict {
-            None => "not checked",
-            Some(v) if v.good => "checked good",
-            Some(_) => "checked BAD",
-        };
+        let checked = pick::checked(&c);
         let of = if Some(&item.project_generation) == current.as_ref() {
             ""
         } else {
