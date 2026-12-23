@@ -281,6 +281,14 @@ fn report(out: &mut dyn Write, r: &Report) -> Result<()> {
             writeln!(out, "  {id}")?;
         }
     }
+    // Which projects had a disk was known only from files on the lost machine.
+    writeln!(
+        out,
+        "Files that server apps wrote to their own disks are lost for good: no copy has them. An \
+         app that is deployed again starts with an empty disk, and restore-db brings back only a \
+         database, also one that shared the app's disk. Which projects had such files is not \
+         recorded: ask their owners."
+    )?;
     writeln!(
         out,
         "Don't start the server yet: docs/restore-control.md says what comes next."

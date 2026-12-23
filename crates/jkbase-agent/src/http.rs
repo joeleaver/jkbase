@@ -8,7 +8,8 @@ use crate::backends::{
 };
 use crate::clock;
 use crate::db_engine::{DbHttpOp, handle_db_query, handle_db_rewrite_covers};
-use crate::db_reach::{handle_db_backup, handle_db_restore, handle_db_splice};
+use crate::db_reach::{handle_db_backup, handle_db_splice};
+use crate::db_restore::handle_db_restore;
 use crate::static_server;
 use http_body_util::Full;
 use hyper::body::Bytes;

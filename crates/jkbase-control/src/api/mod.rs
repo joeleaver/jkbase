@@ -29,8 +29,10 @@ use tracing::info;
 mod db;
 use db::{
     db_query, db_rewrite_covers, db_schema, db_schema_apply, db_status, drop_dedicated_db,
-    list_db_backups, restore_db_backup, trigger_db_backup,
+    list_db_backups, trigger_db_backup,
 };
+mod db_restore;
+use db_restore::{last_db_restore, restore_db_backup};
 
 mod accounts;
 mod access_keys;
@@ -167,7 +169,10 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             "/projects/{id}/db/backups",
             get(list_db_backups).post(trigger_db_backup),
         )
-        .route("/projects/{id}/db/restore", post(restore_db_backup))
+        .route(
+            "/projects/{id}/db/restore",
+            get(last_db_restore).post(restore_db_backup),
+        )
         .route("/projects/{id}/db/query", post(db_query))
         .route("/projects/{id}/db/schema", get(db_schema).post(db_schema_apply))
         .route("/projects/{id}/db/status", get(db_status))

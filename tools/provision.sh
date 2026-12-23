@@ -265,6 +265,9 @@ sudo cp "$JKBASE_DIR/tools/units/jkbase-proxy-https.socket" /etc/systemd/system/
 echo 'net.core.somaxconn = 4096' | sudo tee /etc/sysctl.d/99-jkbase-somaxconn.conf > /dev/null
 sudo sysctl -q -w net.core.somaxconn=4096 || true
 
+# udev leaves jkbase's own disks alone (installs the rule and checks that it works).
+sudo "$JKBASE_DIR/tools/install-loop-rules.sh" /var/jkbase
+
 # Create .env file for secrets if it doesn't exist
 if [ ! -f /var/jkbase/.env ]; then
     {

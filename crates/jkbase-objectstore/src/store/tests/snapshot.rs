@@ -199,6 +199,8 @@ async fn bump_after_restore_keeps_new_swaps_local_copy() {
         s.create_bucket("bkt").await.unwrap();
         put_class(&s, "bkt", "a", b"aaaa", StorageClass::StandardIa).await;
         move_object(&s, &remote, "bkt", "a").await;
+        let (seq, _) = s.backup_copy_seq().await.unwrap();
+        s.record_backup_copied(seq).await.unwrap();
         s.snapshot_index(&old).await.unwrap();
         put_class(&s, "bkt", "b", b"bbbb", StorageClass::StandardIa).await;
         move_object(&s, &remote, "bkt", "b").await;
@@ -210,7 +212,10 @@ async fn bump_after_restore_keeps_new_swaps_local_copy() {
         s.index_seq().await.unwrap() < old_high_seq,
         "the restore rewound the sequence"
     );
+    let (seq, copied) = s.backup_copy_seq().await.unwrap();
+    assert_eq!(copied, Some(seq), "the last copy looks like one of this");
     s.bump_seq_past(old_high_seq).await.unwrap();
+    assert_eq!(s.backup_copy_seq().await.unwrap(), (seq, None));
     assert_eq!(s.index_seq().await.unwrap(), old_high_seq + 1);
     s.bump_seq_past(0).await.unwrap();
     assert_eq!(

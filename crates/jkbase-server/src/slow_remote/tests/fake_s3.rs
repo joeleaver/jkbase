@@ -40,6 +40,8 @@ pub(crate) struct FakeState {
     pub(crate) puts_allowed: usize,
     /// Every PUT after the first `puts_allowed` answers 403.
     pub(crate) refuse_puts_after: bool,
+    /// Every PUT of more bytes than this answers 403.
+    pub(crate) refuse_puts_over: Option<usize>,
     /// Every ranged GET takes this long, counted in `gets_in_flight` meanwhile.
     pub(crate) slow_gets: Option<std::time::Duration>,
     pub(crate) gets_in_flight: usize,
@@ -235,7 +237,8 @@ async fn handle(
             let mut s = state.lock().unwrap();
             s.puts += 1;
             let past = s.puts > s.puts_allowed;
-            refuse_put = past && s.refuse_puts_after;
+            refuse_put =
+                past && s.refuse_puts_after || s.refuse_puts_over.is_some_and(|n| body.len() > n);
             if past { s.hold_put.take() } else { None }
         };
         if let Some((arrived, release)) = hold {

@@ -40,13 +40,16 @@ fn corrupt(what: &str) -> ObjectError {
     ObjectError::CorruptMeta(format!("part list {what}"))
 }
 
+/// [`Index::backup_copy_seq`], as `m`'s transaction sees it.
+pub(super) fn copy_seqs(m: &impl ReadableTable<&'static str, u64>) -> Result<(u64, Option<u64>)> {
+    let seq = m.get(COPY_SEQ)?.map_or(0, |v| v.value());
+    Ok((seq, m.get(COPIED_SEQ)?.map(|v| v.value())))
+}
+
 impl Index {
     /// `(copy seq, the one the last off-host copy held)`. O(1).
     pub fn backup_copy_seq(&self) -> Result<(u64, Option<u64>)> {
-        let r = self.db.begin_read()?;
-        let m = r.open_table(META)?;
-        let seq = m.get(COPY_SEQ)?.map_or(0, |v| v.value());
-        Ok((seq, m.get(COPIED_SEQ)?.map(|v| v.value())))
+        copy_seqs(&self.db.begin_read()?.open_table(META)?)
     }
 
     /// A copy holding copy seq `seq` reached the provider. Only ever raised: a late report of

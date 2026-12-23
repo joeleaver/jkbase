@@ -63,6 +63,7 @@ async fn a_delete_mid_version_counts_the_sent_and_the_in_flight() {
     let send = async {
         let report = send_project(
             ctx(&r),
+            &r.svc,
             &r.store,
             &inc,
             &key,

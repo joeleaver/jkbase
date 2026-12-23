@@ -1,7 +1,7 @@
 //! `jkbase db …` — the project's managed database: access keys, the local reach-plane proxy,
 //! backups + restore, the dedicated-tier drop, and the `rewrite-covers` maintenance pass.
 
-use super::{db_proxy, resolve_project_id};
+use super::{db_proxy, db_restore, resolve_project_id};
 use anyhow::Context;
 use clap::Subcommand;
 
@@ -21,7 +21,8 @@ pub enum DbCommand {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
-    /// List the project's managed-DB backups (id, time, size, status)
+    /// List the project's managed-DB backups (id, time, size, status), and how the last restore
+    /// went
     Backups {
         #[arg(long)]
         project: Option<String>,
@@ -40,7 +41,8 @@ pub enum DbCommand {
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
     },
-    /// Restore the managed DB from a backup (DESTRUCTIVE — overwrites current data)
+    /// Restore the managed DB from a backup (DESTRUCTIVE — overwrites current data), and wait
+    /// until it is done
     Restore {
         /// Backup id (from `jkbase db backups`)
         backup_id: String,
@@ -112,7 +114,7 @@ pub(super) async fn run_db(cmd: DbCommand) -> anyhow::Result<()> {
             force,
             project,
             api,
-        } => run_db_restore(backup_id, force, project, api).await,
+        } => db_restore::run(backup_id, force, project, api).await,
         DbCommand::RewriteCovers { project, api } => run_db_rewrite_covers(project, api).await,
     }
 }
@@ -317,67 +319,31 @@ async fn run_db_backups(project: Option<String>, api: String) -> anyhow::Result<
         );
     }
     let rows: Vec<serde_json::Value> = resp.json().await?;
+    let url = format!("{api}/projects/{project_id}/db/restore");
+    let last_restore = db_restore::last(&client, &url).await;
     if rows.is_empty() {
         println!("No backups for project '{project_id}'");
-        return Ok(());
+    } else {
+        print_backups(&rows);
     }
+    if let Some(line) = last_restore {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn print_backups(rows: &[serde_json::Value]) {
     println!(
         "{:<28} {:<21} {:>10}  {:<9} SUMMARY",
         "BACKUP ID", "CREATED", "SIZE", "STATUS"
     );
-    for r in &rows {
+    for r in rows {
         let id = r["backup_id"].as_str().unwrap_or("");
         let created = fmt_ms(r["created_at_ms"].as_u64().unwrap_or(0));
         let size = fmt_size(r["size_bytes"].as_u64().unwrap_or(0));
         let status = r["status"].as_str().unwrap_or("");
         let summary = r["manifest_summary"].as_str().unwrap_or("");
         println!("{id:<28} {created:<21} {size:>10}  {status:<9} {summary}");
-    }
-    Ok(())
-}
-
-async fn run_db_restore(
-    backup_id: String,
-    force: bool,
-    project: Option<String>,
-    api: String,
-) -> anyhow::Result<()> {
-    let project_id = resolve_project_id(project)?;
-    if !force {
-        eprint!(
-            "This will OVERWRITE the current data of project '{project_id}' with backup \
-             '{backup_id}'.\nType the project name to confirm: "
-        );
-        use std::io::Write;
-        let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        if line.trim() != project_id {
-            anyhow::bail!("confirmation did not match; restore aborted");
-        }
-    }
-    let token =
-        crate::credentials::load_token()?.ok_or_else(|| anyhow::anyhow!("not authenticated"))?;
-    let client = crate::credentials::authenticated_client(&token);
-
-    let resp = client
-        .post(format!("{api}/projects/{project_id}/db/restore"))
-        .json(&serde_json::json!({ "backup_id": backup_id }))
-        .send()
-        .await
-        .context("failed to connect to API")?;
-    if resp.status().is_success() {
-        println!(
-            "Restore of '{backup_id}' started for project '{project_id}'. The database will \
-             briefly restart; check `jkbase db backups` / your app once it's back."
-        );
-        Ok(())
-    } else {
-        let body: serde_json::Value = resp.json().await.unwrap_or_default();
-        anyhow::bail!(
-            "failed to start restore: {}",
-            body["error"].as_str().unwrap_or("unknown error")
-        );
     }
 }
 

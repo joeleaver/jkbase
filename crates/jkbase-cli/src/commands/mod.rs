@@ -3,6 +3,7 @@ mod auth;
 mod backup;
 mod db;
 mod db_proxy;
+mod db_restore;
 mod deploy;
 mod deployments;
 mod domain;

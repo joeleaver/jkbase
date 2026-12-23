@@ -8,6 +8,10 @@ pub enum Error {
     S3(#[from] jkbase_s3::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The caller's own source stream failed, or wasn't as long as stated, while it was sealed:
+    /// nothing was uploaded, and neither the provider nor the work dir is to blame.
+    #[error("reading the source: {0}")]
+    Source(std::io::Error),
     /// The provider refused the call itself (403): says nothing about what the bucket holds or
     /// how it locks, only that this key's policy lacks a permission there.
     #[error("bucket {bucket} refused {permission} to this server's key; allow it on that bucket")]

@@ -254,6 +254,26 @@ async fn a_bucket_that_cannot_be_listed_is_said_and_may_be_left_out() {
     assert_eq!(r.out.lines().count(), 1);
 }
 
+/// The lists name what comes back or can be made again; what can't must be said too.
+#[tokio::test]
+async fn the_report_says_that_files_on_app_disks_are_lost() {
+    let l = lost().await;
+    let key = key_file(&l, &l.recovery);
+    let args = ["--newest", "--yes", "--recovery-key-file", &key];
+    let r = run(&l, &args, "", false).await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    let lost = r
+        .out
+        .find("Files that server apps wrote to their own disks are lost for good");
+    let lists = r.out.find("must be deployed again");
+    assert!(lists.is_some() && lists < lost, "{}", r.out);
+    // Not known, so not claimed of any one, nor denied.
+    assert!(
+        r.out
+            .contains("Which projects had such files is not recorded")
+    );
+}
+
 /// Nobody reads the report, but the restore is done, and said to be.
 #[tokio::test]
 async fn a_report_that_cannot_be_printed_is_no_failed_restore() {
