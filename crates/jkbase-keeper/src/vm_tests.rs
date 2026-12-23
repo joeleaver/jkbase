@@ -168,3 +168,11 @@ fn what_no_vm_is_needed_for() {
         assert!(matches!(rig.files(), Outcome::Bad(_)));
     }
 }
+
+#[test]
+fn a_large_index_gets_the_time_a_slow_disk_needs() {
+    let hours = |kind, gib: u64| own_time(kind, gib << 30).as_secs() / 3600;
+    assert_eq!(own_time(Kind::Files, 0), Duration::from_secs(600));
+    assert_eq!(hours(Kind::Files, 4), 4);
+    assert_eq!(hours(Kind::Database, 40), 5);
+}

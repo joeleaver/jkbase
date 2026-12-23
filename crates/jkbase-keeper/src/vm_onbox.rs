@@ -135,16 +135,16 @@ fn control(dir: &Path) -> Sample {
     }
 }
 
-async fn index(dir: &Path, objects: u64, row: usize, batches: usize) -> Sample {
+async fn index(dir: &Path, objects: u64, longer: usize, batches: usize) -> Sample {
     let live = live(dir).join(format!("index-{objects}"));
     let s = ObjectStore::open(&live).unwrap();
     s.create_bucket("made-up").await.unwrap();
     let mut parts = Vec::new();
-    let made_up = format!("text/{}", "x".repeat(row));
+    let longer = "x".repeat(longer);
     for i in 0..objects {
         let body = vec![b'x'; 1 + i as usize % 300];
-        let key = format!("a/made-up/key/{i:08}");
-        s.put_object("made-up", &key, &body[..], &made_up, None)
+        let key = format!("a/made-up/key/{i:08}{longer}");
+        s.put_object("made-up", &key, &body[..], "text/plain", None)
             .await
             .unwrap();
     }
@@ -340,7 +340,7 @@ async fn control_cases(b: &mut Bench) {
 async fn index_cases(b: &mut Bench) {
     use Want::*;
     const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
-    let c = index(&b.dir, 300, 10, 1).await;
+    let c = index(&b.dir, 300, 0, 1).await;
     b.check("files index", "real", &c, Good, DAY).await;
     let layout = |v: u64| {
         move |p: &Path| {
@@ -516,7 +516,7 @@ async fn copies_are_judged_in_a_real_vm() {
 async fn what_a_large_copy_costs() {
     let dir = PathBuf::from(std::env::var("KEEPER_ONBOX").unwrap());
     std::fs::create_dir_all(dir.join("work")).unwrap();
-    let ix = index(&dir, env("KEEPER_ONBOX_OBJECTS", 200_000), 3000, 5).await;
+    let ix = index(&dir, env("KEEPER_ONBOX_OBJECTS", 200_000), 990, 5).await;
     let db = database(&dir, env("KEEPER_ONBOX_POSTS", 60_000), 8192);
     let mut b = Bench {
         dir,

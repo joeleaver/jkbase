@@ -23,10 +23,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
-/// What a copy gets to be checked in: this, and a second for every [`PER_SEC`] of it. A copy
-/// that hangs its VM costs that, not the day.
+/// What a copy gets to be checked in: this, and more by its size ([`own_time`]).
 const BASE_SECS: u64 = 600;
-const PER_SEC: u64 = 2 * MIB;
 /// How long the starter may take to say that time is up.
 const REPLY_GRACE: Duration = Duration::from_secs(30);
 /// One VM at a time is all the unit allows, and systemd takes a moment to clear the last one.
@@ -56,7 +54,7 @@ impl Checker for VmChecker {
             Ok(Err(bad)) => return Outcome::Bad(bad),
             Err(e) => return Outcome::CouldNotTell(format!("{e:#}")),
         };
-        let own = Duration::from_secs(BASE_SECS + laid.len / PER_SEC);
+        let own = own_time(kind, laid.len);
         let order = Order {
             mem_mib: self.mem_mib,
             seconds: own.min(limit).as_secs().max(1),
@@ -91,6 +89,17 @@ fn scratch_size(kind: Kind, len: u64) -> u64 {
         _ => 256 * MIB + len / 4,
     };
     size.next_multiple_of(MIB)
+}
+
+/// A copy that hangs its VM costs this, not the day. A database is read from end to end. The
+/// others are read a page at a time in no order the disk likes, 64 of them a second when it is
+/// an old and busy one, and are of the server's making, so less likely to hang.
+fn own_time(kind: Kind, len: u64) -> Duration {
+    let per_sec = match kind {
+        Kind::Database => 2 * MIB,
+        _ => MIB / 4,
+    };
+    Duration::from_secs(BASE_SECS + len / per_sec)
 }
 
 /// A VM's drives, gone with this.

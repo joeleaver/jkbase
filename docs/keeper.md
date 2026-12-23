@@ -155,7 +155,9 @@ machine that has the keeper, and warns if the keeper is running at that moment: 
 **Memory:** if the report says a check ran out of memory, raise `check_mem_mib`, and `MemoryMax` with it, to 256 MiB more:
 `sudo systemctl edit jkbase-keeper-check@.service`.
 
-**Time:** a check gets 10 minutes and another second for every 2 MiB, at one processor's worth of work and idle disk priority.
+**Time:** a check gets 10 minutes, and another second for every 2 MiB of a database or 256 KiB of the others, at one processor's worth
+of work and idle disk priority. On a development machine with a fast disk, starting and ending the VM took about 0.4 s, a 64 MiB index
+1.2 s and a 550 MiB database 7 s, nearly all of it processor time. With 256 MiB of memory instead of 2048, a 130 MiB index took 5 s and the same database 10 s.
 
 **What went wrong** is in the keeper's report, and in `journalctl -u 'jkbase-keeper-check@*'`. `tools/keeper-check-onbox.sh` tries good
 and damaged copies of every kind, and misbehaving guests, in real VMs on a development machine.
