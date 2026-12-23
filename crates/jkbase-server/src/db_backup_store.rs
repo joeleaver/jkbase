@@ -9,6 +9,8 @@
 //! then handed back to the SAME guest to untar).
 //!
 //! A tar holds a tenant's whole database, secrets included: files are 0600 and directories 0700.
+//! Ones from before that was the rule may still be wider: the root, made 0700 at every boot
+//! ([`BackupStore::lock_down`]), keeps everybody else out of them.
 //!
 //! Per-project layout makes teardown GC a single `remove_dir_all` ([RB11]); the hex-keyed
 //! `ObjectStore` layout would defeat that.
@@ -63,6 +65,11 @@ impl BackupStore {
         Self {
             root: data_dir.join("db-backups"),
         }
+    }
+
+    /// Keep everybody else out of all that is stored, however old.
+    pub(crate) fn lock_down(&self) -> Result<()> {
+        private_dir(&self.root)
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -431,6 +438,24 @@ mod tests {
     impl Drop for TmpDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Whatever modes an older server left below.
+    #[test]
+    fn at_boot_nobody_else_can_reach_old_backups() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = BackupStore::new(dir.path());
+        std::fs::create_dir(store.root()).unwrap();
+        let old = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(store.root(), old).unwrap();
+        for _ in 0..2 {
+            store.lock_down().unwrap();
+            let mode = store.root().metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            // And where there is none yet.
+            std::fs::remove_dir(store.root()).unwrap();
         }
     }
 
