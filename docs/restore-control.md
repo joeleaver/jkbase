@@ -192,9 +192,10 @@ Run every command as the server's user (root in production).
     ```
 
     After a failure the backup is still there: put the cause right and restore it again. The owner looks at the data first, as a
-    restore that fails late may have replaced it. But **restoring the backup that was restored last does nothing**: what was
-    written since then stays. The command says that this is likely when it knows of the restore before; to bring that backup back
-    all the same, restore another one first.
+    restore that fails late may have replaced it. Restoring the backup that was restored last undoes what was written since,
+    like any other. The one exception is a database machine that still runs from before a server update: it may skip that
+    backup, so the command says that the restore **may have changed nothing** and exits non-zero. Deploy the project, then
+    restore the backup again.
 12. Make sure a new control-store copy appears within a day. Listing them (step 3) changes nothing and may be done while the
     server runs.
 

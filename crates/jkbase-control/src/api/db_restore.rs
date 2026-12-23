@@ -19,7 +19,8 @@ struct DbRestoreResponse {
     ended_at_ms: Option<u64>,
     /// Why it failed. Partly the guest's words, cleaned and cut to length by the server.
     reason: Option<String>,
-    same_as_last: bool,
+    /// It ended without an error, but the database may have skipped it.
+    maybe_skipped: bool,
 }
 
 impl From<DbRestore> for DbRestoreResponse {
@@ -31,7 +32,7 @@ impl From<DbRestore> for DbRestoreResponse {
             started_at_ms: r.started_at_ms,
             ended_at_ms: r.ended_at_ms,
             reason: r.reason,
-            same_as_last: r.same_as_last,
+            maybe_skipped: r.maybe_skipped,
         }
     }
 }

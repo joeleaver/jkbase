@@ -5,16 +5,21 @@
 //!   fixed text; the cause, which names addresses and paths of this machine, goes to the log.
 //! - **The agent's answer is a tenant's to write**: it is read to a bound, made printable, cut to
 //!   length, and said to be the guest's.
+//! - **"Done" means that the backup was restored.** An agent from before that promise lets the
+//!   engine skip the backup it restored last, and answers `ok`. What this server has on record can't
+//!   tell when: only the guest knows what its engine took, also from servers before this one. So
+//!   with such an agent every restore ends as [`Restored::MaybeSkipped`].
 //! - **Every restore ends**: one that hangs at a deadline, one that panics, and one the server's
 //!   own end cut off at the next boot ([`CUT_OFF`]). A row left running would refuse all later ones.
 
-use crate::db_ops::{DbBackupCtx, connect_agent_db_upgrade};
+use crate::db_ops::{DbBackupCtx, connect_agent_socket, upgrade_agent};
 use crate::wake::wake_db_reach;
 use anyhow::{Context, Error};
-use jkbase_control::store::{BackupStatus, DbRestore, Store};
+use jkbase_control::store::{BackupStatus, DbRestore, Restored, Store};
 use jkbase_proxy::WakeError;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tracing::{info, warn};
 
 /// Far above what a full-size backup takes. `jkbase db restore` waits a little longer than this.
@@ -26,7 +31,10 @@ const ANSWER_SHOWN: usize = 200;
 /// Why a restore failed that was running when the server went.
 pub(crate) const CUT_OFF: &str = "the server restarted before the restore ended";
 
+const UNREADABLE: &str = "the server could not read the backup's file";
+
 /// A failed restore.
+#[derive(Debug)]
 struct Failed {
     /// For the owner. Nothing of this machine's own in it.
     told: String,
@@ -61,8 +69,8 @@ pub(crate) async fn run_db_restore(ctx: DbBackupCtx, project_id: String, row: Db
 /// Run `restore` until it ends, by itself or not.
 async fn to_an_end(
     deadline: Duration,
-    restore: impl Future<Output = Result<(), Failed>> + Send + 'static,
-) -> Result<(), Failed> {
+    restore: impl Future<Output = Result<Restored, Failed>> + Send + 'static,
+) -> Result<Restored, Failed> {
     // A task of its own, whose panic is a result here.
     match tokio::spawn(tokio::time::timeout(deadline, restore)).await {
         Ok(Ok(done)) => done,
@@ -73,7 +81,7 @@ async fn to_an_end(
 
 /// Resolve the backup, wake the VM, and push the tar to the agent, which untars it in-guest and
 /// respawns rhypedb.
-async fn drive(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<(), Failed> {
+async fn drive(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<Restored, Failed> {
     const SERVER: &str = "the server could not read its records";
     let backup = or_tell(ctx.store.get_db_backup(project_id, backup_id), SERVER)?;
     if backup.is_none_or(|b| b.status != BackupStatus::Complete) {
@@ -96,13 +104,29 @@ async fn drive(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<(
     .map_err(not_awake)?;
     let tar = or_tell(
         ctx.backups.open_read(project_id, backup_id).await,
-        "the server could not read the backup's file",
+        UNREADABLE,
     )?;
-    let agent = or_tell(
-        connect_agent_db_upgrade(&ip, "/_jkbase/db/restore", &secret, "jkbase-db-restore").await,
-        "the database's machine did not take the backup: try again shortly",
-    )?;
-    push(tar, agent).await
+    const REFUSED: &str = "the database's machine did not take the backup: try again shortly";
+    let socket = or_tell(connect_agent_socket((ip.as_str(), 80)).await, REFUSED)?;
+    let (agent, done) = or_tell(ask(socket, &ip, &secret).await, REFUSED)?;
+    push(tar, agent).await?;
+    Ok(done)
+}
+
+/// Ask the agent on `socket` to take a backup: where to send it, and what its `ok` will mean.
+async fn ask(
+    socket: TcpStream,
+    ip: &str,
+    secret: &str,
+) -> anyhow::Result<(impl AsyncRead + AsyncWrite + Unpin + use<>, Restored)> {
+    let (path, proto) = ("/_jkbase/db/restore", "jkbase-db-restore");
+    let (agent, headers) = upgrade_agent(socket, ip, path, secret, proto).await?;
+    let done = if headers.contains_key(jkbase_common::DB_RESTORE_REPEATS_HEADER) {
+        Restored::Yes
+    } else {
+        Restored::MaybeSkipped
+    };
+    Ok((agent, done))
 }
 
 fn not_awake(e: WakeError) -> Failed {
@@ -125,15 +149,24 @@ async fn push(
     mut tar: impl AsyncRead + Unpin,
     mut agent: impl AsyncRead + AsyncWrite + Unpin,
 ) -> Result<(), Failed> {
+    let mut buf = vec![0u8; 64 * 1024];
     let sent = async {
-        tokio::io::copy(&mut tar, &mut agent)
-            .await
-            .context("stream backup to agent")?;
+        loop {
+            let n = match tar.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                // Not heard out: the agent waits for the rest. Hung up on, it refuses the part.
+                Err(e) => return Err(failed(UNREADABLE, e)),
+            };
+            if let Err(e) = agent.write_all(&buf[..n]).await {
+                return Ok(Err(Error::from(e).context("stream backup to agent")));
+            }
+        }
         // Half-close the write half → the agent sees a clean EOF for the tar, processes it, then
         // writes its status line back on the still-open read half.
-        agent.shutdown().await.context("half-close restore push")
+        Ok(agent.shutdown().await.context("half-close restore push"))
     }
-    .await;
+    .await?;
     // Also when the tar didn't all go: an agent whose disk is full says so, and hangs up.
     let mut answer = Vec::new();
     let read = (&mut agent)
@@ -177,15 +210,20 @@ fn printable(bytes: &[u8]) -> String {
 }
 
 /// Log how a restore ended, and put it on record. A placed backup that was restored stops waiting.
-fn end(store: &Store, project_id: &str, row: &DbRestore, done: Result<(), Failed>) {
+fn end(store: &Store, project_id: &str, row: &DbRestore, done: Result<Restored, Failed>) {
     let backup_id = &row.backup_id;
     let outcome = match &done {
-        Ok(()) => {
+        Ok(Restored::MaybeSkipped) => {
+            // A placed backup goes on waiting: its owner is told to restore it again.
+            warn!(project = %project_id, backup = %backup_id, "managed-db restore ended, but may have been skipped: the VM runs an older agent, until its next deploy");
+            Ok(Restored::MaybeSkipped)
+        }
+        Ok(Restored::Yes) => {
             info!(project = %project_id, backup = %backup_id, "managed-db restore complete");
             if let Err(e) = store.record_db_restored(project_id, backup_id) {
                 warn!(project = %project_id, backup = %backup_id, error = %e, "restore not recorded: a backup placed by restore-db stays until it is restored again");
             }
-            Ok(())
+            Ok(Restored::Yes)
         }
         Err(f) => {
             warn!(project = %project_id, backup = %backup_id, error = %format!("{:#}", f.cause), "managed-db restore failed");
@@ -247,8 +285,13 @@ mod tests {
         assert_eq!(last().status, RestoreStatus::Failed);
         assert_eq!(last().reason.as_deref(), Some("told"), "never the cause");
 
-        end(&store, "p", &begin(&store), Ok(()));
+        end(&store, "p", &begin(&store), Ok(Restored::MaybeSkipped));
+        assert!(waits(), "to be restored again");
+        assert!(last().maybe_skipped);
+
+        end(&store, "p", &begin(&store), Ok(Restored::Yes));
         assert!(!waits());
+        assert!(!last().maybe_skipped);
         assert_eq!(last().status, RestoreStatus::Done);
     }
 
@@ -260,7 +303,11 @@ mod tests {
         let panics = async { panic!("at the server's internals") };
         let told = to_an_end(DEADLINE, panics).await.unwrap_err().told;
         assert_eq!(told, "the server failed while restoring");
-        assert!(to_an_end(DEADLINE, async { Ok(()) }).await.is_ok());
+        assert!(
+            to_an_end(DEADLINE, async { Ok(Restored::Yes) })
+                .await
+                .is_ok()
+        );
     }
 
     #[test]
@@ -310,6 +357,49 @@ mod tests {
         let silent = "the database's machine did not say how it ended";
         for nothing in [&b""[..], b" \n"] {
             assert_eq!(answered(nothing).await, Err(silent.to_string()));
+        }
+    }
+
+    /// The guest waits for the rest, as the real one does: heard out, both would wait.
+    #[tokio::test]
+    async fn a_backup_file_that_cannot_be_read_ends_it_at_once() {
+        struct BadDisk;
+        impl AsyncRead for BadDisk {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("bad sector")))
+            }
+        }
+        let (ours, mut guest) = tokio::io::duplex(1 << 20);
+        let tar = tokio::io::repeat(7).take(100_000).chain(BadDisk);
+        let pushed = tokio::time::timeout(Duration::from_secs(10), push(tar, ours));
+        let f = pushed.await.expect("it hangs").unwrap_err();
+        assert_eq!(f.told, UNREADABLE);
+        assert!(format!("{:#}", f.cause).contains("bad sector"));
+        let mut got = Vec::new();
+        guest.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), 100_000, "and the guest is hung up on");
+    }
+
+    #[tokio::test]
+    async fn an_older_agents_ok_is_not_taken_for_a_restore() {
+        let repeats = format!("{}: 1\r\n", jkbase_common::DB_RESTORE_REPEATS_HEADER);
+        for (header, done) in [
+            (repeats.as_str(), Restored::Yes),
+            ("", Restored::MaybeSkipped),
+        ] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+            let (mut guest, _) = l.accept().await.unwrap();
+            let answer = format!(
+                "HTTP/1.1 101 X\r\nconnection: upgrade\r\nupgrade: jkbase-db-restore\r\n{header}\r\n"
+            );
+            guest.write_all(answer.as_bytes()).await.unwrap();
+            let (_, said) = ask(socket, "x", "secret").await.unwrap();
+            assert_eq!(said, done);
         }
     }
 

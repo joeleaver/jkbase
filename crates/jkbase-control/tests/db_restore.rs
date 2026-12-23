@@ -173,9 +173,9 @@ async fn the_owner_learns_how_a_restore_ended() {
         [
             "backup_id",
             "ended_at_ms",
+            "maybe_skipped",
             "reason",
             "restore_id",
-            "same_as_last",
             "started_at_ms",
             "status"
         ]
