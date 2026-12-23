@@ -140,6 +140,10 @@ file of the same name can't forge it. The token is injected only into rhypedb's 
   concurrency `Semaphore`); walks managed-DB projects, backs up those due, prunes to
   `MAX_DB_BACKUPS_PER_PROJECT`. Single-host owns all projects today (mirror the scheduler's gating
   comment for future HA).
+- **Retries** (`db_backup_loop.rs`, `db_retention.rs`): after a failure the next attempt comes after half an hour, then 1, 2, 4,
+  8 and at most 24 hours. The Failed rows are the count (the newest 6 are kept, beside the 14 good ones), so it survives a
+  restart. One worker runs retries one at a time, fewest failures first, and so holds at most one of the two host-wide
+  permits: a project whose backups always fail or hang delays no first attempt.
 - **Admin-token mint at deploy:** where `db_reach` is built (`main.rs` ~2734), also
   `mint_db_admin_token(project_id)` and set `DbReachFacts { splice_secret, admin_token }`. Best-effort
   (a mint failure must not fail the deploy — the DB just runs without rotated admin/backups until next

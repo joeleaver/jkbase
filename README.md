@@ -500,7 +500,7 @@ a private/on-prem edge, `--ca-file` *adds* a trust anchor — it's never a skip-
 ### Backups & restore
 
 Backups run **automatically nightly** and can be taken on demand. The newest 14 are retained (hard
-ceiling 30 per project):
+ceiling 30 per project). One that fails is tried again after half an hour, then after pauses that grow to a day:
 
 ```bash
 jkbase db backup                 # take one now (blocks until complete)

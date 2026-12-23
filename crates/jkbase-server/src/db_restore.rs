@@ -80,12 +80,12 @@ async fn drive(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<(
         let gone = Error::msg("no longer a complete backup");
         return Err(failed("the backup is no longer there", gone));
     }
-    let secret = or_tell(ctx.store.get_db_splice_secret(project_id), SERVER)?;
-    let secret = or_tell(
-        secret.context("no reach-plane secret"),
+    let deployed = or_tell(ctx.store.get_db_splice_secret(project_id), SERVER)?;
+    or_tell(
+        deployed.context("no reach-plane secret"),
         "the project has no database deployed: deploy it, then restore again",
     )?;
-    let ip = wake_db_reach(
+    let db = wake_db_reach(
         project_id,
         ctx.platform.clone(),
         ctx.routing.clone(),
@@ -99,7 +99,7 @@ async fn drive(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<(
         "the server could not read the backup's file",
     )?;
     let agent = or_tell(
-        connect_agent_db_upgrade(&ip, "/_jkbase/db/restore", &secret, "jkbase-db-restore").await,
+        connect_agent_db_upgrade(&db, "/_jkbase/db/restore", "jkbase-db-restore").await,
         "the database's machine did not take the backup: try again shortly",
     )?;
     push(tar, agent).await

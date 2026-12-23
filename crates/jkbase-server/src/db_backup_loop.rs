@@ -1,0 +1,241 @@
+//! When managed databases are backed up unasked ([RB12]): once a day each, and again soon after a
+//! failure ([`failures_before`] says when). What a backup does is `db_ops`.
+//!
+//! A project can make its own backups fail, or hang for as long as they may. So retries are kept
+//! from costing anybody else: one worker runs them one at a time, which leaves the other of the
+//! host's permits ([`DB_BACKUP_MAX_CONCURRENT`](crate::db_ops::DB_BACKUP_MAX_CONCURRENT)) to first
+//! attempts and owners, and it takes the project that failed least often first. Pauses that grow to a
+//! day bound what one project gets of it.
+//!
+//! Single-host owns all projects today (mirrors `scheduler_loop`); a future HA layer gates on
+//! ownership.
+
+use crate::db_ops::{DbBackupCtx, now_ms, run_db_backup, run_permitted_backup};
+use crate::db_retention::failures_before;
+use jkbase_control::store::{Project, Store};
+use std::collections::HashSet;
+use std::time::Duration;
+use tracing::{error, info, warn};
+
+const NIGHTLY_TICK: Duration = Duration::from_secs(30 * 60);
+/// How often the retry worker looks: well within the shortest pause.
+const RETRY_TICK: Duration = Duration::from_secs(5 * 60);
+
+/// A project whose database is due for a backup now.
+struct Due {
+    project: Project,
+    /// How many attempts in a row failed since its last good one.
+    failures: usize,
+    /// When the last of them, or of all, began.
+    last_ms: u64,
+}
+
+/// The deployed databases due at `now_ms`, but for those being backed up already (single-flight,
+/// shared with on-demand).
+fn all_due(store: &Store, now_ms: u64) -> Vec<Due> {
+    let projects = match store.list_projects() {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(error = %e, "automatic db-backups: could not list projects");
+            return Vec::new();
+        }
+    };
+    let due = |project: Project| {
+        // A managed DB that has been deployed has a minted admin token.
+        store.get_db_admin_token(&project.id).ok()??;
+        if store.has_active_backup(&project.id).ok()? {
+            return None;
+        }
+        let all = store.list_db_backups(&project.id).ok()?;
+        Some(Due {
+            failures: failures_before(&all, now_ms)?,
+            last_ms: all.iter().map(|b| b.created_at_ms).max().unwrap_or(0),
+            project,
+        })
+    };
+    projects.into_iter().filter_map(due).collect()
+}
+
+/// The retry whose turn it is, of a project not in `skip`: fewest failures first, so that one that
+/// always fails makes nobody wait who failed once, then the longest waiting.
+fn next_retry(store: &Store, skip: &HashSet<String>, now_ms: u64) -> Option<Due> {
+    all_due(store, now_ms)
+        .into_iter()
+        .filter(|d| d.failures > 0 && !skip.contains(&d.project.id))
+        .min_by_key(|d| (d.failures, d.last_ms))
+}
+
+/// Put an attempt on record; its id.
+fn begin(store: &Store, project: &Project) -> Option<String> {
+    let tenant = project.tenant_id.as_deref().unwrap_or_default();
+    match store.create_db_backup_auto(&project.id, tenant) {
+        Ok(row) => Some(row.backup_id),
+        Err(e) => {
+            warn!(project = %project.id, error = %e, "automatic db-backup: could not record row");
+            None
+        }
+    }
+}
+
+/// Each database's daily backup. `run_db_backup` bounds how many run at once.
+pub(crate) async fn db_backup_nightly_loop(ctx: DbBackupCtx) {
+    loop {
+        tokio::time::sleep(NIGHTLY_TICK).await;
+        for due in all_due(&ctx.store, now_ms()) {
+            if due.failures > 0 {
+                continue; // db_backup_retry_loop's
+            }
+            if let Some(id) = begin(&ctx.store, &due.project) {
+                tokio::spawn(run_db_backup(ctx.clone(), due.project.id, id));
+            }
+        }
+    }
+}
+
+/// The retries of automatic and on-demand backups that failed.
+pub(crate) async fn db_backup_retry_loop(ctx: DbBackupCtx) {
+    loop {
+        tokio::time::sleep(RETRY_TICK).await;
+        retry_round(&ctx, now_ms).await;
+    }
+}
+
+/// Retry what is due by `clock`, one after the other.
+async fn retry_round(ctx: &DbBackupCtx, clock: impl Fn() -> u64) {
+    // Whoever was tried this round, whatever its record says now: one whose row can't be written
+    // must not be tried without end.
+    let mut tried = HashSet::new();
+    loop {
+        // First, so that who is due is decided when it can start.
+        let Ok(permit) = ctx.backup_sem.clone().acquire_owned().await else {
+            return;
+        };
+        let Some(due) = next_retry(&ctx.store, &tried, clock()) else {
+            return;
+        };
+        let project = due.project.id.clone();
+        tried.insert(project.clone());
+        if let Some(id) = begin(&ctx.store, &due.project) {
+            info!(%project, backup = %id, failures = due.failures, "retrying a failed managed-db backup");
+            // A task of its own: a panic must not end the retries of all.
+            let ctx = ctx.clone();
+            let run = async move { run_permitted_backup(&ctx, permit, &project, &id).await };
+            if let Err(e) = tokio::spawn(run).await {
+                error!(error = %e, "a managed-db backup's retry failed in the server");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db_backup_store::BackupStore;
+    use crate::db_ops::DB_BACKUP_MAX_CONCURRENT;
+    use crate::log_shipper::LogShipper;
+    use crate::platform::PlatformState;
+    use jkbase_control::logstore::LogStore;
+    use jkbase_control::store::{BackupStatus, ProjectState};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    const HOUR: u64 = 60 * 60 * 1000;
+
+    /// A project with a database deployed, of which `failed` backups in a row failed just now.
+    fn project(store: &Store, id: &str, failed: usize) {
+        let row = Project {
+            id: id.into(),
+            name: id.into(),
+            tenant_id: Some("t".into()),
+            current_version: None,
+            state: ProjectState::Stopped,
+            vm_ip: None,
+            domains: Vec::new(),
+            generation: None,
+            offsite_backup: false,
+        };
+        store.create_project(&row).unwrap();
+        store.mint_db_admin_token(id).unwrap();
+        for _ in 0..failed {
+            let b = store.create_db_backup_auto(id, "t").unwrap().backup_id;
+            store
+                .set_db_backup_status(id, &b, BackupStatus::Failed, 0, "")
+                .unwrap();
+        }
+    }
+
+    fn ctx(dir: &Path, store: &Store) -> DbBackupCtx {
+        let platform = PlatformState::for_test(dir, store.clone());
+        DbBackupCtx {
+            platform: Arc::new(tokio::sync::Mutex::new(platform)),
+            routing: Default::default(),
+            domains: Default::default(),
+            shipper: LogShipper::new(LogStore::new(dir.join("logs")), dir.join("cursors")),
+            store: store.clone(),
+            backups: Arc::new(BackupStore::new(dir)),
+            backup_sem: Arc::new(tokio::sync::Semaphore::new(DB_BACKUP_MAX_CONCURRENT)),
+            offsite: None,
+        }
+    }
+
+    #[test]
+    fn who_failed_least_is_retried_first_and_nobody_twice_a_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        project(&store, "a-hostile", 5);
+        project(&store, "b-new", 0);
+        project(&store, "c-hiccup", 1);
+        let now = now_ms();
+        let next = |skip: &HashSet<String>, at| next_retry(&store, skip, at).map(|d| d.project.id);
+        let mut tried = HashSet::new();
+        assert_eq!(next(&tried, now), None, "each pauses first");
+        // Its first attempt is the nightly loop's.
+        assert_eq!(all_due(&store, now).len(), 1);
+        assert_eq!(next(&tried, now + HOUR).as_deref(), Some("c-hiccup"));
+        tried.insert("c-hiccup".to_string());
+        assert_eq!(next(&tried, now + HOUR), None);
+        assert_eq!(next(&tried, now + 9 * HOUR).as_deref(), Some("a-hostile"));
+        tried.insert("a-hostile".to_string());
+        assert_eq!(next(&tried, now + 9 * HOUR), None);
+    }
+
+    /// One being backed up, by its owner say, isn't due, nor is one that has no database.
+    #[test]
+    fn what_runs_or_is_not_deployed_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        project(&store, "p", 1);
+        assert_eq!(all_due(&store, now_ms() + HOUR).len(), 1);
+        store.create_db_backup_auto("p", "t").unwrap();
+        assert!(all_due(&store, now_ms() + HOUR).is_empty());
+        let row = store.get_project("p").unwrap().unwrap();
+        let bare = Project {
+            id: "bare".into(),
+            ..row
+        };
+        store.create_project(&bare).unwrap();
+        assert!(all_due(&store, now_ms() + HOUR).is_empty());
+    }
+
+    /// They fail again at once (nothing to back up is deployed), and by this clock are due at once.
+    #[tokio::test]
+    async fn a_round_ends_and_gives_its_permit_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        project(&store, "never-tried", 0);
+        project(&store, "p", 1);
+        project(&store, "q", 2);
+        let ctx = ctx(dir.path(), &store);
+        let round = retry_round(&ctx, || now_ms() + 24 * HOUR);
+        tokio::time::timeout(Duration::from_secs(20), round)
+            .await
+            .expect("a round without end");
+        let failed = |id| {
+            let all = store.list_db_backups(id).unwrap();
+            assert!(all.iter().all(|b| b.status == BackupStatus::Failed));
+            all.len()
+        };
+        assert_eq!((failed("never-tried"), failed("p"), failed("q")), (0, 2, 3));
+        assert_eq!(ctx.backup_sem.available_permits(), DB_BACKUP_MAX_CONCURRENT);
+    }
+}

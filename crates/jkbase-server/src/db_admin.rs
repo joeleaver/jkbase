@@ -5,7 +5,7 @@
 //! the one hard-coded engine admin route itself; the host only ever presents the project's own
 //! splice secret to the project's own VM.
 
-use crate::db_ops::{DbQueryCtx, agent_db_request, db_splice_secret};
+use crate::db_ops::{DbQueryCtx, agent_db_request, has_db};
 use crate::wake::wake_db_reach;
 use anyhow::Result;
 use jkbase_control::store::Store;
@@ -60,7 +60,7 @@ async fn rewrite_covers_pass(
             "a rewrite-covers pass is already running for this project's database",
         ));
     };
-    let secret = db_splice_secret(&ctx.store, project_id)?;
+    has_db(&ctx.store, project_id)?;
     let charge = owner_charge(&ctx.store, project_id)?;
     let (_hold, cancel) = match hold_db_vm_warm(&ctx.relays, project_id, charge.as_ref()) {
         Ok(h) => h,
@@ -80,7 +80,7 @@ async fn rewrite_covers_pass(
         }
     };
     let run = async {
-        let ip = wake_db_reach(
+        let db = wake_db_reach(
             project_id,
             ctx.platform.clone(),
             ctx.routing.clone(),
@@ -89,15 +89,9 @@ async fn rewrite_covers_pass(
         )
         .await
         .map_err(|e| format!("wake project: {e:?}"))?;
-        agent_db_request(
-            &ip,
-            "/_jkbase/db/rewrite-covers",
-            "POST",
-            &secret,
-            Vec::new(),
-        )
-        .await
-        .map_err(|e| format!("{e:#}"))
+        agent_db_request(&db, "/_jkbase/db/rewrite-covers", "POST", Vec::new())
+            .await
+            .map_err(|e| format!("{e:#}"))
     };
     let res = tokio::select! {
         _ = cancel.cancelled() => {
