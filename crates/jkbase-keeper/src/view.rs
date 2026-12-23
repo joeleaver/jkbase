@@ -105,13 +105,15 @@ pub struct ListView {
     pub state: ListState,
 }
 
-/// Whether a part list could be read. (One the provider wouldn't serve is a gap in the
-/// inventory instead.)
+/// Whether a part list could be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListState {
     Read,
     /// Read, though the listing that should show it doesn't: so that isn't whole.
     Unlisted,
+    /// Nobody can say what is in it: the provider wouldn't serve it, or the copies name more
+    /// files than fit in memory. Says nothing about the copy.
+    Unfetched(String),
     /// It isn't there, or its bytes aren't the ones its record names, or the record's key
     /// doesn't open it. No program can ever restore from it.
     Damaged(String),
@@ -125,7 +127,7 @@ impl ListView {
     pub fn bad(&self) -> Option<&str> {
         match &self.state {
             ListState::Damaged(why) | ListState::Unknown(why) => Some(why),
-            ListState::Read | ListState::Unlisted => None,
+            ListState::Read | ListState::Unlisted | ListState::Unfetched(_) => None,
         }
     }
 }
@@ -147,6 +149,8 @@ pub struct Unreadable {
     pub at: Listed,
     pub why: String,
     pub discarded: bool,
+    /// The provider wouldn't serve it, so it may be a sound copy's: given up or not, it stays.
+    pub unfetched: bool,
     pub gone: bool,
 }
 
@@ -173,6 +177,8 @@ pub struct Inventory {
     pub gaps: Vec<String>,
     /// Whether every file of the nightly bucket was listed, so that absent means gone.
     pub nightly_listed: bool,
+    /// The same of the hourly bucket; true if there is none.
+    pub hourly_listed: bool,
 }
 
 impl FileVersion {
@@ -182,6 +188,18 @@ impl FileVersion {
 }
 
 impl Inventory {
+    /// Whether all there is was seen, but for what a person has given up.
+    pub fn whole(&self) -> bool {
+        let unfetched = |l: &u32| {
+            let state = &self.lists[*l as usize].state;
+            matches!(state, ListState::Unfetched(_))
+        };
+        let mut copies = self.copies.iter().filter(|c| !c.discarded && !c.gone);
+        self.gaps.is_empty()
+            && self.nightly_listed
+            && !copies.any(|c| c.lists.iter().any(unfetched))
+    }
+
     /// The file `(id, version)` in `side`, if listed there.
     pub fn find(&self, side: Side, id: &ObjectId, version: &str) -> Option<u32> {
         self.files
@@ -213,9 +231,23 @@ impl Inventory {
 
 /// Printable ASCII and not too long: it may quote names a hostile server made up.
 pub fn plain(s: &str) -> String {
-    let c = s.chars().take(1500);
+    let c = s.chars().take(jkbase_backup::report::MAX_LINE);
     c.map(|c| if (' '..='~').contains(&c) { c } else { '?' })
         .collect()
+}
+
+/// A version as reports of deletions name it: [`plain`], and two never alike, as a later run
+/// looks for it by this name.
+pub fn label(name: &str, version: &str) -> String {
+    let whole = at(name, version);
+    if whole.len() <= jkbase_backup::report::MAX_LINE {
+        return plain(&whole);
+    }
+    let hash = crate::notes::short_hash(&[whole.as_bytes()]);
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let room = jkbase_backup::report::MAX_LINE - 40;
+    let start: String = whole.chars().take(room).collect();
+    format!("{}... {hex}", plain(&start))
 }
 
 /// `name@version`: how a copy is written in notes, logs and `discard_records`.

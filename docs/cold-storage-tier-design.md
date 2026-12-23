@@ -435,7 +435,7 @@ The keeper alerts when an item has no new copy for two days, or no good one for 
   lists are its own, in the hourly bucket, and the nightly ones, in the nightly bucket. The keeper expands every list as if the record named its parts.
 - **Its own notes:** what passed, and when. If it loses them, it deletes nothing until every item has been checked again.
 - **Nothing, when in doubt.** It also deletes nothing if any part of a listing is missing, if a record can't be opened (until a person gives that one up in its config),
-  if a copy's part list can't be read (one that is damaged, so that nobody could restore the copy, for 7 days; one the keeper doesn't understand, until it is updated or a person gives the copy up),
+  if a copy's part list can't be read (one that is damaged, so that nobody could restore the copy, for 7 days and at least 5 looks; one the keeper doesn't understand, until it is updated or a person gives the copy up),
   if a copy that was good has lost files, if a copy is gone whose lock still runs, or if its clock and OVH's differ by over 10 minutes. With the clock in doubt it extends nothing either.
 
 **If the server has a bug,** or someone breaks into a part of it that isn't root, such as the mail service, it can add bad copies and false notes but can't delete anything:
@@ -446,6 +446,7 @@ The keeper alerts when an item has no new copy for two days, or no good one for 
   the note is ignored and we are alerted.
 - **Large deletions go through without asking, but send an email.** Joe chose not to approve them (2026-12-17). Each day the keeper adds up what is newly due to
   go. Over 10% of the items or bytes in the newest good copies, or more than double the usual growth (a month's mean, at least 1% of what is kept, once there is a week of it), sends one email that day, up to 30 days before anything is deleted.
+- **Nothing goes untold:** a signed report naming what is about to go is on disk before the first deletion, whatever fails afterwards ([keeper.md](keeper.md)).
 - One switch stops all deletion while we investigate. Locks keep being extended.
 
 **If someone breaks into jkbase-server, or gets root any other way,** they can stop new backups, send false emails, read the backups, and delete each file when its lock runs out.

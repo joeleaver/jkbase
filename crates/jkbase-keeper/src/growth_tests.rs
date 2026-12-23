@@ -19,7 +19,7 @@ fn mailed(was: &Baseline, is: &Baseline, days: &[u64]) -> Option<Email> {
         days: days.iter().copied().collect(),
         counted: None,
     };
-    count(Some(was), is, &mut g, NOW).unwrap()
+    count(Some(was), is, &mut g, &HashMap::new(), NOW).unwrap()
 }
 
 #[test]
@@ -66,13 +66,16 @@ fn a_day_is_counted_once_and_a_month_remembered() {
     for day in 0..40u64 {
         let is = baseline(&all, 100 * (day + 1), 0..0, 0);
         let now = NOW + day * DAY;
-        assert!(matches!(count(was.as_ref(), &is, &mut g, now), Some(None)));
-        assert_eq!(count(was.as_ref(), &is, &mut g, now + 60), None);
+        let none = HashMap::new();
+        let mut at = |t| count(was.as_ref(), &is, &mut g, &none, t);
+        assert!(matches!(at(now), Some(None)));
+        assert_eq!(at(now + 60), None);
         was = Some(is);
     }
     assert_eq!(g.days, [100; 30]);
     // A clock gone back counts nothing either.
-    assert_eq!(count(was.as_ref(), &Baseline::default(), &mut g, NOW), None);
+    let (is, none) = (Baseline::default(), HashMap::new());
+    assert_eq!(count(was.as_ref(), &is, &mut g, &none, NOW), None);
 }
 
 /// The email fits the report's limits with any number of items, and gives a date to act by.
@@ -87,4 +90,20 @@ fn the_email_is_short_and_dated() {
     assert!(e.body.contains("before 2024-11-02"));
     assert_eq!(date(19_782), (2024, 2, 29));
     assert_eq!(date(0), (1970, 1, 1));
+}
+
+/// Thousands of made-up items retired together with a real one don't hide it.
+#[test]
+fn the_items_known_longest_are_named_first() {
+    let all = subjects(5000);
+    let was = baseline(&all, 1, 0..0, 0);
+    let real = *all.iter().max().unwrap();
+    let mut since: HashMap<_, _> = all.iter().map(|s| (*s, 9)).collect();
+    since.insert(real, 3);
+    let mut g = Growth::default();
+    let e = count(Some(&was), &Baseline::default(), &mut g, &since, NOW);
+    let (Subject::Item(id), Some(Some(e))) = (real, e) else {
+        panic!()
+    };
+    assert!(e.body.contains(&id.to_hex()));
 }

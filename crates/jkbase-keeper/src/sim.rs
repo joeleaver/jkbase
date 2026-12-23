@@ -8,6 +8,7 @@ mod daily;
 mod damage;
 mod faults;
 mod hostile;
+mod telling;
 
 use crate::checker::{Checker, CopyFiles, CopyKind, Outcome as Answer};
 use crate::clock::Clock;
@@ -86,36 +87,41 @@ pub struct World {
 
 pub const START: u64 = 20_000 * DAY + 3 * 3600;
 
+/// A keeper of the buckets at `url`, its state under `dir`.
+pub fn setup(url: &str, dir: &std::path::Path) -> Setup {
+    let state = dir.join("state");
+    std::fs::create_dir_all(state.join("reports")).unwrap();
+    Setup {
+        nightly: client(url, "nightly"),
+        hourly: Some(client(url, "hourly")),
+        identity: Identity::generate(),
+        signing: ReportKey::generate(),
+        report_dir: state.join("reports"),
+        state_dir: state,
+        deletion: true,
+        check_bytes: 1 << 30,
+        check_secs: 3600,
+        keep_free: 0,
+        discard: BTreeSet::new(),
+    }
+}
+
 impl World {
     pub async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (provider, url) = Provider::serve(START).await;
-        let identity = Identity::generate();
+        let setup = setup(&url, dir.path());
         let recovery = Identity::generate().to_public();
-        let to: Vec<Recipient> = vec![identity.to_public(), recovery];
+        let to: Vec<Recipient> = vec![setup.identity.to_public(), recovery];
         let sender = |bucket, class| {
             Sender::new(client(&url, bucket), to.clone(), class, dir.path().into()).unwrap()
         };
-        let state = dir.path().join("state");
-        std::fs::create_dir_all(state.join("reports")).unwrap();
         Self {
             began: START,
             now: START,
             nightly: sender("nightly", StorageClass::InfrequentAccess),
             hourly: sender("hourly", StorageClass::Standard),
-            setup: Setup {
-                nightly: client(&url, "nightly"),
-                hourly: Some(client(&url, "hourly")),
-                identity,
-                signing: ReportKey::generate(),
-                report_dir: state.join("reports"),
-                state_dir: state,
-                deletion: true,
-                check_bytes: 1 << 30,
-                check_secs: 3600,
-                keep_free: 0,
-                discard: BTreeSet::new(),
-            },
+            setup,
             provider,
             key: DataKey::generate(),
             reader: Reader::default(),

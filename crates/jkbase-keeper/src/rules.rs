@@ -30,11 +30,16 @@ use std::collections::{BTreeMap, HashMap};
 pub const MAX_AHEAD: u64 = 30 * DAY;
 /// Not worth a request: a lock this close to its target is left until tomorrow.
 const CLOSE_ENOUGH: u64 = 3600;
-/// How long a part list must have been found damaged, by every run, before deletion goes on
-/// without it: time for a person to hear and look, should the fault be this machine's.
+/// How long a part list must have been found damaged, by every run that could read it, before
+/// deletion goes on without it: time for a person to hear and look, should the fault be this
+/// machine's.
 pub const UNREAD_WAIT: u64 = 7 * DAY;
-/// Unreadable records named one by one: whoever can write one can write a million.
-const NAMED: usize = 20;
+/// And how many times: a keeper that was off for a week has not looked for a week.
+pub const UNREAD_LOOKS: u32 = 5;
+/// Two looks sooner after one another are one: a little under a day, as runs start unevenly.
+pub const LOOKS_APART: u64 = DAY - DAY / 4;
+/// Of each reason, named one by one: whoever can write one bad record can write a million.
+pub const NAMED: usize = 20;
 
 /// What the keeper's notes say of one copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,8 +48,40 @@ pub struct Known {
     pub good: Option<bool>,
     /// Any check ever called it good.
     pub ever_good: bool,
-    /// Since when a part list it names has been found damaged, every time.
-    pub unread_since: Option<u64>,
+    /// If a part list it names was found damaged, every time it could be read since the first.
+    pub unread: Option<Looks>,
+}
+
+/// Separate looks at a damaged part list, all alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Looks {
+    pub since: u64,
+    pub last: u64,
+    pub times: u32,
+}
+
+impl Looks {
+    pub fn first(now: u64) -> Self {
+        Self {
+            since: now,
+            last: now,
+            times: 1,
+        }
+    }
+
+    pub fn again(&mut self, now: u64) {
+        if self.last + LOOKS_APART <= now {
+            self.last = now;
+            self.times += 1;
+        }
+    }
+
+    /// Days yet to wait, at the least.
+    fn left(&self, now: u64) -> u64 {
+        let time = (self.since + UNREAD_WAIT).saturating_sub(now).div_ceil(DAY);
+        time.max(UNREAD_LOOKS.saturating_sub(self.times).into())
+    }
 }
 
 pub type Verdicts = HashMap<CopyName, Known>;
@@ -249,7 +286,7 @@ fn due(inv: &Inventory, p: &mut Plan, now: u64) {
     }
     for (i, u) in live(&inv.unreadable, |u| u.gone) {
         let aged = u.at.uploaded + Side::Nightly.days() * DAY <= now;
-        if u.discarded && aged && u.at.lock.until <= now {
+        if u.discarded && !u.unfetched && aged && u.at.lock.until <= now {
             p.due_unreadable.push(i);
         }
     }
@@ -271,7 +308,10 @@ fn due(inv: &Inventory, p: &mut Plan, now: u64) {
 /// may. (The switch, lost notes and the clock are the run's to add.) `now` is the time now, not
 /// the run's start: a copy that arrived since isn't from the future.
 pub fn blocks(inv: &Inventory, verdicts: &Verdicts, now: u64) -> Vec<String> {
-    let mut why = inv.gaps.clone();
+    // First what a person must not miss, then what anyone can write by the million; each cut
+    // short, so that none crowds out another.
+    let mut lost = Vec::new();
+    let mut why = shorten(inv.gaps.clone(), "things couldn't be read");
     // A damaged record, or one of a kind or format newer than this program, could name any file.
     let unknown: Vec<_> = live(&inv.unreadable, |u| u.gone)
         .filter(|(_, u)| !u.discarded)
@@ -296,9 +336,10 @@ pub fn blocks(inv: &Inventory, verdicts: &Verdicts, now: u64) -> Vec<String> {
             && let Some(fault) = inv.fault(c)
         {
             let name = at(&c.name.record, &c.name.version_id);
-            why.push(format!("{name} was good before, and now {fault}"));
+            lost.push(format!("{name} was good before, and now {fault}"));
         }
     }
+    why.splice(0..0, shorten(lost, "copies once good have a fault"));
     why.extend(unread(inv, verdicts, now).waiting);
     let ahead = |t: u64| t > now + CLOCK_SLACK;
     let files = inv.files.iter().filter(|f| ahead(f.at.uploaded)).count();
@@ -336,6 +377,17 @@ pub fn unread(inv: &Inventory, verdicts: &Verdicts, now: u64) -> Unread {
             ));
             continue;
         }
+        let unfetched = lists().find_map(|s| match s {
+            ListState::Unfetched(why) => Some(why),
+            _ => None,
+        });
+        if let Some(why) = unfetched {
+            out.waiting.push(format!(
+                "{name} names a part list that couldn't be fetched ({why}): if that lasts, the \
+                 copy can be given up in discard_records"
+            ));
+            continue;
+        }
         let unknown = lists().find_map(|s| match s {
             ListState::Unknown(why) => Some(why),
             _ => None,
@@ -352,30 +404,34 @@ pub fn unread(inv: &Inventory, verdicts: &Verdicts, now: u64) -> Unread {
             _ => None,
         });
         let Some(why) = damaged else { continue };
-        let since = verdicts.get(&c.name).and_then(|k| k.unread_since);
-        let left = (since.unwrap_or(now) + UNREAD_WAIT).saturating_sub(now);
+        let looks = verdicts.get(&c.name).and_then(|k| k.unread);
+        let left = looks.unwrap_or(Looks::first(now)).left(now);
         if left == 0 {
             out.given_up.push(format!(
                 "{name} names a damaged part list ({why}): deletion no longer waits for it"
             ));
         } else {
             out.waiting.push(format!(
-                "{name} names a damaged part list ({why}): deletion waits {} more days for it, \
-                 or until the copy is given up in discard_records",
-                left.div_ceil(DAY)
+                "{name} names a damaged part list ({why}): deletion waits {left} more days for \
+                 it, or until the copy is given up in discard_records"
             ));
         }
     }
     for all in [&mut out.waiting, &mut out.given_up] {
-        if all.len() > NAMED {
-            let more = all.len() - NAMED;
-            all.truncate(NAMED);
-            all.push(format!(
-                "{more} more copies name part lists that can't be read"
-            ));
-        }
+        let what = "copies name part lists that can't be read";
+        *all = shorten(std::mem::take(all), what);
     }
     out
+}
+
+/// The first [`NAMED`], and how many more `what` there are.
+pub fn shorten(mut all: Vec<String>, what: &str) -> Vec<String> {
+    if all.len() > NAMED {
+        let more = all.len() - NAMED;
+        all.truncate(NAMED);
+        all.push(format!("{more} more {what}"));
+    }
+    all
 }
 
 #[cfg(test)]

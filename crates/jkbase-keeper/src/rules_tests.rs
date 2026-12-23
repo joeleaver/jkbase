@@ -52,7 +52,7 @@ impl Make {
         let known = Known {
             good,
             ever_good,
-            unread_since: None,
+            unread: None,
         };
         self.verdicts.insert(name.clone(), known);
         self.inv.copies.push(CopyView {
@@ -332,12 +332,16 @@ fn whatever_is_unclear_blocks_deletion() {
         at: listed(NOW - 40 * DAY, 0),
         why: "junk".into(),
         discarded,
+        unfetched: false,
         gone: false,
     };
     assert_eq!(with(&|v| v.unreadable.push(unreadable(false))), 1);
     assert_eq!(with(&|v| v.unreadable.push(unreadable(true))), 0);
     m.inv.unreadable = vec![unreadable(false), unreadable(true)];
     assert_eq!(m.plan().due_unreadable, [1]);
+    // One nobody could fetch may be a sound copy's.
+    m.inv.unreadable[1].unfetched = true;
+    assert!(m.plan().due_unreadable.is_empty());
 }
 
 /// What an unreadable part list names is unknown, so it stops deletion whatever its copy's
@@ -347,12 +351,23 @@ fn whatever_is_unclear_blocks_deletion() {
 fn an_unreadable_part_list_blocks_until_its_end() {
     let damaged = || ListState::Damaged("junk".into());
     let unknown = || ListState::Unknown("junk".into());
-    let week = Some(NOW - UNREAD_WAIT);
-    let short = Some(NOW - UNREAD_WAIT + 1);
+    let unfetched = || ListState::Unfetched("no".into());
+    let looks = |since, times| {
+        Some(Looks {
+            since,
+            last: NOW,
+            times,
+        })
+    };
+    let week = looks(NOW - UNREAD_WAIT, UNREAD_LOOKS);
+    let short = looks(NOW - UNREAD_WAIT + 1, UNREAD_LOOKS + 9);
+    // A month, and nobody looked in between.
+    let twice = looks(NOW - 30 * DAY, 2);
     for (state, good, since, discarded, n) in [
         (damaged(), None, None, false, 1),
         (damaged(), Some(false), None, false, 1),
         (damaged(), Some(false), short, false, 1),
+        (damaged(), None, twice, false, 1),
         (damaged(), None, week, false, 0),
         (damaged(), None, None, true, 0),
         // Once good: only a person can say that what it lost doesn't matter.
@@ -360,6 +375,8 @@ fn an_unreadable_part_list_blocks_until_its_end() {
         (damaged(), Some(true), week, true, 0),
         (unknown(), Some(false), week, false, 1),
         (unknown(), None, None, true, 0),
+        (unfetched(), Some(false), week, false, 1),
+        (unfetched(), None, None, true, 0),
         (ListState::Unlisted, None, week, false, 1),
         (ListState::Unlisted, None, week, true, 0),
     ] {
@@ -375,7 +392,7 @@ fn an_unreadable_part_list_blocks_until_its_end() {
             m.inv.copies[c].lists.push(0);
             m.inv.copies[c].discarded = discarded;
             let name = m.inv.copies[c].name.clone();
-            m.verdicts.get_mut(&name).unwrap().unread_since = since;
+            m.verdicts.get_mut(&name).unwrap().unread = since;
             let why = blocks(&m.inv, &m.verdicts, NOW);
             assert_eq!(why.len(), n, "{what}: {why:?}");
             assert!(why.iter().all(|w| w.contains(&name.record)), "{why:?}");
@@ -384,6 +401,18 @@ fn an_unreadable_part_list_blocks_until_its_end() {
             assert_eq!(given_up.len(), usize::from(told), "{what}");
         }
     }
+}
+
+/// Runs a minute apart are one look.
+#[test]
+fn looks_close_together_count_once() {
+    let mut l = Looks::first(NOW);
+    for minute in 0..100 {
+        l.again(NOW + minute * 60);
+    }
+    assert_eq!((l.since, l.times), (NOW, 1));
+    l.again(NOW + LOOKS_APART);
+    assert_eq!((l.since, l.times), (NOW, 2));
 }
 
 /// However many there are, the report stays short.
@@ -491,8 +520,12 @@ proptest! {
                     Some(_) => ListState::Damaged("junk".into()),
                 },
             });
-            m.verdicts.get_mut(&name).unwrap().unread_since =
-                c.damaged.map(|days| NOW - days * DAY);
+            m.verdicts.get_mut(&name).unwrap().unread =
+                c.damaged.map(|days| Looks {
+                    since: NOW - days * DAY,
+                    last: NOW,
+                    times: UNREAD_LOOKS,
+                });
         }
         for (item, age) in &notes {
             m.note(items[*item], *age);

@@ -1,17 +1,15 @@
 //! Carrying a plan out: extending locks, deleting exact versions. Every step is worked out anew
 //! from the buckets each run, and each request can be repeated, so a crash anywhere costs
-//! nothing but the rest of the run.
+//! nothing but the rest of the run (what it leaves untold: [`crate::tell`]).
 
 use crate::clock::Clock;
 use crate::config::Setup;
 use crate::rules::{self, MAX_AHEAD, Plan, Verdicts};
 use crate::scan::{self, client};
+use crate::tell::{Intent, Names, What, locate};
 use crate::view::{Inventory, Side};
 use futures_util::StreamExt;
 use jkbase_backup::names;
-use jkbase_backup::report::CopyName;
-use jkbase_seal::ObjectId;
-use std::collections::HashSet;
 use std::path::Path;
 
 /// The trial saw no throttling at this many (about 530 a second).
@@ -24,9 +22,9 @@ const BATCH: usize = 5000;
 #[derive(Debug, Default)]
 pub struct Done {
     pub extended: u64,
-    pub gone_copies: Vec<CopyName>,
-    /// Nightly files with a version deleted.
-    pub files: Vec<ObjectId>,
+    pub gone: Names,
+    /// Those whose deletion ended in an error.
+    pub unsure: Names,
     pub deleted_files: u64,
     /// For a person: what the provider refused.
     pub failures: Vec<String>,
@@ -107,78 +105,38 @@ pub async fn extend(s: &Setup, inv: &mut Inventory, plan: &Plan, now: u64, done:
     }
 }
 
-/// Delete all that is due: markers, notes and copies first, then, in batches, the files that no
-/// copy still listed names. Before each step the records are listed again, so one that has just
-/// arrived protects what it names; anything unclear stops the rest.
+/// Delete what is due and was told ([`Intent`]): markers, notes and copies first, then, in
+/// batches, the files that no copy still listed names. Before each step the records are listed
+/// again, so one that has just arrived protects what it names; anything unclear stops the rest.
 pub async fn delete(
     s: &Setup,
     work: &Path,
     inv: &mut Inventory,
     v: &Verdicts,
+    mut intent: Intent,
     clock: &Clock,
     done: &mut Done,
 ) {
     let Some(plan) = look_again(s, work, inv, v, clock, done).await else {
         return;
     };
-    let markers = std::mem::take(&mut inv.markers);
-    let all = markers.iter().map(|m| (m.side, m.key.clone(), &*m.version));
-    send(s, all.collect(), done).await;
-
-    let notes = plan.due_notes.iter().map(|i| {
-        let n = &inv.notes[*i as usize];
-        (Side::Nightly, n.key.clone(), &*n.at.version)
-    });
-    let ok = send(s, notes.collect(), done).await;
-    for (i, _) in plan.due_notes.iter().zip(ok).filter(|(_, ok)| *ok) {
-        inv.notes[*i as usize].gone = true;
-    }
-    let unreadable = plan.due_unreadable.iter().map(|i| {
-        let u = &inv.unreadable[*i as usize];
-        (u.side, u.key.clone(), &*u.at.version)
-    });
-    let ok = send(s, unreadable.collect(), done).await;
-    for (i, _) in plan.due_unreadable.iter().zip(ok).filter(|(_, ok)| *ok) {
-        inv.unreadable[*i as usize].gone = true;
-    }
-    let copies = plan.due_copies.iter().map(|i| {
-        let c = &inv.copies[*i as usize];
-        (c.side, c.name.record.clone(), &*c.at.version)
-    });
-    let ok = send(s, copies.collect(), done).await;
-    for (i, _) in plan.due_copies.iter().zip(ok).filter(|(_, ok)| *ok) {
-        let c = &mut inv.copies[*i as usize];
-        c.gone = true;
-        done.gone_copies.push(c.name.clone());
-    }
-
-    let mut refused = HashSet::new();
+    let markers = (0..inv.markers.len()).map(|i| What::Marker(i as u32));
+    let notes = plan.due_notes.into_iter().map(What::Note);
+    let unreadable = plan.due_unreadable.into_iter().map(What::Unreadable);
+    let copies = plan.due_copies.into_iter().map(What::Copy);
+    let heads = markers.chain(notes).chain(unreadable).chain(copies);
+    let heads = intent.take(heads, usize::MAX);
+    send(s, inv, heads, done).await;
     loop {
         let Some(plan) = look_again(s, work, inv, v, clock, done).await else {
             return;
         };
-        let due = plan.due_files.iter().filter(|i| !refused.contains(*i));
-        let batch: Vec<u32> = due.take(BATCH).copied().collect();
+        let files = plan.due_files.into_iter().map(What::File);
+        let batch = intent.take(files, BATCH);
         if batch.is_empty() {
             return;
         }
-        let files = batch.iter().map(|i| {
-            let f = &inv.files[*i as usize];
-            (f.side, names::object(&f.id), &*f.at.version)
-        });
-        let ok = send(s, files.collect(), done).await;
-        for (i, ok) in batch.into_iter().zip(ok) {
-            if !ok {
-                refused.insert(i);
-                continue;
-            }
-            let f = &mut inv.files[i as usize];
-            f.gone = true;
-            done.deleted_files += 1;
-            if f.side == Side::Nightly {
-                done.files.push(f.id);
-            }
-        }
+        send(s, inv, batch, done).await;
     }
 }
 
@@ -196,21 +154,42 @@ async fn look_again(
     clear.then(|| rules::plan(inv, v, clock.start()))
 }
 
-/// Delete each exact version; whether each went, in order. A refusal is not tried again: it is
-/// the provider's lock doing its work, and what it names is worked out anew tomorrow.
-async fn send(s: &Setup, all: Vec<(Side, String, &str)>, done: &mut Done) -> Vec<bool> {
-    let results: Vec<Option<String>> = futures_util::stream::iter(all)
-        .map(|(side, key, version)| async move {
+/// Delete each exact version, and note what became of it. A refusal is not tried again: it is
+/// the provider's lock doing its work, and what is due is worked out anew tomorrow. But an
+/// error can also be an answer lost on its way, so what it was about may have gone.
+async fn send(s: &Setup, inv: &mut Inventory, all: Vec<What>, done: &mut Done) {
+    let view = &*inv;
+    let results: Vec<(What, Option<String>)> = futures_util::stream::iter(all)
+        .map(|w| async move {
+            let (side, key, version) = locate(view, w);
             let sent = client(s, side).delete_version(&key, version).await;
-            sent.err().map(|e| format!("{key}: {e}"))
+            (w, sent.err().map(|e| format!("{key}: {e}")))
         })
         .buffered(DELETES)
         .collect()
         .await;
-    let failed = results.iter().flatten().count();
-    if let Some(last) = results.iter().flatten().last() {
+    let (mut failed, mut last) = (0, String::new());
+    for (w, error) in results {
+        if let Some(e) = error {
+            (failed, last) = (failed + 1, e);
+            done.unsure.add(inv, w);
+            continue;
+        }
+        done.gone.add(inv, w);
+        match w {
+            // Not looked at again.
+            What::Marker(_) => {}
+            What::Note(i) => inv.notes[i as usize].gone = true,
+            What::Unreadable(i) => inv.unreadable[i as usize].gone = true,
+            What::Copy(i) => inv.copies[i as usize].gone = true,
+            What::File(i) => {
+                inv.files[i as usize].gone = true;
+                done.deleted_files += 1;
+            }
+        }
+    }
+    if failed > 0 {
         done.failures
             .push(format!("{failed} deletions were refused, the last {last}"));
     }
-    results.into_iter().map(|r| r.is_none()).collect()
 }

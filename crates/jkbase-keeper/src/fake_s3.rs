@@ -26,6 +26,10 @@ pub enum Fault {
     Refuse,
     /// Never answered: the test drops the run there, as a crash would.
     Hang,
+    /// Done, and answered with an error, as when the answer is lost.
+    Lose,
+    /// Done, and never answered.
+    LoseAndHang,
     /// 302 to a page that answers anything with 200.
     Redirect,
 }
@@ -82,8 +86,11 @@ impl Provider {
                         s.faults = f;
                         hit
                     };
+                    if matches!(fault, Some(Fault::Lose | Fault::LoseAndHang)) {
+                        p.lock().answer(method.clone(), uri.clone(), &body);
+                    }
                     match fault {
-                        Some(Fault::Hang) => {
+                        Some(Fault::Hang | Fault::LoseAndHang) => {
                             p.hung.notify_one();
                             std::future::pending::<()>().await;
                             unreachable!()
@@ -93,7 +100,9 @@ impl Provider {
                             r.1.insert("location", "/elsewhere/?versions".parse().unwrap());
                             r
                         }
-                        Some(Fault::Refuse) => error(StatusCode::FORBIDDEN, "AccessDenied"),
+                        Some(Fault::Refuse | Fault::Lose) => {
+                            error(StatusCode::FORBIDDEN, "AccessDenied")
+                        }
                         None => p.lock().answer(method, uri, &body),
                     }
                 }
