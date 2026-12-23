@@ -71,6 +71,36 @@ pub fn unsure(inv: &Inventory, plan: &Plan, notes: &Notes, now: u64) -> Vec<Stri
     crate::rules::shorten(out, "items have copies that couldn't be checked")
 }
 
+/// Named in one line of [`overdue`].
+const A_LINE: usize = 25;
+
+/// Items whose check was due and had no turn, or didn't get to its end, in words, with since when:
+/// whatever verdict they have is an older one. Named as far as there is room.
+pub fn overdue(plan: &Plan, notes: &Notes, now: u64) -> Vec<String> {
+    let days = |since: u64| now.saturating_sub(since) / DAY;
+    let mut late = by_standing(plan, notes);
+    late.retain(|s| notes.waiting.contains_key(s));
+    let Some(longest) = late.iter().map(|s| days(notes.waiting[s])).max() else {
+        return Vec::new();
+    };
+    let named = late.iter().map(|s| {
+        let what = match s {
+            Subject::ControlStore => "the control store".into(),
+            Subject::Item(i) => i.to_hex(),
+        };
+        format!("{what} ({} days)", days(notes.waiting[s]))
+    });
+    let named: Vec<String> = named.collect();
+    let mut out = vec![format!(
+        "items due a check that had none, as there wasn't the time: {}, the longest for {longest} \
+         days. Nothing says that their newest copies are good",
+        late.len()
+    )];
+    let lines = named.chunks(A_LINE);
+    out.extend(lines.map(|l| format!("overdue for a check: {}", l.join(", "))));
+    crate::rules::shorten(out, &format!("lines of up to {A_LINE} overdue items"))
+}
+
 /// The items' order wherever there isn't room for all: those this program has known to be good
 /// the longest first. Whoever takes the server over can make up any number of items, but none
 /// that was there before.

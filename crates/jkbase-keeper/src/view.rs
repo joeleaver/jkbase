@@ -7,8 +7,8 @@
 //! the record again.
 
 use crate::checker::CopyKind;
-use jkbase_backup::ItemId;
 use jkbase_backup::report::{CopyName, Subject};
+use jkbase_backup::{ItemId, OwnerId};
 use jkbase_seal::ObjectId;
 
 pub const DAY: u64 = 86_400;
@@ -76,6 +76,8 @@ pub struct CopyView {
     pub at: Listed,
     pub subject: Subject,
     pub kind: CopyKind,
+    /// Whose it is, if its record says.
+    pub owner: Option<OwnerId>,
     /// Its record claims another schedule than its bucket's: no honest server does that. Never
     /// checked, extended or good; what it names is safe until it goes.
     pub misplaced: bool,

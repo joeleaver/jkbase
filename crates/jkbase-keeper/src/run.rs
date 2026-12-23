@@ -13,7 +13,7 @@ use crate::rules::{self, Plan};
 use crate::steps::step;
 use crate::tell::{self, Intent, Said};
 use crate::view::{CLOCK_SLACK, Inventory, Side, plain};
-use crate::{alerts, checks, due, growth, outbox, scan};
+use crate::{alerts, checks, due, growth, line, outbox, scan};
 use anyhow::{Context, Result, ensure};
 use jkbase_backup::report::{CopyName, Deletion, KeeperReport, Subject, Versions};
 use std::collections::HashMap;
@@ -105,6 +105,7 @@ pub(crate) async fn run_by(
     let mut last = Vec::new();
     if clock.is_none() && inv.whole() {
         notes::follow(&mut notes, &listed(&inv), &subjects(&plan), now);
+        line::follow(&mut notes, &inv, &plan.items);
         let opened = inv.unreadable.iter().all(|u| u.discarded);
         if notes.rebuilding && opened && due::all_checked(&inv, &plan, &notes) {
             notes.rebuilding = false;
@@ -150,6 +151,7 @@ pub(crate) async fn run_by(
         }
     }
     last.extend(alerts::unsure(&inv, &plan, &notes, now));
+    last.extend(alerts::overdue(&plan, &notes, now));
     last.extend(rules::unread(&inv, &verdicts, now).given_up);
     last.extend(odd_locks(&inv, now));
     if !inv.strangers.is_empty() {

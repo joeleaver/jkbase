@@ -62,6 +62,7 @@ impl Make {
             at: listed(up, up + side.days() * DAY),
             subject: Subject::Item(item),
             kind: CopyKind::Item(ItemKind::Files),
+            owner: None,
             misplaced: false,
             main: Some(main),
             files: vec![main],

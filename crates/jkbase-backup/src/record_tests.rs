@@ -70,6 +70,14 @@ fn other_kinds_read_and_write_as_before() {
     let nightly: CopySchedule = serde_json::from_value("nightly".into()).unwrap();
     assert_eq!(nightly, CopySchedule::Nightly);
 
+    // Whose it is, by a hash: the same for all a tenant has, and not its id.
+    let owner = OwnerId::of("tenant");
+    assert!(owner == OwnerId::of("tenant") && owner != OwnerId::of("tenant2"));
+    let owned = serde_json::to_value(db.owned_by(Some(owner))).unwrap();
+    assert_eq!(owned["owner"].as_str().map(str::len), Some(32));
+    let back: CopyRecord = serde_json::from_value(owned).unwrap();
+    assert_eq!(back.owner, Some(owner));
+
     // An unknown schedule is refused, not defaulted.
     let mut odd = serde_json::to_value(&hourly).unwrap();
     odd["schedule"] = "weekly".into();

@@ -16,9 +16,8 @@ are set up, look at `systemctl status jkbase-keeper` or the log, or add an `OnFa
 1. Lists both buckets: every version, its lock, every record, note and part list. Records come first, then everything,
    so that a copy arriving meanwhile is told from one with files missing.
 2. Extends locks: every kept copy, and all it names, to the day it may go. Never more than 30 days ahead.
-3. Checks copies, within the day's limits, the item that has waited longest first. When the check of an item's newest copy comes to
-   nothing, the older one that has waited longest gets a try in the same run. Items whose last check came to nothing share a quarter
-   of the day's hours until all others had their turn.
+3. Checks copies, within the day's limits (order: "Whose copies are checked first"). When the check of an item's newest copy comes
+   to nothing, the older one that has waited longest gets a try in the same run.
 4. Writes a signed report naming everything it is about to delete, with the day's alerts and email, then its own notes.
 5. Deletes what that report names, **if `deletion = true`** and nothing below blocks it.
 6. Writes a second report, of what really went, in place of the first.
@@ -79,6 +78,27 @@ keeper. It is never called good or bad, and nothing is concluded from how often 
 **A kind of copy this keeper can't check** at all is told daily too, but only its newest copy is kept; older ones go after their 30 days,
 or each new kind would pile up. On the first run, or after lost notes, it holds up all deletion, as an older copy may be the last good
 one: update the keeper, or add its copies to `discard_records`, which ends the wait and deletes nothing by itself.
+
+## Whose copies are checked first
+
+Customers may have any number of databases, and a check that comes to nothing can take ten minutes and more. So the order is:
+
+- **The control store first, every day.**
+- **Then the owners in turn, not their databases.** Everyone with something due stands in one line. A turn is 1/24 of the day's hours
+  or bytes, and what was under way at its end; then its owner goes to the back. New owners join at the back. An owner's items go by
+  how long they have waited.
+- **Large copies get through.** One item gets no more than a quarter of the day until the others had their turn. If it needs more, its
+  owner keeps the place in line, and the first in line each day has the whole day.
+- **Copies that hang wait for the others.** Items whose last check came to nothing stand in a place of their own, and share a quarter
+  of the day's hours until all others had their turn.
+- **The day is used up** while anything is due.
+
+So how long an owner waits depends on how many others have something due, and never on how many databases those have: usually it is the
+same day, at the very worst two days for each other owner and two more. Accounts aren't limited, so one person with many counts as
+many owners. An item whose records name no owner, as those of a project without one, counts as an owner.
+
+If the time isn't enough, the report says how many items are overdue for a check, and which, with for how many days, as far as there is
+room. Then raise `check_hours_per_day` or `check_gib_per_day`. Until its turn comes, an item keeps every copy that might be the good one.
 
 ## Keys
 

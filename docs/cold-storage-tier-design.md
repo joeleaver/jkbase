@@ -466,8 +466,8 @@ is caught, for every kind, by the SHA-256 of each file before it is opened.
 #### What the keeper trusts
 
 - **From OVH:** random names, version ids, sizes, upload times and lock dates.
-- **From the server, encrypted to the keeper's own key and to the recovery key,** so they can still be read if the machine is lost: copy records and retire notes. A record holds the item's random id, its
-  kind, and each file's name, version id, size, checksum and the key for that one file. No project, database or customer names.
+- **From the server, encrypted to the keeper's own key and to the recovery key,** so they can still be read if the machine is lost: copy records and retire notes. A record holds the item's random id, a
+  hash of its owner's random id (so that checks can go round owners, and not round what each has), its kind, and each file's name, version id, size, checksum and the key for that one file. No project, database or customer names.
   An index record also names part lists, sealed like any other file, whose keys are in the record, so the recovery key alone opens them. An hourly record's
   lists are its own, in the hourly bucket, and the nightly ones, in the nightly bucket. The keeper expands every list as if the record named its parts.
 - **Its own notes:** what passed, and when. If it loses them, it deletes nothing until every item has been checked again.

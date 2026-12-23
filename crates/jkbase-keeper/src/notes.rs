@@ -12,6 +12,7 @@
 //! kept aside for a person, not overwritten.
 
 use crate::growth::{Baseline, Growth};
+use crate::line::Spot;
 use crate::rules::{Known, Looks, Verdicts};
 use crate::steps::step;
 use crate::view::{Inventory, ListState};
@@ -69,9 +70,18 @@ pub struct Notes {
     /// Every copy last listed in the nightly bucket.
     #[serde(with = "as_list")]
     pub copies: HashMap<CopyName, CopyNote>,
-    /// When each item was last tried, whatever came of it: the longest untried goes first.
+    /// When each item was last tried, whatever came of it: of an owner's, the longest untried
+    /// goes first.
     #[serde(with = "as_list")]
     pub tried: HashMap<Subject, u64>,
+    /// The line for checks ([`crate::line`]), the lowest place first, and the last one given.
+    #[serde(with = "as_list", default)]
+    pub line: HashMap<Spot, u64>,
+    #[serde(default)]
+    pub places: u64,
+    /// Items whose check was due and not done, and the first run that didn't get to it.
+    #[serde(with = "as_list", default)]
+    pub waiting: HashMap<Subject, u64>,
     pub growth: Growth,
     /// Copies in either bucket that name a damaged part list, and how often that was seen.
     #[serde(with = "as_list", default)]
@@ -113,6 +123,9 @@ impl Notes {
             rebuilding: true,
             copies: HashMap::new(),
             tried: HashMap::new(),
+            line: HashMap::new(),
+            places: 0,
+            waiting: HashMap::new(),
             growth: Growth::default(),
             unread: HashMap::new(),
             since: HashMap::new(),

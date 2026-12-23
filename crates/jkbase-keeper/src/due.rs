@@ -10,7 +10,7 @@
 //! memory just then) or lasts (it hangs). So on such a day a second copy of the item has its
 //! turn: of those without a verdict, the one that has waited longest. New copies arrive daily,
 //! and without this each would take the item's one try from an older one that is sound. If time
-//! ran out before that second turn, it comes first the next day. Two such checks a day are all
+//! ran out before that second turn, it comes first in the next one. Two such checks a day are all
 //! an item gets. No copy is ever taken as looked at for being tried often: while the item has no
 //! good one they are all kept ([`Item::held`]), and a person reads of it every day
 //! ([`crate::alerts::unsure`]).
@@ -152,8 +152,15 @@ pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u3
         t.copy(newest).kind,
         CopyKind::ControlStore | CopyKind::Item(ItemKind::Files)
     );
+    let undecided = since.iter().any(|i| t.unsure(*i).is_some());
+    // While newer ones come to nothing it is what a restore would use: once a week it goes before
+    // them, or their tries would take its turn for good.
+    let untried = |u: &Unsure| u.last + WEEK <= now;
+    if undecided && older(t.checked(good), WEEK, now) && t.unsure(good).is_none_or(untried) {
+        return whole(good);
+    }
     let due = match t.checked(newest) {
-        None => every || older(t.checked(good), WEEK, now),
+        None => every || undecided || older(t.checked(good), WEEK, now),
         Some(c) => older(Some(c), if c.good { WEEK } else { NEXT_DAY }, now),
     };
     if due {
@@ -176,7 +183,7 @@ fn after(item: &Item, copies: &[u32]) -> usize {
 }
 
 /// Whether the last checks of what `item` would be restored from came to nothing. Such items
-/// share a part of the day's time ([`crate::checks`]).
+/// share a part of the day's time ([`crate::line`]).
 pub fn stuck(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> bool {
     let t = Tries { inv, notes, now };
     let copies = &item.copies[after(item, &item.copies)..];

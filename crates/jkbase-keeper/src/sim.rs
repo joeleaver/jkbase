@@ -6,6 +6,7 @@
 mod arrivals;
 mod daily;
 mod damage;
+mod fair;
 mod faults;
 mod hostile;
 mod telling;
@@ -19,8 +20,8 @@ use crate::run::{Outcome, run, run_by};
 use crate::view::DAY;
 use async_trait::async_trait;
 use jkbase_backup::report::{CopyName, KeeperReport, ReportKey, Subject};
-use jkbase_backup::{CopyRecord, CopySchedule, FileRef, FileRole, ItemId, ItemKind, RetireNote};
-use jkbase_backup::{Sender, names};
+use jkbase_backup::{CopyRecord, CopySchedule, FileRef, FileRole, ItemId, ItemKind, OwnerId};
+use jkbase_backup::{RetireNote, Sender, names};
 use jkbase_s3::StorageClass;
 use jkbase_seal::{DataKey, Encoding, Identity, Recipient};
 use std::collections::BTreeSet;
@@ -37,6 +38,8 @@ pub struct Reader {
     pub down: Vec<CopyKind>,
     /// How long a check of a `late` copy takes, by the clock the day's hours are counted on.
     pub hangs: Duration,
+    /// And of one that starts with `good slow`: with less than that it can't be told.
+    pub slow: Duration,
 }
 
 #[async_trait]
@@ -51,19 +54,29 @@ impl Checker for Reader {
         let main = std::fs::read(c.main).unwrap();
         if self.down.contains(&c.kind) {
             Answer::CouldNotTell("no socket".into())
+        } else if main.starts_with(b"good slow") && !spend(self.slow, limit).await {
+            Answer::CouldNotTell("out of time".into())
+        } else if main.starts_with(b"kills") {
+            panic!("killed")
         } else if main.starts_with(b"good") {
             Answer::Good
         } else if main.starts_with(b"late") {
-            if !self.hangs.is_zero() {
-                tokio::time::pause();
-                tokio::time::advance(self.hangs.min(limit)).await;
-                tokio::time::resume();
-            }
+            spend(self.hangs, limit).await;
             Answer::CouldNotTell("no room for a VM".into())
         } else {
             Answer::Bad("it doesn't open\u{1b}".into())
         }
     }
+}
+
+/// Let `time` go by, but no more than `limit`. Whether that was all of it.
+async fn spend(time: Duration, limit: Duration) -> bool {
+    if !time.is_zero() {
+        tokio::time::pause();
+        tokio::time::advance(time.min(limit)).await;
+        tokio::time::resume();
+    }
+    time <= limit
 }
 
 /// One nightly copy as the world made it.
@@ -188,8 +201,12 @@ impl World {
 
     /// A database copy: one main file, `text`.
     pub async fn database(&mut self, item: ItemId, text: &str) -> Sent {
+        self.database_of(None, item, text).await
+    }
+
+    pub async fn database_of(&mut self, owner: Option<OwnerId>, item: ItemId, text: &str) -> Sent {
         let main = self.file(text, FileRole::Main).await;
-        let r = CopyRecord::new(item, ItemKind::Database, self.now, vec![main]);
+        let r = CopyRecord::new(item, ItemKind::Database, self.now, vec![main]).owned_by(owner);
         self.record(&r, &[], text.starts_with("good")).await
     }
 

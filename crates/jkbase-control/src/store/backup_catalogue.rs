@@ -28,7 +28,7 @@
 //!   most one more day's copies; counting those rows would stop all copies till their day came.
 
 use super::*;
-use jkbase_backup::{ItemId, ItemKind};
+use jkbase_backup::{ItemId, ItemKind, OwnerId};
 use jkbase_common::backup::{LATE_AFTER_SECS, OutOfTime};
 
 /// A remote object, exactly.
@@ -393,6 +393,12 @@ impl Store {
     pub fn get_backup_item(&self, id: &ItemId) -> Result<Option<BackupItem>> {
         let txn = self.db.begin_read()?;
         read_item(&txn.open_table(BACKUP_ITEMS)?, id)
+    }
+
+    /// Whose `id` is, as its copies' records tell the keeper; `None` if no tenant's.
+    pub fn backup_item_owner(&self, id: &ItemId) -> Result<Option<OwnerId>> {
+        let tenant = self.get_backup_item(id)?.and_then(|i| i.tenant_id);
+        Ok(tenant.map(|t| OwnerId::of(&t)))
     }
 
     /// `project_id`'s items, every incarnation, retired ones included.

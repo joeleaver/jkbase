@@ -5,7 +5,7 @@
 //! A record names an item by its random [`ItemId`] and its kind, and each file by exact remote
 //! name *and version id*, sealed size and SHA-256, plus the one key that opens that file. It
 //! never holds a project, database or customer name, nor a project's data key: a leaked record
-//! opens only the files it lists.
+//! opens only the files it lists. It says which items are one customer's ([`OwnerId`]), not whose.
 //!
 //! **The server can write lies here** (any holder of the public keys can). So the keeper
 //! believes a record only as far as it can check it: every file must exist at that exact
@@ -43,7 +43,7 @@
 //! its catalogue, of an item not retired, of the project's current generation; and it takes
 //! the index seq it then marks backed up from its catalogue, never from the report.
 
-use crate::{Error, ItemId, Result};
+use crate::{Error, ItemId, OwnerId, Result};
 use jkbase_common::copy_check::PartFacts;
 use jkbase_seal::{Encoding, Identity, ObjectId, ObjectKey, Recipient, envelope};
 use serde::{Deserialize, Serialize};
@@ -201,6 +201,10 @@ pub struct CopyRecord {
     pub index_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "CopySchedule::is_nightly")]
     pub schedule: CopySchedule,
+    /// Whose item it is, if a tenant's: the keeper gives each owner one share of its time, and
+    /// an item without one a share of its own. Left out if there is none, as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerId>,
     pub files: Vec<FileRef>,
 }
 
@@ -224,8 +228,13 @@ impl CopyRecord {
             taken_unix,
             index_seq: None,
             schedule: CopySchedule::Nightly,
+            owner: None,
             files,
         }
+    }
+
+    pub fn owned_by(self, owner: Option<OwnerId>) -> Self {
+        Self { owner, ..self }
     }
 
     /// A copy of a project's files: its index as `Main` at `index_seq`, plus its part lists.
