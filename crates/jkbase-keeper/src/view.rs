@@ -1,0 +1,183 @@
+//! What the buckets hold, as the rules see it: every version with its lock, every copy with the
+//! files it names. Plain data, no I/O, so any situation can be written down in a test.
+//!
+//! **Size.** About a million files, named by up to 30 nights of copies: a file is one
+//! [`FileVersion`] (under 100 bytes with its version id), and whatever names it holds a `u32`.
+//! A part list is held once however many copies name it. No key is ever in here; a check reads
+//! the record again.
+
+use crate::checker::CopyKind;
+use jkbase_backup::ItemId;
+use jkbase_backup::report::{CopyName, Subject};
+use jkbase_seal::ObjectId;
+
+pub const DAY: u64 = 86_400;
+/// How far two clocks may disagree before nothing irreversible is done on either's word.
+pub const CLOCK_SLACK: u64 = 600;
+
+/// Which bucket a version is in. The bucket decides how long a copy stays, not what its record
+/// claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Side {
+    Nightly,
+    Hourly,
+}
+
+impl Side {
+    /// The bucket's default lock, and how long a copy in it is kept after its upload.
+    pub const fn days(self) -> u64 {
+        match self {
+            Side::Nightly => 30,
+            Side::Hourly => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Lock {
+    /// 0 without one.
+    pub until: u64,
+    /// Compliance mode: nobody can lift it. A lock of any other kind doesn't protect.
+    pub compliance: bool,
+}
+
+/// One listed version, whatever it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub version: Box<str>,
+    pub uploaded: u64,
+    pub size: u64,
+    pub lock: Lock,
+}
+
+/// One version of `o/<id>`.
+#[derive(Debug, Clone)]
+pub struct FileVersion {
+    pub side: Side,
+    pub id: ObjectId,
+    pub at: Listed,
+    /// Deleted this run.
+    pub gone: bool,
+}
+
+/// One copy: a record version, or a control-store version.
+#[derive(Debug, Clone)]
+pub struct CopyView {
+    pub side: Side,
+    pub name: CopyName,
+    pub at: Listed,
+    pub subject: Subject,
+    pub kind: CopyKind,
+    /// Its record claims another schedule than its bucket's: no honest server does that. Never
+    /// checked, extended or good; what it names is safe until it goes.
+    pub misplaced: bool,
+    /// Its main file, in [`Inventory::files`]. `None` for a control-store copy (it is its own),
+    /// and if missing.
+    pub main: Option<u32>,
+    /// Every file its record names itself, main and part lists included.
+    pub files: Vec<u32>,
+    /// The part lists it names, in [`Inventory::lists`].
+    pub lists: Vec<u32>,
+    /// Files its record names that aren't listed at that version and size.
+    pub missing: u32,
+    /// Found after the files were listed, so what it names may be newer than the listing:
+    /// nothing is "missing" yet, and it isn't checked this run.
+    pub late: bool,
+    pub gone: bool,
+}
+
+/// One part list, expanded.
+#[derive(Debug, Clone)]
+pub struct ListView {
+    pub files: Vec<u32>,
+    pub missing: u32,
+    /// Why it can't be read, if its own bytes are at fault. (One the provider wouldn't serve is
+    /// a gap in the inventory instead.)
+    pub bad: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NoteView {
+    pub key: String,
+    pub at: Listed,
+    pub item: ItemId,
+    pub gone: bool,
+}
+
+/// A record or note nobody could open: what it names is unknown, so nothing may be deleted
+/// until a person lists it in `discard_records`.
+#[derive(Debug, Clone)]
+pub struct Unreadable {
+    pub side: Side,
+    pub key: String,
+    pub at: Listed,
+    pub why: String,
+    pub discarded: bool,
+    pub gone: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marker {
+    pub side: Side,
+    pub key: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Inventory {
+    /// Sorted by [`FileVersion::key`].
+    pub files: Vec<FileVersion>,
+    pub copies: Vec<CopyView>,
+    pub lists: Vec<ListView>,
+    /// Nightly bucket only: a retire note anywhere else isn't one.
+    pub notes: Vec<NoteView>,
+    pub unreadable: Vec<Unreadable>,
+    pub markers: Vec<Marker>,
+    /// Names no program of ours writes: left alone, and reported.
+    pub strangers: Vec<String>,
+    /// What couldn't be read. Any at all, and nothing is deleted.
+    pub gaps: Vec<String>,
+    /// Whether every file of the nightly bucket was listed, so that absent means gone.
+    pub nightly_listed: bool,
+}
+
+impl FileVersion {
+    pub fn key(&self) -> (Side, &[u8; 16], &str) {
+        (self.side, self.id.as_bytes(), &self.at.version)
+    }
+}
+
+impl Inventory {
+    /// The file `(id, version)` in `side`, if listed there.
+    pub fn find(&self, side: Side, id: &ObjectId, version: &str) -> Option<u32> {
+        self.files
+            .binary_search_by(|f| f.key().cmp(&(side, id.as_bytes(), version)))
+            .ok()
+            .map(|i| i as u32)
+    }
+
+    /// Every file `c` names, lists expanded. May repeat one.
+    pub fn named_by<'a>(&'a self, c: &'a CopyView) -> impl Iterator<Item = u32> + 'a {
+        let in_lists = c.lists.iter().flat_map(|l| &self.lists[*l as usize].files);
+        c.files.iter().chain(in_lists).copied()
+    }
+
+    /// Why the listing alone shows `c` isn't whole: a file it names isn't there, or a part list
+    /// of its own can't be read.
+    pub fn fault(&self, c: &CopyView) -> Option<String> {
+        let lists = || c.lists.iter().map(|l| &self.lists[*l as usize]);
+        if c.misplaced {
+            return Some("its record is for the other bucket".into());
+        }
+        let missing = c.missing + lists().map(|l| l.missing).sum::<u32>();
+        if missing > 0 {
+            return Some(format!("{missing} of the files it names aren't there"));
+        }
+        lists().find_map(|l| l.bad.clone())
+    }
+}
+
+/// `name@version`: how a copy is written in notes, logs and `discard_records`.
+pub fn at(name: &str, version: &str) -> String {
+    format!("{name}@{version}")
+}
