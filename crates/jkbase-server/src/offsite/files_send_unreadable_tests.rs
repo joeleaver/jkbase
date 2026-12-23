@@ -497,8 +497,10 @@ async fn pass_reading_long(
     let late = async {
         held.notified().await;
         tokio::time::advance(by).await;
-        go_on.notify_one();
-        std::future::pending::<()>().await
+        loop {
+            go_on.notify_one(); // an upload after it reads at once
+            held.notified().await;
+        }
     };
     // A stopped clock jumps to the next timer whenever every task waits: this one never does.
     let awake = async {

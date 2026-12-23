@@ -63,19 +63,12 @@ impl ObjectStore {
     }
 
     /// Read local segment `seg` to its end, as [`Self::local_source`]'s caller would, for its MD5.
+    /// Opening it refuses one that holds less than its size.
     pub async fn local_md5(&self, seg: &SegRef) -> Result<[u8; 16]> {
         let mut src = self.local_source(seg).await?;
-        let (mut md5, mut len) = (Md5::new(), 0u64);
+        let mut md5 = Md5::new();
         while let Some(chunk) = src.next().await {
-            let chunk = chunk?;
-            md5.update(&chunk);
-            len += chunk.len() as u64;
-        }
-        if len != seg.size {
-            return Err(ObjectError::Io(std::io::Error::other(format!(
-                "segment {} ended after {len} of {} bytes",
-                seg.id, seg.size
-            ))));
+            md5.update(&chunk?);
         }
         Ok(md5.finalize().into())
     }
