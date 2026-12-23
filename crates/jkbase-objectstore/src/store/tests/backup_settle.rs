@@ -96,7 +96,9 @@ async fn job_uploads_lists_what_only_the_let_go_version_holds() {
         ..j.clone()
     };
     assert!(s.job_uploads(&other, NOW).await.unwrap().is_empty());
-    s.finish_segment_send(&seg.id, &sent).await.unwrap();
+    s.finish_segment_send(&seg.id, &sent, md5(&s, seg).await)
+        .await
+        .unwrap();
     let done = s.job_uploads(&j, NOW).await.unwrap();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].1.sealed_bytes, sent.sealed_size);

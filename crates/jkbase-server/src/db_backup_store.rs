@@ -58,6 +58,8 @@ pub struct StagedBackup {
     tmp: PathBuf,
     final_path: PathBuf,
     pub size_bytes: u64,
+    /// SHA-256 of the bytes as they came, hex: what the off-host copy must still read from disk.
+    pub sha256: String,
 }
 
 impl BackupStore {
@@ -105,6 +107,7 @@ impl BackupStore {
     where
         R: tokio::io::AsyncRead + Unpin,
     {
+        use sha2::{Digest, Sha256};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let dir = self.project_dir(project_id)?;
         private_dir(&self.root)?;
@@ -129,6 +132,7 @@ impl BackupStore {
                 .context("create backup tmp")?;
             let mut buf = vec![0u8; 64 * 1024];
             let mut size: u64 = 0;
+            let mut sha = Sha256::new();
             loop {
                 let n = tokio::time::timeout_at(deadline, reader.read(&mut buf))
                     .await
@@ -141,16 +145,18 @@ impl BackupStore {
                 if size > max_bytes {
                     anyhow::bail!("backup exceeds {max_bytes} bytes");
                 }
+                sha.update(&buf[..n]);
                 f.write_all(&buf[..n]).await.context("write backup tmp")?;
             }
             f.flush().await.context("flush backup tmp")?;
-            Ok::<u64, anyhow::Error>(size)
+            Ok::<_, anyhow::Error>((size, sha.finalize()))
         };
         match stream.await {
-            Ok(size) => Ok(StagedBackup {
+            Ok((size, sha)) => Ok(StagedBackup {
                 tmp,
                 final_path,
                 size_bytes: size,
+                sha256: sha.iter().map(|b| format!("{b:02x}")).collect(),
             }),
             Err(e) => {
                 let _ = tokio::fs::remove_file(&tmp).await;
@@ -486,6 +492,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(staged.size_bytes, 15);
+        use sha2::{Digest, Sha256};
+        let sha256 = format!("{:x}", Sha256::digest(b"hello-tar-bytes"));
+        assert_eq!(staged.sha256, sha256);
         store.commit(staged).await.unwrap();
         let mut f = store.open_read("proj-a", "bkp_1_aa").await.unwrap();
         use tokio::io::AsyncReadExt;

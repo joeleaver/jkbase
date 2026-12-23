@@ -14,9 +14,9 @@
 //! VmAllocation → project`. Cross-tenant reach is impossible by construction — project A cannot
 //! present project B's source IP, so it can only ever reach its OWN DB VM.
 //!
-//! We resolve the project's **current** splice secret host-side (`get_db_splice_secret`, the same
-//! store value the console/edge reach path already dials with — always coherent with the DB VM's
-//! baked copy since both come from the same deploy) and present it on the DB-agent upgrade ([R3]).
+//! We present the project's **current** splice secret on the DB-agent upgrade ([R3]), from the host's
+//! own store. It comes with the wake ([`DbReach`](jkbase_proxy::DbReach)), like the console's and the
+//! edge's: a wake can be a deploy, which rotates it.
 //!
 //! ### Deviation from design §7.6 (for the adversarial review)
 //!
@@ -39,7 +39,7 @@
 
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
-use jkbase_proxy::{WakeCallback, WakeError};
+use jkbase_proxy::{DbWakeCallback, WakeError};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -117,7 +117,7 @@ const LEG_AKID: &str = "__app_db_leg__";
 /// Everything a gateway connection needs, built once and shared (`Arc`) across both listeners.
 struct Gateway {
     store: Store,
-    wake: WakeCallback,
+    wake: DbWakeCallback,
     registry: Arc<DbRelayRegistry>,
     /// This host's `host_id` — the gateway resolves `peer_ip → project` only among THIS host's
     /// allocations. IP allocation is per-host-island (`Store::allocate_vm` filters by host), so under
@@ -141,7 +141,7 @@ struct Gateway {
 /// bridge, and the per-connection source-IP auth does the rest.
 pub async fn serve(
     store: Store,
-    wake: WakeCallback,
+    wake: DbWakeCallback,
     registry: Arc<DbRelayRegistry>,
     host_id: String,
 ) {
@@ -172,7 +172,7 @@ pub async fn serve(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_on(
     store: Store,
-    wake: WakeCallback,
+    wake: DbWakeCallback,
     registry: Arc<DbRelayRegistry>,
     host_id: String,
     ip: &str,
@@ -259,8 +259,7 @@ impl Gateway {
 
         // No managed DB for this project ⇒ nothing to reach ⇒ drop (fail-closed). Also fences a
         // non-DB project's guest that dials the (bridge-wide-open) gateway.
-        let splice_secret = self
-            .store
+        self.store
             .get_db_splice_secret(&project_id)
             .map_err(|_| "splice secret lookup failed")?
             .ok_or("no managed database for this project")?;
@@ -280,10 +279,10 @@ impl Gateway {
         // [R7] AUTH BEFORE WAKE — a woken VM is real cost. Selectable on `cancel` so a project
         // delete mid-wake aborts instead of waiting out a full restore. `wake` resolves the reach
         // target (the `.db` VM for a dedicated project) and boots it.
-        let vm_ip = tokio::select! {
+        let db = tokio::select! {
             _ = cancel.cancelled() => return Err("cancelled during wake"),
             woke = (self.wake)(project_id.clone()) => match woke {
-                Ok(ip) => ip,
+                Ok(db) => db,
                 Err(WakeError::OverQuota(_)) => return Err("over quota"),
                 Err(WakeError::Unavailable(_)) => return Err("unavailable"),
                 Err(WakeError::RateLimited(_)) => return Err("rate limited"),
@@ -297,7 +296,7 @@ impl Gateway {
             _ = cancel.cancelled() => return Err("cancelled during agent connect"),
             res = tokio::time::timeout(
                 CONNECT_DEADLINE,
-                self.connect_agent(&vm_ip, &splice_secret, db_port),
+                self.connect_agent(&db.vm_ip, &db.splice_secret, db_port),
             ) => match res {
                 Ok(Ok(b)) => b,
                 Ok(Err(e)) => return Err(e),
@@ -506,5 +505,58 @@ mod tests {
         // A different source IP has its own bucket.
         let other: IpAddr = "172.16.0.8".parse().unwrap();
         assert!(lim.allow(other, t0));
+    }
+
+    /// A wake can be a deploy, which rotates the splice secret: the agent then knows only the new.
+    #[tokio::test]
+    async fn the_agent_is_shown_the_secret_of_after_the_wake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        store
+            .save_vm_allocation(&alloc("app", "127.0.0.1"))
+            .unwrap();
+        store.set_db_splice_secret("app", "before").unwrap();
+
+        let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = agent.local_addr().unwrap().port();
+        let shown = tokio::spawn(async move {
+            let (mut s, _) = agent.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(s.read_u8().await.unwrap());
+            }
+            let refused = b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+            s.write_all(refused).await.unwrap();
+            String::from_utf8(head).unwrap()
+        });
+        let deployed = store.clone();
+        let wake: DbWakeCallback = Arc::new(move |project| {
+            deployed.set_db_splice_secret(&project, "after").unwrap();
+            let splice_secret = deployed.get_db_splice_secret(&project).unwrap().unwrap();
+            Box::pin(async move {
+                Ok(jkbase_proxy::DbReach {
+                    vm_ip: "127.0.0.1".to_string(),
+                    splice_secret,
+                })
+            })
+        });
+        let gw = Gateway {
+            store,
+            wake,
+            registry: DbRelayRegistry::new(),
+            host_id: String::new(),
+            global: Arc::new(Semaphore::new(1)),
+            rate: IpRateLimiter::new(PER_IP_RATE_PER_SEC, PER_IP_BURST),
+            backend_port,
+        };
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _app = TcpStream::connect(front.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (guest, peer) = front.accept().await.unwrap();
+        assert_eq!(gw.handle(guest, peer.ip(), 4200).await, Err("agent no 101"));
+        let shown = shown.await.unwrap();
+        assert!(shown.contains("x-jkbase-db-secret: after\r\n"), "{shown}");
     }
 }

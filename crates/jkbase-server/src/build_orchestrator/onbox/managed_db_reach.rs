@@ -39,8 +39,6 @@ use super::*;
 #[ignore = "reach-plane e2e: KVM+root + baselayers + JKB_ROOTFS + JKB_CLI + RHYPEDB_PROBE"]
 async fn managed_db_reach_plane_e2e() {
     use jkbase_orch::vm::{VmConfig, VmInstance};
-    use std::future::Future;
-    use std::pin::Pin;
 
     // Real binaries this e2e drives as subprocesses.
     let Ok(cli) = std::env::var("JKB_CLI").map(PathBuf::from) else {
@@ -183,18 +181,13 @@ async fn managed_db_reach_plane_e2e() {
     let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(scfg));
 
     // Auth callback: stands in for the control store's DB-key lookup + [R1] SNI==project
-    // + owner re-bind, returning the baked splice secret on success.
-    let (akid_c, secret_c, splice_c) = (
-        akid.to_string(),
-        owner_secret.to_string(),
-        splice_secret.to_string(),
-    );
+    // + owner re-bind.
+    let (akid_c, secret_c) = (akid.to_string(), owner_secret.to_string());
     let auth: jkbase_proxy::DbAuthCallback =
         std::sync::Arc::new(move |a: &str, s: &str, claimed: &str| {
             if a == akid_c && s == secret_c && claimed == "testproj" {
                 Some(jkbase_proxy::DbAuthOk {
                     project_id: "testproj".to_string(),
-                    splice_secret: splice_c.clone(),
                     tenant_id: Some("testtenant".to_string()),
                     warm_vm_max: jkbase_control::store::DEFAULT_TENANT_QUOTA.warm_vm_max,
                     warm_relay_max: jkbase_control::store::DEFAULT_TENANT_QUOTA.warm_relay_max,
@@ -203,16 +196,16 @@ async fn managed_db_reach_plane_e2e() {
                 None
             }
         });
-    // Wake: the VM is already up, so return its IP immediately.
-    let guest_ip_owned = guest_ip.to_string();
-    let wake: jkbase_proxy::WakeCallback = std::sync::Arc::new(
-        move |_pid: String| -> Pin<
-            Box<dyn Future<Output = Result<String, jkbase_proxy::WakeError>> + Send>,
-        > {
-            let ip = guest_ip_owned.clone();
-            Box::pin(async move { Ok(ip) })
-        },
-    );
+    // Wake: the VM is already up, so answer with it and its baked splice secret immediately.
+    let db = jkbase_proxy::DbReach {
+        vm_ip: guest_ip.to_string(),
+        splice_secret: splice_secret.to_string(),
+    };
+    let woken = db.clone();
+    let wake: jkbase_proxy::DbWakeCallback = std::sync::Arc::new(move |_pid: String| {
+        let db = woken.clone();
+        Box::pin(async move { Ok(db) })
+    });
     let ingress = std::sync::Arc::new(jkbase_proxy::db_ingress::DbIngress {
         domain: std::sync::Arc::new("local".to_string()),
         auth,
@@ -334,9 +327,8 @@ async fn managed_db_reach_plane_e2e() {
         // BACKUP: pull the tar off the agent, then validate + commit it.
         match async {
             let mut up = crate::db_ops::connect_agent_db_upgrade(
-                guest_ip,
+                &db,
                 "/_jkbase/db/backup",
-                splice_secret,
                 "jkbase-db-backup",
             )
             .await?;
@@ -375,9 +367,8 @@ async fn managed_db_reach_plane_e2e() {
                 let socket = crate::db_ops::connect_agent_socket((guest_ip, 80)).await?;
                 let (mut up, headers) = crate::db_ops::upgrade_agent(
                     socket,
-                    guest_ip,
+                    &db,
                     &format!("/_jkbase/db/restore?bytes={bytes}"),
-                    splice_secret,
                     "jkbase-db-restore",
                 )
                 .await?;
@@ -416,14 +407,8 @@ async fn managed_db_reach_plane_e2e() {
         // REWRITE-COVERS over the agent's eth0 admin seam (the server executor's request,
         // minus the wake): the agent must authorize the real engine's
         // `/admin/rewrite-covers` with the in-guest admin token and relay its stats.
-        match crate::db_ops::agent_db_request(
-            guest_ip,
-            "/_jkbase/db/rewrite-covers",
-            "POST",
-            splice_secret,
-            Vec::new(),
-        )
-        .await
+        match crate::db_ops::agent_db_request(&db, "/_jkbase/db/rewrite-covers", "POST", Vec::new())
+            .await
         {
             Ok(res) => {
                 rewrite_out = format!("{} {}", res.status, String::from_utf8_lossy(&res.body))
@@ -431,11 +416,14 @@ async fn managed_db_reach_plane_e2e() {
             Err(e) => eprintln!("[rewrite-e2e] rewrite-covers failed: {e:#}"),
         }
         // The seam stays secret-gated against the real agent too.
+        let wrong = jkbase_proxy::DbReach {
+            splice_secret: "not-the-secret".to_string(),
+            ..db.clone()
+        };
         if let Ok(res) = crate::db_ops::agent_db_request(
-            guest_ip,
+            &wrong,
             "/_jkbase/db/rewrite-covers",
             "POST",
-            "not-the-secret",
             Vec::new(),
         )
         .await

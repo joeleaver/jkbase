@@ -231,7 +231,7 @@ which it can, because the control store (its projects, domains, secrets and sett
 - **Always:** managed databases, managed mail, a project's ordinary files in our **local** S3-compatible object store (which is billed already), and the control store.
 - **Opt-in, billed:** everything else. Today that is server apps' data disks.
 - **Never:** what a deploy rebuilds (site files served from the edge, build layers), and any future remote (cloud) storage tier, which is already off the server.
-- **Opted in from the start:** Joe's own projects, lost-conn and penneyknightly, once disk backups land ([step 4](#order-of-work)).
+- **Opted in from the start:** a few projects the owner has chosen, once disk backups land ([step 4](#order-of-work)).
 
 Each thing we back up is an **item** with its own random id. One backup of it is a **copy**: a list of remote files.
 
@@ -241,7 +241,7 @@ Each thing we back up is an **item** with its own random id. One backup of it is
 | A project's mail | always | its tree snapshot, plus the message bodies it names (managed-mail design, §12.1.1) | nightly |
 | **A project's ordinary files** | always (local object store only) | its object index, plus the segments on our own disk that it names | nightly, and the index hourly when changed |
 | **The control store** | always | one file, with the wrapped keys and the catalogue of backups, under a fixed, findable name | nightly, and hourly when changed |
-| A tenant data disk | opt-in, billed | one snapshot (Step 3 of the scale-out design) | nightly |
+| A tenant data disk | opt-in, billed | one file, the whole disk at one moment ([design](disk-backups-design.md)) | nightly |
 
 - **Segments and message bodies never change once written, so each is sent once**, soon after it arrives. Later copies just
   name it again. An unchanged item gets a new copy that names the same files, with nothing uploaded.
@@ -366,8 +366,25 @@ A marked file is first read whole from our disk, before any of the limit is book
 said to wait for that, and those behind it wait too. If not, it stays marked and holds up nothing, at the limit or below it. One read may outlast its turn, as an upload may; after reads that failed,
 the pass still tries one more file.
 Marks outlast restarts. Any other failure is taken for the provider's: three in a row end the project's pass, however many unreadable files lie between, and those cost the provider no request.
-What a file holds isn't checked against its hash: bytes that changed on our disk without changing in number are sent as they are. A marked file's are checked, where the hash kept with it
-covers what is still to send: a repaired disk may hold other bytes in its place.
+
+**A copy counts only if it is what was stored.** Bytes can change on our disk without changing in number, so the MD5 of the very bytes sealed is taken as they are sealed, and compared
+with the file's etag before the version is named. The upload waits for the whole segment to be sealed, so a file of one segment that has changed is never uploaded.
+A multipart file's etag is a hash of its parts' MD5s, and its segments are its parts. Each part's MD5 is kept in the index with the record of its upload, so a send taken up after a restart is
+judged by what was read before it, with nothing read twice. It costs 1.25 s of one core per GiB beside the 1.1 s of sealing (4 GiB from memory, on the
+dev box's Ryzen 9). Which part is wrong isn't known, only that one is, and only once the last has been read: those before it are uploaded by then.
+They stay, counted against the limit, named by no copy and so found by no restore. A later try that reads the same uploads none of them again. On a disk that answers now wrong, now right,
+a try can send again the parts that were read wrong before, each locked for 30 days: at most one try an hour, and only the owner's limit bounds the total.
+If such a file stays wrong for over 30 days, the keeper may delete the parts sent for it, as no copy names them. Once it reads right again and is named, the next nightly copy finds them
+missing, writes no record, and the parts are sent again before the copy after it.
+- A file that has changed is marked like an unreadable one, with its own reason, and is tried on the same schedule. The version sent before it stays the backup. Each try reads the whole file,
+  uploaded parts included; once it reads as it was stored, only parts that were uploaded wrong are let go of and sent again.
+- **Some files can't be checked**: a multipart file taken over from index layout 1, whose parts became one segment; one whose upload was cut off by the upgrade to this version; and any
+  etag that isn't an MD5. They are sent, recorded as unchecked, and counted in the log. Versions sent before this version count as unchecked too. None is ever said to be checked.
+- Slow-class files are the mover's, which doesn't make this check. An empty one, sent as any other file is, gets it.
+- **A database's** tar is hashed as the database gives it, and compared while it is sealed: one that changed on our disk since is not uploaded, and the last good copy stays. That covers
+  the tar alone: what the database held when it was read is its own engine's to check.
+- **The control store and the indexes** are copied afresh, row by row, straight from the live store. Nothing compares those rows with what was written: redb has a checksum for each page, but checks
+  it only when repairing, or when asked with the store closed to everyone else. A row that no longer parses, or an index whose counts don't add up, fails the copy; a changed byte inside a value may not.
 
 With `A` owners that have files to send, and `L` the longest a turn runs over:
 
@@ -376,7 +393,7 @@ With `A` owners that have files to send, and `L` the longest a turn runs over:
 | An owner's next turn, `R` | `ceil(A × (5 min + L) / 30 min) × P`, and `1 + floor(L / 5 min)` times that if its last ran over |
 | A project's next pass | `R × (1 + 2 × own)`, where `own` is how many turns' worth its owner's other projects have to send, one each at most |
 
-Another tenant's number of projects doesn't appear here either, but the number of accounts does. `L` is mostly the upload of one object, so only its owner's storage quota limits it.
+Another tenant's number of projects doesn't appear here either, but the number of accounts does. `L` is mostly the upload of one object, after a failed read of another at worst, so only its owner's storage quota limits it.
 We haven't measured it.
 
 **No project goes without a nightly copy in silence.** The server logs an error, about once a day for each project, when one with an object store has had no nightly copy finished for
@@ -390,7 +407,8 @@ the version that is live has been sent, or the file is deleted. If an older vers
 About once a day the server logs an error for each project with files that have waited two days or more: how many, how large and since when, never a name. A project's files count from when its
 first copy fell due at the earliest, so turning backups on doesn't report everything already there, and a time still to come counts as too long.
 It looks at the first 100,000 queued files of a project. If none of those has waited too long but there are more, the error says that they couldn't all be checked.
-Files this server can't read get an error of their own, also about daily and with only their number, from the first day: waiting won't send them, and the disk may be failing.
+Files this server can't read, and those that aren't as they were stored, each get an error of their own, also about daily and with only their number, from the first day: waiting won't
+send them, and the disk may be failing.
 
 That time is **index layout 5**. A layout-4 index is upgraded when first opened: what is already queued then counts from that moment, as nothing says how long it had waited, and so do
 slow-class files still on our disk. An older server
@@ -459,7 +477,7 @@ At a 100 GB quota the worst case is 200 GB: $0.81 a month to keep, and at most t
   its lock, until a newer one arrives. Waiting files go as older versions expire, within 30 days. Mail can't leave messages out, so its whole copy
   waits and the last good one stays.
 - **Nobody finds out too late.** `jkbase backup` shows the project's owner the last good copies, how much of the limit is used, and how many files wait, since when and why
-  (queued, limit reached, key pending, sending failing, unreadable on our disk), and how many are unreadable whatever holds up the rest; `--files` lists them. The limit is shown to the owner alone, as it tells of all their projects. The console is to show the same.
+  (queued, limit reached, key pending, sending failing, unreadable on our disk or not as stored), and how many are unreadable whatever holds up the rest; `--files` lists them. The limit is shown to the owner alone, as it tells of all their projects. The console is to show the same.
   - **A file sent is not yet backed up:** a restore brings back only what an index copy names. So "all backed up" is said only when nothing waits and the last good copy holds every change
     since (the index counts changes, and keeps the count its last copy was taken at). Otherwise it says there is no good copy, or from when a restore would bring the files back.
   - **What the project has is listed, copied yet or not:** its object store and its database. Mailboxes and data disks are named as not covered until they are.
@@ -740,8 +758,8 @@ OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
    and its ledger. Until that lands, customers' files have no backup, as today. The keeper deletes nothing until its rules have been tested against false notes and bad copies.
 3. **Customer slow tier**: `RemoteSegments`, tiers in the index, mover, metering, quota, console and CLI,
    terms. Private first, then public.
-4. **Tenant data-disk backups**, opt-in and billed, on the same path as step 2, with the per-project opt-in flag. Joe's
-   projects, lost-conn and penneyknightly are opted in when this lands; until then no disk has an off-server copy.
+4. **Tenant data-disk backups** ([design](disk-backups-design.md)), opt-in and billed, on the same path as step 2, with the per-project opt-in flag. The projects
+   the owner has chosen are opted in when this lands.
 5. **Sync app**: its own design.
 
 Steps 2 to 4 change the host's security boundary, so each gets the usual adversarial review.

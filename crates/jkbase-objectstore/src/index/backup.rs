@@ -20,8 +20,12 @@
 //!   for the mover. It ends with the live version off-host, or the key. A clock set back
 //!   pulls it back too, so it is never later than the last change's own time.
 //! - `unreadable_unix` marks a queued version whose bytes this server couldn't read from its own
-//!   disk when it last tried ([`Index::note_unreadable`]), so the sender can pass over it. It
-//!   stays queued: it is backed up nowhere. Any change to the key ends the mark, as does a send.
+//!   disk when it last tried ([`Index::note_unreadable`]), or read as others than were stored
+//!   (`altered`), so the sender can pass over it. It stays queued: it is backed up nowhere. Any
+//!   change to the key ends the mark, as does a send.
+//! - `md5` in `segment_sent` is of the bytes read for the upload, so a send resumed later is still
+//!   told from what was stored ([`Index::mark_sent`]) without reading them again. `checked` in
+//!   `backup_sent` says that it was.
 //! - `backup_sent` names the newest version of a key whose every segment is off-host, and
 //!   `segment_sent` the file holding each such segment. That version stays named until a
 //!   newer one is, so a key overwritten faster than it uploads still has one backed up.
@@ -82,6 +86,13 @@ pub(super) struct KeyState {
     /// and the last try did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) unreadable_unix: Option<u64>,
+    /// Of a marked one: its bytes could be read, but weren't those stored.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) altered: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -98,6 +109,7 @@ impl KeyState {
             waiting_unix: None,
             queued_bytes: 0,
             unreadable_unix: None,
+            altered: false,
         }
     }
 
@@ -117,6 +129,10 @@ pub(super) struct SentRow {
     pub(super) change: u64,
     pub(super) meta: ObjectMeta,
     pub(super) manifest: Vec<SegRef>,
+    /// What was sent is what the file was stored with, as its etag tells. Not said of one it can't
+    /// tell of, nor of one sent before this was looked at.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) checked: bool,
 }
 
 /// The version a send was for. In the row rather than the key: segment ids alone key the
@@ -143,6 +159,17 @@ pub(super) struct SegmentSentRow {
     pub(super) sent: SentSegment,
     pub(super) sent_unix: u64,
     pub(super) owner: Owner,
+    /// MD5 of the segment's bytes as read for the upload, hex. None in rows from before it was
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) md5: Option<String>,
+}
+
+impl SegmentSentRow {
+    pub(super) fn md5(&self) -> Option<[u8; 16]> {
+        let s = self.md5.as_deref().filter(|s| s.len() == 32)?;
+        Some(u128::from_str_radix(s, 16).ok()?.to_be_bytes())
+    }
 }
 
 /// `{queued_at:020} \0 bucket \0 key`: fixed-width, so numeric order is byte order and the

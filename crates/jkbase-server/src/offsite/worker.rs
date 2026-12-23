@@ -76,6 +76,8 @@ pub(crate) struct DbCopy {
     /// The database's incarnation, read with `generation` (P0-CAT-2).
     pub(crate) db_incarnation: String,
     pub(crate) tar: PathBuf,
+    /// Of the tar as the database gave it, hex: one that reads otherwise by now isn't sent.
+    pub(crate) tar_sha256: String,
     pub(crate) taken_unix: u64,
 }
 
@@ -427,9 +429,13 @@ impl Worker {
             return Ok(false);
         }
         let send = || {
-            self.setup
-                .sender
-                .send_file(&key, &job.tar, Encoding::Zstd, FileRole::Main)
+            self.setup.sender.send_known_file(
+                &key,
+                &job.tar,
+                &job.tar_sha256,
+                Encoding::Zstd,
+                FileRole::Main,
+            )
         };
         let mut file = send().await?;
         // Before a record names it, the provider must hold that exact version: send once more

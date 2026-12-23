@@ -19,7 +19,7 @@ use crate::db_ops::{DbBackupCtx, connect_agent_socket, upgrade_agent};
 use crate::wake::wake_db_reach;
 use anyhow::{Context, Error};
 use jkbase_control::store::{BackupStatus, DbRestore, Restored, Store};
-use jkbase_proxy::WakeError;
+use jkbase_proxy::{DbReach, WakeError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -113,12 +113,12 @@ async fn drive(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<R
         let gone = Error::msg("no longer a complete backup");
         return Err(failed("the backup is no longer there", gone));
     }
-    let secret = or_tell(ctx.store.get_db_splice_secret(project_id), SERVER)?;
-    let secret = or_tell(
-        secret.context("no reach-plane secret"),
+    let deployed = or_tell(ctx.store.get_db_splice_secret(project_id), SERVER)?;
+    or_tell(
+        deployed.context("no reach-plane secret"),
         "the project has no database deployed: deploy it, then restore again",
     )?;
-    let ip = wake_db_reach(
+    let db = wake_db_reach(
         project_id,
         ctx.platform.clone(),
         ctx.routing.clone(),
@@ -133,8 +133,8 @@ async fn drive(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<R
     )?;
     let bytes = or_tell(tar.metadata().await.map_err(Error::from), UNREADABLE)?.len();
     const REFUSED: &str = "the database's machine did not take the backup: try again shortly";
-    let socket = or_tell(connect_agent_socket((ip.as_str(), 80)).await, REFUSED)?;
-    let (agent, done) = or_tell(ask(socket, &ip, &secret, bytes).await, REFUSED)?;
+    let socket = or_tell(connect_agent_socket((db.vm_ip.as_str(), 80)).await, REFUSED)?;
+    let (agent, done) = or_tell(ask(socket, &db, bytes).await, REFUSED)?;
     push(tar, agent).await?;
     Ok(done)
 }
@@ -142,8 +142,7 @@ async fn drive(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<R
 /// Ask the agent on `socket` to take a backup of `bytes`: where to send it, and what its `ok` will mean.
 async fn ask(
     socket: TcpStream,
-    ip: &str,
-    secret: &str,
+    db: &DbReach,
     bytes: u64,
 ) -> anyhow::Result<(impl AsyncRead + AsyncWrite + Unpin + use<>, Restored)> {
     let said = jkbase_common::DB_RESTORE_BYTES_QUERY;
@@ -151,7 +150,7 @@ async fn ask(
         format!("/_jkbase/db/restore?{said}{bytes}"),
         "jkbase-db-restore",
     );
-    let (agent, headers) = upgrade_agent(socket, ip, &path, secret, proto).await?;
+    let (agent, headers) = upgrade_agent(socket, db, &path, proto).await?;
     let done = if headers.contains_key(jkbase_common::DB_RESTORE_REPEATS_HEADER) {
         Restored::Yes
     } else {
@@ -541,7 +540,11 @@ mod tests {
                 "HTTP/1.1 101 X\r\nconnection: upgrade\r\nupgrade: jkbase-db-restore\r\n{header}\r\n"
             );
             guest.write_all(answer.as_bytes()).await.unwrap();
-            let (_, said) = ask(socket, "x", "secret", 17).await.unwrap();
+            let db = DbReach {
+                vm_ip: "x".into(),
+                splice_secret: "secret".into(),
+            };
+            let (_, said) = ask(socket, &db, 17).await.unwrap();
             assert_eq!(said, done);
             // And it was told how much comes.
             let mut asked = [0; 64];
