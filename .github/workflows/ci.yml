@@ -205,6 +205,12 @@ jobs:
       - name: runtime bridge egress policy (netns)
         if: steps.scope.outputs.docs_only != 'true'
         run: sudo tools/setup-bridge.test.sh
+      # Installs the rule on the runner and checks it against that Ubuntu release's own udev rules.
+      - name: udev rule for jkbase's disks
+        if: steps.scope.outputs.docs_only != 'true'
+        run: |
+          mkdir "$RUNNER_TEMP/jkbase"
+          sudo tools/install-loop-rules.sh "$RUNNER_TEMP/jkbase"
 
   # Per landing: marks the commit as promotable. Runs only for a push to `develop`, and only when
   # every job above succeeded (the implicit `success()` of `needs`: a failed, cancelled or skipped
