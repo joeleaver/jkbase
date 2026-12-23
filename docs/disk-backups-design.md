@@ -7,12 +7,13 @@ locks, the keeper, retire notes) is that first document's and isn't repeated her
 
 ## In short
 
-- Every data disk gets a thin **device-mapper layer** above its loop device. For a copy we pause the VM, push its written data down,
-  put a **dm-snapshot** in place, and resume. The frozen view is then read slowly while the app runs on.
-- **Measured freeze: 6 to 7 ms at the median, 81 ms at worst**, on a busy development machine. **Not measured on production's hard disks.**
-- Every copy taken this way (45 checked) passed `fsck` and opened in SQLite with every transaction confirmed before the pause.
+- An app's VM stays on its plain loop device, as today. **For a copy it moves to a device-mapper `snapshot-origin` device over the same image, and
+  afterwards back.** Each move is one short pause and one Firecracker `PATCH /drives/data`. Apps without disk backups never touch any of this.
+- **Measured pauses: 15 ms there and 13 ms back at the median, 288 and 238 ms at worst**, on an overloaded development machine. A pause is cut off at 500 ms, whatever hangs.
+  **Not measured on production's hard disks.**
+- **232 of 232 copies were exact**: every block of a stamped file as it was at one moment, and every confirmed SQLite transaction there.
+- At every instant of both moves, resuming the VM is safe. That is the whole recovery plan after a crash.
 - **The guest isn't needed.** Its flush only adds data the app never asked to have made safe.
-- **Running VMs move onto the new layer without a restart**, by a pause of 2 to 10 ms.
 - **Whole disk every night, not changed blocks.** It costs about $0.14 a month per GB in use.
 - **The first version of backups needs no format change.** There are two rules for its keeper to [confirm](#what-the-first-version-needs-now).
 
@@ -20,9 +21,8 @@ locks, the keeper, retire notes) is that first document's and isn't repeated her
 
 `LocalLoop` binds `{id}.img`, a sparse ext4 file, to `/dev/loopN`, and Firecracker opens that device as drive `data`. Three facts shape the design:
 
-- **Written data waits in the host's memory.** Firecracker's default block engine writes through the page cache of the device it opened. A snapshot
-  below that cache misses confirmed data, and what it has isn't in order. So the VM must be paused and that cache pushed down first. The
-  [negative control](#what-was-measured) shows the loss.
+- **Written data waits in the host's memory.** Firecracker's default block engine writes through the page cache of the device it opened, and **each device has its own**. A snapshot
+  below that cache misses confirmed data, and what it has isn't in order. So the VM must be paused and that cache pushed down first.
 - **A guest's `fsync` never reaches the disk.** We set no `cache_type`, so Firecracker uses `Unsafe` and offers no flush: the guest sees
   `write_cache = write through`. A killed Firecracker loses nothing, but a **host power cut can lose transactions an app
   was told are safe**. That is so today, with or without backups. It is [the owner's decision](#decisions-for-the-owner) and a separate change.
@@ -31,135 +31,165 @@ locks, the keeper, retire notes) is that first document's and isn't repeated her
 ## The approach
 
 ```
-Firecracker ── /dev/mapper/jkbdisk-<id> ── linear ─────────────── /dev/loopN ── <id>.img     (normally)
-
-Firecracker ── /dev/mapper/jkbdisk-<id> ── snapshot-origin ────┬─ /dev/loopN ── <id>.img     (during a copy)
-copier ─────── /dev/mapper/jkbdisk-<id>-snap ── snapshot (RO) ─┴─ /dev/loopM ── <id>.cow
+Firecracker ── /dev/loopA ──────────────────────────────────────────────┐
+                                                                        ├─ <id>.img
+Firecracker ── jkbdisk-live:<id> ── snapshot-origin ───┬─ /dev/loopB ───┘             (during a copy)
+copier ─────── jkbdisk-frozen:<id> ── snapshot (RO) ───┴─ /dev/loopC ── snapshot area
 ```
 
 While a copy runs, the first write to each chunk copies the old contents to the snapshot area, so the copier sees the disk as it was. **The live
-disk always holds the live data.** Nothing has to be merged back, and dropping the snapshot at any moment is safe.
+disk always holds the live data.** Nothing has to be merged back, and dropping the snapshot at any moment is safe. Both loops go through the image file's one page cache, so
+they agree. Writes through loop A don't reach the snapshot, so it can be ready long before: **the moment of the copy is the `PATCH`.**
 
 ### Taking a copy
 
-1. **Prepare, app running.** Check free space, preallocate the snapshot area, bind its loop, create the snapshot device and load both new
-   tables as inactive. All that is slow or can fail happens here.
+1. **Prepare, app running.** Check free space, preallocate the snapshot area, bind loops B and C, create both dm devices, already active. All that is slow happens here.
 2. **Ask the agent to sync** (`/_jkbase/sync`), for at most 3 s. No answer, or a lie: go on.
-3. **Push the device's cache down** once with the app running (`sync_file_range` on the dm device). If this takes over 200 ms the host is
-   too busy, so give up and try later.
-4. **Pause** the VM, push down again, **suspend** the dm device, activate the snapshot, resume the dm device, **resume** the VM. The dm steps
-   are three ioctls, no processes started.
-5. **Read** the snapshot with `O_DIRECT`, compress, and seal to a temp file. Drop the snapshot. **Only then upload**, so the snapshot
+3. **Move there** (below).
+4. **Read** the frozen device with `O_DIRECT`, compress, and seal to a temp file. Drop the snapshot and its area. **Only then upload**, so the snapshot
    lives for the reading, never for the network.
+5. **Move back.** Remove the origin device and loop B. There is no hurry: without a snapshot the origin only passes requests through.
 
-- **Pushing down is not a disk flush.** It ends in the image file's page cache, so the freeze doesn't wait for the platters unless the kernel is throttling
-  writers. Step 3 tests for that. An `fsync` here would tie the freeze to the hard disks.
-- **The freeze has a budget of 500 ms.** If the pause and the push-down use 250 ms, the VM is resumed, the snapshot dropped, and the copy retried an hour later.
-  The suspend can't be cut short, but by then the VM is paused and its cache clean, so nothing is in flight.
-- **Holes are skipped** by walking the image with `SEEK_DATA` after the freeze. That is safe because nothing punches holes: a hole
-  seen later was a hole at the freeze. If discard is ever offered to guests, the walk must move inside the freeze. The walk reads the host's own file map, not the guest's filesystem.
-- **Reading has a rate cap, 30 MB/s to start with.** The I/O priority of the copier's thread probably doesn't help: the loop driver's workers do the disk I/O. The
-  cap works whatever the scheduler does. 8 GB takes about 4.5 minutes.
+- **Holes are skipped** by walking the image with `SEEK_DATA` after the move. That is safe because nothing punches holes: a hole
+  seen later was a hole at the freeze. If discard is ever offered to guests, the walk must move inside the pause. It reads the host's own file map, not the guest's filesystem.
+- **Reading has a rate cap, 30 MB/s to start with.** The I/O priority of the copier's thread probably doesn't help: the loop driver's workers do the disk I/O. 8 GB takes about 4.5 minutes.
+
+### A move
+
+The same steps both ways, from the device it leaves to the one it goes to:
+
+1. **App running:** push the left device's cache down (`sync_file_range`), and empty the other's (`BLKFLSBUF` until `cachestat` counts no pages).
+2. **Pause.** Push the left device down again.
+3. **The device it goes to must have no cached page.** If it has one, don't move.
+4. **`PATCH /drives/data`.** Then the left device must have no unwritten page. If it has one, push it down, and the copy doesn't count.
+5. **Commit**, then resume.
+
+Step 3 is what makes the way back safe. While the app was away, a page left in the old device's cache has gone stale, and the app would read it. **With the rule switched off and a page left there, the guest read
+686 stale blocks**; with it, none in any test. It is checked inside the pause, because any other reader of the device can bring pages in. A move that doesn't happen costs a few milliseconds of pause and is tried again;
+meanwhile the app runs on where it is. Our own code opens these devices read-only, except Firecracker.
+
+- **Pushing down is not a disk flush.** It ends in the image file's page cache, so the pause doesn't wait for the platters unless the kernel is throttling writers.
+- **Nothing is ever suspended.** No dm call happens inside a pause, so there is no state in which Firecracker can't be killed or resumed.
+- **A failed `PATCH` changes nothing.** Firecracker opens the new device before it lets go of the old. Tested both ways with a missing device: it answers 400 and the app runs on.
+- `cachestat` needs Linux 6.5. PR 2 checks production's kernel; `mincore` on a mapping of the device is the fallback.
+
+### The budget is hard
+
+A pause may last **500 ms**. All requests of one pause go over one API connection, and one mutex guards both that connection's sending side and the pause's state:
+
+- The watchdog takes the mutex, turns `FROZEN` into `VOID` and sends the resume. From then on every send is refused.
+- **The copy counts only if its thread turned `FROZEN` into `COMMITTED`** under the same mutex, after the last check. Only one of the two can happen, so a thread that stalls and wakes late can't bless a torn copy.
+- A `PATCH` sent before the resume is carried out before it, in order. The VM then runs on the new device, which is as good a place as the old one, since step 3 was passed before the `PATCH` was sent.
+
+The watchdog doesn't wait for the work: it resumes the VM even while a push-down hangs. In 45 round trips with stalls put in at random places around a 100 ms budget, no pause exceeded 102 ms, no void copy was
+accepted and no accepted copy was wrong.
+
+### Names
+
+Every device-mapper device this design creates **must have a name starting with `jkbdisk-`**. After that comes the role, then a colon, then the id: `jkbdisk-live:<id>`, `jkbdisk-frozen:<id>`. Ids can't contain a colon and the role comes first,
+so no id can produce another's name. The longest id fits. Snapshot areas live in a directory per id, outside `data-disks/`.
+
+A name is never trusted alone. Before every operation on a device, its table must be exactly the expected type over a loop whose backing file is this image (by device and inode number). Anything else: refuse and report.
+
+### One lock per VM
+
+One async mutex per VM id, taken before the platform lock and held through the whole of: **wake, cold boot, self-fence, hibernate, stop, deploy, delete, growing the disk, each of the two moves, building or removing the devices, and a restore from stop to boot.**
+Whoever gets it looks at the VM's state and incarnation again.
+
+- **Reading a copy doesn't hold it, nor does binding loop B**, which can take a minute on a busy disk and is done before the lock is taken. A second loop changes nothing until something writes to it.
+  So nothing waits for a copy, only for a pause or for a few dm calls.
+- **While the devices exist, attaching the disk returns the live dm device**, never a new loop, so no write can pass by a snapshot.
+- Delete, restore and growing the disk **cancel the copy**: swap the snapshot's table for `error`, the reader gets `EIO`, remove. That took 0.3 s. Then they go on.
+- The platform lock is never held during a pause, so one slow disk doesn't stall other apps.
+
+Fencing stays as it is: the holder record names loop A, and `adopt_writer` still demands that Firecracker has exactly that open. The server brings a VM back to loop A before adopting it.
+
+### Apps that go to sleep or are asleep
+
+- **Hibernating during a copy:** in hibernation's own pause, first move back, then take the memory snapshot. So a memory snapshot always names loop A's path, as today, and the copy reads on. If the move back fails, no memory snapshot is
+  kept and the next wake is a cold boot.
+- **Waking during a copy:** attach returns the live dm device, and a wake already repoints `data` before it resumes. The empty-cache rule applies to that `PATCH` too. Tested, with the copier still reading.
+- **Copying a sleeping app needs no pause.** Take the lock, build the devices, let go, read.
+- **Add a sync before hibernating**, for at most 3 s: hibernation doesn't flush the guest, so the disk of a sleeping app is as after a power cut. Everything the app had confirmed with `fsync` is there, but newer writes are only in its memory snapshot.
+- Copying only sleeping apps isn't enough. A busy app may never sleep, and it has the most to lose.
+- **A disk unchanged since its last good copy** gets a new record naming the same file, with nothing uploaded. Unchanged means: not attached since, and the image's inode, size and modification time are the same, so that an older server's work isn't missed.
 
 ### The limits on a hostile guest
 
 | It tries to | What stops it |
 |---|---|
 | Lie about, stall or refuse the sync | Nothing depends on it. 3 s deadline |
-| Write flat out to fill the snapshot area | The area is preallocated: the disk's size plus 2%, at most 2 GiB. A disk up to about 2 GB can't overflow it. A bigger one that does loses **its copy**; its app runs on. Backoff as for any failed copy |
+| Dirty its cache to stretch the pause | The hard budget. Its own copy is void and it is tried again later |
+| Write flat out to fill the snapshot area | The area is preallocated: the disk's size plus 2%, at most 2 GiB. A disk up to about 2 GB can't overflow it. A bigger one that does loses **its copy**; its app runs on |
 | Fill the server | One snapshot at a time on the whole server. No copy starts unless the area and the sealed file fit with 20% of the server's disk still free |
 | Slow the server with copy-on-write | At most 2 GiB of extra reads and writes, once a night |
+| Saturate the disks so that nobody is copied | **No copy is skipped because the host is busy.** Each disk is tried, and its pause covers only its own few unwritten pages. A void or refused move is tried again after 5 minutes, then at doubling intervals, all night, in its own owner's turns. Sleeping disks need no pause |
 | Hold up other owners' copies | A disk copy uses its owner's turn in the existing rota ([copy turns](cold-storage-tier-design.md#the-life-of-a-copy)), one disk a turn, and an owner that overruns sits out turns. Reading ends after 15 minutes at the latest |
+| Pick an id that clashes with another's devices | [Names](#names) can't collide, and tables are checked |
 | Attack the host through the disk's contents | The host treats it as bytes: never mounts it, never runs `fsck` or `debugfs` on it. Only the keeper's throwaway microVM opens it |
 | Fill the bucket | One copy a night and one on demand per tenant per day, as for databases |
 
 The reading step can't be split between turns, as the frozen view would have to stay. So `L` in that document's delay bounds becomes at least 4.5 minutes when somebody has 8 GB in use.
 
-### Fencing stays true
-
-- The dm device is opened for writing only by the Firecracker the holder record names. The snapshot device is read-only.
-- `attach_rwo` keeps its gate (live holder: refuse), then builds loop, dm layer and holder record in that order.
-- `adopt_writer` today proves that Firecracker has `/dev/loopN` open. It must prove instead that Firecracker has the dm device open (by device number), that its table is
-  exactly `linear` or `snapshot-origin` over the recorded loop, and that the loop backs this image. A doubt refuses, as now.
-- **The rule that keeps copies true: while a snapshot lives, every write goes through that dm device.** Today's attach "defensively" binds a second loop
-  to the image. During a copy that would let writes pass by the snapshot and spoil it, so attach reuses the dm stack if a copy is running.
-- `detach` leaves the stack up while a copy reads it, and the end of the copy takes it down. `destroy`, growing the disk, a restore, or an attach
-  that finds anything unexpected **cancels the copy**: swap the snapshot's table for `error`, the reader gets `EIO`, remove. That took 53 ms. No app waits for a copy.
-
-### Racing with hibernate, wake, deploy and delete
-
-The freeze must not hold the platform lock, or one slow disk would stall every wake. It takes a lock for that VM alone, notes the VM incarnation, and uses its own
-connection to the Firecracker socket. Hibernate, stop, deploy and delete take the same lock, so they wait for one freeze (500 ms at most) and never for a copy.
-
-### Apps that are asleep
-
-**Hibernation doesn't flush the guest.** `hibernate_project` ships logs, pauses and snapshots memory. The deploy path does call `sync_agent`. So a sleeping app's newest unsynced
-writes are only in its memory snapshot, and its disk alone is like one after a power cut: everything the app had confirmed with `fsync` is there.
-
-- **Add a sync before hibernating**, for at most 3 s. It makes sleeping copies more complete, and protects data when a memory snapshot is unusable and the app cold-boots.
-- A sleeping disk needs no pause: build the stack, activate the snapshot, copy. If the app wakes meanwhile, it attaches to the same stack. Tested the other
-  way round too: an app that hibernated and woke in mid-copy kept running, and the copy stayed as it was at the freeze.
-- Copying only sleeping apps isn't enough. A busy app may never sleep, and it has the most to lose.
-- An app whose disk hasn't been attached since its last good copy gets a new record naming the same file, with nothing uploaded.
-
-### Moving running VMs over
-
-At its first start the new server adopts VMs whose Firecracker holds `/dev/loopN` directly. For each: create the dm device over that same loop, sync, pause, push down **the
-loop's** cache (each device has its own, and the new one would not see what is in the old), `PATCH /drives/data` to the dm device, resume, rewrite the handoff
-record. Tested six times on a live VM with a busy writer. If the swap fails, resume; the app goes on without disk backups until it next stops.
-
-Sleeping apps need nothing: a restore already repoints `data` before it resumes. **Rolling back** to an older server works but isn't seamless: it won't recognise the dm
-device, so it stops those VMs and cold-boots them.
-
 ## If something crashes
+
+**The new server's first act**, before it adopts, reaps or boots anything, for each VM with a handoff record:
+
+1. Firecracker says `Paused`: the old server died in a pause. **Resume it.** (Hibernation removes the handoff record before it pauses, so its VMs are never resumed by mistake.)
+2. Firecracker has the live dm device open, and its table is right: move back.
+3. Adopt as today.
+
+Then remove every `jkbdisk-*` device whose table checks out and that nobody has open, its loops, and all areas and temp files. Leftover devices are never used again.
 
 | When | What happens |
 |---|---|
-| Host crash or power cut | All dm and loop devices are gone. The image is the live disk, as today. At boot, leftover `.cow` files and temp files are deleted. The snapshot isn't persistent, so nothing can bring an old one back |
-| Server killed while the copy is being read | The VM runs on. The next server loads `linear` again, drops the snapshot and deletes its area. The copy starts again at a later turn |
-| **Server killed between pause and resume** | The worst case: a paused VM on a suspended device. A small marker file is written before the pause. The next server **first resumes every suspended `jkbdisk-*` device**, then resumes marked VMs, then adopts as usual. The app is frozen until then. In the test the recovery calls took 1.2 ms |
-| Server hangs in between | The freeze runs on its own thread with a guard that always resumes, and a second thread that resumes the device and the VM after 1 s |
+| Server killed before, between or after the moves | As above. **Tested by killing it at nine points**, from "devices built" to "back again": all nine VMs ran on without a restart, with nothing lost |
+| The same, and an **older server** starts | It can't adopt a paused VM or one on the dm device, so it stops and cold-boots it, as after any failed adoption. Nothing hangs. The leftover devices do nothing until a newer server removes them. Tested at the same nine points with today's `LocalLoop` code: seven cold boots, two adoptions, nothing lost |
+| Rolling back with no copy running | Nothing to do: VMs, records and memory snapshots are as today |
+| Firecracker killed at any point | The kernel writes a device's cache down when its last user closes it. The next boot uses the dm device if a copy is running, else loop A. Tested at four points |
+| Host crash or power cut | All dm and loop devices are gone. The image is the live disk, as today. The snapshot isn't persistent, so nothing can bring an old one back |
+| The way back keeps failing | The app runs on through the dm device. No new copy of it starts, and it is reported after an hour |
 | Snapshot area full or failing | The kernel marks the snapshot invalid, the reader gets `EIO`, the copy fails. Tested: the app ran on and its disk was intact |
 | The copy can't be sealed, uploaded or recorded | Snapshot dropped, retried with backoff, reported after two days as for any item |
 
-**The first rule matters even for stopping an app.** `SIGKILL` on a Firecracker whose disk was suspended **hung** until the device was resumed. Recovery
-must therefore come before adoption, reaping and cold boots. Hibernation already removes the handoff record before it pauses, so its paused VMs carry no marker and are never resumed by mistake.
-A planned restart waits for a freeze in progress. It doesn't wait for a copy.
+A planned restart waits for a pause in progress. It doesn't wait for a copy.
 
 ## What was measured
 
-On the development machine: kernel 7.0, NVMe, Firecracker 1.15.1, and other work running (load 40 to 170 on 32 threads). The guest had 2 vCPUs and 256 MB. One thread committed SQLite
-transactions (WAL, `synchronous=FULL`) without a break and reported each over vsock **after** the commit. Another wrote random 64 KB blocks. Before each pause, the host
-noted the last transaction reported.
+On the development machine: kernel 7.0, NVMe, Firecracker 1.15.1, load 30 to 60 on 32 threads, with up to four test VMs side by side. The guest had 2 vCPUs, 256 MB and a 1 GB disk, and ran three writers without a break: SQLite
+transactions (WAL, `synchronous=FULL`); 4 KB blocks at random places in a second file, each stamped with run, place, sequence number and checksum; and 20 MB/s of other writes. The first two reported each write over vsock **after** it was confirmed.
+The guest also read its stamped blocks back all the time and compared them.
 
-| Run | Freezes | Median | Worst | Longest silence seen from outside: median / worst |
+| | Moves | Median | 99% | Worst |
 |---|---|---|---|---|
-| NVMe, 40 MB/s of other writes | 60 | 6.4 ms | 15.5 ms | 9 / 26 ms |
-| The same, without pushing the cache down first | 40 | 10.5 ms | 27 ms | 14 / 28 ms |
-| Image on a disk with 8 ms added to every request, 20 MB/s | 45 | 7.4 ms | 23 ms | 12 / 61 ms |
-| 24 more, NVMe, half without the guest's sync | 24 | – | 81 ms | – |
+| Pause there | 232 | 15 ms | 184 ms | 288 ms |
+| Pause back | 232 | 13 ms | 174 ms | 238 ms |
+| For comparison, a permanent dm layer (one pause) | 232 | 6 ms | 54 ms | 93 ms |
+| **Slow disk** (30 ms added to each request, 4 at a time), quiet app: there / back | 13 each | – | – | 182 / 99 ms |
 
-With so few samples the 99th percentile is the worst value. The 81 ms came while two tests shared the machine.
+- **What the app notices is more than the pause.** On a quieter machine (30 round trips, medians 13 and 8 ms) the longest gap between two commits in the 4 seconds around a move was 131 ms at the median going there and 86 ms coming back, 420 ms at worst.
+  Without a move it was 10 ms, 325 ms at worst. In a closer look at 10 trips, the longest gap mostly came 1 to 3 s after the pause, not in it. Likely, but not proven, it is the first write to each chunk copying the old one.
+- **Nothing is written late.** In 400 pauses under load, Firecracker wrote no page after the pause was answered and the push-down done.
+- **Copies exact: 232 of 232**, and 232 of 232 with the permanent layer. After journal replay `e2fsck -fn` found nothing; the stamped file was **exactly** the state after some write no older than the last confirmed; SQLite was sound, with
+  every confirmed transaction. The live disks passed the same check at the end, and no guest ever read a stale or lost block.
+- **The check can fail.** Without the push-down in the pause, 5 of 5 copies were bad. Without the empty-cache rule the guest saw stale blocks.
+- **The failed copy of the first round** came while two test scripts wrote their copies to the same output file. Its log is gone, so that one can't be proven. Doing the same on purpose **spoiled 20 of 30 copies**, and
+  the stamps show how: copies by one script held the other VM's exact state. With a file each, 0 of 464 failed.
+- **On the slow disk** the app had other trouble than the pause: preparing took 9 to 53 s, nearly all of it binding the second loop, and single commits stalled for up to 14 s meanwhile. But that disk stalled them for up to 9 s with no copy at all. Five of the 13
+  round trips had a neighbour on the same disk writing as fast as it could; none was void.
+- **Commits while a copy is read** (first round, same snapshot mechanism): rate and 99th percentile unchanged on NVMe. With 8 ms added to each request, single commits stalled for 38 to 1,625 ms, against 3 to 17 ms without. Chunks of 4, 16 and 64 KB
+  all did it. We start with 64 KB, as it means fewer seeks.
 
-- **Copies intact: 45 of 45** (12 + 9 + 24). Each had its journal replayed, then `e2fsck -fn` found nothing, SQLite's `integrity_check` passed, the
-  rows matched the counter in the same database, and the last confirmed transaction was there. One copy in an earlier run failed. Two test scripts were writing to the same output file at the
-  time. With separate files it didn't happen again.
-- **The check can fail.** Without pausing or pushing down, 3 of 3 copies were missing confirmed transactions, or had no usable database.
-- **Writes during a copy, NVMe:** no clear change. About 570 to 700 commits a second both ways, 99th percentile 1.7 to 3.2 ms with a copy and 2.2 to 3.0 ms without.
-- **Writes during a copy, 8 ms disk:** rate and 99th percentile unchanged, but **single commits stalled**: at worst 38 to 1,625 ms with a copy, 3 to 17 ms
-  without. Chunks of 4, 16 and 64 KB all did it, so chunk size stays open. We start with 64 KB, as it means fewer seeks.
-- **Live swap from loop to dm:** 2.4 to 10.3 ms, 6 of 6, with the live disk and a copy taken afterwards both intact.
-
-**What this can't say.** The 8 ms delay has no queue, and a real hard disk serves one request at a time, so production will be worse. How much is unknown. The freeze should hold up, because it
-doesn't wait for the disk. The stalls are the risk. PR 3 measures both on production's disks with a throwaway VM before any tenant's disk is copied, and tunes the read cap and chunk size.
+**What this can't say.** A delay with a short queue isn't a hard disk with seeks. The stalls are the risk, more than the pauses. PR 2 measures both on production's disks with a throwaway VM before any tenant's disk is copied, and tunes the read cap and chunk size.
 
 ## The alternatives
 
 | | For | Against |
 |---|---|---|
 | Pause for the whole copy | Simplest, no new layer | 1.6 s for 258 MB on NVMe. At 100 MB/s, 1 GB is 10 s and 8 GB is 80 s. Fine as a manual stopgap, too long every night |
-| Images on a reflink filesystem (XFS, btrfs) | Instant, no copy-on-write area, simplest code | Production is ext4, so it means moving every image to a new volume, with the apps stopped. Live images then fragment, which hurts on hard disks. It still needs the pause and push-down. **The better choice for a new server**, behind the same interface. Not measured |
-| `PATCH /drives` onto an overlay for each copy | No permanent layer | The live writes then sit in the overlay: if it fills, **the app** gets I/O errors, and they must be merged back. Used here only for the one move |
+| Images on a reflink filesystem (XFS, btrfs) | Instant, no copy-on-write area, simplest code | Production is ext4, so it means moving every image to a new volume, with the apps stopped. Live images then fragment, which hurts on hard disks. It still needs one pause and push-down. **The better choice for a new server**, behind the same interface. Not measured |
+| **A permanent dm layer** under every disk (this document's first version) | One pause per copy instead of two, and shorter | Every app depends on it, copied or not. Running VMs must be moved onto it, and a rollback cold-boots every app. It suspends the device inside the pause: a server killed there leaves a VM that can be neither resumed nor killed until someone resumes the device, which an older server doesn't know. Works, 232 of 232 |
+| `PATCH /drives` onto an overlay | Only one dm device | The live writes then sit in the overlay: if it fills, **the app** gets I/O errors, and they must be merged back |
 | Agent streams files | Small copies, no free blocks | A file set isn't one moment in time, so a busy database can tear. The guest must cooperate, a new parser is exposed to it, and sleeping apps would have to be woken |
 | Copy only while asleep | No freeze | A busy app is never copied. Used when it happens to be asleep |
 | LVM thin volumes | Snapshots built in | Needs free space for a pool and a move of every disk. A full pool stops every tenant |
@@ -212,14 +242,18 @@ databases: the check promises a sound filesystem as it was at one moment, no mor
 
 `jkbase backup disk restore <copy>`, by the project's owner, typed confirmation. The newest good copy is suggested.
 
-1. **Fetch first, app still running.** Decrypt and verify into a new sparse file beside the live image. Refuse if it doesn't fit on the server.
-2. Write an intent row to the control store, so a crash at any later step is finished or undone at boot.
-3. Stop the app, cancel any copy, and **delete its memory snapshot**: resuming old memory on another disk would corrupt it. This must come before the swap.
-4. Rename the live image to `<id>.replaced-<time>.img`, and the new one into place. **The old disk is never overwritten.**
-5. Cold-boot. The guest replays its journal and grows the filesystem if the disk has grown since.
-6. If it doesn't start, or the owner says `undo`, swap back the same way.
+1. **Fetch first, app still running.** Decrypt and verify into `disk-restore/<id>/new.img`, a sparse file on the same filesystem but **outside `data-disks/`**, where a server's boot sweep, an older one's too, deletes files it doesn't know. `fsync` the file and its directory.
+   Refuse if it doesn't fit on the server.
+2. **Take the VM's lock and keep it until the app has booted.** A request that arrives meanwhile waits and can't wake the app on the old disk. Stop the app, cancel any copy, and **delete its memory snapshot**: resuming old memory on another disk would corrupt it.
+3. Write an intent file beside `new.img`: the project's generation and the new image's inode number. `fsync`.
+4. **Exchange the two files in one step** (`renameat2` with `RENAME_EXCHANGE`), and `fsync` both directories. The live name exists at every moment, so nothing ever formats an empty disk in its place, and the old disk is never overwritten.
+5. Rename the old disk to `replaced-<time>.img`, delete the intent file, cold-boot. The guest replays its journal and grows the filesystem if the disk has grown since.
+6. If it doesn't start, or the owner says `undo`, exchange back the same way.
 
-The app is down for steps 3 to 5: a stop, two renames and a boot. The replaced disk is kept for 7 days. The boot-time sweep of `data-disks/` must learn both new names, and deleting the project deletes them. The app's *code* isn't
+**After a crash**, a server that finds an intent file looks at the live image's inode. It is the new one: the exchange happened, so do step 5. It isn't: nothing happened, so drop the intent and report that the restore must be asked for again. **It never exchanges at boot**, as an older
+server may have run the app on the old disk since. An older server ignores `disk-restore/` and boots whichever disk has the live name, whole either way.
+
+The app is down for steps 2 to 5: a stop, a rename and a boot. The replaced disk is kept for 7 days. `disk-restore/<id>/` is deleted with the project, and at boot if the project is gone or its generation is another, so a reused id never meets a former tenant's disk. The app's *code* isn't
 rolled back, so the command names the deploy that was live when the copy was taken.
 
 ### The whole server
@@ -240,7 +274,7 @@ A project that didn't opt in gets an empty disk and is listed.
 `jkbase backup` and the console: on or off, last good copy, last attempt and why it failed, bytes in use, this month's estimate. A disk that isn't backed up is named as such, as now. And in plain words:
 
 - Each copy is the whole disk at one moment, **as after a power cut**. SQLite and other databases recover from that; an app that writes files without care might not.
-- The app pauses for a moment each night, usually a few milliseconds.
+- The app pauses twice each night, usually for some milliseconds, never for over half a second.
 - Up to a day's changes can be lost. Deleted files can stay in copies.
 - Never the keeper's raw reason text, which may quote other bytes.
 
@@ -260,21 +294,20 @@ Each PR gets the adversarial review that isolation changes get.
 
 | PR | What | Needs |
 |---|---|---|
-| 1 | **The dm layer** in `LocalLoop`: attach, detach, adopt, destroy, sweep at boot. No copies yet. On-box tests with re-adoption | – |
-| 2 | **Moving running VMs**: `PATCH` at adoption. Handoff record gains the dm device. Sync before hibernation | 1 |
-| 3 | **The freeze**: snapshot, per-VM lock, budget, marker, watchdog, recovery at boot, cancel. A test that kills the server at every step. **Measured on production's disks with a throwaway VM** | 1, 2 |
-| 4 | **The setting**, catalogue item, usage figures, API, CLI, console | – |
-| 5 | **The copy job**: owner turns, read cap, space check, seal, record, retire. Off unless the setting is on | 3, 4 |
-| 6 | **The keeper's disk check** | the keeper and its microVM |
-| 7 | **Restore one app**: fetch, intent, swap, undo | 5 |
-| 8 | **`restore-disk`** for a lost server, runbook, one full rehearsal | 5 |
+| 1 | **The per-VM lock** around wake, cold boot, self-fence, hibernate, stop, deploy, delete and growing. Sync before hibernation. No dm yet | – |
+| 2 | **The two moves**: devices, names and table checks, push and empty, budget and watchdog, cancel, hibernate and wake during a copy, recovery at boot, sweep. A test that kills the server at every step, with this and the previous version starting after. **Measured on production's disks with a throwaway VM** | 1 |
+| 3 | **The setting**, catalogue item, usage figures, API, CLI, console | – |
+| 4 | **The copy job**: owner turns, read cap, space check, seal, record, retire. Off unless the setting is on | 2, 3 |
+| 5 | **The keeper's disk check** | the keeper and its microVM |
+| 6 | **Restore one app**: fetch, intent, exchange, undo. A test that kills the server at every step | 1, 4 |
+| 7 | **`restore-disk`** for a lost server, runbook, one full rehearsal | 4 |
 
-PRs 1 and 4 can start at once. PR 6 needs no other PR here. **Turn it on after 5, 6 and 8**: a backup nobody has restored isn't one yet. PR 7 can follow: until it lands, restoring one app
+PRs 1 and 3 can start at once. PR 5 needs no other PR here. **Turn it on after 4, 5 and 7**: a backup nobody has restored isn't one yet. PR 6 can follow: until it lands, restoring one app
 means `restore-disk` for that project alone, with jkbase-server stopped.
 
 ## Decisions for the owner
 
-1. **A nightly pause of a few milliseconds, with a hard budget of half a second, for opted-in apps.** Recommended: yes. Without a pause, copies lose confirmed data.
+1. **Two short pauses a night for opted-in apps**, usually milliseconds, each cut off at half a second. Recommended: yes. Without a pause, copies lose confirmed data.
 2. **The price.** One copy costs about $0.14 per GB in use a month, two would cost $0.29. Recommended: **$0.30 per GB in use a month**, which covers a second copy later.
 3. **Should a guest's `fsync` wait for the real disk?** Today a power cut can lose data an app was told is safe. Recommended: yes, as its own change, measured first: on hard disks each commit then costs a disk write, which will slow busy apps.
 4. **Turning disk backups off deletes the copies after about 30 days**, the last good one too. Recommended: yes, stated when turning it off. Keeping them would mean storing data nobody pays for.
