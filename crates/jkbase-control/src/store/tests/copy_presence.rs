@@ -378,6 +378,19 @@ fn a_good_copy_left_out_of_cut_listings_stays_good_for_three_days() {
     assert_eq!(cut(8), 0);
 }
 
+/// A clock set back doesn't make the doubt last: three days either way end it.
+#[test]
+fn a_clock_set_back_ends_the_doubt_too() {
+    let b = bench();
+    b.copy("r/a", 10, CopySchedule::Nightly);
+    b.s.record_copy_verdict("r/a", "v1", true, b.now).unwrap();
+    b.take(&report(b.now + 9 * DAY));
+    b.take(&report(b.now + 7 * DAY));
+    assert!(known_good(&b));
+    b.take(&report(b.now + 6 * DAY));
+    assert!(!known_good(&b));
+}
+
 /// A whole report that leaves it out, and any that says it went or may have, ends it at once, in
 /// doubt already or not.
 #[test]

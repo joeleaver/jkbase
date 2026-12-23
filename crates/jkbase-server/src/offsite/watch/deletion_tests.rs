@@ -229,7 +229,8 @@ async fn a_copy_called_bad_by_the_listing_is_good_after_its_next_check() {
     }
 }
 
-/// A whole report without a verdict on it: then nobody knows, and what was good isn't. The next that has one says so again, from the same check.
+/// A whole report without a verdict on it: then nobody knows, and what was good isn't. The next that
+/// has one says so again, from the same check.
 #[tokio::test]
 async fn a_copy_without_a_verdict_is_no_longer_good() {
     let mut b = bench().await;
@@ -250,4 +251,33 @@ async fn a_copy_without_a_verdict_is_no_longer_good() {
     b.leave(&report(5, b.now + 5));
     b.look(b.now + 5).await;
     assert!(!b.verdict_of(&item).unwrap().good, "a bad one stays bad");
+}
+
+/// Two deletions of files alone name no item, and differ only in how much goes. Both are told, though
+/// the first isn't finished or the keeper couldn't save its notes.
+#[tokio::test]
+async fn another_deletion_of_files_alone_is_told_too() {
+    let mail = |day: u64, mib: &str| {
+        email(&format!(
+            "On 2026-01-{day:02} the backup keeper found much more than usual newly due to be deleted:\n\n\
+             - 0 of 20 items, and {mib} MiB of 100.0 MiB\n- that is over 10% of the bytes\n"
+        ))
+    };
+    let unsaved = Deletion::Blocked(vec!["the keeper's notes couldn't be saved: x".into()]);
+    for (unfinished, end) in [(true, Deletion::On), (false, unsaved)] {
+        let mut b = bench().await;
+        let mut r = report(1, b.now);
+        r.large_deletion = mail(1, "30.0");
+        r.deletion = end;
+        if unfinished {
+            r.deleting.others = vec!["r/x@v1".into()];
+        }
+        b.leave(&r);
+        assert_eq!(b.look(b.now).await.large_deletions.len(), 1);
+        let now = b.now + DAY;
+        let mut r = report(2, now);
+        r.large_deletion = mail(2, "35.0");
+        b.leave(&r);
+        assert_eq!(b.look(now).await.large_deletions.len(), 2, "{unfinished}");
+    }
 }

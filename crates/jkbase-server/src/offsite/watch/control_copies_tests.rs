@@ -71,10 +71,14 @@ async fn the_newest_gone_is_an_alert_and_a_new_one_is_due_once() {
     let p = s.problems.iter().find(|p| p.what == CopyGone).unwrap();
     assert_eq!(p.since_unix, Some(run));
 
+    // A report that only has no verdict on it takes nothing back: it stays gone, not perhaps gone.
+    let s = b.takes(&whole(4, run + 80, &["v1"])).await;
+    assert!(of_control(&s, CopyGone) && !of_control(&s, CopyInDoubt));
+
     b.sent("v3");
     assert!(!b.missing());
     assert!(of_control(&b.look(run + 90).await, CopyGone));
-    let s = b.takes(&whole(4, run + 120, &["v1"])).await;
+    let s = b.takes(&whole(5, run + 120, &["v1"])).await;
     assert!(s.alerts.is_empty() && !b.missing(), "{:?}", s.alerts);
 }
 
@@ -205,7 +209,6 @@ fn an_older_row_is_read() {
         "control_good_version",
         "control_doubt_unix",
         "control_newest",
-        "found_again",
     ] {
         assert!(fields.remove(new).is_some(), "{new}");
     }

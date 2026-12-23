@@ -197,15 +197,18 @@ passed over in silence could be the one you meant. The error names the entry.
   out: a good one stays good until such reports have gone on for three days, so a copy really missing isn't called good for
   long. If a report says that it went, or is about to, that ends it at once. One found bad stays bad until a later check finds it good.
 - **A run that deletes writes two reports.** The server may see both, only the second, or, if the run was cut off, only the
-  first. Its email is told once, also if the deletion takes several runs, or if the keeper can't save its notes and so finds
-  the same again every day. It is told again if other items are due, or over 10% more of the bytes. If the first is still the last word after 36 hours, that is an alert.
+  first. Its email is told once, also if the deletion takes several runs and the email says the same each time but for the date.
+  While the keeper can't save its notes, the email may come every day: a repeat is a nuisance, one left out would be a loss.
+  If the first is still the last word after 36 hours, that is an alert.
 - **A copy found bad, or gone while it was the newest, leads to a new one**: the next round sends one, within the day's
   limit. The owner sees it in `jkbase backup`, the operator below. The new copy leaves out files already stored, so if one of *those* is what is
   damaged, the next copy is found bad too, and it needs a person.
-- **The control store's copies** aren't in the catalogue, so the server remembers which version it sent last. That one counts as
-  gone if a report says so, and as perhaps gone if it is about to be deleted, or if a whole report has no verdict on it any more
-  but has a good one on an older copy. The next round sends one new copy. The alert stays until the next run's report, so that a
-  check once a day sees it.
+- **The control store's copies** aren't in the catalogue, so the server remembers which version it sent last. That one counts
+  as gone if a report says so, and as perhaps gone if it is about to be deleted, or if a whole report has no verdict on it any
+  more but has a good one on an older copy. That last check seldom applies: it needs two runs that find the same version sent
+  last, and a new one is sent at least daily. A newest copy that somebody else deleted before a run saw it raises no alert;
+  the next daily copy takes its place. For one that counts as gone or perhaps gone, the next round sends one new copy. The
+  alert stays until the next run's report, so that a check once a day sees it.
 
 **Seeing how it stands**, for the operator: `jkbase backup-status --admin-token …` (`GET /backup/status`). The last report,
 what has no good copy, how much each bucket holds, what stops deletion, large deletions, and every alert.

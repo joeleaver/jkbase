@@ -34,9 +34,6 @@ pub struct KeeperState {
     pub control_doubt_unix: Option<u64>,
     /// The control-store copy sent last, once a report has said anything of it.
     pub control_newest: Option<NewestControl>,
-    /// The run before the last report's couldn't save its notes, so what it found is found again.
-    #[serde(default)]
-    pub found_again: bool,
 }
 
 /// What the reports say of the control-store copy sent last. If it is gone this stays until the next
@@ -62,9 +59,6 @@ pub struct TakenReport {
     /// The first of them, and how many more there were.
     pub alerts: Vec<Alert>,
     pub alerts_left_out: u64,
-    /// The keeper couldn't save its notes, or hasn't been able to count anew since.
-    #[serde(default)]
-    pub notes_unsaved: bool,
 }
 
 /// One verdict to record: a copy's record, its version, whether it is good, and when it was checked.

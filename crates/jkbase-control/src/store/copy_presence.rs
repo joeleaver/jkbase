@@ -23,8 +23,8 @@ use std::collections::{HashMap, HashSet};
 pub const DOUBT_SECS: u64 = 3 * DAY_SECS;
 
 /// Whether a good copy is still good after the report of the run at `run_unix`, which left it out
-/// without having seen everything, as all have since the one at `since_unix`. A clock that jumped
-/// ends it too.
+/// without having seen everything, as all have since the one at `since_unix`. A clock
+/// set back by as much ends it too.
 pub fn still_good(since_unix: u64, run_unix: u64) -> bool {
     run_unix.abs_diff(since_unix) < DOUBT_SECS
 }
