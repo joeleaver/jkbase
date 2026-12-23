@@ -3,9 +3,11 @@
 //!
 //! Holds a copy to what a hand restore does ([`super::check_backup_copy`], the same code), and
 //! to two things the restore learns otherwise: redb's own integrity check, and that the parts the
-//! index names are among the copy's, at their size.
+//! index names are among the copy's, with the same facts in its part lists ([`PartFacts`]).
+//!
+//! [`PartFacts`]: jkbase_common::copy_check::PartFacts
 
-use super::restore::check_copy;
+use super::restore::{NotOurs, check_copy};
 use super::*;
 
 /// Why a copy isn't called good.
@@ -17,16 +19,28 @@ pub enum CopyFault {
     Unknown(String),
 }
 
+/// The restore's refusal: one of something it can read but doesn't know says only that this
+/// version is too old for the copy, or that the copy is wrong. It can't be known which.
+fn refused(e: ObjectError) -> CopyFault {
+    match &e {
+        ObjectError::Io(io) if NotOurs::is(io) => {
+            CopyFault::Unknown(format!("{e}: perhaps a newer server's"))
+        }
+        _ => bad(e),
+    }
+}
+
 fn bad(e: impl std::fmt::Display) -> CopyFault {
     CopyFault::Bad(e.to_string())
 }
 
-/// Judge the index in `db`, which is rewritten: give it a scratch view. `part` is the opened
-/// size of the copy's part with that file id. A damaged database can panic redb.
+/// Judge the index in `db`, which is rewritten: give it a scratch view. `part` is the
+/// digest of what the copy's part lists say of the part with that file id. A damaged database can
+/// panic redb.
 pub fn judge_backup_copy(
     mut db: Database,
     seq: u64,
-    part: impl Fn(&str) -> Option<u64>,
+    part: impl Fn(&str) -> Option<[u8; 32]>,
 ) -> std::result::Result<CheckedCopy, CopyFault> {
     if !db.check_integrity().map_err(bad)? {
         return Err(bad("the database is damaged"));
@@ -41,7 +55,7 @@ pub fn judge_backup_copy(
             "index layout {v} is newer than this checker's {LAYOUT}"
         )));
     }
-    let found = check_copy(&db, seq).map_err(bad)?;
+    let found = check_copy(&db, seq).map_err(refused)?;
     let copy = BackupCopyReader::of(db);
     let mut after: Option<String> = None;
     loop {
@@ -52,10 +66,9 @@ pub fn judge_backup_copy(
             let id = &p.sent.file_id;
             match part(id) {
                 None => return Err(bad(format!("it names part {id}, which it lacks"))),
-                Some(n) if n != p.sent.data_size => {
+                Some(listed) if listed != p.sent.facts().digest() => {
                     return Err(bad(format!(
-                        "part {id} is {n} bytes, the index says {}",
-                        p.sent.data_size
+                        "its index and its part lists disagree on part {id}"
                     )));
                 }
                 Some(_) => {}

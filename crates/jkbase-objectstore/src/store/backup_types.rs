@@ -5,6 +5,7 @@
 
 use crate::index::SegRef;
 use crate::store::ObjectMeta;
+use jkbase_common::copy_check::PartFacts;
 use serde::{Deserialize, Serialize};
 
 /// A live version waiting to go off-host, as [`next_backup_batch`] hands it out. Pass it
@@ -88,6 +89,35 @@ pub struct SentSegment {
     /// The sealed part list that lists the file, once an index copy has put it in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<String>,
+}
+
+impl SentSegment {
+    /// What the copy's part list must say alike of this file.
+    pub fn facts(&self) -> PartFacts<'_> {
+        // Every field is named: a new one is compared too, or left out here on purpose.
+        let Self {
+            file_id,
+            version_id,
+            sealed_size,
+            sealed_sha256,
+            inner_size,
+            encoding,
+            data_size,
+            data_sha256,
+            // The index's own note of where the part is listed.
+            list: _,
+        } = self;
+        PartFacts {
+            file_id: file_id.into(),
+            version_id,
+            sealed_size: *sealed_size,
+            sealed_sha256,
+            inner_size: *inner_size,
+            encoding,
+            data_size: *data_size,
+            data_sha256,
+        }
+    }
 }
 
 /// An upload begun and not finished: after a restart the server asks the provider whether

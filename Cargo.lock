@@ -2991,6 +2991,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "futures-util",
+ "jkbase-common",
  "jkbase-s3",
  "jkbase-seal",
  "rand_core 0.6.4",

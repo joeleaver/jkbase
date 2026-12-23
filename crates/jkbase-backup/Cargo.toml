@@ -8,6 +8,7 @@ license.workspace = true
 # (what the server writes, the keeper checks and a hand restore reads), plus sending and
 # fetching sealed files over jkbase-s3. Design: docs/cold-storage-tier-design.md.
 [dependencies]
+jkbase-common = { workspace = true }
 jkbase-seal = { workspace = true }
 jkbase-s3 = { workspace = true }
 futures-util = { workspace = true }

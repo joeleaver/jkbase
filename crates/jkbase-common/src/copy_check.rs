@@ -5,13 +5,15 @@
 //! fixed-size block, read by hand, and says something about the one copy that VM was given.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 /// The guest reads and writes whole sectors.
 pub const SECTOR: u64 = 512;
 /// The answer drive, whole.
 pub const ANSWER_LEN: usize = 4096;
-/// One part in the question: its file id and opened size.
-pub const PART_LEN: usize = 24;
+/// One part in the question: its file id and the digest of its [`PartFacts`].
+pub const PART_LEN: usize = 48;
 /// Where the guest finds each drive, in the order the starter attaches them.
 pub const DEV_COPY: &str = "/dev/vdb";
 pub const DEV_QUESTION: &str = "/dev/vdc";
@@ -21,7 +23,7 @@ pub const DEV_SCRATCH: &str = "/dev/vde";
 pub const DEV_BASE: &str = "/dev/vdf";
 pub const DEV_ENGINE: &str = "/dev/vdg";
 
-const QUESTION_MAGIC: &[u8; 8] = b"JKCHKQ01";
+const QUESTION_MAGIC: &[u8; 8] = b"JKCHKQ02";
 const ANSWER_MAGIC: &[u8; 8] = b"JKCHKA01";
 const QUESTION_HEAD: usize = 512;
 /// Answer: magic, verdict, length of the reason, the reason.
@@ -80,15 +82,63 @@ impl Question {
     }
 }
 
-pub fn encode_part(id: &[u8; 16], size: u64) -> [u8; PART_LEN] {
+/// All that a copy's index and its part lists must say alike of one part. A restore takes the key
+/// and the place of a part from a list and everything else from the index, and refuses the copy
+/// if they differ: it and the check compare these same facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartFacts<'a> {
+    /// Hex, as the index has it.
+    pub file_id: Cow<'a, str>,
+    pub version_id: &'a str,
+    pub sealed_size: u64,
+    pub sealed_sha256: &'a str,
+    pub inner_size: u64,
+    pub encoding: &'a str,
+    pub data_size: u64,
+    pub data_sha256: &'a str,
+}
+
+impl PartFacts<'_> {
+    /// What stands for them in a question. Every field is behind its length, so no two sets of
+    /// facts are the same bytes.
+    pub fn digest(&self) -> [u8; 32] {
+        let Self {
+            file_id,
+            version_id,
+            sealed_size,
+            sealed_sha256,
+            inner_size,
+            encoding,
+            data_size,
+            data_sha256,
+        } = self;
+        let mut h = Sha256::new();
+        for text in [
+            file_id.as_ref(),
+            version_id,
+            sealed_sha256,
+            encoding,
+            data_sha256,
+        ] {
+            h.update((text.len() as u64).to_le_bytes());
+            h.update(text);
+        }
+        for n in [sealed_size, inner_size, data_size] {
+            h.update(n.to_le_bytes());
+        }
+        h.finalize().into()
+    }
+}
+
+pub fn encode_part(id: &[u8; 16], facts: &[u8; 32]) -> [u8; PART_LEN] {
     let mut b = [0; PART_LEN];
     b[..16].copy_from_slice(id);
-    b[16..].copy_from_slice(&size.to_le_bytes());
+    b[16..].copy_from_slice(facts);
     b
 }
 
-/// The size of part `id` in `table`, the sorted entries of a question.
-pub fn part_size(table: &[u8], id: &[u8; 16]) -> Option<u64> {
+/// The facts' digest of part `id` in `table`, the sorted entries of a question.
+pub fn part_facts(table: &[u8], id: &[u8; 16]) -> Option<[u8; 32]> {
     let entry = |i: usize| &table[i * PART_LEN..(i + 1) * PART_LEN];
     let (mut lo, mut hi) = (0, table.len() / PART_LEN);
     while lo < hi {
@@ -97,7 +147,7 @@ pub fn part_size(table: &[u8], id: &[u8; 16]) -> Option<u64> {
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
-                return Some(u64::from_le_bytes(entry(mid)[16..].try_into().ok()?));
+                return entry(mid)[16..].try_into().ok();
             }
         }
     }
@@ -202,13 +252,50 @@ mod tests {
     #[test]
     fn a_part_is_found_by_its_id_alone() {
         let table: Vec<u8> = (0..5u8)
-            .flat_map(|i| encode_part(&[i * 2; 16], i as u64 + 100))
+            .flat_map(|i| encode_part(&[i * 2; 16], &[i + 100; 32]))
             .collect();
         for i in 0..5u8 {
-            assert_eq!(part_size(&table, &[i * 2; 16]), Some(i as u64 + 100));
-            assert_eq!(part_size(&table, &[i * 2 + 1; 16]), None);
+            assert_eq!(part_facts(&table, &[i * 2; 16]), Some([i + 100; 32]));
+            assert_eq!(part_facts(&table, &[i * 2 + 1; 16]), None);
         }
-        assert_eq!(part_size(&[], &[0; 16]), None);
+        assert_eq!(part_facts(&[], &[0; 16]), None);
+    }
+
+    #[test]
+    fn every_fact_of_a_part_changes_its_digest() {
+        let facts = PartFacts {
+            file_id: "ab".into(),
+            version_id: "v",
+            sealed_size: 1,
+            sealed_sha256: "s",
+            inner_size: 2,
+            encoding: "zstd",
+            data_size: 3,
+            data_sha256: "d",
+        };
+        type Change = fn(&mut PartFacts<'static>);
+        let changes: [Change; 10] = [
+            |_| {},
+            |f| f.file_id = "a".into(),
+            |f| f.version_id = "w",
+            |f| f.sealed_size = 9,
+            |f| f.sealed_sha256 = "t",
+            |f| f.inner_size = 9,
+            |f| f.encoding = "none",
+            |f| f.data_size = 9,
+            |f| f.data_sha256 = "e",
+            // The same letters, cut elsewhere.
+            |f| (f.file_id, f.version_id) = ("a".into(), "bv"),
+        ];
+        let digests: std::collections::HashSet<_> = changes
+            .iter()
+            .map(|change| {
+                let mut f = facts.clone();
+                change(&mut f);
+                f.digest()
+            })
+            .collect();
+        assert_eq!(digests.len(), changes.len());
     }
 
     #[test]

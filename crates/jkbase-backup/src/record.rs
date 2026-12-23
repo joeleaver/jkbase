@@ -25,7 +25,7 @@
 //!   and hash, and opens with its key;
 //! - the index parses (engine layout 4 to 6);
 //! - every local segment the index names maps, through its `segment_sent.file_id`, to a part
-//!   in the lists with the same `data_size`; the record names no remote (slow-tier) segment;
+//!   in the lists with the same [`PartFacts`]; the record names no remote (slow-tier) segment;
 //! - every segment and file id passes the engine's `check_id`.
 //!
 //! Mail copies may name part lists too (a tree with many message bodies): the keeper, and a
@@ -44,6 +44,7 @@
 //! the index seq it then marks backed up from its catalogue, never from the report.
 
 use crate::{Error, ItemId, Result};
+use jkbase_common::copy_check::PartFacts;
 use jkbase_seal::{Encoding, Identity, ObjectId, ObjectKey, Recipient, envelope};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -139,6 +140,36 @@ pub struct FileRef {
     /// The key for this file only. Secret: only ever inside an envelope.
     #[serde(with = "crate::serde_hex::object_key")]
     pub key: ObjectKey,
+}
+
+impl FileRef {
+    /// What a files index must say alike of this file (docs/keeper.md, "The check VM").
+    pub fn facts(&self) -> PartFacts<'_> {
+        // Every field is named: a new one is compared too, or left out here on purpose.
+        let Self {
+            id,
+            version_id,
+            role: _,
+            sealed_size,
+            sealed_sha256,
+            inner_size,
+            encoding,
+            data_size,
+            data_sha256,
+            // Secret, and in no index.
+            key: _,
+        } = self;
+        PartFacts {
+            file_id: id.to_hex().into(),
+            version_id,
+            sealed_size: *sealed_size,
+            sealed_sha256,
+            inner_size: *inner_size,
+            encoding: encoding_name(*encoding),
+            data_size: *data_size,
+            data_sha256,
+        }
+    }
 }
 
 impl std::fmt::Debug for FileRef {
