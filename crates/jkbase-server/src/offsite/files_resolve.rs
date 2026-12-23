@@ -102,9 +102,9 @@ pub(super) async fn resolve(
     Ok(done)
 }
 
-/// The sent file `p`'s upload is, and the MD5 of what it holds, if version `version_id` holds exactly what its live segment
-/// seals to under `id`. `None` when the version is no longer live, or its segment's bytes can't be
-/// read here or differ.
+/// The sent file `p`'s upload is, and the MD5 of what it holds, if version `version_id` holds
+/// exactly what its live segment seals to under `id`. `None` when the version is no longer live, or
+/// its segment's bytes can't be read here or differ.
 async fn verify(
     sender: &Sender,
     store: &ObjectStore,

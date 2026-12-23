@@ -94,7 +94,7 @@ async fn a_replaced_version_read_wrong_is_not_named() {
 /// Where the etag or the uploads' rows can't tell, the version is named and never called checked.
 #[tokio::test]
 async fn what_cannot_be_checked_is_named_unchecked() {
-    let (_dir, s) = store("bk-unchecked").await;
+    let (dir, s) = store("bk-unchecked").await;
     for k in ["etag", "row", "empty"] {
         put(&s, k, if k == "empty" { b"" } else { b"body" }).await;
     }
@@ -107,6 +107,8 @@ async fn what_cannot_be_checked_is_named_unchecked() {
     s.inner.index.forget_md5s().unwrap();
     assert_eq!(s.mark_sent(&j).await.unwrap(), MarkOutcome::NamedUnchecked);
     assert_eq!(send(&s, "bkt", "empty").await, MarkOutcome::Named);
+    let view = s.backup_snapshot(&dir.join("copy.redb")).await.unwrap();
+    assert_eq!((view.named_files, view.unchecked_files), (3, 2));
     for etag in ["", "-1", "opaque", "opaque-1"] {
         let mut meta = j.meta.clone();
         meta.etag = etag.into();

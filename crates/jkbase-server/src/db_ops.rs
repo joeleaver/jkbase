@@ -87,10 +87,9 @@ pub(crate) async fn connect_agent_db_upgrade(
     Ok(hyper_util::rt::TokioIo::new(upgraded))
 }
 
-/// Pull a backup: wake the VM, relay the tar out of the agent, validate + store it, return
-/// (size, manifest summary). The admin token never leaves the guest — the agent authorizes the
-/// loopback `/admin/backup/stream` and relays only opaque tar bytes.
-/// Take one backup: its size, manifest summary and SHA-256.
+/// Pull a backup: wake the VM, relay the tar out of the agent, validate + store it. Returns its
+/// size, manifest summary and SHA-256. The admin token never leaves the guest — the agent
+/// authorizes the loopback `/admin/backup/stream` and relays only opaque tar bytes.
 async fn do_db_backup(
     ctx: &DbBackupCtx,
     project_id: &str,

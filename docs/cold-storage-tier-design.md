@@ -372,7 +372,10 @@ with the file's etag before the version is named. The upload waits for the whole
 A multipart file's etag is a hash of its parts' MD5s, and its segments are its parts. Each part's MD5 is kept in the index with the record of its upload, so a send taken up after a restart is
 judged by what was read before it, with nothing read twice. It costs 1.25 s of one core per GiB beside the 1.1 s of sealing (4 GiB from memory, on the
 dev box's Ryzen 9). Which part is wrong isn't known, only that one is, and only once the last has been read: those before it are uploaded by then.
-They stay, counted against the limit, named by no copy and so found by no restore, and aren't uploaded again.
+They stay, counted against the limit, named by no copy and so found by no restore. A later try that reads the same uploads none of them again. On a disk that answers now wrong, now right,
+a try can send again the parts that were read wrong before, each locked for 30 days: at most one try an hour, and only the owner's limit bounds the total.
+If such a file stays wrong for over 30 days, the keeper may delete the parts sent for it, as no copy names them. Once it reads right again and is named, the next nightly copy finds them
+missing, writes no record, and the parts are sent again before the copy after it.
 - A file that has changed is marked like an unreadable one, with its own reason, and is tried on the same schedule. The version sent before it stays the backup. Each try reads the whole file,
   uploaded parts included; once it reads as it was stored, only parts that were uploaded wrong are let go of and sent again.
 - **Some files can't be checked**: a multipart file taken over from index layout 1, whose parts became one segment; one whose upload was cut off by the upgrade to this version; and any

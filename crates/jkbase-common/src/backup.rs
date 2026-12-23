@@ -148,8 +148,8 @@ pub enum WaitingWhy {
     KeyPending,
     /// Sending them fails; it is tried again.
     SendingFailing,
-    /// The server can't read any of them from its own disk as they were stored: damaged, perhaps lost. It tries again,
-    /// but no backup has them as they are now.
+    /// The server can't read any of them from its own disk as they were stored: damaged, perhaps
+    /// lost. It tries again, but no backup has them as they are now.
     Unreadable,
     /// A reason a newer server gives.
     #[serde(other)]
