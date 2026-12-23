@@ -52,6 +52,11 @@ data), and answers `ok` only if the engine wrote it again. It says so with a hea
 (`x-jkbase-db-restore-repeats`); without that header the agent is an older one, and the server records the restore as
 `maybe_skipped`. One restore runs at a time in the guest too: the host may have given up on one that still runs there.
 
+The engine syncs its copy, but not the snapshot it reads, and deletes the old data first: so the agent syncs the snapshot
+before the sentinel goes and before it is published. The host names the archive's length (`?bytes=`), and the agent
+refuses any other. The engine gets 5 minutes plus a second per 4 MiB. The host holds a slot in the relay registry
+throughout, on the owner's quota, so that the VM isn't hibernated midway.
+
 Consequence: **restore is always an in-guest operation.** The host ferries only the opaque tar; the
 agent untars into `/mnt/data` and rhypedb does the destructive restore under its own single-writer
 guard. The host never parses the tar and never writes the guest FS.

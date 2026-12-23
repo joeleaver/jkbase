@@ -9,9 +9,12 @@
 //!   engine skip the backup it restored last, and answers `ok`. What this server has on record can't
 //!   tell when: only the guest knows what its engine took, also from servers before this one. So
 //!   with such an agent every restore ends as [`Restored::MaybeSkipped`].
+//! - **The VM stays awake for all of it** ([`held_awake`]): one asleep would let the restore fail here,
+//!   and finish it at the next wake.
 //! - **Every restore ends**: one that hangs at a deadline, one that panics, and one the server's
 //!   own end cut off at the next boot ([`CUT_OFF`]). A row left running would refuse all later ones.
 
+use crate::db_admin::{hold_db_vm_warm, hold_refused, owner_charge};
 use crate::db_ops::{DbBackupCtx, connect_agent_socket, upgrade_agent};
 use crate::wake::wake_db_reach;
 use anyhow::{Context, Error};
@@ -32,6 +35,7 @@ const ANSWER_SHOWN: usize = 200;
 pub(crate) const CUT_OFF: &str = "the server restarted before the restore ended";
 
 const UNREADABLE: &str = "the server could not read the backup's file";
+const SERVER: &str = "the server could not read its records";
 
 /// A failed restore.
 #[derive(Debug)]
@@ -58,10 +62,9 @@ fn or_tell<T>(result: anyhow::Result<T>, told: &str) -> Result<T, Failed> {
 pub(crate) async fn run_db_restore(ctx: DbBackupCtx, project_id: String, row: DbRestore) {
     let store = ctx.store.clone();
     let (project, backup) = (project_id.clone(), row.backup_id.clone());
-    let done = to_an_end(
-        DEADLINE,
-        async move { drive(&ctx, &project, &backup).await },
-    )
+    let done = to_an_end(DEADLINE, async move {
+        held_awake(&ctx, &project, drive(&ctx, &project, &backup)).await
+    })
     .await;
     end(&store, &project_id, &row, done);
 }
@@ -79,10 +82,32 @@ async fn to_an_end(
     }
 }
 
+/// Run `restore` with the VM of `project_id`'s database held awake, from before it is woken. On the
+/// owner's quota, as any connection: how long it takes is up to the guest. Released however it ends.
+async fn held_awake<T>(
+    ctx: &DbBackupCtx,
+    project_id: &str,
+    restore: impl Future<Output = Result<T, Failed>>,
+) -> Result<T, Failed> {
+    let charge = or_tell(
+        owner_charge(&ctx.store, project_id).map_err(Error::msg),
+        SERVER,
+    )?;
+    let (_hold, cancel) = hold_db_vm_warm(&ctx.relays, project_id, charge.as_ref())
+        .map_err(|r| failed(hold_refused(r), anyhow::anyhow!("no keep-warm hold: {r:?}")))?;
+    tokio::select! {
+        biased;
+        done = restore => done,
+        _ = cancel.cancelled() => Err(failed(
+            "it was stopped: the server is restarting, or the project was deleted",
+            Error::msg("keep-warm hold cancelled"),
+        )),
+    }
+}
+
 /// Resolve the backup, wake the VM, and push the tar to the agent, which untars it in-guest and
 /// respawns rhypedb.
 async fn drive(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<Restored, Failed> {
-    const SERVER: &str = "the server could not read its records";
     let backup = or_tell(ctx.store.get_db_backup(project_id, backup_id), SERVER)?;
     if backup.is_none_or(|b| b.status != BackupStatus::Complete) {
         let gone = Error::msg("no longer a complete backup");
@@ -106,21 +131,27 @@ async fn drive(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<R
         ctx.backups.open_read(project_id, backup_id).await,
         UNREADABLE,
     )?;
+    let bytes = or_tell(tar.metadata().await.map_err(Error::from), UNREADABLE)?.len();
     const REFUSED: &str = "the database's machine did not take the backup: try again shortly";
     let socket = or_tell(connect_agent_socket((ip.as_str(), 80)).await, REFUSED)?;
-    let (agent, done) = or_tell(ask(socket, &ip, &secret).await, REFUSED)?;
+    let (agent, done) = or_tell(ask(socket, &ip, &secret, bytes).await, REFUSED)?;
     push(tar, agent).await?;
     Ok(done)
 }
 
-/// Ask the agent on `socket` to take a backup: where to send it, and what its `ok` will mean.
+/// Ask the agent on `socket` to take a backup of `bytes`: where to send it, and what its `ok` will mean.
 async fn ask(
     socket: TcpStream,
     ip: &str,
     secret: &str,
+    bytes: u64,
 ) -> anyhow::Result<(impl AsyncRead + AsyncWrite + Unpin + use<>, Restored)> {
-    let (path, proto) = ("/_jkbase/db/restore", "jkbase-db-restore");
-    let (agent, headers) = upgrade_agent(socket, ip, path, secret, proto).await?;
+    let said = jkbase_common::DB_RESTORE_BYTES_QUERY;
+    let (path, proto) = (
+        format!("/_jkbase/db/restore?{said}{bytes}"),
+        "jkbase-db-restore",
+    );
+    let (agent, headers) = upgrade_agent(socket, ip, &path, secret, proto).await?;
     let done = if headers.contains_key(jkbase_common::DB_RESTORE_REPEATS_HEADER) {
         Restored::Yes
     } else {
@@ -295,6 +326,118 @@ mod tests {
         assert_eq!(last().status, RestoreStatus::Done);
     }
 
+    /// Asleep, the VM would drop the restore midway and finish it at the next wake.
+    #[tokio::test]
+    async fn the_vm_is_held_awake_for_the_whole_restore_and_no_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        let project = Project {
+            id: "p".into(),
+            name: "p".into(),
+            tenant_id: Some("t".into()),
+            current_version: None,
+            state: ProjectState::Stopped,
+            vm_ip: None,
+            domains: Vec::new(),
+            generation: None,
+            offsite_backup: false,
+        };
+        store.create_project(&project).unwrap();
+        store.create_db_backup("p", "t", "b", "p/b.tar").unwrap();
+        store
+            .set_db_backup_status("p", "b", BackupStatus::Complete, 1, "")
+            .unwrap();
+        store.set_db_splice_secret("p", "s").unwrap();
+        let logs = jkbase_control::logstore::LogStore::new(dir.path().join("logs"));
+        let platform = crate::platform::PlatformState::for_test(dir.path(), store.clone());
+        let relays = jkbase_proxy::db_relay::DbRelayRegistry::new();
+        let ctx = DbBackupCtx {
+            platform: std::sync::Arc::new(tokio::sync::Mutex::new(platform)),
+            routing: Default::default(),
+            domains: Default::default(),
+            shipper: crate::log_shipper::LogShipper::new(logs, dir.path().join("cursors")),
+            store: store.clone(),
+            backups: std::sync::Arc::new(crate::db_backup_store::BackupStore::new(dir.path())),
+            backup_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            offsite: None,
+            relays: relays.clone(),
+        };
+        let soon = Duration::from_secs(10);
+        let ended = async || {
+            let last = store.last_db_restore("p").unwrap().unwrap();
+            assert_eq!(last.status, RestoreStatus::Failed);
+            assert_eq!(relays.conn_count("p"), 0, "released");
+            last.reason.unwrap()
+        };
+        let start = || tokio::spawn(run_db_restore(ctx.clone(), "p".into(), begin(&store)));
+        let held = async || {
+            let held = async {
+                while relays.conn_count("p") == 0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(soon, held).await.expect("not held");
+        };
+
+        // It gets no further than waking the VM while the platform is locked.
+        let locked = ctx.platform.clone().lock_owned().await;
+        let run = start();
+        held().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(relays.conn_count("p"), 1);
+        drop(locked);
+        tokio::time::timeout(soon, run).await.unwrap().unwrap();
+        let reason = ended().await;
+        assert!(
+            reason.contains("machine did not start") || reason.contains("nothing deployed"),
+            "{reason}"
+        );
+
+        // The project deleted, or the server draining.
+        let locked = ctx.platform.clone().lock_owned().await;
+        let run = start();
+        held().await;
+        assert_eq!(relays.cancel_project("p"), 1);
+        tokio::time::timeout(soon, run).await.unwrap().unwrap();
+        assert!(ended().await.starts_with("it was stopped"));
+        drop(locked);
+
+        // It is on the owner's quota.
+        let quota = store.get_tenant_quota("t").unwrap().warm_vm_max;
+        let _others: Vec<_> = (0..quota)
+            .map(|n| {
+                hold_db_vm_warm(
+                    &relays,
+                    &format!("p{n}"),
+                    owner_charge(&store, "p").unwrap().as_ref(),
+                )
+            })
+            .collect();
+        run_db_restore(ctx.clone(), "p".into(), begin(&store)).await;
+        let reason = ended().await;
+        assert!(
+            reason.contains("warm database VM quota is in use"),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hold_ends_with_a_restore_that_panics_or_hangs() {
+        let relays = jkbase_proxy::db_relay::DbRelayRegistry::new();
+        for panics in [true, false] {
+            let (hold, _) = hold_db_vm_warm(&relays, "p", None).unwrap();
+            let restore = async move {
+                let _hold = hold;
+                assert!(!panics);
+                std::future::pending().await
+            };
+            to_an_end(Duration::from_millis(20), restore)
+                .await
+                .unwrap_err();
+            assert_eq!(relays.conn_count("p"), 0);
+        }
+    }
+
     #[tokio::test]
     async fn a_restore_that_hangs_or_panics_ends() {
         let soon = Duration::from_millis(20);
@@ -398,8 +541,12 @@ mod tests {
                 "HTTP/1.1 101 X\r\nconnection: upgrade\r\nupgrade: jkbase-db-restore\r\n{header}\r\n"
             );
             guest.write_all(answer.as_bytes()).await.unwrap();
-            let (_, said) = ask(socket, "x", "secret").await.unwrap();
+            let (_, said) = ask(socket, "x", "secret", 17).await.unwrap();
             assert_eq!(said, done);
+            // And it was told how much comes.
+            let mut asked = [0; 64];
+            let n = guest.read(&mut asked).await.unwrap();
+            assert!(asked[..n].starts_with(b"GET /_jkbase/db/restore?bytes=17 HTTP/1.1"));
         }
     }
 

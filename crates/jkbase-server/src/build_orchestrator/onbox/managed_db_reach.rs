@@ -371,11 +371,12 @@ async fn managed_db_reach_plane_e2e() {
             let restore_status = async {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut tar = backups.open_read("testproj", backup_id).await?;
+                let bytes = tar.metadata().await?.len();
                 let socket = crate::db_ops::connect_agent_socket((guest_ip, 80)).await?;
                 let (mut up, headers) = crate::db_ops::upgrade_agent(
                     socket,
                     guest_ip,
-                    "/_jkbase/db/restore",
+                    &format!("/_jkbase/db/restore?bytes={bytes}"),
                     splice_secret,
                     "jkbase-db-restore",
                 )
