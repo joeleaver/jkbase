@@ -240,6 +240,31 @@ async fn a_copy_arriving_mid_run_protects_what_it_names() {
     assert!(w.whole(&sent));
 }
 
+/// Whatever a plan asks for, no request goes out for a lock beyond 30 days, nor for an hourly copy.
+#[tokio::test]
+async fn a_plan_that_breaks_the_rules_locks_nothing() {
+    let mut w = World::new().await;
+    w.database(ItemId::random(), "good").await;
+    let mut inv = crate::scan::scan(&w.setup, w.dir.path()).await;
+    let mut plan = crate::rules::Plan::default();
+    let mut done = crate::act::Done::default();
+    let far = w.now + 30 * DAY + 1;
+    (plan.extend_copies, plan.extend_files) = (vec![(0, far)], vec![(0, far)]);
+    crate::act::extend(&w.setup, &mut inv, &plan, w.now, &mut done).await;
+    inv.copies[0].side = crate::view::Side::Hourly;
+    (plan.extend_copies, plan.extend_files) = (vec![(0, w.now + DAY)], vec![]);
+    crate::act::extend(&w.setup, &mut inv, &plan, w.now, &mut done).await;
+    assert!(done.extended == 0 && !done.failures.is_empty());
+    assert!(w.provider.lock().extended.is_empty());
+
+    // The same plan within the rules does lock.
+    inv.copies[0].side = crate::view::Side::Nightly;
+    (plan.extend_copies, plan.extend_files) = (vec![(0, far - 1)], vec![(0, far - 1)]);
+    w.tick(1);
+    crate::act::extend(&w.setup, &mut inv, &plan, w.now, &mut done).await;
+    assert_eq!(w.provider.lock().extended.len(), 2);
+}
+
 /// Files of a copy once good are gone, or a locked copy is: someone else deletes.
 #[tokio::test]
 async fn losing_what_was_good_stops_deletion() {

@@ -181,6 +181,22 @@ fn a_lock_of_the_wrong_kind_is_set_again() {
 }
 
 #[test]
+fn a_copy_dated_ahead_is_locked_no_further_than_any() {
+    let (mut m, item) = (Make::default(), ItemId::random());
+    m.nightly(item, 0, Some(true));
+    let ahead = m.nightly(item, 0, None);
+    let c = &mut m.inv.copies[ahead as usize];
+    c.at.uploaded = NOW + 5 * DAY;
+    let file = c.files[0];
+    c.at.lock.until = NOW;
+    m.inv.files[file as usize].at.lock.until = NOW;
+    let p = m.plan();
+    assert_eq!(p.keep[ahead as usize], Some(Keep::Until(NOW + 35 * DAY)));
+    assert_eq!(p.extend_copies, [(ahead, NOW + 30 * DAY)]);
+    assert_eq!(p.extend_files, [(file, NOW + 30 * DAY)]);
+}
+
+#[test]
 fn a_retired_item_goes_thirty_days_after_its_first_note() {
     let (mut m, item) = (Make::default(), ItemId::random());
     let c = m.nightly(item, 40, Some(true));
