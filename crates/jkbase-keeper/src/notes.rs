@@ -35,6 +35,16 @@ pub struct Checked {
     pub why: Option<String>,
 }
 
+/// Checks of a copy that came to nothing, with none since that came to a verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unsure {
+    pub since: u64,
+    pub last: u64,
+    /// Why the last did.
+    pub why: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopyNote {
@@ -43,6 +53,8 @@ pub struct CopyNote {
     /// Its lock as this program last saw or set it: until then nobody can have deleted it, so
     /// a listing without it isn't the bucket's.
     pub locked_until: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsure: Option<Unsure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +133,15 @@ impl Notes {
         let n = self.copies.entry(copy.clone()).or_default();
         n.ever_good |= checked.good;
         n.checked = Some(checked);
+        n.unsure = None;
+    }
+
+    /// A check of `copy` ended without a verdict. The one it had, if any, stands.
+    pub fn unsure(&mut self, copy: &CopyName, now: u64, why: String) {
+        let n = self.copies.entry(copy.clone()).or_default();
+        let since = n.unsure.as_ref().map_or(now, |u| u.since);
+        let last = now;
+        n.unsure = Some(Unsure { since, last, why });
     }
 }
 

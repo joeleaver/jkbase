@@ -34,7 +34,7 @@ const CLOSE_ENOUGH: u64 = 3600;
 /// without it: time for a person to hear and look, should the fault be this machine's.
 pub const UNREAD_WAIT: u64 = 7 * DAY;
 /// Unreadable records named one by one: whoever can write one can write a million.
-const NAMED: usize = 20;
+pub(crate) const NAMED: usize = 20;
 
 /// What the keeper's notes say of one copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -153,13 +153,9 @@ async fn index(dir: &Path, objects: u64, longer: usize, batches: usize) -> Sampl
         for job in jobs {
             for seg in &job.segments {
                 let id = ObjectId::from_bytes((parts.len() as u128 + 1).to_be_bytes());
-                parts.push(Part {
-                    id,
-                    data_size: seg.size,
-                });
                 let sent = SentSegment {
                     file_id: id.to_hex(),
-                    version_id: format!("v-{}", parts.len()),
+                    version_id: format!("v-{}", parts.len() + 1),
                     sealed_size: seg.size + 40,
                     sealed_sha256: "00".repeat(32),
                     inner_size: seg.size + 8,
@@ -168,6 +164,10 @@ async fn index(dir: &Path, objects: u64, longer: usize, batches: usize) -> Sampl
                     data_sha256: "11".repeat(32),
                     list: None,
                 };
+                parts.push(Part {
+                    id,
+                    facts: sent.facts().digest(),
+                });
                 s.begin_segment_send(&job, &seg.id, &sent.file_id, sent.sealed_size)
                     .await
                     .unwrap();
@@ -369,12 +369,12 @@ async fn index_cases(b: &mut Bench) {
     b.check("  a part missing", "real", &h, Bad("lacks"), DAY)
         .await;
     let mut h = c.clone();
-    h.parts[100].data_size += 1;
+    h.parts[100].facts[0] ^= 1;
     b.check(
-        "  a part of another size",
+        "  a part listed otherwise",
         "real",
         &h,
-        Bad("the index says"),
+        Bad("disagree"),
         DAY,
     )
     .await;
@@ -394,6 +394,7 @@ async fn database_cases(b: &mut Bench) {
     use Want::*;
     let c = database(&b.dir, 3000, 1024);
     b.check("database", "real", &c, Good, DAY).await;
+    b.check("  its disk capped", "capped", &c, Good, DAY).await;
     // The engine writes its log out before a backup, so little is left in it to harm: a record
     // that makes no sense at its end is what a torn one looks like.
     let torn = [0xa5; 300];
@@ -444,7 +445,7 @@ async fn database_cases(b: &mut Bench) {
         "  an engine too old for it",
         "old-engine",
         &c,
-        Bad("engine"),
+        Unsure("too old"),
         DAY,
     )
     .await;
@@ -462,7 +463,7 @@ async fn database_cases(b: &mut Bench) {
 /// about it.
 async fn hostile_cases(b: &mut Bench) {
     use Want::*;
-    let c = control(&b.dir.join("hostile"));
+    let c = control(&b.dir.join("hostile/two"));
     b.check("guest hangs", "hang", &c, Unsure("over 5 s"), 5)
         .await;
     b.check(
@@ -496,10 +497,29 @@ async fn copies_are_judged_in_a_real_vm() {
     let dir = PathBuf::from(std::env::var("KEEPER_ONBOX").unwrap());
     std::fs::create_dir_all(dir.join("work")).unwrap();
     std::fs::create_dir_all(dir.join("hostile/work")).unwrap();
+    std::fs::create_dir_all(dir.join("hostile/two/work")).unwrap();
     let mut b = Bench {
         dir,
         failed: vec![],
     };
+    let c = control(&b.dir.join("hostile"));
+    // tools/keeper-check-guests.c, PROBE, in the starter's place.
+    b.check(
+        "nothing of the host in the unit",
+        "probe",
+        &c,
+        Want::Unsure("inside: nothing"),
+        DAY,
+    )
+    .await;
+    b.check(
+        "  and a look that would see it",
+        "probe-host",
+        &c,
+        Want::Unsure("/etc/passwd"),
+        DAY,
+    )
+    .await;
     control_cases(&mut b).await;
     index_cases(&mut b).await;
     database_cases(&mut b).await;
@@ -525,6 +545,14 @@ async fn what_a_large_copy_costs() {
     for (what, c) in [("a large index", ix), ("a large database", db)] {
         println!("{what}: {} MiB", len(&c.main) >> 20);
         b.check(what, "real", &c, Want::Good, DAY).await;
+        // From the disk, at no more than the cap a spinning one gets.
+        let f = File::open(&c.main).unwrap();
+        f.sync_all().unwrap();
+        // SAFETY: a descriptor `f` keeps open; no memory is passed.
+        let r = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        assert_eq!(r, 0);
+        b.check("  its disk capped", "capped", &c, Want::Good, DAY)
+            .await;
     }
     assert!(b.failed.is_empty(), "{:#?}", b.failed);
 }

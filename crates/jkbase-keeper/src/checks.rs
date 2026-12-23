@@ -10,7 +10,8 @@
 //!
 //! **A verdict is about the copy or it isn't one.** Only bytes that were read and are wrong, a
 //! file missing from a whole listing, or the checker's own word make a copy bad. A provider
-//! that won't answer, a full disk, or no time left leave it as it was.
+//! that won't answer, a full disk, or no time left leave it as it was, and are noted with it
+//! ([`Notes::unsure`]): a person is told every day until a check of it ends.
 
 use crate::checker::{Checker, CopyFiles, CopyKind, Outcome, Part};
 use crate::config::Setup;
@@ -22,7 +23,7 @@ use crate::view::{CopyView, Inventory};
 use anyhow::Result;
 use futures_util::StreamExt;
 use jkbase_backup::report::{Subject, clean_why};
-use jkbase_backup::{Error, FileRef, FileRole, record};
+use jkbase_backup::{Error, FileRef, FileRole, ItemKind, record};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -68,7 +69,7 @@ enum Step {
     Read,
 }
 
-/// Check what is due. Returns what a person should hear, besides the verdicts.
+/// Check what is due. What came of it is in the notes: a verdict, or why there is none.
 pub async fn run(
     s: &Setup,
     work: &Path,
@@ -77,9 +78,8 @@ pub async fn run(
     store: &Store,
     checker: &dyn Checker,
     now: u64,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     let mut parts = store.parts(now)?;
-    let mut heard = Vec::new();
     let mut budget = Budget {
         bytes: s.check_bytes,
         until: Instant::now() + Duration::from_secs(s.check_secs),
@@ -122,10 +122,8 @@ pub async fn run(
                 };
                 notes.tried.insert(subject, now);
                 if !checker.knows(c.kind) {
-                    heard.push(format!(
-                        "{at} couldn't be checked: this keeper can't check copies of its kind ({:?})",
-                        c.kind
-                    ));
+                    let why = format!("this keeper can't check copies of its kind ({:?})", c.kind);
+                    notes.unsure(&c.name, now, why);
                     break;
                 }
                 let step = match inv.fault(c) {
@@ -136,7 +134,9 @@ pub async fn run(
                     Step::Good => (true, None),
                     Step::Bad(why) => (false, Some(clean_why(&why))),
                     Step::CouldNotTell(why) => {
-                        heard.push(format!("{at} couldn't be checked: {}", clean_why(&why)));
+                        let why = clean_why(&why);
+                        tracing::warn!(copy = %at, why, "couldn't be checked");
+                        notes.unsure(&c.name, now, why);
                         break;
                     }
                     Step::Later => {
@@ -156,8 +156,7 @@ pub async fn run(
     if !line.is_empty() {
         tracing::info!(items = line.len(), "checks left for another day");
     }
-    store.save(notes)?;
-    Ok(heard)
+    store.save(notes)
 }
 
 struct Job<'a> {
@@ -244,6 +243,10 @@ impl Job<'_> {
         for f in &r.files {
             match f.role {
                 FileRole::Main => {}
+                // A restore finds a project's files by the lists alone.
+                FileRole::Part if r.kind == ItemKind::Files => {
+                    return Err(Step::Bad("its record names a loose part".into()));
+                }
                 FileRole::Part => parts.push(f.clone()),
                 FileRole::PartList => parts.extend(
                     jkbase_backup::fetch_part_list(s3, f, self.work)
@@ -336,7 +339,7 @@ impl Job<'_> {
             .iter()
             .map(|p| Part {
                 id: p.id,
-                data_size: p.data_size,
+                facts: p.facts().digest(),
             })
             .collect();
         self.open(&main, &parts, r.index_seq, budget, turn).await

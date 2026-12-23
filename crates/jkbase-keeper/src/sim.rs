@@ -8,6 +8,7 @@ mod daily;
 mod damage;
 mod faults;
 mod hostile;
+mod unsure;
 
 use crate::checker::{Checker, CopyFiles, CopyKind, Outcome as Answer};
 use crate::clock::Clock;

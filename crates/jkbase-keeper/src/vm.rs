@@ -91,7 +91,9 @@ fn scratch_size(kind: Kind, len: u64) -> u64 {
     size.next_multiple_of(MIB)
 }
 
-/// A copy that hangs its VM costs this, not the day. A database is read from end to end. The
+/// A copy that hangs its VM costs this, not the day. A database is read and written three times
+/// from end to end, which the unit's cap ([`crate::disk`]: 120 requests a second, of 128 KiB)
+/// leaves more than twice the time for. The
 /// others are read a page at a time in no order the disk likes, 64 of them a second when it is
 /// an old and busy one, and are of the server's making, so less likely to hang.
 fn own_time(kind: Kind, len: u64) -> Duration {
@@ -163,7 +165,7 @@ fn write_question(at: &Path, q: &Question, parts: &[Part]) -> Result<()> {
     let mut w = BufWriter::new(File::create_new(at)?);
     w.write_all(&q.encode())?;
     for p in parts {
-        w.write_all(&encode_part(p.id.as_bytes(), p.data_size))?;
+        w.write_all(&encode_part(p.id.as_bytes(), &p.facts))?;
     }
     let f = w.into_inner().map_err(|e| e.into_error())?;
     let len = f.metadata()?.len();

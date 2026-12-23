@@ -58,6 +58,10 @@ fn unsafe_files_and_settings_are_refused() {
     assert!(load_text(&d, &format!("deletoin = true\n{text}"), 0o600).is_err());
     let odd = format!("discard_records = [\"o/1@v\"]\n{text}");
     assert!(why(load_text(&d, &odd, 0o600)).contains("isn't r/"));
+    let store = jkbase_backup::names::CONTROL_STORE;
+    let with = |name: &str| load_text(&d, &format!("discard_records = [{name:?}]\n{text}"), 0o600);
+    with(&format!("{store}@v")).unwrap();
+    assert!(with(&format!("{store}@")).is_err() && with(&format!("{store}2@v")).is_err());
     for f in ["nightly", "hourly", "identity", "signing", "state"] {
         let p = d.path().join(f);
         let was = std::fs::metadata(&p).unwrap().permissions();

@@ -91,7 +91,7 @@ pub(crate) async fn run_by(
         Some(_) if clock.is_some() || !inv.nightly_listed || scratch.is_none() => {}
         Some(c) => {
             let ran = checks::run(s, work, &inv, &mut notes, &store, c, now).await;
-            problems.append(&mut ran.context("checking")?);
+            ran.context("checking")?;
         }
     }
 
@@ -121,6 +121,7 @@ pub(crate) async fn run_by(
             .iter()
             .map(|b| format!("nothing was deleted: {b}")),
     );
+    problems.extend(alerts::unsure(&inv, &plan, &notes, now));
     problems.extend(rules::unread(&inv, &notes.verdicts(), now).given_up);
     problems.extend(odd_locks(&inv, now));
     if !inv.strangers.is_empty() {
@@ -254,7 +255,22 @@ fn blocks(inv: &Inventory, notes: &Notes, fault: Option<&String>, clock: &Clock)
         why.push(format!("{c}; no lock was extended either"));
     }
     if notes.rebuilding {
-        why.push("not every item has been checked since the notes began".into());
+        let unsure = alerts::unsure(
+            inv,
+            &rules::plan(inv, &notes.verdicts(), clock.now()),
+            notes,
+            clock.now(),
+        );
+        let hint = match unsure.is_empty() {
+            true => "",
+            false => {
+                ": checks that come to nothing hold it up, each named in the report; mend what stops \
+                 them, or give those copies up in discard_records"
+            }
+        };
+        why.push(format!(
+            "not every item has been checked since the notes began{hint}"
+        ));
     }
     let vanished = notes::vanished(notes, &listed(inv), clock.start());
     if vanished > 0 {

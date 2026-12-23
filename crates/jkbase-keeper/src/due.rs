@@ -5,6 +5,12 @@
 //!
 //! While the notes are being rebuilt nothing may be deleted, so retired items are checked too,
 //! until each item has a good copy or all of its copies have been looked at.
+//!
+//! **A copy whose check never ends in a verdict** (it hangs, it needs more memory than there is)
+//! gives way to the item's others: of those without one, the longest untried goes next. It is
+//! never taken as looked at on its own account, however often it was tried: a person reads of it
+//! every day ([`crate::alerts::unsure`]), and mends the check or gives the copy up in
+//! `discard_records`.
 
 use crate::checker::CopyKind;
 use crate::notes::{Checked, Notes};
@@ -31,11 +37,24 @@ pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u3
         let n = notes.copies.get(&copy(i).name)?;
         n.checked.as_ref()
     };
-    // A copy that arrived during the run is tomorrow's.
-    let usable = |i: &&u32| !copy(**i).late && !copy(**i).gone;
-    let copies: Vec<u32> = item.copies.iter().filter(usable).copied().collect();
+    let last_unsure = |i: u32| {
+        let n = notes.copies.get(&copy(i).name);
+        n.and_then(|n| n.unsure.as_ref()).map(|u| u.last)
+    };
+    // A copy that arrived during the run is tomorrow's. One given up isn't tried in vain again.
+    let usable = |i: &u32| {
+        let c = copy(*i);
+        let given_up = c.discarded && last_unsure(*i).is_some();
+        !(c.late || c.gone || given_up)
+    };
+    let copies: Vec<u32> = item.copies.iter().copied().filter(usable).collect();
     let newest = *copies.last()?;
-    let unchecked = || copies.iter().rev().copied().find(|i| checked(*i).is_none());
+    // The first of the least: the newest, among those never tried.
+    let untried = |of: &[u32]| {
+        let none = of.iter().rev().copied().filter(|i| checked(*i).is_none());
+        none.min_by_key(|i| last_unsure(*i))
+    };
+    let unchecked = || untried(&copies);
     let whole = |i: u32| Some((i, Depth::Whole));
     if item.retired.is_some() {
         let wanted = notes.rebuilding && item.newest_good.is_none();
@@ -49,9 +68,11 @@ pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u3
     };
     // After a bad one, back through whatever nobody looked at since the good one: a newer copy
     // that opens must not age out unseen behind it.
-    let since = || copies.iter().rev().copied().take_while(|i| *i != good);
-    let bad_since = since().any(|i| checked(i).is_some_and(|c| !c.good));
-    if bad_since && let Some(i) = since().find(|i| checked(*i).is_none()) {
+    let place = |i: u32| item.copies.iter().position(|o| *o == i);
+    let first = copies.partition_point(|i| place(*i) <= place(good));
+    let since = &copies[first..];
+    let bad_since = since.iter().any(|i| checked(*i).is_some_and(|c| !c.good));
+    if bad_since && let Some(i) = untried(since) {
         return whole(i);
     }
     let every = matches!(
@@ -77,11 +98,11 @@ fn older(c: Option<&Checked>, than: u64, now: u64) -> bool {
 }
 
 /// Whether every item has been checked again, so that the notes can be relied on: each has a
-/// good copy, or none of its copies is unchecked.
+/// good copy, or none of its copies is unchecked but those a person gave up.
 pub fn all_checked(inv: &Inventory, plan: &Plan, notes: &Notes) -> bool {
     let checked = |c: &CopyView| {
         let n = notes.copies.get(&c.name);
-        n.is_some_and(|n| n.checked.is_some())
+        c.discarded || n.is_some_and(|n| n.checked.is_some())
     };
     plan.items.values().any(|i| !i.copies.is_empty())
         && plan.items.values().all(|item| {

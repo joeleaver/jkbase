@@ -16,6 +16,7 @@ pub mod checker;
 pub mod checks;
 pub mod clock;
 pub mod config;
+pub mod disk;
 pub mod due;
 pub mod growth;
 pub mod keys;

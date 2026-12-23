@@ -152,12 +152,13 @@ fn resolve(f: File) -> Result<Setup> {
     ensure!(f.check_mem_mib >= 256, "check_mem_mib must be 256 or more");
     for d in &f.discard_records {
         ensure!(
-            d.split_once('@')
-                .is_some_and(|(n, v)| [names::RECORDS, names::RETIRE_NOTES]
-                    .iter()
-                    .any(|p| n.starts_with(p))
-                    && !v.is_empty()),
-            "discard_records: {d:?} isn't r/<name>@<version> or t/<name>@<version>"
+            d.split_once('@').is_some_and(|(n, v)| {
+                let sealed = [names::RECORDS, names::RETIRE_NOTES];
+                let ours = n == names::CONTROL_STORE || sealed.iter().any(|p| n.starts_with(p));
+                ours && !v.is_empty()
+            }),
+            "discard_records: {d:?} isn't r/<name>@<version>, t/<name>@<version> or {}@<version>",
+            names::CONTROL_STORE
         );
     }
     private_dir(&f.state_dir, 0o077)?;

@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use jkbase_keeper::keys::{KeyKind, new_key, public_key};
 use jkbase_keeper::vm::VmChecker;
-use jkbase_keeper::{config, run};
+use jkbase_keeper::{config, disk, run};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -43,6 +43,15 @@ enum Command {
         kind: KeyKind,
         file: PathBuf,
     },
+    /// Print the systemd drop-in that caps a unit's I/O on the spinning disks under these
+    /// directories; nothing if none of them spins. tools/install-keeper-check.sh installs it.
+    DiskLimits {
+        /// Whatever the disk is.
+        #[arg(long)]
+        always: bool,
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -59,6 +68,11 @@ fn start(command: Command) -> Result<ExitCode> {
     match command {
         Command::NewKey { kind, out } => println!("{}", new_key(kind, &out)?),
         Command::PublicKey { kind, file } => println!("{}", public_key(kind, &file)?),
+        Command::DiskLimits { always, dirs } => {
+            if let Some(text) = disk::drop_in("/sys".as_ref(), &dirs, always)? {
+                print!("{text}");
+            }
+        }
         Command::Run { config, dry_run } => return daily(&config, dry_run),
     }
     Ok(ExitCode::SUCCESS)

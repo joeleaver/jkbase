@@ -9,10 +9,10 @@
 //! never gets here.
 //!
 //! **What is left for the checker:**
-//! - a database's tar opens in the engine that would restore it, and reads whole; a disk passes a file-system check; the control store
-//!   opens as one;
+//! - a database's tar opens in the engine that would restore it, and reads whole; a disk passes a
+//!   file-system check; the control store opens as one and could move to a new host;
 //! - a files index parses, in one of [`jkbase_backup::record::INDEX_LAYOUTS`], holds
-//!   [`CopyFiles::index_seq`], and names no local segment without a part of the same size and no
+//!   [`CopyFiles::index_seq`], and names no local segment without a part listed with the same facts and no
 //!   remote (slow-tier) segment as a part (jkbase_backup::record, module docs);
 //! - a mail tree parses and every body it names is a part.
 
@@ -34,8 +34,9 @@ pub enum CopyKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Part {
     pub id: ObjectId,
-    /// Its opened, decoded size.
-    pub data_size: u64,
+    /// The digest of what its list says of it ([`jkbase_common::copy_check::PartFacts`]): the
+    /// index must say the same.
+    pub facts: [u8; 32],
 }
 
 /// A decrypted copy on local disk. The files are the checker's to read, never to write; the

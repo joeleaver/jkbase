@@ -125,7 +125,7 @@ fn a_busy_unit_is_asked_again() {
 fn the_vm_is_told_what_the_copy_must_hold() {
     let part = |i: u8| Part {
         id: ObjectId::from_bytes([i; 16]),
-        data_size: i as u64 * 1000,
+        facts: [i * 10; 32],
     };
     let rig = Rig::new(|laid, order| {
         let q = std::fs::read(laid.join("question")).unwrap();
@@ -137,9 +137,9 @@ fn the_vm_is_told_what_the_copy_must_hold() {
             index_seq: Some(9),
             parts: 2,
         };
-        let table = &q[512..512 + 48];
-        let sizes = [3, 5].map(|i| jkbase_common::copy_check::part_size(table, &[i; 16]));
-        let ok = head == want && sizes == [Some(3000), Some(5000)] && order.seconds == 60;
+        let table = &q[512..512 + 96];
+        let facts = [3, 5].map(|i| jkbase_common::copy_check::part_facts(table, &[i; 16]));
+        let ok = head == want && facts == [Some([30; 32]), Some([50; 32])] && order.seconds == 60;
         let ok = ok && !order.database && order.mem_mib == 512;
         std::fs::write(laid.join("answer"), Answer::Bad(ok.to_string()).encode()).unwrap();
         reply(End::Exited)

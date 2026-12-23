@@ -3,12 +3,46 @@
 //! had a copy isn't in any bucket, so the server's late-copy check covers that.
 
 use crate::notes::Notes;
-use crate::rules::Plan;
-use crate::view::{DAY, Inventory};
+use crate::rules::{NAMED, Plan};
+use crate::view::{DAY, Inventory, at};
 use jkbase_backup::report::Alert;
 
 const NO_NEW: u64 = 2 * DAY;
 const NO_GOOD: u64 = 10 * DAY;
+
+/// Copies whose last checks came to nothing, in words, the first [`NAMED`] by name: every day,
+/// whether or not one was tried today. Only those that matter: none newer is good, and somebody
+/// still waits for a verdict.
+pub fn unsure(inv: &Inventory, plan: &Plan, notes: &Notes, now: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in plan.items.values() {
+        if item.retired.is_some() && (!notes.rebuilding || item.newest_good.is_some()) {
+            continue;
+        }
+        for i in item.copies.iter().rev() {
+            let c = &inv.copies[*i as usize];
+            let unsure = notes.copies.get(&c.name).and_then(|n| n.unsure.as_ref());
+            if let Some(u) = unsure.filter(|_| !c.gone && !c.discarded) {
+                let name = at(&c.name.record, &c.name.version_id);
+                let days = now.saturating_sub(u.since) / DAY;
+                let long = match days {
+                    0 => String::new(),
+                    _ => format!("; no check of it has come to an end for {days} days"),
+                };
+                out.push(format!("{name} couldn't be checked: {}{long}", u.why));
+            }
+            if Some(*i) == item.newest_good {
+                break;
+            }
+        }
+    }
+    if out.len() > NAMED {
+        let more = out.len() - NAMED;
+        out.truncate(NAMED);
+        out.push(format!("{more} more copies couldn't be checked"));
+    }
+    out
+}
 
 /// Only for a complete listing: in a partial one every item could look late.
 pub fn about_copies(inv: &Inventory, plan: &Plan, notes: &Notes, now: u64) -> Vec<Alert> {
