@@ -14,11 +14,11 @@ const NO_GOOD: u64 = 10 * DAY;
 pub fn about_copies(inv: &Inventory, plan: &Plan, notes: &Notes, now: u64) -> Vec<Alert> {
     let mut out = Vec::new();
     for (&subject, item) in &plan.items {
-        if item.note_ignored {
-            out.push(Alert::NoteIgnored { subject });
-        }
         if item.retired.is_some() {
             continue;
+        }
+        if item.note_ignored {
+            out.push(Alert::NoteIgnored { subject });
         }
         let uploaded = |i: u32| inv.copies[i as usize].at.uploaded;
         let (Some(&oldest), Some(&newest)) = (item.copies.first(), item.copies.last()) else {

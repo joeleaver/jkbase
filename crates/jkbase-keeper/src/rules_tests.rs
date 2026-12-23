@@ -225,6 +225,29 @@ fn a_copy_after_the_note_overrules_it() {
 }
 
 #[test]
+fn an_overruled_note_does_not_shorten_a_later_ones_days() {
+    let (mut m, item) = (Make::default(), ItemId::random());
+    let last = m.nightly(item, 40, Some(true));
+    m.note(item, 31);
+    let late = m.copy(Side::Hourly, item, 25, None);
+    m.note(item, 20);
+    m.inv.notes[0].at.lock.until = NOW + DAY;
+    let p = m.plan();
+    let of = &p.items[&Subject::Item(item)];
+    assert_eq!(of.retired, Some(NOW - 20 * DAY));
+    // Without the late copy the first note, 31 days old, would hold: and the last copy go today.
+    assert_eq!(p.keep[late as usize], Some(Keep::Always));
+    assert!(p.due_copies.is_empty() && p.due_notes.is_empty());
+    assert!(p.extend_copies.is_empty());
+    m.inv.notes[0].at.lock.until = NOW;
+    assert_eq!(m.plan().due_notes, [0]);
+    m.inv.notes[0].gone = true;
+    let p = m.plan();
+    assert_eq!(p.due_copies, [late]);
+    assert_eq!(p.keep[last as usize], Some(Keep::Until(NOW + 10 * DAY)));
+}
+
+#[test]
 fn a_note_for_an_unknown_item_touches_nothing() {
     let mut m = Make::default();
     let control = m.nightly(ItemId::random(), 90, Some(true));

@@ -55,7 +55,7 @@ pub struct Item {
     pub newest: u64,
     /// When its retire note arrived, if one holds.
     pub retired: Option<u64>,
-    /// Only notes older than its newest copy: they are ignored, and a person is told.
+    /// A note is older than its newest copy, and so is ignored: whether or not a later one holds.
     pub note_ignored: bool,
     pub newest_good: Option<u32>,
     /// The newest ever called good: what the item would be restored from if all else failed.
@@ -132,9 +132,6 @@ fn items(inv: &Inventory, verdicts: &Verdicts) -> BTreeMap<Subject, Item> {
             item.note_ignored = true;
         }
     }
-    for item in items.values_mut() {
-        item.note_ignored &= item.retired.is_none();
-    }
     items
 }
 
@@ -174,7 +171,8 @@ fn keep(
             *slot = (*slot).max(Some(kept));
         }
         // A copy that overrules a note stays until the note is gone, or the note would hold
-        // again and retire a live item. The newest is enough.
+        // again: and retire a live item, or cut short the 30 days a later note began. The newest
+        // is enough.
         if item.note_ignored {
             let of_item = copies(inv).filter(|(_, c)| c.subject == *subject);
             if let Some((i, _)) = of_item.max_by_key(|(_, c)| c.at.uploaded) {
