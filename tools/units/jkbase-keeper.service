@@ -25,8 +25,12 @@ TimeoutStartSec=23h
 Nice=19
 CPUSchedulingPolicy=batch
 CPUWeight=10
+# On a spinning disk only the hard cap in jkbase-keeper.service.d/10-disk.conf counts, which
+# tools/install-keeper-check.sh writes for this host's disks; these two help elsewhere.
 IOSchedulingClass=idle
 IOWeight=10
+# Out of memory, it goes before any tenant's VM; its check VM before it.
+OOMScoreAdjust=900
 # About a million files and their names fit well inside; above it the keeper is killed, never a VM.
 MemoryMax=2G
 MemorySwapMax=0

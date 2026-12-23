@@ -29,7 +29,7 @@ lock is over and no copy still in the bucket names it.
 
 | In the report | What to do |
 |---|---|
-| not every item has been checked since the notes began | Wait. On the first run, or after its notes were lost, it checks every item first. |
+| not every item has been checked since the notes began | Wait. On the first run, or after its notes were lost, it checks every item first. If a check never comes to an end, see "A copy that never gets a verdict" below. |
 | part of a listing or a lock couldn't be read | Nothing, if it is gone the next day. Otherwise check the key's permissions. |
 | a record can't be opened | It is damaged, junk, or written by a newer server: then **update the keeper**. Nobody knows what it names, so nothing at all is deleted. If you are sure it is worthless, add `name@version`, as the report gives it, to `discard_records`. The same goes for a retire note (`t/…`) and for an odd name. |
 | a copy names a **damaged** part list: it isn't there, or its bytes aren't what was sent | Nobody can restore that copy. Look for the cause. Deletion goes on by itself once every run for 7 days has found it so, or sooner if you add the copy to `discard_records`. The report names it daily for as long as the copy is there. |
@@ -47,9 +47,16 @@ seen to name.
 **Junk can stop deletion.** The server's key can upload anything, so a broken or broken-into server can write records nobody
 can open. That costs money, as old copies stay, but loses nothing. The alert names each object (the first 20, and how many).
 
-**A kind of copy this keeper can't check** is never called good or bad. Its newest copy is kept, older ones go after their 30
-days, and the report says so every day: update the keeper. After lost notes, such an item also holds up all deletion, since
-it can't be checked again.
+A copy that can't be checked (below) no longer counts as unchecked, and isn't tried again. The control store's copies can
+be named too: `control-store@version`.
+
+**A copy that never gets a verdict:** its check hangs, dies, runs out of memory, or the copy is of a kind or format newer
+than this keeper. It is never called good or bad, and nothing is concluded from how often it was tried. The report names it
+every day, with the reason and since when, until it is checked, a newer copy of the item is good, or you give it up; the
+item's other copies get their turn meanwhile. Its newest copy is kept, older ones go after their 30 days. Usually this holds
+up nothing. **On the first run, or after lost notes, it holds up all deletion,** without an end of its own: the keeper can't
+tell whether an older copy is the last good one. Mend the cause (update the keeper, give the VM more memory), or add the
+copy to `discard_records`: that ends the wait and deletes nothing by itself.
 
 ## Keys
 
@@ -106,7 +113,10 @@ sudo install -m 0600 -o jkbase-keeper -g jkbase-keeper /dev/null /etc/jkbase-kee
 sudo install -m 0600 -o jkbase-keeper -g jkbase-keeper /dev/null /etc/jkbase-keeper/keys/hourly
 ```
 
-The script also turns on the check VM's socket. It starts nothing else, and doesn't enable the keeper.
+The script also turns on the check VM's socket. It starts nothing else, and doesn't enable the keeper. If the state directory
+or the engine's layers are on a spinning disk, it caps the I/O of both units there (`10-disk.conf` in each unit's `.d`), with
+the builds' numbers ([build-io-priority-design.md](build-io-priority-design.md)): 60 MiB/s and 120 requests a second each way.
+Run it again after moving either to another disk.
 
 `/etc/jkbase-keeper/config.toml`, owned by root, mode 0644:
 
@@ -163,7 +173,9 @@ Each copy is opened in a Firecracker microVM of its own, which has no network an
 
 **After every update of jkbase, run `tools/install-keeper-check.sh` again:** the guest only knows the index layouts and control-store
 tables of the version it was built from, and answers "could not tell" about newer ones. `tools/deploy-server.sh` does it by itself on a
-machine that has the keeper, and warns if the keeper is running at that moment: then run it by hand afterwards.
+machine that has the keeper. While the keeper runs, the script changes nothing, says so and exits with 75: then run it by hand
+afterwards. It holds the keeper's own lock and stops its timer meanwhile, so no run starts on half an install; one that came due
+starts right after. `tools/install-keeper-check-test.sh` tries this under made-up names.
 
 **Disk:** while a copy is checked, `/var/lib/jkbase-keeper/work` holds the copy and the VM's scratch disk: three times the copy and
 512 MiB for a database, a quarter of it and 256 MiB for the others. Without that much above `keep_free_gib` the copy isn't checked.
@@ -172,11 +184,15 @@ machine that has the keeper, and warns if the keeper is running at that moment: 
 `sudo systemctl edit jkbase-keeper-check@.service`.
 
 **Time:** a check gets 10 minutes, and another second for every 2 MiB of a database or 256 KiB of the others, at one processor's worth
-of work and idle disk priority. On a development machine with a fast disk, starting and ending the VM took about 0.4 s, a 64 MiB index
+of work and, on a spinning disk, within the cap above. Under that cap a database is read and written at a few MiB of its size a
+second. On a development machine with a fast disk, starting and ending the VM took about 0.4 s, a 64 MiB index
 1.2 s and a 550 MiB database 7 s, nearly all of it processor time. With 256 MiB of memory instead of 2048, a 130 MiB index took 5 s and the same database 10 s.
 
+**Memory running out on the host:** the kernel ends the check VM first, then the keeper, before any tenant's VM. The copy is
+tried again the next day.
+
 **What went wrong** is in the keeper's report, and in `journalctl -u 'jkbase-keeper-check@*'`. `tools/keeper-check-onbox.sh` tries good
-and damaged copies of every kind, and misbehaving guests, in real VMs on a development machine.
+and damaged copies of every kind, and misbehaving guests, in real VMs on a development machine, and looks from inside the unit for anything of the host's.
 
 ## Living with it
 

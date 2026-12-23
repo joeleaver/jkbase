@@ -432,18 +432,19 @@ Each copy gets a Firecracker microVM of its own (`crates/jkbase-copycheck`), whi
 and the list of its parts, both read-only, an empty scratch disk, and a 4 KiB drive for its answer: good, bad or "could not tell", and why.
 
 **systemd is the jailer.** The keeper connects to a socket only it can open; systemd starts one instance of `jkbase-keeper-check@.service` for it, as a user
-that exists only that long, with `/dev/kvm`, no capability, no network, and a root directory holding nothing but the VM's own files. The keeper passes the
+that exists only that long, with `/dev/kvm`, no capability, no network, and an empty root directory into which only the VM's own files are mounted. The keeper passes the
 drives as open descriptors. No code of ours runs as root. Two other ways were turned down: putting the keeper in the `kvm` group, because whoever broke out of the VM
 would then be the user that holds the keys that open and delete backups; and a root helper with Firecracker's own jailer, because that is root code handling tenants' files.
 
 **The answer is the tenant's word.** A copy that takes over its VM can call itself good, and no more: the answer is a fixed block, read by hand, and counts only
 for the copy that VM was given. Anything that isn't exactly an answer, and a VM that hangs, dies, runs out of memory or never starts, is "could not tell".
-That is never recorded as good or bad, a person is told, and it is tried again the next day.
+So is the engine being killed at any point, and any table, field or format this version doesn't know. None of that is ever recorded as good or bad:
+a person is told every day until a check comes to an end, and only a person can give such a copy up (docs/keeper.md).
 
 | Kind | Good means |
 |---|---|
-| Files index, layouts 4 to 6 | The database passes its integrity check (a checksum on every page), every rule a restore holds it to is kept, and every part it names is in the copy at its size. |
-| Control store | The same integrity check, every table is one we know and every row is read, projects, keys, secrets, domains and the like parse, and the store opens. |
+| Files index, layouts 4 to 6 | The database passes its integrity check (a checksum on every page), every rule a restore holds it to is kept, and the index and the part lists say the same of every part: file, version, sizes, checksums and encoding, compared as a restore compares them. |
+| Control store | The same integrity check, every table is one we know and every row is read, projects, keys, secrets, domains and the like parse, the store opens, and it moves to a new host by the restore's own code, all but opening the data keys. |
 | Managed database | The engine this host would restore it with restores it, exports all of it, and still has the whole log and the last version the backup lists. |
 | Disk, mail | Not in backups yet, so the keeper has no check for them. |
 

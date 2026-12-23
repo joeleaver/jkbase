@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The backup keeper's check, in real microVMs under the real units (docs/keeper.md, "The check
 # VM"): a good and several damaged copies of every kind, an engine too old, and guests that hang,
-# flood, lie or leave. Made-up data only. Needs KVM, systemd, sudo, `gcc -static`, and what
+# flood, lie or leave. Also what can be seen from inside the unit, and that its disk cap and its
+# place in line for the kernel's out-of-memory killer hold. Made-up data only. Needs KVM, systemd, sudo, `gcc -static`, and what
 # tools/dev provides (Firecracker, kernel, baselayers, the engine binary).
 #
 #   tools/keeper-check-onbox.sh             the cases
@@ -37,9 +38,10 @@ LIVE="$(mktemp -d "/dev/shm/$ID.XXXXXX")"
 SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
 cleanup() {
     sudo systemctl stop "$ID-*.socket" "$ID-*.service" 2>/dev/null || true
-    sudo rm -f /run/systemd/system/"$ID"-*
+    sudo rm -rf /run/systemd/system/"$ID"-*
     sudo systemctl daemon-reload
-    rm -rf "$DIR" "$LIVE"
+    # systemd made the places to mount on, as root.
+    sudo rm -rf "$DIR" "$LIVE"
 }
 trap cleanup EXIT
 
@@ -52,6 +54,7 @@ FC_DIR="$FC_DIR" MUSL_BIN="$MUSL_BIN" OUT="$DIR/real.lib" tools/build-keeper-che
 # unit <name> <lib dir> <layers dir>: the installed units, but for paths, names and the user.
 unit() {
     local u="$ID-$1"
+    sudo install -d -m 0755 -o root -g root "$2.root"
     sed -e "s|/run/jkbase-keeper-check.sock|$DIR/$1.sock|" \
         -e "s|=jkbase-keeper\$|=$(id -un)|" \
         tools/units/jkbase-keeper-check.socket | sudo tee "/run/systemd/system/$u.socket" >/dev/null
@@ -62,7 +65,15 @@ unit() {
 unit real "$DIR/real.lib" "$LAYERS"
 unit old-engine "$DIR/real.lib" "$OLD_LAYERS"
 unit no-engine "$DIR/real.lib" "$DIR/nothing"
-units=(real old-engine no-engine)
+unit capped "$DIR/real.lib" "$LAYERS"
+units=(real old-engine no-engine capped)
+mkdir "$DIR/probe.lib"
+gcc -static -O1 -DPROBE -o "$DIR/probe.lib/start" tools/keeper-check-guests.c
+unit probe "$DIR/probe.lib" "$LAYERS"
+# The same with a root that isn't one, so the probe is known to see something.
+unit probe-host "$DIR/probe.lib" "$LAYERS"
+sudo sed -i 's|^RootDirectory=.*|TemporaryFileSystem=/:ro|' "/run/systemd/system/$ID-probe-host@.service"
+units+=(probe probe-host)
 for mode in hang flood early rubbish lie; do
     mkdir -p "$DIR/$mode.root/dev" "$DIR/$mode.lib"
     gcc -static -O1 -D"${mode^^}" -o "$DIR/$mode.root/init" tools/keeper-check-guests.c
@@ -71,6 +82,15 @@ for mode in hang flood early rubbish lie; do
     mkfs.ext4 -F -q -O ^has_journal -d "$DIR/$mode.root" "$DIR/$mode.lib/check.ext4"
     unit "$mode" "$DIR/$mode.lib" "$LAYERS"
     units+=("$mode")
+done
+# As the installer does it, but whatever the disk is.
+KEEPER_BIN="$($CARGO build -p jkbase-keeper --bin jkbase-keeper --message-format json |
+    python3 -c 'import json,sys
+for m in map(json.loads, sys.stdin):
+    if m.get("executable") and m["target"]["name"] == "jkbase-keeper": print(m["executable"])')"
+"$KEEPER_BIN" disk-limits --always "$DIR" "$LAYERS" >"$DIR/disk.conf"
+for u in capped hang; do
+    sudo install -D -m 0644 "$DIR/disk.conf" "/run/systemd/system/$ID-$u@.service.d/10-disk.conf"
 done
 chmod 0711 "$DIR"
 sudo systemctl daemon-reload
@@ -97,9 +117,41 @@ sed -e "s|=jkbase-keeper\$|=$(id -un)|" -e '/^StateDirectory/d' \
     tools/units/jkbase-keeper.service |
     sudo tee "/run/systemd/system/$ID-keeper.service" >/dev/null
 sudo systemctl daemon-reload
+# What the kernel holds a running check to: looked up while the guest that hangs does.
+limits_of_hang() {
+    local procs cg
+    for _ in $(seq 9000); do
+        for procs in /sys/fs/cgroup/system.slice/system-*"${ID}"*hang*.slice/*/cgroup.procs; do
+            cg="$(dirname "$procs")"
+            [ -s "$procs" ] || continue
+            {
+                echo "io.max $(cat "$cg/io.max")"
+                while read -r p; do echo "oom $(cat "/proc/$p/oom_score_adj")"; done <"$procs"
+            } >"$DIR/limits.new" 2>/dev/null || continue
+            mv "$DIR/limits.new" "$DIR/limits"
+            return
+        done
+        sleep 0.1
+    done
+}
+if [ "$TEST" = copies_are_judged_in_a_real_vm ]; then
+    limits_of_hang &
+    WATCHER=$!
+fi
 rc=0
 sudo systemctl start "$ID-keeper.service" || rc=$?
 cat "$DIR/log"
+if [ -n "${WATCHER:-}" ]; then
+    kill "$WATCHER" 2>/dev/null || true
+    wait "$WATCHER" 2>/dev/null || true
+    if grep -Eq '^io.max [0-9]+:[0-9]+ rbps=62914560 wbps=62914560 riops=120 wiops=120$' "$DIR/limits" &&
+        grep -q '^oom 1000$' "$DIR/limits" && ! grep '^oom' "$DIR/limits" | grep -qv ' 1000$'; then
+        echo "ok   the disk cap and the out-of-memory order hold"
+    else
+        echo "FAIL the unit's limits: $(cat "$DIR/limits" 2>&1)"
+        rc=1
+    fi
+fi
 echo "What the units used:"
 sudo journalctl -q --no-pager -o cat --since "$SINCE" -u "$ID-real@*" 2>/dev/null |
     grep -i consumed | tail -5 || true

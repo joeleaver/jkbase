@@ -227,7 +227,8 @@ while :; do
 done
 
 # The backup keeper's check VM knows the index layouts and tables of the version it was built from
-# (docs/keeper.md). Not essential to the deploy: an old one answers "could not tell".
+# (docs/keeper.md). Not essential to the deploy: an old one answers "could not tell". While the
+# keeper runs it is left as it is.
 if [ -x /usr/local/bin/jkbase-keeper ]; then
     echo "Updating the backup keeper and its check VM..."
     (cd "$HOME/jkbase" && FC_DIR="$HOME/.firecracker" ./tools/install-keeper-check.sh) ||
