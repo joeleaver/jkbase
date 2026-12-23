@@ -135,23 +135,21 @@ fn control(dir: &Path) -> Sample {
     }
 }
 
-async fn index(dir: &Path, objects: u64) -> Sample {
+async fn index(dir: &Path, objects: u64, row: usize, batches: usize) -> Sample {
     let live = live(dir).join(format!("index-{objects}"));
     let s = ObjectStore::open(&live).unwrap();
     s.create_bucket("made-up").await.unwrap();
     let mut parts = Vec::new();
+    let made_up = format!("text/{}", "x".repeat(row));
     for i in 0..objects {
         let body = vec![b'x'; 1 + i as usize % 300];
         let key = format!("a/made-up/key/{i:08}");
-        s.put_object("made-up", &key, &body[..], "text/plain", None)
+        s.put_object("made-up", &key, &body[..], &made_up, None)
             .await
             .unwrap();
     }
-    loop {
+    for _ in 0..batches {
         let jobs = s.next_backup_batch(1000).await.unwrap();
-        if jobs.is_empty() {
-            break;
-        }
         for job in jobs {
             for seg in &job.segments {
                 let id = ObjectId::from_bytes((parts.len() as u128 + 1).to_be_bytes());
@@ -255,12 +253,12 @@ impl Engine {
     }
 }
 
-fn database(dir: &Path, posts: u64) -> Sample {
+fn database(dir: &Path, posts: u64, body: usize) -> Sample {
     let e = Engine::start(&live(dir).join(format!("db-{posts}")));
     let post = |i: u64| {
         let q = format!(
             "Post.create({{ title: \"made up {i:08}\", body: \"{}\" }})",
-            format!("{:x}", (i as u128 + 7).pow(5)).repeat(1024 / 16)
+            format!("{:x}", (i as u128 + 7).pow(5)).repeat(body / 16)
         );
         let said = e.ask(
             "POST",
@@ -342,7 +340,7 @@ async fn control_cases(b: &mut Bench) {
 async fn index_cases(b: &mut Bench) {
     use Want::*;
     const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
-    let c = index(&b.dir, 300).await;
+    let c = index(&b.dir, 300, 10, 1).await;
     b.check("files index", "real", &c, Good, DAY).await;
     let layout = |v: u64| {
         move |p: &Path| {
@@ -394,7 +392,7 @@ async fn index_cases(b: &mut Bench) {
 
 async fn database_cases(b: &mut Bench) {
     use Want::*;
-    let c = database(&b.dir, 3000);
+    let c = database(&b.dir, 3000, 1024);
     b.check("database", "real", &c, Good, DAY).await;
     // The engine writes its log out before a backup, so little is left in it to harm: a record
     // that makes no sense at its end is what a torn one looks like.
@@ -518,8 +516,8 @@ async fn copies_are_judged_in_a_real_vm() {
 async fn what_a_large_copy_costs() {
     let dir = PathBuf::from(std::env::var("KEEPER_ONBOX").unwrap());
     std::fs::create_dir_all(dir.join("work")).unwrap();
-    let ix = index(&dir, env("KEEPER_ONBOX_OBJECTS", 100_000)).await;
-    let db = database(&dir, env("KEEPER_ONBOX_POSTS", 300_000));
+    let ix = index(&dir, env("KEEPER_ONBOX_OBJECTS", 200_000), 3000, 5).await;
+    let db = database(&dir, env("KEEPER_ONBOX_POSTS", 60_000), 8192);
     let mut b = Bench {
         dir,
         failed: vec![],

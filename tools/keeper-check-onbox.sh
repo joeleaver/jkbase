@@ -7,6 +7,8 @@
 #   tools/keeper-check-onbox.sh             the cases
 #   tools/keeper-check-onbox.sh --measure   what a large index and database cost
 #
+# KEEPER_ONBOX_MEM (MiB for the VM), _OBJECTS and _POSTS (how large) change what is measured.
+#
 # Units go to /run/systemd/system under a name of this run's own, files to a directory of its
 # own; both are removed at the end. Touches no installed keeper.
 set -euo pipefail
@@ -20,7 +22,14 @@ ENGINE="${ENGINE:-$FC_DIR/assets/rhypedb-server}"
 OLD_LAYERS="${OLD_LAYERS:-$FC_DIR/baselayers-prev-19cb1645}"
 CARGO="${CARGO:-cargo}"
 TEST=copies_are_judged_in_a_real_vm
-[ "${1:-}" = --measure ] && TEST=what_a_large_copy_costs
+PROFILE=()
+KEEPER_MEM=2G
+if [ "${1:-}" = --measure ]; then
+    TEST=what_a_large_copy_costs
+    # Making a large copy is the slow part, and is no part of the keeper: a fast build, more room.
+    PROFILE=(--release)
+    KEEPER_MEM=8G
+fi
 
 ID="jkchk$$"
 DIR="$(mktemp -d "${TMPDIR:-/var/tmp}/$ID.XXXXXX")"
@@ -67,14 +76,34 @@ chmod 0711 "$DIR"
 sudo systemctl daemon-reload
 for u in "${units[@]}"; do sudo systemctl start "$ID-$u.socket"; done
 
+BIN="$($CARGO test "${PROFILE[@]}" -p jkbase-keeper --lib --no-run --message-format json |
+    python3 -c 'import json,sys
+for m in map(json.loads, sys.stdin):
+    if m.get("executable") and m["target"]["name"] == "jkbase_keeper": print(m["executable"])')"
+install -m0755 "$BIN" "$DIR/keeper-test"
+install -m0755 "$ENGINE" "$DIR/engine"
+{
+    echo "KEEPER_ONBOX=$DIR"
+    echo "KEEPER_ONBOX_LIVE=$LIVE"
+    echo "KEEPER_ONBOX_ENGINE=$DIR/engine"
+    env | grep -E '^KEEPER_ONBOX_(MEM|OBJECTS|POSTS)=' || true
+} >"$DIR/env"
+: >"$DIR/log"
+# The keeper's side runs in the keeper's own sandbox too: the real unit, but for who and where.
+sed -e "s|=jkbase-keeper\$|=$(id -un)|" -e '/^StateDirectory/d' \
+    -e "s|^ReadWritePaths=.*|BindPaths=$DIR $LIVE|" -e "s|^MemoryMax=.*|MemoryMax=$KEEPER_MEM|" \
+    -e "s|^ExecStart=.*|ExecStart=$DIR/keeper-test $TEST --ignored --nocapture|" \
+    -e "s|^\[Service\]|&\nStandardOutput=append:$DIR/log\nStandardError=append:$DIR/log\nEnvironmentFile=$DIR/env|" \
+    tools/units/jkbase-keeper.service |
+    sudo tee "/run/systemd/system/$ID-keeper.service" >/dev/null
+sudo systemctl daemon-reload
 rc=0
-KEEPER_ONBOX="$DIR" KEEPER_ONBOX_LIVE="$LIVE" KEEPER_ONBOX_ENGINE="$ENGINE" \
-    $CARGO test -p jkbase-keeper --lib "$TEST" -- \
-    --ignored --nocapture || rc=$?
+sudo systemctl start "$ID-keeper.service" || rc=$?
+cat "$DIR/log"
 echo "What the units used:"
 sudo journalctl -q --no-pager -o cat --since "$SINCE" -u "$ID-real@*" 2>/dev/null |
     grep -i consumed | tail -5 || true
 if [ "$rc" != 0 ]; then
-    journalctl -q --no-pager -o cat --since "$SINCE" -u "$ID-*" 2>/dev/null | tail -40 || true
+    sudo journalctl -q --no-pager -o cat --since "$SINCE" -u "$ID-*" 2>/dev/null | tail -40 || true
 fi
 exit "$rc"
