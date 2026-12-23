@@ -214,7 +214,13 @@ async fn only_a_plain_file_of_bounded_size_is_read() {
     let s = b.look(b.now).await;
     assert_eq!(b.last(), None);
     assert_eq!(s.refused.len(), 4, "{:?}", s.refused);
-    assert!(s.refused[3].contains("too large"));
+    for (said, why) in s
+        .refused
+        .iter()
+        .zip(["link", "regular", "regular", "too large"])
+    {
+        assert!(said.contains(why), "{said}");
+    }
 }
 
 /// P0-RPT-2, over a restart: the last number is the control store's to remember.
