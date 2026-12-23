@@ -82,6 +82,9 @@ fn one_run_at_a_time() {
     let d = tempfile::tempdir().unwrap();
     let held = RunLock::take(d.path()).unwrap();
     assert!(RunLock::take(d.path()).is_err());
+    // What a child being started holds until it execs.
+    let childs = held.held.try_clone().unwrap();
     drop(held);
     RunLock::take(d.path()).unwrap();
+    drop(childs);
 }

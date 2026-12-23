@@ -260,7 +260,7 @@ fn key_pair(path: &Path) -> Result<(String, Zeroizing<String>)> {
 /// Held for a whole run, so two never act on one another's half-done work. Released by the
 /// kernel when the process ends, however it ends.
 pub struct RunLock {
-    _held: std::fs::File,
+    held: std::fs::File,
 }
 
 impl RunLock {
@@ -280,7 +280,17 @@ impl RunLock {
             let e = std::io::Error::last_os_error();
             return Err(e).context("another keeper run is still going");
         }
-        Ok(Self { _held: f })
+        Ok(Self { held: f })
+    }
+}
+
+impl Drop for RunLock {
+    /// Closing the file isn't enough: a child being started by another thread holds a duplicate
+    /// of it until it execs, and the lock with it.
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid descriptor that `held` keeps open; no memory is passed.
+        unsafe { libc::flock(self.held.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
