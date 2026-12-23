@@ -51,8 +51,10 @@ pub(crate) fn wire_db_callbacks(
     }
     // Before the API serves: a restore begun from here on is one this process drives.
     match state.store.fail_running_db_restores(db_restore::CUT_OFF) {
-        Ok(0) => {}
-        Ok(n) => warn!(count = n, "db restores were cut off by the restart"),
+        // The line each would have ended with, for whoever looks for one ("managed-db restore").
+        Ok(cut_off) => cut_off.iter().for_each(|(project, r)| {
+            warn!(%project, backup = %r.backup_id, error = db_restore::CUT_OFF, "managed-db restore failed")
+        }),
         Err(e) => warn!(error = %e, "db restores cut off by the restart still show as running"),
     }
     let db_backup_ctx = DbBackupCtx {
@@ -157,7 +159,22 @@ mod tests {
             shipper: LogShipper::new(logs.clone(), dir.path().join("cursors")),
         };
         let mut state = AppState::new(store.clone(), logs, dir.path().join("hosting"));
-        wire_db_callbacks(&mut state, &planes, dir.path(), None);
+        let log = dir.path().join("log");
+        {
+            let to = Arc::new(std::fs::File::create(&log).unwrap());
+            let sub = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(to)
+                .finish();
+            let _logging = tracing::subscriber::set_default(sub);
+            wire_db_callbacks(&mut state, &planes, dir.path(), None);
+        }
+        let log = std::fs::read_to_string(log).unwrap();
+        let line = log
+            .lines()
+            .find(|l| l.contains("managed-db restore failed"));
+        let line = line.expect("no closing line for the restore");
+        assert!(line.contains("project=p backup=b"), "{line}");
 
         let mode = root.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);

@@ -134,8 +134,8 @@ impl Store {
     }
 
     /// Fail every restore on record as running, for `reason`: at boot nothing drives one any more.
-    /// Returns how many.
-    pub fn fail_running_db_restores(&self, reason: &str) -> Result<usize> {
+    /// Returns them, as they ended, each with its project.
+    pub fn fail_running_db_restores(&self, reason: &str) -> Result<Vec<(String, DbRestore)>> {
         let txn = self.db.begin_write()?;
         let mut cut_off = Vec::new();
         {
@@ -153,7 +153,7 @@ impl Store {
             }
         }
         txn.commit()?;
-        Ok(cut_off.len())
+        Ok(cut_off)
     }
 }
 

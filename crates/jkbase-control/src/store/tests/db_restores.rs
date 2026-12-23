@@ -129,15 +129,16 @@ fn a_restore_cut_off_by_a_database_drop_still_ends() {
 #[test]
 fn what_was_running_at_boot_failed() {
     let (s, _d) = store();
-    assert_eq!(s.fail_running_db_restores("restarted").unwrap(), 0);
+    assert!(s.fail_running_db_restores("restarted").unwrap().is_empty());
     let done = begin(&s, "b");
     s.end_db_restore("p", &done.restore_id, Ok(())).unwrap();
     project(&s, "q", "t");
     s.begin_db_restore("q", "t", "b").unwrap();
 
-    assert_eq!(s.fail_running_db_restores("restarted").unwrap(), 1);
+    let cut_off = s.fail_running_db_restores("restarted").unwrap();
     assert_eq!(last(&s).status, RestoreStatus::Done);
     let q = s.last_db_restore("q").unwrap().unwrap();
+    assert_eq!(cut_off, [("q".to_string(), q.clone())]);
     assert_eq!(q.status, RestoreStatus::Failed);
     assert_eq!(q.reason.as_deref(), Some("restarted"));
     assert!(q.ended_at_ms.is_some());
