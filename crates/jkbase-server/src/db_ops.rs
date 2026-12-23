@@ -1,17 +1,17 @@
 //! Managed-DB executors ([RB*] + console DB tools): the host side of every operation the
 //! control plane drives against a project's in-VM rhypedb — backup PULL into the platform store,
-//! restore PUSH, the nightly backup loop, and the synchronous console ops (query / schema /
-//! status / the owner's `rewrite-covers` pass). All of them reach the DB the same way: wake the
+//! the nightly backup loop, and the synchronous console ops (query / schema /
+//! status / the owner's `rewrite-covers` pass); the restore PUSH is `db_restore`. All of them reach the DB the same way: wake the
 //! VM serving it, then talk to its agent's eth0 `/_jkbase/db/*` seam with the per-deploy splice
 //! secret. The DB stays loopback-only and the admin token never leaves the guest.
 
-use crate::db_backup_store;
+use crate::db_backup_store::BackupStore;
 use crate::db_retention::{nightly_due, to_prune};
 use crate::log_shipper::LogShipper;
 use crate::platform::PlatformState;
 use crate::wake::wake_db_reach;
 use anyhow::{Context, Result};
-use jkbase_control::store::Store;
+use jkbase_control::store::{DbBackup, Store};
 use jkbase_proxy::DomainMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -38,12 +38,9 @@ pub(crate) struct DbBackupCtx {
     pub(crate) domains: DomainMap,
     pub(crate) shipper: Arc<LogShipper>,
     pub(crate) store: Store,
-    pub(crate) backups: Arc<db_backup_store::BackupStore>,
+    pub(crate) backups: Arc<BackupStore>,
     /// Host-wide concurrency bound shared by on-demand + nightly backups.
     pub(crate) backup_sem: Arc<tokio::sync::Semaphore>,
-    /// Per-project in-flight restore guard so two overlapping restores can't corrupt the shared
-    /// staging dir (adversarial-review finding).
-    pub(crate) restoring: Arc<std::sync::Mutex<HashSet<String>>>,
     /// The off-host backup job, if `--backup-config` is set: each completed backup is offered.
     pub(crate) offsite: Option<crate::offsite::Offsite>,
 }
@@ -58,9 +55,24 @@ pub(crate) async fn connect_agent_db_upgrade(
     splice_secret: &str,
     proto: &str,
 ) -> Result<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
+    let stream = connect_agent_socket((vm_ip, 80u16)).await?;
+    let (upgraded, _) = upgrade_agent(stream, vm_ip, path, splice_secret, proto).await?;
+    Ok(upgraded)
+}
+
+/// [`connect_agent_db_upgrade`] over the connected `stream`, and the headers of the agent's `101`.
+pub(crate) async fn upgrade_agent(
+    stream: tokio::net::TcpStream,
+    host: &str,
+    path: &str,
+    splice_secret: &str,
+    proto: &str,
+) -> Result<(
+    hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>,
+    hyper::HeaderMap,
+)> {
     use http_body_util::Full;
     use hyper::body::Bytes;
-    let stream = connect_agent_socket((vm_ip, 80u16)).await?;
     let io = hyper_util::rt::TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
@@ -71,7 +83,7 @@ pub(crate) async fn connect_agent_db_upgrade(
     let req = hyper::Request::builder()
         .method("GET")
         .uri(path)
-        .header("host", vm_ip)
+        .header("host", host)
         .header("connection", "upgrade")
         .header("upgrade", proto)
         .header("x-jkbase-db-secret", splice_secret)
@@ -81,10 +93,11 @@ pub(crate) async fn connect_agent_db_upgrade(
     if resp.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
         anyhow::bail!("agent refused {path} upgrade ({})", resp.status());
     }
+    let headers = std::mem::take(resp.headers_mut());
     let upgraded = hyper::upgrade::on(&mut resp)
         .await
         .context("agent upgrade")?;
-    Ok(hyper_util::rt::TokioIo::new(upgraded))
+    Ok((hyper_util::rt::TokioIo::new(upgraded), headers))
 }
 
 /// Pull a backup: wake the VM, relay the tar out of the agent, validate + store it, return
@@ -192,7 +205,7 @@ const AGENT_KEEPALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new()
 
 /// The ONE way the host opens a DB socket to an agent: connect, then arm [`AGENT_KEEPALIVE`], so no
 /// host→agent DB path can forget it.
-async fn connect_agent_socket(
+pub(crate) async fn connect_agent_socket(
     addr: impl tokio::net::ToSocketAddrs,
 ) -> Result<tokio::net::TcpStream> {
     let stream = tokio::net::TcpStream::connect(addr)
@@ -332,7 +345,7 @@ pub(crate) async fn run_db_backup(ctx: DbBackupCtx, project_id: String, backup_i
     }
     // Prune on EVERY outcome so a run of failures can't fill the per-project row cap and
     // permanently disable backups for the project.
-    prune_db_backups(&ctx, &project_id).await;
+    prune_db_backups(&ctx.store, &ctx.backups, &project_id).await;
 }
 
 /// Offer a completed backup to the off-host job. Managed databases are always copied, whatever
@@ -375,101 +388,6 @@ fn offer_offsite_copy(
     });
 }
 
-/// Push a restore: resolve the (Complete) backup, wake the VM, and stream the tar to the agent,
-/// which untars it in-guest and respawns rhypedb. Reads back the agent's `ok`/`err:` line.
-async fn do_db_restore(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    // Serialize restores per project: two overlapping restores share the same in-guest staging
-    // paths and would corrupt each other (adversarial-review finding). RAII-remove on return.
-    struct RestoreGuard(Arc<std::sync::Mutex<HashSet<String>>>, String);
-    impl Drop for RestoreGuard {
-        fn drop(&mut self) {
-            self.0.lock().unwrap().remove(&self.1);
-        }
-    }
-    {
-        let mut set = ctx.restoring.lock().unwrap();
-        if !set.insert(project_id.to_string()) {
-            anyhow::bail!("a restore is already in progress for this project");
-        }
-    }
-    let _guard = RestoreGuard(ctx.restoring.clone(), project_id.to_string());
-
-    let backup = ctx
-        .store
-        .get_db_backup(project_id, backup_id)?
-        .ok_or_else(|| anyhow::anyhow!("backup not found"))?;
-    if backup.status != jkbase_control::store::BackupStatus::Complete {
-        anyhow::bail!(
-            "backup {backup_id} is not restorable (status {:?})",
-            backup.status
-        );
-    }
-    let secret = ctx
-        .store
-        .get_db_splice_secret(project_id)?
-        .ok_or_else(|| anyhow::anyhow!("no reach-plane secret"))?;
-    let ip = wake_db_reach(
-        project_id,
-        ctx.platform.clone(),
-        ctx.routing.clone(),
-        ctx.domains.clone(),
-        ctx.shipper.clone(),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("wake project: {e:?}"))?;
-    let mut tar = ctx.backups.open_read(project_id, backup_id).await?;
-    let mut upgraded =
-        connect_agent_db_upgrade(&ip, "/_jkbase/db/restore", &secret, "jkbase-db-restore").await?;
-    tokio::io::copy(&mut tar, &mut upgraded)
-        .await
-        .context("stream backup to agent")?;
-    // Half-close the write half → the agent sees a clean EOF for the tar, processes it, then
-    // writes its status line back on the still-open read half.
-    upgraded
-        .shutdown()
-        .await
-        .context("half-close restore push")?;
-    let mut status = String::new();
-    upgraded
-        .read_to_string(&mut status)
-        .await
-        .context("read restore status")?;
-    let status = status.trim();
-    if status == "ok" {
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "agent restore: {}",
-            if status.is_empty() {
-                "no response"
-            } else {
-                status
-            }
-        )
-    }
-}
-
-pub(crate) async fn run_db_restore(ctx: DbBackupCtx, project_id: String, backup_id: String) {
-    let done = do_db_restore(&ctx, &project_id, &backup_id).await;
-    end_db_restore(&ctx.store, &project_id, &backup_id, done);
-}
-
-/// Log how a restore ended, which is all that says so, and record one that went well.
-fn end_db_restore(store: &Store, project_id: &str, backup_id: &str, done: Result<()>) {
-    match done {
-        Ok(()) => {
-            info!(project = %project_id, backup = %backup_id, "managed-db restore complete");
-            if let Err(e) = store.record_db_restored(project_id, backup_id) {
-                warn!(project = %project_id, backup = %backup_id, error = %e, "restore not recorded: a backup placed by restore-db stays until it is restored again");
-            }
-        }
-        Err(e) => {
-            warn!(project = %project_id, backup = %backup_id, error = %e, "managed-db restore failed")
-        }
-    }
-}
-
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -479,13 +397,14 @@ fn now_ms() -> u64 {
 
 /// Bound the per-project catalog ([`to_prune`]), deleting rows along with their blobs. Run after
 /// every attempt, so a run of failures can't wedge the row cap and disable backups.
-async fn prune_db_backups(ctx: &DbBackupCtx, project_id: &str) {
-    let Ok(backups) = ctx.store.list_db_backups(project_id) else {
+async fn prune_db_backups(store: &Store, files: &BackupStore, project_id: &str) {
+    let Ok(backups) = store.list_db_backups(project_id) else {
         return;
     };
-    for b in to_prune(backups, now_ms()) {
-        let _ = ctx.backups.delete(project_id, &b.backup_id).await;
-        let _ = ctx.store.delete_db_backup(project_id, &b.backup_id);
+    let has_file = |b: &DbBackup| files.has_file(project_id, &b.backup_id);
+    for b in to_prune(backups, now_ms(), has_file) {
+        let _ = files.delete(project_id, &b.backup_id).await;
+        let _ = store.delete_db_backup(project_id, &b.backup_id);
     }
 }
 
@@ -541,11 +460,11 @@ pub(crate) async fn db_backup_nightly_loop(ctx: DbBackupCtx) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jkbase_control::store::{PlacedBackup, Project, ProjectState};
+    use jkbase_control::store::{BackupStatus, PlacedBackup, Project, ProjectState};
 
-    /// Else it would be kept for ever.
-    #[test]
-    fn a_placed_backup_waits_no_more_once_restored() {
+    /// Of what `restore-db` was cut off placing, the server deletes only what holds nothing.
+    #[tokio::test]
+    async fn pruning_keeps_an_unfinished_placed_backup_that_is_whole() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("c.redb")).unwrap();
         let project = Project {
@@ -561,22 +480,30 @@ mod tests {
         };
         store.create_project(&project).unwrap();
         let generation = store.project_generation("p").unwrap().unwrap();
-        store
-            .place_db_backup(PlacedBackup {
-                project_id: "p",
-                generation: &generation,
-                backup_id: "b",
-                record: "r",
-                taken_unix: 1,
-                size_bytes: 1,
-                summary: "",
-            })
-            .unwrap();
-        let waits = || store.get_db_backup("p", "b").unwrap().unwrap().is_waiting();
-        end_db_restore(&store, "p", "b", Err(anyhow::anyhow!("failed")));
-        assert!(waits());
-        end_db_restore(&store, "p", "b", Ok(()));
-        assert!(!waits());
+        for backup_id in ["whole", "none"] {
+            store
+                .place_db_backup(PlacedBackup {
+                    project_id: "p",
+                    generation: &generation,
+                    backup_id,
+                    record: backup_id,
+                    taken_unix: 1,
+                    size_bytes: 1,
+                    summary: "",
+                })
+                .unwrap();
+        }
+        let files = BackupStore::new(dir.path());
+        let file = files.committed_path("p", "whole").unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+
+        prune_db_backups(&store, &files, "p").await;
+        let left = store.list_db_backups("p").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].backup_id, "whole");
+        assert_eq!(left[0].status, BackupStatus::Pending);
+        assert!(file.exists());
     }
 
     /// A socket from the shared connect helper (what both host→agent DB paths use) carries the

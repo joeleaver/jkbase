@@ -32,6 +32,7 @@ pub(super) const OF_THE_OLD_HOST: &[TableDefinition<&str, &[u8]>] = &[
     DEPLOYMENTS,
     DB_BACKUPS,
     DB_BACKUPS_BY_PROJECT,
+    DB_RESTORES,
     // Sends in flight.
     BACKUP_RESERVED,
 ];

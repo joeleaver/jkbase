@@ -94,6 +94,10 @@ pub struct FilesWaiting {
     pub since_unix: Option<u64>,
     /// `None` with none waiting.
     pub why: Option<WaitingWhy>,
+    /// Of `files`, those the server last couldn't read from its own disk: whatever holds the
+    /// others up, these wait until it can or they are replaced. An older server doesn't say.
+    #[serde(default)]
+    pub unreadable_files: u64,
     /// Slow-class files with content not moved to the slow tier yet: not in the counts above,
     /// and no copy holds them until they are.
     pub slow_pending_files: u64,
@@ -143,6 +147,9 @@ pub enum WaitingWhy {
     KeyPending,
     /// Sending them fails; it is tried again.
     SendingFailing,
+    /// The server can't read any of them from its own disk: damaged, perhaps lost. It tries again,
+    /// but no backup has them as they are now.
+    Unreadable,
     /// A reason a newer server gives.
     #[serde(other)]
     Unknown,
@@ -167,6 +174,9 @@ pub struct WaitingFile {
     pub since_unix: Option<u64>,
     /// An older version was sent: a restore brings that one back, once a copy names it.
     pub older_sent: bool,
+    /// The server last couldn't read it from its own disk. An older server doesn't say.
+    #[serde(default)]
+    pub unreadable: bool,
 }
 
 /// `text` with nothing left in it that a terminal or a log acts on, nor that can't be seen:
@@ -271,5 +281,28 @@ mod tests {
         let why = |s: &str| serde_json::from_str::<WaitingWhy>(s).unwrap();
         assert_eq!(why("\"limit-reached\""), WaitingWhy::LimitReached);
         assert_eq!(why("\"on-holiday\""), WaitingWhy::Unknown);
+        assert_eq!(why("\"unreadable\""), WaitingWhy::Unreadable);
+    }
+
+    /// An older server's answer, which knows of no unreadable files, is read as none.
+    #[test]
+    fn an_answer_without_unreadable_files_is_read() {
+        let mut v = serde_json::to_value(FilesWaiting::default()).unwrap();
+        assert!(
+            v.as_object_mut()
+                .unwrap()
+                .remove("unreadable_files")
+                .is_some()
+        );
+        assert_eq!(
+            serde_json::from_value::<FilesWaiting>(v).unwrap(),
+            FilesWaiting::default()
+        );
+        let file = r#"{"bucket":"b","key":"k","bytes":1,"since_unix":null,"older_sent":false}"#;
+        assert!(
+            !serde_json::from_str::<WaitingFile>(file)
+                .unwrap()
+                .unreadable
+        );
     }
 }

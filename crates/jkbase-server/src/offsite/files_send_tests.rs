@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::slow_remote::tests::fake_s3::FakeS3;
+use jkbase_backup::FileRole;
 use jkbase_control::backup_keys::BackupKeys;
 use jkbase_control::project_gate::ProjectWriteGates;
 use jkbase_control::store::{
@@ -10,9 +11,10 @@ use jkbase_control::store::{
 };
 use jkbase_objectstore::{PutOptions, StorageClass};
 use jkbase_s3::StorageClass as S3Class;
-use jkbase_seal::{HostKey, Identity};
+use jkbase_seal::{Encoding, HostKey, Identity, ObjectId};
 use std::sync::Arc;
 use tokio::sync::Notify;
+use tokio_util::io::StreamReader;
 
 pub(crate) const PROJECT: &str = "proj";
 pub(crate) const TENANT: &str = "tenant-f";
@@ -219,9 +221,17 @@ impl Rig {
             sender: &self.sender,
             limits: SendLimits::default(),
         };
-        send_project(ctx, &self.store, &inc, key, &gate, &mut self.state)
-            .await
-            .unwrap()
+        send_project(
+            ctx,
+            &self.svc,
+            &self.store,
+            &inc,
+            key,
+            &gate,
+            &mut self.state,
+        )
+        .await
+        .unwrap()
     }
 
     /// The backup bucket's object names, in order.
@@ -420,8 +430,8 @@ async fn a_version_over_the_limit_sends_nothing() {
 }
 
 /// A version whose segment an overwrite reclaimed before its read is gone, not failed: its
-/// journal row is dropped (nothing was read, so nothing can be at the provider) and it never
-/// counts toward the failures that end a pass.
+/// journal row is dropped (nothing was read, so nothing can be at the provider), and the engine,
+/// which knows it is no longer live, marks nothing unreadable.
 #[tokio::test]
 async fn a_reclaimed_segment_is_gone_not_failed() {
     let r = rig().await;
@@ -432,7 +442,12 @@ async fn a_reclaimed_segment_is_gone_not_failed() {
     let todo: Vec<&SegRef> = job.segments.iter().collect();
     let mut report = SendReport::default();
     let sent = send_version(&r.sender, &r.store, &key, &job, &todo, &mut report).await;
-    assert!(matches!(sent, Ok(Sent::Gone)), "{:?}", sent.err());
+    assert!(
+        matches!(&sent, Ok(Sent::Unread(u)) if u.error.kind() == std::io::ErrorKind::NotFound),
+        "{sent:?}"
+    );
+    assert!(!r.store.note_unreadable(&job, Some(1)).await.unwrap());
+    assert_eq!(r.store.waiting_files().await.unwrap().unreadable, 0);
     assert_eq!(report, SendReport::default(), "nothing was sent");
     assert!(r.names().is_empty());
     assert!(r.store.pending_sends(None, 10).await.unwrap().is_empty());

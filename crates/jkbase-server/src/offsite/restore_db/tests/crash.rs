@@ -2,7 +2,7 @@
 //! finishes.
 
 use super::super::choose::newest;
-use super::super::place::{not_placed, unfinished};
+use super::super::place::{left_over, not_placed, unfinished};
 use super::*;
 use anyhow::{Result, bail};
 
@@ -16,7 +16,7 @@ async fn place(
 ) -> Result<(), String> {
     let control = l.control();
     let host = Opener::Host(l.host_key());
-    let n = newest(&control, PROJECT, true, now_unix(), "again").unwrap();
+    let n = newest(&control, PROJECT, true, now_unix(), &again(true)).unwrap();
     let s3 = l.s3.client();
     let done = placer(l, &control, &s3, &host, stop, after)
         .place(&n.picked)
@@ -154,8 +154,18 @@ async fn a_whole_file_outlives_a_failing_rerun() {
         l.assert_unfinished(&ending);
     }
     let (id, file) = l.one();
+    // One that fails before it can tell what the file is says that it is there, and no more.
+    let key = l.dir.path().join("another.key");
+    private(&key, &Identity::generate().to_secret_string());
+    let args = ["--newest", "--recovery-key-file", key.to_str().unwrap()];
+    let r = l.run(&[&["--project", PROJECT][..], &args].concat()).await;
+    assert_eq!(r.code, 1);
+    let ending = left_over(PROJECT, &id);
+    assert!(r.err.contains(&ending), "{}", r.err);
+    l.assert_unfinished(&unfinished(PROJECT, &id));
+
     let out = l.done(&["--project", PROJECT]).await;
-    let not_whole = format!(", here as {id} but NOT whole: bring it back again\n");
+    let not_whole = format!(", here as {id} but NOT finished: bring it back again\n");
     assert!(out.ends_with(&not_whole), "{out}");
     // Also one no row knew of, as `restore-control --replace` leaves them.
     l.control().delete_db_backup(PROJECT, &id).unwrap();
@@ -174,7 +184,7 @@ async fn a_row_whose_file_is_gone_goes_too() {
         let (_, file) = l.one();
         std::fs::remove_file(file).unwrap();
         let out = l.done(&["--project", PROJECT]).await;
-        assert!(out.contains("but NOT whole"), "{out}");
+        assert!(out.contains("but its file is GONE"), "{out}");
         let stop = Interrupt::default();
         let files_then = std::cell::Cell::new(9);
         let fails = |s| {
@@ -256,13 +266,31 @@ async fn placed_but_not_cleaned_up() {
         let command = format!("\n  jkbase db restore {id} --project {PROJECT}\n");
         assert!(r.out.contains(&command), "{}", r.out);
         if args == ["--all"] {
-            let e =
-                format!("every backup is placed, but not all went well for {OTHER}, {PROJECT}:");
+            let e = format!("Error: placed, but not all went well for {OTHER}, {PROJECT}:");
             assert!(r.err.contains(&e), "{}", r.err);
         }
         std::fs::remove_dir_all(l.staging()).unwrap();
         assert_eq!(l.stored().len(), if args == ["--all"] { 2 } else { 1 });
     }
+}
+
+/// Told to stop during the last one: there is no rest to run it again for.
+#[tokio::test]
+async fn a_signal_during_the_last_of_all_stops_nothing() {
+    let l = lost().await;
+    let stop = std::rc::Rc::new(Interrupt::default());
+    let (at, noted) = (stop.clone(), std::cell::Cell::new(0));
+    let during_last = move |s| {
+        noted.set(noted.get() + usize::from(s == Step::Noted));
+        if s == Step::Noted && noted.get() == 2 {
+            assert_eq!(at.hit(&mut Vec::new(), || ()), None);
+        }
+        Ok(())
+    };
+    let r = l.run_after(&["--all"], &stop, Box::new(during_last)).await;
+    assert!(stop.asked());
+    assert_eq!((r.code, r.err.as_str()), (0, ""));
+    assert_eq!(l.stored().len(), 2);
 }
 
 /// Told to stop while one is put in place, `--all` ends that one and starts no other.
@@ -286,4 +314,27 @@ async fn a_signal_put_off_stops_all_after_the_one() {
         "{}",
         r.out
     );
+}
+
+#[tokio::test]
+async fn told_to_stop_all_still_names_what_failed() {
+    let l = lost().await;
+    let stop = Interrupt::default();
+    stop.placing("halfway");
+    assert_eq!(stop.hit(&mut Vec::new(), || ()), None);
+    let fails = |s| {
+        if s == Step::Fetched {
+            bail!("failed")
+        } else {
+            Ok(())
+        }
+    };
+    let r = l.run_after(&["--all"], &stop, Box::new(fails)).await;
+    assert_eq!(r.code, 1);
+    for said in [
+        "stopped as told, after 1 of 2 projects",
+        &format!("no backup was placed for 1 of 1 projects: {OTHER}."),
+    ] {
+        assert!(r.err.contains(said), "{}", r.err);
+    }
 }

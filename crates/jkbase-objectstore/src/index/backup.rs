@@ -19,6 +19,9 @@
 //!   and never sent would look an hour old for good; so does a slow-class version waiting
 //!   for the mover. It ends with the live version off-host, or the key. A clock set back
 //!   pulls it back too, so it is never later than the last change's own time.
+//! - `unreadable_unix` marks a queued version whose bytes this server couldn't read from its own
+//!   disk when it last tried ([`Index::note_unreadable`]), so the sender can pass over it. It
+//!   stays queued: it is backed up nowhere. Any change to the key ends the mark, as does a send.
 //! - `backup_sent` names the newest version of a key whose every segment is off-host, and
 //!   `segment_sent` the file holding each such segment. That version stays named until a
 //!   newer one is, so a key overwritten faster than it uploads still has one backed up.
@@ -46,6 +49,8 @@ pub(super) const NAMED_BYTES: &str = "backup.named_bytes";
 pub(super) const NAMED_FILES: &str = "backup.named_files";
 /// `meta` key: plaintext bytes of the live versions queued. Their number is the queue's length.
 pub(super) const WAITING_BYTES: &str = "backup.waiting_bytes";
+/// `meta` key: how many of the queued are marked unreadable. No row while none are.
+pub(super) const UNREADABLE_FILES: &str = "backup.unreadable_files";
 /// `meta` key: bumped by every change to what an index copy holds or lists, each live-row
 /// change and each naming or unnaming, so an unchanged root is told apart in O(1) and its
 /// hourly copy skipped. Only ever grows.
@@ -73,6 +78,10 @@ pub(super) struct KeyState {
     /// The live version's size iff it is queued, else 0: its share of [`WAITING_BYTES`].
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(super) queued_bytes: u64,
+    /// Unix secs the sender last failed to read the live version's bytes here, iff it is queued
+    /// and the last try did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unreadable_unix: Option<u64>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -88,6 +97,7 @@ impl KeyState {
             queued_at: None,
             waiting_unix: None,
             queued_bytes: 0,
+            unreadable_unix: None,
         }
     }
 
@@ -233,7 +243,7 @@ pub(super) fn track(
 }
 
 /// Replace `k`'s state `old` with `new` (`None`: the key is gone), moving its one queue
-/// entry along with `queued_at` and its share of [`WAITING_BYTES`].
+/// entry along with `queued_at` and its share of [`WAITING_BYTES`] and [`UNREADABLE_FILES`].
 pub(super) fn set_state(
     w: &WriteTransaction,
     k: &[u8],
@@ -248,7 +258,9 @@ pub(super) fn set_state(
         queue.insert(queue_key(at, k).as_slice(), ())?;
     }
     let bytes = |s: Option<KeyState>| s.map_or(0, |s| s.queued_bytes);
-    move_waiting(w, bytes(old), bytes(new))?;
+    move_waiting(w, WAITING_BYTES, bytes(old), bytes(new))?;
+    let unread = |s: Option<KeyState>| u64::from(s.is_some_and(|s| s.unreadable_unix.is_some()));
+    move_waiting(w, UNREADABLE_FILES, unread(old), unread(new))?;
     let mut ks = w.open_table(KEY_STATE)?;
     match new {
         Some(s) => {
@@ -261,15 +273,18 @@ pub(super) fn set_state(
     Ok(())
 }
 
-/// Take `off` from [`WAITING_BYTES`] and add `on`, clamped as [`move_named`] is.
-pub(super) fn move_waiting(w: &WriteTransaction, off: u64, on: u64) -> Result<()> {
+/// Take `off` from the counter `name` and add `on`, clamped as [`move_named`] is.
+fn move_waiting(w: &WriteTransaction, name: &'static str, off: u64, on: u64) -> Result<()> {
     if off == on {
         return Ok(());
     }
     let mut m = w.open_table(META)?;
-    let cur = m.get(WAITING_BYTES)?.map_or(0, |v| v.value());
-    debug_assert!(cur >= off, "{WAITING_BYTES} would go below zero");
-    m.insert(WAITING_BYTES, cur.saturating_sub(off).saturating_add(on))?;
+    let cur = m.get(name)?.map_or(0, |v| v.value());
+    debug_assert!(cur >= off, "{name} would go below zero");
+    match cur.saturating_sub(off).saturating_add(on) {
+        0 => m.remove(name)?,
+        n => m.insert(name, n)?,
+    };
     Ok(())
 }
 
@@ -400,7 +415,9 @@ pub(super) fn queue_all(w: &WriteTransaction) -> Result<()> {
         }
         ks.insert(k, json(&state).as_slice())?;
     }
-    w.open_table(META)?.insert(WAITING_BYTES, bytes)?;
+    let mut m = w.open_table(META)?;
+    m.insert(WAITING_BYTES, bytes)?;
+    m.remove(UNREADABLE_FILES)?;
     Ok(())
 }
 
@@ -411,6 +428,8 @@ pub(crate) struct BackupDerived {
     pub named_bytes: u64,
     pub named_files: u64,
     pub waiting_bytes: u64,
+    /// Marked by their rows, or by the counter: a mark is the sender's word, not derivable.
+    pub unreadable: u64,
     /// Queue keys, sorted.
     pub queue: Vec<Vec<u8>>,
     /// Keys with a `key_state` row, sorted: whether it holds a queue place, the size it
@@ -430,6 +449,7 @@ impl Index {
             named_bytes: 0,
             named_files: 0,
             waiting_bytes: 0,
+            unreadable: 0,
             queue: Vec::new(),
             keys: Vec::new(),
         };
@@ -454,6 +474,10 @@ impl Index {
             let off_host = is_sent || segments.iter().any(|s| s.remote.is_some());
             want.keys.push((k.to_vec(), waits, size, !off_host));
             want.waiting_bytes += size;
+            if state.unreadable_unix.is_some() {
+                assert!(waits, "only what waits is marked unreadable");
+                want.unreadable += 1;
+            }
             if waits {
                 // Where it should wait is history the rows don't keep; that it waits, by
                 // `queued_at`, from no later than its live change, they do.
@@ -467,6 +491,7 @@ impl Index {
             named_bytes: counter(NAMED_BYTES)?,
             named_files: counter(NAMED_FILES)?,
             waiting_bytes: counter(WAITING_BYTES)?,
+            unreadable: counter(UNREADABLE_FILES)?,
             queue: Vec::new(),
             keys: Vec::new(),
         };
@@ -512,6 +537,7 @@ impl Index {
                 NAMED_FILES,
                 COPY_SEQ,
                 WAITING_BYTES,
+                UNREADABLE_FILES,
                 super::backup_copy::COPIED_SEQ,
             ] {
                 m.remove(k)?;

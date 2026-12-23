@@ -120,7 +120,7 @@ export function restoreDbBackup(projectId, backupId) {
   // restarts. The 202 only means the restore was dispatched, not that it's back.
   api("POST", "/projects/" + projectId + "/db/restore", { backup_id: backupId }).then(function() {
     state.dbBackupBusy = false;
-    state.dbNote = "Restore of " + backupId + " started — the database will briefly restart.";
+    state.dbNote = "Restore of " + backupId + " started — the database will briefly restart. `jkbase db backups` says how it ended.";
     render();
     loadDbBackups(projectId);
   }).catch(function(e) {

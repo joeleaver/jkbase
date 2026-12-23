@@ -4,7 +4,9 @@
 
 use super::backup::*;
 use super::*;
-use crate::store::{OverdueFiles, WaitingFile, WaitingFiles, WaitingPage, now_secs};
+use crate::store::{
+    BackupStanding, OverdueFiles, WaitingFile, WaitingFiles, WaitingPage, now_secs,
+};
 use std::ops::Bound;
 
 /// Queue rows [`Index::waiting_files`] looks for the oldest among.
@@ -104,24 +106,43 @@ pub(super) fn date_queue(w: &WriteTransaction) -> Result<()> {
     Ok(())
 }
 
+fn counter(r: &redb::ReadTransaction, name: &str) -> Result<u64> {
+    Ok(r.open_table(META)?.get(name)?.map_or(0, |v| v.value()))
+}
+
+fn waiting_files(r: &redb::ReadTransaction) -> Result<WaitingFiles> {
+    let (queue, ks) = (r.open_table(BACKUP_QUEUE)?, r.open_table(KEY_STATE)?);
+    let mut since_unix = None;
+    for item in queue.iter()?.take(OLDEST_AMONG) {
+        let since = queued(&ks, item?.0.value())?.and_then(|(_, s)| s.waiting_unix);
+        since_unix = [since_unix, since].into_iter().flatten().min();
+    }
+    Ok(WaitingFiles {
+        files: queue.len()?,
+        bytes: counter(r, WAITING_BYTES)?,
+        since_unix,
+        unreadable: counter(r, UNREADABLE_FILES)?,
+    })
+}
+
 impl Index {
     /// How much is queued, and since about when. O(1): the longest waiting are first in the
     /// queue but for a key that spent time in the slow class, or whose file the provider lost.
     pub fn waiting_files(&self) -> Result<WaitingFiles> {
+        waiting_files(&self.db.begin_read()?)
+    }
+
+    /// What waits, what the slow tier holds, and what the last copy held, all as of one
+    /// instant. O(1).
+    pub fn backup_standing(&self) -> Result<BackupStanding> {
         let r = self.db.begin_read()?;
-        let (queue, ks) = (r.open_table(BACKUP_QUEUE)?, r.open_table(KEY_STATE)?);
-        let mut since_unix = None;
-        for item in queue.iter()?.take(OLDEST_AMONG) {
-            let since = queued(&ks, item?.0.value())?.and_then(|(_, s)| s.waiting_unix);
-            since_unix = [since_unix, since].into_iter().flatten().min();
-        }
-        Ok(WaitingFiles {
-            files: queue.len()?,
-            bytes: r
-                .open_table(META)?
-                .get(WAITING_BYTES)?
-                .map_or(0, |v| v.value()),
-            since_unix,
+        let m = r.open_table(META)?;
+        let (copy_seq, copied_seq) = super::backup_copy::copy_seqs(&m)?;
+        Ok(BackupStanding {
+            waiting: waiting_files(&r)?,
+            tier: super::tier::read_totals(&m)?,
+            copy_seq,
+            copied_seq,
         })
     }
 
@@ -158,6 +179,7 @@ impl Index {
                 bytes: state.queued_bytes,
                 since_unix: state.waiting_unix,
                 older_sent: sent.get(k)?.is_some(),
+                unreadable: state.unreadable_unix.is_some(),
             });
         }
         if rows.next().transpose()?.is_some() {
@@ -176,6 +198,7 @@ impl Index {
         let (queue, ks) = (r.open_table(BACKUP_QUEUE)?, r.open_table(KEY_STATE)?);
         let mut out = OverdueFiles {
             all_read: queue.len()? <= limit as u64,
+            unreadable: counter(&r, UNREADABLE_FILES)?,
             ..OverdueFiles::default()
         };
         for item in queue.iter()?.take(limit) {

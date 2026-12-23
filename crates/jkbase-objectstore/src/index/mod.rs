@@ -219,11 +219,16 @@ pub(crate) const LAYOUT_V4: u64 = 4;
 /// open of a layout-4 index the wait of every key off-host nowhere starts then
 /// ([`backup_waiting::date_queue`]). A layout-4 binary refuses it: its overwrites would drop
 /// the times and leave the bytes wrong. No copy holds either, so one of layout 4 still
-/// restores ([`check_backup_copy`]); whatever checks copies must take both.
+/// restores ([`check_backup_copy`]); whatever checks copies must take every layout from 4 on.
 pub(crate) const LAYOUT_V5: u64 = 5;
+/// Layout 5 plus which queued keys were found unreadable here, and how many. A layout-5 index has
+/// none, so its first open only stamps it. A layout-5 binary refuses it: its overwrites would
+/// leave the count wrong, and it makes no copy of an index with a `meta` key it doesn't know. No
+/// copy holds a mark either.
+pub(crate) const LAYOUT_V6: u64 = 6;
 /// The layout this binary writes, and the newest it will open: [`Index::open`] refuses
 /// a newer one, so the next bump can't be silently misread by this binary.
-pub(crate) const LAYOUT: u64 = LAYOUT_V5;
+pub(crate) const LAYOUT: u64 = LAYOUT_V6;
 
 #[derive(Serialize, Deserialize, Default)]
 struct BucketRow {
@@ -357,7 +362,7 @@ impl Index {
         if let Some(v) = layout.filter(|&v| (LAYOUT_V2..LAYOUT).contains(&v)) {
             if v <= LAYOUT_V3 {
                 backup::queue_all(&w)?;
-            } else {
+            } else if v < LAYOUT_V5 {
                 backup_waiting::date_queue(&w)?;
             }
             w.open_table(META)?.insert("layout", LAYOUT)?;

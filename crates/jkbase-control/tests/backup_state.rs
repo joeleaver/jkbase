@@ -28,6 +28,7 @@ const WAITING: FilesWaiting = FilesWaiting {
     bytes: 900,
     since_unix: Some(7),
     why: Some(WaitingWhy::Queued),
+    unreadable_files: 1,
     slow_pending_files: 1,
     slow_pending_bytes: 5,
     slow_files: 2,
@@ -269,7 +270,7 @@ async fn the_limit_is_the_owners_alone() {
 /// went up, whatever the last pass or the level said; and yes for one too big for what is left.
 #[tokio::test]
 async fn the_limit_is_blamed_only_while_it_holds_a_file_back() {
-    use WaitingWhy::{LimitReached, Queued, SendingFailing};
+    use WaitingWhy::{LimitReached, Queued, SendingFailing, Unreadable};
     let w = serve(true).await;
     small_quota(&w);
     let says = |why, refused_bytes| {
@@ -282,6 +283,7 @@ async fn the_limit_is_blamed_only_while_it_holds_a_file_back() {
     for (used, said, refused, full, want) in [
         (3_000, Queued, None, true, LimitReached),
         (3_000, SendingFailing, None, true, SendingFailing),
+        (3_000, Unreadable, None, true, Unreadable),
         // Level still full (sticky), and room for a file.
         (2_900, Queued, None, false, Queued),
         (2_900, LimitReached, Some(100), false, Queued),

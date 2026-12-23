@@ -162,6 +162,11 @@ if ! command -v ebtables >/dev/null 2>&1; then
     sudo apt-get install -y -qq ebtables
 fi
 
+# udev leaves jkbase's own disks alone. Checked on the spot: a failure stops the deploy here,
+# before the restart.
+echo "Installing the udev rule for jkbase's disks..."
+sudo "$HOME/jkbase/tools/install-loop-rules.sh" /var/jkbase
+
 # VM re-adoption §8: mark this restart as an UPGRADE so the OUTGOING server leaves its tenant
 # VMs running (in the jkbase-runtime cgroup) for the incoming server to re-adopt, instead of
 # draining/hibernating them. The incoming server clears the flag once adoption completes; the

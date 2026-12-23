@@ -405,6 +405,7 @@ impl Store {
             backup_ledger::retire_named_in(&txn, &project)?;
             project_owners::remove_in(&txn, &project)?;
             db_incarnation::forget_in(&txn, id)?;
+            db_restores::forget_in(&txn, id)?;
         }
         txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;
         txn.commit()?;
