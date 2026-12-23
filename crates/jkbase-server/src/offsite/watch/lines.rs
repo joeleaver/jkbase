@@ -31,6 +31,15 @@ pub(super) fn line(key: impl Into<String>, text: impl Into<String>) -> Line {
     }
 }
 
+/// The outside check is set up and what it asks about isn't: it must not hear that all is well.
+pub(super) fn no_reports() -> Line {
+    line(
+        "no reports",
+        "nobody checks the backups: the server's backup config has watch_token_sha256 but no \
+         keeper_report_key, so it reads no reports from the keeper",
+    )
+}
+
 /// The keeper's own words.
 fn logged(key: String, words: String) -> Line {
     Line {
@@ -187,7 +196,7 @@ fn said(what: ProblemKind) -> &'static str {
     match what {
         ProblemKind::NeverCopied => "never backed up, though due",
         ProblemKind::NoNewCopy => "no new backup for two days or more",
-        ProblemKind::NoGoodCopy => "no backup of the last ten days was found good",
+        ProblemKind::NoGoodCopy => "no backup of the last ten days is known to be good",
         ProblemKind::BadCopy => "the backup checked last is bad",
         ProblemKind::CopyGone => "the newest backup is gone from the provider",
         ProblemKind::CopyInDoubt => "the newest backup may be gone from the provider, all or part",

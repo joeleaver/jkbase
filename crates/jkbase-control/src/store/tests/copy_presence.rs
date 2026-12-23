@@ -330,3 +330,89 @@ fn an_earlier_version_that_went_is_not_the_copy() {
     b.take(&r);
     assert_eq!(b.absent("r/a"), None);
 }
+
+/// One that only may be gone still counts as sent: a false "no new copy" would come with every
+/// deletion the keeper announces.
+#[test]
+fn a_copy_that_may_be_gone_is_still_punctual() {
+    let b = bench();
+    let created = b.now - 5 * DAY;
+    let mut row = b.s.get_backup_item(&b.item).unwrap().unwrap();
+    row.created_unix = created;
+    b.copy("r/a", 10, CopySchedule::Nightly);
+    let age = || b.s.nightly_age(&b.item, &row, b.now + 60).unwrap();
+    let sent = age().last_unix;
+    let mut r = report(b.now);
+    r.deleting.copies = vec![copy_name("r/a")];
+    b.take(&r);
+    assert_eq!(b.absent("r/a"), Some(Absence::MayBeGone));
+    assert_eq!((age().last_unix, age().late), (sent, false));
+    r.gone_copies = std::mem::take(&mut r.deleting.copies);
+    b.take(&r);
+    assert_eq!((age().last_unix, age().late), (Some(created), true));
+}
+
+fn known_good(b: &Bench) -> bool {
+    let good = b.s.newest_checked_copy(&b.item, true, b.now).unwrap();
+    good.is_some()
+}
+
+/// Left out by reports that couldn't see everything, a good copy stays good for three days from the
+/// first of them, each counted once; being seen starts that anew.
+#[test]
+fn a_good_copy_left_out_of_cut_listings_stays_good_for_three_days() {
+    let b = bench();
+    b.copy("r/a", 10, CopySchedule::Nightly);
+    let good = |at| b.s.record_copy_verdict("r/a", "v1", true, at).unwrap();
+    good(b.now);
+    let cut = |day| b.take(&report(b.now + day * DAY));
+    assert_eq!((cut(1), cut(1), cut(3)), (1, 0, 0));
+    assert!(known_good(&b));
+    let mut seen = report(b.now + 3 * DAY);
+    seen.verdicts = vec![verdict("r/a", true, b.now)];
+    assert_eq!(b.take(&seen), 1);
+    assert_eq!((cut(4), cut(6)), (1, 0));
+    assert!(known_good(&b));
+    assert_eq!(cut(7), 1);
+    assert!(!known_good(&b));
+    assert_eq!(cut(8), 0);
+}
+
+/// A clock set back doesn't make the doubt last: three days either way end it.
+#[test]
+fn a_clock_set_back_ends_the_doubt_too() {
+    let b = bench();
+    b.copy("r/a", 10, CopySchedule::Nightly);
+    b.s.record_copy_verdict("r/a", "v1", true, b.now).unwrap();
+    b.take(&report(b.now + 9 * DAY));
+    b.take(&report(b.now + 7 * DAY));
+    assert!(known_good(&b));
+    b.take(&report(b.now + 6 * DAY));
+    assert!(!known_good(&b));
+}
+
+/// A whole report that leaves it out, and any that says it went or may have, ends it at once, in
+/// doubt already or not.
+#[test]
+fn a_good_copy_really_missing_is_not_good_any_more() {
+    for doubted in [false, true] {
+        for how in ["whole", "gone", "deleting"] {
+            let b = bench();
+            b.copy("r/a", 10, CopySchedule::Nightly);
+            b.s.record_copy_verdict("r/a", "v1", true, b.now).unwrap();
+            if doubted {
+                b.take(&report(b.now + 1));
+            }
+            assert!(known_good(&b));
+            let mut r = report(b.now + 2);
+            match how {
+                "whole" => r.kept = Some(Default::default()),
+                "gone" => r.gone_copies = vec![copy_name("r/a")],
+                _ => r.deleting.copies = vec![copy_name("r/a")],
+            }
+            b.take(&r);
+            let copy = b.s.list_backup_copies(&b.item).unwrap().remove(0);
+            assert_eq!((copy.verdict, copy.doubt_unix), (None, None), "{how}");
+        }
+    }
+}

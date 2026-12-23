@@ -30,7 +30,8 @@
 //! - **The keeper's reports are taken in only with `keeper_report_key`**, its public signing key.
 //!   Without it the server runs, says so, and calls no copy good ([`super::watch`]).
 //!   `watch_token_sha256` is the SHA-256 in hex of a random token the check outside the server
-//!   shows (`GET /backup/watch`): the token itself is never on this machine.
+//!   shows (`GET /backup/watch`): the token itself is never on this machine. Set without the key it
+//!   is told of an alert, not that all is well.
 //! - **Never our own object store**: the endpoint may not be `storage.<domain>` (backing the
 //!   store up into itself is circular).
 //! - **The hourly bucket is another bucket with another key** (design, "The life of a

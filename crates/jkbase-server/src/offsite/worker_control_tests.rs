@@ -8,7 +8,7 @@ use super::*;
 async fn a_control_store_copy_dated_in_the_future_puts_off_no_other() {
     let mut h = harness().await;
     let ahead = super::now_unix() + 30 * 24 * 3600;
-    h.store.record_control_store_sent(ahead).unwrap();
+    h.store.record_control_store_sent(ahead, "v1").unwrap();
     for _ in 0..2 {
         h.worker.round(vec![]).await;
         assert_eq!(h.provider.keys(), ["control-store"]);
@@ -23,7 +23,7 @@ async fn the_control_store_goes_when_due_even_with_nothing_new() {
     h.worker.round(vec![]).await;
     assert_eq!(h.provider.keys().len(), 1, "not again within the day");
     h.store
-        .record_control_store_sent(now_unix() - CONTROL_STORE_EVERY_SECS)
+        .record_control_store_sent(now_unix() - CONTROL_STORE_EVERY_SECS, "v1")
         .unwrap();
     h.worker.round(vec![]).await;
     assert_eq!(h.provider.keys().len(), 2);
@@ -33,7 +33,9 @@ async fn the_control_store_goes_when_due_even_with_nothing_new() {
 #[tokio::test]
 async fn a_control_store_copy_found_bad_is_sent_again() {
     let mut h = harness().await;
-    h.store.record_control_store_sent(now_unix() - 60).unwrap();
+    h.store
+        .record_control_store_sent(now_unix() - 60, "v1")
+        .unwrap();
     h.worker.round(vec![]).await;
     assert!(h.provider.keys().is_empty());
     let state = jkbase_control::store::KeeperState {
@@ -45,6 +47,37 @@ async fn a_control_store_copy_found_bad_is_sent_again() {
         h.worker.round(vec![]).await;
         assert_eq!(h.provider.keys(), ["control-store"]);
     }
+}
+
+/// The copy sent last gone, or perhaps: another at once, and one only, though the finding stays until
+/// the next report. One about a copy sent before that leads to none.
+#[tokio::test]
+async fn a_control_store_copy_that_is_gone_is_sent_again_once() {
+    use jkbase_control::store::{Absence, CopyAbsent, KeeperState, NewestControl};
+    let mut h = harness().await;
+    let sent = now_unix() - 60;
+    h.store.record_control_store_sent(sent, "gone").unwrap();
+    let missing = |version: &str| KeeperState {
+        control_newest: Some(NewestControl {
+            version_id: version.into(),
+            absent: Some(CopyAbsent {
+                why: Absence::MayBeGone,
+                since_unix: sent,
+                said_unix: sent,
+            }),
+        }),
+        ..Default::default()
+    };
+    h.store.put_keeper_state(&missing("older")).unwrap();
+    h.worker.round(vec![]).await;
+    assert!(h.provider.keys().is_empty());
+    h.store.put_keeper_state(&missing("gone")).unwrap();
+    for _ in 0..3 {
+        h.worker.round(vec![]).await;
+        assert_eq!(h.provider.keys(), ["control-store"]);
+    }
+    let version = h.store.control_store_version().unwrap().unwrap();
+    assert_ne!(version, "gone");
 }
 
 /// With `[hourly]`, the control store also goes to the hourly bucket: at most once in the

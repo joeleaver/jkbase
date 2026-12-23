@@ -30,7 +30,7 @@ pub(super) async fn bench() -> Bench {
     let board = Arc::new(BackupBoard::new(None));
     let watch = watch(&r, dir.path(), Some(&key), &board);
     let now = now_unix();
-    r.control.record_control_store_sent(now).unwrap();
+    r.control.record_control_store_sent(now, "v1").unwrap();
     Bench {
         r,
         dir,
@@ -268,7 +268,8 @@ async fn three_days_without_a_report_are_said() {
     ));
 }
 
-/// Without a key nothing is read, and silence is no alert; the status says reports are off.
+/// Without a key nothing is read, and the status says reports are off. That is no alert, unless the
+/// outside check is set up: it would hear for ever that all is well.
 #[tokio::test]
 async fn without_a_key_no_report_is_read() {
     let mut b = bench().await;
@@ -278,6 +279,30 @@ async fn without_a_key_no_report_is_read() {
     let s = b.look(b.now + DAY).await;
     assert_eq!(b.last(), None);
     assert!(!s.reports_on && s.alerts.is_empty(), "{:?}", s.alerts);
+
+    b.watch.asked = true;
+    let s = b.look(b.now + DAY).await;
+    assert!(!s.reports_on && s.alerts.len() == 1, "{:?}", s.alerts);
+    assert!(says(&s, "no keeper_report_key"));
+    b.watch = watch(&b.r, b.dir.path(), Some(&b.key), &b.board);
+    b.watch.asked = true;
+    let s = b.look(b.now + DAY).await;
+    assert!(s.reports_on && s.alerts.is_empty(), "{:?}", s.alerts);
+}
+
+/// The config's token is what tells the watch that somebody asks.
+#[tokio::test]
+async fn a_token_in_the_config_means_the_check_outside_asks() {
+    let b = bench().await;
+    for token in [None, Some([7; 32])] {
+        let setup = ReportsSetup {
+            watch_token_sha256: token,
+            ..ReportsSetup::default()
+        };
+        let files = FilesSource::default();
+        let w = Watch::new(setup, b.r.control.clone(), files, b.board.clone());
+        assert_eq!(w.asked, token.is_some());
+    }
 }
 
 /// What never had a copy comes from the server's own list: here a database with no item at all,
@@ -293,7 +318,7 @@ async fn a_thing_never_copied_is_said_after_two_days() {
     assert_eq!((s.items, s.problems.len()), (2, 0), "{:?}", s.problems);
     b.watch = watch(&b.r, b.dir.path(), Some(&b.key), &b.board);
     let later = b.now + 2 * DAY + 60;
-    b.r.control.record_control_store_sent(later).unwrap();
+    b.r.control.record_control_store_sent(later, "v1").unwrap();
     let s = b.look(later).await;
     assert!(has(&s, ProblemKind::NeverCopied, Some("dbonly")));
     assert!(has(&s, ProblemKind::NeverCopied, Some(PROJECT)));

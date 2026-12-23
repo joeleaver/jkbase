@@ -215,11 +215,7 @@ fn problems(
     }
     let newest = store.latest_backup_copy(id, Some(CopySchedule::Nightly), now)?;
     if let Some(gone) = newest.and_then(|c| c.absent) {
-        let what = match gone.why {
-            Absence::Gone => ProblemKind::CopyGone,
-            Absence::MayBeGone | Absence::FileMissing => ProblemKind::CopyInDoubt,
-        };
-        add(what, gone.since_unix);
+        add(missing(gone.why), gone.since_unix);
     }
     // One never copied has said so already.
     let good = store.newest_checked_copy(id, true, now)?;
@@ -228,6 +224,13 @@ fn problems(
         add(ProblemKind::NoGoodCopy, since);
     }
     Ok(out)
+}
+
+fn missing(why: Absence) -> ProblemKind {
+    match why {
+        Absence::Gone => ProblemKind::CopyGone,
+        Absence::MayBeGone | Absence::FileMissing => ProblemKind::CopyInDoubt,
+    }
 }
 
 fn control_store(store: &Store, state: &KeeperState, now: u64) -> Result<Vec<Owned>> {
@@ -254,6 +257,9 @@ fn control_store(store: &Store, state: &KeeperState, now: u64) -> Result<Vec<Own
     if state.key.is_some() {
         if let Some(bad) = state.control_bad_unix {
             add(ProblemKind::BadCopy, bad);
+        }
+        if let Some(gone) = state.control_newest.as_ref().and_then(|n| n.absent) {
+            add(missing(gone.why), gone.since_unix);
         }
         let since = state.control_good_unix.unwrap_or(state.on_since);
         if over(since, NO_GOOD_AFTER_SECS, now) {

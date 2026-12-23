@@ -73,7 +73,7 @@ async fn over_an_existing_store() {
     for at in STEPS {
         let l = lost().await;
         let old = Store::open(&l.live()).unwrap();
-        old.record_control_store_sent(4242).unwrap();
+        old.record_control_store_sent(4242, "v1").unwrap();
         drop(old);
         crash(&l, at, true).await;
         let live = Store::open(&l.live()).unwrap();

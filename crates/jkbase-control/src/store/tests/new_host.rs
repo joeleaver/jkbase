@@ -508,7 +508,7 @@ fn what_was_true_only_of_the_lost_machine_goes_and_the_rest_stays() {
     };
     store.save_port_allocation(&port).unwrap();
     store.record_index_backup_confirmed("ran", 7).unwrap();
-    store.record_control_store_sent(99).unwrap();
+    store.record_control_store_sent(99, "v1").unwrap();
     let owner = LedgerOwner::Tenant("t");
     let held = Usage {
         bytes: 1000,
@@ -554,6 +554,7 @@ fn what_was_true_only_of_the_lost_machine_goes_and_the_rest_stays() {
     assert_eq!((kept.external_port, kept.host_id.as_str()), (20_007, ""));
     assert_eq!(store.confirmed_index_seq("ran").unwrap(), Some(7));
     assert_eq!(store.control_store_sent_unix().unwrap(), None);
+    assert_eq!(store.control_store_version().unwrap(), None);
 
     // The next database is another one, and the old one's copies aren't retired.
     let next = store.db_incarnation("ran").unwrap().unwrap();

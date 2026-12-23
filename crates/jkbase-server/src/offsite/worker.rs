@@ -213,6 +213,7 @@ impl Worker {
             Ok(Some(t)) => {
                 let now = now_unix();
                 self.control_copy_bad_since(t)
+                    || self.store.control_copy_missing().unwrap_or(false)
                     || is_to_come(t, now)
                     || now.saturating_sub(t) >= CONTROL_STORE_EVERY_SECS
             }
@@ -402,7 +403,8 @@ impl Worker {
         let put = self.setup.sender.send_control_store(&scratch.0).await?;
         drop(scratch);
         let confirmed = self.store.confirm_project_data_keys(&pending)?;
-        self.store.record_control_store_sent(now_unix())?;
+        self.store
+            .record_control_store_sent(now_unix(), &put.version_id)?;
         self.dirty = false;
         info!(version = %put.version_id, size = put.size, keys_confirmed = confirmed,
             "control store copied off-host");
