@@ -34,6 +34,7 @@ pub mod wrap;
 
 pub use envelope::{Identity, Recipient};
 pub use error::{Result, SealError};
+pub use fsio::{read_private_file, write_new};
 pub use keys::{DataKey, DataKeyId, HostKey, ObjectId, ObjectKey};
 pub use layout::{ChunkSpan, open_span, plain_len, sealed_len, sealed_range};
 pub use stream::{Encoding, SealedInfo, open, open_file, seal, seal_file};

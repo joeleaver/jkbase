@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the jkbase backup keeper once a day (docs/keeper.md)
+
+[Timer]
+# After the nightly copies. A lock runs 30 days and is renewed daily, so a missed day costs nothing.
+OnCalendar=*-*-* 06:00:00
+RandomizedDelaySec=30min
+# A machine that was off at that hour runs it when it is back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
