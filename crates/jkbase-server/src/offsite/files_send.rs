@@ -25,9 +25,12 @@
 //!    local read.
 //!    A version whose bytes can't be read here ([`send_version`]) stops no other: it is marked
 //!    in its row, keeps its place and is passed over, to be tried again an hour later at the
-//!    earliest, a bounded number a pass ([`Retries`]). Each pass marks what it finds, so one that
-//!    ends among such files leaves fewer for the next, and every good one is reached. Any other
-//!    failure is taken for the provider's, and three in a row end the pass.
+//!    earliest, a bounded number in vain a pass ([`Retries`]). It is read whole first
+//!    ([`unreadable`]): only if that goes well does its mark end, and it is one like any other, a
+//!    refusal included. Each pass marks what it finds, so one that ends among such files leaves
+//!    fewer for the next, and every good one is reached: a pass whose time went on retries in vain
+//!    still tries one version more. Any other failure is taken for the provider's, and three in a
+//!    row end the pass.
 //! 4. The engine names the version only if it still may (`born <= change`, newer than the
 //!    named one, not remote). Then the outbox goes to the ledger, then the named total, then
 //!    the booking is given back. A version let go of unnamed (a delete's drain, an error, bytes
@@ -76,7 +79,7 @@ use super::files_ledger::{Held, SWEEP, hand_over, let_go, sweep_page};
 use super::files_resolve::{Resolved, resolve};
 use super::now_unix;
 pub(crate) use super::send_version::sent_segment;
-use super::send_version::{Retries, Sent, send_version, unopenable};
+use super::send_version::{Retries, Sent, send_version, unreadable};
 use crate::objectstore_service::ObjectStoreService;
 use crate::slow_remote::keys::{self, MoverKeys};
 use anyhow::{Context, Result};
@@ -178,8 +181,7 @@ pub(crate) struct SendReport {
     pub(crate) stale: u64,
     /// Versions that failed to send, but for unreadable ones.
     pub(crate) failed: u64,
-    /// Live versions whose bytes couldn't be read here, or that couldn't be tried again for want
-    /// of room in the limit.
+    /// Live versions whose bytes couldn't be read here.
     pub(crate) unreadable: u64,
     /// The owner's limit refused the next version, of this many sealed bytes.
     pub(crate) refused: Option<u64>,
@@ -467,6 +469,7 @@ pub(crate) async fn send_project(
     let mut in_a_row = 0u64;
     let mut retries = Retries::due(store, now_unix(), ctx.limits.wall / 4).await?;
     'pass: loop {
+        retries.move_on(store).await?;
         let jobs = store
             .next_backup_batch_except(BATCH + passed.len(), retries.held())
             .await?;
@@ -481,9 +484,12 @@ pub(crate) async fn send_project(
             if in_a_row >= MAX_FAILURES_IN_A_ROW {
                 break 'pass;
             }
+            // Retries in vain alone don't use the time up: one long read an hour could then keep
+            // every other file from its turn. Past it no more of them are due.
+            let only_vain = retries.vain > 0 && report.tried == retries.vain;
             if report.tried >= ctx.limits.versions
                 || report.bytes >= ctx.limits.bytes
-                || began.elapsed() >= ctx.limits.wall
+                || (began.elapsed() >= ctx.limits.wall && !only_vain)
             {
                 report.cut = true;
                 break 'pass;
@@ -508,7 +514,7 @@ pub(crate) async fn send_project(
             let opened = tokio::select! {
                 biased;
                 _ = gate.draining() => None,
-                o = unopenable(store, &todo) => Some(o),
+                o = unreadable(store, &job, &todo) => Some(o),
             };
             let mut held = None;
             let sent = match opened {
@@ -516,15 +522,16 @@ pub(crate) async fn send_project(
                 Some(Err(e)) => Some(Err(e)),
                 Some(Ok(Some(unread))) => Some(Ok(Sent::Unread(unread))),
                 Some(Ok(None)) => {
+                    if marked {
+                        store.note_unreadable(&job, None).await?;
+                        retries.readable();
+                        if began.elapsed() >= ctx.limits.wall {
+                            report.cut = true; // it goes in the next, in its old place
+                            break 'pass;
+                        }
+                    }
                     if !todo.is_empty() {
                         held = Held::take(ctx.control, inc.owner(), bytes, 1)?;
-                        if held.is_none() && marked {
-                            // It may well fail again, so it holds up no other.
-                            store.note_unreadable(&job, Some(retries.now)).await?;
-                            retries.failed(start.elapsed());
-                            report.unreadable += 1;
-                            continue;
-                        }
                         if held.is_none() {
                             report.refused = Some(bytes);
                             break 'pass;
@@ -613,10 +620,6 @@ pub(crate) async fn send_project(
                     report.failed += 1;
                     warn!(project = %inc.id, bucket = %job.bucket, error = %format!("{e:#}"),
                         "off-host files: a version failed to send; retried next pass");
-                    if marked {
-                        // Not for its bytes, this time.
-                        store.note_unreadable(&job, None).await?;
-                    }
                     keep_loose(state, inc, job);
                 }
             }
@@ -630,7 +633,10 @@ pub(crate) async fn send_project(
 fn keep_loose(state: &mut FilesState, inc: &Incarnation, job: BackupJob) {
     let tag = inc.tag();
     let loose = state.loose.entry(tag.clone()).or_default();
-    if loose.len() < MAX_LOOSE {
+    let same = |j: &BackupJob| (j.change, &j.bucket, &j.key) == (job.change, &job.bucket, &job.key);
+    if loose.iter().any(same) {
+        // From an earlier try: each more would bring the next sweep nearer.
+    } else if loose.len() < MAX_LOOSE {
         loose.push(job);
     } else {
         state.settled.remove(&tag);

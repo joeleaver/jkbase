@@ -8,7 +8,8 @@
 //! sealed before its upload begins, so one unreadable never leaves an upload in doubt.
 //!
 //! Only reading is judged. What a segment holds isn't compared with the hash the file was stored
-//! under: bytes that changed on disk and kept their number are sent as they are.
+//! under: bytes that changed on disk and kept their number are sent as they are. But for a file
+//! already found unreadable, whose disk is in doubt ([`unreadable`]).
 
 use anyhow::Result;
 use jkbase_backup::record::encoding_name;
@@ -45,25 +46,51 @@ pub(super) enum Sent {
 
 /// Whether failing to read a local segment with `e` is that segment's trouble, not that of a
 /// server short of file handles or memory.
-pub(super) fn is_the_files(e: &io::Error) -> bool {
+fn is_the_files(e: &io::Error) -> bool {
     !matches!(
         e.raw_os_error(),
         Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
     )
 }
 
-/// The first of `todo` that can't even be opened at its size, before anything is booked,
-/// journalled or uploaded for its version.
-pub(super) async fn unopenable(store: &ObjectStore, todo: &[&SegRef]) -> Result<Option<Unread>> {
+/// What of `todo`, the segments of `job` not yet off-host, is found unreadable before anything is
+/// booked, journalled or uploaded for it: that they open at their size, or, of a file marked
+/// unreadable, that they read to the end and are what was stored, where its etag tells. Only then
+/// may such a one stand at the limit like any other: one that opens and fails when read would hold
+/// up the rest there each time it was tried. It costs those files a second read. Like an upload it
+/// runs to its end, or the largest could never be found repaired; a delete cuts it.
+pub(super) async fn unreadable(
+    store: &ObjectStore,
+    job: &BackupJob,
+    todo: &[&SegRef],
+) -> Result<Option<Unread>> {
+    if job.unreadable_unix.is_none() {
+        for seg in todo {
+            if let Err(e) = store.local_source(seg).await {
+                return unread(seg, e).map(Some);
+            }
+        }
+        return Ok(None);
+    }
+    let mut md5s = Vec::with_capacity(todo.len());
     for seg in todo {
-        if let Err(e) = store.local_source(seg).await {
-            return unread(seg, e).map(Some);
+        match store.local_md5(seg).await {
+            Ok(md5) => md5s.push(md5),
+            Err(e) => return unread(seg, e).map(Some),
         }
     }
-    Ok(None)
+    // The etag is of all segments together: with some sent already it tells nothing.
+    let whole = todo.len() == job.segments.len();
+    Ok(
+        (whole && job.meta.holds(&md5s) == Some(false)).then(|| Unread {
+            segment: job.segments[0].id.clone(),
+            error: io::Error::other("the file's bytes are not those it was stored with"),
+        }),
+    )
 }
 
-fn unread(seg: &SegRef, e: ObjectError) -> Result<Unread> {
+/// `e`, met reading `seg`, as that segment's own trouble, or an error if it is the server's.
+pub(super) fn unread(seg: &SegRef, e: ObjectError) -> Result<Unread> {
     match e {
         ObjectError::Io(error) if is_the_files(&error) => Ok(Unread {
             segment: seg.id.clone(),
@@ -161,22 +188,39 @@ pub(crate) fn sent_segment(f: &FileRef) -> SentSegment {
 pub(super) struct Retries {
     /// When the pass began: what it marks is marked as of then.
     pub(super) now: u64,
-    /// Those last tried up to then, if any are due.
+    /// Those last tried up to then, if any are due: the [`MAX_RETRIES`] longest untried.
     up_to: Option<u64>,
-    left: usize,
+    /// Some of them were readable again, so there may be room for the next ones.
+    stale: bool,
+    /// Tried in vain.
+    pub(super) vain: u64,
     time: Duration,
 }
 
 impl Retries {
     /// At `now`, spending at most `time` on ones that fail again.
     pub(super) async fn due(store: &ObjectStore, now: u64, time: Duration) -> Result<Self> {
-        let oldest = store.unreadable_tried(MAX_RETRIES, now).await?;
-        Ok(Self {
+        let mut retries = Self {
             now,
-            up_to: oldest.map(|t| t.min(now.saturating_sub(RETRY_SECS))),
-            left: MAX_RETRIES,
+            up_to: None,
+            stale: true,
+            vain: 0,
             time,
-        })
+        };
+        retries.move_on(store).await?;
+        Ok(retries)
+    }
+
+    /// Take in the next longest untried in place of those readable again, if any were: after an
+    /// outage each pass sends all it may, not the same few. Those tried in vain are marked as of
+    /// this pass, so none comes round twice in it.
+    pub(super) async fn move_on(&mut self, store: &ObjectStore) -> Result<()> {
+        if self.stale && self.more() {
+            let oldest = store.unreadable_tried(MAX_RETRIES, self.now).await?;
+            self.up_to = oldest.map(|t| t.min(self.now.saturating_sub(RETRY_SECS)));
+            self.stale = false;
+        }
+        Ok(())
     }
 
     /// Whether to pass over a file last tried at `t`. A time still to come, from a clock since
@@ -187,12 +231,17 @@ impl Retries {
     }
 
     pub(super) fn more(&self) -> bool {
-        self.left > 0 && !self.time.is_zero()
+        self.vain < MAX_RETRIES as u64 && !self.time.is_zero()
+    }
+
+    /// One reads well again.
+    pub(super) fn readable(&mut self) {
+        self.stale = true;
     }
 
     /// One failed again, after `took`.
     pub(super) fn failed(&mut self, took: Duration) {
-        self.left = self.left.saturating_sub(1);
+        self.vain += 1;
         self.time = self.time.saturating_sub(took);
     }
 }

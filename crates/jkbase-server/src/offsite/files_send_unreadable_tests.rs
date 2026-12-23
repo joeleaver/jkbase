@@ -4,10 +4,14 @@
 use super::tests::{PROJECT, Rig, TENANT, rig};
 use super::*;
 use crate::offsite::files_ledger::tests::three_segments;
-use crate::offsite::send_version::{MAX_RETRIES, RETRY_SECS, is_the_files};
+use crate::offsite::send_version::{MAX_RETRIES, RETRY_SECS, unread};
+use jkbase_control::api::{FilesBackup, ObjectStoreHooks};
 use jkbase_control::store::DEFAULT_QUOTA;
 use jkbase_objectstore::StorageClass::Standard;
+use jkbase_objectstore::{ObjectError, ReadFault};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 /// What became of a segment's file.
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +55,13 @@ pub(crate) async fn damage(r: &Rig, key: &str, how: Damage) -> PathBuf {
         }
     }
     path
+}
+
+/// Make reads of the rig's project's file `key`'s last segment fail.
+async fn fault(r: &Rig, key: &str, how: Option<ReadFault>) {
+    let job = job(&r.store, key).await;
+    r.store
+        .set_read_fault(&job.segments.last().unwrap().id, how);
 }
 
 async fn left(r: &Rig) -> Vec<String> {
@@ -271,29 +282,91 @@ fn quota(r: &Rig, bytes: u64) {
     r.control.set_quota(PROJECT, &q).unwrap();
 }
 
-/// At the limit an unreadable file takes no blame for it, and one due another try that doesn't
-/// fit holds up none that does.
+/// At the limit an unreadable file takes no blame for it and holds up none that fits, try after
+/// try, even one that opens at its size and only fails when read.
 #[tokio::test]
 async fn an_unreadable_file_does_not_stand_at_the_limit() {
     let mut r = rig().await;
     let key = r.confirm_key();
     r.put("big", &[7; 100_000], Standard).await;
-    put(&r, &["small"]).await;
-    damage(&r, "big", Lost).await;
+    let file = damage(&r, "big", Lost).await;
     quota(&r, 10_000); // twice that may be sent
-    let pass = r.pass(&key).await;
-    assert_eq!((pass.unreadable, pass.named, pass.refused), (1, 1, None));
+    for i in 0..3 {
+        put(&r, &[&format!("small{i}")]).await;
+        let pass = r.pass(&key).await;
+        assert_eq!((pass.unreadable, pass.named, pass.refused), (1, 1, None));
+        assert_eq!(r.store.waiting_files().await.unwrap().unreadable, 1);
+        std::fs::write(&file, [7; 100_000]).unwrap();
+        fault(&r, "big", Some(ReadFault::Read(libc::EIO))).await;
+        marked(&r, "big", RETRY_SECS).await;
+    }
+}
 
+/// The rig with a file repaired that doesn't fit the limit, due another try.
+async fn repaired_at_the_limit() -> Rig {
+    let mut r = rig().await;
+    r.confirm_key();
+    r.svc.backups_on();
     r.put("big", &[7; 100_000], Standard).await;
+    let file = damage(&r, "big", Lost).await;
+    quota(&r, 10_000);
+    r.round().await;
+    assert_eq!(said(&r).await.files.why, Some(WaitingWhy::Unreadable));
+    std::fs::write(&file, [7; 100_000]).unwrap();
     marked(&r, "big", RETRY_SECS).await;
-    put(&r, &["small2"]).await;
-    let pass = r.pass(&key).await;
-    assert_eq!((pass.unreadable, pass.named, pass.refused), (1, 1, None));
-    assert_eq!(r.pass(&key).await.tried, 0, "not before another hour");
+    r
+}
+
+async fn said(r: &Rig) -> FilesBackup {
+    r.svc.backup_files(PROJECT).await.unwrap().unwrap()
+}
+
+/// Repaired, a file that doesn't fit the limit is one like any other: the oldest, so it stops
+/// the younger ones that would take the room it waits for.
+#[tokio::test]
+async fn a_repaired_file_waits_for_the_limit_in_its_old_place() {
+    let mut r = repaired_at_the_limit().await;
+    for i in 0..3 {
+        put(&r, &[&format!("small{i}")]).await;
+        r.round().await;
+        assert_eq!(left(&r).await.len(), 2 + i, "none goes before it");
+    }
     quota(&r, 1_000_000);
-    marked(&r, "big", RETRY_SECS).await;
-    assert_eq!(r.pass(&key).await.named, 1);
+    r.round().await;
+    assert!(left(&r).await.is_empty());
     r.assert_settled().await;
+}
+
+/// It is said to wait for the limit, to its owner and the operator, not for a disk.
+#[tokio::test]
+async fn a_repaired_file_is_said_to_wait_for_the_limit() {
+    let mut r = repaired_at_the_limit().await;
+    for _ in 0..2 {
+        r.round().await;
+        let said = said(&r).await;
+        assert_eq!(said.files.why, Some(WaitingWhy::LimitReached));
+        assert_eq!(said.files.unreadable_files, 0);
+        assert!(said.refused_bytes.is_some());
+        let told = r.store.overdue_files(|_| false, 9).await.unwrap();
+        assert_eq!(told.unreadable, 0);
+    }
+}
+
+/// A file found unreadable is sent again only as it was stored: other bytes in its place, as a
+/// disk's repair may leave, are not its.
+#[tokio::test]
+async fn a_file_repaired_with_other_bytes_stays_unreadable() {
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    put(&r, &["a"]).await;
+    let file = damage(&r, "a", Cut).await;
+    assert_eq!(r.pass(&key).await.unreadable, 1);
+    for (body, named) in [(b"\0\0\0\0\0", 0), (b"alpha", 1)] {
+        std::fs::write(&file, body).unwrap();
+        marked(&r, "a", RETRY_SECS).await;
+        let pass = r.pass(&key).await;
+        assert_eq!((pass.named, pass.unreadable), (named, 1 - named));
+    }
 }
 
 /// A file that reads well after all, while the provider fails, is no longer called unreadable.
@@ -320,18 +393,22 @@ async fn a_version_with_one_unreadable_segment_uploads_the_others_once_at_most()
     let key = r.confirm_key();
     three_segments(&r).await;
     let name = left(&r).await.remove(0);
-    let file = damage(&r, &name, Lost).await;
+    fault(&r, &name, Some(ReadFault::Open(libc::EIO))).await;
     assert_eq!(r.pass(&key).await.unreadable, 1);
     assert_eq!((r.versions(), r.usage().tail.files), (0, 0));
 
-    std::fs::create_dir(&file).unwrap();
-    for _ in 0..2 {
-        marked(&r, &name, RETRY_SECS).await;
+    let unmarked = job(&r.store, &name).await;
+    r.store.note_unreadable(&unmarked, None).await.unwrap();
+    fault(&r, &name, Some(ReadFault::Read(libc::EIO))).await;
+    for _ in 0..3 {
         assert_eq!(r.pass(&key).await.unreadable, 1);
         assert_eq!(r.versions(), 2);
         assert_eq!(r.usage().tail.files, 2, "the same two");
         assert_eq!(r.store.waiting_files().await.unwrap().unreadable, 1);
+        let kept: usize = r.state.loose.values().map(Vec::len).sum();
+        assert_eq!(kept, 1, "to be released once, however often it is tried");
         r.assert_settled().await;
+        marked(&r, &name, RETRY_SECS).await;
     }
     let old = job(&r.store, &name).await;
     assert_eq!(old.uploaded.len(), 2);
@@ -345,11 +422,151 @@ async fn a_version_with_one_unreadable_segment_uploads_the_others_once_at_most()
 /// A server short of handles or memory finds no file unreadable: any next one would fail too.
 #[test]
 fn a_server_out_of_handles_blames_no_file() {
+    let seg = SegRef::local("s", 1);
+    let unread = |e| unread(&seg, ObjectError::Io(e));
     for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
-        assert!(!is_the_files(&std::io::Error::from_raw_os_error(errno)));
+        assert!(unread(std::io::Error::from_raw_os_error(errno)).is_err());
     }
     for errno in [libc::EIO, libc::EACCES, libc::ENOENT, libc::EUCLEAN] {
-        assert!(is_the_files(&std::io::Error::from_raw_os_error(errno)));
+        assert!(unread(std::io::Error::from_raw_os_error(errno)).is_ok());
     }
-    assert!(is_the_files(&std::io::Error::other("shorter than known")));
+    assert!(unread(std::io::Error::other("shorter than known")).is_ok());
+}
+
+/// Nor does a pass meanwhile: it ends at the third such failure, with no file marked, and one
+/// marked before stays so, as nothing of it was read.
+#[tokio::test]
+async fn a_pass_out_of_handles_marks_and_clears_nothing() {
+    for how in [ReadFault::Open(libc::EMFILE), ReadFault::Read(libc::ENOMEM)] {
+        let mut r = rig().await;
+        let key = r.confirm_key();
+        put(&r, &["a", "b", "c", "d"]).await;
+        marked(&r, "a", RETRY_SECS).await;
+        for k in ["a", "b", "c", "d"] {
+            fault(&r, k, Some(how.clone())).await;
+        }
+        for _ in 0..2 {
+            let pass = r.pass(&key).await;
+            assert_eq!((pass.failed, pass.unreadable), (3, 0), "{how:?}");
+            let jobs = r.store.next_backup_batch(9).await.unwrap();
+            let marks: Vec<_> = jobs.iter().map(|j| j.unreadable_unix.is_some()).collect();
+            assert_eq!(marks, [true, false, false, false], "{how:?}");
+        }
+        for k in ["a", "b", "c", "d"] {
+            fault(&r, k, None).await;
+        }
+        assert_eq!(r.pass(&key).await.named, 4);
+        r.assert_settled().await;
+    }
+}
+
+/// After an outage every file that reads well again goes in one pass, as far as its limits let
+/// it, though some still don't.
+#[tokio::test]
+async fn files_readable_again_go_in_one_pass() {
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    let all = 2 * MAX_RETRIES + 20;
+    for i in 0..all {
+        let k = format!("k{i:03}");
+        put(&r, &[&k]).await;
+        // The first in the queue are the last tried.
+        marked(&r, &k, 2 * RETRY_SECS + i as u64).await;
+        if i % 20 == 0 {
+            damage(&r, &k, Lost).await;
+        }
+    }
+    let bad = all.div_ceil(20) as u64;
+    let pass = r.pass(&key).await;
+    assert_eq!((pass.named, pass.unreadable), (all as u64 - bad, bad));
+    assert_eq!(pass.tried, all as u64, "each once");
+}
+
+/// A pass in which reading file `key` takes `by`, then fails so or goes well.
+async fn pass_reading_long(
+    r: &mut Rig,
+    data_key: &DataKey,
+    key: &str,
+    then: Option<i32>,
+    by: Duration,
+) -> SendReport {
+    let (held, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let how = ReadFault::Hold(held.clone(), go_on.clone(), then);
+    fault(r, key, Some(how)).await;
+    tokio::time::pause();
+    let late = async {
+        held.notified().await;
+        tokio::time::advance(by).await;
+        go_on.notify_one();
+        std::future::pending::<()>().await
+    };
+    // A stopped clock jumps to the next timer whenever every task waits: this one never does.
+    let awake = async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    };
+    let pass = tokio::select! {
+        p = r.pass(data_key) => p,
+        () = late => unreachable!(),
+        () = awake => unreachable!(),
+    };
+    tokio::time::resume();
+    pass
+}
+
+/// A read again longer than a whole turn: in vain, another file goes all the same, and only one;
+/// if it went well the turn is over, and the file goes first in the next.
+#[tokio::test]
+async fn a_long_read_again_neither_starves_others_nor_is_lost() {
+    let by = SendLimits::default().wall * 2;
+    let mut r = rig().await;
+    let key = r.confirm_key();
+    put(&r, &["a", "b", "c"]).await;
+    marked(&r, "a", RETRY_SECS).await;
+    let pass = pass_reading_long(&mut r, &key, "a", Some(libc::EIO), by).await;
+    assert_eq!((pass.unreadable, pass.named, pass.cut), (1, 1, true));
+    assert_eq!(left(&r).await, ["a", "c"]);
+
+    marked(&r, "a", RETRY_SECS).await;
+    let pass = pass_reading_long(&mut r, &key, "a", None, by).await;
+    assert_eq!((pass.unreadable, pass.named, pass.cut), (0, 0, true));
+    assert!(!pass.stalled());
+    assert_eq!(r.store.waiting_files().await.unwrap().unreadable, 0);
+    fault(&r, "a", None).await;
+    quota(&r, 1); // room for no more than it
+    assert_eq!(r.pass(&key).await.tried, 1);
+}
+
+/// A delete waits for no read again.
+#[tokio::test]
+async fn a_delete_cuts_a_read_again() {
+    let r = rig().await;
+    let key = r.confirm_key();
+    put(&r, &["a"]).await;
+    marked(&r, "a", RETRY_SECS).await;
+    let (held, never) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    fault(&r, "a", Some(ReadFault::Hold(held.clone(), never, None))).await;
+    let gate = r.gates.try_enter(PROJECT).unwrap();
+    let ctx = FilesCtx {
+        control: &r.control,
+        sender: &r.sender,
+        limits: SendLimits::default(),
+    };
+    let (inc, mut state) = (r.inc(), FilesState::default());
+    let send = async {
+        let report = send_project(ctx, &r.svc, &r.store, &inc, &key, &gate, &mut state).await;
+        drop(gate);
+        report.unwrap()
+    };
+    let delete = async {
+        held.notified().await;
+        r.gates.drain(PROJECT, Duration::from_secs(20)).await
+    };
+    let both = async { tokio::join!(send, delete) };
+    let (report, _drained) = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .expect("the pass lets go");
+    assert!(report.interrupted);
+    assert_eq!(r.store.waiting_files().await.unwrap().unreadable, 1);
 }

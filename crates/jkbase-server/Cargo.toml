@@ -70,8 +70,9 @@ zeroize = "1"
 toml = { workspace = true }
 
 [dev-dependencies]
-# Unlocks jkbase-control's test-only helpers for this crate's tests (never for its binary).
+# Unlock these crates' test-only helpers for this crate's tests (never for its binary).
 jkbase-control = { workspace = true, features = ["test-support"] }
+jkbase-objectstore = { workspace = true, features = ["test-support"] }
 rustls-pemfile = { workspace = true }
 tempfile = "3"
 # The hand-run live SES proof (`mail_live_tests.rs`) drives the real edge against SES.

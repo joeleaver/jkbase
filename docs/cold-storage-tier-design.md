@@ -362,8 +362,12 @@ oldest, could keep the project's others from ever being tried. A round in which 
 
 **A file this server can't read stops no other.** A file whose bytes are lost, cut short or unreadable on our own disk is marked so in the project's index and passed over, and the files behind it
 are sent. It keeps its place in the queue and is tried again an hour later at the earliest, at most 64 failed tries a pass, those longest untried first; replacing the file ends the mark.
+A marked file is first read whole from our disk, before any of the limit is booked for it. If that goes well it is a file like any other again, at its old place: if it doesn't fit the limit it is
+said to wait for that, and those behind it wait too. If not, it stays marked and holds up nothing, at the limit or below it. One read may outlast its turn, as an upload may; after reads that failed,
+the pass still tries one more file.
 Marks outlast restarts. Any other failure is taken for the provider's: three in a row end the project's pass, however many unreadable files lie between, and those cost the provider no request.
-What a file holds isn't checked against its hash: bytes that changed on our disk without changing in number are sent as they are.
+What a file holds isn't checked against its hash: bytes that changed on our disk without changing in number are sent as they are. A marked file's are checked, where the hash kept with it
+covers what is still to send: a repaired disk may hold other bytes in its place.
 
 With `A` owners that have files to send, and `L` the longest a turn runs over:
 
@@ -390,7 +394,8 @@ Files this server can't read get an error of their own, also about daily and wit
 
 That time is **index layout 5**. A layout-4 index is upgraded when first opened: what is already queued then counts from that moment, as nothing says how long it had waited, and so do
 slow-class files still on our disk. An older server
-refuses a layout-5 index, so going back needs the index as it was. Copies of either layout can be restored, and the keeper must accept both.
+refuses a layout-5 index, so going back needs the index as it was. **Index layout 6** adds the marks of unreadable files and their number. A layout-5 index has none, so it is only
+stamped when first opened, and a server that writes layout 5 refuses it from then on. Copies of layouts 4, 5 and 6 can all be restored, and the keeper must accept all three.
 
 A restart forgets the turns, the places and the queue: half-done copies start again, and the bounds count from the restart.
 

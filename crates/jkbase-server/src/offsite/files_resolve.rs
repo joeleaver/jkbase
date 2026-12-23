@@ -13,14 +13,15 @@
 //!   which the tail skips by file id.
 //!
 //! Local bytes that can't be read prove nothing either, whatever is wrong with them: such an upload
-//! is counted, so one damaged file never keeps the project's others from being sent.
+//! is counted, so one damaged file never keeps the project's others from being sent. A server
+//! that could read none right now ([`unread`]) ends the pass, and the upload stays pending.
 //!
 //! The size alone never finishes a send: any bytes of that length would pass, and a record
 //! naming them would restore whatever they are.
 
 use super::files_send::{Incarnation, sent_segment};
 use super::now_unix;
-use super::send_version::is_the_files;
+use super::send_version::unread;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{Error as BackupError, FileRole, Sender};
 use jkbase_control::store::{Store, TailEntry};
@@ -115,8 +116,7 @@ async fn verify(
     };
     let src = match store.local_source(seg).await {
         Ok(src) => src,
-        Err(ObjectError::Io(e)) if is_the_files(&e) => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return unread(seg, e).map(|_| None),
     };
     let found = sender
         .verify_stream(
@@ -131,7 +131,7 @@ async fn verify(
         .await;
     match found {
         Ok(f) => Ok(f.as_ref().map(sent_segment)),
-        Err(BackupError::Source(e)) if is_the_files(&e) => Ok(None),
+        Err(BackupError::Source(e)) => unread(seg, ObjectError::Io(e)).map(|_| None),
         Err(e) => Err(e.into()),
     }
 }
