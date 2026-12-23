@@ -66,7 +66,9 @@ pub struct KeeperReport {
     pub deletion: Deletion,
     /// The last verdict on every nightly copy that has one and is still at the provider;
     /// if they are too many, those of the items known the longest, and an alert says how many
-    /// were left out. A copy without one is unchecked, never bad.
+    /// were left out. A copy without one is unchecked, never bad. One found good that has since
+    /// lost a file is bad from the first run that sees it, `checked_unix` being that run's time,
+    /// or the second after its last check if that run's clock was in doubt.
     pub verdicts: Vec<Verdict>,
     /// Files (`o/<id>`, nightly bucket) this run deleted the last version of. Here and in the
     /// next three: or an earlier run did, which was cut off before it could say so.
@@ -76,7 +78,8 @@ pub struct KeeperReport {
     /// Files this run deleted the last version of in the hourly bucket.
     #[serde(default, skip_serializing_if = "FileIds::is_empty")]
     pub gone_hourly: FileIds,
-    /// All else this run deleted, as in [`Versions::others`].
+    /// All else this run deleted, as in [`Versions::others`]; and `name: an earlier version` of
+    /// a file an earlier run deleted, whose name had been used again before that could be told.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gone_others: Vec<String>,
     /// What may have gone, and isn't known to have: all a run is about to delete, in the report

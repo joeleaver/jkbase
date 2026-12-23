@@ -3093,6 +3093,7 @@ dependencies = [
  "clap",
  "futures-util",
  "jkbase-backup",
+ "jkbase-control",
  "jkbase-s3",
  "jkbase-seal",
  "libc",

@@ -3,7 +3,8 @@
 //! **Order.** The item longest without a try goes first, and none may take more than a quarter
 //! of the day's bytes until every other due one had its turn, so one huge project can't keep
 //! the rest from being checked. What is left over then goes to those cut short. The first in
-//! line may read one file larger than the whole allowance: otherwise it never would be.
+//! line may read one file larger than the whole allowance: otherwise it never would be. A copy
+//! that lost files and is whole again makes its item due, and no more ([`crate::losses`]).
 //!
 //! **Progress is kept.** Each part read back is noted at once, so a project larger than a day's
 //! allowance is checked over several days. A verdict is saved before the next check starts.
@@ -14,7 +15,8 @@
 
 use crate::checker::{Checker, CopyFiles, CopyKind, Outcome, Part};
 use crate::config::Setup;
-use crate::due::{self, Depth};
+use crate::due::Depth;
+use crate::losses;
 use crate::notes::{Checked, Notes, PartLog, Store};
 use crate::rules;
 use crate::scan::ref_id;
@@ -35,6 +37,9 @@ const SMALL_PART: u64 = 8 << 20;
 const PARTS: usize = 8;
 /// The control store carries no size of its own; no honest one is near this.
 const MAX_CONTROL: u64 = 16 << 30;
+/// Parts one copy may name: about 1.2 GiB of entries, where the unit allows 2 GiB in all, and
+/// several times the files there are. More would get every run killed, before any report.
+const MAX_PARTS: usize = 3_000_000;
 /// Beyond its limit, how long a checker may take to say so.
 const GRACE: Duration = Duration::from_secs(300);
 
@@ -109,7 +114,7 @@ async fn check_all(
         let items = rules::items(inv, &notes.verdicts());
         let due = items
             .iter()
-            .filter(|(_, item)| due::next(inv, item, notes, now).is_some());
+            .filter(|(_, item)| losses::next(inv, item, notes, now).is_some());
         due.map(|(s, _)| *s).collect()
     };
     line.sort_by_key(|s| (notes.tried.get(s).copied().unwrap_or(0), *s));
@@ -134,7 +139,7 @@ async fn check_all(
             loop {
                 let items = rules::items(inv, &notes.verdicts());
                 let item = &items[&subject];
-                let Some((i, depth)) = due::next(inv, item, notes, now) else {
+                let Some((i, depth)) = losses::next(inv, item, notes, now) else {
                     break;
                 };
                 let c = &inv.copies[i as usize];
@@ -146,7 +151,7 @@ async fn check_all(
                     c,
                     depth,
                 };
-                notes.tried.insert(subject, now);
+                let went = notes.tried.insert(subject, now) == Some(now);
                 if !checker.knows(c.kind) {
                     heard.push(format!(
                         "{at} couldn't be checked: this keeper can't check copies of its kind ({:?})",
@@ -156,9 +161,18 @@ async fn check_all(
                 }
                 let fault = inv.fault(c);
                 let opened = fault.is_none();
+                let mut before = None;
                 let step = match fault {
-                    Some(why) => Step::Bad(why),
-                    None => job.run(&mut parts, &mut budget, &mut turn).await?,
+                    Some(why) => {
+                        losses::seen(notes, &c.name, now, &why);
+                        Step::Bad(why)
+                    }
+                    None => {
+                        // Should it get this run killed, it isn't first in line again tomorrow.
+                        before = losses::tried(notes, &c.name, Some(now));
+                        store.save(notes)?;
+                        job.run(&mut parts, &mut budget, &mut turn).await?
+                    }
                 };
                 let (good, why) = match step {
                     Step::Good => (true, None),
@@ -168,6 +182,10 @@ async fn check_all(
                         break;
                     }
                     Step::Later => {
+                        // What others of the item left no room for has still to wait its turn.
+                        if went {
+                            losses::tried(notes, &c.name, before);
+                        }
                         again.push(subject);
                         break;
                     }
@@ -280,6 +298,11 @@ impl Job<'_> {
                         .await
                         .map_err(judge)?,
                 ),
+            }
+            if parts.len() > MAX_PARTS {
+                let why = "it names more files than this keeper has memory to check: it stays \
+                           unchecked until a keeper with a higher MAX_PARTS runs (docs/keeper.md)";
+                return Err(Step::CouldNotTell(why.into()));
             }
         }
         let own = r.files.iter().filter(|f| f.role != FileRole::Part);

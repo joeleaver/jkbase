@@ -13,7 +13,7 @@ use crate::view::{CopyView, DAY, Inventory};
 use jkbase_backup::ItemKind;
 
 /// A little under a week and a day, so that a run starting earlier than the last isn't too soon.
-const WEEK: u64 = 7 * DAY - DAY / 2;
+pub const WEEK: u64 = 7 * DAY - DAY / 2;
 const NEXT_DAY: u64 = DAY - DAY / 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

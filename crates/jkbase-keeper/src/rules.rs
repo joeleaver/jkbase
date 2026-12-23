@@ -4,7 +4,9 @@
 //! **Kept.** Every copy for its bucket's days after its upload, whatever is known about it. And,
 //! of each item that isn't retired, forever ([`Keep::Always`]): its newest good copy; or, while
 //! none is good, the newest, the newest not found bad, and the newest that was ever good (a
-//! verdict can be wrong, and that one is the likeliest to restore).
+//! verdict can be wrong, and that one is the likeliest to restore). A good copy seen without a file
+//! since its check ([`crate::losses`]) is told bad, and may be: until a new check says, it is kept,
+//! and so is what would be if it were not there.
 //!
 //! **Extended.** Nightly copies only, with every file they name, to the day each may go; never
 //! beyond 30 days from now ([`MAX_AHEAD`]), as nobody can undo a lock.
@@ -48,6 +50,8 @@ pub struct Known {
     pub good: Option<bool>,
     /// Any check ever called it good.
     pub ever_good: bool,
+    /// Seen without a file it needs since that check, and so told bad.
+    pub lost: bool,
     /// If a part list it names was found damaged, every time it could be read since the first.
     pub unread: Option<Looks>,
 }
@@ -105,6 +109,8 @@ pub struct Item {
     /// A note is older than its newest copy, and so is ignored: whether or not a later one holds.
     pub note_ignored: bool,
     pub newest_good: Option<u32>,
+    /// The newest that is told good: it has lost nothing since its check.
+    pub told_good: Option<u32>,
     /// The newest ever called good: what the item would be restored from if all else failed.
     pub fallback: Option<u32>,
 }
@@ -166,6 +172,7 @@ pub fn items(inv: &Inventory, verdicts: &Verdicts) -> BTreeMap<Subject, Item> {
         let known = |i: &u32| verdicts.get(name(i)).copied().unwrap_or_default();
         let last = |f: &dyn Fn(&u32) -> bool| item.copies.iter().rev().copied().find(|i| f(i));
         item.newest_good = last(&|i| known(i).good == Some(true));
+        item.told_good = last(&|i| known(i).good == Some(true) && !known(i).lost);
         item.fallback = last(&|i| known(i).ever_good);
     }
     for (_, n) in live(&inv.notes, |n| n.gone) {
@@ -194,22 +201,20 @@ fn keep(
         keep[i as usize] = Some(Keep::Until(c.at.uploaded + c.side.days() * DAY));
     }
     for (subject, item) in items.iter() {
-        let bad = |i: &u32| {
+        let good = |i: &u32| {
             let known = verdicts.get(&inv.copies[*i as usize].name);
-            known.is_some_and(|k| k.good == Some(false))
+            known.and_then(|k| k.good)
         };
-        let special = match item.newest_good {
-            Some(g) => vec![g],
-            None => {
-                let not_bad = item.copies.iter().rev().find(|i| !bad(i));
-                let newest = item.copies.last();
-                [newest, not_bad, item.fallback.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect()
-            }
-        };
+        let newest = item.copies.iter().rev().copied();
+        // Back to the one told good; the good ones before it have lost something.
+        let since = newest.clone().take_while(|i| Some(*i) != item.told_good);
+        let mut special: Vec<u32> = since.filter(|i| good(i) == Some(true)).collect();
+        special.extend(item.told_good);
+        if item.told_good.is_none() {
+            let not_bad = newest.clone().find(|i| good(i) != Some(false));
+            special.extend(newest.clone().next());
+            special.extend(not_bad.into_iter().chain(item.fallback));
+        }
         for i in special {
             let slot = &mut keep[i as usize];
             let kept = match item.retired {

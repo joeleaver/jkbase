@@ -3,7 +3,7 @@
 
 use crate::steps::step;
 use anyhow::{Context, Result};
-use jkbase_backup::report::{KeeperReport, ReportKey, Versions};
+use jkbase_backup::report::{KeeperReport, ReportKey};
 use std::path::{Path, PathBuf};
 
 const KEPT: usize = 14;
@@ -36,15 +36,16 @@ pub fn next_seq(dir: &Path, last: u64, now: u64) -> Result<u64> {
     Ok((last + 1).max(newest + 1).max(now))
 }
 
-/// What the last report says may have gone, nobody having said since whether it did.
-pub fn unsettled(dir: &Path, key: &ReportKey) -> Result<Versions> {
+/// The last report, if there is one. What it is `deleting` may have gone, nobody having
+/// said since whether it did.
+pub fn last(dir: &Path, key: &ReportKey) -> Result<Option<KeeperReport>> {
     let Some((_, newest)) = reports(dir)?.pop() else {
-        return Ok(Versions::default());
+        return Ok(None);
     };
     let read = || {
         step("read the last report")?;
         let bytes = std::fs::read(&newest)?;
-        anyhow::Ok(KeeperReport::verify(&key.verifier(), &bytes)?.deleting)
+        anyhow::Ok(Some(KeeperReport::verify(&key.verifier(), &bytes)?))
     };
     read().with_context(|| newest.display().to_string())
 }
@@ -87,7 +88,7 @@ pub fn replaced(dir: &Path, seq: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jkbase_backup::report::Deletion;
+    use jkbase_backup::report::{Deletion, Versions};
 
     #[test]
     fn numbers_only_go_up_and_old_reports_go() {
@@ -126,9 +127,10 @@ mod tests {
             put(d.path(), &key, &r).unwrap();
             let bytes = std::fs::read(d.path().join(name(seq))).unwrap();
             assert_eq!(KeeperReport::verify(&key.verifier(), &bytes).unwrap(), r);
-            assert_eq!(unsettled(d.path(), &key).unwrap().others, others);
+            let last = super::last(d.path(), &key).unwrap().unwrap();
+            assert_eq!(last.deleting.others, others);
         }
-        assert!(unsettled(d.path(), &ReportKey::generate()).is_err());
+        assert!(super::last(d.path(), &ReportKey::generate()).is_err());
         let kept = reports(d.path()).unwrap();
         assert_eq!(kept.len(), KEPT);
         assert_eq!(kept.last().unwrap().0, last);
