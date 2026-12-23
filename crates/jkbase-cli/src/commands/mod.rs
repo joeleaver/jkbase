@@ -1,6 +1,7 @@
 mod access_key;
 mod auth;
 mod backup;
+mod backup_status;
 mod db;
 mod db_proxy;
 mod db_restore;
@@ -117,6 +118,19 @@ pub enum Command {
         /// Project name (inferred from jkbase.toml if not specified)
         #[arg(long)]
         project: Option<String>,
+        /// Platform API URL
+        #[arg(long, default_value = "https://api.jkbase.app")]
+        api: String,
+    },
+    /// Platform operators: how all backups off the server stand: the keeper's last report, what
+    /// has no good copy, what is stored, and what holds up deleting
+    BackupStatus {
+        /// Print the server's JSON
+        #[arg(long)]
+        json: bool,
+        /// Platform admin token
+        #[arg(long, env = "JKBASE_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: String,
         /// Platform API URL
         #[arg(long, default_value = "https://api.jkbase.app")]
         api: String,
@@ -303,6 +317,11 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
             let list = files.then_some(backup::ListFiles { after, limit });
             backup::run_backup(project, list, json, api).await
         }
+        Command::BackupStatus {
+            json,
+            admin_token,
+            api,
+        } => backup_status::run_backup_status(json, admin_token, api).await,
         Command::SlowTier { project, api } => slow_tier::run_slow_tier(project, api).await,
         Command::Quota {
             project,

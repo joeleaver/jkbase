@@ -30,6 +30,20 @@ pub fn new_retire_note() -> String {
     format!("{RETIRE_NOTES}{}", ObjectId::random().to_hex())
 }
 
+/// Longest name [`is_plain`] accepts after its prefix; ours are 32 characters.
+const MAX_NAME: usize = 200;
+
+/// Whether `name` is `prefix` and then something a request, a report and a config can all hold:
+/// not empty, not long, printable ASCII, and no `.` or `..` segment, which URLs collapse. Wider
+/// than the names this version gives, so that another version's still read as records.
+pub fn is_plain(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|r| {
+        (1..=MAX_NAME).contains(&r.len())
+            && r.bytes().all(|b| b.is_ascii_graphic())
+            && !r.split('/').any(|s| s == "." || s == "..")
+    })
+}
+
 /// The id in an `o/<id>` name, or `None` for anything else.
 pub fn parse_object(name: &str) -> Option<ObjectId> {
     ObjectId::from_hex(name.strip_prefix(OBJECTS)?).ok()
@@ -77,5 +91,26 @@ mod tests {
         assert_eq!(parse_object(&format!("r/{}", id.to_hex())), None);
         assert!(new_record().starts_with(RECORDS) && new_record() != new_record());
         assert_eq!(new_retire_note().len(), 2 + 32);
+    }
+
+    #[test]
+    fn plain_names_can_be_asked_for_and_reported() {
+        let long = "x".repeat(MAX_NAME);
+        for ok in [
+            &new_record(),
+            "r/a",
+            "r/a/b",
+            "r/a..b",
+            &format!("r/{long}"),
+        ] {
+            assert!(is_plain(ok, RECORDS), "{ok}");
+        }
+        let too_long = format!("r/{long}x");
+        for odd in [
+            "r/", "r", "", "t/a", "r/.", "r/..", "r/a/../b", "r/a b", "r/\u{e9}", "r/a\n",
+            &too_long,
+        ] {
+            assert!(!is_plain(odd, RECORDS), "{odd:?}");
+        }
     }
 }

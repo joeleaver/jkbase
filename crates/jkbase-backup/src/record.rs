@@ -50,6 +50,10 @@ use std::collections::HashSet;
 use zeroize::Zeroizing;
 
 const FORMAT: u32 = 1;
+/// The object-index layouts a Files copy may hold. A layout is added here before a server that
+/// writes it ships: a copy the keeper calls bad for its layout alone would leave the item with no
+/// good newer one.
+pub const INDEX_LAYOUTS: std::ops::RangeInclusive<u64> = 4..=6;
 /// No legitimate record or note is anywhere near this; the keeper refuses bigger envelopes
 /// before decrypting so a hostile writer can't make it allocate without bound.
 pub const MAX_ENVELOPE: u64 = 256 << 20;

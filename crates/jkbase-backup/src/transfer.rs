@@ -32,7 +32,7 @@ pub(crate) async fn blocking<T: Send + 'static>(
 ) -> Result<T> {
     tokio::task::spawn_blocking(f)
         .await
-        .map_err(|e| Error::Io(std::io::Error::other(format!("worker panicked: {e}"))))?
+        .map_err(|e| Error::Worker(e.to_string()))?
 }
 
 /// Writes one bucket's copies. Holds only public keys: it can make records and envelopes but
@@ -365,6 +365,22 @@ pub async fn fetch_file(s3: &S3Client, f: &FileRef, work_dir: &Path, dst: &Path)
     let (f, dst) = (f.clone(), dst.to_path_buf());
     blocking(move || {
         open_local(&f, &sealed, &dst)?;
+        drop(scratch);
+        Ok(())
+    })
+    .await
+}
+
+/// [`fetch_file`] for a file nobody needs the plaintext of (a part the keeper reads back):
+/// everything is checked, and only sealed bytes ever reach the disk.
+pub async fn verify_file(s3: &S3Client, f: &FileRef, work_dir: &Path) -> Result<()> {
+    let scratch = tempfile::TempDir::new_in(work_dir)?;
+    let sealed = scratch.path().join("sealed");
+    s3.get_to_file(&names::object(&f.id), &f.version_id, &sealed, f.sealed_size)
+        .await?;
+    let f = f.clone();
+    blocking(move || {
+        open_into(&f, &sealed, std::io::sink())?;
         drop(scratch);
         Ok(())
     })

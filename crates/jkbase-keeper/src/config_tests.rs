@@ -1,0 +1,100 @@
+use super::*;
+use crate::keys::{KeyKind, new_key};
+
+fn write(p: &Path, text: &str, mode: u32) {
+    std::fs::write(p, text).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+const PAIR: &str = "# made up\nAWS_ACCESS_KEY_ID=AK\nAWS_SECRET_ACCESS_KEY=SK\n";
+
+/// A directory holding everything a config names, and the config itself.
+fn dir() -> (tempfile::TempDir, String) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    write(&p.join("nightly"), PAIR, 0o600);
+    write(&p.join("hourly"), PAIR, 0o600);
+    new_key(KeyKind::Keeper, &p.join("identity")).unwrap();
+    new_key(KeyKind::Signing, &p.join("signing")).unwrap();
+    let at = p.display();
+    let text = format!(
+        "endpoint = \"https://s3.example\"\nregion = \"r\"\nbucket = \"nightly\"\n\
+         credentials_file = \"{at}/nightly\"\nidentity_file = \"{at}/identity\"\n\
+         signing_key_file = \"{at}/signing\"\nstate_dir = \"{at}/state\"\n\
+         report_dir = \"{at}/state/reports\"\n[hourly]\nbucket = \"hourly\"\n\
+         credentials_file = \"{at}/hourly\"\n"
+    );
+    (d, text)
+}
+
+fn load_text(d: &tempfile::TempDir, text: &str, mode: u32) -> Result<Setup> {
+    let p = d.path().join("config.toml");
+    write(&p, text, mode);
+    load(&p)
+}
+
+fn why(r: Result<Setup>) -> String {
+    format!("{:#}", r.err().expect("must be refused"))
+}
+
+/// Until the operator writes `deletion = true`, nothing may go.
+#[test]
+fn deletion_is_off_unless_turned_on() {
+    let (d, text) = dir();
+    let s = load_text(&d, &text, 0o640).unwrap();
+    assert!(!s.deletion && s.hourly.is_some());
+    let s = load_text(&d, &format!("deletion = true\n{text}"), 0o640).unwrap();
+    assert!(s.deletion);
+}
+
+#[test]
+fn unsafe_files_and_settings_are_refused() {
+    let (d, text) = dir();
+    assert!(why(load_text(&d, &text, 0o660)).contains("lets group"));
+    let same = text.replace("bucket = \"hourly\"", "bucket = \"nightly\"");
+    assert!(why(load_text(&d, &same, 0o600)).contains("another bucket"));
+    let plain = text.replace("https://", "http://");
+    assert!(why(load_text(&d, &plain, 0o600)).contains("not allowed"));
+    assert!(load_text(&d, &format!("deletoin = true\n{text}"), 0o600).is_err());
+    let odd = format!("discard_records = [\"o/1@v\"]\n{text}");
+    assert!(why(load_text(&d, &odd, 0o600)).contains("isn't r/"));
+    for f in ["nightly", "hourly", "identity", "signing", "state"] {
+        let p = d.path().join(f);
+        let was = std::fs::metadata(&p).unwrap().permissions();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(load_text(&d, &text, 0o600).is_err(), "{f} readable by all");
+        std::fs::set_permissions(&p, was).unwrap();
+    }
+    load_text(&d, &text, 0o600).unwrap();
+}
+
+#[test]
+fn a_credentials_error_never_shows_the_secret() {
+    let (d, text) = dir();
+    for bad in ["AWS_SECRET_ACCESS_KEY=hunter2 x\n", "hunter2\n", ""] {
+        write(&d.path().join("nightly"), bad, 0o600);
+        assert!(!why(load_text(&d, &text, 0o600)).contains("hunter2"));
+    }
+}
+
+#[test]
+fn one_run_at_a_time() {
+    let d = tempfile::tempdir().unwrap();
+    let held = RunLock::take(d.path()).unwrap();
+    assert!(RunLock::take(d.path()).is_err());
+    drop(held);
+    RunLock::take(d.path()).unwrap();
+}
+
+#[test]
+fn only_root_or_the_keeper_may_own_the_config() {
+    assert!(may_own(0, 990) && may_own(990, 990));
+    assert!(!may_own(1000, 990));
+    assert!(!may_own(1000, 0));
+}
+
+#[test]
+fn the_keeper_never_runs_as_root() {
+    assert!(crate::run::refuse_root(0).is_err());
+    crate::run::refuse_root(990).unwrap();
+}

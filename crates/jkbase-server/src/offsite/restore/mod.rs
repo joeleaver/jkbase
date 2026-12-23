@@ -183,6 +183,9 @@ pub(crate) async fn restore(
     if !pick::in_date(&picked.copy, req.now) {
         warn!("that hourly copy is past its 2 days: its files may be gone");
     }
+    if let Some(why) = pick::absent(&picked.copy) {
+        warn!("by the keeper's reports that copy is {why}; trying it all the same");
+    }
     if picked.copy.verdict.is_some_and(|v| !v.good) {
         warn!("the keeper found that copy bad when it checked it");
     }

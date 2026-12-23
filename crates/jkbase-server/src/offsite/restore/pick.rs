@@ -5,7 +5,7 @@ use super::super::files_copy::FILES_ITEM;
 use super::super::files_send::Incarnation;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_control::store::{BackupCopy, BackupItem, CopySchedule, Store};
+use jkbase_control::store::{Absence, BackupCopy, BackupItem, CopySchedule, Store};
 
 /// How long the hourly bucket keeps a copy (`config::HOURLY_LOCK_DAYS`): its row outlives it.
 const HOURLY_LIFE_SECS: u64 = super::super::config::HOURLY_LOCK_DAYS * 24 * 60 * 60;
@@ -24,6 +24,25 @@ pub(in crate::offsite) struct Picked {
 /// Whether `copy`'s own files should still be at the provider at `now`.
 pub(super) fn in_date(copy: &BackupCopy, now: u64) -> bool {
     copy.schedule == CopySchedule::Nightly || now.saturating_sub(copy.sent_unix) < HOURLY_LIFE_SECS
+}
+
+/// What the keeper's reports say of `copy`, that it is gone before that it was good.
+pub(in crate::offsite) fn checked(copy: &BackupCopy) -> &'static str {
+    match (absent(copy), copy.verdict) {
+        (Some(why), _) => why,
+        (None, None) => "not checked",
+        (None, Some(v)) if v.good => "checked good",
+        (None, Some(_)) => "checked BAD",
+    }
+}
+
+/// Why `copy` may not be at the provider, if the keeper gave cause to doubt it.
+pub(in crate::offsite) fn absent(copy: &BackupCopy) -> Option<&'static str> {
+    Some(match copy.absent?.why {
+        Absence::Gone => "GONE from the provider",
+        Absence::FileMissing => "GONE in part, or may be",
+        Absence::MayBeGone => "may be GONE",
+    })
 }
 
 /// `project`'s file copies of every incarnation, oldest first, each with its item.

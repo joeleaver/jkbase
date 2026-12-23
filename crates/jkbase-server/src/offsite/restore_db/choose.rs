@@ -3,7 +3,7 @@
 
 use super::super::files_send::Incarnation;
 use super::super::restore::cli::{age, utc};
-use super::super::restore::pick::{Picked, owned, registered, same_owner};
+use super::super::restore::pick::{Picked, absent, owned, registered, same_owner};
 use anyhow::{Context, Result, bail, ensure};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_control::store::{BackupCopy, BackupItem, Store, db_item_what, is_to_come};
@@ -44,6 +44,8 @@ impl Found {
     fn unfit(&self, now: u64) -> Option<&'static str> {
         if self.bad() {
             Some("found BAD")
+        } else if let Some(why) = absent(&self.copy) {
+            Some(why)
         } else if is_to_come(self.copy.taken_unix, now) {
             Some("dated in the future")
         } else {
@@ -147,7 +149,7 @@ pub(super) struct Newest {
     pub(super) passed_over: Vec<(String, &'static str)>,
 }
 
-/// The newest good or unchecked copy of the project's one database: with `lost`, of the one it
+/// The newest good or unchecked copy still there of the project's one database: with `lost`, of the one it
 /// lost; else of whichever it has or lost. Not of a dropped one, and if there are two to choose
 /// between, the operator must: the newer may be the empty one of a machine that ran in between,
 /// and nothing here says whether the older was ever restored into it.
@@ -208,7 +210,7 @@ pub(super) fn newest(
         });
     }
     bail!(
-        "every copy of {project}'s database was found BAD or is dated in the future: list them \
+        "every copy of {project}'s database was found BAD, is gone or may be, or is dated in the future: list them \
          ({command} --project {project}) and choose one with --record"
     )
 }

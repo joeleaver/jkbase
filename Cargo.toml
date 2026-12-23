@@ -20,6 +20,7 @@ members = [
     "crates/jkbase-seal",
     "crates/jkbase-s3",
     "crates/jkbase-backup",
+    "crates/jkbase-keeper",
 ]
 
 # Shared package metadata; crates opt in with `license.workspace = true`.
@@ -107,4 +108,24 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 opt-level = 3
 
 [profile.dev.package.rsa]
+opt-level = 3
+
+# The keeper's simulations open tens of thousands of age envelopes: minutes at opt-level 0,
+# most of it in the header parser.
+[profile.dev.package.age]
+opt-level = 3
+
+[profile.dev.package.age-core]
+opt-level = 3
+
+[profile.dev.package.nom]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3
+
+[profile.dev.package.ml-kem]
+opt-level = 3
+
+[profile.dev.package.module-lattice]
 opt-level = 3

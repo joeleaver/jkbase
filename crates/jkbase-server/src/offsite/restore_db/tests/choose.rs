@@ -220,3 +220,28 @@ fn a_dropped_database_is_never_brought_back_unasked() {
     r.copy("b", NOW - 40);
     assert_eq!(r.newest(false).unwrap().0, "b");
 }
+
+/// One the keeper deleted, or was about to, is passed over like a bad one, and says why.
+#[test]
+fn a_copy_that_may_be_gone_is_not_picked() {
+    use jkbase_backup::report::CopyName;
+    let r = rows();
+    for (name, taken) in [("a", 30), ("b", 20), ("c", 10)] {
+        r.copy(name, NOW - taken);
+    }
+    let name = |record: &str| CopyName {
+        record: record.into(),
+        version_id: "1".into(),
+    };
+    let mut report = crate::offsite::watch::tests::report(1, NOW);
+    report.gone_copies = vec![name("c")];
+    report.deleting.copies = vec![name("b")];
+    r.control.record_copies_there(&report).unwrap();
+    assert_eq!(
+        r.newest(false).unwrap(),
+        (
+            "a".into(),
+            vec!["c GONE from the provider".into(), "b may be GONE".into()]
+        )
+    );
+}

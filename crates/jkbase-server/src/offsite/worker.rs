@@ -212,7 +212,9 @@ impl Worker {
         let due = match self.store.control_store_sent_unix() {
             Ok(Some(t)) => {
                 let now = now_unix();
-                is_to_come(t, now) || now.saturating_sub(t) >= CONTROL_STORE_EVERY_SECS
+                self.control_copy_bad_since(t)
+                    || is_to_come(t, now)
+                    || now.saturating_sub(t) >= CONTROL_STORE_EVERY_SECS
             }
             Ok(None) => true,
             Err(e) => {
@@ -264,6 +266,14 @@ impl Worker {
             Err(e) => warn!(error = %format!("{e:#}"),
                 "off-host backups: dropping expired ledger rows failed; retried next round"),
         }
+    }
+
+    /// Whether the keeper found a control-store copy bad since one was last `sent`.
+    fn control_copy_bad_since(&self, sent: u64) -> bool {
+        self.store.keeper_state().is_ok_and(|k| {
+            k.control_bad_unix
+                .is_some_and(|bad| bad > sent && !is_to_come(bad, now_unix()))
+        })
     }
 
     /// Check each bucket not yet found locked as it must be (module docs).
