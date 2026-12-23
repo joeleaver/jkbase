@@ -46,6 +46,12 @@
   **crash-safe** (an in-progress marker resumes an interrupted restore). Snapshot identity =
   `created_at_ms` + `max_version` (mount-path independent).
 
+The no-op is for a respawn. An owner who restores the same backup again wants what was written since undone, so the
+agent removes the sentinel before it stages a snapshot (never while one is staged: any respawn would restore it over live
+data), and answers `ok` only if the engine wrote it again. It says so with a header on its `101`
+(`x-jkbase-db-restore-repeats`); without that header the agent is an older one, and the server records the restore as
+`maybe_skipped`. One restore runs at a time in the guest too: the host may have given up on one that still runs there.
+
 Consequence: **restore is always an in-guest operation.** The host ferries only the opaque tar; the
 agent untars into `/mnt/data` and rhypedb does the destructive restore under its own single-writer
 guard. The host never parses the tar and never writes the guest FS.
@@ -75,10 +81,11 @@ guard. The host never parses the tar and never writes the guest FS.
   jkbase-server executor ── get_object(tar) ─▶ connect vm_ip:80 /_jkbase/db-restore (secret, streaming)
                                         │
                         agent ── untar → /mnt/data/volumes/rhypedb-restore/<id>  (in-guest, bounded)
+                                     ── drop the engine's `RESTORE_DONE` sentinel, then publish the snapshot
                                      ── stop rhypedb (supervisor-coordinated)
                                      ── respawn rhypedb with RHYPEDB_RESTORE_FROM=<dir> (+_FORCE)
                                         │  rhypedb restore-on-boot: validate → clear → copy → sentinel
-                        ▼            ── 200 ⇒ status recorded
+                        ▼            ── 200 ⇒ `db_restores` row Done, else Failed + reason
 ```
 
 The **admin token** and the **splice secret** ride the same host-only reserved channel
@@ -116,7 +123,9 @@ file of the same name can't forge it. The token is injected only into rhypedb's 
   - `POST /projects/{id}/db/backups` → owner-check → `db_backup_callback` → `{backup_id, status}`.
   - `GET  /projects/{id}/db/backups` → owner-check → `list_db_backups`.
   - `POST /projects/{id}/db/restore` `{backup_id}` → owner-check → resolve backup via catalog (**not**
-    a caller-supplied key) → `db_restore_callback` → `{status:"started"}`.
+    a caller-supplied key) → `db_restore_callback` → `{status:"started", backup_id, restore_id}`; 409 while another runs.
+  - `GET  /projects/{id}/db/restore` → owner-check → the last restore (running / done / failed, times, a short printable
+    reason, `maybe_skipped`), or `null`. One row per project (`DB_RESTORES`), which is also the claim; a boot fails one left running.
 - Teardown (`delete_project` / transfer) also purges `delete_db_admin_token` + `delete_all_db_backups`
   **and** the backup blobs (via a callback to the platform store) — a recreated same-slug project must
   not inherit a prior tenant's snapshots.
@@ -138,6 +147,10 @@ file of the same name can't forge it. The token is injected only into rhypedb's 
   concurrency `Semaphore`); walks managed-DB projects, backs up those due, prunes to
   `MAX_DB_BACKUPS_PER_PROJECT`. Single-host owns all projects today (mirror the scheduler's gating
   comment for future HA).
+- **Retries** (`db_backup_loop.rs`, `db_retention.rs`): after a failure the next attempt comes after half an hour, then 1, 2, 4,
+  8 and at most 24 hours. The Failed rows are the count (the newest 6 are kept, beside the 14 good ones), so it survives a
+  restart. One worker runs retries one at a time, fewest failures first, and so holds at most one of the two host-wide
+  permits, which leaves the other to first attempts and owners. A first attempt can still wait, when that one is taken too.
 - **Admin-token mint at deploy:** where `db_reach` is built (`main.rs` ~2734), also
   `mint_db_admin_token(project_id)` and set `DbReachFacts { splice_secret, admin_token }`. Best-effort
   (a mint failure must not fail the deploy — the DB just runs without rotated admin/backups until next
@@ -166,7 +179,8 @@ file of the same name can't forge it. The token is injected only into rhypedb's 
 - `DbCommand` gains `Backup`, `Backups`, `Restore { backup_id }` (mirror `DbKeyCommand`: `--project`
   inference + `--api`). Handlers call the control API with the stored Bearer token (mirror
   `run_db_key`). `db backup` polls `db backups` until the row is Complete/Failed (bounded) and prints
-  the result; `db restore` prints a destructive-op warning (consider `--force`).
+  the result; `db restore` asks for the project's name (`--force` skips it), then polls
+  `GET db/restore` until its own restore ended and exits non-zero if it failed.
 
 ---
 

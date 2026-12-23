@@ -254,6 +254,57 @@ async fn a_bucket_that_cannot_be_listed_is_said_and_may_be_left_out() {
     assert_eq!(r.out.lines().count(), 1);
 }
 
+/// The lists name what comes back or can be made again; what can't must be said too.
+#[tokio::test]
+async fn the_report_says_that_files_on_app_disks_are_lost() {
+    let l = lost().await;
+    let key = key_file(&l, &l.recovery);
+    let args = ["--newest", "--yes", "--recovery-key-file", &key];
+    let r = run(&l, &args, "", false).await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    let lost = r
+        .out
+        .find("Files that server apps wrote to their own disks are lost for good");
+    let lists = r.out.find("must be deployed again");
+    assert!(lists.is_some() && lists < lost, "{}", r.out);
+    // Not known, so not claimed of any one, nor denied.
+    assert!(
+        r.out
+            .contains("Which projects had such files is not recorded")
+    );
+}
+
+/// An old copy knows of no later one's projects or copies: that it lists none proves nothing.
+#[tokio::test]
+async fn the_report_says_what_it_cannot_know() {
+    let l = lost().await;
+    let key = key_file(&l, &l.recovery);
+    let args = ["--yes", "--recovery-key-file", &key];
+    let r = run(&l, &[&args[..], &["--newest"]].concat(), "", false).await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    let known = "That is what this control store knew when it was taken, 2";
+    assert!(r.out.contains(known), "{}", r.out);
+    assert!(r.out.contains("may have copies all the same"), "{}", r.out);
+    assert!(!r.out.contains("uploaded after this one"), "{}", r.out);
+
+    let old = l.copies().await[0].version_id.clone();
+    {
+        let mut s = l.s3.state();
+        let versions = s.objects.get_mut(CONTROL_STORE).unwrap();
+        let mut later = versions[0].clone();
+        later.id = "later".into();
+        later.last_modified += 1;
+        versions.push(later);
+    }
+    let version = ["--version", &old, "--replace"];
+    let r = run(&l, &[&args[..], &version].concat(), "", false).await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    let later = "1 copies of the control store were uploaded after this one";
+    assert!(r.out.contains(later), "{}", r.out);
+    let unless = "Not if you chose this one because a newer one was damaged or refused.";
+    assert!(r.out.contains(unless), "{}", r.out);
+}
+
 /// Nobody reads the report, but the restore is done, and said to be.
 #[tokio::test]
 async fn a_report_that_cannot_be_printed_is_no_failed_restore() {

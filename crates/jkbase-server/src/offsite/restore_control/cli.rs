@@ -12,7 +12,7 @@ use super::{Report, Request, restore};
 use anyhow::{Result, ensure};
 use clap::Parser;
 use jkbase_control::store::{CopySchedule, SnapshotFacts};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -116,6 +116,7 @@ async fn restoring(
     let hourly = setup.hourly.as_ref().filter(|_| !args.nightly_only);
     let now = now_unix();
     let console = &mut *c;
+    let later = Cell::new(0);
     let done = run_on(&args.data_dir, args.replace, stop, async |m| {
         let recovery = recovery_key(key_file, console.input)?;
         ensure!(
@@ -123,7 +124,10 @@ async fn restoring(
             "that is not the private half of the backup config's recovery_recipient"
         );
         let found = copies::list(&setup.nightly, hourly).await?;
+        let uploads: Vec<u64> = found.iter().map(|c| c.uploaded_unix).collect();
         let copy = copies::pick(found, args.version.as_deref())?;
+        let newer = uploads.iter().filter(|at| **at > copy.uploaded_unix);
+        later.set(newer.count());
         let s3 = match copy.schedule {
             CopySchedule::Hourly => hourly.unwrap_or(&setup.nightly),
             CopySchedule::Nightly => &setup.nightly,
@@ -144,7 +148,7 @@ async fn restoring(
         restore(req, recovery, m).await
     })
     .await?;
-    report(c.out, &done).map_err(|e| Failed {
+    report(c.out, &done, later.get()).map_err(|e| Failed {
         cause: e.context("printing the report"),
         ending: Ending::look(&args.data_dir, Live::Restored, Vec::new()).to_string(),
     })
@@ -228,7 +232,8 @@ fn confirm(
     Ok(())
 }
 
-fn report(out: &mut dyn Write, r: &Report) -> Result<()> {
+/// `later`: how many copies of the control store were uploaded after the one restored.
+fn report(out: &mut dyn Write, r: &Report, later: usize) -> Result<()> {
     writeln!(
         out,
         "Restored the control store: {} projects, {} data keys, each checked under this \
@@ -281,6 +286,31 @@ fn report(out: &mut dyn Write, r: &Report) -> Result<()> {
             writeln!(out, "  {id}")?;
         }
     }
+    // The bucket can't fill the gap: its files are named by random ids, not by project.
+    writeln!(
+        out,
+        "That is what this control store knew when it was taken{}. Copies of databases and files \
+         made later, and projects made later, are not in these lists: a project that is missing \
+         may have copies all the same.",
+        (r.facts.taken_unix).map_or_else(String::new, |t| format!(", {}", utc(t)))
+    )?;
+    if later > 0 {
+        writeln!(
+            out,
+            "{later} copies of the control store were uploaded after this one, and know of more. \
+             If the server made them (docs/restore-control.md, step 4), restore the newest \
+             instead, now: run this again with --replace. Not if you chose this one because a newer \
+             one was damaged or refused."
+        )?;
+    }
+    // Which projects had a disk was known only from files on the lost machine.
+    writeln!(
+        out,
+        "Files that server apps wrote to their own disks are lost for good: no copy has them. An \
+         app that is deployed again starts with an empty disk, and restore-db brings back only a \
+         database, also one that shared the app's disk. Which projects had such files is not \
+         recorded: ask their owners."
+    )?;
     writeln!(
         out,
         "Don't start the server yet: docs/restore-control.md says what comes next."

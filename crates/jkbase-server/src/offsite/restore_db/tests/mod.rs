@@ -17,6 +17,7 @@ use super::super::restore::tests::command::{Logs, private};
 use super::super::restore::tests::{Up, up};
 use super::super::worker::{DbCopy, Worker};
 use super::super::{now_unix, restore_control};
+use super::choose::Typed;
 use super::cli::run_with;
 use super::place::{Placer, Step, backup_id};
 use crate::db_backup_store::BackupStore;
@@ -328,6 +329,14 @@ fn placer<'a>(
         now: now_unix(),
         disk: &Free::at,
         after,
+    }
+}
+
+/// What was typed, with a recovery key or without.
+fn again(recovery_key: bool) -> Typed {
+    Typed {
+        line: "again".into(),
+        recovery_key,
     }
 }
 

@@ -1,6 +1,6 @@
 //! What is listed, what may be asked together, and deleting a placed backup.
 
-use super::super::cli::next;
+use super::super::cli::{next, quoted};
 use super::*;
 use jkbase_control::store::SentObject;
 
@@ -64,11 +64,27 @@ async fn all_is_of_the_lost_databases() {
     );
     let with_config = format!(" --backup-config {}", config.display());
     assert!(machine.ends_with(&with_config), "{e}");
+    // This one's copy opens only with the recovery key, which wasn't given.
+    let empty = " --record newer-but-empty --recovery-key-file RECOVERY_KEY_FILE\n";
+    assert!(e.contains(empty), "{e}");
     let typed: Vec<_> = ["--project"].into_iter().chain(typed.split(' ')).collect();
     l.done(&typed).await;
     l.assert_placed(PROJECT, TENANT, 1);
     l.done(&["--all"]).await;
     l.assert_placed(PROJECT, TENANT, 1);
+}
+
+/// A path is one word to the shell that the command is pasted into.
+#[test]
+fn a_printed_command_is_quoted() {
+    assert_eq!(quoted("/var/jkbase-1/a_b.toml"), "/var/jkbase-1/a_b.toml");
+    for odd in ["/a dir/b", "", "a'b", "$HOME;ls", "~/x", "a\"b\\", "*"] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("printf '%s|' {}", quoted(odd))])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{odd}|"));
+    }
 }
 
 /// Said before the owner deploys, while the disk can still be made large enough.
@@ -130,11 +146,15 @@ async fn one_choice_at_a_time() {
 #[tokio::test]
 async fn with_no_database_to_bring_back() {
     let l = old().await.lose().await;
-    let none = "No project lost a database there are copies of.\n";
-    assert_eq!(l.done(&["--all"]).await, none);
-    assert!(l.done(&[]).await.starts_with("0 projects lost"));
+    // The catalogue may be an old one: it isn't said that there are none.
+    for args in [&["--all"][..], &[]] {
+        let out = l.done(args).await;
+        assert!(out.starts_with("No project is known to have lost"), "{out}");
+        assert!(out.contains("made after it was taken"), "{out}");
+    }
     let out = l.done(&["--project", PROJECT]).await;
     assert!(out.starts_with("No copies of a database"), "{out}");
+    assert!(out.contains("made after it was taken"), "{out}");
 }
 
 #[tokio::test]

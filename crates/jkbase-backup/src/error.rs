@@ -23,6 +23,10 @@ pub enum Error {
         permission: &'static str,
         source: jkbase_s3::Error,
     },
+    /// A copy of the control store opens to more than the caller has room for. Nothing says how
+    /// large it is before that.
+    #[error("it opens to more than {max} bytes")]
+    TooLarge { max: u64 },
     /// A record or note no honest server writes, or one that doesn't parse.
     #[error("bad copy record: {0}")]
     BadRecord(String),

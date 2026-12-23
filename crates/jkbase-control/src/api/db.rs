@@ -1,7 +1,7 @@
-//! Managed-DB control endpoints (owner-scoped): backups + restore ([RB6]/[RB8]), the
+//! Managed-DB control endpoints (owner-scoped): backups ([RB6]), the
 //! dedicated-tier drop, the console DB tools (query / schema / status), the owner's
 //! `rewrite-covers` pass, and the schema-only redeploy. The server binary provides every
-//! transport (backup/restore/query callbacks) — control owns no orch dependency.
+//! transport (backup/query callbacks) — control owns no orch dependency.
 
 use super::*;
 
@@ -108,11 +108,6 @@ pub(super) async fn drop_dedicated_db(
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct RestoreRequest {
-    backup_id: String,
-}
-
 /// `POST /projects/{id}/db/backups` — trigger an on-demand backup of the project's managed
 /// DB. Owner-scoped. Records a `Pending` catalog row and fires the server-side executor
 /// (host-relay pull → platform store), returning immediately with the new `backup_id`; the
@@ -214,71 +209,6 @@ pub(super) async fn list_db_backups(
         )
             .into_response(),
     }
-}
-
-/// `POST /projects/{id}/db/restore` — restore the managed DB from a backup. Owner-scoped.
-/// The body carries only an opaque `backup_id`, resolved through the per-project catalog to
-/// the server-authored object key ([RB6]) — a caller can never point restore at an arbitrary
-/// blob. Refuses a backup that isn't `Complete` ([RB8]). Fires the server-side restore
-/// executor (host-push → in-guest untar → rhypedb restore-on-boot).
-pub(super) async fn restore_db_backup(
-    State(state): State<Arc<AppState>>,
-    Extension(tenant): Extension<Tenant>,
-    Path(id): Path<String>,
-    Json(req): Json<RestoreRequest>,
-) -> impl IntoResponse {
-    if let Err(e) = require_project_owner(&state, &tenant, &id) {
-        return e.into_response();
-    }
-    let backup = match state.store.get_db_backup(&id, &req.backup_id) {
-        Ok(Some(b)) => b,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse {
-                    error: format!("backup '{}' not found", req.backup_id),
-                }),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: e.to_string(),
-                }),
-            )
-                .into_response();
-        }
-    };
-    if backup.status != crate::store::BackupStatus::Complete {
-        return (
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                error: format!(
-                    "backup '{}' is not restorable (status: {:?})",
-                    req.backup_id, backup.status
-                ),
-            }),
-        )
-            .into_response();
-    }
-    let Some(cb) = state.db_restore_callback.clone() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse {
-                error: "restore is not available on this server".to_string(),
-            }),
-        )
-            .into_response();
-    };
-    info!(project = %id, backup_id = %req.backup_id, "managed-db restore requested");
-    cb(id.clone(), req.backup_id.clone());
-    (
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "status": "started", "backup_id": req.backup_id })),
-    )
-        .into_response()
 }
 
 /// Max query-string length the console DB tools accept (defense-in-depth alongside the router

@@ -4,14 +4,14 @@
 
 use super::super::restore::Opener;
 use super::super::restore::cli::{
-    Console, age, clean, on_process, open_control, parsed, recovery_key, utc,
+    Console, ONLY_KNOWN, age, clean, on_process, open_control, parsed, recovery_key, utc,
 };
 use super::super::restore::install::check_owner;
 use super::super::restore::interrupt::{self, Interrupt};
 use super::super::restore::pick::registered;
 use super::super::restore::room::Free;
 use super::super::{config, now_unix};
-use super::choose::{self, Newest, Whose};
+use super::choose::{self, Newest, Typed, Whose};
 use super::place::{Placed, Placer, backup_id, clear, discard, not_placed, restore_command};
 use crate::db_backup_store::BackupStore;
 use anyhow::{Context, Result, bail};
@@ -20,7 +20,7 @@ use jkbase_control::store::{BackupCopy, BackupStatus, DbBackup, Store};
 use jkbase_seal::HostKey;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Bring managed databases' off-host copies back into this machine's own backup store. Stop
@@ -75,18 +75,31 @@ struct Args {
 
 impl Args {
     /// What to type for the same machine and keys, for messages that say what to run next.
-    fn command(&self) -> String {
-        let mut c = format!(
+    fn command(&self) -> Typed {
+        let path = |p: &Path| quoted(&p.display().to_string());
+        let mut line = format!(
             "jkbase-server restore-db --data-dir {} --domain {} --backup-config {}",
-            self.data_dir.display(),
-            self.domain,
-            self.backup_config.display()
+            path(&self.data_dir),
+            quoted(&self.domain),
+            path(&self.backup_config)
         );
         if let Some(key) = &self.recovery_key_file {
-            c += &format!(" --recovery-key-file {}", key.display());
+            line += &format!(" --recovery-key-file {}", path(key));
         }
-        c
+        Typed {
+            line,
+            recovery_key: self.recovery_key_file.is_some(),
+        }
     }
+}
+
+/// `arg` as a shell takes it for one word.
+pub(super) fn quoted(arg: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c);
+    if !arg.is_empty() && arg.chars().all(plain) {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
 /// How many copies passed over are named.
@@ -123,8 +136,7 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
     if args.all {
         let projects = choose::that_lost_one(&control)?;
         if projects.is_empty() {
-            writeln!(c.out, "No project lost a database there are copies of.")?;
-            return Ok(());
+            return lost(c.out, &projects);
         }
         return all(args, c, stop, &control, backups, &projects).await;
     }
@@ -245,7 +257,9 @@ async fn all(
     let with = Opened::new(args, c)?;
     let placer = with.placer(control, backups, stop, now);
     let (mut placed, mut failed, mut untidy) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, project) in projects.iter().enumerate() {
+    let mut tried = 0;
+    for project in projects {
+        tried += 1;
         stop.idle(not_placed(project));
         let (row, done) = match choose::newest(control, project, true, now, &args.command()) {
             Ok(newest) => one(c, &placer, &newest).await,
@@ -271,29 +285,34 @@ async fn all(
             stop.also(String::from_utf8(so_far)?);
         }
         if stop.asked() {
-            next(c.out, &placed)?;
-            bail!(
-                "stopped as told, after {} of {} projects: run this again for the rest",
-                i + 1,
-                projects.len()
-            );
+            break;
         }
     }
     next(c.out, &placed)?;
+    let mut ended = Vec::new();
+    // Told to stop during the last one, it did all there was to do.
+    if tried < projects.len() {
+        ended.push(format!(
+            "stopped as told, after {tried} of {} projects: run this again for the rest",
+            projects.len()
+        ));
+    }
     if !failed.is_empty() {
-        bail!(
-            "no backup was placed for {} of {} projects: {}. Why is said above; run this again \
-             once that is put right, or for one at a time with --project",
+        ended.push(format!(
+            "no backup was placed for {} of {tried} projects: {}. Why is said above; run this \
+             again once that is put right, or for one at a time with --project",
             failed.len(),
-            projects.len(),
             failed.join(", ")
-        );
+        ));
     }
     if !untidy.is_empty() {
-        bail!(
-            "every backup is placed, but not all went well for {}: see above",
+        ended.push(format!(
+            "placed, but not all went well for {}: see above",
             untidy.join(", ")
-        );
+        ));
+    }
+    if !ended.is_empty() {
+        bail!(ended.join("\n"));
     }
     Ok(())
 }
@@ -413,21 +432,25 @@ pub(super) fn next(out: &mut dyn Write, placed: &[DbBackup]) -> Result<()> {
 }
 
 fn lost(out: &mut dyn Write, projects: &[String]) -> Result<()> {
+    if projects.is_empty() {
+        writeln!(
+            out,
+            "No project is known to have lost a database there are copies of. {ONLY_KNOWN}"
+        )?;
+        return Ok(());
+    }
     writeln!(
         out,
-        "{} projects lost a database there are copies of{}",
-        projects.len(),
-        if projects.is_empty() { "." } else { ":" }
+        "{} projects lost a database there are copies of:",
+        projects.len()
     )?;
     for p in projects {
         writeln!(out, "  {p}")?;
     }
-    if !projects.is_empty() {
-        writeln!(
-            out,
-            "Bring back the newest copy of each with --all, or list one's copies with --project."
-        )?;
-    }
+    writeln!(
+        out,
+        "Bring back the newest copy of each with --all, or list one's copies with --project."
+    )?;
     Ok(())
 }
 
@@ -438,7 +461,7 @@ fn list(out: &mut dyn Write, control: &Store, backups: &BackupStore, project: &s
     if found.is_empty() {
         writeln!(
             out,
-            "No copies of a database of project {project} in the catalogue."
+            "No copies of a database of project {project} in the catalogue. {ONLY_KNOWN}"
         )?;
     }
     for f in &found {
@@ -460,7 +483,11 @@ fn list(out: &mut dyn Write, control: &Store, backups: &BackupStore, project: &s
             Some(b) if b.status == BackupStatus::Complete && file.exists() => {
                 format!(", here as {id}")
             }
-            Some(_) => format!(", here as {id} but NOT whole: bring it back again"),
+            // Its file only ever comes whole.
+            Some(_) if file.exists() => {
+                format!(", here as {id} but NOT finished: bring it back again")
+            }
+            Some(_) => format!(", here as {id} but its file is GONE: bring it back again"),
             None => String::new(),
         };
         writeln!(
