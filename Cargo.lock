@@ -3389,6 +3389,7 @@ dependencies = [
  "bytes",
  "etcd-client",
  "futures-util",
+ "libc",
  "object_store",
  "redb",
  "thiserror 2.0.18",

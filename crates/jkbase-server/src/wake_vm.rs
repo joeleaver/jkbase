@@ -17,7 +17,7 @@ use crate::vm_runtime::{register_active_routes, write_handoff_record};
 use crate::wake::{WAKE_BACKOFF, WakingGuard, wait_for_route};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
 use crate::{layer_plan, vm_identity};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use jkbase_proxy::DomainMap;
 use std::path::{Path, PathBuf};
@@ -325,10 +325,8 @@ pub(crate) async fn wake_project_inner(
                         // directly rather than repeating this ~10s+ cycle.
                         tracing::warn!(project = %project_id, error = %e, "restored VM agent not ready; reaping + cold booting");
                         // The whole no-double-writer guarantee rests on FC1 being dead before the
-                        // cold boot reopens the fenced loop — surface (don't swallow) a reap error.
-                        if let Err(re) = restored.stop().await {
-                            tracing::warn!(project = %project_id, error = %re, "reap of restored FC before cold boot reported an error");
-                        }
+                        // cold boot reopens the fenced loop: if that isn't confirmed, fail the wake.
+                        restored.stop().await.context("reap the restored VM before a cold boot")?;
                         cold_boot(
                             project_id,
                             &config,

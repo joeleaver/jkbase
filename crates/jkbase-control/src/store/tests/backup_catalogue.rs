@@ -260,8 +260,8 @@ fn copies_per_day_are_bounded_per_item_and_per_tenant() {
 fn the_control_store_clock_round_trips() {
     let (s, _d) = store();
     assert_eq!(s.control_store_sent_unix().unwrap(), None);
-    s.record_control_store_sent(5).unwrap();
-    s.record_control_store_sent(6).unwrap();
+    s.record_control_store_sent(5, "v1").unwrap();
+    s.record_control_store_sent(6, "v1").unwrap();
     assert_eq!(s.control_store_sent_unix().unwrap(), Some(6));
 }
 

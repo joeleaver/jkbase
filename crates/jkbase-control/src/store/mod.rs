@@ -22,6 +22,7 @@ mod backup_replaced;
 mod backup_verdict;
 mod builds;
 mod copy_check;
+mod control_copy;
 mod copy_presence;
 mod data_keys;
 mod db_access;

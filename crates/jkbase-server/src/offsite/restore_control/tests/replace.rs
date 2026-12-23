@@ -230,7 +230,7 @@ async fn a_store_that_cannot_be_read_or_is_not_there_needs_consent() {
 async fn a_store_left_open_by_a_crash_is_read_from_a_copy() {
     let l = reregistered().await;
     let open = Store::open(&l.live()).unwrap();
-    open.record_control_store_sent(4242).unwrap();
+    open.record_control_store_sent(4242, "v1").unwrap();
     let torn = l.dir.path().join("torn");
     std::fs::copy(l.live(), &torn).unwrap();
     drop(open);

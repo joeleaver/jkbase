@@ -28,10 +28,13 @@ use std::time::Duration;
 pub mod flock_lease;
 pub mod localfs_blob;
 pub mod localloop_disk;
+mod loop_dev;
+mod loops;
 pub mod redb_control;
 pub use flock_lease::FlockLease;
 pub use localfs_blob::LocalFsBlobStore;
 pub use localloop_disk::LocalLoop;
+pub use loops::release_image;
 pub use redb_control::RedbControlStore;
 
 // Cluster-grade R4 over any S3-compatible endpoint (optional, no cloud dep by default).
@@ -114,6 +117,14 @@ pub enum SubstrateError {
     /// must refuse the warm path and cold-boot instead.
     #[error("cannot prove read-write-once exclusivity for '{scope}'")]
     RwoUnsafe { scope: String },
+    /// The disk's last user hasn't let go of it within the wait, so it was NOT attached. `by`
+    /// names what still has it.
+    #[error("data disk of '{scope}' is still in use by {by} after {waited:?}; not attached")]
+    DiskInUse {
+        scope: String,
+        by: String,
+        waited: std::time::Duration,
+    },
     /// A transaction's compare-guards did not hold; nothing was written.
     #[error("transaction conflict: a compare-guard did not hold")]
     TxnConflict,
@@ -314,7 +325,8 @@ pub trait DataDiskProvider: Backend {
     /// Attach `id` read-write-once to this host, fencing any prior writer using
     /// `token`. Returns [`SubstrateError::Fenced`] if `token` is stale, or
     /// [`SubstrateError::RwoUnsafe`] if exclusivity cannot be proven (caller must
-    /// then cold-boot rather than risk a second writer).
+    /// then cold-boot rather than risk a second writer). Waits a bounded time for a last
+    /// user that is still letting go, then [`SubstrateError::DiskInUse`].
     async fn attach_rwo(&self, id: &str, token: &FenceToken) -> Result<BlockDevice>;
     /// Refine the recorded *writer* of `id` to process `pid` — typically the
     /// Firecracker PID, which is known only after the VM process spawns (after

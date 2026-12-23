@@ -92,6 +92,8 @@ pub(super) struct Watch {
     store: Store,
     files: FilesSource,
     key: Option<ReportVerifier>,
+    /// A check outside the server asks for the alerts.
+    asked: bool,
     bucket: String,
     outbox: Outbox,
     set_aside: SetAside,
@@ -169,6 +171,7 @@ impl Watch {
             store,
             files,
             key: setup.key,
+            asked: setup.watch_token_sha256.is_some(),
             bucket: setup.bucket,
             outbox: Outbox::new(setup.dir),
             set_aside: setup.set_aside,
@@ -227,7 +230,10 @@ impl Watch {
         if state != before {
             self.store.put_keeper_state(&state)?;
         }
-        let lines = lines::lines(&state, &refused, &looked.problems, now);
+        let mut lines = lines::lines(&state, &refused, &looked.problems, now);
+        if self.asked && self.key.is_none() {
+            lines.insert(0, lines::no_reports());
+        }
         let (problems, problems_left_out) = lines::shared(looked.problems, MOST_PROBLEMS);
         let status = BackupStatus {
             looked_unix: Some(now),
@@ -290,7 +296,8 @@ impl Watch {
             .filter(|v| !is_to_come(v.checked_unix, now));
         let (control, mut copies): (Vec<_>, Vec<_>) =
             known.partition(|v| v.copy.record == names::CONTROL_STORE);
-        control_copies::note(state, &r, &control);
+        let sent = self.store.control_store_version()?;
+        control_copies::note(state, &r, &control, sent);
         // Called both good and bad, it is bad.
         let bad: HashSet<_> = copies.iter().filter(|v| !v.good).map(|v| &v.copy).collect();
         copies.retain(|v| !v.good || !bad.contains(&v.copy));

@@ -296,7 +296,9 @@ pub(super) fn move_rows(txn: &redb::WriteTransaction) -> Result<Vec<String>> {
     db_incarnation::backfill(txn)?;
     let mut state = txn.open_table(BACKUP_STATE)?;
     state.remove(SNAPSHOT_TAKEN)?;
-    state.remove(backup_catalogue::CONTROL_STORE_SENT)?;
+    state.remove(control_copy::CONTROL_STORE_SENT)?;
+    txn.open_table(KEEPER_STATE)?
+        .remove(control_copy::CONTROL_STORE_VERSION)?;
     Ok(to_redeploy)
 }
 

@@ -66,7 +66,7 @@ fn populated(dir: &std::path::Path) -> Store {
         )
         .unwrap();
     store.record_index_backup_confirmed("alpha", 7).unwrap();
-    store.record_control_store_sent(99).unwrap();
+    store.record_control_store_sent(99, "v1").unwrap();
     store
 }
 

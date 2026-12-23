@@ -114,7 +114,7 @@ async fn machine(before: Before) -> Lost {
     if matches!(before, Old | CutOff) {
         let old = Store::open(&l.live()).unwrap();
         register(&old, HERE, &like);
-        old.record_control_store_sent(4242).unwrap();
+        old.record_control_store_sent(4242, "v1").unwrap();
     }
     if before != Empty {
         fill(&l, HERE);

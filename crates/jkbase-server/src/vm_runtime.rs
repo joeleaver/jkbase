@@ -92,6 +92,17 @@ pub(crate) async fn reap_firecracker(project_id: &str) -> Result<(), String> {
     // metacharacter — so `fc_sock_pkill_pattern` escapes every `.` in the id (else `foo.db`
     // would match `/fooadb/…` and cross-tenant-kill project `fooadb`).
     let pattern = vm_identity::fc_sock_pkill_pattern(project_id);
+    // Gone means that its files are closed. An exiting process loses its command line first, so
+    // note the pids, and wait for those as well.
+    let listed = tokio::process::Command::new("pgrep")
+        .args(["-f", &pattern])
+        .output()
+        .await
+        .map_err(|e| format!("pgrep: {e}"))?;
+    let pids: Vec<u32> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
     let status = tokio::process::Command::new("pkill")
         .args(["-KILL", "-f", &pattern])
         .status()
@@ -110,10 +121,52 @@ pub(crate) async fn reap_firecracker(project_id: &str) -> Result<(), String> {
             .await
             .map_err(|e| format!("pgrep: {e}"))?;
         match alive.code() {
-            Some(1) => return Ok(()),
-            Some(0) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Some(1) if pids.iter().all(|p| exited(Path::new("/proc"), *p)) => return Ok(()),
+            Some(0 | 1) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
             _ => return Err(format!("pgrep exited with {alive}")),
         }
     }
     Err(format!("a Firecracker for {project_id} survived SIGKILL"))
+}
+
+/// Whether process `pid` has exited: it is gone, or a zombie with no other thread left. (A zombie
+/// main thread alone doesn't say so: the others may still have the process's files open.) `proc` is
+/// `/proc`, except in tests.
+fn exited(proc: &Path, pid: u32) -> bool {
+    let dir = proc.join(pid.to_string());
+    let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else {
+        return true;
+    };
+    let zombie = stat
+        .rsplit_once(')')
+        .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'));
+    zombie && std::fs::read_dir(dir.join("task")).map_or(true, |t| t.count() <= 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exited;
+    use std::path::Path;
+
+    /// Files, not a child process: a fork here would for a moment hold the lock files that other
+    /// tests of this binary take and release.
+    #[test]
+    fn exited_means_no_thread_is_left() {
+        assert!(!exited(Path::new("/proc"), std::process::id()));
+        let proc = tempfile::tempdir().unwrap();
+        let dir = proc.path().join("7");
+        let state =
+            |s: &str| std::fs::write(dir.join("stat"), format!("7 (a) Z) {s} 1 7")).unwrap();
+        for tid in ["7", "8"] {
+            std::fs::create_dir_all(dir.join("task").join(tid)).unwrap();
+        }
+        state("S");
+        assert!(!exited(proc.path(), 7));
+        state("Z");
+        assert!(!exited(proc.path(), 7), "a thread still has the files open");
+        std::fs::remove_dir(dir.join("task/8")).unwrap();
+        assert!(exited(proc.path(), 7));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(exited(proc.path(), 7));
+    }
 }

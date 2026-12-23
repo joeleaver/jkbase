@@ -87,6 +87,10 @@ pub struct BackupCopy {
     /// The keeper's last verdict on this copy.
     #[serde(default)]
     pub verdict: Option<CopyVerdict>,
+    /// The first of the reports in a row that left a good copy out and couldn't see everything
+    /// ([`still_good`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubt_unix: Option<u64>,
     /// Since when, by the keeper's reports, it is not there whole, or may not be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absent: Option<CopyAbsent>,
@@ -138,7 +142,6 @@ pub struct NightlyAge {
     pub late: bool,
 }
 
-pub(super) const CONTROL_STORE_SENT: &str = "control_store_sent_unix";
 pub(super) const DAY_SECS: u64 = 24 * 60 * 60;
 /// How far ahead of now a recorded time may be and still be believed: more than a clock kept by
 /// NTP is ever corrected by.
@@ -547,6 +550,7 @@ impl Store {
                 schedule,
                 main,
                 verdict: None,
+                doubt_unix: None,
                 absent: None,
             };
             copies.insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
@@ -667,22 +671,5 @@ impl Store {
             sent += copies_today(&txn, &ItemId::from_hex(k.value())?, now)?;
         }
         Ok(sent < live.saturating_mul(per_item_per_day))
-    }
-
-    /// When a control-store copy last reached every off-host copy, if ever.
-    pub fn control_store_sent_unix(&self) -> Result<Option<u64>> {
-        let txn = self.db.begin_read()?;
-        Ok(txn
-            .open_table(BACKUP_STATE)?
-            .get(CONTROL_STORE_SENT)?
-            .map(|v| v.value()))
-    }
-
-    pub fn record_control_store_sent(&self, unix: u64) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        txn.open_table(BACKUP_STATE)?
-            .insert(CONTROL_STORE_SENT, unix)?;
-        txn.commit()?;
-        Ok(())
     }
 }
