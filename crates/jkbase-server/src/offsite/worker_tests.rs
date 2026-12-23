@@ -256,6 +256,9 @@ async fn a_first_copy_sends_the_key_home_before_using_it() {
     let copies = h.store.list_backup_copies(&items[0].0).unwrap();
     assert_eq!(copies.len(), 1);
     assert_eq!(copies[0].taken_unix, job.taken_unix);
+    // With which the host key alone brings it back.
+    let main = catalogue_file(&record.files[0]);
+    assert_eq!(copies[0].main.as_ref(), Some(&main));
     assert!(
         h.work_dir_is_empty(),
         "sealed temp files and snapshots are removed"

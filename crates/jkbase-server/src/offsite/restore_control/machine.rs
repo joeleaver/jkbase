@@ -2,8 +2,8 @@
 //! However the run ends, this takes back what it can and says how things stand.
 
 use super::super::restore::install::{check_owner, remove_tree, sync_dir};
+use super::super::restore::interrupt::Interrupt;
 use super::ending::{Ending, Failed, Live};
-use super::interrupt::Interrupt;
 use super::{Report, STAGING, disk, hold, install};
 use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::FutureExt;
@@ -84,9 +84,11 @@ impl Machine<'_> {
         sync_dir(self.data)?;
         // Before anything that can fail for a reason of its own: whatever does, a server started
         // here then deletes nothing from the slow tier.
-        hold::raise(&objectstore)?;
-        let now = Ending::look(self.data, self.live, Vec::new());
-        self.interrupt.staging(&self.staging(), now.to_string());
+        self.interrupt.staging_after(
+            &self.staging(),
+            || hold::raise(&objectstore),
+            || Ending::look(self.data, self.live, Vec::new()).to_string(),
+        )?;
         ensure!(
             disk::one_filesystem(self.data, &objectstore)?,
             "{} is on another filesystem than {} (mounted there, or a symbolic link). This and \

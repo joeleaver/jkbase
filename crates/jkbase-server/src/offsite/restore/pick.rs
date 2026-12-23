@@ -11,13 +11,14 @@ use jkbase_control::store::{BackupCopy, BackupItem, CopySchedule, Store};
 const HOURLY_LIFE_SECS: u64 = super::super::config::HOURLY_LOCK_DAYS * 24 * 60 * 60;
 
 /// The copy to restore, and the project it goes to.
-pub(super) struct Picked {
-    pub(super) item: ItemId,
-    pub(super) copy: BackupCopy,
-    /// The project as registered now: whose the restored files become.
-    pub(super) project: Incarnation,
+pub(in crate::offsite) struct Picked {
+    pub(in crate::offsite) item: ItemId,
+    pub(in crate::offsite) kind: ItemKind,
+    pub(in crate::offsite) copy: BackupCopy,
+    /// The project as registered now: whose the restored data becomes.
+    pub(in crate::offsite) project: Incarnation,
     /// The copy was taken of this very incarnation, not of a deleted project of the same name.
-    pub(super) same_project: bool,
+    pub(in crate::offsite) same_project: bool,
 }
 
 /// Whether `copy`'s own files should still be at the provider at `now`.
@@ -43,10 +44,9 @@ pub(in crate::offsite) fn copies(
     Ok(out)
 }
 
-/// The copy whose record is named `record`. The project must be registered: the server removes
-/// an object store no project owns at its next start. A copy of a deleted project may go only to
-/// the same owner's project (P0-RST-1): a freed name can be anyone's.
-pub(super) fn pick(control: &Store, project: &str, record: &str) -> Result<Picked> {
+/// `project` as it is registered now. It must be: the server removes what is stored for no project
+/// at its next start.
+pub(in crate::offsite) fn registered(control: &Store, project: &str) -> Result<Incarnation> {
     // Before the lookup, which would say to create a project nobody can yet.
     if control.get_project_tombstone(project)?.is_some() {
         bail!("project {project}'s deletion hasn't finished; start the server and let it");
@@ -57,26 +57,50 @@ pub(super) fn pick(control: &Store, project: &str, record: &str) -> Result<Picke
     let generation = control
         .project_generation(project)?
         .with_context(|| format!("project {project} has no generation"))?;
-    let (item, of, copy) = copies(control, project)?
+    Ok(Incarnation {
+        id: project.to_string(),
+        generation,
+        tenant: row.tenant_id,
+    })
+}
+
+/// Whether `of` was made for a project of `tenant`'s. Nobody's is not the same as nobody's.
+pub(in crate::offsite) fn same_owner(of: &BackupItem, tenant: Option<&str>) -> bool {
+    tenant.is_some() && of.tenant_id.as_deref() == tenant
+}
+
+/// `copy`, of the item `of`, for `project`. One of a deleted project may go only to the same
+/// owner's project (P0-RST-1): a freed name can be anyone's.
+pub(in crate::offsite) fn owned(
+    project: Incarnation,
+    (item, of, copy): (ItemId, BackupItem, BackupCopy),
+) -> Result<Picked> {
+    let same_project = of.project_generation == project.generation;
+    if !same_project && !same_owner(&of, project.tenant.as_deref()) {
+        bail!(
+            "that copy is of a deleted project {} of another owner",
+            project.id
+        );
+    }
+    Ok(Picked {
+        item,
+        kind: of.kind,
+        copy,
+        project,
+        same_project,
+    })
+}
+
+/// The files copy whose record is named `record`.
+pub(super) fn pick(control: &Store, project: &str, record: &str) -> Result<Picked> {
+    let to = registered(control, project)?;
+    let found = copies(control, project)?
         .into_iter()
         .find(|(_, _, c)| c.record.name == record)
         .with_context(|| {
             format!("the catalogue has no files copy {record:?} of {project}; run without --record")
         })?;
-    let same_project = of.project_generation == generation;
-    if !same_project && (row.tenant_id.is_none() || of.tenant_id != row.tenant_id) {
-        bail!("that copy is of a deleted project {project} of another owner");
-    }
-    Ok(Picked {
-        item,
-        copy,
-        project: Incarnation {
-            id: project.to_string(),
-            generation,
-            tenant: row.tenant_id,
-        },
-        same_project,
-    })
+    owned(to, found)
 }
 
 /// The highest index sequence number any record or confirmation of `project` holds.

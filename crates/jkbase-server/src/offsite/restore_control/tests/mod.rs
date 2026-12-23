@@ -10,11 +10,11 @@ mod replace;
 mod round_trip;
 
 use super::super::now_unix;
+use super::super::restore::interrupt::Interrupt;
 use super::super::restore::live_seq;
 use super::super::restore::room::{SPARE_BYTES, on_disk};
 use super::super::restore::tests::{Contents, Up, contents, up};
 use super::fetch::MAX_AGE_GAP;
-use super::interrupt::Interrupt;
 use super::machine::run_on;
 use super::*;
 use crate::slow_remote::provider_check::NEW_HOST_HOLD;

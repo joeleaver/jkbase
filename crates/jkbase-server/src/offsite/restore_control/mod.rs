@@ -33,7 +33,6 @@ mod ending;
 mod fetch;
 pub(crate) mod hold;
 mod install;
-mod interrupt;
 mod machine;
 #[cfg(test)]
 mod tests;
@@ -43,13 +42,13 @@ use super::restore::install::{contained, remove_file, sync_dir};
 use super::restore::pick::{copies as files_copies, highest_seq};
 use super::restore::room::{Free, Room};
 use super::restore::slow;
+use super::restore_db::choose::lost_one;
 use crate::objectstore_service::is_valid_project_id;
 use anyhow::{Context, Result, bail, ensure};
 use copies::ControlCopy;
 use disk::Stranger;
 use ending::Live;
 use fetch::{check_age, host_key};
-use jkbase_backup::ItemKind;
 use jkbase_control::store::{
     MovedToNewHost, Registered, SnapshotFacts, Store, inspect_snapshot, registered_projects,
 };
@@ -112,11 +111,14 @@ pub(crate) struct Report {
     pub(crate) moved: MovedToNewHost,
     /// The host key was made now.
     pub(crate) host_key_made: bool,
-    /// Projects with a managed-database copy off-host, and with a copy of their files.
+    /// Projects whose managed database `restore-db --all` brings back, and with a copy of their files.
     pub(crate) databases: Vec<String>,
     pub(crate) files: Vec<String>,
     /// Where the control store that was here is now.
     pub(crate) replaced: Option<PathBuf>,
+    /// That one and those that earlier runs replaced. After a run that was cut off, the server's
+    /// own is one of these.
+    pub(crate) kept: Vec<PathBuf>,
     /// Where other projects' files are now, those an earlier run set aside included.
     pub(crate) set_aside: Vec<PathBuf>,
 }
@@ -203,7 +205,7 @@ pub(crate) async fn restore(
 
     let (mut databases, mut files) = (Vec::new(), Vec::new());
     for p in &projects {
-        if has_database_copy(&store, &p.id)? {
+        if lost_one(&store, &p.id)? {
             databases.push(p.id.clone());
         }
         if !files_copies(&store, &p.id)?.is_empty() {
@@ -211,7 +213,7 @@ pub(crate) async fn restore(
         }
     }
     let ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
-    m.interrupt.placing();
+    m.interrupt.placing(ending::HALFWAY);
     guard(&req, &store, &ids, &strangers, m).await?;
     // Closed: the file is what goes live.
     drop(store);
@@ -233,6 +235,7 @@ pub(crate) async fn restore(
         databases,
         files,
         replaced: m.kept.clone(),
+        kept: install::all_kept(data)?,
         set_aside: disk::set_aside(data)?,
     })
 }
@@ -306,15 +309,6 @@ async fn guard(
     }
     m.placing.sync()?;
     sync_dir(&objectstore)
-}
-
-fn has_database_copy(control: &Store, project: &str) -> Result<bool> {
-    for (id, item) in control.list_backup_items(project)? {
-        if item.kind == ItemKind::Database && !control.list_backup_copies(&id)?.is_empty() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Number the index at `root` past every one `project` had, making it if there is none; false if

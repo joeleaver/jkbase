@@ -8,6 +8,10 @@
 //! a guest filesystem (the tar came from the guest, but is only ever written whole and read whole,
 //! then handed back to the SAME guest to untar).
 //!
+//! A tar holds a tenant's whole database, secrets included: files are 0600 and directories 0700.
+//! Ones from before that was the rule may still be wider: the root, made 0700 at every boot
+//! ([`BackupStore::lock_down`]), keeps everybody else out of them.
+//!
 //! Per-project layout makes teardown GC a single `remove_dir_all` ([RB11]); the hex-keyed
 //! `ObjectStore` layout would defeat that.
 
@@ -33,6 +37,17 @@ fn is_valid_backup_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Make `dir`, whose parent exists, ours alone; one made before that was the rule is made so.
+pub(crate) fn private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let made = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir);
+    made.and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
+        .with_context(|| format!("making {}", dir.display()))
+}
+
 pub struct BackupStore {
     root: PathBuf,
 }
@@ -52,7 +67,16 @@ impl BackupStore {
         }
     }
 
-    fn project_dir(&self, project_id: &str) -> Result<PathBuf> {
+    /// Keep everybody else out of all that is stored, however old.
+    pub(crate) fn lock_down(&self) -> Result<()> {
+        private_dir(&self.root)
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn project_dir(&self, project_id: &str) -> Result<PathBuf> {
         if !is_valid_project_id(project_id) {
             anyhow::bail!("invalid project id for backup store");
         }
@@ -83,9 +107,8 @@ impl BackupStore {
     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let dir = self.project_dir(project_id)?;
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .context("create backup project dir")?;
+        private_dir(&self.root)?;
+        private_dir(&dir)?;
         let final_path = self.object_path(project_id, backup_id)?;
         let tmp = dir.join(format!(".{backup_id}.tar.tmp"));
         // Stream to the tmp file; on ANY error remove the tmp so a failed/aborted pull can't leak
@@ -96,7 +119,12 @@ impl BackupStore {
         // below Store::BACKUP_STALE_MS.
         let deadline = tokio::time::Instant::now() + STAGE_MAX_DURATION;
         let stream = async {
-            let mut f = tokio::fs::File::create(&tmp)
+            let mut f = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
                 .await
                 .context("create backup tmp")?;
             let mut buf = vec![0u8; 64 * 1024];
@@ -413,6 +441,24 @@ mod tests {
         }
     }
 
+    /// Whatever modes an older server left below.
+    #[test]
+    fn at_boot_nobody_else_can_reach_old_backups() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = BackupStore::new(dir.path());
+        std::fs::create_dir(store.root()).unwrap();
+        let old = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(store.root(), old).unwrap();
+        for _ in 0..2 {
+            store.lock_down().unwrap();
+            let mode = store.root().metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            // And where there is none yet.
+            std::fs::remove_dir(store.root()).unwrap();
+        }
+    }
+
     #[test]
     fn rejects_bad_ids() {
         let s = BackupStore::new(Path::new("/tmp/x"));
@@ -444,6 +490,27 @@ mod tests {
         assert!(store.open_read("proj-a", "bkp_1_aa").await.is_err());
         // Idempotent delete.
         store.delete("proj-a", "bkp_1_aa").await.unwrap();
+    }
+
+    /// Also where an older server left them open to everybody.
+    #[tokio::test]
+    async fn only_we_can_read_backups() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TmpDir::new();
+        let (root, project) = (
+            dir.path().join("db-backups"),
+            dir.path().join("db-backups/p"),
+        );
+        std::fs::create_dir_all(&project).unwrap();
+        for d in [&root, &project] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let store = BackupStore::new(dir.path());
+        let staged = stage_tar(&store, "bkp_1_a", b"x".to_vec()).await;
+        store.commit(staged).await.unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&root), mode(&project)), (0o700, 0o700));
+        assert_eq!(mode(&project.join("bkp_1_a.tar")), 0o600);
     }
 
     #[tokio::test]
