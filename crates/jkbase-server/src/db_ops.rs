@@ -451,10 +451,16 @@ async fn do_db_restore(ctx: &DbBackupCtx, project_id: &str, backup_id: &str) -> 
 }
 
 pub(crate) async fn run_db_restore(ctx: DbBackupCtx, project_id: String, backup_id: String) {
-    match do_db_restore(&ctx, &project_id, &backup_id).await {
+    let done = do_db_restore(&ctx, &project_id, &backup_id).await;
+    end_db_restore(&ctx.store, &project_id, &backup_id, done);
+}
+
+/// Log how a restore ended, which is all that says so, and record one that went well.
+fn end_db_restore(store: &Store, project_id: &str, backup_id: &str, done: Result<()>) {
+    match done {
         Ok(()) => {
             info!(project = %project_id, backup = %backup_id, "managed-db restore complete");
-            if let Err(e) = ctx.store.record_db_restored(&project_id, &backup_id) {
+            if let Err(e) = store.record_db_restored(project_id, backup_id) {
                 warn!(project = %project_id, backup = %backup_id, error = %e, "restore not recorded: a backup placed by restore-db stays until it is restored again");
             }
         }
@@ -535,6 +541,43 @@ pub(crate) async fn db_backup_nightly_loop(ctx: DbBackupCtx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jkbase_control::store::{PlacedBackup, Project, ProjectState};
+
+    /// Else it would be kept for ever.
+    #[test]
+    fn a_placed_backup_waits_no_more_once_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        let project = Project {
+            id: "p".into(),
+            name: "p".into(),
+            tenant_id: Some("t".into()),
+            current_version: None,
+            state: ProjectState::Stopped,
+            vm_ip: None,
+            domains: Vec::new(),
+            generation: None,
+            offsite_backup: false,
+        };
+        store.create_project(&project).unwrap();
+        let generation = store.project_generation("p").unwrap().unwrap();
+        store
+            .place_db_backup(PlacedBackup {
+                project_id: "p",
+                generation: &generation,
+                backup_id: "b",
+                record: "r",
+                taken_unix: 1,
+                size_bytes: 1,
+                summary: "",
+            })
+            .unwrap();
+        let waits = || store.get_db_backup("p", "b").unwrap().unwrap().is_waiting();
+        end_db_restore(&store, "p", "b", Err(anyhow::anyhow!("failed")));
+        assert!(waits());
+        end_db_restore(&store, "p", "b", Ok(()));
+        assert!(!waits());
+    }
 
     /// A socket from the shared connect helper (what both host→agent DB paths use) carries the
     /// keepalive with the intended timing.
