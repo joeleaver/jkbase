@@ -6,20 +6,28 @@
 //! **This is the highest-risk role: a false "exclusive" attach is silent
 //! multi-writer corruption.** `attach_rwo` therefore gates on a persisted holder
 //! record: if a prior writer's process is still alive it REFUSES
-//! ([`SubstrateError::RwoUnsafe`]) and the caller must cold-boot; only when the
-//! prior writer is gone does it preempt the stale loop binding and attach.
+//! ([`SubstrateError::RwoUnsafe`]) and the caller must cold-boot. Then, record or not, it
+//! waits until the kernel has no loop left on the image (`loops.rs`), and only then attaches.
 //!
 //! The holder PID recorded is the attaching process (the lifecycle owner of the
 //! microVM). On the deployed platform Firecracker children are killed with
 //! jkbase-server by the systemd cgroup, so "owner dead ⇒ writer dead" holds; the
 //! restore-path-fence card refines this to track the Firecracker PID directly.
 
-use crate::{Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, Result, SubstrateError};
+use crate::loops::{Loops, Pin};
+use crate::{
+    Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, Result, SubstrateError,
+};
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub struct LocalLoop {
     dir: PathBuf,
+    loops: Loops,
+    /// The attached loops, held open by disk id until the VM has the disk open.
+    pins: Mutex<HashMap<String, Pin>>,
 }
 
 /// The current read-write-once holder of a disk, persisted beside its image.
@@ -122,7 +130,18 @@ impl LocalLoop {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            loops: Loops::new(),
+            pins: Mutex::default(),
+        })
+    }
+
+    async fn unpin(&self, id: &str) {
+        let pin = self.pins.lock().unwrap().remove(id);
+        if let Some(pin) = pin {
+            pin.close().await;
+        }
     }
 
     fn img_path(&self, id: &str) -> PathBuf {
@@ -226,28 +245,25 @@ impl DataDiskProvider for LocalLoop {
         }
         // Exclusivity gate. If a prior writer is still alive, REFUSE — the caller
         // must cold-boot rather than risk a second writer on the same disk.
-        if let Some(h) = self.read_holder(id) {
-            if process_alive_with_identity(h.pid, h.pid_starttime) {
-                return Err(SubstrateError::RwoUnsafe {
-                    scope: id.to_string(),
-                });
-            }
-            // Prior writer is gone: preempt its (now-stale) loop binding.
-            let _ = run("losetup", &["-d", &h.loop_dev]).await;
+        if let Some(h) = self.read_holder(id)
+            && process_alive_with_identity(h.pid, h.pid_starttime)
+        {
+            return Err(SubstrateError::RwoUnsafe {
+                scope: id.to_string(),
+            });
         }
-        // Defensively detach any other stale binding of this image before we rebind.
-        if let Ok(out) = run("losetup", &["-j", img.to_str().unwrap()]).await {
-            for dev in out.lines().filter_map(|l| l.split(':').next()) {
-                if !dev.is_empty() {
-                    let _ = run("losetup", &["-d", dev]).await;
-                }
-            }
-        }
+        // Whatever the record says, a boot waits until the disk's last user has let go. That goes by
+        // what the kernel has bound to the image.
+        self.unpin(id).await;
+        self.loops.let_go(id, &img).await?;
         // Bind a fresh loop device read-write.
         let dev = run("losetup", &["--find", "--show", img.to_str().unwrap()])
             .await?
             .trim()
             .to_string();
+        // Held open from here, and seen to be this image's, before anybody is told of it.
+        let pin = self.loops.pin(&dev, &img).await?;
+        self.pins.lock().unwrap().insert(id.to_string(), pin);
         let pid = std::process::id();
         self.write_holder(
             id,
@@ -273,6 +289,7 @@ impl DataDiskProvider for LocalLoop {
                 // Re-pin the liveness identity to the NEW pid's incarnation; if it's
                 // already gone (None) record 0 so the holder falls back to PID-only.
                 let pid_starttime = process_starttime(pid).unwrap_or(0);
+                let opened = pid_holds_path(pid, &h.loop_dev);
                 self.write_holder(
                     id,
                     &Holder {
@@ -280,7 +297,12 @@ impl DataDiskProvider for LocalLoop {
                         pid_starttime,
                         ..h
                     },
-                )
+                )?;
+                // From here the writer's own descriptor keeps the number.
+                if opened {
+                    self.unpin(id).await;
+                }
+                Ok(())
             }
             _ => Err(SubstrateError::Fenced {
                 scope: id.to_string(),
@@ -345,8 +367,10 @@ impl DataDiskProvider for LocalLoop {
 
     async fn detach(&self, id: &str) -> Result<()> {
         validate_id(id)?;
+        self.unpin(id).await;
         if let Some(h) = self.read_holder(id) {
-            let _ = run("losetup", &["-d", &h.loop_dev]).await;
+            // The record is a hint: the loop is unbound only if it is this disk's.
+            let _ = self.loops.release(&h.loop_dev, &self.img_path(id)).await;
             let _ = std::fs::remove_file(self.holder_path(id));
         }
         Ok(())
@@ -514,7 +538,8 @@ mod tests {
         let p = LocalLoop::open(dir("adopt-fc")).unwrap();
         // Missing disk ⇒ NotFound (before any identity check).
         assert!(matches!(
-            p.adopt_writer("nope", &token(2), "/dev/loop9", 1234, 7).await,
+            p.adopt_writer("nope", &token(2), "/dev/loop9", 1234, 7)
+                .await,
             Err(SubstrateError::NotFound(_))
         ));
         // Disk present, but a starttime of 0 (UNKNOWN) is rejected outright — re-adoption
@@ -558,7 +583,11 @@ mod tests {
         assert_eq!(p.ensure("d", m8).await.unwrap(), Ensured::Unchanged);
         assert_eq!(p.ensure("d", m16).await.unwrap(), Ensured::Grown);
         assert_eq!(len(), m16);
-        assert_eq!(p.ensure("d", m8).await.unwrap(), Ensured::Unchanged, "never shrinks");
+        assert_eq!(
+            p.ensure("d", m8).await.unwrap(),
+            Ensured::Unchanged,
+            "never shrinks"
+        );
         assert_eq!(len(), m16);
         let _ = std::fs::remove_dir_all(&p.dir);
     }
@@ -600,6 +629,72 @@ mod tests {
         let _dev2 = p.attach_rwo("d", &token(3)).await.unwrap();
         p.destroy("d").await.unwrap();
         assert!(!std::path::Path::new(&p.img_path("d")).exists());
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+
+    /// An attach with no holder record, while the kernel still has a loop on the image, is refused
+    /// after the wait, and records nothing. Needs no root.
+    #[tokio::test]
+    async fn attach_is_refused_while_a_loop_is_bound() {
+        let mut p = LocalLoop::open(dir("bound")).unwrap();
+        let img = p.img_path("d");
+        std::fs::write(&img, b"").unwrap();
+        p.loops = crate::loops::tests::sys(&p.dir, &[("loop-held", &img.to_string_lossy())]);
+        let got = p.attach_rwo("d", &token(1)).await;
+        assert!(
+            matches!(got, Err(SubstrateError::DiskInUse { .. })),
+            "{got:?}"
+        );
+        assert!(p.read_holder("d").is_none());
+        let _ = std::fs::remove_dir_all(&p.dir);
+    }
+
+    /// A boot waits until the disk's last user has let go: one that still has the old loop open
+    /// after `detach` holds the attach back, and what it wrote is there afterwards. A loop that
+    /// nobody uses (a crash's) doesn't. Run as `loop_full_cycle`, with `attach_waits`.
+    #[tokio::test]
+    #[ignore = "needs root + losetup + mkfs.ext4"]
+    async fn attach_waits_for_the_last_user() {
+        use std::os::unix::fs::FileExt;
+        let p = LocalLoop::open(dir("last-user")).unwrap();
+        p.ensure("d", 64 << 20).await.unwrap();
+        let first = p.attach_rwo("d", &token(1)).await.unwrap().path;
+        let user = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&first)
+            .unwrap();
+        user.write_all_at(&[7; 32 << 20], 16 << 20).unwrap();
+        p.detach("d").await.unwrap();
+        let user = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(user);
+        });
+        let second = p.attach_rwo("d", &token(2)).await.unwrap().path;
+        assert!(
+            user.is_finished(),
+            "attached while the last user had the disk"
+        );
+        assert_eq!(
+            p.loops.bound_to(&p.img_path("d")).unwrap(),
+            [second.to_string_lossy()]
+        );
+        let mut tail = [0; 4096];
+        let disk = std::fs::File::open(&second).unwrap();
+        disk.read_exact_at(&mut tail, (48 << 20) - 4096).unwrap();
+        assert_eq!(tail, [7; 4096]);
+        drop(disk);
+
+        // A crash: the loop stays bound and nobody has it open; the record's process is gone.
+        std::fs::remove_file(p.holder_path("d")).unwrap();
+        let t = std::time::Instant::now();
+        p.attach_rwo("d", &token(3)).await.unwrap();
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(p.loops.bound_to(&p.img_path("d")).unwrap().len(), 1);
+        p.destroy("d").await.unwrap();
         let _ = std::fs::remove_dir_all(&p.dir);
     }
 }

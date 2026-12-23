@@ -97,6 +97,37 @@ pub(crate) fn settle_superseded_hibernate(plat: &mut PlatformState, id: &str) {
     }
 }
 
+/// After a failed deploy or restart that left `id` without a VM: settle it to `Hibernated` and drop
+/// its route, so the next request boots it. A failure that left a VM (a refusal, a new VM whose agent
+/// is slow) isn't touched. The caller holds the project's deploy lock.
+pub(crate) async fn settle_failed_deploy(
+    platform: &tokio::sync::Mutex<PlatformState>,
+    routing: &jkbase_proxy::RoutingTable,
+    id: &str,
+) {
+    let mut plat = platform.lock().await;
+    if plat.vms.contains_key(id)
+        || !plat.vm_incarnations.is_vacant(id)
+        || plat.vm_states.get(id) != Some(&VmLifecycle::Running)
+    {
+        return;
+    }
+    {
+        let mut table = routing.write().await;
+        table.remove(id);
+        for d in plat
+            .store
+            .list_active_domains_for_project(id)
+            .unwrap_or_default()
+        {
+            table.remove(&d.host);
+        }
+    }
+    plat.vm_states
+        .insert(id.to_string(), VmLifecycle::Hibernated);
+    tracing::warn!(project = %id, "no VM after a failed deploy; the next request boots it");
+}
+
 pub(crate) struct PlatformState {
     pub(crate) vms: HashMap<String, VmInstance>,
     pub(crate) vm_states: HashMap<String, VmLifecycle>,
@@ -360,6 +391,30 @@ mod tests {
         assert!(!lifecycle_in_flight(Some(&VmLifecycle::Running)));
         assert!(!lifecycle_in_flight(Some(&VmLifecycle::Hibernated)));
         assert!(!lifecycle_in_flight(None));
+    }
+
+    /// With no VM left the next request must find it asleep, not routed to nobody; one that has a
+    /// VM (its incarnation is committed) is left as it is.
+    #[tokio::test]
+    async fn a_failed_deploy_without_a_vm_settles_to_hibernated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.redb")).unwrap();
+        let mut plat = PlatformState::for_test(dir.path(), store);
+        let routing: jkbase_proxy::RoutingTable = Default::default();
+        for id in ["gone", "up"] {
+            plat.vm_states.insert(id.into(), VmLifecycle::Running);
+            routing.write().await.insert(id.into(), "192.0.2.1".into());
+        }
+        plat.vm_incarnations.commit("up");
+        let plat = tokio::sync::Mutex::new(plat);
+        for id in ["gone", "up", "unknown"] {
+            settle_failed_deploy(&plat, &routing, id).await;
+        }
+        let (plat, routes) = (plat.lock().await, routing.read().await);
+        assert_eq!(plat.vm_states.get("gone"), Some(&VmLifecycle::Hibernated));
+        assert_eq!(plat.vm_states.get("up"), Some(&VmLifecycle::Running));
+        assert!(!plat.vm_states.contains_key("unknown"));
+        assert!(routes.contains_key("up") && !routes.contains_key("gone"));
     }
 
     /// The hibernate-vs-supersede race: a hibernate captures its VM's marker, drops the lock, and

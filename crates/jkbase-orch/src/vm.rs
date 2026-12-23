@@ -94,7 +94,8 @@ impl VmInstance {
         }
 
         let log_path = vm_dir.join("console.log");
-        let log_file = crate::console_log::fresh(&log_path).context("failed to create VM console log")?;
+        let log_file =
+            crate::console_log::fresh(&log_path).context("failed to create VM console log")?;
         let stderr_log = log_file
             .try_clone()
             .context("failed to clone log file handle")?;
@@ -363,24 +364,7 @@ impl VmInstance {
                 fc_pid,
                 fc_starttime,
             } => {
-                // Not our child (`wait` would ECHILD): SIGKILL by pid, then poll `/proc`
-                // pinned to the start time until the process is gone (or the pid is recycled
-                // to a different incarnation — also "our FC is dead"). Bounded so a stuck
-                // /proc can't hang the caller forever.
-                kill_pid(*fc_pid);
-                let mut confirmed = false;
-                for _ in 0..600 {
-                    if !proc_alive_at(*fc_pid, *fc_starttime) {
-                        confirmed = true;
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                if !confirmed {
-                    anyhow::bail!(
-                        "adopted FC pid {fc_pid} did not die within 30s after SIGKILL"
-                    );
-                }
+                kill_and_confirm(*fc_pid, *fc_starttime).await?;
             }
         }
 
@@ -428,13 +412,7 @@ impl VmInstance {
                 fc_pid,
                 fc_starttime,
             } => {
-                kill_pid(*fc_pid);
-                for _ in 0..600 {
-                    if !proc_alive_at(*fc_pid, *fc_starttime) {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
+                kill_and_confirm(*fc_pid, *fc_starttime).await?;
             }
         }
 
@@ -582,6 +560,21 @@ fn kill_pid(pid: u32) {
         .arg("-KILL")
         .arg(pid.to_string())
         .status();
+}
+
+/// Kill an adopted Firecracker and wait until it has exited. Not our child (`wait` would ECHILD):
+/// SIGKILL by pid, then poll `/proc` pinned to the start time until the process is gone (or the pid
+/// is recycled to a different incarnation, also "our FC is dead"). Bounded so a stuck /proc can't
+/// hang the caller forever; `Err` = not confirmed dead.
+async fn kill_and_confirm(fc_pid: u32, fc_starttime: u64) -> Result<()> {
+    kill_pid(fc_pid);
+    for _ in 0..600 {
+        if !proc_alive_at(fc_pid, fc_starttime) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("adopted FC pid {fc_pid} did not die within 30s after SIGKILL")
 }
 
 /// Best-effort migrate `fc_pid` into a `<parent>/<id>` cgroup-v2 leaf so it lives OUTSIDE

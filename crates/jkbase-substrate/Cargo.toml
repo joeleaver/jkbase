@@ -10,6 +10,8 @@ bytes = { workspace = true }
 bitflags = { workspace = true }
 tokio = { workspace = true }
 redb = { workspace = true }
+# The loop-device ioctls (LocalLoop).
+libc = "0.2"
 
 # Cluster-grade R4 (BlobStore) backend over any S3-compatible endpoint. Optional:
 # the default single-node build takes no cloud dependency (LocalFsBlobStore only).
