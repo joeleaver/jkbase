@@ -235,6 +235,7 @@ async fn overdue_files_are_counted_up_to_a_limit() {
         since_unix: Some(500),
         all_read: true,
         unreadable: 0,
+        altered: 0,
     };
     assert_eq!(got, want);
     let got = s.overdue_files(old, 2).await.unwrap();

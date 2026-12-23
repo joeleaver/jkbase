@@ -63,12 +63,26 @@ pub type WakeCallback = Arc<
     dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<String, WakeError>> + Send>> + Send + Sync,
 >;
 
+/// The VM serving a project's managed DB, awake, and the host→agent splice secret ([R3]) it
+/// answers to. One value, because a wake can be a deploy (a project without an allocation), which
+/// rotates the secret: one read before the wake is refused with a 404.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbReach {
+    pub vm_ip: String,
+    pub splice_secret: String,
+}
+
+/// [`WakeCallback`] for the VM serving a project's managed DB.
+pub type DbWakeCallback = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<DbReach, WakeError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// A successful managed-DB reach-plane authentication: the AUTHORITATIVE project (from
-/// the key, not SNI — [R1]) and the host→agent splice secret to present on the backend
-/// upgrade ([R3]).
+/// the key, not SNI — [R1]). The splice secret comes with the wake ([`DbReach`]).
 pub struct DbAuthOk {
     pub project_id: String,
-    pub splice_secret: String,
     /// The project's owning tenant (`None` for an ownerless project) — the dimension
     /// the per-tenant warm-VM quota is enforced on. Resolved server-side.
     pub tenant_id: Option<String>,
@@ -134,7 +148,7 @@ pub struct ProxyConfig {
     /// project, else the app VM — for the `jkbase-db` reach-plane edge only. Kept separate from
     /// [`Self::wake_callback`] so neither edge can be pointed at the other's VM. `None` (with
     /// `db_auth_callback`) disables the DB ingress.
-    pub db_wake_callback: Option<WakeCallback>,
+    pub db_wake_callback: Option<DbWakeCallback>,
     /// TCP port tenant backends listen on (default 80). Configurable so an
     /// integration test can point `forward_request` at a local echo server.
     pub backend_port: u16,

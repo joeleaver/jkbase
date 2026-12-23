@@ -32,7 +32,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use tracing::warn;
+use tracing::{info, warn};
 
 /// In a restored root until its restore is finished: the marker's nonce.
 pub(super) const STAMP: &str = ".index-restore-stamp";
@@ -307,8 +307,16 @@ pub(super) async fn count(
     kept: Named,
     now: u64,
 ) -> Result<()> {
+    let old = p.aside(m);
+    if !ObjectStore::index_path(&old).exists() {
+        // A new machine, say: nothing went wrong, there is just nothing to read.
+        info!(project = %project.id,
+            "no store with an index was here to replace: what is off-host is counted by a bound");
+        let unread = unread_bound(&old, &kept.segments, m.held)?;
+        return settle(control, m, unread, now);
+    }
     let counted = {
-        let (control, old, project) = (control.clone(), p.aside(m), project.clone());
+        let (control, old, project) = (control.clone(), old.clone(), project.clone());
         let files = kept.files;
         contained(async move { count_replaced(&control, &old, &files, &project, now).await }).await
     };
@@ -317,7 +325,7 @@ pub(super) async fn count(
         Err(e) => {
             warn!(project = %project.id, error = format!("{e:#}"),
                 "can't count the replaced store's off-host files one by one; using a bound");
-            let unread = unread_bound(&p.aside(m), &kept.segments, m.held)?;
+            let unread = unread_bound(&old, &kept.segments, m.held)?;
             settle(control, m, unread, now)
         }
     }

@@ -181,6 +181,7 @@ impl ObjectStoreService {
             since_unix: f.since_unix,
             older_sent: f.older_sent,
             unreadable: f.unreadable,
+            altered: f.altered,
         });
         Ok(WaitingFilesPage {
             on: true,

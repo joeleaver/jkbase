@@ -38,7 +38,7 @@ pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
 #[cfg(feature = "test-support")]
 pub use store::ReadFault;
 pub use store::{
-    BackupJob, BackupStanding, BackupView, ListPage, ListV2Page, MAX_NOT_BACKED_UP_LISTED,
+    Altered, BackupJob, BackupStanding, BackupView, ListPage, ListV2Page, MAX_NOT_BACKED_UP_LISTED,
     MarkOutcome, MoveJob, MultipartUpload, NamedObject, NotBackedUp, ObjectBody, ObjectError,
     ObjectMeta, ObjectStore, OpenOptions, OverdueFiles, PendingSend, PutOptions, RemoteCopy,
     RemoteGarbage, RemotePlacement, RemoteReader, RemoteRecord, RemoteRetiredHook, RemoteState,

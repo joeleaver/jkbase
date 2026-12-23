@@ -59,12 +59,13 @@ async fn a_crash_mid_upload_is_finished_from_the_journal() {
         .await
         .unwrap();
     let s = restart(s, &dir);
+    let read = md5(&s, &j.segments[0]).await;
     let wrong = SentSegment {
         file_id: "someone-else".into(),
         ..sent.clone()
     };
     assert!(
-        s.finish_segment_send(&j.segments[0].id, &wrong)
+        s.finish_segment_send(&j.segments[0].id, &wrong, read)
             .await
             .is_err()
     );
@@ -73,12 +74,12 @@ async fn a_crash_mid_upload_is_finished_from_the_journal() {
         1,
         "refusal kept it"
     );
-    s.finish_segment_send(&j.segments[0].id, &sent)
+    s.finish_segment_send(&j.segments[0].id, &sent, read)
         .await
         .unwrap();
     assert!(s.pending_sends(None, 100).await.unwrap().is_empty());
     assert!(
-        s.finish_segment_send(&j.segments[0].id, &sent)
+        s.finish_segment_send(&j.segments[0].id, &sent, read)
             .await
             .is_err()
     );
@@ -199,6 +200,7 @@ async fn an_overwrite_during_a_send_names_the_older_version() {
             file_id: "fn".into(),
             ..sent_for(seg)
         },
+        md5(&s, seg).await,
     )
     .await
     .unwrap();
@@ -403,7 +405,9 @@ async fn a_segment_sent_twice_is_two_outbox_rows() {
     s.begin_segment_send(&j, &seg.id, &again.file_id, 99)
         .await
         .unwrap();
-    s.finish_segment_send(&seg.id, &again).await.unwrap();
+    s.finish_segment_send(&seg.id, &again, [0; 16])
+        .await
+        .unwrap();
     assert_eq!(s.release_job(&j).await.unwrap(), 1);
     let out = outbox(&s).await;
     let mut files: Vec<_> = out

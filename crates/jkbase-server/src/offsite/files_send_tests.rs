@@ -335,7 +335,7 @@ async fn a_round_sends_and_names_every_queued_version() {
         .await
         .unwrap();
     for p in &copy_parts(&view.join("ix.redb")) {
-        let seg = SegRef::local(p.segment.clone(), p.sent.data_size);
+        let seg = jkbase_objectstore::SegRef::local(p.segment.clone(), p.sent.data_size);
         let src = StreamReader::new(r.store.local_source(&seg).await.unwrap());
         let id = ObjectId::from_hex(&p.sent.file_id).unwrap();
         let f = r
@@ -439,9 +439,8 @@ async fn a_reclaimed_segment_is_gone_not_failed() {
     r.put("a", b"alpha", StorageClass::Standard).await;
     let job = r.store.next_backup_batch(1).await.unwrap().remove(0);
     r.put("a", b"newer", StorageClass::Standard).await;
-    let todo: Vec<&SegRef> = job.segments.iter().collect();
     let mut report = SendReport::default();
-    let sent = send_version(&r.sender, &r.store, &key, &job, &todo, &mut report).await;
+    let sent = send_version(&r.sender, &r.store, &key, job.clone(), &mut report).await;
     assert!(
         matches!(&sent, Ok(Sent::Unread(u)) if u.error.kind() == std::io::ErrorKind::NotFound),
         "{sent:?}"

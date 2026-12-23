@@ -130,7 +130,8 @@ pub(crate) fn proxy_config(
             if project.tenant_id.as_deref() != Some(key.tenant_id.as_str()) {
                 return None;
             }
-            let splice_secret = db_auth_store
+            // No managed DB: refused here, before anything is woken.
+            db_auth_store
                 .get_db_splice_secret(&key.project_id)
                 .ok()
                 .flatten()?;
@@ -144,7 +145,6 @@ pub(crate) fn proxy_config(
                 .unwrap_or(jkbase_control::store::DEFAULT_TENANT_QUOTA);
             Some(jkbase_proxy::DbAuthOk {
                 project_id: key.project_id,
-                splice_secret,
                 tenant_id: Some(key.tenant_id),
                 warm_vm_max: quota.warm_vm_max,
                 warm_relay_max: quota.warm_relay_max,

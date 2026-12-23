@@ -19,6 +19,11 @@ pub(super) fn sent_for(seg: &SegRef) -> SentSegment {
     }
 }
 
+/// The MD5 of what a sender reads of `seg`.
+pub(super) async fn md5(s: &ObjectStore, seg: &SegRef) -> [u8; 16] {
+    s.local_md5(seg).await.unwrap()
+}
+
 /// Upload every segment of `job` not yet uploaded, reading it as the sender would.
 pub(super) async fn upload(s: &ObjectStore, job: &BackupJob) {
     for seg in job
@@ -38,7 +43,9 @@ pub(super) async fn upload(s: &ObjectStore, job: &BackupJob) {
             .await
             .unwrap();
         assert_eq!(chunks.concat().len() as u64, seg.size);
-        s.finish_segment_send(&seg.id, &sent).await.unwrap();
+        s.finish_segment_send(&seg.id, &sent, md5(s, seg).await)
+            .await
+            .unwrap();
     }
 }
 

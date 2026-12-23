@@ -3,7 +3,8 @@
 
 use super::Planes;
 use crate::cli::Args;
-use crate::db_ops::{DbBackupCtx, db_backup_nightly_loop};
+use crate::db_backup_loop::{db_backup_nightly_loop, db_backup_retry_loop};
+use crate::db_ops::DbBackupCtx;
 use crate::idle::idle_detection_loop;
 use crate::log_shipper::log_shipper_loop;
 use crate::metering_loop::metering_loop;
@@ -32,8 +33,9 @@ pub(crate) fn spawn_loops(
         planes.shipper.clone(),
     ));
 
-    // Nightly automatic managed-DB backups ([RB12]).
+    // Nightly automatic managed-DB backups ([RB12]), and the retries of failed ones.
     tokio::spawn(db_backup_nightly_loop(db_backup_ctx.clone()));
+    tokio::spawn(db_backup_retry_loop(db_backup_ctx.clone()));
 
     // Spawn idle detection loop
     if args.idle_timeout_secs > 0 {

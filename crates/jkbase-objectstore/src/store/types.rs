@@ -44,8 +44,12 @@ pub struct ObjectMeta {
 impl ObjectMeta {
     /// Whether segments of these MD5s, in order, are the bytes the object was stored with, as its
     /// etag tells; `None` where it can't: a multipart object migrated from layout 1 is one
-    /// segment, whatever its parts were.
+    /// segment, whatever its parts were. Nor can an etag that is no MD5 at all.
     pub fn holds(&self, md5s: &[[u8; 16]]) -> Option<bool> {
+        let digest = self.etag.split('-').next()?;
+        if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let of = match self.etag.split_once('-') {
             None => md5s.first().filter(|_| md5s.len() == 1).map(|m| hex(m))?,
             Some((_, n)) if n.parse() == Ok(md5s.len()) => {

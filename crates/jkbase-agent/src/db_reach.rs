@@ -9,6 +9,7 @@
 
 use crate::AgentState;
 use crate::backends::{not_found_response, upgrade_permits};
+use crate::db_engine::{ENGINE_HTTP, connect_engine};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request, Response, StatusCode};
@@ -180,7 +181,7 @@ pub(crate) async fn handle_db_splice(
 
     // Connect the raw loopback wire BEFORE returning 101 (a connect failure must not leave
     // the edge spliced to nothing).
-    let backend = match tokio::net::TcpStream::connect(("127.0.0.1", target_port)).await {
+    let backend = match connect_engine(([127, 0, 0, 1], target_port).into()).await {
         Ok(s) => s,
         Err(e) => {
             error!(error = %e, port = target_port, "db splice: rhypedb loopback wire not available");
@@ -263,7 +264,7 @@ pub(crate) async fn handle_db_backup(
 
     // Connect + send the admin request BEFORE returning 101, so a DB-down / auth failure is a
     // clean non-101 error to the host rather than an empty upgraded stream.
-    let backend = match tokio::net::TcpStream::connect(("127.0.0.1", RHYPEDB_HTTP_PORT)).await {
+    let backend = match connect_engine(ENGINE_HTTP).await {
         Ok(s) => s,
         Err(e) => {
             error!(error = %e, "db backup: rhypedb loopback http not available");
