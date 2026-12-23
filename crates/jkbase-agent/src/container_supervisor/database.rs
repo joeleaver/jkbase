@@ -20,6 +20,12 @@ pub(super) const DB_SERVER_NAME: &str = "rhypedb";
 /// stale files from a prior deploy must be cleared, not merely overwritten.
 const RHYPEDB_META_DIR: &str = "/mnt/data/volumes/rhypedb-meta";
 
+/// The engine's `--data-dir`, as the agent sees it (the `rhypedb-data` volume).
+pub(crate) const RHYPEDB_DATA_DIR: &str = "/mnt/data/volumes/rhypedb-data";
+
+/// The restore volume, where [`crate::db_restore`] works.
+pub(crate) const RHYPEDB_RESTORE_DIR: &str = "/mnt/data/volumes/rhypedb-restore";
+
 /// Host-side path where a restore snapshot is staged (guest-written; the host never touches
 /// it — [RB5]). Bound into the DB's namespace as `/restore` and pointed at by
 /// `RHYPEDB_RESTORE_FROM=/restore/snapshot` when its `MANIFEST.json` is present. A complete
@@ -183,7 +189,7 @@ impl ContainerSupervisor {
                 let _ = std::fs::remove_file(meta_src.join("jwks.json"));
             }
         }
-        let _ = std::fs::create_dir_all("/mnt/data/volumes/rhypedb-data");
+        let _ = std::fs::create_dir_all(RHYPEDB_DATA_DIR);
 
         let manifest = db_manifest(admin_token, &meta_src);
         info!(
