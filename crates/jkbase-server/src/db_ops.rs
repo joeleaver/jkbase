@@ -24,9 +24,9 @@ use tracing::{info, warn};
 /// the DB's on-disk size (bounded by the RWO data disk); this ceiling fails a runaway/garbage
 /// stream fast, well before it could exhaust host disk under the concurrency bound below.
 pub(crate) const MAX_DB_BACKUP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-/// How long an agent may take to begin a backup's stream: the engine first freezes a snapshot and
-/// syncs it to its disk. With what the stream itself may take, below [`Store::BACKUP_STALE_MS`]:
-/// a guest that never answers must not keep one of the few permits.
+/// How long an agent may take to answer a backup's request and begin its stream. The engine
+/// answers before it freezes a snapshot and syncs it to its disk, so that time counts against the
+/// stream's own limit, not this one. With that limit, below [`Store::BACKUP_STALE_MS`].
 const BACKUP_START_DEADLINE: Duration = Duration::from_secs(5 * 60);
 /// Max concurrent backup PULLS across the WHOLE host (on-demand AND nightly share this), so a
 /// tenant spamming on-demand backups — or the nightly fan-out — can't stage many full-DB tars

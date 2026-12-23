@@ -299,7 +299,8 @@ fn report(out: &mut dyn Write, r: &Report, later: usize) -> Result<()> {
             out,
             "{later} copies of the control store were uploaded after this one, and know of more. \
              If the server made them (docs/restore-control.md, step 4), restore the newest \
-             instead, now: run this again with --replace."
+             instead, now: run this again with --replace. Not if you chose this one because a newer \
+             one was damaged or refused."
         )?;
     }
     // Which projects had a disk was known only from files on the lost machine.

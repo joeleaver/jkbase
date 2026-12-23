@@ -301,6 +301,8 @@ async fn the_report_says_what_it_cannot_know() {
     assert_eq!(r.code, 0, "{}", r.err);
     let later = "1 copies of the control store were uploaded after this one";
     assert!(r.out.contains(later), "{}", r.out);
+    let unless = "Not if you chose this one because a newer one was damaged or refused.";
+    assert!(r.out.contains(unless), "{}", r.out);
 }
 
 /// Nobody reads the report, but the restore is done, and said to be.

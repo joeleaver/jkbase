@@ -13,7 +13,7 @@
 use crate::db_ops::{DbBackupCtx, now_ms, run_db_backup, run_permitted_backup};
 use crate::db_retention::failures_before;
 use jkbase_control::store::{Project, Store};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
@@ -56,12 +56,13 @@ fn all_due(store: &Store, now_ms: u64) -> Vec<Due> {
     projects.into_iter().filter_map(due).collect()
 }
 
-/// The retry whose turn it is, of a project not in `skip`: fewest failures first, so that one that
-/// always fails makes nobody wait who failed once, then the longest waiting.
-fn next_retry(store: &Store, skip: &HashSet<String>, now_ms: u64) -> Option<Due> {
+/// The retry whose turn it is: fewest failures first, so that one that always fails makes nobody
+/// wait who failed once, then the longest waiting. Not one in `tried` whose last attempt began when
+/// it did then.
+fn next_retry(store: &Store, tried: &HashMap<String, u64>, now_ms: u64) -> Option<Due> {
     all_due(store, now_ms)
         .into_iter()
-        .filter(|d| d.failures > 0 && !skip.contains(&d.project.id))
+        .filter(|d| d.failures > 0 && tried.get(&d.project.id) != Some(&d.last_ms))
         .min_by_key(|d| (d.failures, d.last_ms))
 }
 
@@ -102,9 +103,9 @@ pub(crate) async fn db_backup_retry_loop(ctx: DbBackupCtx) {
 
 /// Retry what is due by `clock`, one after the other.
 async fn retry_round(ctx: &DbBackupCtx, clock: impl Fn() -> u64) {
-    // Whoever was tried this round, whatever its record says now: one whose row can't be written
-    // must not be tried without end.
-    let mut tried = HashSet::new();
+    // What the record of each said when it was tried: one whose row can't be written still says
+    // that, and must not be tried without end. One that failed again takes its turn anew.
+    let mut tried = HashMap::new();
     loop {
         // First, so that who is due is decided when it can start.
         let Ok(permit) = ctx.backup_sem.clone().acquire_owned().await else {
@@ -114,7 +115,7 @@ async fn retry_round(ctx: &DbBackupCtx, clock: impl Fn() -> u64) {
             return;
         };
         let project = due.project.id.clone();
-        tried.insert(project.clone());
+        tried.insert(project.clone(), due.last_ms);
         if let Some(id) = begin(&ctx.store, &due.project) {
             info!(%project, backup = %id, failures = due.failures, "retrying a failed managed-db backup");
             // A task of its own: a panic must not end the retries of all.
@@ -179,23 +180,29 @@ mod tests {
     }
 
     #[test]
-    fn who_failed_least_is_retried_first_and_nobody_twice_a_round() {
+    fn who_failed_least_is_retried_first_and_nobody_twice_for_one_record() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("c.redb")).unwrap();
         project(&store, "a-hostile", 5);
         project(&store, "b-new", 0);
         project(&store, "c-hiccup", 1);
         let now = now_ms();
-        let next = |skip: &HashSet<String>, at| next_retry(&store, skip, at).map(|d| d.project.id);
-        let mut tried = HashSet::new();
+        let next = |tried: &_, at| next_retry(&store, tried, at).map(|d| d.project.id);
+        let mut tried = HashMap::new();
         assert_eq!(next(&tried, now), None, "each pauses first");
         // Its first attempt is the nightly loop's.
         assert_eq!(all_due(&store, now).len(), 1);
         assert_eq!(next(&tried, now + HOUR).as_deref(), Some("c-hiccup"));
-        tried.insert("c-hiccup".to_string());
+        // Both are due.
+        assert_eq!(next(&tried, now + 9 * HOUR).as_deref(), Some("c-hiccup"));
+        let last = |id: &str| {
+            let due = all_due(&store, now + 9 * HOUR);
+            due.iter().find(|d| d.project.id == id).unwrap().last_ms
+        };
+        tried.insert("c-hiccup".to_string(), last("c-hiccup"));
         assert_eq!(next(&tried, now + HOUR), None);
         assert_eq!(next(&tried, now + 9 * HOUR).as_deref(), Some("a-hostile"));
-        tried.insert("a-hostile".to_string());
+        tried.insert("a-hostile".to_string(), last("a-hostile"));
         assert_eq!(next(&tried, now + 9 * HOUR), None);
     }
 
@@ -217,16 +224,34 @@ mod tests {
         assert!(all_due(&store, now_ms() + HOUR).is_empty());
     }
 
-    /// They fail again at once (nothing to back up is deployed), and by this clock are due at once.
+    /// By the second look its pause after failing again has passed, and by the third the next
+    /// hasn't.
+    #[tokio::test]
+    async fn one_that_failed_again_takes_its_turn_in_the_same_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        project(&store, "p", 1);
+        let ctx = ctx(dir.path(), &store);
+        let start = now_ms();
+        let looks = std::cell::Cell::new(0);
+        let clock = || {
+            looks.set(looks.get() + 1);
+            start + if looks.get() == 1 { HOUR } else { HOUR * 3 / 2 }
+        };
+        retry_round(&ctx, clock).await;
+        assert_eq!(store.list_db_backups("p").unwrap().len(), 3);
+    }
+
+    /// They fail again at once (nothing to back up is deployed), and by this clock aren't due again.
     #[tokio::test]
     async fn a_round_ends_and_gives_its_permit_back() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("c.redb")).unwrap();
         project(&store, "never-tried", 0);
         project(&store, "p", 1);
-        project(&store, "q", 2);
+        project(&store, "q", 1);
         let ctx = ctx(dir.path(), &store);
-        let round = retry_round(&ctx, || now_ms() + 24 * HOUR);
+        let round = retry_round(&ctx, || now_ms() + HOUR * 3 / 4);
         tokio::time::timeout(Duration::from_secs(20), round)
             .await
             .expect("a round without end");
@@ -235,7 +260,7 @@ mod tests {
             assert!(all.iter().all(|b| b.status == BackupStatus::Failed));
             all.len()
         };
-        assert_eq!((failed("never-tried"), failed("p"), failed("q")), (0, 2, 3));
+        assert_eq!((failed("never-tried"), failed("p"), failed("q")), (0, 2, 2));
         assert_eq!(ctx.backup_sem.available_permits(), DB_BACKUP_MAX_CONCURRENT);
     }
 }

@@ -74,7 +74,8 @@ Run every command as the server's user (root in production).
    **An older one knows less:** projects, and copies of databases and files, made after it was taken are not in it. The report may
    then say "0 projects have copies of their files" although there are some at the provider, and `restore-files` and
    `restore-db` don't list them either. The names in the bucket don't say whose a file is, so only a control store uploaded
-   later can tell. If one is there, the report says so: restore it with `--replace` before going on.
+   later can tell. If one is there, the report says so: restore it with `--replace` before going on. Not if
+   you chose the older one because a newer one was damaged or refused.
 
    ```bash
    jkbase-server restore-control --backup-config <file> --recovery-key-file <file or -> --newest
