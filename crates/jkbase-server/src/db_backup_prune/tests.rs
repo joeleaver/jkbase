@@ -53,7 +53,8 @@ async fn a_folder_away_for_a_while_costs_no_backup() {
             std::fs::create_dir(&dir).unwrap();
             k.add_after_the_last(b"new")
         });
-        let now = now_ms();
+        // Long after the files last changed, which their return leaves as it is.
+        let now = now_ms() + HOUR_MS;
         k.round(now).await;
         for id in &ids {
             assert_eq!(k.row(id).is_damaged(), begun_anew);
@@ -112,7 +113,13 @@ async fn one_still_damaged_goes_with_its_file() {
     assert!(!k.file(&ids[1]).exists() && k.file(&ids[2]).exists());
 }
 
-/// A file that opens, and of which no read works.
+/// Have the file of `id` not even open, but be one that could be deleted.
+fn unopenable(k: &Kept, id: &str) {
+    std::fs::remove_file(k.file(id)).unwrap();
+    std::os::unix::fs::symlink(k.file(id), k.file(id)).unwrap();
+}
+
+/// Have the file of `id` open, and no read of it work.
 fn unreadable(k: &Kept, id: &str) {
     let file = k.file(id);
     std::fs::remove_file(&file).unwrap();
@@ -128,14 +135,14 @@ async fn one_that_cannot_be_read_stays_up_to_the_cap() {
     let k = Kept::new();
     let ids = k.marked(9, b"tax");
     unreadable(&k, &ids[0]);
-    unreadable(&k, &ids[1]);
+    unopenable(&k, &ids[1]);
     k.prune().await;
     assert!(k.row(&ids[0]).is_damaged() && k.row(&ids[1]).is_damaged());
     assert!(k.store.get_db_backup("p", &ids[2]).unwrap().is_none());
 
     let k = Kept::new();
     for id in k.marked(Store::MAX_DB_BACKUPS_PER_PROJECT, b"tax") {
-        unreadable(&k, &id);
+        unopenable(&k, &id);
     }
     k.prune().await;
     assert_eq!(k.listed(), Store::MAX_DB_BACKUPS_PER_PROJECT);
