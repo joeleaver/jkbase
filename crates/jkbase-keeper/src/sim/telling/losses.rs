@@ -348,13 +348,17 @@ async fn a_loss_told_by_a_run_cut_off_is_made_good() {
     let lost = take(&c.w, &c.key);
     let (saved, before) = (Saved::of(&c.w), c.w.report());
     let mut told = 0;
-    for harm in [Harm::Kill, Harm::Once, Harm::DiskFull] {
+    let harms = [Harm::Kill, Harm::Once, Harm::DiskFull];
+    // Without a checker no check saves the notes on the way.
+    for (harm, unchecked) in harms.into_iter().flat_map(|h| [(h, false), (h, true)]) {
         for at in 1.. {
             saved.restore(&mut c.w);
             c.server = Server::of(&c.copy);
             c.server.reads(&before);
             assert!(c.server.good());
+            c.w.unchecked = unchecked;
             let (_, hit, _) = harmed(&c.w, harm, at).await;
+            c.w.unchecked = false;
             for r in reports(&c.w) {
                 c.server.reads(&r);
             }
@@ -363,7 +367,7 @@ async fn a_loss_told_by_a_run_cut_off_is_made_good() {
             c.w.tick(DAY);
             c.w.keep().await;
             c.server.reads(&c.w.report());
-            assert!(c.server.good(), "{harm:?} at {at}: {hit:?}");
+            assert!(c.server.good(), "{harm:?} {unchecked} at {at}: {hit:?}");
             if hit.is_none() {
                 break;
             }

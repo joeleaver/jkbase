@@ -79,6 +79,8 @@ pub struct World {
     pub hourly: Sender,
     pub key: DataKey,
     pub reader: Reader,
+    /// Its runs have no checker.
+    pub unchecked: bool,
     pub sent: Vec<Sent>,
     /// Items the world retired, or that a hostile server managed to: no longer owed anything.
     pub retired: BTreeSet<Subject>,
@@ -125,6 +127,7 @@ impl World {
             provider,
             key: DataKey::generate(),
             reader: Reader::default(),
+            unchecked: false,
             sent: vec![],
             retired: BTreeSet::new(),
             dir,
@@ -232,7 +235,8 @@ impl World {
         let _paced = Paced(&self.provider);
         let p = self.provider.clone();
         let clock = Clock::reading(start, move || p.lock().now);
-        run_by(&self.setup, Some(&self.reader), &clock).await
+        let checker: Option<&dyn Checker> = (!self.unchecked).then_some(&self.reader);
+        run_by(&self.setup, checker, &clock).await
     }
 
     /// One keeper run, everything that must hold checked after it.
