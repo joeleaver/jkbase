@@ -20,13 +20,10 @@ locks, the keeper, retire notes) is that first document's and isn't repeated her
 
 ## What the disks are today
 
-`LocalLoop` binds `{id}.img`, a sparse ext4 file, to `/dev/loopN`, and Firecracker opens that device as drive `data`. Three facts shape the design:
+`LocalLoop` binds `{id}.img`, a sparse ext4 file, to `/dev/loopN`, and Firecracker opens that device as drive `data`. Two facts shape the design:
 
 - **Written data waits in the host's memory.** Firecracker's default block engine writes through the page cache of the device it opened, and **each device has its own**. A snapshot
   below that cache misses confirmed data, and what it has isn't in order. So the VM must be paused and that cache pushed down first.
-- **A guest's `fsync` never reaches the disk.** We set no `cache_type`, so Firecracker uses `Unsafe` and offers no flush: the guest sees
-  `write_cache = write through`. A killed Firecracker loses nothing, but a **host power cut can lose transactions an app
-  was told are safe**. That is so today, with or without backups. It is [the owner's decision](#decisions-for-the-owner) and a separate change.
 - **Images never shrink.** Firecracker offers no discard (`discard_max_bytes = 0`), so a block once written stays allocated.
 
 ## The approach
@@ -59,11 +56,11 @@ they agree. The snapshot doesn't see writes through loop A, so it can be ready l
 
 > **Loop B, bound by the copier for this copy, is the only loop device in the kernel bound to the image** (compared by device and inode number).
 
-- **Every write to a disk goes through a loop on its image.** Our own code opens the file for writing only to create or grow it, under the lock.
+- **Every write to a disk goes through a loop on its image.** Our own code opens the file for writing only to create or grow it, under the lock. PR 1 makes attaching look at the size first, so that waking an app whose disk doesn't grow never opens it for writing and voids a copy.
 - **The kernel unbinds a loop only when its last user has closed it and its cached pages are written.** So a loop that is gone has nothing left to write, whoever had it. One that is still there may have, and then there is no copy.
 - **What comes through loop B comes through the origin**, so the snapshot keeps the old contents. Nobody opens loop B itself for writing while the snapshot exists, except [hibernation](#apps-that-go-to-sleep-or-are-asleep), whose VM never runs on it.
 
-It must hold at the moment of the copy **and again when the reading ends**, with the devices' tables unchanged. An `inotify` watch on the image (`IN_CLOSE_WRITE`) covers the time between: a loop that came and went closes the
+It must hold at the moment of the copy **and again when the reading ends**, with the devices' tables unchanged. An `inotify` watch on the image (`IN_CLOSE_WRITE`), set before the first check for a running and a sleeping app alike, covers the time between: a loop that came and went closes the
 file. If anything fails, the copy is void: the temp file is deleted, nothing is uploaded, and it is tried again later. Twice in a row is reported.
 
 | The app is | How the condition is met |
@@ -81,21 +78,22 @@ holding loop A, or a second loop there from the start: the move was void. A seco
 
 ### A move
 
-1. **App running:** the only loops on the image are A and B, or on the way back B. Push the left device's cache down (`sync_file_range`), and empty the other's (`BLKFLSBUF` until `cachestat` counts no pages). Going there, write loop B into the holder and handoff records.
+1. **App running:** the only loops on the image are A and B, or on the way back B. Push the left device's cache down (`sync_file_range`), and empty the other's (`BLKFLSBUF` until `cachestat` counts no pages). Going there, **open loop A and check that its backing file is this image**, and write loop B into the holder and handoff records.
 2. **Pause.** Push the left device down again. It must have no unwritten page, and **the device it goes to no cached page**. Else don't move.
 3. **`PATCH /drives/data`.**
-4. **Going there: unbind loop A** and wait, 100 ms at most, until [the condition](#who-else-could-write-one-condition) holds. If it doesn't, the copy is void and the app runs on through the origin.
+4. **Going there: unbind loop A through the descriptor opened in step 1**, close it, and wait, 100 ms at most, until [the condition](#who-else-could-write-one-condition) holds. If it doesn't, the copy is void and the app runs on through the origin.
+   The copier then goes on unbinding A the same way until it is gone; only then can the way back begin.
 5. **Commit**, then resume.
 
 The empty cache is what makes the way back safe. While the app was away, a page left in the other device's cache has gone stale, and the app would read it. **With the rule switched off and a page left there, the guest read
 686 stale blocks**; with it, none in any test. It is checked inside the pause, because any other reader of the device can bring pages in. A move that doesn't happen costs a few milliseconds of pause and is tried again;
 meanwhile the app runs on where it is. Our own code opens these devices read-only, except Firecracker.
 
-- **Ending on loop B** means one binding per copy, and the same way back whether the app ran, slept or woke meanwhile. The records name loop B from just before the move there (a move given up puts loop A back). Loop A's number may soon be another tenant's, so nothing refers to it any more.
+- **Ending on loop B** means one binding per copy, and the same way back whether the app ran, slept or woke meanwhile. The records name loop B from just before the move there (a move given up puts loop A back). Once unbound, loop A's number may be another tenant's at once, so nothing refers to it by number any more. The descriptor is what makes the unbinding safe: while it is open the number can't be freed, even if Firecracker's closing it was the last use.
 - **Pushing down is not a disk flush.** It ends in the image file's page cache, so the pause doesn't wait for the platters unless the kernel is throttling writers.
 - **Nothing is ever suspended.** No dm call happens inside a pause, so there is no state in which Firecracker can't be killed or resumed.
 - **A failed `PATCH` changes nothing.** Firecracker opens the new device before it lets go of the old. Tested both ways with a missing device: it answers 400 and the app runs on.
-- `cachestat` needs Linux 6.5; `mincore` on a mapping of the device is the fallback. PR 2 checks production's kernel for it and for how it unbinds loops.
+- `cachestat` needs Linux 6.5; `mincore` on a mapping of the device is the fallback. PR 2 checks production's kernel for it and for how it unbinds loops, with a test in which Firecracker dies just as its loop is being unbound: no written page may be lost.
 
 ### The budget is hard
 
@@ -115,14 +113,14 @@ Every device-mapper device this design creates **must have a name starting with 
 so no id can produce another's name. The longest id fits. Snapshot areas live in a directory per id, outside `data-disks/`.
 
 A name is never trusted alone. Before every operation on a device, its table must be exactly the expected type over a loop whose backing file is this image (by device and inode number). Anything else: refuse and report. The copier keeps loop B open from the moment it
-is bound, so nobody can free its number for another tenant in between.
+is bound, and loop A from before the move until it is unbound, so nobody can free either number for another tenant in between. **No loop is ever unbound by number alone.**
 
 ### One lock per VM
 
 One async mutex per VM id, taken before the platform lock and held through the whole of: **wake, cold boot, self-fence, hibernate, stop, deploy, delete, growing the disk, each of the two moves, building or removing the devices, and a restore from stop to boot.**
 Whoever gets it looks at the VM's state and incarnation again.
 
-- **A wake runs in its own task**, which keeps the lock until the VM runs or its Firecracker is dead. A client that hangs up only stops waiting. Attaching a disk also waits until no loop is left on the image.
+- **A wake runs in its own task**, which keeps the lock until the VM runs or its Firecracker is dead. A client that hangs up only stops waiting. Attaching a disk also waits until no loop is left on the image, 10 s at most, and then fails with an error rather than go ahead.
 - **The lock is taken once, at the outermost call.** Inner functions, such as the deploy inside a wake, get the held guard as an argument and never lock.
 - **Reading a copy doesn't hold it, nor does binding loop B for a running app**, which can take a minute on a busy disk. Whoever then takes the lock to stop or attach cancels that preparation. For a sleeping app loop B is bound under the lock, and a wake waits for it as for its own.
 - **While the devices exist, attaching the disk returns the live dm device**, never a new loop, so no write can pass by a snapshot.
@@ -341,6 +339,5 @@ means `restore-disk` for that project alone, with jkbase-server stopped.
 
 1. **Two short pauses a night for opted-in apps**, usually milliseconds, each cut off at half a second. Recommended: yes. Without a pause, copies lose confirmed data.
 2. **The price.** One copy costs about $0.14 per GB in use a month, two would cost $0.29. Recommended: **$0.30 per GB in use a month**, which covers a second copy later.
-3. **Should a guest's `fsync` wait for the real disk?** Today a power cut can lose data an app was told is safe. Recommended: yes, as its own change, measured first: on hard disks each commit then costs a disk write, which will slow busy apps.
-4. **Turning disk backups off deletes the copies after about 30 days**, the last good one too. Recommended: yes, stated when turning it off. Keeping them would mean storing data nobody pays for.
-5. **A replaced disk is kept for 7 days after a restore**, not counted against the tenant's quota, one per app. Recommended: yes.
+3. **Turning disk backups off deletes the copies after about 30 days**, the last good one too. Recommended: yes, stated when turning it off. Keeping them would mean storing data nobody pays for.
+4. **A replaced disk is kept for 7 days after a restore**, not counted against the tenant's quota, one per app. Recommended: yes.
