@@ -6,6 +6,7 @@
 use super::*;
 use crate::segments::ByteStream;
 use futures_util::StreamExt;
+use md5::{Digest, Md5};
 
 impl ObjectStore {
     /// Up to `limit` versions waiting to go off-host, oldest change first.
@@ -53,10 +54,30 @@ impl ObjectStore {
         }
         let pin = PinGuard::new(&self.inner, std::slice::from_ref(seg));
         let s = self.inner.segments.read(&seg.id, 0, seg.size).await?;
+        #[cfg(feature = "test-support")]
+        let s = test_support::faulty(&self.inner, &seg.id, s)?;
         Ok(Box::pin(s.map(move |chunk| {
             let _ = &pin;
             chunk
         })))
+    }
+
+    /// Read local segment `seg` to its end, as [`Self::local_source`]'s caller would, for its MD5.
+    pub async fn local_md5(&self, seg: &SegRef) -> Result<[u8; 16]> {
+        let mut src = self.local_source(seg).await?;
+        let (mut md5, mut len) = (Md5::new(), 0u64);
+        while let Some(chunk) = src.next().await {
+            let chunk = chunk?;
+            md5.update(&chunk);
+            len += chunk.len() as u64;
+        }
+        if len != seg.size {
+            return Err(ObjectError::Io(std::io::Error::other(format!(
+                "segment {} ended after {len} of {} bytes",
+                seg.id, seg.size
+            ))));
+        }
+        Ok(md5.finalize().into())
     }
 
     /// Journal that segment `seg` of `job` is about to go off-host as file `file_id`,
@@ -236,5 +257,57 @@ impl ObjectStore {
     pub async fn forget_part_lists(&self, ids: &[String]) -> Result<()> {
         let ids = ids.to_vec();
         self.inner.ixw(move |ix| ix.forget_part_lists(&ids)).await
+    }
+}
+
+/// Reads that fail as a disk or a server in trouble makes them, which no file can be made to.
+#[cfg(feature = "test-support")]
+pub(super) mod test_support {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    /// What is wrong with a segment's reads; the numbers are OS errors.
+    #[derive(Clone, Debug)]
+    pub enum ReadFault {
+        /// It can't be opened.
+        Open(i32),
+        /// It opens at its size, and yields no byte.
+        Read(i32),
+        /// Its first byte waits: the first `Notify` says it does, the second ends that. Then it
+        /// fails so, or reads well.
+        Hold(Arc<Notify>, Arc<Notify>, Option<i32>),
+    }
+
+    impl ObjectStore {
+        /// From now on [`Self::local_source`] of `segment` fails so (`None`: no longer).
+        pub fn set_read_fault(&self, segment: &str, fault: Option<ReadFault>) {
+            let mut faults = self.inner.faults.lock().unwrap();
+            match fault {
+                Some(f) => faults.insert(segment.to_string(), f),
+                None => faults.remove(segment),
+            };
+        }
+    }
+
+    pub(super) fn faulty(shared: &Shared, id: &str, s: ByteStream) -> std::io::Result<ByteStream> {
+        let os = std::io::Error::from_raw_os_error;
+        let failing = move |e| Box::pin(futures_util::stream::iter([Err(os(e))]));
+        match shared.faults.lock().unwrap().get(id).cloned() {
+            None => Ok(s),
+            Some(ReadFault::Open(e)) => Err(os(e)),
+            Some(ReadFault::Read(e)) => Ok(failing(e)),
+            Some(ReadFault::Hold(held, go_on, then)) => {
+                let wait = futures_util::stream::once(async move {
+                    held.notify_one();
+                    go_on.notified().await;
+                    match then {
+                        Some(e) => failing(e),
+                        None => s,
+                    }
+                });
+                Ok(Box::pin(wait.flatten()))
+            }
+        }
     }
 }

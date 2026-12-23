@@ -178,3 +178,34 @@ async fn a_standing_is_of_one_instant() {
     assert_eq!((now.copy_seq, now.copied_seq), seqs);
     assert_eq!(seqs.1, Some(7));
 }
+
+/// What was stored is told from other bytes of the same size, by each kind of etag; one that
+/// can't tell says so.
+#[tokio::test]
+async fn an_etag_tells_whose_bytes_a_segment_holds() {
+    let (_dir, s) = store("unread-etag", &["one"]).await;
+    let part = vec![1u8; 5 * 1024 * 1024];
+    let up = s.create_multipart("bkt", "two", "x/y", None).await.unwrap();
+    for (n, body) in [(1, &part[..]), (2, b"tail")] {
+        s.upload_part("bkt", &up, n, body, None).await.unwrap();
+    }
+    s.complete_multipart("bkt", "two", &up, &[1, 2])
+        .await
+        .unwrap();
+    for (key, n) in [("one", 1), ("two", 2)] {
+        let j = job(&s, "bkt", key).await;
+        let mut md5s = Vec::new();
+        for seg in &j.segments {
+            md5s.push(s.local_md5(seg).await.unwrap());
+        }
+        assert_eq!(md5s.len(), n);
+        assert_eq!(j.meta.holds(&md5s), Some(true), "{key}");
+        md5s[n - 1][0] ^= 1;
+        assert_eq!(j.meta.holds(&md5s), Some(false), "{key}");
+        md5s.push([0; 16]);
+        assert_eq!(j.meta.holds(&md5s), None, "{key}");
+    }
+    let mut longer = job(&s, "bkt", "one").await.segments.remove(0);
+    longer.size += 1;
+    assert!(s.local_md5(&longer).await.is_err());
+}

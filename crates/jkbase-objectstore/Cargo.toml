@@ -3,6 +3,10 @@ name = "jkbase-objectstore"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Failing reads on purpose, for this crate's users' tests. Never on in a shipped binary.
+test-support = []
+
 [dependencies]
 jkbase-common = { workspace = true }
 tokio = { workspace = true }

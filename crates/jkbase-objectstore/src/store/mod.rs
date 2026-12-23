@@ -30,6 +30,8 @@ mod types;
 mod upload;
 mod validate;
 
+#[cfg(feature = "test-support")]
+pub use backup::test_support::ReadFault;
 pub use backup_types::{
     BackupJob, BackupStanding, BackupView, MAX_NOT_BACKED_UP_LISTED, MarkOutcome, NotBackedUp,
     OverdueFiles, PendingSend, SentSegment, SettlePage, UnnamedSegment, ViewPart, WaitingFile,
@@ -134,6 +136,8 @@ impl ObjectStore {
             index_path,
             ident,
             tier: Default::default(),
+            #[cfg(feature = "test-support")]
+            faults: Default::default(),
         });
         inner.set_tier(opts);
         *slot = Arc::downgrade(&inner);

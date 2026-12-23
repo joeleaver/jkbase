@@ -35,6 +35,8 @@ pub use index::{
     check_backup_copy,
 };
 pub use sigv4::{presign, sign_header, verify_header, verify_presigned};
+#[cfg(feature = "test-support")]
+pub use store::ReadFault;
 pub use store::{
     BackupJob, BackupStanding, BackupView, ListPage, ListV2Page, MAX_NOT_BACKED_UP_LISTED,
     MarkOutcome, MoveJob, MultipartUpload, NamedObject, NotBackedUp, ObjectBody, ObjectError,

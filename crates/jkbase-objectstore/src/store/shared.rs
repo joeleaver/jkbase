@@ -82,6 +82,9 @@ pub(super) struct Shared {
     pub(super) ident: FileIdent,
     /// The server's slow-tier seams, shared by every handle on this root.
     pub(super) tier: RwLock<OpenOptions>,
+    /// Segments whose [`local_source`](crate::ObjectStore::local_source) fails.
+    #[cfg(feature = "test-support")]
+    pub(super) faults: Mutex<HashMap<String, crate::ReadFault>>,
 }
 
 impl Shared {
