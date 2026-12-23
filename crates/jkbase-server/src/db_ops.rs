@@ -327,13 +327,9 @@ pub(crate) async fn run_permitted_backup(
     });
     match do_db_backup(ctx, project_id, backup_id).await {
         Ok((size, summary, sha256)) => {
-            let _ = ctx.store.set_db_backup_status(
-                project_id,
-                backup_id,
-                jkbase_control::store::BackupStatus::Complete,
-                size,
-                &summary,
-            );
+            let _ = ctx
+                .store
+                .complete_db_backup(project_id, backup_id, size, &sha256, &summary);
             info!(project = %project_id, backup = %backup_id, size, "managed-db backup complete");
             if let (Some(offsite), Some((incarnation, taken_unix))) = (&ctx.offsite, offsite_from) {
                 offer_offsite_copy(
@@ -398,6 +394,7 @@ fn offer_offsite_copy(
     };
     offsite.offer_db_copy(crate::offsite::DbCopy {
         project_id: project_id.to_string(),
+        backup_id: backup_id.to_string(),
         generation: incarnation.project_generation,
         db_incarnation: incarnation.incarnation,
         tar,

@@ -117,7 +117,7 @@ file of the same name can't forge it. The token is injected only into rhypedb's 
     `"{project_id}:{backup_id}"`) — mirrors the `DB_ACCESS_KEYS` primary+index split. Register both
     in `Store::open`.
   - `struct DbBackup { backup_id, project_id, tenant_id, created_at_ms, size_bytes, object_key,
-    manifest_summary, status }`; `enum BackupStatus { Pending, Complete, Failed }`.
+    manifest_summary, status, sha256, … }`; `enum BackupStatus { Pending, Complete, Failed }`.
   - `create_db_backup` (cap-checked via the `{project_id}:` index range, primary+index in one txn),
     `list_db_backups`, `get_db_backup(project_id, backup_id)` (scoped via the index key so a tenant
     can't resolve another project's backup by guessing the id), `set_db_backup_status`,
@@ -156,6 +156,13 @@ file of the same name can't forge it. The token is injected only into rhypedb's 
   8 and at most 24 hours. The Failed rows are the count (the newest 6 are kept, beside the 14 good ones), so it survives a
   restart. One worker runs retries one at a time, fewest failures first, and so holds at most one of the two host-wide
   permits, which leaves the other to first attempts and owners. A first attempt can still wait, when that one is taken too.
+- **Damage** (`db_backup_check.rs`): the row holds the tar's SHA-256. A restore holds the file against it before the VM is
+  woken, and again as it sends it, from the same open file and with the end held back until all proved good. A low-priority
+  thread looks hourly whether each file is there and as long as it was, and reads it whole once a week, at 8 MiB/s. A file
+  gone, of another length or, twice read, of other bytes marks the row (`damaged_at_ms`; `status` stays `complete`, which an
+  older server can read); the API says `damaged`. A read error marks nothing. A later look that finds the file good clears
+  the mark. Damaged rows don't count as good, for retention (the newest 4 are kept beside the 14) or for when the next
+  backup is due. Rows without a checksum are `unchecked`: only their being there and length are looked at.
 - **Admin-token mint at deploy:** where `db_reach` is built (`main.rs` ~2734), also
   `mint_db_admin_token(project_id)` and set `DbReachFacts { splice_secret, admin_token }`. Best-effort
   (a mint failure must not fail the deploy — the DB just runs without rotated admin/backups until next
@@ -214,7 +221,7 @@ file of the same name can't forge it. The token is injected only into rhypedb's 
   an orphaned backup/token can't be inherited by a recreated same-slug project (teardown purge).
 - **[RB8] Two-phase catalog status.** `Pending` → `Complete` only after the tar EOF marker validates; a
   truncated/aborted stream lands `Failed` and its partial object is deleted. Restore refuses any
-  non-`Complete` backup.
+  non-`Complete` backup, and one whose file isn't what was stored.
 - **[RB9] Restore respawn is race-free.** The stop→respawn-with-restore-env is coordinated with the
   supervisor health/respawn loop so rhypedb can't be race-respawned without `RHYPEDB_RESTORE_FROM`;
   rhypedb is single-writer, so it must be stopped before the destructive clear.

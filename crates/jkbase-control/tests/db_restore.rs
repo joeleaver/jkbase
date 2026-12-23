@@ -210,3 +210,40 @@ async fn a_restore_that_is_refused_is_not_on_record() {
     assert_eq!(h.start(&h.token, "whole").await.0, 503);
     assert_eq!(h.last(&h.token).await.1, Value::Null);
 }
+
+/// The list and a restore go by the same row. One without a checksum is said to be unchecked, and
+/// restored all the same.
+#[tokio::test]
+async fn a_damaged_backup_is_listed_as_that_and_refused() {
+    let h = spawn(true).await;
+    let listed = async || {
+        let r = reqwest::Client::new()
+            .get(format!("http://{}/projects/app/db/backups", h.addr))
+            .bearer_auth(&h.token)
+            .send()
+            .await
+            .unwrap();
+        let all: Vec<Value> = r.json().await.unwrap();
+        let row = all.into_iter().find(|b| b["backup_id"] == "whole");
+        let row = row.unwrap();
+        (row["status"].clone(), row["unchecked"].clone())
+    };
+    assert_eq!(listed().await, (json!("complete"), json!(true)));
+    h.store
+        .complete_db_backup("app", "whole", 1, "aa", "")
+        .unwrap();
+    assert_eq!(listed().await, (json!("complete"), json!(false)));
+
+    let row = h.store.get_db_backup("app", "whole").unwrap().unwrap();
+    h.store.record_db_backup_check(&row, 1, true).unwrap();
+    assert_eq!(listed().await, (json!("damaged"), json!(false)));
+    let (code, refused) = h.start(&h.token, "whole").await;
+    assert_eq!(code, 409);
+    let said = refused["error"].as_str().unwrap();
+    assert!(said.contains("'whole' is damaged"), "{said}");
+    assert_eq!(h.last(&h.token).await.1, Value::Null);
+    assert!(h.begun.lock().unwrap().is_empty());
+
+    h.store.record_db_backup_check(&row, 2, false).unwrap();
+    assert_eq!(h.start(&h.token, "whole").await.0, 202);
+}

@@ -4,6 +4,7 @@
 //! transport (backup/query callbacks) — control owns no orch dependency.
 
 use super::*;
+use crate::store::BackupStatus;
 
 /// One catalog row, as surfaced to the owner. Never carries the object-store key or the
 /// tenant id — the caller identifies a backup only by its opaque `backup_id`.
@@ -12,17 +13,26 @@ struct DbBackupResponse {
     backup_id: String,
     created_at_ms: u64,
     size_bytes: u64,
-    status: crate::store::BackupStatus,
+    /// The row's, or `damaged`: it was complete, but its file is gone or not what was stored.
+    status: &'static str,
     manifest_summary: String,
+    /// It has no checksum on record: whether its file is still good is not known.
+    unchecked: bool,
 }
 
 impl From<crate::store::DbBackup> for DbBackupResponse {
     fn from(b: crate::store::DbBackup) -> Self {
         Self {
+            unchecked: b.is_unchecked(),
+            status: match b.status {
+                _ if b.is_damaged() => "damaged",
+                BackupStatus::Pending => "pending",
+                BackupStatus::Complete => "complete",
+                BackupStatus::Failed => "failed",
+            },
             backup_id: b.backup_id,
             created_at_ms: b.created_at_ms,
             size_bytes: b.size_bytes,
-            status: b.status,
             manifest_summary: b.manifest_summary,
         }
     }
@@ -355,7 +365,10 @@ pub struct DbSchemaRequest {
 /// mostly large erofs layer blobs) so a schema-only new version doesn't duplicate them on disk;
 /// symlinks are recreated, dirs recursed. A caller that wants to CHANGE a file must
 /// remove-then-write it (writing through a hard-link would mutate the cloned-from version).
-pub(super) fn hardlink_clone_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+pub(super) fn hardlink_clone_dir(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -487,7 +500,9 @@ pub(super) async fn db_schema_apply(
             .into_response();
     };
 
-    let prev_deploy_path = proj_dir.join("deployments").join(format!("v{prev_version}"));
+    let prev_deploy_path = proj_dir
+        .join("deployments")
+        .join(format!("v{prev_version}"));
     // The clone below recreates the tree's symlinks and the SDL write lands under `_database/`:
     // a symlinked `_database` (a tree predating activation's check) would aim that root-privileged
     // remove+write at another tenant's schema. Validate BEFORE cloning, not just at activation.

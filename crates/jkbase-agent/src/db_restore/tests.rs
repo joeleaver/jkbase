@@ -153,10 +153,29 @@ async fn a_backup_without_its_last_bytes_is_refused() {
     assert_eq!(push(&r, &one, &tar).await, "ok\n");
     r.bytes = None;
     assert_eq!(push(&r, &one, &tar).await, "ok\n");
+}
 
-    let asked = |uri: &str| announced_bytes(&uri.parse().unwrap());
-    assert_eq!(asked("/_jkbase/db/restore?bytes=17"), Some(17));
-    assert_eq!(asked("/_jkbase/db/restore"), None);
+/// Taken for no length, one that can't be read would let a cut archive pass.
+#[test]
+fn a_length_that_cannot_be_read_is_refused() {
+    let asked = |query: &str| {
+        let uri = format!("/_jkbase/db/restore{query}").parse().unwrap();
+        announced_bytes(&uri).ok()
+    };
+    assert_eq!(asked("?bytes=17"), Some(Some(17)));
+    assert_eq!(asked("?x=1&bytes=0"), Some(Some(0)));
+    assert_eq!(asked(""), Some(None));
+    assert_eq!(asked("?x=1"), Some(None));
+    let over = format!("?bytes={}0", u64::MAX);
+    for bad in [
+        "?bytes=",
+        "?bytes=-1",
+        "?bytes=1k",
+        "?bytes=1&bytes=2",
+        &over,
+    ] {
+        assert_eq!(asked(bad), None, "{bad}");
+    }
 }
 
 #[tokio::test]
@@ -344,4 +363,55 @@ fn a_full_disk_is_said_wherever_it_shows() {
         unpack(std::io::ErrorKind::PermissionDenied),
         "untar restore snapshot"
     );
+}
+
+/// The engine was stopped as it copied: its marker and part of its data are gone. Until it has the
+/// next backup a whole snapshot stays staged, at every step and whatever fails.
+#[tokio::test]
+async fn after_a_restore_that_failed_midway_a_whole_snapshot_is_always_staged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = restore(dir.path());
+    let (one, snapshot) = (Mutex::new(()), r.staging.join("snapshot"));
+    let staged = |snapshot: &Path| {
+        assert!(snapshot_is_complete(snapshot), "nothing whole is staged");
+        std::fs::read_to_string(snapshot.join("wal.log")).unwrap()
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fails_at = Arc::new(std::sync::Mutex::new(usize::MAX));
+    let (log, fails, at) = (seen.clone(), fails_at.clone(), snapshot.clone());
+    r.sync = Arc::new(move |_| {
+        let mut log = log.lock().unwrap();
+        log.push(staged(&at));
+        if log.len() > *fails.lock().unwrap() {
+            return Err(ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    });
+    let halfway = || {
+        let _ = std::fs::remove_dir_all(&snapshot);
+        let mut tar = tar::Archive::new(std::io::Cursor::new(backup("old")));
+        tar.unpack(&snapshot).unwrap();
+        gone(std::fs::remove_file(r.data.join(TAKEN))).unwrap();
+        std::fs::write(r.data.join("wal.log"), "part").unwrap();
+        seen.lock().unwrap().clear();
+    };
+    halfway();
+    assert_eq!(push(&r, &one, &backup("new")).await, "ok\n");
+    let steps = std::mem::take(&mut *seen.lock().unwrap());
+    let (last, before) = steps.split_last().unwrap();
+    assert_eq!(last, "new");
+    assert!(before.iter().all(|s| s == "old"));
+    assert_eq!(
+        std::fs::read_to_string(r.data.join("wal.log")).unwrap(),
+        "new"
+    );
+    assert!(!r.staging.join(".incoming").exists(), "its room is needed");
+
+    for at in 0..steps.len() {
+        halfway();
+        *fails_at.lock().unwrap() = at;
+        let answer = push(&r, &one, &backup("new")).await;
+        assert!(answer.contains("the data disk is full"), "{answer}");
+        assert_eq!(staged(&snapshot), "old");
+    }
 }

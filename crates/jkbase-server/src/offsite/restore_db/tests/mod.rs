@@ -93,6 +93,7 @@ impl Old {
         let data = database(project, n);
         std::fs::write(&tar, &data).unwrap();
         let job = DbCopy {
+            backup_id: "b".into(),
             project_id: project.into(),
             generation: db.project_generation,
             db_incarnation: db.incarnation,

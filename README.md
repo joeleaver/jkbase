@@ -509,6 +509,10 @@ jkbase db restore <backup_id>    # DESTRUCTIVE overwrite — prompts for the pro
                                  # then waits and says how it ended
 ```
 
+The server keeps a checksum of each backup and holds the file against it: weekly, and before every restore, which changes
+nothing if the file isn't what was stored. Such a backup is listed as `damaged` and can't be restored; it takes no good one's
+place. One from before checksums were kept is listed as `unchecked`, and can be restored.
+
 ### End-user auth & rules (the Firestore-style path)
 
 By default the managed database is **"for your own trusted backend"** — your server talks to it over

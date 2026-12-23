@@ -211,6 +211,11 @@ impl Placer<'_> {
             );
         }
         if let Some(row) = row.filter(|r| there && r.status == BackupStatus::Complete) {
+            // It was just read whole: a mark of damage is out of date, and an older row lacks the sum.
+            if !row.is_good() || row.is_unchecked() {
+                let (size, sha) = (main.data_size, &main.data_sha256);
+                self.control.complete_db_backup(pid, id, size, sha, "")?;
+            }
             return Ok(Placed { row, already: true });
         }
         done.whole = there;
@@ -256,7 +261,7 @@ impl Placer<'_> {
         sync_dir(self.backups.root())?;
         row.status = BackupStatus::Complete;
         self.control
-            .set_db_backup_status(pid, id, row.status, row.size_bytes, "")?;
+            .complete_db_backup(pid, id, main.data_size, &main.data_sha256, "")?;
         done.completed = Some(row.clone());
         self.done(Step::Completed)?;
         Ok(Placed {

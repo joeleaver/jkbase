@@ -307,7 +307,10 @@ jkbase-server restore-db --backup-config <file> --project <id> --record <name>  
   days after the copy was uploaded the provider may have none left, and **a placed backup is never sent off-host again**: this disk may then
   hold the only one. Keep a second copy of `<data-dir>/db-backups/<project>/<backup-id>.tar` on another machine, encrypted, since it is the
   tenant's whole database, until they have restored it. If the file here is lost, put that one back under the same name before
-  they restore it.
+  they restore it. `db backups` lists the backup as `damaged` meanwhile, and as good again within an hour or so of the file's return.
+- **If a backup's own file is damaged** ("a managed-db backup is damaged" in the server's log), its owner restores another one. An
+  off-host copy of it, if the catalogue has one, comes back with `restore-db --project <id> --record <name>`, as a backup of its own. If it is a
+  placed one that is damaged, move its file away first.
 - **Don't drop the new database or delete the project while the lost one's copies matter.** `jkbase db drop` and deleting the
   project mark every copy of the project's databases for removal, the lost one's too. Dropping leaves a backup that is
   already placed; deleting the project removes that as well.

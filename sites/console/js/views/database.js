@@ -154,14 +154,14 @@ export function renderDatabaseView(project) {
       h("table", { className: "secret-table" },
         h("tbody", null,
           state.dbBackups.map(function(b) {
-            var dot = b.status === "complete" ? "green" : (b.status === "failed" ? "red" : "yellow");
+            var dot = b.status === "complete" ? "green" : (b.status === "failed" || b.status === "damaged" ? "red" : "yellow");
             return h("tr", null,
               h("td", { className: "secret-key", style: "font-family: var(--mono); font-size: 12px" }, b.backup_id),
               h("td", { style: "color: var(--text-dim); font-size: 12px; white-space: nowrap" }, formatDateTimeMs(b.created_at_ms)),
               h("td", { style: "color: var(--text-dim); font-size: 12px; white-space: nowrap" }, b.status === "complete" ? fmtBytes(b.size_bytes) : "—"),
               h("td", { style: "font-size: 12px; white-space: nowrap" },
                 h("span", { className: "status-dot " + dot, style: "margin-right: 6px" }),
-                b.status
+                b.status === "complete" && b.unchecked ? "complete (unchecked)" : b.status
               ),
               h("td", { className: "secret-actions" },
                 b.status === "complete"

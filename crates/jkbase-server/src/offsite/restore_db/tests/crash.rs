@@ -198,6 +198,42 @@ async fn a_row_whose_file_is_gone_goes_too() {
     }
 }
 
+/// Found damaged since it was placed: the list says what to do, and doing it mends the row.
+#[tokio::test]
+async fn a_damaged_one_is_brought_back_again() {
+    let l = lost().await;
+    let args = ["--project", PROJECT, "--newest"];
+    l.done(&args).await;
+    let (id, file) = l.one();
+    let row = || l.control().get_db_backup(PROJECT, &id).unwrap().unwrap();
+    let placed = row();
+    assert!(placed.is_good() && !placed.is_unchecked());
+    let mark = || {
+        let seen = row();
+        let marked = l.control().record_db_backup_check(&seen, 1, true);
+        assert!(marked.unwrap() && row().is_damaged());
+    };
+    std::fs::write(&file, vec![0; placed.size_bytes as usize]).unwrap();
+    mark();
+    let out = l.done(&["--project", PROJECT]).await;
+    let away = format!("here as {id} but DAMAGED: move {} away", file.display());
+    assert!(out.contains(&away), "{out}");
+    let refused = l.refused(&args).await;
+    assert!(refused.contains("move it away"), "{refused}");
+    assert!(row().is_damaged());
+    std::fs::remove_file(&file).unwrap();
+    l.done(&args).await;
+    assert_eq!(l.assert_placed(PROJECT, TENANT, 1), id);
+    assert!(row().is_good() && row().sha256 == placed.sha256);
+
+    // The mark is out of date: the file is found whole.
+    mark();
+    let out = l.done(&args).await;
+    assert!(out.contains("already here, whole"), "{out}");
+    assert!(row().is_good());
+    assert_eq!(row().manifest_summary, placed.manifest_summary);
+}
+
 /// `--all`, ended by a signal while the second is fetched: the first's owner needs its command.
 #[tokio::test]
 async fn a_signal_in_all_says_what_is_placed_already() {

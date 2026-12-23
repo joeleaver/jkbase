@@ -240,3 +240,99 @@ fn a_backup_taken_here_is_stored_as_before() {
     assert!(row.off_host.is_none() && !row.is_waiting());
     assert_eq!(serde_json::to_string(&row).unwrap(), old);
 }
+
+/// What a row of today says of its file, an older server passes over.
+#[test]
+fn a_damaged_backup_is_not_good_until_its_file_is() {
+    let (store, path) = tmp_db();
+    let id = store.create_db_backup_auto("p", "t").unwrap().backup_id;
+    let row = || store.get_db_backup("p", &id).unwrap().unwrap();
+    assert!(!row().is_good() && !row().is_unchecked());
+    // A row still being written holds no file to speak of.
+    assert!(!store.record_db_backup_check(&row(), 5, true).unwrap());
+
+    store.complete_db_backup("p", &id, 7, "aa", "sum").unwrap();
+    let whole = row();
+    assert!(whole.is_good() && !whole.is_damaged() && !whole.is_unchecked());
+    assert_eq!(
+        (whole.size_bytes, whole.manifest_summary.as_str()),
+        (7, "sum")
+    );
+    assert!(whole.checked_at_ms.is_some());
+
+    assert!(store.record_db_backup_check(&whole, 5, true).unwrap());
+    assert!(store.record_db_backup_check(&whole, 9, true).unwrap());
+    let bad = row();
+    assert!(bad.is_damaged() && !bad.is_good());
+    assert_eq!((bad.damaged_at_ms, bad.checked_at_ms), (Some(5), Some(9)));
+    let stored = serde_json::to_value(&bad).unwrap();
+    assert_eq!(stored["status"], "complete");
+
+    assert!(store.record_db_backup_check(&whole, 11, false).unwrap());
+    assert!(row().is_good());
+    store.recheck_db_backup("p", &id).unwrap();
+    assert_eq!(row().checked_at_ms, None);
+
+    // Stored anew, or deleted, since it was looked at.
+    store.complete_db_backup("p", &id, 7, "bb", "").unwrap();
+    assert!(!store.record_db_backup_check(&whole, 12, true).unwrap());
+    assert!(row().is_good());
+    store.delete_db_backup("p", &id).unwrap();
+    assert!(!store.record_db_backup_check(&whole, 12, true).unwrap());
+    assert!(store.get_db_backup("p", &id).unwrap().is_none());
+    let _ = std::fs::remove_file(path);
+}
+
+/// The one its owner may be told to ask for: the same bytes, of this project, not found bad.
+#[test]
+fn an_off_host_copy_of_a_backup_is_known_by_its_bytes() {
+    let (store, path) = tmp_db();
+    let generation = project(&store, "p", "t");
+    let id = store.create_db_backup_auto("p", "t").unwrap().backup_id;
+    store.complete_db_backup("p", &id, 7, "aa", "").unwrap();
+    let row = store.get_db_backup("p", &id).unwrap().unwrap();
+    store.set_deployed_tier("p", "colocated").unwrap();
+    let db = store.db_incarnation("p").unwrap().unwrap().incarnation;
+    let item = store.db_backup_item("p", &generation, &db).unwrap();
+    let copy = |sha: &str| {
+        let main = CopyFile {
+            file_id: "f".into(),
+            version_id: "v".into(),
+            sealed_size: 1,
+            sealed_sha256: "s".into(),
+            inner_size: 1,
+            encoding: "zstd".into(),
+            data_size: 7,
+            data_sha256: sha.into(),
+        };
+        let record = SentObject {
+            name: format!("r/{sha}"),
+            version_id: "v".into(),
+        };
+        store.record_db_copy(&item, record, 1, main).unwrap();
+    };
+    copy("bb");
+    assert!(!store.has_off_host_copy(&row).unwrap());
+    assert!(!store.damaged_backup_told(&row).contains("off-server"));
+    copy("aa");
+    assert!(store.has_off_host_copy(&row).unwrap());
+    assert!(store.damaged_backup_told(&row).contains("off-server"));
+    let mut unchecked = row.clone();
+    unchecked.sha256 = None;
+    assert!(!store.has_off_host_copy(&unchecked).unwrap());
+
+    let verdict = |good, at| {
+        let done = store.record_copy_verdict("r/aa", "v", good, at).unwrap();
+        assert_eq!(done, VerdictOutcome::Recorded);
+    };
+    verdict(false, 2);
+    assert!(!store.has_off_host_copy(&row).unwrap());
+    verdict(true, 3);
+    assert!(store.has_off_host_copy(&row).unwrap());
+
+    // Another project's of the same name.
+    store.delete_project("p").unwrap();
+    project(&store, "p", "t2");
+    assert!(!store.has_off_host_copy(&row).unwrap());
+    let _ = std::fs::remove_file(path);
+}

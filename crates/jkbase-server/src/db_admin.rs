@@ -129,8 +129,8 @@ pub(crate) fn hold_refused(r: jkbase_proxy::db_relay::RelayRejected) -> String {
         RelayRejected::PerTenant | RelayRejected::PerProject => "warm database VM quota",
     };
     format!(
-        "the owner's {which} is in use; close other database connections or raise the quota, \
-         then retry"
+        "the owner's {which} is in use; close other database connections, or revoke the access keys \
+         they use, then retry; or ask the operator of this server to raise the quota"
     )
 }
 
@@ -220,6 +220,22 @@ impl Drop for RewriteInFlight {
 mod tests {
     use super::*;
     use jkbase_control::api::DbQueryResult;
+
+    /// Only what an owner can do is asked of them; a quota is the operator's to raise.
+    #[test]
+    fn a_refused_hold_tells_the_owner_what_they_can_do() {
+        use jkbase_proxy::db_relay::RelayRejected;
+        for r in [
+            RelayRejected::PerTenantRelays,
+            RelayRejected::PerTenant,
+            RelayRejected::PerProject,
+        ] {
+            let told = hold_refused(r);
+            assert!(told.contains("close other database connections"), "{told}");
+            assert!(told.contains("revoke the access keys"), "{told}");
+            assert!(told.contains("ask the operator of this server to raise"));
+        }
+    }
 
     #[test]
     fn rewrite_covers_is_single_flight_per_project() {
