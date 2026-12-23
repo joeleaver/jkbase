@@ -406,7 +406,7 @@ pub(crate) async fn handle_db_restore(
             Ok(()) => "ok\n".to_string(),
             Err(e) => {
                 error!(error = %e, "db restore failed");
-                format!("err: {e}\n")
+                format!("err: {}\n", why_failed(e))
             }
         };
         let _ = io.write_all(line.as_bytes()).await;
@@ -419,6 +419,20 @@ pub(crate) async fn handle_db_restore(
         .header("upgrade", "jkbase-db-restore")
         .body(Full::new(Bytes::new()))
         .unwrap()
+}
+
+/// Why a restore failed, in the one line the host passes on to the project's owner: what was being
+/// done, and whether the disk is full, which they can put right.
+fn why_failed(e: &anyhow::Error) -> String {
+    let full = e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
+    });
+    if full {
+        format!("{e}: the data disk is full")
+    } else {
+        e.to_string()
+    }
 }
 
 /// Drive one restore: stream the tar off `io` to a temp file (bounded, never in RAM), untar
@@ -551,6 +565,41 @@ pub(crate) fn bad_gateway(msg: &'static str) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_disk_is_said_wherever_it_shows() {
+        let io = |kind| std::io::Error::new(kind, "inner");
+        let full = std::io::ErrorKind::StorageFull;
+        let e = anyhow::Error::from(io(full)).context("write restore tar");
+        assert_eq!(why_failed(&e), "write restore tar: the data disk is full");
+        // Unpacking: the `tar` crate wraps what it met, and keeps its kind.
+        struct Fails(std::io::ErrorKind);
+        impl std::io::Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "inner"))
+            }
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_path("f").unwrap();
+        header.set_size(1000);
+        header.set_mode(0o600);
+        header.set_cksum();
+        let to = tempfile::tempdir().unwrap();
+        let unpack = |kind| {
+            use std::io::Read;
+            let mut ar = tar::Archive::new(header.as_bytes().chain(Fails(kind)));
+            let e = ar.unpack(to.path()).unwrap_err();
+            why_failed(&anyhow::Error::from(e).context("untar restore snapshot"))
+        };
+        assert_eq!(
+            unpack(full),
+            "untar restore snapshot: the data disk is full"
+        );
+        assert_eq!(
+            unpack(std::io::ErrorKind::PermissionDenied),
+            "untar restore snapshot"
+        );
+    }
 
     #[test]
     fn db_splice_target_port_is_host_set_and_fail_closed() {
