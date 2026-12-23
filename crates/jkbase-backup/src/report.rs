@@ -41,7 +41,8 @@ const MAGIC: &[u8] = b"jkbase-keeper-report 1\n";
 const DOMAIN: &[u8] = b"jkbase-keeper/v1/report\0";
 /// Base64 of a 64-byte signature.
 const SIG_LEN: usize = 88;
-/// Room for several million files; the server refuses more before reading it into memory.
+/// Room for some ten million files; the server refuses more before reading it into memory, where
+/// it then needs about twice this ([`KeeperReport::verify`]).
 pub const MAX_REPORT: u64 = 256 << 20;
 /// Longest [`Verdict::why`], in bytes of printable ASCII.
 pub const MAX_WHY: usize = 200;
@@ -87,9 +88,31 @@ pub struct KeeperReport {
     /// server's index but is in here is still locked or kept, and still counts. `None` if the
     /// listing was incomplete, or there are more than fit, which says nothing about any file.
     pub listed: Option<FileIds>,
+    /// What both buckets hold as this is written, for the operator: what is in `deleting` counts
+    /// still. `None` if a listing was incomplete.
+    #[serde(default)]
+    pub kept: Option<Kept>,
     pub alerts: Vec<Alert>,
     /// The day's email about a large deletion, for the server to deliver as it is.
     pub large_deletion: Option<Email>,
+}
+
+/// What is stored, and paid for, in each bucket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kept {
+    pub nightly: Held,
+    pub hourly: Held,
+}
+
+/// One bucket's versions. A control-store version is a copy, and no file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Held {
+    pub copies: u64,
+    pub files: u64,
+    /// Of both.
+    pub bytes: u64,
 }
 
 /// Versions of every kind a keeper deletes.
@@ -224,15 +247,31 @@ impl Serialize for FileIds {
 
 impl<'de> Deserialize<'de> for FileIds {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        use serde::de::Error as _;
-        let bytes = B64
-            .decode(String::deserialize(d)?)
-            .map_err(D::Error::custom)?;
-        let (ids, rest) = bytes.as_chunks::<16>();
-        if !rest.is_empty() || !ids.is_sorted_by(|a, b| a < b) {
-            return Err(D::Error::custom("file ids cut short, unsorted or repeated"));
+        d.deserialize_str(FileIdsText)
+    }
+}
+
+/// Decodes the report's text in place: nearly all of a large report is this one string.
+struct FileIdsText;
+
+impl serde::de::Visitor<'_> for FileIdsText {
+    type Value = FileIds;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("file ids in base64")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<FileIds, E> {
+        let room = base64::decoded_len_estimate(text.len());
+        let mut ids = vec![[0u8; 16]; room.div_ceil(16)];
+        let len = B64
+            .decode_slice(text, ids.as_flattened_mut())
+            .map_err(E::custom)?;
+        ids.truncate(len / 16);
+        if len % 16 != 0 || !ids.is_sorted_by(|a, b| a < b) {
+            return Err(E::custom("file ids cut short, unsorted or repeated"));
         }
-        Ok(Self(ids.to_vec()))
+        Ok(FileIds(ids))
     }
 }
 

@@ -39,6 +39,7 @@ mod accounts;
 mod activation;
 mod auth_keys;
 mod backup;
+mod backup_status;
 mod builds;
 mod deploy;
 mod dns;
@@ -70,6 +71,7 @@ pub use access_keys::*;
 pub use accounts::*;
 use activation::*;
 pub use auth_keys::*;
+pub use backup_status::BackupBoard;
 pub use builds::*;
 pub use deploy::*;
 pub use dns::*;
@@ -296,6 +298,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             "/slow-tier/stats",
             get(slow_tier_stats::admin_slow_tier_stats),
         )
+        .route("/backup/status", get(backup_status::admin_backup_status))
         .route("/me", get(get_me))
         .route("/me/token", post(generate_new_token))
         .route("/me/password", post(change_password))
@@ -306,7 +309,9 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route("/register", post(register))
         .route("/login", post(login))
         .route("/health", get(api_health))
-        .route("/cli", get(cli_version));
+        .route("/cli", get(cli_version))
+        // For the check outside the server, which holds a token for this alone.
+        .route("/backup/watch", get(backup_status::backup_watch));
 
     // Connected-repo build trigger (build · D). Self-authenticates via an HTTP
     // Basic per-project git-push token, so it must NOT sit behind the Bearer

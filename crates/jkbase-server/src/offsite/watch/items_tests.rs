@@ -1,0 +1,414 @@
+//! What is wrong with single things: each rule of the server's own list, and what the keeper says
+//! of items ours and not.
+
+use super::super::tests::{Bench, DAY, bench, copied, has, report, says, verdict};
+use super::*;
+use crate::offsite::files_send::tests::{PROJECT, TENANT};
+use jkbase_backup::names;
+use jkbase_backup::report::CopyName;
+use jkbase_common::backup_status::BackupStatus;
+
+impl Bench {
+    /// `id`, opted in to disk backups, and its data disk.
+    fn with_disk(&self, id: &str) {
+        self.r.control.set_project_offsite_backup(id, true).unwrap();
+        let disks = self.r.data_dir().join("data-disks");
+        std::fs::create_dir_all(&disks).unwrap();
+        std::fs::write(disks.join(format!("{id}.img")), "").unwrap();
+    }
+
+    /// The next look, `days` after the first, all copied until then but what the test is about.
+    async fn on_day(&mut self, days: u64) -> BackupStatus {
+        let now = self.now + days * DAY;
+        self.r.control.record_control_store_sent(now).unwrap();
+        self.look(now).await
+    }
+
+    /// A look at report `seq` with these alerts.
+    async fn told(&mut self, seq: u64, alerts: Vec<Alert>) -> BackupStatus {
+        let mut r = report(seq, self.now);
+        r.alerts = alerts;
+        self.leave(&r);
+        self.look(self.now).await
+    }
+
+    fn known_of(&mut self, items: &[(ItemId, u64)]) {
+        self.watch.set_aside = items.iter().copied().collect();
+    }
+}
+
+fn never_copied_disk(s: &BackupStatus, project: &str) -> bool {
+    s.problems.iter().any(|p| {
+        p.what == ProblemKind::NeverCopied
+            && p.kind == "disk"
+            && p.project_id.as_deref() == Some(project)
+    })
+}
+
+/// One alert of each kind about `subject`.
+fn each(subject: Subject) -> [(ProblemKind, Alert); 4] {
+    let copy = CopyName {
+        record: "r/x".into(),
+        version_id: "v1".into(),
+    };
+    [
+        (
+            ProblemKind::NoNewCopy,
+            Alert::NoNewCopy {
+                subject,
+                last_unix: 77,
+            },
+        ),
+        (
+            ProblemKind::NoGoodCopy,
+            Alert::NoGoodCopy {
+                subject,
+                last_good_unix: Some(66),
+            },
+        ),
+        (ProblemKind::BadCopy, Alert::BadCopy { subject, copy }),
+        (
+            ProblemKind::CopiedAfterDelete,
+            Alert::NoteIgnored { subject },
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_disk_opted_in_and_never_copied_is_said() {
+    let mut b = bench().await;
+    b.with_disk(PROJECT);
+    b.r.add_project("out", TENANT);
+    b.with_disk("out");
+    b.r.control
+        .set_project_offsite_backup("out", false)
+        .unwrap();
+    assert!(!never_copied_disk(&b.on_day(0).await, PROJECT));
+    let s = b.on_day(3).await;
+    assert!(never_copied_disk(&s, PROJECT), "{:?}", s.problems);
+    assert!(!never_copied_disk(&s, "out"));
+}
+
+/// Make looking at the disks of whoever opted in fail, or work again.
+fn disks_fail(b: &Bench, fail: bool) {
+    let (disks, away) = (
+        b.r.data_dir().join("data-disks"),
+        b.r.data_dir().join("away"),
+    );
+    if fail {
+        std::fs::rename(&disks, away).unwrap();
+        std::os::unix::fs::symlink(&disks, &disks).unwrap();
+    } else {
+        std::fs::remove_file(&disks).unwrap();
+        std::fs::rename(away, disks).unwrap();
+    }
+}
+
+/// It is said of that project, and hides nothing of another.
+#[tokio::test]
+async fn a_project_that_cannot_be_read_is_said_at_once() {
+    let mut b = bench().await;
+    b.with_disk(PROJECT);
+    b.r.add_project("other", TENANT);
+    b.r.control.set_deployed_tier("other", "colocated").unwrap();
+    b.on_day(0).await;
+    disks_fail(&b, true);
+    let s = b.on_day(3).await;
+    assert!(has(&s, ProblemKind::Unreadable, Some(PROJECT)));
+    assert!(!has(&s, ProblemKind::Unreadable, Some("other")));
+    assert!(has(&s, ProblemKind::NeverCopied, Some("other")));
+    assert!(says(&s, "can't tell how its backups stand"));
+    disks_fail(&b, false);
+    let s = b.on_day(3).await;
+    assert!(!has(&s, ProblemKind::Unreadable, Some(PROJECT)));
+}
+
+/// Since when a thing has no copy outlasts a look before boot has handed over the object stores.
+#[tokio::test]
+async fn two_days_go_on_while_the_object_stores_are_not_up() {
+    let mut b = bench().await;
+    b.with_disk(PROJECT);
+    b.on_day(0).await;
+    let up = std::mem::take(&mut b.watch.files);
+    assert!(!never_copied_disk(&b.on_day(1).await, PROJECT));
+    b.watch.files = up;
+    assert!(never_copied_disk(&b.on_day(2).await, PROJECT));
+}
+
+/// And one at which the project couldn't be read. But what was seen to be gone starts anew.
+#[tokio::test]
+async fn two_days_go_on_while_a_project_is_unread() {
+    let mut b = bench().await;
+    b.with_disk(PROJECT);
+    b.on_day(0).await;
+    disks_fail(&b, true);
+    b.on_day(1).await;
+    disks_fail(&b, false);
+    assert!(never_copied_disk(&b.on_day(2).await, PROJECT));
+
+    b.r.control
+        .set_project_offsite_backup(PROJECT, false)
+        .unwrap();
+    b.on_day(3).await;
+    b.r.control
+        .set_project_offsite_backup(PROJECT, true)
+        .unwrap();
+    assert!(!never_copied_disk(&b.on_day(4).await, PROJECT));
+}
+
+/// The two days don't start again when the item is made.
+#[tokio::test]
+async fn a_thing_has_one_key_before_and_after_its_item_is_made() {
+    let b = bench().await;
+    let control = &b.r.control;
+    let project = control.get_project(PROJECT).unwrap().unwrap();
+    let files = || async {
+        let all = things(control, Some(&b.r.svc), &project).await.unwrap();
+        let t = all.into_iter().find(|t| t.kind == ItemKind::Files).unwrap();
+        (t.item.is_some(), t.key)
+    };
+    let before = files().await;
+    note_due(control, &b.r.svc).await.unwrap();
+    let after = files().await;
+    assert_eq!((before.0, after.0), (false, true));
+    assert_eq!(before.1, after.1);
+}
+
+/// All is well by the catalogue, and the keeper sees otherwise: each kind is told as the
+/// project's, or the control store's, until a report says no more of it.
+#[tokio::test]
+async fn what_the_keeper_alone_sees_wrong_is_said_of_its_project() {
+    let mut b = bench().await;
+    let item = copied(&b.r.control, PROJECT, "r/a", 42);
+    let mut seq = 0;
+    for (subject, project) in [
+        (Subject::Item(item), Some(PROJECT)),
+        (Subject::ControlStore, None),
+    ] {
+        for (what, alert) in each(subject) {
+            seq += 2;
+            let s = b.told(seq, vec![alert]).await;
+            assert!(has(&s, what, project), "{what:?} {project:?}");
+            assert_eq!((s.problems.len(), s.alerts.len()), (1, 1), "{what:?}");
+            assert_eq!(says(&s, "the control store"), project.is_none());
+            let s = b.told(seq + 1, vec![]).await;
+            assert!(s.alerts.is_empty(), "{:?}", s.alerts);
+        }
+    }
+}
+
+/// A deleted project's copies are to end, so only that some still arrive is worth a word.
+#[tokio::test]
+async fn of_a_deleted_project_only_copies_still_arriving_are_said() {
+    let mut b = bench().await;
+    let item = copied(&b.r.control, PROJECT, "r/a", 42);
+    b.r.control.tombstone_project(PROJECT).unwrap().unwrap();
+    let alerts = each(Subject::Item(item)).map(|(_, a)| a);
+    let s = b.told(1, alerts.into()).await;
+    assert_eq!(s.problems.len(), 1, "{:?}", s.problems);
+    assert!(has(&s, ProblemKind::CopiedAfterDelete, Some(PROJECT)));
+}
+
+/// What the catalogue doesn't know is called that, in one line however many, and never the
+/// control store.
+#[tokio::test]
+async fn items_not_in_the_catalogue_are_told_as_that_in_one_line() {
+    let mut b = bench().await;
+    let ids = [ItemId::random(), ItemId::random(), ItemId::random()];
+    let alerts = ids
+        .iter()
+        .flat_map(|id| each(Subject::Item(*id)).map(|(_, a)| a));
+    let s = b.told(1, alerts.collect()).await;
+    assert_eq!(s.alerts.len(), 1, "{:?}", s.alerts);
+    assert!(says(&s, "3 things that aren't in the server's catalogue"));
+    assert!(says(&s, "docs/keeper.md"));
+    assert_eq!(s.problems.len(), 3);
+    for id in ids {
+        let p = s.problems.iter().find(|p| p.item == Some(id.to_hex()));
+        let p = p.unwrap();
+        assert_eq!(p.what, ProblemKind::NotInCatalogue);
+        assert_eq!((&p.project_id, p.since_unix), (&None, Some(77)));
+    }
+}
+
+/// The config sets one aside as of its newest copy: not another one, not after another copy, and
+/// not while copies arrive. How many are is still shown.
+#[tokio::test]
+async fn an_item_set_aside_is_an_alert_again_if_a_copy_arrives() {
+    let mut b = bench().await;
+    let (known, other) = (ItemId::random(), ItemId::random());
+    let stopped = |item, last_unix| {
+        let subject = Subject::Item(item);
+        let mut all = each(subject).map(|(_, a)| a).to_vec();
+        all[0] = Alert::NoNewCopy { subject, last_unix };
+        all
+    };
+    b.known_of(&[(known, 77)]);
+    let s = b.told(1, stopped(known, 77)).await;
+    assert!(s.alerts.is_empty() && s.problems.is_empty());
+    assert_eq!(s.set_aside, 1);
+
+    let s = b
+        .told(2, [stopped(known, 77), stopped(other, 77)].concat())
+        .await;
+    assert!(says(&s, "about 1 things"), "{:?}", s.alerts);
+    let s = b.told(3, stopped(known, 78)).await;
+    assert!(says(&s, "about 1 things") && s.set_aside == 0);
+    let s = b.told(4, stopped(known, 77).split_off(1)).await;
+    assert!(says(&s, "about 1 things") && s.set_aside == 0);
+}
+
+/// Setting aside is for what we don't know: an item of ours stays an alert.
+#[tokio::test]
+async fn an_item_of_ours_cannot_be_set_aside() {
+    let mut b = bench().await;
+    let item = copied(&b.r.control, PROJECT, "r/a", 42);
+    b.known_of(&[(item, 77)]);
+    let alerts = each(Subject::Item(item)).map(|(_, a)| a);
+    let s = b.told(1, alerts.into()).await;
+    assert!(has(&s, ProblemKind::BadCopy, Some(PROJECT)));
+    assert_eq!((s.problems.len(), s.set_aside), (4, 0));
+}
+
+/// One run finds the newest control store bad and an older one good, and stamps both alike: the
+/// newest is bad, as the keeper says. A good one of a later run ends it.
+#[tokio::test]
+async fn a_bad_control_store_is_not_hidden_by_an_older_good_one_of_the_same_run() {
+    let mut b = bench().await;
+    let mut r = report(1, b.now);
+    let older = verdict(names::CONTROL_STORE, true, b.now);
+    let mut newest = verdict(names::CONTROL_STORE, false, b.now);
+    newest.copy.version_id = "v2".into();
+    r.alerts = vec![Alert::BadCopy {
+        subject: Subject::ControlStore,
+        copy: newest.copy.clone(),
+    }];
+    r.verdicts = vec![older, newest];
+    b.leave(&r);
+    let s = b.look(b.now).await;
+    assert!(has(&s, ProblemKind::BadCopy, None));
+
+    let mut r = report(2, b.now + DAY);
+    r.verdicts = vec![verdict(names::CONTROL_STORE, true, b.now + DAY)];
+    b.leave(&r);
+    assert!(!has(&b.on_day(1).await, ProblemKind::BadCopy, None));
+}
+
+/// The other way round, as after a run cut short: the older one is checked first and is bad, then the
+/// newest is good. The keeper has nothing to say, so nor have we; if it couldn't see all, we do.
+#[tokio::test]
+async fn an_older_bad_control_store_of_the_same_run_is_no_alert() {
+    let mut b = bench().await;
+    let mut both = report(1, b.now);
+    let mut older = verdict(names::CONTROL_STORE, false, b.now);
+    older.copy.version_id = "v0".into();
+    both.verdicts = vec![older, verdict(names::CONTROL_STORE, true, b.now)];
+    b.leave(&both);
+    let s = b.look(b.now).await;
+    assert!(s.problems.is_empty() && s.alerts.is_empty(), "{s:?}");
+
+    both.seq = 2;
+    both.alerts = vec![Alert::Keeper {
+        message: "part of a listing couldn't be read".into(),
+    }];
+    b.leave(&both);
+    assert!(has(&b.look(b.now).await, ProblemKind::BadCopy, None));
+}
+
+/// A good control-store copy counts only while the reports call it good: left out of a listing cut
+/// short, nobody knows. A bad one stays bad then.
+#[tokio::test]
+async fn a_good_control_store_that_is_gone_counts_no_more() {
+    let mut b = bench().await;
+    let good = verdict(names::CONTROL_STORE, true, b.now);
+    let mut r = report(1, b.now);
+    r.verdicts = vec![good.clone()];
+    b.leave(&r);
+    b.look(b.now).await;
+    let known = |b: &Bench| b.r.control.keeper_state().unwrap().control_good_unix;
+    assert_eq!(known(&b), Some(b.now));
+    b.leave(&report(2, b.now));
+    b.look(b.now).await;
+    assert_eq!(known(&b), None);
+
+    let mut r = report(3, b.now);
+    r.deleting.copies = vec![good.copy.clone()];
+    r.verdicts = vec![good.clone()];
+    b.leave(&r);
+    b.look(b.now).await;
+    assert_eq!(known(&b), None);
+    let mut r = report(4, b.now);
+    r.verdicts = vec![good];
+    b.leave(&r);
+    b.look(b.now).await;
+    assert_eq!(known(&b), Some(b.now));
+    let mut r = report(5, b.now);
+    r.kept = Some(Default::default());
+    b.leave(&r);
+    b.look(b.now).await;
+    assert_eq!(known(&b), None);
+    let mut r = report(6, b.now);
+    r.verdicts = vec![verdict(names::CONTROL_STORE, false, b.now)];
+    b.leave(&r);
+    b.look(b.now).await;
+    b.leave(&report(7, b.now));
+    assert!(has(&b.look(b.now).await, ProblemKind::BadCopy, None));
+}
+
+/// Another copy may first be good and fresh, of which the keeper says nothing: the alert is back once
+/// that one is two days old.
+#[tokio::test]
+async fn a_good_new_copy_of_an_item_set_aside_is_an_alert_two_days_later() {
+    let mut b = bench().await;
+    let subject = Subject::Item(ItemId::random());
+    let Subject::Item(id) = subject else {
+        unreachable!()
+    };
+    let stopped = |last_unix| vec![Alert::NoNewCopy { subject, last_unix }];
+    b.known_of(&[(id, 77)]);
+    assert_eq!(b.told(1, stopped(77)).await.set_aside, 1);
+    let s = b.told(2, vec![]).await;
+    assert!(s.alerts.is_empty() && s.set_aside == 0);
+    assert!(says(&b.told(3, stopped(99)).await, "about 1 things"));
+}
+
+/// The newest copy gone, or about to be: said at once, and until another is sent.
+#[tokio::test]
+async fn a_newest_copy_that_is_gone_is_said_until_the_next() {
+    let mut b = bench().await;
+    copied(&b.r.control, PROJECT, "r/a", 42);
+    let mut r = report(1, b.now);
+    r.gone_copies = vec![verdict("r/a", true, b.now).copy];
+    b.leave(&r);
+    let s = b.look(b.now).await;
+    assert!(has(&s, ProblemKind::CopyGone, Some(PROJECT)), "{s:?}");
+    assert!(says(&s, "the newest backup is gone from the provider"));
+    let g = b.r.control.project_generation(PROJECT).unwrap().unwrap();
+    let item =
+        b.r.control
+            .backup_item(PROJECT, &g, ItemKind::Files, super::FILES_ITEM)
+            .unwrap();
+    let sent = jkbase_control::store::SentObject {
+        name: "r/b".into(),
+        version_id: "v1".into(),
+    };
+    let nightly = CopySchedule::Nightly;
+    b.r.control
+        .record_files_copy(&item, sent, b.now + 1, 43, nightly, None)
+        .unwrap();
+    assert!(b.look(b.now + 1).await.alerts.is_empty());
+}
+
+/// Named as about to go, it is not said to be gone, nor that no new one came.
+#[tokio::test]
+async fn a_newest_copy_that_may_be_gone_is_not_called_gone() {
+    let mut b = bench().await;
+    copied(&b.r.control, PROJECT, "r/a", 42);
+    let mut r = report(1, b.now);
+    r.deleting.copies = vec![verdict("r/a", true, b.now).copy];
+    b.leave(&r);
+    let s = b.look(b.now).await;
+    let kinds: Vec<_> = s.problems.iter().map(|p| p.what).collect();
+    assert_eq!(kinds, [ProblemKind::CopyInDoubt]);
+    assert!(says(&s, "may be gone from the provider"));
+}

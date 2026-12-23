@@ -166,6 +166,7 @@ async fn a_wrong_hourly_lock_stops_only_hourly_copies() {
         hourly,
         keys: r.keys.clone(),
         work_dir: work,
+        reports: Default::default(),
     };
     let files = Arc::new(OnceLock::new());
     assert!(files.set(r.svc.clone()).is_ok());

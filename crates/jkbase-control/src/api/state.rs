@@ -344,6 +344,9 @@ pub struct AppState {
     /// host key). `None` ⇒ no `--backup-config`: nothing is sealed for off-host, so the slow-tier
     /// mover moves nothing.
     pub backup_keys: Option<Arc<crate::backup_keys::BackupKeys>>,
+    /// How all off-host backups stand, for the operator and the check outside the server. `None`
+    /// ⇒ no `--backup-config`.
+    pub backup_board: Option<Arc<BackupBoard>>,
     /// Platform apex (e.g. `jkbase.app`), for classifying subdomains vs custom domains.
     pub platform_domain: String,
     /// Optional platform-operator admin token (jkbase-server `--admin-token`).
@@ -400,6 +403,7 @@ impl AppState {
             db_query_callback: None,
             db_drop_callback: None,
             backup_keys: None,
+            backup_board: None,
             platform_domain: "jkbase.app".to_string(),
             admin_token: None,
             mail: crate::mail::reconcile::MailSettings::new("m.jkbase.app", "ca-central-1")

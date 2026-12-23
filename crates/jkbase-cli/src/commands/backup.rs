@@ -81,7 +81,7 @@ async fn fetch(req: reqwest::RequestBuilder, project_id: &str) -> anyhow::Result
 
 /// The server's JSON as it is, in ASCII alone: `printable` for those who parse it. Refused if it
 /// isn't JSON, as what comes out must be.
-fn ascii_json(body: &[u8]) -> anyhow::Result<String> {
+pub(super) fn ascii_json(body: &[u8]) -> anyhow::Result<String> {
     serde_json::from_slice::<serde::de::IgnoredAny>(body)
         .map_err(|e| anyhow::anyhow!("the server's answer isn't JSON: {e}"))?;
     let mut out = String::with_capacity(body.len());
@@ -99,7 +99,7 @@ fn ascii_json(body: &[u8]) -> anyhow::Result<String> {
 }
 
 /// How long before `now` `t` was, as people say it.
-fn ago(t: u64, now: u64) -> String {
+pub(super) fn ago(t: u64, now: u64) -> String {
     let secs = now.saturating_sub(t);
     let (n, unit) = match secs {
         0..60 => return "just now".into(),

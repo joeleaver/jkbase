@@ -368,6 +368,26 @@ async fn an_hourly_copy_is_due_only_after_a_change() {
     assert_eq!(due_d, Some(CopySchedule::Nightly), "a day old, unchanged");
 }
 
+/// A nightly copy the keeper found bad is none: a new one is due at once, and holds that off.
+#[tokio::test]
+async fn a_nightly_copy_found_bad_makes_a_new_one_due() {
+    let mut c = copy_rig(false).await;
+    c.put_sent(&["a"]).await;
+    let item = c.item();
+    let due_now = async |c: &CopyRig| due(c.ctx(), &c.r.store, &item).await.unwrap();
+    backdated(&c, &item, "r/n", 3600, CopySchedule::Nightly);
+    let say = |good, at| {
+        let all = c.r.control.record_copy_verdict("r/n", "v", good, at);
+        all.unwrap()
+    };
+    say(true, now_unix() - 100);
+    assert_eq!(due_now(&c).await, None);
+    say(false, now_unix());
+    assert_eq!(due_now(&c).await, Some(CopySchedule::Nightly));
+    backdated(&c, &item, "r/n2", 0, CopySchedule::Nightly);
+    assert_eq!(due_now(&c).await, None);
+}
+
 /// Without `[hourly]` there is never an hourly copy: not due however much changed, refused
 /// if asked for, and a project turn after a fresh nightly copy and a write is skipped.
 #[tokio::test]

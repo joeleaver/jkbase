@@ -48,8 +48,13 @@ fn all_due(store: &Store, now_ms: u64) -> Vec<Due> {
             return None;
         }
         let all = store.list_db_backups(&project.id).ok()?;
+        let bad = store.db_copy_found_bad(&project, now_ms / 1000);
+        let bad = bad.unwrap_or_else(|e| {
+            warn!(project = %project.id, error = %e, "automatic db-backups: can't tell whether its copy is bad");
+            None
+        });
         Some(Due {
-            failures: failures_before(&all, now_ms)?,
+            failures: failures_before(&all, bad, now_ms)?,
             last_ms: all.iter().map(|b| b.created_at_ms).max().unwrap_or(0),
             project,
         })
@@ -155,7 +160,7 @@ mod tests {
     use crate::log_shipper::LogShipper;
     use crate::platform::PlatformState;
     use jkbase_control::logstore::LogStore;
-    use jkbase_control::store::{BackupStatus, ProjectState};
+    use jkbase_control::store::{BackupStatus, ProjectState, SentObject};
     use std::path::Path;
     use std::sync::Arc;
 
@@ -242,6 +247,38 @@ mod tests {
         };
         store.create_project(&bare).unwrap();
         assert!(all_due(&store, now_ms() + HOUR).is_empty());
+    }
+
+    /// Today's backup is done, but the copy of it off this host is bad: another is due, once.
+    #[test]
+    fn a_database_whose_off_host_copy_is_bad_is_due_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        project(&store, "p", 0);
+        store.set_deployed_tier("p", "colocated").unwrap();
+        let back_up = || {
+            let b = store.create_db_backup_auto("p", "t").unwrap().backup_id;
+            store
+                .set_db_backup_status("p", &b, BackupStatus::Complete, 1, "")
+                .unwrap();
+        };
+        back_up();
+        let db = store.db_incarnation("p").unwrap().unwrap();
+        let item = store
+            .db_backup_item("p", &db.project_generation, &db.incarnation)
+            .unwrap();
+        let sent = SentObject {
+            name: "r/1".into(),
+            version_id: "v1".into(),
+        };
+        let now = now_ms() + HOUR;
+        store.record_backup_copy(&item, sent, now / 1000).unwrap();
+        assert!(all_due(&store, now).is_empty());
+        store
+            .record_copy_verdict("r/1", "v1", false, now / 1000)
+            .unwrap();
+        let due = all_due(&store, now);
+        assert_eq!((due.len(), due[0].failures), (1, 0));
     }
 
     /// By the second look its pause after failing again has passed, and by the third the next

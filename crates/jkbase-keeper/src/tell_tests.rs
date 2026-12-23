@@ -219,3 +219,42 @@ fn what_went_is_settled_by_a_whole_listing_only() {
     );
     assert!(left.is_empty());
 }
+
+/// What has gone isn't counted, and a listing cut short counts nothing.
+#[test]
+fn what_is_kept_is_counted_of_whole_listings_only() {
+    let item = ItemId::random();
+    let gone = CopyView {
+        gone: true,
+        ..copy(1, 40, item)
+    };
+    let mut inv = Inventory {
+        nightly_listed: true,
+        hourly_listed: true,
+        copies: vec![gone, copy(2, 1, item)],
+        files: vec![file(Side::Nightly, 1), file(Side::Hourly, 1)],
+        ..Inventory::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let s = crate::sim::setup("http://localhost:1", dir.path());
+    let kept = |inv: &Inventory| {
+        let (notes, plan) = (Notes::lost(), rules::plan(inv, &Verdicts::new(), NOW));
+        let (none, sure) = (Names::default(), Versions::default());
+        let there = (inv, &plan, &notes);
+        report(&s, there, Said::default(), none, sure, (1, NOW))
+            .0
+            .kept
+    };
+    let held = |copies, files, bytes| Held {
+        copies,
+        files,
+        bytes,
+    };
+    let all = Kept {
+        nightly: held(1, 1, 2),
+        hourly: held(0, 1, 1),
+    };
+    assert_eq!(kept(&inv), Some(all));
+    inv.hourly_listed = false;
+    assert_eq!(kept(&inv), None);
+}
