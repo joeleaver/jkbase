@@ -20,6 +20,7 @@ members = [
     "crates/jkbase-seal",
     "crates/jkbase-s3",
     "crates/jkbase-backup",
+    "crates/jkbase-keeper",
 ]
 
 # Shared package metadata; crates opt in with `license.workspace = true`.

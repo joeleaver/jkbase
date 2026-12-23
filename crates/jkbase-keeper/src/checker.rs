@@ -1,0 +1,70 @@
+//! What opens a copy and says whether it is one. A tenant wrote these bytes, so nothing here or
+//! in the keeper's own process may parse them: the real checker ([`Checker`]'s one
+//! implementation outside tests) does so inside a throwaway microVM.
+//!
+//! **What the keeper has done before it asks:** the record is valid; every file it names, its
+//! part lists and the parts in them, is at the provider in exactly the named version and size;
+//! no file is named twice; and the main file, plus every part not read back within a year, was
+//! downloaded, matched its hashes and opened with its key. A copy failing any of that is bad and
+//! never gets here.
+//!
+//! **What is left for the checker:**
+//! - a database's tar opens as a database; a disk passes a file-system check; the control store
+//!   opens as one;
+//! - a files index parses, in one of [`jkbase_backup::record::INDEX_LAYOUTS`], holds
+//!   [`CopyFiles::index_seq`], and names no local segment without a part of the same size and no
+//!   remote (slow-tier) segment as a part (jkbase_backup::record, module docs);
+//! - a mail tree parses and every body it names is a part.
+
+use async_trait::async_trait;
+use jkbase_backup::ItemKind;
+use jkbase_seal::ObjectId;
+use std::path::Path;
+use std::time::Duration;
+
+/// What a copy claims to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CopyKind {
+    ControlStore,
+    Item(ItemKind),
+}
+
+/// One part a copy names, already read back: its bytes are what the record says, and which
+/// segment or message they are is for the index or tree to match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    pub id: ObjectId,
+    /// Its opened, decoded size.
+    pub data_size: u64,
+}
+
+/// A decrypted copy on local disk. The files are the checker's to read, never to change; the
+/// keeper removes them once it answers.
+#[derive(Debug, Clone, Copy)]
+pub struct CopyFiles<'a> {
+    pub kind: CopyKind,
+    /// The main file: database tar, disk image, index, mail tree or control store.
+    pub main: &'a Path,
+    /// Every part, sorted by id. Empty for kinds that have none.
+    pub parts: &'a [Part],
+    /// What a files index must hold as its sequence number; `None` for every other kind.
+    pub index_seq: Option<u64>,
+}
+
+/// What a check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Good,
+    /// The copy itself is at fault, and would be again. A short reason; the keeper strips it to
+    /// plain text, as it may quote hostile bytes.
+    Bad(String),
+    /// The check couldn't be finished (no microVM, no memory, out of time): says nothing about
+    /// the copy, is never recorded as bad, and is tried again.
+    CouldNotTell(String),
+}
+
+#[async_trait]
+pub trait Checker: Send + Sync {
+    /// Look at one copy, within about `limit`. Called for one copy at a time.
+    async fn check(&self, copy: CopyFiles<'_>, limit: Duration) -> Outcome;
+}

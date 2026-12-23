@@ -6,6 +6,7 @@
 //! - [`record`]: copy records and retire notes, age envelopes to the keeper and the recovery
 //!   key, naming exact file versions and the one key per file.
 //! - [`part_list`]: sealed lists of parts, so a copy can name millions of segments.
+//! - [`report`]: what the keeper tells the server, signed.
 //! - [`transfer`]: seal-and-send (zstd then [`jkbase_seal`]) and fetch-and-verify.
 //!
 //! What to back up, when, and the keeper's rules live with their callers; this crate is the
@@ -19,6 +20,7 @@ mod listing_check;
 pub mod names;
 pub mod part_list;
 pub mod record;
+pub mod report;
 mod serde_hex;
 #[cfg(test)]
 mod testutil;

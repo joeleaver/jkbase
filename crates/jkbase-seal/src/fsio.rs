@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 /// Read a secret file, refusing a symlink, a non-regular file, one that group or others can
 /// read or write, or one not owned by this process's effective user. Key files are tiny; more
 /// than 64 KiB is refused rather than read.
-pub(crate) fn read_private_file(path: &Path) -> Result<Zeroizing<String>> {
+pub fn read_private_file(path: &Path) -> Result<Zeroizing<String>> {
     let unsafe_file = |why: String| SealError::UnsafeKeyFile {
         path: path.display().to_string(),
         why,
@@ -78,7 +78,7 @@ fn sync_parent(path: &Path) -> Result<()> {
 /// succeeded and the data is on disk, and never replaces an existing file (`AlreadyExists`).
 /// On any error nothing this call made is left at `dst`, and the temp file is removed (if even
 /// that fails, the error says so: the temp file then holds the data, at `mode`).
-pub(crate) fn write_new<T>(
+pub fn write_new<T>(
     dst: &Path,
     mode: u32,
     fill: impl FnOnce(&mut BufWriter<File>) -> Result<T>,

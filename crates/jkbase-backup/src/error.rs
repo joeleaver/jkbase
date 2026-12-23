@@ -19,6 +19,9 @@ pub enum Error {
     /// A record or note no honest server writes, or one that doesn't parse.
     #[error("bad copy record: {0}")]
     BadRecord(String),
+    /// A keeper report that isn't one, isn't signed by the keeper, or holds what it never writes.
+    #[error("bad keeper report: {0}")]
+    BadReport(String),
     /// What the provider holds isn't what a record says: missing, another size or hash.
     #[error("remote file {name} doesn't match its record: {why}")]
     Mismatch { name: String, why: String },

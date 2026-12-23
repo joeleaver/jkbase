@@ -1,0 +1,32 @@
+[package]
+name = "jkbase-keeper"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+# The program that looks after jkbase's off-host backups: the only one that extends their locks,
+# checks them and deletes them. Runs once a day as its own system user with its own keys
+# (docs/keeper.md; design: docs/cold-storage-tier-design.md, "The life of a copy").
+[dependencies]
+jkbase-backup = { workspace = true }
+jkbase-s3 = { workspace = true }
+jkbase-seal = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+clap = { workspace = true }
+futures-util = { workspace = true }
+libc = "0.2"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+zeroize = "1"
+
+[dev-dependencies]
+axum = { workspace = true }
+proptest = "1"
