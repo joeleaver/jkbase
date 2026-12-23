@@ -3,30 +3,37 @@
 //!
 //! - Redb's integrity check covers every page's checksum, so a damaged row can't hide.
 //! - Every table is one this version knows, and every row of each is read. The tables a server
-//!   can't start or be restored without are parsed as what they hold; the rest are the server's
-//!   own caches, counters and mail logs, some of them raw bytes.
-//! - The store opens, its upgrades and backfills included.
+//!   can't work without are parsed as what they hold ([`PARSED`]); the rest are the server's own
+//!   caches, counters and mail logs, some of them raw bytes.
+//! - The store opens, its upgrades and backfills included, and **moves to a new host by the
+//!   restore's own code** ([`new_host::move_rows`]): whatever a restore decodes, now or later, a
+//!   good copy has been decoded from. Only the data keys stay sealed: this has no recovery key.
+//! - A store of nobody, with no project and no tenant, is nothing to restore: a new server's, or
+//!   one that lost all it had. It must not become the newest good copy without a person looking.
 
 use super::*;
-use redb::TableHandle;
-use serde::de::DeserializeOwned;
+use redb::{MultimapTableHandle, TableHandle};
+use serde::de::{DeserializeOwned, IgnoredAny};
 
 /// Why a copy isn't called good.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyFault {
     /// The copy is at fault.
     Bad(String),
-    /// A newer server's: this version can't judge it.
+    /// This version can't judge it: a newer server's, as far as can be told.
     Unknown(String),
 }
 
-type Parses = fn(&[u8]) -> bool;
+type Parses = fn(&[u8]) -> Result<()>;
 
-fn is<T: DeserializeOwned>(row: &[u8]) -> bool {
-    serde_json::from_slice::<T>(row).is_ok()
+fn is<T: DeserializeOwned>(row: &[u8]) -> Result<()> {
+    // First that it is JSON to its end: a torn row may fail as another type before that.
+    serde_json::from_slice::<IgnoredAny>(row)?;
+    serde_json::from_slice::<T>(row)?;
+    Ok(())
 }
 
-const PARSED: &[(TableDefinition<&str, &[u8]>, Parses)] = &[
+pub(super) const PARSED: &[(TableDefinition<&str, &[u8]>, Parses)] = &[
     (PROJECTS, is::<Project>),
     (TENANTS, is::<Tenant>),
     (API_TOKENS, is::<ApiToken>),
@@ -41,24 +48,43 @@ const PARSED: &[(TableDefinition<&str, &[u8]>, Parses)] = &[
     (PROJECT_DATA_KEYS, data_keys::parses),
     (BACKUP_ITEMS, is::<BackupItem>),
     (BACKUP_COPIES, is::<BackupCopy>),
+    (BACKUP_NAMED, is::<NamedRow>),
+    (PORT_ALLOCATIONS, is::<PortAllocation>),
 ];
 
 /// Judge the control store in `db`, which is rewritten: give it a scratch view. A damaged
 /// database can panic redb.
 pub fn judge_control_copy(mut db: Database) -> std::result::Result<(), CopyFault> {
-    if let Some(t) = unknown_table(&db).map_err(bad)? {
+    new_host::whole(&mut db).map_err(fault)?;
+    if let Some(t) = unknown_table(&db).map_err(fault)? {
         return Err(CopyFault::Unknown(format!(
             "it has a table {t:?} this checker doesn't know"
         )));
     }
-    new_host::inspect(&mut db).map_err(bad)?;
-    read_rows(&db).map_err(bad)?;
-    Store::start(db).map_err(bad)?;
+    let held = new_host::facts(&db).map_err(fault)?;
+    if held.projects == 0 && held.tenants == 0 {
+        return Err(CopyFault::Unknown(
+            "it holds no project and no tenant: is it the right server's?".into(),
+        ));
+    }
+    read_rows(&db).map_err(fault)?;
+    let store = Store::start(db).map_err(fault)?;
+    // The transaction is dropped: what matters is that it could be made.
+    let move_it = || new_host::move_rows(&store.db.begin_write()?);
+    move_it()
+        .context("a new host can't take it over")
+        .map_err(fault)?;
     Ok(())
 }
 
-fn bad(e: anyhow::Error) -> CopyFault {
-    CopyFault::Bad(format!("{e:#}"))
+/// A whole JSON row that isn't what this version keeps there may be a newer server's, or wrong;
+/// which, can't be known. Anything else is the copy's own fault.
+fn fault(e: anyhow::Error) -> CopyFault {
+    let shape = |e: &serde_json::Error| e.is_data();
+    match e.chain().find_map(|c| c.downcast_ref()).is_some_and(shape) {
+        true => CopyFault::Unknown(format!("{e:#}: perhaps a newer server's")),
+        false => CopyFault::Bad(format!("{e:#}")),
+    }
 }
 
 fn unknown_table(db: &Database) -> Result<Option<String>> {
@@ -68,10 +94,11 @@ fn unknown_table(db: &Database) -> Result<Option<String>> {
         .chain(U64_TABLES.iter().map(|d| d.name()))
         .collect();
     let txn = db.begin_read()?;
-    let mut tables = txn.list_tables()?;
-    Ok(tables
-        .find(|t| !known.contains(t.name()))
-        .map(|t| t.name().to_string()))
+    let one = txn.list_tables()?.find(|t| !known.contains(t.name()));
+    let many = txn.list_multimap_tables()?.next();
+    Ok(one
+        .map(|t| t.name().to_string())
+        .or(many.map(|t| t.name().to_string())))
 }
 
 fn read_rows(db: &Database) -> Result<()> {
@@ -82,11 +109,10 @@ fn read_rows(db: &Database) -> Result<()> {
         let parses = PARSED.iter().find(|(d, _)| d.name() == def.name());
         for row in txn.open_table(*def)?.iter()? {
             let (_, v) = row?;
-            anyhow::ensure!(
-                parses.is_none_or(|(_, p)| p(v.value())),
-                "a row of table {:?} doesn't parse",
-                def.name()
-            );
+            if let Some((_, parses)) = parses {
+                parses(v.value())
+                    .with_context(|| format!("a row of table {:?} doesn't parse", def.name()))?;
+            }
         }
     }
     for def in U64_TABLES.iter().filter(|d| have.contains(d.name())) {
@@ -95,68 +121,4 @@ fn read_rows(db: &Database) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn copy(dir: &Path) -> std::path::PathBuf {
-        let store = Store::open(&dir.join("live")).unwrap();
-        let at = dir.join("copy");
-        store.snapshot_to(&at).unwrap();
-        stamp_snapshot(&at, 1).unwrap();
-        at
-    }
-
-    fn judge(at: &Path) -> std::result::Result<(), CopyFault> {
-        judge_control_copy(Database::open(at).unwrap())
-    }
-
-    #[test]
-    fn a_snapshot_is_good_and_a_row_that_does_not_parse_is_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = copy(dir.path());
-        assert_eq!(judge(&at), Ok(()));
-        for (def, _) in PARSED {
-            let put = |v: Option<&[u8]>| {
-                let db = Database::open(&at).unwrap();
-                let w = db.begin_write().unwrap();
-                match v {
-                    Some(v) => drop(w.open_table(*def).unwrap().insert("k", v).unwrap()),
-                    None => drop(w.open_table(*def).unwrap().remove("k").unwrap()),
-                }
-                w.commit().unwrap();
-            };
-            put(Some(b"{\"half\":"));
-            let said = format!("{:?}", judge(&at).unwrap_err());
-            assert!(
-                said.starts_with("Bad") && said.contains(def.name()),
-                "{said}"
-            );
-            put(None);
-        }
-        assert_eq!(judge(&at), Ok(()));
-    }
-
-    #[test]
-    fn a_newer_servers_store_is_not_judged() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = copy(dir.path());
-        let db = Database::open(&at).unwrap();
-        let w = db.begin_write().unwrap();
-        w.open_table(TableDefinition::<&str, &[u8]>::new("from_the_future"))
-            .unwrap();
-        w.commit().unwrap();
-        drop(db);
-        assert!(matches!(judge(&at), Err(CopyFault::Unknown(_))));
-    }
-
-    #[test]
-    fn some_other_database_is_not_a_control_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = dir.path().join("empty");
-        drop(Database::create(&at).unwrap());
-        assert!(matches!(judge(&at), Err(CopyFault::Bad(_))));
-    }
 }

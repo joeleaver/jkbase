@@ -34,8 +34,8 @@ use db::{
 mod db_restore;
 use db_restore::{last_db_restore, restore_db_backup};
 
-mod accounts;
 mod access_keys;
+mod accounts;
 mod activation;
 mod auth_keys;
 mod backup;
@@ -45,7 +45,7 @@ mod dns;
 mod domain_routing;
 mod domains;
 mod errors;
-mod git;
+pub(crate) mod git;
 mod l4;
 mod mail;
 mod mail_approval;
@@ -66,41 +66,41 @@ mod slow_tier_usage;
 mod state;
 mod tenant_bucket;
 
-pub use accounts::*;
 pub use access_keys::*;
+pub use accounts::*;
+use activation::*;
 pub use auth_keys::*;
 pub use builds::*;
 pub use deploy::*;
 pub use dns::*;
+use domain_routing::*;
 pub use domains::*;
 pub use errors::*;
-pub use objectstore_hooks::{
-    FilesBackup, HookFuture, LoopStatus, ObjectStoreHooks, SlowTierLoops, SlowTierStats, SlowUsage,
-    WaitingRefused,
-};
-pub use project_delete::retry_pending_project_deletes;
-pub use projects::*;
-pub use quota::*;
-pub use restart::{RestartRefused, restart_unresponsive};
-use restart::*;
-use offsite_backup::set_project_offsite_backup;
-pub use rollback::*;
-pub use secrets::*;
-pub use served::{DeployCommit, rebuild_served_deployments};
-use served::*;
-pub use state::*;
-pub use tenant_bucket::TenantBucket;
-use activation::*;
-use domain_routing::*;
 use git::*;
 use l4::*;
-pub use mail::{MailDomainResponse, MailVerifyResponse, TenantDnsRecord};
 use mail::*;
+pub use mail::{MailDomainResponse, MailVerifyResponse, TenantDnsRecord};
 use mail_approval::*;
 use mail_keys::*;
 use mail_marketing::*;
 use mail_outbound::*;
+pub use objectstore_hooks::{
+    FilesBackup, HookFuture, LoopStatus, ObjectStoreHooks, SlowTierLoops, SlowTierStats, SlowUsage,
+    WaitingRefused,
+};
+use offsite_backup::set_project_offsite_backup;
+pub use project_delete::retry_pending_project_deletes;
 use project_delete::*;
+pub use projects::*;
+pub use quota::*;
+use restart::*;
+pub use restart::{RestartRefused, restart_unresponsive};
+pub use rollback::*;
+pub use secrets::*;
+use served::*;
+pub use served::{DeployCommit, rebuild_served_deployments};
+pub use state::*;
+pub use tenant_bucket::TenantBucket;
 
 pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
     let cors = CorsLayer::new()
@@ -161,10 +161,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route("/projects/{id}/auth/signing-keys", get(list_signing_keys))
         // L4 (UDP/TCP) ingress ports: owner lists allocations; a platform admin pins a
         // fixed external port (`X-Admin-Token`). See docs/managed-l4-udp-ingress-design.md.
-        .route(
-            "/projects/{id}/l4",
-            get(list_l4_ports).post(pin_l4_port),
-        )
+        .route("/projects/{id}/l4", get(list_l4_ports).post(pin_l4_port))
         .route(
             "/projects/{id}/db/backups",
             get(list_db_backups).post(trigger_db_backup),
@@ -174,7 +171,10 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             get(last_db_restore).post(restore_db_backup),
         )
         .route("/projects/{id}/db/query", post(db_query))
-        .route("/projects/{id}/db/schema", get(db_schema).post(db_schema_apply))
+        .route(
+            "/projects/{id}/db/schema",
+            get(db_schema).post(db_schema_apply),
+        )
         .route("/projects/{id}/db/status", get(db_status))
         .route("/projects/{id}/db/rewrite-covers", post(db_rewrite_covers))
         .route("/projects/{id}/db/dedicated", delete(drop_dedicated_db))
@@ -325,12 +325,12 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod delete_race_tests;
 #[cfg(test)]
-mod mail_tests;
+mod mail_approval_tests;
 #[cfg(test)]
 mod mail_outbound_tests;
 #[cfg(test)]
-mod mail_approval_tests;
+mod mail_tests;
+#[cfg(test)]
+mod tests;

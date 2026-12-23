@@ -7,6 +7,7 @@ mod backup_catalogue;
 mod backup_ledger;
 mod backup_replaced;
 mod backup_verdict;
+mod copy_check;
 mod data_keys;
 mod db_access;
 mod db_backups;
@@ -39,9 +40,9 @@ mod remote_delete_queue;
 mod schedules;
 mod secrets;
 mod served_deployments;
-mod snapshot;
 mod slow_ledger;
 mod slow_set;
+mod snapshot;
 mod usage;
 mod vm_slots;
 

@@ -80,13 +80,16 @@ fn decode_row(project_id: &str, bytes: &[u8]) -> Result<(StoredDataKey, DataKeyI
     Ok((row, id))
 }
 
-/// Whether `bytes` is a data key's row, both wrappings legible. Opens neither.
-pub(super) fn parses(bytes: &[u8]) -> bool {
-    decode_row("", bytes).is_ok_and(|(row, _)| {
-        [&row.host_wrapped, &row.recovery_wrapped]
-            .iter()
-            .all(|w| B64.decode(w).is_ok_and(|w| !w.is_empty()))
-    })
+/// That `bytes` is a data key's row, both wrappings legible. Opens neither.
+pub(super) fn parses(bytes: &[u8]) -> Result<()> {
+    let (row, _) = decode_row("", bytes)?;
+    for w in [&row.host_wrapped, &row.recovery_wrapped] {
+        anyhow::ensure!(
+            B64.decode(w).is_ok_and(|w| !w.is_empty()),
+            "a wrapping is not base64"
+        );
+    }
+    Ok(())
 }
 
 /// Unwrap `row` with the host key.
