@@ -120,6 +120,7 @@ impl Wiring {
         stop: CancellationToken,
     ) -> Option<JoinSet<()>> {
         state.backup_keys = self.offsite.as_ref().map(|o| o.keys().clone());
+        state.backup_board = self.offsite.as_ref().map(|o| o.board().clone());
         if let Some(o) = &self.offsite {
             o.serve_files(svc.clone());
         }

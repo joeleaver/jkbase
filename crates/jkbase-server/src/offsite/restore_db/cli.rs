@@ -8,7 +8,7 @@ use super::super::restore::cli::{
 };
 use super::super::restore::install::check_owner;
 use super::super::restore::interrupt::{self, Interrupt};
-use super::super::restore::pick::registered;
+use super::super::restore::pick::{checked, registered};
 use super::super::restore::room::Free;
 use super::super::{config, now_unix};
 use super::choose::{self, Newest, Typed, Whose};
@@ -16,7 +16,7 @@ use super::place::{Placed, Placer, backup_id, clear, discard, not_placed, restor
 use crate::db_backup_store::BackupStore;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use jkbase_control::store::{BackupCopy, BackupStatus, DbBackup, Store};
+use jkbase_control::store::{BackupStatus, DbBackup, Store};
 use jkbase_seal::HostKey;
 use std::ffi::OsString;
 use std::io::Write;
@@ -315,14 +315,6 @@ async fn all(
         bail!(ended.join("\n"));
     }
     Ok(())
-}
-
-fn checked(c: &BackupCopy) -> &'static str {
-    match c.verdict {
-        None => "not checked",
-        Some(v) if v.good => "checked good",
-        Some(_) => "checked BAD",
-    }
 }
 
 fn report(

@@ -118,6 +118,7 @@ mod tests {
                     ..Versions::default()
                 },
                 listed: None,
+                kept: None,
                 alerts: vec![],
                 large_deletion: None,
             };

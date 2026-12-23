@@ -104,7 +104,7 @@ pub fn next(inv: &Inventory, item: &Item, n: &Notes, now: u64) -> Option<(u32, D
 
 /// The notes as a report tells them. A copy the listing shows to have lost something, with that
 /// not noted (no whole listing, no time to rely on, no room for the notes), has no verdict.
-pub fn as_told(notes: &Notes, inv: &Inventory) -> Notes {
+pub fn as_listed(notes: &Notes, inv: &Inventory) -> Notes {
     let mut out = notes.clone();
     for c in inv.copies.iter().filter(|c| c.side == Side::Nightly) {
         let Some(note) = out.copies.get_mut(&c.name) else {

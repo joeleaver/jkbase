@@ -16,7 +16,8 @@ use crate::rules::{self, Plan, Verdicts};
 use crate::view::{CLOCK_SLACK, DAY, FileVersion, Inventory, Side, label, plain};
 use jkbase_backup::names;
 use jkbase_backup::report::{
-    Alert, CopyName, Deletion, Email, FileIds, KeeperReport, MAX_REPORT, Verdict, Versions,
+    Alert, CopyName, Deletion, Email, FileIds, Held, KeeperReport, Kept, MAX_REPORT, Verdict,
+    Versions,
 };
 use jkbase_seal::ObjectId;
 use serde::Serialize;
@@ -375,10 +376,30 @@ pub fn report(
         gone_others: gone.others,
         deleting,
         listed: (inv.nightly_listed && fits).then(|| FileIds::new(left)),
+        kept: (inv.nightly_listed && inv.hourly_listed && inv.gaps.is_empty()).then(|| Kept {
+            nightly: held(inv, Side::Nightly),
+            hourly: held(inv, Side::Hourly),
+        }),
         alerts,
         large_deletion: said.email,
     };
     (report, problems)
+}
+
+/// What `side` still holds.
+fn held(inv: &Inventory, side: Side) -> Held {
+    let files = inv.files.iter().filter(|f| f.side == side && !f.gone);
+    let copies = inv.copies.iter().filter(|c| c.side == side && !c.gone);
+    let mut h = Held::default();
+    for f in files {
+        h.files += 1;
+        h.bytes += f.at.size;
+    }
+    for c in copies {
+        h.copies += 1;
+        h.bytes += c.at.size;
+    }
+    h
 }
 
 fn lines(mut all: Vec<String>) -> Vec<String> {

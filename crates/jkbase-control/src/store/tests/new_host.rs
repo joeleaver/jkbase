@@ -281,6 +281,8 @@ const FATES: &[(&str, Fate)] = {
         // What an owner used stays used, so its level holds, and who was told of it.
         ("backup_limit_state", Kept),
         ("backup_limit_notices", Kept),
+        // The keeper numbers its reports on whatever host reads them.
+        ("keeper_state", Kept),
         ("projects_by_owner", Kept),
         ("slow_sets", Kept),
         ("slow_ledger", Kept),

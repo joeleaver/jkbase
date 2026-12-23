@@ -1,26 +1,82 @@
-//! A copy that loses a file and gets it back, day by day, as the server takes it: which goes by
-//! dates, and never hears of what the keeper knows besides.
+//! A copy that loses a file and gets it back, day by day, as the server's own code takes it: which
+//! goes by dates, and never hears of what the keeper knows besides.
 
 use super::*;
 use crate::checker::Checker;
 use jkbase_backup::report::Deletion;
+use jkbase_control::store::{Project, ProjectState, SentObject, Store};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-/// The server's rule: a verdict no newer than the one it has is ignored.
-#[derive(Clone, Default)]
-struct Server(Option<(bool, u64)>);
+/// The server's own catalogue, holding one copy of a project's files, and its rules for a report.
+struct Server {
+    store: Store,
+    item: ItemId,
+    copy: CopyName,
+    _dir: tempfile::TempDir,
+}
 
 impl Server {
-    fn reads(&mut self, r: &KeeperReport, c: &Sent) {
-        if let Some(v) = r.verdicts.iter().find(|v| v.copy == c.name)
-            && self.0.is_none_or(|(_, at)| at < v.checked_unix)
-        {
-            self.0 = Some((v.good, v.checked_unix));
+    fn of(c: &Sent) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        let project = Project {
+            id: "p".into(),
+            name: "p".into(),
+            tenant_id: Some("t".into()),
+            current_version: None,
+            state: ProjectState::Stopped,
+            vm_ip: None,
+            domains: vec![],
+            generation: None,
+            offsite_backup: false,
+        };
+        store.create_project(&project).unwrap();
+        let generation = store.project_generation("p").unwrap().unwrap();
+        let item = store
+            .backup_item("p", &generation, ItemKind::Files, "files")
+            .unwrap();
+        let sent = SentObject {
+            name: c.name.record.clone(),
+            version_id: c.name.version_id.clone(),
+        };
+        let nightly = jkbase_control::store::CopySchedule::Nightly;
+        store
+            .record_files_copy(&item, sent, c.uploaded, 1, nightly, None)
+            .unwrap();
+        Self {
+            store,
+            item,
+            copy: c.name.clone(),
+            _dir: dir,
         }
     }
 
+    /// As its watch does: which copies are there, then the verdicts.
+    fn reads(&self, r: &KeeperReport) {
+        self.store.record_copies_there(r).unwrap();
+        let ours = r.verdicts.iter().filter(|v| v.copy == self.copy);
+        let rows: Vec<_> = ours
+            .map(|v| {
+                let c = &v.copy;
+                (&*c.record, &*c.version_id, v.good, v.checked_unix)
+            })
+            .collect();
+        self.store.record_copy_verdicts(&rows).unwrap();
+    }
+
+    /// Whether it is good and when it was checked, if that is known.
+    fn verdict(&self) -> Option<(bool, u64)> {
+        let copy = self.store.list_backup_copies(&self.item).unwrap().remove(0);
+        assert_eq!(copy.absent, None);
+        copy.verdict.map(|v| (v.good, v.checked_unix))
+    }
+
     fn good(&self) -> bool {
-        self.0.unwrap().0
+        self.verdict().is_some_and(|v| v.0)
+    }
+
+    fn bad(&self) -> bool {
+        self.verdict().is_some_and(|v| !v.0)
     }
 }
 
@@ -87,8 +143,8 @@ impl Case {
             w.tick(DAY);
         }
         let (copy, key) = sent.swap_remove(0);
-        let mut server = Server::default();
-        server.reads(&w.report(), &copy);
+        let server = Server::of(&copy);
+        server.reads(&w.report());
         assert!(server.good());
         Self {
             w,
@@ -101,7 +157,7 @@ impl Case {
     /// Today's run, by `checker`, and the server's reading of it. Then it is tomorrow.
     async fn day(&mut self, checker: Option<&dyn Checker>) -> Outcome {
         let o = run(&self.w.setup, checker, self.w.now).await.unwrap();
-        self.server.reads(&o.report, &self.copy);
+        self.server.reads(&o.report);
         assert!(self.w.provider.lock().deleted.is_empty());
         self.w.tick(DAY);
         o
@@ -125,13 +181,17 @@ async fn a_copy_whole_again_is_good_again_the_same_day() {
             for day in 0..gone {
                 let now = c.w.now;
                 c.day(Some(&checker)).await;
-                assert_eq!(c.server.0, Some((false, now)), "{older}, day {day}");
+                assert_eq!(c.server.verdict(), Some((false, now)), "{older}, day {day}");
             }
             give(&c.w, &lost);
             for day in 0..there {
                 let back = c.w.now;
                 let o = c.day(Some(&checker)).await;
-                assert!(c.server.good(), "{older}, day {day}: {:?}", c.server.0);
+                assert!(
+                    c.server.good(),
+                    "{older}, day {day}: {:?}",
+                    c.server.verdict()
+                );
                 assert_eq!(o.report.deletion, Deletion::On);
                 if day == 0 {
                     assert_eq!(c.told(&o), Some((true, back)));
@@ -166,7 +226,9 @@ async fn a_copy_whole_again_is_not_good_before_its_check() {
         }));
         let o = c.day(Some(&checker)).await;
         assert!(matches!(o.report.deletion, Deletion::Blocked(_)));
-        assert_eq!(c.told(&o), Some((false, at)));
+        // A listing without the copy says nothing of it, and what was said stands.
+        assert_eq!(c.told(&o), None);
+        assert_eq!(c.server.verdict(), Some((false, at)));
         c.w.provider.lock().faults = None;
         c.day(Some(&checker)).await;
         assert!(c.server.good());
@@ -284,21 +346,23 @@ async fn a_loss_told_by_a_run_cut_off_is_made_good() {
     c.w.tick(DAY);
     c.w.note(retired).await;
     let lost = take(&c.w, &c.key);
-    let (saved, before) = (Saved::of(&c.w), c.server.clone());
+    let (saved, before) = (Saved::of(&c.w), c.w.report());
     let mut told = 0;
     for harm in [Harm::Kill, Harm::Once, Harm::DiskFull] {
         for at in 1.. {
             saved.restore(&mut c.w);
-            c.server = before.clone();
+            c.server = Server::of(&c.copy);
+            c.server.reads(&before);
+            assert!(c.server.good());
             let (_, hit, _) = harmed(&c.w, harm, at).await;
             for r in reports(&c.w) {
-                c.server.reads(&r, &c.copy);
+                c.server.reads(&r);
             }
-            told += usize::from(!c.server.good());
+            told += usize::from(c.server.bad());
             give(&c.w, &lost);
             c.w.tick(DAY);
             c.w.keep().await;
-            c.server.reads(&c.w.report(), &c.copy);
+            c.server.reads(&c.w.report());
             assert!(c.server.good(), "{harm:?} at {at}: {hit:?}");
             if hit.is_none() {
                 break;
@@ -336,17 +400,17 @@ async fn a_copy_never_good_is_checked_once_whole() {
     let mut w = World::new().await;
     let db = ItemId::random();
     let c = w.database(db, "good 1").await;
-    let mut server = Server::default();
+    let server = Server::of(&c);
     let lost = take(&w, &c.files[0].0);
     let o = w.go().await.unwrap();
-    server.reads(&o.report, &c);
-    assert!(!server.good());
+    server.reads(&o.report);
+    assert!(server.bad());
     w.tick(DAY);
     w.database(db, "good 2").await;
     w.go().await.unwrap();
     give(&w, &lost);
     w.tick(DAY);
-    server.reads(&w.keep().await.report, &c);
+    server.reads(&w.keep().await.report);
     assert!(server.good());
 }
 
@@ -384,7 +448,7 @@ async fn a_loss_ends_only_by_a_later_check() {
                 why,
             },
         );
-        let told = losses::as_told(&n, &inv).copies[name]
+        let told = losses::as_listed(&n, &inv).copies[name]
             .checked
             .clone()
             .unwrap();

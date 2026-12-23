@@ -144,7 +144,7 @@ pub(crate) async fn run_by(
             }
         }
     }
-    let told = losses::as_told(&notes, &inv);
+    let told = losses::as_listed(&notes, &inv);
     let shown = rules::plan(&inv, &told.verdicts(), now);
     if clock.is_none() && inv.whole() {
         let more;

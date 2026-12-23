@@ -475,7 +475,8 @@ outside the server, make new OVH and decryption keys for a new keeper, extend th
 **What is left:** an intruder in jkbase-server, or with root, who stays unnoticed for over 30 days can erase every backup. Moving the keeper to its own machine is the fix,
 and should happen before strangers' files depend on this, or sooner if a second server is rented.
 
-The keeper reports to the server what passed and what went, so the catalogue stays true, and the server alerts if no report comes for three days.
+The keeper reports to the server what passed and what went, so the catalogue stays true, and the server alerts if no report comes for three days
+([keeper.md](keeper.md), "What the server does with a report").
 If the keeper stops, nothing is deleted, even after locks run out, because OVH deletes nothing by itself. The same is true if the whole machine is lost.
 
 #### A limit on files that keep changing
