@@ -68,7 +68,7 @@ async fn restore(
     if !status.is_success() {
         bail!(
             "failed to start restore: {}",
-            body["error"].as_str().unwrap_or("unknown error")
+            printable(body["error"].as_str().unwrap_or("unknown error"))
         );
     }
     let Some(restore_id) = body["restore_id"].as_str() else {
@@ -90,16 +90,15 @@ async fn restore(
             reason(&ended)
         );
     }
-    Ok(if ended["same_as_last"] == true {
-        format!(
-            "Restore of '{backup_id}' ended without an error, but the restore before it was of \
-             the same backup, and the database skips the one it restored last: its data is most \
-             likely as it was. To bring this backup back all the same, restore another one first, \
-             then this one."
-        )
-    } else {
-        format!("Restore complete: {backup_id}")
-    })
+    if ended["maybe_skipped"] == true {
+        bail!(
+            "the restore of '{backup_id}' ended without an error, but may have changed nothing: \
+             this database still runs on an older version of its machine, which skips the backup \
+             it restored last and doesn't say so.\nTo be sure, deploy the project, then restore \
+             the backup again."
+        );
+    }
+    Ok(format!("Restore complete: {backup_id}"))
 }
 
 /// Poll until the restore `restore_id` has ended; its last state.
@@ -164,8 +163,8 @@ fn describe(last: &Value) -> Option<String> {
         "done" => format!(
             "Last restore: {backup}, done {}{}",
             at("ended_at_ms"),
-            if last["same_as_last"] == true {
-                " (the same backup as the time before: most likely it changed nothing)"
+            if last["maybe_skipped"] == true {
+                " (but it may have changed nothing: deploy the project, then restore it again)"
             } else {
                 ""
             }
@@ -183,9 +182,10 @@ fn reason(restore: &Value) -> String {
     printable(restore["reason"].as_str().unwrap_or("no reason was given"))
 }
 
-/// Partly a database machine's words: nothing a terminal would act on.
+/// Partly a database machine's words: nothing a terminal would act on, or show out of order. All
+/// that a server sends here is ASCII.
 fn printable(s: &str) -> String {
-    let safe = |c: char| if c.is_control() { '?' } else { c };
+    let safe = |c: char| if matches!(c, ' '..='~') { c } else { '?' };
     s.chars().map(safe).collect()
 }
 
@@ -266,11 +266,12 @@ mod tests {
         let e = run(vec![started(), running(), failed]).await.unwrap_err();
         assert!(e.starts_with("the restore failed: disk?[2J full\n"), "{e}");
 
-        let mut same = state("r1", "done");
-        same.1["same_as_last"] = json!(true);
-        let ok = run(vec![started(), same]).await.unwrap();
-        assert!(ok.contains("skips the one it restored last"), "{ok}");
-        assert!(!ok.contains("complete"), "{ok}");
+        let mut skipped = state("r1", "done");
+        skipped.1["maybe_skipped"] = json!(true);
+        let e = run(vec![started(), skipped]).await.unwrap_err();
+        assert!(e.contains("may have changed nothing"), "{e}");
+        assert!(e.contains("deploy the project"), "{e}");
+        assert!(!e.contains("omplete"), "{e}");
     }
 
     #[tokio::test]
@@ -323,16 +324,16 @@ mod tests {
     fn the_last_restore_in_a_line() {
         assert_eq!(describe(&Value::Null), None);
         let mut r = json!({ "backup_id": "b", "status": "failed", "started_at_ms": 1000,
-            "ended_at_ms": 2000, "reason": "a\nb" });
+            "ended_at_ms": 2000, "reason": "a\nb\u{202e}c\u{200b}\u{2066}" });
         let line = describe(&r).unwrap();
         assert!(line.starts_with("Last restore: b, FAILED "), "{line}");
-        assert!(line.ends_with(": a?b"), "{line}");
+        assert!(line.ends_with(": a?b?c??"), "{line}");
         for (status, word) in [("running", "running since"), ("done", "done")] {
             r["status"] = json!(status);
             assert!(describe(&r).unwrap().contains(word));
         }
         r["status"] = json!("done");
-        r["same_as_last"] = json!(true);
+        r["maybe_skipped"] = json!(true);
         assert!(describe(&r).unwrap().contains("changed nothing"));
         r["status"] = json!("something new");
         assert_eq!(describe(&r), None);

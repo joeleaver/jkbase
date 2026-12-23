@@ -49,6 +49,10 @@ pub const AGENT_PROTOCOL_VERSION: u32 = 1;
 /// The header the agent stamps its [`AGENT_PROTOCOL_VERSION`] into on health responses.
 pub const AGENT_PROTOCOL_HEADER: &str = "X-Jkbase-Agent-Proto";
 
+/// On the agent's answer to `/_jkbase/db/restore`: its `ok` means that the backup was restored, also
+/// if it is the one restored last. An agent without it says `ok` too when the engine skipped that.
+pub const DB_RESTORE_REPEATS_HEADER: &str = "x-jkbase-db-restore-repeats";
+
 /// The path segment that names the agent's host-only control namespace (`/_jkbase/health`,
 /// `/logs`, `/sync`, `/resync-clock`, `/db*`). The host reaches these by connecting straight to
 /// the VM; they are never a public address. The public proxy refuses ANY request whose first

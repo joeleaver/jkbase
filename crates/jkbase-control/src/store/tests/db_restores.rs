@@ -55,7 +55,10 @@ fn a_restore_is_on_record_from_its_start_to_its_end() {
     let b = begin(&s, "b2");
     assert_ne!(b.restore_id, a.restore_id);
     assert_eq!(last(&s).reason, None, "nothing of the one before");
-    assert!(s.end_db_restore("p", &b.restore_id, Ok(())).unwrap());
+    assert!(
+        s.end_db_restore("p", &b.restore_id, Ok(Restored::Yes))
+            .unwrap()
+    );
     assert_eq!(last(&s).status, RestoreStatus::Done);
     assert!(
         !s.end_db_restore("p", &b.restore_id, Err("late")).unwrap(),
@@ -107,12 +110,18 @@ fn a_restore_outlives_neither_its_project_nor_its_owner() {
         project(&s, "p", "new-owner");
         assert_eq!(s.last_db_restore("p").unwrap(), None);
         // The old one ends late: before the new owner's first, and during it.
-        assert!(!s.end_db_restore("p", &old.restore_id, Ok(())).unwrap());
+        assert!(
+            !s.end_db_restore("p", &old.restore_id, Ok(Restored::Yes))
+                .unwrap()
+        );
         assert_eq!(s.last_db_restore("p").unwrap(), None);
         let RestoreStart::Started(new) = s.begin_db_restore("p", "new-owner", "c").unwrap() else {
             panic!("the deleted project's restore holds nothing up");
         };
-        assert!(!s.end_db_restore("p", &old.restore_id, Ok(())).unwrap());
+        assert!(
+            !s.end_db_restore("p", &old.restore_id, Ok(Restored::Yes))
+                .unwrap()
+        );
         assert_eq!(last(&s), new);
     }
 }
@@ -131,7 +140,8 @@ fn what_was_running_at_boot_failed() {
     let (s, _d) = store();
     assert!(s.fail_running_db_restores("restarted").unwrap().is_empty());
     let done = begin(&s, "b");
-    s.end_db_restore("p", &done.restore_id, Ok(())).unwrap();
+    s.end_db_restore("p", &done.restore_id, Ok(Restored::Yes))
+        .unwrap();
     project(&s, "q", "t");
     s.begin_db_restore("q", "t", "b").unwrap();
 
@@ -144,27 +154,72 @@ fn what_was_running_at_boot_failed() {
     assert!(q.ended_at_ms.is_some());
 }
 
-/// The engine skips it, and only then: never said of what isn't known to be the same.
 #[test]
-fn the_same_backup_again_is_told_apart() {
+fn a_restore_that_may_have_been_skipped_is_told_apart() {
     let (s, _d) = store();
-    let run = |backup: &str, outcome| {
-        let r = begin(&s, backup);
+    let run = |outcome| {
+        let r = begin(&s, "b");
+        assert!(!r.maybe_skipped, "nothing of the one before");
         s.end_db_restore("p", &r.restore_id, outcome).unwrap();
-        r.same_as_last
+        (last(&s).status, last(&s).maybe_skipped)
     };
-    assert!(!run("b1", Ok(())), "the first");
-    assert!(run("b1", Ok(())));
-    assert!(run("b1", Err("x")));
-    assert!(
-        !run("b1", Ok(())),
-        "after a failure anything may be in there"
-    );
-    assert!(!run("b2", Ok(())), "another backup");
-    s.record_db_dropped("p").unwrap();
-    assert!(!run("b2", Ok(())), "no database on record");
-    assert!(!run("b2", Ok(())), "none on record, twice");
-    s.set_deployed_tier("p", "colocated").unwrap();
-    assert!(!run("b2", Ok(())), "a new database");
-    assert!(run("b2", Ok(())));
+    let done = RestoreStatus::Done;
+    assert_eq!(run(Ok(Restored::MaybeSkipped)), (done, true));
+    assert_eq!(run(Ok(Restored::Yes)), (done, false));
+    assert_eq!(run(Err("x")), (RestoreStatus::Failed, false));
+}
+
+fn raw(s: &Store, id: &str) -> Vec<u8> {
+    let table = s.db.begin_read().unwrap().open_table(DB_RESTORES).unwrap();
+    table.get(id).unwrap().unwrap().value().to_vec()
+}
+
+fn put_raw(s: &Store, id: &str, row: &[u8]) {
+    let txn = s.db.begin_write().unwrap();
+    txn.open_table(DB_RESTORES)
+        .unwrap()
+        .insert(id, row)
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+/// A server from before the table deletes a project and leaves its row.
+#[test]
+fn a_row_left_by_an_older_server_is_not_the_next_owners() {
+    let (s, _d) = store();
+    let old = begin(&s, "b");
+    let left = raw(&s, "p");
+    assert!(s.delete_project("p").unwrap());
+    put_raw(&s, "p", &left);
+    project(&s, "p", "new-owner");
+
+    assert_eq!(s.last_db_restore("p").unwrap(), None);
+    let late = s.end_db_restore("p", &old.restore_id, Ok(Restored::Yes));
+    assert!(!late.unwrap());
+    let started = s.begin_db_restore("p", "new-owner", "c").unwrap();
+    let RestoreStart::Started(new) = started else {
+        panic!("the old owner's restore holds nothing up: {started:?}");
+    };
+    assert_eq!(last(&s), new);
+}
+
+#[test]
+fn a_row_that_cannot_be_read_holds_nobody_up() {
+    let (s, _d) = store();
+    for id in ["a", "z"] {
+        project(&s, id, "t");
+    }
+    put_raw(&s, "p", b"{");
+    // On either side of it.
+    for id in ["a", "z"] {
+        s.begin_db_restore(id, "t", "b").unwrap();
+    }
+    assert_eq!(s.fail_running_db_restores("restarted").unwrap().len(), 2);
+    for id in ["a", "z"] {
+        let row = s.last_db_restore(id).unwrap().unwrap();
+        assert_eq!(row.status, RestoreStatus::Failed);
+    }
+    assert_eq!(s.last_db_restore("p").unwrap(), None);
+    let row = begin(&s, "b");
+    assert_eq!(last(&s), row);
 }

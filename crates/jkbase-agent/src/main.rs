@@ -4,6 +4,7 @@ mod clock;
 mod console;
 mod db_engine;
 mod db_reach;
+mod db_restore;
 use db_reach::{DB_LEG_MAX_CONNS, RHYPEDB_HTTP_PORT, RHYPEDB_TCP_PORT, db_leg_loopback_proxy};
 mod container_supervisor;
 mod dmverity;

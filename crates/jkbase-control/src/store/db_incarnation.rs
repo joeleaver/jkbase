@@ -23,7 +23,8 @@ pub struct DbIncarnation {
     pub incarnation: String,
 }
 
-fn current_generation(txn: &impl ReadTxn, project_id: &str) -> Result<Option<String>> {
+/// The generation of the project that `project_id` names now, if any.
+pub(super) fn current_generation(txn: &impl ReadTxn, project_id: &str) -> Result<Option<String>> {
     Ok(match txn.read_table(PROJECTS)?.get(project_id)? {
         Some(v) => serde_json::from_slice::<Project>(v.value())?.generation,
         None => None,

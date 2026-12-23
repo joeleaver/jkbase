@@ -5,8 +5,12 @@
 //!   directory. Beginning one while another runs is refused in the transaction that would write it.
 //! - **A restore ends only its own row** (by `restore_id`): one that outlives its project, or a
 //!   server that gave it up, changes nothing of whoever came after.
-//! - The row goes in the transaction that deletes the project, so a re-registered id shows its new
-//!   owner nothing. A dropped database keeps it: the restore it may have cut off must still end.
+//! - **A row is its project's, not its id's.** It goes in the transaction that deletes the project,
+//!   and carries the project's generation, as a server from before this table deletes without it: a
+//!   re-registered id shows its new owner nothing. A dropped database keeps it: the restore it may
+//!   have cut off must still end.
+//! - **A row that can't be read is no row** (it is logged): it must hold up neither its project's
+//!   next restore nor, at boot, the other projects'.
 
 use super::*;
 
@@ -29,11 +33,20 @@ pub struct DbRestore {
     pub ended_at_ms: Option<u64>,
     /// Why it failed, in words fit for the owner.
     pub reason: Option<String>,
-    /// The restore before it brought this same backup into this same database, and went well. The
-    /// engine skips the backup it restored last. `false` when that isn't known.
-    pub same_as_last: bool,
-    /// The database restored into ([`DbIncarnation::incarnation`]), if one was on record.
-    db_incarnation: Option<String>,
+    /// It ended without an error, but may have changed nothing ([`Restored::MaybeSkipped`]).
+    pub maybe_skipped: bool,
+    /// The project incarnation it is of ([`Project::generation`]).
+    project_generation: Option<String>,
+}
+
+/// How a restore that didn't fail ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restored {
+    /// The database holds the backup.
+    Yes,
+    /// The guest's agent is one that lets the engine skip the backup it restored last, and doesn't
+    /// say whether it did.
+    MaybeSkipped,
 }
 
 /// What [`Store::begin_db_restore`] did.
@@ -46,14 +59,28 @@ pub enum RestoreStart {
     NoProject,
 }
 
-fn read(
-    table: &impl ReadableTable<&'static str, &'static [u8]>,
-    id: &str,
-) -> Result<Option<DbRestore>> {
-    Ok(match table.get(id)? {
-        Some(v) => Some(serde_json::from_slice(v.value())?),
-        None => None,
-    })
+fn parse(id: &str, row: &[u8]) -> Option<DbRestore> {
+    serde_json::from_slice(row)
+        .inspect_err(
+            |e| tracing::warn!(project = %id, error = %e, "db restore row can't be read; ignored"),
+        )
+        .ok()
+}
+
+/// The last restore of `id`'s current incarnation.
+fn read_in(txn: &impl ReadTxn, id: &str) -> Result<Option<DbRestore>> {
+    let table = txn.read_table(DB_RESTORES)?;
+    let Some(row) = table.get(id)? else {
+        return Ok(None);
+    };
+    let generation = db_incarnation::current_generation(txn, id)?;
+    Ok(parse(id, row.value()).filter(|r| r.project_generation == generation))
+}
+
+fn write_in(txn: &redb::WriteTransaction, id: &str, row: &DbRestore) -> Result<()> {
+    txn.open_table(DB_RESTORES)?
+        .insert(id, serde_json::to_vec(row)?.as_slice())?;
+    Ok(())
 }
 
 /// Forget `project_id`'s last restore inside `txn` (its project is being deleted).
@@ -74,34 +101,20 @@ impl Store {
         if !Self::project_owned_in(&txn, project_id, tenant_id)? {
             return Ok(RestoreStart::NoProject);
         }
-        let db_incarnation = db_incarnation::current_in(&txn, project_id)?.map(|i| i.incarnation);
-        let row = {
-            let mut table = txn.open_table(DB_RESTORES)?;
-            let last = read(&table, project_id)?;
-            if last
-                .as_ref()
-                .is_some_and(|l| l.status == RestoreStatus::Running)
-            {
-                return Ok(RestoreStart::Busy);
-            }
-            let row = DbRestore {
-                restore_id: format!("rst_{}", projects::mint_generation()),
-                backup_id: backup_id.to_string(),
-                status: RestoreStatus::Running,
-                started_at_ms: auth::timestamp_ms(),
-                ended_at_ms: None,
-                reason: None,
-                same_as_last: last.is_some_and(|l| {
-                    l.status == RestoreStatus::Done
-                        && l.backup_id == backup_id
-                        && l.db_incarnation.is_some()
-                        && l.db_incarnation == db_incarnation
-                }),
-                db_incarnation,
-            };
-            table.insert(project_id, serde_json::to_vec(&row)?.as_slice())?;
-            row
+        if read_in(&txn, project_id)?.is_some_and(|l| l.status == RestoreStatus::Running) {
+            return Ok(RestoreStart::Busy);
+        }
+        let row = DbRestore {
+            restore_id: format!("rst_{}", projects::mint_generation()),
+            backup_id: backup_id.to_string(),
+            status: RestoreStatus::Running,
+            started_at_ms: auth::timestamp_ms(),
+            ended_at_ms: None,
+            reason: None,
+            maybe_skipped: false,
+            project_generation: db_incarnation::current_generation(&txn, project_id)?,
         };
+        write_in(&txn, project_id, &row)?;
         txn.commit()?;
         Ok(RestoreStart::Started(row))
     }
@@ -112,25 +125,22 @@ impl Store {
         &self,
         project_id: &str,
         restore_id: &str,
-        outcome: Result<(), &str>,
+        outcome: Result<Restored, &str>,
     ) -> Result<bool> {
         let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(DB_RESTORES)?;
-            let Some(mut row) = read(&table, project_id)?
-                .filter(|r| r.restore_id == restore_id && r.status == RestoreStatus::Running)
-            else {
-                return Ok(false);
-            };
-            row.end(outcome);
-            table.insert(project_id, serde_json::to_vec(&row)?.as_slice())?;
-        }
+        let Some(mut row) = read_in(&txn, project_id)?
+            .filter(|r| r.restore_id == restore_id && r.status == RestoreStatus::Running)
+        else {
+            return Ok(false);
+        };
+        row.end(outcome);
+        write_in(&txn, project_id, &row)?;
         txn.commit()?;
         Ok(true)
     }
 
     pub fn last_db_restore(&self, project_id: &str) -> Result<Option<DbRestore>> {
-        read(&self.db.begin_read()?.open_table(DB_RESTORES)?, project_id)
+        read_in(&self.db.begin_read()?, project_id)
     }
 
     /// Fail every restore on record as running, for `reason`: at boot nothing drives one any more.
@@ -138,19 +148,17 @@ impl Store {
     pub fn fail_running_db_restores(&self, reason: &str) -> Result<Vec<(String, DbRestore)>> {
         let txn = self.db.begin_write()?;
         let mut cut_off = Vec::new();
-        {
-            let mut table = txn.open_table(DB_RESTORES)?;
-            for entry in table.iter()? {
-                let (id, row) = entry?;
-                let row: DbRestore = serde_json::from_slice(row.value())?;
-                if row.status == RestoreStatus::Running {
-                    cut_off.push((id.value().to_string(), row));
-                }
+        for entry in txn.open_table(DB_RESTORES)?.iter()? {
+            let (id, row) = entry?;
+            if let Some(row) = parse(id.value(), row.value())
+                && row.status == RestoreStatus::Running
+            {
+                cut_off.push((id.value().to_string(), row));
             }
-            for (id, row) in &mut cut_off {
-                row.end(Err(reason));
-                table.insert(id.as_str(), serde_json::to_vec(row)?.as_slice())?;
-            }
+        }
+        for (id, row) in &mut cut_off {
+            row.end(Err(reason));
+            write_in(&txn, id, row)?;
         }
         txn.commit()?;
         Ok(cut_off)
@@ -158,12 +166,13 @@ impl Store {
 }
 
 impl DbRestore {
-    fn end(&mut self, outcome: Result<(), &str>) {
+    fn end(&mut self, outcome: Result<Restored, &str>) {
         self.status = match outcome {
-            Ok(()) => RestoreStatus::Done,
+            Ok(_) => RestoreStatus::Done,
             Err(_) => RestoreStatus::Failed,
         };
         self.ended_at_ms = Some(auth::timestamp_ms());
+        self.maybe_skipped = outcome == Ok(Restored::MaybeSkipped);
         self.reason = outcome.err().map(str::to_string);
     }
 }

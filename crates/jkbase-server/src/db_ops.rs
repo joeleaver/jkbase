@@ -57,9 +57,23 @@ pub(crate) async fn connect_agent_db_upgrade(
     path: &str,
     proto: &str,
 ) -> Result<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
+    let stream = connect_agent_socket((db.vm_ip.as_str(), 80u16)).await?;
+    let (upgraded, _) = upgrade_agent(stream, db, path, proto).await?;
+    Ok(upgraded)
+}
+
+/// [`connect_agent_db_upgrade`] over the connected `stream`, and the headers of the agent's `101`.
+pub(crate) async fn upgrade_agent(
+    stream: tokio::net::TcpStream,
+    db: &DbReach,
+    path: &str,
+    proto: &str,
+) -> Result<(
+    hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>,
+    hyper::HeaderMap,
+)> {
     use http_body_util::Full;
     use hyper::body::Bytes;
-    let stream = connect_agent_socket((db.vm_ip.as_str(), 80u16)).await?;
     let io = hyper_util::rt::TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
@@ -80,10 +94,11 @@ pub(crate) async fn connect_agent_db_upgrade(
     if resp.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
         anyhow::bail!("agent refused {path} upgrade ({})", resp.status());
     }
+    let headers = std::mem::take(resp.headers_mut());
     let upgraded = hyper::upgrade::on(&mut resp)
         .await
         .context("agent upgrade")?;
-    Ok(hyper_util::rt::TokioIo::new(upgraded))
+    Ok((hyper_util::rt::TokioIo::new(upgraded), headers))
 }
 
 /// Pull a backup: wake the VM, relay the tar out of the agent, validate + store it, return
@@ -194,7 +209,7 @@ const AGENT_KEEPALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new()
 
 /// The ONE way the host opens a DB socket to an agent: connect, then arm [`AGENT_KEEPALIVE`], so no
 /// host→agent DB path can forget it.
-async fn connect_agent_socket(
+pub(crate) async fn connect_agent_socket(
     addr: impl tokio::net::ToSocketAddrs,
 ) -> Result<tokio::net::TcpStream> {
     let stream = tokio::net::TcpStream::connect(addr)

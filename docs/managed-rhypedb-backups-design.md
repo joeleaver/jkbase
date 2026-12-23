@@ -46,6 +46,12 @@
   **crash-safe** (an in-progress marker resumes an interrupted restore). Snapshot identity =
   `created_at_ms` + `max_version` (mount-path independent).
 
+The no-op is for a respawn. An owner who restores the same backup again wants what was written since undone, so the
+agent removes the sentinel before it stages a snapshot (never while one is staged: any respawn would restore it over live
+data), and answers `ok` only if the engine wrote it again. It says so with a header on its `101`
+(`x-jkbase-db-restore-repeats`); without that header the agent is an older one, and the server records the restore as
+`maybe_skipped`. One restore runs at a time in the guest too: the host may have given up on one that still runs there.
+
 Consequence: **restore is always an in-guest operation.** The host ferries only the opaque tar; the
 agent untars into `/mnt/data` and rhypedb does the destructive restore under its own single-writer
 guard. The host never parses the tar and never writes the guest FS.
@@ -75,6 +81,7 @@ guard. The host never parses the tar and never writes the guest FS.
   jkbase-server executor ── get_object(tar) ─▶ connect vm_ip:80 /_jkbase/db-restore (secret, streaming)
                                         │
                         agent ── untar → /mnt/data/volumes/rhypedb-restore/<id>  (in-guest, bounded)
+                                     ── drop the engine's `RESTORE_DONE` sentinel, then publish the snapshot
                                      ── stop rhypedb (supervisor-coordinated)
                                      ── respawn rhypedb with RHYPEDB_RESTORE_FROM=<dir> (+_FORCE)
                                         │  rhypedb restore-on-boot: validate → clear → copy → sentinel
@@ -118,7 +125,7 @@ file of the same name can't forge it. The token is injected only into rhypedb's 
   - `POST /projects/{id}/db/restore` `{backup_id}` → owner-check → resolve backup via catalog (**not**
     a caller-supplied key) → `db_restore_callback` → `{status:"started", backup_id, restore_id}`; 409 while another runs.
   - `GET  /projects/{id}/db/restore` → owner-check → the last restore (running / done / failed, times, a short printable
-    reason), or `null`. One row per project (`DB_RESTORES`), which is also the claim; a boot fails one left running.
+    reason, `maybe_skipped`), or `null`. One row per project (`DB_RESTORES`), which is also the claim; a boot fails one left running.
 - Teardown (`delete_project` / transfer) also purges `delete_db_admin_token` + `delete_all_db_backups`
   **and** the backup blobs (via a callback to the platform store) — a recreated same-slug project must
   not inherit a prior tenant's snapshots.
