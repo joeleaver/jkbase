@@ -280,3 +280,26 @@ async fn opening_a_layout_4_index_dates_what_is_queued() {
     let s = ObjectStore::open(&dir).unwrap();
     assert_eq!(s.waiting_files().await.unwrap().since_unix, Some(1_000));
 }
+
+/// The first open of a layout-5 index stamps it and moves nothing: what waited keeps its place
+/// and since when. A server from before unreadable files were marked refuses it from then on.
+#[tokio::test]
+async fn opening_a_layout_5_index_only_stamps_it() {
+    use crate::index::{LAYOUT, LAYOUT_V5};
+    let (dir, s) = store("wait-layout-5").await;
+    for k in ["a", "b"] {
+        put(&s, k, k.as_bytes()).await;
+    }
+    wait_since(&s, "a", 1_000);
+    let before = s.waiting_files().await.unwrap();
+    assert_eq!((before.files, before.since_unix), (2, Some(1_000)));
+    let places = s.inner.index.backup_recount().unwrap().1.queue;
+    s.inner.index.set_layout(LAYOUT_V5).unwrap();
+    drop(s);
+    let s = ObjectStore::open(&dir).unwrap();
+    let stamp = s.inner.index.layout().unwrap();
+    assert!(stamp == LAYOUT && stamp > LAYOUT_V5);
+    assert_eq!(s.waiting_files().await.unwrap(), before);
+    assert_eq!(s.inner.index.backup_recount().unwrap().1.queue, places);
+    assert_backup_exact(&s);
+}
