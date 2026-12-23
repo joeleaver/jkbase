@@ -79,7 +79,7 @@ use super::files_ledger::{Held, SWEEP, hand_over, let_go, sweep_page};
 use super::files_resolve::{Resolved, resolve};
 use super::now_unix;
 pub(crate) use super::send_version::sent_segment;
-use super::send_version::{Retries, Sent, send_version, unreadable};
+use super::send_version::{Retries, Sent, sealed_bytes, send_version, unreadable};
 use crate::objectstore_service::ObjectStoreService;
 use crate::slow_remote::keys::{self, MoverKeys};
 use anyhow::{Context, Result};
@@ -87,7 +87,7 @@ use jkbase_backup::Sender;
 use jkbase_common::backup::WaitingWhy;
 use jkbase_control::project_gate::ProjectWriteGuard;
 use jkbase_control::store::{LedgerOwner, Store};
-use jkbase_objectstore::{BackupJob, MarkOutcome, ObjectStore, SegRef};
+use jkbase_objectstore::{BackupJob, ObjectStore};
 use jkbase_seal::DataKey;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -181,8 +181,12 @@ pub(crate) struct SendReport {
     pub(crate) stale: u64,
     /// Versions that failed to send, but for unreadable ones.
     pub(crate) failed: u64,
-    /// Live versions whose bytes couldn't be read here.
+    /// Live versions whose bytes couldn't be read here, or weren't those stored.
     pub(crate) unreadable: u64,
+    /// Those of them that weren't.
+    pub(crate) altered: u64,
+    /// Of `named`, those nothing recorded could be checked against.
+    pub(crate) unchecked: u64,
     /// The owner's limit refused the next version, of this many sealed bytes.
     pub(crate) refused: Option<u64>,
     /// The pass's limits ended it with more to send, sweep or resolve. What it did stays done;
@@ -480,7 +484,7 @@ pub(crate) async fn send_project(
         if fresh.is_empty() {
             break;
         }
-        for job in fresh {
+        for mut job in fresh {
             if in_a_row >= MAX_FAILURES_IN_A_ROW {
                 break 'pass;
             }
@@ -502,19 +506,10 @@ pub(crate) async fn send_project(
             passed.insert((job.bucket.clone(), job.key.clone(), job.change));
             let start = Instant::now();
             let files_before = report.files;
-            let todo: Vec<&SegRef> = job
-                .segments
-                .iter()
-                .filter(|s| !job.uploaded.contains(&s.id))
-                .collect();
-            let mut bytes = 0u64;
-            for s in &todo {
-                bytes = bytes.saturating_add(jkbase_seal::sealed_len(s.size)?);
-            }
             let opened = tokio::select! {
                 biased;
                 _ = gate.draining() => None,
-                o = unreadable(store, &job, &todo) => Some(o),
+                o = unreadable(store, &mut job) => Some(o),
             };
             let mut held = None;
             let sent = match opened {
@@ -530,7 +525,8 @@ pub(crate) async fn send_project(
                             break 'pass;
                         }
                     }
-                    if !todo.is_empty() {
+                    if job.uploaded.len() < job.segments.len() {
+                        let bytes = sealed_bytes(&job)?;
                         held = Held::take(ctx.control, inc.owner(), bytes, 1)?;
                         if held.is_none() {
                             report.refused = Some(bytes);
@@ -544,14 +540,14 @@ pub(crate) async fn send_project(
                         // journalled; the let-go below counts it and every file sent for the
                         // version.
                         _ = gate.draining() => None,
-                        s = send_version(ctx.sender, store, key, &job, &todo, &mut report) => {
+                        s = send_version(ctx.sender, store, key, job.clone(), &mut report) => {
                             Some(s)
                         }
                     }
                 }
             };
             let sent = match sent {
-                Some(Ok(Sent::Marked(outcome))) => {
+                Some(Ok(Sent::Marked)) => {
                     match hand_over(ctx.control, store, inc).await {
                         Ok(changed) => report.ledger |= changed,
                         Err(e) => {
@@ -564,11 +560,6 @@ pub(crate) async fn send_project(
                     }
                     drop(held);
                     in_a_row = 0;
-                    match outcome {
-                        MarkOutcome::Named => report.named += 1,
-                        MarkOutcome::AlreadyNamed => {}
-                        MarkOutcome::Stale => report.stale += 1,
-                    }
                     continue;
                 }
                 Some(Ok(Sent::Unread(u))) => Some(Ok(u)),
@@ -598,7 +589,7 @@ pub(crate) async fn send_project(
                     break 'pass;
                 }
                 Some(Ok(u)) => {
-                    if !store.note_unreadable(&job, Some(retries.now)).await? {
+                    if !u.note(store, &job, retries.now).await? {
                         // An overwrite or a delete reclaimed it: the tenant's change, no failure.
                         report.stale += 1;
                         continue;
@@ -606,11 +597,7 @@ pub(crate) async fn send_project(
                     if marked {
                         retries.failed(start.elapsed());
                     }
-                    report.unreadable += 1;
-                    if report.unreadable == 1 {
-                        warn!(project = %inc.id, segment = %u.segment, error = %u.error,
-                            "off-host files: a file can't be read from this server's disk, so it can't be backed up; others the pass finds are only counted");
-                    }
+                    u.report(&inc.id, &mut report);
                     if !job.uploaded.is_empty() || report.files > files_before {
                         keep_loose(state, inc, job);
                     }
@@ -646,11 +633,19 @@ fn keep_loose(state: &mut FilesState, inc: &Incarnation, job: BackupJob) {
 fn log_pass(pid: &str, r: &SendReport) {
     if r.named + r.stale + r.failed + r.unreadable > 0 || r.refused.is_some() || r.resolved.any() {
         info!(project = %pid, named = r.named, files = r.files, bytes = r.bytes,
-            stale = r.stale, failed = r.failed, unreadable = r.unreadable, refused = ?r.refused,
+            stale = r.stale, failed = r.failed, unreadable = r.unreadable, altered = r.altered,
+            unchecked = r.unchecked, refused = ?r.refused,
             resolved = ?r.resolved, "off-host files: pass");
+    }
+    if r.unchecked > 0 {
+        warn!(project = %pid, files = r.unchecked,
+            "off-host files: files were backed up with nothing recorded to check their bytes against: whether they are as they were stored isn't known");
     }
 }
 
+#[cfg(test)]
+#[path = "files_send_altered_tests.rs"]
+mod altered_tests;
 #[cfg(test)]
 #[path = "files_send_fair_tests.rs"]
 mod fair_tests;

@@ -24,7 +24,7 @@ pub(crate) enum Damage {
 }
 use Damage::{Cut, Lost, Unread};
 
-fn segment_file(r: &Rig, id: &str, segment: &str) -> PathBuf {
+pub(super) fn segment_file(r: &Rig, id: &str, segment: &str) -> PathBuf {
     fn find(dir: &Path, name: &str) -> Option<PathBuf> {
         std::fs::read_dir(dir).unwrap().find_map(|e| {
             let path = e.unwrap().path();
@@ -37,7 +37,7 @@ fn segment_file(r: &Rig, id: &str, segment: &str) -> PathBuf {
     find(&r.data_dir().join("objectstore").join(id), segment).unwrap()
 }
 
-async fn job(store: &ObjectStore, key: &str) -> BackupJob {
+pub(super) async fn job(store: &ObjectStore, key: &str) -> BackupJob {
     let jobs = store.next_backup_batch(1_000).await.unwrap();
     jobs.into_iter().find(|j| j.key == key).unwrap()
 }
@@ -64,7 +64,7 @@ async fn fault(r: &Rig, key: &str, how: Option<ReadFault>) {
         .set_read_fault(&job.segments.last().unwrap().id, how);
 }
 
-async fn left(r: &Rig) -> Vec<String> {
+pub(super) async fn left(r: &Rig) -> Vec<String> {
     let jobs = r.store.next_backup_batch(1_000).await.unwrap();
     jobs.into_iter().map(|j| j.key).collect()
 }
@@ -76,7 +76,7 @@ async fn put(r: &Rig, keys: &[&str]) {
 }
 
 /// Say that the file `key` was found unreadable `secs` ago.
-async fn marked(r: &Rig, key: &str, secs: u64) {
+pub(super) async fn marked(r: &Rig, key: &str, secs: u64) {
     let job = job(&r.store, key).await;
     let at = Some(now_unix() - secs);
     assert!(r.store.note_unreadable(&job, at).await.unwrap());
@@ -366,6 +366,7 @@ async fn a_file_repaired_with_other_bytes_stays_unreadable() {
         marked(&r, "a", RETRY_SECS).await;
         let pass = r.pass(&key).await;
         assert_eq!((pass.named, pass.unreadable), (named, 1 - named));
+        assert_eq!(pass.altered, 1 - named);
     }
 }
 
@@ -422,7 +423,7 @@ async fn a_version_with_one_unreadable_segment_uploads_the_others_once_at_most()
 /// A server short of handles or memory finds no file unreadable: any next one would fail too.
 #[test]
 fn a_server_out_of_handles_blames_no_file() {
-    let seg = SegRef::local("s", 1);
+    let seg = jkbase_objectstore::SegRef::local("s", 1);
     let unread = |e| unread(&seg, ObjectError::Io(e));
     for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
         assert!(unread(std::io::Error::from_raw_os_error(errno)).is_err());

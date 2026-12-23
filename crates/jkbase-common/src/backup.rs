@@ -94,8 +94,9 @@ pub struct FilesWaiting {
     pub since_unix: Option<u64>,
     /// `None` with none waiting.
     pub why: Option<WaitingWhy>,
-    /// Of `files`, those the server last couldn't read from its own disk: whatever holds the
-    /// others up, these wait until it can or they are replaced. An older server doesn't say.
+    /// Of `files`, those the server last couldn't read from its own disk, or not as they were
+    /// stored: whatever holds the others up, these wait until it can or they are replaced. An older
+    /// server doesn't say.
     #[serde(default)]
     pub unreadable_files: u64,
     /// Slow-class files with content not moved to the slow tier yet: not in the counts above,
@@ -147,7 +148,7 @@ pub enum WaitingWhy {
     KeyPending,
     /// Sending them fails; it is tried again.
     SendingFailing,
-    /// The server can't read any of them from its own disk: damaged, perhaps lost. It tries again,
+    /// The server can't read any of them from its own disk as they were stored: damaged, perhaps lost. It tries again,
     /// but no backup has them as they are now.
     Unreadable,
     /// A reason a newer server gives.
@@ -174,9 +175,13 @@ pub struct WaitingFile {
     pub since_unix: Option<u64>,
     /// An older version was sent: a restore brings that one back, once a copy names it.
     pub older_sent: bool,
-    /// The server last couldn't read it from its own disk. An older server doesn't say.
+    /// The server last couldn't read it from its own disk, or not as it was stored. An older
+    /// server doesn't say.
     #[serde(default)]
     pub unreadable: bool,
+    /// It could, but the bytes weren't those stored. An older server doesn't say.
+    #[serde(default)]
+    pub altered: bool,
 }
 
 /// `text` with nothing left in it that a terminal or a log acts on, nor that can't be seen:

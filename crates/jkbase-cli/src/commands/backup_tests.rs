@@ -127,7 +127,7 @@ fn unreadable_files_are_said() {
     let out = text(&s);
     for want in [
         "They wait their turn.",
-        "But 2 of them the server CAN'T READ from its own disk.",
+        "But 2 of them the server CAN'T READ from its own disk as they were stored.",
         "no backup has it as it is now",
     ] {
         assert!(out.contains(want), "{want}: {out}");
@@ -136,7 +136,7 @@ fn unreadable_files_are_said() {
     (f.unreadable_files, f.why) = (3, Some(WaitingWhy::Unreadable));
     let out = text(&s);
     for want in [
-        "The server CAN'T READ them from its own disk.",
+        "The server CAN'T READ them from its own disk as they were stored.",
         "no backup has it as it is now",
     ] {
         assert!(out.contains(want), "{want}: {out}");
@@ -146,6 +146,11 @@ fn unreadable_files_are_said() {
     let mut p = page();
     p.files[0].unreadable = true;
     assert!(render_files(&p, false, NOW)[0].contains("was sent; the server CAN'T READ it"));
+    p.files[0].altered = true;
+    let out = render_files(&p, false, NOW)[0].clone();
+    assert!(
+        out.contains("NOT THOSE STORED: uploading it again replaces it") && !out.contains("READ")
+    );
 }
 
 /// "Reached" is said while it holds a file back, and not before.
@@ -239,6 +244,7 @@ fn page() -> WaitingFilesPage {
             since_unix: None,
             older_sent: true,
             unreadable: false,
+            altered: false,
         }],
         next: Some("ab12".into()),
     }
