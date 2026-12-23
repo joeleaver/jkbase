@@ -11,12 +11,12 @@ pub mod egress;
 pub mod l4_transit;
 pub mod layers;
 pub mod logs;
+/// The canonical form of a mail address (suppression, events, inbound rows, dedup).
+pub mod mail_address;
 /// Submission peer attestation (M3): the accepted socket over `SCM_RIGHTS`, never an address.
 pub mod mail_attest;
 /// The `jkbase-mail` ⇄ `jkbase-server` local-socket protocol (managed mail, M2).
 pub mod mail_edge;
-/// The canonical form of a mail address (suppression, events, inbound rows, dedup).
-pub mod mail_address;
 /// Inbound mail (M4): the MX's edge ⇄ server calls and the app's signed POST.
 pub mod mail_inbound;
 pub mod mail_marketing;
@@ -56,6 +56,15 @@ pub const DB_RESTORE_REPEATS_HEADER: &str = "x-jkbase-db-restore-repeats";
 /// In the query of the host's request to `/_jkbase/db/restore`: the length of the archive that
 /// follows, whose end alone doesn't show that it is whole. Not sent by an older server.
 pub const DB_RESTORE_BYTES_QUERY: &str = "bytes=";
+
+/// After how long the server gives up restoring a managed-DB backup of `bytes`. Two hours for the
+/// guest's part, sending included; on top, the up to four times the host reads the whole file to
+/// check it: twice before it wakes the VM and, if the file changed as it was sent, twice after. At
+/// 4 MiB/s, what a busy hard disk leaves one reader.
+pub fn db_restore_limit(bytes: u64) -> std::time::Duration {
+    const READS: u64 = 4;
+    std::time::Duration::from_secs(2 * 60 * 60 + READS * (bytes / (4 << 20)))
+}
 
 /// The path segment that names the agent's host-only control namespace (`/_jkbase/health`,
 /// `/logs`, `/sync`, `/resync-clock`, `/db*`). The host reaches these by connecting straight to

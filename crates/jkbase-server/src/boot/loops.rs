@@ -3,6 +3,7 @@
 
 use super::Planes;
 use crate::cli::Args;
+use crate::db_backup_check;
 use crate::db_backup_loop::{db_backup_nightly_loop, db_backup_retry_loop};
 use crate::db_ops::DbBackupCtx;
 use crate::idle::idle_detection_loop;
@@ -16,7 +17,7 @@ use jkbase_proxy::edge::StaticEdge;
 use jkbase_proxy::l4_plane::L4Plane;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::info;
+use tracing::{error, info};
 
 pub(crate) fn spawn_loops(
     args: &Args,
@@ -36,6 +37,11 @@ pub(crate) fn spawn_loops(
     // Nightly automatic managed-DB backups ([RB12]), and the retries of failed ones.
     tokio::spawn(db_backup_nightly_loop(db_backup_ctx.clone()));
     tokio::spawn(db_backup_retry_loop(db_backup_ctx.clone()));
+    // And whether those kept here are still what was stored.
+    let (store, files) = (db_backup_ctx.store.clone(), db_backup_ctx.backups.clone());
+    if let Err(e) = db_backup_check::start(store, files) {
+        error!(error = %e, "db backups are not checked: no thread");
+    }
 
     // Spawn idle detection loop
     if args.idle_timeout_secs > 0 {

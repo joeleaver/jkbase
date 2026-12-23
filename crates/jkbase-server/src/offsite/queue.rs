@@ -61,6 +61,7 @@ mod tests {
 
     fn copy(project: &str, taken_unix: u64) -> DbCopy {
         DbCopy {
+            backup_id: "b".into(),
             project_id: project.into(),
             generation: "g".into(),
             db_incarnation: "i".into(),

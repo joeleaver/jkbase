@@ -1,6 +1,7 @@
 //! The managed-DB backup catalog ([RB6]/[RB8]).
 
 use super::*;
+use jkbase_backup::ItemKind;
 
 /// Lifecycle of a managed-DB backup ([RB8]). A backup is a two-phase operation: the row is
 /// written `Pending`, the tar is pulled + stored + its end-of-archive marker validated, and
@@ -42,6 +43,18 @@ pub struct DbBackup {
     /// Set on one that `restore-db` placed from an off-host copy, `None` on every backup taken here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_host: Option<OffHostCopy>,
+    /// Of the tar as it was stored, hex. `None` on a row from before it was kept: such a backup is
+    /// unchecked, and restored as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// When the file was last held against `sha256`; storing it counts. `None`: that is due, as it
+    /// is as soon as a file that was gone or of another length is as long as it should be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at_ms: Option<u64>,
+    /// Since when the file is known not to be what was stored, or gone. Beside `status`, whose
+    /// values an older server must be able to read. A later check that finds the file good clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damaged_at_ms: Option<u64>,
 }
 
 /// Where a placed backup came from, and whether it has served its purpose.
@@ -55,6 +68,20 @@ pub struct OffHostCopy {
 }
 
 impl DbBackup {
+    /// Whole, and not known to be damaged since: what counts as a good backup, and may be restored.
+    pub fn is_good(&self) -> bool {
+        self.status == BackupStatus::Complete && self.damaged_at_ms.is_none()
+    }
+
+    pub fn is_damaged(&self) -> bool {
+        self.status == BackupStatus::Complete && self.damaged_at_ms.is_some()
+    }
+
+    /// Whole when it was stored, but nothing on record tells whether it still is.
+    pub fn is_unchecked(&self) -> bool {
+        self.status == BackupStatus::Complete && self.sha256.is_none()
+    }
+
     /// Placed from off-host and not restored yet: it may be all that is left of a lost database,
     /// so nothing prunes it and no limit counts it.
     pub fn is_waiting(&self) -> bool {
@@ -66,6 +93,17 @@ impl DbBackup {
         let restored = self.off_host.as_ref().and_then(|o| o.restored_at_ms);
         self.created_at_ms.max(restored.unwrap_or(0))
     }
+}
+
+/// What a look at a backup's file found of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFound {
+    /// What was stored.
+    Good,
+    /// Of the right length, but read whole, and other bytes.
+    OtherBytes,
+    /// Gone, or of another length: its bytes weren't read.
+    GoneOrResized,
 }
 
 /// A backup to be placed: what [`Store::place_db_backup`] records.
@@ -107,13 +145,14 @@ fn counted(txn: &redb::WriteTransaction, project_id: &str) -> Result<usize> {
 impl Store {
     // -- Managed-DB backup catalog ([RB6]/[RB8]) --
 
-    /// Hard cap on retained backups per project (retention bound). The nightly loop prunes to
-    /// this; on-demand backups past it are refused (mirrors [`Self::MAX_DB_ACCESS_KEYS_PER_PROJECT`]).
+    /// Hard cap on retained backups per project (retention bound); past it all new ones are refused
+    /// (mirrors [`Self::MAX_DB_ACCESS_KEYS_PER_PROJECT`]). Pruning keeps below it, but for damaged
+    /// ones it can't look at again, or can't delete: it bounds what a failing disk makes us keep.
     /// Backups that wait for their restore ([`DbBackup::is_waiting`]) don't count.
-    pub const MAX_DB_BACKUPS_PER_PROJECT: usize = 30;
+    pub const MAX_DB_BACKUPS_PER_PROJECT: usize = 45;
 
     /// Record a new `Pending` backup row (primary + per-project index in one txn). The caller
-    /// (backup executor) then streams the tar and flips status via [`Self::set_db_backup_status`].
+    /// (backup executor) then streams the tar and flips status via [`Self::complete_db_backup`].
     /// Errs at the per-project cap or on an id collision.
     pub fn create_db_backup(
         &self,
@@ -132,13 +171,17 @@ impl Store {
             manifest_summary: String::new(),
             status: BackupStatus::Pending,
             off_host: None,
+            sha256: None,
+            checked_at_ms: None,
+            damaged_at_ms: None,
         };
         let index_key = format!("{project_id}:{backup_id}");
         let txn = self.db.begin_write()?;
         {
             if counted(&txn, project_id)? >= Self::MAX_DB_BACKUPS_PER_PROJECT {
                 return Err(anyhow::anyhow!(
-                    "backup limit reached ({} per project); prune older backups first",
+                    "backup limit reached ({} per project): older ones could not be removed; ask \
+                     the operator of this server",
                     Self::MAX_DB_BACKUPS_PER_PROJECT
                 ));
             }
@@ -182,7 +225,7 @@ impl Store {
     }
 
     /// Record a backup that `restore-db` is about to put in the local store: `Pending` until
-    /// [`Self::set_db_backup_status`], owned by the project's present owner. One already recorded
+    /// [`Self::complete_db_backup`], owned by the project's present owner. One already recorded
     /// from the same copy starts over, waiting again. Refuses unless the project is registered
     /// under `b.generation`, in the same transaction (P0-CAT-1).
     pub fn place_db_backup(&self, b: PlacedBackup<'_>) -> Result<DbBackup> {
@@ -209,6 +252,9 @@ impl Store {
                 record: b.record.to_string(),
                 restored_at_ms: None,
             }),
+            sha256: None,
+            checked_at_ms: None,
+            damaged_at_ms: None,
         };
         {
             let mut primary = txn.open_table(DB_BACKUPS)?;
@@ -234,25 +280,54 @@ impl Store {
     /// The project's database was restored from this backup. A placed one has then served its
     /// purpose, and ordinary retention applies, from now on; for any other this is a no-op.
     pub fn record_db_restored(&self, project_id: &str, backup_id: &str) -> Result<()> {
-        if self.get_db_backup(project_id, backup_id)?.is_none() {
-            return Ok(());
-        }
-        let txn = self.db.begin_write()?;
-        {
-            let mut primary = txn.open_table(DB_BACKUPS)?;
-            let row = primary
-                .get(backup_id)?
-                .map(|v| serde_json::from_slice::<DbBackup>(v.value()))
-                .transpose()?;
-            if let Some(mut rec) = row.filter(|r| r.project_id == project_id)
-                && let Some(from) = &mut rec.off_host
-            {
-                from.restored_at_ms = Some(auth::timestamp_ms());
-                primary.insert(backup_id, serde_json::to_vec(&rec)?.as_slice())?;
+        self.update_db_backup(project_id, backup_id, |rec| {
+            let Some(from) = &mut rec.off_host else {
+                return false;
+            };
+            from.restored_at_ms = Some(auth::timestamp_ms());
+            true
+        })?;
+        Ok(())
+    }
+
+    /// Whether the catalogue has an off-host copy of the very bytes `backup` was stored with, of
+    /// the project as it is now (P0-CAT-1), not known to be bad.
+    pub fn has_off_host_copy(&self, backup: &DbBackup) -> Result<bool> {
+        let (Some(sha), Some(generation)) =
+            (&backup.sha256, self.project_generation(&backup.project_id)?)
+        else {
+            return Ok(false);
+        };
+        let now = auth::timestamp_ms() / 1000;
+        for (id, item) in self.list_backup_items(&backup.project_id)? {
+            if item.kind != ItemKind::Database || item.project_generation != generation {
+                continue;
+            }
+            if self.list_backup_copies(&id)?.iter().any(|c| {
+                c.main.as_ref().is_some_and(|m| m.data_sha256 == *sha)
+                    && c.is_kept(now)
+                    && c.verdict.is_none_or(|v| v.good)
+            }) {
+                return Ok(true);
             }
         }
-        txn.commit()?;
-        Ok(())
+        Ok(false)
+    }
+
+    /// Why the damaged `backup` can't be restored, and what can be done, for its owner.
+    pub fn damaged_backup_told(&self, backup: &DbBackup) -> String {
+        let elsewhere = match self.has_off_host_copy(backup) {
+            Ok(true) => {
+                ". An off-server copy of this one exists: the operator of this server can bring \
+                 it back"
+            }
+            _ => "",
+        };
+        format!(
+            "backup '{}' is damaged: its file on this server is gone, or no longer what was \
+             stored. Restore another one{elsewhere}",
+            backup.backup_id
+        )
     }
 
     /// Resolve a backup by (`project_id`, `backup_id`) via the per-project index key, so a
@@ -291,6 +366,21 @@ impl Store {
         Ok(out)
     }
 
+    /// The (project, id) of every backup on record, a project's together and newest first. No row is
+    /// read, so one that can't be hides no other.
+    pub fn db_backup_ids(&self) -> Result<Vec<(String, String)>> {
+        let txn = self.db.begin_read()?;
+        let index = txn.open_table(DB_BACKUPS_BY_PROJECT)?;
+        let mut ids = Vec::new();
+        for entry in index.iter()?.rev() {
+            let (key, _) = entry?;
+            if let Some((project, id)) = key.value().split_once(':') {
+                ids.push((project.to_string(), id.to_string()));
+            }
+        }
+        Ok(ids)
+    }
+
     /// Update a backup's status (+ size/summary on completion). Scoped to `project_id` via the
     /// index so a stray call can't mutate another project's row. No-op if the row is gone.
     pub fn set_db_backup_status(
@@ -301,34 +391,115 @@ impl Store {
         size_bytes: u64,
         manifest_summary: &str,
     ) -> Result<()> {
+        self.update_db_backup(project_id, backup_id, |rec| {
+            rec.status = status;
+            if size_bytes > 0 {
+                rec.size_bytes = size_bytes;
+            }
+            if !manifest_summary.is_empty() {
+                rec.manifest_summary = manifest_summary.to_string();
+            }
+            true
+        })?;
+        Ok(())
+    }
+
+    /// The backup is stored whole: `size_bytes` whose SHA-256 is `sha256`, hex. Any mark of damage
+    /// goes. As [`Self::set_db_backup_status`] otherwise.
+    pub fn complete_db_backup(
+        &self,
+        project_id: &str,
+        backup_id: &str,
+        size_bytes: u64,
+        sha256: &str,
+        manifest_summary: &str,
+    ) -> Result<()> {
+        self.update_db_backup(project_id, backup_id, |rec| {
+            rec.status = BackupStatus::Complete;
+            rec.size_bytes = size_bytes;
+            rec.sha256 = Some(sha256.to_string());
+            rec.checked_at_ms = Some(auth::timestamp_ms());
+            rec.damaged_at_ms = None;
+            if !manifest_summary.is_empty() {
+                rec.manifest_summary = manifest_summary.to_string();
+            }
+            true
+        })?;
+        Ok(())
+    }
+
+    /// Record what a look at `seen`'s file, begun at `at_ms`, found. Only if the row still says of
+    /// the file what `seen` does; whether that changed it.
+    pub fn record_db_backup_check(
+        &self,
+        seen: &DbBackup,
+        at_ms: u64,
+        found: FileFound,
+    ) -> Result<bool> {
+        self.update_db_backup(&seen.project_id, &seen.backup_id, |rec| {
+            if rec.status != BackupStatus::Complete
+                || (rec.size_bytes, &rec.sha256) != (seen.size_bytes, &seen.sha256)
+            {
+                return false;
+            }
+            let was = (rec.damaged_at_ms, rec.checked_at_ms);
+            let read = found != FileFound::GoneOrResized && rec.sha256.is_some();
+            rec.damaged_at_ms =
+                (found != FileFound::Good).then(|| rec.damaged_at_ms.unwrap_or(at_ms));
+            rec.checked_at_ms = read.then_some(at_ms);
+            was != (rec.damaged_at_ms, rec.checked_at_ms)
+        })
+    }
+
+    /// Make `backup_id`'s row one that can't be read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn break_db_backup_row(&self, backup_id: &str) {
+        let txn = self.db.begin_write().unwrap();
+        (txn.open_table(DB_BACKUPS).unwrap())
+            .insert(backup_id, &b"{"[..])
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// Make the next check of the backup's file due now.
+    pub fn recheck_db_backup(&self, project_id: &str, backup_id: &str) -> Result<()> {
+        self.update_db_backup(project_id, backup_id, |rec| {
+            rec.checked_at_ms.take().is_some()
+        })?;
+        Ok(())
+    }
+
+    /// Change the row, unless `change` says there is nothing to. Scoped to `project_id` via the
+    /// index; whether it was written.
+    fn update_db_backup(
+        &self,
+        project_id: &str,
+        backup_id: &str,
+        change: impl FnOnce(&mut DbBackup) -> bool,
+    ) -> Result<bool> {
         let index_key = format!("{project_id}:{backup_id}");
         let txn = self.db.begin_write()?;
-        {
-            let owned = {
-                let index = txn.open_table(DB_BACKUPS_BY_PROJECT)?;
-                index.get(index_key.as_str())?.is_some()
-            };
-            if owned {
-                let mut primary = txn.open_table(DB_BACKUPS)?;
-                let existing = primary
-                    .get(backup_id)?
-                    .map(|v| serde_json::from_slice::<DbBackup>(v.value()))
-                    .transpose()?;
-                if let Some(mut rec) = existing {
-                    rec.status = status;
-                    if size_bytes > 0 {
-                        rec.size_bytes = size_bytes;
-                    }
-                    if !manifest_summary.is_empty() {
-                        rec.manifest_summary = manifest_summary.to_string();
-                    }
-                    let data = serde_json::to_vec(&rec)?;
-                    primary.insert(backup_id, data.as_slice())?;
-                }
+        let changed = {
+            let index = txn.open_table(DB_BACKUPS_BY_PROJECT)?;
+            let owned = index.get(index_key.as_str())?.is_some();
+            let mut primary = txn.open_table(DB_BACKUPS)?;
+            let row = primary
+                .get(backup_id)?
+                .map(|v| serde_json::from_slice::<DbBackup>(v.value()))
+                .transpose()?;
+            let mut row = row.filter(|_| owned);
+            let changed = row.as_mut().is_some_and(change);
+            if let (true, Some(row)) = (changed, &row) {
+                primary.insert(backup_id, serde_json::to_vec(row)?.as_slice())?;
             }
+            changed
+        };
+        if changed {
+            txn.commit()?;
+        } else {
+            txn.abort()?;
         }
-        txn.commit()?;
-        Ok(())
+        Ok(changed)
     }
 
     /// Delete one backup row (both tables), scoped to `project_id`. Returns the deleted row so

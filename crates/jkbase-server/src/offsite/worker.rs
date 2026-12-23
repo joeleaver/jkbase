@@ -71,6 +71,8 @@ const HOURLY_CONTROL_STORE_EVERY: Duration = Duration::from_secs(55 * 60);
 #[derive(Debug, Clone)]
 pub(crate) struct DbCopy {
     pub(crate) project_id: String,
+    /// The local backup it is of.
+    pub(crate) backup_id: String,
     /// Read before the tar was taken (P0-KEY-2).
     pub(crate) generation: String,
     /// The database's incarnation, read with `generation` (P0-CAT-2).
@@ -191,8 +193,11 @@ impl Worker {
             match self.send_db_copy(&job).await {
                 Ok(true) => self.dirty = true,
                 Ok(false) => {}
-                Err(e) => warn!(project = %job.project_id, error = %format!("{e:#}"),
-                    "off-host database copy failed; the next local backup is offered again"),
+                Err(e) => {
+                    warn!(project = %job.project_id, error = %format!("{e:#}"),
+                        "off-host database copy failed; the next local backup is offered again");
+                    self.doubt(&job, &e);
+                }
             }
         }
         self.send_files().await;
@@ -402,6 +407,19 @@ impl Worker {
         info!(version = %put.version_id, size = put.size, keys_confirmed = confirmed,
             "control store copied off-host");
         Ok(())
+    }
+
+    /// If `why` a copy wasn't sent is that its tar read otherwise than it was stored, have the local
+    /// backup checked in the next round of `db_backup_check`: one reading is no proof.
+    fn doubt(&self, job: &DbCopy, why: &anyhow::Error) {
+        let altered = matches!(
+            why.downcast_ref::<jkbase_backup::Error>(),
+            Some(jkbase_backup::Error::Altered(_))
+        );
+        if altered && let Err(e) = (self.store).recheck_db_backup(&job.project_id, &job.backup_id) {
+            warn!(project = %job.project_id, backup = %job.backup_id, error = %e,
+                "a local backup that may be damaged is checked only when it is due");
+        }
     }
 
     /// Copy one database backup. `Ok(false)` if it was skipped (over the daily allowance).

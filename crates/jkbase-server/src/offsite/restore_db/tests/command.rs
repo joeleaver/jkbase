@@ -104,6 +104,9 @@ fn a_large_databases_disk_is_named() {
                 manifest_summary: String::new(),
                 status: BackupStatus::Complete,
                 off_host: None,
+                sha256: None,
+                checked_at_ms: None,
+                damaged_at_ms: None,
             })
             .collect();
         let mut out = Vec::new();

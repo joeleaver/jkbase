@@ -10,6 +10,7 @@
 //! Single-host owns all projects today (mirrors `scheduler_loop`); a future HA layer gates on
 //! ownership.
 
+use crate::db_backup_prune::prune;
 use crate::db_ops::{DbBackupCtx, now_ms, run_db_backup, run_permitted_backup};
 use crate::db_retention::failures_before;
 use jkbase_control::store::{Project, Store};
@@ -83,6 +84,20 @@ fn begin(store: &Store, project: &Project) -> Option<String> {
     }
 }
 
+/// [`begin`], and prune if that fails: at the limit no backup runs, whose end would, and what could
+/// not be deleted before may be by now.
+async fn begin_or_prune(
+    ctx: &DbBackupCtx,
+    project: &Project,
+    begin: impl Fn(&Store, &Project) -> Option<String>,
+) -> Option<String> {
+    let begun = begin(&ctx.store, project);
+    if begun.is_none() {
+        prune(&ctx.store, &ctx.backups, &project.id).await;
+    }
+    begun
+}
+
 /// Each database's daily backup. `run_db_backup` bounds how many run at once.
 pub(crate) async fn db_backup_nightly_loop(ctx: DbBackupCtx) {
     loop {
@@ -91,7 +106,7 @@ pub(crate) async fn db_backup_nightly_loop(ctx: DbBackupCtx) {
             if due.failures > 0 {
                 continue; // db_backup_retry_loop's
             }
-            if let Some(id) = begin(&ctx.store, &due.project) {
+            if let Some(id) = begin_or_prune(&ctx, &due.project, begin).await {
                 tokio::spawn(run_db_backup(ctx.clone(), due.project.id, id));
             }
         }
@@ -125,7 +140,7 @@ async fn retry_round(
         };
         let project = due.project.id.clone();
         tried.insert(project.clone(), due.last_ms);
-        if let Some(id) = begin(&ctx.store, &due.project) {
+        if let Some(id) = begin_or_prune(ctx, &due.project, &begin).await {
             info!(%project, backup = %id, failures = due.failures, "retrying a failed managed-db backup");
             // A task of its own: a panic must not end the retries of all.
             let ctx = ctx.clone();
@@ -300,6 +315,18 @@ mod tests {
         retry_round(&ctx, || now_ms() + HOUR, unwritable).await;
         assert_eq!(tries.get(), 1);
         assert_eq!(ctx.backup_sem.available_permits(), DB_BACKUP_MAX_CONCURRENT);
+    }
+
+    /// Nothing else prunes there: no backup is made.
+    #[tokio::test]
+    async fn at_the_cap_what_can_go_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("c.redb")).unwrap();
+        project(&store, "p", Store::MAX_DB_BACKUPS_PER_PROJECT);
+        let ctx = ctx(dir.path(), &store);
+        let p = store.get_project("p").unwrap().unwrap();
+        assert!(begin_or_prune(&ctx, &p, begin).await.is_none());
+        assert!(begin_or_prune(&ctx, &p, begin).await.is_some());
     }
 
     /// They fail again at once (nothing to back up is deployed), and by this clock aren't due again.
