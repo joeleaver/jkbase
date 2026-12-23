@@ -7,6 +7,7 @@ use super::tests::{PROJECT, Rig, TENANT, rig, with_held_put};
 use super::*;
 use crate::offsite::files_ledger::tests::three_segments;
 use jkbase_objectstore::StorageClass;
+use jkbase_seal::ObjectId;
 use std::path::Path;
 
 /// Sorts before the rig's tenant, as `a…` does before its project: it is served first, the
@@ -410,7 +411,7 @@ async fn a_failed_overrun_is_paid_for_in_the_next_round() {
         let mut r = rig().await;
         r.confirm_key();
         waiting(&r, "a1", HOSTILE, 4).await;
-        oldest_unreadable(&r, "a1", quick).await;
+        oldest_refused(&r, "a1", quick).await;
         confirm_keys(&r);
         for i in 0..10 {
             r.put(&format!("k{i}"), b"x", StorageClass::Standard).await;
@@ -420,7 +421,7 @@ async fn a_failed_overrun_is_paid_for_in_the_next_round() {
             ..SendLimits::default()
         };
         // Both owners' uploads fail, so the round ends with files of both left.
-        round_refused(&mut r, limits, 0, 6 * limits.wall).await;
+        round_refused(&mut r, limits, quick, 6 * limits.wall).await;
         assert_eq!((left(&r, "a1").await, left(&r, PROJECT).await), (4, 10));
         for turn in 1..=5 {
             r.round_with(one_turn_a_round(1)).await;
@@ -437,37 +438,36 @@ async fn a_failed_overrun_is_paid_for_in_the_next_round() {
     }
 }
 
-/// `id`'s `n` oldest files can't be read: every try to send one fails, at once.
-async fn oldest_unreadable(r: &Rig, id: &str, n: usize) {
-    fn find(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
-        std::fs::read_dir(dir).unwrap().find_map(|e| {
-            let path = e.unwrap().path();
-            match path.is_dir() {
-                true => find(&path, name),
-                false => path.ends_with(name).then_some(path),
-            }
-        })
-    }
+/// The provider refuses `id`'s `n` oldest files: every try to send one fails, at once.
+async fn oldest_refused(r: &Rig, id: &str, n: usize) {
     let store = r.svc.pass_store(id).await.unwrap().unwrap();
-    let jobs = store.next_backup_batch(n).await.unwrap();
-    assert_eq!(jobs.len(), n);
-    r.svc.close_store(store).await;
-    let root = r.data_dir().join("objectstore").join(id);
-    for job in jobs {
-        let segment = find(&root, &job.segments[0].id).unwrap();
-        std::fs::File::create(segment).unwrap(); // emptied: shorter than it is known to be
+    for i in 0..n {
+        // Overwriting one keeps its place in the queue.
+        store
+            .put_object_with(
+                "bkt",
+                &format!("k{i}"),
+                &[7u8; 5_000][..],
+                Default::default(),
+            )
+            .await
+            .unwrap();
     }
+    let jobs = store.next_backup_batch(n).await.unwrap();
+    assert!(jobs.iter().all(|j| j.meta.size == 5_000));
+    r.svc.close_store(store).await;
+    r.s3.state().refuse_puts_over = Some(5_000);
 }
 
 /// Rounds under `limits` in which a1, first in its owner's order, writes two files each, until
-/// all others' files are sent but the unreadable oldest each has.
+/// all others' files are sent but the oldest each has, which the provider refuses.
 async fn rounds_behind_a_busy_one(limits: SendLimits, others: &[&str]) -> usize {
     let mut r = rig().await;
     r.control.tombstone_project(PROJECT).unwrap().unwrap(); // out of the way
     waiting(&r, "a1", HOSTILE, 0).await;
     for id in others {
         waiting(&r, id, HOSTILE, 4).await;
-        oldest_unreadable(&r, id, 1).await;
+        oldest_refused(&r, id, 1).await;
     }
     confirm_keys(&r);
     for round in 1..=12 {

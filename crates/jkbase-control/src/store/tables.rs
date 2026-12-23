@@ -116,6 +116,9 @@ pub(super) const SERVED_DEPLOYMENTS: TableDefinition<&str, &[u8]> =
 pub(super) const DB_BACKUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("db_backups");
 pub(super) const DB_BACKUPS_BY_PROJECT: TableDefinition<&str, &[u8]> =
     TableDefinition::new("db_backups_by_project");
+/// Per-project last managed-DB restore (`project_id` → JSON [`super::DbRestore`]). Deleted with
+/// the project.
+pub(super) const DB_RESTORES: TableDefinition<&str, &[u8]> = TableDefinition::new("db_restores");
 /// jkbase-Auth (P3) per-project **signing-key state**, keyed by `project_id` → [`SigningKeyState`]:
 /// the CURRENT Ed25519 keypair (32-byte private seed recoverable at rest, host-only — P0-AUTH-2)
 /// plus the set of rotated-out *public* keys still inside their overlap windows so tokens minted
@@ -394,6 +397,7 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     SERVED_DEPLOYMENTS,
     DB_BACKUPS,
     DB_BACKUPS_BY_PROJECT,
+    DB_RESTORES,
     AUTH_SIGNING_KEYS,
     AUTH_ISSUER_KEYS,
     AUTH_ISSUER_KEYS_BY_PROJECT,

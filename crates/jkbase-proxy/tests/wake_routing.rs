@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jkbase_proxy::{
-    DomainTarget, ProxyConfig, WakeCallback, new_domain_map, new_routing_table, serve,
+    DbReach, DbWakeCallback, DomainTarget, ProxyConfig, WakeCallback, new_domain_map,
+    new_routing_table, serve,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -45,6 +46,18 @@ fn recording_wake(ip: &'static str, calls: Arc<Mutex<Vec<String>>>) -> WakeCallb
     Arc::new(move |project_id: String| {
         calls.lock().unwrap().push(project_id);
         Box::pin(async move { Ok(ip.to_string()) })
+    })
+}
+
+/// The same for the DB seam.
+fn recording_db_wake(ip: &'static str, calls: Arc<Mutex<Vec<String>>>) -> DbWakeCallback {
+    Arc::new(move |project_id: String| {
+        calls.lock().unwrap().push(project_id);
+        let db = DbReach {
+            vm_ip: ip.to_string(),
+            splice_secret: "s".to_string(),
+        };
+        Box::pin(async move { Ok(db) })
     })
 }
 
@@ -111,7 +124,7 @@ async fn http_wake_uses_the_app_seam_never_the_db_seam() {
         // The app VM answers on loopback; the "DB VM" address is unroutable, so a misdirected
         // forward would surface as a 502 rather than silently passing.
         wake_callback: Some(recording_wake("127.0.0.1", app_calls.clone())),
-        db_wake_callback: Some(recording_wake("192.0.2.1", db_calls.clone())),
+        db_wake_callback: Some(recording_db_wake("192.0.2.1", db_calls.clone())),
         backend_port,
         relay_idle_timeout: Duration::from_secs(600),
         max_concurrent_upgrades: 64,

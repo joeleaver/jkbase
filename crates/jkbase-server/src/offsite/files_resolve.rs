@@ -6,19 +6,26 @@
 //!   under a fresh id.
 //! - **There, and exactly what the live segment seals to:** the reply was lost, not the upload.
 //!   Sealing is deterministic per id, so the local bytes are sealed again and compared with
-//!   the provider's by SHA-256 ([`Sender::verify_stream`]); a match finishes the send.
+//!   the provider's by SHA-256 ([`Sender::verify_stream`]); a match finishes the send. That the
+//!   local bytes are still those the customer stored is judged when the version is named, by the
+//!   MD5 taken here, as for any other upload.
 //! - **There, but not provably ours** (other bytes, or the version is no longer live): it can't
 //!   be named, but its bytes are locked for 30 days. It goes straight to the ledger's tail at
 //!   the size the provider reports, then the row is abandoned. A crash in between re-adds it,
 //!   which the tail skips by file id.
+//!
+//! Local bytes that can't be read prove nothing either, whatever is wrong with them: such an upload
+//! is counted, so one damaged file never keeps the project's others from being sent. A server
+//! that could read none right now ([`unread`]) ends the pass, and the upload stays pending.
 //!
 //! The size alone never finishes a send: any bytes of that length would pass, and a record
 //! naming them would restore whatever they are.
 
 use super::files_send::{Incarnation, sent_segment};
 use super::now_unix;
+use super::send_version::unread;
 use anyhow::{Context, Result, bail};
-use jkbase_backup::{FileRole, Sender};
+use jkbase_backup::{Error as BackupError, FileRole, Sender};
 use jkbase_control::store::{Store, TailEntry};
 use jkbase_objectstore::{ObjectError, ObjectStore, PendingSend, SentSegment};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
@@ -71,8 +78,8 @@ pub(super) async fn resolve(
             continue;
         };
         match verify(sender, store, key, id, &head.version_id, &p).await? {
-            Some(sent) => {
-                store.finish_segment_send(&p.segment, &sent).await?;
+            Some((sent, md5)) => {
+                store.finish_segment_send(&p.segment, &sent, md5).await?;
                 done.finished += 1;
             }
             None => {
@@ -95,9 +102,9 @@ pub(super) async fn resolve(
     Ok(done)
 }
 
-/// The sent file `p`'s upload is, if version `version_id` holds exactly what its live segment
-/// seals to under `id`. `None` when the version is no longer live, or its segment's bytes are
-/// gone (a read that fails as reclaimed) or differ.
+/// The sent file `p`'s upload is, and the MD5 of what it holds, if version `version_id` holds
+/// exactly what its live segment seals to under `id`. `None` when the version is no longer live, or
+/// its segment's bytes can't be read here or differ.
 async fn verify(
     sender: &Sender,
     store: &ObjectStore,
@@ -105,16 +112,15 @@ async fn verify(
     id: ObjectId,
     version_id: &str,
     p: &PendingSend,
-) -> Result<Option<SentSegment>> {
+) -> Result<Option<(SentSegment, [u8; 16])>> {
     let Some(seg) = &p.live else {
         return Ok(None);
     };
-    let src = match store.local_source(seg).await {
+    let (src, md5) = match store.hashed_source(seg).await {
         Ok(src) => src,
-        Err(ObjectError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => return unread(seg, e).map(|_| None),
     };
-    let f = sender
+    let found = sender
         .verify_stream(
             key,
             id,
@@ -124,8 +130,18 @@ async fn verify(
             Encoding::None,
             FileRole::Part,
         )
-        .await?;
-    Ok(f.as_ref().map(sent_segment))
+        .await;
+    match found {
+        Ok(None) => Ok(None),
+        Ok(Some(f)) => {
+            let md5 = md5
+                .await
+                .context("a segment checked but not read to its end")?;
+            Ok(Some((sent_segment(&f), md5)))
+        }
+        Err(BackupError::Source(e)) => unread(seg, ObjectError::Io(e)).map(|_| None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]

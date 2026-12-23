@@ -51,10 +51,11 @@ pub type DbRevokeCallback = Arc<dyn Fn(DbRevokeScope) + Send + Sync>;
 /// dependency — the server binary provides the impl (mirrors [`DbRevokeCallback`]).
 pub type DbBackupCallback = Arc<dyn Fn(String, String) + Send + Sync>;
 
-/// Kick off a managed-DB restore of `backup_id` into `project_id`: read the tar from the
+/// Drive the managed-DB restore just begun for `project_id`: read its backup's tar from the
 /// platform store and push it to the agent, which untars it and respawns rhypedb with
-/// `RHYPEDB_RESTORE_FROM`. Fire-and-forget (the server impl spawns the executor).
-pub type DbRestoreCallback = Arc<dyn Fn(String, String) + Send + Sync>;
+/// `RHYPEDB_RESTORE_FROM`. Fire-and-forget: the server impl spawns the executor, which must end
+/// the restore on record ([`Store::end_db_restore`]) however it goes.
+pub type DbRestoreCallback = Arc<dyn Fn(String, crate::store::DbRestore) + Send + Sync>;
 
 /// Destroy a project's dedicated-tier DB VM (`{id}.db`) and its data disk `{id}.db.img` — the
 /// tenant's explicit, irreversible reclaim of a dedicated database (e.g. one stranded when the

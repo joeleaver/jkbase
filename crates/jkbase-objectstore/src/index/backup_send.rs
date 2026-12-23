@@ -11,7 +11,8 @@
 //!    (`born <= change`), no newer one is named, and the live one is not remote. A version
 //!    a customer overwrote meanwhile is still named: it is the newest one off-host, and
 //!    the newer one stays queued, from the change after the named one. Otherwise its
-//!    files go to the outbox.
+//!    files go to the outbox. One whose segments weren't read as they were stored, by the MD5s
+//!    step 2 recorded, is not named either: its files stay for it as an unfinished send's do.
 //!
 //! Uploads of a version that is never named (the sender gave up, or died, while a newer
 //! version replaced it) go to the outbox through [`Index::release_job`] or, after a
@@ -37,8 +38,13 @@ fn from(after: Option<&str>) -> (Bound<&str>, Bound<&str>) {
 
 impl Index {
     /// Up to `limit` queued keys, longest waiting first, each as its live version, read in
-    /// the same transaction as the queue.
-    pub fn next_backup_batch(&self, limit: usize) -> Result<Vec<BackupJob>> {
+    /// the same transaction as the queue. Those marked unreadable at a time `held` says so of
+    /// are passed over, at the cost of one row each.
+    pub fn next_backup_batch(
+        &self,
+        limit: usize,
+        held: impl Fn(u64) -> bool,
+    ) -> Result<Vec<BackupJob>> {
         let r = self.db.begin_read()?;
         let (objects, manifests) = (r.open_table(OBJECTS)?, r.open_table(MANIFESTS)?);
         let (seg_sent, ks) = (r.open_table(SEGMENT_SENT)?, r.open_table(KEY_STATE)?);
@@ -56,13 +62,19 @@ impl Index {
             let Some((bucket, key)) = split_obj_key(k) else {
                 continue;
             };
-            let Some(change) = ks
+            let Some(KeyState {
+                change,
+                unreadable_unix,
+                ..
+            }) = ks
                 .get(k)?
                 .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok())
-                .map(|s| s.change)
             else {
                 continue;
             };
+            if unreadable_unix.is_some_and(&held) {
+                continue;
+            }
             let meta = objects
                 .get(k)?
                 .and_then(|v| serde_json::from_slice::<ObjectMeta>(v.value()).ok());
@@ -70,12 +82,14 @@ impl Index {
             let (Some(meta), Some(segments)) = (meta, segments) else {
                 continue;
             };
-            let mut uploaded = Vec::new();
+            let (mut uploaded, mut md5s) = (Vec::new(), Vec::new());
             for s in &segments {
                 let row = seg_sent
                     .get(s.id.as_str())?
                     .and_then(|v| serde_json::from_slice::<SegmentSentRow>(v.value()).ok());
-                if row.is_some_and(|r| r.owner.change == change) {
+                let row = row.filter(|r| r.owner.change == change);
+                md5s.push(row.as_ref().and_then(SegmentSentRow::md5));
+                if row.is_some() {
                     uploaded.push(s.id.clone());
                 }
             }
@@ -86,9 +100,59 @@ impl Index {
                 meta,
                 segments,
                 uploaded,
+                md5s,
+                unreadable_unix,
             });
         }
         Ok(out)
+    }
+
+    /// Mark `job` as unreadable here at `at`, or no longer (`None`). It keeps its queue place.
+    /// `altered`: its bytes could be read, but aren't those stored. Returns whether it is still
+    /// its key's live version, waiting: if not, nothing changed, and its bytes may be gone because
+    /// the tenant replaced it.
+    pub fn note_unreadable(&self, job: &BackupJob, at: Option<u64>, altered: bool) -> Result<bool> {
+        let k = obj_key(&job.bucket, &job.key);
+        self.write(|w| {
+            let prev = key_state(w, &k)?;
+            let Some(s) = prev.filter(|s| s.change == job.change && s.queued_at.is_some()) else {
+                return Ok(false);
+            };
+            let next = KeyState {
+                unreadable_unix: at,
+                altered: altered && at.is_some(),
+                ..s
+            };
+            set_state(w, &k, prev, Some(next))?;
+            Ok(true)
+        })
+    }
+
+    /// When, as of `now`, the `n`-th longest untried of the files marked unreadable was last
+    /// tried, or the last of them if there are fewer; `None` if there are none. A time still to
+    /// come, from a clock since set right, is taken for 0. O(queue) while any are marked.
+    pub fn unreadable_tried(&self, n: usize, now: u64) -> Result<Option<u64>> {
+        let r = self.db.begin_read()?;
+        if r.open_table(META)?.get(UNREADABLE_FILES)?.is_none() {
+            return Ok(None);
+        }
+        let ks = r.open_table(KEY_STATE)?;
+        let mut tried = Vec::new();
+        for item in r.open_table(BACKUP_QUEUE)?.iter()? {
+            let (q, _) = item?;
+            let state = match split_queue_key(q.value()) {
+                Some((_, k)) => ks.get(k)?,
+                None => None,
+            };
+            tried.extend(
+                state
+                    .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok())
+                    .and_then(|s| s.unreadable_unix)
+                    .map(|t| if t > now { 0 } else { t }),
+            );
+        }
+        tried.sort_unstable();
+        Ok(tried.get(n.max(1) - 1).or(tried.last()).copied())
     }
 
     /// Journal that segment `seg` of `job` is about to be uploaded as file `file_id`, sealing
@@ -146,9 +210,16 @@ impl Index {
         })
     }
 
-    /// The upload of `seg` is at the provider as `sent`: record the file and drop the
-    /// journal row, in one transaction. Refused unless `seg` is pending as `sent.file_id`.
-    pub fn finish_segment_send(&self, seg: &str, sent: &SentSegment, now: u64) -> Result<()> {
+    /// The upload of `seg` is at the provider as `sent`, its bytes read with MD5 `md5`: record
+    /// the file and drop the journal row, in one transaction. Refused unless `seg` is pending as
+    /// `sent.file_id`.
+    pub fn finish_segment_send(
+        &self,
+        seg: &str,
+        sent: &SentSegment,
+        md5: [u8; 16],
+        now: u64,
+    ) -> Result<()> {
         self.write(|w| {
             let pending = w
                 .open_table(SEND_PENDING)?
@@ -164,6 +235,7 @@ impl Index {
                 sent: sent.clone(),
                 sent_unix: now,
                 owner: pending.owner,
+                md5: Some(format!("{:032x}", u128::from_be_bytes(md5))),
             };
             w.open_table(SEGMENT_SENT)?
                 .insert(seg, json(&row).as_slice())?;
@@ -215,6 +287,23 @@ impl Index {
         Ok(out)
     }
 
+    /// Forget the uploads of `job`'s segments `segs`, read before they were as stored: they go to
+    /// the outbox, and the segments may be sent again. Nothing of a named version is touched.
+    pub fn discard_uploads(&self, job: &BackupJob, segs: &[String]) -> Result<()> {
+        let k = obj_key(&job.bucket, &job.key);
+        self.write(|w| {
+            if sent_row(w, &k)?.is_some_and(|s| s.change == job.change) {
+                return Ok(());
+            }
+            for id in segs {
+                if segment_sent(w, id)?.is_some_and(|r| r.owner.change == job.change) {
+                    unname_segment(w, id)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Every segment of `job` is off-host: name it as its key's sent version if it still
     /// may be (module docs), unnaming the one it replaces; else its files go to the outbox.
     /// Dequeues the key if `job` is still its live version; else the live one waits from
@@ -226,13 +315,15 @@ impl Index {
             if sent.as_ref().is_some_and(|s| s.change == job.change) {
                 return Ok(MarkOutcome::AlreadyNamed);
             }
+            let mut md5s = Vec::with_capacity(job.segments.len());
             for s in &job.segments {
-                let ours = segment_sent(w, &s.id)?.is_some_and(|r| {
+                let row = segment_sent(w, &s.id)?.filter(|r| {
                     r.owner.change == job.change
                         && r.owner.bucket == job.bucket
                         && r.owner.key == job.key
                 });
-                if s.remote.is_some() || !ours {
+                md5s.push(row.as_ref().and_then(SegmentSentRow::md5));
+                if s.remote.is_some() || row.is_none() {
                     return Err(ObjectError::InvalidArgument(format!(
                         "{}/{}: segment {} was not sent for change {}",
                         job.bucket, job.key, s.id, job.change
@@ -254,11 +345,21 @@ impl Index {
                 }
                 return Ok(MarkOutcome::Stale);
             }
+            // The rows', not the job's own: they are of what is off-host.
+            let read = BackupJob {
+                md5s,
+                ..job.clone()
+            };
+            let holds = read.holds();
+            if holds == Some(false) {
+                return Ok(MarkOutcome::Altered);
+            }
             unname_sent(w, &k)?;
             let row = SentRow {
                 change: job.change,
                 meta: job.meta.clone(),
                 manifest: job.segments.clone(),
+                checked: holds == Some(true),
             };
             name_sent(w, &k, &row)?;
             if let Some(s) = state {
@@ -282,7 +383,10 @@ impl Index {
                 };
                 set_state(w, &k, state, Some(next))?;
             }
-            Ok(MarkOutcome::Named)
+            Ok(match holds {
+                Some(_) => MarkOutcome::Named,
+                None => MarkOutcome::NamedUnchecked,
+            })
         })
     }
 
@@ -435,6 +539,25 @@ impl Index {
         let m = r.open_table(META)?;
         let get = |n: &str| -> Result<u64> { Ok(m.get(n)?.map_or(0, |v| v.value())) };
         Ok((get(NAMED_BYTES)?, get(NAMED_FILES)?))
+    }
+
+    /// Make every sent segment look sent before its MD5 was recorded.
+    #[cfg(test)]
+    pub fn forget_md5s(&self) -> Result<()> {
+        self.write(|w| {
+            let mut t = w.open_table(SEGMENT_SENT)?;
+            let mut rows = Vec::new();
+            for item in t.iter()? {
+                let (id, v) = item?;
+                let mut row: SegmentSentRow = serde_json::from_slice(v.value()).unwrap();
+                row.md5 = None;
+                rows.push((id.value().to_string(), row));
+            }
+            for (id, row) in rows {
+                t.insert(id.as_str(), json(&row).as_slice())?;
+            }
+            Ok(())
+        })
     }
 
     /// The key's sent version's change, if any.

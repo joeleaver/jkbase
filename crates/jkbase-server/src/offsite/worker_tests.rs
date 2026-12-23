@@ -9,6 +9,7 @@ use jkbase_backup::record::{open_record, open_retire_note};
 use jkbase_control::store::{Project, ProjectState};
 use jkbase_s3::{S3Client, S3Config, StorageClass};
 use jkbase_seal::{HostKey, Identity};
+use sha2::Digest;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -201,13 +202,15 @@ impl Harness {
     /// A fresh backup tar of `id`'s current database.
     fn copy_of(&self, id: &str) -> DbCopy {
         let tar = self.dir.path().join(format!("{id}.tar"));
-        std::fs::write(&tar, format!("made-up database of {id}").repeat(100)).unwrap();
+        let data = format!("made-up database of {id}").repeat(100);
+        std::fs::write(&tar, &data).unwrap();
         let db = self.store.db_incarnation(id).unwrap().unwrap();
         DbCopy {
             project_id: id.into(),
             generation: db.project_generation,
             db_incarnation: db.incarnation,
             tar,
+            tar_sha256: format!("{:x}", sha2::Sha256::digest(data)),
             taken_unix: now_unix(),
         }
     }
@@ -368,6 +371,27 @@ async fn a_pruned_tar_is_skipped_and_the_rest_of_the_round_runs() {
             .all(|(item, _)| { h.store.list_backup_copies(item).unwrap().is_empty() })
     );
     assert_eq!(h.provider.keys().last().unwrap(), "control-store");
+}
+
+/// A tar whose bytes changed on disk since the database gave them isn't sent: the copy before it
+/// stays the last.
+#[tokio::test]
+async fn a_tar_altered_on_disk_is_not_sent() {
+    let mut h = harness().await;
+    let good = h.project_with_tar("p1");
+    h.worker.round(vec![good]).await;
+    let item = h.store.list_backup_items("p1").unwrap()[0].0;
+    let copies = h.store.list_backup_copies(&item).unwrap();
+    assert_eq!(copies.len(), 1);
+
+    let bad = h.copy_of("p1");
+    let mut data = std::fs::read(&bad.tar).unwrap();
+    data[1000] ^= 1;
+    std::fs::write(&bad.tar, data).unwrap();
+    h.worker.round(vec![bad]).await;
+    assert_eq!(h.provider.bodies("o/").len(), 1, "nothing uploaded");
+    assert_eq!(h.store.list_backup_copies(&item).unwrap(), copies);
+    assert!(h.work_dir_is_empty());
 }
 
 #[tokio::test]

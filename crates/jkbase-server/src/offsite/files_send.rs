@@ -1,9 +1,9 @@
 //! Sending a project's local object-store files off-host (docs/cold-storage-tier-design.md,
 //! "The life of a copy"): each queued version's segments, one sealed file each, then naming
 //! the version in the engine. The index copies that make them restorable are
-//! [`super::files_copy`]'s; this only gets the bytes there, under the limit, crash-safe. Every project's local files
-//! are sent: the object store is always backed up, opted in or not (`offsite_backup` gates
-//! only the data disks).
+//! [`super::files_copy`]'s; this only gets the bytes there, under the limit, crash-safe. Every
+//! project's local files are sent: the object store is always backed up, opted in or not
+//! (`offsite_backup` gates only the data disks).
 //!
 //! Per project pass, under its write gate (`try_enter`: never waits, never enters while a
 //! delete drains or is queued, and lets go at once when one starts draining, at any step):
@@ -23,10 +23,18 @@
 //!    segment id), journalled with its sealed size before its first byte, and is sealed
 //!    unencoded (exact size up front, no compression side channel) and streamed from a pinned
 //!    local read.
+//!    A version whose bytes can't be read here ([`send_version`]) stops no other: it is marked
+//!    in its row, keeps its place and is passed over, to be tried again an hour later at the
+//!    earliest, a bounded number in vain a pass ([`Retries`]). It is read whole first
+//!    ([`unreadable`]): only if that goes well does its mark end, and it is one like any other, a
+//!    refusal included. Each pass marks what it finds, so one that ends among such files leaves
+//!    fewer for the next, and every good one is reached: a pass whose time went on retries in vain
+//!    still tries one version more. Any other failure is taken for the provider's, and three in a
+//!    row end the pass.
 //! 4. The engine names the version only if it still may (`born <= change`, newer than the
 //!    named one, not remote). Then the outbox goes to the ledger, then the named total, then
-//!    the booking is given back. A version let go of unnamed (a delete's drain, an error, a
-//!    segment an overwrite reclaimed) has its files counted first
+//!    the booking is given back. A version let go of unnamed (a delete's drain, an error, bytes
+//!    unreadable or reclaimed by an overwrite) has its files counted first
 //!    ([`files_ledger::let_go`], P0-LED-2); if that fails the booking is kept.
 //!
 //! **Who sends.** One sender, on the off-host job's own low-priority thread, one pass at a
@@ -49,7 +57,8 @@
 //! with files left stays in the round, so the debt can't run down against nobody. It is
 //! forgiven only when nobody was kept waiting. An owner whose key is pending or whose limit is
 //! reached isn't: a turn sends it nothing. One whose uploads fail is, whether that cut its pass
-//! or ended it early: the round forgives nothing, as files a turn is due are left.
+//! or ended it early: the round forgives nothing, as files a turn is due are left. An unreadable
+//! file is due none.
 //!
 //! **Worst delays.** `B` is a turn's time, `L` how far one runs past it, `W` a round's, `P` the
 //! time from one round to the next, `A` the owners with files to send (or so many projects that
@@ -62,27 +71,28 @@
 //!   once before its whole turn. If its own is cut short, a whole turn is the owner's next.
 //!
 //! No other owner's number of projects appears. `A` does, and nothing caps it, as for copies.
-//! `L` is one version's upload, which only its owner's storage quota limits, or a pass's first
-//! steps: up to `B` more of sweeping, and the uploads [`files_resolve`] looks up.
+//! `L` is one version's upload, which only its owner's storage quota limits, after one read as
+//! long, if a marked file's ended in vain past the time: one version more is tried then. Or it is a
+//! pass's first steps: up to `B` more of sweeping, and the uploads [`files_resolve`] looks up.
 
 use super::copy_turns::Turns;
 use super::files_ledger::{Held, SWEEP, hand_over, let_go, sweep_page};
 use super::files_resolve::{Resolved, resolve};
 use super::now_unix;
+pub(crate) use super::send_version::sent_segment;
+use super::send_version::{Retries, Sent, sealed_bytes, send_version, unreadable};
 use crate::objectstore_service::ObjectStoreService;
 use crate::slow_remote::keys::{self, MoverKeys};
 use anyhow::{Context, Result};
-use jkbase_backup::record::encoding_name;
-use jkbase_backup::{FileRef, FileRole, Sender};
+use jkbase_backup::Sender;
 use jkbase_common::backup::WaitingWhy;
 use jkbase_control::project_gate::ProjectWriteGuard;
 use jkbase_control::store::{LedgerOwner, Store};
-use jkbase_objectstore::{BackupJob, MarkOutcome, ObjectError, ObjectStore, SegRef, SentSegment};
-use jkbase_seal::{DataKey, Encoding, ObjectId};
+use jkbase_objectstore::{BackupJob, ObjectStore};
+use jkbase_seal::DataKey;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::time::Instant;
-use tokio_util::io::StreamReader;
 use tracing::{info, warn};
 
 /// Versions read from the queue per index read.
@@ -170,7 +180,14 @@ pub(crate) struct SendReport {
     pub(crate) bytes: u64,
     /// Versions a tenant's change made unnameable mid-send: their files went to the outbox.
     pub(crate) stale: u64,
+    /// Versions that failed to send, but for unreadable ones.
     pub(crate) failed: u64,
+    /// Live versions whose bytes couldn't be read here, or weren't those stored.
+    pub(crate) unreadable: u64,
+    /// Those of them that weren't.
+    pub(crate) altered: u64,
+    /// Of `named`, those nothing recorded could be checked against.
+    pub(crate) unchecked: u64,
     /// The owner's limit refused the next version, of this many sealed bytes.
     pub(crate) refused: Option<u64>,
     /// The pass's limits ended it with more to send, sweep or resolve. What it did stays done;
@@ -186,13 +203,15 @@ impl SendReport {
     /// Cut with nothing to show but failed uploads: another pass this round would only fail
     /// again. One cut while it swept or resolved never is, as it came to no upload. Uploads
     /// resolved as not there, or no use, are none the fewer to send: each failed try leaves
-    /// one, so counting them would keep a stalled provider's pass going.
+    /// one, so counting them would keep a stalled provider's pass going. Nor are files found
+    /// unreadable progress in sending any: they are marked, so the next round starts past them.
     fn stalled(&self) -> bool {
         let further = self.resolved.finished + self.named + self.stale + self.files > 0;
         self.cut && self.failed > 0 && !further
     }
 
-    /// What kept files waiting that a mere turn wouldn't have sent.
+    /// What kept files waiting that a mere turn wouldn't have sent. Which are unreadable the
+    /// engine knows itself.
     fn held_up(&self) -> Option<WaitingWhy> {
         if self.refused.is_some() {
             Some(WaitingWhy::LimitReached)
@@ -345,7 +364,7 @@ async fn project_pass(
         tenant: project.tenant_id.clone(),
     };
     let out = match keys::sealing_key(ctx.control, pid, &inc.generation, keys) {
-        Ok(Some(key)) => send_project(ctx, &store, &inc, &key, &gate, state)
+        Ok(Some(key)) => send_project(ctx, svc, &store, &inc, &key, &gate, state)
             .await
             .map(Some),
         Ok(None) => Ok(None),
@@ -427,6 +446,7 @@ async fn prepare(
 /// One bounded pass over `store`'s backup queue for `inc` (module docs), holding `gate`.
 pub(crate) async fn send_project(
     ctx: FilesCtx<'_>,
+    svc: &ObjectStoreService,
     store: &ObjectStore,
     inc: &Incarnation,
     key: &DataKey,
@@ -452,8 +472,12 @@ pub(crate) async fn send_project(
     let began = Instant::now();
     let mut passed: HashSet<(String, String, u64)> = HashSet::new();
     let mut in_a_row = 0u64;
+    let mut retries = Retries::due(store, now_unix(), ctx.limits.wall / 4).await?;
     'pass: loop {
-        let jobs = store.next_backup_batch(BATCH + passed.len()).await?;
+        retries.move_on(store).await?;
+        let jobs = store
+            .next_backup_batch_except(BATCH + passed.len(), retries.held())
+            .await?;
         let fresh: Vec<_> = jobs
             .into_iter()
             .filter(|j| !passed.contains(&(j.bucket.clone(), j.key.clone(), j.change)))
@@ -461,66 +485,94 @@ pub(crate) async fn send_project(
         if fresh.is_empty() {
             break;
         }
-        for job in fresh {
+        for mut job in fresh {
             if in_a_row >= MAX_FAILURES_IN_A_ROW {
                 break 'pass;
             }
+            // Retries in vain alone don't use the time up: one long read an hour could then keep
+            // every other file from its turn. Past it no more of them are due.
+            let only_vain = retries.vain > 0 && report.tried == retries.vain;
             if report.tried >= ctx.limits.versions
                 || report.bytes >= ctx.limits.bytes
-                || began.elapsed() >= ctx.limits.wall
+                || (began.elapsed() >= ctx.limits.wall && !only_vain)
             {
                 report.cut = true;
                 break 'pass;
             }
+            let marked = job.unreadable_unix.is_some();
+            if marked && !retries.more() {
+                continue; // the next batch passes over it
+            }
             report.tried += 1;
             passed.insert((job.bucket.clone(), job.key.clone(), job.change));
-            let todo: Vec<&SegRef> = job
-                .segments
-                .iter()
-                .filter(|s| !job.uploaded.contains(&s.id))
-                .collect();
-            let mut bytes = 0u64;
-            for s in &todo {
-                bytes = bytes.saturating_add(jkbase_seal::sealed_len(s.size)?);
-            }
-            let held = if todo.is_empty() {
-                None
-            } else {
-                match Held::take(ctx.control, inc.owner(), bytes, 1)? {
-                    Some(h) => Some(h),
-                    None => {
-                        report.refused = Some(bytes);
-                        break 'pass;
-                    }
-                }
-            };
-            let sent = tokio::select! {
+            let start = Instant::now();
+            let files_before = report.files;
+            let opened = tokio::select! {
                 biased;
-                // A delete is waiting: let go now. An upload cut off here stays journalled;
-                // the let-go below counts it and every file sent for the version.
                 _ = gate.draining() => None,
-                s = send_version(ctx.sender, store, key, &job, &todo, &mut report) => Some(s),
+                o = unreadable(store, &mut job) => Some(o),
             };
-            if let Some(Ok(Sent::Marked(outcome))) = sent {
-                match hand_over(ctx.control, store, inc).await {
-                    Ok(changed) => report.ledger |= changed,
-                    Err(e) => {
-                        // The named total may not have grown: the booking stays (P0-LED-1).
-                        if let Some(h) = held {
-                            h.keep();
+            let read_again = marked && matches!(opened, Some(Ok(None)));
+            let gone = read_again && !store.note_unreadable(&job, None).await?;
+            let mut held = None;
+            let sent = match opened {
+                None => None,
+                Some(Err(e)) => Some(Err(e)),
+                Some(Ok(Some(unread))) => Some(Ok(Sent::Unread(unread))),
+                Some(Ok(None)) if gone => {
+                    retries.readable();
+                    Some(Ok(Sent::Gone)) // and stands at no limit
+                }
+                Some(Ok(None)) => {
+                    if marked {
+                        retries.readable();
+                        if began.elapsed() >= ctx.limits.wall {
+                            report.cut = true; // it goes in the next, in its old place
+                            break 'pass;
                         }
-                        return Err(e.context("handing a named version to the ledger"));
+                    }
+                    if job.uploaded.len() < job.segments.len() {
+                        let bytes = sealed_bytes(&job)?;
+                        held = Held::take(ctx.control, inc.owner(), bytes, 1)?;
+                        if held.is_none() {
+                            report.refused = Some(bytes);
+                            break 'pass;
+                        }
+                        svc.backup_booked(&inc.id);
+                    }
+                    tokio::select! {
+                        biased;
+                        // A delete is waiting: let go now. An upload cut off here stays
+                        // journalled; the let-go below counts it and every file sent for the
+                        // version.
+                        _ = gate.draining() => None,
+                        s = send_version(ctx.sender, store, key, job.clone(), &mut report) => {
+                            Some(s)
+                        }
                     }
                 }
-                drop(held);
-                in_a_row = 0;
-                match outcome {
-                    MarkOutcome::Named => report.named += 1,
-                    MarkOutcome::AlreadyNamed => {}
-                    MarkOutcome::Stale => report.stale += 1,
+            };
+            let sent = match sent {
+                Some(Ok(Sent::Marked)) => {
+                    match hand_over(ctx.control, store, inc).await {
+                        Ok(changed) => report.ledger |= changed,
+                        Err(e) => {
+                            // The named total may not have grown: the booking stays (P0-LED-1).
+                            if let Some(h) = held {
+                                h.keep();
+                            }
+                            return Err(e.context("handing a named version to the ledger"));
+                        }
+                    }
+                    drop(held);
+                    in_a_row = 0;
+                    continue;
                 }
-                continue;
-            }
+                Some(Ok(Sent::Unread(u))) => Some(Ok(Some(u))),
+                Some(Ok(Sent::Gone)) => Some(Ok(None)),
+                Some(Err(e)) => Some(Err(e)),
+                None => None,
+            };
             match let_go(ctx.control, store, inc, &job).await {
                 Ok(changed) => {
                     report.ledger |= changed;
@@ -543,23 +595,29 @@ pub(crate) async fn send_project(
                     report.interrupted = true;
                     break 'pass;
                 }
-                Some(Ok(_)) => {
-                    // A segment an overwrite reclaimed: the tenant's change, not a failure.
-                    report.stale += 1;
+                Some(Ok(u)) => {
+                    let u = match u {
+                        Some(u) if u.note(store, &job, retries.now).await? => u,
+                        // An overwrite or a delete replaced it: the tenant's change, no failure.
+                        _ => {
+                            report.stale += 1;
+                            continue;
+                        }
+                    };
+                    if marked {
+                        retries.failed(start.elapsed());
+                    }
+                    u.report(&inc.id, &mut report);
+                    if !job.uploaded.is_empty() || report.files > files_before {
+                        keep_loose(state, inc, job);
+                    }
                 }
                 Some(Err(e)) => {
                     in_a_row += 1;
                     report.failed += 1;
                     warn!(project = %inc.id, bucket = %job.bucket, error = %format!("{e:#}"),
                         "off-host files: a version failed to send; retried next pass");
-                    // Its uploads, kept while live, go to the outbox once it no longer is.
-                    let tag = inc.tag();
-                    let loose = state.loose.entry(tag.clone()).or_default();
-                    if loose.len() < MAX_LOOSE {
-                        loose.push(job);
-                    } else {
-                        state.settled.remove(&tag);
-                    }
+                    keep_loose(state, inc, job);
                 }
             }
         }
@@ -567,105 +625,43 @@ pub(crate) async fn send_project(
     Ok(report)
 }
 
-/// How one version's send ended.
-enum Sent {
-    /// Every segment off-host and the engine asked to name it.
-    Marked(MarkOutcome),
-    /// A segment's bytes were reclaimed (the tenant overwrote or deleted the key): the version
-    /// can't be named.
-    Gone,
-}
-
-/// Send `todo`, the segments of `job` not yet off-host, then name it (module docs, steps 3
-/// and 4), counting each in `report`. The caller holds the booking and hands over or lets go
-/// after.
-async fn send_version(
-    sender: &Sender,
-    store: &ObjectStore,
-    key: &DataKey,
-    job: &BackupJob,
-    todo: &[&SegRef],
-    report: &mut SendReport,
-) -> Result<Sent> {
-    for seg in todo {
-        if !send_segment(sender, store, key, job, seg).await? {
-            return Ok(Sent::Gone);
-        }
-        report.files += 1;
-        report.bytes += jkbase_seal::sealed_len(seg.size)?;
-    }
-    Ok(Sent::Marked(store.mark_sent(job).await?))
-}
-
-/// Upload one segment as a new file: journalled under a fresh id, with the size it seals to,
-/// before its first byte. `Ok(false)` if its bytes were reclaimed: nothing was sent.
-async fn send_segment(
-    sender: &Sender,
-    store: &ObjectStore,
-    key: &DataKey,
-    job: &BackupJob,
-    seg: &SegRef,
-) -> Result<bool> {
-    let id = ObjectId::random();
-    let sealed = jkbase_seal::sealed_len(seg.size)?;
-    store
-        .begin_segment_send(job, &seg.id, &id.to_hex(), sealed)
-        .await?;
-    let src = match store.local_source(seg).await {
-        Ok(src) => src,
-        Err(e) => {
-            // Nothing read: no byte can be at the provider.
-            store.abandon_segment_send(&seg.id).await?;
-            return match e {
-                ObjectError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                e => Err(e.into()),
-            };
-        }
-    };
-    // An error from here on may follow an upload that landed: the row stays pending and the
-    // next pass asks the provider.
-    let f = sender
-        .send_stream(
-            key,
-            id,
-            StreamReader::new(src),
-            seg.size,
-            Encoding::None,
-            FileRole::Part,
-        )
-        .await?;
-    store
-        .finish_segment_send(&seg.id, &sent_segment(&f))
-        .await?;
-    Ok(true)
-}
-
-/// A sent file in the engine's terms.
-pub(crate) fn sent_segment(f: &FileRef) -> SentSegment {
-    SentSegment {
-        file_id: f.id.to_hex(),
-        version_id: f.version_id.clone(),
-        sealed_size: f.sealed_size,
-        sealed_sha256: f.sealed_sha256.clone(),
-        inner_size: f.inner_size,
-        encoding: encoding_name(f.encoding).to_string(),
-        data_size: f.data_size,
-        data_sha256: f.data_sha256.clone(),
-        list: None,
+/// `job` was let go of while live: its uploads, kept for the retry, go to the outbox once it no
+/// longer is.
+fn keep_loose(state: &mut FilesState, inc: &Incarnation, job: BackupJob) {
+    let tag = inc.tag();
+    let loose = state.loose.entry(tag.clone()).or_default();
+    let same = |j: &BackupJob| (j.change, &j.bucket, &j.key) == (job.change, &job.bucket, &job.key);
+    if loose.iter().any(same) {
+        // From an earlier try: each more would bring the next sweep nearer.
+    } else if loose.len() < MAX_LOOSE {
+        loose.push(job);
+    } else {
+        state.settled.remove(&tag);
     }
 }
 
 fn log_pass(pid: &str, r: &SendReport) {
-    if r.named + r.stale + r.failed > 0 || r.refused.is_some() || r.resolved.any() {
+    if r.named + r.stale + r.failed + r.unreadable > 0 || r.refused.is_some() || r.resolved.any() {
         info!(project = %pid, named = r.named, files = r.files, bytes = r.bytes,
-            stale = r.stale, failed = r.failed, refused = ?r.refused,
+            stale = r.stale, failed = r.failed, unreadable = r.unreadable, altered = r.altered,
+            unchecked = r.unchecked, refused = ?r.refused,
             resolved = ?r.resolved, "off-host files: pass");
+    }
+    if r.unchecked > 0 {
+        warn!(project = %pid, files = r.unchecked,
+            "off-host files: files were backed up with nothing recorded to check their bytes against: whether they are as they were stored isn't known");
     }
 }
 
+#[cfg(test)]
+#[path = "files_send_altered_tests.rs"]
+mod altered_tests;
 #[cfg(test)]
 #[path = "files_send_fair_tests.rs"]
 mod fair_tests;
 #[cfg(test)]
 #[path = "files_send_tests.rs"]
 pub(super) mod tests;
+#[cfg(test)]
+#[path = "files_send_unreadable_tests.rs"]
+pub(super) mod unreadable_tests;

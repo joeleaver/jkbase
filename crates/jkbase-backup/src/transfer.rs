@@ -11,7 +11,7 @@ use crate::record::{self, CopyRecord, FileRef, FileRole, RetireNote};
 use crate::{Error, Result, names};
 use jkbase_s3::{ObjectHead, PutResult, S3Client, StorageClass};
 use jkbase_seal::{
-    DataKey, Encoding, Identity, ObjectId, ObjectKey, Recipient, SealedInfo, envelope,
+    DataKey, Encoding, Identity, ObjectId, ObjectKey, Recipient, SealError, SealedInfo, envelope,
 };
 use sha2::{Digest, Sha256};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -92,14 +92,42 @@ impl Sender {
         encoding: Encoding,
         role: FileRole,
     ) -> Result<FileRef> {
+        self.send_path(data_key, src, None, encoding, role).await
+    }
+
+    /// As [`Sender::send_file`], if what is sealed has SHA-256 `sha256` (hex); else it fails with
+    /// [`Error::Altered`] before anything is uploaded.
+    pub async fn send_known_file(
+        &self,
+        data_key: &DataKey,
+        src: &Path,
+        sha256: &str,
+        encoding: Encoding,
+        role: FileRole,
+    ) -> Result<FileRef> {
+        self.send_path(data_key, src, Some(sha256), encoding, role)
+            .await
+    }
+
+    async fn send_path(
+        &self,
+        data_key: &DataKey,
+        src: &Path,
+        sha256: Option<&str>,
+        encoding: Encoding,
+        role: FileRole,
+    ) -> Result<FileRef> {
         let id = ObjectId::random();
         let key = data_key.object_key(&id);
-        let (src, work, k) = (src.to_path_buf(), self.work_dir.clone(), key.clone());
+        let (path, work, k) = (src.to_path_buf(), self.work_dir.clone(), key.clone());
         let sealed = blocking(move || {
-            let input = std::fs::File::open(&src)?;
+            let input = std::fs::File::open(&path)?;
             seal_reader(&k, &id, encoding, input, &work)
         })
         .await?;
+        if sha256.is_some_and(|want| want != hex(&sealed.1.data_sha256)) {
+            return Err(Error::Altered(src.display().to_string()));
+        }
         self.upload(id, key, encoding, role, sealed).await
     }
 
@@ -108,7 +136,8 @@ impl Sender {
     /// the caller journals it before calling, so a crash mid-upload leaves a name to look up
     /// ([`Sender::verify_stream`]). Read, sealed and spooled in bounded memory, as a file is. A
     /// source that ends early or runs past `len` fails the send, so the [`FileRef`] can't name
-    /// other bytes than the caller sized. Dropping the future doesn't stop a seal already
+    /// other bytes than the caller sized. The whole of it is sealed before the upload begins: an
+    /// [`Error::Source`] means nothing was sent. Dropping the future doesn't stop a seal already
     /// running: it reads `src` to the end (keeping any pin the source holds that long), then
     /// removes its temp file.
     pub async fn send_stream<R>(
@@ -142,7 +171,15 @@ impl Sender {
         // The bridge must be made on the runtime; it then blocks the sealing thread, not it.
         let input = tokio_util::io::SyncIoBridge::new(src);
         let (work, k) = (self.work_dir.clone(), key.clone());
-        blocking(move || seal_reader(&k, &id, encoding, ExactReader::new(input, len), &work)).await
+        blocking(move || {
+            let mut src = ExactReader::new(input, len);
+            let sealed = seal_reader(&k, &id, encoding, &mut src, &work);
+            sealed.map_err(|e| match e {
+                Error::Io(e) | Error::Seal(SealError::Io(e)) if src.failed() => Error::Source(e),
+                e => e,
+            })
+        })
+        .await
     }
 
     /// The newest version the provider holds as `o/<id>`, if any. Names are never reused, so
@@ -538,8 +575,13 @@ pub(crate) fn open_control_store_local(
     {
         let capped = CappedWriter::new(BufWriter::new(out.as_file_mut()), max_size);
         let mut w = zstd::stream::write::Decoder::new(capped)?;
-        envelope::open_stream(identity, std::fs::File::open(sealed)?, &mut w)?;
-        w.flush()?;
+        let opened = envelope::open_stream(identity, std::fs::File::open(sealed)?, &mut w)
+            .map_err(Error::from)
+            .and_then(|_| Ok(w.flush()?));
+        if w.get_ref().over() {
+            return Err(Error::TooLarge { max: max_size });
+        }
+        opened?;
         w.into_inner().finish()?;
     }
     land(out, dst)

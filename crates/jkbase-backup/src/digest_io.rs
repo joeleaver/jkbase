@@ -38,20 +38,29 @@ impl<R: Read> Read for HashingReader<R> {
 
 /// Yields exactly `len` bytes of `inner`, failing as soon as it proves shorter or longer: a
 /// streamed source (a segment the engine may reclaim mid-read) can't seal into a file that
-/// differs from the size the caller will name.
+/// differs from the size the caller will name. It remembers failing, which tells its errors
+/// from those of whatever the bytes are written to.
 pub(crate) struct ExactReader<R> {
     inner: R,
     left: u64,
+    failed: bool,
 }
 
 impl<R: Read> ExactReader<R> {
     pub(crate) fn new(inner: R, len: u64) -> Self {
-        Self { inner, left: len }
+        Self {
+            inner,
+            left: len,
+            failed: false,
+        }
     }
-}
 
-impl<R: Read> Read for ExactReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    /// Whether a read failed for good (an interrupted one is only repeated).
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    fn read_exactly(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -77,6 +86,14 @@ impl<R: Read> Read for ExactReader<R> {
     }
 }
 
+impl<R: Read> Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let got = self.read_exactly(buf);
+        self.failed |= matches!(&got, Err(e) if e.kind() != io::ErrorKind::Interrupted);
+        got
+    }
+}
+
 /// Writes through to `inner`, hashing and counting, and fails once more than `cap` bytes
 /// were offered: nothing past the cap reaches `inner`.
 pub(crate) struct CappedWriter<W> {
@@ -84,6 +101,7 @@ pub(crate) struct CappedWriter<W> {
     hash: Sha256,
     len: u64,
     cap: u64,
+    over: bool,
 }
 
 impl<W: Write> CappedWriter<W> {
@@ -93,7 +111,13 @@ impl<W: Write> CappedWriter<W> {
             hash: Sha256::new(),
             len: 0,
             cap,
+            over: false,
         }
+    }
+
+    /// Whether it failed for more than `cap` bytes, not for what `inner` said.
+    pub(crate) fn over(&self) -> bool {
+        self.over
     }
 
     /// Flush and give back the size and SHA-256 of everything written.
@@ -111,6 +135,7 @@ impl<W: Write> CappedWriter<W> {
 impl<W: Write> Write for CappedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.len() as u64 > self.cap - self.len {
+            self.over = true;
             return Err(io::Error::other("more data than the record names"));
         }
         let n = self.inner.write(buf)?;

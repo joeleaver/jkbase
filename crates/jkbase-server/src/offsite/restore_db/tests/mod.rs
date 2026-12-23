@@ -17,6 +17,7 @@ use super::super::restore::tests::command::{Logs, private};
 use super::super::restore::tests::{Up, up};
 use super::super::worker::{DbCopy, Worker};
 use super::super::{now_unix, restore_control};
+use super::choose::Typed;
 use super::cli::run_with;
 use super::place::{Placer, Step, backup_id};
 use crate::db_backup_store::BackupStore;
@@ -25,6 +26,7 @@ use jkbase_backup::Sender;
 use jkbase_control::store::{BackupCopy, BackupStatus, DbBackup, Store};
 use jkbase_s3::{S3Client, StorageClass};
 use jkbase_seal::{HostKey, Identity};
+use sha2::Digest;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -88,12 +90,14 @@ impl Old {
         let control = &self.u.r.control;
         let db = control.db_incarnation(project).unwrap().unwrap();
         let tar = self.u.work().with_file_name("db.tar");
-        std::fs::write(&tar, database(project, n)).unwrap();
+        let data = database(project, n);
+        std::fs::write(&tar, &data).unwrap();
         let job = DbCopy {
             project_id: project.into(),
             generation: db.project_generation,
             db_incarnation: db.incarnation,
             tar,
+            tar_sha256: format!("{:x}", sha2::Sha256::digest(&data)),
             taken_unix: now_unix() - ago,
         };
         assert!(self.worker.send_db_copy(&job).await.unwrap());
@@ -325,6 +329,14 @@ fn placer<'a>(
         now: now_unix(),
         disk: &Free::at,
         after,
+    }
+}
+
+/// What was typed, with a recovery key or without.
+fn again(recovery_key: bool) -> Typed {
+    Typed {
+        line: "again".into(),
+        recovery_key,
     }
 }
 

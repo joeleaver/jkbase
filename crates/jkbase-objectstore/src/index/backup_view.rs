@@ -93,7 +93,7 @@ pub(super) fn meta_fate(k: &str) -> Option<Fate> {
         // A restored root has made no copy of its own yet.
         COPIED_SEQ => Some(Fate::Emptied),
         // Nothing in a copy waits.
-        WAITING_BYTES => Some(Fate::Emptied),
+        WAITING_BYTES | UNREADABLE_FILES => Some(Fate::Emptied),
         NAMED_BYTES | NAMED_FILES => Some(Fate::Rebuilt),
         _ if tier::TOTALS_META.contains(&k) => Some(Fate::Rebuilt),
         _ => None,
@@ -218,6 +218,7 @@ struct Named {
     not_backed_up_count: u64,
     bytes: u64,
     files: u64,
+    unchecked: u64,
     /// The remote segments of the slow-tier versions copied, and each copy's `(target,
     /// object)`: what [`check_remote_rows`] holds the remote tables against.
     remote_ids: BTreeSet<String>,
@@ -280,6 +281,7 @@ fn fill(r: &ReadTransaction, w: &WriteTransaction) -> Result<BackupView> {
         not_backed_up_count: named.not_backed_up_count,
         named_bytes: named.bytes,
         named_files: named.files,
+        unchecked_files: named.unchecked,
     })
 }
 
@@ -398,6 +400,7 @@ fn copy_objects(r: &ReadTransaction, w: &WriteTransaction) -> Result<Named> {
             named.parts += 1;
         }
         named.files += 1;
+        named.unchecked += u64::from(!sent.checked);
         objects_w.insert(k, json(&sent.meta).as_slice())?;
         manifests_w.insert(k, json(&sent.manifest).as_slice())?;
         sent_w.insert(k, sent_raw.as_slice())?;
@@ -486,6 +489,7 @@ mod tests {
             COPY_SEQ,
             COPIED_SEQ,
             WAITING_BYTES,
+            UNREADABLE_FILES,
         ]
         .into_iter()
         .chain(tier::TOTALS_META)

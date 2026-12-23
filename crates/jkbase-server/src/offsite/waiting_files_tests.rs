@@ -3,11 +3,14 @@
 
 use super::*;
 use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, rig};
+use crate::offsite::files_send::unreadable_tests::{Damage, damage};
 use crate::offsite::late_copies::note_due;
 use jkbase_common::backup::{FilesWaiting, LastCopy, WaitingWhy};
 use jkbase_control::api::{FilesBackup, ObjectStoreHooks, WaitingRefused};
 use jkbase_control::store::DEFAULT_QUOTA;
 use jkbase_objectstore::StorageClass::Standard;
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 fn due(r: &Rig, id: &str) -> u64 {
     let project = r.control.get_project(id).unwrap().unwrap();
@@ -52,6 +55,8 @@ async fn files_waiting_two_days_are_reported_daily() {
         bytes: 7,
         since_unix: Some(since),
         all_read: true,
+        unreadable: 0,
+        altered: 0,
     };
     assert_eq!(got, [(PROJECT.to_string(), want)]);
     let mut again = async |at| reports.report(&r.control, &r.svc, at).await.len();
@@ -212,4 +217,92 @@ async fn an_owner_pages_through_the_files_that_wait() {
     );
     let bad = r.svc.backup_waiting(PROJECT, Some("../x"), 2).await;
     assert_eq!(bad.unwrap_err(), WaitingRefused::BadCursor);
+}
+
+/// Files that can't be read are reported from the first day, about daily, whether or not a copy
+/// is due or any waits too long; their owner is told that rather than that they wait, beside why
+/// the others do, and after a restart too. Nothing says they are backed up.
+#[tokio::test]
+async fn unreadable_files_are_told_and_reported() {
+    let mut r = rig().await;
+    r.svc.backups_on();
+    r.confirm_key();
+    for k in ["a", "good"] {
+        r.put(k, b"alpha", Standard).await;
+    }
+    damage(&r, "a", Damage::Cut).await;
+    let now = super::super::now_unix();
+    let mut reports = WaitingReports::default();
+    assert!(reports.report(&r.control, &r.svc, now).await.is_empty());
+    r.round().await;
+    let (seq, _) = r.store.backup_copy_seq().await.unwrap();
+    r.store.record_backup_copied(seq).await.unwrap();
+
+    r.svc.evict(PROJECT); // as a restart would, forgets what the sender said
+    let f = told(&r, PROJECT).await.unwrap();
+    assert_eq!((f.files, f.unreadable_files), (1, 1));
+    assert_eq!(f.why, Some(WaitingWhy::Unreadable));
+    assert!(!f.all_backed_up());
+    let page = r.svc.backup_waiting(PROJECT, None, 9).await.unwrap();
+    assert!(page.files[0].unreadable);
+
+    let mut reports = WaitingReports::default();
+    let mut found = async |at| reports.report(&r.control, &r.svc, at).await;
+    let want = OverdueFiles {
+        all_read: true,
+        unreadable: 1,
+        ..OverdueFiles::default()
+    };
+    assert_eq!(found(now).await, [(PROJECT.to_string(), want)], "not due");
+    assert!(found(now + REPORT_EVERY_SECS - 1).await.is_empty());
+    note_due(&r.control, &r.svc).await.unwrap();
+    let later = due(&r, PROJECT) + LATE_AFTER_SECS + 60;
+    let got = found(later).await;
+    assert_eq!((got[0].1.files, got[0].1.unreadable), (1, 1), "overdue too");
+
+    r.put("more", b"alpha", Standard).await;
+    let f = told(&r, PROJECT).await.unwrap();
+    assert_eq!((f.files, f.unreadable_files), (2, 1));
+    assert_eq!(f.why, Some(WaitingWhy::Queued));
+}
+
+/// Once what the limit refused is being sent, the limit isn't said to hold it up, though its
+/// booking leaves no room for as much again; what else held files up stands till the pass ends.
+#[tokio::test]
+async fn a_file_being_sent_is_not_held_back_by_the_limit() {
+    let mut r = rig().await;
+    r.svc.backups_on();
+    r.confirm_key();
+    r.put("big", &[7; 100_000], Standard).await;
+    let quota = |r: &Rig, bytes| {
+        let mut q = DEFAULT_QUOTA;
+        q.storage_bytes_max = bytes;
+        r.control.set_quota(PROJECT, &q).unwrap();
+    };
+    quota(&r, 10_000);
+    r.round().await;
+    let f = said(&r, PROJECT).await.unwrap();
+    assert_eq!(f.files.why, Some(WaitingWhy::LimitReached));
+    assert!(f.refused_bytes.is_some());
+    quota(&r, 60_000); // twice that may be sent
+
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    r.s3.state().hold_put = Some((arrived.clone(), release.clone()));
+    let svc = r.svc.clone();
+    let meanwhile = async {
+        arrived.notified().await;
+        let f = svc.backup_files(PROJECT).await.unwrap().unwrap();
+        release.notify_one();
+        (f.files.files, f.files.why, f.refused_bytes)
+    };
+    let (_, sending) = tokio::join!(r.round(), meanwhile);
+    assert_eq!(sending, (1, Some(WaitingWhy::Queued), None));
+    assert_eq!(told(&r, PROJECT).await.unwrap().files, 0);
+
+    r.svc
+        .backup_held_up(PROJECT, Some(WaitingWhy::SendingFailing), None);
+    r.svc.backup_booked(PROJECT);
+    r.put("next", b"alpha", Standard).await;
+    let why = told(&r, PROJECT).await.unwrap().why;
+    assert_eq!(why, Some(WaitingWhy::SendingFailing));
 }

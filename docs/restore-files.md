@@ -54,8 +54,8 @@ space on the filesystem of `<data-dir>`: keep about 160 MiB free per million fil
 | Of the project before it was deleted and made again | the recovery key |
 | Made before the catalogue recorded index files | the recovery key |
 
-Pass the recovery key as a file only you can read (mode 0600), or on standard input with `-`. Never put it
-in an argument. Don't leave it on the server afterwards.
+Pass the recovery key on standard input with `-`, or as a file that belongs to the user the command runs as (root under
+`sudo`) and that nobody else can read (mode 0600). Never put it in an argument. Don't leave it on the server afterwards.
 
 ## Steps
 
@@ -100,7 +100,7 @@ in an argument. Don't leave it on the server afterwards.
 
 ## If it stops halfway
 
-**Run the same command again.** Parts already fetched are checked again and reused. Until the last step the old
+Ctrl-C says how things stand; a crash can't. Either way, **run the same command again.** Parts already fetched are checked again and reused. Until the last step the old
 store is live and whole; the switch is one rename, so there is never a mix of the two.
 
 While `<data-dir>/objectstore/.index-restore` exists, a restore is unfinished, the slow tier deletes nothing it doesn't

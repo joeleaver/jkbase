@@ -123,7 +123,7 @@ async fn with_the_recovery_key() {
     let control = l.control();
     let host = Opener::Host(l.host_key());
     let mut newest =
-        super::super::choose::newest(&control, PROJECT, true, now_unix(), "again").unwrap();
+        super::super::choose::newest(&control, PROJECT, true, now_unix(), &again(true)).unwrap();
     newest.picked.copy.main = None;
     let stop = Interrupt::default();
     let s3 = l.s3.client();
@@ -162,8 +162,8 @@ async fn the_new_databases_nights_do_not_push_it_out() {
     }
     assert!(control.create_db_backup_auto(PROJECT, TENANT).is_err());
     let rows = control.list_db_backups(PROJECT).unwrap();
-    assert!(!crate::db_retention::nightly_due(&rows, now));
-    let gone = crate::db_retention::to_prune(rows, now + 365 * 86_400_000);
+    assert_eq!(crate::db_retention::failures_before(&rows, now), None);
+    let gone = crate::db_retention::to_prune(rows, now + 365 * 86_400_000, |_| true);
     assert_eq!(gone.len(), Store::MAX_DB_BACKUPS_PER_PROJECT - 14);
     assert!(gone.iter().all(|b| b.backup_id != id));
 }
@@ -174,7 +174,8 @@ async fn a_date_to_come_is_not_kept() {
     let l = lost().await;
     let control = l.control();
     let (host, stop) = (Opener::Host(l.host_key()), Interrupt::default());
-    let n = super::super::choose::newest(&control, PROJECT, true, now_unix(), "again").unwrap();
+    let n =
+        super::super::choose::newest(&control, PROJECT, true, now_unix(), &again(true)).unwrap();
     let s3 = l.s3.client();
     let mut p = placer(&l, &control, &s3, &host, &stop, &|_| Ok(()));
     p.now = n.picked.copy.taken_unix - 1000;

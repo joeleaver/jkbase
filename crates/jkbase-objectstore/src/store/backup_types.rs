@@ -25,6 +25,45 @@ pub struct BackupJob {
     /// Segments already off-host for this version (a send cut short by a restart or a
     /// failure): the sender skips them.
     pub uploaded: Vec<String>,
+    /// Each of `segments`' MD5 as it was read for its upload: `None` if not uploaded, or by a
+    /// version of the sender that recorded none.
+    pub md5s: Vec<Option<[u8; 16]>>,
+    /// Unix secs its bytes last couldn't be read here, or weren't those stored, if the last try
+    /// found so.
+    pub unreadable_unix: Option<u64>,
+}
+
+impl BackupJob {
+    /// Whether what was read of every segment is what the file was stored with; `None` while one
+    /// is unread, or if its etag can't tell ([`ObjectMeta::holds`]).
+    pub fn holds(&self) -> Option<bool> {
+        let all: Option<Vec<_>> = self.md5s.iter().copied().collect();
+        self.meta.holds(&all?)
+    }
+}
+
+/// What ends a [`checked_source`](crate::ObjectStore::checked_source) whose bytes aren't those
+/// the file was stored with: the inner error of the stream's last `io::Error`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Altered;
+
+impl std::fmt::Display for Altered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the file's bytes are not those it was stored with")
+    }
+}
+
+impl std::error::Error for Altered {}
+
+impl Altered {
+    pub fn error() -> std::io::Error {
+        std::io::Error::other(Self)
+    }
+
+    /// Whether `e` is one.
+    pub fn is(e: &std::io::Error) -> bool {
+        e.get_ref().is_some_and(|e| e.is::<Self>())
+    }
 }
 
 /// One sent file, in the sender's format's terms. Plain fields, so the engine needn't
@@ -102,8 +141,14 @@ pub struct SettlePage {
 /// delete racing the sender is normal, not an error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkOutcome {
-    /// The version is now the key's sent one; the one it replaced went to the outbox.
+    /// The version is now the key's sent one; the one it replaced went to the outbox. What was
+    /// read for its uploads is what the file was stored with.
     Named,
+    /// As [`Self::Named`], but nothing recorded tells whether what was read is what was stored.
+    NamedUnchecked,
+    /// What was read for its uploads is not what the file was stored with: nothing changed, and
+    /// an older version named stays so.
+    Altered,
     /// It already was (a repeat after a crash): nothing changed.
     AlreadyNamed,
     /// The key was deleted (or recreated) since, a newer version is already named, or the
@@ -143,6 +188,9 @@ pub struct BackupView {
     /// [`backup_named`](crate::ObjectStore::backup_named) at the same instant.
     pub named_bytes: u64,
     pub named_files: u64,
+    /// Of `named_files`, those whose bytes nothing showed to be what was stored: their etag can't
+    /// tell, or they were sent before that was looked at.
+    pub unchecked_files: u64,
 }
 
 /// One local segment a copy names, and the off-host file holding it.
@@ -171,6 +219,20 @@ pub struct WaitingFiles {
     pub bytes: u64,
     /// Unix secs since about when the longest waiting has; `None` with nothing waiting.
     pub since_unix: Option<u64>,
+    /// Of `files`, those whose bytes couldn't be read here when last tried, or weren't those
+    /// stored.
+    pub unreadable: u64,
+}
+
+/// How a root's backup stands, read as of one instant, so no figure knows of a change another
+/// doesn't.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackupStanding {
+    pub waiting: WaitingFiles,
+    pub tier: crate::TierUsage,
+    /// See [`backup_copy_seq`](crate::ObjectStore::backup_copy_seq).
+    pub copy_seq: u64,
+    pub copied_seq: Option<u64>,
 }
 
 /// One of them. The names are the tenant's: escape them before a terminal, a log or a mail.
@@ -185,6 +247,9 @@ pub struct WaitingFile {
     /// An older version was sent. A restore brings that one back only from an index copy that
     /// names it, and none may yet.
     pub older_sent: bool,
+    /// Its bytes couldn't be read here when last tried, or weren't those stored (`altered`).
+    pub unreadable: bool,
+    pub altered: bool,
 }
 
 /// One page of them, first to be sent first.
@@ -203,4 +268,8 @@ pub struct OverdueFiles {
     pub since_unix: Option<u64>,
     /// Every queued file was looked at; else these are only the least there are.
     pub all_read: bool,
+    /// All the queued whose bytes couldn't be read here when last tried, overdue or not.
+    pub unreadable: u64,
+    /// All the queued whose bytes could, but weren't those stored.
+    pub altered: u64,
 }

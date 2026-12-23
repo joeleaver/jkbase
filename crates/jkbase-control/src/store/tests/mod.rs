@@ -11,6 +11,7 @@ mod data_keys;
 mod db_access;
 mod db_backups;
 mod db_incarnation;
+mod db_restores;
 mod deployments;
 mod domain_claims;
 mod domains;

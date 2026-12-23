@@ -30,10 +30,22 @@ only copy**, on one disk ("If an owner can't be reached" below).
   `host_key_file` names where the new host key goes.
 - The slow tier's config, if one was used.
 - **New** credentials for the buckets both name, made at the provider for this machine.
-- The **recovery key**, as a file only you can read (mode 0600), or on standard input with `-`. Never put it in
-  an argument. Delete it from the server when you are done.
+- The **recovery key**, on standard input with `-`, or as a file that belongs to the user the command runs as and that
+  nobody else can read: under `sudo` that is **root**, so `sudo install -o root -m 0600 <key> <file>`. Never put it in an
+  argument. It is the private half of `recovery_recipient`: a text file with one line `AGE-SECRET-KEY-PQ-1…`; lines that start
+  with `#` are comments.
+- **No host key.** The lost one isn't needed, and the command makes a new one at `host_key_file`: 32 random bytes in base64,
+  readable only by its owner.
+- What the server needs to run projects, which no copy has and any new server gets: `base-rootfs.ext4`, `baselayers/` and
+  `toolchains/` in the data directory, and the kernel and Firecracker in `--fc-dir`.
 - The data directory on one filesystem, `objectstore/` in it included: things are put in place by renames.
 - More than 1 GiB free where the data directory is, plus a few times the size of the control store.
+- **What no copy has, kept elsewhere or made again by hand:**
+  - The server's environment (`/var/jkbase/.env` and any other `EnvironmentFile`: DNS provider token, ACME email, admin token,
+    mail settings) and its unit drop-ins (`/etc/systemd/system/jkbase*.service.d/`).
+  - `/etc/jkbase*`: the backup and slow-tier configs above, with new keys, and the mail sender's key if mail is used.
+  - With `--build-mirror`, the mirror's CA: make a new one with `tools/gen-build-ca.sh`, put its key in `<data-dir>/build-ca/`,
+    then rebake the toolchains with it (`tools/rebake-toolchains.sh --ca <ca.crt>`): baked for the old CA, they can't fetch packages.
 
 Run every command as the server's user (root in production).
 
@@ -59,6 +71,12 @@ Run every command as the server's user (root in production).
 4. Restore the newest, or another by the version id in the list. **Don't take one uploaded after the server was
    lost:** the server didn't make it.
 
+   **An older one knows less:** projects, and copies of databases and files, made after it was taken are not in it. The report may
+   then say "0 projects have copies of their files" although there are some at the provider, and `restore-files` and
+   `restore-db` don't list them either. The names in the bucket don't say whose a file is, so only a control store uploaded
+   later can tell. If one is there, the report says so: restore it with `--replace` before going on. Not if
+   you chose the older one because a newer one was damaged or refused.
+
    ```bash
    jkbase-server restore-control --backup-config <file> --recovery-key-file <file or -> --newest
    jkbase-server restore-control --backup-config <file> --recovery-key-file <file or -> --version <id>
@@ -74,7 +92,7 @@ Run every command as the server's user (root in production).
    machine has now and what to do next; see also "If it stops halfway". Don't start the server meanwhile: on an
    empty control store it deletes the project files it finds.
 5. Keep the report: it lists the projects that lost a database, those with files to restore, and those that
-   must be deployed again.
+   must be deployed again, as far as the restored control store knows (step 4).
 6. With the server still stopped, bring back the databases' backups and the files. The new host key opens the
    copies: no recovery key. Pass `--data-dir` and `--domain` as before if the server's aren't the defaults.
 
@@ -96,6 +114,9 @@ Run every command as the server's user (root in production).
 
    What it asks and reports is in `docs/restore-files.md`. Where that guide says to start the server, don't yet: come
    back here.
+
+   **Then delete the recovery key from this machine**, if you put it there as a file. Only the copies of deleted projects and very old
+   ones still need it.
 7. **Lift the hold** once every project's files are back, or given up:
 
    ```bash
@@ -119,8 +140,30 @@ Run every command as the server's user (root in production).
    ```bash
    dig +short <domain> @1.1.1.1
    ```
+
+   **With many custom domains, raise the pace for this day.** Certificates for tenants' domains are ordered from about 5
+   minutes after the start, and paced so that no tenant can use up the issuer's limit: at best 40 at once and then one every 3
+   minutes, but for one owner at most 15 in 3 hours and 20 a day. So 300 domains of many owners take about 13 hours, and 50 of one
+   owner more than 2 days. Until a domain has its certificate, HTTPS to it fails. For more than about 40 domains, or 15 of one
+   owner, set in the server's environment before step 9:
+
+   ```bash
+   TENANT_ACME_ORDERS_PER_3H=250             # default 60; Let's Encrypt allows 300, the platform's own included
+   TENANT_ACME_RENEWAL_RESERVE_PERCENT=0     # default 33
+   TENANT_ACME_MAX_SHARE_PERCENT=100         # default 25
+   TENANT_ACME_ORDERS_PER_DAY=250            # default 20, per owner
+   ```
+
+   Take them out again, and restart the server, once the certificates are there.
+
+   **In a drill, use `--acme-staging` or a test domain.** Let's Encrypt gives 5 certificates a week for the same names, and a
+   drill with the real ones uses up what a real loss needs.
 9. Start the server: `sudo systemctl start jkbase` (its sockets start with it).
-10. Have the listed projects deployed again. Their built images were on the lost disk. A database starts **empty**.
+10. Have the listed projects deployed again. Their built images were on the lost disk. A database starts **empty**, and so does
+    the disk of an app.
+
+    Tenants who deploy by `git push` just push again, with the same token: the push makes the repository anew and builds. It
+    sends the whole history, though, and more than 256 MiB of it is refused; then they use `jkbase deploy`.
 
     **First make room for a large database.** While it is restored, its disk holds the backup twice over, and a disk is 1 GiB
     unless the project says otherwise: a backup of more than about 400 MB doesn't fit, and the restore fails. For
@@ -154,16 +197,22 @@ Run every command as the server's user (root in production).
     The backup was taken when the lost server took it, so `db backups` lists it by that date. Restoring replaces what the new
     database holds by then: do it before the project is used.
 
-    **Then check that it worked.** The command says only that the restore *started*, and the owner is never told that it failed. The
-    owner looks at the data itself. You look in the server's log, which has one line for each when it ends:
-    "managed-db restore complete", or "managed-db restore failed" with the reason.
+    **The command waits and says how it ended:** "Restore complete", or the reason why it failed, and then it exits non-zero.
+    `jkbase db backups` shows how the last restore ended, also to an owner who didn't wait; a CLI from before this says only that
+    the restore *started*. One that a restart of the server cuts off counts as failed. The server's log has more on the cause than
+    the owner is told:
 
     ```bash
     sudo journalctl -u jkbase | grep "managed-db restore"
     ```
 
-    After a failure the backup is still there: put the cause right and restore it again. But **restoring the backup that was
-    restored last does nothing**, though it says "complete": what was written since then stays.
+    Every restore has a last line there: "complete", "failed", or "ended, but may have been skipped" (below). For one that the server's end cut off, the next start writes it.
+
+    After a failure the backup is still there: put the cause right and restore it again. The owner looks at the data first, as a
+    restore that fails late may have replaced it. Restoring the backup that was restored last undoes what was written since,
+    like any other. The one exception is a database machine that still runs from before a server update: it may skip that
+    backup, so the command says that the restore **may have changed nothing** and exits non-zero. Deploy the project, then
+    restore the backup again.
 12. Make sure a new control-store copy appears within a day. Listing them (step 3) changes nothing and may be done while the
     server runs.
 
@@ -210,18 +259,23 @@ is none, readable only by its owner; an existing one is used and never overwritt
 | Backup ledger | what the lost indexes named stays counted for 30 days, as it is still locked off-host |
 | Backup-limit alerts and notices not yet sent | kept, with who was already told: a limit reached before is not reported twice |
 
-A project whose files were backed up also gets an empty index, numbered past the lost one's. Without that, an old
-backup's confirmation could be taken for a new one, and local files be deleted that no backup has.
+A project whose index was backed up under a number also gets an empty index, numbered past the lost one's. Without that, an old
+backup's confirmation could be taken for a new one, and local files be deleted that no backup has. An index is numbered once
+something of it moved to the slow tier: a project of which nothing did gets none, and needs none.
 
 **Lost, or to know about:**
 
 - Everything changed after the copy was taken. **Keys and tokens revoked since then work again:** revoke them again.
+- **Files that server apps wrote to their own disks: lost for good.** No copy has them, a deploy gives an empty disk, and
+  `restore-db` brings back only the database, also where it shared the app's disk. The control store doesn't say which projects
+  had such files, so the report can't: tell the owners.
 - Mail that was waiting to be sent on the lost machine.
 - **Restored files count twice against their owner's backup limit for up to 30 days:** once as the lost index's
   copies, still locked off-host, and once as the new one's. New backups of an owner near the limit may wait until
   then. Nothing is lost by it, and it ends by itself.
-- What is only on the server's disk: TLS certificates (requested again; mind the issuer's limits with many
-  domains), git repositories of push-to-deploy, logs, build caches, server configuration.
+- What is only on the server's disk: TLS certificates (requested again, which takes time with many
+  domains: step 8), git repositories of push-to-deploy (tenants push again: step 10), logs, build caches, and the server's
+  configuration and mirror CA ("What you need").
 
 ## Databases
 
@@ -262,7 +316,8 @@ jkbase-server restore-db --backup-config <file> --project <id> --record <name>  
   store lists: take one uploaded after the databases' copies. A file it doesn't list stays on the disk until the
   project is deleted, and no command takes it.
 - **If it stops halfway:** run the same command again. Nothing counts as a backup until all of it is in place. If it
-  says that one is here but not finished, do that before the server starts, which may delete it. While it fetches, the
+  says that one is here but not finished, it waits for that next run, and the server doesn't delete it; the owner can't
+  restore it until then. If nobody wants it, `--discard` or deleting the project removes it. While it fetches, the
   opened copy is in `<data-dir>/db-backups/.restore`: a tenant's whole database. Every run deletes that first, also one that only lists;
   if you won't run it again, delete it yourself.
 

@@ -500,12 +500,13 @@ a private/on-prem edge, `--ca-file` *adds* a trust anchor — it's never a skip-
 ### Backups & restore
 
 Backups run **automatically nightly** and can be taken on demand. The newest 14 are retained (hard
-ceiling 30 per project):
+ceiling 30 per project). One that fails is tried again after half an hour, then after pauses that grow to a day:
 
 ```bash
 jkbase db backup                 # take one now (blocks until complete)
-jkbase db backups                # list: id, created, size, status
-jkbase db restore <backup_id>    # DESTRUCTIVE overwrite — prompts for the project name (--force to skip)
+jkbase db backups                # list: id, created, size, status; and how the last restore ended
+jkbase db restore <backup_id>    # DESTRUCTIVE overwrite — prompts for the project name (--force to skip),
+                                 # then waits and says how it ended
 ```
 
 ### End-user auth & rules (the Firestore-style path)
@@ -738,6 +739,8 @@ jkbase backup --json          # the server's answer as JSON (also with --files)
   on the server.
 - **There is a limit, for all your projects together.** Copies of files you overwrite or delete count
   until they expire. When the next file doesn't fit, it and those after it wait until older copies expire.
+- **A file the server can't read from its own disk as it was stored is said to be so,** and holds up no other. No backup
+  has it as it is now. The server keeps trying; uploading the file again replaces it.
 - **A file is backed up once it was sent and a later copy names it.** A restore brings your files
   back as the last good copy has them. `jkbase backup` says whether that is how they are now.
 

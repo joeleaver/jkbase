@@ -1,3 +1,5 @@
+use super::ids::hex;
+use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
 /// Per-upload info persisted at multipart-initiate (the final object's key +
@@ -37,6 +39,26 @@ pub struct ObjectMeta {
     /// written before the field existed and standard rows written now are the same bytes.
     #[serde(default, skip_serializing_if = "StorageClass::is_standard")]
     pub storage_class: StorageClass,
+}
+
+impl ObjectMeta {
+    /// Whether segments of these MD5s, in order, are the bytes the object was stored with, as its
+    /// etag tells; `None` where it can't: a multipart object migrated from layout 1 is one
+    /// segment, whatever its parts were. Nor can an etag that is no MD5 at all.
+    pub fn holds(&self, md5s: &[[u8; 16]]) -> Option<bool> {
+        let digest = self.etag.split('-').next()?;
+        if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let of = match self.etag.split_once('-') {
+            None => md5s.first().filter(|_| md5s.len() == 1).map(|m| hex(m))?,
+            Some((_, n)) if n.parse() == Ok(md5s.len()) => {
+                format!("{}-{n}", hex(&Md5::digest(md5s.concat())))
+            }
+            Some(_) => return None,
+        };
+        Some(self.etag == of)
+    }
 }
 
 /// An object's storage class, by its S3 name. `StandardIa` is jkbase's slow tier: bytes

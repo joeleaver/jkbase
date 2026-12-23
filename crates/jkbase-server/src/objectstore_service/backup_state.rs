@@ -1,7 +1,7 @@
 //! What a project's owner is told of files that wait to go off-host: the engine's own figures,
-//! and why they wait, which only the sender knows ([`crate::offsite::files_send`]). It says so
-//! here as each of its passes ends, in memory: after a restart they are merely queued until
-//! the first pass finds out more.
+//! and why they wait, which only the sender knows ([`crate::offsite::files_send`]), but for the
+//! unreadable ones, which it marks in the engine. It says so here as each of its passes ends, in
+//! memory: after a restart they are merely queued until the first pass finds out more.
 
 use super::ObjectStoreService;
 use jkbase_common::backup::{FilesWaiting, LastCopy, WaitingFile, WaitingFilesPage, WaitingWhy};
@@ -68,6 +68,16 @@ impl ObjectStoreService {
         };
     }
 
+    /// A booking for one of `project_id`'s files was granted: the limit no longer holds up what
+    /// it refused before, though the booking itself now counts against it. What else the last
+    /// pass met stands till this one ends. The caller is in its gate.
+    pub(crate) fn backup_booked(&self, project_id: &str) {
+        let mut held_up = self.backup_state.held_up.lock().unwrap();
+        if matches!(held_up.get(project_id), Some((WaitingWhy::LimitReached, _))) {
+            held_up.remove(project_id);
+        }
+    }
+
     /// `project_id`'s store for one read, with `read`'s result; `None` without a root. Under
     /// the write gate, so a delete can't remove the root meanwhile.
     async fn read_store<T, F>(
@@ -103,13 +113,8 @@ impl ObjectStoreService {
         if !self.backup_state.on.load(Relaxed) {
             return Ok(None);
         }
-        // Its counters one by one, while files are written: the copy's last, so none that came
-        // since is taken for one it holds.
-        let read = self.read_store(project_id, |s| async move {
-            let (waiting, tier) = (s.waiting_files().await?, s.tier_usage().await?);
-            Ok((waiting, tier, s.backup_copy_seq().await?))
-        });
-        let Some((w, tier, (seq, copied))) = read.await.map_err(|e| format!("{e:?}"))? else {
+        let read = self.read_store(project_id, |s| async move { s.backup_standing().await });
+        let Some(now) = read.await.map_err(|e| format!("{e:?}"))? else {
             let files = FilesWaiting {
                 copy: LastCopy::NoStore,
                 ..FilesWaiting::default()
@@ -119,8 +124,11 @@ impl ObjectStoreService {
                 refused_bytes: None,
             }));
         };
+        let (w, tier) = (now.waiting, now.tier);
         let (why, refused_bytes) = match w.files {
             0 => (None, None),
+            // The engine's word, so a restart doesn't lose it.
+            n if n == w.unreadable => (Some(WaitingWhy::Unreadable), None),
             _ => {
                 let (why, refused) = self.backup_state.why(project_id);
                 (Some(why), refused)
@@ -129,7 +137,7 @@ impl ObjectStoreService {
         // With no bytes to move they are empty files, which are sent like any other.
         let to_move = tier.slow_pending_bytes > 0;
         let files = FilesWaiting {
-            copy: match copied == Some(seq) {
+            copy: match now.copied_seq == Some(now.copy_seq) {
                 true => LastCopy::Current,
                 false => LastCopy::Behind,
             },
@@ -137,6 +145,7 @@ impl ObjectStoreService {
             bytes: w.bytes,
             since_unix: w.since_unix,
             why,
+            unreadable_files: w.unreadable,
             slow_pending_files: if to_move {
                 tier.slow_pending_objects
             } else {
@@ -171,6 +180,8 @@ impl ObjectStoreService {
             bytes: f.bytes,
             since_unix: f.since_unix,
             older_sent: f.older_sent,
+            unreadable: f.unreadable,
+            altered: f.altered,
         });
         Ok(WaitingFilesPage {
             on: true,
