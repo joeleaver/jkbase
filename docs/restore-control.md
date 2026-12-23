@@ -300,14 +300,21 @@ jkbase-server restore-db --backup-config <file> --project <id> --record <name>  
   open only with it. Add `--recovery-key-file <file or ->`. A deleted project's copy goes only to a project of the same
   name **and owner**, only by `--record`.
 - **Room:** the copy's size, once more for its sealed form, and 1 GiB to spare, where the data directory is.
-- **The backup waits.** The new database's nightly backups don't push it out, it takes none of the project's 30 places,
+- **The backup waits.** The new database's nightly backups don't push it out, it takes none of the project's 45 places,
   and no quota counts it. Once restored, it is kept as long as a backup taken that day. If nobody wants it, delete it:
   `jkbase-server restore-db --backup-config <file> --project <id> --discard <backup-id>`.
 - **If an owner can't be reached,** you can't restore it for them, and nothing needs doing for the backup to wait. But about 30
   days after the copy was uploaded the provider may have none left, and **a placed backup is never sent off-host again**: this disk may then
   hold the only one. Keep a second copy of `<data-dir>/db-backups/<project>/<backup-id>.tar` on another machine, encrypted, since it is the
   tenant's whole database, until they have restored it. If the file here is lost, put that one back under the same name before
-  they restore it.
+  they restore it. `db backups` lists the backup as `damaged` meanwhile (if other backups of the project are there), and as good again
+  within an hour or so of the file's return; a large one, or one of many, takes longer to read.
+- **If the log says that a project's backups "are not where they were stored",** its folder in `<data-dir>/db-backups`, or all of
+  them, is missing or empty: a disk that isn't mounted, or a folder that was moved. Nothing is marked damaged for that, though no backup of
+  it can be restored until the files are back under the same names.
+- **If a backup's own file is damaged** ("a managed-db backup is damaged" in the server's log), its owner restores another one. An
+  off-host copy of it, if the catalogue has one, comes back with `restore-db --project <id> --record <name>`, as a backup of its own. If it is a
+  placed one that is damaged, move its file away first.
 - **Don't drop the new database or delete the project while the lost one's copies matter.** `jkbase db drop` and deleting the
   project mark every copy of the project's databases for removal, the lost one's too. Dropping leaves a backup that is
   already placed; deleting the project removes that as well.

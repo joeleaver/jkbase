@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use jkbase_control::api::{AppState, router};
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
-use jkbase_control::store::{BackupStatus, DbRestore, Project, ProjectState, Store};
+use jkbase_control::store::{BackupStatus, DbRestore, FileFound, Project, ProjectState, Store};
 use serde_json::{Value, json};
 
 struct Harness {
@@ -138,6 +138,8 @@ async fn the_owner_learns_how_a_restore_ended() {
     // What CLIs before `restore_id` go by.
     assert_eq!(started["status"], "started");
     assert_eq!(started["backup_id"], "whole");
+    // What the CLI waits by.
+    assert!(started["limit_secs"].as_u64().unwrap() >= 2 * 60 * 60);
     let id = started["restore_id"].as_str().unwrap().to_string();
     assert_eq!(h.begun.lock().unwrap()[0].restore_id, id);
 
@@ -209,4 +211,45 @@ async fn a_restore_that_is_refused_is_not_on_record() {
     let h = spawn(false).await;
     assert_eq!(h.start(&h.token, "whole").await.0, 503);
     assert_eq!(h.last(&h.token).await.1, Value::Null);
+}
+
+/// The list and a restore go by the same row. One without a checksum is said to be unchecked, and
+/// restored all the same.
+#[tokio::test]
+async fn a_damaged_backup_is_listed_as_that_and_refused() {
+    let h = spawn(true).await;
+    let listed = async || {
+        let r = reqwest::Client::new()
+            .get(format!("http://{}/projects/app/db/backups", h.addr))
+            .bearer_auth(&h.token)
+            .send()
+            .await
+            .unwrap();
+        let all: Vec<Value> = r.json().await.unwrap();
+        let row = all.into_iter().find(|b| b["backup_id"] == "whole");
+        let row = row.unwrap();
+        (row["status"].clone(), row["unchecked"].clone())
+    };
+    assert_eq!(listed().await, (json!("complete"), json!(true)));
+    h.store
+        .complete_db_backup("app", "whole", 1, "aa", "")
+        .unwrap();
+    assert_eq!(listed().await, (json!("complete"), json!(false)));
+
+    let row = h.store.get_db_backup("app", "whole").unwrap().unwrap();
+    h.store
+        .record_db_backup_check(&row, 1, FileFound::OtherBytes)
+        .unwrap();
+    assert_eq!(listed().await, (json!("damaged"), json!(false)));
+    let (code, refused) = h.start(&h.token, "whole").await;
+    assert_eq!(code, 409);
+    let said = refused["error"].as_str().unwrap();
+    assert!(said.contains("'whole' is damaged"), "{said}");
+    assert_eq!(h.last(&h.token).await.1, Value::Null);
+    assert!(h.begun.lock().unwrap().is_empty());
+
+    h.store
+        .record_db_backup_check(&row, 2, FileFound::Good)
+        .unwrap();
+    assert_eq!(h.start(&h.token, "whole").await.0, 202);
 }
