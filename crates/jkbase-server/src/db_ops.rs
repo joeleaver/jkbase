@@ -46,6 +46,8 @@ pub(crate) struct DbBackupCtx {
     pub(crate) backup_sem: Arc<tokio::sync::Semaphore>,
     /// The off-host backup job, if `--backup-config` is set: each completed backup is offered.
     pub(crate) offsite: Option<crate::offsite::Offsite>,
+    /// A restore holds a slot in it, which keeps the VM awake, as [`DbQueryCtx::relays`] says.
+    pub(crate) relays: Arc<jkbase_proxy::db_relay::DbRelayRegistry>,
 }
 
 /// Client-side HTTP/1.1 `Upgrade` to `<db.vm_ip>:80{path}` presenting the reach-plane splice
