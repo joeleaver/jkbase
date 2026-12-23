@@ -9,7 +9,11 @@
 //!
 //! **A time still to come** ([`is_to_come`]) hides nothing, nor does none: such a file counts.
 //!
-//! One line a project, with counts and no name in it: a bucket or key is the tenant's own text.
+//! **Unreadable files** are told of in a line of their own, however short their wait and whenever
+//! the project's first copy is due: no wait will send them, and this server's disk may be failing.
+//!
+//! One line of each kind a project, with counts and no name in it: a bucket or key is the
+//! tenant's own text.
 
 use super::late_copies::{LATE_AFTER_SECS, REPORT_EVERY_SECS, files_item};
 use crate::objectstore_service::ObjectStoreService;
@@ -27,9 +31,9 @@ fn overdue(at: Option<u64>, now: u64) -> bool {
     at.is_none_or(|t| is_to_come(t, now) || now.saturating_sub(t) >= LATE_AFTER_SECS)
 }
 
-/// `project`'s files overdue at `now` among the first `max_read` queued; `None` if none are, and
-/// those were all. Reads its index, so opens it: a project being deleted, or without an object
-/// store, has none.
+/// `project`'s files overdue at `now` among the first `max_read` queued, and its unreadable ones;
+/// `None` if there are neither, and those were all. Reads its index, so opens it: a project being
+/// deleted, or without an object store, has none.
 async fn overdue_files(
     control: &Store,
     svc: &ObjectStoreService,
@@ -37,12 +41,9 @@ async fn overdue_files(
     now: u64,
     max_read: usize,
 ) -> Result<Option<OverdueFiles>> {
-    let Some((_, item)) = files_item(control, project)? else {
-        return Ok(None); // not due yet
-    };
-    if !overdue(Some(item.created_unix), now) {
-        return Ok(None);
-    }
+    // Until its first copy has been due as long, none has waited too long.
+    let due =
+        files_item(control, project)?.is_some_and(|(_, i)| overdue(Some(i.created_unix), now));
     let Some(_gate) = svc.gates().try_enter(&project.id) else {
         return Ok(None);
     };
@@ -50,10 +51,33 @@ async fn overdue_files(
         return Ok(None);
     };
     let found = store
-        .overdue_files(move |t| overdue(t, now), max_read)
+        .overdue_files(move |t| overdue(t, now), if due { max_read } else { 0 })
         .await;
     svc.close_store(store).await;
-    Ok(Some(found?).filter(|f| f.files > 0 || !f.all_read))
+    let mut found = found?;
+    found.all_read |= !due;
+    Ok(Some(found).filter(|f| f.files > 0 || !f.all_read || f.unreadable > 0))
+}
+
+fn log(project: &str, f: &OverdueFiles, max_read: usize, now: u64) {
+    if f.files > 0 {
+        error!(project, files = f.files, bytes = f.bytes, at_least = !f.all_read,
+            hours = ?f.since_unix.map(|t| now.saturating_sub(t) / 3600),
+            "off-host files: the project has files that have waited two days or more to be backed up");
+    } else if !f.all_read {
+        error!(
+            project,
+            checked = max_read,
+            "off-host files: the project has too many files waiting to check them all; none of those checked has waited two days, others may have"
+        );
+    }
+    if f.unreadable > 0 {
+        error!(
+            project,
+            files = f.unreadable,
+            "off-host files: the project has files this server can't read from its own disk, so they are in no backup as they are now: check the disk; they are tried again until they can be read or are replaced"
+        );
+    }
 }
 
 /// When that was last looked into. In memory only: a restart does once more.
@@ -73,9 +97,9 @@ impl Default for WaitingReports {
 }
 
 impl WaitingReports {
-    /// Log an error for every project with files overdue at `now`, or too many to tell, unless
-    /// that was done in the last [`REPORT_EVERY_SECS`]. Returns them. One that can't be
-    /// read hides no other.
+    /// Log an error for every project with files overdue at `now`, too many to tell, or unreadable
+    /// ones, unless that was done in the last [`REPORT_EVERY_SECS`]. Returns them. One that can't
+    /// be read hides no other.
     pub(crate) async fn report(
         &mut self,
         control: &Store,
@@ -101,16 +125,8 @@ impl WaitingReports {
         for project in projects {
             match overdue_files(control, svc, &project, now, self.max_read).await {
                 Ok(None) => {}
-                Ok(Some(f)) if f.files == 0 => {
-                    error!(project = %project.id, checked = self.max_read,
-                        "off-host files: the project has too many files waiting to check them all; none of those checked has waited two days, others may have");
-                    reported.push((project.id, f));
-                }
                 Ok(Some(f)) => {
-                    error!(project = %project.id, files = f.files, bytes = f.bytes,
-                        at_least = !f.all_read,
-                        hours = ?f.since_unix.map(|t| now.saturating_sub(t) / 3600),
-                        "off-host files: the project has files that have waited two days or more to be backed up");
+                    log(&project.id, &f, self.max_read, now);
                     reported.push((project.id, f));
                 }
                 Err(e) => error!(project = %project.id, error = %format!("{e:#}"),

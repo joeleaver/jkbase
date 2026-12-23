@@ -2,9 +2,11 @@
 //! while its files are in flight.
 
 use super::super::files_send::tests::{PROJECT, Rig, rig};
+use super::super::files_send::unreadable_tests::{Damage, damage};
 use super::super::files_send::{FilesCtx, SendLimits, SendReport, send_project};
+use super::resolve;
 use jkbase_backup::FileRole;
-use jkbase_objectstore::{BackupJob, StorageClass};
+use jkbase_objectstore::{BackupJob, ReadFault, StorageClass};
 use jkbase_seal::{DataKey, Encoding, ObjectId};
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -57,7 +59,7 @@ async fn pass_meddled<F: std::future::Future<Output = ()>>(
         release.notify_one();
     };
     let (report, ()) = tokio::join!(
-        send_project(ctx, &r.store, &inc, key, &gate, &mut r.state),
+        send_project(ctx, &r.svc, &r.store, &inc, key, &gate, &mut r.state),
         meddler
     );
     report.unwrap()
@@ -230,4 +232,47 @@ async fn a_delete_during_a_send_sends_its_file_to_the_tail() {
     );
     assert_eq!(r.names().len(), 2);
     r.assert_settled().await;
+}
+
+/// An upload that arrived, of a segment that can no longer be read here, can't be checked: it is
+/// counted and given up, and the project's other files are sent.
+#[tokio::test]
+async fn an_upload_of_an_unreadable_segment_blocks_no_other_file() {
+    for how in [Damage::Lost, Damage::Cut, Damage::Unread] {
+        let mut r = rig().await;
+        let key = r.confirm_key();
+        r.put("a", b"alpha", StorageClass::Standard).await;
+        let job = head_job(&r).await;
+        upload_unrecorded(&r, &key, &job, ObjectId::random()).await;
+        r.put("good", b"alpha", StorageClass::Standard).await;
+        damage(&r, "a", how).await;
+        let report = r.pass(&key).await;
+        assert_eq!(report.resolved.counted, 1, "{how:?}");
+        assert_eq!((report.named, report.unreadable), (1, 1), "{how:?}");
+        assert_eq!(r.usage().tail.files, 1);
+        r.assert_settled().await;
+    }
+}
+
+/// While the server is short of handles or memory nothing can be checked, so nothing is given up:
+/// the pass ends, and once it can read again the upload is found whole and named.
+#[tokio::test]
+async fn an_upload_is_not_given_up_for_want_of_handles() {
+    for how in [ReadFault::Open(libc::EMFILE), ReadFault::Read(libc::ENOMEM)] {
+        let mut r = rig().await;
+        let key = r.confirm_key();
+        r.put("a", b"alpha", StorageClass::Standard).await;
+        let job = head_job(&r).await;
+        upload_unrecorded(&r, &key, &job, ObjectId::random()).await;
+        let segment = &job.segments[0].id;
+        r.store.set_read_fault(segment, Some(how.clone()));
+        let resolved = resolve(&r.control, &r.sender, &r.store, &r.inc(), &key).await;
+        assert!(resolved.is_err(), "{how:?}");
+        assert_eq!(r.store.pending_sends(None, 9).await.unwrap().len(), 1);
+        assert_eq!(r.usage().tail.files, 0);
+        r.store.set_read_fault(segment, None);
+        let report = r.pass(&key).await;
+        assert_eq!((report.resolved.finished, report.named), (1, 1));
+        assert_eq!(r.versions(), 1, "no second upload");
+    }
 }

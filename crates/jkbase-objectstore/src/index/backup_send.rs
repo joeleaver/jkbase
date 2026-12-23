@@ -37,8 +37,13 @@ fn from(after: Option<&str>) -> (Bound<&str>, Bound<&str>) {
 
 impl Index {
     /// Up to `limit` queued keys, longest waiting first, each as its live version, read in
-    /// the same transaction as the queue.
-    pub fn next_backup_batch(&self, limit: usize) -> Result<Vec<BackupJob>> {
+    /// the same transaction as the queue. Those marked unreadable at a time `held` says so of
+    /// are passed over, at the cost of one row each.
+    pub fn next_backup_batch(
+        &self,
+        limit: usize,
+        held: impl Fn(u64) -> bool,
+    ) -> Result<Vec<BackupJob>> {
         let r = self.db.begin_read()?;
         let (objects, manifests) = (r.open_table(OBJECTS)?, r.open_table(MANIFESTS)?);
         let (seg_sent, ks) = (r.open_table(SEGMENT_SENT)?, r.open_table(KEY_STATE)?);
@@ -56,13 +61,19 @@ impl Index {
             let Some((bucket, key)) = split_obj_key(k) else {
                 continue;
             };
-            let Some(change) = ks
+            let Some(KeyState {
+                change,
+                unreadable_unix,
+                ..
+            }) = ks
                 .get(k)?
                 .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok())
-                .map(|s| s.change)
             else {
                 continue;
             };
+            if unreadable_unix.is_some_and(&held) {
+                continue;
+            }
             let meta = objects
                 .get(k)?
                 .and_then(|v| serde_json::from_slice::<ObjectMeta>(v.value()).ok());
@@ -86,9 +97,56 @@ impl Index {
                 meta,
                 segments,
                 uploaded,
+                unreadable_unix,
             });
         }
         Ok(out)
+    }
+
+    /// Mark `job` as unreadable here at `at`, or no longer (`None`). It keeps its queue place.
+    /// Returns whether it is still its key's live version, waiting: if not, nothing changed, and
+    /// its bytes may be gone because the tenant replaced it.
+    pub fn note_unreadable(&self, job: &BackupJob, at: Option<u64>) -> Result<bool> {
+        let k = obj_key(&job.bucket, &job.key);
+        self.write(|w| {
+            let prev = key_state(w, &k)?;
+            let Some(s) = prev.filter(|s| s.change == job.change && s.queued_at.is_some()) else {
+                return Ok(false);
+            };
+            let next = KeyState {
+                unreadable_unix: at,
+                ..s
+            };
+            set_state(w, &k, prev, Some(next))?;
+            Ok(true)
+        })
+    }
+
+    /// When, as of `now`, the `n`-th longest untried of the files marked unreadable was last
+    /// tried, or the last of them if there are fewer; `None` if there are none. A time still to
+    /// come, from a clock since set right, is taken for 0. O(queue) while any are marked.
+    pub fn unreadable_tried(&self, n: usize, now: u64) -> Result<Option<u64>> {
+        let r = self.db.begin_read()?;
+        if r.open_table(META)?.get(UNREADABLE_FILES)?.is_none() {
+            return Ok(None);
+        }
+        let ks = r.open_table(KEY_STATE)?;
+        let mut tried = Vec::new();
+        for item in r.open_table(BACKUP_QUEUE)?.iter()? {
+            let (q, _) = item?;
+            let state = match split_queue_key(q.value()) {
+                Some((_, k)) => ks.get(k)?,
+                None => None,
+            };
+            tried.extend(
+                state
+                    .and_then(|v| serde_json::from_slice::<KeyState>(v.value()).ok())
+                    .and_then(|s| s.unreadable_unix)
+                    .map(|t| if t > now { 0 } else { t }),
+            );
+        }
+        tried.sort_unstable();
+        Ok(tried.get(n.max(1) - 1).or(tried.last()).copied())
     }
 
     /// Journal that segment `seg` of `job` is about to be uploaded as file `file_id`, sealing

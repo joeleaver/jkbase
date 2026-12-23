@@ -17,11 +17,11 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Distinguishes temp files of concurrent snapshots in one process.
 /// The highest sequence number [`Index::bump_seq_past`] accepts: half the range, so
 /// at least 2^63 swaps remain after any bump.
 pub(crate) const MAX_SEQ_BUMP: u64 = u64::MAX / 2;
 
+/// Distinguishes temp files of concurrent snapshots in one process.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 macro_rules! table_names {
@@ -62,6 +62,10 @@ impl Index {
     /// covered, and a release with that pre-restore number would free the new swap's
     /// local copy while no off-host index yet names its remote one.
     ///
+    /// What the last off-host copy held ([`backup_copy_seq`](Self::backup_copy_seq)) is
+    /// forgotten: that was said of the state before, and a restored index, its change number
+    /// rewound too, could reach the same number with other files. So its first copy always goes.
+    ///
     /// An `n` above [`MAX_SEQ_BUMP`] is refused: no real index comes near it, and one that
     /// close to `u64::MAX` would leave swaps no room to count up and wedge the mover.
     pub fn bump_seq_past(&self, n: u64) -> Result<()> {
@@ -78,6 +82,7 @@ impl Index {
             if next > cur {
                 m.insert(SWAP_SEQ, next)?;
             }
+            m.remove(super::backup_copy::COPIED_SEQ)?;
             Ok(())
         })
     }
