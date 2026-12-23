@@ -380,7 +380,7 @@ fn any_copy() -> impl Strategy<Value = Any> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(3000))]
+    #![proptest_config(ProptestConfig::with_cases(30_000))]
 
     /// For any copies, verdicts, notes and locks: what must be kept is worked out here afresh
     /// from the design's words, and neither it nor any file it names is ever deleted, not even
