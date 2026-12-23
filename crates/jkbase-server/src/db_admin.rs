@@ -64,20 +64,7 @@ async fn rewrite_covers_pass(
     let charge = owner_charge(&ctx.store, project_id)?;
     let (_hold, cancel) = match hold_db_vm_warm(&ctx.relays, project_id, charge.as_ref()) {
         Ok(h) => h,
-        Err(r) => {
-            use jkbase_proxy::db_relay::RelayRejected;
-            let which = match r {
-                RelayRejected::PerTenantRelays => "database connection quota",
-                RelayRejected::PerTenant | RelayRejected::PerProject => "warm database VM quota",
-            };
-            return Ok(json_result(
-                429,
-                &format!(
-                    "the owner's {which} is in use; close other database connections or raise \
-                     the quota, then retry"
-                ),
-            ));
-        }
+        Err(r) => return Ok(json_result(429, &hold_refused(r))),
     };
     let run = async {
         let db = wake_db_reach(
@@ -134,8 +121,21 @@ fn json_result(status: u16, error: &str) -> jkbase_control::api::DbQueryResult {
     }
 }
 
+/// Why there is no hold, for the owner.
+pub(crate) fn hold_refused(r: jkbase_proxy::db_relay::RelayRejected) -> String {
+    use jkbase_proxy::db_relay::RelayRejected;
+    let which = match r {
+        RelayRejected::PerTenantRelays => "database connection quota",
+        RelayRejected::PerTenant | RelayRejected::PerProject => "warm database VM quota",
+    };
+    format!(
+        "the owner's {which} is in use; close other database connections or raise the quota, \
+         then retry"
+    )
+}
+
 /// Who pays for an admin hold: the project's owner, with their effective warm caps.
-struct HoldCharge {
+pub(crate) struct HoldCharge {
     tenant_id: String,
     quota: jkbase_control::store::TenantQuotaLimits,
 }
@@ -143,7 +143,7 @@ struct HoldCharge {
 /// The owner's charge for `project_id`'s hold, resolved the way the reach edge does (a quota
 /// store error falls back to the conservative platform default, never an unbounded cap). `None`
 /// only for an ownerless platform project, which no tenant can drive through the owner route.
-fn owner_charge(store: &Store, project_id: &str) -> Result<Option<HoldCharge>, String> {
+pub(crate) fn owner_charge(store: &Store, project_id: &str) -> Result<Option<HoldCharge>, String> {
     let project = store
         .get_project(project_id)
         .map_err(|e| e.to_string())?
@@ -161,8 +161,8 @@ fn owner_charge(store: &Store, project_id: &str) -> Result<Option<HoldCharge>, S
 /// reach relays — the warm-VM and relay quotas protect host capacity, and how long a pass holds
 /// the VM is decided by the (untrusted) guest's engine, so an owner must not be able to pin more
 /// warm VMs through admin passes than through connections. No per-project cap: the hold is
-/// already one per project by the single-flight guard.
-fn hold_db_vm_warm(
+/// already one per project by the single-flight guard (a restore's, by its row).
+pub(crate) fn hold_db_vm_warm(
     relays: &Arc<jkbase_proxy::db_relay::DbRelayRegistry>,
     project_id: &str,
     charge: Option<&HoldCharge>,

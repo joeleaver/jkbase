@@ -180,6 +180,7 @@ mod tests {
             backups: Arc::new(BackupStore::new(dir)),
             backup_sem: Arc::new(tokio::sync::Semaphore::new(DB_BACKUP_MAX_CONCURRENT)),
             offsite: None,
+            relays: jkbase_proxy::db_relay::DbRelayRegistry::new(),
         }
     }
 
