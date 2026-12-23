@@ -435,6 +435,7 @@ The keeper alerts when an item has no new copy for two days, or no good one for 
   lists are its own, in the hourly bucket, and the nightly ones, in the nightly bucket. The keeper expands every list as if the record named its parts.
 - **Its own notes:** what passed, and when. If it loses them, it deletes nothing until every item has been checked again.
 - **Nothing, when in doubt.** It also deletes nothing if any part of a listing is missing, if a record can't be opened (until a person gives that one up in its config),
+  if a copy's part list can't be read (one that is damaged, so that nobody could restore the copy, for 7 days; one the keeper doesn't understand, until it is updated or a person gives the copy up),
   if a copy that was good has lost files, if a copy is gone whose lock still runs, or if its clock and OVH's differ by over 10 minutes. With the clock in doubt it extends nothing either.
 
 **If the server has a bug,** or someone breaks into a part of it that isn't root, such as the mail service, it can add bad copies and false notes but can't delete anything:

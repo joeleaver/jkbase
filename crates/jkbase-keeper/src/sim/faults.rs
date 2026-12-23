@@ -43,9 +43,8 @@ async fn a_crash_at_any_request_is_made_good_by_the_next_run() {
             (left <= 0).then_some(Fault::Hang)
         }));
         let crashed = {
-            let run = run(&w.setup, Some(&w.reader), w.now);
             tokio::select! {
-                r = run => { r.unwrap(); false }
+                r = w.go() => { r.unwrap(); false }
                 () = w.provider.hung.notified() => true,
             }
         };
@@ -320,7 +319,7 @@ async fn a_copy_naming_a_vanished_file_is_bad() {
     let key = names::object(&part.id);
     w.provider.lock().objects.retain(|o| o.key != key);
     // Not `keep`: this world has lost a file, which is the point.
-    let done = run(&w.setup, Some(&w.reader), w.now).await.unwrap();
+    let done = w.go().await.unwrap();
     let of_new = done.report.verdicts.iter().find(|v| v.copy == new.name);
     assert!(
         of_new.is_some_and(|v| !v.good),
@@ -348,7 +347,7 @@ async fn losing_what_was_good_stops_deletion() {
         w.sent.retain(|c| c.name != again.name);
         for _ in 0..3 {
             w.tick(DAY);
-            let done = run(&w.setup, Some(&w.reader), w.now).await.unwrap();
+            let done = w.go().await.unwrap();
             assert!(matches!(done.report.deletion, Deletion::Blocked(_)));
         }
         assert_eq!(w.provider.lock().deleted.len(), before);

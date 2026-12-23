@@ -14,6 +14,7 @@ pub mod act;
 pub mod alerts;
 pub mod checker;
 pub mod checks;
+pub mod clock;
 pub mod config;
 pub mod due;
 pub mod growth;

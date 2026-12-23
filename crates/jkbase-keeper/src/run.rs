@@ -1,15 +1,17 @@
 //! One day's run: list, extend, delete, check, report, note.
 //!
 //! Locks are extended first, as that is what can't wait. Deletion uses the verdicts of earlier
-//! runs only. The report is written before the notes that count its email as sent, so a crash
+//! runs only, and starts only once a report of it is known to be writable: what goes must be
+//! told. The report is written before the notes that count its email as sent, so a crash
 //! between them sends it twice rather than never.
 
 use crate::act::{self, Done};
 use crate::checker::Checker;
+use crate::clock::Clock;
 use crate::config::{RunLock, Setup};
 use crate::notes::{self, Notes, Store};
 use crate::rules::{self, Plan};
-use crate::view::{CLOCK_SLACK, Inventory, Side};
+use crate::view::{CLOCK_SLACK, Inventory, Side, plain};
 use crate::{alerts, checks, due, growth, outbox, scan};
 use anyhow::{Context, Result, ensure};
 use jkbase_backup::report::{
@@ -31,27 +33,52 @@ pub struct Outcome {
 /// Run once, `now` being this machine's clock. Without a `checker` nothing is checked, so
 /// nothing new is ever called good, and a person is told; locks are still extended.
 pub async fn run(s: &Setup, checker: Option<&dyn Checker>, now: u64) -> Result<Outcome> {
+    run_by(s, checker, &Clock::from(now)).await
+}
+
+pub(crate) async fn run_by(
+    s: &Setup,
+    checker: Option<&dyn Checker>,
+    timer: &Clock,
+) -> Result<Outcome> {
+    let now = timer.start();
     let _lock = RunLock::take(&s.state_dir)?;
-    let work = work_dir(&s.state_dir)?;
+    let mut problems = Vec::new();
+    // Without scratch no part list can be read and no copy checked, but locks can't wait.
+    let (scratch, no_scratch) = match work_dir(&s.state_dir) {
+        Ok(dir) => (Some(dir), None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
+    let work = scratch.as_ref().map_or(s.state_dir.as_path(), |d| d.path());
     let store = Store::new(&s.state_dir);
     let (mut notes, lost) = store.load(true)?;
-    let mut problems = Vec::new();
     if let Some(why) = &lost {
         problems.push(format!(
             "the keeper's notes are lost ({why}): nothing is deleted until every item is checked again"
         ));
     }
     let clock = clock_fault(s, &notes, now).await;
-    let mut inv = scan::scan(s, work.path()).await;
+    let mut inv = scan::scan(s, work).await;
+    inv.gaps.extend(no_scratch);
     let mut done = Done::default();
+    if s.hourly.is_none() {
+        tracing::warn!("no [hourly] in the config: if there is such a bucket, nobody clears it");
+    }
     if clock.is_none() {
+        notes::follow_unread(&mut notes, &inv, now);
         let plan = rules::plan(&inv, &notes.verdicts(), now);
         act::extend(s, &mut inv, &plan, now, &mut done).await;
     }
 
-    done.blocked = blocks(&inv, &notes, clock.as_ref(), now);
+    done.blocked = blocks(&inv, &notes, clock.as_ref(), timer);
     if s.deletion && done.blocked.is_empty() {
-        act::delete(s, work.path(), &mut inv, &notes.verdicts(), now, &mut done).await;
+        match rehearse(s, &inv, &notes, now) {
+            Ok(()) => act::delete(s, work, &mut inv, &notes.verdicts(), timer, &mut done).await,
+            Err(e) => {
+                let why = format!("a report of what goes couldn't be written: {e:#}");
+                done.blocked.push(why);
+            }
+        }
     }
     problems.append(&mut done.failures);
 
@@ -61,9 +88,9 @@ pub async fn run(s: &Setup, checker: Option<&dyn Checker>, now: u64) -> Result<O
                 .into(),
         ),
         // Without the whole listing a file could look missing that isn't.
-        Some(_) if clock.is_some() || !inv.nightly_listed => {}
+        Some(_) if clock.is_some() || !inv.nightly_listed || scratch.is_none() => {}
         Some(c) => {
-            let ran = checks::run(s, work.path(), &inv, &mut notes, &store, c, now).await;
+            let ran = checks::run(s, work, &inv, &mut notes, &store, c, now).await;
             problems.append(&mut ran.context("checking")?);
         }
     }
@@ -94,6 +121,7 @@ pub async fn run(s: &Setup, checker: Option<&dyn Checker>, now: u64) -> Result<O
             .iter()
             .map(|b| format!("nothing was deleted: {b}")),
     );
+    problems.extend(rules::unread(&inv, &notes.verdicts(), now).given_up);
     problems.extend(odd_locks(&inv, now));
     if !inv.strangers.is_empty() {
         problems.push(format!(
@@ -132,12 +160,13 @@ pub async fn dry_run(s: &Setup, now: u64) -> Result<Vec<String>> {
     let _lock = RunLock::take(&s.state_dir)?;
     let work = work_dir(&s.state_dir)?;
     let (notes, _) = Store::new(&s.state_dir).load(false)?;
+    let timer = Clock::from(now);
     let clock = clock_fault(s, &notes, now).await;
     let mut inv = scan::scan(s, work.path()).await;
     let verdicts = notes.verdicts();
     let plan = rules::plan(&inv, &verdicts, now);
     let mut out: Vec<String> = Vec::new();
-    for b in blocks(&inv, &notes, clock.as_ref(), now) {
+    for b in blocks(&inv, &notes, clock.as_ref(), &timer) {
         out.push(format!("deletion is blocked: {b}"));
     }
     if !s.deletion {
@@ -219,15 +248,15 @@ async fn clock_fault(s: &Setup, notes: &Notes, now: u64) -> Option<String> {
 }
 
 /// Every reason to delete nothing, but the switch.
-fn blocks(inv: &Inventory, notes: &Notes, clock: Option<&String>, now: u64) -> Vec<String> {
-    let mut why = rules::blocks(inv, &notes.verdicts(), now);
-    if let Some(c) = clock {
+fn blocks(inv: &Inventory, notes: &Notes, fault: Option<&String>, clock: &Clock) -> Vec<String> {
+    let mut why = rules::blocks(inv, &notes.verdicts(), clock.now());
+    if let Some(c) = fault {
         why.push(format!("{c}; no lock was extended either"));
     }
     if notes.rebuilding {
         why.push("not every item has been checked since the notes began".into());
     }
-    let vanished = notes::vanished(notes, &listed(inv), now);
+    let vanished = notes::vanished(notes, &listed(inv), clock.start());
     if vanished > 0 {
         why.push(format!(
             "{vanished} copies are gone whose locks still run, which nobody can have deleted"
@@ -236,11 +265,17 @@ fn blocks(inv: &Inventory, notes: &Notes, clock: Option<&String>, now: u64) -> V
     why
 }
 
-/// Printable ASCII and not too long: it may quote names a hostile server made up.
-fn plain(s: &str) -> String {
-    let c = s.chars().take(1500);
-    c.map(|c| if (' '..='~').contains(&c) { c } else { '?' })
-        .collect()
+/// Sign a report in which all that is due has gone, and write as much to where reports go: if
+/// either can't be done, nothing may be deleted.
+fn rehearse(s: &Setup, inv: &Inventory, notes: &Notes, now: u64) -> Result<()> {
+    let plan = rules::plan(inv, &notes.verdicts(), now);
+    let due = plan.due_copies.iter();
+    let done = Done {
+        gone_copies: due.map(|i| inv.copies[*i as usize].name.clone()).collect(),
+        ..Done::default()
+    };
+    let (report, ..) = report(s, inv, notes, done, vec![], None, now);
+    outbox::rehearse(&s.report_dir, &s.signing, &report)
 }
 
 fn listed(inv: &Inventory) -> HashMap<CopyName, u64> {

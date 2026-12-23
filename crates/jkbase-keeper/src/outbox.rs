@@ -34,6 +34,16 @@ pub fn next_seq(dir: &Path, last: u64, now: u64) -> Result<u64> {
     Ok((last + 1).max(newest + 1).max(now))
 }
 
+/// Whether a report like `r` can be signed and written: tried, and nothing left behind.
+pub fn rehearse(dir: &Path, key: &ReportKey, r: &KeeperReport) -> Result<()> {
+    let bytes = r.sign(key)?;
+    let path = dir.join("rehearsal");
+    let wrote = crate::notes::write_synced(&path, 0o600, &bytes);
+    // Also after a failure: what a full disk took is in the way.
+    let removed = std::fs::remove_file(&path);
+    wrote.and(removed).context("trying to write a report")
+}
+
 /// Sign and put down `r`, then drop all but the newest. Readable by the directory's group.
 pub fn put(dir: &Path, key: &ReportKey, r: &KeeperReport) -> Result<PathBuf> {
     let path = dir.join(name(r.seq));

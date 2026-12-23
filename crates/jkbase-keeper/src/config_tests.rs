@@ -85,3 +85,16 @@ fn one_run_at_a_time() {
     drop(held);
     RunLock::take(d.path()).unwrap();
 }
+
+#[test]
+fn only_root_or_the_keeper_may_own_the_config() {
+    assert!(may_own(0, 990) && may_own(990, 990));
+    assert!(!may_own(1000, 990));
+    assert!(!may_own(1000, 0));
+}
+
+#[test]
+fn the_keeper_never_runs_as_root() {
+    assert!(crate::run::refuse_root(0).is_err());
+    crate::run::refuse_root(990).unwrap();
+}

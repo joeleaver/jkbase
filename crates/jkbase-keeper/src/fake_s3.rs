@@ -26,6 +26,8 @@ pub enum Fault {
     Refuse,
     /// Never answered: the test drops the run there, as a crash would.
     Hang,
+    /// 302 to a page that answers anything with 200.
+    Redirect,
 }
 
 /// Sees each request before the provider answers it, and may change what the provider holds.
@@ -34,6 +36,8 @@ type Faults = Box<dyn FnMut(&mut State, &Method, &str, &str) -> Option<Fault> + 
 #[derive(Default)]
 pub struct State {
     pub now: u64,
+    /// Seconds each request takes.
+    pub pace: u64,
     pub objects: Vec<Object>,
     /// Bucket to its default lock in days.
     pub locks: HashMap<String, u64>,
@@ -42,6 +46,8 @@ pub struct State {
     pub extended: Vec<(String, u64)>,
     pub deleted: Vec<(String, String)>,
     pub page: usize,
+    /// A key that is there, and that listings leave out.
+    pub unlisted: Option<String>,
     versions: u64,
 }
 
@@ -69,6 +75,7 @@ impl Provider {
                 async move {
                     let fault = {
                         let mut s = p.lock();
+                        s.now += s.pace;
                         let q = uri.query().unwrap_or("");
                         let mut f = s.faults.take();
                         let hit = f.as_mut().and_then(|f| f(&mut s, &method, uri.path(), q));
@@ -80,6 +87,11 @@ impl Provider {
                             p.hung.notify_one();
                             std::future::pending::<()>().await;
                             unreachable!()
+                        }
+                        Some(Fault::Redirect) => {
+                            let mut r = (StatusCode::FOUND, HeaderMap::new(), vec![]);
+                            r.1.insert("location", "/elsewhere/?versions".parse().unwrap());
+                            r
                         }
                         Some(Fault::Refuse) => error(StatusCode::FORBIDDEN, "AccessDenied"),
                         None => p.lock().answer(method, uri, &body),
@@ -216,6 +228,7 @@ impl State {
             .objects
             .iter()
             .filter(|o| o.bucket == bucket && o.key.starts_with(prefix))
+            .filter(|o| self.unlisted.as_ref() != Some(&o.key))
             .collect();
         // Keys in order, a key's versions newest first.
         all.sort_by(|a, b| a.key.cmp(&b.key).then(b.version.cmp(&a.version)));

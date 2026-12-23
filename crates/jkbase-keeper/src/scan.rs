@@ -2,6 +2,11 @@
 //! and a gap stops deletion ([`crate::rules::blocks`]) while what was read still gets its locks
 //! extended.
 //!
+//! **Order.** The server goes on sending while this reads, always a copy's files before its
+//! record. So records are listed first and everything after: what a record of the first listing
+//! names and the second lacks isn't there, and one only in the second may name newer files.
+//! Either way a part list is asked for by name before it is passed over.
+//!
 //! **In memory:** the listing and the lists' `u32`s ([`crate::view`]); envelopes and part lists
 //! are opened a few at a time and dropped. **Requests:** a listing carries no lock dates, so one
 //! retention read per version, [`LOCK_READS`] at a time (the trial saw about 530 a second).
@@ -12,7 +17,7 @@ use crate::notes::short_hash;
 use crate::view::*;
 use futures_util::StreamExt;
 use jkbase_backup::report::{CopyName, Subject};
-use jkbase_backup::{CopyRecord, CopySchedule, FileRef, FileRole, names, record};
+use jkbase_backup::{CopyRecord, CopySchedule, Error, FileRef, FileRole, names, record};
 use jkbase_s3::{S3Client, VersionEntry, VersionKind};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -32,12 +37,18 @@ struct Head {
     side: Side,
     key: String,
     at: Listed,
+    /// It wasn't there before the files were listed.
+    late: bool,
 }
+
+/// Where all but the files are.
+const HEADS: [&str; 3] = [names::RECORDS, names::RETIRE_NOTES, names::CONTROL_STORE];
 
 /// Everything in both buckets.
 pub async fn scan(s: &Setup, work: &Path) -> Inventory {
     let mut inv = Inventory::default();
     let mut heads = Vec::new();
+    let mut early = list_heads(s, &mut inv.gaps).await;
     for (side, s3) in sides(s) {
         check_bucket_lock(side, s3, &mut inv).await;
         let mut page = |entries| {
@@ -56,9 +67,53 @@ pub async fn scan(s: &Setup, work: &Path) -> Inventory {
         }
     }
     inv.files.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+    for h in &mut heads {
+        h.late = !early.remove(&(h.side, at(&h.key, &h.at.version)));
+    }
+    if early.iter().any(|(side, _)| *side == Side::Nightly) {
+        inv.nightly_listed = false;
+    }
+    if !early.is_empty() && inv.gaps.is_empty() {
+        inv.gaps.push(format!(
+            "{} records listed at first were not listed again",
+            early.len()
+        ));
+    }
     read_locks(s, &mut inv, &mut heads).await;
-    open_all(s, work, &mut inv, heads, false).await;
+    open_all(s, work, &mut inv, heads).await;
+    let whole = |c: &CopyView| {
+        let mut lists = c.lists.iter().map(|l| &inv.lists[*l as usize]);
+        lists.all(|l| l.state != ListState::Unlisted)
+    };
+    if !inv.copies.iter().all(|c| c.discarded || whole(c)) {
+        inv.nightly_listed = false;
+    }
     inv
+}
+
+/// The records, notes and control-store copies there are, by name alone.
+async fn list_heads(s: &Setup, gaps: &mut Vec<String>) -> HashSet<(Side, String)> {
+    let mut found = HashSet::new();
+    for (side, s3) in sides(s) {
+        for prefix in HEADS {
+            let mut page = |entries: Vec<VersionEntry>| {
+                let objects = entries.iter().filter(|e| e.kind == VersionKind::Object);
+                let ours = objects.filter(|e| is_head(side, &e.key));
+                found.extend(ours.map(|e| (side, at(&e.key, &e.version_id))));
+                Ok(())
+            };
+            if let Err(e) = s3.for_each_version_page(prefix, &mut page).await {
+                gaps.push(format!("bucket {} couldn't be listed: {e}", s3.bucket()));
+            }
+        }
+    }
+    found
+}
+
+fn is_head(side: Side, key: &str) -> bool {
+    key.starts_with(names::RECORDS)
+        || key == names::CONTROL_STORE
+        || (side == Side::Nightly && key.starts_with(names::RETIRE_NOTES))
 }
 
 /// Add the records, notes and control-store copies that arrived since: what they name must
@@ -78,7 +133,7 @@ pub async fn refresh(s: &Setup, work: &Path, inv: &mut Inventory) {
     };
     let mut heads = Vec::new();
     for (side, s3) in sides(s) {
-        for prefix in [names::RECORDS, names::RETIRE_NOTES, names::CONTROL_STORE] {
+        for prefix in HEADS {
             let mut fresh = Inventory::default();
             let mut page = |entries: Vec<VersionEntry>| {
                 for e in entries {
@@ -99,7 +154,7 @@ pub async fn refresh(s: &Setup, work: &Path, inv: &mut Inventory) {
     let mut none = Inventory::default();
     read_locks(s, &mut none, &mut heads).await;
     inv.gaps.append(&mut none.gaps);
-    open_all(s, work, inv, heads, true).await;
+    open_all(s, work, inv, heads).await;
 }
 
 pub fn sides(s: &Setup) -> impl Iterator<Item = (Side, &S3Client)> {
@@ -158,14 +213,12 @@ fn sort_in(side: Side, e: VersionEntry, inv: &mut Inventory, heads: &mut Vec<Hea
         });
         return;
     }
-    let ours = e.key.starts_with(names::RECORDS)
-        || e.key == names::CONTROL_STORE
-        || (side == Side::Nightly && e.key.starts_with(names::RETIRE_NOTES));
-    if ours {
+    if is_head(side, &e.key) {
         heads.push(Head {
             side,
             key: e.key,
             at: listed,
+            late: true,
         });
     } else {
         inv.strangers.push(at(&e.key, &listed.version));
@@ -178,7 +231,14 @@ async fn read_locks(s: &Setup, inv: &mut Inventory, heads: &mut [Head]) {
         .files
         .iter_mut()
         .map(|f| (f.side, names::object(&f.id), &mut f.at));
-    let heads = heads.iter_mut().map(|h| (h.side, h.key.clone(), &mut h.at));
+    // No request can name an odd one: its lock stays unknown, and nothing is ever done to it.
+    let (plain, odd): (Vec<&mut Head>, Vec<&mut Head>) =
+        heads.iter_mut().partition(|h| is_plain(h));
+    for h in odd {
+        h.at.lock = Lock::UNKNOWN;
+    }
+    let heads = plain.into_iter();
+    let heads = heads.map(|h| (h.side, h.key.clone(), &mut h.at));
     let mut reads = futures_util::stream::iter(files.chain(heads))
         .map(|(side, key, at)| async move {
             match client(s, side).get_retention(&key, &at.version).await {
@@ -217,13 +277,25 @@ enum Opened {
     Gap(String),
 }
 
+fn copy_name(h: &Head) -> CopyName {
+    CopyName {
+        record: h.key.clone(),
+        version_id: h.at.version.to_string(),
+    }
+}
+
+/// Whether its name can be asked for and put in a report, by the report's own rule: one it
+/// refuses would leave what this run did untold.
+fn is_plain(h: &Head) -> bool {
+    match h.key.starts_with(names::RETIRE_NOTES) {
+        true => names::is_plain(&h.key, names::RETIRE_NOTES),
+        false => copy_name(h).validate().is_ok(),
+    }
+}
+
 async fn open(s: &Setup, h: &Head) -> Opened {
     let s3 = client(s, h.side);
     let name = at(&h.key, &h.at.version);
-    // The report refuses names that aren't plain; a server that writes one isn't ours.
-    if !h.key.bytes().all(|b| b.is_ascii_graphic()) || h.key.len() > 200 {
-        return Opened::Unreadable("its name isn't one a server gives".into());
-    }
     let sealed = match jkbase_backup::fetch_envelope(s3, &h.key, &h.at.version).await {
         Ok(b) => b,
         // Refused by its listed size, before a byte of it is read: nobody writes one so big.
@@ -240,7 +312,7 @@ async fn open(s: &Setup, h: &Head) -> Opened {
     opened.unwrap_or_else(|e| Opened::Unreadable(e.to_string()))
 }
 
-async fn open_all(s: &Setup, work: &Path, inv: &mut Inventory, heads: Vec<Head>, late: bool) {
+async fn open_all(s: &Setup, work: &Path, inv: &mut Inventory, heads: Vec<Head>) {
     let mut lists = Lists::default();
     let (small, big): (Vec<Head>, Vec<Head>) = heads
         .into_iter()
@@ -248,17 +320,20 @@ async fn open_all(s: &Setup, work: &Path, inv: &mut Inventory, heads: Vec<Head>,
     for (heads, at_once) in [(small, OPENS), (big, 1)] {
         let mut opens = futures_util::stream::iter(heads)
             .map(|h| async move {
-                match h.key == names::CONTROL_STORE {
-                    true => (h, None),
-                    false => {
-                        let o = open(s, &h).await;
-                        (h, Some(o))
-                    }
-                }
+                let opened = if !is_plain(&h) {
+                    Some(Opened::Unreadable(
+                        "its name isn't one a server gives".into(),
+                    ))
+                } else if h.key == names::CONTROL_STORE {
+                    None
+                } else {
+                    Some(open(s, &h).await)
+                };
+                (h, opened)
             })
             .buffer_unordered(at_once);
         while let Some((h, opened)) = opens.next().await {
-            place(s, inv, &mut lists, h, opened, late);
+            place(s, inv, &mut lists, h, opened);
         }
     }
     expand(s, work, inv, lists).await;
@@ -268,21 +343,27 @@ async fn open_all(s: &Setup, work: &Path, inv: &mut Inventory, heads: Vec<Head>,
 /// could name the same file with a wrong key.
 #[derive(Default)]
 struct Lists {
-    known: HashMap<[u8; 16], u32>,
-    wanted: Vec<(u32, Side, FileRef)>,
+    /// Its place in [`Inventory::lists`], and in `wanted` if it is to be read.
+    known: HashMap<[u8; 16], (u32, Option<usize>)>,
+    wanted: Vec<Wanted>,
 }
 
-fn place(
-    s: &Setup,
-    inv: &mut Inventory,
-    lists: &mut Lists,
-    h: Head,
-    opened: Option<Opened>,
-    late: bool,
-) {
-    let name = CopyName {
-        record: h.key.clone(),
-        version_id: h.at.version.to_string(),
+struct Wanted {
+    list: u32,
+    side: Side,
+    file: FileRef,
+    listed: bool,
+    /// A copy that isn't late names it, so if it is there the listing should have shown it.
+    due: bool,
+}
+
+fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Option<Opened>) {
+    let name = copy_name(&h);
+    let late = h.late;
+    let discarded = {
+        // As it is, or as the report shows it: that is what a person has to go by.
+        let name = at(&h.key, &h.at.version);
+        s.discard.contains(&name) || s.discard.contains(&plain(&name))
     };
     let r = match opened {
         None => {
@@ -298,6 +379,7 @@ fn place(
                 lists: vec![],
                 missing: 0,
                 late,
+                discarded,
                 gone: false,
             });
             return;
@@ -314,7 +396,7 @@ fn place(
         }
         Some(Opened::Unreadable(why)) => {
             inv.unreadable.push(Unreadable {
-                discarded: s.discard.contains(&at(&h.key, &h.at.version)),
+                discarded,
                 side: h.side,
                 key: h.key,
                 at: h.at,
@@ -337,6 +419,7 @@ fn place(
         lists: vec![],
         missing: 0,
         late,
+        discarded,
         gone: false,
     };
     for f in &r.files {
@@ -350,10 +433,9 @@ fn place(
         if f.role == FileRole::Main {
             c.main = found;
         }
-        // One not listed can't be read, except a late copy's: it may be new, and name old parts.
-        if f.role == FileRole::PartList && (found.is_some() || late) {
-            let side = found.map_or(h.side, |i| inv.files[i as usize].side);
-            c.lists.push(lists.want(inv, side, f));
+        // Asked for also if it wasn't listed: what it names may be old, and must not go.
+        if f.role == FileRole::PartList {
+            c.lists.push(lists.want(inv, h.side, f, found, !late));
         }
     }
     inv.copies.push(c);
@@ -365,17 +447,50 @@ fn resolve(inv: &Inventory, side: Side, f: &FileRef) -> Option<u32> {
 }
 
 impl Lists {
-    fn want(&mut self, inv: &mut Inventory, side: Side, f: &FileRef) -> u32 {
-        *self.known.entry(ref_id(f)).or_insert_with(|| {
-            inv.lists.push(ListView {
-                files: vec![],
-                missing: 0,
-                bad: None,
-            });
-            let i = inv.lists.len() as u32 - 1;
-            self.wanted.push((i, side, f.clone()));
-            i
-        })
+    /// The list `f`, listed as `found` or not, that a copy in `side` names.
+    fn want(
+        &mut self,
+        inv: &mut Inventory,
+        side: Side,
+        f: &FileRef,
+        found: Option<u32>,
+        due: bool,
+    ) -> u32 {
+        let id = ref_id(f);
+        if let Some((list, wanted)) = self.known.get(&id) {
+            if let Some(w) = wanted {
+                self.wanted[*w].due |= due;
+            }
+            return *list;
+        }
+        let list = inv.lists.len() as u32;
+        // Listed with another size, it isn't what the record says, whatever is in it.
+        let other = [side, Side::Nightly]
+            .iter()
+            .any(|s| inv.find(*s, &f.id, &f.version_id).is_some());
+        let (state, wanted) = match found.is_none() && other {
+            true => {
+                let why = "it is there in another size".into();
+                (ListState::Damaged(why), None)
+            }
+            false => {
+                self.wanted.push(Wanted {
+                    list,
+                    side: found.map_or(side, |i| inv.files[i as usize].side),
+                    file: f.clone(),
+                    listed: found.is_some(),
+                    due,
+                });
+                (ListState::Read, Some(self.wanted.len() - 1))
+            }
+        };
+        self.known.insert(id, (list, wanted));
+        inv.lists.push(ListView {
+            files: vec![],
+            missing: 0,
+            state,
+        });
+        list
     }
 }
 
@@ -385,31 +500,54 @@ pub fn ref_id(f: &FileRef) -> [u8; 16] {
     short_hash(&[&json])
 }
 
+/// Whether the provider says there is no such version (or that no version could be called that).
+/// A key without permission, a busy provider or a broken connection says nothing.
+fn is_absent(e: &Error) -> bool {
+    let Error::S3(e) = e else { return false };
+    e.status()
+        .is_some_and(|s| matches!(s.as_u16(), 400 | 404 | 405))
+}
+
+/// A list that was fetched and can't be read. Only what can never be read by anyone is damaged:
+/// anything else that is wrong with bytes that are the writer's own may be this program's age.
+fn unread(e: Error) -> ListState {
+    use jkbase_seal::SealError;
+    match e {
+        Error::Mismatch { .. } | Error::Seal(SealError::Auth) => ListState::Damaged(e.to_string()),
+        _ => ListState::Unknown(e.to_string()),
+    }
+}
+
 async fn expand(s: &Setup, work: &Path, inv: &mut Inventory, lists: Lists) {
     let mut total: usize = inv.lists.iter().map(|l| l.files.len()).sum();
     let mut reads = futures_util::stream::iter(lists.wanted)
-        .map(|(i, side, f)| async move {
-            let mut r = jkbase_backup::fetch_part_list(client(s, side), &f, work).await;
-            // A late copy's list, not in the listing, could be in either bucket.
-            if matches!(&r, Err(jkbase_backup::Error::S3(_))) && side == Side::Hourly {
-                r = jkbase_backup::fetch_part_list(&s.nightly, &f, work).await;
+        .map(|w| async move {
+            let mut r = jkbase_backup::fetch_part_list(client(s, w.side), &w.file, work).await;
+            // One not in the listing could be in either bucket.
+            if matches!(&r, Err(e) if !w.listed && is_absent(e)) && w.side == Side::Hourly {
+                r = jkbase_backup::fetch_part_list(&s.nightly, &w.file, work).await;
             }
-            (i, f.id, r)
+            (w, r)
         })
         .buffer_unordered(LIST_READS);
-    while let Some((i, id, r)) = reads.next().await {
+    while let Some((w, r)) = reads.next().await {
+        let l = &mut inv.lists[w.list as usize];
         let entries = match r {
             Ok(e) if total + e.len() <= MAX_REFS => e,
             Ok(_) => {
                 inv.gaps.push("the copies name too many files".into());
                 continue;
             }
+            Err(e) if !w.listed && is_absent(&e) => {
+                l.state = ListState::Damaged("it isn't there".into());
+                continue;
+            }
             Err(e) if e.is_copy_fault() => {
-                inv.lists[i as usize].bad = Some(format!("a part list can't be read: {e}"));
+                l.state = unread(e);
                 continue;
             }
             Err(e) => {
-                let name = names::object(&id);
+                let name = names::object(&w.file.id);
                 inv.gaps
                     .push(format!("part list {name} couldn't be fetched: {e}"));
                 continue;
@@ -420,7 +558,10 @@ async fn expand(s: &Setup, work: &Path, inv: &mut Inventory, lists: Lists) {
             .iter()
             .map(|f| resolve(inv, Side::Nightly, f))
             .collect();
-        let l = &mut inv.lists[i as usize];
+        let l = &mut inv.lists[w.list as usize];
+        if !w.listed && w.due {
+            l.state = ListState::Unlisted;
+        }
         l.missing = found.iter().filter(|f| f.is_none()).count() as u32;
         l.files = found.into_iter().flatten().collect();
         l.files.shrink_to_fit();

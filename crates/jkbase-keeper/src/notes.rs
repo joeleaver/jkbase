@@ -13,12 +13,13 @@
 
 use crate::growth::{Baseline, Growth};
 use crate::rules::{Known, Verdicts};
+use crate::view::{Inventory, ListState};
 use anyhow::{Context, Result};
 use jkbase_backup::report::{CopyName, Subject};
 use jkbase_seal::ObjectId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,10 @@ pub struct Notes {
     #[serde(with = "as_list")]
     pub tried: HashMap<Subject, u64>,
     pub growth: Growth,
+    /// Copies in either bucket that name a damaged part list, and since when every whole look
+    /// at the buckets has found it so.
+    #[serde(with = "as_list", default)]
+    pub unread: HashMap<CopyName, u64>,
 }
 
 /// Maps whose keys aren't strings, as sorted lists of pairs.
@@ -94,6 +99,7 @@ impl Notes {
             copies: HashMap::new(),
             tried: HashMap::new(),
             growth: Growth::default(),
+            unread: HashMap::new(),
         }
     }
 
@@ -101,9 +107,14 @@ impl Notes {
         let known = |n: &CopyNote| Known {
             good: n.checked.as_ref().map(|c| c.good),
             ever_good: n.ever_good,
+            unread_since: None,
         };
         let copies = self.copies.iter();
-        copies.map(|(k, n)| (k.clone(), known(n))).collect()
+        let mut all: Verdicts = copies.map(|(k, n)| (k.clone(), known(n))).collect();
+        for (k, since) in &self.unread {
+            all.entry(k.clone()).or_default().unread_since = Some(*since);
+        }
+        all
     }
 
     pub fn record(&mut self, copy: &CopyName, checked: Checked) {
@@ -212,17 +223,26 @@ fn unwrap(bytes: &[u8]) -> Option<&[u8]> {
 pub fn replace(path: &Path, mode: u32, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("no directory")?;
     let tmp = path.with_extension("new");
-    let _ = std::fs::remove_file(&tmp);
+    let put = write_synced(&tmp, mode, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = put {
+        // On a full disk what was written of it is in the way of everything else.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// A new file at `path`, in place of any left there, on disk when this returns.
+pub(crate) fn write_synced(path: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
-        .open(&tmp)?;
+        .open(path)?;
     f.write_all(bytes)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    f.sync_all()
 }
 
 /// A file version in 16 bytes.
@@ -315,6 +335,23 @@ pub fn follow(n: &mut Notes, listed: &HashMap<CopyName, u64>, subjects: &[Subjec
         n.copies.entry(name.clone()).or_default().locked_until = *until;
     }
     n.tried.retain(|s, _| subjects.contains(s));
+}
+
+/// Note which copies name a damaged part list. One read again, or gone, is forgotten and would
+/// start anew; but not on the word of an incomplete look.
+pub fn follow_unread(n: &mut Notes, inv: &Inventory, now: u64) {
+    let damaged = |l: &u32| matches!(inv.lists[*l as usize].state, ListState::Damaged(_));
+    let copies = inv.copies.iter().filter(|c| !c.gone);
+    let found: HashSet<&CopyName> = copies
+        .filter(|c| c.lists.iter().any(damaged))
+        .map(|c| &c.name)
+        .collect();
+    if inv.gaps.is_empty() {
+        n.unread.retain(|name, _| found.contains(name));
+    }
+    for name in found {
+        n.unread.entry(name.clone()).or_insert(now);
+    }
 }
 
 /// Copies whose lock still runs, so that nobody can have deleted them, and that aren't listed.

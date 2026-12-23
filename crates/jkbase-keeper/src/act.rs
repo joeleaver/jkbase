@@ -2,6 +2,7 @@
 //! from the buckets each run, and each request can be repeated, so a crash anywhere costs
 //! nothing but the rest of the run.
 
+use crate::clock::Clock;
 use crate::config::Setup;
 use crate::rules::{self, MAX_AHEAD, Plan, Verdicts};
 use crate::scan::{self, client};
@@ -114,10 +115,10 @@ pub async fn delete(
     work: &Path,
     inv: &mut Inventory,
     v: &Verdicts,
-    now: u64,
+    clock: &Clock,
     done: &mut Done,
 ) {
-    let Some(plan) = look_again(s, work, inv, v, now, done).await else {
+    let Some(plan) = look_again(s, work, inv, v, clock, done).await else {
         return;
     };
     let markers = std::mem::take(&mut inv.markers);
@@ -153,7 +154,7 @@ pub async fn delete(
 
     let mut refused = HashSet::new();
     loop {
-        let Some(plan) = look_again(s, work, inv, v, now, done).await else {
+        let Some(plan) = look_again(s, work, inv, v, clock, done).await else {
             return;
         };
         let due = plan.due_files.iter().filter(|i| !refused.contains(*i));
@@ -186,12 +187,13 @@ async fn look_again(
     work: &Path,
     inv: &mut Inventory,
     v: &Verdicts,
-    now: u64,
+    clock: &Clock,
     done: &mut Done,
 ) -> Option<Plan> {
     scan::refresh(s, work, inv).await;
-    done.blocked = rules::blocks(inv, v, now);
-    done.blocked.is_empty().then(|| rules::plan(inv, v, now))
+    done.blocked = rules::blocks(inv, v, clock.now());
+    let clear = done.blocked.is_empty();
+    clear.then(|| rules::plan(inv, v, clock.start()))
 }
 
 /// Delete each exact version; whether each went, in order. A refusal is not tried again: it is

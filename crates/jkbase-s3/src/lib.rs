@@ -175,6 +175,9 @@ impl S3Client {
             // No overall timeout: a multi-GiB upload is legitimately long. Stalls are caught
             // by the read timeout.
             .read_timeout(Duration::from_secs(120))
+            // A redirect is an answer like any other that isn't 2xx: an error. Followed, some
+            // other page's 200 to a DELETE or a lock would be read as done.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error::Config(format!("http client: {e}")))?;
         Ok(Self {

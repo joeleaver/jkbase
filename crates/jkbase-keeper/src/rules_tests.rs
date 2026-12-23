@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::checker::CopyKind;
-use crate::view::{ListView, Listed, Lock, NoteView, Unreadable};
+use crate::view::{ListState, ListView, Listed, Lock, NoteView, Unreadable};
 use jkbase_backup::{ItemId, ItemKind};
 use jkbase_seal::ObjectId;
 use proptest::prelude::*;
@@ -49,8 +49,12 @@ impl Make {
             version_id: "v".into(),
         };
         let ever_good = good == Some(true);
-        self.verdicts
-            .insert(name.clone(), Known { good, ever_good });
+        let known = Known {
+            good,
+            ever_good,
+            unread_since: None,
+        };
+        self.verdicts.insert(name.clone(), known);
         self.inv.copies.push(CopyView {
             side,
             name,
@@ -63,6 +67,7 @@ impl Make {
             lists: vec![],
             missing: 0,
             late: false,
+            discarded: false,
             gone: false,
         });
         n
@@ -289,7 +294,7 @@ fn a_file_goes_only_when_no_listed_copy_names_it() {
     m.inv.lists.push(ListView {
         files: vec![in_list],
         missing: 0,
-        bad: None,
+        state: ListState::Read,
     });
     m.inv.copies[old as usize].lists.push(0);
     let p = m.plan();
@@ -335,23 +340,68 @@ fn whatever_is_unclear_blocks_deletion() {
     assert_eq!(m.plan().due_unreadable, [1]);
 }
 
-/// What an unreadable part list names is unknown, so it stops deletion until its copy has been
-/// found bad.
+/// What an unreadable part list names is unknown, so it stops deletion whatever its copy's
+/// verdict: a damaged one until it was found so for a week, any other until a person gives its
+/// copy up.
 #[test]
-fn an_unreadable_part_list_blocks_until_its_copy_is_checked() {
-    let (mut m, item) = (Make::default(), ItemId::random());
+fn an_unreadable_part_list_blocks_until_its_end() {
+    let damaged = || ListState::Damaged("junk".into());
+    let unknown = || ListState::Unknown("junk".into());
+    let week = Some(NOW - UNREAD_WAIT);
+    let short = Some(NOW - UNREAD_WAIT + 1);
+    for (state, good, since, discarded, n) in [
+        (damaged(), None, None, false, 1),
+        (damaged(), Some(false), None, false, 1),
+        (damaged(), Some(false), short, false, 1),
+        (damaged(), None, week, false, 0),
+        (damaged(), None, None, true, 0),
+        // Once good: only a person can say that what it lost doesn't matter.
+        (damaged(), Some(true), week, false, 1),
+        (damaged(), Some(true), week, true, 0),
+        (unknown(), Some(false), week, false, 1),
+        (unknown(), None, None, true, 0),
+        (ListState::Unlisted, None, week, false, 1),
+        (ListState::Unlisted, None, week, true, 0),
+    ] {
+        for side in [Side::Nightly, Side::Hourly] {
+            let mut m = Make::default();
+            let what = format!("{state:?} {good:?} {since:?} {discarded} {side:?}");
+            m.inv.lists.push(ListView {
+                files: vec![],
+                missing: 0,
+                state: state.clone(),
+            });
+            let c = m.copy(side, ItemId::random(), 1, good) as usize;
+            m.inv.copies[c].lists.push(0);
+            m.inv.copies[c].discarded = discarded;
+            let name = m.inv.copies[c].name.clone();
+            m.verdicts.get_mut(&name).unwrap().unread_since = since;
+            let why = blocks(&m.inv, &m.verdicts, NOW);
+            assert_eq!(why.len(), n, "{what}: {why:?}");
+            assert!(why.iter().all(|w| w.contains(&name.record)), "{why:?}");
+            let given_up = unread(&m.inv, &m.verdicts, NOW).given_up;
+            let told = state == damaged() && since == week && good.is_none();
+            assert_eq!(given_up.len(), usize::from(told), "{what}");
+        }
+    }
+}
+
+/// However many there are, the report stays short.
+#[test]
+fn many_unreadable_part_lists_are_counted() {
+    let mut m = Make::default();
     m.inv.lists.push(ListView {
         files: vec![],
         missing: 0,
-        bad: Some("junk".into()),
+        state: ListState::Damaged("junk".into()),
     });
-    for (good, n) in [(None, 1), (Some(true), 1), (Some(false), 0)] {
-        let c = m.nightly(item, 1, good) as usize;
+    for _ in 0..50 {
+        let c = m.nightly(ItemId::random(), 1, None) as usize;
         m.inv.copies[c].lists.push(0);
-        assert_eq!(blocks(&m.inv, &m.verdicts, NOW).len(), n, "{good:?}");
-        m.inv.copies.pop();
-        m.nightly(item, 1, Some(true));
     }
+    let why = blocks(&m.inv, &m.verdicts, NOW);
+    assert_eq!(why.len(), NAMED + 1);
+    assert!(why[NAMED].starts_with("30 more"), "{}", why[NAMED]);
 }
 
 /// One copy as the property test makes it up.
@@ -366,6 +416,8 @@ struct Any {
     lock: i64,
     files: Vec<usize>,
     in_list: Vec<usize>,
+    /// Its list is damaged, and has been for so many days.
+    damaged: Option<u64>,
 }
 
 fn any_copy() -> impl Strategy<Value = Any> {
@@ -378,10 +430,13 @@ fn any_copy() -> impl Strategy<Value = Any> {
         any::<bool>(),
         -40..31i64,
         prop::collection::vec(0..12usize, 0..4),
-        prop::collection::vec(0..12usize, 0..4),
+        (
+            prop::collection::vec(0..12usize, 0..4),
+            prop::option::weighted(0.05, 0..10u64),
+        ),
     )
         .prop_map(
-            |(item, hourly, misplaced, age, good, ever, lock, files, in_list)| Any {
+            |(item, hourly, misplaced, age, good, ever, lock, files, (in_list, damaged))| Any {
                 item,
                 hourly,
                 misplaced,
@@ -391,6 +446,7 @@ fn any_copy() -> impl Strategy<Value = Any> {
                 lock,
                 files,
                 in_list,
+                damaged,
             },
         )
 }
@@ -425,10 +481,18 @@ proptest! {
             m.inv.copies[i].files.extend(c.files.iter().map(|f| *f as u32));
             m.inv.copies[i].lists.push(m.inv.lists.len() as u32);
             m.inv.lists.push(ListView {
-                files: c.in_list.iter().map(|f| *f as u32).collect(),
+                files: match c.damaged {
+                    None => c.in_list.iter().map(|f| *f as u32).collect(),
+                    Some(_) => vec![],
+                },
                 missing: 0,
-                bad: None,
+                state: match c.damaged {
+                    None => ListState::Read,
+                    Some(_) => ListState::Damaged("junk".into()),
+                },
             });
+            m.verdicts.get_mut(&name).unwrap().unread_since =
+                c.damaged.map(|days| NOW - days * DAY);
         }
         for (item, age) in &notes {
             m.note(items[*item], *age);
@@ -444,7 +508,12 @@ proptest! {
         let mut now = NOW;
         for step in steps {
             now += step * DAY;
-            let p = plan(&m.inv, &m.verdicts, now);
+            let mut p = plan(&m.inv, &m.verdicts, now);
+            if !blocks(&m.inv, &m.verdicts, now).is_empty() {
+                p.due_files.clear();
+                p.due_copies.clear();
+                p.due_notes.clear();
+            }
             // What the design keeps, by a second reckoning.
             let mut must = vec![false; copies.len()];
             for (n, retired) in retired.iter().enumerate() {
@@ -468,7 +537,14 @@ proptest! {
                     continue;
                 }
                 prop_assert!(!p.due_copies.contains(&(i as u32)), "copy {i}");
-                for f in m.inv.named_by(&m.inv.copies[i]) {
+                // Also what a damaged list names, though the plan can't know it: until its week
+                // is over, and for a copy that was ever good without end.
+                let c = &copies[i];
+                let once = c.ever || c.good == Some(true);
+                let waited = c.damaged.is_some_and(|d| NOW - d * DAY + 7 * DAY <= now);
+                let hidden = c.in_list.iter().filter(|_| once || !waited);
+                let named = m.inv.named_by(&m.inv.copies[i]);
+                for f in named.chain(hidden.map(|f| *f as u32)) {
                     prop_assert!(!p.due_files.contains(&f), "file {f} of copy {i}");
                     prop_assert!(!m.inv.files[f as usize].gone);
                 }
