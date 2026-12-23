@@ -153,7 +153,7 @@ async fn something_else_in_its_place() {
     // One that comes there meanwhile.
     let control = l.control();
     let (host, stop) = (Opener::Host(l.host_key()), Interrupt::default());
-    let n = newest(&control, PROJECT, true, now_unix(), "again").unwrap();
+    let n = newest(&control, PROJECT, true, now_unix(), &again(true)).unwrap();
     let meanwhile = |s| {
         if s == Step::Noted {
             std::fs::write(&file, b"new")?;
@@ -172,7 +172,7 @@ async fn no_room_or_too_large() {
     let l = lost().await;
     let control = l.control();
     let (host, stop) = (Opener::Host(l.host_key()), Interrupt::default());
-    let mut n = newest(&control, PROJECT, true, now_unix(), "again").unwrap();
+    let mut n = newest(&control, PROJECT, true, now_unix(), &again(true)).unwrap();
     let gets = l.s3.state().gets;
     let full = |_: &Path| {
         Ok(Free {

@@ -7,7 +7,7 @@
 //!
 //! **A row stays only with its file, and a file that is the copy always stays,** if need be with a
 //! `Pending` row, which a rerun finishes: once the provider's copy has expired, it may be the only
-//! one.
+//! one. The server's pruning keeps to that too ([`crate::db_retention`]).
 //!
 //! A copy holds a tenant's secrets: staging and store are readable only by us, and staging goes
 //! at every start, error, Ctrl-C and end.
@@ -112,6 +112,8 @@ struct Done {
     noted: bool,
     /// What has the backup's name is this very copy.
     whole: bool,
+    /// An earlier run left the file and an unfinished row; nothing says yet that they are good.
+    left: bool,
     completed: Option<DbBackup>,
 }
 
@@ -149,6 +151,8 @@ impl Placer<'_> {
             )
         } else if done.whole {
             unfinished(pid, &id)
+        } else if done.left {
+            left_over(pid, &id)
         } else if problems.is_empty() {
             not_placed(pid)
         } else {
@@ -191,6 +195,7 @@ impl Placer<'_> {
         {
             self.control.delete_db_backup(pid, id)?;
         }
+        done.left = there && (row.as_ref()).is_some_and(|r| r.status != BackupStatus::Complete);
         let (main, _, _) = open_copy(self.control, self.s3, self.opener, picked).await?;
         ensure!(
             main.data_size <= MAX_DB_BACKUP_BYTES,
@@ -274,8 +279,17 @@ pub(super) fn unfinished(project: &str, id: &str) -> String {
     format!(
         "Backup {id} of project {project} is here, whole, but not finished: it can't be restored \
          yet.\n\
-         Next: run this again with the same copy, which finishes it. Do so before the server \
-         starts, which may delete it."
+         Next: run this again with the same copy, which finishes it."
+    )
+}
+
+/// How things stand when an earlier run left it like that, and this one failed before it could
+/// tell whether the file is the copy.
+pub(super) fn left_over(project: &str, id: &str) -> String {
+    format!(
+        "Backup {id} of project {project} is here from an earlier run, but not finished: it can't \
+         be restored yet. This run changed nothing.\n\
+         Next: run this again with the same copy, once what stopped it is put right."
     )
 }
 

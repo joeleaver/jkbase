@@ -194,6 +194,12 @@ impl BackupStore {
         self.object_path(project_id, backup_id)
     }
 
+    /// Whether a committed backup's tar is there. One that can't be looked at is taken to be.
+    pub(crate) fn has_file(&self, project_id: &str, backup_id: &str) -> bool {
+        let path = self.object_path(project_id, backup_id);
+        path.is_ok_and(|p| p.try_exists().unwrap_or(true))
+    }
+
     /// Delete one committed backup (retention / on-demand prune).
     pub async fn delete(&self, project_id: &str, backup_id: &str) -> Result<()> {
         let path = self.object_path(project_id, backup_id)?;

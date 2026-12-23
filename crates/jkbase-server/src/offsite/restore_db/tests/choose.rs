@@ -73,8 +73,12 @@ impl Rows {
     }
 
     fn newest(&self, lost: bool) -> Result<(String, Vec<String>), String> {
+        self.newest_by(lost, &again(true))
+    }
+
+    fn newest_by(&self, lost: bool, typed: &Typed) -> Result<(String, Vec<String>), String> {
         let named = |(name, why)| format!("{name} {why}");
-        newest(&self.control, "p", lost, NOW, "again")
+        newest(&self.control, "p", lost, NOW, typed)
             .map(|n| {
                 let passed_over = n.passed_over.into_iter().map(named).collect();
                 (n.picked.copy.record.name, passed_over)
@@ -160,6 +164,29 @@ fn between_two_databases_the_operator_chooses() {
     );
     assert!(!e.contains("later-but-bad"), "{e}");
     assert!(e.ends_with("\nagain --project p"), "{e}");
+}
+
+/// Each command goes through as printed: it asks for what it would be refused without.
+#[test]
+fn a_choice_that_takes_more_options_is_printed_with_them() {
+    let r = rows();
+    r.copy("bad", NOW - 30);
+    r.bad("bad");
+    r.lose();
+    r.control.set_deployed_tier("p", "colocated").unwrap();
+    r.copy("good", NOW - 10);
+    let line = |recovery_key, name| {
+        let e = r.newest_by(false, &again(recovery_key)).unwrap_err();
+        let start = format!("again --project p --record {name}");
+        let line = e.lines().find(|l| l.starts_with(&start)).unwrap();
+        line.strip_prefix(&start).unwrap().to_string()
+    };
+    assert_eq!(line(true, "bad"), " --accept-bad");
+    assert_eq!(line(true, "good"), "");
+    // The catalogue holds too little of these to open them with the host key.
+    let key = " --recovery-key-file RECOVERY_KEY_FILE";
+    assert_eq!(line(false, "bad"), format!(" --accept-bad{key}"));
+    assert_eq!(line(false, "good"), key);
 }
 
 /// Two projects of nobody's have no owner in common.
