@@ -738,7 +738,7 @@ jkbase backup --json          # the server's answer as JSON (also with --files)
   on the server.
 - **There is a limit, for all your projects together.** Copies of files you overwrite or delete count
   until they expire. When the next file doesn't fit, it and those after it wait until older copies expire.
-- **A file the server can't read from its own disk is said to be so,** and holds up no other. No backup
+- **A file the server can't read from its own disk as it was stored is said to be so,** and holds up no other. No backup
   has it as it is now. The server keeps trying; uploading the file again replaces it.
 - **A file is backed up once it was sent and a later copy names it.** A restore brings your files
   back as the last good copy has them. `jkbase backup` says whether that is how they are now.
