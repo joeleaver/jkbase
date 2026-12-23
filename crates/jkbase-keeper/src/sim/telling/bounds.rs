@@ -110,10 +110,39 @@ async fn a_loss_is_told_the_same_day() {
         assert!(o.report.alerts.iter().any(bad), "day {day}");
         assert!(matches!(o.report.deletion, Deletion::Blocked(_)));
     }
-    // There again, it is good once more.
+    // There again, it is good once more ([`super::losses`] goes day by day).
     w.provider.lock().objects.push(lost);
-    w.tick(8 * DAY);
+    w.tick(DAY);
     assert!(of(&w.keep().await).unwrap().good);
+}
+
+/// Each run is killed while it checks: the next begins with another item, or the one that kills it
+/// would keep all others from ever being checked.
+#[tokio::test]
+async fn a_check_that_kills_the_run_is_not_first_again() {
+    struct Killer(Mutex<BTreeSet<String>>);
+    #[async_trait]
+    impl Checker for Killer {
+        fn knows(&self, _: CopyKind) -> bool {
+            true
+        }
+        async fn check(&self, c: CopyFiles<'_>, _: Duration) -> Answer {
+            let main = std::fs::read_to_string(c.main).unwrap();
+            self.0.lock().unwrap().insert(main);
+            std::panic::resume_unwind(Box::new("killed"))
+        }
+    }
+    let mut w = World::new().await;
+    for n in 0..3 {
+        w.database(ItemId::random(), &format!("good {n}")).await;
+    }
+    let killer = Killer(Mutex::default());
+    for _ in 0..3 {
+        w.tick(DAY);
+        let r = AssertUnwindSafe(run(&w.setup, Some(&killer), w.now)).catch_unwind();
+        assert!(r.await.is_err());
+    }
+    assert_eq!(killer.0.lock().unwrap().len(), 3);
 }
 
 /// Killed before its first deletion; the next run can't fetch a record it had named.

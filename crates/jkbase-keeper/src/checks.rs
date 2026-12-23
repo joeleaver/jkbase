@@ -3,7 +3,8 @@
 //! **Order.** The item longest without a try goes first, and none may take more than a quarter
 //! of the day's bytes until every other due one had its turn, so one huge project can't keep
 //! the rest from being checked. What is left over then goes to those cut short. The first in
-//! line may read one file larger than the whole allowance: otherwise it never would be.
+//! line may read one file larger than the whole allowance: otherwise it never would be. Ahead of
+//! all go items with a copy that lost files and is whole again, once ([`crate::losses`]).
 //!
 //! **Progress is kept.** Each part read back is noted at once, so a project larger than a day's
 //! allowance is checked over several days. A verdict is saved before the next check starts.
@@ -14,7 +15,8 @@
 
 use crate::checker::{Checker, CopyFiles, CopyKind, Outcome, Part};
 use crate::config::Setup;
-use crate::due::{self, Depth};
+use crate::due::Depth;
+use crate::losses;
 use crate::notes::{Checked, Notes, PartLog, Store};
 use crate::rules;
 use crate::scan::ref_id;
@@ -112,10 +114,14 @@ async fn check_all(
         let items = rules::items(inv, &notes.verdicts());
         let due = items
             .iter()
-            .filter(|(_, item)| due::next(inv, item, notes, now).is_some());
+            .filter(|(_, item)| losses::next(inv, item, notes, now).is_some());
         due.map(|(s, _)| *s).collect()
     };
-    line.sort_by_key(|s| (notes.tried.get(s).copied().unwrap_or(0), *s));
+    let ahead = losses::ahead(inv, notes);
+    line.sort_by_key(|s| {
+        let tried = notes.tried.get(s).copied().unwrap_or(0);
+        (!ahead.contains(s), tried, *s)
+    });
     for pass in 0..2 {
         let mut again = Vec::new();
         for (n, subject) in line.into_iter().enumerate() {
@@ -137,7 +143,7 @@ async fn check_all(
             loop {
                 let items = rules::items(inv, &notes.verdicts());
                 let item = &items[&subject];
-                let Some((i, depth)) = due::next(inv, item, notes, now) else {
+                let Some((i, depth)) = losses::next(inv, item, notes, now) else {
                     break;
                 };
                 let c = &inv.copies[i as usize];
@@ -160,9 +166,13 @@ async fn check_all(
                 let fault = inv.fault(c);
                 let opened = fault.is_none();
                 let step = match fault {
-                    Some(why) => Step::Bad(why),
+                    Some(why) => {
+                        losses::seen(notes, &c.name, now, &why);
+                        Step::Bad(why)
+                    }
                     None => {
                         // Should it get this run killed, it isn't first in line again tomorrow.
+                        losses::trying(notes, &c.name, now, false);
                         store.save(notes)?;
                         job.run(&mut parts, &mut budget, &mut turn).await?
                     }
@@ -175,6 +185,7 @@ async fn check_all(
                         break;
                     }
                     Step::Later => {
+                        losses::trying(notes, &c.name, now, true);
                         again.push(subject);
                         break;
                     }
@@ -289,7 +300,8 @@ impl Job<'_> {
                 ),
             }
             if parts.len() > MAX_PARTS {
-                let why = "it names more files than fit in memory";
+                let why = "it names more files than this keeper has memory to check: it stays \
+                           unchecked until a keeper with a higher MAX_PARTS runs (docs/keeper.md)";
                 return Err(Step::CouldNotTell(why.into()));
             }
         }

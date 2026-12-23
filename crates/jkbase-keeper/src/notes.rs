@@ -36,6 +36,17 @@ pub struct Checked {
     pub why: Option<String>,
 }
 
+/// A copy a listing showed without something it needs ([`crate::losses`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lost {
+    /// The last run that saw it so: what the server was told, and when.
+    pub seen: u64,
+    pub why: String,
+    /// The last try to check it since.
+    pub tried: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CopyNote {
@@ -44,6 +55,9 @@ pub struct CopyNote {
     /// Its lock as this program last saw or set it: until then nobody can have deleted it, so
     /// a listing without it isn't the bucket's.
     pub locked_until: u64,
+    /// Until a later check ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<Lost>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +141,7 @@ impl Notes {
         }
         let n = self.copies.entry(copy.clone()).or_default();
         n.ever_good |= checked.good;
+        n.lost.take_if(|l| l.seen < checked.unix);
         n.checked = Some(checked);
     }
 }

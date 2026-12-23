@@ -132,8 +132,8 @@ fn resolve(f: File) -> Result<Setup> {
         })
         .transpose()?;
     ensure!(
-        f.check_gib_per_day > 0 && (1..=16).contains(&f.check_hours_per_day),
-        "check_gib_per_day must be above 0, and check_hours_per_day 1 to 16"
+        f.check_gib_per_day > 0 && f.check_hours_per_day > 0,
+        "check_gib_per_day and check_hours_per_day must be above 0"
     );
     for d in &f.discard_records {
         ensure!(
@@ -159,10 +159,23 @@ fn resolve(f: File) -> Result<Setup> {
         report_dir: f.report_dir,
         deletion: f.deletion,
         check_bytes: f.check_gib_per_day.saturating_mul(1 << 30),
-        check_secs: f.check_hours_per_day * 3600,
+        check_secs: hours(f.check_hours_per_day) * 3600,
         keep_free: f.keep_free_gib.saturating_mul(1 << 30),
         discard: f.discard_records,
     })
+}
+
+/// With more, a run could outlast its unit's limit.
+const MAX_HOURS: u64 = 16;
+
+/// Lowered, not refused: that would stop the extending of locks too.
+fn hours(asked: u64) -> u64 {
+    if asked > MAX_HOURS {
+        tracing::warn!(
+            "check_hours_per_day = {asked} is too long for a daily run: {MAX_HOURS} is used"
+        );
+    }
+    asked.min(MAX_HOURS)
 }
 
 /// The config, refused if anyone but its owner (us or root) could have written it.

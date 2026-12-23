@@ -34,6 +34,14 @@ the rest goes in later runs. Verdicts and alerts about the items known longest c
 
 **A copy that lost a file is bad the same day.** The report says so from the first run whose listing lacks the file, without
 waiting for the copy's next check. What is kept doesn't change by that: it goes by the checks, and deletion stops (below).
+Once the file is there again, the copy is checked in the next run that can, ahead of all others, and is good again if it opens. Until
+then it stays bad, as of the last run that missed something. A check that comes to nothing is tried again daily, in turn.
+
+**A copy of more than 3 million files** is more than this keeper has the memory to check. It gets no verdict, and the report says so.
+Waiting doesn't help. Its newest copy is kept, and nothing else hangs on it, unless the project has no good copy when the notes are new
+or were lost: then all deletion waits for it, `discard_records` doesn't change that, and "not every item has been checked" stays.
+Nothing is lost by it, but old copies pile up. Build a keeper with a higher `MAX_PARTS` (`crates/jkbase-keeper/src/checks.rs`; about
+400 bytes a file) and raise `MemoryMax=` in its unit to match.
 
 **What it deletes:** a copy 30 days after its upload (2 days in the hourly bucket), but never the newest good copy of an
 item, or the newest if none has passed. A deleted project's copies go 30 days after its retire note. A file goes when its
@@ -54,7 +62,7 @@ lock is over and no copy still in the bucket names it.
 | a report of what goes couldn't be written, or the keeper's notes couldn't be saved | Make room on the disk, or see who owns the report and state directories. |
 | what an earlier run deleted isn't known yet | Nothing: it is settled by the next run whose clock is right, that can list both buckets and fetch the records in question. |
 | no copies at all were found | Wrong bucket, or worse. |
-| the clock disagrees with the provider's, or is before the last run | Set the clock. Until then no lock is extended either. The next run whose clock is right goes on as usual. |
+| the clock disagrees with the provider's, or is before the last run | Set the clock. Until then no lock is extended either. The next run whose clock is right goes on as usual. Only if it still says "before the last run" with the clock right (the provider's was wrong too, or an older keeper noted a wrong time): move the `notes` file away, and everything is checked again. |
 
 **What `discard_records` does:** that object's own faults no longer stop deletion. A record or note that can't be opened is
 then deleted when 30 days old, unless the provider wouldn't serve it, as then it may be sound. A copy that could be opened is still kept by the same rules as any other, with all it can be
@@ -139,7 +147,7 @@ deletion = false          # the switch
 # state_dir = "/var/lib/jkbase-keeper"
 # report_dir = "/var/lib/jkbase-keeper/reports"
 # check_gib_per_day = 200
-# check_hours_per_day = 6   # 16 at most
+# check_hours_per_day = 6   # more than 16 counts as 16, and the log says so
 # keep_free_gib = 20      # left free on the state directory's disk
 # discard_records = []
 

@@ -11,13 +11,12 @@
 
 use crate::alerts;
 use crate::config::Setup;
-use crate::notes::{Checked, Notes};
+use crate::notes::Notes;
 use crate::rules::{self, Plan, Verdicts};
 use crate::view::{CLOCK_SLACK, DAY, FileVersion, Inventory, Side, label, plain};
 use jkbase_backup::names;
 use jkbase_backup::report::{
     Alert, CopyName, Deletion, Email, FileIds, KeeperReport, MAX_REPORT, Verdict, Versions,
-    clean_why,
 };
 use jkbase_seal::ObjectId;
 use serde::Serialize;
@@ -314,30 +313,6 @@ fn versions_of<'a>(inv: &'a Inventory, side: Side, id: &ObjectId) -> &'a [FileVe
     let start = inv.files.partition_point(|f| name(f) < (key.0, *key.1));
     let rest = &inv.files[start..];
     &rest[..rest.partition_point(|f| name(f) == (key.0, *key.1))]
-}
-
-/// The notes as a report tells them: a copy once found good that the listing shows to have a
-/// fault is bad from `now` on, not from its next check. Without a whole listing or a time to rely
-/// on it has no verdict. For telling only: what is kept and deleted goes by the checks.
-pub fn as_listed(notes: &Notes, inv: &Inventory, now: Option<u64>) -> Notes {
-    let mut out = notes.clone();
-    let now = now.filter(|_| inv.nightly_listed);
-    for c in inv.copies.iter().filter(|c| c.side == Side::Nightly) {
-        let Some(note) = out.copies.get_mut(&c.name) else {
-            continue;
-        };
-        if !note.checked.as_ref().is_some_and(|k| k.good) {
-            continue;
-        }
-        if let Some(why) = inv.fault(c) {
-            note.checked = now.map(|unix| Checked {
-                good: false,
-                unix,
-                why: Some(clean_why(&why)),
-            });
-        }
-    }
-    out
 }
 
 /// What a report says besides what is there and what went.

@@ -13,7 +13,7 @@ use crate::rules::{self, Plan};
 use crate::steps::step;
 use crate::tell::{self, Intent, Said};
 use crate::view::{CLOCK_SLACK, Inventory, Side, plain};
-use crate::{alerts, checks, due, growth, outbox, scan};
+use crate::{alerts, checks, due, growth, losses, outbox, scan};
 use anyhow::{Context, Result, ensure};
 use jkbase_backup::report::{CopyName, Deletion, KeeperReport, Subject, Versions};
 use std::collections::HashMap;
@@ -56,13 +56,17 @@ pub(crate) async fn run_by(
             "the keeper's notes are lost ({why}): nothing is deleted until every item is checked again"
         ));
     }
-    let before = outbox::unsettled(&s.report_dir, &s.signing).unwrap_or_else(|e| {
+    let last_report = outbox::last(&s.report_dir, &s.signing).unwrap_or_else(|e| {
         problems.push(format!(
             "the last report can't be read ({e:#}): if that run was cut off, what it deleted is \
              only told there"
         ));
-        Versions::default()
+        None
     });
+    if let Some(r) = last_report.as_ref().filter(|_| lost.is_some()) {
+        losses::recall(&mut notes, r);
+    }
+    let before = last_report.map_or_else(Versions::default, |r| r.deleting);
     let clock = clock_fault(s, &notes, now).await;
     let mut inv = scan::scan(s, work).await;
     inv.gaps.extend(no_scratch);
@@ -83,6 +87,15 @@ pub(crate) async fn run_by(
         notes::follow_unread(&mut notes, &inv, now);
         let plan = rules::plan(&inv, &notes.verdicts(), now);
         act::extend(s, &mut inv, &plan, now, &mut done).await;
+        if inv.nightly_listed {
+            let mut noted = notes.clone();
+            if losses::note(&mut noted, &inv, now) {
+                match store.save(&noted) {
+                    Ok(()) => notes = noted,
+                    Err(e) => problems.push(format!("a loss couldn't be noted: {e:#}")),
+                }
+            }
+        }
     }
 
     // What is deleted below goes by what was known up to here.
@@ -131,7 +144,7 @@ pub(crate) async fn run_by(
             }
         }
     }
-    let told = tell::as_listed(&notes, &inv, sure_now);
+    let told = losses::as_told(&notes, &inv);
     let shown = rules::plan(&inv, &told.verdicts(), now);
     if clock.is_none() && inv.whole() {
         let more;

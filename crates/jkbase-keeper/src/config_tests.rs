@@ -58,9 +58,8 @@ fn unsafe_files_and_settings_are_refused() {
     assert!(load_text(&d, &format!("deletoin = true\n{text}"), 0o600).is_err());
     let odd = format!("discard_records = [\"o/1@v\"]\n{text}");
     assert!(why(load_text(&d, &odd, 0o600)).contains("isn't r/"));
-    // With more, a run could outlast its unit's limit.
-    let long = format!("check_hours_per_day = 17\n{text}");
-    assert!(why(load_text(&d, &long, 0o600)).contains("1 to 16"));
+    let none = format!("check_hours_per_day = 0\n{text}");
+    assert!(why(load_text(&d, &none, 0o600)).contains("above 0"));
     for f in ["nightly", "hourly", "identity", "signing", "state"] {
         let p = d.path().join(f);
         let was = std::fs::metadata(&p).unwrap().permissions();
@@ -69,6 +68,17 @@ fn unsafe_files_and_settings_are_refused() {
         std::fs::set_permissions(&p, was).unwrap();
     }
     load_text(&d, &text, 0o600).unwrap();
+}
+
+/// More hours than a run has are cut, and the run goes on: locks can't wait for a person.
+#[test]
+fn too_many_hours_are_lowered() {
+    let (d, text) = dir();
+    for (asked, used) in [(16, 16), (17, 16), (20, 16), (i64::MAX, 16), (1, 1)] {
+        let text = format!("check_hours_per_day = {asked}\n{text}");
+        let s = load_text(&d, &text, 0o600).unwrap();
+        assert_eq!(s.check_secs, used * 3600, "{asked}");
+    }
 }
 
 #[test]
