@@ -12,6 +12,9 @@
 //! recovery_recipient = "age1pq1…"
 //! work_dir = "/var/jkbase/offsite"                 # ours alone: boot refuses one holding other files
 //! storage_class = "infrequent-access"              # or "standard"
+//! keeper_report_key = "…"                          # optional: `jkbase-keeper new-key --kind signing`
+//! keeper_report_dir = "/var/lib/jkbase-keeper/reports" # the default
+//! watch_token_sha256 = "…"                         # optional: lets the outside check read the alerts
 //!
 //! [hourly]                                         # optional: no section, no hourly copies
 //! bucket = "jkbase-backups-hourly-…"               # Standard class, a 2-day default lock
@@ -23,6 +26,10 @@
 //!   One its owner isn't us, or that group or other may write, is refused.
 //! - **Secrets stay in their own files** (the key pair, the host key), each refused if anyone
 //!   else may read it, and never logged: nothing here prints a key or the config's values.
+//! - **The keeper's reports are taken in only with `keeper_report_key`**, its public signing key.
+//!   Without it the server runs, says so, and calls no copy good ([`super::watch`]).
+//!   `watch_token_sha256` is the SHA-256 in hex of a random token the check outside the server
+//!   shows (`GET /backup/watch`): the token itself is never on this machine.
 //! - **Never our own object store**: the endpoint may not be `storage.<domain>` (backing the
 //!   store up into itself is circular).
 //! - **The hourly bucket is another bucket with another key** (design, "The life of a
@@ -43,6 +50,7 @@
 //!   without the listing's no index is copied.
 
 use super::keys::BackupKeys;
+use super::watch::ReportsSetup;
 use crate::key_pair_file::read_key_pair;
 use anyhow::{Context, Result, bail};
 use jkbase_backup::Sender;
@@ -66,6 +74,9 @@ struct ConfigFile {
     work_dir: PathBuf,
     #[serde(default)]
     storage_class: Class,
+    keeper_report_key: Option<String>,
+    keeper_report_dir: Option<PathBuf>,
+    watch_token_sha256: Option<String>,
     #[serde(default)]
     hourly: Option<HourlyFile>,
 }
@@ -96,7 +107,11 @@ pub(crate) struct Setup {
     /// Shared with the rest of the server ([`super::Offsite::keys`]): one load, one copy.
     pub(crate) keys: Arc<BackupKeys>,
     pub(crate) work_dir: PathBuf,
+    pub(crate) reports: ReportsSetup,
 }
+
+/// Where the keeper leaves its reports unless its config says otherwise.
+const KEEPER_REPORT_DIR: &str = "/var/lib/jkbase-keeper/reports";
 
 /// Names of the files the job leaves in `work_dir` (snapshots, and the temp files
 /// `jkbase-backup` seals into): the only ones it may hold at start-up, which removes them.
@@ -240,6 +255,7 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
     if keeper.to_string() == recovery.to_string() {
         bail!("keeper_recipient and recovery_recipient must be different keys");
     }
+    let reports = reports(&cfg)?;
     let (nightly, hourly) = clients(&cfg, domain, false)?;
     prepare_work_dir(&cfg.work_dir)?;
     let hourly = hourly
@@ -263,6 +279,43 @@ fn from_file(cfg: ConfigFile, domain: &str) -> Result<Setup> {
         hourly,
         keys: Arc::new(BackupKeys { host_key, recovery }),
         work_dir: cfg.work_dir,
+        reports,
+    })
+}
+
+fn sha256_from_hex(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0; 32];
+    // `from_str_radix` would also take a sign.
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    for (byte, at) in out.iter_mut().zip((0..64).step_by(2)) {
+        *byte = u8::from_str_radix(&text[at..at + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// What the config says of the keeper's reports. A key, token or path that can't be right is
+/// refused: with it, the reports would be too, for days, before anyone was told.
+fn reports(cfg: &ConfigFile) -> Result<ReportsSetup> {
+    let key = cfg.keeper_report_key.as_ref().map(|k| k.parse());
+    let key = key.transpose().context("keeper_report_key")?;
+    if key.is_none() && cfg.keeper_report_dir.is_some() {
+        bail!("keeper_report_dir says nothing without keeper_report_key");
+    }
+    let dir = cfg.keeper_report_dir.clone();
+    let dir = dir.unwrap_or_else(|| KEEPER_REPORT_DIR.into());
+    if !dir.is_absolute() {
+        bail!("keeper_report_dir must be an absolute path");
+    }
+    let token = cfg.watch_token_sha256.as_deref().map(|t| {
+        sha256_from_hex(t).context("watch_token_sha256 must be the 64 hex digits of a SHA-256")
+    });
+    Ok(ReportsSetup {
+        key,
+        dir,
+        bucket: cfg.bucket.clone(),
+        watch_token_sha256: token.transpose()?,
     })
 }
 

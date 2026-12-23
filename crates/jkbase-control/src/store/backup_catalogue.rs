@@ -606,7 +606,7 @@ impl Store {
         })
     }
 
-    fn newest_copy(
+    pub(super) fn newest_copy(
         &self,
         item: &ItemId,
         now: u64,

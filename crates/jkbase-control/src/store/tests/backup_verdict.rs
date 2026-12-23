@@ -210,3 +210,50 @@ fn copies_from_before_the_verdict_fields_read_back_and_are_indexed_at_open() {
         VerdictOutcome::Recorded
     );
 }
+
+/// A report's verdicts together come to what they would one by one; and one row that can't be
+/// recorded leaves none of them, so the caller knows to go one by one.
+#[test]
+fn verdicts_together_do_what_each_would_alone() {
+    let (s, _d) = store();
+    let item = files_copies(&s);
+    let rows = [
+        ("r/x", "v1", true, 100),
+        ("r/h", "v1", true, 100),
+        ("r/n", "v1", true, 100),
+        ("r/n", "v1", false, 90),
+    ];
+    use VerdictOutcome::*;
+    assert_eq!(
+        s.record_copy_verdicts(&rows).unwrap(),
+        [UnknownCopy, NotNightly, Recorded, Superseded]
+    );
+    assert_eq!(s.confirmed_index_seq("alpha").unwrap(), Some(42));
+    // A Files copy with no sequence of its own is an error.
+    s.record_backup_copy(&item, sent("r/none"), 12).unwrap();
+    let rows = [("r/n", "v1", false, 300), ("r/none", "v1", true, 300)];
+    assert!(s.record_copy_verdicts(&rows).is_err());
+    assert!(verdict(&s, "r/n").unwrap().good);
+}
+
+/// Only the newest copy of the database there is now counts.
+#[test]
+fn a_databases_newest_copy_found_bad_is_told() {
+    let (s, _d) = store();
+    project(&s, "alpha", "t");
+    s.set_deployed_tier("alpha", "colocated").unwrap();
+    let p = s.get_project("alpha").unwrap().unwrap();
+    let db = s.db_incarnation("alpha").unwrap().unwrap();
+    let g = &db.project_generation;
+    let what = db_item_what(&db.incarnation);
+    let item = s
+        .backup_item("alpha", g, ItemKind::Database, &what)
+        .unwrap();
+    s.record_backup_copy(&item, sent("r/1"), 10).unwrap();
+    let now = 1_000_000_000_000;
+    assert_eq!(s.db_copy_found_bad(&p, now).unwrap(), None);
+    s.record_copy_verdict("r/1", "v1", false, 100).unwrap();
+    assert_eq!(s.db_copy_found_bad(&p, now).unwrap(), Some(100));
+    s.record_backup_copy(&item, sent("r/2"), 20).unwrap();
+    assert_eq!(s.db_copy_found_bad(&p, now).unwrap(), None);
+}

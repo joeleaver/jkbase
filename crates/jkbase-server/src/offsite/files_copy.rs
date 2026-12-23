@@ -517,7 +517,9 @@ async fn due(ctx: CopyCtx<'_>, store: &ObjectStore, item: &ItemId) -> Result<Opt
     };
     let nightly = ctx
         .control
-        .latest_backup_copy(item, Some(CopySchedule::Nightly), now)?;
+        .latest_backup_copy(item, Some(CopySchedule::Nightly), now)?
+        // One found bad is none: the next is due at once.
+        .filter(|c| c.verdict.is_none_or(|v| v.good));
     if older(nightly, NIGHTLY_EVERY_SECS) {
         return Ok(Some(CopySchedule::Nightly));
     }

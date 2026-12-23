@@ -67,9 +67,30 @@ pub struct KeeperReport {
     /// server's index but is in here is still locked or kept, and still counts. `None` if the
     /// listing was incomplete, which says nothing about any file.
     pub listed: Option<FileIds>,
+    /// What both buckets hold after this run, for the operator. `None` if a listing was incomplete.
+    #[serde(default)]
+    pub kept: Option<Kept>,
     pub alerts: Vec<Alert>,
     /// The day's email about a large deletion, for the server to deliver as it is.
     pub large_deletion: Option<Email>,
+}
+
+/// What is stored, and paid for, in each bucket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kept {
+    pub nightly: Held,
+    pub hourly: Held,
+}
+
+/// One bucket's versions. A control-store version is a copy, and no file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Held {
+    pub copies: u64,
+    pub files: u64,
+    /// Of both.
+    pub bytes: u64,
 }
 
 /// Whether a run deleted what was due.

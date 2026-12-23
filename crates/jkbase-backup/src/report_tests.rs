@@ -23,6 +23,14 @@ fn report() -> KeeperReport {
             version_id: "v9".into(),
         }],
         listed: Some(FileIds::new((0..100).map(|_| ObjectId::random()))),
+        kept: Some(Kept {
+            nightly: Held {
+                copies: 1,
+                files: 100,
+                bytes: 5,
+            },
+            hourly: Held::default(),
+        }),
         alerts: vec![
             Alert::NoNewCopy {
                 subject: Subject::ControlStore,

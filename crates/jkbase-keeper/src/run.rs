@@ -13,7 +13,7 @@ use crate::view::{CLOCK_SLACK, Inventory, Side};
 use crate::{alerts, checks, due, growth, outbox, scan};
 use anyhow::{Context, Result, ensure};
 use jkbase_backup::report::{
-    Alert, CopyName, Deletion, Email, FileIds, KeeperReport, Subject, Verdict,
+    Alert, CopyName, Deletion, Email, FileIds, Held, KeeperReport, Kept, Subject, Verdict,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -303,10 +303,30 @@ fn report(
         gone: FileIds::new(done.files.into_iter().filter(|id| !left.contains(id))),
         gone_copies: done.gone_copies,
         listed: inv.nightly_listed.then(|| FileIds::new(left)),
+        kept: (inv.nightly_listed && inv.gaps.is_empty()).then(|| Kept {
+            nightly: held(inv, Side::Nightly),
+            hourly: held(inv, Side::Hourly),
+        }),
         alerts,
         large_deletion,
     };
     (report, done.extended, done.deleted_files)
+}
+
+/// What `side` still holds.
+fn held(inv: &Inventory, side: Side) -> Held {
+    let files = inv.files.iter().filter(|f| f.side == side && !f.gone);
+    let copies = inv.copies.iter().filter(|c| c.side == side && !c.gone);
+    let mut h = Held::default();
+    for f in files {
+        h.files += 1;
+        h.bytes += f.at.size;
+    }
+    for c in copies {
+        h.copies += 1;
+        h.bytes += c.at.size;
+    }
+    h
 }
 
 /// The keeper reads tenants' data and holds the only key that deletes: never as root.

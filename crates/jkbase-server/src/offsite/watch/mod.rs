@@ -1,0 +1,371 @@
+//! Watching over the backups: takes in the keeper's reports, records its verdicts, and says what a
+//! person must hear (docs/cold-storage-tier-design.md, "What the keeper trusts"; docs/keeper.md,
+//! "What the server does with a report").
+//!
+//! - **On a thread of its own**, so an upload that hangs doesn't silence it. If it hangs itself,
+//!   the board it writes says so ([`BackupBoard`]).
+//! - **A report counts once, in order** (P0-RPT-2): its number must be above the last taken, which
+//!   is kept in the control store. What is older, repeated or not the keeper's changes nothing.
+//! - **A verdict is only as good as its copy** (P0-RPT-3): it names a record and version, and the
+//!   catalogue says whose copy that is and which index sequence it held
+//!   ([`Store::record_copy_verdicts`]). The slow tier frees local files by it.
+//! - **Verdicts first, then the number**: cut off between them, the report is read again, and its
+//!   verdicts are already known.
+//! - **How a person hears**: the lines go to the board, where a check outside the server reads
+//!   them and sends an email, and to the log, each about once a day. The server itself sends none.
+
+mod intake;
+mod items;
+mod lines;
+
+use super::{FilesSource, TICK, now_unix, priority};
+use anyhow::{Context, Result};
+use intake::Outbox;
+use jkbase_backup::names;
+use jkbase_backup::report::{Alert, Deletion, Held, KeeperReport, ReportVerifier, Verdict};
+use jkbase_common::backup::printable;
+use jkbase_common::backup_status::{BackupStatus, LargeDeletion, ReportSeen, Stored};
+use jkbase_control::api::BackupBoard;
+use jkbase_control::store::{KeeperState, Store, TakenReport, VerdictOutcome, is_to_come};
+use lines::Line;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{error, info, warn};
+
+/// No valid report for this long is an alert.
+const SILENT_AFTER_SECS: u64 = 3 * 24 * 60 * 60;
+/// How long a large deletion is told of: the outside check looks once a day, and may miss one.
+const EMAIL_TOLD_SECS: u64 = 3 * 24 * 60 * 60;
+const SAY_AGAIN_SECS: u64 = 24 * 60 * 60;
+/// Verdicts recorded in one transaction.
+const VERDICTS_AT_ONCE: usize = 500;
+/// Of a report's alerts, how many are remembered: the keeper's own, and those about one thing.
+const MOST_OWN: usize = 100;
+const MOST_ABOUT_THINGS: usize = 2_000;
+/// The longest message and email remembered: this row is written with every report.
+const MESSAGE_BYTES: usize = 1_000;
+const EMAIL_BYTES: usize = 64 << 10;
+/// Problems listed in the status.
+const MOST_PROBLEMS: usize = 500;
+/// Bad copies logged from one report.
+const MOST_BAD_LOGGED: usize = 50;
+/// Long enough for boot to hand over the object stores.
+const FIRST_LOOK: Duration = Duration::from_secs(60);
+
+/// What the config says of the keeper's reports, checked.
+#[derive(Default)]
+pub(crate) struct ReportsSetup {
+    /// `None`: no reports are taken in.
+    pub(crate) key: Option<ReportVerifier>,
+    pub(crate) dir: PathBuf,
+    /// The nightly bucket: a report about another isn't about our copies.
+    pub(crate) bucket: String,
+    pub(crate) watch_token_sha256: Option<[u8; 32]>,
+}
+
+pub(super) struct Watch {
+    store: Store,
+    files: FilesSource,
+    key: Option<ReportVerifier>,
+    bucket: String,
+    outbox: Outbox,
+    board: Arc<BackupBoard>,
+    /// When each line was last logged.
+    said: HashMap<String, u64>,
+}
+
+/// Watch on a thread of its own, for as long as the server runs.
+pub(super) fn start(mut watch: Watch) -> Result<()> {
+    if watch.key.is_none() {
+        warn!(
+            "off-host backups: no keeper_report_key in the backup config, so the keeper's reports are \
+             not read: no copy is ever called good, and nobody is told if the keeper stops"
+        );
+    }
+    let run = move || {
+        if let Err(e) = priority::lower_this_thread() {
+            warn!(error = %e, "couldn't lower the backup watch's priority");
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(2)
+            .build();
+        match rt {
+            Ok(rt) => rt.block_on(async move {
+                tokio::time::sleep(FIRST_LOOK).await;
+                loop {
+                    watch.look(now_unix()).await;
+                    tokio::time::sleep(TICK).await;
+                }
+            }),
+            Err(e) => error!(error = %e, "off-host backups aren't watched: no runtime"),
+        }
+    };
+    std::thread::Builder::new()
+        .name("backup-watch".into())
+        .spawn(run)
+        .context("starting the backup watch")?;
+    Ok(())
+}
+
+impl Watch {
+    pub(super) fn new(
+        setup: ReportsSetup,
+        store: Store,
+        files: FilesSource,
+        board: Arc<BackupBoard>,
+    ) -> Self {
+        Self {
+            store,
+            files,
+            key: setup.key,
+            bucket: setup.bucket,
+            outbox: Outbox::new(setup.dir),
+            board,
+            said: HashMap::new(),
+        }
+    }
+
+    /// Take in what the keeper left, look at everything, and put up what was seen.
+    pub(super) async fn look(&mut self, now: u64) {
+        let (status, lines) = self.see(now).await.unwrap_or_else(|e| {
+            error!(error = %format!("{e:#}"), "off-host backups: can't tell how they stand");
+            let l = Line {
+                key: "unseen".into(),
+                text: "the server can't tell how its backups stand; its log says why".into(),
+            };
+            (BackupStatus::default(), vec![l])
+        });
+        self.say(&lines, now);
+        self.board.put(BackupStatus {
+            looked_unix: Some(now),
+            reports_on: self.key.is_some(),
+            alerts: lines.into_iter().map(|l| l.text).collect(),
+            ..status
+        });
+    }
+
+    async fn see(&mut self, now: u64) -> Result<(BackupStatus, Vec<Line>)> {
+        let mut state = self.store.keeper_state()?;
+        let before = state.clone();
+        let key = self.key.as_ref().map(|k| k.to_string());
+        if state.key != key || state.on_since == 0 {
+            state = KeeperState {
+                key,
+                on_since: now,
+                emails: state.emails,
+                uncopied: state.uncopied,
+                ..KeeperState::default()
+            };
+        }
+        let mut refused = Vec::new();
+        if let Some(key) = self.key.clone() {
+            if let Err(e) = self.take_in(&key, &mut state, now) {
+                refused.push(format!("{e:#}"));
+            }
+            refused.extend(self.outbox.refusals());
+        }
+        for (received, ..) in &mut state.emails {
+            if is_to_come(*received, now) {
+                *received = now;
+            }
+        }
+        let svc = self.files.get().cloned();
+        let (items, problems) = items::look(&self.store, svc.as_deref(), &mut state, now).await?;
+        state
+            .emails
+            .retain(|(received, ..)| now.abs_diff(*received) < EMAIL_TOLD_SECS);
+        if state != before {
+            self.store.put_keeper_state(&state)?;
+        }
+        let lines = lines::lines(&state, &refused, &problems, now);
+        let (problems, problems_left_out) = lines::shared(problems, MOST_PROBLEMS);
+        let status = BackupStatus {
+            last_report: state.last.as_ref().map(seen),
+            refused,
+            control_store_sent_unix: self.store.control_store_sent_unix()?,
+            items,
+            problems,
+            problems_left_out,
+            large_deletions: state.emails.iter().map(large).collect(),
+            ..BackupStatus::default()
+        };
+        Ok((status, lines))
+    }
+
+    /// Take every report not yet taken, oldest first.
+    fn take_in(&mut self, key: &ReportVerifier, state: &mut KeeperState, now: u64) -> Result<()> {
+        for seq in self.outbox.newer(state.last.as_ref().map(|l| l.seq))? {
+            let Some(report) = self.outbox.read(seq, key, &self.bucket, now) else {
+                continue;
+            };
+            self.take(report, state, now);
+            self.store.put_keeper_state(state)?;
+        }
+        Ok(())
+    }
+
+    fn take(&self, r: KeeperReport, state: &mut KeeperState, now: u64) {
+        // One checked at a time to come would outlast every later verdict.
+        let known = r
+            .verdicts
+            .iter()
+            .filter(|v| !is_to_come(v.checked_unix, now));
+        let (control, copies): (Vec<_>, Vec<_>) =
+            known.partition(|v| v.copy.record == names::CONTROL_STORE);
+        for v in control {
+            let at = match v.good {
+                true => &mut state.control_good_unix,
+                false => &mut state.control_bad_unix,
+            };
+            *at = (*at).max(Some(v.checked_unix));
+        }
+        let mut recorded = Recorded::default();
+        for some in copies.chunks(VERDICTS_AT_ONCE) {
+            self.record(some, &mut recorded);
+        }
+        info!(
+            report = r.seq,
+            good = recorded.good,
+            bad = recorded.bad,
+            unknown = recorded.unknown,
+            "off-host backups: a keeper report taken in"
+        );
+        let (mut own, mut about): (Vec<_>, Vec<_>) = r
+            .alerts
+            .into_iter()
+            .partition(|a| matches!(a, Alert::Keeper { .. }));
+        let all = own.len() + about.len();
+        own.truncate(MOST_OWN);
+        about.truncate(MOST_ABOUT_THINGS);
+        for a in &mut own {
+            if let Alert::Keeper { message } = a {
+                clip(message, MESSAGE_BYTES);
+            }
+        }
+        own.append(&mut about);
+        let mut deletion = r.deletion;
+        if let Deletion::Blocked(why) = &mut deletion {
+            why.truncate(MOST_OWN);
+            why.iter_mut().for_each(|w| clip(w, MESSAGE_BYTES));
+        }
+        if let Some(mut email) = r.large_deletion {
+            clip(&mut email.subject, MESSAGE_BYTES);
+            clip(&mut email.body, EMAIL_BYTES);
+            state.emails.push((now, r.run_unix, email));
+        }
+        state.last = Some(TakenReport {
+            seq: r.seq,
+            run_unix: r.run_unix,
+            received_unix: now,
+            deletion,
+            kept: r.kept,
+            alerts_left_out: (all - own.len()) as u64,
+            alerts: own,
+        });
+    }
+
+    /// Record `verdicts` together; if that fails, one by one, so that a row which can't be read
+    /// costs only its own. One that failed comes again with the next report.
+    fn record(&self, verdicts: &[&Verdict], seen: &mut Recorded) {
+        let row = |v: &&Verdict| {
+            let (record, version) = (v.copy.record.clone(), v.copy.version_id.clone());
+            (record, version, v.good, v.checked_unix)
+        };
+        let rows: Vec<_> = verdicts.iter().map(row).collect();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(r, v, good, at)| (r.as_str(), v.as_str(), *good, *at))
+            .collect();
+        if let Ok(all) = self.store.record_copy_verdicts(&rows) {
+            for (v, outcome) in verdicts.iter().zip(all) {
+                seen.note(v, outcome);
+            }
+            return;
+        }
+        for (v, (record, version, good, at)) in verdicts.iter().zip(rows) {
+            match self.store.record_copy_verdict(record, version, good, at) {
+                Ok(outcome) => seen.note(v, outcome),
+                Err(e) => error!(record, error = %format!("{e:#}"),
+                    "off-host backups: a verdict couldn't be recorded"),
+            }
+        }
+    }
+
+    /// Log each line not logged in the last day; one that ended is forgotten.
+    fn say(&mut self, lines: &[Line], now: u64) {
+        let before = std::mem::take(&mut self.said);
+        for l in lines {
+            let last = before.get(&l.key).copied();
+            let recent = last.filter(|at| now.abs_diff(*at) < SAY_AGAIN_SECS);
+            if recent.is_none() {
+                error!(alert = %l.text, "off-host backups need a look");
+            }
+            self.said.insert(l.key.clone(), recent.unwrap_or(now));
+        }
+    }
+}
+
+/// Cut `text` to `most` bytes, between characters.
+fn clip(text: &mut String, most: usize) {
+    text.truncate(text.floor_char_boundary(most));
+}
+
+/// What came of a report's verdicts.
+#[derive(Default)]
+struct Recorded {
+    good: usize,
+    bad: usize,
+    unknown: usize,
+}
+
+impl Recorded {
+    fn note(&mut self, v: &Verdict, outcome: VerdictOutcome) {
+        match outcome {
+            VerdictOutcome::Recorded if v.good => self.good += 1,
+            VerdictOutcome::Recorded => {
+                self.bad += 1;
+                if self.bad <= MOST_BAD_LOGGED {
+                    error!(record = %v.copy.record, why = v.why.as_deref().unwrap_or(""),
+                        "off-host backups: the keeper found a copy bad");
+                }
+            }
+            VerdictOutcome::UnknownCopy => self.unknown += 1,
+            _ => {}
+        }
+    }
+}
+
+fn seen(r: &TakenReport) -> ReportSeen {
+    let (deletion, blocked_by) = match &r.deletion {
+        Deletion::On => ("on", vec![]),
+        Deletion::Off => ("off", vec![]),
+        Deletion::Blocked(why) => ("blocked", why.iter().map(|w| printable(w)).collect()),
+    };
+    let stored = |h: Held| Stored {
+        copies: h.copies,
+        files: h.files,
+        bytes: h.bytes,
+    };
+    ReportSeen {
+        run_unix: r.run_unix,
+        received_unix: r.received_unix,
+        deletion: deletion.into(),
+        blocked_by,
+        nightly: r.kept.map(|k| stored(k.nightly)),
+        hourly: r.kept.map(|k| stored(k.hourly)),
+    }
+}
+
+fn large((_, run_unix, email): &(u64, u64, jkbase_backup::report::Email)) -> LargeDeletion {
+    LargeDeletion {
+        run_unix: *run_unix,
+        subject: email.subject.clone(),
+        body: email.body.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

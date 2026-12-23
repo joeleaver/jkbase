@@ -47,7 +47,7 @@ Five secrets, none shared with the server:
 | File | Made with | Its other half |
 |---|---|---|
 | `identity` | `new-key --kind keeper` | `keeper_recipient` in the server's backup config |
-| `signing` | `new-key --kind signing` | `keeper_report_key` for the server, which checks reports with it |
+| `signing` | `new-key --kind signing` | `keeper_report_key` in the server's backup config, which checks reports with it |
 | the recovery key, **never on the server** | `new-key --kind recovery` | `recovery_recipient` in the server's backup config |
 | `nightly`, `hourly` | at the provider | one key per bucket, below |
 
@@ -133,11 +133,53 @@ sudo systemctl enable --now jkbase-keeper.timer
 `deletion = true`. **Turning it off** again is the thing to do whenever something looks wrong: locks are still extended, and
 nothing goes. It takes effect at the next run; to stop one that is going, also `systemctl stop jkbase-keeper.service`.
 
+## What the server does with a report
+
+Every 15 minutes the server reads the keeper's `report_dir` and looks at everything that should be backed up. In its backup
+config (`--backup-config`), before any `[section]`:
+
+```toml
+keeper_report_key = "…"                                 # the line `new-key --kind signing` printed
+# keeper_report_dir = "/var/lib/jkbase-keeper/reports"  # the default
+watch_token_sha256 = "…"                                # for the check outside the server, below
+```
+
+Without `keeper_report_key` the server starts, says so in its log and status, and reads no reports: no copy is ever called
+good, so slow storage never frees a local file on the strength of a backup, and nobody is told if the keeper stops. A key,
+path or hash that can't be right stops the start.
+
+- **A report counts once, in order.** The signature, the bucket, the number (above the last one taken, also after a restart)
+  and the time (at most 14 days old, not to come) must be right. Anything else changes nothing and is shown as refused.
+- **A verdict counts for the very copy it names:** its record and version must be in the server's own catalogue, of the
+  project as it is registered now. Which index sequence that copy held comes from the catalogue, never from the report.
+- **A copy found bad leads to a new one**: the next round sends one, within the day's limit. The owner sees it in
+  `jkbase backup`, the operator below. The new copy leaves out files already stored, so if one of *those* is what is
+  damaged, the next copy is found bad too, and it needs a person.
+
+**Seeing how it stands**, for the operator: `jkbase backup-status --admin-token …` (`GET /backup/status`). The last report,
+what has no good copy, how much each bucket holds, what stops deletion, large deletions, and every alert.
+
+**What is an alert:** no valid report for 3 days; something never copied two days after it was due, with no new copy for two
+days, or no good one for ten; a bad copy; whatever the keeper itself reports; a large deletion (for three days); a report
+refused; and the server not having looked for two hours.
+
+**How a person hears.** The server sends no email. Each alert is an error in its log about once a day, which nobody is told
+of. What tells someone is a check that runs elsewhere, asks once a day, and fails loudly:
+
+```bash
+curl -fsS -H "Authorization: Bearer $WATCH_TOKEN" https://api.example.com/backup/watch   # {"alerts":["…"]}
+```
+
+It must fail if there is any alert, **and if it gets no answer**. The answer has counts and times, never a project or a name.
+Make the token with `openssl rand -hex 32`, keep it only where the check runs, and give the server its hash
+(`printf %s "$WATCH_TOKEN" | sha256sum`). It opens nothing else.
+
 ## Living with it
 
 - `systemctl status jkbase-keeper` and `journalctl -u jkbase-keeper`. A run ends with an error if there is anything to look
   at, and each reason is one line in the log and in the report.
-- **Large deletions** go through without asking, but the report carries an email the same day, up to 30 days before anything
+- **Large deletions** go through without asking, but the report carries an email the same day, which the server shows and
+  the outside check is told of, up to 30 days before anything
   goes: over 10% of the items or bytes, or over twice the usual day's growth.
 - **Moving it to another machine:** its keys and `/var/lib/jkbase-keeper`. Without the notes it deletes nothing until it
   has checked every item again.

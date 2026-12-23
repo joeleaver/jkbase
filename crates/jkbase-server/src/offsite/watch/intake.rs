@@ -1,0 +1,143 @@
+//! Reading the keeper's outbox. It belongs to another user, who may put anything there, so:
+//!
+//! - **A file is opened, then looked at** (P0-RPT-1): never through a link, never waiting on a
+//!   pipe, only a regular file, no more than [`MAX_REPORT`] bytes however it grows meanwhile.
+//! - **Nothing in it is believed before its signature** ([`KeeperReport::verify`]), its own number
+//!   being the one it is filed under, its bucket ours, and its time neither long past nor to come.
+//! - **Only what is new is read**: files numbered above the last report taken, the newest
+//!   [`MOST`] of them, each refused one once.
+
+use anyhow::{Context, Result, bail, ensure};
+use jkbase_backup::report::{KeeperReport, MAX_REPORT, ReportVerifier};
+use jkbase_control::store::is_to_come;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+/// The keeper keeps 14.
+const MOST: usize = 14;
+/// Names looked at: a directory filled with junk costs no more than this.
+const MOST_NAMES: usize = 10_000;
+/// A report older than this says nothing that still helps.
+pub(super) const TOO_OLD_SECS: u64 = 14 * 24 * 60 * 60;
+
+/// Why a report was refused.
+struct Refused {
+    why: String,
+    /// Set if only its time was at fault: this clock may be the wrong one, so it is weighed again.
+    run_unix: Option<u64>,
+}
+
+/// The outbox, and what in it was refused: those files are not read again.
+pub(super) struct Outbox {
+    dir: PathBuf,
+    refused: BTreeMap<u64, Refused>,
+}
+
+impl Outbox {
+    pub(super) fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            refused: BTreeMap::new(),
+        }
+    }
+
+    /// The numbers of the files above `last`, oldest first.
+    pub(super) fn newer(&mut self, last: Option<u64>) -> Result<Vec<u64>> {
+        let what = || format!("the keeper's outbox {}", self.dir.display());
+        let meta = std::fs::symlink_metadata(&self.dir).with_context(what)?;
+        ensure!(meta.is_dir(), "{} is not a directory", what());
+        let mut seqs = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)
+            .with_context(what)?
+            .take(MOST_NAMES)
+        {
+            let name = entry.with_context(what)?.file_name();
+            let seq = name.to_str().and_then(number);
+            seqs.extend(seq.filter(|s| last.is_none_or(|l| *s > l)));
+        }
+        seqs.sort_unstable();
+        seqs.drain(..seqs.len().saturating_sub(MOST));
+        self.refused.retain(|s, _| seqs.contains(s));
+        Ok(seqs)
+    }
+
+    /// Report `seq`, if it is to be taken at `now`; `None` if it is refused, now or before.
+    pub(super) fn read(
+        &mut self,
+        seq: u64,
+        key: &ReportVerifier,
+        bucket: &str,
+        now: u64,
+    ) -> Option<KeeperReport> {
+        match self.refused.get(&seq) {
+            Some(r) if r.run_unix.is_none_or(|t| timely(t, now).is_err()) => return None,
+            _ => {}
+        }
+        let mut run_unix = None;
+        let mut read = || {
+            let r = KeeperReport::verify(key, &bytes(&self.dir.join(file_name(seq)))?)?;
+            ensure!(r.seq == seq, "it is number {}, filed under another", r.seq);
+            ensure!(r.bucket == bucket, "it is about another bucket");
+            run_unix = Some(r.run_unix);
+            timely(r.run_unix, now)?;
+            anyhow::Ok(r)
+        };
+        match read() {
+            Ok(r) => {
+                self.refused.remove(&seq);
+                Some(r)
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                tracing::error!(report = seq, error = %why, "off-host backups: a keeper report is refused");
+                self.refused.insert(seq, Refused { why, run_unix });
+                None
+            }
+        }
+    }
+
+    /// Each file refused that no later report has replaced, and why.
+    pub(super) fn refusals(&self) -> Vec<String> {
+        let all = self.refused.iter();
+        all.map(|(seq, r)| format!("{}: {}", file_name(*seq), r.why))
+            .collect()
+    }
+}
+
+fn file_name(seq: u64) -> String {
+    format!("{seq:020}.report")
+}
+
+/// The number `name` files a report under; `None` for a name the keeper doesn't write.
+fn number(name: &str) -> Option<u64> {
+    let seq = name.strip_suffix(".report")?.parse().ok()?;
+    (file_name(seq) == name).then_some(seq)
+}
+
+fn timely(run_unix: u64, now: u64) -> Result<()> {
+    if is_to_come(run_unix, now) {
+        bail!("its time, {run_unix}, is still to come");
+    }
+    if now.saturating_sub(run_unix) > TOO_OLD_SECS {
+        bail!("it is of {run_unix}, over 14 days ago");
+    }
+    Ok(())
+}
+
+/// `path`'s bytes (P0-RPT-1).
+fn bytes(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .context("opening it (a link is refused)")?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "it is not a regular file");
+    ensure!(meta.len() <= MAX_REPORT, "it is too large");
+    let mut out = Vec::new();
+    file.take(MAX_REPORT + 1).read_to_end(&mut out)?;
+    ensure!(out.len() as u64 <= MAX_REPORT, "it is too large");
+    Ok(out)
+}

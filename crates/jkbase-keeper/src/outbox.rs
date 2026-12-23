@@ -71,6 +71,7 @@ mod tests {
                 gone: Default::default(),
                 gone_copies: vec![],
                 listed: None,
+                kept: None,
                 alerts: vec![],
                 large_deletion: None,
             };

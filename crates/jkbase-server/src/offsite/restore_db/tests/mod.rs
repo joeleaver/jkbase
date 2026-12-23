@@ -71,6 +71,7 @@ async fn old() -> Old {
         hourly: None,
         keys: u.r.keys.clone(),
         work_dir: u.work(),
+        reports: Default::default(),
     };
     let worker = Worker::new(setup, u.r.control.clone(), Default::default());
     Old { u, worker }

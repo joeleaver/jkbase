@@ -45,7 +45,7 @@ impl Store {
     }
 }
 
-fn record_in(
+pub(super) fn record_in(
     txn: &redb::WriteTransaction,
     record_name: &str,
     version_id: &str,

@@ -167,6 +167,7 @@ async fn harness() -> Harness {
             recovery,
         }),
         work_dir,
+        reports: Default::default(),
     };
     let worker = Worker::new(setup, store.clone(), Default::default());
     Harness {
@@ -382,6 +383,24 @@ async fn the_control_store_goes_when_due_even_with_nothing_new() {
         .unwrap();
     h.worker.round(vec![]).await;
     assert_eq!(h.provider.keys().len(), 2);
+}
+
+/// One the keeper found bad is sent again at once, and once.
+#[tokio::test]
+async fn a_control_store_copy_found_bad_is_sent_again() {
+    let mut h = harness().await;
+    h.store.record_control_store_sent(now_unix() - 60).unwrap();
+    h.worker.round(vec![]).await;
+    assert!(h.provider.keys().is_empty());
+    let state = jkbase_control::store::KeeperState {
+        control_bad_unix: Some(now_unix() - 30),
+        ..Default::default()
+    };
+    h.store.put_keeper_state(&state).unwrap();
+    for _ in 0..2 {
+        h.worker.round(vec![]).await;
+        assert_eq!(h.provider.keys(), ["control-store"]);
+    }
 }
 
 #[tokio::test]

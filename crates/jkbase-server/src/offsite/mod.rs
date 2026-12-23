@@ -25,10 +25,12 @@ pub(crate) mod restore_control;
 pub(crate) mod restore_db;
 mod send_version;
 mod waiting_files;
+mod watch;
 mod worker;
 
 use crate::objectstore_service::ObjectStoreService;
 use anyhow::{Context, Result};
+use jkbase_control::api::BackupBoard;
 use jkbase_control::store::Store;
 use keys::BackupKeys;
 use std::path::Path;
@@ -47,6 +49,7 @@ pub(crate) struct Offsite {
     queue: Arc<queue::Queue>,
     keys: Arc<BackupKeys>,
     files: FilesSource,
+    board: Arc<BackupBoard>,
 }
 
 /// The object-store service whose projects' files the job sends, once boot has built it (it
@@ -66,6 +69,11 @@ impl Offsite {
         &self.keys
     }
 
+    /// Where the watch puts how the backups stand, for `AppState.backup_board`.
+    pub(crate) fn board(&self) -> &Arc<BackupBoard> {
+        &self.board
+    }
+
     /// Start sending `svc`'s projects' local files from the next round on. Only the first
     /// call counts: one service per process.
     pub(crate) fn serve_files(&self, svc: Arc<ObjectStoreService>) {
@@ -80,7 +88,8 @@ pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Resul
     let Some(path) = config else {
         return Ok(None);
     };
-    let (worker, offsite) = assemble(config::load(path, domain)?, store);
+    let (worker, watch, offsite) = assemble(config::load(path, domain)?, store);
+    watch::start(watch)?;
     let for_job = offsite.queue.clone();
     std::thread::Builder::new()
         .name("offsite-backup".into())
@@ -90,15 +99,23 @@ pub(crate) fn start(config: Option<&Path>, domain: &str, store: &Store) -> Resul
     Ok(Some(offsite))
 }
 
-/// The worker and its handle from one loaded [`config::Setup`]: both hold the same keys, so
+/// The worker, the watch and their handle from one loaded [`config::Setup`]: worker and handle hold the same keys, so
 /// the host key is loaded once and `AppState.backup_keys` wraps exactly as the job does.
-fn assemble(setup: config::Setup, store: &Store) -> (worker::Worker, Offsite) {
+fn assemble(mut setup: config::Setup, store: &Store) -> (worker::Worker, watch::Watch, Offsite) {
     let keys = setup.keys.clone();
     let queue = queue::Queue::new();
     let files = FilesSource::default();
+    let reports = std::mem::take(&mut setup.reports);
+    let board = Arc::new(BackupBoard::new(reports.watch_token_sha256));
     (
         worker::Worker::new(setup, store.clone(), files.clone()),
-        Offsite { queue, keys, files },
+        watch::Watch::new(reports, store.clone(), files.clone(), board.clone()),
+        Offsite {
+            queue,
+            keys,
+            files,
+            board,
+        },
     )
 }
 

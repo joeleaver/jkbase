@@ -66,6 +66,38 @@ fn a_good_config_loads_and_makes_a_private_work_dir() {
         .unwrap();
 }
 
+/// Off unless asked for; and a key or token that can't be right never starts, rather than turn
+/// every report away later.
+#[test]
+fn the_keepers_reports_are_taken_only_with_a_sound_key() {
+    let f = fixture();
+    let with = |extra: &str| f.load(&f.toml("https://s3.example.com", extra));
+    let off = with("").unwrap().reports;
+    assert!(off.key.is_none() && off.watch_token_sha256.is_none());
+    let key = jkbase_backup::report::ReportKey::generate().verifier();
+    let hash = "ab".repeat(32);
+    let on = with(&format!(
+        "keeper_report_key = \"{key}\"\nwatch_token_sha256 = \"{hash}\"\n"
+    ));
+    let on = on.unwrap().reports;
+    assert!(on.key == Some(key.clone()));
+    assert_eq!(on.dir, Path::new(KEEPER_REPORT_DIR));
+    assert_eq!(
+        (on.bucket.as_str(), on.watch_token_sha256),
+        ("b", Some([0xab; 32]))
+    );
+    for bad in [
+        "keeper_report_key = \"\"\n".to_string(),
+        format!("keeper_report_key = \"{}\"\n", f.keeper),
+        format!("keeper_report_key = \"{key}\"\nkeeper_report_dir = \"reports\"\n"),
+        "keeper_report_dir = \"/x\"\n".into(),
+        "watch_token_sha256 = \"the token itself\"\n".into(),
+        format!("watch_token_sha256 = \"+a{}\"\n", &hash[2..]),
+    ] {
+        assert!(with(&bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn anything_off_fails_the_boot() {
     let f = fixture();
@@ -246,6 +278,6 @@ fn start_shares_the_loaded_keys_and_none_without_a_config() {
     let obj = ObjectId::random();
     assert!(unwrapped.object_key(&obj) == key.object_key(&obj));
     // The worker seals with the very keys the handle hands out: one load, one copy.
-    let (worker, handle) = crate::offsite::assemble(load(&path, "jkbase.app").unwrap(), &store);
+    let (worker, _, handle) = crate::offsite::assemble(load(&path, "jkbase.app").unwrap(), &store);
     assert!(Arc::ptr_eq(worker.keys(), handle.keys()));
 }
