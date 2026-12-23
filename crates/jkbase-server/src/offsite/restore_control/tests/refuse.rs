@@ -198,7 +198,7 @@ async fn a_host_key_file_others_can_read() {
 async fn a_control_store_that_is_there_or_in_use() {
     let l = lost().await;
     let running = Store::open(&l.live()).unwrap();
-    running.record_control_store_sent(4242).unwrap();
+    running.record_control_store_sent(4242, "v1").unwrap();
     let e = format!("{:#}", l.run(|_| {}).await.unwrap_err());
     assert!(e.contains("--replace"), "{e}");
     let e = format!("{:#}", l.run(|r| r.replace = true).await.unwrap_err());
@@ -249,7 +249,7 @@ async fn a_control_store_that_appears_meanwhile() {
     let l = lost().await;
     let appear = |s| {
         if s == Step::Kept {
-            Store::open(&l.live())?.record_control_store_sent(4242)?;
+            Store::open(&l.live())?.record_control_store_sent(4242, "v1")?;
         }
         Ok(())
     };

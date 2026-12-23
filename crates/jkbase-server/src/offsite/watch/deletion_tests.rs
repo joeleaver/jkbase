@@ -229,8 +229,7 @@ async fn a_copy_called_bad_by_the_listing_is_good_after_its_next_check() {
     }
 }
 
-/// With a wrong clock or a listing cut short the keeper gives no verdict: then nobody knows, and
-/// what was good isn't. The next that has one says so again, from the same check.
+/// A whole report without a verdict on it: then nobody knows, and what was good isn't. The next that has one says so again, from the same check.
 #[tokio::test]
 async fn a_copy_without_a_verdict_is_no_longer_good() {
     let mut b = bench().await;
@@ -238,6 +237,7 @@ async fn a_copy_without_a_verdict_is_no_longer_good() {
     let checked = b.now;
     for (seq, has) in [(1, true), (2, false), (3, true)] {
         let mut r = report(seq, b.now + seq);
+        r.kept = Some(Default::default());
         r.verdicts
             .extend(has.then(|| verdict("r/a", true, checked)));
         b.leave(&r);

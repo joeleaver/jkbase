@@ -7,13 +7,27 @@
 //!   since is there again, whatever was said before.
 //! - **What a report doesn't say changes nothing**: with no list of files, or for a copy sent since
 //!   that run began.
-//! - **But good is only what the last report calls good.** It has a verdict on every nightly copy it
-//!   can vouch for; one it leaves out is unchecked again, until a report says more.
+//! - **But good is only what the last whole report calls good.** It has a verdict on every nightly copy
+//!   it can vouch for; one it leaves out is unchecked again, until a report says more. A report that
+//!   couldn't see everything proves nothing by leaving one out: it stays good, but not for long
+//!   ([`still_good`]).
 
 use super::*;
 use jkbase_backup::report::{CopyName, FileIds, KeeperReport};
 use jkbase_seal::ObjectId;
 use std::collections::{HashMap, HashSet};
+
+/// How long a good copy stays good while reports that couldn't see everything leave it out. The
+/// keeper runs daily, so a fault of a day or two takes nothing back, and a copy really missing is
+/// good for three days more, and until the next report: no longer than a silent keeper goes untold.
+pub const DOUBT_SECS: u64 = 3 * DAY_SECS;
+
+/// Whether a good copy is still good after the report of the run at `run_unix`, which left it out
+/// without having seen everything, as all have since the one at `since_unix`. A clock that jumped
+/// ends it too.
+pub fn still_good(since_unix: u64, run_unix: u64) -> bool {
+    run_unix.abs_diff(since_unix) < DOUBT_SECS
+}
 
 /// Why a copy doesn't count as there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,8 +88,9 @@ impl<'a> Said<'a> {
         }
     }
 
-    /// What `c` is after this report: whether it is there, and what is known of it.
-    fn after(&self, c: &BackupCopy) -> (Option<CopyAbsent>, Option<CopyVerdict>) {
+    /// What `c` is after this report: whether it is there, what is known of it, and since when that
+    /// is in doubt.
+    fn after(&self, c: &BackupCopy) -> (Option<CopyAbsent>, Option<CopyVerdict>, Option<u64>) {
         let name = CopyName {
             record: c.record.name.clone(),
             version_id: c.record.version_id.clone(),
@@ -83,8 +98,17 @@ impl<'a> Said<'a> {
         let seen = self.seen.get(&name);
         // Only nightly copies are checked.
         let left_out = c.schedule == CopySchedule::Nightly && seen.is_none();
-        let verdict = c.verdict.filter(|v| !(v.good && left_out));
-        (self.absent(c, &name, seen.copied()), verdict)
+        let absent = self.absent(c, &name, seen.copied());
+        if !(left_out && c.verdict.is_some_and(|v| v.good)) {
+            return (absent, c.verdict, None);
+        }
+        let run = self.report.run_unix;
+        let since = c.doubt_unix.unwrap_or(run);
+        let unseen = self.report.kept.is_none() && absent.is_none();
+        match unseen && still_good(since, run) {
+            true => (absent, c.verdict, Some(since)),
+            false => (absent, None, None),
+        }
     }
 
     fn absent(
@@ -125,7 +149,8 @@ impl<'a> Said<'a> {
     }
 
     /// Whether `c`'s main file is there for sure, or isn't or may not be; `None` if this says
-    /// nothing of it.
+    /// nothing of it. A row without [`BackupCopy::main`] names no file to look for: that one was
+    /// lost shows only in the copy's verdict.
     fn main_file(&self, c: &BackupCopy) -> Option<bool> {
         let r = self.report;
         let id = ObjectId::from_hex(&c.main.as_ref()?.file_id).ok()?;
@@ -148,9 +173,9 @@ impl<'a> Said<'a> {
 }
 
 impl Store {
-    /// Note what `report` says of each copy being there, and which it no longer calls good. All of it or, on an error, nothing; the
-    /// same report again changes nothing. A row that can't be read is passed over: it counts as
-    /// no copy anywhere. Returns how many copies changed.
+    /// Note what `report` says of each copy being there, and which it no longer calls good. All of
+    /// it or, on an error, nothing; the same report again changes nothing. A row that can't be read
+    /// is passed over: it counts as no copy anywhere. Returns how many copies changed.
     pub fn record_copies_there(&self, report: &KeeperReport) -> Result<usize> {
         let said = Said::of(report);
         let mut changed = Vec::new();
@@ -159,7 +184,7 @@ impl Store {
             for entry in txn.open_table(BACKUP_COPIES)?.iter()? {
                 let (k, v) = entry?;
                 match serde_json::from_slice::<BackupCopy>(v.value()) {
-                    Ok(c) if said.after(&c) != (c.absent, c.verdict) => {
+                    Ok(c) if said.after(&c) != (c.absent, c.verdict, c.doubt_unix) => {
                         changed.push(k.value().to_string())
                     }
                     Ok(_) => {}
@@ -179,7 +204,7 @@ impl Store {
                 let row = copies.get(key.as_str())?.map(|v| v.value().to_vec());
                 let Some(row) = row else { continue };
                 let mut copy: BackupCopy = serde_json::from_slice(&row)?;
-                (copy.absent, copy.verdict) = said.after(&copy);
+                (copy.absent, copy.verdict, copy.doubt_unix) = said.after(&copy);
                 copies.insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
             }
         }

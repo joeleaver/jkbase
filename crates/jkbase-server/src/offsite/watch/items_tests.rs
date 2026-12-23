@@ -20,7 +20,7 @@ impl Bench {
     /// The next look, `days` after the first, all copied until then but what the test is about.
     async fn on_day(&mut self, days: u64) -> BackupStatus {
         let now = self.now + days * DAY;
-        self.r.control.record_control_store_sent(now).unwrap();
+        self.r.control.record_control_store_sent(now, "v1").unwrap();
         self.look(now).await
     }
 
@@ -315,8 +315,8 @@ async fn an_older_bad_control_store_of_the_same_run_is_no_alert() {
     assert!(has(&b.look(b.now).await, ProblemKind::BadCopy, None));
 }
 
-/// A good control-store copy counts only while the reports call it good: left out of a listing cut
-/// short, nobody knows. A bad one stays bad then.
+/// A good control-store copy counts only while whole reports call it good, and no longer once one says
+/// it is to go. A bad one stays bad if a listing cut short leaves it out.
 #[tokio::test]
 async fn a_good_control_store_that_is_gone_counts_no_more() {
     let mut b = bench().await;
@@ -327,10 +327,6 @@ async fn a_good_control_store_that_is_gone_counts_no_more() {
     b.look(b.now).await;
     let known = |b: &Bench| b.r.control.keeper_state().unwrap().control_good_unix;
     assert_eq!(known(&b), Some(b.now));
-    b.leave(&report(2, b.now));
-    b.look(b.now).await;
-    assert_eq!(known(&b), None);
-
     let mut r = report(3, b.now);
     r.deleting.copies = vec![good.copy.clone()];
     r.verdicts = vec![good.clone()];
