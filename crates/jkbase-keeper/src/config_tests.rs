@@ -58,6 +58,9 @@ fn unsafe_files_and_settings_are_refused() {
     assert!(load_text(&d, &format!("deletoin = true\n{text}"), 0o600).is_err());
     let odd = format!("discard_records = [\"o/1@v\"]\n{text}");
     assert!(why(load_text(&d, &odd, 0o600)).contains("isn't r/"));
+    // With more, a run could outlast its unit's limit.
+    let long = format!("check_hours_per_day = 17\n{text}");
+    assert!(why(load_text(&d, &long, 0o600)).contains("1 to 16"));
     for f in ["nightly", "hourly", "identity", "signing", "state"] {
         let p = d.path().join(f);
         let was = std::fs::metadata(&p).unwrap().permissions();

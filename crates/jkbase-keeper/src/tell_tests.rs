@@ -208,13 +208,88 @@ fn what_went_is_settled_by_a_whole_listing_only() {
         files: FileIds::new([ObjectId::random()]),
         ..Versions::default()
     };
-    let (told, left) = settle(before.clone(), &inv);
+    let (told, left) = settle(before.clone(), &inv, Some(NOW));
     assert!(told.is_empty() && left == before);
     inv.hourly_listed = true;
-    let (told, left) = settle(before, &inv);
+    // Nor does one read by a wrong clock.
+    let (told, left) = settle(before.clone(), &inv, None);
+    assert!(told.is_empty() && left == before);
+    let (told, left) = settle(before, &inv, Some(NOW));
     assert_eq!(
         (told.copies.clone(), told.count()),
         (vec![gone.name], [1, 1, 0])
     );
     assert!(left.is_empty());
+}
+
+/// Records and notes that are listed and weren't served: neither gone nor there.
+#[test]
+fn what_was_not_served_stays_unsure() {
+    let name = copy(1, 40, ItemId::random()).name;
+    let note = CopyName {
+        record: "t/1".into(),
+        version_id: "v".into(),
+    };
+    let inv = Inventory {
+        nightly_listed: true,
+        hourly_listed: true,
+        unfetched: vec![name.clone(), note],
+        ..Inventory::default()
+    };
+    let before = Versions {
+        copies: vec![name],
+        others: vec!["t/1@v".into()],
+        ..Versions::default()
+    };
+    let (told, left) = settle(before.clone(), &inv, Some(NOW));
+    assert!(told.is_empty() && left == before);
+}
+
+/// Of a file told by its id alone, another version there says nothing if it could be the one
+/// meant; one too young for that shows that the one meant has gone. As many as fit are told.
+#[test]
+fn a_name_used_again_does_not_hide_what_went() {
+    let mut inv = Inventory {
+        nightly_listed: true,
+        hourly_listed: true,
+        ..Inventory::default()
+    };
+    let (old, both, new) = (
+        file(Side::Nightly, 40),
+        file(Side::Nightly, 40),
+        file(Side::Nightly, 1),
+    );
+    let mut again = both.clone();
+    again.at = listed("w", 1);
+    let hourly = file(Side::Hourly, 1);
+    inv.files = vec![old, both, again, new.clone(), hourly.clone()];
+    inv.files.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+    let of = |side| {
+        let files = inv.files.iter().filter(move |f| f.side == side);
+        FileIds::new(files.map(|f| f.id))
+    };
+    let before = Versions {
+        files: of(Side::Nightly),
+        hourly_files: of(Side::Hourly),
+        ..Versions::default()
+    };
+    let (told, left) = settle(before, &inv, Some(NOW));
+    let line = |f: &FileVersion| format!("{}: an earlier version", names::object(&f.id));
+    assert_eq!(told.others, [line(&new), line(&hourly)]);
+    assert_eq!((told.count(), left.is_empty()), ([0, 0, 2], true));
+
+    let many = 100_000;
+    inv.files = (0..many).map(|_| file(Side::Nightly, 1)).collect();
+    inv.files.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+    let mut left = Versions {
+        files: FileIds::new(inv.files.iter().map(|f| f.id)),
+        ..Versions::default()
+    };
+    let (mut told, mut runs) = (0, 0);
+    while !left.is_empty() {
+        let (some, rest) = settle(left, &inv, Some(NOW));
+        assert!(lengths(&some.others) <= OTHERS);
+        (told, runs, left) = (told + some.others.len(), runs + 1, rest);
+    }
+    assert!(told == many && runs > 1, "{told} in {runs}");
 }

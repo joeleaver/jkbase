@@ -175,17 +175,17 @@ async fn a_clock_that_jumped_does_nothing_that_cannot_be_undone() {
         let s = w.provider.lock();
         assert!(s.extended.is_empty() && s.deleted.is_empty());
     }
-    // The notes now hold a run from the far future: only a person can say which is right.
+    // Nor on the provider's word alone, if time went back since a run that was sure of it.
+    w.provider.lock().now = right - 2 * DAY;
+    let back = w.go().await.unwrap();
+    let said = |p: &String| p.contains("before the last run");
+    assert!(back.problems.iter().any(said), "{:?}", back.problems);
+    assert!(w.provider.lock().extended.is_empty() && w.there(&old));
+    // None of them is in the way of the next run with a right clock.
+    w.provider.lock().now = right;
     let done = w.keep().await;
-    assert!(
-        done.problems
-            .iter()
-            .any(|p| p.contains("before the last run"))
-    );
-    assert!(w.there(&old));
-    std::fs::remove_file(w.setup.state_dir.join("notes")).unwrap();
-    w.quiet(2).await;
-    assert!(!w.there(&old));
+    assert_eq!(done.report.deletion, Deletion::On);
+    assert!(done.extended > 0 && !w.there(&old));
 }
 
 /// A copy that arrives while the keeper is deleting protects the old file it names.

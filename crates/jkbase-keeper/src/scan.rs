@@ -426,7 +426,11 @@ fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Opt
             });
             return;
         }
-        Some(Opened::Gap(why)) => return inv.gaps.push(why),
+        Some(Opened::Gap(why)) => {
+            inv.gaps.push(why);
+            inv.unfetched.push(name);
+            return;
+        }
     };
     let mut c = CopyView {
         side: h.side,

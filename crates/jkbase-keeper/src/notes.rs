@@ -262,6 +262,8 @@ fn write_synced(path: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .mode(mode)
         .open(path)?;
+    // Whatever the umask takes away.
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
     // As on a disk that fills up: the file is there, and not what was to be in it.
     step("write a file")?;
     f.write_all(bytes)?;

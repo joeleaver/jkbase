@@ -132,8 +132,8 @@ fn resolve(f: File) -> Result<Setup> {
         })
         .transpose()?;
     ensure!(
-        f.check_gib_per_day > 0 && (1..=20).contains(&f.check_hours_per_day),
-        "check_gib_per_day must be above 0, and check_hours_per_day 1 to 20"
+        f.check_gib_per_day > 0 && (1..=16).contains(&f.check_hours_per_day),
+        "check_gib_per_day must be above 0, and check_hours_per_day 1 to 16"
     );
     for d in &f.discard_records {
         ensure!(

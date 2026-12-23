@@ -35,6 +35,9 @@ const SMALL_PART: u64 = 8 << 20;
 const PARTS: usize = 8;
 /// The control store carries no size of its own; no honest one is near this.
 const MAX_CONTROL: u64 = 16 << 30;
+/// Parts one copy may name: about 1.2 GiB of entries, where the unit allows 2 GiB in all, and
+/// several times the files there are. More would get every run killed, before any report.
+const MAX_PARTS: usize = 3_000_000;
 /// Beyond its limit, how long a checker may take to say so.
 const GRACE: Duration = Duration::from_secs(300);
 
@@ -158,7 +161,11 @@ async fn check_all(
                 let opened = fault.is_none();
                 let step = match fault {
                     Some(why) => Step::Bad(why),
-                    None => job.run(&mut parts, &mut budget, &mut turn).await?,
+                    None => {
+                        // Should it get this run killed, it isn't first in line again tomorrow.
+                        store.save(notes)?;
+                        job.run(&mut parts, &mut budget, &mut turn).await?
+                    }
                 };
                 let (good, why) = match step {
                     Step::Good => (true, None),
@@ -280,6 +287,10 @@ impl Job<'_> {
                         .await
                         .map_err(judge)?,
                 ),
+            }
+            if parts.len() > MAX_PARTS {
+                let why = "it names more files than fit in memory";
+                return Err(Step::CouldNotTell(why.into()));
             }
         }
         let own = r.files.iter().filter(|f| f.role != FileRole::Part);

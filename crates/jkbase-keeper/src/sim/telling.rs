@@ -1,6 +1,8 @@
 //! The rule that nothing goes untold, against a failure at every step of a run in turn: each
 //! request to the provider and each thing done on this machine ([`crate::steps`]).
 
+mod bounds;
+
 use super::*;
 use crate::fake_s3::{Fault, Object};
 use crate::view::label;

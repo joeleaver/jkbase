@@ -66,7 +66,8 @@ pub(crate) async fn run_by(
     let clock = clock_fault(s, &notes, now).await;
     let mut inv = scan::scan(s, work).await;
     inv.gaps.extend(no_scratch);
-    let (earlier, unsettled) = tell::settle(before, &inv);
+    let sure_now = clock.is_none().then_some(now);
+    let (earlier, unsettled) = tell::settle(before, &inv, sure_now);
     if !earlier.is_empty() {
         let [copies, files, others] = earlier.count();
         problems.push(format!(
@@ -129,8 +130,12 @@ pub(crate) async fn run_by(
                 Err(e) => uncounted = Some(format!("the last count of what is kept: {e:#}")),
             }
         }
+    }
+    let told = tell::as_listed(&notes, &inv, sure_now);
+    let shown = rules::plan(&inv, &told.verdicts(), now);
+    if clock.is_none() && inv.whole() {
         let more;
-        (said.alerts, more) = alerts::about_copies(&inv, &plan, &notes, now);
+        (said.alerts, more) = alerts::about_copies(&inv, &shown, &told, now);
         last.extend(more);
     }
     let mut blocked = blocks(&inv, &notes, clock.as_ref(), timer);
@@ -163,11 +168,14 @@ pub(crate) async fn run_by(
     // the report that says so is on disk.
     let first = outbox::next_seq(&s.report_dir, notes.seq, now)?;
     notes.seq = first + 1;
-    notes.last_run = notes.last_run.max(now);
+    // A time nobody confirmed would make every later run look like one in the past.
+    if clock.is_none() {
+        notes.last_run = notes.last_run.max(now);
+    }
     if let Err(e) = outbox::prune(&s.report_dir) {
         last.push(format!("old reports couldn't be cleared away: {e:#}"));
     }
-    let write = |inv: &Inventory, notes: &Notes, done: &Done, blocked: &[String], names, seq| {
+    let write = |inv: &Inventory, done: &Done, blocked: &[String], names, seq| {
         let (gone, deleting) = names;
         let nothing = blocked.iter().map(|b| match done.gone.is_empty() {
             true => format!("nothing was deleted: {b}"),
@@ -186,7 +194,7 @@ pub(crate) async fn run_by(
                 .collect(),
             ..said.clone()
         };
-        let there = (inv, &plan, notes);
+        let there = (inv, &shown, &told);
         let (report, all) = tell::report(s, there, said, gone, deleting, (seq, now));
         outbox::put(&s.report_dir, &s.signing, &report)?;
         anyhow::Ok((report, all))
@@ -200,7 +208,7 @@ pub(crate) async fn run_by(
             false => intent.versions(),
         };
         let names = (earlier.clone(), deleting);
-        match write(&inv, &notes, &done, &blocked, names, first) {
+        match write(&inv, &done, &blocked, names, first) {
             Ok(r) => down = Some(r),
             Err(e) => blocked.push(format!("a report of what goes couldn't be written: {e:#}")),
         }
@@ -224,7 +232,7 @@ pub(crate) async fn run_by(
                 false => unsettled,
             };
             let names = (earlier.join(done.gone.clone()), deleting);
-            let mut r = write(&inv, &notes, &done, &blocked, names, first + 1)?;
+            let mut r = write(&inv, &done, &blocked, names, first + 1)?;
             // It may be there also if writing it ended in an error.
             if announce && let Err(e) = outbox::replaced(&s.report_dir, first) {
                 tracing::warn!("the report before deletion stays: {e:#}");
@@ -345,7 +353,10 @@ fn blocks(inv: &Inventory, notes: &Notes, fault: Option<&String>, clock: &Clock)
     if notes.rebuilding {
         why.push("not every item has been checked since the notes began".into());
     }
-    let vanished = notes::vanished(notes, &listed(inv), clock.start());
+    let mut there = listed(inv);
+    // Listed, if not served: a gap, and no loss.
+    there.extend(inv.unfetched.iter().map(|c| (c.clone(), 0)));
+    let vanished = notes::vanished(notes, &there, clock.start());
     if vanished > 0 {
         why.push(format!(
             "{vanished} copies are gone whose locks still run, which nobody can have deleted"
