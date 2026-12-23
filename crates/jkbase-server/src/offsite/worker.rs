@@ -40,6 +40,7 @@
 
 use super::FilesSource;
 use super::config::{HOURLY_LOCK_DAYS, NIGHTLY_LOCK_DAYS, SNAPSHOT_PREFIX, Setup, check_lock};
+use super::copy_job::catalogue_file;
 use super::files_copy::{CopyCtx, CopyState, copy_round};
 use super::files_send::{FilesCtx, FilesState, SendLimits, files_round};
 use super::late_copies::{LateCopy, LateReports, REPORT_EVERY_SECS, late_copies, note_due};
@@ -451,15 +452,18 @@ impl Worker {
                 bail!("the provider doesn't hold the file it just accepted");
             }
         }
+        // So that a hand restore can open it with the host key.
+        let main = catalogue_file(&file);
         let record = CopyRecord::new(item, ItemKind::Database, job.taken_unix, vec![file]);
         let (name, put) = self.setup.sender.send_record(&record).await?;
-        self.store.record_backup_copy(
+        self.store.record_db_copy(
             &item,
             SentObject {
                 name,
                 version_id: put.version_id,
             },
             job.taken_unix,
+            main,
         )?;
         info!(project = %pid, item = %item, "database copied off-host");
         Ok(true)

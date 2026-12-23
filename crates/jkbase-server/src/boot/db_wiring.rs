@@ -10,7 +10,7 @@ use jkbase_proxy::db_relay::DbRelayRegistry;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
 pub(crate) fn wire_db_callbacks(
     state: &mut AppState,
@@ -44,13 +44,17 @@ pub(crate) fn wire_db_callbacks(
     // Managed-DB backups ([RB*]): the platform-owned blob store + the executor context shared by
     // the on-demand callbacks and the nightly loop. The control API records intent + owner-scopes;
     // execution (VM wake, agent relay, blob store) is server-side here.
+    let backups = db_backup_store::BackupStore::new(data_dir);
+    if let Err(e) = backups.lock_down() {
+        warn!(error = %format!("{e:#}"), "db backups: other users of this machine may be able to read them");
+    }
     let db_backup_ctx = DbBackupCtx {
         platform: planes.platform.clone(),
         routing: planes.routing.clone(),
         domains: planes.domains.clone(),
         shipper: planes.shipper.clone(),
         store: state.store.clone(),
-        backups: Arc::new(db_backup_store::BackupStore::new(data_dir)),
+        backups: Arc::new(backups),
         backup_sem: Arc::new(tokio::sync::Semaphore::new(DB_BACKUP_MAX_CONCURRENT)),
         restoring: Arc::new(std::sync::Mutex::new(HashSet::new())),
         offsite,

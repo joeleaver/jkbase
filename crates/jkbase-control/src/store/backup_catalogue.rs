@@ -75,9 +75,10 @@ pub struct BackupCopy {
     pub index_seq: Option<u64>,
     #[serde(default)]
     pub schedule: CopySchedule,
-    /// A Files copy's index file. The record names it too, but the host can't open records: with
-    /// this and the project's data key, a hand restore needs no recovery key; with the recovery
-    /// key, it is what the record is held to. `None` in rows from before it was kept.
+    /// A Files copy's index file, or a database's backup. The record names it too, but the host
+    /// can't open records: with this and the project's data key, a hand restore needs no recovery
+    /// key; with the recovery key, it is what the record is held to. `None` in rows from before it
+    /// was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main: Option<CopyFile>,
     /// The keeper's last verdict on this copy.
@@ -453,7 +454,8 @@ impl Store {
     }
 
     /// Record a copy whose record is off-host. Recording the same record twice is a no-op:
-    /// the first send time stands. Not for Files: see [`Self::record_files_copy`].
+    /// the first send time stands. Not for Files or databases, whose main file is kept
+    /// ([`Self::record_files_copy`], [`Self::record_db_copy`]).
     pub fn record_backup_copy(
         &self,
         item: &ItemId,
@@ -461,6 +463,18 @@ impl Store {
         taken_unix: u64,
     ) -> Result<()> {
         self.record_copy(item, record, taken_unix, None, CopySchedule::Nightly, None)
+    }
+
+    /// As [`Self::record_backup_copy`], for a database's copy: its backup is the file `main`.
+    pub fn record_db_copy(
+        &self,
+        item: &ItemId,
+        record: SentObject,
+        taken_unix: u64,
+        main: CopyFile,
+    ) -> Result<()> {
+        let nightly = CopySchedule::Nightly;
+        self.record_copy(item, record, taken_unix, None, nightly, Some(main))
     }
 
     /// Record a Files copy holding object-index sequence `index_seq`, sent by `schedule`, its

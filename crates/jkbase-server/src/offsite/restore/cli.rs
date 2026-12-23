@@ -256,7 +256,7 @@ pub(in crate::offsite) fn age(secs: u64) -> String {
 }
 
 /// Open the server's control store, whose lock a running server holds. Never creates one.
-pub(super) fn open_control(data_dir: &Path) -> Result<Store> {
+pub(in crate::offsite) fn open_control(data_dir: &Path) -> Result<Store> {
     let path = data_dir.join("jkbase.redb");
     ensure!(path.exists(), "no control store at {}", path.display());
     Store::open(&path).with_context(|| {

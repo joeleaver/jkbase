@@ -17,6 +17,7 @@ mod db_admin;
 mod db_backup_store;
 mod db_gateway;
 mod db_ops;
+mod db_retention;
 mod db_vm;
 mod deploy;
 mod deploy_gate;
@@ -118,6 +119,11 @@ async fn async_main() -> Result<()> {
     // `jkbase-server restore-files …`: a hand restore, with the server stopped.
     if std::env::args().nth(1).as_deref() == Some("restore-files") {
         std::process::exit(offsite::restore::cli::run().await);
+    }
+
+    // `jkbase-server restore-db …`: managed databases' backups, from their off-host copies.
+    if std::env::args().nth(1).as_deref() == Some("restore-db") {
+        std::process::exit(offsite::restore_db::cli::run().await);
     }
 
     // `jkbase-server restore-control …`: the control store itself, onto a new machine.

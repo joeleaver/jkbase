@@ -192,10 +192,15 @@ fn only_file(dir: &Path, file: &Path) -> Result<bool> {
 
 /// Every directory of things set aside, by this run or another.
 pub(super) fn set_aside(data: &Path) -> Result<Vec<PathBuf>> {
+    named(data, ASIDE)
+}
+
+/// What there is in `data` whose name begins with `prefix`, in order.
+pub(super) fn named(data: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(data)? {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(ASIDE) {
+        if entry.file_name().to_string_lossy().starts_with(prefix) {
             out.push(entry.path());
         }
     }

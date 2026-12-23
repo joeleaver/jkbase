@@ -2,11 +2,11 @@
 //! printed, the report goes to standard output, the question and errors to standard error.
 
 use super::super::restore::cli::{Console, age, on_process, parsed, recovery_key, typed, utc};
+use super::super::restore::interrupt::{self, Interrupt};
 use super::super::restore::room::Free;
 use super::super::{config, now_unix};
 use super::copies::{self, ControlCopy};
 use super::ending::{Ending, Failed, Live, UNTOUCHED};
-use super::interrupt::{self, Interrupt};
 use super::machine::run_on;
 use super::{Report, Request, restore};
 use anyhow::{Result, ensure};
@@ -82,7 +82,7 @@ pub(crate) async fn run() -> i32 {
     .await
 }
 
-pub(super) async fn run_with(
+pub(in crate::offsite) async fn run_with(
     argv: impl Iterator<Item = OsString>,
     c: &mut Console<'_>,
     stop: &Interrupt,
@@ -244,6 +244,18 @@ fn report(out: &mut dyn Write, r: &Report) -> Result<()> {
     if let Some(p) = &r.replaced {
         writeln!(out, "The one that was here is kept: {}", p.display())?;
     }
+    let earlier: Vec<_> = (r.kept.iter())
+        .filter(|p| Some(*p) != r.replaced.as_ref())
+        .collect();
+    if !earlier.is_empty() {
+        writeln!(
+            out,
+            "Kept by earlier runs. If one was cut off, the server's own is among these:"
+        )?;
+        for p in earlier {
+            writeln!(out, "  {}", p.display())?;
+        }
+    }
     if !r.set_aside.is_empty() {
         writeln!(
             out,
@@ -256,12 +268,12 @@ fn report(out: &mut dyn Write, r: &Report) -> Result<()> {
             out,
             "Nothing deletes them. But what only they name in the slow tier is deleted there once \
              the hold is lifted (docs/restore-control.md, step 7), unless they are put back first. \
-             A replaced control store may have the only keys to it: keep that as long as them."
+             A kept control store may have the only keys to it: keep each as long as them."
         )?;
     }
     for (what, ids) in [
-        ("have a database copy off-host", &r.databases),
-        ("have copies of their files to restore", &r.files),
+        ("lost a database that restore-db brings back", &r.databases),
+        ("have copies of their files, for restore-files", &r.files),
         ("must be deployed again", &r.moved.to_redeploy),
     ] {
         writeln!(out, "{} projects {what}:", ids.len())?;

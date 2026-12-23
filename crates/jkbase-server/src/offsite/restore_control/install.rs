@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 /// The server's control store, in its data dir.
 pub(super) const LIVE: &str = "jkbase.redb";
+/// A store that was replaced: this and when.
+pub(super) const REPLACED: &str = "jkbase.redb.replaced-";
 
 /// The control store there is, locked as a running server would.
 #[derive(Debug)]
@@ -94,7 +96,7 @@ pub(super) fn existing(data_dir: &Path, replace: bool) -> Result<Option<Existing
 /// A name for the replaced store that nothing has.
 fn aside(data_dir: &Path, now: u64) -> Result<PathBuf> {
     for n in 0..1000 {
-        let p = data_dir.join(format!("{LIVE}.replaced-{now}-{n}"));
+        let p = data_dir.join(format!("{REPLACED}{now}-{n}"));
         if p.symlink_metadata().is_err() {
             return Ok(p);
         }
@@ -108,6 +110,11 @@ pub(super) fn keep(data_dir: &Path, _lock: &Existing, now: u64) -> Result<PathBu
     std::fs::hard_link(data_dir.join(LIVE), &kept)
         .with_context(|| format!("keeping the old control store as {}", kept.display()))?;
     Ok(kept)
+}
+
+/// Every store kept by [`keep`], in this run or another.
+pub(super) fn all_kept(data_dir: &Path) -> Result<Vec<PathBuf>> {
+    super::disk::named(data_dir, REPLACED)
 }
 
 /// Take [`keep`] back: `kept` is still another name of the live store.

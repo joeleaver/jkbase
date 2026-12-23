@@ -356,3 +356,35 @@ fn a_version_named_wrong_or_in_both_buckets() {
     let e = copies::pick(all(), Some("null")).unwrap_err();
     assert!(e.to_string().contains("--nightly-only"), "{e}");
 }
+
+/// A bind mount is the same device and lets no rename across. Mounting one takes rights that a
+/// test has only as root of a user namespace of its own, which not every machine allows.
+#[test]
+#[ignore = "needs unprivileged user namespaces (unshare -Urm)"]
+fn a_bind_mount_is_another_filesystem() {
+    const DIR: &str = "JKBASE_TEST_BIND_MOUNT_DIR";
+    if let Some(dir) = std::env::var_os(DIR) {
+        let data = Path::new(&dir);
+        let (elsewhere, mounted) = (data.join("elsewhere"), data.join("objectstore"));
+        assert!(disk::one_filesystem(data, &mounted).unwrap());
+        let mut mount = std::process::Command::new("mount");
+        let done = mount.arg("--bind").args([&elsewhere, &mounted]).status();
+        assert!(done.unwrap().success());
+        assert!(!disk::one_filesystem(data, &mounted).unwrap());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for d in ["elsewhere", "objectstore"] {
+        std::fs::create_dir(dir.path().join(d)).unwrap();
+    }
+    let name = "offsite::restore_control::tests::refuse::a_bind_mount_is_another_filesystem";
+    let ran = std::process::Command::new("unshare")
+        .arg("-Urm")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", name])
+        .env(DIR, dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(ran.status.success() && said.contains("1 passed"), "{ran:?}");
+}
