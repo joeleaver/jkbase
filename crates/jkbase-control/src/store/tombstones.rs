@@ -71,6 +71,7 @@ impl Store {
         }
         project_owners::remove_in(&txn, &project)?;
         db_incarnation::forget_in(&txn, id)?;
+        db_restores::forget_in(&txn, id)?;
         // The served deployment goes with the row: the deleted incarnation serves nothing from
         // here on, and nothing of it is left for whoever registers the id next.
         txn.open_table(SERVED_DEPLOYMENTS)?.remove(id)?;
