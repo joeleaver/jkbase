@@ -84,6 +84,7 @@ pub(crate) struct CappedWriter<W> {
     hash: Sha256,
     len: u64,
     cap: u64,
+    over: bool,
 }
 
 impl<W: Write> CappedWriter<W> {
@@ -93,7 +94,13 @@ impl<W: Write> CappedWriter<W> {
             hash: Sha256::new(),
             len: 0,
             cap,
+            over: false,
         }
+    }
+
+    /// Whether it failed for more than `cap` bytes, not for what `inner` said.
+    pub(crate) fn over(&self) -> bool {
+        self.over
     }
 
     /// Flush and give back the size and SHA-256 of everything written.
@@ -111,6 +118,7 @@ impl<W: Write> CappedWriter<W> {
 impl<W: Write> Write for CappedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.len() as u64 > self.cap - self.len {
+            self.over = true;
             return Err(io::Error::other("more data than the record names"));
         }
         let n = self.inner.write(buf)?;

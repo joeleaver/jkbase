@@ -4,7 +4,7 @@
 
 use super::super::restore::Opener;
 use super::super::restore::cli::{
-    Console, age, clean, on_process, open_control, parsed, recovery_key, utc,
+    Console, ONLY_KNOWN, age, clean, on_process, open_control, parsed, recovery_key, utc,
 };
 use super::super::restore::install::check_owner;
 use super::super::restore::interrupt::{self, Interrupt};
@@ -136,8 +136,7 @@ async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<(
     if args.all {
         let projects = choose::that_lost_one(&control)?;
         if projects.is_empty() {
-            writeln!(c.out, "No project lost a database there are copies of.")?;
-            return Ok(());
+            return lost(c.out, &projects);
         }
         return all(args, c, stop, &control, backups, &projects).await;
     }
@@ -433,21 +432,25 @@ pub(super) fn next(out: &mut dyn Write, placed: &[DbBackup]) -> Result<()> {
 }
 
 fn lost(out: &mut dyn Write, projects: &[String]) -> Result<()> {
+    if projects.is_empty() {
+        writeln!(
+            out,
+            "No project is known to have lost a database there are copies of. {ONLY_KNOWN}"
+        )?;
+        return Ok(());
+    }
     writeln!(
         out,
-        "{} projects lost a database there are copies of{}",
-        projects.len(),
-        if projects.is_empty() { "." } else { ":" }
+        "{} projects lost a database there are copies of:",
+        projects.len()
     )?;
     for p in projects {
         writeln!(out, "  {p}")?;
     }
-    if !projects.is_empty() {
-        writeln!(
-            out,
-            "Bring back the newest copy of each with --all, or list one's copies with --project."
-        )?;
-    }
+    writeln!(
+        out,
+        "Bring back the newest copy of each with --all, or list one's copies with --project."
+    )?;
     Ok(())
 }
 
@@ -458,7 +461,7 @@ fn list(out: &mut dyn Write, control: &Store, backups: &BackupStore, project: &s
     if found.is_empty() {
         writeln!(
             out,
-            "No copies of a database of project {project} in the catalogue."
+            "No copies of a database of project {project} in the catalogue. {ONLY_KNOWN}"
         )?;
     }
     for f in &found {

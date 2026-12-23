@@ -6,6 +6,7 @@
 
 use super::super::{config, now_unix};
 use super::abandon::{Abandoned, abandon};
+use super::interrupt::{self, Interrupt};
 use super::room::Free;
 use super::{Opener, Outcome, PartsLost, Request, Sources, pick, restore};
 use crate::slow_remote::config as slow_config;
@@ -18,6 +19,7 @@ use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Restore one project's object store from an off-host copy. Stop jkbase-server first.
@@ -80,12 +82,35 @@ pub(in crate::offsite) struct Console<'a> {
 
 /// The command, from the process's arguments to its exit code.
 pub(crate) async fn run() -> i32 {
-    on_process(async |argv, c| run_with(argv, c).await).await
+    let stop = Arc::new(Interrupt::default());
+    on_process(async |argv, c| {
+        if let Err(e) = interrupt::watch(stop.clone()) {
+            // Nowhere left to say that this failed.
+            let _ = writeln!(c.err, "Error: listening for signals: {e}");
+            return 1;
+        }
+        run_with(argv, c, &stop).await
+    })
+    .await
 }
 
-pub(super) async fn run_with(argv: impl Iterator<Item = OsString>, c: &mut Console<'_>) -> i32 {
-    parsed(argv, c, async |args: &Args, c| command(args, c).await).await
+pub(super) async fn run_with(
+    argv: impl Iterator<Item = OsString>,
+    c: &mut Console<'_>,
+    stop: &Interrupt,
+) -> i32 {
+    parsed(argv, c, async |args: &Args, c| command(args, c, stop).await).await
 }
+
+/// How things stand if a signal ends the run before it has been agreed to.
+const NOT_BEGUN: &str = "This run changed nothing.";
+
+/// And from then on. True at every moment of it: what a signal cuts off is what a crash would, so
+/// there is nothing to clean up, and what was fetched is wanted again.
+const UNFINISHED: &str = "This restore isn't finished. The project's live store is the one it had, or \
+    already the restored one, never a mix.\n\
+    Next: run the same command again before the server starts. It uses what was fetched. See \
+    docs/restore-files.md, \"If it stops halfway\".";
 
 /// Run `f` on the process's own arguments and streams, logging to standard error.
 pub(in crate::offsite) async fn on_process(
@@ -150,9 +175,10 @@ pub(in crate::offsite) fn clean(s: &str) -> String {
     out
 }
 
-async fn command(args: &Args, c: &mut Console<'_>) -> Result<()> {
+async fn command(args: &Args, c: &mut Console<'_>, stop: &Interrupt) -> Result<()> {
     let control = open_control(&args.data_dir)?;
     if args.abandon {
+        stop.idle(UNFINISHED.into());
         let a = abandon(&control, &args.data_dir, &args.project, now_unix()).await?;
         return abandoned(c.out, &a);
     }
@@ -180,18 +206,26 @@ async fn command(args: &Args, c: &mut Console<'_>) -> Result<()> {
     let now = now_unix();
     let done = {
         let c = RefCell::new(&mut *c);
+        // One that is past the question already goes on without asking.
+        stop.idle(UNFINISHED.into());
         let req = Request {
             project: &args.project,
             record,
             allow_missing: args.allow_missing,
             now,
-            confirm: &|copy| confirm(&mut c.borrow_mut(), args, copy, now),
+            confirm: &|copy| {
+                stop.idle(NOT_BEGUN.into());
+                confirm(&mut c.borrow_mut(), args, copy, now)?;
+                stop.idle(UNFINISHED.into());
+                Ok(())
+            },
             disk: &Free::at,
             #[cfg(test)]
             crash_after: None,
         };
         restore(&control, &args.data_dir, from, &opener, req).await
     };
+    stop.idle(String::new());
     if let Some(lost) = done
         .as_ref()
         .err()
@@ -313,11 +347,15 @@ fn list(out: &mut dyn Write, control: &Store, project: &str) -> Result<()> {
     if !any {
         writeln!(
             out,
-            "No copies of project {project:?}'s files in the catalogue."
+            "No copies of project {project:?}'s files in the catalogue. {ONLY_KNOWN}"
         )?;
     }
     Ok(())
 }
+
+/// Said where none are listed: the catalogue is part of the control store, and as old as that.
+pub(in crate::offsite) const ONLY_KNOWN: &str = "If the control store was restored, copies made \
+    after it was taken are not in it (docs/restore-control.md, step 4).";
 
 pub(in crate::offsite) fn utc(unix: u64) -> String {
     i64::try_from(unix)

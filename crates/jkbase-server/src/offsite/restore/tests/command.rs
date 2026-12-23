@@ -1,8 +1,9 @@
 //! The command as typed: arguments, standard input, what is printed, exit code.
 
 use super::super::cli::{Console, run_with};
+use super::super::interrupt::Interrupt;
 use super::*;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Mutex;
 
@@ -26,6 +27,7 @@ struct Ran {
     code: i32,
     out: String,
     err: String,
+    log: String,
 }
 
 pub(in crate::offsite) fn private(path: &Path, text: &str) {
@@ -96,11 +98,33 @@ impl Write for Logs {
 impl Host {
     /// Run it with `more` arguments; `terminal`: `input` is typed at one. No run may print a key.
     async fn run(&self, more: &[&str], input: &str, terminal: bool) -> Ran {
+        let stop = Interrupt::default();
         let logs = Logs::default();
         let to = logs.clone();
+        self.run_from(
+            more,
+            &mut input.as_bytes(),
+            terminal,
+            &stop,
+            move || to.clone(),
+            &logs,
+        )
+        .await
+    }
+
+    /// The same, logging to `to`, which is to pass it on to `logs`.
+    async fn run_from<W: Write + 'static>(
+        &self,
+        more: &[&str],
+        input: &mut dyn BufRead,
+        terminal: bool,
+        stop: &Interrupt,
+        to: impl Fn() -> W + Send + Sync + 'static,
+        logs: &Logs,
+    ) -> Ran {
         let sub = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || to.clone())
+            .with_writer(to)
             .finish();
         let _logging = tracing::subscriber::set_default(sub);
         let (data, config) = (self.data.to_str().unwrap(), self.config.to_str().unwrap());
@@ -112,27 +136,23 @@ impl Host {
             config,
         ];
         let argv = own.iter().chain(more).map(Into::into);
-        let (mut input, mut out, mut err) = (input.as_bytes(), Vec::new(), Vec::new());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut console = Console {
-            input: &mut input,
+            input,
             out: &mut out,
             err: &mut err,
             terminal,
             allow_http: true,
         };
-        let code = run_with(argv, &mut console).await;
+        let code = run_with(argv, &mut console, stop).await;
         let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
         let ran = Ran {
             code,
             out: text(out),
             err: text(err),
+            log: text(logs.0.lock().unwrap().clone()),
         };
-        let all = format!(
-            "{}{}{}",
-            ran.out,
-            ran.err,
-            text(logs.0.lock().unwrap().clone())
-        );
+        let all = format!("{}{}{}", ran.out, ran.err, ran.log);
         let host_key = std::fs::read_to_string(self.dir.path().join("host.key")).unwrap();
         let keys = [&host_key, &self.recovery].map(|k| {
             let lines = k.lines().filter(|l| !l.starts_with('#') && l.len() > 8);
@@ -167,6 +187,7 @@ async fn copies_are_listed_and_change_nothing() {
     let r = h.run(&["--project", "other"], "", false).await;
     assert_eq!(r.code, 0);
     assert!(r.out.contains("No copies"), "{}", r.out);
+    assert!(r.out.contains("made after it was taken"), "{}", r.out);
     assert_eq!(contents(&h.live()).await, h.old);
 }
 
@@ -274,4 +295,90 @@ async fn an_unfinished_restore_is_ended_by_the_command() {
     assert_eq!(r.code, 0, "{}", r.err);
     assert!(r.out.contains("It had changed nothing live."), "{}", r.out);
     assert_eq!(contents(&h.live()).await, h.old);
+}
+
+/// As on a new machine: nothing is wrong, so nothing is warned of.
+#[tokio::test]
+async fn no_store_to_replace_is_no_warning() {
+    let h = host().await;
+    std::fs::remove_dir_all(h.live()).unwrap();
+    let r = h.run(&h.args(&["--yes"]), "", false).await;
+    assert_eq!(r.code, 0, "{}", r.err);
+    assert!(!r.log.contains("WARN"), "{}", r.log);
+    assert!(r.log.contains("no store with an index was here"));
+    assert!(!r.out.contains("The replaced store"), "{}", r.out);
+    assert_eq!(contents(&h.live()).await, h.want);
+}
+
+/// A signal comes when this is first read, or written to with `at` in it.
+struct Signalled {
+    stop: Arc<Interrupt>,
+    said: Logs,
+    logs: Logs,
+    at: &'static str,
+}
+
+impl Signalled {
+    fn hit(&self) {
+        self.stop.hit(&mut self.said.clone(), || ()).unwrap();
+    }
+}
+
+impl Read for Signalled {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        self.hit();
+        Ok(0)
+    }
+}
+
+impl Write for Signalled {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(b).contains(self.at) {
+            self.hit();
+        }
+        self.logs.write(b)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_signal_is_answered_with_how_things_stand() {
+    let h = host().await;
+    let run = async |args: &[&str], at| {
+        let (stop, said, logs) = (
+            Arc::new(Interrupt::default()),
+            Logs::default(),
+            Logs::default(),
+        );
+        let signalled = {
+            let (stop, said, logs) = (stop.clone(), said.clone(), logs.clone());
+            move || Signalled {
+                stop: stop.clone(),
+                said: said.clone(),
+                logs: logs.clone(),
+                at,
+            }
+        };
+        let input = &mut BufReader::new(signalled());
+        let r = h.run_from(args, input, true, &stop, signalled, &logs).await;
+        let during = String::from_utf8(said.0.lock().unwrap().clone()).unwrap();
+        let mut after = Vec::new();
+        stop.hit(&mut after, || ()).unwrap();
+        assert_eq!(after, b"", "it is over");
+        (r.code, during)
+    };
+    let (code, said) = run(&h.args(&[]), "nothing").await;
+    assert_eq!(
+        (code, said.as_str()),
+        (1, "\nStopped.\nThis run changed nothing.\n")
+    );
+    let (code, said) = run(&h.args(&["--yes"]), "copy fetched and checked").await;
+    assert_eq!(code, 0);
+    assert!(said.contains("isn't finished"), "{said}");
+    assert!(said.contains("run the same command again"), "{said}");
+    // A list has nothing to say.
+    assert_eq!(run(&["--project", PROJECT], "").await, (0, String::new()));
 }
