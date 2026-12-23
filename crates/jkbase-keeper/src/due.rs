@@ -4,16 +4,19 @@
 //! it is good.
 //!
 //! While the notes are being rebuilt nothing may be deleted, so retired items are checked too,
-//! until each item has a good copy or all of its copies have been looked at.
+//! until each item has had its turn ([`settled`]).
 //!
-//! **A copy whose check never ends in a verdict** (it hangs, it needs more memory than there is)
-//! gives way to the item's others: of those without one, the longest untried goes next. It is
-//! never taken as looked at on its own account, however often it was tried: a person reads of it
-//! every day ([`crate::alerts::unsure`]), and mends the check or gives the copy up in
-//! `discard_records`.
+//! **A check that comes to nothing** says nothing of the copy, whether its cause passes (no
+//! memory just then) or lasts (it hangs). So on such a day a second copy of the item has its
+//! turn: of those without a verdict, the one that has waited longest. New copies arrive daily,
+//! and without this each would take the item's one try from an older one that is sound. If time
+//! ran out before that second turn, it comes first the next day. Two such checks a day are all
+//! an item gets. No copy is ever taken as looked at for being tried often: while the item has no
+//! good one they are all kept ([`Item::held`]), and a person reads of it every day
+//! ([`crate::alerts::unsure`]).
 
 use crate::checker::CopyKind;
-use crate::notes::{Checked, Notes};
+use crate::notes::{Checked, Notes, Unsure};
 use crate::rules::{Item, Plan};
 use crate::view::{CopyView, DAY, Inventory};
 use jkbase_backup::ItemKind;
@@ -30,83 +33,178 @@ pub enum Depth {
     Parts,
 }
 
-/// The copy of `item` to check at `now`.
-pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u32, Depth)> {
-    let copy = |i: u32| &inv.copies[i as usize];
-    let checked = |i: u32| -> Option<&Checked> {
-        let n = notes.copies.get(&copy(i).name)?;
+/// Checks of one item that may come to nothing in one run.
+const UNSURE_A_DAY: usize = 2;
+
+/// What the notes say of an item's copies, for one run: `now` is its start, and marks its tries.
+struct Tries<'a> {
+    inv: &'a Inventory,
+    notes: &'a Notes,
+    now: u64,
+}
+
+impl Tries<'_> {
+    fn copy(&self, i: u32) -> &CopyView {
+        &self.inv.copies[i as usize]
+    }
+
+    fn checked(&self, i: u32) -> Option<&Checked> {
+        let n = self.notes.copies.get(&self.copy(i).name)?;
         n.checked.as_ref()
-    };
-    let last_unsure = |i: u32| {
-        let n = notes.copies.get(&copy(i).name);
-        n.and_then(|n| n.unsure.as_ref()).map(|u| u.last)
-    };
+    }
+
+    fn unsure(&self, i: u32) -> Option<&Unsure> {
+        let n = self.notes.copies.get(&self.copy(i).name)?;
+        n.unsure.as_ref()
+    }
+
+    fn tried_now(&self, i: u32) -> bool {
+        self.unsure(i).is_some_and(|u| u.last == self.now)
+    }
+
+    /// Of those in `of` without a verdict, the one untried for longest, since it came if never.
+    fn longest(&self, of: &[u32]) -> Option<u32> {
+        let open = of.iter().copied().filter(|i| self.checked(*i).is_none());
+        open.filter(|i| !self.tried_now(*i))
+            .min_by_key(|i| match self.unsure(*i) {
+                Some(u) => u.last,
+                None => self.copy(*i).at.uploaded,
+            })
+    }
+
+    /// The first of a run: the newest nobody has tried, unless the longest waiting was to have
+    /// the last run's second turn and didn't get it.
+    fn first(&self, of: &[u32]) -> Option<u32> {
+        let longest = self.longest(of)?;
+        let open = || {
+            of.iter()
+                .rev()
+                .copied()
+                .filter(|i| self.checked(*i).is_none())
+        };
+        let newest = open().next()?;
+        if self.unsure(newest).is_some() || self.passed_over(open()) {
+            return Some(longest);
+        }
+        Some(newest)
+    }
+
+    /// Whether the last try was of the newest copy there was, and of no other. `open` is newest
+    /// first.
+    fn passed_over(&self, open: impl Iterator<Item = u32> + Clone) -> bool {
+        let Some(last) = open
+            .clone()
+            .filter_map(|i| self.unsure(i))
+            .map(|u| u.last)
+            .max()
+        else {
+            return false;
+        };
+        let mut then = open.filter(|i| self.copy(*i).at.uploaded <= last);
+        let tried = |i: u32| self.unsure(i).is_some_and(|u| u.last == last);
+        then.next().is_some_and(tried) && !then.any(tried)
+    }
+}
+
+/// The copy of `item` to check next in the run that began at `now`.
+pub fn next(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> Option<(u32, Depth)> {
+    let t = Tries { inv, notes, now };
     // A copy that arrived during the run is tomorrow's. One given up isn't tried in vain again.
     let usable = |i: &u32| {
-        let c = copy(*i);
-        let given_up = c.discarded && last_unsure(*i).is_some();
+        let c = t.copy(*i);
+        let given_up = c.discarded && t.unsure(*i).is_some();
         !(c.late || c.gone || given_up)
     };
     let copies: Vec<u32> = item.copies.iter().copied().filter(usable).collect();
     let newest = *copies.last()?;
-    // The first of the least: the newest, among those never tried.
-    let untried = |of: &[u32]| {
-        let none = of.iter().rev().copied().filter(|i| checked(*i).is_none());
-        none.min_by_key(|i| last_unsure(*i))
-    };
-    let unchecked = || untried(&copies);
     let whole = |i: u32| Some((i, Depth::Whole));
+    let since = &copies[after(item, &copies)..];
+
+    let unsure = item.copies.iter().filter(|i| t.tried_now(**i)).count();
+    if unsure >= UNSURE_A_DAY {
+        return None;
+    }
+    if unsure > 0 {
+        // Found today: that will do.
+        let good = item.newest_good.and_then(|i| t.checked(i));
+        let wanted = item.retired.is_none() || (notes.rebuilding && good.is_none());
+        let wanted = wanted && good.is_none_or(|c| c.unix != now);
+        return t.longest(since).filter(|_| wanted).and_then(whole);
+    }
     if item.retired.is_some() {
         let wanted = notes.rebuilding && item.newest_good.is_none();
-        return unchecked().filter(|_| wanted).and_then(whole);
+        return t.first(&copies).filter(|_| wanted).and_then(whole);
     }
     let Some(good) = item.newest_good else {
-        // Nothing to rely on: the newest nobody looked at, then the newest again.
-        return unchecked()
-            .or_else(|| older(checked(newest), NEXT_DAY, now).then_some(newest))
+        // Nothing to rely on: whatever nobody could judge, then the newest again.
+        return t
+            .first(&copies)
+            .or_else(|| older(t.checked(newest), NEXT_DAY, now).then_some(newest))
             .and_then(whole);
     };
     // After a bad one, back through whatever nobody looked at since the good one: a newer copy
     // that opens must not age out unseen behind it.
-    let place = |i: u32| item.copies.iter().position(|o| *o == i);
-    let first = copies.partition_point(|i| place(*i) <= place(good));
-    let since = &copies[first..];
-    let bad_since = since.iter().any(|i| checked(*i).is_some_and(|c| !c.good));
-    if bad_since && let Some(i) = untried(since) {
+    let bad_since = since.iter().any(|i| t.checked(*i).is_some_and(|c| !c.good));
+    if bad_since && let Some(i) = t.first(since) {
         return whole(i);
     }
     let every = matches!(
-        copy(newest).kind,
+        t.copy(newest).kind,
         CopyKind::ControlStore | CopyKind::Item(ItemKind::Files)
     );
-    let due = match checked(newest) {
-        None => every || older(checked(good), WEEK, now),
+    let due = match t.checked(newest) {
+        None => every || older(t.checked(good), WEEK, now),
         Some(c) => older(Some(c), if c.good { WEEK } else { NEXT_DAY }, now),
     };
     if due {
-        return whole(newest);
+        return whole(t.first(since).unwrap_or(newest));
     }
-    if older(checked(good), WEEK, now) {
+    if older(t.checked(good), WEEK, now) {
         return whole(good);
     }
-    let mail = copy(newest).kind == CopyKind::Item(ItemKind::Mail);
-    (mail && checked(newest).is_none()).then_some((newest, Depth::Parts))
+    let mail = t.copy(newest).kind == CopyKind::Item(ItemKind::Mail);
+    (mail && t.checked(newest).is_none()).then_some((newest, Depth::Parts))
+}
+
+/// Where in `copies`, some of the item's in their order, those newer than its good one begin.
+fn after(item: &Item, copies: &[u32]) -> usize {
+    let place = |i: u32| item.copies.iter().position(|o| *o == i);
+    match item.newest_good {
+        Some(good) => copies.partition_point(|i| place(*i) <= place(good)),
+        None => 0,
+    }
+}
+
+/// Whether the last checks of what `item` would be restored from came to nothing. Such items
+/// share a part of the day's time ([`crate::checks`]).
+pub fn stuck(inv: &Inventory, item: &Item, notes: &Notes, now: u64) -> bool {
+    let t = Tries { inv, notes, now };
+    let copies = &item.copies[after(item, &item.copies)..];
+    let mut all = copies.iter().chain(item.newest_good.as_ref());
+    all.any(|i| t.unsure(*i).is_some())
 }
 
 fn older(c: Option<&Checked>, than: u64, now: u64) -> bool {
     c.is_none_or(|c| c.unix + than <= now)
 }
 
-/// Whether every item has been checked again, so that the notes can be relied on: each has a
-/// good copy, or none of its copies is unchecked but those a person gave up.
+/// Whether every item has been checked again, so that the notes can be relied on.
 pub fn all_checked(inv: &Inventory, plan: &Plan, notes: &Notes) -> bool {
-    let checked = |c: &CopyView| {
-        let n = notes.copies.get(&c.name);
-        c.discarded || n.is_some_and(|n| n.checked.is_some())
-    };
-    plan.items.values().any(|i| !i.copies.is_empty())
-        && plan.items.values().all(|item| {
-            let copies = || item.copies.iter().map(|i| &inv.copies[*i as usize]);
-            item.newest_good.is_some() || copies().filter(|c| !c.gone).all(checked)
+    let mut items = plan.items.values();
+    items.any(|i| !i.copies.is_empty()) && plan.items.values().all(|i| settled(inv, i, notes))
+}
+
+/// Whether nothing of `item` that lost notes may have known to be good can go for want of them:
+/// it has a good copy; or each is judged or given up; or those that aren't are held, and its
+/// turn came and ended without a verdict. Else one database that hangs would keep everyone's
+/// old copies for good.
+pub fn settled(inv: &Inventory, item: &Item, notes: &Notes) -> bool {
+    let t = Tries { inv, notes, now: 0 };
+    let copies = || item.copies.iter().copied().filter(|i| !t.copy(*i).gone);
+    let tried = copies().any(|i| t.unsure(i).is_some());
+    item.newest_good.is_some()
+        || copies().all(|i| {
+            let held = item.held.contains(&i);
+            t.copy(i).discarded || t.checked(i).is_some() || (held && tried)
         })
 }

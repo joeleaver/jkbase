@@ -78,10 +78,21 @@ systemctl is-active --quiet "$ID-check.socket" || fail "no socket"
 [ "$(sudo stat -c '%U %a' "$DIR/state/run.lock")" = "$ID 600" ] || fail "a lock the keeper can't open"
 [ "$(stat -c '%U %a' "$DIR/lib.root")" = "root 755" ] || fail "the root directory"
 [ -z "$(ls -A "$DIR/lib.root")" ] || fail "the root directory isn't empty"
-for u in "$ID.service" "$ID-check@x.service"; do
-    systemctl show -p IOReadIOPSMax "$u" | grep -q " 120\$" || fail "$u isn't capped"
-done
+capped() {
+    for u in "$ID.service" "$ID-check@x.service"; do
+        systemctl show -p IOReadIOPSMax "$u" | grep -q " 120\$" || fail "$1: $u isn't capped"
+    done
+}
+capped "a first install"
 echo "ok   a first install"
+
+# A keeper that can't say which disks need a cap.
+printf '#!/bin/sh\nexit 1\n' >"$DIR/built/jkbase-keeper"
+run_install --always 2>"$DIR/said"
+grep -q "a cap set earlier stays" "$DIR/said" || fail "no warning: $(cat "$DIR/said")"
+capped "disk-limits failed"
+install -m0755 "$KEEPER" "$DIR/built/jkbase-keeper"
+echo "ok   a cap outlives a failure to look at the disks"
 
 fill second
 sudo systemctl start "$ID.timer"

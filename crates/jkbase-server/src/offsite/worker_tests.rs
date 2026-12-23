@@ -206,6 +206,7 @@ impl Harness {
         std::fs::write(&tar, &data).unwrap();
         let db = self.store.db_incarnation(id).unwrap().unwrap();
         DbCopy {
+            backup_id: "b".into(),
             project_id: id.into(),
             generation: db.project_generation,
             db_incarnation: db.incarnation,
@@ -384,11 +385,17 @@ async fn a_tar_altered_on_disk_is_not_sent() {
     let copies = h.store.list_backup_copies(&item).unwrap();
     assert_eq!(copies.len(), 1);
 
-    let bad = h.copy_of("p1");
+    let mut bad = h.copy_of("p1");
+    bad.backup_id = h.store.create_db_backup_auto("p1", "t1").unwrap().backup_id;
+    h.store
+        .complete_db_backup("p1", &bad.backup_id, 1, &bad.tar_sha256, "")
+        .unwrap();
     let mut data = std::fs::read(&bad.tar).unwrap();
     data[1000] ^= 1;
     std::fs::write(&bad.tar, data).unwrap();
-    h.worker.round(vec![bad]).await;
+    h.worker.round(vec![bad.clone()]).await;
+    let row = h.store.get_db_backup("p1", &bad.backup_id).unwrap();
+    assert_eq!(row.unwrap().checked_at_ms, None, "the local one is checked");
     assert_eq!(h.provider.bodies("o/").len(), 1, "nothing uploaded");
     assert_eq!(h.store.list_backup_copies(&item).unwrap(), copies);
     assert!(h.work_dir_is_empty());

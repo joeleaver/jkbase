@@ -8,6 +8,9 @@
 //!   engine serves.
 //! - **The marker goes only while no snapshot is staged**: with one there, any respawn would restore
 //!   it over live data.
+//! - **A staged snapshot without the marker is swapped, never removed**: the engine deletes the marker
+//!   first, so it may have been stopped halfway through its data, and only a whole snapshot, that one
+//!   or the new one, mends it.
 //! - **A snapshot is on the disk before anything makes way for it.** The engine deletes its data, then
 //!   copies the snapshot, and starts over from that if the VM is killed in between. It doesn't sync
 //!   what it reads: unsynced, the files could be there and empty.
@@ -80,7 +83,16 @@ pub(crate) async fn handle_db_restore(
     let Ok(permit) = upgrade_permits().clone().try_acquire_owned() else {
         return too_many_db_connections();
     };
-    let bytes = announced_bytes(req.uri());
+    let bytes = match announced_bytes(req.uri()) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            error!(error = %format!("{e:#}"), "db restore refused");
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::from("bad length")))
+                .unwrap();
+        }
+    };
     let client_upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         let _permit = permit;
@@ -114,11 +126,17 @@ pub(crate) async fn handle_db_restore(
         .unwrap()
 }
 
-fn announced_bytes(uri: &hyper::Uri) -> Option<u64> {
-    uri.query()?
-        .strip_prefix(DB_RESTORE_BYTES_QUERY)?
-        .parse()
-        .ok()
+/// How long the host says the archive is; `None` if it doesn't. One we can't read is not "doesn't":
+/// a cut archive would pass for a whole one.
+fn announced_bytes(uri: &hyper::Uri) -> Result<Option<u64>> {
+    let mut said = (uri.query().unwrap_or_default().split('&'))
+        .filter_map(|q| q.strip_prefix(DB_RESTORE_BYTES_QUERY));
+    let Some(bytes) = said.next() else {
+        return Ok(None);
+    };
+    anyhow::ensure!(said.next().is_none(), "two lengths");
+    let bytes = bytes.parse().with_context(|| format!("length {bytes:?}"))?;
+    Ok(Some(bytes))
 }
 
 /// What a restore asks of the database's process.
@@ -273,13 +291,16 @@ impl<E: Engine> Restore<E> {
     }
 
     /// Publish the complete snapshot `incoming` atomically: a partial one can never trigger a
-    /// restore that would brick the DB boot. In this order: see the module's second and third rule.
+    /// restore that would brick the DB boot. In this order: see the module's second to fourth rule.
     async fn stage(&self, incoming: &Path) -> Result<()> {
         const SYNC: &str = "write the backup to the disk";
         self.sync(tree(incoming).context(SYNC)?)
             .await
             .context(SYNC)?;
         let snapshot = self.staging.join("snapshot");
+        if snapshot.exists() && !self.data.join(TAKEN).exists() {
+            return self.swap(incoming, &snapshot).await.context(SYNC);
+        }
         gone(std::fs::remove_dir_all(&snapshot)).context("clear the snapshot staged before")?;
         gone(std::fs::remove_file(self.data.join(TAKEN)))
             .context("clear the mark of the last restore")?;
@@ -293,9 +314,44 @@ impl<E: Engine> Restore<E> {
         published.context(SYNC)
     }
 
+    /// Put the complete snapshot `incoming` in the place of the one staged: there is one at any time.
+    async fn swap(&self, incoming: &Path, snapshot: &Path) -> std::io::Result<()> {
+        exchange(incoming, snapshot)?;
+        let published = self.sync(vec![self.staging.clone()]).await;
+        if published.is_err() {
+            // Said to have failed: what was staged before is again.
+            exchange(incoming, snapshot)?;
+        }
+        // The other one, before the engine needs the room. If it stays, the next restore clears it.
+        let _ = std::fs::remove_dir_all(incoming);
+        published
+    }
+
     async fn sync(&self, paths: Vec<PathBuf>) -> std::io::Result<()> {
         let sync = self.sync.clone();
         tokio::task::spawn_blocking(move || paths.iter().try_for_each(|p| sync(p))).await?
+    }
+}
+
+/// Swap what the names `a` and `b` stand for, in one step.
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (a, b) = (name(a)?, name(b)?);
+    // SAFETY: both names live, NUL-terminated, until it returns. By number: musl has no wrapper.
+    let done = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    match done {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
     }
 }
 

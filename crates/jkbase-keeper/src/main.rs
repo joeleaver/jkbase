@@ -86,17 +86,17 @@ async fn daily(config: &std::path::Path, dry_run: bool) -> Result<ExitCode> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    if dry_run {
-        for line in run::dry_run(&setup, now).await? {
-            println!("{line}");
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
     let checker = VmChecker {
         socket: setup.check_socket.clone(),
         mem_mib: setup.check_mem_mib,
         keep_free: setup.keep_free,
     };
+    if dry_run {
+        for line in run::dry_run(&setup, Some(&checker), now).await? {
+            println!("{line}");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let done = run::run(&setup, Some(&checker), now).await?;
     tracing::info!(
         seq = done.report.seq,

@@ -15,33 +15,46 @@ someone looks: check `systemctl status jkbase-keeper` or the log, or add an `OnF
 1. Lists both buckets: every version, its lock, every record, note and part list. Records come first, then everything,
    so that a copy arriving meanwhile is told from one with files missing.
 2. Extends locks: every kept copy, and all it names, to the day it may go. Never more than 30 days ahead.
-3. Deletes what is due, **if `deletion = true`** and nothing below blocks it.
-4. Checks copies, within the day's limits, the item that has waited longest first.
-5. Writes a signed report for the server, then its own notes.
+3. Checks copies, within the day's limits, the item that has waited longest first. When the check of an item's newest copy comes to
+   nothing, the older one that has waited longest gets a try in the same run. Items whose last check came to nothing share a quarter
+   of the day's hours until all others had their turn.
+4. Writes a signed report naming everything it is about to delete, with the day's alerts and email, then its own notes.
+5. Deletes what that report names, **if `deletion = true`** and nothing below blocks it.
+6. Writes a second report, of what really went, in place of the first.
 
-Killed at any point, the next run carries on. Two runs at once are refused.
+With nothing to delete there is one report. Killed at any point, the next run carries on. Two runs at once are refused.
+
+**Nothing goes untold.** Nothing is deleted before a report naming it is safely on disk, so no failure after that can hide it.
+If the second report is never written, the first one stays, and the next run looks which of the versions it names have gone and
+says so. If the first can't be written, or the notes can't be saved, nothing is deleted that day.
+
+**A report always fits,** whatever is in the buckets, or a server that was broken into could stop the reports with a million
+junk copies. Each part has a size of its own: a run deletes at most a million files and what else it has room to name, and
+the rest goes in later runs. Verdicts and alerts about the items known longest come first; the others are only counted.
 
 **What it deletes:** a copy 30 days after its upload (2 days in the hourly bucket), but never the newest good copy of an
-item, or the newest if none has passed. A deleted project's copies go 30 days after its retire note. A file goes when its
+item. While none has passed, it keeps the newest and every copy that has had no verdict. A deleted project's copies go 30 days after its retire note. A file goes when its
 lock is over and no copy still in the bucket names it.
 
 **What stops all deletion** (locks are still extended, except when the clock is in doubt):
 
 | In the report | What to do |
 |---|---|
-| not every item has been checked since the notes began | Wait. On the first run, or after its notes were lost, it checks every item first. If a check never comes to an end, see "A copy that never gets a verdict" below. |
+| not every item has been checked since the notes began | Wait. On the first run, or after its notes were lost, every item gets its turn first; a check that comes to nothing counts as one. Copies of a kind this keeper can't check hold it up until you **update the keeper** or add them to `discard_records`. |
 | part of a listing or a lock couldn't be read | Nothing, if it is gone the next day. Otherwise check the key's permissions. |
 | a record can't be opened | It is damaged, junk, or written by a newer server: then **update the keeper**. Nobody knows what it names, so nothing at all is deleted. If you are sure it is worthless, add `name@version`, as the report gives it, to `discard_records`. The same goes for a retire note (`t/…`) and for an odd name. |
-| a copy names a **damaged** part list: it isn't there, or its bytes aren't what was sent | Nobody can restore that copy. Look for the cause. Deletion goes on by itself once every run for 7 days has found it so, or sooner if you add the copy to `discard_records`. The report names it daily for as long as the copy is there. |
+| a copy names a **damaged** part list: it isn't there, or its bytes aren't what was sent | Nobody can restore that copy. Look for the cause. Deletion goes on by itself after 7 days in which at least 5 daily runs found it so and none could read it, or sooner if you add the copy to `discard_records`. The report names it daily for as long as the copy is there. |
 | a copy names a part list this keeper **doesn't understand** | Perhaps a newer server's: **update the keeper**. This has no end of its own. If you are sure the copy is worthless, add it to `discard_records`. |
+| a copy names a part list that **couldn't be fetched**, or the copies name too many files | Nothing, if it is gone the next day. If it lasts, check the key's permissions; if the copy is worthless, add it to `discard_records`. |
 | a part list is there and wasn't listed | The provider's listing isn't whole. Nothing, if it is gone the next day; otherwise ask the provider. |
 | a copy that was good now lacks files, or copies are gone whose locks still run | **Someone or something else is deleting.** Look into it before anything else. Once you know why a copy lost files and can do without it, add it to `discard_records`. |
-| a report of what goes couldn't be written | Make room on the disk, or see who owns the report directory. |
+| a report of what goes couldn't be written, or the keeper's notes couldn't be saved | Make room on the disk, or see who owns the report and state directories. |
+| what an earlier run deleted isn't known yet | Nothing: it is settled by the next run that can list both buckets. |
 | no copies at all were found | Wrong bucket, or worse. |
 | the clock disagrees with the provider's, or is before the last run | Set the clock. If a past run had a clock set in the future, move the `notes` file away: everything is then checked again. |
 
 **What `discard_records` does:** that object's own faults no longer stop deletion. A record or note that can't be opened is
-then deleted when 30 days old. A copy that could be opened is still kept by the same rules as any other, with all it can be
+then deleted when 30 days old, unless the provider wouldn't serve it, as then it may be sound. A copy that could be opened is still kept by the same rules as any other, with all it can be
 seen to name.
 
 **Junk can stop deletion.** The server's key can upload anything, so a broken or broken-into server can write records nobody
@@ -50,13 +63,21 @@ can open. That costs money, as old copies stay, but loses nothing. The alert nam
 A copy that can't be checked (below) no longer counts as unchecked, and isn't tried again. The control store's copies can
 be named too: `control-store@version`.
 
-**A copy that never gets a verdict:** its check hangs, dies, runs out of memory, or the copy is of a kind or format newer
-than this keeper. It is never called good or bad, and nothing is concluded from how often it was tried. The report names it
-every day, with the reason and since when, until it is checked, a newer copy of the item is good, or you give it up; the
-item's other copies get their turn meanwhile. Its newest copy is kept, older ones go after their 30 days. Usually this holds
-up nothing. **On the first run, or after lost notes, it holds up all deletion,** without an end of its own: the keeper can't
-tell whether an older copy is the last good one. Mend the cause (update the keeper, give the VM more memory), or add the
-copy to `discard_records`: that ends the wait and deletes nothing by itself.
+**A copy that never gets a verdict:** its check hangs, dies, runs out of memory, or the copy is of a format newer than this
+keeper. It is never called good or bad, and nothing is concluded from how often it was tried.
+
+- **Told:** the report has a line for each such item every day, with the newest such copy, the reason and since when, until a copy
+  of the item is good or you give those up.
+- **Kept:** while the item has no good copy, all its copies without a verdict stay, also past their 30 days, as any of them may be
+  the only one that restores. The report says how many. Nobody else's deletions wait for that.
+- **It ends** when a check works: once a copy is good, the older ones go at their time, or up to 30 days later, when their locks run out:
+  a kept copy's lock is extended like the newest good one's, from the day a check of the item first came to nothing.
+  So mend the cause (update the keeper, give the VM more memory). If a database can't be checked at all, its copies pile up, one a day:
+  `run --dry-run` names each one kept for this, to add to `discard_records`. Its newest copy stays all the same.
+
+**A kind of copy this keeper can't check** at all is told daily too, but only its newest copy is kept; older ones go after their 30 days,
+or each new kind would pile up. On the first run, or after lost notes, it holds up all deletion, as an older copy may be the last good
+one: update the keeper, or add its copies to `discard_records`, which ends the wait and deletes nothing by itself.
 
 ## Keys
 
@@ -116,7 +137,7 @@ sudo install -m 0600 -o jkbase-keeper -g jkbase-keeper /dev/null /etc/jkbase-kee
 The script also turns on the check VM's socket. It starts nothing else, and doesn't enable the keeper. If the state directory
 or the engine's layers are on a spinning disk, it caps the I/O of both units there (`10-disk.conf` in each unit's `.d`), with
 the builds' numbers ([build-io-priority-design.md](build-io-priority-design.md)): 60 MiB/s and 120 requests a second each way.
-Run it again after moving either to another disk.
+Run it again after moving either to another disk. If it can't tell which disks they are on, it warns and leaves a cap set earlier as it is.
 
 `/etc/jkbase-keeper/config.toml`, owned by root, mode 0644:
 
@@ -199,7 +220,9 @@ and damaged copies of every kind, and misbehaving guests, in real VMs on a devel
 - `systemctl status jkbase-keeper` and `journalctl -u jkbase-keeper`. A run ends with an error if there is anything to look
   at, and each reason is one line in the log and in the report.
 - **Large deletions** go through without asking, but the report carries an email the same day, up to 30 days before anything
-  goes: over 10% of the items or bytes, or over twice the usual day's growth.
+  goes: over 10% of the items or bytes, or over twice the usual day's growth. No email is lost to a crash; it may come twice.
+- "An earlier run was cut off, or got no clear answer" means the report before didn't have the last word on what was deleted.
+  This one has.
 - **Moving it to another machine:** its keys and `/var/lib/jkbase-keeper`. Without the notes it deletes nothing until it
   has checked every item again.
 - `/var/lib/jkbase-keeper/work` holds a copy's plaintext while it is checked. The next run clears what a killed one left.

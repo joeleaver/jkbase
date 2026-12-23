@@ -46,7 +46,10 @@ const HEADS: [&str; 3] = [names::RECORDS, names::RETIRE_NOTES, names::CONTROL_ST
 
 /// Everything in both buckets.
 pub async fn scan(s: &Setup, work: &Path) -> Inventory {
-    let mut inv = Inventory::default();
+    let mut inv = Inventory {
+        hourly_listed: s.hourly.is_none(),
+        ..Inventory::default()
+    };
     let mut heads = Vec::new();
     let mut early = list_heads(s, &mut inv.gaps).await;
     for (side, s3) in sides(s) {
@@ -60,7 +63,7 @@ pub async fn scan(s: &Setup, work: &Path) -> Inventory {
         let listed = s3.for_each_version_page("", &mut page).await;
         match listed {
             Ok(()) if side == Side::Nightly => inv.nightly_listed = true,
-            Ok(()) => {}
+            Ok(()) => inv.hourly_listed = true,
             Err(e) => inv
                 .gaps
                 .push(format!("bucket {} couldn't be listed: {e}", s3.bucket())),
@@ -72,6 +75,9 @@ pub async fn scan(s: &Setup, work: &Path) -> Inventory {
     }
     if early.iter().any(|(side, _)| *side == Side::Nightly) {
         inv.nightly_listed = false;
+    }
+    if early.iter().any(|(side, _)| *side == Side::Hourly) {
+        inv.hourly_listed = false;
     }
     if !early.is_empty() && inv.gaps.is_empty() {
         inv.gaps.push(format!(
@@ -355,6 +361,8 @@ struct Wanted {
     listed: bool,
     /// A copy that isn't late names it, so if it is there the listing should have shown it.
     due: bool,
+    /// Only copies a person gave up name it.
+    given_up: bool,
 }
 
 fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Option<Opened>) {
@@ -380,6 +388,7 @@ fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Opt
                 missing: 0,
                 late,
                 discarded,
+                uncheckable: false,
                 gone: false,
             });
             return;
@@ -401,6 +410,19 @@ fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Opt
                 key: h.key,
                 at: h.at,
                 why,
+                unfetched: false,
+                gone: false,
+            });
+            return;
+        }
+        Some(Opened::Gap(why)) if discarded => {
+            inv.unreadable.push(Unreadable {
+                discarded,
+                side: h.side,
+                key: h.key,
+                at: h.at,
+                why,
+                unfetched: true,
                 gone: false,
             });
             return;
@@ -420,6 +442,7 @@ fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Opt
         missing: 0,
         late,
         discarded,
+        uncheckable: false,
         gone: false,
     };
     for f in &r.files {
@@ -435,7 +458,7 @@ fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Opt
         }
         // Asked for also if it wasn't listed: what it names may be old, and must not go.
         if f.role == FileRole::PartList {
-            c.lists.push(lists.want(inv, h.side, f, found, !late));
+            c.lists.push(lists.want(inv, &c, f, found));
         }
     }
     inv.copies.push(c);
@@ -447,19 +470,14 @@ fn resolve(inv: &Inventory, side: Side, f: &FileRef) -> Option<u32> {
 }
 
 impl Lists {
-    /// The list `f`, listed as `found` or not, that a copy in `side` names.
-    fn want(
-        &mut self,
-        inv: &mut Inventory,
-        side: Side,
-        f: &FileRef,
-        found: Option<u32>,
-        due: bool,
-    ) -> u32 {
+    /// The list `f`, listed as `found` or not, that the copy `c` names.
+    fn want(&mut self, inv: &mut Inventory, c: &CopyView, f: &FileRef, found: Option<u32>) -> u32 {
+        let (side, due) = (c.side, !c.late);
         let id = ref_id(f);
         if let Some((list, wanted)) = self.known.get(&id) {
             if let Some(w) = wanted {
                 self.wanted[*w].due |= due;
+                self.wanted[*w].given_up &= c.discarded;
             }
             return *list;
         }
@@ -480,6 +498,7 @@ impl Lists {
                     file: f.clone(),
                     listed: found.is_some(),
                     due,
+                    given_up: c.discarded,
                 });
                 (ListState::Read, Some(self.wanted.len() - 1))
             }
@@ -518,7 +537,11 @@ fn unread(e: Error) -> ListState {
     }
 }
 
-async fn expand(s: &Setup, work: &Path, inv: &mut Inventory, lists: Lists) {
+async fn expand(s: &Setup, work: &Path, inv: &mut Inventory, mut lists: Lists) {
+    // In order, so that if there are too many files it is always the same lists that aren't read:
+    // those of copies given up, then the largest. Giving up the copies named makes room.
+    let order = |w: &Wanted| (w.given_up, w.file.sealed_size);
+    lists.wanted.sort_by_key(order);
     let mut total: usize = inv.lists.iter().map(|l| l.files.len()).sum();
     let mut reads = futures_util::stream::iter(lists.wanted)
         .map(|w| async move {
@@ -529,13 +552,13 @@ async fn expand(s: &Setup, work: &Path, inv: &mut Inventory, lists: Lists) {
             }
             (w, r)
         })
-        .buffer_unordered(LIST_READS);
+        .buffered(LIST_READS);
     while let Some((w, r)) = reads.next().await {
         let l = &mut inv.lists[w.list as usize];
         let entries = match r {
             Ok(e) if total + e.len() <= MAX_REFS => e,
             Ok(_) => {
-                inv.gaps.push("the copies name too many files".into());
+                l.state = ListState::Unfetched("the copies name too many files".into());
                 continue;
             }
             Err(e) if !w.listed && is_absent(&e) => {
@@ -547,9 +570,7 @@ async fn expand(s: &Setup, work: &Path, inv: &mut Inventory, lists: Lists) {
                 continue;
             }
             Err(e) => {
-                let name = names::object(&w.file.id);
-                inv.gaps
-                    .push(format!("part list {name} couldn't be fetched: {e}"));
+                l.state = ListState::Unfetched(e.to_string());
                 continue;
             }
         };

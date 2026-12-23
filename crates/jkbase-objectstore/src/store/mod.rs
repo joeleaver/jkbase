@@ -11,7 +11,7 @@
 //! - `ids`, `validate`: id/time helpers and bucket/key/upload-id validation.
 //! - `restore`: what a hand restore from the off-host backup asks of a staged root.
 //! - `tier`, `tier_types`: the slow tier's API and types; `backup`, `backup_types`: the
-//!   off-host backup's.
+//!   off-host backup's; `warm`: the index read ahead of its snapshot.
 
 mod backup;
 mod backup_types;
@@ -29,6 +29,7 @@ mod tier_types;
 mod types;
 mod upload;
 mod validate;
+mod warm;
 
 #[cfg(feature = "test-support")]
 pub use backup::test_support::ReadFault;
@@ -138,6 +139,8 @@ impl ObjectStore {
             tier: Default::default(),
             #[cfg(feature = "test-support")]
             faults: Default::default(),
+            #[cfg(feature = "test-support")]
+            warm_hold: Default::default(),
         });
         inner.set_tier(opts);
         *slot = Arc::downgrade(&inner);

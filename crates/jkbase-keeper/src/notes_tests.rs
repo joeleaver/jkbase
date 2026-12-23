@@ -20,8 +20,8 @@ fn some() -> Notes {
         unix: NOW,
         why: None,
     };
-    n.record(&copy(1), checked(true));
-    n.record(&copy(2), checked(false));
+    n.record(Subject::ControlStore, &copy(1), checked(true));
+    n.record(Subject::ControlStore, &copy(2), checked(false));
     n
 }
 
@@ -37,9 +37,11 @@ fn notes_come_back_as_written() {
         parts: vec![([1; 16], 5), ([10; 16], u64::MAX)],
         mains: [(Subject::ControlStore, 9)].into(),
     };
-    assert!(store.load_baseline().is_none());
+    assert!(store.load_baseline().unwrap().is_none());
     store.save_baseline(&b).unwrap();
-    assert_eq!(store.load_baseline(), Some(b));
+    assert_eq!(store.load_baseline().unwrap(), Some(b));
+    std::fs::write(d.path().join("baseline"), "torn").unwrap();
+    assert!(store.load_baseline().unwrap().is_none());
 }
 
 /// Cut short anywhere, or one bit changed anywhere: lost, never other facts.
@@ -80,7 +82,7 @@ fn a_verdict_replaces_the_last_but_once_good_is_remembered() {
         unix: NOW,
         why: Some("x".into()),
     };
-    n.record(&copy(1), bad);
+    n.record(Subject::ControlStore, &copy(1), bad);
     let known = n.verdicts()[&copy(1)];
     assert_eq!((known.good, known.ever_good), (Some(false), true));
 }
@@ -163,7 +165,7 @@ fn a_check_without_a_verdict_is_remembered_until_one_comes() {
         unix: 300,
         why: None,
     };
-    n.record(&copy, good.clone());
+    n.record(Subject::ControlStore, &copy, good.clone());
     assert_eq!(n.copies[&copy].unsure, None);
     // What it was found to be stands when a later check comes to nothing.
     n.unsure(&copy, 400, "no room".into());

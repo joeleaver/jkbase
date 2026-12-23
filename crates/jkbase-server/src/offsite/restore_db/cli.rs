@@ -480,6 +480,12 @@ fn list(out: &mut dyn Write, control: &Store, backups: &BackupStore, project: &s
         let id = backup_id(c);
         let file = backups.committed_path(project, &id)?;
         let here = match control.get_db_backup(project, &id)? {
+            Some(b) if b.is_damaged() && file.exists() => {
+                format!(
+                    ", here as {id} but DAMAGED: move {} away, then bring it back again",
+                    file.display()
+                )
+            }
             Some(b) if b.status == BackupStatus::Complete && file.exists() => {
                 format!(", here as {id}")
             }

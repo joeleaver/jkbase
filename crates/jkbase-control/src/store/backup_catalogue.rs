@@ -29,7 +29,7 @@
 
 use super::*;
 use jkbase_backup::{ItemId, ItemKind};
-use jkbase_common::backup::LATE_AFTER_SECS;
+use jkbase_common::backup::{LATE_AFTER_SECS, OutOfTime};
 
 /// A remote object, exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +59,9 @@ pub struct BackupItem {
     /// Only noted as due: no copy was ever started, so nothing off-host names it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub noted: bool,
+    /// Nightly copies dropped since the last finished one ([`Store::note_copy_out_of_time`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of_time: Option<OutOfTime>,
 }
 
 /// One copy sent: its record, exactly.
@@ -188,7 +191,7 @@ pub fn db_item_what(incarnation: &str) -> String {
     format!("managed-db:{incarnation}")
 }
 
-fn read_item(
+pub(super) fn read_item(
     table: &impl ReadableTable<&'static str, &'static [u8]>,
     id: &ItemId,
 ) -> Result<Option<BackupItem>> {
@@ -305,6 +308,7 @@ fn find_or_make(
         retired_unix: None,
         retire_note: None,
         noted,
+        out_of_time: None,
     };
     txn.open_table(BACKUP_ITEMS)?
         .insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;
@@ -504,8 +508,9 @@ impl Store {
         let sent_unix = now_unix();
         let txn = self.db.begin_write()?;
         {
-            let row = read_item(&txn.open_table(BACKUP_ITEMS)?, item)?
-                .with_context(|| format!("no backup item {item}"))?;
+            let mut items = txn.open_table(BACKUP_ITEMS)?;
+            let mut row =
+                read_item(&items, item)?.with_context(|| format!("no backup item {item}"))?;
             anyhow::ensure!(
                 !row.noted,
                 "backup item {item} was only noted: its delete would send no retire note"
@@ -545,6 +550,9 @@ impl Store {
             copies.insert(key.as_str(), serde_json::to_vec(&copy)?.as_slice())?;
             txn.open_table(BACKUP_COPIES_SENT)?
                 .insert(sent_key.as_str(), &[][..])?;
+            if schedule == CopySchedule::Nightly && row.out_of_time.take().is_some() {
+                items.insert(item.to_hex().as_str(), serde_json::to_vec(&row)?.as_slice())?;
+            }
         }
         txn.commit()?;
         Ok(())

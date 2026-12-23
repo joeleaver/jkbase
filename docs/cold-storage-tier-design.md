@@ -268,7 +268,7 @@ uses nothing else on the machine, so it can move to another one later by moving 
    Tenants wrote these bytes, so they are only opened inside a throwaway microVM ([below](#how-a-copy-is-opened)). Checks run one at a time, at the lowest disk and CPU priority, so
    customers' sites don't slow down.
 3. **Kept.** A copy is kept for 30 days after its upload. **The newest good copy of each item is kept however old it is**, or the
-   newest copy if none has ever passed (then also the newest not found bad). So backups that fail, stop or turn out bad never push out the last good one. (Today's
+   newest copy if none has ever passed (then also the newest not found bad, and every copy no check could judge: any may be the only one that restores). So backups that fail, stop or turn out bad never push out the last good one. (Today's
    `prune_db_backups` also ignores age, but it counts backups nobody has checked.) Each day the keeper
    extends the lock on the record and every file a kept copy names, to the day that copy may go. For the newest good copy that is always 30 days ahead.
 4. **Retired.** When a project, database or disk is deleted, the host writes a **retire note** for the item, unless no copy of it was ever started. Missing copies never
@@ -319,6 +319,12 @@ tenant, or the project itself if it has none), then among that owner's projects:
 - One step of a copy can't be cut short: writing the staged index, sorting its parts, or uploading it. An upload cut off would only start again. These steps grow
   with the project's index, which its object quota limits (1,000,000 by default); [how long they take](#index-copy-times) is below. An owner whose turn takes
   two whole turns or more sits out the extra ones.
+
+- Just before the snapshot the live index is read once from start to end, so that the snapshot's walk in key order finds it in memory: on a hard disk those random reads are nearly all
+  of a copy's time. Only if the index is at most a quarter of `MemAvailable`, as the snapshot's own copy may take as much again and other tenants' files are cached in the same memory; without
+  a lock, and no longer than the turn lasts. Without it the snapshot is only slower. If the turn ends first and the copy has no place to wait in, it queues for one without a snapshot, which
+  would only be dropped. The job's idle disk priority is little protection from the read: it lets others' queued requests go first, but not before those the disk already has, and
+  [made no measurable difference for builds](build-io-priority-design.md).
 
 <a id="index-copy-times"></a>Measured on a development machine with an NVMe disk, and no network between it and the provider's stand-in:
 
@@ -400,6 +406,9 @@ We haven't measured it.
 two days, or none within two days of its first falling due. Both times are in the catalogue, so restarts don't reset them.
 A time more than 10 minutes in the future, from a clock that was ahead and then set right, is ignored: it puts off neither the report nor the next copy, and doesn't count against the
 copies allowed a day. So one such correction allows at most one more day's copies. `late_copies` returns the same list for a later alert or the console.
+A nightly copy dropped for not finishing within a day of its snapshot is counted in the catalogue until one is finished: the error and `jkbase backup` then say how many didn't, and how many files
+the project had. The count doesn't say why: the project may be too large, or the provider or the server too slow. Copies lost to a server restart, or dropped for want of a place to wait in, are
+not counted; the project is still reported once late.
 
 **Nor do files wait in silence.** A nightly copy finishes without the files still queued, so it isn't late however long they wait. The project's index therefore keeps, for each file,
 since when it has held something that is not backed up. Overwriting it doesn't start that anew, so a file that changes too often ever to be sent looks as old as it is. It ends when
@@ -422,7 +431,7 @@ A wrong nightly lock stops everything, and database copies wait for the first ro
 
 **How often things are checked.** Indexes and the control store: every nightly copy. Segments and message bodies: once on arrival, then once a year.
 Databases, disks and mail trees: the first copy, then one a week, because each check reads the whole copy back. If one fails, the keeper alerts and tries
-the newest copy again the next day. So the newest good copy of a healthy item is at most about a week old. Weekly checks cost about $0.59 a month per TB of nightly copies kept.
+the newest copy again the next day. If a check comes to nothing, a second copy of the item, the one that has waited longest, is tried the same day. So the newest good copy of a healthy item is at most about a week old. Weekly checks cost about $0.59 a month per TB of nightly copies kept.
 The keeper alerts when an item has no new copy for two days, or no good one for ten.
 **A check isn't a restore:** mail's go-live still needs one full restore done by hand, using only the recovery key, and we repeat that twice a year.
 
@@ -439,7 +448,7 @@ would then be the user that holds the keys that open and delete backups; and a r
 **The answer is the tenant's word.** A copy that takes over its VM can call itself good, and no more: the answer is a fixed block, read by hand, and counts only
 for the copy that VM was given. Anything that isn't exactly an answer, and a VM that hangs, dies, runs out of memory or never starts, is "could not tell".
 So is the engine being killed at any point, and any table, field or format this version doesn't know. None of that is ever recorded as good or bad:
-a person is told every day until a check comes to an end, and only a person can give such a copy up (docs/keeper.md).
+a person is told every day until a check comes to an end. Until the item has a good copy such copies are all kept, however old, and only a person can give one up (docs/keeper.md).
 
 | Kind | Good means |
 |---|---|
@@ -463,7 +472,7 @@ is caught, for every kind, by the SHA-256 of each file before it is opened.
   lists are its own, in the hourly bucket, and the nightly ones, in the nightly bucket. The keeper expands every list as if the record named its parts.
 - **Its own notes:** what passed, and when. If it loses them, it deletes nothing until every item has been checked again.
 - **Nothing, when in doubt.** It also deletes nothing if any part of a listing is missing, if a record can't be opened (until a person gives that one up in its config),
-  if a copy's part list can't be read (one that is damaged, so that nobody could restore the copy, for 7 days; one the keeper doesn't understand, until it is updated or a person gives the copy up),
+  if a copy's part list can't be read (one that is damaged, so that nobody could restore the copy, for 7 days and at least 5 looks; one the keeper doesn't understand, until it is updated or a person gives the copy up),
   if a copy that was good has lost files, if a copy is gone whose lock still runs, or if its clock and OVH's differ by over 10 minutes. With the clock in doubt it extends nothing either.
 
 **If the server has a bug,** or someone breaks into a part of it that isn't root, such as the mail service, it can add bad copies and false notes but can't delete anything:
@@ -474,6 +483,7 @@ is caught, for every kind, by the SHA-256 of each file before it is opened.
   the note is ignored and we are alerted.
 - **Large deletions go through without asking, but send an email.** Joe chose not to approve them (2026-12-17). Each day the keeper adds up what is newly due to
   go. Over 10% of the items or bytes in the newest good copies, or more than double the usual growth (a month's mean, at least 1% of what is kept, once there is a week of it), sends one email that day, up to 30 days before anything is deleted.
+- **Nothing goes untold:** a signed report naming what is about to go is on disk before the first deletion, whatever fails afterwards ([keeper.md](keeper.md)).
 - One switch stops all deletion while we investigate. Locks keep being extended.
 
 **If someone breaks into jkbase-server, or gets root any other way,** they can stop new backups, send false emails, read the backups, and delete each file when its lock runs out.

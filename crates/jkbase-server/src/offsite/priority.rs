@@ -1,5 +1,6 @@
-//! The backup job yields the machine to tenants: its thread runs at nice 19 and in the idle
-//! I/O class, set on the thread itself before its runtime starts. Linux keeps both per thread
+//! The backup job, and the thread that checks local database backups, yield the machine to
+//! tenants: such a thread runs at nice 19 and in the idle I/O class, set on the thread itself
+//! before its runtime starts. Linux keeps both per thread
 //! and a new thread inherits them from the one that spawns it, so the blocking-pool threads
 //! that seal and compress (spawned from this runtime's thread) are low priority too, while
 //! the rest of the server is untouched.

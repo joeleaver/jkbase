@@ -111,42 +111,101 @@ async fn a_bad_part_list_does_not_stop_deletion_for_ever() {
     }
 }
 
-/// A look that fails for another reason in between doesn't start the week anew, and a list that
-/// can be read again does.
-#[tokio::test]
-async fn the_week_counts_whole_looks_only() {
+/// A world with a part list that can be made unreadable and readable again.
+async fn with_a_list() -> (World, String, Sent) {
     let mut w = World::new().await;
     // Never called good, or the second time would be a loss.
     w.reader.unknown = Some(CopyKind::Item(ItemKind::Files));
     // The first run ends the wait for every item to be checked.
-    w.database(ItemId::random(), "good").await;
+    let other = w.database(ItemId::random(), "good").await;
     w.keep().await;
     let item = ItemId::random();
     let part = w.file("part", FileRole::Part).await;
     let list = w.list(std::slice::from_ref(&part)).await;
     let key = names::object(&list.id);
     w.files(item, 1, list, std::slice::from_ref(&part)).await;
-    let flip = |w: &World| {
-        let mut s = w.provider.lock();
-        let o = s.objects.iter_mut().find(|o| o.key == key).unwrap();
-        *o.body.last_mut().unwrap() ^= 1;
-    };
-    flip(&w);
-    w.quiet(3).await;
-    let refused = key.clone();
+    (w, key, other)
+}
+
+fn flip(w: &World, key: &str) {
+    let mut s = w.provider.lock();
+    let o = s.objects.iter_mut().find(|o| o.key == key).unwrap();
+    *o.body.last_mut().unwrap() ^= 1;
+}
+
+/// Refuse every download of `key`, or every look at its lock.
+fn refuse(w: &World, key: &str, lock: bool) {
+    let key = key.to_string();
     w.provider.lock().faults = Some(Box::new(move |_, m, p, q| {
-        let hit = m == Method::GET && p.ends_with(&refused) && !q.contains("retention");
+        let hit = m == Method::GET && p.ends_with(&key) && q.contains("retention") == lock;
         hit.then_some(Fault::Refuse)
     }));
+}
+
+/// A look at which the list couldn't be fetched doesn't start the week anew, and one that could
+/// read it does.
+#[tokio::test]
+async fn the_week_counts_damaged_looks_only() {
+    let (mut w, key, _) = with_a_list().await;
+    flip(&w, &key);
+    w.quiet(3).await;
+    refuse(&w, &key, false);
     assert!(!on(&w.quiet(1).await));
     w.provider.lock().faults = None;
     assert!(!on(&w.quiet(3).await));
     assert!(on(&w.quiet(1).await));
-    flip(&w);
+    flip(&w, &key);
     assert!(on(&w.quiet(1).await));
-    flip(&w);
+    flip(&w, &key);
     assert!(!on(&w.quiet(7).await));
     assert!(on(&w.quiet(1).await));
+}
+
+/// Two damaged looks a week apart are no week of them: not if nobody looked in between, and not
+/// if the list was read in between, on a day when something else was wrong.
+#[tokio::test]
+async fn two_looks_are_no_week() {
+    for off in [true, false] {
+        let (mut w, key, other) = with_a_list().await;
+        flip(&w, &key);
+        assert!(!on(&w.quiet(1).await));
+        if off {
+            w.tick(8 * DAY);
+        } else {
+            flip(&w, &key);
+            refuse(&w, &other.files[0].0, true);
+            assert!(!on(&w.quiet(6).await));
+            w.provider.lock().faults = None;
+            flip(&w, &key);
+            w.tick(DAY);
+        }
+        let done = w.keep().await;
+        assert!(!on(&done) && told(&done, "damaged part list"), "off {off}");
+        assert_eq!(on(&w.quiet(3).await), off);
+    }
+}
+
+/// What the provider won't serve stops deletion until a person gives the copy up; and that
+/// deletes nothing sooner.
+#[tokio::test]
+async fn a_list_or_record_never_served_ends_when_a_person_gives_it_up() {
+    for record in [true, false] {
+        let (mut w, list, _) = with_a_list().await;
+        let copy = w.sent.last().unwrap().clone();
+        let key = if record { &copy.name.record } else { &list };
+        refuse(&w, key, false);
+        let done = w.quiet(10).await;
+        assert!(!on(&done) && told(&done, &copy.name.record), "{record}");
+        w.setup
+            .discard
+            .insert(at(&copy.name.record, &copy.name.version_id));
+        let done = w.quiet(1).await;
+        assert!(on(&done), "{record}: {:?}", done.report.deletion);
+        assert!(w.there(&copy));
+        w.provider.lock().faults = None;
+        w.quiet(1).await;
+        assert!(w.whole(&copy));
+    }
 }
 
 /// A copy once good loses a file: only a person can say that this is all right, and when they
@@ -210,22 +269,29 @@ async fn odd_names_stop_deletion_and_not_the_report() {
 
 /// What goes must be told: no report, no deletion.
 #[tokio::test]
-async fn nothing_goes_if_no_report_of_it_can_be_written() {
+async fn nothing_goes_if_no_report_can_be_written() {
     let mut w = World::new().await;
     let db = ItemId::random();
     let old = w.database(db, "good 1").await;
     w.keep().await;
     w.tick(DAY);
     w.database(db, "good 2").await;
-    // In the way of the trial, not of the report.
-    let block = w.setup.report_dir.join("rehearsal");
-    std::fs::create_dir(&block).unwrap();
-    let done = w.quiet(35).await;
-    assert!(!on(&done) && told(&done, "a report"));
+    w.setup.deletion = false;
+    w.quiet(35).await;
+    w.setup.deletion = true;
+    w.tick(DAY);
+    // In the way of any report of this run.
+    let blocks = (0..2).map(|n| w.setup.report_dir.join(format!("{:020}.new", w.now + n)));
+    for b in blocks.clone() {
+        std::fs::create_dir(b).unwrap();
+    }
+    assert!(w.go().await.is_err());
     assert!(w.there(&old) && w.provider.lock().deleted.is_empty());
-    std::fs::remove_dir(&block).unwrap();
+    for b in blocks {
+        std::fs::remove_dir(b).unwrap();
+    }
     assert!(on(&w.quiet(1).await));
-    assert!(!w.there(&old) && !block.exists());
+    assert!(!w.there(&old));
 }
 
 /// No scratch space: locks are still extended, and nothing is judged or deleted.

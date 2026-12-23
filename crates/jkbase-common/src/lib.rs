@@ -61,6 +61,15 @@ pub const DB_RESTORE_REPEATS_HEADER: &str = "x-jkbase-db-restore-repeats";
 /// follows, whose end alone doesn't show that it is whole. Not sent by an older server.
 pub const DB_RESTORE_BYTES_QUERY: &str = "bytes=";
 
+/// After how long the server gives up restoring a managed-DB backup of `bytes`. Two hours for the
+/// guest's part, sending included; on top, the up to four times the host reads the whole file to
+/// check it: twice before it wakes the VM and, if the file changed as it was sent, twice after. At
+/// 4 MiB/s, what a busy hard disk leaves one reader.
+pub fn db_restore_limit(bytes: u64) -> std::time::Duration {
+    const READS: u64 = 4;
+    std::time::Duration::from_secs(2 * 60 * 60 + READS * (bytes / (4 << 20)))
+}
+
 /// The path segment that names the agent's host-only control namespace (`/_jkbase/health`,
 /// `/logs`, `/sync`, `/resync-clock`, `/db*`). The host reaches these by connecting straight to
 /// the VM; they are never a public address. The public proxy refuses ANY request whose first

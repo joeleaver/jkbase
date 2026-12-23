@@ -500,7 +500,7 @@ a private/on-prem edge, `--ca-file` *adds* a trust anchor — it's never a skip-
 ### Backups & restore
 
 Backups run **automatically nightly** and can be taken on demand. The newest 14 are retained (hard
-ceiling 30 per project). One that fails is tried again after half an hour, then after pauses that grow to a day:
+ceiling 45 per project). One that fails is tried again after half an hour, then after pauses that grow to a day:
 
 ```bash
 jkbase db backup                 # take one now (blocks until complete)
@@ -508,6 +508,11 @@ jkbase db backups                # list: id, created, size, status; and how the 
 jkbase db restore <backup_id>    # DESTRUCTIVE overwrite — prompts for the project name (--force to skip),
                                  # then waits and says how it ended
 ```
+
+The server keeps a checksum of each backup and holds the file against it: weekly, and before every restore, which changes
+nothing if the file isn't what was stored. Such a backup is listed as `damaged` and can't be restored; it takes no good one's
+place, and is checked once more before it is deleted. One from before checksums were kept is listed as `unchecked`, and can
+be restored.
 
 ### End-user auth & rules (the Firestore-style path)
 

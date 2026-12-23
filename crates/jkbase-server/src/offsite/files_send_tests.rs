@@ -102,7 +102,8 @@ pub(crate) fn copy_parts(path: &std::path::Path) -> Vec<jkbase_objectstore::View
 /// Run `work` with the clock stopped, and moved on by `by` while the provider holds an upload:
 /// the first one after `pass` more. So what outlasts what is the test's to say, however slow
 /// the machine. Fails if `work` ends with nothing held. `by` stays under the client's two-minute
-/// read timeout, which runs on the same clock.
+/// read timeout, which runs on the same clock: past it the client waits to try again, on a clock
+/// that no longer moves. Whatever never ends fails after a minute of real time.
 pub(crate) async fn with_held_put<T>(
     s3: &FakeS3,
     pass: usize,
@@ -123,8 +124,10 @@ pub(crate) async fn with_held_put<T>(
         std::future::pending().await
     };
     // A stopped clock jumps to the next timer whenever every task waits: this one never does.
+    let since = std::time::Instant::now();
     let awake = async {
         loop {
+            assert!(since.elapsed().as_secs() < 60, "the work never ended");
             tokio::task::yield_now().await;
         }
     };

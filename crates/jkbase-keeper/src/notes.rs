@@ -12,7 +12,8 @@
 //! kept aside for a person, not overwritten.
 
 use crate::growth::{Baseline, Growth};
-use crate::rules::{Known, Verdicts};
+use crate::rules::{Known, Looks, Verdicts};
+use crate::steps::step;
 use crate::view::{Inventory, ListState};
 use anyhow::{Context, Result};
 use jkbase_backup::report::{CopyName, Subject};
@@ -72,10 +73,12 @@ pub struct Notes {
     #[serde(with = "as_list")]
     pub tried: HashMap<Subject, u64>,
     pub growth: Growth,
-    /// Copies in either bucket that name a damaged part list, and since when every whole look
-    /// at the buckets has found it so.
+    /// Copies in either bucket that name a damaged part list, and how often that was seen.
     #[serde(with = "as_list", default)]
-    pub unread: HashMap<CopyName, u64>,
+    pub unread: HashMap<CopyName, Looks>,
+    /// When a copy of each item was first called good ([`crate::alerts::by_standing`]).
+    #[serde(with = "as_list", default)]
+    pub since: HashMap<Subject, u64>,
 }
 
 /// Maps whose keys aren't strings, as sorted lists of pairs.
@@ -112,6 +115,7 @@ impl Notes {
             tried: HashMap::new(),
             growth: Growth::default(),
             unread: HashMap::new(),
+            since: HashMap::new(),
         }
     }
 
@@ -119,17 +123,21 @@ impl Notes {
         let known = |n: &CopyNote| Known {
             good: n.checked.as_ref().map(|c| c.good),
             ever_good: n.ever_good,
-            unread_since: None,
+            unsure: n.unsure.is_some(),
+            unread: None,
         };
         let copies = self.copies.iter();
         let mut all: Verdicts = copies.map(|(k, n)| (k.clone(), known(n))).collect();
-        for (k, since) in &self.unread {
-            all.entry(k.clone()).or_default().unread_since = Some(*since);
+        for (k, looks) in &self.unread {
+            all.entry(k.clone()).or_default().unread = Some(*looks);
         }
         all
     }
 
-    pub fn record(&mut self, copy: &CopyName, checked: Checked) {
+    pub fn record(&mut self, subject: Subject, copy: &CopyName, checked: Checked) {
+        if checked.good {
+            self.since.entry(subject).or_insert(checked.unix);
+        }
         let n = self.copies.entry(copy.clone()).or_default();
         n.ever_good |= checked.good;
         n.checked = Some(checked);
@@ -159,6 +167,7 @@ impl Store {
     /// (not in a dry run, which changes nothing).
     pub fn load(&self, keep_aside: bool) -> Result<(Notes, Option<String>)> {
         let path = self.dir.join("notes");
+        step("read the notes").context("reading the keeper's notes")?;
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -191,9 +200,19 @@ impl Store {
         replace(&self.dir.join("notes"), 0o600, &wrap(&body)).context("saving the keeper's notes")
     }
 
-    pub fn load_baseline(&self) -> Option<Baseline> {
-        let bytes = std::fs::read(self.dir.join("baseline")).ok()?;
-        let body = unwrap(&bytes)?;
+    /// `None` if there is none, or it is damaged: then only a new one ends that.
+    pub fn load_baseline(&self) -> Result<Option<Baseline>> {
+        step("read the baseline")?;
+        let bytes = match std::fs::read(self.dir.join("baseline")) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self::baseline(&bytes))
+    }
+
+    fn baseline(bytes: &[u8]) -> Option<Baseline> {
+        let body = unwrap(bytes)?;
         let line = body.iter().position(|b| *b == b'\n')?;
         let mains: Vec<(Subject, u64)> = serde_json::from_slice(&body[..line]).ok()?;
         let parts = body[line + 1..].chunks_exact(24).map(|e| {
@@ -244,24 +263,29 @@ fn unwrap(bytes: &[u8]) -> Option<&[u8]> {
 pub fn replace(path: &Path, mode: u32, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("no directory")?;
     let tmp = path.with_extension("new");
-    let put = write_synced(&tmp, mode, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    let put = write_synced(&tmp, mode, bytes)
+        .and_then(|()| step("put a file in place"))
+        .and_then(|()| std::fs::rename(&tmp, path));
     if let Err(e) = put {
         // On a full disk what was written of it is in the way of everything else.
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
+    step("sync a directory")?;
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
 /// A new file at `path`, in place of any left there, on disk when this returns.
-pub(crate) fn write_synced(path: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()> {
+fn write_synced(path: &Path, mode: u32, bytes: &[u8]) -> std::io::Result<()> {
     let _ = std::fs::remove_file(path);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
         .open(path)?;
+    // As on a disk that fills up: the file is there, and not what was to be in it.
+    step("write a file")?;
     f.write_all(bytes)?;
     f.sync_all()
 }
@@ -302,6 +326,7 @@ impl PartLog {
     fn open(path: &Path, now: u64) -> Result<Self> {
         let today = (now / crate::view::DAY) as u32;
         let mut bytes = Vec::new();
+        step("read the log of parts")?;
         match std::fs::File::open(path) {
             Ok(mut f) => drop(f.read_to_end(&mut bytes)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -335,6 +360,7 @@ impl PartLog {
         let mut e = [0; ENTRY];
         e[..16].copy_from_slice(&id);
         e[16..].copy_from_slice(&self.today.to_le_bytes());
+        step("add to the log of parts")?;
         self.file.write_all(&e)?;
         self.days.insert(id, self.today);
         Ok(())
@@ -355,23 +381,28 @@ pub fn follow(n: &mut Notes, listed: &HashMap<CopyName, u64>, subjects: &[Subjec
     for (name, until) in listed {
         n.copies.entry(name.clone()).or_default().locked_until = *until;
     }
+    let subjects: HashSet<&Subject> = subjects.iter().collect();
     n.tried.retain(|s, _| subjects.contains(s));
+    n.since.retain(|s, _| subjects.contains(s));
 }
 
-/// Note which copies name a damaged part list. One read again, or gone, is forgotten and would
-/// start anew; but not on the word of an incomplete look.
+/// Count this look at the copies that name a damaged part list. Lists that could be read end
+/// the count, whatever else went wrong in this run; one the provider wouldn't serve leaves it as
+/// it was, and so does a copy not seen, unless all there is was.
 pub fn follow_unread(n: &mut Notes, inv: &Inventory, now: u64) {
-    let damaged = |l: &u32| matches!(inv.lists[*l as usize].state, ListState::Damaged(_));
-    let copies = inv.copies.iter().filter(|c| !c.gone);
-    let found: HashSet<&CopyName> = copies
-        .filter(|c| c.lists.iter().any(damaged))
-        .map(|c| &c.name)
-        .collect();
-    if inv.gaps.is_empty() {
-        n.unread.retain(|name, _| found.contains(name));
+    let mut seen = HashSet::new();
+    for c in inv.copies.iter().filter(|c| !c.gone) {
+        seen.insert(&c.name);
+        let states = || c.lists.iter().map(|l| &inv.lists[*l as usize].state);
+        if states().any(|s| matches!(s, ListState::Damaged(_))) {
+            let looks = n.unread.entry(c.name.clone());
+            looks.or_insert(Looks::first(now)).again(now);
+        } else if !states().any(|s| matches!(s, ListState::Unfetched(_))) {
+            n.unread.remove(&c.name);
+        }
     }
-    for name in found {
-        n.unread.entry(name.clone()).or_insert(now);
+    if inv.whole() {
+        n.unread.retain(|name, _| seen.contains(name));
     }
 }
 

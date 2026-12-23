@@ -17,6 +17,7 @@ mod auth_keys;
 mod backup_catalogue;
 mod backup_ledger;
 mod backup_notices;
+mod backup_out_of_time;
 mod backup_replaced;
 mod backup_verdict;
 mod builds;

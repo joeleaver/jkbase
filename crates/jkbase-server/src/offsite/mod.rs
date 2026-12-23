@@ -18,13 +18,14 @@ pub(crate) mod files_send;
 pub(crate) mod keys;
 mod late_copies;
 mod part_lists;
-mod priority;
+pub(crate) mod priority;
 mod queue;
 pub(crate) mod restore;
 pub(crate) mod restore_control;
 pub(crate) mod restore_db;
 mod send_version;
 mod waiting_files;
+mod warm;
 mod worker;
 
 use crate::objectstore_service::ObjectStoreService;

@@ -11,7 +11,8 @@ struct Patience {
     every: Duration,
     /// Polls in a row that may fail: a server that restarts is back well within them.
     failures: u32,
-    /// The server gives a restore up after 2 hours, and says so.
+    /// The server gives a restore up before that, and says so. When, it says as one starts;
+    /// an older one after 2 hours.
     total: Duration,
 }
 
@@ -20,6 +21,15 @@ const PATIENCE: Patience = Patience {
     failures: 90,
     total: Duration::from_secs(125 * 60),
 };
+
+impl Patience {
+    /// How long to wait for a server that gives up after `limit` seconds, if it says so.
+    fn at_least(&self, limit: Option<u64>) -> Duration {
+        const DAY: u64 = 24 * 60 * 60;
+        let limit = limit.map(|s| Duration::from_secs(s.min(DAY) + 5 * 60));
+        self.total.max(limit.unwrap_or_default())
+    }
+}
 
 pub(super) async fn run(
     backup_id: String,
@@ -80,7 +90,8 @@ async fn restore(
     println!("Restore of '{backup_id}' started. The database will briefly restart.");
     print!("Waiting for it to end");
     let _ = std::io::stdout().flush();
-    let ended = wait(client, url, restore_id, patience).await;
+    let total = patience.at_least(body["limit_secs"].as_u64());
+    let ended = wait(client, url, restore_id, &Patience { total, ..*patience }).await;
     println!();
     let ended = ended?;
     if ended["status"] != "done" {
@@ -272,6 +283,15 @@ mod tests {
         assert!(e.contains("may have changed nothing"), "{e}");
         assert!(e.contains("deploy the project"), "{e}");
         assert!(!e.contains("omplete"), "{e}");
+    }
+
+    #[test]
+    fn a_server_that_takes_longer_is_waited_for() {
+        let minutes = |m: u64| Duration::from_secs(m * 60);
+        assert_eq!(PATIENCE.at_least(None), minutes(125));
+        assert_eq!(PATIENCE.at_least(Some(60)), minutes(125));
+        assert_eq!(PATIENCE.at_least(Some(180 * 60)), minutes(185));
+        assert_eq!(PATIENCE.at_least(Some(u64::MAX)), minutes(24 * 60 + 5));
     }
 
     #[tokio::test]

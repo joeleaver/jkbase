@@ -183,17 +183,15 @@ impl<J> Turns<J> {
     }
 
     /// Drop every half-done copy that is `overdue`, and queue its project for a place again, at
-    /// the back. Returns whose they were.
-    pub(crate) fn drop_overdue(&mut self, overdue: impl Fn(&J) -> bool) -> Vec<(Owner, String)> {
-        let mut late: Vec<(Owner, String)> = self
+    /// the back. Returns them, and whose they were.
+    pub(crate) fn drop_overdue(&mut self, overdue: impl Fn(&J) -> bool) -> Vec<(Owner, String, J)> {
+        let mut late: Vec<(Owner, String, J)> = self
             .half_done
-            .iter()
-            .filter(|(_, (_, job))| overdue(job))
-            .map(|(o, (pid, _))| (o.clone(), pid.clone()))
+            .extract_if(|_, (_, job)| overdue(job))
+            .map(|(o, (pid, job))| (o, pid, job))
             .collect();
-        late.sort_unstable();
-        for (owner, pid) in &late {
-            self.half_done.remove(owner);
+        late.sort_unstable_by(|a, b| a.0.cmp(&b.0)); // one an owner
+        for (owner, pid, _) in &late {
             self.want_place(owner, pid);
         }
         late

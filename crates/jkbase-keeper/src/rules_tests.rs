@@ -52,7 +52,8 @@ impl Make {
         let known = Known {
             good,
             ever_good,
-            unread_since: None,
+            unsure: false,
+            unread: None,
         };
         self.verdicts.insert(name.clone(), known);
         self.inv.copies.push(CopyView {
@@ -68,6 +69,7 @@ impl Make {
             missing: 0,
             late: false,
             discarded: false,
+            uncheckable: false,
             gone: false,
         });
         n
@@ -146,6 +148,37 @@ fn while_none_is_good_the_likeliest_are_kept() {
         assert_eq!(p.keep[i as usize], Some(Keep::Always), "{i}");
     }
     assert_eq!(p.due_copies, [old]);
+}
+
+/// Any copy without a verdict may be the only one that restores, so none goes for want of a
+/// check: until one is good, or a person gives it up, or for a kind that can't be checked.
+#[test]
+fn while_none_is_good_no_copy_goes_unjudged() {
+    let (mut m, item) = (Make::default(), ItemId::random());
+    let first = m.nightly(item, 90, None);
+    let bad = m.nightly(item, 80, Some(false));
+    let second = m.nightly(item, 70, None);
+    let newest = m.nightly(item, 1, None);
+    let p = m.plan();
+    assert_eq!(p.items[&Subject::Item(item)].held, [first, second, newest]);
+    assert_eq!(p.due_copies, [bad]);
+    // Its lock is for once its item had its turn.
+    assert!(!p.extend_copies.iter().any(|(i, _)| *i == first));
+    let name = m.inv.copies[newest as usize].name.clone();
+    m.verdicts.get_mut(&name).unwrap().unsure = true;
+    assert!(m.plan().extend_copies.contains(&(first, NOW + 30 * DAY)));
+    m.inv.copies[first as usize].discarded = true;
+    assert_eq!(m.plan().due_copies, [first, bad]);
+    m.inv.copies[second as usize].uncheckable = true;
+    assert_eq!(m.plan().due_copies, [first, bad, second]);
+    // A note ends it like all else, and so does a good copy.
+    let (mut m, item) = (Make::default(), ItemId::random());
+    let old = m.nightly(item, 90, None);
+    m.nightly(item, 80, None);
+    m.note(item, 29);
+    assert!(m.plan().due_copies.is_empty());
+    m.nightly(item, 28, Some(true));
+    assert!(m.plan().due_copies.contains(&old));
 }
 
 #[test]
@@ -332,12 +365,16 @@ fn whatever_is_unclear_blocks_deletion() {
         at: listed(NOW - 40 * DAY, 0),
         why: "junk".into(),
         discarded,
+        unfetched: false,
         gone: false,
     };
     assert_eq!(with(&|v| v.unreadable.push(unreadable(false))), 1);
     assert_eq!(with(&|v| v.unreadable.push(unreadable(true))), 0);
     m.inv.unreadable = vec![unreadable(false), unreadable(true)];
     assert_eq!(m.plan().due_unreadable, [1]);
+    // One nobody could fetch may be a sound copy's.
+    m.inv.unreadable[1].unfetched = true;
+    assert!(m.plan().due_unreadable.is_empty());
 }
 
 /// What an unreadable part list names is unknown, so it stops deletion whatever its copy's
@@ -347,12 +384,23 @@ fn whatever_is_unclear_blocks_deletion() {
 fn an_unreadable_part_list_blocks_until_its_end() {
     let damaged = || ListState::Damaged("junk".into());
     let unknown = || ListState::Unknown("junk".into());
-    let week = Some(NOW - UNREAD_WAIT);
-    let short = Some(NOW - UNREAD_WAIT + 1);
+    let unfetched = || ListState::Unfetched("no".into());
+    let looks = |since, times| {
+        Some(Looks {
+            since,
+            last: NOW,
+            times,
+        })
+    };
+    let week = looks(NOW - UNREAD_WAIT, UNREAD_LOOKS);
+    let short = looks(NOW - UNREAD_WAIT + 1, UNREAD_LOOKS + 9);
+    // A month, and nobody looked in between.
+    let twice = looks(NOW - 30 * DAY, 2);
     for (state, good, since, discarded, n) in [
         (damaged(), None, None, false, 1),
         (damaged(), Some(false), None, false, 1),
         (damaged(), Some(false), short, false, 1),
+        (damaged(), None, twice, false, 1),
         (damaged(), None, week, false, 0),
         (damaged(), None, None, true, 0),
         // Once good: only a person can say that what it lost doesn't matter.
@@ -360,6 +408,8 @@ fn an_unreadable_part_list_blocks_until_its_end() {
         (damaged(), Some(true), week, true, 0),
         (unknown(), Some(false), week, false, 1),
         (unknown(), None, None, true, 0),
+        (unfetched(), Some(false), week, false, 1),
+        (unfetched(), None, None, true, 0),
         (ListState::Unlisted, None, week, false, 1),
         (ListState::Unlisted, None, week, true, 0),
     ] {
@@ -375,7 +425,7 @@ fn an_unreadable_part_list_blocks_until_its_end() {
             m.inv.copies[c].lists.push(0);
             m.inv.copies[c].discarded = discarded;
             let name = m.inv.copies[c].name.clone();
-            m.verdicts.get_mut(&name).unwrap().unread_since = since;
+            m.verdicts.get_mut(&name).unwrap().unread = since;
             let why = blocks(&m.inv, &m.verdicts, NOW);
             assert_eq!(why.len(), n, "{what}: {why:?}");
             assert!(why.iter().all(|w| w.contains(&name.record)), "{why:?}");
@@ -384,6 +434,18 @@ fn an_unreadable_part_list_blocks_until_its_end() {
             assert_eq!(given_up.len(), usize::from(told), "{what}");
         }
     }
+}
+
+/// Runs a minute apart are one look.
+#[test]
+fn looks_close_together_count_once() {
+    let mut l = Looks::first(NOW);
+    for minute in 0..100 {
+        l.again(NOW + minute * 60);
+    }
+    assert_eq!((l.since, l.times), (NOW, 1));
+    l.again(NOW + LOOKS_APART);
+    assert_eq!((l.since, l.times), (NOW, 2));
 }
 
 /// However many there are, the report stays short.
@@ -491,8 +553,12 @@ proptest! {
                     Some(_) => ListState::Damaged("junk".into()),
                 },
             });
-            m.verdicts.get_mut(&name).unwrap().unread_since =
-                c.damaged.map(|days| NOW - days * DAY);
+            m.verdicts.get_mut(&name).unwrap().unread =
+                c.damaged.map(|days| Looks {
+                    since: NOW - days * DAY,
+                    last: NOW,
+                    times: UNREAD_LOOKS,
+                });
         }
         for (item, age) in &notes {
             m.note(items[*item], *age);
@@ -529,6 +595,9 @@ proptest! {
                 let good = of.iter().rev().find(|i| copies[**i].good == Some(true));
                 let stays = retired.is_none_or(|t| t + 30 * DAY > now);
                 if let Some(i) = good.or(of.last()) {
+                    must[*i] |= stays;
+                }
+                for i in of.iter().filter(|i| good.is_none() && copies[**i].good.is_none()) {
                     must[*i] |= stays;
                 }
             }

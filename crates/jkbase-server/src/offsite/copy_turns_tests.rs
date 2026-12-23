@@ -147,7 +147,7 @@ fn an_overdue_copy_is_dropped_and_queues_at_the_back() {
     turns.want_place(&t("c"), "c1");
     assert_eq!(turns.drop_overdue(|age| *age > 30), []);
     let late = turns.drop_overdue(|age| *age >= 30);
-    assert_eq!(late, [(t("a"), "a1".to_string())]);
+    assert_eq!(late, [(t("a"), "a1".to_string(), 30)]);
     assert!(turns.job("a1").is_none() && turns.job("b1").is_some());
     assert!(turns.has_place(&t("c"), "c1", 2) && !turns.has_place(&t("a"), "a2", 2));
     assert!(turns.has_place(&t("a"), "a2", 3) && !turns.has_place(&t("a"), "a1", 3));

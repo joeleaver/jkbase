@@ -293,6 +293,10 @@ async fn run_db_backup(project: Option<String>, api: String) -> anyhow::Result<(
                 println!();
                 anyhow::bail!("backup failed (see server logs)");
             }
+            Some("damaged") => {
+                println!();
+                anyhow::bail!("backup {backup_id} is already damaged: make another");
+            }
             _ => {}
         }
     }
@@ -341,10 +345,41 @@ fn print_backups(rows: &[serde_json::Value]) {
         let id = r["backup_id"].as_str().unwrap_or("");
         let created = fmt_ms(r["created_at_ms"].as_u64().unwrap_or(0));
         let size = fmt_size(r["size_bytes"].as_u64().unwrap_or(0));
-        let status = r["status"].as_str().unwrap_or("");
+        let status = backup_status(r);
         let summary = r["manifest_summary"].as_str().unwrap_or("");
         println!("{id:<28} {created:<21} {size:>10}  {status:<9} {summary}");
     }
+    for note in backup_notes(rows) {
+        println!("{note}");
+    }
+}
+
+/// `complete`, `damaged` and so on; `unchecked` for a complete one that may be damaged for all the
+/// server knows. One that doesn't say, an older one, checks none.
+fn backup_status(row: &serde_json::Value) -> &str {
+    match row["status"].as_str().unwrap_or("") {
+        "complete" if row["unchecked"] == true => "unchecked",
+        status => status,
+    }
+}
+
+/// What the statuses that aren't plain in `rows` mean.
+fn backup_notes(rows: &[serde_json::Value]) -> Vec<&'static str> {
+    let any = |status| rows.iter().any(|r| backup_status(r) == status);
+    let mut notes = Vec::new();
+    if any("damaged") {
+        notes.push(
+            "damaged: its file on the server is gone, or no longer what was stored; it can't be \
+             restored.",
+        );
+    }
+    if any("unchecked") {
+        notes.push(
+            "unchecked: complete, but from before checksums were kept; it can be restored, but \
+             damage to it would not be noticed.",
+        );
+    }
+    notes
 }
 
 async fn run_db_drop(force: bool, project: Option<String>, api: String) -> anyhow::Result<()> {
@@ -502,7 +537,7 @@ async fn run_db_key(cmd: DbKeyCommand) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_http_error, describe_rewrite_covers};
+    use super::{backup_notes, backup_status, describe_http_error, describe_rewrite_covers};
     use serde_json::json;
 
     #[test]
@@ -520,6 +555,26 @@ mod tests {
         let out =
             describe_rewrite_covers(&json!({ "ok": true, "cover_peers_sound": false })).unwrap();
         assert!(out.ends_with("Covers sound: NO (rerun it)."));
+    }
+
+    #[test]
+    fn a_backup_that_may_not_restore_is_not_called_complete() {
+        let row = |status: &str, unchecked| json!({ "status": status, "unchecked": unchecked });
+        for (row, shown, notes) in [
+            (row("complete", false), "complete", 0),
+            (row("complete", true), "unchecked", 1),
+            (row("damaged", false), "damaged", 1),
+            (row("damaged", true), "damaged", 1),
+            (row("pending", false), "pending", 0),
+            (json!({ "status": "complete" }), "complete", 0),
+        ] {
+            assert_eq!(backup_status(&row), shown);
+            assert_eq!(backup_notes(&[row]).len(), notes);
+        }
+        assert_eq!(
+            backup_notes(&[row("damaged", false), row("complete", true)]).len(),
+            2
+        );
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Reports as files the server picks up: `<seq>.report`, appearing whole, the newest
 //! [`KEPT`] kept for a server that was down.
 
+use crate::steps::step;
 use anyhow::{Context, Result};
-use jkbase_backup::report::{KeeperReport, ReportKey};
+use jkbase_backup::report::{KeeperReport, ReportKey, Versions};
 use std::path::{Path, PathBuf};
 
 const KEPT: usize = 14;
@@ -13,6 +14,7 @@ fn name(seq: u64) -> String {
 
 /// Every report in `dir`, oldest first.
 fn reports(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    step("list the reports")?;
     let mut all = Vec::new();
     for e in std::fs::read_dir(dir).with_context(|| dir.display().to_string())? {
         let path = e?.path();
@@ -34,25 +36,52 @@ pub fn next_seq(dir: &Path, last: u64, now: u64) -> Result<u64> {
     Ok((last + 1).max(newest + 1).max(now))
 }
 
-/// Whether a report like `r` can be signed and written: tried, and nothing left behind.
-pub fn rehearse(dir: &Path, key: &ReportKey, r: &KeeperReport) -> Result<()> {
-    let bytes = r.sign(key)?;
-    let path = dir.join("rehearsal");
-    let wrote = crate::notes::write_synced(&path, 0o600, &bytes);
-    // Also after a failure: what a full disk took is in the way.
-    let removed = std::fs::remove_file(&path);
-    wrote.and(removed).context("trying to write a report")
+/// What the last report says may have gone, nobody having said since whether it did.
+pub fn unsettled(dir: &Path, key: &ReportKey) -> Result<Versions> {
+    let Some((_, newest)) = reports(dir)?.pop() else {
+        return Ok(Versions::default());
+    };
+    let read = || {
+        step("read the last report")?;
+        let bytes = std::fs::read(&newest)?;
+        anyhow::Ok(KeeperReport::verify(&key.verifier(), &bytes)?.deleting)
+    };
+    read().with_context(|| newest.display().to_string())
 }
 
-/// Sign and put down `r`, then drop all but the newest. Readable by the directory's group.
-pub fn put(dir: &Path, key: &ReportKey, r: &KeeperReport) -> Result<PathBuf> {
-    let path = dir.join(name(r.seq));
-    crate::notes::replace(&path, 0o640, &r.sign(key)?).context("writing the report")?;
+/// Drop all but the newest, one short of [`KEPT`], and what a killed run left half written.
+pub fn prune(dir: &Path) -> Result<()> {
     let all = reports(dir)?;
-    for (_, old) in all.iter().rev().skip(KEPT) {
-        std::fs::remove_file(old).with_context(|| old.display().to_string())?;
+    let old = all.into_iter().rev().skip(KEPT - 1).map(|(_, path)| path);
+    let mut drop: Vec<PathBuf> = old.collect();
+    for e in std::fs::read_dir(dir)? {
+        let path = e?.path();
+        if path.extension().is_some_and(|x| x == "new") {
+            drop.push(path);
+        }
     }
-    Ok(path)
+    for path in drop {
+        step("remove an old report")?;
+        std::fs::remove_file(&path).with_context(|| path.display().to_string())?;
+    }
+    Ok(())
+}
+
+/// Sign and put down `r`: when this returns, the server will find it, whatever happens to this
+/// machine. Readable by the directory's group.
+pub fn put(dir: &Path, key: &ReportKey, r: &KeeperReport) -> Result<()> {
+    step("sign a report")?;
+    let bytes = r.sign(key)?;
+    crate::notes::replace(&dir.join(name(r.seq)), 0o640, &bytes).context("writing the report")
+}
+
+/// Take away report `seq`, if it is there, a later one having said all it did.
+pub fn replaced(dir: &Path, seq: u64) -> Result<()> {
+    step("remove the first report")?;
+    match std::fs::remove_file(dir.join(name(seq))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -71,6 +100,7 @@ mod tests {
             let seq = next_seq(d.path(), known, 1000 - i).unwrap();
             assert!(seq > last);
             last = seq;
+            let others = vec![format!("t/{i}@v")];
             let r = KeeperReport {
                 format: KeeperReport::FORMAT,
                 seq,
@@ -80,16 +110,27 @@ mod tests {
                 verdicts: vec![],
                 gone: Default::default(),
                 gone_copies: vec![],
+                gone_hourly: Default::default(),
+                gone_others: vec![],
+                deleting: Versions {
+                    others: others.clone(),
+                    ..Versions::default()
+                },
                 listed: None,
                 alerts: vec![],
                 large_deletion: None,
             };
-            let path = put(d.path(), &key, &r).unwrap();
-            let bytes = std::fs::read(path).unwrap();
+            std::fs::write(d.path().join("5.new"), "half").unwrap();
+            prune(d.path()).unwrap();
+            put(d.path(), &key, &r).unwrap();
+            let bytes = std::fs::read(d.path().join(name(seq))).unwrap();
             assert_eq!(KeeperReport::verify(&key.verifier(), &bytes).unwrap(), r);
+            assert_eq!(unsettled(d.path(), &key).unwrap().others, others);
         }
+        assert!(unsettled(d.path(), &ReportKey::generate()).is_err());
         let kept = reports(d.path()).unwrap();
         assert_eq!(kept.len(), KEPT);
         assert_eq!(kept.last().unwrap().0, last);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), KEPT);
     }
 }

@@ -3,7 +3,9 @@
 //! **Order.** The item longest without a try goes first, and none may take more than a quarter
 //! of the day's bytes until every other due one had its turn, so one huge project can't keep
 //! the rest from being checked. What is left over then goes to those cut short. The first in
-//! line may read one file larger than the whole allowance: otherwise it never would be.
+//! line may read one file larger than the whole allowance: otherwise it never would be. Items
+//! whose last check came to nothing get a quarter of the day's *hours* between them until the
+//! others had their turn: each hanging one costs ten minutes and more, every day.
 //!
 //! **Progress is kept.** Each part read back is noted at once, so a project larger than a day's
 //! allowance is checked over several days. A verdict is saved before the next check starts.
@@ -19,6 +21,7 @@ use crate::due::{self, Depth};
 use crate::notes::{Checked, Notes, PartLog, Store};
 use crate::rules;
 use crate::scan::ref_id;
+use crate::steps::step;
 use crate::view::{CopyView, Inventory};
 use anyhow::Result;
 use futures_util::StreamExt;
@@ -69,8 +72,24 @@ enum Step {
     Read,
 }
 
-/// Check what is due. What came of it is in the notes: a verdict, or why there is none.
+/// Check what is due. What came of it is in the notes: a verdict, or why there is none. Returns
+/// what a person should hear besides: that a failure here cut it short, as the run must go on to
+/// its report.
 pub async fn run(
+    s: &Setup,
+    work: &Path,
+    inv: &Inventory,
+    notes: &mut Notes,
+    store: &Store,
+    checker: &dyn Checker,
+    now: u64,
+) -> Vec<String> {
+    let ran = check_all(s, work, inv, notes, store, checker, now).await;
+    let cut = ran.err().map(|e| format!("checking was cut short: {e:#}"));
+    cut.into_iter().collect()
+}
+
+async fn check_all(
     s: &Setup,
     work: &Path,
     inv: &Inventory,
@@ -84,6 +103,7 @@ pub async fn run(
         bytes: s.check_bytes,
         until: Instant::now() + Duration::from_secs(s.check_secs),
     };
+    let was = notes.tried.clone();
     let mut line: Vec<Subject> = {
         let items = rules::items(inv, &notes.verdicts());
         let due = items
@@ -92,10 +112,28 @@ pub async fn run(
         due.map(|(s, _)| *s).collect()
     };
     line.sort_by_key(|s| (notes.tried.get(s).copied().unwrap_or(0), *s));
+    let stuck: HashSet<Subject> = {
+        let items = rules::items(inv, &notes.verdicts());
+        let all = line.iter().copied();
+        all.filter(|s| due::stuck(inv, &items[s], notes, now))
+            .collect()
+    };
+    let mut for_stuck = Duration::from_secs(s.check_secs / 4);
     for pass in 0..2 {
         let mut again = Vec::new();
         for (n, subject) in line.into_iter().enumerate() {
             let first = pass == 0 && n == 0;
+            // Also a verdict that needs no download takes its time, and there may be a million.
+            if !first && budget.left().is_zero() {
+                again.push(subject);
+                continue;
+            }
+            let is_stuck = stuck.contains(&subject);
+            if pass == 0 && !first && is_stuck && for_stuck.is_zero() {
+                again.push(subject);
+                continue;
+            }
+            let began = Instant::now();
             let mut turn = Turn {
                 allowance: match pass {
                     0 => s.check_bytes / 4,
@@ -104,7 +142,8 @@ pub async fn run(
                 first,
                 over: first,
             };
-            // More than one copy only while nothing is good: then back through the older ones.
+            // More than one copy while nothing is good, back through the older ones, and after a
+            // check that came to nothing.
             loop {
                 let items = rules::items(inv, &notes.verdicts());
                 let item = &items[&subject];
@@ -126,7 +165,9 @@ pub async fn run(
                     notes.unsure(&c.name, now, why);
                     break;
                 }
-                let step = match inv.fault(c) {
+                let fault = inv.fault(c);
+                let opened = fault.is_none();
+                let step = match fault {
                     Some(why) => Step::Bad(why),
                     None => job.run(&mut parts, &mut budget, &mut turn).await?,
                 };
@@ -137,9 +178,17 @@ pub async fn run(
                         let why = clean_why(&why);
                         tracing::warn!(copy = %at, why, "couldn't be checked");
                         notes.unsure(&c.name, now, why);
-                        break;
+                        store.save(notes)?;
+                        continue;
                     }
                     Step::Later => {
+                        // The day ended in its turn, so it had none: tomorrow it goes first.
+                        if budget.left().is_zero() {
+                            match was.get(&subject) {
+                                Some(t) => notes.tried.insert(subject, *t),
+                                None => notes.tried.remove(&subject),
+                            };
+                        }
                         again.push(subject);
                         break;
                     }
@@ -147,10 +196,18 @@ pub async fn run(
                 };
                 tracing::info!(copy = %at, good, why, "checked");
                 let unix = now;
-                notes.record(&c.name, Checked { good, unix, why });
-                store.save(notes)?;
+                notes.record(subject, &c.name, Checked { good, unix, why });
+                // What the listing alone shows costs nothing to find again.
+                if opened {
+                    store.save(notes)?;
+                }
+            }
+            if is_stuck {
+                for_stuck = for_stuck.saturating_sub(began.elapsed());
             }
         }
+        // What is left goes to the others first.
+        again.sort_by_key(|s| stuck.contains(s));
         line = again;
     }
     if !line.is_empty() {
@@ -364,17 +421,27 @@ impl Job<'_> {
             parts,
             index_seq,
         };
+        let began = Instant::now();
         let asked = self.checker.check(files, limit);
-        Err(match tokio::time::timeout(limit + GRACE, asked).await {
-            Ok(Outcome::Good) => Step::Good,
-            Ok(Outcome::Bad(why)) => Step::Bad(why),
-            Ok(Outcome::CouldNotTell(why)) => Step::CouldNotTell(why),
-            Err(_) => Step::CouldNotTell("the check didn't end in time".into()),
+        let why = match tokio::time::timeout(limit + GRACE, asked).await {
+            Ok(Outcome::Good) => return Err(Step::Good),
+            Ok(Outcome::Bad(why)) => return Err(Step::Bad(why)),
+            Ok(Outcome::CouldNotTell(why)) => why,
+            Err(_) => "the check didn't end in time".into(),
+        };
+        // It was the day that ended, and not the time a check of this copy may take: that isn't
+        // a try. The first in line always has enough. (The checker counts whole seconds.)
+        let cut = began.elapsed() + Duration::from_secs(1) >= limit;
+        Err(match cut && !turn.first {
+            true => Step::Later,
+            false => Step::CouldNotTell(why),
         })
     }
 
     fn scratch(&self) -> Go<tempfile::TempDir> {
-        tempfile::TempDir::new_in(self.work).map_err(|e| Step::CouldNotTell(e.to_string()))
+        step("make room for a copy")
+            .and_then(|()| tempfile::TempDir::new_in(self.work))
+            .map_err(|e| Step::CouldNotTell(e.to_string()))
     }
 
     /// Bytes the state directory's disk can spare: customers' data may be on the same one.

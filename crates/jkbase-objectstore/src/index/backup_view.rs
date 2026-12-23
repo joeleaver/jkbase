@@ -25,7 +25,7 @@ use super::mover::SWAP_SEQ;
 use super::snapshot::{check_tables, copy_table, publish};
 use super::*;
 use crate::store::{BackupView, MAX_NOT_BACKED_UP_LISTED, NotBackedUp};
-use redb::{ReadTransaction, TableHandle};
+use redb::{ReadTransaction, ReadableTableMetadata, TableHandle};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
@@ -277,6 +277,7 @@ fn fill(r: &ReadTransaction, w: &WriteTransaction) -> Result<BackupView> {
         change,
         copy_seq,
         parts: named.parts,
+        live_files: r.open_table(OBJECTS)?.len()?,
         not_backed_up: named.not_backed_up,
         not_backed_up_count: named.not_backed_up_count,
         named_bytes: named.bytes,

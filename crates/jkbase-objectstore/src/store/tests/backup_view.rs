@@ -157,6 +157,7 @@ async fn a_copy_names_exactly_what_is_off_host() {
         s.backup_named().await.unwrap()
     );
     assert_eq!(view.named_files, 5, "named, x, over, demoted, mp");
+    assert_eq!(view.live_files, 9, "those, remote, fresh, slow, half");
     assert_eq!(not_backed_up(&view), mixed_not_backed_up());
     assert_eq!(view.not_backed_up_count, view.not_backed_up.len() as u64);
     // Read back from the copy a page of two at a time: every page resumes after the last.

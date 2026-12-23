@@ -38,11 +38,13 @@ replace() {
     install -m 0755 "$BUILT/start" "$BUILT/firecracker" "$LIB.new/"
     install -m 0644 "$BUILT/vmlinux" "$BUILT/check.ext4" "$LIB.new/"
     install -m 0755 "$BUILT/jkbase-keeper" "$BIN.new"
-    local limits
+    local limits known=yes
     # shellcheck disable=SC2086
     limits="$("$BIN.new" disk-limits $LIMITS "$STATE" "$LAYERS")" || {
-        limits=""
-        echo "WARNING: the keeper's disk I/O is NOT capped (docs/keeper.md, \"The check VM\")" >&2
+        # Nothing was learned about the disks, so a cap that is there stays.
+        limits="" known=no
+        echo "WARNING: which disks the keeper's I/O must be capped on couldn't be told: a cap set" \
+            "earlier stays, and without one it is NOT capped (docs/keeper.md, \"The check VM\")" >&2
     }
 
     # What a killed run left behind may still be going.
@@ -64,8 +66,8 @@ replace() {
             printf '%s\n' "$limits" >"$conf.new"
             chmod 0644 "$conf.new"
             mv -T "$conf.new" "$conf"
-        else
-            rm -f "$conf"
+        elif [ "$known" = yes ]; then
+            rm -f "$conf" # no disk that needs one
         fi
     done
     systemctl daemon-reload

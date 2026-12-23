@@ -8,6 +8,7 @@ mod daily;
 mod damage;
 mod faults;
 mod hostile;
+mod telling;
 mod unsure;
 
 use crate::checker::{Checker, CopyFiles, CopyKind, Outcome as Answer};
@@ -32,6 +33,10 @@ pub struct Reader {
     pub seen: Mutex<Vec<(CopyKind, usize, Option<u64>)>>,
     /// A kind it can't check.
     pub unknown: Option<CopyKind>,
+    /// Kinds whose checks all come to nothing for now, whatever is in the copy.
+    pub down: Vec<CopyKind>,
+    /// How long a check of a `late` copy takes, by the clock the day's hours are counted on.
+    pub hangs: Duration,
 }
 
 #[async_trait]
@@ -40,13 +45,20 @@ impl Checker for Reader {
         self.unknown != Some(kind)
     }
 
-    async fn check(&self, c: CopyFiles<'_>, _: Duration) -> Answer {
+    async fn check(&self, c: CopyFiles<'_>, limit: Duration) -> Answer {
         let seen = (c.kind, c.parts.len(), c.index_seq);
         self.seen.lock().unwrap().push(seen);
         let main = std::fs::read(c.main).unwrap();
-        if main.starts_with(b"good") {
+        if self.down.contains(&c.kind) {
+            Answer::CouldNotTell("no socket".into())
+        } else if main.starts_with(b"good") {
             Answer::Good
         } else if main.starts_with(b"late") {
+            if !self.hangs.is_zero() {
+                tokio::time::pause();
+                tokio::time::advance(self.hangs.min(limit)).await;
+                tokio::time::resume();
+            }
             Answer::CouldNotTell("no room for a VM".into())
         } else {
             Answer::Bad("it doesn't open\u{1b}".into())
@@ -87,38 +99,43 @@ pub struct World {
 
 pub const START: u64 = 20_000 * DAY + 3 * 3600;
 
+/// A keeper of the buckets at `url`, its state under `dir`.
+pub fn setup(url: &str, dir: &std::path::Path) -> Setup {
+    let state = dir.join("state");
+    std::fs::create_dir_all(state.join("reports")).unwrap();
+    Setup {
+        nightly: client(url, "nightly"),
+        hourly: Some(client(url, "hourly")),
+        identity: Identity::generate(),
+        signing: ReportKey::generate(),
+        report_dir: state.join("reports"),
+        state_dir: state,
+        deletion: true,
+        check_bytes: 1 << 30,
+        check_secs: 3600,
+        keep_free: 0,
+        check_socket: "/nonexistent".into(),
+        check_mem_mib: 0,
+        discard: BTreeSet::new(),
+    }
+}
+
 impl World {
     pub async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (provider, url) = Provider::serve(START).await;
-        let identity = Identity::generate();
+        let setup = setup(&url, dir.path());
         let recovery = Identity::generate().to_public();
-        let to: Vec<Recipient> = vec![identity.to_public(), recovery];
+        let to: Vec<Recipient> = vec![setup.identity.to_public(), recovery];
         let sender = |bucket, class| {
             Sender::new(client(&url, bucket), to.clone(), class, dir.path().into()).unwrap()
         };
-        let state = dir.path().join("state");
-        std::fs::create_dir_all(state.join("reports")).unwrap();
         Self {
             began: START,
             now: START,
             nightly: sender("nightly", StorageClass::InfrequentAccess),
             hourly: sender("hourly", StorageClass::Standard),
-            setup: Setup {
-                nightly: client(&url, "nightly"),
-                hourly: Some(client(&url, "hourly")),
-                identity,
-                signing: ReportKey::generate(),
-                report_dir: state.join("reports"),
-                state_dir: state,
-                deletion: true,
-                check_bytes: 1 << 30,
-                check_secs: 3600,
-                keep_free: 0,
-                check_socket: "/nonexistent".into(),
-                check_mem_mib: 0,
-                discard: BTreeSet::new(),
-            },
+            setup,
             provider,
             key: DataKey::generate(),
             reader: Reader::default(),

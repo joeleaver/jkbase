@@ -45,8 +45,8 @@ fn refuse(code: StatusCode, error: impl Into<String>) -> axum::response::Respons
 /// `POST /projects/{id}/db/restore` — restore the managed DB from a backup. Owner-scoped.
 /// The body carries only an opaque `backup_id`, resolved through the per-project catalog to
 /// the server-authored object key ([RB6]) — a caller can never point restore at an arbitrary
-/// blob. Refuses a backup that isn't `Complete` ([RB8]), and a second restore while one runs.
-/// Fires the server-side restore executor (host-push → in-guest untar → rhypedb
+/// blob. Refuses a backup that isn't `Complete` ([RB8]) or is known to be damaged, and a second
+/// restore while one runs. Fires the server-side restore executor (host-push → in-guest untar → rhypedb
 /// restore-on-boot) and answers at once; the caller polls [`last_db_restore`] for `restore_id`.
 pub(super) async fn restore_db_backup(
     State(state): State<Arc<AppState>>,
@@ -76,6 +76,10 @@ pub(super) async fn restore_db_backup(
             ),
         );
     }
+    if backup.is_damaged() {
+        let told = state.store.damaged_backup_told(&backup);
+        return refuse(StatusCode::CONFLICT, told);
+    }
     // Before the restore goes on record: nothing would end it.
     let Some(cb) = state.db_restore_callback.clone() else {
         return refuse(
@@ -103,6 +107,7 @@ pub(super) async fn restore_db_backup(
         "status": "started",
         "backup_id": row.backup_id,
         "restore_id": row.restore_id,
+        "limit_secs": jkbase_common::db_restore_limit(backup.size_bytes).as_secs(),
     });
     cb(id, row);
     (StatusCode::ACCEPTED, Json(answer)).into_response()

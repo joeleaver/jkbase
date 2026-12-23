@@ -6,6 +6,8 @@ use super::round_tests::{copies_of, project_of, sent_project_of};
 use super::tests::{CopyRig, copy_rig};
 use super::*;
 use crate::offsite::files_send::tests::{PROJECT, TENANT, with_held_put};
+use crate::offsite::late_copies::{LATE_AFTER_SECS, late_copies};
+use jkbase_common::backup::OutOfTime;
 use std::path::PathBuf;
 
 /// Sorts before the rig's tenant.
@@ -62,10 +64,31 @@ async fn an_overdue_copy_is_dropped_before_the_first_turn() {
     assert!(state.turns.job("a1").is_none());
     assert!(state.turns.job(PROJECT).is_some(), "in its place");
     assert!(staged.iter().all(|f| !f.exists()), "{staged:?}");
+    // Told apart from one merely late, until it is finished.
+    let late = |id: &str| {
+        let now = now_unix() + LATE_AFTER_SECS;
+        let mut late = late_copies(&c.r.control, now).unwrap();
+        late.retain(|l| l.project_id == id);
+        late.remove(0)
+    };
+    let dropped = late("a1");
+    assert_eq!(
+        dropped.out_of_time,
+        Some(OutOfTime {
+            copies: 1,
+            files: 2
+        })
+    );
+    let said = dropped.message();
+    assert!(said.contains("1 begun didn't finish") && said.contains("2 files"));
+    let merely = late(PROJECT);
+    assert_eq!(merely.out_of_time, None);
+    assert!(!merely.message().contains("begun"));
     for _ in 0..60 {
         c.copy_round(&mut state).await;
     }
     assert_eq!([PROJECT, "a1"].map(|p| copies_of(&c, p)), [1, 1]);
+    assert_eq!(late("a1").out_of_time, None, "finished since");
     assert!(state.turns.is_clear());
     c.assert_work_dir_empty();
 }
