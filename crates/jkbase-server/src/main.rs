@@ -14,6 +14,7 @@ mod build_sizing;
 mod cli;
 mod data_disk;
 mod db_admin;
+mod db_backup_loop;
 mod db_backup_store;
 mod db_gateway;
 mod db_ops;

@@ -30,8 +30,14 @@ only copy**, on one disk ("If an owner can't be reached" below).
   `host_key_file` names where the new host key goes.
 - The slow tier's config, if one was used.
 - **New** credentials for the buckets both name, made at the provider for this machine.
-- The **recovery key**, as a file only you can read (mode 0600), or on standard input with `-`. Never put it in
-  an argument. Delete it from the server when you are done.
+- The **recovery key**, on standard input with `-`, or as a file that belongs to the user the command runs as and that
+  nobody else can read: under `sudo` that is **root**, so `sudo install -o root -m 0600 <key> <file>`. Never put it in an
+  argument. It is the private half of `recovery_recipient`: a text file with one line `AGE-SECRET-KEY-PQ-1…`; lines that start
+  with `#` are comments.
+- **No host key.** The lost one isn't needed, and the command makes a new one at `host_key_file`: 32 random bytes in base64,
+  readable only by its owner.
+- What the server needs to run projects, which no copy has and any new server gets: `base-rootfs.ext4`, `baselayers/` and
+  `toolchains/` in the data directory, and the kernel and Firecracker in `--fc-dir`.
 - The data directory on one filesystem, `objectstore/` in it included: things are put in place by renames.
 - More than 1 GiB free where the data directory is, plus a few times the size of the control store.
 - **What no copy has, kept elsewhere or made again by hand:**
@@ -65,6 +71,12 @@ Run every command as the server's user (root in production).
 4. Restore the newest, or another by the version id in the list. **Don't take one uploaded after the server was
    lost:** the server didn't make it.
 
+   **An older one knows less:** projects, and copies of databases and files, made after it was taken are not in it. The report may
+   then say "0 projects have copies of their files" although there are some at the provider, and `restore-files` and
+   `restore-db` don't list them either. The names in the bucket don't say whose a file is, so only a control store uploaded
+   later can tell. If one is there, the report says so: restore it with `--replace` before going on. Not if
+   you chose the older one because a newer one was damaged or refused.
+
    ```bash
    jkbase-server restore-control --backup-config <file> --recovery-key-file <file or -> --newest
    jkbase-server restore-control --backup-config <file> --recovery-key-file <file or -> --version <id>
@@ -80,7 +92,7 @@ Run every command as the server's user (root in production).
    machine has now and what to do next; see also "If it stops halfway". Don't start the server meanwhile: on an
    empty control store it deletes the project files it finds.
 5. Keep the report: it lists the projects that lost a database, those with files to restore, and those that
-   must be deployed again.
+   must be deployed again, as far as the restored control store knows (step 4).
 6. With the server still stopped, bring back the databases' backups and the files. The new host key opens the
    copies: no recovery key. Pass `--data-dir` and `--domain` as before if the server's aren't the defaults.
 
@@ -102,6 +114,9 @@ Run every command as the server's user (root in production).
 
    What it asks and reports is in `docs/restore-files.md`. Where that guide says to start the server, don't yet: come
    back here.
+
+   **Then delete the recovery key from this machine**, if you put it there as a file. Only the copies of deleted projects and very old
+   ones still need it.
 7. **Lift the hold** once every project's files are back, or given up:
 
    ```bash
@@ -191,6 +206,8 @@ Run every command as the server's user (root in production).
     sudo journalctl -u jkbase | grep "managed-db restore"
     ```
 
+    Every restore has a last line there: "complete", "failed", or "ended, but may have been skipped" (below). For one that the server's end cut off, the next start writes it.
+
     After a failure the backup is still there: put the cause right and restore it again. The owner looks at the data first, as a
     restore that fails late may have replaced it. Restoring the backup that was restored last undoes what was written since,
     like any other. The one exception is a database machine that still runs from before a server update: it may skip that
@@ -242,8 +259,9 @@ is none, readable only by its owner; an existing one is used and never overwritt
 | Backup ledger | what the lost indexes named stays counted for 30 days, as it is still locked off-host |
 | Backup-limit alerts and notices not yet sent | kept, with who was already told: a limit reached before is not reported twice |
 
-A project whose files were backed up also gets an empty index, numbered past the lost one's. Without that, an old
-backup's confirmation could be taken for a new one, and local files be deleted that no backup has.
+A project whose index was backed up under a number also gets an empty index, numbered past the lost one's. Without that, an old
+backup's confirmation could be taken for a new one, and local files be deleted that no backup has. An index is numbered once
+something of it moved to the slow tier: a project of which nothing did gets none, and needs none.
 
 **Lost, or to know about:**
 

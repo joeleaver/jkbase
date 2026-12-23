@@ -547,8 +547,13 @@ pub(crate) fn open_control_store_local(
     {
         let capped = CappedWriter::new(BufWriter::new(out.as_file_mut()), max_size);
         let mut w = zstd::stream::write::Decoder::new(capped)?;
-        envelope::open_stream(identity, std::fs::File::open(sealed)?, &mut w)?;
-        w.flush()?;
+        let opened = envelope::open_stream(identity, std::fs::File::open(sealed)?, &mut w)
+            .map_err(Error::from)
+            .and_then(|_| Ok(w.flush()?));
+        if w.get_ref().over() {
+            return Err(Error::TooLarge { max: max_size });
+        }
+        opened?;
         w.into_inner().finish()?;
     }
     land(out, dst)

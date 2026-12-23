@@ -162,7 +162,7 @@ async fn the_new_databases_nights_do_not_push_it_out() {
     }
     assert!(control.create_db_backup_auto(PROJECT, TENANT).is_err());
     let rows = control.list_db_backups(PROJECT).unwrap();
-    assert!(!crate::db_retention::nightly_due(&rows, now));
+    assert_eq!(crate::db_retention::failures_before(&rows, now), None);
     let gone = crate::db_retention::to_prune(rows, now + 365 * 86_400_000, |_| true);
     assert_eq!(gone.len(), Store::MAX_DB_BACKUPS_PER_PROJECT - 14);
     assert!(gone.iter().all(|b| b.backup_id != id));

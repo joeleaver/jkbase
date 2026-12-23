@@ -158,7 +158,7 @@ pub(crate) fn db_reach_wake_callback(
     routing: jkbase_proxy::RoutingTable,
     domain_map: DomainMap,
     shipper: Arc<LogShipper>,
-) -> jkbase_proxy::WakeCallback {
+) -> jkbase_proxy::DbWakeCallback {
     Arc::new(move |project_id: String| {
         let (platform, routing, domains, shipper) = (
             platform.clone(),
@@ -172,20 +172,22 @@ pub(crate) fn db_reach_wake_callback(
     })
 }
 
-/// Wake the VM that serves a project's managed DB for the reach plane, and return its IP. Resolves
+/// Wake the VM that serves a project's managed DB for the reach plane, and return its IP with the
+/// splice secret it answers to, read AFTER the wake: waking a project without an allocation deploys
+/// it, which rotates the secret, so one read before is refused (404). Resolves
 /// the target via [`db_reach_target_vm`] — the sibling DB VM (`{id}.db`) when `tier="dedicated"`,
 /// else the app VM — then delegates to [`wake_project`] (whose gates run on the base project). All
-/// four DB reach seams (external `:443` edge, console query/schema/status, backup, restore) route
-/// through this so a dedicated project is uniformly followed to its DB VM; the splice secret + dial
-/// on `:80` are unchanged (the DB VM's agent holds the same secret).
+/// DB reach seams (external `:443` edge, app→DB gateway, console query/schema/status,
+/// rewrite-covers, backup, restore) route through this, so a dedicated project is uniformly
+/// followed to its DB VM, whose agent holds the same secret.
 pub(crate) async fn wake_db_reach(
     project_id: &str,
     platform: Arc<Mutex<PlatformState>>,
     routing: jkbase_proxy::RoutingTable,
     domain_map: DomainMap,
     shipper: Arc<LogShipper>,
-) -> std::result::Result<String, jkbase_proxy::WakeError> {
-    let target = {
+) -> std::result::Result<jkbase_proxy::DbReach, jkbase_proxy::WakeError> {
+    let (target, store) = {
         let plat = platform.lock().await;
         let target = db_reach_target_vm(&plat.data_dir, project_id);
         // A dedicated DB with no lifecycle state, allocation or disk isn't provisioned: dropped
@@ -203,9 +205,19 @@ pub(crate) async fn wake_db_reach(
                  is still booting it) — redeploy if it doesn't come up"
             )));
         }
-        target
+        (target, plat.store.clone())
     };
-    wake_project(&target, platform, routing, domain_map, shipper).await
+    let vm_ip = wake_project(&target, platform, routing, domain_map, shipper).await?;
+    let splice_secret = store
+        .get_db_splice_secret(project_id)
+        .map_err(|e| jkbase_proxy::WakeError::Unavailable(format!("splice secret: {e:#}")))?
+        .ok_or_else(|| {
+            jkbase_proxy::WakeError::Gone(format!("{project_id} has no managed database deployed"))
+        })?;
+    Ok(jkbase_proxy::DbReach {
+        vm_ip,
+        splice_secret,
+    })
 }
 
 /// Decide whether a hibernation snapshot can be restored **byte-correct**, or whether the wake
@@ -268,6 +280,10 @@ pub(crate) async fn wait_for_route(
     }
     anyhow::bail!("timed out waiting for {project_id} to wake");
 }
+
+#[cfg(test)]
+#[path = "db_wake_onbox.rs"]
+mod onbox;
 
 #[cfg(test)]
 mod tests {

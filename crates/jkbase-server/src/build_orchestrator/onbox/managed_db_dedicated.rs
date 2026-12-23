@@ -155,10 +155,13 @@ async fn managed_db_dedicated_leg_e2e() {
         })
         .unwrap();
     gw_store.set_db_splice_secret("ded", splice_secret).unwrap();
-    let guest_ip_owned = guest_ip.to_string();
-    let wake: jkbase_proxy::WakeCallback = std::sync::Arc::new(move |_pid: String| {
-        let ip = guest_ip_owned.clone();
-        Box::pin(async move { Ok(ip) })
+    let db = jkbase_proxy::DbReach {
+        vm_ip: guest_ip.to_string(),
+        splice_secret: splice_secret.to_string(),
+    };
+    let wake: jkbase_proxy::DbWakeCallback = std::sync::Arc::new(move |_pid: String| {
+        let db = db.clone();
+        Box::pin(async move { Ok(db) })
     });
     let registry = jkbase_proxy::db_relay::DbRelayRegistry::new();
     // Fixed high test ports (bind on loopback only). A bind failure disables the leg → the
@@ -398,10 +401,13 @@ async fn managed_db_dedicated_leg_fullstack_e2e() {
         })
         .unwrap();
     gw_store.set_db_splice_secret("ded", splice_secret).unwrap();
-    let db_guest_owned = db_guest.to_string();
-    let wake: jkbase_proxy::WakeCallback = std::sync::Arc::new(move |_pid: String| {
-        let ip = db_guest_owned.clone();
-        Box::pin(async move { Ok(ip) })
+    let db = jkbase_proxy::DbReach {
+        vm_ip: db_guest.to_string(),
+        splice_secret: splice_secret.to_string(),
+    };
+    let wake: jkbase_proxy::DbWakeCallback = std::sync::Arc::new(move |_pid: String| {
+        let db = db.clone();
+        Box::pin(async move { Ok(db) })
     });
     let registry = jkbase_proxy::db_relay::DbRelayRegistry::new();
     // host_id empty → the test alloc (also empty) matches. Binds 172.16.0.1:4230/4231.

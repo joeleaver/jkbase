@@ -33,12 +33,17 @@ pub(super) async fn fetch(
     let lent = Identity::from_file_text(&recovery.to_secret_string())?;
     fetch_control_store(req.s3, &req.copy.version_id, sealed, max, lent, dir, staged)
         .await
-        .with_context(|| {
-            format!(
-                "copy {} can't be fetched whole and opened with this recovery key \
-                 (at most {max} bytes of it, for want of disk space)",
-                req.copy.version_id
-            )
+        .map_err(|e| {
+            let id = &req.copy.version_id;
+            let why = match e {
+                jkbase_backup::Error::TooLarge { .. } => {
+                    format!("copy {id} is too large for the free space on this disk")
+                }
+                _ => {
+                    format!("copy {id} can't be fetched whole and opened with this recovery key")
+                }
+            };
+            anyhow::Error::new(e).context(why)
         })?;
     Ok(recovery)
 }

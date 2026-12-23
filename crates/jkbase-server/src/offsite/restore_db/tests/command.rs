@@ -146,11 +146,15 @@ async fn one_choice_at_a_time() {
 #[tokio::test]
 async fn with_no_database_to_bring_back() {
     let l = old().await.lose().await;
-    let none = "No project lost a database there are copies of.\n";
-    assert_eq!(l.done(&["--all"]).await, none);
-    assert!(l.done(&[]).await.starts_with("0 projects lost"));
+    // The catalogue may be an old one: it isn't said that there are none.
+    for args in [&["--all"][..], &[]] {
+        let out = l.done(args).await;
+        assert!(out.starts_with("No project is known to have lost"), "{out}");
+        assert!(out.contains("made after it was taken"), "{out}");
+    }
     let out = l.done(&["--project", PROJECT]).await;
     assert!(out.starts_with("No copies of a database"), "{out}");
+    assert!(out.contains("made after it was taken"), "{out}");
 }
 
 #[tokio::test]
