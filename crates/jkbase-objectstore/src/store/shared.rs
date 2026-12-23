@@ -85,6 +85,9 @@ pub(super) struct Shared {
     /// Segments whose [`local_source`](crate::ObjectStore::local_source) fails.
     #[cfg(feature = "test-support")]
     pub(super) faults: Mutex<HashMap<String, crate::ReadFault>>,
+    /// What holds the next [`warm_index`](crate::ObjectStore::warm_index).
+    #[cfg(feature = "test-support")]
+    pub(super) warm_hold: Mutex<Option<super::warm::WarmHold>>,
 }
 
 impl Shared {

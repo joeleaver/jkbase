@@ -344,6 +344,12 @@ async fn copies_are_the_incarnations_own_and_good() {
     assert_eq!(hourly.checked_unix, None);
     assert!(items[0].newer_copy_bad);
 
+    assert_eq!(items[0].out_of_time, None);
+    let item = w.store.list_backup_items("app").unwrap()[0].0;
+    w.store.note_copy_out_of_time(&item, 70_000).unwrap();
+    let said = summary(&w, "app").await.items[0].out_of_time.unwrap();
+    assert_eq!((said.copies, said.files), (1, 70_000));
+
     w.store.tombstone_project("app").unwrap().unwrap();
     assert!(w.store.clear_project_tombstone("app").unwrap());
     project(&w.store, "app", "t");

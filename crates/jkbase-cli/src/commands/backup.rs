@@ -245,6 +245,16 @@ fn copies(item: &BackedUp, on: bool, now: u64, out: &mut Vec<String>) {
         out.push(format!(
             "{INDENT}LATE: no nightly copy was finished in the last two days"
         ));
+        if let Some(o) = &item.out_of_time {
+            out.push(format!(
+                "{INDENT}{} begun and DIDN'T FINISH within the time a copy has: the project had {}",
+                match o.copies {
+                    1 => "One was".into(),
+                    n => format!("{n} were"),
+                },
+                files(o.files)
+            ));
+        }
     }
 }
 

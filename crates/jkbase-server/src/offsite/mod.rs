@@ -25,6 +25,7 @@ pub(crate) mod restore_control;
 pub(crate) mod restore_db;
 mod send_version;
 mod waiting_files;
+mod warm;
 mod watch;
 mod worker;
 

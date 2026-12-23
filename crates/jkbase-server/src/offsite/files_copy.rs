@@ -6,7 +6,8 @@
 //! Per project, under its write gate (a delete's drain ends the copy at once, before its
 //! record), as one [`CopyJob`] carried across rounds:
 //!
-//! 1. The engine writes a copy holding only what is off-host (`backup_snapshot`) into a
+//! 1. The live index is read into the page cache if it fits ([`super::warm`]), then the engine
+//!    writes a copy holding only what is off-host (`backup_snapshot`) into a
 //!    private staging file in the work dir, removed however the copy ends.
 //! 2. Its parts get lists ([`super::part_lists`]), each part listed checked at the provider
 //!    first, by listing. Nightly lists are recorded in the engine once sent; hourly ones are
@@ -34,7 +35,8 @@
 //! an owner (each keeps its staged index on disk and an unfinished list in memory); an owner
 //! with one more that needs longer than a turn queues, first come first served, for the next
 //! of those places, that project taking no turns meanwhile. A copy too old ([`overdue`]) is
-//! dropped before the next turn, whoever's that is, and its project queues again. Only the
+//! dropped before the next turn, whoever's that is, and its project queues again; a nightly one
+//! is counted in the catalogue, to be told of with the late ones ([`super::late_copies`]). Only the
 //! nightly lists it recorded are kept: the next copy names them, but its snapshot, sort, walk
 //! (every part is checked again), index upload and end check are all done anew.
 //!
@@ -65,6 +67,7 @@ use super::copy_job::{CopyJob, LostParts};
 use super::copy_turns::{Owner, Turns};
 use super::now_unix;
 use super::part_lists::CONFIRMS;
+use super::warm::warm_index;
 use crate::objectstore_service::ObjectStoreService;
 use crate::slow_remote::keys::{self, MoverKeys};
 use anyhow::{Context, Result};
@@ -250,8 +253,15 @@ pub(crate) async fn copy_round(
     loop {
         // Before every turn, not in the late copy's own: its owner may have many projects to get
         // round first. A place that came free, so or otherwise, is used this round.
-        for (_, pid) in state.turns.drop_overdue(overdue) {
-            warn!(project = %pid, "off-host index copy dropped: not finished in time; it starts again");
+        for (_, pid, (job, _)) in state.turns.drop_overdue(overdue) {
+            warn!(project = %pid, files = job.files(),
+                "off-host index copy dropped: not finished in time; it starts again");
+            if job.schedule == CopySchedule::Nightly
+                && let Err(e) = ctx.control.note_copy_out_of_time(&job.item, job.files())
+            {
+                warn!(project = %pid, error = %format!("{e:#}"),
+                    "off-host index copies: couldn't note one that didn't finish in time");
+            }
         }
         state.turns.rejoin(&mut ring, ctx.max_paused);
         let Some((owner, mut todo)) = ring.pop_front() else {
@@ -462,7 +472,17 @@ pub(crate) async fn project_copy(
                     info!(project = %pid, "off-host index copy skipped: today's copies already sent");
                     return Ok(Some((None, Outcome::Skipped)));
                 }
-                let job = CopyJob::start(ctx, &store, item, &generation, schedule).await?;
+                let warmed = tokio::select! {
+                    biased;
+                    // Unlike the snapshot, this can be cut short for a delete.
+                    _ = gate.draining() => return Ok(Some((None, Outcome::Skipped))),
+                    w = warm_index(&store, pid, deadline) => w,
+                };
+                if !may_pause && Instant::now() >= deadline {
+                    // The snapshot would be dropped as soon as it was made.
+                    return Ok(Some((None, Outcome::NoPlace)));
+                }
+                let job = CopyJob::start(ctx, &store, item, &generation, schedule, warmed).await?;
                 let started = (job, Instant::now());
                 if started.1 >= deadline {
                     return Ok(Some((Some(started), Outcome::Paused)));
@@ -545,7 +565,7 @@ pub(crate) async fn copy(
     key: &DataKey,
     schedule: CopySchedule,
 ) -> Result<u64> {
-    let mut job = CopyJob::start(ctx, store, *item, generation, schedule).await?;
+    let mut job = CopyJob::start(ctx, store, *item, generation, schedule, None).await?;
     while !job
         .resume(ctx, store, key, Instant::now() + ctx.budget)
         .await?
