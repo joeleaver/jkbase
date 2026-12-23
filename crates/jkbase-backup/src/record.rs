@@ -23,7 +23,7 @@
 //!   own, so only the reader expanding them all can see it;
 //! - every file, part lists and the parts they name, is present at its exact version, size
 //!   and hash, and opens with its key;
-//! - the index parses (its layout one of [`INDEX_LAYOUTS`]);
+//! - the index parses (engine layout 4 to 6);
 //! - every local segment the index names maps, through its `segment_sent.file_id`, to a part
 //!   in the lists with the same `data_size`; the record names no remote (slow-tier) segment;
 //! - every segment and file id passes the engine's `check_id`.
