@@ -231,7 +231,7 @@ which it can, because the control store (its projects, domains, secrets and sett
 - **Always:** managed databases, managed mail, a project's ordinary files in our **local** S3-compatible object store (which is billed already), and the control store.
 - **Opt-in, billed:** everything else. Today that is server apps' data disks.
 - **Never:** what a deploy rebuilds (site files served from the edge, build layers), and any future remote (cloud) storage tier, which is already off the server.
-- **Opted in from the start:** Joe's own projects, lost-conn and penneyknightly, once disk backups land ([step 4](#order-of-work)).
+- **Opted in from the start:** a few projects the owner has chosen, once disk backups land ([step 4](#order-of-work)).
 
 Each thing we back up is an **item** with its own random id. One backup of it is a **copy**: a list of remote files.
 
@@ -241,7 +241,7 @@ Each thing we back up is an **item** with its own random id. One backup of it is
 | A project's mail | always | its tree snapshot, plus the message bodies it names (managed-mail design, §12.1.1) | nightly |
 | **A project's ordinary files** | always (local object store only) | its object index, plus the segments on our own disk that it names | nightly, and the index hourly when changed |
 | **The control store** | always | one file, with the wrapped keys and the catalogue of backups, under a fixed, findable name | nightly, and hourly when changed |
-| A tenant data disk | opt-in, billed | one snapshot (Step 3 of the scale-out design) | nightly |
+| A tenant data disk | opt-in, billed | one file, the whole disk at one moment ([design](disk-backups-design.md)) | nightly |
 
 - **Segments and message bodies never change once written, so each is sent once**, soon after it arrives. Later copies just
   name it again. An unchanged item gets a new copy that names the same files, with nothing uploaded.
@@ -758,8 +758,8 @@ OVH Virginia, 2026-12-17, made-up files, Infrequent Access unless noted:
    and its ledger. Until that lands, customers' files have no backup, as today. The keeper deletes nothing until its rules have been tested against false notes and bad copies.
 3. **Customer slow tier**: `RemoteSegments`, tiers in the index, mover, metering, quota, console and CLI,
    terms. Private first, then public.
-4. **Tenant data-disk backups**, opt-in and billed, on the same path as step 2, with the per-project opt-in flag. Joe's
-   projects, lost-conn and penneyknightly are opted in when this lands; until then no disk has an off-server copy.
+4. **Tenant data-disk backups** ([design](disk-backups-design.md)), opt-in and billed, on the same path as step 2, with the per-project opt-in flag. The projects
+   the owner has chosen are opted in when this lands.
 5. **Sync app**: its own design.
 
 Steps 2 to 4 change the host's security boundary, so each gets the usual adversarial review.
