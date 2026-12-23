@@ -27,9 +27,21 @@ fn a_build_vm_id_is_unique_per_project_build_and_target() {
         "",
         long,
         "a-name-longer-than-sixteen-2",
+        // With the last two projects: `a` `1` `server` `1serverx`, `a1server` `1` `server` `x`.
+        "1serverx",
+        "x",
     ];
-    // Ids and names chosen so that joining them with any separator would run together.
-    let projects = ["shop", "shop-1", "shop-1-app", "1", "11", "b1-s-app"];
+    // Ids and names chosen so that some would run together if joined.
+    let projects = [
+        "shop",
+        "shop-1",
+        "shop-1-app",
+        "1",
+        "11",
+        "b1-s-app",
+        "a",
+        "a1server",
+    ];
     let mut seen = HashSet::new();
     let mut n = 0;
     for project in projects {
