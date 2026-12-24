@@ -354,11 +354,12 @@ impl VmInstance {
         info!(self.id, "stopping VM");
         match &mut self.handle {
             FcHandle::Owned(process) => {
-                process
-                    .kill()
+                // `kill` also waits for the exit. One stuck in the kernel never comes: an error then,
+                // so that the caller can let go of what it holds.
+                tokio::time::timeout(STOP_WAIT, process.kill())
                     .await
+                    .context("Firecracker did not die after SIGKILL")?
                     .context("failed to kill Firecracker process")?;
-                process.wait().await?;
             }
             FcHandle::Adopted {
                 fc_pid,
@@ -553,6 +554,9 @@ impl VmInstance {
     }
 }
 
+/// How long a stop waits for a killed Firecracker to be gone.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// SIGKILL `pid` by number — dependency-free, matches `rootfs_cas::reap_orphan_firecrackers`.
 /// Used for the Adopted variant, whose FC is not a tokio `Child` (no `kill()`).
 fn kill_pid(pid: u32) {
@@ -568,13 +572,14 @@ fn kill_pid(pid: u32) {
 /// hang the caller forever; `Err` = not confirmed dead.
 async fn kill_and_confirm(fc_pid: u32, fc_starttime: u64) -> Result<()> {
     kill_pid(fc_pid);
-    for _ in 0..600 {
+    let asked = tokio::time::Instant::now();
+    while asked.elapsed() < STOP_WAIT {
         if !proc_alive_at(fc_pid, fc_starttime) {
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    anyhow::bail!("adopted FC pid {fc_pid} did not die within 30s after SIGKILL")
+    anyhow::bail!("adopted FC pid {fc_pid} did not die within {STOP_WAIT:?} after SIGKILL")
 }
 
 /// Best-effort migrate `fc_pid` into a `<parent>/<id>` cgroup-v2 leaf so it lives OUTSIDE
