@@ -168,12 +168,14 @@ const SEAL_PAUSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// abandoned (nothing persists, the next build starts cold) rather than billing a stalled
 /// copy. Not sized for an idle disk: the copy runs under the host-wide build I/O cap, where a
 /// 1.5 GiB cache of 128 KiB requests takes ~100 s alone and twice that beside another
-/// target's. It counts against the VM's own timeout, so it can't lengthen a build's hold on
-/// the host, and it must end before the guest gives up on the seal ([`SEAL_MARGIN`]).
+/// target's. It counts against the VM's own timeout, so a longer copy leaves less time to
+/// compile rather than a longer-lived VM, and it must end before the guest gives up on the seal ([`SEAL_MARGIN`]).
 const CACHE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(240);
 
-/// What the guest's wait for the seal must cover besides the pause and the copy: tearing the
-/// network down, attaching the compile cache, resuming, and the guest's own probes.
+/// What the guest's wait for the seal must cover besides the pause and the copy: checking there
+/// is room for the copy, deleting a partial one, tearing the network down, attaching the compile
+/// cache (up to 10 s), resuming, and the guest's own probes (up to ~12 s). The firewall commands
+/// and the resume have no bound of their own; they normally take well under a second.
 const SEAL_MARGIN: Duration = Duration::from_secs(30);
 
 // The guest's clock may count the pause, so a copy past its wait would fail the build it was

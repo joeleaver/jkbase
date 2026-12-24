@@ -1061,14 +1061,14 @@ it to the server default). `--set-build-timeout SECS` gives its build VMs longer
 (1800–3600 s; default 1800, which is 30 minutes) and `--set-build-vcpus N` more CPUs (1–16;
 default 4); `0` clears either. The timeout only lengthens the offline compile: the network window
 before the seal stays a fixed 600 s for every project. Tenants can't set any of the three. A longer
-timeout holds its memory longer: the build next in line may wait until a running one ends, at most
+timeout holds its memory longer: the build next in line may wait for a running one to end, about
 30 minutes behind default builds and 60 behind a project granted more. Every build VM on the host
 reserves its memory (guest RAM plus VMM headroom) from one shared budget (`jkbase-server --build-mem-budget-mib`, default 18432 — four
 default VMs); vCPUs are not budgeted. Waiting builds are admitted fairly across tenants — the tenant
 holding the least goes first, so one account's backlog never stalls another's — and a build that
 can't get memory within 2 hours (twice the longest build-VM timeout) fails as "capacity busy", so a
-bigger VM queues instead of overcommitting the box. `jkbase deploy` polls for the project's build
-timeout plus 5 minutes. (CLI 0.2.1 and older stop waiting after 12 minutes and say the build did not
+bigger VM queues instead of overcommitting the box. Once a deploy's build is admitted, `jkbase deploy`
+polls for the project's build timeout plus 5 minutes. (CLI 0.2.1 and older stop waiting after 12 minutes and say the build did not
 finish; it carries on, and goes live if it succeeds.)
 
 ---

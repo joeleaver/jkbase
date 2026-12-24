@@ -125,9 +125,10 @@ pub const BUILD_MEM_MIB_MAX: u32 = 32768;
 /// The host's default build-VM timeout: what a project without an override gets. Sized for an
 /// ordinary Rust project's cold build on busy spinning disks, not on an idle host. It must cover
 /// the fixed costs before COMPILE too: a build that uses the whole network window (600 s) and
-/// the longest cache capture (240 s) still has 900 s left to compile. It is also how long one
-/// default build may hold its RAM reservation and a job slot, so how long a fairly queued build
-/// may wait for them.
+/// the longest cache capture (240 s) still has 900 s left to compile. It is also about how long
+/// one default VM holds its RAM reservation, so how long the next build in line may wait for it.
+/// Disk is held per job, so for longer: a job of many targets keeps slots until it runs out of
+/// targets or build minutes.
 pub const BUILD_TIMEOUT_SECS_DEFAULT: u32 = 1800;
 /// Shortest build-VM timeout an override may set: the host default. An override exists to
 /// give a long (offline) build more time, never less than every other project gets. One stored
