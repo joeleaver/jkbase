@@ -130,7 +130,7 @@ async fn only_what_was_missing_is_read_again() {
     );
     assert_eq!(read, [1]);
 
-    // The older copy's list alone: the third part is the only one no other list names.
+    // The older copy's list alone: its parts were there all along.
     w.tick(DAY);
     let gone = take(&w, &list);
     let (r, _) = reads(&w, &parts).await;
@@ -142,7 +142,7 @@ async fn only_what_was_missing_is_read_again() {
     w.tick(DAY);
     let (r, read) = reads(&w, &parts).await;
     assert_eq!(verdict(&r, &c), Some(true));
-    assert_eq!(read, [2]);
+    assert!(read.is_empty(), "{read:?}");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -200,5 +200,202 @@ async fn a_loss_told_by_a_run_that_failed_is_read_again() {
             }
         }
         assert!(told > 1 && at > 10, "{harm:?}: {told} of {at}");
+    }
+}
+
+/// What is wrong with something on the day the part is gone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fate {
+    There,
+    Gone,
+    /// Listed, and the provider won't serve it.
+    Refused,
+    /// Listed in another size.
+    Resized,
+}
+
+/// And with that day's run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Run {
+    Whole,
+    /// Its notes are lost afterwards.
+    NotesLost,
+    /// Killed as soon as the loss is marked.
+    Killed,
+    WrongClock,
+}
+
+fn refuse(w: &World, key: &str) {
+    let key = key.to_string();
+    w.provider.lock().faults = Some(Box::new(move |_, m, path, q| {
+        let hit = m == Method::GET && path.ends_with(&key) && !q.contains("retention");
+        hit.then_some(crate::fake_s3::Fault::Refuse)
+    }));
+}
+
+async fn loss_day(w: &World, run: Run) -> Option<KeeperReport> {
+    if run == Run::WrongClock {
+        let o = super::run(&w.setup, Some(&w.reader), w.now + 3600).await;
+        let o = o.unwrap();
+        assert!(o.problems.iter().any(|p| p.contains("the clock says")));
+        return Some(o.report);
+    }
+    if run == Run::Killed {
+        let marked = std::cell::Cell::new(false);
+        let hook = move |what: &'static str| {
+            if marked.replace(marked.get() || what == "change the log of parts") {
+                std::panic::resume_unwind(Box::new("killed"));
+            }
+            Ok(())
+        };
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let ran = AssertUnwindSafe(w.go()).catch_unwind().await;
+        HOOK.with(|h| *h.borrow_mut() = None);
+        assert!(ran.is_err());
+        return None;
+    }
+    let r = w.go().await.unwrap().report;
+    if run == Run::NotesLost {
+        std::fs::remove_file(w.setup.state_dir.join("notes")).unwrap();
+    }
+    Some(r)
+}
+
+/// A part goes, and with it the record, the list, both or neither, or they can't be read. They
+/// come back on the same day or on two. No report calls the copy good before the part was read.
+async fn read_again_whatever_went_with_it(record: Fate) {
+    use Fate::*;
+    let mut days = [(1, 1), (1, 2), (2, 1)].into_iter().cycle();
+    for list in [There, Gone, Refused, Resized] {
+        // Only one can be refused at a time.
+        if record == Refused && list == Refused {
+            continue;
+        }
+        for run in [Run::Whole, Run::NotesLost, Run::Killed, Run::WrongClock] {
+            let back = days.next().unwrap();
+            gone_and_back((record, list), run, back, false).await;
+            if run == Run::Whole {
+                gone_and_back((record, list), run, back, true).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_part_gone_alone_or_with_its_list_is_read_again() {
+    read_again_whatever_went_with_it(Fate::There).await;
+}
+
+#[tokio::test]
+async fn a_part_gone_with_its_record_is_read_again() {
+    read_again_whatever_went_with_it(Fate::Gone).await;
+}
+
+#[tokio::test]
+async fn a_part_gone_while_its_record_is_not_served_is_read_again() {
+    read_again_whatever_went_with_it(Fate::Refused).await;
+}
+
+/// `back`: on which day the part is, and on which the others. `sound`: it is what it was.
+async fn gone_and_back((record, list): (Fate, Fate), run: Run, back: (u64, u64), sound: bool) {
+    use Fate::*;
+    let (part_day, others_day) = back;
+    let what = format!("record {record:?}, list {list:?}, {run:?}, back {back:?}, sound {sound}");
+    let mut w = World::new().await;
+    let (c, parts, list_key) = project(&mut w).await;
+    let part = take(&w, &names::object(&parts[1].id));
+    let mut others = Vec::new();
+    for (key, fate) in [(&c.name.record, record), (&list_key, list)] {
+        match fate {
+            There => {}
+            Refused => refuse(&w, key),
+            Gone => others.push(take(&w, key)),
+            Resized => {
+                let o = take(&w, key);
+                let mut longer = o.clone();
+                longer.body.push(0);
+                w.provider.lock().objects.push(longer);
+                others.push(o);
+            }
+        }
+    }
+    if list == Resized {
+        // And so is the part.
+        let mut longer = part.clone();
+        longer.body.push(0);
+        w.provider.lock().objects.push(longer);
+    }
+    let r = loss_day(&w, run).await;
+    let good = r.is_some_and(|r| verdict(&r, &c) == Some(true));
+    assert!(!good, "{what}");
+    let mut part = Some(if sound { part } else { damaged(part) });
+    let mut last = None;
+    let mut read = BTreeSet::new();
+    for day in 1..5 {
+        w.tick(DAY);
+        if day == part_day {
+            let mut s = w.provider.lock();
+            let key = names::object(&parts[1].id);
+            s.objects.retain(|was| was.key != key);
+            s.objects.extend(part.take());
+        }
+        let refused = record == Refused || list == Refused;
+        let r = if day < others_day && refused {
+            w.go().await.unwrap().report
+        } else {
+            let back = if day < others_day { 0 } else { others.len() };
+            for o in others.drain(..back) {
+                let mut s = w.provider.lock();
+                s.objects.retain(|was| was.key != o.key);
+                s.objects.push(o);
+            }
+            let (r, now) = reads(&w, &parts).await;
+            read.extend(now);
+            r
+        };
+        last = verdict(&r, &c);
+        let ok = last != Some(true) || (sound && read.contains(&1));
+        assert!(ok, "{what}, day {day}");
+    }
+    assert_eq!(last, Some(sound), "{what}");
+    assert!(read.contains(&1), "{what}");
+    assert_eq!(read.len(), 1, "{what}: {read:?}");
+}
+
+/// The same for what every check reads: a main file that goes with its record, and a copy of the
+/// control store, which is all one file.
+#[tokio::test]
+async fn a_main_file_gone_with_its_record_is_read_again() {
+    for control in [false, true] {
+        for sound in [false, true] {
+            let mut w = World::new().await;
+            let c = match control {
+                true => w.control("good").await,
+                false => w.database(ItemId::random(), "good").await,
+            };
+            assert_eq!(verdict(&w.keep().await.report, &c), Some(true));
+            w.tick(DAY);
+            let main = match control {
+                true => &c.name.record,
+                false => &c.files[0].0,
+            };
+            let main = take(&w, main);
+            let record = (!control).then(|| take(&w, &c.name.record));
+            w.go().await.unwrap();
+            let main = if sound { main } else { damaged(main) };
+            w.provider
+                .lock()
+                .objects
+                .extend(record.into_iter().chain([main]));
+            for day in 0..3 {
+                w.tick(DAY);
+                let seen = w.reader.seen.lock().unwrap().len();
+                let r = w.go().await.unwrap().report;
+                assert_eq!(verdict(&r, &c), Some(sound), "control {control}, day {day}");
+                // Once is enough.
+                let checks = w.reader.seen.lock().unwrap().len() - seen;
+                assert_eq!(checks, usize::from(sound && day == 0));
+            }
+        }
     }
 }

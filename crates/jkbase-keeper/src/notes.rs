@@ -2,9 +2,9 @@
 //!
 //! - `notes`: verdicts, tries, the report counter, growth. Rewritten whole, atomically, after
 //!   every check, with a checksum: a torn or edited file reads as *lost*, never as other facts.
-//! - `parts`: which parts were read back and when, appended to as they are, so a check cut
-//!   short doesn't start over. Losing it, or any entry, only means reading parts again; so
-//!   entries of parts that were lost are taken out ([`crate::reread`]).
+//! - `parts`: which parts and main files were read back and when, appended to as they are, so a
+//!   check cut short doesn't start over; and which of them were gone since ([`crate::reread`]).
+//!   Losing it means reading all parts again.
 //! - `baseline`: what the newest good copies held yesterday ([`crate::growth`]). Losing it costs
 //!   one day's comparison.
 //!
@@ -14,10 +14,9 @@
 
 use crate::growth::{Baseline, Growth};
 use crate::line::Spot;
-use crate::reread::Reread;
 use crate::rules::{Known, Looks, Verdicts};
 use crate::steps::step;
-use crate::view::{Inventory, ListState};
+use crate::view::{DAY, Inventory, ListState};
 use anyhow::{Context, Result};
 use jkbase_backup::report::{CopyName, Subject};
 use jkbase_seal::ObjectId;
@@ -309,28 +308,41 @@ impl Store {
         PartLog::open(&self.dir.join("parts"), now).context("the log of parts read back")
     }
 
-    /// Every part in the log, however long ago it was read.
-    pub fn parts_read(&self) -> Result<HashSet<[u8; 16]>> {
-        let bytes = read_log(&self.dir.join("parts"))?;
-        let ids = bytes.chunks_exact(ENTRY).map(|e| e[..16].try_into());
-        Ok(ids.collect::<Result<_, _>>()?)
-    }
-
-    /// Make the log forget what is to be read again: in place, as the disk may be full, or else
-    /// all of it, which only costs reading.
-    pub fn forget_parts(&self, lost: &Reread) -> Result<()> {
-        if lost.parts.is_empty() && !lost.all {
-            return Ok(());
-        }
+    /// Mark in the log each file that isn't `there`, if that is all there is, and return all that
+    /// are marked. In place, as the disk may be full; or else the log goes, so that all is read
+    /// again, and why is returned too. Without a time `now` to rely on, the next run that has one
+    /// dates the marks.
+    pub fn mark_lost(
+        &self,
+        there: Option<&HashSet<[u8; 16]>>,
+        now: Option<u64>,
+    ) -> Result<(HashSet<[u8; 16]>, Option<std::io::Error>)> {
         let path = self.dir.join("parts");
-        if !lost.all && forget(&path, &lost.parts).is_ok() {
-            return Ok(());
+        let bytes = match read_log(&path) {
+            Ok(b) => b,
+            Err(e) if there.is_none() => return Err(e.into()),
+            Err(e) => return remove_log(&path).map(|()| (HashSet::new(), Some(e))),
+        };
+        let (mut marked, mut new) = (HashSet::new(), Vec::new());
+        for (n, (_, file, day)) in entries(&bytes).enumerate() {
+            let gone = there.is_some_and(|t| !t.contains(&file));
+            if gone && day & LOST == 0 {
+                new.push(n);
+            }
+            // Later entries win.
+            match gone || day & LOST != 0 {
+                true => marked.insert(file),
+                false => marked.remove(&file),
+            };
         }
-        step("remove the log of parts")?;
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+        let day = now.map_or(u32::MAX, |now| LOST | (now / DAY) as u32);
+        if !new.is_empty()
+            && let Err(e) = mark(&path, &new, day)
+        {
+            remove_log(&path)?;
+            return Ok((marked, Some(e)));
         }
+        Ok((marked, None))
     }
 }
 
@@ -401,11 +413,14 @@ pub fn short_hash(parts: &[&[u8]]) -> [u8; 16] {
 /// project first copied in one night isn't all due again in one night.
 const REREAD_DAYS: u64 = 365;
 const SPREAD_DAYS: u64 = 60;
-/// Id and day.
-const ENTRY: usize = 16 + 4;
+/// Id, file and day.
+const ENTRY: usize = 16 + 16 + 4;
 
-/// A day that never comes, so an entry of it counts for nothing ([`PartLog::open`]).
-const FORGOTTEN: [u8; 4] = u32::MAX.to_le_bytes();
+/// Set in the day of an entry whose file was gone, the rest being the day that was seen.
+const LOST: u32 = 1 << 31;
+/// Longer than any lock runs: by then no verdict is left of a copy that went with the file
+/// ([`follow`]), and one still seen to name it has been told bad.
+const LOST_DAYS: u32 = 40;
 
 fn read_log(path: &Path) -> std::io::Result<Vec<u8>> {
     step("read the log of parts")?;
@@ -415,65 +430,90 @@ fn read_log(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-fn forget(path: &Path, lost: &HashSet<[u8; 16]>) -> std::io::Result<()> {
-    let bytes = read_log(path)?;
+fn remove_log(path: &Path) -> Result<()> {
+    step("remove the log of parts")?;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+fn entries(bytes: &[u8]) -> impl Iterator<Item = ([u8; 16], [u8; 16], u32)> + '_ {
+    bytes.chunks_exact(ENTRY).map(|e| {
+        let (mut id, mut file, mut day) = ([0; 16], [0; 16], [0; 4]);
+        id.copy_from_slice(&e[..16]);
+        file.copy_from_slice(&e[16..32]);
+        day.copy_from_slice(&e[32..]);
+        (id, file, u32::from_le_bytes(day))
+    })
+}
+
+fn mark(path: &Path, new: &[usize], day: u32) -> std::io::Result<()> {
     step("change the log of parts")?;
     let f = std::fs::OpenOptions::new().write(true).open(path)?;
-    for (n, e) in bytes.chunks_exact(ENTRY).enumerate() {
-        let (id, day) = e.split_at(16);
-        if day != FORGOTTEN && lost.contains(id) {
-            f.write_all_at(&FORGOTTEN, (n * ENTRY + 16) as u64)?;
-        }
+    for n in new {
+        f.write_all_at(&day.to_le_bytes(), (n * ENTRY + 32) as u64)?;
     }
     f.sync_all()
 }
 
-/// Which parts have been read back: `(hash of the whole entry naming it, day)`, 20 bytes each,
-/// appended. The hash covers the key and checksums too, so an entry that names a good file with
-/// a wrong key isn't taken as read.
+/// Which files have been read back: `(id, file, day)`, 36 bytes each, appended. A part's id is
+/// the hash of the whole entry naming it, key and checksums too, so an entry that names a good
+/// file with a wrong key isn't taken as read. `file` is the version read ([`crate::reread`]).
 pub struct PartLog {
-    file: std::fs::File,
-    days: HashMap<[u8; 16], u32>,
+    log: std::fs::File,
+    read: HashMap<[u8; 16], ([u8; 16], u32)>,
     today: u32,
 }
 
 impl PartLog {
     fn open(path: &Path, now: u64) -> Result<Self> {
-        let today = (now / crate::view::DAY) as u32;
+        let today = (now / DAY) as u32;
         let bytes = read_log(path)?;
-        let mut days = HashMap::new();
-        for e in bytes.chunks_exact(ENTRY) {
-            let (id, day) = e.split_at(16);
-            let id: [u8; 16] = id.try_into()?;
-            let day = u32::from_le_bytes(day.try_into()?);
-            // Later entries win. A day still to come is damage, or a clock since put right.
-            if day <= today && fresh(&id, day, today) {
-                days.insert(id, day);
+        let mut read = HashMap::new();
+        for (id, file, day) in entries(&bytes) {
+            // Later entries win. A day still to come is damage, or a clock since put right. One
+            // read too long ago stays: its file may yet be lost.
+            let day = match day & LOST {
+                0 if day > today => 0,
+                0 => day,
+                _ => LOST | today.min(day & !LOST),
+            };
+            read.insert(id, (file, day));
+        }
+        read.retain(|_, (_, day)| *day & LOST == 0 || today - (*day & !LOST) < LOST_DAYS);
+        // Rewritten without the repeated ones and a torn last entry; the lost ones first, as a
+        // file read again under another id is no longer lost.
+        let mut kept = Vec::with_capacity(read.len() * ENTRY);
+        for lost in [LOST, 0] {
+            for (id, (file, day)) in read.iter().filter(|(_, (_, day))| day & LOST == lost) {
+                kept.extend_from_slice(&entry(id, file, *day));
             }
         }
-        // Rewritten without the stale and repeated ones, and without a torn last entry.
-        let kept: Vec<u8> = days
-            .iter()
-            .flat_map(|(id, day)| id.iter().copied().chain(day.to_le_bytes()))
-            .collect();
         replace(path, 0o600, &kept)?;
-        let file = std::fs::OpenOptions::new().append(true).open(path)?;
-        Ok(Self { file, days, today })
+        let log = std::fs::OpenOptions::new().append(true).open(path)?;
+        Ok(Self { log, read, today })
     }
 
     pub fn is_fresh(&self, id: &[u8; 16]) -> bool {
-        self.days.contains_key(id)
+        let read = self.read.get(id);
+        read.is_some_and(|(_, day)| day & LOST == 0 && fresh(id, *day, self.today))
     }
 
-    pub fn add(&mut self, id: [u8; 16]) -> Result<()> {
-        let mut e = [0; ENTRY];
-        e[..16].copy_from_slice(&id);
-        e[16..].copy_from_slice(&self.today.to_le_bytes());
+    pub fn add(&mut self, id: [u8; 16], file: [u8; 16]) -> Result<()> {
         step("add to the log of parts")?;
-        self.file.write_all(&e)?;
-        self.days.insert(id, self.today);
+        self.log.write_all(&entry(&id, &file, self.today))?;
+        self.read.insert(id, (file, self.today));
         Ok(())
     }
+}
+
+fn entry(id: &[u8; 16], file: &[u8; 16], day: u32) -> [u8; ENTRY] {
+    let mut e = [0; ENTRY];
+    e[..16].copy_from_slice(id);
+    e[16..32].copy_from_slice(file);
+    e[32..].copy_from_slice(&day.to_le_bytes());
+    e
 }
 
 fn fresh(id: &[u8; 16], day: u32, today: u32) -> bool {

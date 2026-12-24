@@ -13,7 +13,7 @@ use crate::rules::{self, Plan};
 use crate::steps::step;
 use crate::tell::{self, Intent, Said};
 use crate::view::{CLOCK_SLACK, Inventory, Side, plain};
-use crate::{alerts, checks, due, growth, line, losses, outbox, scan};
+use crate::{alerts, checks, due, growth, line, losses, outbox, reread, scan};
 use anyhow::{Context, Result, ensure};
 use jkbase_backup::report::{CopyName, Deletion, KeeperReport, Subject, Versions};
 use std::collections::HashMap;
@@ -84,17 +84,27 @@ pub(crate) async fn run_by(
         tracing::warn!("no [hourly] in the config: if there is such a bucket, nobody clears it");
     }
     let mut done = Done::default();
-    if inv.nightly_listed {
-        // Before anything tells of the loss: see [`crate::reread`].
-        if let Err(e) = store.forget_parts(&inv.reread) {
-            problems.push(format!(
-                "the log of parts read back can't be changed ({e:#}): files that were lost may be \
-                 taken as read if they come back. Remove the file `parts` from the state directory"
-            ));
+    // Before anything tells of a loss: see [`crate::reread`].
+    match reread::find(&store, &inv, sure_now) {
+        Ok((found, removed)) => {
+            inv.reread = found;
+            problems.extend(removed.map(|e| {
+                format!(
+                    "the log of parts read back couldn't be read or changed ({e}), and was removed: \
+                     every part is read again"
+                )
+            }));
         }
+        Err(e) => problems.push(format!(
+            "the log of parts read back can't be read or changed ({e:#}): files that were lost may \
+             be taken as read if they come back. Remove the file `parts` from the state directory"
+        )),
+    }
+    if inv.nightly_listed {
         // Not saved here: if this run gets no further than its report, the next takes it from there.
         losses::note(&mut notes, &inv, sure_now);
     }
+    losses::distrust(&mut notes, &inv, sure_now);
     if clock.is_none() {
         notes::follow_unread(&mut notes, &inv, now);
         let plan = rules::plan(&inv, &notes.verdicts(), now);

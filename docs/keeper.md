@@ -43,15 +43,22 @@ another day. Meanwhile the newest copy that is still called good is kept as well
 good and every one without a verdict.
 The copies of an item that is retired aren't checked again: one that lost a file stays bad until it is deleted.
 
-**A part that was gone is read again,** whole, before a copy naming it is called good: what came back under its name may be something else.
-Otherwise a project's parts are read back once a year. Only the parts that were gone are read, not the copy's others. If the copy's part
-list was gone too, nobody can say which parts were, so all those are read that no other list shows to be there. The state directory's
-`parts` file remembers what was read; a lost part is taken out of it before anything tells of the loss, so a run that is killed, or lost
-notes, change nothing about this. If that file is lost, all parts are read again. A loss the keeper couldn't see is not covered: the part
-was gone only while its list was there and couldn't be read.
+That a copy lost a file is remembered in the keeper's notes, and where those are lost or couldn't be saved, taken from the last report. If
+neither could be written on the day of the loss, the next paragraph still holds.
 
-This is remembered in the keeper's notes, and where those are lost or couldn't be saved, taken from the last report. Only if neither
-could be written on the day of the loss, and the file is back the next day, is the loss forgotten.
+**A file that was gone is read again,** whole, before a copy naming it is called good: what came back under its name may be something else.
+Otherwise a project's parts are read back once a year. The state directory's `parts` file remembers every part and main file that was
+read. A run whose listing is whole marks there each one the listing lacks, before anything tells of the loss. The mark
+goes by the file alone, so it doesn't matter whether the copy's record or part list was gone too or couldn't be read, on which day each
+comes back, whether that run was killed later, or whether the notes are lost. Once a marked file is listed again, every copy that names it is told
+bad until a check, which reads that file and none that was there all along. A copy whose part list can't be fetched that day gets no verdict
+while anything is marked. A mark stays until the file is read, or for 40 days, longer than any lock the keeper sets.
+
+What this can't see:
+
+- A file gone and back between two whole listings. A listing that failed or isn't whole marks nothing, nor does a run killed before that.
+- A loss if the `parts` file is lost, or can't be read or marked: then it is removed, the report says so, and all parts are read again, each at its copy's next check.
+  A copy that shows the loss is told bad all the same, but one whose record was gone too may be called good until that check.
 
 **A copy of more than 3 million files** is more than this keeper has the memory to check. It gets no verdict, and the report says so.
 Waiting doesn't help. It is a copy that never gets a verdict (below): nothing is lost by it and nobody else's deletions wait, but while the
@@ -127,7 +134,9 @@ same day, at the very worst two days for each other owner and two more. Accounts
 many owners. An item whose records name no owner, as those of a project without one, counts as an owner.
 
 That is how long an owner waits for a turn. If copies of an item were lost and are whole again, its turns go to those too, so its newest copy
-can wait longer, a few weeks if every day is full. It does get its check.
+can wait longer, a few weeks if every day is full. It does get its check. A copy that is whole again can take longer still to be good: files that
+were gone are read first, and what of that doesn't fit in one turn waits for the item's next turn for such copies, a week later if every
+day is full. With room for one check a day, an older copy with one lost part was good after two weeks instead of one.
 
 If the time isn't enough, the report says how many items are overdue for a check, and which, with for how many days, as far as there is
 room. Then raise `check_hours_per_day` or `check_gib_per_day`. Until its turn comes, an item keeps every copy that might be the good one.

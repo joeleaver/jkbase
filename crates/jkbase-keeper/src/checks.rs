@@ -20,6 +20,7 @@ use crate::due::Depth;
 use crate::line::{self, Entry, Owner, Spot, TURNS};
 use crate::losses;
 use crate::notes::{Checked, Notes, PartLog, Store};
+use crate::reread;
 use crate::rules;
 use crate::scan::ref_id;
 use crate::steps::step;
@@ -309,7 +310,12 @@ impl Day<'_> {
                 self.notes.undo(subject, &c.name, b, !turn.progress);
             }
             let (good, why) = match step {
-                Step::Good => (true, None),
+                Step::Good => {
+                    if let Some(id) = reread::main_id(inv, c) {
+                        log.add(id, id)?;
+                    }
+                    (true, None)
+                }
                 Step::Bad(why) => (false, Some(clean_why(&why))),
                 Step::CouldNotTell(why) => {
                     let why = clean_why(&why);
@@ -496,7 +502,7 @@ impl Job<'_> {
                 for (p, r) in read {
                     match r {
                         Ok(()) => {
-                            log.add(ref_id(p))?;
+                            log.add(ref_id(p), reread::part_id(p))?;
                             turn.progress = true;
                         }
                         // A fault outranks running out: it is what a person must hear.

@@ -1,77 +1,96 @@
-//! Which parts must be read back again before their year is over: those a listing lacked. What
-//! comes back under a lost part's name, version and size may be anything, and only the log of
-//! parts read ([`crate::notes::PartLog`]) would vouch for it. So a lost part's entry goes, and no
-//! other: reading a whole project again for one part would take days.
+//! What must be read back again before a copy naming it is called good: files a whole listing
+//! lacked. What comes back under a lost file's name, version and size may be anything, and the
+//! log of files read ([`crate::notes::PartLog`]) and the verdicts from before vouch for it.
 //!
-//! It goes before anything on disk tells of the loss. A run killed later, or lost notes, then
-//! leave nothing that calls the part read.
+//! So the loss is marked in that log, by the file alone: which copies name it needn't be known
+//! that day, as their records and part lists may be gone or unreadable too. The mark stays until
+//! the file is read. Once a listing has a marked file, each copy seen to name it is told bad until
+//! a check ([`crate::losses::distrust`]).
+//!
+//! The mark comes before anything on disk tells of the loss: a run killed later, or lost notes,
+//! leave it.
 
-use crate::notes::Store;
-use crate::scan::ref_id;
-use jkbase_backup::FileRef;
+use crate::checker::CopyKind;
+use crate::notes::{Store, short_hash};
+use crate::view::{CopyView, Inventory, ListState, Side};
+use anyhow::Result;
+use jkbase_backup::{FileRef, names};
 use std::collections::HashSet;
 
-/// What the log of parts must forget.
+/// One version of a file in 16 bytes; in another size it is another.
+type Id = [u8; 16];
+
+/// Files that were gone and haven't been read since.
 #[derive(Debug, Clone, Default)]
 pub struct Reread {
-    pub parts: HashSet<[u8; 16]>,
-    /// The log couldn't be read, so which of its parts are lost isn't known.
-    pub all: bool,
+    marked: HashSet<Id>,
+    /// Those listed again, in [`Inventory::files`].
+    back: HashSet<u32>,
 }
 
-/// Finds them while the part lists are read.
-pub struct Finder {
-    store: Store,
-    /// A list isn't there. What only it names can't be told apart from what is lost with it, so
-    /// all that no other list shows to be there counts as lost.
-    list_gone: bool,
-    /// The log's parts, once needed. Only these are kept: a hostile record may name any number.
-    read: Option<HashSet<[u8; 16]>>,
-    there: HashSet<[u8; 16]>,
-    found: Reread,
+fn id(key: &str, version: &str, size: u64) -> Id {
+    short_hash(&[key.as_bytes(), version.as_bytes(), &size.to_le_bytes()])
 }
 
-impl Finder {
-    pub fn new(store: Store, list_gone: bool) -> Self {
-        Self {
-            store,
-            list_gone,
-            read: None,
-            there: HashSet::new(),
-            found: Reread::default(),
+pub fn part_id(p: &FileRef) -> Id {
+    id(&names::object(&p.id), &p.version_id, p.sealed_size)
+}
+
+/// The main file of `c`, which every check for a verdict reads. A control-store copy is its own.
+pub fn main_id(inv: &Inventory, c: &CopyView) -> Option<Id> {
+    match c.kind {
+        CopyKind::ControlStore => Some(id(&c.name.record, &c.name.version_id, c.at.size)),
+        CopyKind::Item(_) => c.main.map(|i| listed_id(inv, i)),
+    }
+}
+
+fn listed_id(inv: &Inventory, i: u32) -> Id {
+    let f = &inv.files[i as usize];
+    id(&names::object(&f.id), &f.at.version, f.at.size)
+}
+
+/// Mark what this listing lacks, if it is whole, and say what is marked. `now`: if it can be
+/// relied on. Also why the log had to go, if it had.
+pub fn find(
+    store: &Store,
+    inv: &Inventory,
+    now: Option<u64>,
+) -> Result<(Reread, Option<std::io::Error>)> {
+    let nightly = (0..inv.files.len() as u32)
+        .filter(|i| inv.files[*i as usize].side == Side::Nightly)
+        .map(|i| (i, listed_id(inv, i)));
+    let there = inv.nightly_listed.then(|| {
+        let control = inv.copies.iter().filter(|c| c.side == Side::Nightly);
+        let control = control.filter(|c| c.kind == CopyKind::ControlStore);
+        let control = control.filter_map(|c| main_id(inv, c));
+        nightly.clone().map(|(_, id)| id).chain(control).collect()
+    });
+    let (marked, removed) = store.mark_lost(there.as_ref(), now)?;
+    let back = match marked.is_empty() {
+        true => HashSet::new(),
+        false => nightly
+            .filter(|(_, id)| marked.contains(id))
+            .map(|(i, _)| i)
+            .collect(),
+    };
+    Ok((Reread { marked, back }, removed))
+}
+
+impl Reread {
+    /// Whether `c` names a file that is back and hasn't been read since.
+    pub fn concerns(&self, inv: &Inventory, c: &CopyView) -> bool {
+        if self.marked.is_empty() {
+            return false;
+        }
+        match c.kind {
+            CopyKind::ControlStore => main_id(inv, c).is_some_and(|id| self.marked.contains(&id)),
+            CopyKind::Item(_) => inv.named_by(c).any(|f| self.back.contains(&f)),
         }
     }
 
-    fn read(&mut self) -> &HashSet<[u8; 16]> {
-        self.read.get_or_insert_with(|| {
-            self.store.parts_read().unwrap_or_else(|_| {
-                self.found.all = true;
-                HashSet::new()
-            })
-        })
-    }
-
-    /// A list names `part`, and the listing has it or not.
-    pub fn see(&mut self, part: &FileRef, listed: bool) {
-        if listed && !self.list_gone {
-            return;
-        }
-        let id = ref_id(part);
-        if !self.read().contains(&id) {
-            return;
-        }
-        match listed {
-            true => self.there.insert(id),
-            false => self.found.parts.insert(id),
-        };
-    }
-
-    pub fn end(mut self) -> Reread {
-        if self.list_gone {
-            let there = std::mem::take(&mut self.there);
-            let lost: Vec<_> = self.read().difference(&there).copied().collect();
-            self.found.parts.extend(lost);
-        }
-        self.found
+    /// Whether it may, as a list of its own couldn't be fetched.
+    pub fn may_concern(&self, inv: &Inventory, c: &CopyView) -> bool {
+        let mut lists = c.lists.iter().map(|l| &inv.lists[*l as usize].state);
+        !self.marked.is_empty() && lists.any(|s| matches!(s, ListState::Unfetched(_)))
     }
 }
