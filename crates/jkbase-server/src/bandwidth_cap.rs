@@ -86,7 +86,8 @@ fn update_block(store: &Store, id: &str, now: u64) -> anyhow::Result<bool> {
 /// block, so nothing that is put to sleep, or cut off, here can wake one again.
 ///
 /// The app goes first ([`VmRole::ALL`]'s order), while what it writes to still runs: whatever it
-/// was told is written, is. Then the database connections are ended, so that their clients see them
+/// was told is written, is. (Only one that was falling asleep already, idle, may still be at it when
+/// the database goes.) Then the database connections are ended, so that their clients see them
 /// close, rather than hang on a VM that no longer answers.
 ///
 /// A project being deployed is left for a later tick: its new VM is `Running` before it answers, so
