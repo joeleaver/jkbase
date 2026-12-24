@@ -2,9 +2,10 @@
 //! the cluster reconciler. All inert on a single node.
 
 use crate::cli::Args;
-use crate::ha_lease::{disk_fence_loop, leader_election_loop};
+use crate::ha_lease::leader_election_loop;
 use crate::ha_placement::{host_heartbeat_loop, reconcile_loop};
 use crate::platform::PlatformState;
+use crate::self_fence::disk_fence_loop;
 use jkbase_control::store::{HostCapacity, HostRecord, Store};
 use jkbase_substrate::Lease;
 use std::sync::Arc;

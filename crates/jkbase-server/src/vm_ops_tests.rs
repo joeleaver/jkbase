@@ -3,7 +3,7 @@
 //! die. The deploys end at their missing `live` tree, past the old VM's end and before any TAP.
 
 use super::*;
-use crate::ha_lease::{Fenced, self_fence_project};
+use crate::self_fence::{Fenced, self_fence_project};
 use crate::vm_test_host::{Host, SOON, project};
 use jkbase_control::store::SnapshotMeta;
 

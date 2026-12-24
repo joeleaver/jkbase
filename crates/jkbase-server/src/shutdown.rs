@@ -159,18 +159,18 @@ pub(crate) async fn shutdown_signal(
         info!(vms = n, "all VMs hibernated, shutdown complete");
         return;
     }
-    // Out of time, or a VM was busy. The VMs never started keep their hand-off records and run on in the
-    // jkbase-runtime cgroup (KillMode=mixed spares it), so the next start re-adopts them as after an
-    // upgrade; a host going down takes them with it, as systemd's SIGKILL would have. A hibernation
+    // Out of time, or a VM was busy. The VMs never started keep their hand-off records and run on in
+    // the jkbase-runtime cgroup (KillMode=mixed spares it), so the next start re-adopts them as after
+    // an upgrade; a host going down takes them with it, as systemd's SIGKILL would have. A hibernation
     // still in flight has already dropped its hand-off record (hibernate.rs R4), so the next start
     // reaps its paused FC and it cold-boots: no snapshot meta was published, so nothing
     // half-written is ever restored. A deploy or delete that has a VM ends as in a crash
-    // ([`crate::vm_ops`]). Exit WITHOUT destructors: returning would drop PlatformState,
-    // and VmInstance's kill_on_drop would SIGKILL the very VMs left for re-adoption.
+    // ([`crate::vm_ops`]). Exit WITHOUT destructors: returning would drop PlatformState, and
+    // VmInstance's kill_on_drop would SIGKILL the very VMs left for re-adoption.
     tracing::warn!(
         left_running = ?outcome.left_running,
         unsettled = outcome.unsettled,
-        "shutdown hibernation out of time; leaving the rest running for re-adoption"
+        "shutdown hibernation out of time or a VM busy; leaving the rest running for re-adoption"
     );
     std::process::exit(0);
 }

@@ -1,7 +1,7 @@
 //! Races of a hibernation with a deploy, a delete, a wake and a self-fence, and guests that hang.
 
 use super::*;
-use crate::ha_lease::{Fenced, self_fence_project};
+use crate::self_fence::{Fenced, self_fence_project};
 use crate::vm_test_host::{Host, SOON};
 use jkbase_control::api::DbDropOutcome;
 use std::time::Instant;

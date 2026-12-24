@@ -3,6 +3,8 @@
 use super::*;
 use crate::vm_test_host::Host;
 use jkbase_substrate::{Backend, Caps, Result as LeaseResult};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const A: &str = "vmops-a";
 const B: &str = "vmops-b";
@@ -119,7 +121,7 @@ async fn a_fenced_vm_that_will_not_die_holds_up_no_other() {
     assert_fenced(&h, A).await;
 }
 
-/// A wake at work is killed no VM and cleaned up nothing under.
+/// A wake doesn't hold the lock: nothing is cleaned up under it.
 #[tokio::test]
 async fn a_waking_vm_is_not_cleaned_up_under_its_wake() {
     let h = Host::new();
@@ -133,4 +135,38 @@ async fn a_waking_vm_is_not_cleaned_up_under_its_wake() {
     let plat = h.plat().await;
     assert_eq!(plat.vm_states.get(A), Some(&VmLifecycle::Waking));
     assert!(plat.disk_tokens.contains_key(A));
+}
+
+#[test]
+fn self_fence_guard_only_fences_the_exact_lost_token() {
+    // The split-brain safety guard (HA P2): fence ONLY the holder of the precise
+    // token whose renewal was lost, so a redeploy that rotated the token (a live,
+    // freshly-attached VM) is never killed.
+    let tok = |scope: &str, epoch: u64| FenceToken {
+        scope: scope.into(),
+        epoch,
+        holder: "host-a".into(),
+        source_id: "src".into(),
+    };
+    let mut tokens: HashMap<String, FenceToken> = HashMap::new();
+    tokens.insert("p".to_string(), tok("p", 1));
+
+    // Exact token still held → fence it.
+    assert!(token_still_held(&tokens, "p", &tok("p", 1)));
+    // Rotated by a redeploy (higher epoch) → do NOT fence (would kill the live VM).
+    assert!(!token_still_held(&tokens, "p", &tok("p", 2)));
+    // Same epoch but different holder/source → not the same token → do not fence.
+    assert!(!token_still_held(
+        &tokens,
+        "p",
+        &FenceToken {
+            scope: "p".into(),
+            epoch: 1,
+            holder: "host-b".into(),
+            source_id: "src".into()
+        }
+    ));
+    // Already torn down → nothing to fence.
+    tokens.remove("p");
+    assert!(!token_still_held(&tokens, "p", &tok("p", 1)));
 }

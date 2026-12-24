@@ -60,6 +60,7 @@ mod platform;
 mod project_facts;
 mod rootfs_cas;
 mod scheduler;
+mod self_fence;
 mod shutdown;
 mod slow_remote;
 mod snapshot_single_use;
