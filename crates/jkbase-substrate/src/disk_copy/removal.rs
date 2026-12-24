@@ -1,16 +1,23 @@
 //! The one way a copy's devices go: [`CopyDevices::remove`]. An orderly end, a dropped value, the
-//! sweep, a boot and a server's start all come through here, a leftover once its tables were checked.
+//! sweep and a boot all come through here, a leftover once its tables were checked.
+//!
+//! Only the live device is waited for: a VM that writes may have it open. A frozen device can write to
+//! no disk, and once its table is the failing one it holds nothing either. So whoever keeps it open
+//! holds up nobody, and the sweep removes it later.
 
 use super::*;
 
-/// For a value that is dropped: long enough for udev's look or a reader's last request.
+/// For the swap of a frozen device's table, which waits for the reads in flight.
+const SWAP_WAIT: Duration = Duration::from_secs(1);
+/// For a value that is dropped, or a reader's last close: long enough for udev's look.
 const DROP_WAIT: Duration = Duration::from_millis(100);
 
 impl CopyDevices {
     /// End the frozen view: the copy is read, void or cancelled. Whoever still reads gets `EIO`. The
-    /// app isn't touched. The caller holds the VM's lock. Can be called again if it fails.
+    /// app isn't touched. The caller holds the VM's lock. An error if the device stays, perhaps only
+    /// because a reader keeps it open: that hinders neither the way back nor a boot.
     pub fn drop_frozen(&self) -> Result<()> {
-        self.drop_frozen_by(Instant::now() + CLOSE_WAIT)
+        self.drop_frozen_by(Instant::now() + DROP_WAIT)
     }
 
     fn drop_frozen_by(&self, until: Instant) -> Result<()> {
@@ -18,11 +25,7 @@ impl CopyDevices {
         if let Some(why) = &self.stray {
             return err(why);
         }
-        let mut snapshot = self.snapshot();
-        if snapshot.is_none() {
-            return Ok(());
-        }
-        drop_view(&self.frozen_name, &self.frozen, &mut snapshot, until)
+        drop_view(&self.frozen_name, &self.frozen, &mut self.snapshot(), until)
     }
 
     /// Remove the live device too; fails while a VM has it open, and can be called again. The caller
@@ -31,19 +34,27 @@ impl CopyDevices {
         self.remove_within(CLOSE_WAIT)
     }
 
-    /// As [`remove`](Self::remove), waiting only so long for those who have a device open. A frozen
-    /// device that stays doesn't keep the live one.
+    /// As [`remove`](Self::remove), waiting only so long for those who have the live device open, and
+    /// for nobody who has the frozen one. That one staying is an error too, once the live one is gone.
     pub fn remove_within(&self, wait: Duration) -> Result<()> {
-        let until = Instant::now() + wait;
-        let frozen = self.drop_frozen_by(until);
+        let frozen = self.drop_frozen_by(Instant::now());
         if !self.removed.load(Ordering::SeqCst) {
             if dm::lookup(&self.live_name)?.is_some() {
                 self.check_live()?;
-                remove(&self.live_name, &self.id, until)?;
+                remove(&self.live_name, &self.id, Instant::now() + wait)?;
             }
             self.removed.store(true, Ordering::SeqCst);
         }
         frozen
+    }
+
+    /// As [`remove_within`](Self::remove_within), for whoever needs the disk: a frozen device that
+    /// stays is no error.
+    pub(super) fn free_disk(&self, wait: Duration) -> Result<()> {
+        match self.remove_within(wait) {
+            Err(e) if !self.is_removed() => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Whether the live device is gone: no VM is on it, and nothing here is needed any more.
@@ -61,12 +72,13 @@ impl Drop for CopyDevices {
     }
 }
 
-/// Swap the frozen device's table for one that fails, remove it, then the area. What is left stays in
-/// `snapshot`, for another try.
+/// Swap the frozen device's table for one that fails, delete the area, which nothing uses from then
+/// on, and remove the device. `under` is what is under a view that isn't dropped yet, and stays for
+/// another try if the swap fails.
 pub(super) fn drop_view(
     name: &str,
     made: &Target,
-    snapshot: &mut Option<(Loop, Area)>,
+    under: &mut Option<Under>,
     until: Instant,
 ) -> Result<()> {
     // Left by a swap that failed and couldn't be taken back.
@@ -75,13 +87,16 @@ pub(super) fn drop_view(
     }
     match dm::lookup(name)? {
         None => {}
-        Some(d) if d.target == *made => dm::fail(name, d.target.sectors)?,
         // From a call before this one that didn't get to the end.
         Some(d) if d.target.kind == "error" => {}
+        // Not this view's, which is gone.
+        Some(_) if under.is_none() => return Ok(()),
+        Some(d) if d.target == *made => fail(name, d.target.sectors)?,
         d => return err(format!("{name} is not as it was made: {d:?}")),
     }
-    remove(name, name, until)?;
-    if let Some((c, area)) = snapshot.take() {
+    if let Some((c, area)) = under.take()
+        && let Some(c) = c
+    {
         // The loop is ours alone now; only then is the file it writes to deleted.
         if backing(&c.held)? != area.ino {
             area.keep();
@@ -89,7 +104,22 @@ pub(super) fn drop_view(
         }
         drop(c);
     }
-    Ok(())
+    remove(name, name, until)
+}
+
+/// [`dm::fail`], waited for only so long: on a disk that hangs so do the reads in flight, and whoever
+/// calls holds the VM's lock. The swap then still comes, by itself.
+fn fail(name: &str, sectors: u64) -> Result<()> {
+    let (tell, done) = std::sync::mpsc::channel();
+    let view = name.to_string();
+    std::thread::Builder::new().spawn(move || tell.send(dm::fail(&view, sectors)))?;
+    done.recv_timeout(SWAP_WAIT).unwrap_or_else(|_| {
+        Err(SubstrateError::DiskInUse {
+            scope: name.to_string(),
+            by: "reads in flight".to_string(),
+            waited: SWAP_WAIT,
+        })
+    })
 }
 
 /// Remove a device once its last user has closed it.

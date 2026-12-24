@@ -236,6 +236,9 @@ impl Area {
     }
 }
 
+/// What is under a frozen view until that is dropped: its area, and the loop on it if one is.
+type Under = (Option<Loop>, Area);
+
 impl Drop for Area {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -343,7 +346,7 @@ impl Prepared {
             watch: Some(self.watch),
             stray: None,
             removed: AtomicBool::new(false),
-            snapshot: Mutex::new(Some((self.c, self.area))),
+            snapshot: Mutex::new(Some((Some(self.c), self.area))),
             view: Mutex::new(View::NotYet),
         })
     }
@@ -379,7 +382,7 @@ pub struct CopyDevices {
     /// The live device is gone. One of its name is a later copy's.
     removed: AtomicBool,
     /// Loop C and its area, while the frozen device exists. Taken before `view`.
-    snapshot: Mutex<Option<(Loop, Area)>>,
+    snapshot: Mutex<Option<Under>>,
     /// Never held while anything waits: a VM that is fenced voids it.
     view: Mutex<View>,
 }
@@ -399,7 +402,7 @@ impl CopyDevices {
         &self.b.dev
     }
 
-    fn snapshot(&self) -> MutexGuard<'_, Option<(Loop, Area)>> {
+    fn snapshot(&self) -> MutexGuard<'_, Option<Under>> {
         self.snapshot.lock().unwrap_or_else(|e| e.into_inner())
     }
 

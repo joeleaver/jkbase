@@ -14,7 +14,7 @@
 //! jkbase-server by the systemd cgroup, so "owner dead ⇒ writer dead" holds; the
 //! restore-path-fence card refines this to track the Firecracker PID directly.
 
-use crate::disk_copy::{Copies, Place};
+use crate::disk_copy::{Copies, Place, has_open};
 use crate::loops::{Loops, Pin};
 use crate::{
     Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, Result, SubstrateError,
@@ -393,8 +393,14 @@ impl DataDiskProvider for LocalLoop {
             });
         }
         // (b) `fc_pid` must actually hold `loop_dev` open — proves it is the real writer,
-        // not merely a live process that happens to carry the right pid+starttime.
-        if !pid_holds_path(fc_pid, loop_dev) {
+        // not merely a live process that happens to carry the right pid+starttime. Or a copy's live
+        // device over that loop, which the server before left it on: the sweep brings it back.
+        let on_live = || {
+            self.copies.devices(id).is_some_and(|d| {
+                d.loop_dev() == Path::new(loop_dev) && has_open(fc_pid, d.node()).unwrap_or(false)
+            })
+        };
+        if !pid_holds_path(fc_pid, loop_dev) && !on_live() {
             return Err(SubstrateError::RwoUnsafe {
                 scope: id.to_string(),
             });

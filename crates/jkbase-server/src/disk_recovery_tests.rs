@@ -1,113 +1,117 @@
-//! What a start does when the settling of a VM hangs, or its disk is another server's.
+//! A start whose look at a VM hangs, and a stand-in for Firecracker that has a disk open.
 
 use super::*;
-use jkbase_control::store::Store;
-use std::io::BufRead;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
+use std::time::Instant;
 
-/// A process that has the socket's path on its command line, as Firecracker has.
-struct Fc {
-    child: Option<Child>,
-    pid: u32,
-    _stdin: std::process::ChildStdin,
-}
-
-impl Fc {
-    fn start(sock: &Path) -> Self {
-        let mut child = Command::new("sh")
-            .args(["-c", "echo up; read x"])
-            .arg(sock)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let _stdin = child.stdin.take().unwrap();
-        let mut up = String::new();
-        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
-        out.read_line(&mut up).unwrap();
-        Self {
-            pid: child.id(),
-            child: Some(child),
-            _stdin,
-        }
-    }
-
-    /// Reaped as soon as it dies, as by init.
-    fn watched(&mut self) -> std::thread::JoinHandle<std::process::ExitStatus> {
-        let mut child = self.child.take().unwrap();
-        std::thread::spawn(move || child.wait().unwrap())
-    }
-}
-
-fn platform(dir: &Path) -> Arc<Mutex<PlatformState>> {
-    let store = Store::open(&dir.join("control.redb")).unwrap();
-    Arc::new(Mutex::new(PlatformState::for_test(dir, store)))
-}
-
-/// The start goes on, the VM is stopped rather than left to run unmanaged, and its disk stays locked
-/// for as long as the hanging work may touch it, and no longer.
+/// The start goes on, and the VM stays locked for as long as the hanging work may touch it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_waits_only_so_long_for_one_vm() {
-    let dir = tempfile::tempdir().unwrap();
-    let platform = platform(dir.path());
-    let sock = dir.path().join("firecracker.sock");
-    let mut fc = Fc::start(&sock);
-    let (pid, ended) = (fc.pid, fc.watched());
+    let locks = crate::vm_lock::VmLocks::default();
+    let lock = locks.try_lock("a").unwrap();
     let (go, hangs) = std::sync::mpsc::channel::<()>();
-    let (told, given_up) = std::sync::mpsc::channel();
     let begun = Instant::now();
-    let wait = Duration::from_millis(200);
-    settle_within(&platform, wait, "a".into(), pid, sock, move |_, s| {
+    settle_within(Duration::from_millis(200), "a".into(), move || {
         let _ = hangs.recv();
-        told.send(s.given_up.load(Ordering::SeqCst)).unwrap();
+        drop(lock);
         Ok(())
     })
     .await;
     assert!(begun.elapsed() < Duration::from_secs(3));
-    while !ended.is_finished() {
-        assert!(begun.elapsed() < Duration::from_secs(5), "still running");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let (locks, lease) = {
-        let plat = platform.lock().await;
-        (plat.vm_locks.clone(), plat.lease.clone())
-    };
     assert!(locks.try_lock("a").is_none());
-    assert!(locks.try_lock("b").is_some());
     drop(go);
-    assert!(given_up.recv().unwrap(), "it isn't told");
     let lock = locks.lock("a", Duration::from_secs(5)).await;
     drop(lock.expect("locked for good"));
-    let until = Instant::now() + Duration::from_secs(5);
-    while lease
-        .acquire("a", "test-host", DISK_LEASE_TTL)
-        .await
-        .is_err()
-    {
-        assert!(Instant::now() < until, "the lease is lost");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+/// Found by its command line as Firecracker is, answers on its socket, and moves its open disk when it
+/// is told to. Says each request on stdout; `stuck`: refuses to resume.
+const FC: &str = r#"
+import json, os, socket, sys
+sock, disk, state, stuck = sys.argv[2:6]
+fd = os.open(disk, os.O_RDWR)
+l = socket.socket(socket.AF_UNIX); l.bind(sock); l.listen(8)
+print("up", flush=True)
+while True:
+    c, _ = l.accept()
+    f = c.makefile("rb")
+    while True:
+        line = f.readline()
+        if not line: break
+        n = 0
+        while (h := f.readline().strip()):
+            k, v = h.split(b":", 1)
+            if k.lower() == b"content-length": n = int(v)
+        body = json.loads(f.read(n) or b"{}")
+        print(line.decode().strip(), body, flush=True)
+        ok = True
+        if "path_on_host" in body:
+            new = os.open(body["path_on_host"], os.O_RDWR); os.close(fd); fd = new
+        elif body.get("state") == "Resumed":
+            ok = stuck != "stuck"
+            if ok: state = "Running"
+        elif "state" in body: state = body["state"]
+        if line.startswith(b"GET"):
+            b = json.dumps({"state": state}).encode()
+            say = b"200 OK\r\nContent-Length: %d\r\n\r\n" % len(b) + b
+        elif ok: say = b"204 No Content\r\n\r\n"
+        else: say = b"400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+        try: c.sendall(b"HTTP/1.1 " + say)
+        except OSError: break
+"#;
+
+pub(crate) struct Fc {
+    child: Child,
+    pub pid: u32,
+    pub starttime: u64,
+    heard: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Fc {
+    pub(crate) fn start(sock: &Path, disk: &Path, state: &str, stuck: bool) -> Self {
+        use std::os::unix::process::CommandExt;
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let mut child = Command::new("python3")
+            .arg0("firecracker")
+            .args(["-c", FC, "--api-sock"])
+            .args([sock, disk])
+            .args([state, if stuck { "stuck" } else { "" }])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut up = String::new();
+        out.read_line(&mut up).unwrap();
+        assert_eq!(up, "up\n");
+        let heard: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let to = heard.clone();
+        std::thread::spawn(move || {
+            for line in out.lines().map_while(|l| l.ok()) {
+                to.lock().unwrap().push(line);
+            }
+        });
+        Self {
+            pid: child.id(),
+            starttime: proc_starttime(child.id()).unwrap(),
+            child,
+            heard,
+        }
+    }
+
+    pub(crate) fn runs(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    pub(crate) fn heard(&self) -> Vec<String> {
+        self.heard.lock().unwrap().clone()
     }
 }
 
-/// Another live server has the disk: its VM is left alone.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_peers_vm_is_not_settled() {
-    let dir = tempfile::tempdir().unwrap();
-    let platform = platform(dir.path());
-    let peer = jkbase_substrate::FlockLease::open(dir.path().join("leases"), "peer").unwrap();
-    let _held = jkbase_substrate::Lease::acquire(&peer, "a", "peer", DISK_LEASE_TTL)
-        .await
-        .unwrap();
-    let sock = dir.path().join("firecracker.sock");
-    let mut fc = Fc::start(&sock);
-    let wait = Duration::from_secs(5);
-    settle_within(&platform, wait, "a".into(), fc.pid, sock, |_, _| {
-        panic!("touched")
-    })
-    .await;
-    let child = fc.child.as_mut().unwrap();
-    assert!(child.try_wait().unwrap().is_none(), "stopped");
-    child.kill().unwrap();
-    child.wait().unwrap();
+impl Drop for Fc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::io::stderr().flush();
+    }
 }

@@ -30,7 +30,7 @@ fn killed(d: CopyDevices) {
         unsafe { libc::close(l.held.as_raw_fd()) };
     };
     close(&d.b);
-    if let Some((c, _)) = &*d.snapshot() {
+    if let Some((Some(c), _)) = &*d.snapshot() {
         close(c);
     }
 }
@@ -118,7 +118,7 @@ fn every_half_made_or_half_removed_copy_is_cleared_by_a_boot() {
             // The next server finds the VM's device, and the VM comes back.
             let Leftover::Devices(d) = lab
                 .place
-                .leftover(&lab.id, &lab.img, CLOSE_WAIT)
+                .leftover(&lab.id, &lab.img)
                 .unwrap_or_else(|e| panic!("{state}: {e}"))
             else {
                 panic!("{state}: the VM's device wasn't found");
@@ -242,7 +242,7 @@ fn devices_that_are_dropped_go_or_are_found_again() {
     let reader = d.open_frozen().unwrap();
     drop(d);
     for _ in 0..2 {
-        let found = lab.place.leftover(&lab.id, &lab.img, Duration::ZERO);
+        let found = lab.place.leftover(&lab.id, &lab.img);
         assert!(matches!(found, Ok(Leftover::Devices(_))));
     }
     lab.write(8, 0, MB);
@@ -274,6 +274,60 @@ fn a_boot_clears_what_a_slow_death_kept() {
     boot(&lab).unwrap();
     dying.join().unwrap();
     all_gone(&lab, "slow");
+}
+
+/// A copier that holds the frozen device and doesn't read, so that it sees no `EIO`: it holds no disk.
+/// The copy's area goes at once, and the device when the sweep finds it closed.
+#[test]
+#[ignore = "on-box: needs root, loops and device-mapper"]
+fn an_idle_reader_holds_up_no_boot() {
+    let mut lab = Lab::new("idle");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let disks = LocalLoop::open_with(&lab.dir, lab.place.clone()).unwrap();
+    let copies = disks.copies().unwrap().clone();
+    let copier = copies.prepare(&lab.id).unwrap();
+    let d = copies.build(&lab.id).unwrap().upgrade().unwrap();
+    lab.there(&d).unwrap();
+    let reader = d.open_frozen().unwrap();
+    d.void("its lease is lost");
+    drop(d);
+    lab.vm = None;
+    for n in 1..=3 {
+        let begun = Instant::now();
+        rt.block_on(async {
+            let dev = disks.attach_rwo(&lab.id, &token()).await;
+            let dev = dev.unwrap_or_else(|e| panic!("boot {n}: {e}")).path;
+            assert!(dev.to_string_lossy().starts_with("/dev/loop"), "{dev:?}");
+            disks.detach(&lab.id).await.unwrap();
+        });
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(3), "boot {n} took {took:?}");
+        assert!(!lab.place.area(&lab.id).exists());
+        assert!(copies.left().unwrap().contains(&lab.id), "not forgotten");
+        assert!(copies.take_over(&lab.id).is_err(), "the sweep hears of it");
+    }
+    drop((reader, copier));
+    lab.place.clear(&lab.id, &lab.img, CLOSE_WAIT).unwrap();
+    all_gone(&lab, "idle");
+}
+
+/// Nor does it keep a VM from the way back, and nor the sweep its lock.
+#[test]
+#[ignore = "on-box: needs root, loops and device-mapper"]
+fn an_idle_reader_holds_up_no_way_back() {
+    let mut lab = Lab::new("idle-back");
+    let d = lab.devices();
+    lab.there(&d).unwrap();
+    let reader = d.open_frozen().unwrap();
+    let begun = Instant::now();
+    assert!(d.drop_frozen().is_err(), "it is told of");
+    assert!(begun.elapsed() < Duration::from_secs(2));
+    let doubt = lab.doubt();
+    d.back(&doubt).unwrap().ready().unwrap();
+    drop(reader);
 }
 
 /// Deleted with its image, or with the area and its directory: known by the kernel's name for them.
@@ -365,7 +419,7 @@ fn a_foreign_frozen_device_does_not_keep_the_vm() {
     };
     let frozen = lab.place.frozen(&lab.id);
     dm::create(&frozen, &table, true).unwrap();
-    let found = lab.place.leftover(&lab.id, &lab.img, CLOSE_WAIT).unwrap();
+    let found = lab.place.leftover(&lab.id, &lab.img).unwrap();
     let Leftover::Devices(d) = found else {
         panic!("the VM's device wasn't found");
     };
@@ -386,20 +440,27 @@ fn a_foreign_frozen_device_does_not_keep_the_vm() {
 #[ignore = "on-box: needs root, loops and device-mapper"]
 fn only_an_abandoned_copy_is_taken_over() {
     let mut lab = Lab::new("abandoned");
+    let lab_id = lab.id.clone();
     let copies = Copies::new(lab.place.clone(), lab.dir.clone());
+    // Others' are listed too.
+    let mine = || {
+        let mut ids = copies.left().unwrap();
+        ids.retain(|id| *id == lab_id);
+        ids
+    };
     for built in [true, false] {
         let copier = copies.prepare(&lab.id).unwrap();
         if built {
             let d = copies.build(&lab.id).unwrap().upgrade().unwrap();
             lab.there(&d).unwrap();
         }
-        assert_eq!(copies.left().unwrap(), Vec::<String>::new());
-        assert!(copies.take_over(&lab.id, CLOSE_WAIT).unwrap().is_none());
+        assert_eq!(mine(), Vec::<String>::new());
+        assert!(copies.take_over(&lab.id).unwrap().is_none());
         drop(copier);
-        assert_eq!(copies.left().unwrap(), [lab.id.clone()]);
+        assert_eq!(mine(), [lab.id.clone()]);
         assert!(copies.prepare(&lab.id).is_err(), "not beside what is left");
         lab.vm = None;
-        let taken = copies.take_over(&lab.id, CLOSE_WAIT).unwrap().unwrap();
+        let taken = copies.take_over(&lab.id).unwrap().unwrap();
         assert!(copies.prepare(&lab.id).is_err(), "not while it is cleared");
         assert_eq!(taken.devices.is_some(), built);
         if let Some(d) = &taken.devices {
@@ -408,13 +469,13 @@ fn only_an_abandoned_copy_is_taken_over() {
             assert!(d.remove_within(Duration::ZERO).is_err());
             drop(taken);
             assert!(copies.devices(&lab.id).is_some());
-            assert_eq!(copies.left().unwrap(), [lab.id.clone()]);
+            assert_eq!(mine(), [lab.id.clone()]);
             drop(vm);
             assert_eq!(copies.end(&lab.id).unwrap(), None);
         } else {
             drop(taken);
         }
-        assert_eq!(copies.left().unwrap(), Vec::<String>::new());
+        assert_eq!(mine(), Vec::<String>::new());
     }
 }
 
@@ -482,8 +543,9 @@ fn a_mark_is_one_runs_and_stays_only_after_a_failure() {
 
     let file = File::create(dir.join("dev")).unwrap();
     file.set_len(MB as u64).unwrap();
-    assert!(crate::page_cache::push_until(&file, MB as u64, &STOP).unwrap());
+    let stop = || STOP.load(Ordering::SeqCst);
+    assert!(crate::page_cache::push_until(&file, MB as u64, stop).unwrap());
     STOP.store(true, Ordering::SeqCst);
-    assert!(!crate::page_cache::push_until(&file, MB as u64, &STOP).unwrap());
+    assert!(!crate::page_cache::push_until(&file, MB as u64, stop).unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
 }

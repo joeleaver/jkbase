@@ -399,7 +399,8 @@ async fn async_main() -> Result<()> {
     // disk at a fresh epoch WITHOUT detaching, rebuild vms/vm_states/routing) and reap the rest.
     // Replaces the old blunt `pkill -9 firecracker` that would have SIGKILLed every survivor. Must
     // precede the reconcilers below so they see the adopted Running state (they are survivor-aware).
-    // A server killed during a disk copy leaves its VM paused or on the copy's device: first of all.
+    // First of all, as a server killed during a disk copy leaves its VM paused or on the copy's device.
+    // For any other VM that does nothing.
     disk_recovery::settle(&platform).await;
     adopt_or_reap_runtime_vms(&platform, &routing_table, &domain_map).await;
     tokio::spawn(disk_sweep::run(platform.clone()));

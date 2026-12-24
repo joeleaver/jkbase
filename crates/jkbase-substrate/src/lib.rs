@@ -284,6 +284,16 @@ pub trait Lease: Backend {
     /// strictly exceeds any previously issued for `scope`. Returns
     /// [`SubstrateError::LeaseHeld`] if a live holder still owns it.
     async fn acquire(&self, scope: &str, holder: &str, ttl: Duration) -> Result<FenceToken>;
+
+    /// Whether somebody else holds `scope` now. A backend that can tell without writing anything says
+    /// so itself.
+    async fn is_held(&self, scope: &str, holder: &str, ttl: Duration) -> Result<bool> {
+        match self.acquire(scope, holder, ttl).await {
+            Ok(t) => self.release(&t).await.map(|()| false),
+            Err(SubstrateError::LeaseHeld { .. }) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
     /// Extend a held lease, returning the (same-or-newer) token. Returns
     /// [`SubstrateError::Fenced`] if a newer token has superseded `token`.
     async fn renew(&self, token: &FenceToken, ttl: Duration) -> Result<FenceToken>;

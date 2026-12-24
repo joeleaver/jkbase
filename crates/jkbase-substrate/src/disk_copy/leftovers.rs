@@ -59,39 +59,41 @@ impl Place {
     }
 
     /// Take over what is left of a copy of `img` and remove it, waiting only so long for whoever has
-    /// a device open. The caller holds the VM's lock, and nobody else copies this disk.
+    /// the live device open. The caller holds the VM's lock, and nobody else copies this disk.
     pub fn clear(&self, id: &str, img: &Path, wait: Duration) -> Result<()> {
-        match self.leftover(id, img, wait)? {
+        match self.leftover(id, img)? {
             Leftover::Devices(d) => d.remove_within(wait),
             Leftover::None | Leftover::Removed => Ok(()),
         }
     }
 
     /// Take over what is left of a copy of `img`. An error if the live device isn't what this place
-    /// makes: then it wasn't touched. The caller holds the disk's lease, and nobody else copies this
-    /// disk.
-    pub fn leftover(&self, id: &str, img: &Path, wait: Duration) -> Result<Leftover> {
+    /// makes: then it wasn't touched. Waits for nobody. If there is a live device, nothing is written
+    /// to any disk either, as a server's start comes through here. The caller holds the VM's lock.
+    pub fn leftover(&self, id: &str, img: &Path) -> Result<Leftover> {
         validate_id(id)?;
         if !self.has(id)? {
             return Ok(Leftover::None);
         }
         let (live_name, frozen_name) = (self.live(id), self.frozen(id));
-        let until = Instant::now() + wait;
-        let mut removed = self.unfinished(&live_name, id, img, until)?;
+        let mut removed = self.unfinished(&live_name, id, img)?;
         let live = dm::lookup(&live_name)?;
         let b = match &live {
             Some(d) => Some(self.checked(&live_name, id, img, &d.target)?.0),
             None => None,
         };
         let frozen = (|| {
-            removed |= self.unfinished(&frozen_name, id, img, until)?;
+            removed |= self.unfinished(&frozen_name, id, img)?;
             let Some(d) = dm::lookup(&frozen_name)? else {
                 return Ok(None);
             };
             // Dropping it was begun: it maps nothing any more.
             if d.target.kind == "error" {
-                remove(&frozen_name, id, until)?;
-                removed = true;
+                match remove(&frozen_name, id, Instant::now()) {
+                    // Beside a live device it goes with that, or later.
+                    Err(e) if live.is_none() => return Err(e),
+                    _ => removed = true,
+                }
                 return Ok(None);
             }
             let (origin, area) = self.checked(&frozen_name, id, img, &d.target)?;
@@ -103,12 +105,12 @@ impl Place {
             let c = area.expect("a snapshot has one");
             let ino = backing(&c.held)?;
             let path = self.area(id);
-            Ok(Some((d.target, (c, Area { path, ino }))))
+            Ok(Some((d.target, (Some(c), Area { path, ino }))))
         })();
         let (Some(live), Some(b)) = (live, b) else {
             if let Some((made, on)) = frozen? {
                 let mut snapshot = Some(on);
-                let gone = drop_view(&frozen_name, &made, &mut snapshot, until);
+                let gone = drop_view(&frozen_name, &made, &mut snapshot, Instant::now());
                 if let Some((_, area)) = snapshot {
                     area.keep();
                 }
@@ -126,10 +128,15 @@ impl Place {
             Ok(f) => (f, None),
             Err(e) => (None, Some(e.to_string())),
         };
-        if frozen.is_none() && stray.is_none() {
-            self.clear_area(id)?;
+        let (made, mut snapshot) = frozen.unzip();
+        // An area no device is on any more goes with the rest.
+        let path = self.area(id);
+        if snapshot.is_none()
+            && stray.is_none()
+            && let Ok(ino) = identity(&path)
+        {
+            snapshot = Some((None, Area { path, ino }));
         }
-        let (made, snapshot) = frozen.unzip();
         Ok(Leftover::Devices(Box::new(CopyDevices {
             id: id.to_string(),
             img: img.to_path_buf(),
@@ -151,7 +158,7 @@ impl Place {
 
     /// Take back what a server killed inside a call left of `name`: a table that waits, if it is one
     /// we load, and a device that never had one. Whether the device is gone.
-    fn unfinished(&self, name: &str, id: &str, img: &Path, until: Instant) -> Result<bool> {
+    fn unfinished(&self, name: &str, id: &str, img: &Path) -> Result<bool> {
         if let Some(t) = dm::waiting(name)? {
             // What the frozen view is swapped for when it is dropped.
             if t.kind != "error" || name != self.frozen(id) {
@@ -162,7 +169,7 @@ impl Place {
         // It maps nothing.
         let blank = dm::is_blank(name)?;
         if blank {
-            remove(name, id, until)?;
+            remove(name, id, Instant::now())?;
         }
         Ok(blank)
     }

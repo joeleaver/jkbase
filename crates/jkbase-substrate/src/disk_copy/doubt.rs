@@ -18,6 +18,7 @@ use crate::page_cache::{push, push_until};
 pub struct Doubt {
     path: PathBuf,
     stop: Option<&'static AtomicBool>,
+    until: Option<Instant>,
 }
 
 impl Doubt {
@@ -28,6 +29,7 @@ impl Doubt {
         Self {
             path: path.into(),
             stop: None,
+            until: None,
         }
     }
 
@@ -35,6 +37,13 @@ impl Doubt {
     /// down in the middle of one would leave the mark.
     pub fn stopped_by(mut self, stop: &'static AtomicBool) -> Self {
         self.stop = Some(stop);
+        self
+    }
+
+    /// Such a push also ends at `until`, for whoever holds the VM's lock and can come again: what is
+    /// written by then needn't be the next time.
+    pub fn until(mut self, until: Instant) -> Self {
+        self.until = Some(until);
         self
     }
 
@@ -54,8 +63,9 @@ impl Doubt {
 
     /// The same before the pause, so that little is left for it.
     pub(super) fn push_ahead(&self, dev: &File) -> Result<()> {
-        let Some(stop) = self.stop else {
-            return self.push(dev);
+        let stop = || {
+            self.stop.is_some_and(|s| s.load(Ordering::SeqCst))
+                || self.until.is_some_and(|u| Instant::now() >= u)
         };
         let bytes = sectors(dev)? * 512;
         self.marked(|| push_until(dev, bytes, stop))
@@ -68,7 +78,7 @@ impl Doubt {
         let whole = push().map_err(|e| SubstrateError::WriteLost(e.to_string()))?;
         std::fs::remove_file(&self.path)?;
         if !whole {
-            return err("the server is going down");
+            return err("the push was stopped: its time is over, or the server is going down");
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! The copies at work, by disk id, so that whoever attaches, grows or destroys a disk finds what a
-//! copy has on it. A copy gives way, never the app: nobody here waits for a reader to finish or for a
-//! loop that is being bound.
+//! copy has on it. A copy gives way, never the app: nobody here waits for a reader or for a loop that is
+//! being bound. A boot waits, and fails, only for a live device that somebody has open, as that may be
+//! a writer; what else is left is the sweep's.
 //!
 //! All but [`Copies::prepare`], [`Copies::void`] and the looks are called holding the VM's lock.
 
@@ -250,11 +251,15 @@ impl Copies {
             _ => (None, false),
         };
         let Some(d) = d else {
-            return match self.clear(id, CLOSE_WAIT) {
-                Err(e @ SubstrateError::DiskInUse { .. }) => Err(e),
-                // If what is there has the disk, the attach finds its loop. The sweep says why it stays.
-                _ => Ok(None),
-            };
+            // What can't be told, or stays without having the disk, is the sweep's to report. If it does
+            // have the disk, the attach finds its loop.
+            if let Ok(Some(t)) = self.take_over(id)
+                && let Some(d) = &t.devices
+                && let Err(e @ SubstrateError::DiskInUse { .. }) = d.free_disk(CLOSE_WAIT)
+            {
+                return Err(e);
+            }
+            return Ok(None);
         };
         if !usable {
             drop(d);
@@ -279,14 +284,14 @@ impl Copies {
         self.give_up(id);
         let Some(d) = self.devices(id) else {
             // Nobody is to wait or fail for it: whatever stays is the sweep's.
-            let _ = self.clear(id, Duration::ZERO);
+            if let Ok(Some(t)) = self.take_over(id)
+                && let Some(d) = &t.devices
+            {
+                let _ = d.remove_within(Duration::ZERO);
+            }
             return Ok(None);
         };
-        let removed = d.remove();
-        if !d.is_removed() {
-            removed?;
-        }
-        // If the frozen device stays, that is the sweep's.
+        d.free_disk(CLOSE_WAIT)?;
         match self.map().remove(id) {
             Some(At::Built(b)) => Ok(b.lease),
             _ => Ok(None),
@@ -306,8 +311,8 @@ impl Copies {
 
     /// Take over what is left of `id`'s copy, whether this server or one before made it. `None` if
     /// somebody works on it. The caller holds the VM's lock and the disk's lease, which the copy may
-    /// have had ([`take_lease`](Self::take_lease)). `wait` as in [`Place::clear`].
-    pub fn take_over(&self, id: &str, wait: Duration) -> Result<Option<TakenOver>> {
+    /// have had ([`take_lease`](Self::take_lease)).
+    pub fn take_over(&self, id: &str) -> Result<Option<TakenOver>> {
         let old = {
             let mut map = self.map();
             if map.get(id).is_some_and(At::is_at_work) {
@@ -326,19 +331,33 @@ impl Copies {
             _ => {}
         }
         if taken.devices.is_none()
-            && let Leftover::Devices(d) = self.place.leftover(id, &self.img(id), wait)?
+            && let Leftover::Devices(d) = self.place.leftover(id, &self.img(id))?
         {
             taken.devices = Some(Arc::from(d));
         }
         Ok(Some(taken))
     }
 
-    fn clear(&self, id: &str, wait: Duration) -> Result<()> {
-        let taken = self.take_over(id, wait)?;
-        match taken.as_ref().and_then(|t| t.devices.as_ref()) {
-            Some(d) => d.remove_within(wait),
-            None => Ok(()),
+    /// The disks that have a device of a copy. Asks no disk and no device: a server's start looks here
+    /// before it does anything about copies.
+    pub fn with_devices(&self) -> Result<Vec<String>> {
+        let devices = self.place.devices()?;
+        let ids = devices.iter().filter_map(|d| self.place.id_of(d));
+        Ok(ids.map(String::from).collect())
+    }
+
+    /// The loop process `pid`'s VM is on, or will be on once it is off the live device it has open.
+    /// `recorded` is asked first: for a VM no copy touched, this looks at that process alone.
+    pub fn loop_of(&self, id: &str, pid: u32, recorded: &Path) -> Result<Option<PathBuf>> {
+        if has_open(pid, recorded).unwrap_or(false) {
+            return Ok(Some(recorded.to_path_buf()));
         }
+        if let Some(d) = self.devices(id)
+            && has_open(pid, d.node())?
+        {
+            return Ok(Some(d.loop_dev().to_path_buf()));
+        }
+        loop_open_by(pid, &self.img(id))
     }
 
     /// The copy is worth nothing. Waits for nobody.

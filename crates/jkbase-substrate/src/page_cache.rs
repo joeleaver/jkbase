@@ -4,7 +4,6 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// `cachestat`, Linux 6.5; the libc crate lacks its structs. Where it is missing there is no move:
@@ -53,10 +52,10 @@ pub(crate) fn push(dev: &File) -> io::Result<()> {
 /// How much is pushed between two looks at whether to stop.
 const STEP: u64 = 16 << 20;
 
-/// As [`push`], in steps, until `stop` is set. Whether it got to the end: if not, no step failed.
-pub(crate) fn push_until(dev: &File, bytes: u64, stop: &AtomicBool) -> io::Result<bool> {
+/// As [`push`], in steps, until `stop` says so. Whether it got to the end: if not, no step failed.
+pub(crate) fn push_until(dev: &File, bytes: u64, stop: impl Fn() -> bool) -> io::Result<bool> {
     for at in (0..bytes).step_by(STEP as usize) {
-        if stop.load(Ordering::SeqCst) {
+        if stop() {
             return Ok(false);
         }
         push_range(dev, at, STEP)?;

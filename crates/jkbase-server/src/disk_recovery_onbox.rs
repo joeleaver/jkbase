@@ -6,13 +6,15 @@ use super::*;
 use crate::disk_moves::onbox::prefix;
 use crate::disk_moves::onbox::real_vm::{Real, boot, check, confirmed, sh, wait_for};
 use crate::disk_moves::records::DiskRecords;
-use crate::disk_moves::{Step, there};
-use crate::disk_sweep::{Sweeper, sweep_disk};
+use crate::disk_moves::{On, Step, Vm, back, there};
+use crate::disk_sweep::Sweeper;
 use crate::handoff::HandoffRecord;
 use crate::vm_lock::VmLocks;
 use jkbase_control::store::Store;
-use jkbase_substrate::disk_copy::{Cancel, Place, Prepared};
-use jkbase_substrate::{DataDiskProvider, FlockLease, Lease, LocalLoop};
+use jkbase_orch::vm::{FcProcess, VmInstance};
+use jkbase_substrate::disk_copy::{Cancel, Place, Prepared, has_open};
+use jkbase_substrate::{FlockLease, Lease, LocalLoop};
+use std::time::Instant;
 
 const POINTS: [&str; 14] = [
     "prepared",
@@ -31,7 +33,7 @@ const POINTS: [&str; 14] = [
     "removed",
 ];
 
-fn disks(dir: &Path) -> LocalLoop {
+pub(crate) fn disks(dir: &Path) -> LocalLoop {
     let place = Place {
         prefix: prefix(),
         ..Place::new(dir.join("areas"))
@@ -47,14 +49,14 @@ fn site(dir: &Path) -> Site {
 }
 
 /// A server over `dir`, which has the images and `run`.
-fn server(dir: &Path) -> Arc<Mutex<PlatformState>> {
+pub(crate) fn server(dir: &Path) -> Arc<Mutex<PlatformState>> {
     let store = Store::open(&dir.join("control.redb")).unwrap();
     let mut plat = PlatformState::for_test(dir, store);
     plat.data_disk = Arc::new(disks(dir));
     Arc::new(Mutex::new(plat))
 }
 
-fn record(id: &str, pid: u32, starttime: u64, on: &Path) -> HandoffRecord {
+pub(crate) fn record(id: &str, pid: u32, starttime: u64, on: &Path) -> HandoffRecord {
     HandoffRecord {
         schema_version: handoff::SCHEMA_VERSION,
         project_id: id.to_string(),
@@ -69,6 +71,31 @@ fn record(id: &str, pid: u32, starttime: u64, on: &Path) -> HandoffRecord {
         base_rootfs_hash: String::new(),
         deployment_version: None,
     }
+}
+
+/// As adoption takes a survivor over, but for its agent, routes and project.
+pub(crate) async fn adopt(platform: &Mutex<PlatformState>, id: &str) -> FcProcess {
+    let mut plat = platform.lock().await;
+    let run = plat.data_dir.join("run");
+    let mut rec = handoff::read_strict(&run, id).unwrap();
+    let on = loop_of(
+        plat.data_disk.as_ref(),
+        id,
+        rec.fc_pid,
+        rec.loop_dev.as_ref().unwrap(),
+    );
+    let host = plat.host_id.clone();
+    let token = plat.lease.acquire(id, &host, DISK_LEASE_TTL).await.unwrap();
+    let disks = plat.data_disk.clone();
+    let adopted = disks.adopt_writer(id, &token, &on, rec.fc_pid, rec.fc_starttime);
+    adopted.await.unwrap();
+    let vm = VmInstance::adopt(id, &run, rec.fc_pid, rec.fc_starttime, None);
+    let fc = vm.process().unwrap();
+    plat.vms.insert(id.into(), vm);
+    plat.disk_tokens.insert(id.into(), token);
+    rec.loop_dev = Some(on);
+    handoff::write(&run, id, &rec).unwrap();
+    fc
 }
 
 /// The server that dies. Not a test of its own.
@@ -168,7 +195,6 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
     let starttime = crate::adoption::proc_starttime(pid).unwrap();
     let rec = record(&s.id, pid, starttime, &on);
     handoff::write(&site.runtime_dir, &s.id, &rec).unwrap();
-    let platform = server(&s.dir);
     for point in POINTS {
         let died = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -189,12 +215,22 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
             "{point}: {died:?}"
         );
         eprint!("{}", String::from_utf8_lossy(&died.stderr));
+        let platform = server(&s.dir);
         let begun = Instant::now();
-        let lock = VmLocks::default().try_lock(&s.id).unwrap();
-        settle_vm(&lock, &site, pid, vm.socket_path(), &Settling::default())
-            .unwrap_or_else(|e| panic!("{point}: {e:#}"));
+        rt.block_on(settle(&platform));
         let took = begun.elapsed();
-        rt.block_on(sweep_disk(&platform, &site, &s.id)).unwrap();
+        // It stops no VM and moves none.
+        rt.block_on(async {
+            adopt(&platform, &s.id).await;
+            let site = Site::of(&platform).await.unwrap();
+            let copies = site.copies.clone();
+            let mut sweeper = Sweeper::new(platform.clone(), site);
+            assert!(
+                swept(&mut sweeper, &platform, &s.id, Duration::from_secs(20)).await,
+                "{point}: {:?} left",
+                copies.left()
+            );
+        });
 
         let rec = handoff::read_strict(&site.runtime_dir, &s.id).unwrap();
         let named = rec.loop_dev.unwrap();
@@ -211,20 +247,7 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
         }
         assert!(has_open(pid, Path::new(&named)).unwrap(), "{point}");
         assert_eq!(site.copies.left().unwrap(), Vec::<String>::new(), "{point}");
-        // The next server's own check, as adoption makes it.
-        rt.block_on(async {
-            let lease = FlockLease::open(s.dir.join("leases"), "jkdm-new").unwrap();
-            let token = lease
-                .acquire(&s.id, "jkdm-new", DISK_LEASE_TTL)
-                .await
-                .unwrap();
-            let disks = disks(&s.dir);
-            let adopted = disks
-                .adopt_writer(&s.id, &token, &named, pid, starttime)
-                .await;
-            adopted.unwrap_or_else(|e| panic!("{point}: {e}"));
-            lease.release(&token).await.unwrap();
-        });
+        drop(platform);
         wait_for(&log, confirmed(&log) + 3);
         eprintln!(
             "[disk-recovery] {point}: settled in {} ms",
@@ -248,23 +271,31 @@ fn a_server_killed_at_any_step_leaves_a_vm_the_next_one_adopts() {
     }
 }
 
-/// Look again and again, as the running server does, until nothing is left.
-async fn swept(sweeper: &mut Sweeper, copies: &Copies, wait: Duration) -> bool {
+/// Look again and again, as the running server does, until nothing is left of `id` and no try has its
+/// lock any more.
+async fn swept(
+    sweeper: &mut Sweeper,
+    platform: &Mutex<PlatformState>,
+    id: &str,
+    wait: Duration,
+) -> bool {
+    let (copies, locks) = {
+        let plat = platform.lock().await;
+        let copies = plat.data_disk.copies().unwrap().clone();
+        (copies, plat.vm_locks.clone())
+    };
     let until = Instant::now() + wait;
     while Instant::now() < until {
         sweeper.round().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if copies.left().unwrap().is_empty()
-            && !copies.place().devices().unwrap().iter().any(|d| ours(d))
+        if locks.try_lock(id).is_some()
+            && !copies.left().unwrap().iter().any(|l| l == id)
+            && !copies.with_devices().unwrap().iter().any(|l| l == id)
         {
             return true;
         }
     }
     false
-}
-
-fn ours(device: &str) -> bool {
-    device.ends_with(&format!("-{}", std::process::id()))
 }
 
 /// The copier panics while the server runs on: with the VM on the live device, whether the devices are
@@ -338,14 +369,24 @@ fn an_abandoned_copy_is_swept_while_the_server_runs() {
         let heard = confirmed(&log);
         if way == "write lost" {
             std::fs::write(&mark, "").unwrap();
-            assert!(!rt.block_on(swept(&mut sweeper, &copies, Duration::from_secs(2))));
+            assert!(!rt.block_on(swept(
+                &mut sweeper,
+                &platform,
+                &s.id,
+                Duration::from_secs(2)
+            )));
             wait_for(&log, heard + 3);
             // Its next stop ends it.
             let mut vm = rt.block_on(async { platform.lock().await.vms.remove(&s.id).unwrap() });
             rt.block_on(vm.stop()).unwrap();
             std::fs::remove_file(&mark).unwrap();
         }
-        let done = rt.block_on(swept(&mut sweeper, &copies, Duration::from_secs(20)));
+        let done = rt.block_on(swept(
+            &mut sweeper,
+            &platform,
+            &s.id,
+            Duration::from_secs(20),
+        ));
         assert!(done, "{way}: left");
         if way != "write lost" {
             let named = handoff::read_strict(&site.runtime_dir, &s.id).unwrap();
@@ -389,15 +430,15 @@ fn the_sweep_comes_back_until_a_slow_death_is_over() {
         rt.block_on(async {
             let platform = server(&dir);
             let of_server = Site::of(&platform).await.unwrap();
-            let copies = of_server.copies.clone();
             let mut sweeper = Sweeper::new(platform.clone(), of_server);
-            assert!(!swept(&mut sweeper, &copies, Duration::from_secs(3)).await);
-            assert_eq!(copies.left().unwrap(), [id("slow")]);
+            let (slow, quick) = (id("slow"), id("quick"));
+            assert!(!swept(&mut sweeper, &platform, &slow, Duration::from_secs(3)).await);
+            assert!(swept(&mut sweeper, &platform, &quick, Duration::from_secs(1)).await);
             let locks = platform.lock().await.vm_locks.clone();
             let boot = locks.lock(&id("slow"), Duration::from_secs(1)).await;
             drop(boot.expect("a boot gets the lock"));
             drop(dying);
-            assert!(swept(&mut sweeper, &copies, Duration::from_secs(10)).await);
+            assert!(swept(&mut sweeper, &platform, &slow, Duration::from_secs(10)).await);
         });
     });
     if ran.is_err() {

@@ -144,6 +144,24 @@ impl Lease for FlockLease {
         Ok(token)
     }
 
+    async fn is_held(&self, scope: &str, _holder: &str, _ttl: Duration) -> Result<bool> {
+        validate_scope(scope)?;
+        let lock_file = match File::open(self.lock_path(scope)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        match lock_file.try_lock() {
+            Ok(()) => {
+                // As in `release`: a child forked meanwhile has it too.
+                lock_file.unlock()?;
+                Ok(false)
+            }
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
     async fn renew(&self, token: &FenceToken, _ttl: Duration) -> Result<FenceToken> {
         // The advisory lock is held continuously, so renewal is just a liveness
         // re-assertion: succeed iff we still hold exactly this token.
