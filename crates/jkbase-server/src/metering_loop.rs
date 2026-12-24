@@ -186,9 +186,7 @@ pub(crate) async fn metering_loop(
             }
         }
         // Bandwidth deltas from each VM's TAP, less what the app and its own database exchanged.
-        // Own-database bytes first: the counters read after them hold them all.
-        let own_db_bytes = own_db.take();
-        let mut bw = state.tap_deltas(&allocs, own_db_bytes, metering::read_tap);
+        let mut bw = state.tap_deltas(&allocs, &own_db, metering::read_tap);
 
         if let Some(edge) = &static_edge {
             add_edge_bytes(&mut bw, edge.meter().drain());

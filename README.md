@@ -1223,7 +1223,8 @@ A single `jkbase-server` process is the control plane, the reverse proxy, and th
   over its monthly bandwidth cap is put to sleep whole, a dedicated database's VM included, and
   stays parked until the monthly reset or a raised cap. The cap counts the traffic of all its VMs
   plus the mail it sent, the figure `jkbase usage` shows. What an app and its own dedicated database
-  send each other is free, bar the packets' headers; the database's backups and outside clients count.
+  send each other is free, bar the packets' headers and what had to be sent twice; the database's
+  backups and outside clients count.
 - **Per-project microVM.** Each project boots its own kernel under Firecracker + the jailer with a
   content-addressed, layered read-only rootfs (shared Wolfi base + per-language runtime, page-cached
   across tenants) plus a thin app layer. An in-VM `jkbase-agent` mounts the layers, injects secrets,

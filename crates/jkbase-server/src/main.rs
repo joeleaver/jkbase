@@ -58,6 +58,7 @@ mod mirror;
 mod objectstore_service;
 mod offsite;
 mod orphan_allocs;
+mod neighbour_pin;
 mod own_db_traffic;
 mod platform;
 mod project_facts;

@@ -343,6 +343,11 @@ pub(crate) async fn finish_adoption(
         };
     }
 
+    // Its TAP came up under an earlier server, maybe one that didn't pin it yet.
+    if let Err(e) = crate::tap::pin_to_port(&rec.tap).await {
+        tracing::error!(project = %id, tap = %rec.tap, error = %e, "re-adoption: MAC not pinned to its port");
+    }
+
     // Rewrite the handoff with the refreshed lease epoch so run/<id>/handoff.json stays
     // consistent with disk_tokens (pid/starttime/loop_dev unchanged — same FC, same loop).
     let mut rec2 = rec;

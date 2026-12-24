@@ -1,7 +1,7 @@
 //! Host-side metering reads. All signals are measured from the host (`/proc`,
 //! `/sys`, on-disk file sizes) — nothing is read from inside a (untrusted) VM.
 
-use crate::own_db_traffic::{OwnDbBytes, Tap, ifindex};
+use crate::own_db_traffic::{OwnDbBytes, OwnDbTraffic, Tap, ifindex};
 use std::collections::HashMap;
 
 /// Cumulative CPU jiffies (utime + stime) for `pid`, or `None` if unreadable.
@@ -84,15 +84,16 @@ impl SamplerState {
     }
 
     /// The bytes to charge each VM since the last sample ([`Self::tap_delta`]). `taps`: every VM's
-    /// id and TAP; `own_db`: what the ledger handed out, taken before this; `read`: [`read_tap`].
+    /// id and TAP; `own_db`: what of their bytes is free; `read`: [`read_tap`].
     pub fn tap_deltas(
         &mut self,
         taps: &[(String, String)],
-        own_db: HashMap<Tap, OwnDbBytes>,
+        own_db: &OwnDbTraffic,
         read: impl Fn(&str) -> Option<TapCounters>,
     ) -> HashMap<String, (u64, u64)> {
         let mut own = std::mem::take(&mut self.own_db);
-        for (tap, moved) in own_db {
+        // Before any counter is read: those then hold all of these bytes.
+        for (tap, moved) in own_db.take() {
             let sum = own.entry(tap).or_default();
             *sum = sum.then(moved);
         }
@@ -119,7 +120,7 @@ impl SamplerState {
     ///
     /// A guest can acknowledge bytes the TAP dropped, which are in no counter. So as many bytes as
     /// were dropped are not credited, now or later, until nothing written before is left to
-    /// acknowledge.
+    /// acknowledge (as of the next sample: `own_db` may be older than the last drops).
     fn tap_delta(
         &mut self,
         project_id: &str,
@@ -129,21 +130,24 @@ impl SamplerState {
     ) -> (u64, u64) {
         let last = self.last_tap.get(project_id).filter(|l| l.name == tap);
         let all_dropped = now.tx_dropped.saturating_mul(LARGEST_PACKET);
-        let (rx, tx, dropped) = match last {
-            None => (0, 0, all_dropped),
+        let (rx, tx, before, new) = match last {
+            None => (0, 0, 0, all_dropped),
             Some(l) if l.counters.ifindex == now.ifindex => {
                 let was = l.counters;
                 let packets = now.tx_dropped.saturating_sub(was.tx_dropped);
                 (
                     now.rx.saturating_sub(was.rx),
                     now.tx.saturating_sub(was.tx),
-                    l.dropped
-                        .saturating_add(packets.saturating_mul(LARGEST_PACKET)),
+                    l.dropped,
+                    packets.saturating_mul(LARGEST_PACKET),
                 )
             }
-            Some(_) => (now.rx, now.tx, all_dropped),
+            Some(_) => (now.rx, now.tx, 0, all_dropped),
         };
-        let dropped_left = dropped.saturating_sub(own_db.tx).min(own_db.unacked);
+        let dropped = before.saturating_add(new);
+        let dropped_left = dropped
+            .saturating_sub(own_db.tx)
+            .min(own_db.unacked.max(new));
         self.last_tap.insert(
             project_id.to_string(),
             LastTap {
@@ -238,9 +242,10 @@ mod tests {
         assert_eq!(charged(drops(9000, 1), waiting(0, 65536)), 9000);
         assert_eq!(charged(drops(18000, 1), waiting(65536, 0)), 9000);
         assert_eq!(charged(drops(27000, 1), waiting(5000, 0)), 4000);
-        // Dropped and acknowledged between two samples.
+        // Dropped and acknowledged between two samples, or dropped after `own_db` was taken.
         assert_eq!(charged(drops(36000, 2), waiting(9000, 0)), 9000);
-        assert_eq!(charged(drops(45000, 2), waiting(9000, 0)), 0);
+        assert_eq!(charged(drops(45000, 2), waiting(9000, 0)), 9000);
+        assert_eq!(charged(drops(54000, 2), waiting(9000, 0)), 0);
     }
 
     /// Each VM is credited with its own TAP's bytes. A credit waits for a device that could not be
@@ -248,19 +253,22 @@ mod tests {
     #[test]
     fn each_tap_gets_its_own_credit() {
         let taps = ["p", "p.db", "q"].map(|id| (id.to_string(), format!("tap-{id}")));
-        let credit = |id: &str, index, rx, tx| ((id.to_string(), index), own(rx, tx));
+        let own_db = OwnDbTraffic::default();
+        let credit = |id: &str, rx, tx| own_db.moved((id.to_string(), 5), own(rx, tx));
         let mut s = SamplerState::default();
-        s.tap_deltas(&taps, HashMap::new(), |_| Some(at(5, 0, 0)));
+        s.tap_deltas(&taps, &own_db, |_| Some(at(5, 0, 0)));
 
-        let own_db = HashMap::from([credit("p", 5, 100, 900), credit("p.db", 5, 900, 100)]);
+        credit("p", 100, 900);
+        credit("p.db", 900, 100);
         let readable = |tap: &str| (tap != "tap-p.db").then_some(at(5, 1000, 1000));
-        let charged = s.tap_deltas(&taps, own_db, readable);
+        let charged = s.tap_deltas(&taps, &own_db, readable);
         assert_eq!(charged.len(), 2);
         assert_eq!(charged["p"], (900, 100));
         assert_eq!(charged["q"], (1000, 1000), "another project's traffic");
 
-        let own_db = HashMap::from([credit("p", 5, 100, 100), credit("p.db", 5, 50, 50)]);
-        let charged = s.tap_deltas(&taps, own_db, |tap| match tap {
+        credit("p", 100, 100);
+        credit("p.db", 50, 50);
+        let charged = s.tap_deltas(&taps, &own_db, |tap| match tap {
             "tap-p" => Some(at(6, 2000, 2000)),
             _ => Some(at(5, 1500, 1500)),
         });

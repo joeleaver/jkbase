@@ -166,7 +166,10 @@ Introduce `VmKey{project_id, role}` and thread it through, **additively** (App r
    **App ↔ own database is free** (decided 2026-12-24). Those bytes cross both VMs' TAPs, so the meter
    takes them off both rows (`own_db_traffic.rs`): the payload the kernel says the gateway's sockets
    received, and got acknowledged, never what the relay merely wrote. Packet headers and
-   retransmissions, the DB's backups and its outside clients stay counted.
+   retransmissions, the DB's backups and its outside clients stay counted. An acknowledgement proves
+   delivery only because nothing sent to the guest can get lost unseen: its MAC is pinned to its
+   bridge port, its neighbour entry while its connections are counted (`neighbour_pin.rs`; no pin, no
+   credit), and a packet the TAP dropped takes the largest packet's size off the credit.
 4. **IP budget** — dedicated consumes a 2nd octet → ~126 dedicated-DB-projects/host (co-located
    projects still 1 octet). Acceptable at current scale; revisit with a /23 or per-host islands if
    dedicated adoption is high. No action for P2 beyond a `log()` when the octet pool crosses a

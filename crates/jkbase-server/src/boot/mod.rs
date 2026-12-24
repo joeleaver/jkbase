@@ -2,8 +2,8 @@
 //! ORDER stays in `main.rs` and is load-bearing for the threat model (e.g. the build reaper
 //! runs before any egress proxy binds, VM re-adoption before the proxy serves).
 
-use crate::own_db_traffic::OwnDbTraffic;
 use crate::log_shipper::LogShipper;
+use crate::own_db_traffic::OwnDbTraffic;
 use crate::platform::PlatformState;
 use jkbase_proxy::DomainMap;
 use std::sync::Arc;

@@ -37,7 +37,8 @@
 //! secret + the DB port) → splice. Registering under the BASE project keeps BOTH VMs warm while a
 //! (possibly byte-silent subscription) relay is live — the idle loop reads the same `conn_count`.
 
-use crate::own_db_traffic::{CountedLeg, OwnDbTraffic, Tap, ifindex};
+use crate::neighbour_pin::{self, Neighbour};
+use crate::own_db_traffic::{CountedLeg, CountedVm, OwnDbTraffic, ifindex};
 use crate::vm_identity;
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
@@ -151,6 +152,7 @@ pub async fn serve(
     own_db: Arc<OwnDbTraffic>,
 ) {
     use jkbase_common::config::{DB_GATEWAY_HTTP_PORT, DB_GATEWAY_IP, DB_GATEWAY_WIRE_PORT};
+    neighbour_pin::unpin_all();
     serve_on(
         store,
         wake,
@@ -302,8 +304,7 @@ impl Gateway {
             },
         };
 
-        let taps = self.taps(&project_id, &db.vm_ip);
-        let (app_tap, db_tap) = taps.unzip();
+        let (app_vm, db_vm) = self.own_vms(&project_id, &db.vm_ip).unzip();
 
         // Connect the DB-VM agent backend leg, presenting the host-held splice secret ([R3]) + the
         // target rhypedb port. Bounded by a deadline AND selectable on `cancel`.
@@ -311,7 +312,7 @@ impl Gateway {
             _ = cancel.cancelled() => return Err("cancelled during agent connect"),
             res = tokio::time::timeout(
                 CONNECT_DEADLINE,
-                self.connect_agent(&db.vm_ip, &db.splice_secret, db_port, db_tap),
+                self.connect_agent(&db.vm_ip, &db.splice_secret, db_port, db_vm),
             ) => match res {
                 Ok(Ok(b)) => b,
                 Ok(Err(e)) => return Err(e),
@@ -319,7 +320,7 @@ impl Gateway {
             },
         };
 
-        let app_leg = app_tap.and_then(|tap| self.own_db.count(tap, &guest));
+        let app_leg = app_vm.and_then(|vm| self.own_db.count(vm, &guest));
 
         // Splice until EOF / idle / cancel.
         jkbase_wsproxy::relay_bidirectional_hooked(
@@ -343,21 +344,23 @@ impl Gateway {
         project_for_peer(&self.store, peer_ip, &self.host_id)
     }
 
-    /// The TAPs of `project`'s app VM and of its own database's, if `vm_ip` is that database VM's:
+    /// `project`'s app VM and its own database's, if `vm_ip` is that database VM's:
     /// only what these two say to each other is free. A database inside the app VM is reached
     /// without the gateway; a guest that comes this way all the same is charged.
-    fn taps(&self, project: &str, vm_ip: &str) -> Option<(Tap, Tap)> {
+    fn own_vms(&self, project: &str, vm_ip: &str) -> Option<(CountedVm, CountedVm)> {
         let alloc = |role| {
             let id = vm_identity::vm_id(project, role);
             self.store.get_vm_allocation(&id).ok().flatten()
         };
         let app = alloc(vm_identity::VmRole::App)?;
         let db = alloc(vm_identity::VmRole::Db).filter(|a| a.ip == vm_ip)?;
-        let tap = |a: jkbase_control::store::VmAllocation| {
-            let index = ifindex(&a.tap_device)?;
-            Some((a.project_id, index))
+        let vm = |a: jkbase_control::store::VmAllocation| {
+            Some(CountedVm {
+                neighbour: Neighbour::new(&a.ip, &a.mac).ok()?,
+                tap: (a.project_id, ifindex(&a.tap_device)?),
+            })
         };
-        Some((tap(app)?, tap(db)?))
+        Some((vm(app)?, vm(db)?))
     }
 
     /// HTTP/1.1 `Upgrade` to `<vm_ip>:80/_jkbase/db` presenting the splice secret + the rhypedb
@@ -369,7 +372,7 @@ impl Gateway {
         vm_ip: &str,
         splice_secret: &str,
         db_port: u16,
-        tap: Option<Tap>,
+        vm: Option<CountedVm>,
     ) -> Result<(AgentStream, Option<CountedLeg>), &'static str> {
         use http_body_util::Full;
         use hyper::body::Bytes;
@@ -377,7 +380,7 @@ impl Gateway {
             .await
             .map_err(|_| "agent connect")?;
         let _ = jkbase_wsproxy::set_relay_keepalive(&stream);
-        let leg = tap.and_then(|tap| self.own_db.count(tap, &stream));
+        let leg = vm.and_then(|vm| self.own_db.count(vm, &stream));
         let io = hyper_util::rt::TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await

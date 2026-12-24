@@ -136,11 +136,12 @@ async fn only_traffic_with_the_projects_own_database_vm_is_free() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const ASKED: u64 = 40_000;
     const ANSWERED: u64 = 90_000;
-    // The VM the wake reaches, and the project's database VM.
-    for (reached, own, free) in [
-        ("127.0.0.2", Some("127.0.0.2"), true),
-        ("127.0.0.2", Some("127.0.0.3"), false),
-        ("127.0.0.2", None, false),
+    // The VM the wake reaches, the project's database VM, whether neighbour entries can be pinned.
+    for (reached, own, pinned, free) in [
+        ("127.0.0.2", Some("127.0.0.2"), true, true),
+        ("127.0.0.2", Some("127.0.0.3"), true, false),
+        ("127.0.0.2", None, true, false),
+        ("127.0.0.2", Some("127.0.0.2"), false, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("c.redb")).unwrap();
@@ -178,7 +179,11 @@ async fn only_traffic_with_the_projects_own_database_vm_is_free() {
                 })
             })
         });
-        let own_db: Arc<OwnDbTraffic> = Default::default();
+        let own_db = OwnDbTraffic::for_test(move |_, _| {
+            pinned
+                .then_some(())
+                .ok_or(std::io::ErrorKind::PermissionDenied.into())
+        });
         let gw = Gateway {
             store,
             wake,
