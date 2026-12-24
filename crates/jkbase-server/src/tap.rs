@@ -56,7 +56,6 @@ async fn fence_as_tenant(tap_name: &str) -> Result<()> {
         ],
     )
     .await?;
-    pin_to_port(tap_name).await?;
     // Disable IPv6 on the TAP so a guest can't pivot to metadata/host over v6 around the
     // IPv4-only bridge SSRF DROP (defense in depth — runtime guests also boot
     // ipv6.disable=1). Best-effort: the load-bearing guard is the guest-side disable.
@@ -85,20 +84,6 @@ async fn fence_as_tenant(tap_name: &str) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Pin the MAC of `tap_name`'s VM to its bridge port. What is sent to it then goes there or nowhere,
-/// whatever source MAC the frames of other guests bear (the bridge learns before ebtables filters).
-/// Idempotent; it goes with the TAP.
-pub(crate) async fn pin_to_port(tap_name: &str) -> Result<()> {
-    let (_, mac) = tap_identity(tap_name).context("a TAP outside the tapN scheme")?;
-    run_cmd(
-        "bridge",
-        &[
-            "fdb", "replace", &mac, "dev", tap_name, "master", "static", "sticky",
-        ],
-    )
-    .await
 }
 
 /// Delete `tap_name`. `Ok` once it is gone (or never was): from then on nothing its guest sends

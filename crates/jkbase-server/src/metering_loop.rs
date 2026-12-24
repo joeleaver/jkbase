@@ -5,7 +5,6 @@
 use crate::bandwidth_cap::enforce_bandwidth_caps;
 use crate::hibernate::hibernate_project;
 use crate::log_shipper::LogShipper;
-use crate::own_db_traffic::OwnDbTraffic;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::db_reach_target_vm;
 use crate::{metering, vm_identity};
@@ -49,8 +48,6 @@ pub(crate) async fn metering_loop(
     // The static edge: bytes it served never cross a TAP, so its meter is drained into the same
     // rollups here; its compare-mode outcomes are logged per tick.
     static_edge: Option<jkbase_proxy::edge::StaticEdge>,
-    // What of the TAPs' bytes was between a project's app and its own database: not charged.
-    own_db: Arc<OwnDbTraffic>,
 ) {
     let mut state = metering::SamplerState::default();
     let mut last_sample = Instant::now();
@@ -185,8 +182,13 @@ pub(crate) async fn metering_loop(
                 cpu.insert(id.clone(), state.cpu_delta(id, *pid, cur));
             }
         }
-        // Bandwidth deltas from each VM's TAP, less what the app and its own database exchanged.
-        let mut bw = state.tap_deltas(&allocs, &own_db, metering::read_tap);
+        // Bandwidth deltas from each project's TAP.
+        let mut bw: HashMap<String, (u64, u64)> = HashMap::new();
+        for (id, tap) in &allocs {
+            if let Some((rx, tx)) = metering::read_tap_bytes(tap) {
+                bw.insert(id.clone(), state.tap_delta(id, tap, rx, tx));
+            }
+        }
 
         if let Some(edge) = &static_edge {
             add_edge_bytes(&mut bw, edge.meter().drain());

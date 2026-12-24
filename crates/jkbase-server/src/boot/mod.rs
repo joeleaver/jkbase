@@ -3,7 +3,6 @@
 //! runs before any egress proxy binds, VM re-adoption before the proxy serves).
 
 use crate::log_shipper::LogShipper;
-use crate::own_db_traffic::OwnDbTraffic;
 use crate::platform::PlatformState;
 use jkbase_proxy::DomainMap;
 use std::sync::Arc;
@@ -35,5 +34,4 @@ pub(crate) struct Planes {
     pub(crate) routing: jkbase_proxy::RoutingTable,
     pub(crate) domains: DomainMap,
     pub(crate) shipper: Arc<LogShipper>,
-    pub(crate) own_db: Arc<OwnDbTraffic>,
 }

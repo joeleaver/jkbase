@@ -31,10 +31,7 @@ pub(crate) async fn spawn_data_plane(
         // This host's id — the gateway resolves peer_ip→project only among THIS host's allocations
         // ([R3], HA IP-collision safety); empty on single-node/pre-HA (matches every alloc).
         let gw_host_id = planes.platform.lock().await.host_id.clone();
-        let own_db = planes.own_db.clone();
-        tokio::spawn(async move {
-            db_gateway::serve(store, gw_wake, registry, gw_host_id, own_db).await
-        });
+        tokio::spawn(async move { db_gateway::serve(store, gw_wake, registry, gw_host_id).await });
     }
 
     // Host DNS forwarder — answers runtime-guest `/etc/resolv.conf` queries on `172.16.0.1:53` and

@@ -40,7 +40,7 @@ export function renderUsageView(project) {
         h("div", { style: "font-size:11px;color:#888;margin-top:3px" },
           "rx " + fmtBytes(u.rx_bytes) + " · tx " + fmtBytes(u.tx_bytes) +
           (u.mail_bytes ? " · mail " + fmtBytes(u.mail_bytes) : "") +
-          " · a dedicated database's outside traffic included")
+          " · a dedicated database's traffic included")
       ),
       h("div", {},
         h("div", { className: "section-desc" },
