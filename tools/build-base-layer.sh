@@ -31,9 +31,13 @@
 # carrying that drift re-plans every tenant onto new blobs. The old engine blob is left in
 # the store (deployed metadata images pin it by name until they redeploy; the host's boot
 # GC reaps it once nothing does). tools/ship-rhypedb-layer.sh ships the result to a host.
+#
+# ONLY=stalwart tools/build-base-layer.sh — the same for the managed-mailbox server's layer,
+# `runtimes.stalwart`, from $STALWART_BUILD as tools/stalwart/build.sh leaves it. A full bake
+# keeps the store's entry as it is: the server takes a build of its own (docs/mail-layer.md).
 set -euo pipefail
 ONLY="${ONLY:-}"
-case "$ONLY" in ""|rhypedb) ;; *) echo "ONLY must be empty or 'rhypedb' (got '$ONLY')" >&2; exit 1 ;; esac
+case "$ONLY" in ""|rhypedb|stalwart) ;; *) echo "ONLY must be empty, 'rhypedb' or 'stalwart' (got '$ONLY')" >&2; exit 1 ;; esac
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BASE_CONFIG="${BASE_CONFIG:-$REPO_ROOT/images/apko/run-base.apko.yaml}"
@@ -55,14 +59,15 @@ RHYPEDB_BIN="${RHYPEDB_BIN:-$REPO_ROOT/.firecracker/assets/rhypedb-server}"
 # matches the binary. Neither ⇒ the field is left out and the ship guard treats the engine as
 # unknown (fail closed).
 RHYPEDB_VERSION="${RHYPEDB_VERSION:-}"
+STALWART_BUILD="${STALWART_BUILD:-$REPO_ROOT/.firecracker/assets/stalwart}"
 WORK="${WORK:-$REPO_ROOT/.firecracker/work/base-layer}"
 export PATH="$HOME/.local/bin:$PATH"
 
 command -v mkfs.erofs >/dev/null || { echo "mkfs.erofs not found — apt-get install erofs-utils" >&2; exit 1; }
 command -v veritysetup >/dev/null || { echo "veritysetup not found — apt-get install cryptsetup-bin (dm-verity hash tree)" >&2; exit 1; }
-[ -f "$RHYPEDB_BIN" ] || { echo "rhypedb-server binary missing at $RHYPEDB_BIN — run RHYPEDB=1 tools/install-image-tools.sh" >&2; exit 1; }
-if [ "$ONLY" = rhypedb ]; then
-    [ -f "$STORE/platform.json" ] || { echo "ONLY=rhypedb swaps one entry of an existing $STORE/platform.json — none found (run a full bake first)" >&2; exit 1; }
+[ "$ONLY" = stalwart ] || [ -f "$RHYPEDB_BIN" ] || { echo "rhypedb-server binary missing at $RHYPEDB_BIN — run RHYPEDB=1 tools/install-image-tools.sh" >&2; exit 1; }
+if [ -n "$ONLY" ]; then
+    [ -f "$STORE/platform.json" ] || { echo "ONLY=$ONLY swaps one entry of an existing $STORE/platform.json — none found (run a full bake first)" >&2; exit 1; }
 else
 command -v apko >/dev/null || { echo "apko not found — run tools/install-image-tools.sh" >&2; exit 1; }
 command -v rsync >/dev/null || { echo "rsync not found — apt-get install rsync (runtime-layer delta)" >&2; exit 1; }
@@ -272,6 +277,37 @@ rhypedb_entry_json() {
 JSON
 }
 
+# --- stalwart runtime layer (the managed-mailbox server, its settings and spam rules) ---
+# All of /opt/stalwart, laid out by tools/stalwart/stage.sh. The server is static, so like the
+# rhypedb one it runs on base alone. The entry names the source it was built from, which the host
+# offers to its users (docs/managed-mailboxes-design.md §8.4).
+bake_stalwart_layer() {
+    local stage="$WORK/stalwart-stage"
+    echo "[stalwart] staging /opt/stalwart"
+    "$REPO_ROOT/tools/stalwart/stage.sh" "$STALWART_BUILD" "$stage/opt/stalwart"
+    pin_stage_mtimes "$stage"
+    pack_layer "$stage" "stalwart"
+    python3 - "$stage/opt/stalwart/build.json" "$WORK/stalwart-entry.json" \
+        "$PACK_DIGEST" "$PACK_FILE" "$PACK_SIZE" "$PACK_VERITY" "$PACK_ROOT_HASH" "$PACK_SALT" "$PACK_DATA_SIZE" <<'PY'
+import json, sys
+build, out, digest, file, size, fs_verity, root, salt, data_size = sys.argv[1:]
+b = json.load(open(build))
+json.dump({
+    "name": "stalwart", "role": "runtime", "media": "erofs",
+    "digest": digest, "file": file, "size": int(size), "fs_verity": fs_verity == "true",
+    "verity": {"root_hash": root, "salt": salt, "data_size": int(data_size)},
+    "engine_version": b["version"], "source_commit": b["commit"], "source_sha256": b["source_sha256"],
+}, open(out, "w"), indent=2)
+PY
+}
+
+if [ "$ONLY" = stalwart ]; then
+    bake_stalwart_layer
+    python3 "$REPO_ROOT/tools/platform-json-swap.py" "$STORE/platform.json" stalwart "$WORK/stalwart-entry.json"
+    echo "[done] stalwart $PACK_DIGEST ($PACK_SIZE bytes)"
+    exit 0
+fi
+
 if [ "$ONLY" = rhypedb ]; then
     bake_rhypedb_layer
     rhypedb_entry_json > "$WORK/rhypedb-entry.json"
@@ -340,6 +376,16 @@ GO_RH="$PACK_ROOT_HASH"; GO_SALT="$PACK_SALT"; GO_DS="$PACK_DATA_SIZE"
 # --- rhypedb runtime layer (see bake_rhypedb_layer) ---
 bake_rhypedb_layer
 
+# The mail layer isn't baked here (see ONLY=stalwart): its entry is carried over.
+if [ -f "$STORE/platform.json" ]; then
+    python3 - "$STORE/platform.json" "$WORK/stalwart-kept.json" <<'PY'
+import json, sys
+entry = json.load(open(sys.argv[1])).get("runtimes", {}).get("stalwart")
+if entry:
+    json.dump(entry, open(sys.argv[2], "w"), indent=2)
+PY
+fi
+
 # --- platform manifest (host reads this to inject base + runtime ahead of the app) ---
 # `runtimes` is keyed by the server manifest's stamped `runtime` (= the resolved
 # build language: bun/node/rust); compute_layer_plan looks the language up here.
@@ -381,6 +427,9 @@ cat > "$STORE/platform.json" <<JSON
   }
 }
 JSON
+if [ -f "$WORK/stalwart-kept.json" ]; then
+    python3 "$REPO_ROOT/tools/platform-json-swap.py" "$STORE/platform.json" stalwart "$WORK/stalwart-kept.json"
+fi
 
 echo
 echo "[done] layer store: $STORE"
