@@ -289,6 +289,8 @@ const FATES: &[(&str, Fate)] = {
         ("slow_ledger_seen", Kept),
         ("remote_delete_queue", Kept),
         ("remote_delete_due", Kept),
+        // What the data needs of a build, wherever it is.
+        ("needs", Kept),
     ]
 };
 

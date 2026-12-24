@@ -161,7 +161,10 @@ Run every command as the server's user (root in production).
 
    **In a drill, use `--acme-staging` or a test domain.** Let's Encrypt gives 5 certificates a week for the same names, and a
    drill with the real ones uses up what a real loss needs.
-9. Start the server: `sudo systemctl start jkbase` (its sockets start with it).
+9. Make sure the check before each start is there (`ls /usr/local/sbin/jkbase-start-check`; if not, run
+    `sudo tools/install-start-check.sh`), and that the server and the mail edge are builds at least as new as the lost
+    machine's: an older one can lose mail that the restored store promises, and the check refuses it (`docs/start-check.md`).
+    Start the server: `sudo systemctl start jkbase` (its sockets start with it).
 10. Have the listed projects deployed again. Their built images were on the lost disk. A database starts **empty**, and so does
     the disk of an app.
 

@@ -33,6 +33,7 @@ mod mail_marketing;
 mod mail_marketing_load;
 mod mail_queued;
 mod mail_send;
+mod needs;
 mod new_host;
 mod project_owners;
 mod projects;
