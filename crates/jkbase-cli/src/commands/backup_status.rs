@@ -12,7 +12,8 @@ pub(super) async fn run_backup_status(
     admin_token: String,
     api: String,
 ) -> anyhow::Result<()> {
-    let resp = reqwest::Client::new()
+    // The route is behind the login as well as the admin token.
+    let resp = super::auth_client()?
         .get(format!("{api}/backup/status"))
         .header("X-Admin-Token", admin_token)
         .send()
