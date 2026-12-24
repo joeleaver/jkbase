@@ -7,7 +7,6 @@
 
 use crate::agent_client::{agent_alive, sync_agent};
 use crate::data_disk::release_data_disk;
-use crate::keep_warm::held_awake;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate};
 use crate::sleeps::{Calls, GetUp, drop_routes, take_snapshot};
@@ -28,10 +27,10 @@ use tracing::info;
 /// Why a VM is put to sleep, which decides whether that can be called off.
 pub(crate) enum Why<'a> {
     /// Nobody uses it. Whoever wants it before it sleeps has it back, and so does everybody if the
-    /// snapshot fails. A live managed-DB relay or L4 flow in these planes keeps it awake (§5/§3(d)).
+    /// snapshot fails. `held` says of a VM id whether something live but silent keeps it awake
+    /// ([`crate::keep_warm::held_awake`], §5/§3(d)).
     Idle {
-        db_relays: Option<&'a Arc<jkbase_proxy::db_relay::DbRelayRegistry>>,
-        l4_plane: Option<&'a Arc<jkbase_proxy::l4_plane::L4Plane>>,
+        held: &'a (dyn Fn(&str) -> bool + Send + Sync),
     },
     /// Shutdown, over quota, the L4 kill switch: it stops, asleep or without a snapshot, whatever is
     /// connected to it, and within about a minute.
@@ -88,17 +87,14 @@ async fn fall_asleep(
         _ => anyhow::bail!("project {project_id} is not running"),
     }
     let calls = match why {
-        // Re-check under the platform lock what the idle loop read without it: a DB relay may
-        // have appeared since (db_ingress reserves it before its wake, so a racing connection
-        // is already counted here), or an L4 flow been promoted, and the VM would be
+        // Re-check under the platform lock what the idle loop read without it: a DB relay or mail
+        // session may have appeared since (both are reserved before their wake, so a racing
+        // connection is already counted here), or an L4 flow been promoted, and the VM would be
         // snapshotted out from under a live connection. A relay that slips in during this
         // function's own critical section instead fails its bounded connect and the client
         // retries, waking the VM cleanly.
-        Why::Idle {
-            db_relays,
-            l4_plane,
-        } => {
-            if held_awake(project_id, db_relays, l4_plane) {
+        Why::Idle { held } => {
+            if held(project_id) {
                 return Ok(());
             }
             let Some(calls) = plat.sleeps.begin(project_id) else {

@@ -9,7 +9,7 @@ use crate::mail::policy::{self, GATE_WINDOW_DAYS, day_of};
 
 /// Day rows are kept for the gate's window plus today.
 const DAY_RETENTION_DAYS: u64 = GATE_WINDOW_DAYS + 1;
-use jkbase_common::mail_edge::CheckResponse;
+use jkbase_common::mail_edge::{CheckResponse, Stream};
 
 impl Store {
     /// The worker's pre-submit question: may this spooled send go now? A pause holds it (it
@@ -18,7 +18,12 @@ impl Store {
     /// only the recipients whose copy hasn't gone. Those suppressed since the gate are taken off
     /// the send for good, in the same commit as their reservation, so lifting a suppression can't
     /// put one back on half-sent mail.
-    pub fn check_mail_send(&self, send_id: &str, mail_suffix: &str) -> Result<CheckResponse> {
+    pub fn check_mail_send(
+        &self,
+        send_id: &str,
+        mail_suffix: &str,
+        now: u64,
+    ) -> Result<CheckResponse> {
         // A write transaction to share the gate's readers; committed only to drop recipients.
         let txn = self.db.begin_write()?;
         let Some(mut rec) = Self::get_send_in(&txn, send_id)? else {
@@ -62,8 +67,10 @@ impl Store {
         // the project lost (and someone else may now hold), or a revoked key, stops it here
         // (P0-MAIL-2), instead of trusting that the provider was already re-pointed. A gateway
         // submission without `AUTH` (M3) was authorised on its VM's address and has no key to
-        // revoke; real key ids (`JKMK…`) never equal its marker.
+        // revoke; real key ids (`JKMK…`) never equal its marker. Nor has a mailbox's: the mailbox
+        // itself is asked below.
         let key_live = rec.key_id == super::GATEWAY_KEY_ID
+            || rec.stream == Stream::Personal
             || txn
                 .open_table(MAIL_KEYS_BY_PROJECT)?
                 .get(format!("{}:{}", rec.project_id, rec.key_id).as_str())?
@@ -86,6 +93,15 @@ impl Store {
             Some(p) => Self::sendable_domains_in(&txn, &rec.project_id, &p)?,
             None => Vec::new(),
         };
+        if rec.stream == Stream::Personal
+            && (rec.mailbox.is_none()
+                || Self::mailbox_sender_in(&txn, &rec.project_id, &rec.from, &verified)?
+                    != rec.mailbox)
+        {
+            return Ok(CheckResponse::Drop {
+                reason: "the sender's mailbox no longer sends from this address".into(),
+            });
+        }
         let senders = std::iter::once(rec.from.as_str()).chain(rec.sender.as_deref());
         for addr in senders {
             if policy::sending_domain(addr, &verified, mail_suffix).is_none() {
@@ -103,16 +119,21 @@ impl Store {
                 reason: format!("the recipient unsubscribed from {what}"),
             });
         }
-        // Either stream: a recipient who bounced or complained since the gate is not mailed, and
-        // the rest still are (decided 2026-12-17).
+        // Every stream: a recipient who bounced or complained since the gate is not mailed, and
+        // the rest still are (decided 2026-12-17). `personal` heeds only its own refusals.
         let mut gone = Vec::new();
-        {
-            let suppression = txn.open_table(MAIL_SUPPRESSION)?;
-            for r in rec.remaining() {
-                let key = suppression_key(&rec.mail_id, &r);
-                if suppression.get(key.as_str())?.is_some() {
-                    gone.push(r);
+        for r in rec.remaining() {
+            let blocked = match rec.stream {
+                Stream::Transactional | Stream::Marketing => txn
+                    .open_table(MAIL_SUPPRESSION)?
+                    .get(suppression_key(&rec.mail_id, &r).as_str())?
+                    .is_some(),
+                Stream::Personal => {
+                    Self::personal_refusal_in(&txn, &rec.mail_id, &r, now)?.is_some()
                 }
+            };
+            if blocked {
+                gone.push(r);
             }
         }
         if !gone.is_empty() {
@@ -124,8 +145,14 @@ impl Store {
         }
         let recipients = rec.remaining();
         if recipients.is_empty() {
+            let reason = match rec.stream {
+                Stream::Transactional | Stream::Marketing => {
+                    "every recipient left is on the suppression list"
+                }
+                Stream::Personal => "every recipient left keeps bouncing",
+            };
             return Ok(CheckResponse::Drop {
-                reason: "every recipient left is on the suppression list".into(),
+                reason: reason.into(),
             });
         }
         Ok(CheckResponse::Proceed { recipients })
@@ -207,7 +234,8 @@ impl Store {
     }
 
     /// Retention sweep (§4(j)): sends past 30 days, day rows past the gate window, notification
-    /// ids past their horizon, suppressions of `mail_id`s no outbound row holds any more, and the
+    /// ids past their horizon, suppressions of `mail_id`s no outbound row holds any more, the
+    /// `personal` stream's bounces once they count for nothing, and the
     /// marketing tables' own retention (`mail_marketing.rs`).
     /// Returns the number of rows removed.
     pub fn gc_mail_ledger(&self, now: u64) -> Result<usize> {
@@ -291,6 +319,7 @@ impl Store {
             txn.open_table(MAIL_SUPPRESSION)?.remove(k.as_str())?;
             removed += 1;
         }
+        removed += Self::gc_personal_bounces_in(&txn, now)?;
         removed += Self::gc_marketing_in(&txn, now)?;
         txn.commit()?;
         Ok(removed)

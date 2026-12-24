@@ -194,8 +194,8 @@ pub(super) struct Vm {
     pub(super) id: &'static str,
     pub(super) dir: tempfile::TempDir,
     pub(super) platform: Arc<Mutex<PlatformState>>,
-    routing: jkbase_proxy::RoutingTable,
-    shipper: Arc<LogShipper>,
+    pub(super) routing: jkbase_proxy::RoutingTable,
+    pub(super) shipper: Arc<LogShipper>,
     pub(super) ip: String,
     pid: u32,
     api: Arc<Api>,
@@ -307,10 +307,7 @@ impl Vm {
         );
         let id = self.id;
         tokio::spawn(async move {
-            let idle = Why::Idle {
-                db_relays: None,
-                l4_plane: None,
-            };
+            let idle = Why::Idle { held: &|_| false };
             let why = if must { Why::MustStop } else { idle };
             hibernate_project(id, p, r, s, why).await
         })

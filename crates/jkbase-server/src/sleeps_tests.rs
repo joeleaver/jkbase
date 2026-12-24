@@ -1,4 +1,5 @@
 use super::*;
+use crate::hibernate::{Why, hibernate_project};
 use crate::teardown::handle_teardown;
 use stand_in::{Makes, USED, Vm};
 
@@ -41,6 +42,18 @@ async fn a_failed_snapshot_leaves_an_idle_vm_running() {
     let vm = Vm::running("sleeps-fails", Makes::Fails).await;
     vm.sleep(false).await.unwrap().unwrap();
     vm.assert_goes_on().await;
+}
+
+/// A connection that came after the idle loop looked, such as a silent mail session.
+#[tokio::test]
+async fn a_vm_that_something_live_holds_doesnt_go_to_sleep() {
+    let vm = Vm::running("sleeps-held", Makes::Small).await;
+    let (p, r, s) = (vm.platform.clone(), vm.routing.clone(), vm.shipper.clone());
+    let held = |id: &str| id == vm.id;
+    let why = Why::Idle { held: &held };
+    hibernate_project(vm.id, p, r, s, why).await.unwrap();
+    vm.assert_goes_on().await;
+    assert_eq!(vm.asked("PATCH /vm "), 0);
 }
 
 #[tokio::test]

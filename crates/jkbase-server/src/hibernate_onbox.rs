@@ -254,10 +254,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
             let (platform, routing, shipper) = (platform.clone(), routing.clone(), shipper.clone());
             let db_id = db_id.clone();
             async move {
-                let why = Why::Idle {
-                    db_relays: None,
-                    l4_plane: None,
-                };
+                let why = Why::Idle { held: &|_| false };
                 hibernate_project(&db_id, platform, routing, shipper, why).await
             }
         });
