@@ -33,6 +33,10 @@ pub(crate) fn app_state(
         cert_manager,
     } = tls;
     let mut state = AppState::new(store.clone(), log_store.clone(), deploy_dir);
+    {
+        use jkbase_common::needs::{MAILBOXES, SERVER_CAPABILITIES};
+        state.mailboxes = SERVER_CAPABILITIES.contains(&MAILBOXES);
+    }
     state.routing_table = Some(routing_table.clone());
     state.domain_map = Some(domain_map.clone());
     state.platform_domain = args.domain.clone();

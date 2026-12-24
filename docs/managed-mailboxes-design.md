@@ -142,7 +142,7 @@ What the settings must say, and why:
 | Setting | Value | Because |
 |---|---|---|
 | Listeners | imap 1143, submission 1587, lmtp 1024, http 8080; none else | Defining any stops the default public set [M] |
-| Trusted PROXY source on the first three | `172.16.0.1/32` | Only the host may name a client address |
+| Trusted PROXY source on all four | `172.16.0.1/32` | Only the host may name a client address |
 | TLS | off on all | The host has terminated it; the session never leaves the machine |
 | Plain-text sign-in | IMAP `allowPlainTextAuth` on; SMTP `saslMechanisms` = plain, login on the submission listener only | Both refuse by default on a session without TLS [M: works with these] |
 | Sign-in required | on submission, not on LMTP | By default any port but 25 asks for it, which would refuse the host's deliveries [R] |
@@ -166,6 +166,9 @@ What the settings must say, and why:
 - **Sized from promises, not use:** `512 MiB + 1.25 × the sum of mailbox quotas`. The disk grows when an
   admin adds a mailbox or raises a quota, at that moment, with a cold boot. So ordinary mail can't fill
   it: a mailbox reaches its own quota first.
+- **Deleted mail needs a bound of its own.** Quota comes back at the delete, the body goes at the next hourly cleanup. Someone
+  storing and deleting in a loop can fill the disk in between. Before customers (§13), Stalwart must count what isn't cleaned
+  up yet: a mailbox's use plus that stays under 1.25 × its quota.
 - The image is sparse. The project's storage quota counts its full size, as for other disks; billing
   counts what is in use.
 - Should it fill anyway, rhypedb refuses writes, keeps reading, and recovers by itself when space
@@ -304,7 +307,8 @@ just more of them [R: `forward.rs:178`].
 - **Not `/jmap`, `/api`, `/auth`, `/admin`, `/account`, `/metrics`.** Management *is* JMAP, on `/jmap` [R].
   Blocking the admin page alone would block nothing. Offering JMAP to clients later needs a filter in the
   fork that refuses management on a public listener, not a path rule.
-- Request bodies up to 25 MiB. The proxy's `X-Forwarded-For` tells Stalwart the client.
+- Request bodies up to 25 MiB. The host tells Stalwart the client by a PROXY header, as on the mail ports: one
+  connection per client, never shared. Stalwart ignores `X-Forwarded-For`, which it would believe from any peer.
 - The agent's own HTTP handling isn't in the way: in this role port 8080 is Stalwart's.
 
 ## 5. Inbound
@@ -313,8 +317,9 @@ just more of them [R: `forward.rs:178`].
 
 `jkbase-mail` stays the only MX and does everything up to its fsynced spool as in Phase 1. The edge may
 not reach VMs (its unit denies the private range), so **jkbase-server relays**, as it does for app mail:
-wake, connect to LMTP on 1024, PROXY header with the original sender's address, one transaction per
-recipient, which Phase 1 already splits.
+wake, connect to LMTP on 1024, PROXY header naming the host itself, one transaction per
+recipient, which Phase 1 already splits. The VM refuses LMTP from any other address for good (`550`), as that would be another
+VM's; the checks on the original sender's address are the edge's, and done.
 
 `250` means the message is in Stalwart's durable queue. Only then does the edge drop its copy. A crash
 between the two can deliver twice, never zero times.
@@ -347,7 +352,7 @@ inside, where in the end it would expire with no one told. Stalwart's own quota 
 margin for calendar data and drafts that arrive meanwhile. A lying VM can only fill its own disk.
 
 `postmaster@` and `abuse@` of each mailbox domain must work (RFC 2142): the first mailbox gets them as
-aliases, and an admin can move them but not remove them. Not on the platform's domain (§9).
+aliases, and an admin can move them but not remove them. Deleting their holder hands them to another mailbox there. Not on the platform's domain (§9).
 
 ### 5.3 What the VM may believe
 
@@ -645,7 +650,7 @@ Everyone who uses the service over the network is offered the source of the runn
 
 The URL serves an archive by fork commit, which the layer names: our source with every dependency's, and the build
 instructions. rhypedb is MIT or Apache-2.0, so linking it is fine. **Files under Stalwart's enterprise licence alone (77
-[M]) are left out**, and the bake builds *from the archive*, which proves it is complete without them. An old archive stays
+[M]), and the parts of other files marked so, are left out**, and the bake builds *from the archive*, which proves it is complete without them. An old archive stays
 as long as a VM runs its layer. The fork isn't published today and needn't be for the test mailbox, whose only user is the
 operator. It must be before the first other user.
 
@@ -862,6 +867,7 @@ else's.
 | 14 | **Export** | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
+| 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
 
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
 Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on

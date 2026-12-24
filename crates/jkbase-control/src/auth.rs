@@ -289,6 +289,15 @@ pub fn generate_mail_dom_id() -> String {
     s
 }
 
+/// Mint an id for managed mailboxes: `prefix-` + 32 lowercase hex (128 random bits), safe as a DNS
+/// label. Never reused, so nothing filed under it can become another customer's. Not a secret.
+pub fn generate_mailbox_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}-{hex}")
+}
+
 /// Mint a project's outbound-mail id (16 lowercase hex = 64 random bits), minted when outbound is
 /// first requested. It names the project's provider tenants (`prj-<id>-tx`) and keys its gate
 /// counters and suppression list, so nothing tenant-chosen reaches a provider resource name, and a

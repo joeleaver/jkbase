@@ -1,0 +1,78 @@
+# The mail layer: bake, settings, first boot
+
+What a managed mailbox VM runs (`docs/managed-mailboxes-design.md` §3.2, §3.3, §8.4). Read this
+before touching `images/stalwart/`, `tools/stalwart/` or `crates/jkbase-agent/src/mailbox/`.
+
+## Bake
+
+```bash
+tools/stalwart/source-archive.sh <stalwart-checkout> <commit> <dir>
+tools/stalwart/build.sh <dir>/stalwart-source-<commit>.tar.zst .firecracker/assets/stalwart
+ONLY=stalwart tools/build-base-layer.sh
+tools/ship-stalwart-layer.sh <host>
+```
+
+1. **Source archive:** our Stalwart without the code under its enterprise licence alone, every
+   dependency's source, and how to build it. The same commit gives the same bytes. The checkout is
+   the operator's; a clone of jkbase alone can't make a mail layer, and says so.
+2. **Build:** from the archive only, offline, into a static program. `check-program.sh` refuses one
+   with enterprise features or that isn't static. `build.json` records the commit and the hashes of
+   the archive and the program.
+3. **Layer:** `/opt/stalwart` as `stage.sh` lays it out, put in the store as `runtimes.stalwart`.
+   The entry also has `engine_version`, `source_commit` and `source_sha256`. A full bake keeps it.
+
+**Keep the archive** for as long as any VM runs its layer: it is the source we have to offer.
+
+## Settings
+
+`images/stalwart/settings.json` is a list of steps, applied in order over JMAP:
+
+| Step | Does |
+|---|---|
+| `set` | the one object of a kind |
+| `only` | exactly these objects of a kind, matched by `key`; any other is deleted |
+| `ensure` | these objects, whatever else there is |
+| `create` | made each time, as for a task |
+
+`${layer}`, `${data}`, `${hostname}`, `${source_url}` and `${id:<kind>:<key>}` are filled in. Each step
+says why it is there. Traps, all found by running it:
+
+- **A kind left empty gets Stalwart's defaults back at the next normal start.** So does a single
+  object that is set to exactly its built-in value, as that isn't stored (`x:Asn` as `Disabled`).
+- A field dropped from the file keeps its last value on disks that had it. Name it once more, with
+  its default.
+- A wait of zero counts as none given.
+- `X-Forwarded-For` is believed from any peer, whatever the trusted networks say. So it is off, and the client's address is
+  the connection's.
+- A refused command ends an IMAP session. What mail programs send unasked must be permitted.
+
+## What the host has to do
+
+- **Name the client on every connection**, on all four ports, with a PROXY header; itself for its own calls and deliveries.
+  Without one the connection is closed. One connection never carries two clients. A header without an address (`LOCAL`,
+  `UNKNOWN`) counts as the host itself, so never use one for a client.
+- **Deliver as itself:** LMTP takes mail from the host's address only (else `550`, for good), and none from a sender at `jkbase.internal`. The host's
+  probe uses the empty sender.
+
+`host@` and `probe@jkbase.internal` don't exist for anyone else, invitations included.
+
+## First boot
+
+The host writes `_mailbox.json` (`MailboxFacts`: host name, source address, management secret,
+time of a restore) into the metadata image and names the layer in `_layers.json` (`mail`). The agent
+then, before it serves: applies the settings in a run bound to loopback with a random administrator;
+makes the accounts `host` (management, from the host's address only) and `probe`; and after a restore
+runs the server once with `--after-restore`. `/mnt/data/mailbox-state/applied.json` says what has been
+applied, by hash. It all runs again when the settings, the program or the secret differ, and any part
+of it can be cut short. Until it is done, the mail server isn't in the agent's health answer.
+
+## Process test
+
+```bash
+tools/stalwart/stage.sh <build-dir> <layer-dir>
+tools/stalwart/process-test.sh <layer-dir>
+```
+
+It runs the real program under the agent's own first boot, in a network namespace with the bridge's
+addresses and no way out: no VM, no root, under a minute. It isn't in CI, which has no mail program.
+Run it for every change to the settings, the first boot or the program, and before a layer ships.

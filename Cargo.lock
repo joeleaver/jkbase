@@ -2955,6 +2955,7 @@ name = "jkbase-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "flate2",
  "futures-util",
@@ -2970,6 +2971,7 @@ dependencies = [
  "rustls 0.23.40",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tar",
  "tempfile",
  "tokio",

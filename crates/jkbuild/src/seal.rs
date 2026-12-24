@@ -109,7 +109,7 @@ const SEAL_CONFIRM_PROBES: u32 = 3;
 /// fetch-complete (plus a bounded cache copy while this VM is paused); past this the
 /// host is gone — e.g. restarted mid-build, orphaning this VM — so fail the build and
 /// power off rather than wait forever or compile with the network possibly up.
-const SEAL_WAIT_MAX: Duration = Duration::from_secs(300);
+const SEAL_WAIT_MAX: Duration = Duration::from_secs(jkbuild_types::SEAL_WAIT_MAX_SECS);
 
 /// Block until the host has sealed the network (the proxy unreachable on
 /// [`SEAL_CONFIRM_PROBES`] consecutive TCP probes). Fails CLOSED: COMPILE runs dependency

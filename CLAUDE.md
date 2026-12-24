@@ -89,6 +89,8 @@ commit whose landing run passed); nobody can push to it. Per-PR checks test only
 Toolchain is pinned in `rust-toolchain.toml`. `.github/workflows/ci.yml` is the source of truth for
 what must pass.
 
+Mail server layer (`images/stalwart`, `tools/stalwart`, the agent's `mailbox/`): read `docs/mail-layer.md` first.
+
 ### Anything that needs a real microVM
 
 **Never on the maintainer's workstation, however small or short:** no microVMs, QEMU, test containers,

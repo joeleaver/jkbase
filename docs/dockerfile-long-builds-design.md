@@ -38,7 +38,7 @@ above makes it unnecessary for honest builds.
 | Fact | Where |
 |---|---|
 | `fetch()` runs the entire `buildah build` (FROM pull + every `RUN`) with the egress proxy env; `compile()` only `buildah from`/`mount`/`inspect`s the result, offline. | `crates/jkbuild/src/buildpacks/dockerfile.rs` |
-| Build VM: 4 vCPU (`cpu.max 400000 100000`), 4096 MiB (per-project override, `QuotaLimits::build_mem_mib`), `BUILD_VM_TIMEOUT` 900 s, `fetch_deadline` 600 s. | `crates/jkbase-server/src/main.rs` ~1985–2040 |
+| Build VM: 4 vCPU (`cpu.max 400000 100000`), 4096 MiB (per-project override, `QuotaLimits::build_mem_mib`), `BUILD_VM_TIMEOUT` 900 s (1800 s since 2026-12-24), `fetch_deadline` 600 s. | `crates/jkbase-server/src/main.rs` ~1985–2040 |
 | The host seals on the guest's `[seal] FETCH-COMPLETE` **or** at `fetch_deadline`, whichever first. The deadline is the hard cap on a hostile build's network time. | `crates/jkbase-orch/src/build_vm.rs` ~578–600 |
 | Dockerfile builds get no cache drive (`cache_target = (!is_dockerfile)…`); container storage is `<scratch>/containers/storage`. | `build_orchestrator.rs` ~1566; `dockerfile.rs::storage_dirs` |
 | Dockerfile builds egress through the **public-any** proxy (`:3129`): no host allowlist, SSRF/public-IP pin kept, 80/443 only, never MITM (I-4); granted per lease, L2 source-guarded. | `egress.rs` `allow_any_public`; `BuildNet::acquire(true)` |
@@ -294,7 +294,7 @@ platform-admin-only to set (a tenant write carrying them is refused), bounded at
 
 | Field | Default | Bounds | Effect |
 |---|---|---|---|
-| `build_timeout_secs` | host default (900) | 900 ..= 3600 | `BuildVmConfig::timeout` for this project's build VMs. `fetch_deadline` is **not** touched. |
+| `build_timeout_secs` | host default (1800; 900 until 2026-12-24) | 1800 ..= 3600 | `BuildVmConfig::timeout` for this project's build VMs. `fetch_deadline` is **not** touched. |
 | `build_vcpus` | host default (4) | 1 ..= 16 | `vcpu_count` and `cgroup_cpu_max` (`<n>00000 100000`) together. |
 
 CLI: `jkbase quota --set-build-timeout`, `--set-build-vcpus` (mirrors `--set-build-mem-mib`).
@@ -545,9 +545,10 @@ v1; D7.
   the backing file (S4: confirmed statically for v1.15.1), so blocks the guest frees stay allocated on the host
   and billed; rotating is the honest way to give them back.
 - **Capture cost:** the VM is paused while the allocated blocks are copied, under
-  `CACHE_CAPTURE_TIMEOUT` (120 s). A Rust base + deps stage is ~3–6 GiB → seconds to tens of
-  seconds. If it times out, nothing persists (existing rule). Reflink copies (`FICLONE`) make
-  this O(1) where the data dir is XFS/btrfs; an implementation detail, not a decision.
+  `CACHE_CAPTURE_TIMEOUT` (240 s; it must stay below the guest's 300 s wait for the seal). A Rust
+  base + deps stage is ~3–6 GiB → seconds to tens of seconds on an idle disk, minutes under the
+  build I/O cap of a host on spinning disks (`build-io-priority-design.md`). If it times out,
+  nothing persists (existing rule). Reflink copies (`FICLONE`) make this O(1) where the data dir is XFS/btrfs; an implementation detail, not a decision.
 
 ### 6.5 Storage substrate
 
@@ -611,7 +612,7 @@ layers, the message says so ("step N alone exceeds the window").
 | # | Decision | Recommendation (accepted) |
 |---|---|---|
 | **D1** | Long Dockerfile builds go through an opt-in **two-phase mode** (`fetch_stage`), not a longer network window. | **Yes.** Keeps N1 at 600 s and gains N2 for builds that opt in. |
-| **D2** | Per-project **total build timeout**, admin-only, 900..=3600 s; memory-budget wait bound moves to `2 × 3600 s`. | **Yes.** Offline time costs only admitted, billed resources. |
+| **D2** | Per-project **total build timeout**, admin-only, from the host default (900 s then, 1800 s since 2026-12-24) to 3600 s; memory-budget wait bound moves to `2 × 3600 s`. | **Yes.** Offline time costs only admitted, billed resources. |
 | **D3** | Per-project **build vCPUs**, admin-only, 1..=16, with **no** CPU admission budget (RAM stays the admitted resource). | **Yes, no CPU budget for now.** Revisit if a big grant visibly slows others. |
 | **D4** | A per-project **network window** override. | **No.** No emergency lever either. |
 | **D5** | Persistent **layer cache** per (project, target), captured at the seal, 16 GiB sparse, billed by blocks, 7-day lineage max age, rotate at 75 %. | **Yes.** |
