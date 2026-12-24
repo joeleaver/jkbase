@@ -11,6 +11,7 @@
 
 use super::*;
 use crate::project_gate::ProjectDrainGuard;
+use jkbase_common::vm_role::{VmRole, vm_id};
 
 /// How long delete waits for in-flight git pushes / object-store writes to leave the project's
 /// write gate. A writer still reading its request aborts as soon as the drain starts; this
@@ -147,7 +148,12 @@ async fn purge_data(
         .await;
     f.remove_tree("git bare repo", &crate::git_http::bare_repo_path(dd, id))
         .await;
-    f.note("logs", state.log_store.clear(id));
+    // Logs and usage rows are kept per VM id, so every role's go.
+    for role in VmRole::ALL {
+        let vm = vm_id(id, *role);
+        f.note("logs", state.log_store.clear(&vm));
+        f.note("usage", s.purge_usage(&vm));
+    }
     match s.list_builds(id) {
         Ok(builds) => {
             for b in builds {
@@ -173,7 +179,6 @@ async fn purge_data(
         }
         Err(e) => f.note::<(), _>("schedules", Err(e)),
     }
-    f.note("usage", s.purge_usage(id));
     // The committed slow set (config, so a recreated slug starts with none). The early-deletion
     // ledger and the remote-delete queue are NOT per-project state: they outlive the project.
     f.note("slow set", s.delete_project_slow_set(id));
