@@ -9,6 +9,9 @@ use std::sync::atomic::AtomicBool;
 use tokio::process::{Child, Command};
 use tracing::info;
 
+mod jailed;
+pub use jailed::{JailConfig, reap_jail};
+
 pub struct VmConfig {
     pub firecracker_bin: PathBuf,
     pub kernel_path: PathBuf,
@@ -51,6 +54,8 @@ pub struct VmInstance {
     cgroup_leaf: Option<PathBuf>,
     /// See [`out_of_step`](Self::out_of_step).
     out_of_step: AtomicBool,
+    /// Set for a VM that runs under the jailer.
+    jail: Option<jailed::Jail>,
 }
 
 /// How this process relates to the Firecracker it manages.
@@ -142,7 +147,33 @@ impl VmInstance {
         }
 
         let client = FirecrackerClient::new(&socket_path);
+        Self::configure(id, config, &client, vsock_path.as_deref()).await?;
 
+        info!(id, "booting VM");
+        client.start().await?;
+
+        info!(id, "VM started");
+        Ok(VmInstance {
+            id: id.to_string(),
+            socket_path,
+            vsock_path,
+            log_path,
+            handle: FcHandle::Owned(process),
+            client,
+            cgroup_leaf: config.runtime_cgroup_parent.as_ref().map(|p| p.join(id)),
+            out_of_step: AtomicBool::new(false),
+            jail: None,
+        })
+    }
+
+    /// Everything a cold boot tells Firecracker before `InstanceStart`, with the paths as
+    /// Firecracker sees them.
+    async fn configure(
+        id: &str,
+        config: &VmConfig,
+        client: &FirecrackerClient,
+        vsock_path: Option<&Path>,
+    ) -> Result<()> {
         info!(id, "configuring VM");
         client
             .set_machine_config(&MachineConfig {
@@ -266,7 +297,7 @@ impl VmInstance {
                 .await?;
         }
 
-        if let (Some(cid), Some(vp)) = (config.vsock_cid, &vsock_path) {
+        if let (Some(cid), Some(vp)) = (config.vsock_cid, vsock_path) {
             client
                 .set_vsock(&VsockConfig {
                     guest_cid: cid,
@@ -275,20 +306,7 @@ impl VmInstance {
                 .await?;
         }
 
-        info!(id, "booting VM");
-        client.start().await?;
-
-        info!(id, "VM started");
-        Ok(VmInstance {
-            id: id.to_string(),
-            socket_path,
-            vsock_path,
-            log_path,
-            handle: FcHandle::Owned(process),
-            client,
-            cgroup_leaf: config.runtime_cgroup_parent.as_ref().map(|p| p.join(id)),
-            out_of_step: AtomicBool::new(false),
-        })
+        Ok(())
     }
 
     /// Re-adopt a Firecracker that SURVIVED a prior `jkbase-server` exit (it lives in the
@@ -329,6 +347,7 @@ impl VmInstance {
             // The survivor's leaf was created by the prior server; clean it up when we stop it.
             cgroup_leaf: cgroup_parent.map(|p| p.join(id)),
             out_of_step: AtomicBool::new(false),
+            jail: None,
         }
     }
 
@@ -381,12 +400,13 @@ impl VmInstance {
             FcHandle::Adopted {
                 fc_pid,
                 fc_starttime,
-            } => {
+            } if self.jail.is_none() => {
                 kill_and_confirm(*fc_pid, *fc_starttime).await?;
             }
+            FcHandle::Adopted { .. } => {} // the jail's `reap` below kills and confirms
         }
 
-        if self.socket_path.exists() {
+        if self.jail.is_none() && self.socket_path.exists() {
             let _ = tokio::fs::remove_file(&self.socket_path).await;
         }
         if let Some(ref vp) = self.vsock_path
@@ -398,6 +418,9 @@ impl VmInstance {
         // per-id leaves don't accumulate under jkbase-runtime across a long uptime.
         if let Some(leaf) = &self.cgroup_leaf {
             let _ = std::fs::remove_dir(leaf);
+        }
+        if let Some(jail) = &self.jail {
+            jail.reap().await?;
         }
 
         info!(self.id, "VM stopped");
@@ -531,6 +554,7 @@ impl VmInstance {
             client,
             cgroup_leaf: config.runtime_cgroup_parent.as_ref().map(|p| p.join(id)),
             out_of_step: AtomicBool::new(false),
+            jail: None,
         })
     }
 }

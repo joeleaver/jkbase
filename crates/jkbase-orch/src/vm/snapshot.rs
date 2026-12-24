@@ -9,9 +9,10 @@
 //! A snapshot and its VM must never both go on. Nothing here makes a snapshot usable; the caller
 //! does, after [`VmInstance::end_paused`] confirmed the VM's death, or resumes the VM and drops it.
 
+use super::jailed::Jail;
 use super::{FcHandle, VmInstance, kill_and_confirm, proc_alive_at, proc_starttime};
 use crate::firecracker::Refused;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -328,27 +329,36 @@ impl VmInstance {
     }
 
     /// Snapshot the paused VM into RAM.
+    ///
+    /// Not a jailed VM: it can't open a file of ours, only the two that its jail holds ready.
     pub async fn snapshot_into_ram(&self, room: Room) -> Result<Staged> {
+        ensure!(self.jail.is_none(), "a jailed VM can't write into our RAM");
         let staged = Staged::empty(room)?;
         let (state, mem) = (
             seen_from_outside(&staged.state),
             seen_from_outside(&staged.mem),
         );
-        self.snapshot(&state, &mem).await?;
+        self.snapshot(&state, &mem, Path::new(&mem)).await?;
         Ok(staged)
     }
 
     /// The same straight into `dir`, for a host without the RAM. Until it is done the VM can't be
     /// resumed.
     pub async fn snapshot_into_dir(&self, dir: &Path) -> Result<()> {
+        if let Some(jail) = &self.jail {
+            let (state, mem) = Jail::SNAPSHOT;
+            self.snapshot(state, mem, jail.memory_file()).await?;
+            return jail.keep_snapshot(dir);
+        }
         let (state, mem) = files_in(dir);
-        let (state, mem) = (state.to_string_lossy(), mem.to_string_lossy());
-        self.snapshot(&state, &mem).await
+        self.snapshot(&state.to_string_lossy(), &mem.to_string_lossy(), &mem)
+            .await
     }
 
-    async fn snapshot(&self, state: &str, mem: &str) -> Result<()> {
+    /// `state` and `mem` as Firecracker sees them, `seen_mem` as we do.
+    async fn snapshot(&self, state: &str, mem: &str, seen_mem: &Path) -> Result<()> {
         info!(self.id, "creating snapshot");
-        let written = || std::fs::metadata(mem).map_or(0, |m| m.blocks());
+        let written = || std::fs::metadata(seen_mem).map_or(0, |m| m.blocks());
         let work = self.client.create_snapshot(state, mem);
         while_it_moves(work, written, QUIET).await
     }
@@ -379,9 +389,12 @@ impl VmInstance {
             FcHandle::Adopted {
                 fc_pid,
                 fc_starttime,
-            } => kill_and_confirm(*fc_pid, *fc_starttime).await?,
+            } if self.jail.is_none() => kill_and_confirm(*fc_pid, *fc_starttime).await?,
+            FcHandle::Adopted { .. } => {} // the jail's `reap` below kills and confirms
         }
-        if self.socket_path.exists() {
+        if let Some(jail) = &self.jail {
+            jail.reap().await?;
+        } else if self.socket_path.exists() {
             let _ = tokio::fs::remove_file(&self.socket_path).await;
         }
         Ok(())
