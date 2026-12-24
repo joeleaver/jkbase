@@ -132,6 +132,7 @@ impl VmFacts {
 impl MailboxPlane {
     /// Every change of state goes through here.
     pub(super) fn go(&mut self, state: PlaneState) {
+        self.disk_made = self.had_disk() || state == PlaneState::On;
         self.state = state;
         self.state_seq += 1;
         self.failure = None;
@@ -139,6 +140,12 @@ impl MailboxPlane {
         if stopped && !self.vm_recorded {
             self.reserved_mem_mib = 0;
         }
+    }
+
+    /// Whether its VM must find a disk: an empty one would take the place of lost mail in silence.
+    pub fn had_disk(&self) -> bool {
+        // Of a row from before `disk_made`, `on` says as much.
+        self.disk_made || self.state == PlaneState::On
     }
 
     /// The same plane, and its state never changed in between, not even there and back.
@@ -215,7 +222,7 @@ impl Store {
             plane.reserved_mem_mib > 0,
             "no memory is reserved for the mail VM of {project_id}"
         );
-        for left in Self::mail_vms_left_in(txn)? {
+        for left in Self::mail_vms_left_in(txn, true)? {
             ensure!(
                 left.project_id != project_id,
                 "the mail VM of {project_id}'s earlier mailboxes {} isn't removed yet",
@@ -362,30 +369,49 @@ impl Store {
         Self::mail_vm_memory_in(&self.db.begin_read()?)
     }
 
-    fn mail_vms_left_in(txn: &impl ReadTxn) -> Result<Vec<MailVmLeft>> {
+    /// A record that can't be read may be of any project's VM: `all` makes it an error, else it is
+    /// left out.
+    fn mail_vms_left_in(txn: &impl ReadTxn, all: bool) -> Result<Vec<MailVmLeft>> {
         let mut out = Vec::new();
         for e in txn.read_table(MAILBOX_PURGED)?.iter()? {
             let (key, row) = e?;
             if key.value().contains('|') {
                 continue;
             }
-            let p: Purged = decode(row.value())
-                .with_context(|| format!("the record of mailboxes {}", key.value()))?;
-            if p.vm_recorded {
-                out.push(MailVmLeft {
-                    mbx_id: key.value().into(),
-                    project_id: p.project_id.context("a VM of no project")?,
-                    deleted_unix: p.at_unix,
-                });
+            match Self::mail_vm_left(key.value(), row.value()) {
+                Ok(left) => out.extend(left),
+                Err(e) if all => {
+                    return Err(e.context(format!("the record of mailboxes {}", key.value())));
+                }
+                Err(e) => unreadable_row("deleted mailboxes", key.value(), &e),
             }
         }
         Ok(out)
     }
 
+    fn mail_vm_left(mbx_id: &str, record: &[u8]) -> Result<Option<MailVmLeft>> {
+        let p: Purged = decode(record)?;
+        if !p.vm_recorded {
+            return Ok(None);
+        }
+        Ok(Some(MailVmLeft {
+            mbx_id: mbx_id.into(),
+            project_id: p.project_id.context("a VM of no project")?,
+            deleted_unix: p.at_unix,
+        }))
+    }
+
     /// The deleted and replaced planes whose VM, disk, snapshots and image may still be here: all
-    /// that a sweep may delete. What isn't listed is no evidence, and stays.
+    /// that a sweep may delete. What isn't listed is no evidence, and stays. A record that can't be
+    /// read isn't listed: it holds up no other's removal, only every start.
     pub fn mail_vms_to_remove(&self) -> Result<Vec<MailVmLeft>> {
-        Self::mail_vms_left_in(&self.db.begin_read()?)
+        Self::mail_vms_left_in(&self.db.begin_read()?, false)
+    }
+
+    /// `Err` while the record of a deleted plane can't be read. No mail VM may start then, so none
+    /// should be taken down to be started again.
+    pub fn mail_vm_records_readable(&self) -> Result<()> {
+        Self::mail_vms_left_in(&self.db.begin_read()?, true).map(drop)
     }
 
     /// The VM of the deleted plane `mbx_id` is PROVEN dead and none of its files are left: memory

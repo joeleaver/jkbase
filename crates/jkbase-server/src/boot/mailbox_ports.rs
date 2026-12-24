@@ -190,6 +190,7 @@ mod tests {
             state_seq: 0,
             failure: None,
             vm_recorded: true,
+            disk_made: true,
             layer: None,
             settings_version: 0,
             reserved_mem_mib: 0,

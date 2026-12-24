@@ -203,8 +203,20 @@ fn a_row_that_cannot_be_read_counts_as_a_vm() {
     // A mailbox's record has no VM.
     put(&s, MAILBOX_PURGED, "mbx-x|mb-y", b"{");
     assert_eq!(shares(&s), (3, 1));
-    assert!(s.mail_vms_to_remove().is_err());
+    assert!(s.mail_vm_records_readable().is_err());
     assert!(s.mail_vm_may_run("b").is_err());
+    // What can be read is still there to be removed.
+    let left = br#"{"at_unix":5,"project_id":"c","vm_recorded":true}"#;
+    put(&s, MAILBOX_PURGED, "mbx-z", left);
+    put(
+        &s,
+        MAILBOX_PURGED,
+        "mbx-y",
+        br#"{"at_unix":5,"vm_recorded":true}"#,
+    );
+    let left = s.mail_vms_to_remove().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].project_id, "c");
 }
 
 #[test]
@@ -330,13 +342,49 @@ fn a_new_plane_waits_until_the_old_ones_vm_is_removed() {
     assert!(s.mail_vm_removed("a").is_err(), "never by a project's name");
 }
 
+/// From the first time it was `on`, whatever comes after.
+#[test]
+fn a_plane_that_was_on_has_a_disk_for_good() {
+    let (_d, s) = two();
+    record(&s);
+    step(&s, PlaneStep::Failed("no"));
+    step(&s, PlaneStep::Starting);
+    assert!(!plane(&s).had_disk(), "never on");
+    step(&s, PlaneStep::On);
+    assert!(plane(&s).had_disk());
+    step(&s, PlaneStep::Starting);
+    assert!(plane(&s).had_disk());
+    s.revoke_mail("a", "", NOW).unwrap();
+    assert!(plane(&s).had_disk());
+    s.approve_mail("a", "", NOW).unwrap();
+    enable(&s, "a", "t1", ROOM);
+    let again = plane(&s);
+    assert_eq!(again.state, PlaneState::Starting);
+    assert!(again.had_disk());
+
+    // An `on` from before the field, and what becomes of it.
+    step(&s, PlaneStep::On);
+    let mut row = raw(&s, MAILBOX_PLANE, "a");
+    row.as_object_mut().unwrap().remove("disk_made").unwrap();
+    put(&s, MAILBOX_PLANE, "a", row.to_string().as_bytes());
+    assert!(plane(&s).had_disk());
+    s.revoke_mail("a", "", NOW).unwrap();
+    assert!(plane(&s).had_disk());
+}
+
 /// Rows from before there was a VM: no memory, no secret, no record.
 #[test]
 fn rows_from_before() {
     let (_d, s) = two();
     let mut p = raw(&s, MAILBOX_PLANE, "a");
     let row = p.as_object_mut().unwrap();
-    for new in ["management_secret", "state_seq", "failure", "vm_recorded"] {
+    for new in [
+        "management_secret",
+        "state_seq",
+        "failure",
+        "vm_recorded",
+        "disk_made",
+    ] {
         row.remove(new).unwrap();
     }
     row.insert("reserved_mem_mib".into(), 0.into());

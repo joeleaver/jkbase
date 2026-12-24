@@ -47,6 +47,9 @@ pub struct MailboxPlane {
     /// Something of its VM may be on the host ([`Store::record_mail_vm`]).
     #[serde(default)]
     pub vm_recorded: bool,
+    /// It was `on` once, so there is a disk with mail. Ask [`Self::had_disk`].
+    #[serde(default)]
+    pub disk_made: bool,
     /// The mail server's layer; none until the VM first starts.
     #[serde(default)]
     pub layer: Option<String>,
@@ -238,6 +241,7 @@ impl Store {
                     state_seq: 0,
                     failure: None,
                     vm_recorded: false,
+                    disk_made: false,
                     layer: None,
                     settings_version: 0,
                     reserved_mem_mib: 0,
