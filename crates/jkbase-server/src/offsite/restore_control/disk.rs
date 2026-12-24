@@ -41,7 +41,7 @@ const PER_PROJECT: &[(&str, &[&str])] = &[
     ("mail/run", &[""]),
     ("mail/snapshots", &[""]),
     ("mail/content-images", &[".ext4"]),
-    ("mail/data-disks", &[".img", ".holder"]),
+    ("mail/data-disks", &[".img", ".holder", ".mbx"]),
 ];
 /// A directory of things set aside, in the data dir: this and when.
 pub(super) const ASIDE: &str = "set-aside-";
