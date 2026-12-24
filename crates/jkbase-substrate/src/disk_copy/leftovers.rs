@@ -62,6 +62,8 @@ impl Place {
             }
         }
         let live = dm::lookup(&live_name)?;
+        // Its server may have died between loading the failing table and swapping it in.
+        dm::clear_waiting(&frozen_name)?;
         let frozen = dm::lookup(&frozen_name)?;
         let b = match &live {
             Some(d) if d.target.kind == "snapshot-origin" => {
@@ -121,10 +123,8 @@ impl Place {
             frozen_name,
             frozen: frozen.map_or_else(Target::default, |d| d.target),
             watch: None,
-            state: Mutex::new(State {
-                snapshot,
-                view: View::Void("its server died".into()),
-            }),
+            snapshot: Mutex::new(snapshot),
+            view: Mutex::new(View::Void("its server died".into())),
         })))
     }
 

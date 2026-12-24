@@ -320,6 +320,11 @@ pub enum Ensured {
 /// a false "exclusive" attach is silent multi-writer corruption.
 #[async_trait]
 pub trait DataDiskProvider: Backend {
+    /// The copies being taken of these disks, where that is possible.
+    fn copies(&self) -> Option<&disk_copy::Copies> {
+        None
+    }
+
     /// Ensure a disk of at least `size_bytes` exists for `id` (idempotent; formats
     /// on first creation, never reformats existing data). An existing disk smaller than
     /// `size_bytes` has its DEVICE grown (never shrunk); the filesystem on it is the

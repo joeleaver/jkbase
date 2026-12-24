@@ -4,6 +4,7 @@
 //! lock.
 
 use crate::agent_client::{agent_alive, sync_agent};
+use crate::disk_moves::Sleeper;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::drop_routes;
@@ -90,7 +91,8 @@ pub(crate) async fn hibernate_project(
     // VM re-adoption §6/R4: remove the handoff record FIRST — before the pause below — so even a
     // SIGKILL of this server mid-snapshot can't leave a PAUSED FC that the next start would
     // re-adopt as "running" (the paused-FC-resurrection hole).
-    handoff::remove(&plat.data_dir.join("run"), project_id);
+    let run_dir = plat.data_dir.join("run");
+    handoff::remove(&run_dir, project_id);
 
     // A fresh directory per hibernation, never a previous snapshot's (see
     // [`crate::snapshot_single_use`]): a restored guest may still map the last one's mem file.
@@ -131,7 +133,19 @@ pub(crate) async fn hibernate_project(
     // Bound pause+snapshot so one bad VM can't stall the drain of the rest. The
     // budget is generous because snapshotting a 1 GiB mem file is legit slow I/O
     // (Pause itself is sub-second). Any timeout or error -> clean force-stop.
-    let snapshot = tokio::time::timeout(Duration::from_secs(60), fc.hibernate(&snapshot_dir));
+    let copies = platform.lock().await.data_disk.copies().cloned();
+    let sleeper = match (fc.process(), &copies) {
+        (Some(fc), Some(copies)) => Some(Sleeper::new(copies, project_id, fc, &run_dir)),
+        _ => None,
+    };
+    let disk = async {
+        match &sleeper {
+            Some(s) => s.leave_live().await,
+            None => Ok(None),
+        }
+    };
+    let snapshot = fc.hibernate_from(&snapshot_dir, disk);
+    let snapshot = tokio::time::timeout(Duration::from_secs(60), snapshot);
     let (snapshot_path, mem_file_path) = match snapshot.await {
         Ok(Ok(paths)) => paths,
         failed => {
@@ -144,6 +158,11 @@ pub(crate) async fn hibernate_project(
             return;
         }
     };
+
+    // Its Firecracker is dead: a copy may read on, and the next boot use its device.
+    if let Some(copies) = &copies {
+        copies.on_loop(project_id, false);
+    }
 
     let mut plat = platform.lock().await;
     // Fenced meanwhile: the disk's lease is lost and another host may write it, so this RAM must

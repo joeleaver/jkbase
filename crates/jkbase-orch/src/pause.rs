@@ -7,7 +7,7 @@
 //! mutex, so of the two only one can happen.
 //!
 //! What it can't cut short is a request that hangs inside Firecracker: the resume queues behind it.
-//! After [`ANSWER_WAIT`] the VM is reported as [`Resumed::No`], and the caller stops it.
+//! After [`ANSWER_WAIT`] in all, from the pause on, the VM is reported as [`Resumed::No`], and the caller stops it.
 //!
 //! It blocks: not for an async thread.
 
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 /// How long a pause may last.
 pub const BUDGET: Duration = Duration::from_millis(500);
-/// How long Firecracker gets for an answer before its VM is given up.
+/// How long Firecracker gets for all its answers in a pause before its VM is given up.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +159,8 @@ pub struct Pause<'a> {
     sending: &'a Mutex<Sending>,
     answers: Answers,
     drive: Drive,
+    /// One end for every wait, as the VM may stand still all the while.
+    until: Instant,
 }
 
 impl Pause<'_> {
@@ -174,7 +176,8 @@ impl Pause<'_> {
             s.send(method, path, body)?;
         }
         self.answers.owed += 1;
-        let (status, body) = self.answers.next(ANSWER_WAIT)?;
+        let left = self.until.saturating_duration_since(Instant::now());
+        let (status, body) = self.answers.next(left)?;
         self.answers.owed -= 1;
         if status >= 300 {
             bail!("Firecracker refused {method} {path}: {status} {body}");
@@ -235,12 +238,13 @@ pub fn paused(
                 }
             })
             .context("no watchdog, no pause")?;
+        let begun = Instant::now();
         let mut pause = Pause {
             sending,
             answers,
             drive: Drive::Old,
+            until: begun + ANSWER_WAIT,
         };
-        let begun = Instant::now();
         go.send(()).context("the watchdog is gone")?;
         let worked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pause.ask("PATCH", "/vm", PAUSE)?;
@@ -288,8 +292,8 @@ fn connect(socket: &Path) -> Result<UnixStream> {
 /// Read up to the resume's answer. If this connection doesn't bring it, ask over a new one.
 fn finish(socket: &Path, pause: &mut Pause<'_>) -> Resumed {
     let answers = &mut pause.answers;
-    let until = Instant::now() + ANSWER_WAIT;
-    while let Ok((status, _)) = answers.next(until.saturating_duration_since(Instant::now())) {
+    let left = |until: Instant| until.saturating_duration_since(Instant::now());
+    while let Ok((status, _)) = answers.next(left(pause.until)) {
         if answers.owed == 0 {
             if status < 300 {
                 return Resumed::Yes;
@@ -302,14 +306,14 @@ fn finish(socket: &Path, pause: &mut Pause<'_>) -> Resumed {
             pause.drive = if status < 300 { Drive::New } else { Drive::Old };
         }
     }
-    match once(socket, "PATCH", "/vm", RESUME) {
+    match once(socket, "PATCH", "/vm", RESUME, left(pause.until)) {
         Ok(_) => Resumed::Yes,
         Err(_) => Resumed::No,
     }
 }
 
 /// One request over a connection of its own.
-fn once(socket: &Path, method: &str, path: &str, body: &str) -> Result<String> {
+fn once(socket: &Path, method: &str, path: &str, body: &str, wait: Duration) -> Result<String> {
     let mut s = Sending {
         conn: connect(socket)?,
         state: State::Frozen,
@@ -321,7 +325,7 @@ fn once(socket: &Path, method: &str, path: &str, body: &str) -> Result<String> {
         buf: Vec::new(),
         owed: 0,
     };
-    match a.next(ANSWER_WAIT)? {
+    match a.next(wait)? {
         (status, body) if status < 300 => Ok(body),
         (status, body) => bail!("{method} {path}: {status} {body}"),
     }
@@ -329,11 +333,11 @@ fn once(socket: &Path, method: &str, path: &str, body: &str) -> Result<String> {
 
 /// Resume the VM if a server died in its pause. Whether it was paused.
 pub fn resume_if_paused(socket: &Path) -> Result<bool> {
-    let vm: serde_json::Value = serde_json::from_str(&once(socket, "GET", "/", "")?)?;
+    let vm: serde_json::Value = serde_json::from_str(&once(socket, "GET", "/", "", ANSWER_WAIT)?)?;
     if vm["state"] != "Paused" {
         return Ok(false);
     }
-    once(socket, "PATCH", "/vm", RESUME)?;
+    once(socket, "PATCH", "/vm", RESUME, ANSWER_WAIT)?;
     Ok(true)
 }
 

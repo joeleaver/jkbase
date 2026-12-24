@@ -83,7 +83,13 @@ const LO_FLAGS_AUTOCLEAR: u32 = 4;
 
 /// Bind a free loop to `file`, open for reading and writing, and hold it from the first moment. It
 /// goes when its last user closes it, so a crash leaves none behind.
-pub(crate) fn bind(file: &File, name: &Path) -> io::Result<(PathBuf, File)> {
+///
+/// `binding` is told each number before the kernel is asked for it, and `None` if it was refused.
+pub(crate) fn bind(
+    file: &File,
+    name: &Path,
+    binding: &dyn Fn(Option<&Path>),
+) -> io::Result<(PathBuf, File)> {
     let control = File::options()
         .read(true)
         .write(true)
@@ -109,6 +115,7 @@ pub(crate) fn bind(file: &File, name: &Path) -> io::Result<(PathBuf, File)> {
         let name = name.as_os_str().as_bytes();
         let n = name.len().min(63);
         c.info.file_name[..n].copy_from_slice(&name[..n]);
+        binding(Some(&dev));
         // SAFETY: the descriptor is open and the kernel reads one `loop_config`.
         if unsafe { libc::ioctl(held.as_raw_fd(), LOOP_CONFIGURE as _, &c) } == 0 {
             // Held for reading only: whenever a writer closes a device, udev looks into it.
@@ -116,6 +123,7 @@ pub(crate) fn bind(file: &File, name: &Path) -> io::Result<(PathBuf, File)> {
             return Ok((dev, reader));
         }
         let e = io::Error::last_os_error();
+        binding(None);
         if e.raw_os_error() != Some(libc::EBUSY) {
             return Err(e);
         }

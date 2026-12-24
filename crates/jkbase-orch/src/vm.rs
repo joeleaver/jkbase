@@ -390,12 +390,27 @@ impl VmInstance {
     }
 
     pub async fn hibernate(&mut self, snapshot_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+        self.hibernate_from(snapshot_dir, async { Ok(None) }).await
+    }
+
+    /// Hibernate; `disk` runs in the pause and may name another device, which the data drive is then on
+    /// in the memory snapshot. An error leaves the VM paused, for the caller to stop.
+    pub async fn hibernate_from(
+        &mut self,
+        snapshot_dir: &Path,
+        disk: impl Future<Output = Result<Option<PathBuf>>>,
+    ) -> Result<(PathBuf, PathBuf)> {
         tokio::fs::create_dir_all(snapshot_dir).await?;
         let snapshot_path = snapshot_dir.join("snapshot");
         let mem_file_path = snapshot_dir.join("mem");
 
         info!(self.id, "pausing VM for snapshot");
         self.client.pause_vm().await?;
+        if let Some(dev) = disk.await? {
+            self.client
+                .patch_drive("data", &dev.to_string_lossy())
+                .await?;
+        }
 
         info!(self.id, "creating snapshot");
         self.client

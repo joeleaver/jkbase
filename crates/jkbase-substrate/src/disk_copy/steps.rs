@@ -18,7 +18,7 @@ pub struct There<'a> {
     live: File,
 }
 
-/// The move from the live device on to loop B.
+/// The move from the live device on to loop B, back or into a hibernation.
 pub struct Back<'a> {
     d: &'a CopyDevices,
     doubt: &'a Doubt,
@@ -43,7 +43,7 @@ impl CopyDevices {
     /// App running on `from`, loop A: check who is on the image, and have little left to do in the
     /// pause.
     pub fn there<'a>(&'a self, from: &Path, doubt: &'a Doubt) -> Result<There<'a>> {
-        if !matches!(self.state().view, View::NotYet) {
+        if !matches!(*self.view(), View::NotYet) {
             return err("these devices have had their move");
         }
         self.check_live()?;
@@ -75,7 +75,7 @@ impl CopyDevices {
     /// slow to go) is asked to go again. The frozen view must have been dropped, as writes through
     /// loop B pass it by.
     pub fn back<'a>(&'a self, doubt: &'a Doubt) -> Result<Back<'a>> {
-        if self.state().snapshot.is_some() {
+        if self.snapshot().is_some() {
             return err("the frozen view is still there");
         }
         self.check_live()?;
@@ -84,6 +84,22 @@ impl CopyDevices {
             self.loops.unbind_now(&dev, &self.img)?;
         }
         self.alone()?;
+        let live = File::open(&self.node)?;
+        doubt.push(&live)?;
+        empty(&self.b.held, EMPTY_WAIT)?;
+        Ok(Back {
+            d: self,
+            doubt,
+            live,
+        })
+    }
+}
+
+impl CopyDevices {
+    /// App running on the live device and about to be hibernated: the move on to loop B, on which the
+    /// VM never runs again. So nothing is written past the frozen view, and its reader reads on.
+    pub fn asleep<'a>(&'a self, doubt: &'a Doubt) -> Result<Back<'a>> {
+        self.check_live()?;
         let live = File::open(&self.node)?;
         doubt.push(&live)?;
         empty(&self.b.held, EMPTY_WAIT)?;

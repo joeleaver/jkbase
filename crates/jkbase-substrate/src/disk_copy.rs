@@ -14,6 +14,7 @@
 
 mod doubt;
 mod leftovers;
+mod registry;
 mod steps;
 mod watch;
 
@@ -24,6 +25,7 @@ use crate::loops::{Loops, identity};
 use crate::{Result, SubstrateError};
 pub use doubt::Doubt;
 pub use leftovers::{Leftover, has_open, loop_open_by};
+pub use registry::Copies;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -91,12 +93,38 @@ impl Place {
 /// Gives up a preparation that nobody holds the lock for: whoever stops or attaches the disk does.
 /// One that is ready waits for the lock in here, so that the canceller drops it and waits for nobody.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<(AtomicBool, Mutex<Option<Prepared>>)>);
+pub struct Cancel(Arc<Preparation>);
+
+#[derive(Default)]
+struct Preparation {
+    cancelled: AtomicBool,
+    parked: Mutex<Option<Prepared>>,
+    /// The loop being bound to the image, named before the kernel is asked: that can take a minute.
+    binding: Mutex<Option<PathBuf>>,
+}
 
 impl Cancel {
     pub fn cancel(&self) {
-        self.0.0.store(true, Ordering::SeqCst);
-        drop(self.parked().take());
+        drop(self.stop());
+    }
+
+    /// As [`cancel`](Self::cancel), leaving the dropping to the caller.
+    fn stop(&self) -> Option<Prepared> {
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        self.parked().take()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn binding(&self, dev: Option<&Path>) {
+        *self.0.binding.lock().unwrap_or_else(|e| e.into_inner()) = dev.map(Path::to_path_buf);
+    }
+
+    fn binds(&self, dev: &str) -> bool {
+        let binding = self.0.binding.lock().unwrap_or_else(|e| e.into_inner());
+        binding.as_deref() == Some(Path::new(dev))
     }
 
     /// Leave a preparation here while waiting for the VM's lock.
@@ -116,11 +144,11 @@ impl Cancel {
     }
 
     fn parked(&self) -> MutexGuard<'_, Option<Prepared>> {
-        self.0.1.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.parked.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn check(&self) -> Result<()> {
-        if self.0.0.load(Ordering::SeqCst) {
+        if self.is_cancelled() {
             return err("the copy was cancelled while it was prepared");
         }
         Ok(())
@@ -239,7 +267,7 @@ impl Prepared {
         let watch = Watch::new(&file)?;
         let bind = |f: &File, name: &Path| -> Result<Loop> {
             cancel.check()?;
-            let (dev, held) = loop_dev::bind(f, name)?;
+            let (dev, held) = loop_dev::bind(f, name, &|dev| cancel.binding(dev))?;
             Ok(Loop { dev, held })
         };
         let c = bind(&area_file, &area.path)?;
@@ -304,10 +332,8 @@ impl Prepared {
             frozen_name: frozen.0,
             frozen: frozen.1,
             watch: Some(self.watch),
-            state: Mutex::new(State {
-                snapshot: Some((self.c, self.area)),
-                view: View::NotYet,
-            }),
+            snapshot: Mutex::new(Some((self.c, self.area))),
+            view: Mutex::new(View::NotYet),
         })
     }
 }
@@ -317,12 +343,6 @@ enum View {
     NotYet,
     Exact,
     Void(String),
-}
-
-struct State {
-    /// Loop C and its area, while the frozen device exists.
-    snapshot: Option<(Loop, Area)>,
-    view: View,
 }
 
 /// The two devices over one image. While they exist, whoever attaches this disk is given
@@ -342,7 +362,10 @@ pub struct CopyDevices {
     frozen: Target,
     /// None for a leftover, whose view is void for good.
     watch: Option<Watch>,
-    state: Mutex<State>,
+    /// Loop C and its area, while the frozen device exists. Taken before `view`.
+    snapshot: Mutex<Option<(Loop, Area)>>,
+    /// Never held while anything waits: a VM that is fenced voids it.
+    view: Mutex<View>,
 }
 
 impl CopyDevices {
@@ -360,8 +383,52 @@ impl CopyDevices {
         &self.b.dev
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn snapshot(&self) -> MutexGuard<'_, Option<(Loop, Area)>> {
+        self.snapshot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn view(&self) -> MutexGuard<'_, View> {
+        self.view.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_exact(&self) -> bool {
+        matches!(*self.view(), View::Exact)
+    }
+
+    fn check_exact(&self) -> Result<()> {
+        match &*self.view() {
+            View::Exact => Ok(()),
+            View::Void(why) => err(format!("void: {why}")),
+            View::NotYet => err("there is no frozen view"),
+        }
+    }
+
+    /// Wait until no VM has the disk: the live device closed, which writes its pages, and no loop but
+    /// B left. A Firecracker that was killed may still be dying.
+    fn unused(&self) -> Result<()> {
+        self.check_live()?;
+        self.check_frozen()?;
+        let until = Instant::now() + CLOSE_WAIT;
+        loop {
+            let mut by = self.others()?;
+            for dev in &by {
+                self.loops.unbind_now(dev, &self.img)?;
+            }
+            if dm::openers(&self.live_name)? != 0 {
+                by.push(self.live_name.clone());
+            }
+            if by.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() > until {
+                return Err(SubstrateError::DiskInUse {
+                    scope: self.id.clone(),
+                    by: by.join(", "),
+                    waited: CLOSE_WAIT,
+                });
+            }
+            std::thread::sleep(POLL);
+        }
     }
 
     /// How often the image was closed by somebody who could write, since the last call.
@@ -428,28 +495,23 @@ impl CopyDevices {
 
     /// The pause in which the VM came here was unbroken up to its last check.
     pub fn committed(&self) {
-        let mut s = self.state();
-        if matches!(s.view, View::NotYet) {
-            s.view = View::Exact;
+        let mut view = self.view();
+        if matches!(*view, View::NotYet) {
+            *view = View::Exact;
         }
     }
 
     /// The view is worth nothing from now on, and never will be again.
     pub fn void(&self, why: impl Into<String>) {
-        let mut s = self.state();
-        if !matches!(s.view, View::Void(_)) {
-            s.view = View::Void(why.into());
+        let mut view = self.view();
+        if !matches!(*view, View::Void(_)) {
+            *view = View::Void(why.into());
         }
     }
 
     /// The frozen device, to be read with aligned buffers. Refused unless the view is exact so far.
     pub fn open_frozen(&self) -> Result<File> {
-        let s = self.state();
-        match &s.view {
-            View::Exact if s.snapshot.is_some() => {}
-            View::Void(why) => return err(format!("void: {why}")),
-            _ => return err("there is no frozen view to read"),
-        }
+        self.check_exact()?;
         let node = self.check_frozen()?.node()?;
         Ok(File::options()
             .read(true)
@@ -461,12 +523,7 @@ impl CopyDevices {
     /// the one moment? Nobody else can have written since, and the snapshot lost nothing.
     pub fn still_exact(&self) -> Result<()> {
         let checked = (|| {
-            let s = self.state();
-            match &s.view {
-                View::Exact if s.snapshot.is_some() => {}
-                View::Void(why) => return err(format!("void: {why}")),
-                _ => return err("there is no frozen view"),
-            }
+            self.check_exact()?;
             self.alone()?;
             // The kernel takes a loop off its list a moment before it closes the file, so one that
             // had just gone when we looked is given time to show. One that comes from here on is
@@ -479,9 +536,11 @@ impl CopyDevices {
             self.check_frozen()?;
             // `used/total metadata`, or a word: Invalid, Overflow.
             match dm::status(&self.frozen_name)? {
-                Some(d) if d.target.params.starts_with(|c: char| c.is_ascii_digit()) => Ok(()),
-                d => err(format!("the snapshot is lost: {d:?}")),
+                Some(d) if d.target.params.starts_with(|c: char| c.is_ascii_digit()) => {}
+                d => return err(format!("the snapshot is lost: {d:?}")),
             }
+            // Dropping the view voids it first, so one dropped meanwhile shows here.
+            self.check_exact()
         })();
         if let Err(e) = &checked {
             self.void(e.to_string());
@@ -493,11 +552,11 @@ impl CopyDevices {
     /// app isn't touched. The caller holds the VM's lock. Can be called again if it fails.
     pub fn drop_frozen(&self) -> Result<()> {
         self.void("the frozen view was dropped");
-        let mut s = self.state();
-        if s.snapshot.is_none() {
+        let mut snapshot = self.snapshot();
+        if snapshot.is_none() {
             return Ok(());
         }
-        drop_view(&self.frozen_name, &self.frozen, &mut s.snapshot)
+        drop_view(&self.frozen_name, &self.frozen, &mut snapshot)
     }
 
     /// Remove the live device too; fails while a VM has it open, and can be called again. The caller
@@ -515,6 +574,8 @@ impl CopyDevices {
 /// Swap the frozen device's table for one that fails, remove it, then the area. What is left stays in
 /// `snapshot`, for another try.
 fn drop_view(name: &str, made: &Target, snapshot: &mut Option<(Loop, Area)>) -> Result<()> {
+    // From a swap that was interrupted, by a signal or a crash.
+    dm::clear_waiting(name)?;
     match dm::lookup(name)? {
         None => {}
         Some(d) if d.target == *made => dm::fail(name, d.target.sectors)?,

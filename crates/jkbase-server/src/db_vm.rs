@@ -175,7 +175,7 @@ pub(crate) async fn boot_db_vm(
             disk_guard.release().await;
             return Err(anyhow::anyhow!("commit set_writer_pid {db_id}: {e}"));
         }
-        let dev = disk_guard.device().to_string_lossy().into_owned();
+        let dev = disk_guard.loop_dev().to_string_lossy().into_owned();
         let epoch = disk_guard.token().epoch;
         plat.disk_tokens.insert(db_id.clone(), disk_guard.disarm());
         (Some(dev), Some(epoch))

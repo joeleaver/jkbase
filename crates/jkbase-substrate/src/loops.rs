@@ -79,12 +79,20 @@ impl Loops {
     /// Wait until no loop is bound to `img`, asking the kernel to unbind those that are: one that
     /// nobody uses (left by a crash) goes at once, one in use when its last user closes it.
     /// [`SubstrateError::DiskInUse`] if one is still there after the wait.
-    pub(crate) async fn let_go(&self, id: &str, img: &Path) -> Result<()> {
+    ///
+    /// Loops that `pass` are left out: nobody writes to them.
+    pub(crate) async fn let_go(
+        &self,
+        id: &str,
+        img: &Path,
+        pass: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<()> {
         let mut bound = Vec::new();
         let gone = async {
             let mut asked: Vec<String> = Vec::new();
             loop {
                 bound = self.bound_to(img)?;
+                bound.retain(|dev| !pass(dev));
                 if bound.is_empty() {
                     return Ok(());
                 }
@@ -350,7 +358,7 @@ pub(crate) mod tests {
             if by_record {
                 assert!(!l.release("/dev/loop-n", &img).await.unwrap());
             } else {
-                l.let_go("a", &img).await.unwrap();
+                l.let_go("a", &img, &|_| false).await.unwrap();
             }
             let bound = fake.bound.lock().unwrap().clone();
             assert_eq!(bound, Some(fake.other.clone()), "by_record: {by_record}");
@@ -447,7 +455,7 @@ pub(crate) mod tests {
         let img = d.join("a.img");
         std::fs::write(&img, b"").unwrap();
         let mut l = sys(&d, &[("loop-held", &img.to_string_lossy())]);
-        match l.let_go("a", &img).await {
+        match l.let_go("a", &img, &|_| false).await {
             Err(SubstrateError::DiskInUse { scope, by, .. }) => {
                 assert_eq!((scope.as_str(), by.as_str()), ("a", "/dev/loop-held"));
             }
@@ -459,7 +467,7 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             std::fs::remove_dir_all(held).unwrap();
         });
-        l.let_go("a", &img).await.unwrap();
+        l.let_go("a", &img, &|_| false).await.unwrap();
         assert!(gone.is_finished(), "went ahead before the loop was gone");
         let _ = std::fs::remove_dir_all(&d);
     }

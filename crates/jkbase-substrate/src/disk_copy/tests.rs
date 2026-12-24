@@ -46,7 +46,7 @@ impl Lab {
     }
 
     fn bind(&self) -> (PathBuf, File) {
-        loop_dev::bind(&rw(&self.img), &self.img).unwrap()
+        loop_dev::bind(&rw(&self.img), &self.img, &|_| {}).unwrap()
     }
 
     fn devices(&self) -> CopyDevices {

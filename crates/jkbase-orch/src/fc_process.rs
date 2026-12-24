@@ -20,8 +20,8 @@ fn proc_alive_at(pid: u32, starttime: u64) -> bool {
 /// A Firecracker by pid and start time: enough to kill it while another holds its [`VmInstance`](crate::vm::VmInstance).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FcProcess {
-    pub(crate) pid: u32,
-    pub(crate) starttime: u64,
+    pub pid: u32,
+    pub starttime: u64,
 }
 
 impl FcProcess {

@@ -114,6 +114,7 @@ pub(crate) async fn shutdown_signal(
         proxy_shutdown.cancel();
         storage_shutdown.cancel();
         auth_shutdown.cancel();
+        crate::disk_moves::no_more_pauses().await;
         upgrade_kind.store(true, std::sync::atomic::Ordering::SeqCst);
         // Watchdog (adversarial BLOCKER-1): GUARANTEE the process exits within DRAIN_GRACE of the
         // SIGTERM no matter what any drain is doing — axum's graceful shutdown has NO internal
@@ -123,6 +124,7 @@ pub(crate) async fn shutdown_signal(
         tokio::spawn(async {
             tokio::time::sleep(DRAIN_GRACE).await;
             tracing::warn!("upgrade drain grace elapsed — exiting (cutting any remaining streams)");
+            crate::disk_moves::no_more_pauses().await;
             std::process::exit(0);
         });
         return;

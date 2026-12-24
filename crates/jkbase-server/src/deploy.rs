@@ -435,7 +435,7 @@ pub(crate) async fn handle_deploy(
             guard.release().await;
             return Err(anyhow::anyhow!("commit set_writer_pid {project_id}: {e}"));
         }
-        let dev = guard.device().to_string_lossy().into_owned();
+        let dev = guard.loop_dev().to_string_lossy().into_owned();
         let epoch = guard.token().epoch;
         plat.disk_tokens
             .insert(project_id.to_string(), guard.disarm());

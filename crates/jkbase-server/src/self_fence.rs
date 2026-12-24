@@ -1,6 +1,7 @@
 //! The data-disk write-boundary self-fence: renews every held disk lease, and stops this host's VM for
 //! any project whose lease it loses, before a survivor can attach.
 
+use crate::data_disk::release_data_disk;
 use crate::ha_lease::{
     DISK_FENCE_DEADLINE, DISK_LEASE_TTL, DISK_RENEW_INTERVAL, FenceDecision, RENEW_RPC_TIMEOUT,
     evaluate_renew,
@@ -87,10 +88,13 @@ impl DiskFence {
         // unreachable lease backend must never block the whole platform.
         let held: Vec<(String, FenceToken)> = {
             let plat = self.platform.lock().await;
+            // Those of sleeping disks that are being copied too.
+            let copied = plat.data_disk.copies().map(|c| c.leases());
             plat.disk_tokens
                 .iter()
                 .filter(|(k, _)| !self.killed.contains_key(*k))
                 .map(|(k, v)| (k.clone(), v.clone()))
+                .chain(copied.into_iter().flatten())
                 .collect()
         };
         let still_held: HashSet<String> = held.iter().map(|(p, _)| p.clone()).collect();
@@ -188,6 +192,35 @@ pub(crate) async fn self_fence_project(
     lost_token: &FenceToken,
 ) -> Fenced {
     let mut plat = platform.lock().await;
+    // Whoever has the disk next may write to it: what is read of it from here on is worth nothing.
+    // Before the token's look, as a sleeping disk's copy holds the lease itself.
+    let copies = plat.data_disk.copies().cloned();
+    if let Some(copies) = &copies {
+        let by_copy = copies
+            .leases()
+            .into_iter()
+            .any(|(id, t)| id == project_id && t == *lost_token);
+        if by_copy || token_still_held(&plat.disk_tokens, project_id, lost_token) {
+            copies.void(project_id, "the disk's lease is lost");
+        }
+        // Else whoever has the VM's lock ends the copy: its boot finds the view void.
+        if by_copy {
+            copies.take_lease(project_id);
+            let (dd, lease, lost) = (
+                plat.data_disk.clone(),
+                plat.lease.clone(),
+                lost_token.clone(),
+            );
+            let vm = plat.vm_locks.try_lock(project_id);
+            tokio::spawn(async move {
+                match vm {
+                    Some(vm) => release_data_disk(&dd, &lease, vm.id(), lost).await,
+                    None => drop(lease.release(&lost).await),
+                }
+            });
+            return Fenced::Settled;
+        }
+    }
     // The token leaves the map once the VM that wrote under it is dead, and before the next one
     // starts: while it is there, the Firecrackers known here are the ones to kill.
     if !token_still_held(&plat.disk_tokens, project_id, lost_token) {

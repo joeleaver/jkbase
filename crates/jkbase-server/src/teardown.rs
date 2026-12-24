@@ -58,6 +58,7 @@ async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<V
     let (handle, dd, data_dir) = {
         let mut plat = platform.lock().await;
         let handle = take_handle(&mut plat, vm);
+        lease_from_copy(&mut plat, id);
         (handle, plat.data_disk.clone(), plat.data_dir.clone())
     };
     if let Some(mut handle) = handle {
@@ -119,6 +120,12 @@ fn free_l4_ports(plat: &PlatformState, project_id: &str, errors: &mut Vec<String
     note(errors, "l4 transit secret", r);
 }
 
+/// A copy of a sleeping disk holds its lease, which whoever destroys the disk needs.
+fn lease_from_copy(plat: &mut PlatformState, id: &str) {
+    let token = plat.data_disk.copies().and_then(|c| c.take_lease(id));
+    plat.disk_tokens.extend(token.map(|t| (id.to_string(), t)));
+}
+
 /// Release `id`'s data-disk lease, if this host holds one. On failure the token is put back,
 /// so the retry releases it again — dropping it would leave the lease held with nothing left
 /// to release it, and the next owner of the slug could never fence its disk.
@@ -177,6 +184,7 @@ pub(crate) async fn reap_dedicated_db(
         if !present {
             return Ok(DbDropOutcome::NothingToDrop);
         }
+        lease_from_copy(&mut plat, db_id);
         // Not running on our token ⇒ take the lease ourselves for the destroy, or stand down.
         let own_token = if plat.disk_tokens.contains_key(db_id) {
             None

@@ -23,6 +23,7 @@ const CREATE: u8 = 3;
 const REMOVE: u8 = 4;
 const SUSPEND: u8 = 6;
 const LOAD: u8 = 9;
+const CLEAR: u8 = 10;
 const TABLE: u8 = 12;
 
 const READONLY: u32 = 1;
@@ -264,8 +265,27 @@ pub(crate) fn fail(name: &str, sectors: u64) -> Result<()> {
         params: String::new(),
     })?;
     b.call(LOAD)?;
-    resume(name, SKIP_LOCKFS | NOFLUSH)?;
+    if let Err(e) = resume(name, SKIP_LOCKFS | NOFLUSH) {
+        // Else the table stays waiting, and every later look at the device is refused.
+        clear_waiting(name)?;
+        return Err(e.into());
+    }
     Ok(())
+}
+
+/// Drop a table that was loaded and never swapped in. Fine if there is none, or no device.
+pub(crate) fn clear_waiting(name: &str) -> Result<()> {
+    match Buf::new(name, 0)?.call(CLEAR) {
+        Err(e) if e.raw_os_error() != Some(libc::ENXIO) => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// How many have `name` open.
+pub(crate) fn openers(name: &str) -> Result<i32> {
+    let mut b = Buf::new(name, 0)?;
+    b.call(TABLE)?;
+    Ok(b.head().open_count)
 }
 
 /// Remove `name`; fine if it is gone. `EBUSY` while anybody has it open.

@@ -6,7 +6,7 @@
 //! At every instant of both, resuming the VM is safe. After any error the app runs on, on a device
 //! that has all it was told is written, unless [`On::Lost`] says otherwise.
 //!
-//! Both block, for up to 20 s if Firecracker hangs: call them on a blocking thread, which owns the
+//! Both block, for up to 10 s and the devices' own waits if Firecracker hangs: call them on a blocking thread, which owns the
 //! [`VmGuard`], so that a caller that goes away can't release the lock during a move.
 
 pub(crate) mod records;
@@ -14,8 +14,10 @@ pub(crate) mod records;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::pause::{self, Drive, Outcome, Resumed};
-use jkbase_substrate::disk_copy::{CopyDevices, Doubt};
-use std::path::Path;
+use jkbase_orch::vm::FcProcess;
+use jkbase_substrate::disk_copy::{Copies, CopyDevices, Doubt, has_open};
+use std::path::{Path, PathBuf};
+use std::sync::{RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 /// Where the records say that the VM's disk is: the disk's holder and the handoff record.
@@ -110,6 +112,10 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
         Ok(s) => s,
         Err(e) => return Moved::not(e),
     };
+    let _going = match may_pause() {
+        Ok(g) => g,
+        Err(e) => return Moved::not(e),
+    };
     // Before the move: a server that starts after a crash finds the VM on this loop or on the live
     // device over it, or it is still on the old one, which it then sees.
     let named = vm.records.name(d.loop_dev()).context("records");
@@ -158,6 +164,10 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
         Ok(s) => s,
         Err(e) => return Moved::not(e),
     };
+    let _going = match may_pause() {
+        Ok(g) => g,
+        Err(e) => return Moved::not(e),
+    };
     let paused = pause::paused(vm.api, vm.budget, |p| {
         (vm.at)(Step::Paused);
         step.ready()?;
@@ -169,6 +179,66 @@ pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
     match paused {
         Err(e) => Moved::not(e),
         Ok(o) => Moved::after(o),
+    }
+}
+
+/// Whether this server is going. A move holds it for reading.
+static GOING: RwLock<bool> = RwLock::new(false);
+
+/// A planned restart waits for a pause in progress, and lets none begin.
+fn may_pause() -> Result<RwLockReadGuard<'static, bool>> {
+    let going = GOING.read().unwrap_or_else(|e| e.into_inner());
+    if *going {
+        bail!("the server is going down");
+    }
+    Ok(going)
+}
+
+/// Called when the server is about to exit and leave its VMs running. A pause that hangs is left to the
+/// next server, which resumes the VM.
+pub(crate) async fn no_more_pauses() {
+    let last = tokio::task::spawn_blocking(|| {
+        *GOING.write().unwrap_or_else(|e| e.into_inner()) = true;
+    });
+    let _ = tokio::time::timeout(2 * pause::BUDGET, last).await;
+}
+
+/// A VM going to sleep, whose disk may be in a copy.
+pub(crate) struct Sleeper {
+    copies: Copies,
+    id: String,
+    fc: FcProcess,
+    doubt: Doubt,
+}
+
+impl Sleeper {
+    pub(crate) fn new(copies: &Copies, id: &str, fc: FcProcess, runtime_dir: &Path) -> Self {
+        Self {
+            copies: copies.clone(),
+            id: id.to_string(),
+            fc,
+            doubt: doubt(runtime_dir, id, fc.pid, fc.starttime),
+        }
+    }
+
+    /// In the hibernation's pause: if the VM is on a copy's live device, push that down and name loop B
+    /// for it to go to. A memory snapshot thus always names a loop, and the copy reads on. An error
+    /// means: no memory snapshot.
+    pub(crate) async fn leave_live(&self) -> Result<Option<PathBuf>> {
+        let Some(d) = self.copies.devices(&self.id) else {
+            return Ok(None);
+        };
+        let (copies, id, pid) = (self.copies.clone(), self.id.clone(), self.fc.pid);
+        let doubt = self.doubt.clone();
+        tokio::task::spawn_blocking(move || {
+            if !has_open(pid, d.node())? {
+                return Ok(None);
+            }
+            d.asleep(&doubt)?.ready()?;
+            copies.on_loop(&id, true);
+            Ok(Some(d.loop_dev().to_path_buf()))
+        })
+        .await?
     }
 }
 
