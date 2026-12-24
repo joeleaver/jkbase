@@ -87,8 +87,7 @@ async fn fence_as_tenant(tap_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pin a VM's `mac` to its bridge port, so what is sent to the VM goes there or nowhere. Like the
-/// source guard it needs no teardown: a slot's MAC is always behind the same TAP, and the entry goes
+/// Pin a VM's `mac` to its bridge port. Like the source guard it needs no teardown: a slot's MAC is always behind the same TAP, and the entry goes
 /// with the device. Idempotent.
 async fn pin_to_port(tap_name: &str, mac: &str) -> Result<()> {
     let pin = ["fdb", "replace", mac, "dev", tap_name];
@@ -100,8 +99,7 @@ async fn pin_to_port(tap_name: &str, mac: &str) -> Result<()> {
     .context("pin a VM's MAC to its bridge port")
 }
 
-/// [`pin_to_port`] for a VM that kept running while the server was replaced: its TAP may date from
-/// a server that didn't pin.
+/// Reassert [`pin_to_port`] for a VM that kept running while the server was replaced.
 pub(crate) async fn pin_survivor(tap_name: &str) -> Result<()> {
     let (_, mac) = tap_identity(tap_name).context("a TAP outside the tapN scheme")?;
     pin_to_port(tap_name, &mac).await
@@ -313,7 +311,7 @@ mod tests {
     }
 
     /// A VM's MAC is pinned to its own port when the fence goes up, when a TAP is used again or made
-    /// anew, and when the TAP dates from a server that didn't pin. Boots nothing, but needs a network
+    /// anew, and when the server takes over a running VM. Boots nothing, but needs a network
     /// namespace of its own: `unshare -rn <test binary> --ignored a_mac_is_pinned_to_its_port`
     #[tokio::test]
     #[ignore = "changes the network: run under `unshare -rn`"]
@@ -333,7 +331,7 @@ mod tests {
         run_cmd("bridge", &del).await.unwrap();
         assert!(pinned_to(&mac).await.is_empty());
         pin_survivor("tap0").await.unwrap();
-        assert_eq!(pinned_to(&mac).await, ["tap0"], "of an earlier server");
+        assert_eq!(pinned_to(&mac).await, ["tap0"], "taken over");
 
         teardown_tap("tap0").await.unwrap();
         assert!(pinned_to(&mac).await.is_empty(), "it goes with the TAP");
