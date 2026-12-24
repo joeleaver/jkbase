@@ -94,7 +94,7 @@ fn process_alive_with_identity(pid: u32, expected_starttime: u64) -> bool {
 }
 
 /// Ids become filenames; reject traversal so a disk id can't escape the dir.
-fn validate_id(id: &str) -> Result<()> {
+pub(crate) fn validate_id(id: &str) -> Result<()> {
     let ok = !id.is_empty()
         && id != "."
         && id != ".."

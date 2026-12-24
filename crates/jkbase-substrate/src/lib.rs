@@ -25,11 +25,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // ---- Backend implementations (per-role cards) -------------------------------
+pub mod disk_copy;
+mod dm;
 pub mod flock_lease;
 pub mod localfs_blob;
 pub mod localloop_disk;
 mod loop_dev;
 mod loops;
+mod page_cache;
 pub mod redb_control;
 pub use flock_lease::FlockLease;
 pub use localfs_blob::LocalFsBlobStore;

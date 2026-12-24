@@ -156,21 +156,23 @@ impl Loops {
     /// descriptor.
     async fn unbind(&self, dev: &str, img: &Path) -> Result<bool> {
         let (l, dev, img) = (self.clone(), dev.to_string(), img.to_path_buf());
-        blocking(move || {
-            let held = l.kernel.open(&dev)?;
-            let bound = held.backing()?;
-            let ours = match identity(&img) {
-                Ok(want) if want == bound => true,
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                // This disk's own image of before: deleted, or replaced.
-                _ => l.backing_file(&dev)?.map(PathBuf::from) == Some(deleted(&img)?),
-            };
-            if ours {
-                held.clear()?;
-            }
-            Ok(ours)
-        })
-        .await
+        blocking(move || l.unbind_now(&dev, &img)).await
+    }
+
+    /// [`unbind`](Self::unbind) for a thread that may wait.
+    pub(crate) fn unbind_now(&self, dev: &str, img: &Path) -> Result<bool> {
+        let held = self.kernel.open(dev)?;
+        let bound = held.backing()?;
+        let ours = match identity(img) {
+            Ok(want) if want == bound => true,
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+            // This disk's own image of before: deleted, or replaced.
+            _ => self.backing_file(dev)?.map(PathBuf::from) == Some(deleted(img)?),
+        };
+        if ours {
+            held.clear()?;
+        }
+        Ok(ours)
     }
 
     /// The kernel's name for the file `dev` is bound to; `None` if to none (or no loop at all).
@@ -201,7 +203,7 @@ fn names(file: &Path, img: &Path, want: Option<(u64, u64)>) -> bool {
     }
 }
 
-fn identity(img: &Path) -> std::io::Result<(u64, u64)> {
+pub(crate) fn identity(img: &Path) -> std::io::Result<(u64, u64)> {
     std::fs::metadata(img).map(|m| (m.dev(), m.ino()))
 }
 
