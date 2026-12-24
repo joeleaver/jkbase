@@ -125,11 +125,21 @@ struct Desired<'a> {
     outbound: &'a MailOutbound,
     /// domain → its row's `dom_id` and DKIM state (verified, bound, with a key).
     domains: BTreeMap<&'a str, (&'a str, &'a DkimState)>,
+    /// Which of them is the platform's own.
+    apex: Option<&'a str>,
     paused: BTreeMap<Stream, bool>,
     /// jkbase's confirmation identity, once the provider has it (joins the marketing tenant).
     platform: Option<&'a PlatformMailIdentity>,
     /// Some mail row couldn't be read this pass: remove no identity.
     hold_removals: bool,
+}
+
+impl Desired<'_> {
+    /// Whether `stream`'s tenant may send as `domain`. Behind the send gate's own check: the
+    /// provider refuses an app mail as the platform's own domain too.
+    fn sends(&self, stream: Stream, domain: &str) -> bool {
+        stream == Stream::Personal || self.apex != Some(domain)
+    }
 }
 
 /// The key the provider should sign with now: the pending key once it is promotion-ready (so the
@@ -261,6 +271,10 @@ fn build_desired<'a>(
                         .map(|k| (p.domain.domain.as_str(), (p.domain.dom_id.as_str(), k)))
                 })
                 .collect();
+            let apex = publishable
+                .iter()
+                .find(|p| p.platform && p.domain.project_id == o.project_id)
+                .map(|p| p.domain.domain.as_str());
             let paused = PROVISIONED_STREAMS
                 .iter()
                 .map(|s| (*s, global_paused || o.pause_for(*s).is_some()))
@@ -270,6 +284,7 @@ fn build_desired<'a>(
                 Desired {
                     outbound: o,
                     domains,
+                    apex,
                     paused,
                     platform,
                     hold_removals,
@@ -395,7 +410,7 @@ async fn converge(
             failed(report, "ensure_tenant", &tenant, e);
             continue;
         }
-        for domain in row.identities.keys() {
+        for domain in row.identities.keys().filter(|name| d.sends(stream, name)) {
             if let Err(e) = provider.associate(&tenant, domain).await {
                 failed(report, "associate", domain, e);
                 continue 'streams;
@@ -469,7 +484,7 @@ async fn converge(
                 continue;
             }
             let mut ok = true;
-            for stream in &row.streams {
+            for stream in row.streams.iter().filter(|s| d.sends(**s, domain)) {
                 if let Err(e) = provider
                     .associate(&provider_tenant_name(&row.mail_id, *stream), domain)
                     .await

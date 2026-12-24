@@ -4,6 +4,10 @@
 //! **`postmaster@` and `abuse@` always reach somebody** (RFC 2142): whoever first has an address on
 //! a domain holds them as aliases. They can be moved, but not dropped while the domain is in use;
 //! deleting their holder moves them to another mailbox there.
+//!
+//! **Not so on the platform's own domain** (§9), where a name can speak for the platform and prove to
+//! a certificate authority that one owns the domain: there [`OFFICIAL_NAMES`] are an operator's to
+//! give, and nothing here gives or moves one by itself.
 
 use super::*;
 use jkbase_common::mail_address::canonical_address;
@@ -11,6 +15,27 @@ use std::collections::{BTreeSet, HashSet};
 
 /// Aliases that every domain with a mailbox must have.
 const ROLES: [&str; 2] = ["postmaster", "abuse"];
+
+/// On the platform's own domain, in the way of addresses: only an operator gives these.
+pub const OFFICIAL_NAMES: [&str; 7] = [
+    "admin",
+    "administrator",
+    "hostmaster",
+    "webmaster",
+    "postmaster",
+    "abuse",
+    "security",
+];
+
+/// Who changes mailboxes, and which domain is the platform's own. The domain is known by its name
+/// and not by the grant, so what happens while nobody holds it keeps to its rules too.
+#[derive(Debug, Clone, Copy)]
+pub struct By<'a> {
+    pub tenant_id: &'a str,
+    pub platform_domain: &'a str,
+    /// The request came with the operator's token too.
+    pub operator: bool,
+}
 
 fn domain_of(address: &str) -> &str {
     address.rsplit_once('@').map_or("", |(_, d)| d)
@@ -51,6 +76,8 @@ pub enum MailboxRefusal {
         others: u64,
         max: u64,
     },
+    /// A name on the platform's own domain that only an operator gives.
+    OperatorOnly(String),
     /// The address must reach somebody while the domain has other addresses: move it first.
     RoleNeeded(String),
     /// Written by a newer binary.
@@ -94,7 +121,8 @@ impl Mailbox {
 }
 
 /// A plane's mailboxes with what the rules need to know, read in the transaction that writes them.
-pub(super) struct Book {
+pub(super) struct Book<'a> {
+    pub(super) by: By<'a>,
     pub(super) max: usize,
     pub(super) storage_max: u64,
     /// The project's verified mail domains.
@@ -111,7 +139,20 @@ impl MailboxChange {
     }
 }
 
-impl Book {
+impl Book<'_> {
+    fn on_platform(&self, address: &str) -> bool {
+        domain_of(address) == self.by.platform_domain
+    }
+
+    /// `address` is about to be given to a mailbox.
+    fn check_official(&self, address: &str) -> Refusable<()> {
+        let local = address.rsplit_once('@').map_or("", |(l, _)| l);
+        if self.on_platform(address) && OFFICIAL_NAMES.contains(&local) && !self.by.operator {
+            return Err(MailboxRefusal::OperatorOnly(address.into()));
+        }
+        Ok(())
+    }
+
     fn find(&self, address: &str) -> Refusable<usize> {
         let address = mailbox_address(address)?;
         self.rows
@@ -179,6 +220,7 @@ impl Book {
         let domains = self.rows[i].domains();
         let roles: Vec<String> = domains
             .iter()
+            .filter(|d| **d != self.by.platform_domain)
             .flat_map(|d| ROLES.map(|r| format!("{r}@{d}")))
             .collect();
         for role in roles {
@@ -217,6 +259,7 @@ impl Book {
             };
         }
         self.check_domain(&address)?;
+        self.check_official(&address)?;
         if self.rows.iter().any(|m| m.has(&address)) {
             return Err(MailboxRefusal::Taken(address));
         }
@@ -272,7 +315,7 @@ impl Book {
             let aliases = &mut self.rows[i].aliases;
             let before = aliases.len();
             aliases.retain(|a| *a != alias);
-            if aliases.len() < before && is_role(&alias) {
+            if aliases.len() < before && is_role(&alias) && !self.on_platform(&alias) {
                 dropped_roles.push(alias);
             }
         }
@@ -282,6 +325,7 @@ impl Book {
                 continue;
             }
             self.check_domain(&alias)?;
+            self.check_official(&alias)?;
             if is_role(&alias) {
                 self.move_role(i, alias);
             } else if self.rows.iter().any(|m| m.has(&alias)) {
@@ -320,7 +364,7 @@ impl Book {
         // Its roles go to who is left there. Asking first would leave a project that may only
         // delete unable to.
         let mut roles = self.rows[i].aliases.clone();
-        roles.retain(|a| is_role(a));
+        roles.retain(|a| is_role(a) && !self.on_platform(a));
         for role in roles {
             if let Some(j) = self.neighbour(i, domain_of(&role)) {
                 self.move_role(j, role);

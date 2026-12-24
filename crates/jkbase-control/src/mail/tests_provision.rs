@@ -531,3 +531,41 @@ async fn a_resource_gone_at_the_provider_is_re_created() {
     assert!(provision_pass(&store, &rec, ready + 3).await.unwrap() == ProvisionReport::default());
     let _ = std::fs::remove_file(&path);
 }
+
+/// The provider holds the line too: only people's mail may name the platform's own domain, so an
+/// app stream's tenant never has it, however the stream and the domain come together.
+#[tokio::test]
+async fn the_platforms_own_domain_joins_no_app_stream() {
+    let (store, path) = tmp();
+    let rec = Recorder::default();
+    approved(&store, "a", "t1", "a.example.com");
+    let needs = path.with_extension("needs");
+    let granted = store.grant_platform_mail_domain("jkbase.app", "a", &needs, 1);
+    let crate::store::PlatformMailGrant::Granted(md) = granted.unwrap() else {
+        panic!()
+    };
+    store
+        .verify_mail_domain(&md, key(Selector::Jk1, "apex"), 1)
+        .unwrap();
+    let joined = |calls: Vec<String>| {
+        let apex = calls.into_iter().filter(|c| c.contains("jkbase.app"));
+        apex.collect::<Vec<_>>()
+    };
+    provision_pass(&store, &rec, 10).await.unwrap();
+    assert_eq!(joined(rec.take()), ["ensure_identity jkbase.app pub-apex"]);
+    // A stream that comes later joins the identities already there: not this one.
+    let id = store.get_mail_outbound("a").unwrap().unwrap().mail_id;
+    let mut row = store.get_mail_provisioned(&id).unwrap().unwrap();
+    assert!(row.identities.contains_key("jkbase.app"));
+    row.streams.retain(|s| *s != Stream::Marketing);
+    store.put_mail_provisioned(&row).unwrap();
+    provision_pass(&store, &rec, 11).await.unwrap();
+    let calls = rec.take();
+    assert!(calls.contains(&format!(
+        "associate {} a.example.com",
+        mk_tenant(&store, "a")
+    )));
+    assert_eq!(joined(calls), Vec::<String>::new());
+    std::fs::remove_file(&needs).unwrap();
+    std::fs::remove_file(&path).unwrap();
+}

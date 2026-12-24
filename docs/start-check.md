@@ -12,7 +12,8 @@ what this machine's data needs isn't started. Design: [managed-mailboxes-design.
   the last build that passed in `/var/lib/jkbase-start-check/`. No list passes; one that can't be read
   refuses.
 
-The list is empty today and no build claims a name, so every build passes.
+The server can do one thing with a name today, `platform-mail-domain`; the edge none. The list has it once the platform's
+own mail domain has been granted for the first time, and keeps it if that is taken back. Until then every build passes.
 
 ## Install it on a machine
 

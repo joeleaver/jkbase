@@ -16,8 +16,9 @@ fn server(args: &[&str]) -> Output {
 fn says_what_it_can_do_with_no_configuration() {
     let out = server(&["--capabilities"]);
     assert!(out.status.success(), "{out:?}");
-    // No name yet: added by the PR that makes the thing work, and here with it.
-    assert_eq!(out.stdout, b"jkbase-capabilities v1\nend 0\n");
+    // A name is added by the PR that makes the thing work, and here with it.
+    let want = "jkbase-capabilities v1\nplatform-mail-domain\nend 1\n";
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), want);
 }
 
 #[test]

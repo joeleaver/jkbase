@@ -637,7 +637,7 @@ All under the project's usual authorisation; "admin" is the project's.
 | `POST mailboxes/{addr}/export` | `mailbox export` | admin |
 | `GET mailboxes/{addr}/held` · `POST …/held/deliver` | `mailbox held <address> [--deliver]` | admin |
 | `GET client-settings` | `mailbox settings` | admin |
-| `/admin/mail/planes` … | `mail admin planes`, `limits`, `upgrade`, `grant-platform-domain` | jkbase admin, by token |
+| `/admin/mail/planes` … | `mail admin planes`, `limits`, `upgrade`, `platform-domain`, `grant-platform-domain`, `withdraw-platform-domain` | jkbase admin, by token |
 
 **Every change is recorded** (who, what, when; never a secret). An admin can make a password for any mailbox in the
 project, and so read it. That is inherent in "the project's admins manage mailboxes", so the mailbox's owner gets a
@@ -697,8 +697,10 @@ until the mailboxes exist, moving it bounces the customer's mail.
   customer with no record of theirs [A: PR 10, with the real client]. It answers per domain and never says whether a
   mailbox exists.
 - **Apple Mail** uses none of this for mail. The setup page's profile covers mail, calendars and contacts at once.
-- `autoconfig`, `autodiscover`, `imap`, `smtp`, `bounce`, `postmaster` and `source` join `RESERVED_LABELS`
-  (`store/domains.rs:11`), checked against names in use first.
+- **Reserved labels** (`RESERVED_LABELS`, `store/domains.rs`), so that no new project or site gets the host name: what mail needs
+  (`autoconfig`, `autodiscover`, `imap`, `smtp`, `pop`, `pop3`, `bounce`, `source`, `webmail`, `mta-sts`, `openpgpkey`) and what looks official
+  (`postmaster`, `abuse`, `admin`, `administrator`, `hostmaster`, `webmaster`, `security`, `root`, `support`, `billing`, `noreply`, `no-reply`,
+  `mailer-daemon`). Who has one keeps it, so the operator checks the names in use before giving one a DNS record of its own.
 
 ## 9. The first mailbox: `joe.leaver@jkbase.app`
 
@@ -708,26 +710,31 @@ A test, on the real path. Nothing is forwarded.
 has mail there can write as the platform. The apex also can't be a custom domain, so it can't be verified the usual way.
 The exception:
 
-- **Its own call**, `POST /admin/mail/platform-domain {project}`, with the admin token. The ordinary one is unchanged, so no
-  customer input reaches this code.
+- **Its own call**, `POST /admin/mail/platform-domain {project}`, with the admin token (`api/mail_platform_domain.rs`,
+  `store/mail_platform_domain.rs`). The ordinary one still refuses, so no customer input reaches this code. `GET` shows who has it and its
+  records; `DELETE …/{project}` takes it back and destroys its keys. Each grant and withdrawal is a warning in the server's log and an entry in
+  the project's mailbox log.
 - **One row, holding one project: the `DOMAINS` row of `<platform>` itself**, which nothing else writes, with a new kind, `PlatformMail`. A second
-  project is refused until the first grant is withdrawn. The row names project *and* owner and dies with either. `binding_in`
-  (`store/mail_domains.rs:151`) takes that kind as bound for the exact name `<platform>` only; it never routes. There and not in
-  `binding_valid_in`: the sweep (`mail_domain_sweep.rs:84`) asks `binding_in` directly. A test runs the sweep.
-- **An owner can't remove it.** Two ordinary calls would: removing a domain (`api/domains.rs:554`), which takes the row and the keys, and removing a mail domain
-  (`api/mail.rs:356`), which takes the keys and leaves the row. Both refuse the platform's domain, **in the API handler and not in the store**:
-  deleting the project removes the row through the same store function (`project_delete.rs:231`) and must still take both. The domain cache leaves it out (`domain_routing.rs:55`), or a stale entry could bring a withdrawn grant back at boot as an ordinary
+  project is refused until the first grant is withdrawn. The row names project *and* owner and dies with either; the mail domain's
+  row also names the project's `generation`, so a project deleted and made again under its name doesn't have it. `binding_in`
+  (`store/mail_domains.rs`) answers `Platform` for it, apart from the `Bound` of a customer's domain: what is for apps asks `app_bound_in`, which takes
+  `Bound` alone. It never routes. The sweep asks `binding_in` directly and keeps it, waiting for its records however long.
+- **An owner can't remove it.** Two ordinary calls would: removing a domain, which takes the row and the keys, and removing a mail domain,
+  which takes the keys and leaves the row. Both refuse the platform's domain, **in the API handler and not in the store**:
+  deleting the project goes through the store (`delete_all_mail_domains`) and must still take both. No listing of domains shows it, so neither does the domain cache, or a stale entry could bring a withdrawn grant back at boot as an ordinary
   domain that routes.
 - **Why that table:** with no row there, an older server's sweep finds the domain unbound and deletes it with its keys. A row of a kind it doesn't
   know it calls `Indeterminate` and keeps [R], so the keys survive even where the check of §3.1 was got round. It would still take the
   records out of DNS until the newer build is back, which is why the grant is a need (`platform-mail-domain`) as well.
-- **Apex only.** Sending checks elsewhere allow subdomains of a mail domain (`mail/policy.rs:36`); for this one the address's
+- **Apex only.** Sending checks elsewhere allow subdomains of a mail domain (`mail/policy.rs`); for this one the address's
   domain must equal the apex. Otherwise the project could write as any customer's `<name>.<platform>`.
 - **Mailboxes only.** `[mail.inbound]` never matches it, so no app, and no catch-all, receives platform mail.
-- **`personal` only.** App VMs and the send API are refused for it.
-- `admin`, `administrator`, `hostmaster`, `webmaster`, `postmaster`, `abuse`, `security`: only by jkbase admin. Certificate
-  authorities take mail to the first five as proof of owning the domain.
-- `bounce` must be a reserved label before `bounce.jkbase.app` exists.
+- **`personal` only.** App VMs and the send API are refused for it, and the provisioner doesn't let an app stream's SES tenant use it.
+- `admin`, `administrator`, `hostmaster`, `webmaster`, `postmaster`, `abuse`, `security`: only by jkbase admin, as mailbox or alias. Certificate
+  authorities take mail to the first five as proof of owning the domain. The ordinary mailbox calls give them when the admin token comes along
+  (`mailbox set --as-operator`). `postmaster` and `abuse` aren't handed out or moved by themselves there, as they are on a customer's domain (§5.2).
+  This goes by the domain's name and not by the grant, so a grant taken back opens nothing.
+- `bounce` is a reserved label, and must be before `bounce.jkbase.app` exists.
 
 **Records.** Approved and created on 2026-12-24: `mail.jkbase.app`. **None of the others is approved or created**: Joe gets them again with their
 final values. Other names get the platform's wildcard address, except those
@@ -827,7 +834,7 @@ sends it, so assume **the VM is theirs, or an attacker's**.
 | Mail bomb fills the disk | Quota at `RCPT`; disk sized above the sum of quotas; daily cap on received mail |
 | A tenant fills the host's memory | Reserved when enabled, against a budget |
 | Reputation ruined by a hacked mailbox | Caps, gate on `personal` alone, revoke |
-| jkbase admin token stolen | Out of scope here, but `grant-platform-domain` is recorded and alerts |
+| jkbase admin token stolen | Out of scope here, but `grant-platform-domain` is recorded and warns in the server's log |
 
 ## 12. Tests
 

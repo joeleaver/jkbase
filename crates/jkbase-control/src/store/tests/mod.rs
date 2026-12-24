@@ -33,6 +33,7 @@ mod mail_marketing;
 mod mail_marketing_load;
 mod mail_personal;
 mod mail_personal_events;
+mod mail_platform_domain;
 mod mail_queued;
 mod mail_send;
 mod mailbox_rcpt;

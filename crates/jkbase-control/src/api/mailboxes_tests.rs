@@ -4,7 +4,7 @@
 use super::mail_outbound_tests::{admin, json, state, tenant};
 use super::mailboxes::*;
 use super::*;
-use crate::store::test_support::mail_sender;
+use crate::store::test_support::{by, mail_sender};
 use serde_json::{Value, json as j};
 use tower::ServiceExt;
 
@@ -89,7 +89,7 @@ async fn while_it_is_off_nothing_new_but_reading_and_deleting() {
     assert_eq!(t1("POST", PLANE, j!({})).await.0, off);
     // Made while it was on, by a newer build.
     st.store.enable_mailboxes("a", "t1", 1).unwrap();
-    let jo = st.store.add_mailbox("a", "t1", "jo@a.example", None, 1);
+    let jo = st.store.add_mailbox("a", by("t1"), "jo@a.example", None, 1);
     jo.unwrap().unwrap();
     assert_eq!(
         t1("POST", ALL, j!({"address": "al@a.example"})).await.0,
@@ -114,7 +114,7 @@ async fn another_customer_gets_the_same_404_everywhere() {
     let st = ready("mbx-iso", true);
     st.store.enable_mailboxes("a", "t1", 1).unwrap();
     st.store.enable_mailboxes("b", "t2", 1).unwrap();
-    let add = |p, t, a| st.store.add_mailbox(p, t, a, None, 1).unwrap().unwrap();
+    let add = |p, t, a| st.store.add_mailbox(p, by(t), a, None, 1).unwrap().unwrap();
     let before = add("a", "t1", "jo@a.example");
     add("b", "t2", "jo@b.example");
     let restore = format!("{JO}/restore");
