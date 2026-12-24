@@ -3,7 +3,8 @@
 //! - `notes`: verdicts, tries, the report counter, growth. Rewritten whole, atomically, after
 //!   every check, with a checksum: a torn or edited file reads as *lost*, never as other facts.
 //! - `parts`: which parts were read back and when, appended to as they are, so a check cut
-//!   short doesn't start over. Losing it, or any entry, only means reading parts again.
+//!   short doesn't start over. Losing it, or any entry, only means reading parts again; so
+//!   entries of parts that were lost are taken out ([`crate::reread`]).
 //! - `baseline`: what the newest good copies held yesterday ([`crate::growth`]). Losing it costs
 //!   one day's comparison.
 //!
@@ -13,6 +14,7 @@
 
 use crate::growth::{Baseline, Growth};
 use crate::line::Spot;
+use crate::reread::Reread;
 use crate::rules::{Known, Looks, Verdicts};
 use crate::steps::step;
 use crate::view::{Inventory, ListState};
@@ -22,8 +24,8 @@ use jkbase_seal::ObjectId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Write;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const FORMAT: u32 = 1;
@@ -306,6 +308,30 @@ impl Store {
     pub fn parts(&self, now: u64) -> Result<PartLog> {
         PartLog::open(&self.dir.join("parts"), now).context("the log of parts read back")
     }
+
+    /// Every part in the log, however long ago it was read.
+    pub fn parts_read(&self) -> Result<HashSet<[u8; 16]>> {
+        let bytes = read_log(&self.dir.join("parts"))?;
+        let ids = bytes.chunks_exact(ENTRY).map(|e| e[..16].try_into());
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
+    /// Make the log forget what is to be read again: in place, as the disk may be full, or else
+    /// all of it, which only costs reading.
+    pub fn forget_parts(&self, lost: &Reread) -> Result<()> {
+        if lost.parts.is_empty() && !lost.all {
+            return Ok(());
+        }
+        let path = self.dir.join("parts");
+        if !lost.all && forget(&path, &lost.parts).is_ok() {
+            return Ok(());
+        }
+        step("remove the log of parts")?;
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A checksum line, then the body: catches a torn or bit-flipped file, not a forger (who, able
@@ -378,6 +404,30 @@ const SPREAD_DAYS: u64 = 60;
 /// Id and day.
 const ENTRY: usize = 16 + 4;
 
+/// A day that never comes, so an entry of it counts for nothing ([`PartLog::open`]).
+const FORGOTTEN: [u8; 4] = u32::MAX.to_le_bytes();
+
+fn read_log(path: &Path) -> std::io::Result<Vec<u8>> {
+    step("read the log of parts")?;
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        read => read,
+    }
+}
+
+fn forget(path: &Path, lost: &HashSet<[u8; 16]>) -> std::io::Result<()> {
+    let bytes = read_log(path)?;
+    step("change the log of parts")?;
+    let f = std::fs::OpenOptions::new().write(true).open(path)?;
+    for (n, e) in bytes.chunks_exact(ENTRY).enumerate() {
+        let (id, day) = e.split_at(16);
+        if day != FORGOTTEN && lost.contains(id) {
+            f.write_all_at(&FORGOTTEN, (n * ENTRY + 16) as u64)?;
+        }
+    }
+    f.sync_all()
+}
+
 /// Which parts have been read back: `(hash of the whole entry naming it, day)`, 20 bytes each,
 /// appended. The hash covers the key and checksums too, so an entry that names a good file with
 /// a wrong key isn't taken as read.
@@ -390,13 +440,7 @@ pub struct PartLog {
 impl PartLog {
     fn open(path: &Path, now: u64) -> Result<Self> {
         let today = (now / crate::view::DAY) as u32;
-        let mut bytes = Vec::new();
-        step("read the log of parts")?;
-        match std::fs::File::open(path) {
-            Ok(mut f) => drop(f.read_to_end(&mut bytes)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        let bytes = read_log(path)?;
         let mut days = HashMap::new();
         for e in bytes.chunks_exact(ENTRY) {
             let (id, day) = e.split_at(16);

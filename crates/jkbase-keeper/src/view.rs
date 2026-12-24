@@ -181,6 +181,8 @@ pub struct Inventory {
     pub gaps: Vec<String>,
     /// Records and notes among the gaps: listed, and the provider wouldn't serve them.
     pub unfetched: Vec<CopyName>,
+    /// Parts read back once that aren't there now. Means something only with `nightly_listed`.
+    pub reread: crate::reread::Reread,
     /// Whether every file of the nightly bucket was listed, so that absent means gone.
     pub nightly_listed: bool,
     /// The same of the hourly bucket; true if there is none.

@@ -97,6 +97,27 @@ impl Script {
     }
 }
 
+fn take(w: &World, key: &str) -> Object {
+    let log = std::fs::read(w.setup.state_dir.join("parts")).unwrap_or_default();
+    std::fs::write(w.dir.path().join("read before"), log).unwrap();
+    let mut s = w.provider.lock();
+    let at = s.objects.iter().position(|o| o.key == key).unwrap();
+    s.objects.remove(at)
+}
+
+fn give(w: &World, o: &Object) {
+    w.provider.lock().objects.push(o.clone());
+}
+
+/// And as if what was taken had been read again since: for days with time for one check, where
+/// reading the part would have a turn of its own.
+fn give_read(w: &World, o: &Object) {
+    give(w, o);
+    let mut log = std::fs::read(w.setup.state_dir.join("parts")).unwrap();
+    log.extend(std::fs::read(w.dir.path().join("read before")).unwrap());
+    std::fs::write(w.setup.state_dir.join("parts"), log).unwrap();
+}
+
 /// A world as it was, to begin again from.
 struct Saved {
     objects: Vec<Object>,

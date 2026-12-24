@@ -9,6 +9,7 @@ mod damage;
 mod fair;
 mod faults;
 mod hostile;
+mod reread;
 mod returned;
 mod telling;
 mod unsure;

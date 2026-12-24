@@ -13,7 +13,8 @@
 
 use crate::checker::CopyKind;
 use crate::config::Setup;
-use crate::notes::short_hash;
+use crate::notes::{Store, short_hash};
+use crate::reread::Finder;
 use crate::view::*;
 use futures_util::StreamExt;
 use jkbase_backup::report::{CopyName, Subject};
@@ -549,6 +550,9 @@ async fn expand(s: &Setup, work: &Path, inv: &mut Inventory, mut lists: Lists) {
     let order = |w: &Wanted| (w.given_up, w.file.sealed_size);
     lists.wanted.sort_by_key(order);
     let mut total: usize = inv.lists.iter().map(|l| l.files.len()).sum();
+    let gone = lists.wanted.iter().any(|w| !w.listed && w.due)
+        || inv.lists.iter().any(|l| l.bad().is_some());
+    let mut lost = Finder::new(Store::new(&s.state_dir), gone);
     let mut reads = futures_util::stream::iter(lists.wanted)
         .map(|w| async move {
             let mut r = jkbase_backup::fetch_part_list(client(s, w.side), &w.file, work).await;
@@ -583,7 +587,11 @@ async fn expand(s: &Setup, work: &Path, inv: &mut Inventory, mut lists: Lists) {
         total += entries.len();
         let found: Vec<Option<u32>> = entries
             .iter()
-            .map(|f| resolve(inv, Side::Nightly, f))
+            .map(|f| {
+                let found = resolve(inv, Side::Nightly, f);
+                lost.see(f, found.is_some());
+                found
+            })
             .collect();
         let l = &mut inv.lists[w.list as usize];
         if !w.listed && w.due {
@@ -593,4 +601,5 @@ async fn expand(s: &Setup, work: &Path, inv: &mut Inventory, mut lists: Lists) {
         l.files = found.into_iter().flatten().collect();
         l.files.shrink_to_fit();
     }
+    inv.reread = lost.end();
 }

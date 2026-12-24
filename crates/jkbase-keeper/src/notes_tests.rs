@@ -176,3 +176,39 @@ fn a_check_without_a_verdict_is_remembered_until_one_comes() {
     let old: CopyNote = serde_json::from_str(old).unwrap();
     assert_eq!((old.locked_until, old.unsure), (7, None));
 }
+
+#[test]
+fn the_log_forgets_lost_parts_or_everything() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(d.path());
+    let (kept, lost) = ([1; 16], [2; 16]);
+    let one = Reread {
+        parts: [lost].into(),
+        all: false,
+    };
+    // Nothing is there yet.
+    store.forget_parts(&one).unwrap();
+    let write = || {
+        let mut log = store.parts(NOW).unwrap();
+        log.add(kept).unwrap();
+        log.add(lost).unwrap();
+    };
+    let fresh = || {
+        let log = store.parts(NOW).unwrap();
+        [kept, lost].map(|p| log.is_fresh(&p))
+    };
+    write();
+    store.forget_parts(&Reread::default()).unwrap();
+    assert_eq!(fresh(), [true, true]);
+    store.forget_parts(&one).unwrap();
+    assert_eq!(fresh(), [true, false]);
+    // Read again, it counts again.
+    write();
+    assert_eq!(fresh(), [true, true]);
+    let all = Reread {
+        all: true,
+        ..Reread::default()
+    };
+    store.forget_parts(&all).unwrap();
+    assert_eq!(fresh(), [false, false]);
+}

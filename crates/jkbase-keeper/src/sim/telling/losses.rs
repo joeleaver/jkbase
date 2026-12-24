@@ -111,16 +111,6 @@ impl Moody {
     }
 }
 
-fn take(w: &World, key: &str) -> Object {
-    let mut s = w.provider.lock();
-    let at = s.objects.iter().position(|o| o.key == key).unwrap();
-    s.objects.remove(at)
-}
-
-fn give(w: &World, o: &Object) {
-    w.provider.lock().objects.push(o.clone());
-}
-
 /// A project's copy, checked and good, and with `older` a second one a day later, good too.
 struct Case {
     w: World,
@@ -355,7 +345,7 @@ async fn many_copies_whole_again_have_one_turn() {
     }
     let lost = take(&w, &names::object(&part.id));
     w.go().await.unwrap();
-    give(&w, &lost);
+    give_read(&w, &lost);
     w.tick(DAY);
     w.setup.check_secs = 0;
     w.database(ItemId::random(), "good other").await;
@@ -482,7 +472,7 @@ async fn new_copies_leave_an_older_one_its_turn() {
     c.w.files(item, n, list.clone(), std::slice::from_ref(&part))
         .await;
     c.day(Some(&Reader::default())).await;
-    give(&c.w, &lost);
+    give_read(&c.w, &lost);
     c.w.setup.check_secs = 0;
     let checker = Moody::default();
     let mut days = 0;

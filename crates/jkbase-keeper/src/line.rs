@@ -14,7 +14,10 @@
 //!
 //! **The bound.** An owner stands in line at most twice ([`Spot`]). So with `A` other owners who
 //! have something due, a turn comes within `2 * A + 2` days at the very worst, when each of
-//! theirs takes a whole day. A database that hangs takes ten minutes and a second for every
+//! theirs takes a whole day. That is the owner's turn, not a given copy's: an item whose own copies
+//! were lost and are whole again gives its turns to those too, one a week before its newest, and may
+//! change places as they hang. So its newest copy can wait longer than that, but not for good:
+//! every turn moves the item on. A database that hangs takes ten minutes and a second for every
 //! 2 MiB, twice a turn at the most: with small ones ten owners or more have their turn in the
 //! default six hours. How many projects or databases any of them has is in neither.
 //!

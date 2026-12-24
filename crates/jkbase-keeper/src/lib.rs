@@ -9,6 +9,7 @@
 //! - [`act`] carries it out, no more than [`tell`] has put in a report first. [`checks`] reads
 //!   copies back ([`due`] and [`losses`] say which, [`line`] in what order) and has a
 //!   [`checker::Checker`] ([`vm`]) open them; its answers are [`notes`], the next run's verdicts.
+//!   [`reread`] says which parts are read back again before their year is over.
 //! - [`run`] puts a day together and writes the reports ([`alerts`], [`growth`], [`outbox`]).
 
 pub mod act;
@@ -25,6 +26,7 @@ pub mod line;
 pub mod losses;
 pub mod notes;
 pub mod outbox;
+pub mod reread;
 pub mod rules;
 pub mod run;
 pub mod scan;

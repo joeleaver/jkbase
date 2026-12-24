@@ -85,6 +85,13 @@ pub(crate) async fn run_by(
     }
     let mut done = Done::default();
     if inv.nightly_listed {
+        // Before anything tells of the loss: see [`crate::reread`].
+        if let Err(e) = store.forget_parts(&inv.reread) {
+            problems.push(format!(
+                "the log of parts read back can't be changed ({e:#}): files that were lost may be \
+                 taken as read if they come back. Remove the file `parts` from the state directory"
+            ));
+        }
         // Not saved here: if this run gets no further than its report, the next takes it from there.
         losses::note(&mut notes, &inv, sure_now);
     }
