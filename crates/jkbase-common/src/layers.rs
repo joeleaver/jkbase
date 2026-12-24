@@ -48,6 +48,10 @@ pub struct RuntimeLayers {
     /// as a dedicated supervised process. `None` ⇒ no managed DB this deploy.
     #[serde(default)]
     pub database: Option<ServerLayers>,
+    /// The mail server's overlay stack (`lowerdir=stalwart:base`), only in the image of a
+    /// project's `.mail` VM, which has neither tenant servers nor a database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<ServerLayers>,
 }
 
 /// One server's overlay stack: erofs layer block devices in `lowerdir` order
@@ -94,6 +98,7 @@ impl RuntimeLayers {
             servers: BTreeMap::new(),
             verity: BTreeMap::new(),
             database: None,
+            mail: None,
         }
     }
 }
@@ -141,6 +146,20 @@ mod tests {
         let json = serde_json::to_string(&rl).unwrap();
         let back: RuntimeLayers = serde_json::from_str(&json).unwrap();
         assert_eq!(back.database.unwrap().layers, vec!["/dev/vdd", "/dev/vdc"]);
+    }
+
+    #[test]
+    fn mail_overlay_round_trips_and_defaults_none() {
+        let mut rl: RuntimeLayers = serde_json::from_str(r#"{"schema":2,"servers":{}}"#).unwrap();
+        assert!(rl.mail.is_none());
+        // Every other VM's image stays as it was.
+        assert!(!serde_json::to_string(&rl).unwrap().contains("mail"));
+        rl.mail = Some(ServerLayers {
+            layers: vec!["/dev/vdd".into(), "/dev/vdc".into()],
+        });
+        let json = serde_json::to_string(&rl).unwrap();
+        let back: RuntimeLayers = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mail.unwrap().layers, vec!["/dev/vdd", "/dev/vdc"]);
     }
 
     #[test]
