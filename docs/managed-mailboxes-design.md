@@ -368,9 +368,10 @@ trouble it is**, and a customer's message can't answer that: one bad message or 
 minutes to an internal mailbox made at first boot, and deletes it again [A: PR 6]. A `250` proves waking, LMTP and a durable write. **After an hour with no
 good probe, all the project's mailboxes get `451 4.3.0` at `RCPT`**; the sender's server then holds the mail and in the end tells the
 sender, which we never may. The first good probe opens them. A stopped VM (revoked, upgrading) isn't probed.
-A `250` for any customer's message counts as a good probe too. **A probe the VM answers but refuses (`5xx`) counts for neither side**: the VM
+A `250` for any customer's message counts as a good probe too. **A probe the VM answers but refuses (`5xx`) isn't the VM's trouble**: it
 is up and the internal mailbox is broken, so the host makes that one anew and alerts if it can't. Otherwise one bad message and a broken probe
-mailbox together could shut a healthy project, and the `451` would then keep out the very mail that could open it again.
+mailbox together could shut a healthy project, and the `451` would then keep out the very mail that could open it again. So the hour counts only
+from probes that got no answer or a `4xx`, a refused one ends it, and a project already shut opens on a refused probe as on a good one.
 
 **One mailbox's: only that mailbox waits.** Its colleagues' mail goes on.
 
@@ -398,8 +399,9 @@ mailbox's main address, which never changes; the address the sender used goes al
   settled, and then kept 30 days **from settling**, not from acceptance: if the edge missed the answer to a delivery on day 43, its next try must
   hear "delivered" and not find the row gone. PR 6 tests both.
 - **The edge drops a copy on three answers only**: delivered, deleted by the rules here, or **purged**. A `409` isn't one. Deleting a project removes
-  its rows, so "purged" needs a record of its own: the ids of deleted projects and purged mailboxes, kept 60 days, longer than any copy
-  lives. No row and no such record: hold and alert.
+  its rows, so "purged" needs a record of its own, kept 60 days, longer than any copy lives: the purged mailboxes, and the `<mbx_id>` of deleted
+  projects. **Never a project's name**, which the next owner can take at once: their new mail would be dropped as the old one's. A mailbox's
+  id is the host's own (§8.1), as random; the host's answer at `RCPT` gives both and the spooled copy carries them. No row and no such record: hold and alert.
 - After 14 days a copy is **set aside**: out of the queue and the project's ceiling, kept 30 more days. The admin is told again, and can have it
   delivered once the cause is gone (`mailbox held`). Then it is deleted, and recorded. Nobody loses mail without having been told twice.
 - **One mailbox may use a quarter of the project's spool ceiling**, set-aside mail included; past that it alone gets `452`. Else its pile would
@@ -565,7 +567,7 @@ Two tables in the control store, bound to the project's owner like the approval,
 
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
   reserved memory, disk size.
-- `mailboxes`: domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), its
+- `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), its
   id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
   is used again, nor a secret.
 - Beside them, the list of needs (§3.1).
@@ -692,9 +694,9 @@ The exception:
   project is refused until the first grant is withdrawn. The row names project *and* owner and dies with either. `binding_in`
   (`store/mail_domains.rs:151`) takes that kind as bound for the exact name `<platform>` only; it never routes. There and not in
   `binding_valid_in`: the sweep (`mail_domain_sweep.rs:84`) asks `binding_in` directly. A test runs the sweep.
-- **An owner can't remove it.** Two ordinary calls would: removing a domain (`api/domains.rs:554`), which takes the row, and removing a mail domain
+- **An owner can't remove it.** Two ordinary calls would: removing a domain (`api/domains.rs:554`), which takes the row and the keys, and removing a mail domain
   (`api/mail.rs:356`), which takes the keys and leaves the row. Both refuse the platform's domain, **in the API handler and not in the store**:
-  deleting the project uses the same store functions (`project_delete.rs:231`) and must still take both. The domain cache leaves it out (`domain_routing.rs:55`), or a stale entry could bring a withdrawn grant back at boot as an ordinary
+  deleting the project removes the row through the same store function (`project_delete.rs:231`) and must still take both. The domain cache leaves it out (`domain_routing.rs:55`), or a stale entry could bring a withdrawn grant back at boot as an ordinary
   domain that routes.
 - **Why that table:** with no row there, an older server's sweep finds the domain unbound and deletes it with its keys. A row of a kind it doesn't
   know it calls `Indeterminate` and keeps [R], so the keys survive even where the check of §3.1 was got round. It would still take the
@@ -708,7 +710,8 @@ The exception:
 - `bounce` must be a reserved label before `bounce.jkbase.app` exists.
 
 **Records.** Approved and created on 2026-12-24: `mail.jkbase.app`. **None of the others is approved or created**: Joe gets them again with their
-final values. Names without a record of their own get the platform's wildcard address.
+final values. Other names get the platform's wildcard address, except those
+below `mail.jkbase.app`, which don't exist until `*.mail.jkbase.app` does.
 
 | Name | Type | Value |
 |---|---|---|
