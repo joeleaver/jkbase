@@ -5,6 +5,8 @@
 //!   sudo timeout -k 5 120 <test-bin> --ignored disk_copy
 
 use super::*;
+use crate::page_cache::pages;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
 mod interrupted;
@@ -338,56 +340,74 @@ fn a_sleeping_disk_is_frozen_once_its_last_loop_is_gone() {
     d.still_exact().unwrap();
 }
 
+fn sh(c: String) {
+    let done = std::process::Command::new("sh").arg("-c").arg(&c).status();
+    assert!(done.unwrap().success(), "{c}");
+}
+
+/// A lab whose image is sparse on a small tmpfs, so that filling that one fails its write-back.
+fn on_a_small_disk(tag: &str, test: impl FnOnce(&mut Lab)) {
+    let id = format!("{}{tag}-{}", prefix(), std::process::id());
+    let dir = PathBuf::from("/var/tmp").join(&id);
+    let areas = PathBuf::from("/var/tmp").join(format!("{id}-areas"));
+    std::fs::create_dir(&dir).unwrap();
+    sh(format!(
+        "mount -t tmpfs -o size=20M jkdm-tmpfs {}",
+        dir.display()
+    ));
+    let img = dir.join(format!("{id}.img"));
+    let sparse = File::create(&img).unwrap();
+    sparse.set_len(16 * MB as u64).unwrap();
+    drop(sparse);
+    let place = Place {
+        prefix: prefix(),
+        ..Place::new(&areas)
+    };
+    let mut lab = Lab {
+        dir: dir.clone(),
+        img,
+        id,
+        place,
+        a: PathBuf::new(),
+        vm: None,
+    };
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (a, held) = lab.bind();
+        lab.vm = Some(rw(&a));
+        lab.a = a;
+        drop(held);
+        test(&mut lab);
+    }));
+    drop(lab);
+    let (dir, areas) = (dir.display(), areas.display());
+    sh(format!(
+        "sleep 1; umount {dir}; rmdir {dir}; rm -rf {areas} {areas}.doubt*"
+    ));
+    ran.unwrap();
+}
+
+fn fill(lab: &Lab) {
+    let full = lab.dir.join("fill");
+    sh(format!(
+        "dd if=/dev/zero of={} bs=4k 2>/dev/null; true",
+        full.display()
+    ));
+}
+
 /// The host's disk is full when the app's write is written back, and only we have seen it. The app
 /// must stay on the device whose descriptor still owes it the error, however often a move is tried.
 #[test]
 #[ignore = "on-box: needs root, loops and dm"]
 fn a_failed_write_bars_every_later_move() {
-    let sh = |c: String| {
-        let done = std::process::Command::new("sh").arg("-c").arg(&c).status();
-        assert!(done.unwrap().success(), "{c}");
-    };
     for way in ["there", "back"] {
-        let id = format!("{}err{way}-{}", prefix(), std::process::id());
-        let dir = PathBuf::from("/var/tmp").join(&id);
-        let areas = PathBuf::from("/var/tmp").join(format!("{id}-areas"));
-        std::fs::create_dir(&dir).unwrap();
-        sh(format!(
-            "mount -t tmpfs -o size=20M jkdm-tmpfs {}",
-            dir.display()
-        ));
-        let img = dir.join(format!("{id}.img"));
-        let sparse = File::create(&img).unwrap();
-        sparse.set_len(16 * MB as u64).unwrap();
-        drop(sparse);
-        let place = Place {
-            prefix: prefix(),
-            ..Place::new(&areas)
-        };
-        let mut lab = Lab {
-            dir: dir.clone(),
-            img,
-            id,
-            place,
-            a: PathBuf::new(),
-            vm: None,
-        };
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (a, held) = lab.bind();
-            lab.vm = Some(rw(&a));
-            lab.a = a;
-            drop(held);
+        on_a_small_disk(&format!("err{way}"), |lab| {
             let doubt = lab.doubt();
             let mut d = lab.devices();
             if way == "back" {
                 lab.there(&d).unwrap();
                 d.drop_frozen().unwrap();
             }
-            let full = dir.join("fill");
-            sh(format!(
-                "dd if=/dev/zero of={} bs=4k 2>/dev/null; true",
-                full.display()
-            ));
+            fill(lab);
             let vm = lab.vm.as_ref().unwrap();
             vm.write_all_at(&[7; 4096], 8 << 20).unwrap();
             for again in 0..3 {
@@ -403,24 +423,66 @@ fn a_failed_write_bars_every_later_move() {
                     // A later copy.
                     d.remove().unwrap();
                     drop(d);
-                    std::fs::remove_file(&full).unwrap();
+                    std::fs::remove_file(lab.dir.join("fill")).unwrap();
                     d = lab.devices();
                 }
             }
             assert!(vm.sync_all().is_err(), "{way}: the app is told");
             // Booted anew, it owes nothing.
-            Doubt::new(areas.with_extension("doubt"), "the next vm")
+            Doubt::new(lab.place.areas.with_extension("doubt"), "the next vm")
                 .check()
                 .unwrap();
             lab.vm = None;
             d.remove().unwrap();
-        }));
-        drop(lab);
-        let (dir, areas) = (dir.display(), areas.display());
-        sh(format!(
-            "sleep 1; umount {dir}; rmdir {dir}; rm -rf {areas} {areas}.doubt*"
-        ));
-        ran.unwrap();
+        });
+    }
+}
+
+/// The write-back fails and ends between the look before the pause and the pause: no page is left to
+/// count, and only the pause's push can tell.
+#[test]
+#[ignore = "needs root: loops and dm"]
+fn a_write_lost_before_the_pause_is_told_by_its_push() {
+    for way in ["there", "back"] {
+        on_a_small_disk(&format!("late{way}"), |lab| {
+            let doubt = lab.doubt();
+            let d = lab.devices();
+            if way == "back" {
+                lab.there(&d).unwrap();
+                d.drop_frozen().unwrap();
+            }
+            let step: Box<dyn Fn() -> Result<()> + '_> = if way == "back" {
+                let s = d.back(&doubt).unwrap();
+                Box::new(move || s.ready())
+            } else {
+                let s = d.there(&lab.a, &doubt).unwrap();
+                Box::new(move || s.ready())
+            };
+            fill(lab);
+            let vm = lab.vm.as_ref().unwrap();
+            vm.write_all_at(&[7; 4096], 8 << 20).unwrap();
+            // Only started: a wait would take the error from this descriptor, and an fsync from all.
+            // SAFETY: the descriptor is open.
+            let rc =
+                unsafe { libc::sync_file_range(vm.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE) };
+            assert_eq!(rc, 0);
+            let until = Instant::now() + CLOSE_WAIT;
+            while pages(vm).unwrap().unwritten != 0 {
+                assert!(Instant::now() < until, "{way}: the write-back doesn't end");
+                std::thread::sleep(POLL);
+            }
+            for again in 0..2 {
+                let said = step();
+                assert!(
+                    matches!(said, Err(SubstrateError::WriteLost(_))),
+                    "{way} {again}: {said:?}"
+                );
+            }
+            assert!(vm.sync_all().is_err(), "{way}: it was lost");
+            drop(step);
+            lab.vm = None;
+            d.remove().unwrap();
+        });
     }
 }
 
