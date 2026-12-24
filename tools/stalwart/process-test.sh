@@ -3,7 +3,7 @@
 # test of docs/managed-mailboxes-design.md §12). No VM, no container and no root: a network
 # namespace holds the addresses of the VMs' bridge, and has no way out.
 #
-#   tools/stalwart/process-test.sh <layer-dir>     (the layer's opt/stalwart, as layer.sh stages it)
+#   tools/stalwart/process-test.sh <layer-dir>     (the layer's opt/stalwart, as stage.sh leaves it)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 LAYER="$(realpath "${1:?usage: process-test.sh <layer-dir>}")"

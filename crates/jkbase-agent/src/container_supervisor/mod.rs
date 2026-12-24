@@ -11,8 +11,8 @@ mod spawn;
 pub(crate) mod test_support;
 
 use database::DB_SERVER_NAME;
-use mail::MAIL_SERVER_NAME;
 pub(crate) use database::{RHYPEDB_DATA_DIR, RHYPEDB_RESTORE_DIR, snapshot_is_complete};
+use mail::MAIL_SERVER_NAME;
 pub(crate) use readiness::{Phase, Readiness};
 use spawn::{bind_mount, extract_tarball, remount_rw, spawn_server_chroot, spawn_server_layered};
 
