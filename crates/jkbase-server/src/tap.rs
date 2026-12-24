@@ -82,6 +82,7 @@ async fn fence_as_tenant(tap_name: &str) -> Result<()> {
         install_tap_source_guard(tap_name, &ip, &mac)
             .await
             .context("install runtime L2 source-guard (is ebtables installed?)")?;
+        pin_to_port(tap_name, &mac).await?;
     } else {
         anyhow::bail!(
             "tap {tap_name:?} is outside the tapN scheme — refusing to boot without its L2 source-guard"
@@ -89,6 +90,24 @@ async fn fence_as_tenant(tap_name: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Pin a VM's `mac` to its bridge port. Like the source guard it needs no teardown: a slot's MAC is
+/// always behind the same TAP, and the entry goes with the device. Idempotent.
+async fn pin_to_port(tap_name: &str, mac: &str) -> Result<()> {
+    let pin = ["fdb", "replace", mac, "dev", tap_name];
+    run_cmd(
+        "bridge",
+        &[&pin[..], &["master", "static", "sticky"]].concat(),
+    )
+    .await
+    .context("pin a VM's MAC to its bridge port")
+}
+
+/// Reassert [`pin_to_port`] for a VM that kept running while the server was replaced.
+pub(crate) async fn pin_survivor(tap_name: &str) -> Result<()> {
+    let (_, mac) = tap_identity(tap_name).context("a TAP outside the tapN scheme")?;
+    pin_to_port(tap_name, &mac).await
 }
 
 /// Delete `tap_name`. `Ok` once it is gone (or never was): from then on nothing its guest sends
@@ -271,5 +290,59 @@ mod source_guard_tests {
         assert_eq!(tap_identity("eth0"), None);
         assert_eq!(tap_identity("tapX"), None);
         assert_eq!(tap_identity("tap"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bridge ports `mac` is pinned to.
+    async fn pinned_to(mac: &str) -> Vec<String> {
+        let out = tokio::process::Command::new("bridge")
+            .args(["fdb", "show", "br", "jkbr0"])
+            .output()
+            .await
+            .unwrap();
+        let mut ports: Vec<_> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with(&mac.to_lowercase()))
+            .filter(|l| l.contains("sticky") && l.contains("static"))
+            .map(|l| l.split_whitespace().nth(2).unwrap().to_string())
+            .collect();
+        ports.dedup();
+        ports
+    }
+
+    /// A VM's MAC is pinned to its own port when the fence goes up, when a TAP is used again or made
+    /// anew, and when the server takes over a running VM. Boots nothing, but needs a network
+    /// namespace of its own: `unshare -rn <test binary> --ignored a_mac_is_pinned_to_its_port`
+    #[tokio::test]
+    #[ignore = "changes the network: run under `unshare -rn`"]
+    async fn a_mac_is_pinned_to_its_port() {
+        run_cmd("ip", &["link", "add", "jkbr0", "type", "bridge"])
+            .await
+            .expect("a namespace of its own");
+        let (_, mac) = tap_identity("tap0").unwrap();
+        for tap in ["tap0", "tap1"] {
+            setup_tap(tap, VmRole::App).await.unwrap();
+        }
+        assert_eq!(pinned_to(&mac).await, ["tap0"]);
+        setup_tap("tap0", VmRole::Db).await.unwrap();
+        assert_eq!(pinned_to(&mac).await, ["tap0"], "used again");
+
+        let del = ["fdb", "del", &mac, "dev", "tap0", "master"];
+        run_cmd("bridge", &del).await.unwrap();
+        assert!(pinned_to(&mac).await.is_empty());
+        pin_survivor("tap0").await.unwrap();
+        assert_eq!(pinned_to(&mac).await, ["tap0"], "taken over");
+
+        teardown_tap("tap0").await.unwrap();
+        assert!(pinned_to(&mac).await.is_empty(), "it goes with the TAP");
+        assert!(pin_survivor("tap0").await.is_err(), "no such TAP");
+        assert!(pin_survivor("jktap0").await.is_err(), "no slot of ours");
+        setup_tap("tap0", VmRole::App).await.unwrap();
+        assert_eq!(pinned_to(&mac).await, ["tap0"], "made anew");
     }
 }

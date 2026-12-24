@@ -35,7 +35,7 @@ pub const PLATFORM_MAIL_DOMAIN: Need = Need {
 
 /// What this `jkbase-server` can do. A name is added by the PR that makes the thing *work*, not by
 /// the one that adds its table.
-pub const SERVER_CAPABILITIES: &[Need] = &[];
+pub const SERVER_CAPABILITIES: &[Need] = &[PLATFORM_MAIL_DOMAIN];
 /// What this `jkbase-mail` can do.
 pub const EDGE_CAPABILITIES: &[Need] = &[];
 

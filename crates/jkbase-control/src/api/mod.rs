@@ -53,6 +53,7 @@ mod mail_approval;
 mod mail_keys;
 mod mail_marketing;
 mod mail_outbound;
+mod mail_platform_domain;
 mod mailboxes;
 mod objectstore_hooks;
 mod offsite_backup;
@@ -311,6 +312,7 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
             post(admin_lift_mail_suppression),
         )
         .merge(mailboxes::routes())
+        .merge(mail_platform_domain::routes())
         .route("/mail/approvals", get(admin_list_mail_approvals))
         .route("/mail/outbound", get(admin_list_mail_outbound))
         .route("/mail/pause", post(admin_global_mail_pause))
@@ -372,5 +374,7 @@ mod mail_outbound_tests;
 mod mail_tests;
 #[cfg(test)]
 mod mailboxes_tests;
+#[cfg(test)]
+mod mail_platform_domain_tests;
 #[cfg(test)]
 mod tests;

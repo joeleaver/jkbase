@@ -210,6 +210,9 @@ pub(crate) async fn adopt_one_survivor(
         // Agent-protocol skew: force-recycle (reap → cold-boot on the NEW agent) rather than
         // keep talking the old wire format. Absent header ⇒ compatible (pre-versioning agent).
         reap("agent protocol version skew");
+    } else if let Err(e) = crate::tap::pin_survivor(&rec.tap).await {
+        warn!(project = %id, tap = %rec.tap, error = %e, "re-adoption: MAC not pinned");
+        reap("its MAC can't be pinned to its bridge port");
     } else {
         // All checks passed — proceed to adopt below.
         return finish_adoption(
@@ -344,8 +347,8 @@ pub(crate) async fn finish_adoption(
     let _ = handoff::write(runtime_dir, id, &rec2);
 
     // (5) Route — UNLESS its role is never proxy-routed (a DB VM; reached host-mediated) or the
-    // project is over quota (§10): then leave it unrouted so it isn't served; the idle loop
-    // hibernates it and a request is refused by wake_project's quota gate.
+    // project is over quota (§10): then leave it unrouted so it isn't served; the next
+    // metering tick puts it to sleep, if the project still is, and a request is refused by wake_project's quota gate.
     if !vm_identity::proxy_routed(vm_role) {
         info!(project = %id, role = ?vm_role, "re-adoption: host-mediated survivor; not registering routes");
     } else if over_quota {

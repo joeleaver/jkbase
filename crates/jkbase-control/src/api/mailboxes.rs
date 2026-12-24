@@ -1,14 +1,15 @@
 //! Managed mailboxes: the plane, its mailboxes and their log (docs/managed-mailboxes-design.md
 //! §10). Two levels of say: an operator approves mail for a project, and the project's owner makes
 //! mailboxes within the limits. Every rule is the store's ([`crate::store::MailboxRefusal`]); here
-//! are only ownership, the switch and the words.
+//! are only ownership, the switch and the words. An operator who owns the project sends the token
+//! along to give the names on the platform's own domain that only an operator gives.
 //!
 //! **Off until this build can take mail for them** ([`AppState::mailboxes`]): what would give a
 //! project something it can't use answers 503. Reading and deleting work even so.
 
 use super::*;
 use crate::store::{
-    Mailbox, MailboxChange, MailboxChangeEntry, MailboxPlane, MailboxRefusal, MailboxState,
+    By, Mailbox, MailboxChange, MailboxChangeEntry, MailboxPlane, MailboxRefusal, MailboxState,
     PlaneEnable, PlaneState,
 };
 
@@ -172,6 +173,10 @@ fn refusal(id: &str, r: MailboxRefusal) -> Response {
             mib(max),
             mib(others)
         )),
+        OperatorOnly(a) => answer(
+            StatusCode::FORBIDDEN,
+            format!("'{a}' speaks for the platform: only an operator gives it"),
+        ),
         RoleNeeded(a) => conflict(format!(
             "mail to '{a}' must reach somebody: add it to another mailbox first"
         )),
@@ -267,9 +272,10 @@ pub(super) async fn list_mailboxes(
 fn change(
     state: &AppState,
     tenant: &Tenant,
+    headers: &HeaderMap,
     id: &str,
     gives: bool,
-    rule: impl FnOnce(u64) -> anyhow::Result<Result<Mailbox, MailboxRefusal>>,
+    rule: impl FnOnce(By, u64) -> anyhow::Result<Result<Mailbox, MailboxRefusal>>,
 ) -> Response {
     if !owns_project(state, tenant, id) {
         return project_not_found(id);
@@ -277,7 +283,12 @@ fn change(
     if gives && !state.mailboxes {
         return not_available();
     }
-    match rule(crate::auth::timestamp()) {
+    let by = By {
+        tenant_id: &tenant.id,
+        platform_domain: &jkbase_common::routing::normalize_host(&state.platform_domain),
+        operator: state.is_admin_request(headers),
+    };
+    match rule(by, crate::auth::timestamp()) {
         Ok(Ok(m)) => Json(status_of(&m)).into_response(),
         Ok(Err(r)) => refusal(id, r),
         Err(e) => internal_error(e),
@@ -288,12 +299,13 @@ fn change(
 pub(super) async fn add_mailbox(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(b): Json<AddMailboxBody>,
 ) -> Response {
-    change(&state, &tenant, &id, true, |now| {
+    change(&state, &tenant, &headers, &id, true, |by, now| {
         let s = &state.store;
-        s.add_mailbox(&id, &tenant.id, &b.address, b.quota_bytes, now)
+        s.add_mailbox(&id, by, &b.address, b.quota_bytes, now)
     })
 }
 
@@ -301,6 +313,7 @@ pub(super) async fn add_mailbox(
 pub(super) async fn change_mailbox(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path((id, address)): Path<(String, String)>,
     Json(b): Json<ChangeMailboxBody>,
 ) -> Response {
@@ -310,9 +323,9 @@ pub(super) async fn change_mailbox(
         remove_aliases: b.remove_aliases,
         add_aliases: b.add_aliases,
     };
-    change(&state, &tenant, &id, true, |now| {
+    change(&state, &tenant, &headers, &id, true, |by, now| {
         let s = &state.store;
-        s.change_mailbox(&id, &tenant.id, &address, &c, now)
+        s.change_mailbox(&id, by, &address, &c, now)
     })
 }
 
@@ -320,10 +333,11 @@ pub(super) async fn change_mailbox(
 pub(super) async fn delete_mailbox(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path((id, address)): Path<(String, String)>,
 ) -> Response {
-    change(&state, &tenant, &id, false, |now| {
-        state.store.delete_mailbox(&id, &tenant.id, &address, now)
+    change(&state, &tenant, &headers, &id, false, |by, now| {
+        state.store.delete_mailbox(&id, by, &address, now)
     })
 }
 
@@ -331,10 +345,11 @@ pub(super) async fn delete_mailbox(
 pub(super) async fn restore_mailbox(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
+    headers: HeaderMap,
     Path((id, address)): Path<(String, String)>,
 ) -> Response {
-    change(&state, &tenant, &id, true, |now| {
-        state.store.restore_mailbox(&id, &tenant.id, &address, now)
+    change(&state, &tenant, &headers, &id, true, |by, now| {
+        state.store.restore_mailbox(&id, by, &address, now)
     })
 }
 
@@ -377,7 +392,7 @@ fn admin_status(state: &AppState, p: &MailboxPlane) -> AdminPlaneStatus {
 /// `GET /admin/mail/planes` (operator): every project with mailboxes.
 pub(super) async fn admin_list_planes(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
 ) -> Response {
     if !state.is_admin_request(&headers) {
         return StatusCode::NOT_FOUND.into_response();
@@ -394,7 +409,7 @@ pub(super) async fn admin_list_planes(
 /// `POST /admin/mail/planes/{id}/limits` (operator): how many mailboxes project `id` may have.
 pub(super) async fn admin_set_mailbox_limits(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(b): Json<MailboxLimitsBody>,
 ) -> Response {
