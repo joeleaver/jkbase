@@ -9,6 +9,7 @@ use tracing::info;
 mod jailed;
 pub use jailed::{JailConfig, reap_jail};
 
+#[derive(Clone)]
 pub struct VmConfig {
     pub firecracker_bin: PathBuf,
     pub kernel_path: PathBuf,
