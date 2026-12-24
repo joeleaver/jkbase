@@ -84,6 +84,8 @@ impl<T: ReadableTable<&'static str, &'static [u8]>> GateTables<T> {
     /// The recipient's local part and mail domain, if the domain is ours, still bound, and its
     /// project mail-approved for the domain's tenant. Every decision goes through here, so no
     /// path admits mail for an unapproved project.
+    ///
+    /// For mailboxes, so the platform's own domain too; an app's mail asks [`Self::apps`].
     pub(super) fn bound(&self, recipient: &str) -> Result<Option<(String, MailDomain)>> {
         let Some((local, md)) = self.bound_domain(recipient)? else {
             return Ok(None);
@@ -97,6 +99,12 @@ impl<T: ReadableTable<&'static str, &'static [u8]>> GateTables<T> {
             return Ok(None);
         }
         Ok(Some((local, md)))
+    }
+
+    /// Whether an app may have mail for `md`: never on the platform's own domain, whatever its
+    /// `[mail.inbound]` says, a catch-all included.
+    pub(super) fn apps(&self, md: &MailDomain) -> Result<bool> {
+        app_bound_in(&self.domains, &self.projects, md)
     }
 
     /// [`Self::bound`] without the approval: only for a recipient already decided in full
@@ -134,7 +142,11 @@ impl<T: ReadableTable<&'static str, &'static [u8]>> GateTables<T> {
 
     /// Everything but the cap.
     fn decide(&self, recipient: &str, live: LiveInbound) -> Result<Decision> {
-        let Some((local, md)) = self.bound(recipient)? else {
+        let bound = match self.bound(recipient)? {
+            Some((local, md)) if self.apps(&md)? => Some((local, md)),
+            _ => None,
+        };
+        let Some((local, md)) = bound else {
             return Ok(Decision::Answer(match split_recipient(recipient) {
                 None => reject(RcptReject::BadAddress),
                 Some(_) => reject(RcptReject::UnknownDomain),
@@ -359,7 +371,7 @@ impl Store {
                     // domain that changed hands since takes nothing for the old owner). Approval
                     // was decided then too: a revoke since holds the copy at delivery instead.
                     match t.bound_domain(&a.recipient)? {
-                        Some((_, md)) if md.project_id == a.project_id => {}
+                        Some((_, md)) if md.project_id == a.project_id && t.apps(&md)? => {}
                         _ => return Ok(false),
                     }
                 } else {

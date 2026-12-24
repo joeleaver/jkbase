@@ -462,7 +462,7 @@ fn prepare(st: &InboundEdge, meta: &DeliverMeta) -> anyhow::Result<Option<Prepar
     let owner = match st.store.get_mail_domain(&domain)? {
         Some(md)
             if md.status != crate::store::MailDomainStatus::Unknown
-                && st.store.mail_domain_binding_valid(&md)? =>
+                && st.store.mail_domain_is_apps(&md)? =>
         {
             md.project_id
         }

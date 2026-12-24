@@ -90,7 +90,7 @@ impl Store {
         let verified = match provisioned
             .filter(|p| p.project_id == rec.project_id && p.streams.contains(&rec.stream))
         {
-            Some(p) => Self::sendable_domains_in(&txn, &rec.project_id, &p)?,
+            Some(p) => Self::sendable_domains_in(&txn, &rec.project_id, rec.stream, &p)?,
             None => Vec::new(),
         };
         if rec.stream == Stream::Personal
