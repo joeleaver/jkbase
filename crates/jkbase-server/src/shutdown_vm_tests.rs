@@ -76,3 +76,55 @@ async fn a_vm_that_is_waking_is_hibernated_too() {
     h.assert_settled(id).await;
     assert!(h.has_snapshot(id).await);
 }
+
+/// So is one that its visitor's wake deploys, for want of an allocation.
+#[tokio::test]
+async fn a_vm_that_a_wake_deploys_is_hibernated_too() {
+    let (h, id) = (Host::new(), "wake-stop-anew");
+    let (_guest, disk) = h.sleeping(id, &[ATTACH]).await;
+    h.unallocate(id).await;
+    let woken = tokio::spawn(h.wake(id));
+    while !disk.attaching.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (outcome, ()) = tokio::join!(pass(&h, Instant::now()), async {
+        tokio::time::sleep(SOON).await;
+        disk.go.add_permits(1000);
+    });
+    woken.await.unwrap().unwrap();
+    assert!(outcome.left_running.is_empty() && outcome.unsettled == 0);
+    h.assert_settled(id).await;
+    assert!(h.has_snapshot(id).await);
+}
+
+/// The busy ones would keep every slot until the launch window ends.
+#[tokio::test]
+async fn the_free_vms_are_hibernated_first() {
+    let h = Host::new();
+    let _reaper = h.run_vm(B).await.dies_when_killed();
+    h.guest(B, &[]).await;
+    let mut held = vec![];
+    for id in (0..100).map(|i| format!("busy-{i}")) {
+        let mut plat = h.plat().await;
+        held.push(plat.vm_locks.try_lock(&id).unwrap());
+        plat.vm_states.insert(id, VmLifecycle::Running);
+    }
+    let sigterm_at = Instant::now() - (SHUTDOWN_LAUNCH_WINDOW - Duration::from_secs(2));
+    let outcome = pass(&h, sigterm_at).await;
+    assert_eq!(outcome.left_running.len(), held.len());
+    h.assert_settled(B).await;
+    assert!(h.has_snapshot(B).await);
+}
+
+/// The snapshots it wrote are for the next start: no visitor uses one up any more.
+#[tokio::test]
+async fn nothing_is_woken_after_the_pass() {
+    let (h, id) = (Host::new(), "wake-stopped");
+    h.sleeping(id, &[]).await;
+    h.wake(id).await.unwrap();
+    let outcome = pass(&h, Instant::now()).await;
+    assert!(outcome.left_running.is_empty());
+    assert!(h.wake(id).await.is_err());
+    assert_eq!(h.starts(), 1);
+    assert!(h.has_snapshot(id).await);
+}

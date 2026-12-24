@@ -185,11 +185,14 @@ async fn hibernation_pass(
         // A visitor queued behind a hibernation would wake the VM again, on the snapshot just written.
         plat.closing = true;
         // Those a wake has at work are waited for like any that is busy, then hibernated.
-        plat.vm_states
+        let running = plat
+            .vm_states
             .iter()
-            .filter(|(_, s)| matches!(s, VmLifecycle::Running | VmLifecycle::Waking))
-            .map(|(id, _)| id.clone())
-            .collect()
+            .filter(|(_, s)| matches!(s, VmLifecycle::Running | VmLifecycle::Waking));
+        let mut ids: Vec<String> = running.map(|(id, _)| id.clone()).collect();
+        // The busy ones last: each keeps a slot while it is waited for.
+        ids.sort_by_cached_key(|id| plat.vm_locks.try_lock(id).is_none());
+        ids
     };
     let n = running_projects.len();
     let outcome = bounded_shutdown(
