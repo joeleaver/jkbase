@@ -1067,9 +1067,10 @@ reserves its memory (guest RAM plus VMM headroom) from one shared budget (`jkbas
 default VMs); vCPUs are not budgeted. Waiting builds are admitted fairly across tenants — the tenant
 holding the least goes first, so one account's backlog never stalls another's — and a build that
 can't get memory within 2 hours (twice the longest build-VM timeout) fails as "capacity busy", so a
-bigger VM queues instead of overcommitting the box. Once a deploy's build is admitted, `jkbase deploy`
-polls for the project's build timeout plus 5 minutes. (CLI 0.2.1 and older stop waiting after 12 minutes and say the build did not
-finish; it carries on, and goes live if it succeeds.)
+bigger VM queues instead of overcommitting the box. Once a deploy's build is admitted,
+`jkbase deploy` polls for the project's build timeout plus 5 minutes. (CLI 0.2.1 and older stop
+waiting after 12 minutes and say the build did not finish; it carries on, and goes live if it
+succeeds.)
 
 ---
 
