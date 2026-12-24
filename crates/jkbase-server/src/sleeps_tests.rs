@@ -84,6 +84,22 @@ async fn an_idle_vm_that_must_stop_by_now_doesnt_run_on() {
     assert!(!vm.resumed());
 }
 
+/// And its slow copy doesn't lock out a deploy or a deletion for long.
+#[tokio::test]
+async fn an_idle_vm_that_must_stop_by_now_doesnt_copy_on() {
+    let vm = Vm::running("sleeps-soon", Makes::Endless).await;
+    let sleep = vm.sleep(false);
+    vm.copying().await;
+    vm.sleep(true).await.unwrap().unwrap();
+    timeout(GRACE * 3, sleep)
+        .await
+        .expect("soon")
+        .unwrap()
+        .unwrap();
+    vm.assert_stopped().await;
+    assert!(!vm.resumed());
+}
+
 /// Its disk may already be another VM's: it must never write to it again.
 #[tokio::test]
 async fn a_superseded_vm_is_never_resumed() {
@@ -154,7 +170,14 @@ async fn a_late_cpu_costs_a_vm_its_snapshots_only() {
         ("sleeps-cpu-02", (0, 2)),
         ("sleeps-cpu-32", (3, 2)),
     ] {
-        let vm = Vm::with_late_cpu(id, Makes::Fails, Some(late)).await;
+        // There is a resume to be late for only after a failure. Else a snapshot would work out, so
+        // that it shows if one is taken.
+        let makes = if late.1 == 2 {
+            Makes::FailsOnce
+        } else {
+            Makes::Small
+        };
+        let vm = Vm::with_late_cpu(id, makes, Some(late)).await;
         vm.sleep(false).await.unwrap().unwrap();
         vm.assert_goes_on().await;
 

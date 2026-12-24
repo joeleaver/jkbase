@@ -32,9 +32,9 @@ const READ_IN_LIMIT: Duration = Duration::from_secs(300);
 /// How long the server's end waits for the VMs to be up again.
 const END_WAIT: Duration = Duration::from_secs(3);
 
-/// How long Firecracker may still leave a pause, a snapshot or a resume unanswered, all of them
-/// together, once somebody waits. None can be interrupted, so then the VM is stopped and they boot it
-/// afresh. That gains nothing if Firecracker is stuck in one long flush, which a kill has to wait for
+/// How long a sleep that somebody waits for may still take. Firecracker's pause, snapshot and resume
+/// can't be interrupted, and the copy of a VM that must stop isn't called off, so then the VM is
+/// stopped, to boot afresh if it may. That gains nothing if Firecracker is stuck in one long flush, which a kill has to wait for
 /// too, but it ends a long row of writes. Well within what a visitor waits (`wake_vm.rs`).
 pub(crate) const GRACE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 
@@ -67,8 +67,8 @@ impl Calls {
         Ok(())
     }
 
-    /// `asked` of Firecracker, given up [`GRACE`] after somebody began to wait.
-    async fn within_grace<T>(&self, asked: impl Future<Output = Result<T>>) -> Result<T> {
+    /// `step` of the sleep, given up [`GRACE`] after somebody began to wait.
+    async fn within_grace<T>(&self, step: impl Future<Output = Result<T>>) -> Result<T> {
         let too_long = async {
             self.hurry.cancelled().await;
             let since = *self.waiting.get_or_init(Instant::now);
@@ -76,8 +76,8 @@ impl Calls {
         };
         tokio::select! {
             biased;
-            r = asked => r,
-            () = too_long => Err(Hung("Firecracker is busy, and somebody waits".into()).into()),
+            r = step => r,
+            () = too_long => Err(Hung("the sleep takes long, and somebody waits".into()).into()),
         }
     }
 }
@@ -234,7 +234,7 @@ pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) ->
 
 /// Pause `vm` and put its snapshot into `dir`, whole and flushed. The VM stays as it is: paused, or
 /// after an error, also when it was called off, perhaps still running. The error [`Hung`] means that
-/// it can't be resumed.
+/// it isn't to be resumed, only stopped.
 pub(crate) async fn take_snapshot(
     vm: &VmInstance,
     dir: &Path,
@@ -270,10 +270,15 @@ pub(crate) async fn take_snapshot(
         }
         r
     })?;
+    let copied = async {
+        let r = timeout(COPY_LIMIT, copy).await;
+        r.context("the disk is too slow")?
+            .context("the copy died")?
+    };
     tokio::select! {
         biased;
         () = calls.off.cancelled() => bail!("wanted again"),
-        r = timeout(COPY_LIMIT, copy) => r.context("the disk is too slow")?.context("the copy died")?,
+        r = calls.within_grace(copied) => r,
     }
 }
 

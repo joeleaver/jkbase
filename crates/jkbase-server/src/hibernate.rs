@@ -34,7 +34,7 @@ pub(crate) enum Why<'a> {
         l4_plane: Option<&'a Arc<jkbase_proxy::l4_plane::L4Plane>>,
     },
     /// Shutdown, over quota, the L4 kill switch: it stops, asleep or without a snapshot, whatever is
-    /// connected to it, and within about a minute unless it was falling asleep already.
+    /// connected to it, and within about a minute.
     MustStop,
 }
 

@@ -300,8 +300,9 @@ impl VmInstance {
     /// happen to fit isn't safe: what a save then reads may be the registers from an earlier one, a
     /// snapshot that looks whole and isn't.
     ///
-    /// A process that adopts the VM starts without this knowledge and learns it the same way: the
-    /// first vCPU with a surplus answers the next pause with what it said to the last resume.
+    /// A process that adopts the VM starts without this knowledge and learns it the same way: a vCPU
+    /// answers the next pause with what it said to an earlier request, or if that happens to be a
+    /// pause too, the save after it, which then fails.
     pub fn out_of_step(&self) -> bool {
         self.out_of_step.load(Ordering::Relaxed)
     }
