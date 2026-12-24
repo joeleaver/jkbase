@@ -150,12 +150,21 @@ fn leave(lab: &Lab, way: Way) {
             Default::default(),
             Default::default(),
         ));
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        while !handles_sigterm() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         // SAFETY: no pointers.
         unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
         going.await.unwrap();
     });
     std::process::exit(0);
+}
+
+fn handles_sigterm() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
+    let caught = u64::from_str_radix(caught.unwrap().trim(), 16).unwrap();
+    caught & 1 << (libc::SIGTERM - 1) != 0
 }
 
 /// What this process sees of the app, whichever server runs.
@@ -199,7 +208,8 @@ impl Seen {
     /// Never two Firecrackers that can write the disk, nor one that begins while another's loop is
     /// still bound, whose last pages may not be written yet.
     fn watch(&self, dir: &Path, id: &str) {
-        let mut had: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+        // All there ever were: one that changes devices may have none for a moment.
+        let mut had = BTreeSet::new();
         while !self.ended.load(SeqCst) {
             let mut have = BTreeMap::new();
             for (pid, _) in rootfs_cas::list_runtime_firecrackers(&dir.join("run")) {
@@ -207,7 +217,7 @@ impl Seen {
                 if open.is_empty() {
                     continue;
                 }
-                if !had.contains_key(&pid) {
+                if had.insert(pid) {
                     let bound = lab::loops(&lab::img(dir, id));
                     if bound.iter().any(|l| !open.contains(l)) && writable(pid) == open {
                         self.wrong(format!("{pid} began on {open:?} with {bound:?} bound"));
@@ -218,7 +228,6 @@ impl Seen {
             if have.len() > 1 {
                 self.wrong(format!("two writers: {have:?}"));
             }
-            had = have;
             std::thread::sleep(Duration::from_millis(3));
         }
     }
