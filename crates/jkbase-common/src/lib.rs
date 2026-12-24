@@ -27,6 +27,7 @@ pub mod mail_inbound;
 pub mod mail_marketing;
 /// Managed mailboxes: what the server and a `.mail` VM's agent agree on.
 pub mod mailbox;
+pub mod needs;
 pub mod routing;
 /// Which deployment each project serves: the proxy's version table (static edge, Part A).
 pub mod served_deployment;

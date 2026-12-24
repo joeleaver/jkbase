@@ -156,8 +156,10 @@ else
     cd "$JKBASE_DIR"
 fi
 
+source tools/judge-server-build.sh
 echo "Building jkbase-server..."
 cargo build --release -p jkbase-server -p jkbase-cli 2>&1 | tail -3
+judge_server_build
 
 echo "Building jkbase-agent (musl)..."
 cargo build --release -p jkbase-agent --target x86_64-unknown-linux-musl 2>&1 | tail -3
@@ -351,6 +353,8 @@ WantedBy=multi-user.target
 SERVICE
 
 sudo systemctl daemon-reload
+# Judges each build before it starts (docs/start-check.md).
+sudo "$JKBASE_DIR/tools/install-start-check.sh"
 # enable (NOT --now): on a box where an old in-process server still holds :80/:443, starting the
 # socket now would fail EADDRINUSE. The service's Requires= pulls the sockets in during its OWN
 # start job (after any prior stop frees the ports); thereafter they stay bound across every restart.
