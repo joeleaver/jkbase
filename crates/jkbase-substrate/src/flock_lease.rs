@@ -230,6 +230,28 @@ mod tests {
         d
     }
 
+    /// Seen without a write, and without taking it from anybody.
+    #[tokio::test]
+    async fn a_look_whether_it_is_held_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            FlockLease::open(dir.path(), "a").unwrap(),
+            FlockLease::open(dir.path(), "b").unwrap(),
+        );
+        let ttl = Duration::from_secs(30);
+        assert!(!b.is_held("p", "b", ttl).await.unwrap());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let token = a.acquire("p", "a", ttl).await.unwrap();
+        assert!(b.is_held("p", "b", ttl).await.unwrap());
+        a.renew(&token, ttl).await.unwrap();
+        a.release(&token).await.unwrap();
+        assert!(!b.is_held("p", "b", ttl).await.unwrap());
+        assert_eq!(
+            a.acquire("p", "a", ttl).await.unwrap().epoch,
+            token.epoch + 1
+        );
+    }
+
     #[tokio::test]
     async fn epochs_are_monotonic_across_acquire_release() {
         let l = FlockLease::open(tmp("mono"), "node-a").unwrap();
