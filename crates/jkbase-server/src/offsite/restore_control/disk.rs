@@ -248,8 +248,10 @@ impl Placing {
         for s in all {
             let to = aside.join(&s.path);
             let dir = to.parent().context("no directory")?;
-            if !dir.exists() {
-                self.make_dir(dir.to_path_buf())?;
+            // Outermost first, each noted to be taken back.
+            let missing: Vec<_> = dir.ancestors().take_while(|d| !d.exists()).collect();
+            for d in missing.into_iter().rev() {
+                self.make_dir(d.to_path_buf())?;
             }
             self.rename(data.join(&s.path), to)
                 .context("setting another project's files aside")?;
