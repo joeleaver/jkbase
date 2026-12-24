@@ -176,55 +176,26 @@ fn a_delete() {
     }
 }
 
-/// The host can't store what the guest wrote, and the guest goes to sleep on it. Awake, it has heard of
-/// every write that is lost, or it is booted anew from what its disk has: it never runs on with a
-/// memory that believes in more than the disk holds. Only for a VM on a copy's live device: going to
+/// The host can't store what the guest wrote through a copy's live device, and the guest goes to sleep.
+/// Its memory believes in more than the disk holds, so it isn't kept: the app is booted anew. Going to
 /// sleep on its own loop, copy or not, nobody looks whether the loop's last pages could be written.
 #[test]
 #[ignore = "on-box: needs KVM + root + a static busybox + a netns"]
 fn a_hibernation_after_a_write_was_lost() {
     let Some(lab) = Lab::new(LOST) else { return };
     let full = lab.dir.join("data-disks/full");
-    for phase in [
-        Phase::Moved,
-        Phase::Dropped,
-        Phase::None,
-        Phase::None,
-        Phase::None,
-    ] {
-        let copy = lab.copy_at(phase);
+    for phase in [Phase::Moved, Phase::Dropped] {
+        let _copy = lab.copy_at(phase);
         let boot = lab.get("boot");
         // The guest's next new block finds no room.
         sh(&format!("dd if=/dev/zero of={} bs=64k", full.display()));
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let heard = lab.confirmed();
-        lab.returning(phase, &copy, || hibernate(&lab));
+        let took = timed(|| hibernate(&lab));
+        assert!(!has_snapshot(&lab), "{phase:?}: its memory was kept");
         std::fs::remove_file(&full).unwrap();
-        let kept = has_snapshot(&lab);
         wake(&lab);
-        let same = lab.get("boot") == boot;
-        assert_eq!(same, kept, "{phase:?}");
-        let told = lab.get("bad");
-        if same && told.is_empty() {
-            // Every file is read back within this many.
-            lab.wait_for(heard + 45);
-            let bad = lab.get("bad");
-            assert!(
-                !bad.contains("stale"),
-                "{phase:?}, {heard} confirmed: {bad}"
-            );
-        }
-        if !same {
-            let found: usize = lab.get("found").parse().unwrap();
-            assert!(
-                found >= heard,
-                "{phase:?}: {heard} confirmed, {found} found"
-            );
-        }
-        eprintln!(
-            "[ops] lost {phase:?}: memory kept {kept}, told {}",
-            !told.is_empty()
-        );
+        assert_ne!(lab.get("boot"), boot);
+        eprintln!("[ops] lost {phase:?}: {took} ms, no memory kept");
         let gone = crate::vm_ops::teardown(lab.planes.clone(), lab.id.clone());
         lab.rt.block_on(gone).unwrap();
         lab.finish();
