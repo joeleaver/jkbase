@@ -97,11 +97,11 @@ and how to reach it are in memory, not here), never on prod. Compiling and ordin
 anywhere.
 
 Before a VM test, write down what decision its result could change; none, don't run it. One pass;
-repeat only a failure the code can't explain. No lab timings as forecasts for prod, no kill marathons.
+rerun only to confirm a fix or when the code can't explain a failure. No lab timings as forecasts for prod, no kill marathons.
 Stop VMs and delete their disks when the run ends. Put these rules in every agent's brief.
 
 `tools/dev` is the idempotent, pin-aware bootstrap for that host (`preflight deps assets rust kernel
-toolchains baselayers net all doctor test`; `--check` for a dry run); `tools/dev test` builds a real
+rootfs toolchains baselayers net all doctor test`; `--check` for a dry run); `tools/dev test` builds a real
 app in a microVM and curls it for HTTP 200. Prod target and deploy flow are recorded in memory too.
 
 ## Conventions
