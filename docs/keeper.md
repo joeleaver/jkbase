@@ -43,8 +43,28 @@ another day. Meanwhile the newest copy that is still called good is kept as well
 good and every one without a verdict.
 The copies of an item that is retired aren't checked again: one that lost a file stays bad until it is deleted.
 
-This is remembered in the keeper's notes, and where those are lost or couldn't be saved, taken from the last report. Only if neither
-could be written on the day of the loss, and the file is back the next day, is the loss forgotten.
+That a copy lost a file is remembered in the keeper's notes, and where those are lost or couldn't be saved, taken from the last report. If
+neither could be written on the day of the loss, the next paragraph still holds.
+
+**A file that was gone is read again,** whole, before a copy naming it is called good: what came back under its name may be something else.
+Otherwise a project's parts are read back once a year. The state directory's `parts` file remembers every part and main file that was
+read. A run whose listing is whole marks there each one the listing lacks, before anything tells of the loss. The mark
+goes by the file alone, so it doesn't matter whether the copy's record or part list was gone too or couldn't be read, on which day each
+comes back, whether that run was killed later, or whether the notes are lost. Once a marked file is listed again, every copy that names it is told
+bad until a check, which reads that file and no other part that was there all along (the main file is read by every check). A copy whose part
+list can't be fetched that day gets no verdict while anything is marked, and something nearly always is: also what the keeper itself deleted.
+That means unknown, not bad: the server takes nothing back for it for three days (below). A mark stays until the file is read, or for 40 days, longer than any lock the keeper sets.
+
+What this can't see:
+
+- A file gone and back between two whole listings. A listing that failed or isn't whole marks nothing, nor does a run killed before that.
+- A loss if the `parts` file is lost, or can't be read or marked: then it is removed, the report says so, and all parts are read again, each at its copy's next check.
+  A copy that shows the loss is told bad all the same, but one whose record was gone too may be called good until that check. For an older
+  copy that was good none is due, so there it may last as long as the copy.
+- A record that comes back after more than 40 days in which no run saw everything: the mark has gone, and the old verdict may not have.
+
+A listing that is wrongly empty, and taken for whole, marks everything: every copy is bad until all is read again, which may take many
+days of `check_gib_per_day`.
 
 **A copy of more than 3 million files** is more than this keeper has the memory to check. It gets no verdict, and the report says so.
 Waiting doesn't help. It is a copy that never gets a verdict (below): nothing is lost by it and nobody else's deletions wait, but while the
@@ -118,6 +138,11 @@ Customers may have any number of databases, and a check that comes to nothing ca
 So how long an owner waits depends on how many others have something due, and never on how many databases those have: usually it is the
 same day, at the very worst two days for each other owner and two more. Accounts aren't limited, so one person with many counts as
 many owners. An item whose records name no owner, as those of a project without one, counts as an owner.
+
+That is how long an owner waits for a turn. If copies of an item were lost and are whole again, its turns go to those too, so its newest copy
+can wait longer, a few weeks if every day is full. It does get its check. A copy that is whole again can take longer still to be good: files that
+were gone are read first, and what of that doesn't fit in one turn waits for the item's next turn for such copies, a week later if every
+day is full. With room for one check a day, an older copy with one lost part was good after two weeks instead of one.
 
 If the time isn't enough, the report says how many items are overdue for a check, and which, with for how many days, as far as there is
 room. Then raise `check_hours_per_day` or `check_gib_per_day`. Until its turn comes, an item keeps every copy that might be the good one.
@@ -290,7 +315,7 @@ passed over in silence could be the one you meant. The error names the entry.
   copies whose row in its catalogue names it. Rows from before that was kept don't: a file lost from such a copy shows only when
   the keeper finds the copy bad.
 - **Good is what the last whole report calls good.** A copy that one gives no verdict on is unknown until the next one does.
-  **A report that couldn't see everything** (a listing cut short, a record not served) takes nothing back by leaving a copy
+  **A report that couldn't see everything** (a listing cut short, a record or part list not served) takes nothing back by leaving a copy
   out: a good one stays good until such reports have gone on for three days, so a copy really missing isn't called good for
   long. If a report says that it went, or is about to, that ends it at once. One found bad stays bad until a later check finds it good.
 - **A run that deletes writes two reports.** The server may see both, only the second, or, if the run was cut off, only the

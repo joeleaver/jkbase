@@ -376,7 +376,9 @@ pub fn report(
         gone_others: gone.others,
         deleting,
         listed: (inv.nightly_listed && fits).then(|| FileIds::new(left)),
-        kept: (inv.nightly_listed && inv.hourly_listed && inv.gaps.is_empty()).then(|| Kept {
+        // With it the server takes a copy without a verdict for one no longer good. While a part
+        // list can't be fetched, that may only be unknown ([`crate::losses::as_listed`]).
+        kept: (inv.whole() && inv.hourly_listed).then(|| Kept {
             nightly: held(inv, Side::Nightly),
             hourly: held(inv, Side::Hourly),
         }),

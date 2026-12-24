@@ -20,6 +20,8 @@ A project's managed database isn't part of it: `jkbase-server restore-db` brings
 - Disk, on the filesystem of `<data-dir>/objectstore`. The replaced store is kept, so there must be room for the
   copy beside it. See "Disk" below.
 - Run it as the server's user (root in production), with the server's own configuration files.
+- Use a `jkbase-server` **at least as new as** the server that sent the copies. The records of newer copies say whose
+  they are, and an older build refuses such a record as one it can't read. The copy is fine: use a newer build.
 
 ## Disk
 

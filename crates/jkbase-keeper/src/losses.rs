@@ -35,6 +35,22 @@ pub fn note(n: &mut Notes, inv: &Inventory, now: Option<u64>) {
     }
 }
 
+/// Note the copies told good that name a file which was gone and hasn't been read since: the loss
+/// itself may not have shown whose it was. Dated so that a check in this run counts.
+pub fn distrust(n: &mut Notes, inv: &Inventory, now: Option<u64>) {
+    for c in inv.copies.iter().filter(|c| c.side == Side::Nightly) {
+        let note = n.copies.get(&c.name).filter(|k| k.lost.is_none());
+        let good = note.and_then(|k| k.checked.as_ref()).filter(|c| c.good);
+        if let Some(after) = good.map(|c| c.unix + 1)
+            && inv.reread.concerns(inv, c)
+        {
+            let at = now.map_or(after, |now| after.max(now - 1));
+            let why = "a file it names was gone, and hasn't been read since";
+            seen(n, &c.name, at, why);
+        }
+    }
+}
+
 /// `copy` lacks something now.
 pub fn seen(n: &mut Notes, copy: &CopyName, now: u64, why: &str) {
     let lost = &mut n.copies.entry(copy.clone()).or_default().lost;
@@ -99,7 +115,8 @@ pub fn is_turn(inv: &Inventory, item: &Item, n: &Notes, now: u64, i: u32) -> boo
 }
 
 /// The notes as a report tells them. A copy that seems to have lost something, in a listing that
-/// isn't whole and so doesn't say, has no verdict.
+/// isn't whole and so doesn't say, has no verdict. Nor has one that may name a file to be read
+/// again; the report then says that it didn't see everything, so the server takes nothing back.
 pub fn as_listed(notes: &Notes, inv: &Inventory) -> Notes {
     let mut out = notes.clone();
     for c in inv.copies.iter().filter(|c| c.side == Side::Nightly) {
@@ -112,7 +129,9 @@ pub fn as_listed(notes: &Notes, inv: &Inventory) -> Notes {
                 unix: l.seen,
                 why: Some(l.why.clone()),
             });
-        } else if note.checked.as_ref().is_some_and(|c| c.good) && inv.fault(c).is_some() {
+        } else if note.checked.as_ref().is_some_and(|c| c.good)
+            && (inv.fault(c).is_some() || inv.reread.may_concern(inv, c))
+        {
             note.checked = None;
         }
     }

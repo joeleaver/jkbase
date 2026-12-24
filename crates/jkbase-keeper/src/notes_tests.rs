@@ -93,8 +93,8 @@ fn a_part_is_fresh_for_most_of_a_year() {
     let store = Store::new(d.path());
     let (early, late) = ([255; 16], [0; 16]);
     let mut log = store.parts(NOW).unwrap();
-    log.add(early).unwrap();
-    log.add(late).unwrap();
+    log.add(early, early).unwrap();
+    log.add(late, late).unwrap();
     assert!(log.is_fresh(&early) && !log.is_fresh(&[1; 16]));
     // A torn last entry is dropped, and what follows it still reads.
     drop(log);
@@ -103,7 +103,7 @@ fn a_part_is_fresh_for_most_of_a_year() {
     bytes.extend_from_slice(&[9; 11]);
     std::fs::write(&path, bytes).unwrap();
     let mut log = store.parts(NOW + DAY).unwrap();
-    log.add([3; 16]).unwrap();
+    log.add([3; 16], [3; 16]).unwrap();
     let fresh = |days: u64| {
         let copy = tempfile::tempdir().unwrap();
         std::fs::copy(&path, copy.path().join("parts")).unwrap();
@@ -175,4 +175,65 @@ fn a_check_without_a_verdict_is_remembered_until_one_comes() {
     let old = r#"{"checked":null,"ever_good":false,"locked_until":7}"#;
     let old: CopyNote = serde_json::from_str(old).unwrap();
     assert_eq!((old.locked_until, old.unsure), (7, None));
+}
+
+#[test]
+fn the_log_forgets_lost_parts_or_everything() {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::new(d.path());
+    let path = d.path().join("parts");
+    let (kept, lost) = ([1; 16], [2; 16]);
+    let there = [kept].into();
+    let one = || store.mark_lost(Some(&there), Some(NOW)).unwrap().0;
+    // Nothing is there yet.
+    assert!(one().is_empty());
+    let write = |id: [u8; 16]| {
+        let mut log = store.parts(NOW).unwrap();
+        log.add(kept, kept).unwrap();
+        log.add(id, lost).unwrap();
+    };
+    let fresh = || {
+        let log = store.parts(NOW).unwrap();
+        [kept, lost].map(|p| log.is_fresh(&p))
+    };
+    write(lost);
+    assert!(store.mark_lost(None, Some(NOW)).unwrap().0.is_empty());
+    assert_eq!(fresh(), [true, true]);
+    assert_eq!(one(), [lost].into());
+    assert_eq!(fresh(), [true, false]);
+    // It stays marked, whatever a later listing shows, until it is read again under any id.
+    assert_eq!(store.mark_lost(None, None).unwrap().0, [lost].into());
+    write([3; 16]);
+    for _ in 0..2 {
+        assert!(store.mark_lost(None, None).unwrap().0.is_empty());
+        assert_eq!(fresh(), [true, false]);
+    }
+    write(lost);
+    assert_eq!(fresh(), [true, true]);
+    // A log that can't be read may name what was lost.
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("parts", &path).unwrap();
+    assert!(store.mark_lost(None, Some(NOW)).is_err());
+    let (marked, removed) = store.mark_lost(Some(&there), Some(NOW)).unwrap();
+    assert!(marked.is_empty() && removed.is_some());
+    assert_eq!(fresh(), [false, false]);
+}
+
+/// Longer than a lock runs, also if the clock was wrong the day it was made; and one read too
+/// long ago can still be marked.
+#[test]
+fn a_mark_lasts_forty_days() {
+    let later = NOW + 400 * DAY;
+    for now in [Some(later), None] {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(d.path());
+        store.parts(NOW).unwrap().add([1; 16], [2; 16]).unwrap();
+        let marked = |day: u64| {
+            store.parts(later + day * DAY).unwrap();
+            store.mark_lost(None, None).unwrap().0.len()
+        };
+        assert_eq!(marked(0), 0);
+        store.mark_lost(Some(&HashSet::new()), now).unwrap();
+        assert_eq!([0, 39, 40].map(marked), [1, 1, 0]);
+    }
 }
