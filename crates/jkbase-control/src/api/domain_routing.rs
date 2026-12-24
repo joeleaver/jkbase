@@ -3,34 +3,63 @@
 
 use super::*;
 
-/// Insert an Active domain into the in-memory maps. Adds to `routes` only when
-/// the owning project is already running (its primary key is present), so we
-/// never point traffic at a hibernated VM's stale IP.
+/// Bring `host`'s entries in the in-memory maps in line with its row, which the caller has just changed.
+/// The row is read with both maps held (the routing table first, as everywhere), not taken from the
+/// caller: it may be gone or another project's since. Whether the host is Active.
+///
+/// It gets a route only while its project runs (the primary key is present), so we never point traffic
+/// at a hibernated VM's stale IP.
+async fn sync_host(state: &AppState, host: &str) -> bool {
+    let mut routes = match &state.routing_table {
+        Some(rt) => Some(rt.write().await),
+        None => None,
+    };
+    let mut map = match &state.domain_map {
+        Some(dm) => Some(dm.write().await),
+        None => None,
+    };
+    let row = state.store.get_domain(host).unwrap_or_else(|e| {
+        tracing::error!(host, error = %e, "domain row unreadable; the host isn't served");
+        None
+    });
+    let active = row.filter(|r| r.status == DomainStatus::Active);
+    let mut ip = None;
+    if let Some(r) = &active {
+        // The primary key of a project that gave up its primary host may be another project's.
+        let own_key = map
+            .as_ref()
+            .and_then(|m| m.get(&r.project_id))
+            .is_none_or(|t| t.project_id == r.project_id);
+        let table = routes.as_ref().filter(|_| own_key);
+        ip = table.and_then(|t| t.get(&r.project_id)).cloned();
+    }
+    if let Some(map) = &mut map {
+        match &active {
+            Some(r) => map.insert(host.to_string(), r.target()),
+            None => map.remove(host),
+        };
+    }
+    if let Some(table) = &mut routes {
+        match ip {
+            Some(ip) => table.insert(host.to_string(), ip),
+            None => table.remove(host),
+        };
+    }
+    active.is_some()
+}
+
+/// Serve a host whose row was just made Active.
 pub(super) async fn activate_domain(state: &AppState, record: &DomainRecord) {
-    if let Some(ref dm) = state.domain_map {
-        dm.write()
-            .await
-            .insert(record.host.clone(), record.target());
-    }
-    if let Some(ref rt) = state.routing_table {
-        let mut table = rt.write().await;
-        if let Some(ip) = table.get(&record.project_id).cloned() {
-            table.insert(record.host.clone(), ip);
-        }
-    }
+    sync_host(state, &record.host).await;
 }
 
 /// Drop a released host from routing AND its cert, so a removed domain (notably a
 /// wildcard, whose cert covers every label under its base) is neither served nor renewed.
 pub(super) async fn deactivate_host(state: &AppState, host: &str) {
-    if let Some(ref dm) = state.domain_map {
-        dm.write().await.remove(host);
-    }
-    if let Some(ref rt) = state.routing_table {
-        rt.write().await.remove(host);
-    }
+    let taken_over = sync_host(state, host).await;
     // Bare labels are platform subdomains (covered by the platform wildcard) — no cert.
-    if host.contains('.')
+    if !taken_over
+        && host.contains('.')
         && let Some(ref remove) = state.cert_remove
     {
         remove(host.to_string());
