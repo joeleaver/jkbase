@@ -87,8 +87,8 @@ async fn fence_as_tenant(tap_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pin a VM's `mac` to its bridge port. Like the source guard it needs no teardown: a slot's MAC is always behind the same TAP, and the entry goes
-/// with the device. Idempotent.
+/// Pin a VM's `mac` to its bridge port. Like the source guard it needs no teardown: a slot's MAC is
+/// always behind the same TAP, and the entry goes with the device. Idempotent.
 async fn pin_to_port(tap_name: &str, mac: &str) -> Result<()> {
     let pin = ["fdb", "replace", mac, "dev", tap_name];
     run_cmd(
