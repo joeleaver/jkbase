@@ -38,6 +38,7 @@ fn summary() -> BackupSummary {
             copy: LastCopy::Current,
             ..FilesWaiting::default()
         }),
+        disk: None,
     }
 }
 
