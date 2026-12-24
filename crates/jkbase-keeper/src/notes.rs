@@ -12,6 +12,7 @@
 //! kept aside for a person, not overwritten.
 
 use crate::growth::{Baseline, Growth};
+use crate::line::Spot;
 use crate::rules::{Known, Looks, Verdicts};
 use crate::steps::step;
 use crate::view::{Inventory, ListState};
@@ -36,6 +37,17 @@ pub struct Checked {
     pub why: Option<String>,
 }
 
+/// Checks of a copy that came to nothing, with none since that came to a verdict. Noted before each
+/// begins ([`Notes::begin`]), as one that gets the run killed has no other way to be known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unsure {
+    pub since: u64,
+    pub last: u64,
+    /// Why the last did.
+    pub why: String,
+}
+
 /// A copy a listing showed without something it needs ([`crate::losses`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,8 +55,6 @@ pub struct Lost {
     /// The last run that saw it so: what the server was told, and when.
     pub seen: u64,
     pub why: String,
-    /// The last try to check it that came to nothing, or is under way.
-    pub tried: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +65,8 @@ pub struct CopyNote {
     /// Its lock as this program last saw or set it: until then nobody can have deleted it, so
     /// a listing without it isn't the bucket's.
     pub locked_until: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsure: Option<Unsure>,
     /// Until a later check ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost: Option<Lost>,
@@ -71,9 +83,21 @@ pub struct Notes {
     /// Every copy last listed in the nightly bucket.
     #[serde(with = "as_list")]
     pub copies: HashMap<CopyName, CopyNote>,
-    /// When each item was last tried, whatever came of it: the longest untried goes first.
+    /// When each item was last tried, whatever came of it: of an owner's, the longest untried
+    /// goes first.
     #[serde(with = "as_list")]
     pub tried: HashMap<Subject, u64>,
+    /// The line for checks ([`crate::line`]), the lowest place first, and the last one given.
+    #[serde(with = "as_list", default)]
+    pub line: HashMap<Spot, u64>,
+    #[serde(default)]
+    pub places: u64,
+    /// Items whose check was due and not done, and the first run that didn't get to it.
+    #[serde(with = "as_list", default)]
+    pub waiting: HashMap<Subject, u64>,
+    /// When one of each item's copies that are whole again last had a turn ([`crate::losses`]).
+    #[serde(with = "as_list", default)]
+    pub returned: HashMap<Subject, u64>,
     pub growth: Growth,
     /// Copies in either bucket that name a damaged part list, and how often that was seen.
     #[serde(with = "as_list", default)]
@@ -115,6 +139,10 @@ impl Notes {
             rebuilding: true,
             copies: HashMap::new(),
             tried: HashMap::new(),
+            line: HashMap::new(),
+            places: 0,
+            waiting: HashMap::new(),
+            returned: HashMap::new(),
             growth: Growth::default(),
             unread: HashMap::new(),
             since: HashMap::new(),
@@ -125,6 +153,7 @@ impl Notes {
         let known = |n: &CopyNote| Known {
             good: n.checked.as_ref().map(|c| c.good),
             ever_good: n.ever_good,
+            unsure: n.unsure.is_some(),
             lost: n.lost.is_some(),
             unread: None,
         };
@@ -144,7 +173,47 @@ impl Notes {
         n.ever_good |= checked.good;
         n.lost.take_if(|l| l.seen < checked.unix);
         n.checked = Some(checked);
+        n.unsure = None;
     }
+
+    /// A check of `copy` ended without a verdict. The one it had, if any, stands.
+    pub fn unsure(&mut self, copy: &CopyName, now: u64, why: String) {
+        let n = self.copies.entry(copy.clone()).or_default();
+        let since = n.unsure.as_ref().map_or(now, |u| u.since);
+        let last = now;
+        n.unsure = Some(Unsure { since, last, why });
+    }
+
+    /// A check of `copy` begins: it came to nothing, until it ends otherwise. `returned`: it is
+    /// its item's turn for one that is whole again.
+    pub fn begin(&mut self, subject: Subject, copy: &CopyName, returned: bool, now: u64) -> Before {
+        let note = self.copies.get(copy);
+        let before = Before {
+            unsure: note.and_then(|n| n.unsure.clone()),
+            returned: returned.then(|| self.returned.insert(subject, now)),
+        };
+        self.unsure(copy, now, "the keeper was stopped while checking it".into());
+        before
+    }
+
+    /// The check [`begin`](Self::begin) noted was no try of the copy; and with `turn`, no turn.
+    pub fn undo(&mut self, subject: Subject, copy: &CopyName, before: Before, turn: bool) {
+        if let Some(n) = self.copies.get_mut(copy) {
+            n.unsure = before.unsure;
+        }
+        if let Some(was) = before.returned.filter(|_| turn) {
+            match was {
+                Some(t) => self.returned.insert(subject, t),
+                None => self.returned.remove(&subject),
+            };
+        }
+    }
+}
+
+/// What the notes said before a check began.
+pub struct Before {
+    unsure: Option<Unsure>,
+    returned: Option<Option<u64>>,
 }
 
 /// The state directory's files.
@@ -380,6 +449,7 @@ pub fn follow(n: &mut Notes, listed: &HashMap<CopyName, u64>, subjects: &[Subjec
     let subjects: HashSet<&Subject> = subjects.iter().collect();
     n.tried.retain(|s, _| subjects.contains(s));
     n.since.retain(|s, _| subjects.contains(s));
+    n.returned.retain(|s, _| subjects.contains(s));
 }
 
 /// Count this look at the copies that name a damaged part list. Lists that could be read end

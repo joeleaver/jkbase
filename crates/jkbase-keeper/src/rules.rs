@@ -3,10 +3,13 @@
 //!
 //! **Kept.** Every copy for its bucket's days after its upload, whatever is known about it. And,
 //! of each item that isn't retired, forever ([`Keep::Always`]): its newest good copy; or, while
-//! none is good, the newest, the newest not found bad, and the newest that was ever good (a
-//! verdict can be wrong, and that one is the likeliest to restore). A good copy seen without a file
-//! since its check ([`crate::losses`]) is told bad, and may be: until a new check says, it is kept,
-//! and so is what would be if it were not there.
+//! none is good, the newest, the newest not found bad, the newest that was ever good (a
+//! verdict can be wrong, and that one is the likeliest to restore), and every one that has had no
+//! verdict ([`Item::held`]): any of them may be the only one that restores. A later good copy
+//! lets them all go; so does a person, one by one, in `discard_records`. Not held are copies of
+//! a kind this keeper can't check, or each new kind would pile up until the next update.
+//! A good copy seen without a file since its check ([`crate::losses`]) is told bad, and may be:
+//! until a new check says, it is kept, and so is what would be if it were not there.
 //!
 //! **Extended.** Nightly copies only, with every file they name, to the day each may go; never
 //! beyond 30 days from now ([`MAX_AHEAD`]), as nobody can undo a lock.
@@ -50,7 +53,9 @@ pub struct Known {
     pub good: Option<bool>,
     /// Any check ever called it good.
     pub ever_good: bool,
-    /// Seen without a file it needs since that check, and so told bad.
+    /// Its last check came to nothing.
+    pub unsure: bool,
+    /// Seen without a file it needs since its check, and so told bad.
     pub lost: bool,
     /// If a part list it names was found damaged, every time it could be read since the first.
     pub unread: Option<Looks>,
@@ -93,6 +98,8 @@ pub type Verdicts = HashMap<CopyName, Known>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Keep {
     Until(u64),
+    /// For want of a verdict ([`Item::held`]), until one of the item is told good.
+    Held,
     Always,
 }
 
@@ -113,6 +120,12 @@ pub struct Item {
     pub told_good: Option<u32>,
     /// The newest ever called good: what the item would be restored from if all else failed.
     pub fallback: Option<u32>,
+    /// While none is told good: every copy without a verdict that may yet get one, oldest first.
+    pub held: Vec<u32>,
+    /// A check of one of its copies came to nothing. Until then the held ones only await their
+    /// turn, and their locks aren't extended: after lost notes that would be every copy there
+    /// is, kept a month longer for nothing.
+    pub tried: bool,
 }
 
 #[derive(Debug, Default)]
@@ -174,6 +187,14 @@ pub fn items(inv: &Inventory, verdicts: &Verdicts) -> BTreeMap<Subject, Item> {
         item.newest_good = last(&|i| known(i).good == Some(true));
         item.told_good = last(&|i| known(i).good == Some(true) && !known(i).lost);
         item.fallback = last(&|i| known(i).ever_good);
+        if item.told_good.is_none() {
+            let open = |i: &u32| {
+                let c = &inv.copies[*i as usize];
+                known(i).good.is_none() && !c.discarded && !c.uncheckable
+            };
+            item.tried = item.copies.iter().any(|i| known(i).unsure);
+            item.held = item.copies.iter().copied().filter(open).collect();
+        }
     }
     for (_, n) in live(&inv.notes, |n| n.gone) {
         let Some(item) = items.get_mut(&Subject::Item(n.item)) else {
@@ -215,10 +236,12 @@ fn keep(
             special.extend(newest.clone().next());
             special.extend(not_bad.into_iter().chain(item.fallback));
         }
-        for i in special {
+        let special = special.into_iter().map(|i| (i, Keep::Always));
+        let held = item.held.iter().map(|i| (*i, Keep::Held));
+        for (i, kept) in special.chain(held) {
             let slot = &mut keep[i as usize];
             let kept = match item.retired {
-                None => Keep::Always,
+                None => kept,
                 Some(t) => Keep::Until(t + Side::Nightly.days() * DAY),
             };
             *slot = (*slot).max(Some(kept));
@@ -244,6 +267,8 @@ fn extensions(inv: &Inventory, p: &mut Plan, now: u64) {
             let c = &inv.copies[i as usize];
             let until = match p.keep[i as usize] {
                 Some(Keep::Always) => now + MAX_AHEAD,
+                Some(Keep::Held) if item.tried => now + MAX_AHEAD,
+                Some(Keep::Held) => (c.at.uploaded + c.side.days() * DAY).min(now + MAX_AHEAD),
                 Some(Keep::Until(t)) => t.min(now + MAX_AHEAD),
                 None => continue,
             };

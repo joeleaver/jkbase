@@ -201,7 +201,9 @@ async fn a_dry_run_says_what_would_go_and_changes_nothing() {
         (files, s.objects.len(), s.extended.len(), s.deleted.len())
     };
     let before = state(&w);
-    let lines = crate::run::dry_run(&w.setup, w.now).await.unwrap();
+    let lines = crate::run::dry_run(&w.setup, Some(&w.reader), w.now)
+        .await
+        .unwrap();
     assert!(state(&w) == before, "a dry run changed something");
     let said = |what: String| lines.iter().any(|l| l.starts_with(&what));
     assert!(said("deletion is off".into()), "{lines:?}");

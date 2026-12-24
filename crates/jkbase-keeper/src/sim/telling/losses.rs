@@ -361,15 +361,16 @@ async fn many_copies_whole_again_have_one_turn() {
     w.database(ItemId::random(), "good other").await;
     let checker = Moody::default();
     let mut left = 10;
-    // The other has its weekly check besides.
-    for day in 0..12 {
+    // The other, new, joined at the back. It and the item's newest have weekly checks besides.
+    for day in 0..13 {
         let o = run(&w.setup, Some(&checker), w.now).await.unwrap();
         let took = checker.took();
         assert_eq!(took.len(), 1, "day {day}: {took:?}");
         let other = took[0] == "good other";
-        assert_eq!(other, day % 7 == 0, "day {day}: {took:?}");
+        assert_eq!(other, day % 7 == 1, "day {day}: {took:?}");
         let bad = o.report.verdicts.iter().filter(|v| !v.good).count();
-        left -= usize::from(!other);
+        assert!(day != 7 || took[0] == "good 9", "{took:?}");
+        left -= usize::from(!other && day != 7);
         assert_eq!(bad, left, "day {day}");
         w.tick(DAY);
     }
@@ -409,8 +410,10 @@ async fn checks_that_never_end_share_the_items_turns() {
     for day in 1..=28 {
         run(&w.setup, Some(&checker), w.now).await.unwrap();
         let took = checker.took();
-        assert_eq!(took.len(), 1, "day {day}: {took:?}");
-        if took[0] != "good 9" {
+        // The new one is tried daily, on those days second.
+        let new = took.last().is_some_and(|t| t == "good 9");
+        assert!(new && took.len() <= 2, "day {day}: {took:?}");
+        if took.len() == 2 {
             older.push((day, took[0].clone()));
         }
         w.tick(DAY);
@@ -666,11 +669,15 @@ async fn a_loss_ends_only_by_a_later_check() {
     losses::seen(&mut n, name, t, "gone");
     assert!(!due(&n, t) && due(&n, t + 1));
     // Where the newer copy is due too, that goes first until this one has waited a week; and one
-    // whose try that very run cut short goes on, but only then.
+    // whose try that very run cut short goes on. One that came to nothing waits another week.
     let week = t + 7 * DAY;
     assert!(!due(&n, week - DAY) && due(&n, week));
-    losses::tried(&mut n, name, Some(week));
-    assert!(due(&n, week) && !due(&n, week + 1) && due(&n, week + 7 * DAY));
+    let before = n.begin(c.copy.item, name, true, week);
+    let kept = n.clone();
+    n.undo(c.copy.item, name, before, true);
+    assert!(due(&n, week) && due(&n, week + 1));
+    n = kept;
+    assert!(!due(&n, week) && !due(&n, week + 1) && due(&n, week + 7 * DAY));
     let mut check = |unix| {
         let why = None;
         n.record(

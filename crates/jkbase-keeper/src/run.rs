@@ -13,7 +13,7 @@ use crate::rules::{self, Plan};
 use crate::steps::step;
 use crate::tell::{self, Intent, Said};
 use crate::view::{CLOCK_SLACK, Inventory, Side, plain};
-use crate::{alerts, checks, due, growth, losses, outbox, scan};
+use crate::{alerts, checks, due, growth, line, losses, outbox, scan};
 use anyhow::{Context, Result, ensure};
 use jkbase_backup::report::{CopyName, Deletion, KeeperReport, Subject, Versions};
 use std::collections::HashMap;
@@ -70,6 +70,7 @@ pub(crate) async fn run_by(
     let clock = clock_fault(s, &notes, now).await;
     let mut inv = scan::scan(s, work).await;
     inv.gaps.extend(no_scratch);
+    mark_uncheckable(&mut inv, checker);
     let sure_now = clock.is_none().then_some(now);
     let (earlier, unsettled) = tell::settle(before, &inv, sure_now);
     if !earlier.is_empty() {
@@ -113,6 +114,7 @@ pub(crate) async fn run_by(
     let mut last = Vec::new();
     if clock.is_none() && inv.whole() {
         notes::follow(&mut notes, &listed(&inv), &subjects(&plan), now);
+        line::follow(&mut notes, &inv, &plan.items);
         let opened = inv.unreadable.iter().all(|u| u.discarded);
         if notes.rebuilding && opened && due::all_checked(&inv, &plan, &notes) {
             notes.rebuilding = false;
@@ -146,7 +148,7 @@ pub(crate) async fn run_by(
         (said.alerts, more) = alerts::about_copies(&inv, &shown, &told, now);
         last.extend(more);
     }
-    let mut blocked = blocks(&inv, &notes, clock.as_ref(), timer);
+    let mut blocked = blocks(&inv, &plan, &notes, clock.as_ref(), timer);
     blocked.extend(uncounted);
     if rebuilding && !notes.rebuilding {
         blocked.push("every item has been checked again only now".into());
@@ -161,6 +163,8 @@ pub(crate) async fn run_by(
             last.push("more is due than one run may delete: the rest goes in later runs".into());
         }
     }
+    last.extend(alerts::unsure(&inv, &plan, &notes, now));
+    last.extend(alerts::overdue(&plan, &notes, now));
     last.extend(rules::unread(&inv, &verdicts, now).given_up);
     last.extend(odd_locks(&inv, now));
     if !inv.strangers.is_empty() {
@@ -276,17 +280,19 @@ fn keep(
 }
 
 /// What a run would extend and delete now, as lines to print. Changes nothing, here or there.
-pub async fn dry_run(s: &Setup, now: u64) -> Result<Vec<String>> {
+/// The `checker` is only asked what kinds it knows.
+pub async fn dry_run(s: &Setup, checker: Option<&dyn Checker>, now: u64) -> Result<Vec<String>> {
     let _lock = RunLock::take(&s.state_dir)?;
     let work = work_dir(&s.state_dir)?;
     let (notes, _) = Store::new(&s.state_dir).load(false)?;
     let timer = Clock::from(now);
     let clock = clock_fault(s, &notes, now).await;
     let mut inv = scan::scan(s, work.path()).await;
+    mark_uncheckable(&mut inv, checker);
     let verdicts = notes.verdicts();
     let plan = rules::plan(&inv, &verdicts, now);
     let mut out: Vec<String> = Vec::new();
-    for b in blocks(&inv, &notes, clock.as_ref(), &timer) {
+    for b in blocks(&inv, &plan, &notes, clock.as_ref(), &timer) {
         out.push(format!("deletion is blocked: {b}"));
     }
     if !s.deletion {
@@ -296,6 +302,12 @@ pub async fn dry_run(s: &Setup, now: u64) -> Result<Vec<String>> {
         let n = &inv.copies[*i as usize].name;
         crate::view::at(&n.record, &n.version_id)
     };
+    for i in plan.items.values().flat_map(|item| &item.held) {
+        out.push(format!(
+            "keep {}: it has no verdict, and no copy of its item is known to be good",
+            copy(i)
+        ));
+    }
     for (i, until) in &plan.extend_copies {
         out.push(format!("extend {} to {until}", copy(i)));
     }
@@ -352,14 +364,40 @@ async fn clock_fault(s: &Setup, notes: &Notes, now: u64) -> Option<String> {
     }
 }
 
+fn mark_uncheckable(inv: &mut Inventory, checker: Option<&dyn Checker>) {
+    let Some(checker) = checker else { return };
+    for c in &mut inv.copies {
+        c.uncheckable = !checker.knows(c.kind);
+    }
+}
+
 /// Every reason to delete nothing, but the switch.
-fn blocks(inv: &Inventory, notes: &Notes, fault: Option<&String>, clock: &Clock) -> Vec<String> {
+fn blocks(
+    inv: &Inventory,
+    plan: &Plan,
+    notes: &Notes,
+    fault: Option<&String>,
+    clock: &Clock,
+) -> Vec<String> {
     let mut why = rules::blocks(inv, &notes.verdicts(), clock.now());
     if let Some(c) = fault {
         why.push(format!("{c}; no lock was extended either"));
     }
     if notes.rebuilding {
-        why.push("not every item has been checked since the notes began".into());
+        let kinds = plan.items.values().any(|item| {
+            let mut copies = item.copies.iter().map(|i| &inv.copies[*i as usize]);
+            !due::settled(inv, item, notes) && copies.any(|c| c.uncheckable && !c.discarded)
+        });
+        let hint = match kinds {
+            true => {
+                ": copies of a kind this keeper can't check hold it up; update the keeper, or give \
+                 them up in discard_records"
+            }
+            false => "",
+        };
+        why.push(format!(
+            "not every item has been checked since the notes began{hint}"
+        ));
     }
     let mut there = listed(inv);
     // Listed, if not served: a gap, and no loss.

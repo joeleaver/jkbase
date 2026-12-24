@@ -148,3 +148,31 @@ fn a_failed_replace_leaves_nothing() {
     let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
     assert_eq!(left.len(), 1);
 }
+
+#[test]
+fn a_check_without_a_verdict_is_remembered_until_one_comes() {
+    let copy = CopyName {
+        record: "r/1".into(),
+        version_id: "v".into(),
+    };
+    let mut n = Notes::lost();
+    n.unsure(&copy, 100, "no room".into());
+    n.unsure(&copy, 200, "no memory".into());
+    let u = n.copies[&copy].unsure.clone().unwrap();
+    assert_eq!((u.since, u.last, u.why.as_str()), (100, 200, "no memory"));
+    let good = Checked {
+        good: true,
+        unix: 300,
+        why: None,
+    };
+    n.record(Subject::ControlStore, &copy, good.clone());
+    assert_eq!(n.copies[&copy].unsure, None);
+    // What it was found to be stands when a later check comes to nothing.
+    n.unsure(&copy, 400, "no room".into());
+    assert_eq!(n.copies[&copy].checked, Some(good));
+
+    // Notes from before this was kept.
+    let old = r#"{"checked":null,"ever_good":false,"locked_until":7}"#;
+    let old: CopyNote = serde_json::from_str(old).unwrap();
+    assert_eq!((old.locked_until, old.unsure), (7, None));
+}

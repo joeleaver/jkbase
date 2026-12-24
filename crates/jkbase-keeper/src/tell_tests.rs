@@ -33,6 +33,7 @@ fn copy(n: usize, days: u64, item: ItemId) -> CopyView {
         name,
         subject: Subject::Item(item),
         kind: CopyKind::Item(ItemKind::Files),
+        owner: None,
         misplaced: false,
         main: None,
         files: vec![],
@@ -40,6 +41,7 @@ fn copy(n: usize, days: u64, item: ItemId) -> CopyView {
         missing: 0,
         late: false,
         discarded: false,
+        uncheckable: false,
         gone: false,
     }
 }

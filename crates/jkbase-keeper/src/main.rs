@@ -3,7 +3,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use jkbase_keeper::keys::{KeyKind, new_key, public_key};
-use jkbase_keeper::{config, run};
+use jkbase_keeper::vm::VmChecker;
+use jkbase_keeper::{config, disk, run};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -42,6 +43,15 @@ enum Command {
         kind: KeyKind,
         file: PathBuf,
     },
+    /// Print the systemd drop-in that caps a unit's I/O on the spinning disks under these
+    /// directories; nothing if none of them spins. tools/install-keeper-check.sh installs it.
+    DiskLimits {
+        /// Whatever the disk is.
+        #[arg(long)]
+        always: bool,
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -58,6 +68,11 @@ fn start(command: Command) -> Result<ExitCode> {
     match command {
         Command::NewKey { kind, out } => println!("{}", new_key(kind, &out)?),
         Command::PublicKey { kind, file } => println!("{}", public_key(kind, &file)?),
+        Command::DiskLimits { always, dirs } => {
+            if let Some(text) = disk::drop_in("/sys".as_ref(), &dirs, always)? {
+                print!("{text}");
+            }
+        }
         Command::Run { config, dry_run } => return daily(&config, dry_run),
     }
     Ok(ExitCode::SUCCESS)
@@ -71,15 +86,18 @@ async fn daily(config: &std::path::Path, dry_run: bool) -> Result<ExitCode> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
+    let checker = VmChecker {
+        socket: setup.check_socket.clone(),
+        mem_mib: setup.check_mem_mib,
+        keep_free: setup.keep_free,
+    };
     if dry_run {
-        for line in run::dry_run(&setup, now).await? {
+        for line in run::dry_run(&setup, Some(&checker), now).await? {
             println!("{line}");
         }
         return Ok(ExitCode::SUCCESS);
     }
-    // The checker that opens copies in a throwaway microVM isn't part of this program yet, and
-    // nothing may stand in for it: `run` says so in its report and ends with an error.
-    let done = run::run(&setup, None, now).await?;
+    let done = run::run(&setup, Some(&checker), now).await?;
     tracing::info!(
         seq = done.report.seq,
         extended = done.extended,

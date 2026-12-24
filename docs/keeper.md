@@ -4,9 +4,8 @@ The server sends encrypted copies to the backup buckets and can only add to them
 separate program that extends their locks, checks them and deletes the old ones. Why it is built this way:
 [cold-storage-tier-design.md](cold-storage-tier-design.md), "The life of a copy" and "What the keeper trusts".
 
-**Status:** this version can't check copies yet. Checking opens tenants' data, which must happen in a throwaway
-microVM, and that part isn't in the program. Until it is, every run extends locks, deletes nothing, says so in its
-report, and ends with an error.
+Checking a copy opens tenants' data, which only ever happens in a throwaway microVM: "The check VM" below. It checks
+databases, files indexes and the control store. Disks and mail aren't in the backups yet.
 
 **Nobody is told by the keeper itself**, and the unit has no `OnFailure=`. The server reads the reports once it has
 `keeper_report_key`, and a check outside it must ask what it found: "What the server does with a report", below. Until both
@@ -17,7 +16,8 @@ are set up, look at `systemctl status jkbase-keeper` or the log, or add an `OnFa
 1. Lists both buckets: every version, its lock, every record, note and part list. Records come first, then everything,
    so that a copy arriving meanwhile is told from one with files missing.
 2. Extends locks: every kept copy, and all it names, to the day it may go. Never more than 30 days ahead.
-3. Checks copies, within the day's limits, the item that has waited longest first.
+3. Checks copies, within the day's limits (order: "Whose copies are checked first"). When the check of an item's newest copy comes
+   to nothing, the older one that has waited longest gets a try in the same run.
 4. Writes a signed report naming everything it is about to delete, with the day's alerts and email, then its own notes.
 5. Deletes what that report names, **if `deletion = true`** and nothing below blocks it.
 6. Writes a second report, of what really went, in place of the first.
@@ -35,31 +35,32 @@ the rest goes in later runs. Verdicts and alerts about the items known longest c
 
 **A copy that lost a file is bad the same day.** The report says so from the first run whose listing lacks the file, without
 waiting for the copy's next check. What is kept still goes by the checks, and deletion stops (below).
-Once the file is there again, the copy is due for a check and is good again if that opens it. The check takes its turn in the ordinary
-line, by how long the item has waited, so a sound copy may stay bad for some days longer; behind other copies of its item that are due,
+Once the file is there again, the copy is due for a check and is good again if that opens it. The check waits for its owner's turn like any
+other ("Whose copies are checked first"), so a sound copy may stay bad for some days longer; behind other copies of its item that are due,
 a week or more. Going first would let files that come and go keep everyone else's copies unchecked. Until that check the copy stays bad, as of the
-last run that missed something (or, if that run's clock was wrong, as of its last check). A check that comes to nothing is tried again.
-Meanwhile the newest copy that is still called good is kept as well, however old, and if there is none, every copy that was good.
+last run that missed something (or, if that run's clock was wrong, as of its last check). A check that comes to nothing is tried again
+another day. Meanwhile the newest copy that is still called good is kept as well, however old, and if there is none, every copy that was
+good and every one without a verdict.
 The copies of an item that is retired aren't checked again: one that lost a file stays bad until it is deleted.
 
 This is remembered in the keeper's notes, and where those are lost or couldn't be saved, taken from the last report. Only if neither
 could be written on the day of the loss, and the file is back the next day, is the loss forgotten.
 
 **A copy of more than 3 million files** is more than this keeper has the memory to check. It gets no verdict, and the report says so.
-Waiting doesn't help. Its newest copy is kept, and nothing else hangs on it, unless the project has no good copy when the notes are new
-or were lost: then all deletion waits for it, `discard_records` doesn't change that, and "not every item has been checked" stays.
-Nothing is lost by it, but old copies pile up. Build a keeper with a higher `MAX_PARTS` (`crates/jkbase-keeper/src/checks.rs`; about
+Waiting doesn't help. It is a copy that never gets a verdict (below): nothing is lost by it and nobody else's deletions wait, but while the
+project has no good copy its copies pile up. Build a keeper with a higher `MAX_PARTS` (`crates/jkbase-keeper/src/checks.rs`; about
 400 bytes a file) and raise `MemoryMax=` in its unit to match.
 
 **What it deletes:** a copy 30 days after its upload (2 days in the hourly bucket), but never the newest good copy of an
-item, or the newest if none has passed. (And if that good copy lost a file: above.) A deleted project's copies go 30 days after its retire note. A file goes when its
+item. While none has passed, or each that did has lost a file since, it keeps the newest and every copy that has had no verdict. A deleted
+project's copies go 30 days after its retire note. A file goes when its
 lock is over and no copy still in the bucket names it.
 
 **What stops all deletion** (locks are still extended, except when the clock is in doubt):
 
 | In the report | What to do |
 |---|---|
-| not every item has been checked since the notes began | Wait. On the first run, or after its notes were lost, it checks every item first. |
+| not every item has been checked since the notes began | Wait. On the first run, or after its notes were lost, every item gets its turn first; a check that comes to nothing counts as one. Copies of a kind this keeper can't check hold it up until you **update the keeper** or add them to `discard_records`. |
 | part of a listing or a lock couldn't be read | Nothing, if it is gone the next day. Otherwise check the key's permissions. |
 | a record can't be opened | It is damaged, junk, or written by a newer server: then **update the keeper**. Nobody knows what it names, so nothing at all is deleted. If you are sure it is worthless, add `name@version`, as the report gives it, to `discard_records`. The same goes for a retire note (`t/…`) and for an odd name. |
 | a copy names a **damaged** part list: it isn't there, or its bytes aren't what was sent | Nobody can restore that copy. Look for the cause. Deletion goes on by itself after 7 days in which at least 5 daily runs found it so and none could read it, or sooner if you add the copy to `discard_records`. The report names it daily for as long as the copy is there. |
@@ -79,9 +80,47 @@ seen to name.
 **Junk can stop deletion.** The server's key can upload anything, so a broken or broken-into server can write records nobody
 can open. That costs money, as old copies stay, but loses nothing. The alert names each object (the first 20, and how many).
 
-**A kind of copy this keeper can't check** is never called good or bad. Its newest copy is kept, older ones go after their 30
-days, and the report says so every day: update the keeper. After lost notes, such an item also holds up all deletion, since
-it can't be checked again.
+A copy that can't be checked (below) no longer counts as unchecked, and isn't tried again. The control store's copies can
+be named too: `control-store@version`.
+
+**A copy that never gets a verdict:** its check hangs, dies, runs out of memory, or the copy is of a format newer than this
+keeper. It is never called good or bad, and nothing is concluded from how often it was tried.
+
+- **Told:** the report has a line for each such item every day, with the newest such copy, the reason and since when, until a copy
+  of the item is good or you give those up.
+- **Kept:** while the item has no good copy, or only ones that lost a file since, all its copies without a verdict stay, also past their 30 days, as any of them may be
+  the only one that restores. The report says how many. Nobody else's deletions wait for that.
+- **It ends** when a check works: once a copy is good, the older ones go at their time, or up to 30 days later, when their locks run out:
+  a kept copy's lock is extended like the newest good one's, from the day a check of the item first came to nothing.
+  So mend the cause (update the keeper, give the VM more memory). If a database can't be checked at all, its copies pile up, one a day:
+  `run --dry-run` names each one kept for this, to add to `discard_records`. Its newest copy stays all the same.
+
+**A kind of copy this keeper can't check** at all is told daily too, but only its newest copy is kept; older ones go after their 30 days,
+or each new kind would pile up. On the first run, or after lost notes, it holds up all deletion, as an older copy may be the last good
+one: update the keeper, or add its copies to `discard_records`, which ends the wait and deletes nothing by itself.
+
+## Whose copies are checked first
+
+Customers may have any number of databases, and a check that comes to nothing can take ten minutes and more. So the order is:
+
+- **The control store first, every day.**
+- **Then the owners in turn, not their databases.** Everyone with something due stands in one line. A turn is 1/24 of the day's hours
+  or bytes, and what was under way at its end; then its owner goes to the back. New owners join at the back. An owner's items go by
+  how long they have waited.
+- **Within an item,** a copy that lost a file and is whole again comes after the others that are due. Once it has waited a week it goes
+  before them, one such copy a week.
+- **Large copies get through.** One item gets no more than a quarter of the day until the others had their turn. If it needs more, its
+  owner keeps the place in line, and the first in line each day has the whole day.
+- **Copies that hang wait for the others.** Items whose last check came to nothing stand in a place of their own, and share a quarter
+  of the day's hours until all others had their turn. So does an older copy that is whole again and hangs, behind a newer one that doesn't.
+- **The day is used up** while anything is due.
+
+So how long an owner waits depends on how many others have something due, and never on how many databases those have: usually it is the
+same day, at the very worst two days for each other owner and two more. Accounts aren't limited, so one person with many counts as
+many owners. An item whose records name no owner, as those of a project without one, counts as an owner.
+
+If the time isn't enough, the report says how many items are overdue for a check, and which, with for how many days, as far as there is
+room. Then raise `check_hours_per_day` or `check_gib_per_day`. Until its turn comes, an item keeps every copy that might be the good one.
 
 ## Keys
 
@@ -128,7 +167,7 @@ Nothing installs or enables the keeper for you.
 
 ```bash
 sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin jkbase-keeper
-sudo install -m 0755 target/release/jkbase-keeper /usr/local/bin/
+tools/install-keeper-check.sh      # builds and installs the keeper, the check VM and the units
 sudo install -d -m 0750 -o root -g jkbase-keeper /etc/jkbase-keeper
 sudo install -d -m 0700 -o jkbase-keeper -g jkbase-keeper /etc/jkbase-keeper/keys
 sudo -u jkbase-keeper jkbase-keeper new-key --kind keeper --out /etc/jkbase-keeper/keys/identity
@@ -136,8 +175,12 @@ sudo -u jkbase-keeper jkbase-keeper new-key --kind signing --out /etc/jkbase-kee
 # The provider's two keys: AWS_ACCESS_KEY_ID=… and AWS_SECRET_ACCESS_KEY=…, one per line.
 sudo install -m 0600 -o jkbase-keeper -g jkbase-keeper /dev/null /etc/jkbase-keeper/keys/nightly
 sudo install -m 0600 -o jkbase-keeper -g jkbase-keeper /dev/null /etc/jkbase-keeper/keys/hourly
-sudo install -m 0644 tools/units/jkbase-keeper.service tools/units/jkbase-keeper.timer /etc/systemd/system/
 ```
+
+The script also turns on the check VM's socket. It starts nothing else, and doesn't enable the keeper. If the state directory
+or the engine's layers are on a spinning disk, it caps the I/O of both units there (`10-disk.conf` in each unit's `.d`), with
+the builds' numbers ([build-io-priority-design.md](build-io-priority-design.md)): 60 MiB/s and 120 requests a second each way.
+Run it again after moving either to another disk. If it can't tell which disks they are on, it warns and leaves a cap set earlier as it is.
 
 `/etc/jkbase-keeper/config.toml`, owned by root, mode 0644:
 
@@ -157,6 +200,8 @@ deletion = false          # the switch
 # check_gib_per_day = 200
 # check_hours_per_day = 6   # more than 16 counts as 16, and the log says so
 # keep_free_gib = 20      # left free on the state directory's disk
+# check_mem_mib = 2048    # the check VM's memory; see "The check VM" before raising it
+# check_socket = "/run/jkbase-keeper-check.sock"
 # discard_records = []
 
 [hourly]                  # endpoint and region default to the ones above
@@ -179,6 +224,39 @@ sudo systemctl enable --now jkbase-keeper.timer
 **Turning deletion on:** wait until the reports no longer say that items are unchecked, read a dry run, then set
 `deletion = true`. **Turning it off** again is the thing to do whenever something looks wrong: locks are still extended, and
 nothing goes. It takes effect at the next run; to stop one that is going, also `systemctl stop jkbase-keeper.service`.
+
+## The check VM
+
+Each copy is opened in a Firecracker microVM of its own, which has no network and ends with the check. Why it is safe:
+[cold-storage-tier-design.md](cold-storage-tier-design.md), "How a copy is opened". The keeper asks for one on
+`/run/jkbase-keeper-check.sock`; systemd then starts `jkbase-keeper-check@.service`, which runs it as a throwaway user.
+
+`/usr/local/lib/jkbase-keeper-check` holds all it is made of, owned by root: `start` (the helper the unit runs), `check.ext4`
+(the guest, one static binary), `firecracker` and `vmlinux`. A database is opened by the engine in
+`/var/jkbase/baselayers`, the one a restore on this machine would use, so shipping a new engine needs nothing here.
+
+**After every update of jkbase, run `tools/install-keeper-check.sh` again:** the guest only knows the index layouts and control-store
+tables of the version it was built from, and answers "could not tell" about newer ones. `tools/deploy-server.sh` does it by itself on a
+machine that has the keeper. While the keeper runs, the script changes nothing, says so and exits with 75: then run it by hand
+afterwards. It holds the keeper's own lock and stops its timer meanwhile, so no run starts on half an install; one that came due
+starts right after. `tools/install-keeper-check-test.sh` tries this under made-up names.
+
+**Disk:** while a copy is checked, `/var/lib/jkbase-keeper/work` holds the copy and the VM's scratch disk: three times the copy and
+512 MiB for a database, a quarter of it and 256 MiB for the others. Without that much above `keep_free_gib` the copy isn't checked.
+
+**Memory:** if the report says a check ran out of memory, raise `check_mem_mib`, and `MemoryMax` with it, to 256 MiB more:
+`sudo systemctl edit jkbase-keeper-check@.service`.
+
+**Time:** a check gets 10 minutes, and another second for every 2 MiB of a database or 256 KiB of the others, at one processor's worth
+of work and, on a spinning disk, within the cap above. Under that cap a database is read and written at a few MiB of its size a
+second. On a development machine with a fast disk, starting and ending the VM took about 0.4 s, a 64 MiB index
+1.2 s and a 550 MiB database 7 s, nearly all of it processor time. With 256 MiB of memory instead of 2048, a 130 MiB index took 5 s and the same database 10 s.
+
+**Memory running out on the host:** the kernel ends the check VM first, then the keeper, before any tenant's VM. The copy is
+tried again the next day.
+
+**What went wrong** is in the keeper's report, and in `journalctl -u 'jkbase-keeper-check@*'`. `tools/keeper-check-onbox.sh` tries good
+and damaged copies of every kind, and misbehaving guests, in real VMs on a development machine, and looks from inside the unit for anything of the host's.
 
 ## What the server does with a report
 

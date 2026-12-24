@@ -42,6 +42,12 @@ struct File {
     /// Left free on the state directory's disk: a copy that needs more isn't checked.
     #[serde(default = "keep_free")]
     keep_free_gib: u64,
+    /// Where a check VM is asked for (`jkbase-keeper-check.socket`).
+    #[serde(default = "check_socket")]
+    check_socket: PathBuf,
+    /// The check VM's memory. The unit that runs it allows a little more (docs/keeper.md).
+    #[serde(default = "check_mem")]
+    check_mem_mib: u32,
     /// Records and retire notes (`name@version`, as a report gives them) that a person has
     /// decided to give up: those that can't be opened, and copies that are damaged. Each may
     /// otherwise stop all deletion, as nobody knows what it names or why it is so.
@@ -73,6 +79,12 @@ fn check_hours() -> u64 {
 fn keep_free() -> u64 {
     20
 }
+fn check_socket() -> PathBuf {
+    "/run/jkbase-keeper-check.sock".into()
+}
+fn check_mem() -> u32 {
+    2048
+}
 
 /// What a run needs, with every key loaded.
 pub struct Setup {
@@ -86,6 +98,8 @@ pub struct Setup {
     pub check_bytes: u64,
     pub check_secs: u64,
     pub keep_free: u64,
+    pub check_socket: PathBuf,
+    pub check_mem_mib: u32,
     pub discard: BTreeSet<String>,
 }
 
@@ -135,14 +149,16 @@ fn resolve(f: File) -> Result<Setup> {
         f.check_gib_per_day > 0 && f.check_hours_per_day > 0,
         "check_gib_per_day and check_hours_per_day must be above 0"
     );
+    ensure!(f.check_mem_mib >= 256, "check_mem_mib must be 256 or more");
     for d in &f.discard_records {
         ensure!(
-            d.split_once('@')
-                .is_some_and(|(n, v)| [names::RECORDS, names::RETIRE_NOTES]
-                    .iter()
-                    .any(|p| n.starts_with(p))
-                    && !v.is_empty()),
-            "discard_records: {d:?} isn't r/<name>@<version> or t/<name>@<version>"
+            d.split_once('@').is_some_and(|(n, v)| {
+                let sealed = [names::RECORDS, names::RETIRE_NOTES];
+                let ours = n == names::CONTROL_STORE || sealed.iter().any(|p| n.starts_with(p));
+                ours && !v.is_empty()
+            }),
+            "discard_records: {d:?} isn't r/<name>@<version>, t/<name>@<version> or {}@<version>",
+            names::CONTROL_STORE
         );
     }
     private_dir(&f.state_dir, 0o077)?;
@@ -161,6 +177,8 @@ fn resolve(f: File) -> Result<Setup> {
         check_bytes: f.check_gib_per_day.saturating_mul(1 << 30),
         check_secs: hours(f.check_hours_per_day) * 3600,
         keep_free: f.keep_free_gib.saturating_mul(1 << 30),
+        check_socket: f.check_socket,
+        check_mem_mib: f.check_mem_mib,
         discard: f.discard_records,
     })
 }
@@ -265,7 +283,7 @@ fn key_pair(path: &Path) -> Result<(String, Zeroizing<String>)> {
 /// Held for a whole run, so two never act on one another's half-done work. Released by the
 /// kernel when the process ends, however it ends.
 pub struct RunLock {
-    _held: std::fs::File,
+    held: std::fs::File,
 }
 
 impl RunLock {
@@ -286,7 +304,17 @@ impl RunLock {
             let e = std::io::Error::last_os_error();
             return Err(e).context("another keeper run is still going");
         }
-        Ok(Self { _held: f })
+        Ok(Self { held: f })
+    }
+}
+
+impl Drop for RunLock {
+    /// Closing the file isn't enough: a child being started by another thread holds a duplicate
+    /// of it until it execs, and the lock with it.
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid descriptor that `held` keeps open; no memory is passed.
+        unsafe { libc::flock(self.held.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 

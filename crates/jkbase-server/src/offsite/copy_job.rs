@@ -243,7 +243,8 @@ impl CopyJob {
             record_schedule(schedule),
             self.taken_unix,
             files,
-        );
+        )
+        .owned_by(ctx.control.backup_item_owner(&self.item)?);
         let (name, put) = out.send_record(&record).await?;
         ctx.control.record_files_copy(
             &self.item,

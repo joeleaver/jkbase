@@ -58,6 +58,10 @@ fn unsafe_files_and_settings_are_refused() {
     assert!(load_text(&d, &format!("deletoin = true\n{text}"), 0o600).is_err());
     let odd = format!("discard_records = [\"o/1@v\"]\n{text}");
     assert!(why(load_text(&d, &odd, 0o600)).contains("isn't r/"));
+    let store = jkbase_backup::names::CONTROL_STORE;
+    let with = |name: &str| load_text(&d, &format!("discard_records = [{name:?}]\n{text}"), 0o600);
+    with(&format!("{store}@v")).unwrap();
+    assert!(with(&format!("{store}@")).is_err() && with(&format!("{store}2@v")).is_err());
     let none = format!("check_hours_per_day = 0\n{text}");
     assert!(why(load_text(&d, &none, 0o600)).contains("above 0"));
     for f in ["nightly", "hourly", "identity", "signing", "state"] {
@@ -95,8 +99,11 @@ fn one_run_at_a_time() {
     let d = tempfile::tempdir().unwrap();
     let held = RunLock::take(d.path()).unwrap();
     assert!(RunLock::take(d.path()).is_err());
+    // What a child being started holds until it execs.
+    let childs = held.held.try_clone().unwrap();
     drop(held);
     RunLock::take(d.path()).unwrap();
+    drop(childs);
 }
 
 #[test]

@@ -1,0 +1,86 @@
+[Unit]
+Description=jkbase backup keeper: one check VM (docs/keeper.md, "The check VM")
+# Opens one copy of a backup, a tenant's bytes, in a microVM. This unit is the VM's jail: what
+# breaks out of Firecracker finds a throwaway user in a root with four files, /dev/kvm, the
+# copy it already had, no network, no capability, and nothing of the keeper's or the server's.
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/check/start
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+
+# --- A user that exists only while this runs, and isn't the keeper's: that one holds the keys ---
+DynamicUser=yes
+SupplementaryGroups=kvm
+
+# --- A root of its own ---
+# An empty directory of root's: systemd makes the places to mount on in it, and nothing else is
+# there. (TemporaryFileSystem=/ would do nothing here: ProtectSystem=strict, which DynamicUser=
+# implies, puts the host's root back. tools/keeper-check-onbox.sh looks from inside.)
+RootDirectory=/usr/local/lib/jkbase-keeper-check.root
+# Standard error is journald's already; its sockets are not for in here.
+BindLogSockets=no
+BindReadOnlyPaths=/usr/local/lib/jkbase-keeper-check:/check
+# The layers a database on this host runs from.
+BindReadOnlyPaths=-/var/jkbase/baselayers:/layers
+PrivateDevices=yes
+BindPaths=/dev/kvm
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+PrivateNetwork=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# --- Low priority: tenants' disks and CPUs come first ---
+Nice=19
+CPUSchedulingPolicy=batch
+CPUWeight=10
+CPUQuota=100%
+# On a spinning disk only the hard cap in jkbase-keeper-check@.service.d/10-disk.conf counts,
+# which tools/install-keeper-check.sh writes for this host's disks; these two help elsewhere.
+IOSchedulingClass=idle
+IOWeight=10
+# Out of memory, the kernel takes this before any tenant's VM.
+OOMScoreAdjust=1000
+# The VM's memory (check_mem_mib, 2048) and a little for Firecracker. Raise both together.
+MemoryMax=2304M
+MemorySwapMax=0
+TasksMax=16
+LimitNOFILE=64
+LimitCORE=0
+# (The files it may write, the starter limits itself, to the size the keeper gave each.)
+# The starter ends the VM at the time the keeper gives it, 20 hours at most; this is for a
+# starter that doesn't.
+RuntimeMaxSec=21h
+KillMode=control-group
+TimeoutStopSec=5
+
+# --- Sandbox ---
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+# Nor the names of the host's units and VMs. A systemd before 257 passes over this one.
+ProtectControlGroups=strict
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+KeyringMode=private

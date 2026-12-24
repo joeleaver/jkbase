@@ -490,7 +490,8 @@ impl Worker {
         }
         // So that a hand restore can open it with the host key.
         let main = catalogue_file(&file);
-        let record = CopyRecord::new(item, ItemKind::Database, job.taken_unix, vec![file]);
+        let record = CopyRecord::new(item, ItemKind::Database, job.taken_unix, vec![file])
+            .owned_by(self.store.backup_item_owner(&item)?);
         let (name, put) = self.setup.sender.send_record(&record).await?;
         self.store.record_db_copy(
             &item,

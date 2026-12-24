@@ -87,21 +87,16 @@ async fn lost_notes_stop_deletion_until_all_is_checked_again() {
         let retired = ItemId::random();
         w.database(retired, "late").await;
         w.note(retired).await;
-        // One item can't be told: even a retired one holds everything up.
+        // One item can't be told: it had its turn, and holds up nothing but its own copies.
         let done = w.keep().await;
         assert!(
             done.problems[0].contains("notes are lost"),
             "{:?}",
             done.problems
         );
-        let done = w.quiet(3).await;
-        assert!(matches!(done.report.deletion, Deletion::Blocked(_)));
-        assert!(w.there(&old) && w.provider.lock().deleted.is_empty());
         let late = w.sent.last().unwrap().clone();
-        let good = w.database(retired, "good").await;
-        w.note(retired).await;
-        w.retired.insert(good.item);
-        w.quiet(1).await;
+        w.retired.insert(late.item);
+        assert!(matches!(done.report.deletion, Deletion::Blocked(_)));
         assert!(w.there(&old), "deleted in the run that finished checking");
         w.quiet(1).await;
         assert!(!w.there(&old) && w.whole(&late));

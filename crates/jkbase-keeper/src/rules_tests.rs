@@ -61,6 +61,7 @@ impl Make {
             at: listed(up, up + side.days() * DAY),
             subject: Subject::Item(item),
             kind: CopyKind::Item(ItemKind::Files),
+            owner: None,
             misplaced: false,
             main: Some(main),
             files: vec![main],
@@ -68,6 +69,7 @@ impl Make {
             missing: 0,
             late: false,
             discarded: false,
+            uncheckable: false,
             gone: false,
         });
         n
@@ -148,6 +150,37 @@ fn while_none_is_good_the_likeliest_are_kept() {
     assert_eq!(p.due_copies, [old]);
 }
 
+/// Any copy without a verdict may be the only one that restores, so none goes for want of a
+/// check: until one is good, or a person gives it up, or for a kind that can't be checked.
+#[test]
+fn while_none_is_good_no_copy_goes_unjudged() {
+    let (mut m, item) = (Make::default(), ItemId::random());
+    let first = m.nightly(item, 90, None);
+    let bad = m.nightly(item, 80, Some(false));
+    let second = m.nightly(item, 70, None);
+    let newest = m.nightly(item, 1, None);
+    let p = m.plan();
+    assert_eq!(p.items[&Subject::Item(item)].held, [first, second, newest]);
+    assert_eq!(p.due_copies, [bad]);
+    // Its lock is for once its item had its turn.
+    assert!(!p.extend_copies.iter().any(|(i, _)| *i == first));
+    let name = m.inv.copies[newest as usize].name.clone();
+    m.verdicts.get_mut(&name).unwrap().unsure = true;
+    assert!(m.plan().extend_copies.contains(&(first, NOW + 30 * DAY)));
+    m.inv.copies[first as usize].discarded = true;
+    assert_eq!(m.plan().due_copies, [first, bad]);
+    m.inv.copies[second as usize].uncheckable = true;
+    assert_eq!(m.plan().due_copies, [first, bad, second]);
+    // A note ends it like all else, and so does a good copy.
+    let (mut m, item) = (Make::default(), ItemId::random());
+    let old = m.nightly(item, 90, None);
+    m.nightly(item, 80, None);
+    m.note(item, 29);
+    assert!(m.plan().due_copies.is_empty());
+    m.nightly(item, 28, Some(true));
+    assert!(m.plan().due_copies.contains(&old));
+}
+
 /// A good copy that lost a file since its check is told bad: the one told good is kept with it.
 #[test]
 fn what_is_told_good_is_kept_beside_newer_ones_told_bad() {
@@ -165,16 +198,22 @@ fn what_is_told_good_is_kept_beside_newer_ones_told_bad() {
     };
     assert_eq!(lose(&mut m, newest), [oldest, unchecked, older, bad]);
     assert_eq!(lose(&mut m, newer), [oldest, unchecked, bad]);
-    // None is told good any more: as if there were none, and none of the good ones goes.
+    // None is told good any more: as if there were none, and none of the good ones goes, nor the
+    // one without a verdict.
     lose(&mut m, older);
-    assert_eq!(lose(&mut m, oldest), [unchecked, bad]);
+    assert_eq!(lose(&mut m, oldest), [bad]);
     let after = m.nightly(item, 50, None);
     let last = m.nightly(item, 40, Some(false));
     let p = m.plan();
-    assert_eq!(p.due_copies, [unchecked, bad]);
+    assert_eq!(p.due_copies, [bad]);
+    assert_eq!(p.keep[unchecked as usize], Some(Keep::Held));
     for i in [after, last] {
         assert_eq!(p.keep[i as usize], Some(Keep::Always));
     }
+    // One of them is told good again: nothing is held for want of a verdict.
+    let name = m.inv.copies[older as usize].name.clone();
+    m.verdicts.get_mut(&name).unwrap().lost = false;
+    assert_eq!(m.plan().due_copies, [oldest, unchecked, bad, after, last]);
 }
 
 #[test]
@@ -591,6 +630,9 @@ proptest! {
                 let good = of.iter().rev().find(|i| copies[**i].good == Some(true));
                 let stays = retired.is_none_or(|t| t + 30 * DAY > now);
                 if let Some(i) = good.or(of.last()) {
+                    must[*i] |= stays;
+                }
+                for i in of.iter().filter(|i| good.is_none() && copies[**i].good.is_none()) {
                     must[*i] |= stays;
                 }
             }

@@ -6,6 +6,7 @@
 
 use jkbase_seal::ObjectId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fmt;
 
 /// Sealed data files (`o/<id>`).
@@ -76,6 +77,28 @@ impl fmt::Debug for ItemId {
 impl fmt::Display for ItemId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
+    }
+}
+
+/// Whose an item is, so that the keeper can share its time between customers and not between
+/// what they own: a hash of the tenant's id, which is itself random, so it names nobody.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct OwnerId(#[serde(with = "crate::serde_hex::object_id")] ObjectId);
+
+impl OwnerId {
+    pub fn of(tenant_id: &str) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"jkbase backup owner\0");
+        h.update(tenant_id.as_bytes());
+        let mut id = [0; 16];
+        id.copy_from_slice(&h.finalize()[..16]);
+        Self(ObjectId::from_bytes(id))
+    }
+}
+
+impl fmt::Debug for OwnerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OwnerId({})", self.0.to_hex())
     }
 }
 

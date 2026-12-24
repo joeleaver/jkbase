@@ -257,6 +257,7 @@ async fn a_first_copy_sends_the_key_home_before_using_it() {
     assert_eq!(items.len(), 1);
     assert_eq!(record.item, items[0].0);
     assert_eq!(record.kind, ItemKind::Database);
+    assert_eq!(record.owner, Some(jkbase_backup::OwnerId::of("t1")));
     assert_eq!(record.files.len(), 1);
     let copies = h.store.list_backup_copies(&items[0].0).unwrap();
     assert_eq!(copies.len(), 1);

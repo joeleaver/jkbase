@@ -5,7 +5,7 @@
 //! A record names an item by its random [`ItemId`] and its kind, and each file by exact remote
 //! name *and version id*, sealed size and SHA-256, plus the one key that opens that file. It
 //! never holds a project, database or customer name, nor a project's data key: a leaked record
-//! opens only the files it lists.
+//! opens only the files it lists. It says which items are one customer's ([`OwnerId`]), not whose.
 //!
 //! **The server can write lies here** (any holder of the public keys can). So the keeper
 //! believes a record only as far as it can check it: every file must exist at that exact
@@ -25,7 +25,7 @@
 //!   and hash, and opens with its key;
 //! - the index parses (engine layout 4 to 6);
 //! - every local segment the index names maps, through its `segment_sent.file_id`, to a part
-//!   in the lists with the same `data_size`; the record names no remote (slow-tier) segment;
+//!   in the lists with the same [`PartFacts`]; the record names no remote (slow-tier) segment;
 //! - every segment and file id passes the engine's `check_id`.
 //!
 //! Mail copies may name part lists too (a tree with many message bodies): the keeper, and a
@@ -43,7 +43,8 @@
 //! its catalogue, of an item not retired, of the project's current generation; and it takes
 //! the index seq it then marks backed up from its catalogue, never from the report.
 
-use crate::{Error, ItemId, Result};
+use crate::{Error, ItemId, OwnerId, Result};
+use jkbase_common::copy_check::PartFacts;
 use jkbase_seal::{Encoding, Identity, ObjectId, ObjectKey, Recipient, envelope};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -141,6 +142,36 @@ pub struct FileRef {
     pub key: ObjectKey,
 }
 
+impl FileRef {
+    /// What a files index must say alike of this file (docs/keeper.md, "The check VM").
+    pub fn facts(&self) -> PartFacts<'_> {
+        // Every field is named: a new one is compared too, or left out here on purpose.
+        let Self {
+            id,
+            version_id,
+            role: _,
+            sealed_size,
+            sealed_sha256,
+            inner_size,
+            encoding,
+            data_size,
+            data_sha256,
+            // Secret, and in no index.
+            key: _,
+        } = self;
+        PartFacts {
+            file_id: id.to_hex().into(),
+            version_id,
+            sealed_size: *sealed_size,
+            sealed_sha256,
+            inner_size: *inner_size,
+            encoding: encoding_name(*encoding),
+            data_size: *data_size,
+            data_sha256,
+        }
+    }
+}
+
 impl std::fmt::Debug for FileRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileRef")
@@ -170,6 +201,10 @@ pub struct CopyRecord {
     pub index_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "CopySchedule::is_nightly")]
     pub schedule: CopySchedule,
+    /// Whose item it is, if a tenant's: the keeper gives each owner one share of its time, and
+    /// an item without one a share of its own. Left out if there is none, as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerId>,
     pub files: Vec<FileRef>,
 }
 
@@ -193,8 +228,13 @@ impl CopyRecord {
             taken_unix,
             index_seq: None,
             schedule: CopySchedule::Nightly,
+            owner: None,
             files,
         }
+    }
+
+    pub fn owned_by(self, owner: Option<OwnerId>) -> Self {
+        Self { owner, ..self }
     }
 
     /// A copy of a project's files: its index as `Main` at `index_seq`, plus its part lists.

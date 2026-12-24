@@ -265,10 +265,10 @@ uses nothing else on the machine, so it can move to another one later by moving 
    the account's own credentials. (Governance mode can be bypassed.) The server isn't allowed to choose lock dates.
 2. **Good.** The keeper downloads the copy, decrypts it and opens it: a database must open, a disk must pass a file-system check, an index or
    mail tree must parse and everything it names must be there. Until then a copy is "unchecked", and nothing relies on it.
-   Tenants wrote these bytes, so they are only opened inside a throwaway microVM. Checks run one at a time, at the lowest disk and CPU priority, so
+   Tenants wrote these bytes, so they are only opened inside a throwaway microVM ([below](#how-a-copy-is-opened)). Checks run one at a time, at the lowest disk and CPU priority, so
    customers' sites don't slow down.
 3. **Kept.** A copy is kept for 30 days after its upload. **The newest good copy of each item is kept however old it is**, or the
-   newest copy if none has ever passed (then also the newest not found bad). So backups that fail, stop or turn out bad never push out the last good one. (Today's
+   newest copy if none has ever passed (then also the newest not found bad, and every copy no check could judge: any may be the only one that restores). So backups that fail, stop or turn out bad never push out the last good one. (Today's
    `prune_db_backups` also ignores age, but it counts backups nobody has checked.) Each day the keeper
    extends the lock on the record and every file a kept copy names, to the day that copy may go. For the newest good copy that is always 30 days ahead.
 4. **Retired.** When a project, database or disk is deleted, the host writes a **retire note** for the item, unless no copy of it was ever started. Missing copies never
@@ -431,15 +431,43 @@ A wrong nightly lock stops everything, and database copies wait for the first ro
 
 **How often things are checked.** Indexes and the control store: every nightly copy. Segments and message bodies: once on arrival, then once a year.
 Databases, disks and mail trees: the first copy, then one a week, because each check reads the whole copy back. If one fails, the keeper alerts and tries
-the newest copy again the next day. So the newest good copy of a healthy item is at most about a week old. Weekly checks cost about $0.59 a month per TB of nightly copies kept.
+the newest copy again the next day. If a check comes to nothing, a second copy of the item, the one that has waited longest, is tried the same day. So the newest good copy of a healthy item is at most about a week old. Weekly checks cost about $0.59 a month per TB of nightly copies kept.
 The keeper alerts when an item has no new copy for two days, or no good one for ten.
 **A check isn't a restore:** mail's go-live still needs one full restore done by hand, using only the recovery key, and we repeat that twice a year.
+
+#### How a copy is opened
+
+Each copy gets a Firecracker microVM of its own (`crates/jkbase-copycheck`), which ends with the check. The VM has no network. It sees the decrypted copy
+and the list of its parts, both read-only, an empty scratch disk, and a 4 KiB drive for its answer: good, bad or "could not tell", and why.
+
+**systemd is the jailer.** The keeper connects to a socket only it can open; systemd starts one instance of `jkbase-keeper-check@.service` for it, as a user
+that exists only that long, with `/dev/kvm`, no capability, no network, and an empty root directory into which only the VM's own files are mounted. The keeper passes the
+drives as open descriptors. No code of ours runs as root. Two other ways were turned down: putting the keeper in the `kvm` group, because whoever broke out of the VM
+would then be the user that holds the keys that open and delete backups; and a root helper with Firecracker's own jailer, because that is root code handling tenants' files.
+
+**The answer is the tenant's word.** A copy that takes over its VM can call itself good, and no more: the answer is a fixed block, read by hand, and counts only
+for the copy that VM was given. Anything that isn't exactly an answer, and a VM that hangs, dies, runs out of memory or never starts, is "could not tell".
+So is the engine being killed at any point, and any table, field or format this version doesn't know. None of that is ever recorded as good or bad:
+a person is told every day until a check comes to an end. Until the item has a good copy such copies are all kept, however old, and only a person can give one up (docs/keeper.md).
+
+| Kind | Good means |
+|---|---|
+| Files index, layouts 4 to 6 | The database passes its integrity check (a checksum on every page), every rule a restore holds it to is kept, and the index and the part lists say the same of every part: file, version, sizes, checksums and encoding, compared as a restore compares them. |
+| Control store | The same integrity check, every table is one we know and every row is read, projects, keys, secrets, domains and the like parse, the store opens, and it moves to a new host by the restore's own code, all but opening the data keys. |
+| Managed database | The engine this host would restore it with restores it, exports all of it, and still has the whole log and the last version the backup lists. |
+| Disk, mail | Not in backups yet, so the keeper has no check for them. |
+
+The control store and the indexes are written by the server, but go through the VM too. They are full of names tenants chose, and anyone who can upload
+to the bucket can make one up.
+
+**What a check can't see:** the engine's tables carry no checksums, so a value that was already wrong when the backup was made reads as a value. Damage after that
+is caught, for every kind, by the SHA-256 of each file before it is opened.
 
 #### What the keeper trusts
 
 - **From OVH:** random names, version ids, sizes, upload times and lock dates.
-- **From the server, encrypted to the keeper's own key and to the recovery key,** so they can still be read if the machine is lost: copy records and retire notes. A record holds the item's random id, its
-  kind, and each file's name, version id, size, checksum and the key for that one file. No project, database or customer names.
+- **From the server, encrypted to the keeper's own key and to the recovery key,** so they can still be read if the machine is lost: copy records and retire notes. A record holds the item's random id, a
+  hash of its owner's random id (so that checks can go round owners, and not round what each has), its kind, and each file's name, version id, size, checksum and the key for that one file. No project, database or customer names.
   An index record also names part lists, sealed like any other file, whose keys are in the record, so the recovery key alone opens them. An hourly record's
   lists are its own, in the hourly bucket, and the nightly ones, in the nightly bucket. The keeper expands every list as if the record named its parts.
 - **Its own notes:** what passed, and when. If it loses them, it deletes nothing until every item has been checked again.

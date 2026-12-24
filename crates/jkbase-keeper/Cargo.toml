@@ -9,6 +9,7 @@ license.workspace = true
 # (docs/keeper.md; design: docs/cold-storage-tier-design.md, "The life of a copy").
 [dependencies]
 jkbase-backup = { workspace = true }
+jkbase-common = { workspace = true }
 jkbase-s3 = { workspace = true }
 jkbase-seal = { workspace = true }
 anyhow = { workspace = true }
@@ -30,4 +31,9 @@ zeroize = "1"
 # The server's own rules for a report, in the tests of what a run tells it.
 jkbase-control = { workspace = true }
 axum = { workspace = true }
+# Made-up copies for the on-box test of the check VM.
+jkbase-objectstore = { workspace = true }
 proptest = "1"
+redb = { workspace = true }
+tar = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

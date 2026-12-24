@@ -381,6 +381,7 @@ fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Opt
                 at: h.at,
                 subject: Subject::ControlStore,
                 kind: CopyKind::ControlStore,
+                owner: None,
                 misplaced: false,
                 main: None,
                 files: vec![],
@@ -388,6 +389,7 @@ fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Opt
                 missing: 0,
                 late,
                 discarded,
+                uncheckable: false,
                 gone: false,
             });
             return;
@@ -438,6 +440,7 @@ fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Opt
         at: h.at,
         subject: Subject::Item(r.item),
         kind: CopyKind::Item(r.kind),
+        owner: r.owner,
         misplaced: (r.schedule == CopySchedule::Hourly) != (h.side == Side::Hourly),
         main: None,
         files: Vec::with_capacity(r.files.len()),
@@ -445,6 +448,7 @@ fn place(s: &Setup, inv: &mut Inventory, lists: &mut Lists, h: Head, opened: Opt
         missing: 0,
         late,
         discarded,
+        uncheckable: false,
         gone: false,
     };
     for f in &r.files {

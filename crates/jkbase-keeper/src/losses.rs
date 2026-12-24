@@ -42,7 +42,6 @@ pub fn seen(n: &mut Notes, copy: &CopyName, now: u64, why: &str) {
     *lost = Some(Lost {
         // The clock may have been put back a little since.
         seen: was.map_or(now, |l| l.seen.max(now)),
-        tried: was.and_then(|l| l.tried),
         why: clean_why(why),
     });
 }
@@ -63,42 +62,40 @@ pub fn recall(n: &mut Notes, last: &KeeperReport) {
     }
 }
 
-/// Note that a check of `copy` begins at `now`, before it can get the run killed; or, with what
-/// this returned, that it was none after all.
-pub fn tried(n: &mut Notes, copy: &CopyName, at: Option<u64>) -> Option<u64> {
-    let lost = n.copies.get_mut(copy)?.lost.as_mut()?;
-    std::mem::replace(&mut lost.tried, at)
-}
-
 /// The copy of `item` to check at `now`, if any is due: [`due::next`], and besides, each that is
 /// whole again. Those come after the item's others. But one that has waited a week goes before
 /// them, no more than one a week, so that neither can keep the other from its check for good.
+/// After a check that came to nothing none has its turn: the second of the day is [`due::next`]'s.
 pub fn next(inv: &Inventory, item: &Item, n: &Notes, now: u64) -> Option<(u32, Depth)> {
     let other = due::next(inv, item, n, now);
-    if item.retired.is_some() {
+    let note = |i: u32| n.copies.get(&inv.copies[i as usize].name);
+    let unsure = |i: u32| note(i)?.unsure.as_ref();
+    let mut tries = item.copies.iter().filter_map(|i| unsure(*i));
+    if item.retired.is_some() || tries.any(|u| u.last == now) {
         return other;
     }
-    let lost = |i: &u32| n.copies.get(&inv.copies[*i as usize].name)?.lost.as_ref();
-    let since = |l: &Lost| l.tried.unwrap_or(0).max(l.seen);
     let back = item.copies.iter().rev().filter_map(|i| {
         let c = &inv.copies[*i as usize];
         // A verdict of a time before the loss would change nothing.
-        let l = lost(i).filter(|l| l.seen < now)?;
-        (!c.late && !c.gone && inv.fault(c).is_none()).then_some((*i, l))
+        let l = note(*i)?.lost.as_ref().filter(|l| l.seen < now)?;
+        let given_up = c.discarded && unsure(*i).is_some();
+        let tried = unsure(*i).map_or(0, |u| u.last);
+        let usable = !(c.late || c.gone || given_up) && inv.fault(c).is_none();
+        usable.then_some((*i, l.seen.max(tried)))
     });
-    // One tried in this very run was cut short, and goes on.
-    let Some((i, l)) = back.min_by_key(|(_, l)| (l.tried != Some(now), since(l))) else {
+    let Some((i, since)) = back.min_by_key(|(_, since)| *since) else {
         return other;
     };
-    // Without the tries of the item's due copy: it may be tried daily, and have lost a file too.
-    let due = other.map(|(o, _)| o);
-    let backs = item.copies.iter().filter(|c| Some(**c) != due);
-    let last = backs.filter_map(lost).filter_map(|l| l.tried);
-    let waited = since(l).max(last.max().unwrap_or(0)) + WEEK <= now;
-    match other {
-        Some(o) if !waited && l.tried != Some(now) => Some(o),
-        _ => Some((i, Depth::Whole)),
-    }
+    let subject = inv.copies[i as usize].subject;
+    let last = n.returned.get(&subject).copied().unwrap_or(0);
+    let waited = since.max(last) + WEEK <= now;
+    other.filter(|_| !waited).or(Some((i, Depth::Whole)))
+}
+
+/// Whether checking copy `i` of `item` is its turn for one that is whole again, and not due anyway:
+/// the newest may be tried daily, and have lost a file too.
+pub fn is_turn(inv: &Inventory, item: &Item, n: &Notes, now: u64, i: u32) -> bool {
+    due::next(inv, item, n, now).is_none_or(|(due, _)| due != i)
 }
 
 /// The notes as a report tells them. A copy that seems to have lost something, in a listing that

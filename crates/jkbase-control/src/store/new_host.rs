@@ -78,10 +78,24 @@ pub fn inspect_snapshot(path: &Path) -> Result<SnapshotFacts> {
         .set_cache_size(CACHE_BYTES)
         .open(path)
         .context("not a control store: not a database")?;
+    inspect(&mut db)
+}
+
+fn inspect(db: &mut Database) -> Result<SnapshotFacts> {
+    whole(db)?;
+    facts(db)
+}
+
+/// Every page's checksum.
+pub(super) fn whole(db: &mut Database) -> Result<()> {
     anyhow::ensure!(
         db.check_integrity().context("the database is damaged")?,
         "the database is damaged"
     );
+    Ok(())
+}
+
+pub(super) fn facts(db: &Database) -> Result<SnapshotFacts> {
     let txn = db.begin_read()?;
     let have: Vec<String> = txn.list_tables()?.map(|t| t.name().to_string()).collect();
     for name in required() {
@@ -228,6 +242,66 @@ fn keep_version_numbers(txn: &redb::WriteTransaction) -> Result<()> {
     Ok(())
 }
 
+/// All of a move but the data keys, whose rows need the recovery key. The keeper's check
+/// (`copy_check`) runs it too, so a table that is decoded here from now on is one a good copy has
+/// been decoded from.
+pub(super) fn move_rows(txn: &redb::WriteTransaction) -> Result<Vec<String>> {
+    let mut to_redeploy = Vec::new();
+    keep_version_numbers(txn)?;
+    for def in OF_THE_OLD_HOST {
+        clear(txn, *def)?;
+    }
+    let mut projects = Vec::new();
+    rewrite(txn, PROJECTS, |id, p: &mut Project| {
+        anyhow::ensure!(p.id == id, "project row {id:?} is of {:?}", p.id);
+        // It becomes a directory name.
+        anyhow::ensure!(
+            crate::api::git::is_valid_project_id(id),
+            "project {id:?} is no project id"
+        );
+        projects.push(p.clone());
+        let ran = matches!(p.state, ProjectState::Active | ProjectState::Hibernated)
+            && p.current_version.is_some();
+        if ran {
+            p.state = ProjectState::NeedsRedeploy;
+        }
+        if p.state == ProjectState::NeedsRedeploy {
+            to_redeploy.push(p.id.clone());
+        }
+        Ok(p.vm_ip.take().is_some() || ran)
+    })?;
+    for p in &projects {
+        backup_ledger::retire_named_in(txn, p)?;
+    }
+    rewrite(txn, BUILDS, |_, b: &mut BuildRecord| {
+        let over = |p| matches!(p, BuildPhase::Succeeded | BuildPhase::Failed);
+        if over(b.phase) {
+            return Ok(false);
+        }
+        b.phase = BuildPhase::Failed;
+        b.error = Some("the server was lost during this build; deploy again".into());
+        for t in b.targets.iter_mut().filter(|t| !over(t.phase)) {
+            t.phase = BuildPhase::Failed;
+        }
+        Ok(true)
+    })?;
+    // Empty: this host, whatever it is called. The public port numbers are tenants' to keep.
+    rewrite(txn, PORT_ALLOCATIONS, |_, a: &mut PortAllocation| {
+        Ok(!std::mem::take(&mut a.host_id).is_empty())
+    })?;
+    rewrite(txn, BACKUP_ITEMS, |_, i: &mut BackupItem| {
+        Ok(std::mem::take(&mut i.noted))
+    })?;
+    clear(txn, DB_INCARNATIONS)?;
+    db_incarnation::backfill(txn)?;
+    let mut state = txn.open_table(BACKUP_STATE)?;
+    state.remove(SNAPSHOT_TAKEN)?;
+    state.remove(control_copy::CONTROL_STORE_SENT)?;
+    txn.open_table(KEEPER_STATE)?
+        .remove(control_copy::CONTROL_STORE_VERSION)?;
+    Ok(to_redeploy)
+}
+
 impl Store {
     /// Make this restored copy the store of a new machine, in one transaction: wrap every data
     /// key again under its host key, and drop or reset what was true only of the lost one.
@@ -249,60 +323,13 @@ impl Store {
         recovery: &jkbase_seal::Identity,
         host: impl FnOnce() -> Result<jkbase_seal::HostKey>,
     ) -> Result<MovedToNewHost> {
-        let mut out = MovedToNewHost::default();
         let txn = self.db.begin_write()?;
-        out.data_keys = data_keys::rewrap_in(&txn, recovery, host)?;
-
-        keep_version_numbers(&txn)?;
-        for def in OF_THE_OLD_HOST {
-            clear(&txn, *def)?;
-        }
-        let mut projects = Vec::new();
-        rewrite(&txn, PROJECTS, |id, p: &mut Project| {
-            anyhow::ensure!(p.id == id, "project row {id:?} is of {:?}", p.id);
-            projects.push(p.clone());
-            let ran = matches!(p.state, ProjectState::Active | ProjectState::Hibernated)
-                && p.current_version.is_some();
-            if ran {
-                p.state = ProjectState::NeedsRedeploy;
-            }
-            if p.state == ProjectState::NeedsRedeploy {
-                out.to_redeploy.push(p.id.clone());
-            }
-            Ok(p.vm_ip.take().is_some() || ran)
-        })?;
-        for p in &projects {
-            backup_ledger::retire_named_in(&txn, p)?;
-        }
-        rewrite(&txn, BUILDS, |_, b: &mut BuildRecord| {
-            let over = |p| matches!(p, BuildPhase::Succeeded | BuildPhase::Failed);
-            if over(b.phase) {
-                return Ok(false);
-            }
-            b.phase = BuildPhase::Failed;
-            b.error = Some("the server was lost during this build; deploy again".into());
-            for t in b.targets.iter_mut().filter(|t| !over(t.phase)) {
-                t.phase = BuildPhase::Failed;
-            }
-            Ok(true)
-        })?;
-        // Empty: this host, whatever it is called. The public port numbers are tenants' to keep.
-        rewrite(&txn, PORT_ALLOCATIONS, |_, a: &mut PortAllocation| {
-            Ok(!std::mem::take(&mut a.host_id).is_empty())
-        })?;
-        rewrite(&txn, BACKUP_ITEMS, |_, i: &mut BackupItem| {
-            Ok(std::mem::take(&mut i.noted))
-        })?;
-        clear(&txn, DB_INCARNATIONS)?;
-        db_incarnation::backfill(&txn)?;
-        {
-            let mut state = txn.open_table(BACKUP_STATE)?;
-            state.remove(SNAPSHOT_TAKEN)?;
-            state.remove(control_copy::CONTROL_STORE_SENT)?;
-            txn.open_table(KEEPER_STATE)?
-                .remove(control_copy::CONTROL_STORE_VERSION)?;
-        }
+        let data_keys = data_keys::rewrap_in(&txn, recovery, host)?;
+        let to_redeploy = move_rows(&txn)?;
         txn.commit()?;
-        Ok(out)
+        Ok(MovedToNewHost {
+            data_keys,
+            to_redeploy,
+        })
     }
 }

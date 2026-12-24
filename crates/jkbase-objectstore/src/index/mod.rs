@@ -36,7 +36,7 @@
 //! consistent copies), `backup_view` (the copy a backup ships: only what is off-host),
 //! `backup_copy` (the part lists copies name, and reading a copy back), `backup_lost` (a part
 //! the provider lost: unnamed and sent again), `backup_waiting` (what waits to go off-host,
-//! and since when).
+//! and since when), `copy_check` (the backup keeper's verdict on a copy).
 
 mod backup;
 mod backup_copy;
@@ -44,6 +44,7 @@ mod backup_lost;
 mod backup_send;
 mod backup_waiting;
 mod buckets;
+mod copy_check;
 mod gc;
 mod keys;
 mod list;
@@ -69,6 +70,7 @@ use std::path::Path;
 pub use backup_copy::{BackupCopyReader, PartListRow, PartsByFile};
 #[cfg(test)]
 pub(crate) use backup_view::{Fate, TABLE_FATES};
+pub use copy_check::{CopyFault, judge_backup_copy};
 use gc::{retire_local, retire_segments};
 use keys::*;
 pub(crate) use mover::RELEASE_BATCH;

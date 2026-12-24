@@ -42,13 +42,59 @@ fn refuse(why: impl std::fmt::Display) -> ObjectError {
     ))
 }
 
+/// A refusal of something whole that this version doesn't know: a newer one may. The inner error
+/// of an [`ObjectError::Io`]; a restore refuses it like any other.
+#[derive(Debug)]
+pub(super) struct NotOurs(String);
+
+impl std::fmt::Display for NotOurs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotOurs {}
+
+impl NotOurs {
+    fn error(why: String) -> ObjectError {
+        ObjectError::Io(io::Error::new(io::ErrorKind::InvalidData, Self(why)))
+    }
+
+    pub(super) fn is(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|e| e.is::<Self>())
+    }
+
+    /// `refusal` of a row that didn't parse, if the row is whole JSON: another shape, not damage.
+    fn if_whole(row: &[u8], refusal: ObjectError) -> ObjectError {
+        match serde_json::from_slice::<serde::de::IgnoredAny>(row) {
+            Ok(_) => Self::error(refusal.to_string()),
+            Err(_) => refusal,
+        }
+    }
+}
+
+/// `row` as a `T`; `refusal` if there is no row or it isn't one.
+fn parsed<T: serde::de::DeserializeOwned>(
+    row: Option<&[u8]>,
+    refusal: impl FnOnce() -> ObjectError,
+) -> Result<T> {
+    let row = match row {
+        Some(row) => row,
+        None => return Err(refusal()),
+    };
+    serde_json::from_slice(row).map_err(|_| NotOurs::if_whole(row, refusal()))
+}
+
 /// Check the index copy at `path` (module docs), which must hold swap sequence `seq`, then
 /// rewrite its derived rows from what it names. `path` is the caller's own scratch file: it is
 /// opened for writing and changed only once every check passed. Blocking.
 pub fn check_backup_copy(path: &Path, seq: u64) -> Result<CheckedCopy> {
-    let db = db_builder().open(path)?;
+    check_copy(&db_builder().open(path)?, seq)
+}
+
+pub(super) fn check_copy(db: &Database, seq: u64) -> Result<CheckedCopy> {
     let r = db.begin_read()?;
-    check_tables(&r)?;
+    check_tables(&r).map_err(|e| NotOurs::error(e.to_string()))?;
     check_meta(&r, seq)?;
     for t in r.list_tables()? {
         let emptied = TABLE_FATES
@@ -62,8 +108,9 @@ pub fn check_backup_copy(path: &Path, seq: u64) -> Result<CheckedCopy> {
     for item in r.open_table(BUCKETS)?.iter()? {
         let (k, v) = item?;
         validate_bucket(k.value())?;
-        serde_json::from_slice::<BucketRow>(v.value())
-            .map_err(|_| refuse(format!("bucket {:?} does not parse", k.value())))?;
+        parsed::<BucketRow>(Some(v.value()), || {
+            refuse(format!("bucket {:?} does not parse", k.value()))
+        })?;
         buckets.insert(k.value().to_string());
     }
     let (found, named_bytes) = check_objects(&r, &buckets)?;
@@ -88,7 +135,11 @@ fn check_meta(r: &ReadTransaction, seq: u64) -> Result<()> {
         let (k, v) = item?;
         match meta_fate(k.value()) {
             Some(Fate::Kept | Fate::Rebuilt) => {}
-            _ => return Err(refuse(format!("meta key {:?}", k.value()))),
+            None => {
+                let why = refuse(format!("meta key {:?}", k.value()));
+                return Err(NotOurs::error(why.to_string()));
+            }
+            Some(Fate::Emptied) => return Err(refuse(format!("meta key {:?}", k.value()))),
         }
         // Counters only ever counted up from 0. One near the top would refuse the project's
         // next write or swap.
@@ -135,8 +186,7 @@ fn check_objects(r: &ReadTransaction, buckets: &HashSet<String>) -> Result<(Chec
         if !buckets.contains(bucket) {
             return Err(bad("no such bucket"));
         }
-        let meta: ObjectMeta =
-            serde_json::from_slice(meta.value()).map_err(|_| bad("metadata does not parse"))?;
+        let meta: ObjectMeta = parsed(Some(meta.value()), || bad("metadata does not parse"))?;
         // Echoed as response headers.
         let headers = [
             Some(&meta.etag),
@@ -151,19 +201,18 @@ fn check_objects(r: &ReadTransaction, buckets: &HashSet<String>) -> Result<(Chec
         {
             return Err(bad("metadata is not this key's"));
         }
-        let segments = manifests
-            .get(k)?
-            .and_then(|v| segments_of(v.value()))
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| bad("no manifest"))?;
+        let manifest = manifests.get(k)?;
+        let segments: Vec<SegRef> =
+            parsed(manifest.as_ref().map(|v| v.value()), || bad("no manifest"))?;
+        if segments.is_empty() {
+            return Err(bad("no manifest"));
+        }
         let size = segments.iter().try_fold(0u64, |n, s| n.checked_add(s.size));
         if size != Some(meta.size) {
             return Err(bad("segments don't add up to its size"));
         }
-        let state: KeyState = states
-            .get(k)?
-            .and_then(|v| serde_json::from_slice(v.value()).ok())
-            .ok_or_else(|| bad("no key state"))?;
+        let state = states.get(k)?;
+        let state: KeyState = parsed(state.as_ref().map(|v| v.value()), || bad("no key state"))?;
         if !state.is_settled() || state.born > state.change || state.change > last_change {
             return Err(bad("key state no copy holds"));
         }
@@ -196,18 +245,16 @@ fn check_objects(r: &ReadTransaction, buckets: &HashSet<String>) -> Result<(Chec
             found.remote_objects += 1;
             continue;
         }
-        let sent: SentRow = sent_rows
-            .get(k)?
-            .and_then(|v| serde_json::from_slice(v.value()).ok())
-            .ok_or_else(|| bad("no sent version"))?;
+        let sent = sent_rows.get(k)?;
+        let sent: SentRow = parsed(sent.as_ref().map(|v| v.value()), || bad("no sent version"))?;
         if sent.meta != meta || sent.manifest != segments || sent.change != state.change {
             return Err(bad("not its sent version"));
         }
         for (pos, s) in segments.iter().enumerate() {
-            let row: SegmentSentRow = seg_rows
-                .get(s.id.as_str())?
-                .and_then(|v| serde_json::from_slice(v.value()).ok())
-                .ok_or_else(|| bad("a segment with no sent file"))?;
+            let row = seg_rows.get(s.id.as_str())?;
+            let row: SegmentSentRow = parsed(row.as_ref().map(|v| v.value()), || {
+                bad("a segment with no sent file")
+            })?;
             let owner = Owner {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
@@ -232,6 +279,15 @@ fn check_objects(r: &ReadTransaction, buckets: &HashSet<String>) -> Result<(Chec
         || seg_rows.len()? != found.parts;
     if extra {
         return Err(refuse("rows that belong to no object"));
+    }
+    for t in [REMOTE_PENDING, REMOTE_GARBAGE] {
+        for item in r.open_table(t)?.iter()? {
+            let raw = item?.1;
+            if remote_gc::row_copies(raw.value(), t.name() == REMOTE_GARBAGE.name()).is_none() {
+                let why = refuse(format!("a row of {} does not parse", t.name()));
+                return Err(NotOurs::if_whole(raw.value(), why));
+            }
+        }
     }
     check_remote_rows(r, &remote_ids, &remote_copies)?;
     Ok((found, sealed))

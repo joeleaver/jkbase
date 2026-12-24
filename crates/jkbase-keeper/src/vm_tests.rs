@@ -1,0 +1,178 @@
+use super::*;
+use jkbase_seal::ObjectId;
+use std::os::unix::net::UnixListener;
+
+/// A starter that runs no VM: `act` gets the drives' directory and says what goes back.
+struct Rig {
+    dir: tempfile::TempDir,
+    checker: VmChecker,
+}
+
+const MAIN: &[u8] = &[7; 1024];
+
+impl Rig {
+    fn new(mut act: impl FnMut(&Path, Order) -> Vec<u8> + Send + 'static) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("sock");
+        let listen = UnixListener::bind(&socket).unwrap();
+        std::fs::write(dir.path().join("main"), MAIN).unwrap();
+        let work = dir.path().to_owned();
+        std::thread::spawn(move || {
+            for s in listen.incoming() {
+                let mut s = s.unwrap();
+                let mut line = String::new();
+                // Drops the descriptors.
+                BufReader::new(&s).read_line(&mut line).unwrap();
+                let laid = std::fs::read_dir(&work).unwrap().map(|e| e.unwrap().path());
+                let laid = laid.into_iter().find(|p| p.is_dir()).unwrap();
+                let _ = s.write_all(&act(&laid, serde_json::from_str(&line).unwrap()));
+            }
+        });
+        let checker = VmChecker {
+            socket,
+            mem_mib: 512,
+            keep_free: 0,
+        };
+        Self { dir, checker }
+    }
+
+    fn check(&self, kind: CopyKind, parts: &[Part], limit: u64) -> Outcome {
+        let main = self.dir.path().join("main");
+        let files = CopyFiles {
+            kind,
+            main: &main,
+            parts,
+            index_seq: Some(9),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let said = rt.block_on(self.checker.check(files, Duration::from_secs(limit)));
+        // Whatever happened, nothing is left beside the copy.
+        assert_eq!(std::fs::read_dir(self.dir.path()).unwrap().count(), 2);
+        said
+    }
+
+    fn files(&self) -> Outcome {
+        self.check(CopyKind::Item(ItemKind::Files), &[], 3600)
+    }
+}
+
+fn reply(end: End) -> Vec<u8> {
+    let console = "the console".into();
+    let mut line = serde_json::to_vec(&Reply { end, console }).unwrap();
+    line.push(b'\n');
+    line
+}
+
+fn answering(bytes: Vec<u8>, end: End) -> Outcome {
+    let rig = Rig::new(move |laid, _| {
+        std::fs::write(laid.join("answer"), &bytes).unwrap();
+        reply(end.clone())
+    });
+    rig.files()
+}
+
+fn unsure(o: &Outcome, why: &str) {
+    assert!(
+        matches!(o, Outcome::CouldNotTell(w) if w.contains(why)),
+        "{o:?}, wanted {why:?}"
+    );
+}
+
+#[test]
+fn an_answer_is_passed_on_and_nothing_else_is_one() {
+    let good = Answer::Good.encode().to_vec();
+    assert_eq!(answering(good.clone(), End::Exited), Outcome::Good);
+    let torn = Answer::Bad("torn".into()).encode().to_vec();
+    assert_eq!(answering(torn, End::Exited), Outcome::Bad("torn".into()));
+    let full = Answer::CouldNotTell("full".into()).encode().to_vec();
+    unsure(&answering(full, End::Exited), "full");
+
+    unsure(&answering(vec![0; 4096], End::Exited), "the console");
+    unsure(&answering(vec![0xff; 4096], End::Exited), "no answer");
+    unsure(&answering(b"good".to_vec(), End::Exited), "");
+    // Written, and then the VM hung or fell over: that isn't how a check ends.
+    unsure(&answering(good.clone(), End::TimedOut), "ended");
+    unsure(&answering(good, End::Failed("no KVM".into())), "no KVM");
+}
+
+#[test]
+fn a_starter_that_talks_nonsense_or_not_at_all_decides_nothing() {
+    unsure(&Rig::new(|_, _| b"{}\n".to_vec()).files(), "no sense");
+    unsure(&Rig::new(|_, _| vec![b'x'; 1 << 20]).files(), "");
+    unsure(&Rig::new(|_, _| Vec::new()).files(), "without a word");
+    let mut none = Rig::new(|_, _| Vec::new());
+    none.checker.socket.set_extension("gone");
+    unsure(&none.files(), "socket");
+}
+
+#[test]
+fn a_busy_unit_is_asked_again() {
+    let mut n = 0;
+    let rig = Rig::new(move |laid, _| {
+        n += 1;
+        if n < 3 {
+            return Vec::new();
+        }
+        std::fs::write(laid.join("answer"), Answer::Good.encode()).unwrap();
+        reply(End::Exited)
+    });
+    assert_eq!(rig.files(), Outcome::Good);
+}
+
+#[test]
+fn the_vm_is_told_what_the_copy_must_hold() {
+    let part = |i: u8| Part {
+        id: ObjectId::from_bytes([i; 16]),
+        facts: [i * 10; 32],
+    };
+    let rig = Rig::new(|laid, order| {
+        let q = std::fs::read(laid.join("question")).unwrap();
+        assert_eq!(q.len(), 1024);
+        let head = Question::decode(q[..512].try_into().unwrap()).unwrap();
+        let want = Question {
+            kind: Kind::Files,
+            len: MAIN.len() as u64,
+            index_seq: Some(9),
+            parts: 2,
+        };
+        let table = &q[512..512 + 96];
+        let facts = [3, 5].map(|i| jkbase_common::copy_check::part_facts(table, &[i; 16]));
+        let ok = head == want && facts == [Some([30; 32]), Some([50; 32])] && order.seconds == 60;
+        let ok = ok && !order.database && order.mem_mib == 512;
+        std::fs::write(laid.join("answer"), Answer::Bad(ok.to_string()).encode()).unwrap();
+        reply(End::Exited)
+    });
+    let said = rig.check(CopyKind::Item(ItemKind::Files), &[part(3), part(5)], 60);
+    assert_eq!(said, Outcome::Bad("true".into()));
+}
+
+#[test]
+fn what_no_vm_is_needed_for() {
+    let mut rig = Rig::new(|_, _| panic!("no VM is asked for"));
+    for (kind, knows) in [
+        (CopyKind::ControlStore, true),
+        (CopyKind::Item(ItemKind::Files), true),
+        (CopyKind::Item(ItemKind::Database), true),
+        (CopyKind::Item(ItemKind::Disk), false),
+        (CopyKind::Item(ItemKind::Mail), false),
+    ] {
+        assert_eq!(rig.checker.knows(kind), knows);
+    }
+    unsure(&rig.check(CopyKind::Item(ItemKind::Disk), &[], 60), "kind");
+    rig.checker.keep_free = u64::MAX;
+    unsure(&rig.files(), "no room");
+    for len in [0, 1000] {
+        std::fs::write(rig.dir.path().join("main"), vec![1; len]).unwrap();
+        assert!(matches!(rig.files(), Outcome::Bad(_)));
+    }
+}
+
+#[test]
+fn a_large_index_gets_the_time_a_slow_disk_needs() {
+    let hours = |kind, gib: u64| own_time(kind, gib << 30).as_secs() / 3600;
+    assert_eq!(own_time(Kind::Files, 0), Duration::from_secs(600));
+    assert_eq!(hours(Kind::Files, 4), 4);
+    assert_eq!(hours(Kind::Database, 40), 5);
+}

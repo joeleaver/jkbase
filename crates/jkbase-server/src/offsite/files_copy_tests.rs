@@ -3,11 +3,11 @@
 //! restore would: by the catalogue's record name, opened with the recovery key alone.
 
 use super::*;
-use crate::offsite::files_send::tests::{PROJECT, Rig, copy_parts, rig};
+use crate::offsite::files_send::tests::{PROJECT, Rig, TENANT, copy_parts, rig};
 use crate::slow_remote::tests::fake_s3::FakeS3;
 use jkbase_backup::names::{OBJECTS, RECORDS};
 use jkbase_backup::record::open_record;
-use jkbase_backup::{CopyRecord, FileRef, FileRole};
+use jkbase_backup::{CopyRecord, FileRef, FileRole, OwnerId};
 use jkbase_backup::{fetch_envelope, fetch_file, fetch_part_list};
 use jkbase_control::store::BackupCopy;
 use jkbase_control::store::SentObject;
@@ -256,6 +256,7 @@ async fn a_nightly_copy_restores_with_the_recovery_key() {
     rec.validate().unwrap();
     assert_eq!(rec.item, c.item());
     assert_eq!(rec.kind, ItemKind::Files);
+    assert_eq!(rec.owner, Some(OwnerId::of(TENANT)));
     assert_eq!(rec.index_seq, row.index_seq);
     assert_eq!(rec.taken_unix, row.taken_unix);
     assert_eq!(rec.schedule, jkbase_backup::CopySchedule::Nightly);

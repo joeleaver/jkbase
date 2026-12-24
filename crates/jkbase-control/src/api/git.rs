@@ -151,7 +151,7 @@ fn basic_auth_token(headers: &HeaderMap) -> Option<String> {
 /// True if `id` is a well-formed project slug (the invariant `create_project`
 /// enforces). Rejecting anything else keeps a crafted `{id}` (`..`, encoded `/`)
 /// from ever reaching the bare-repo path join, independent of the auth gate.
-pub(super) fn is_valid_project_id(id: &str) -> bool {
+pub(crate) fn is_valid_project_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 63
         && id

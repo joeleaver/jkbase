@@ -1,0 +1,22 @@
+[package]
+name = "jkbase-copycheck"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+# `/init` of the microVM in which the backup keeper opens a copy (docs/keeper.md, "The check VM").
+# A static musl binary, alone in its image: tools/build-keeper-check.sh.
+[dependencies]
+jkbase-common = { workspace = true }
+jkbase-control = { workspace = true }
+jkbase-objectstore = { workspace = true }
+anyhow = { workspace = true }
+libc = "0.2"
+redb = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

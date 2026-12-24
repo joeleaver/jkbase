@@ -11,7 +11,6 @@
 //! opened with the recovery key, hold its files' keys.
 
 use super::super::copy_job::{catalogue_file, record_schedule};
-use super::super::files_send::sent_segment;
 use super::super::part_lists::file_ref;
 use super::pick::Picked;
 use super::room::{Estimate, Free, Need, Room};
@@ -26,7 +25,7 @@ use jkbase_backup::{
 };
 use jkbase_control::store::{CopySchedule, DataKeyState, Store};
 use jkbase_objectstore::{
-    BackupCopyReader, CheckedCopy, ObjectStore, SentSegment, ViewPart, check_backup_copy,
+    BackupCopyReader, CheckedCopy, ObjectStore, SentSegment, check_backup_copy,
 };
 use jkbase_s3::S3Client;
 use jkbase_seal::{DataKey, ObjectId, SealError};
@@ -316,15 +315,8 @@ async fn by_lists(
                 let Some(p) = by_file.get(&f.id.to_hex())? else {
                     continue;
                 };
-                let listed = ViewPart {
-                    segment: p.segment.clone(),
-                    sent: SentSegment {
-                        list: p.sent.list.clone(),
-                        ..sent_segment(f)
-                    },
-                };
                 ensure!(
-                    f.role == FileRole::Part && listed == p,
+                    f.role == FileRole::Part && f.facts() == p.sent.facts(),
                     "the copy's index and lists disagree on file {}",
                     f.id
                 );

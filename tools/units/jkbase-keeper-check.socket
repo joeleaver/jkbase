@@ -1,0 +1,19 @@
+[Unit]
+Description=jkbase backup keeper: asks for a check VM (docs/keeper.md, "The check VM")
+
+# Install: tools/install-keeper-check.sh.
+
+[Socket]
+ListenStream=/run/jkbase-keeper-check.sock
+# The keeper and nobody else.
+SocketUser=jkbase-keeper
+SocketGroup=jkbase-keeper
+SocketMode=0600
+Accept=yes
+# One VM at a time: a second connection is closed at once, and the keeper asks again.
+MaxConnections=1
+# Every copy checked is a start; the default limit would close the socket for good.
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target
