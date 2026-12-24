@@ -4,23 +4,28 @@
 use crate::vm_identity::{VmRole, split_vm_id};
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::l4_plane::L4Plane;
+use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::sync::Arc;
 
 /// Whether something live holds VM `vm_id` awake, however long it has been silent. `None` for a
 /// plane that isn't running, or that the caller lets the hibernate win over.
 ///
-/// The registries count per project, for their own caps; which of a project's VMs a count holds is
-/// decided here, per role. A role's traffic must hold only the VMs that serve it.
+/// The database and L4 registries count per project, for their own caps; which of a project's VMs
+/// a count holds is decided here, per role. Mail sessions are counted by the VM that serves them.
+/// A role's traffic must hold only the VMs that serve it.
 pub(crate) fn held_awake(
     vm_id: &str,
     db_relays: Option<&Arc<DbRelayRegistry>>,
     l4_plane: Option<&Arc<L4Plane>>,
+    mail: Option<&Arc<MailSessions>>,
 ) -> bool {
-    held_by(
-        vm_id,
-        |project| db_relays.map_or(0, |r| r.conn_count(project)),
-        |project| l4_plane.map_or(0, |p| p.conn_count(project)),
-    )
+    // An idle mail program is silent for up to 29 minutes at a time.
+    mail.is_some_and(|m| m.conn_count(vm_id) > 0)
+        || held_by(
+            vm_id,
+            |project| db_relays.map_or(0, |r| r.conn_count(project)),
+            |project| l4_plane.map_or(0, |p| p.conn_count(project)),
+        )
 }
 
 fn held_by(
@@ -76,13 +81,30 @@ mod tests {
         let relays = DbRelayRegistry::new();
         let (guard, _cancel) = relays.try_register("shop", None, "k", 8, 0, 0).unwrap();
         for id in ["shop", "shop.db"] {
-            assert!(held_awake(id, Some(&relays), None), "{id}");
-            assert!(!held_awake(id, None, None), "{id}: a plane left out");
+            assert!(held_awake(id, Some(&relays), None, None), "{id}");
+            assert!(!held_awake(id, None, None, None), "{id}: a plane left out");
         }
-        assert!(!held_awake("other.db", Some(&relays), None));
+        assert!(!held_awake("other.db", Some(&relays), None, None));
         drop(guard);
         for id in ["shop", "shop.db"] {
-            assert!(!held_awake(id, Some(&relays), None), "{id}: ended");
+            assert!(!held_awake(id, Some(&relays), None, None), "{id}: ended");
         }
+    }
+
+    /// A mail program open all day holds the mail VM, not the app and database beside it, and
+    /// their connections don't hold the mail VM.
+    #[test]
+    fn a_mail_session_holds_exactly_the_vm_it_is_on() {
+        let mail = MailSessions::new();
+        let from: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let session = mail.open("shop.mail", from.into(), 9, 9).unwrap();
+        let held = |id| held_awake(id, None, None, Some(&mail));
+        assert!(held("shop.mail"));
+        for other in ["shop", "shop.db", "blog.mail"] {
+            assert!(!held(other), "{other}");
+        }
+        assert!(!held_awake("shop.mail", None, None, None));
+        drop(session);
+        assert!(!held("shop.mail"), "ended");
     }
 }

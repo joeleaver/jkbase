@@ -1,5 +1,5 @@
-//! Platform certs: the apex `{domain}` + `*.{domain}` wildcard and the `*.db.{domain}`
-//! reach-plane wildcard (both DNS-01, platform-owned names, never metered), and the
+//! Platform certs: the apex `{domain}` + `*.{domain}` wildcard and the one-label-deeper ones,
+//! `*.db.{domain}` here and `*.mail.{domain}` in `mail` (all DNS-01, platform-owned names, never metered), and the
 //! reconcile loop that renews them and drives tenant issuance.
 
 use super::cert_files::{needs_renewal, read_certified_key};
@@ -7,8 +7,10 @@ use super::{CertManager, unix_now};
 use anyhow::{Context, Result};
 use instant_acme::Identifier;
 use jkbase_common::routing::is_wildcard_key;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio_rustls::rustls::sign::CertifiedKey;
 use tracing::{info, warn};
 
 /// Custom-host orders run at most this many at a time per tick, so one tenant's slow
@@ -58,33 +60,53 @@ impl CertManager {
     }
 
     /// Provision/renew the `*.db.{domain}` wildcard for the managed-DB reach plane and
-    /// load it into the resolver's `db_wildcard` slot. BEST-EFFORT: unlike the apex
-    /// wildcard a failure must NOT down the platform — the slot stays `None` (a
-    /// `.db.{domain}` handshake then fails closed) and reconcile retries.
+    /// load it into the resolver's `db_wildcard` slot. Until it succeeds a `.db.{domain}`
+    /// handshake fails closed.
     pub(super) async fn ensure_db_wildcard(&self) {
-        let cert_path = self.cfg.cert_dir.join("db-fullchain.pem");
-        let key_path = self.cfg.cert_dir.join("db-privkey.pem");
+        self.ensure_zone_wildcard("db", &self.resolver.db_wildcard, async { Ok(()) })
+            .await;
+    }
+
+    /// Provision/renew `*.{label}.{domain}` and load it into `slot`. BEST-EFFORT: unlike the
+    /// apex wildcard a failure must NOT down the platform — the slot stays as it is and
+    /// reconcile retries. `allowed` is asked before every order; its `Err` means none is made.
+    pub(super) async fn ensure_zone_wildcard(
+        &self,
+        label: &str,
+        slot: &RwLock<Option<Arc<CertifiedKey>>>,
+        allowed: impl Future<Output = Result<()>>,
+    ) {
+        let (cert_path, key_path) = self.zone_wildcard_paths(label);
         let have_cached = cert_path.exists() && key_path.exists();
         let fresh = have_cached && !needs_renewal(&cert_path);
         if !fresh {
             // Single-SAN order — its one authorization validates at
-            // `_acme-challenge.db.{domain}` (NOT the apex name).
-            let name = format!("*.db.{}", self.cfg.domain);
+            // `_acme-challenge.{label}.{domain}` (NOT the apex name).
+            let name = format!("*.{label}.{}", self.cfg.domain);
             let identifiers = [Identifier::Dns(name.clone())];
-            let challenge = format!("_acme-challenge.db.{}", self.cfg.domain);
-            // Under the platform-cert backoff (Let's Encrypt's failed-validation limit).
-            let order = async {
-                info!("provisioning *.db wildcard certificate via ACME DNS-01");
-                self.provision_cert(&identifiers, &challenge, &cert_path, &key_path)
-                    .await
+            let challenge = format!("_acme-challenge.{label}.{}", self.cfg.domain);
+            let ordered = match allowed.await {
+                Err(e) => Some(Err(e)),
+                Ok(()) => {
+                    // Under the platform-cert backoff (Let's Encrypt's failed-validation limit).
+                    let order = async {
+                        info!(
+                            name,
+                            "provisioning platform wildcard certificate via ACME DNS-01"
+                        );
+                        self.provision_cert(&identifiers, &challenge, &cert_path, &key_path)
+                            .await
+                    };
+                    self.platform_order(&name, order).await
+                }
             };
-            match self.platform_order(&name, order).await {
+            match ordered {
                 Some(Ok(())) => {}
                 Some(Err(e)) if have_cached => {
-                    warn!(error = %e, "db wildcard provisioning failed; using existing cert, will retry (backing off)");
+                    warn!(name, error = %e, "platform wildcard not renewed; using existing cert, will retry");
                 }
                 Some(Err(e)) => {
-                    warn!(error = %e, "db wildcard provisioning failed; managed-DB ingress unavailable until it succeeds (backing off)");
+                    warn!(name, error = %e, "platform wildcard not issued; names under it are unreachable until it is, will retry");
                     return;
                 }
                 // Backing off: serve the cached cert if there is one.
@@ -93,9 +115,14 @@ impl CertManager {
             }
         }
         match read_certified_key(&cert_path, &key_path) {
-            Ok(ck) => *self.resolver.db_wildcard.write().unwrap() = Some(Arc::new(ck)),
-            Err(e) => warn!(error = %e, "failed to load db wildcard cert"),
+            Ok(ck) => *slot.write().unwrap() = Some(Arc::new(ck)),
+            Err(e) => warn!(label, error = %e, "failed to load platform wildcard cert"),
         }
+    }
+
+    pub(super) fn zone_wildcard_paths(&self, label: &str) -> (PathBuf, PathBuf) {
+        let file = |name: &str| self.cfg.cert_dir.join(format!("{label}-{name}.pem"));
+        (file("fullchain"), file("privkey"))
     }
 
     /// Background loop: renew the wildcard near expiry and ensure/renew certs for
@@ -120,6 +147,10 @@ impl CertManager {
                 let db_cert_path = mgr.cfg.cert_dir.join("db-fullchain.pem");
                 if !db_cert_path.exists() || needs_renewal(&db_cert_path) {
                     mgr.ensure_db_wildcard().await;
+                }
+                // The `*.mail` wildcard, once the mail ports are on.
+                if mgr.mail_cert_due() {
+                    mgr.ensure_mail_wildcard().await;
                 }
                 // The managed-mail MX cert, once a mail edge asked for it.
                 if mgr.mx_cert_due() {

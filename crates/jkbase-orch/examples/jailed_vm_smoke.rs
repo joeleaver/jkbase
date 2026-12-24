@@ -1,9 +1,11 @@
 //! The runtime jail on a real VM (`src/vm/jailed.rs`): boots, sleeps, wakes on another loop device
-//! as another uid, is adopted and stopped, and each limit is run into rather than read.
+//! as another uid, is adopted and stopped. The limits on CPU, processes and memory are run into, not
+//! read; the one on a file's size is only read back (by the start itself).
 //!
 //! Needs root, /dev/kvm and the `.firecracker` assets. On a test machine only:
 //!   cargo build -p jkbase-orch --example jailed_vm_smoke
-//!   sudo ./target/debug/examples/jailed_vm_smoke <.firecracker dir> <work dir, not on tmpfs>
+//!   sudo ./target/debug/examples/jailed_vm_smoke <.firecracker dir> <work dir, not on tmpfs> [parent cgroup]
+//! The parent cgroup is for a machine other people use too: one in a slice of its own.
 
 use anyhow::{Context, Result, ensure};
 use jkbase_orch::vm::{JailConfig, VmConfig, VmInstance, reap_jail};
@@ -13,7 +15,6 @@ use std::process::Command;
 use std::time::Duration;
 
 const TAP: &str = "jksmoke0";
-const PARENT: &str = "jkbase-jail-smoke";
 const UIDS: [u32; 2] = [200_002, 200_003];
 
 fn run(cmd: &str, args: &[&str]) -> Result<String> {
@@ -60,14 +61,15 @@ async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1).map(PathBuf::from);
     let assets = args.next().context("which .firecracker dir?")?;
     let work = args.next().context("which work dir?")?;
+    let parent = args.next().unwrap_or("jkbase-jail-smoke".into());
     std::fs::create_dir(&work).context("the work dir must be new: it is deleted at the end")?;
-    let result = smoke(&assets, &work).await;
+    let result = smoke(&assets, &work, &parent).await;
     // Whatever happened, nothing stays behind.
     for uid in UIDS {
         let _ = reap_jail(
             "smoke",
             &fc(&assets),
-            &jail(&assets, &work, uid),
+            &jail(&assets, &work, &parent, uid),
             &work.join("run"),
         )
         .await;
@@ -80,7 +82,7 @@ async fn main() -> Result<()> {
     {
         let _ = run("losetup", &["-d", line.split(':').next().unwrap()]);
     }
-    let _ = std::fs::remove_dir(Path::new("/sys/fs/cgroup").join(PARENT));
+    let _ = std::fs::remove_dir(Path::new("/sys/fs/cgroup").join(parent));
     std::fs::remove_dir_all(&work)?;
     result?;
     println!("PASS");
@@ -91,21 +93,21 @@ fn fc(assets: &Path) -> PathBuf {
     assets.join("release-v1.15.1-x86_64/firecracker-v1.15.1-x86_64")
 }
 
-fn jail(assets: &Path, work: &Path, uid: u32) -> JailConfig {
+fn jail(assets: &Path, work: &Path, parent: &Path, uid: u32) -> JailConfig {
     JailConfig {
         jailer_bin: assets.join("release-v1.15.1-x86_64/jailer-v1.15.1-x86_64"),
         id: "smoke".into(),
         uid,
         chroot_base: work.join("jail"),
         cgroup_mount: "/sys/fs/cgroup".into(),
-        parent_cgroup: PARENT.into(),
+        parent_cgroup: parent.to_string_lossy().into(),
         memory_max_bytes: (128 + 128) << 20,
         cpu_max: "50000 100000".into(),
         pids_max: 32,
     }
 }
 
-async fn smoke(assets: &Path, work: &Path) -> Result<()> {
+async fn smoke(assets: &Path, work: &Path, parent: &Path) -> Result<()> {
     // Copies of our own: they are linked into the jail, and must be root's and on its filesystem.
     let copy = |name: &str| -> Result<PathBuf> {
         let to = work.join(name);
@@ -136,12 +138,12 @@ async fn smoke(assets: &Path, work: &Path) -> Result<()> {
     };
     let runtime = work.join("run");
     let snap = work.join("snap");
-    let leaf = Path::new("/sys/fs/cgroup").join(PARENT).join("smoke");
+    let leaf = Path::new("/sys/fs/cgroup").join(parent).join("smoke");
     let chroot = work.join("jail/firecracker-v1.15.1-x86_64/smoke/root");
 
     let dev = run("losetup", &["--find", "--show", image])?;
     tap_for(UIDS[0])?;
-    let first = jail(assets, work, UIDS[0]);
+    let first = jail(assets, work, parent, UIDS[0]);
     let vm = VmInstance::start_jailed("smoke", &config(&dev), &first, &runtime).await?;
     let pid = vm.pid().context("no pid")?;
     let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
@@ -225,7 +227,7 @@ async fn smoke(assets: &Path, work: &Path) -> Result<()> {
     run("losetup", &["-d", &dev])?;
     ensure!(dev != other, "the same loop device again");
     tap_for(UIDS[1])?;
-    let second = jail(assets, work, UIDS[1]);
+    let second = jail(assets, work, parent, UIDS[1]);
     let (state, mem) = (snap.join("snapshot"), snap.join("mem"));
     let mut vm =
         VmInstance::restore_jailed("smoke", &config(&other), &second, &runtime, &state, &mem)

@@ -510,13 +510,13 @@ fn pauses_stop_new_sends_and_spooled_ones() {
     let r = req(&a, "hi@a.example.com", &["x@d.example"]);
     let queued = ok(authorize(&store, &r)).send_id;
     assert!(matches!(
-        store.check_mail_send(&queued, SUFFIX).unwrap(),
+        store.check_mail_send(&queued, SUFFIX, NOW).unwrap(),
         CheckResponse::Proceed { .. }
     ));
     store.set_global_mail_pause(true, "incident", NOW).unwrap();
     assert_eq!(code(authorize(&store, &r)), RefusalCode::Paused);
     assert!(matches!(
-        store.check_mail_send(&queued, SUFFIX).unwrap(),
+        store.check_mail_send(&queued, SUFFIX, NOW).unwrap(),
         CheckResponse::Hold { .. }
     ));
     store.set_global_mail_pause(false, "", NOW).unwrap();
@@ -525,7 +525,7 @@ fn pauses_stop_new_sends_and_spooled_ones() {
         .unwrap();
     assert_eq!(code(authorize(&store, &r)), RefusalCode::Paused);
     assert!(matches!(
-        store.check_mail_send(&queued, SUFFIX).unwrap(),
+        store.check_mail_send(&queued, SUFFIX, NOW).unwrap(),
         CheckResponse::Hold { .. }
     ));
     assert_eq!(
@@ -543,7 +543,7 @@ fn pauses_stop_new_sends_and_spooled_ones() {
         OutboundWrite::Unchanged
     );
     assert!(matches!(
-        store.check_mail_send(&queued, SUFFIX).unwrap(),
+        store.check_mail_send(&queued, SUFFIX, NOW).unwrap(),
         CheckResponse::Proceed { .. }
     ));
     // A settled send, or one whose project lost its approval, is dropped.
@@ -551,13 +551,13 @@ fn pauses_stop_new_sends_and_spooled_ones() {
         .submitted_mail_send(&queued, "x@d.example", "p1", NOW)
         .unwrap();
     assert!(matches!(
-        store.check_mail_send(&queued, SUFFIX).unwrap(),
+        store.check_mail_send(&queued, SUFFIX, NOW).unwrap(),
         CheckResponse::Drop { .. }
     ));
     let other = ok(authorize(&store, &r)).send_id;
     store.delete_mail_outbound("a").unwrap();
     assert!(matches!(
-        store.check_mail_send(&other, SUFFIX).unwrap(),
+        store.check_mail_send(&other, SUFFIX, NOW).unwrap(),
         CheckResponse::Drop { .. }
     ));
     let _ = std::fs::remove_file(&path);
@@ -598,13 +598,13 @@ fn a_spooled_send_stops_when_its_domain_or_key_goes() {
     let r = req(&a, "hi@a.example.com", &["x@d.example"]);
     let queued = ok(authorize(&store, &r)).send_id;
     assert!(matches!(
-        store.check_mail_send(&queued, SUFFIX).unwrap(),
+        store.check_mail_send(&queued, SUFFIX, NOW).unwrap(),
         CheckResponse::Proceed { .. }
     ));
     // The project gives up the From domain while the send waits: it must not go out.
     assert!(store.remove_mail_domain("a", "a.example.com").unwrap());
     assert!(matches!(
-        store.check_mail_send(&queued, SUFFIX).unwrap(),
+        store.check_mail_send(&queued, SUFFIX, NOW).unwrap(),
         CheckResponse::Drop { .. }
     ));
     // A revoked key stops what it queued.
@@ -617,7 +617,7 @@ fn a_spooled_send_stops_when_its_domain_or_key_goes() {
     let key_id = store.list_mail_keys("b").unwrap()[0].key_id.clone();
     assert!(store.delete_mail_key("b", &key_id).unwrap());
     assert!(matches!(
-        store.check_mail_send(&queued, SUFFIX).unwrap(),
+        store.check_mail_send(&queued, SUFFIX, NOW).unwrap(),
         CheckResponse::Drop { .. }
     ));
     let _ = std::fs::remove_file(&path);

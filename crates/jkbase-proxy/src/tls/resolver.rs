@@ -18,6 +18,9 @@ pub(super) struct Resolver {
     /// host — the resolver serves this more-specific cert for `.db.{domain}` SNIs
     /// (longest-zone-first). `None` until provisioned, so DB ingress fails closed.
     pub(super) db_wildcard: RwLock<Option<Arc<CertifiedKey>>>,
+    /// The `*.mail.{domain}` wildcard of the managed mailboxes, a slot of its own for the same
+    /// reason. `None` until provisioned, which only happens once the mail ports are on.
+    pub(super) mail_wildcard: RwLock<Option<Arc<CertifiedKey>>>,
     pub(super) hosts: RwLock<HashMap<String, Arc<CertifiedKey>>>,
 }
 
@@ -50,6 +53,7 @@ impl Resolver {
         }
         match classify_wildcard(sni, &self.platform_domain) {
             WildcardKind::Db => self.db_wildcard.read().unwrap().clone(),
+            WildcardKind::Mail => self.mail_wildcard.read().unwrap().clone(),
             WildcardKind::Apex => self.wildcard.read().unwrap().clone(),
             // A tenant wildcard, else a known-but-not-yet-issued custom domain (or an
             // unknown SNI): fail cleanly.
@@ -58,19 +62,22 @@ impl Resolver {
     }
 }
 
-/// Which platform wildcard (if any) covers `sni`. The `.db.{domain}` zone is checked
-/// FIRST (longest-zone-first): `<proj>.db.{domain}` ends with both `.db.{domain}` and
+/// Which platform wildcard (if any) covers `sni`. The `.db.{domain}` and `.mail.{domain}` zones
+/// are checked FIRST (longest-zone-first): `<proj>.db.{domain}` ends with both `.db.{domain}` and
 /// `.{domain}`, but only the dedicated `*.db.{domain}` cert validates its two labels.
 #[derive(Debug, PartialEq, Eq)]
-enum WildcardKind {
+pub(super) enum WildcardKind {
     Apex,
     Db,
+    Mail,
     None,
 }
 
-fn classify_wildcard(sni: &str, platform_domain: &str) -> WildcardKind {
+pub(super) fn classify_wildcard(sni: &str, platform_domain: &str) -> WildcardKind {
     if sni.ends_with(&format!(".db.{platform_domain}")) {
         WildcardKind::Db
+    } else if sni.ends_with(&format!(".mail.{platform_domain}")) {
+        WildcardKind::Mail
     } else if sni == platform_domain || sni.ends_with(&format!(".{platform_domain}")) {
         WildcardKind::Apex
     } else {
@@ -103,6 +110,13 @@ mod tests {
         // A bare `db.jkbase.app` (no label before `.db`) is NOT a db-zone host — the
         // apex wildcard covers it; we never serve it anyway.
         assert_eq!(classify_wildcard("db.jkbase.app", d), WildcardKind::Apex);
+        // The mail zone likewise; `mail.{domain}` itself is the mail edge's page.
+        assert_eq!(
+            classify_wildcard("mbx-0a.mail.jkbase.app", d),
+            WildcardKind::Mail
+        );
+        assert_eq!(classify_wildcard("mail.jkbase.app", d), WildcardKind::Apex);
+        assert_eq!(classify_wildcard("xmail.jkbase.app", d), WildcardKind::Apex);
         // Off-platform SNI → no platform cert.
         assert_eq!(classify_wildcard("evil.com", d), WildcardKind::None);
     }
@@ -127,6 +141,7 @@ mod tests {
             platform_domain: "jkbase.app".into(),
             wildcard: RwLock::new(Some(apex.clone())),
             db_wildcard: RwLock::new(Some(db)),
+            mail_wildcard: RwLock::new(None),
             hosts: RwLock::new(HashMap::new()),
         };
         (r, apex)

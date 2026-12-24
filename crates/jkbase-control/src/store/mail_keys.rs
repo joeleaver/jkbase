@@ -137,8 +137,8 @@ impl Store {
     }
 
     /// Whether `project_id` (owned by `tenant_id`) can send right now: outbound approved (D11)
-    /// and bound to that tenant, provisioned for a stream that isn't paused, nothing paused for
-    /// the project or platform-wide, and no bandwidth block. Shared by the key and gateway
+    /// and bound to that tenant, provisioned for a stream an app can use that isn't paused, nothing
+    /// paused for the project or platform-wide, and no bandwidth block. Shared by the key and gateway
     /// admission checks, so a VM's submission is admitted on exactly a key's terms.
     pub(super) fn can_send_now_in(
         txn: &redb::ReadTransaction,
@@ -146,6 +146,7 @@ impl Store {
         project_id: &str,
     ) -> Result<bool> {
         use super::mail_sends::decode;
+        use jkbase_common::mail_edge::Stream;
         let outbound = Self::outbound_bound_in(
             &txn.open_table(MAIL_OUTBOUND)?,
             &txn.open_table(PROJECTS)?,
@@ -167,7 +168,10 @@ impl Store {
             None => return Ok(false),
         };
         let ready = prov.project_id == project_id
-            && prov.streams.iter().any(|s| outbound.pause_for(*s).is_none());
+            && prov
+                .streams
+                .iter()
+                .any(|s| *s != Stream::Personal && outbound.pause_for(*s).is_none());
         if !ready {
             return Ok(false);
         }

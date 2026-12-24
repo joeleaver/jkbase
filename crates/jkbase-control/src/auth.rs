@@ -298,6 +298,12 @@ pub fn generate_mailbox_id(prefix: &str) -> String {
     format!("{prefix}-{hex}")
 }
 
+/// Whether `s` has the form [`generate_mailbox_id`] gives.
+pub fn is_mailbox_id(prefix: &str, s: &str) -> bool {
+    let hex = s.strip_prefix(prefix).and_then(|r| r.strip_prefix('-'));
+    hex.is_some_and(|h| h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
 /// Mint a project's outbound-mail id (16 lowercase hex = 64 random bits), minted when outbound is
 /// first requested. It names the project's provider tenants (`prj-<id>-tx`) and keys its gate
 /// counters and suppression list, so nothing tenant-chosen reaches a provider resource name, and a

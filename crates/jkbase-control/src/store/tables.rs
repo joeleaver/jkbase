@@ -176,6 +176,10 @@ pub(super) const MAIL_PROVIDER_IDS: TableDefinition<&str, &[u8]> = TableDefiniti
 pub(super) const MAIL_DAILY: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_daily");
 /// The suppression list, `{mail_id}:{folded address}` → [`super::Suppression`].
 pub(super) const MAIL_SUPPRESSION: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_suppression");
+/// Hard bounces of the `personal` stream, `{mail_id}:{address}` → [`super::mail_personal::Bounces`].
+/// Never a suppression: it runs out by itself, and binds no other stream.
+pub(super) const MAIL_PERSONAL_BOUNCES: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("mail_personal_bounces");
 /// Applied provider notification ids → applied-at (u64 LE): the event replay cache.
 pub(super) const MAIL_SNS_SEEN: TableDefinition<&str, &[u8]> = TableDefinition::new("mail_sns_seen");
 /// Inbound ledger (M4), `{in_id}|{project_id}|{folded rcpt}` → [`super::InboundRecord`].
@@ -434,6 +438,7 @@ pub(super) const BYTES_TABLES: &[TableDefinition<&str, &[u8]>] = &[
     MAIL_PROVIDER_IDS,
     MAIL_DAILY,
     MAIL_SUPPRESSION,
+    MAIL_PERSONAL_BOUNCES,
     MAIL_SNS_SEEN,
     MAIL_INBOUND,
     MAIL_INBOUND_BY_PROJECT,

@@ -7,6 +7,7 @@ use crate::db_backup_check;
 use crate::db_backup_loop::{db_backup_nightly_loop, db_backup_retry_loop};
 use crate::db_ops::DbBackupCtx;
 use crate::idle::idle_detection_loop;
+use crate::keep_warm::held_awake;
 use crate::log_shipper::log_shipper_loop;
 use crate::metering_loop::metering_loop;
 use crate::scheduler::scheduler_loop;
@@ -15,17 +16,24 @@ use jkbase_proxy::ActivityTracker;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::edge::StaticEdge;
 use jkbase_proxy::l4_plane::L4Plane;
+use jkbase_proxy::mail_ports::sessions::MailSessions;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info};
+
+/// Who counts the live connections that keep a VM awake.
+pub(crate) struct Connections {
+    pub(crate) db_relays: Arc<DbRelayRegistry>,
+    pub(crate) l4_plane: Arc<L4Plane>,
+    pub(crate) mail: Arc<MailSessions>,
+}
 
 pub(crate) fn spawn_loops(
     args: &Args,
     planes: &Planes,
     activity_tracker: &ActivityTracker,
     db_backup_ctx: &DbBackupCtx,
-    db_relay_registry: &Arc<DbRelayRegistry>,
-    l4_plane: &Arc<L4Plane>,
+    live: Connections,
     static_edge: Option<StaticEdge>,
 ) {
     // Spawn log shipper loop (pulls guest logs into the persistent store)
@@ -50,14 +58,15 @@ pub(crate) fn spawn_loops(
             timeout_secs = args.idle_timeout_secs,
             "idle detection enabled"
         );
+        let (db, l4, mail) = (live.db_relays.clone(), live.l4_plane.clone(), live.mail);
+        let held = move |vm_id: &str| held_awake(vm_id, Some(&db), Some(&l4), Some(&mail));
         tokio::spawn(idle_detection_loop(
             planes.platform.clone(),
             planes.routing.clone(),
             activity_tracker.clone(),
             idle_timeout,
             planes.shipper.clone(),
-            Some(db_relay_registry.clone()),
-            Some(l4_plane.clone()),
+            held,
         ));
     }
 
@@ -78,8 +87,8 @@ pub(crate) fn spawn_loops(
         planes.platform.clone(),
         planes.routing.clone(),
         planes.shipper.clone(),
-        Some(db_relay_registry.clone()),
-        Some(l4_plane.clone()),
+        Some(live.db_relays),
+        Some(live.l4_plane),
         static_edge,
     ));
 }

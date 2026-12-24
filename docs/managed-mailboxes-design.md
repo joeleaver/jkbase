@@ -1,6 +1,7 @@
 # Managed mailboxes (mail Phase 2): detailed design
 
-Status: **design** (2026-12-24). No product code yet. The decisions behind it (MB1–MB6) are in
+Status: **design** (2026-12-24), being built in the order of [§13](#13-order-of-work). Built: PRs 1, 2,
+3, 7 and 8a, none of them switched on. The decisions behind it (MB1–MB6) are in
 [managed-mail-design.md §12](managed-mail-design.md#12-phase-2-mailboxes-decisions-settled); this
 document says how to build them. Phase 1 (mail into apps, sending through SES) is that document's.
 
@@ -232,23 +233,25 @@ friendlier:
   later as an extra.
 
 People rarely type it: it comes with automatic setup (§8). The certificate is a `*.mail.<platform>`
-wildcard, issued as `*.db.<platform>` is today (`tls/platform.rs:72`). The resolver needs a third kind beside `Apex` and `Db`
-(`tls/resolver.rs:71`), or it answers these names with the apex certificate, which doesn't cover them. `mail.<platform>` itself stays the
-edge's page host.
+wildcard, issued as `*.db.<platform>` is (`tls/mail.rs`), but only while the ports are switched on. `mail.<platform>` itself stays the
+edge's page host, with the apex certificate.
 
 ### 4.2 The ports
 
 993, 465 and 587 are three more systemd socket units adopted by jkbase-server, so upgrades keep them
-listening. (143, 110 and 995 stay closed.) A new module beside the database relay does this for each connection:
+listening. (143, 110 and 995 stay closed.) They bind the public address, not `0.0.0.0`: the bridge's 587
+(§6) has its own socket. Off by default; switching them on and off, and every limit: [mailbox-client-ports.md](mailbox-client-ports.md). `mail_ports` in
+`jkbase-proxy` does this for each connection:
 
 1. Check the per-IP and global connection limits, before anything else.
 2. **993, 465:** TLS handshake within 10 s. The mail listeners have their own ALPN list over the shared
-   certificate resolver; today's offers `jkbase-db` and `http/1.1` (`tls/mod.rs:193`).
+   certificate resolver (`imap`; `smtp`), and show the mail certificate or none.
    **587:** the host itself speaks the few lines before TLS: greeting, `EHLO`, `NOOP`, `QUIT`, `STARTTLS`.
    Anything else gets `530`. Bytes already buffered when `STARTTLS` arrives close the connection
    (command injection), as the edge does today.
 3. The server name must be a known `<mbx_id>.mail.<platform>`, of an approved project with the gate open.
-   No name, or any other, closes the connection with no reason given.
+   No name, or any other, closes the connection with no reason given. A known one whose mail is
+   starting, upgrading or failed, whose slots are full or whose VM can't be reached is told to try again (`* BYE`, `421`).
 4. Take a slot for the project, wake the VM, connect to the plain port on its private address, send a
    PROXY v2 header with the client's address and the TLS mark, and copy bytes both ways. On 587 the VM's
    own greeting is read and dropped, since the client has already had one.
@@ -256,7 +259,7 @@ listening. (143, 110 and 995 stay closed.) A new module beside the database rela
 The host reads no byte of IMAP, and of SMTP only the lines before TLS. The plain session crosses only the
 VM's own tap device; VM-to-VM traffic is blocked.
 
-At a server upgrade, open sessions are drained and then cut, like the database relay's. Clients reconnect.
+At a server upgrade, silent sessions are cut almost at once. One with bytes moving, or whose client may be waiting for an answer, gets up to 3 s. Clients reconnect.
 
 ### 4.3 Limits at the door
 
@@ -269,7 +272,7 @@ At a server upgrade, open sessions are drained and then cut, like the database r
 | Time from accept to a finished TLS handshake | 10 s |
 | Wrong passwords per IP and project | 20 in 10 minutes, then refused for 15 |
 
-The last is counted from the VM's own `auth.failed` events, which name account and address. The VM isn't
+The last is not built yet; it comes with the VM's events (PRs 4 and 5). It is counted from the VM's own `auth.failed` events, which name account and address. The VM isn't
 trusted, so **what it reports can only affect its own project**: it may lock an address out of itself,
 never out of another project. Limits that cross projects use only what the host saw.
 
@@ -423,9 +426,17 @@ For each message the edge requires:
 
 - header `From`: one address, equal to `MAIL FROM`. Stalwart ties `MAIL FROM` to the signed-in user [M] but
   not the header, so one colleague could write as another;
-- that address is a mailbox or alias **in the host's list**, on a verified domain;
+- a `Sender` header, if there is one, names the same address;
+- that address is exactly (no `+tag`) a mailbox or alias **in the host's list**, and the mailbox is active. Its domain is verified
+  and bound at that moment, asked in the transaction that admits the message: aliases stay in the list when a domain is
+  removed. A subdomain of a verified domain doesn't count;
+- the project's mailboxes are on;
 - the project is approved for outbound. Without that, mailboxes receive and write to each other only, and
   the console says so. `mail approval approve --with-outbound` grants both at once.
+
+What waits in the spool is asked again before it goes: approval, pauses, address, mailbox and domain. Not whether the
+mailboxes are on: switching them off, or a mail server that fails, doesn't lose a letter already accepted. The record names the mailbox, so an address that moved to a colleague
+in the meantime takes no mail along.
 
 Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [A: PR 5; if it
 can't, a small change in the fork]. A hostile VM can skip it, but that only fools its own project.
@@ -442,7 +453,8 @@ The send record therefore has one provider id and many recipients. Bounce and co
 recipients they are about; those are matched to the record's, and one that isn't in it is ignored
 (P0-MAIL-9 holds). `Stream` gets a third value everywhere it is matched: `mail_edge.rs:49`,
 `mail/provision.rs`, `store/mail_sends.rs`, `mail_outbound.rs`, `mail_events.rs`, the edge's `submit.rs`. An older
-binary can't read a record with it, so the reader ships one release before the writer.
+binary can't read a record with it, so the reader ships one release before the writer. Until then (8a) nothing writes it: the
+stream isn't provisioned, and the pause command refuses its name. The day's traffic counts every recipient, and the bytes once.
 
 `personal` has its own SES tenant and configuration set, so its gate can't be tripped by marketing. That makes
 three per project instead of two: SES's default quota of 10,000 then holds about 3,300 projects.
@@ -457,7 +469,12 @@ three per project instead of two: SES's default quota of 10,000 then holds about
 | Refused recipient | `550` for that recipient only, at `RCPT`; the rest go |
 
 The gate pauses only `personal`, on the same rates as transactional but never on fewer than 5 events, as
-small numbers prove nothing.
+small numbers prove nothing: hard bounces and complaints each need their own 5.
+
+Bounces of one address are kept in a table of their own, per project, not in the suppression list. When the third refuses the
+address, the count starts afresh; bounces of letters sent before that don't prolong it. A recipient refused between `RCPT` and
+admission refuses the whole message; one refused while the message waits is taken off, and the rest go. Nothing of `personal`
+goes to the project's event outbox, which is for its app; the send log shows its envelopes, as for all outbound mail.
 
 **The writer must learn of failures.** Stalwart reports a refusal at `RCPT` itself, inside the VM. For a bounce
 that comes later the host delivers a failure notice over LMTP to the mailbox that sent it, and to no
@@ -733,8 +750,8 @@ below `mail.jkbase.app`, which don't exist until `*.mail.jkbase.app` does.
 Why `mail.jkbase.app` came first: until then it answered only through the wildcard `*.jkbase.app`. By the DNS standard (RFC 4592) a wildcard
 stops covering a name once any other exists below it, and the send API and unsubscribe pages there would go dark. The certificate's
 `_acme-challenge.mail` record is such a name. Cloudflare doesn't follow this today: `m.jkbase.app` has names below it and still answers through the
-wildcard [M, 2026-12-24]. We don't build on that, and other installations use other providers. PR 7 refuses to ask for the certificate until `mail.<platform>` has an address of its own. **A lookup can't tell**, since
-the wildcard answers it too: PR 7 asks the DNS provider's API for an `A` or `AAAA` record of exactly that name, with the token that
+wildcard [M, 2026-12-24]. We don't build on that, and other installations use other providers. The server refuses to ask for the certificate until `mail.<platform>` has an address of its own. **A lookup can't tell**, since
+the wildcard answers it too: the server asks the DNS provider's API for an `A` or `AAAA` record of exactly that name, with the token that
 writes the challenge. No such record, no answer, or a provider that can't list: no certificate.
 
 `<suffix>` is the runbook's choice, and `<dom_id>` exists once the domain is added; the command prints the finished list. By hand,
@@ -759,7 +776,7 @@ It depends on Phase 1 being switched on (the activation runbook), sending in par
 | Mail domains per project | 5 (Phase 1) | jkbase admin |
 | Message size | 25 MiB each way | – |
 | Mail received per project and day | 2,000 (Phase 1) | jkbase admin |
-| Recipients per project and day, `personal` | 200, then as Phase 1 | jkbase admin |
+| Recipients per project and day, `personal`: a count and a warm-up of its own, from its first message | 200, then as Phase 1 | jkbase admin (one ceiling, applied to each count) |
 
 Metered, on the existing hourly buckets: VM memory-hours, bytes in use, copies' bytes, recipients sent to, traffic on the
 client ports.
@@ -857,7 +874,7 @@ else's.
 | 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test |
 | 5 | **Management client** and reconciler, app passwords, setup link, header `From` script | 2, 4 | test |
 | 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes` | 5 | test |
-| 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test |
+| 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test. Built, off |
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
 | 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
 | 10 | **DAV through the proxy**, SRV checks, autoconfig, autodiscover, Apple profile | 4 | test (DAV); customers (rest) |
@@ -869,8 +886,10 @@ else's.
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
 
-**4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; `examples/jailed_vm_smoke.rs` runs into
-each limit on a real VM), which nothing uses yet, then the role with its fence, disk and lifecycle.
+**4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; which nothing uses yet), then the role
+with its fence, disk and lifecycle. The jail passed on a real VM on 2026-12-24 (`examples/jailed_vm_smoke.rs`, kernel 7.0): the
+limits on CPU, processes and memory held when run into, and the VM was adopted, slept, and woke as another uid on another loop
+device. The file-size limit was only read back, and what the guest does with its disk and network wasn't looked at.
 
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
 Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on
