@@ -122,10 +122,17 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .allow_headers([hyper::header::AUTHORIZATION, hyper::header::CONTENT_TYPE])
         .max_age(std::time::Duration::from_secs(86400));
 
+    let to_the_end = middleware::from_fn(finish_without_client);
     let authenticated = Router::new()
         .route("/projects", get(list_projects).post(create_project))
-        .route("/projects/{id}", get(get_project).delete(delete_project))
-        .route("/projects/{id}/deploy", post(deploy))
+        .route(
+            "/projects/{id}",
+            get(get_project).merge(delete(delete_project).layer(to_the_end.clone())),
+        )
+        .route(
+            "/projects/{id}/deploy",
+            post(deploy).layer(to_the_end.clone()),
+        )
         .route("/projects/{id}/build", post(build))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
         .route("/projects/{id}/builds", get(list_builds))
@@ -175,11 +182,14 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .route("/projects/{id}/db/query", post(db_query))
         .route(
             "/projects/{id}/db/schema",
-            get(db_schema).post(db_schema_apply),
+            get(db_schema).merge(post(db_schema_apply).layer(to_the_end.clone())),
         )
         .route("/projects/{id}/db/status", get(db_status))
         .route("/projects/{id}/db/rewrite-covers", post(db_rewrite_covers))
-        .route("/projects/{id}/db/dedicated", delete(drop_dedicated_db))
+        .route(
+            "/projects/{id}/db/dedicated",
+            delete(drop_dedicated_db).layer(to_the_end.clone()),
+        )
         .route("/projects/{id}/repo", get(get_repo_trigger_status))
         .route(
             "/projects/{id}/repo/git-token",
@@ -187,8 +197,11 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         )
         .route("/projects/{id}/logs", get(get_project_logs))
         .route("/projects/{id}/deployments", get(list_deployments))
-        .route("/projects/{id}/rollback", post(rollback))
-        .route("/projects/{id}/restart", post(restart))
+        .route(
+            "/projects/{id}/rollback",
+            post(rollback).layer(to_the_end.clone()),
+        )
+        .route("/projects/{id}/restart", post(restart).layer(to_the_end))
         .route("/projects/{id}/status", get(get_project_status))
         .route("/projects/{id}/usage", get(get_project_usage))
         .route(
@@ -329,8 +342,18 @@ pub fn router(state: Arc<AppState>, platform_domain: String) -> Router {
         .with_state(state)
 }
 
+/// Run a request that moves a project's `live` or its VMs to its end even if the client hangs up.
+/// Dropped halfway, a refused deploy would stay live, and the deploy lock would be free while the
+/// server still works on the VM.
+async fn finish_without_client(req: Request, next: Next) -> Response {
+    let done = tokio::spawn(next.run(req)).await;
+    done.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 #[cfg(test)]
 mod delete_race_tests;
+#[cfg(test)]
+mod hang_up_tests;
 #[cfg(test)]
 mod mail_approval_tests;
 #[cfg(test)]
