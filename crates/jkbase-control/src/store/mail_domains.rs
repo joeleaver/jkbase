@@ -6,6 +6,9 @@
 //! still `Custom`, still `Active`, still this project's and tenant's — and from the project's
 //! current owner. So a domain removed, taken over by proof, or orphaned by a project delete stops
 //! being a mail domain at once, even before the row is garbage-collected.
+//!
+//! The one mail domain that rides on no custom domain is the platform's own
+//! ([`super::mail_platform_domain`]): [`Binding::Platform`], for mailboxes and never for apps.
 
 use super::*;
 use crate::mail::dkim::{DkimKey, Selector};
@@ -36,6 +39,10 @@ pub struct MailDomain {
     pub created_unix: u64,
     #[serde(default)]
     pub verified_unix: Option<u64>,
+    /// [`Project::generation`] when it was granted: the platform's own domain only, which a project
+    /// that takes a deleted one's name must not inherit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
 }
 
 /// A key published at its selector but not yet signing. `visible_since` is when the reconciler
@@ -129,8 +136,20 @@ pub(super) fn unreadable_row(what: &str, key: &str, e: &anyhow::Error) {
     tracing::error!(what, key, error = %e, "unreadable mail row skipped (kept as is)");
 }
 
-/// The binding check over already-open tables (works in read and write txns alike).
+/// The binding check over already-open tables (works in read and write txns alike), the platform's
+/// own domain included: for keys, records and mailboxes. What an app gets asks [`app_bound_in`].
 pub(super) fn binding_valid_in(
+    domains: &impl ReadableTable<&'static str, &'static [u8]>,
+    projects: &impl ReadableTable<&'static str, &'static [u8]>,
+    md: &MailDomain,
+) -> Result<bool> {
+    let b = binding_in(domains, projects, md)?;
+    Ok(matches!(b, Binding::Bound | Binding::Platform))
+}
+
+/// [`binding_valid_in`] for what an app may do with a mail domain: send as it, receive for it. Never
+/// the platform's own, which is for mailboxes alone (docs/managed-mailboxes-design.md §9).
+pub(super) fn app_bound_in(
     domains: &impl ReadableTable<&'static str, &'static [u8]>,
     projects: &impl ReadableTable<&'static str, &'static [u8]>,
     md: &MailDomain,
@@ -144,6 +163,8 @@ pub(super) fn binding_valid_in(
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Binding {
     Bound,
+    /// The platform's own domain, held by this very project.
+    Platform,
     Unbound,
     Indeterminate,
 }
@@ -163,17 +184,21 @@ pub(super) fn binding_in(
     if row.kind == DomainKind::Unknown || row.status == DomainStatus::Unknown {
         return Ok(Binding::Indeterminate);
     }
-    if row.kind != DomainKind::Custom || row.status != DomainStatus::Active {
+    let platform = row.kind == DomainKind::PlatformMail;
+    if !(platform || row.kind == DomainKind::Custom) || row.status != DomainStatus::Active {
         return Ok(Binding::Unbound);
     }
     let Some(p) = projects.get(md.project_id.as_str())? else {
         return Ok(Binding::Unbound);
     };
     let p: Project = decode(p.value())?;
-    Ok(if p.tenant_id.as_deref() == Some(md.tenant_id.as_str()) {
-        Binding::Bound
-    } else {
-        Binding::Unbound
+    let same_owner = p.tenant_id.as_deref() == Some(md.tenant_id.as_str());
+    let same_project = md.generation.is_some() && md.generation == p.generation;
+    Ok(match platform {
+        _ if !same_owner => Binding::Unbound,
+        false => Binding::Bound,
+        true if same_project && row.host == md.domain => Binding::Platform,
+        true => Binding::Unbound,
     })
 }
 
@@ -262,6 +287,7 @@ impl Store {
             status: MailDomainStatus::Pending,
             created_unix: now,
             verified_unix: None,
+            generation: None,
         };
         let txn = self.db.begin_write()?;
         if !Self::project_owned_in(&txn, project_id, tenant_id)? {
@@ -283,7 +309,7 @@ impl Store {
                 Some(v) => Some(decode(v.value())?),
                 None => None,
             };
-            (binding_valid_in(&domains, &projects, &candidate)?, existing)
+            (app_bound_in(&domains, &projects, &candidate)?, existing)
         };
         if !bound {
             return Ok(MailDomainAdd::NotEligible);
@@ -353,6 +379,13 @@ impl Store {
     pub fn mail_domain_binding_valid(&self, md: &MailDomain) -> Result<bool> {
         let txn = self.db.begin_read()?;
         binding_valid_in(&txn.open_table(DOMAINS)?, &txn.open_table(PROJECTS)?, md)
+    }
+
+    /// [`Self::mail_domain_binding_valid`] for mail to the project's app: never on the platform's
+    /// own domain.
+    pub fn mail_domain_is_apps(&self, md: &MailDomain) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        app_bound_in(&txn.open_table(DOMAINS)?, &txn.open_table(PROJECTS)?, md)
     }
 
     pub fn list_mail_domains(&self, project_id: &str) -> Result<Vec<MailDomain>> {
@@ -575,13 +608,15 @@ impl Store {
         Ok(true)
     }
 
-    /// Remove every mail domain of `project_id` (teardown). Returns how many.
+    /// Remove every mail domain of `project_id` (teardown), and its hold on the platform's own.
+    /// Returns how many.
     pub fn delete_all_mail_domains(&self, project_id: &str) -> Result<usize> {
         let mds = self.list_mail_domains(project_id)?;
         let txn = self.db.begin_write()?;
         for md in &mds {
             Self::drop_mail_domain_in(&txn, md)?;
         }
+        Self::drop_platform_mail_rows_in(&txn, project_id)?;
         // Index entries whose primary row is missing or another project's (never expected, but a
         // dangling entry would count against the cap forever).
         {

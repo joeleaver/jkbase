@@ -217,11 +217,13 @@ impl Store {
     /// new revision, and one line in the log. Everything is read and decided in one transaction.
     fn edit_mailboxes(
         &self,
-        (project_id, tenant_id): (&str, &str),
+        project_id: &str,
+        by: By,
         what: &str,
         now: u64,
         rule: impl FnOnce(&mut Book) -> Refusable<usize>,
     ) -> Result<Refusable<Mailbox>> {
+        let tenant_id = by.tenant_id;
         let txn = self.db.begin_write()?;
         if !Self::project_owned_in(&txn, project_id, tenant_id)? {
             return Ok(Err(MailboxRefusal::ProjectGone));
@@ -246,6 +248,7 @@ impl Store {
         };
         let before = Self::mailbox_rows(&txn.open_table(MAILBOXES)?, &plane.mbx_id)?;
         let mut book = Book {
+            by,
             max: plane.max_mailboxes,
             storage_max,
             ready: Self::ready_mail_domains_in(&txn, project_id, tenant_id)?,
@@ -273,7 +276,9 @@ impl Store {
                 }
             }
             drop(t);
-            let mut e = entry(now, tenant_id, what);
+            // With the operator's token it may give what the owner alone can't.
+            let who = if by.operator { "operator" } else { tenant_id };
+            let mut e = entry(now, who, what);
             e.address = book.rows[i].address.clone();
             e.detail = describe(before.get(i), &book.rows[i]) + &others;
             // Addresses are ASCII, so any place is a boundary.
@@ -288,12 +293,12 @@ impl Store {
     pub fn add_mailbox(
         &self,
         project_id: &str,
-        tenant_id: &str,
+        by: By,
         address: &str,
         quota_bytes: Option<u64>,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
-        self.edit_mailboxes((project_id, tenant_id), "add", now, |b| {
+        self.edit_mailboxes(project_id, by, "add", now, |b| {
             b.add(address, quota_bytes, now)
         })
     }
@@ -301,7 +306,7 @@ impl Store {
     pub fn change_mailbox(
         &self,
         project_id: &str,
-        tenant_id: &str,
+        by: By,
         address: &str,
         change: &MailboxChange,
         now: u64,
@@ -309,34 +314,28 @@ impl Store {
         if change.too_long() {
             return Ok(Err(MailboxRefusal::TooManyAliases));
         }
-        self.edit_mailboxes((project_id, tenant_id), "change", now, |b| {
-            b.change(address, change)
-        })
+        self.edit_mailboxes(project_id, by, "change", now, |b| b.change(address, change))
     }
 
     /// Delete a mailbox: it can come back for [`Self::MAILBOX_KEPT_SECS`].
     pub fn delete_mailbox(
         &self,
         project_id: &str,
-        tenant_id: &str,
+        by: By,
         address: &str,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
-        self.edit_mailboxes((project_id, tenant_id), "delete", now, |b| {
-            b.delete(address, now)
-        })
+        self.edit_mailboxes(project_id, by, "delete", now, |b| b.delete(address, now))
     }
 
     pub fn restore_mailbox(
         &self,
         project_id: &str,
-        tenant_id: &str,
+        by: By,
         address: &str,
         now: u64,
     ) -> Result<Refusable<Mailbox>> {
-        self.edit_mailboxes((project_id, tenant_id), "restore", now, |b| {
-            b.restore(address, now)
-        })
+        self.edit_mailboxes(project_id, by, "restore", now, |b| b.restore(address, now))
     }
 
     /// The project's mailboxes by address, deleted ones included. `None` without a plane.

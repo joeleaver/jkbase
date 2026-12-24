@@ -1,13 +1,13 @@
 //! The metering + quota-enforcement loop: samples per-project CPU, bandwidth and storage into
-//! hourly rollup buckets (host-side reads only, see [`crate::metering`]) and hibernates + blocks
-//! projects that exceed their monthly caps.
+//! hourly rollup buckets (host-side reads only, see [`crate::metering`]), then has
+//! [`crate::bandwidth_cap`] block and put to sleep the projects over their monthly cap.
 
+use crate::bandwidth_cap::enforce_bandwidth_caps;
 use crate::hibernate::hibernate_project;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::db_reach_target_vm;
 use crate::{metering, vm_identity};
-use jkbase_control::store::{MonthToDate, QuotaStatus, month_start_epoch};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,15 +19,6 @@ pub(crate) const METERING_TICK: Duration = Duration::from_secs(60);
 
 /// Keep ~3 months of hourly buckets; prune older so month-to-date is never lost.
 pub(crate) const USAGE_RETENTION_SECS: u64 = 90 * 86400;
-
-/// Month-to-date bytes counted against the bandwidth cap: TAP rx + tx, plus mail handed to the
-/// provider (design §4(i): mail is bandwidth, not a separate billing line), so a project can't
-/// move bytes past its cap by mailing them out. Mail is metered at `submitted` by the store.
-pub(crate) fn bandwidth_used(mtd: &MonthToDate) -> u64 {
-    mtd.rx_bytes
-        .saturating_add(mtd.tx_bytes)
-        .saturating_add(mtd.mail_bytes)
-}
 
 /// Add what the static edge served (per project: request bytes in, response bytes out) to the
 /// TAP deltas. The edge counts only what it answered itself, which never crossed the TAP, so
@@ -42,9 +33,8 @@ fn add_edge_bytes(bw: &mut HashMap<String, (u64, u64)>, edge: HashMap<String, (u
 
 /// Host-side metering + quota enforcement. Each tick: sample per-project CPU
 /// (/proc), bandwidth (TAP /sys, delta-accumulated), and storage (on-disk), roll
-/// them into the current hour bucket, then enforce the monthly bandwidth cap by
-/// hibernating + flagging over-quota projects (the wake gate refuses to wake a
-/// flagged project). All `/proc`,`/sys`,fs I/O happens with the platform lock
+/// them into the current hour bucket, then enforce the monthly bandwidth cap
+/// ([`enforce_bandwidth_caps`]). All `/proc`,`/sys`,fs I/O happens with the platform lock
 /// released (the log_shipper_loop idiom).
 pub(crate) async fn metering_loop(
     platform: Arc<Mutex<PlatformState>>,
@@ -216,7 +206,7 @@ pub(crate) async fn metering_loop(
 
         // A VM beside the app's (a dedicated DB VM, `{id}.db`) has its OWN alloc row but no project
         // row, so the per-project roll below skips it — accrue its usage under the rendered id (decision #3:
-        // separate rows, rolled up in display by `get_project_usage`). cpu/bw are already keyed by
+        // separate rows, added up by `Store::project_month_to_date`). cpu/bw are already keyed by
         // the rendered id. Storage is NOT: its `{id}.db.img` disk + `{id}.db.ext4` image are billed
         // on the BASE row by `project_storage_bytes`, the same figure the deploy + object-store
         // caps enforce — sampling them here too would double-bill.
@@ -271,66 +261,16 @@ pub(crate) async fn metering_loop(
             }
         }
 
-        // --- Quota enforcement (monthly bandwidth cap) ---
-        let month_start = month_start_epoch(now);
-        for id in &projects {
-            let cap = store
-                .get_quota(id)
-                .map(|q| q.bandwidth_bytes_per_month)
-                .unwrap_or(u64::MAX);
-            let mtd = store.sum_month_to_date(id, month_start).unwrap_or_default();
-            let used = bandwidth_used(&mtd);
-            let status = store.get_quota_status(id).ok().flatten();
-            let blocked = status
-                .as_ref()
-                .map(|s| s.bandwidth_blocked)
-                .unwrap_or(false);
-
-            if used > cap && !blocked {
-                // Write the block FIRST (source of truth for the wake gate) so a
-                // request racing the hibernate is refused, then hibernate.
-                let _ = store.save_quota_status(&QuotaStatus {
-                    project_id: id.clone(),
-                    bandwidth_blocked: true,
-                    blocked_reason: Some("monthly bandwidth cap exceeded".to_string()),
-                    blocked_at: now,
-                    blocked_month: month_start,
-                });
-                tracing::warn!(project = %id, used, cap, "bandwidth cap exceeded; hibernating + blocking wake");
-                let is_running =
-                    { platform.lock().await.vm_states.get(id) == Some(&VmLifecycle::Running) };
-                if is_running
-                    && let Err(e) = hibernate_project(
-                        id,
-                        platform.clone(),
-                        routing.clone(),
-                        shipper.clone(),
-                        None,
-                        None,
-                    )
-                    .await
-                {
-                    tracing::error!(project = %id, error = %e, "failed to hibernate over-quota project");
-                }
-            } else if blocked {
-                // Clear on month rollover (new period) or if usage is back under
-                // cap (e.g. an admin raised the override).
-                let stale_month = status
-                    .as_ref()
-                    .map(|s| s.blocked_month != month_start)
-                    .unwrap_or(false);
-                if stale_month || used <= cap {
-                    let _ = store.save_quota_status(&QuotaStatus {
-                        project_id: id.clone(),
-                        bandwidth_blocked: false,
-                        blocked_reason: None,
-                        blocked_at: 0,
-                        blocked_month: month_start,
-                    });
-                    tracing::info!(project = %id, "bandwidth block cleared");
-                }
-            }
-        }
+        enforce_bandwidth_caps(
+            &platform,
+            &routing,
+            &shipper,
+            db_registry.as_ref(),
+            &store,
+            &projects,
+            now,
+        )
+        .await;
 
         // Prune old buckets roughly hourly (60 ticks * 60s).
         if ticks.is_multiple_of(60) {
@@ -361,23 +301,5 @@ mod tests {
             (0, 5),
             "a project with no TAP delta still gets its edge bytes"
         );
-    }
-
-    #[test]
-    fn mail_bytes_count_against_the_bandwidth_cap() {
-        let mtd = MonthToDate {
-            rx_bytes: 10,
-            tx_bytes: 20,
-            mail_bytes: 5,
-            mail_sent: 99,
-            ..Default::default()
-        };
-        assert_eq!(bandwidth_used(&mtd), 35, "messages sent are not bytes");
-        let huge = MonthToDate {
-            rx_bytes: u64::MAX,
-            mail_bytes: 1,
-            ..Default::default()
-        };
-        assert_eq!(bandwidth_used(&huge), u64::MAX);
     }
 }

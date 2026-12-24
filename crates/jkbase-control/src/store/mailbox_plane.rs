@@ -134,6 +134,38 @@ impl Store {
         Ok(out)
     }
 
+    /// The plane named `mbx_id`, only while it is its project's and mail is approved for it: what a
+    /// mail program's TLS name leads to. Asked with any label a stranger sends, so one that can't
+    /// be an id reads nothing.
+    pub fn mailbox_plane_named(&self, mbx_id: &str) -> Result<Option<MailboxPlane>> {
+        #[derive(Deserialize)]
+        struct Named {
+            mbx_id: String,
+        }
+        if !auth::is_mailbox_id("mbx", mbx_id) {
+            return Ok(None);
+        }
+        let txn = self.db.begin_read()?;
+        for e in txn.open_table(MAILBOX_PLANE)?.iter()? {
+            let (project, row) = e?;
+            // One that can't be read is somebody else's trouble.
+            if !decode::<Named>(row.value()).is_ok_and(|n| n.mbx_id == mbx_id) {
+                continue;
+            }
+            let Some(plane) = Self::plane_bound_in(&txn, project.value())? else {
+                return Ok(None);
+            };
+            let approved = Self::mail_approved_in(
+                &txn.open_table(MAIL_APPROVALS)?,
+                &txn.open_table(PROJECTS)?,
+                &plane.project_id,
+                &plane.tenant_id,
+            )?;
+            return Ok(approved.then_some(plane));
+        }
+        Ok(None)
+    }
+
     /// Give `project_id` mailboxes, or start them again after they were off, revoked or failed.
     /// What an earlier incarnation of the project left is dropped first.
     pub fn enable_mailboxes(

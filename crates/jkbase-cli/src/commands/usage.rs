@@ -17,6 +17,24 @@ pub(super) fn fmt_bytes(b: u64) -> String {
     }
 }
 
+/// The total is the server's: what the monthly cap is held against (older servers: absent).
+fn bandwidth_line(usage: &serde_json::Value) -> String {
+    let bytes = |field: &str| usage[field].as_u64().unwrap_or(0);
+    let (rx, tx, mail) = (bytes("rx_bytes"), bytes("tx_bytes"), bytes("mail_bytes"));
+    let total = usage["bandwidth_bytes"].as_u64();
+    let total = total.unwrap_or_else(|| rx.saturating_add(tx).saturating_add(mail));
+    let mail = match mail {
+        0 => String::new(),
+        sent => format!(" + mail {}", fmt_bytes(sent)),
+    };
+    format!(
+        "  Bandwidth: {} (rx {} + tx {}{mail})",
+        fmt_bytes(total),
+        fmt_bytes(rx),
+        fmt_bytes(tx)
+    )
+}
+
 pub(super) const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 pub(super) async fn run_usage(project: Option<String>, api: String) -> anyhow::Result<()> {
@@ -34,8 +52,6 @@ pub(super) async fn run_usage(project: Option<String>, api: String) -> anyhow::R
     }
     let v: serde_json::Value = resp.json().await?;
     let cpu = v["cpu_seconds"].as_f64().unwrap_or(0.0);
-    let rx = v["rx_bytes"].as_u64().unwrap_or(0);
-    let tx = v["tx_bytes"].as_u64().unwrap_or(0);
     let storage = v["storage_bytes"].as_u64().unwrap_or(0);
     // What the storage quota checks count: data disks at their full size (older servers: absent).
     let storage_reserved = v["storage_reserved_bytes"].as_u64();
@@ -46,12 +62,7 @@ pub(super) async fn run_usage(project: Option<String>, api: String) -> anyhow::R
 
     println!("Usage for '{project_id}' (month-to-date):");
     println!("  CPU:       {cpu:.1} cpu-seconds");
-    println!(
-        "  Bandwidth: {} (rx {} + tx {})",
-        fmt_bytes(rx + tx),
-        fmt_bytes(rx),
-        fmt_bytes(tx)
-    );
+    println!("{}", bandwidth_line(&v));
     match storage_reserved {
         Some(r) => println!(
             "  Storage:   {} toward quota (data disks at full size; {} in use, billed)",
@@ -66,4 +77,26 @@ pub(super) async fn run_usage(project: Option<String>, api: String) -> anyhow::R
     );
     println!("  Slow tier: see `jkbase slow-tier` (stored, budget, reads, estimated cost)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bandwidth_is_what_the_cap_counts() {
+        let old = json!({"rx_bytes": 1024, "tx_bytes": 1024});
+        assert_eq!(
+            bandwidth_line(&old),
+            "  Bandwidth: 2.00 KiB (rx 1.00 KiB + tx 1.00 KiB)"
+        );
+        let new = json!({
+            "rx_bytes": 1024, "tx_bytes": 1024, "mail_bytes": 2048, "bandwidth_bytes": 4096
+        });
+        assert_eq!(
+            bandwidth_line(&new),
+            "  Bandwidth: 4.00 KiB (rx 1.00 KiB + tx 1.00 KiB + mail 2.00 KiB)"
+        );
+    }
 }

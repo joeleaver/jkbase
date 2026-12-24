@@ -37,6 +37,7 @@ pub(crate) fn app_state(
         use jkbase_common::needs::{MAILBOXES, SERVER_CAPABILITIES};
         state.mailboxes = SERVER_CAPABILITIES.contains(&MAILBOXES);
     }
+    state.needs_file = Some(args.data_dir.join(jkbase_control::store::NEEDS_FILE));
     state.routing_table = Some(routing_table.clone());
     state.domain_map = Some(domain_map.clone());
     state.platform_domain = args.domain.clone();

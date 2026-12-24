@@ -2,13 +2,16 @@
 //!
 //! The edge submits one copy per recipient, so `submitted` and `failed` each settle one
 //! recipient: the provider id, the meter, the gate's count and the refund are all per copy, and a
-//! send finishes when no copy is left. Every report is idempotent, because the edge repeats one
+//! send finishes when no copy is left. On the `personal` stream one submission carries every
+//! recipient, and settles them together. Every report is idempotent, because the edge repeats one
 //! whose answer it lost.
 
 use super::mail_sends::{MailDay, ReportOutcome, SendRecord, SendState, day_key, decode};
 use super::*;
 use crate::mail::policy::day_of;
 use jkbase_common::mail_address::canonical_address;
+use jkbase_common::mail_edge::Stream;
+use std::collections::BTreeSet;
 
 impl SendRecord {
     /// Close the send if no copy is left to send.
@@ -109,7 +112,8 @@ impl Store {
             None => None,
         };
         if let Some(mut day) = day {
-            day.reserved = day.reserved.saturating_sub(n);
+            let reserved = day.reserved_mut(rec.stream);
+            *reserved = reserved.saturating_sub(n);
             daily.insert(dk.as_str(), serde_json::to_vec(&day)?.as_slice())?;
         }
         Ok(())
@@ -125,22 +129,53 @@ impl Store {
         provider_message_id: &str,
         now: u64,
     ) -> Result<ReportOutcome> {
+        self.submitted(send_id, &[recipient], provider_message_id, false, now)
+    }
+
+    /// The provider accepted one submission of a `personal` send, for all of `recipients`: as
+    /// [`Self::submitted_mail_send`], with one message id for them all. All or none are settled.
+    pub fn submitted_personal_send(
+        &self,
+        send_id: &str,
+        recipients: &[&str],
+        provider_message_id: &str,
+        now: u64,
+    ) -> Result<ReportOutcome> {
+        self.submitted(send_id, recipients, provider_message_id, true, now)
+    }
+
+    fn submitted(
+        &self,
+        send_id: &str,
+        recipients: &[&str],
+        provider_message_id: &str,
+        personal: bool,
+        now: u64,
+    ) -> Result<ReportOutcome> {
         if provider_message_id.is_empty() || provider_message_id.len() > 256 {
             return Ok(ReportOutcome::Rejected);
         }
-        let Some(recipient) = canonical_address(recipient) else {
+        let recipients: Option<BTreeSet<String>> =
+            recipients.iter().map(|r| canonical_address(r)).collect();
+        let Some(recipients) = recipients.filter(|r| !r.is_empty()) else {
             return Ok(ReportOutcome::Rejected);
         };
         let txn = self.db.begin_write()?;
         let Some(mut rec) = Self::get_send_in(&txn, send_id)? else {
             return Ok(ReportOutcome::Rejected);
         };
-        if rec.sent.get(&recipient).map(String::as_str) == Some(provider_message_id) {
-            return Ok(ReportOutcome::AlreadyDone);
-        }
-        if rec.state != SendState::Authorized || !rec.awaits(&recipient) {
+        // Which of the two reports fits is the record's to say, not the edge's.
+        if (rec.stream == Stream::Personal) != personal {
             return Ok(ReportOutcome::Rejected);
         }
+        let has = |r: &String| rec.sent.get(r).map(String::as_str) == Some(provider_message_id);
+        if recipients.iter().all(has) {
+            return Ok(ReportOutcome::AlreadyDone);
+        }
+        if rec.state != SendState::Authorized || !recipients.iter().all(|r| rec.awaits(r)) {
+            return Ok(ReportOutcome::Rejected);
+        }
+        let n = recipients.len() as u64;
         {
             let mut ids = txn.open_table(MAIL_PROVIDER_IDS)?;
             // A provider id is unique; one already naming another copy is a confused edge, not
@@ -150,8 +185,9 @@ impl Store {
             }
             ids.insert(provider_message_id, send_id.as_bytes())?;
         }
-        Self::bump_day_in(&txn, &rec.mail_id, day_of(now), rec.stream, |s| s.sent += 1)?;
-        Self::add_mail_usage_in(&txn, &rec.project_id, now / 3600 * 3600, 1, rec.size)?;
+        Self::bump_day_in(&txn, &rec.mail_id, day_of(now), rec.stream, |s| s.sent += n)?;
+        // The bytes went to the provider once, whoever they are for.
+        Self::add_mail_usage_in(&txn, &rec.project_id, now / 3600 * 3600, n, rec.size)?;
         if let Some(list) = rec.list.as_deref() {
             let domain = rec.from.rsplit_once('@').map_or("", |(_, d)| d);
             Self::record_marketing_sent_in(
@@ -159,12 +195,14 @@ impl Store {
                 &rec.mail_id,
                 &rec.project_id,
                 list,
-                std::slice::from_ref(&recipient),
+                &recipients.iter().cloned().collect::<Vec<_>>(),
                 domain,
                 now,
             )?;
         }
-        rec.sent.insert(recipient, provider_message_id.to_string());
+        let id = provider_message_id;
+        rec.sent
+            .extend(recipients.into_iter().map(|r| (r, id.to_string())));
         rec.finish_if_done("", now);
         Self::put_send_in(&txn, &rec)?;
         txn.commit()?;

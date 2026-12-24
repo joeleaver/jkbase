@@ -357,6 +357,9 @@ pub struct AppState {
     /// Managed mailboxes are on: this build can take mail for them (its `mailboxes` capability,
     /// docs/start-check.md). `false` ⇒ nobody can enable or add any.
     pub mailboxes: bool,
+    /// The plain file with the store's list of needs (docs/start-check.md), for a request that adds
+    /// one. `None` (tests) ⇒ nothing that needs it can be granted.
+    pub needs_file: Option<PathBuf>,
     /// Platform apex (e.g. `jkbase.app`), for classifying subdomains vs custom domains.
     pub platform_domain: String,
     /// Optional platform-operator admin token (jkbase-server `--admin-token`).
@@ -416,6 +419,7 @@ impl AppState {
             backup_board: None,
             disk_backups_offered: false,
             mailboxes: false,
+            needs_file: None,
             platform_domain: "jkbase.app".to_string(),
             admin_token: None,
             mail: crate::mail::reconcile::MailSettings::new("m.jkbase.app", "ca-central-1")

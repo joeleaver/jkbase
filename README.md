@@ -1219,8 +1219,10 @@ A single `jkbase-server` process is the control plane, the reverse proxy, and th
   per-project JWT issuer), and `<project>.db.` (the managed-database TLS reach edge). The console is
   just a normal jkbase project on `console.<domain>`. Raw UDP is routed by port, not `Host`.
 - **On-demand boot & hibernation.** Idle projects (default 5 min) hibernate to a snapshot; the next
-  request — HTTP *or* the first UDP datagram — wakes them in ~125ms. Over-quota projects stay parked
-  until the monthly reset.
+  request — HTTP *or* the first UDP datagram — wakes them in ~125ms. A project
+  over its monthly bandwidth cap is put to sleep whole, a dedicated database's VM included, and
+  stays parked until the monthly reset or a raised cap. The cap counts the traffic of all its VMs
+  plus the mail it sent, the figure `jkbase usage` shows.
 - **Per-project microVM.** Each project boots its own kernel under Firecracker + the jailer with a
   content-addressed, layered read-only rootfs (shared Wolfi base + per-language runtime, page-cached
   across tenants) plus a thin app layer. An in-VM `jkbase-agent` mounts the layers, injects secrets,

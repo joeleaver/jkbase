@@ -7,6 +7,15 @@ use jkbase_common::mail_edge::Stream;
 use super::*;
 use crate::mail::dkim::{DkimKey, Selector};
 
+/// `tenant_id` changing its mailboxes, without the operator's token.
+pub fn by(tenant_id: &str) -> By<'_> {
+    By {
+        tenant_id,
+        platform_domain: "jkbase.app",
+        operator: false,
+    }
+}
+
 /// Project `p` of tenant `t` with a verified mail domain `host` and a mail key; approved and
 /// provisioned for the transactional stream only if `approve`. Returns the key secret.
 pub fn mail_sender(store: &Store, p: &str, t: &str, host: &str, approve: bool, now: u64) -> String {

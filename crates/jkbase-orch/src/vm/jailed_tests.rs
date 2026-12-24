@@ -1,0 +1,179 @@
+//! What needs neither root nor a VM. `examples/jailed_vm_smoke.rs` shows the jail itself.
+
+use super::*;
+
+fn config() -> JailConfig {
+    JailConfig {
+        jailer_bin: "/bin/jailer".into(),
+        id: "my-project".into(),
+        uid: 200_002,
+        chroot_base: "/data/mail/jail".into(),
+        cgroup_mount: "/sys/fs/cgroup".into(),
+        parent_cgroup: "jkbase-mail".into(),
+        memory_max_bytes: 640 << 20,
+        cpu_max: "100000 100000".into(),
+        pids_max: 32,
+    }
+}
+
+fn jail(config: &JailConfig) -> Result<Jail> {
+    Jail::new(
+        config,
+        Path::new("/bin/firecracker"),
+        Path::new("/data/run/x"),
+    )
+}
+
+#[test]
+fn an_id_that_would_be_filtered_into_anothers_is_refused() {
+    assert!(jail(&config()).is_ok());
+    for id in ["", "foo.mail", "foo/../bar", "foo_bar", &"a".repeat(65)] {
+        let c = JailConfig {
+            id: id.into(),
+            ..config()
+        };
+        assert!(jail(&c).is_err(), "{id:?}");
+    }
+}
+
+#[test]
+fn a_uid_of_the_system_a_person_or_a_build_is_refused() {
+    for uid in [0, 1000, 65_534, 100_000] {
+        assert!(jail(&JailConfig { uid, ..config() }).is_err(), "{uid}");
+    }
+}
+
+#[test]
+fn every_limit_is_asked_for() {
+    let jail = jail(&config()).unwrap();
+    let args: Vec<String> = jail
+        .jailer(Path::new("/bin/firecracker"), 512)
+        .argv(&jail.layout)
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect();
+    for want in [
+        "memory.max=671088640",
+        "memory.swap.max=0",
+        "cpu.max=100000 100000",
+        "pids.max=32",
+        "fsize=603979776",
+    ] {
+        assert!(args.iter().any(|a| a == want), "{want} in {args:?}");
+    }
+    let after = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
+    assert_eq!(after("--uid"), "200002");
+    assert_eq!(after("--gid"), "200002");
+}
+
+#[test]
+fn only_a_process_wholly_of_the_uid_passes() {
+    let status = |uid: &str, gid: &str, groups: &str| {
+        format!("Name:\tfc\nUid:\t{uid}\nGid:\t{gid}\nGroups:\t{groups}\n")
+    };
+    let mine = "7\t7\t7\t7";
+    assert!(runs_as(&status(mine, mine, ""), 7));
+    assert!(!runs_as(&status(mine, mine, ""), 8));
+    assert!(!runs_as(&status("7\t0\t7\t7", mine, ""), 7));
+    assert!(!runs_as(&status("7\t7\t0\t7", mine, ""), 7));
+    assert!(!runs_as(&status(mine, "7\t7\t0\t7", ""), 7));
+    assert!(!runs_as(&status(mine, mine, "0 7"), 7));
+    assert!(!runs_as("Name:\tfc\n", 7));
+}
+
+#[test]
+fn shared_files_must_be_readable_by_all_and_changeable_by_root_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("jail");
+    let jail = jail(&JailConfig {
+        chroot_base: base,
+        ..config()
+    })
+    .unwrap();
+    let src = dir.path().join("layer");
+    std::fs::write(&src, "x").unwrap();
+    for (mode, ok) in [
+        (0o444, true),
+        (0o644, true),
+        (0o400, false),
+        (0o666, false),
+        (0o664, false),
+    ] {
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(mode)).unwrap();
+        let got = jail.shared(&src, &format!("drives/{mode:o}"));
+        assert_eq!(got.is_ok(), ok, "{mode:o}: {got:?}");
+    }
+}
+
+#[test]
+fn a_data_disk_that_is_not_a_device_is_refused() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let refused = jail(&config()).unwrap().data_disk(file.path());
+    assert!(format!("{:#}", refused.unwrap_err()).contains("is not a block device"));
+}
+
+#[test]
+fn a_file_size_limit_counts_only_if_soft_and_hard_are_set() {
+    let line = |v: &str| format!("Max cpu time  1 1 seconds\nMax file size   {v}   bytes\n");
+    assert!(file_size_limited(&line("603979776  603979776")));
+    assert!(!file_size_limited(&line("unlimited  unlimited")));
+    assert!(!file_size_limited(&line("603979776  unlimited")));
+    assert!(!file_size_limited(""));
+}
+
+#[tokio::test]
+async fn an_endless_answer_is_cut_off() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+        while s.write_all(&[b'x'; 65536]).await.is_ok() {}
+    });
+    let client = FirecrackerClient::pinned(&socket, std::process::id());
+    let e = format!("{:#}", client.pause_vm().await.unwrap_err());
+    assert!(e.contains("failed to read response body"), "{e}");
+}
+
+/// The clock jumps ahead once nothing else can happen.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_never_comes_is_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    let _silent = tokio::net::UnixListener::bind(&socket).unwrap();
+    let client = FirecrackerClient::pinned(&socket, std::process::id());
+    let e = format!("{:#}", client.pause_vm().await.unwrap_err());
+    assert!(e.contains("didn't answer"), "{e}");
+}
+
+/// P0-JAIL-2: a socket another process answers gets no request.
+#[tokio::test]
+async fn a_pinned_client_talks_to_its_own_process_only() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let served = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let n = s.read(&mut buf).await.unwrap();
+            requests.push(n > 0);
+            let _ = s
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+        requests
+    });
+    let me = std::process::id();
+    let other = FirecrackerClient::pinned(&socket, me + 1).pause_vm().await;
+    assert!(format!("{:#}", other.unwrap_err()).contains("is answered by"));
+    FirecrackerClient::pinned(&socket, me)
+        .pause_vm()
+        .await
+        .unwrap();
+    assert_eq!(served.await.unwrap(), [false, true]);
+}

@@ -23,7 +23,8 @@ pub enum MailboxRcpt {
         address: String,
         room: u64,
     },
-    /// The project's mail, but no mailbox's: its `[mail.inbound]` rule is asked next.
+    /// The project's mail, but no mailbox's: its `[mail.inbound]` rule is asked next. Never said
+    /// of the platform's own domain.
     NotAMailbox,
     /// `550`
     Reject(RcptReject),
@@ -49,8 +50,14 @@ impl Store {
         let Some((_, md)) = gate.bound(recipient)? else {
             return Ok(MailboxRcpt::Reject(RcptReject::UnknownDomain));
         };
+        // Nobody's address on the platform's own domain is ever the app's to answer for.
+        let nobody = if gate.apps(&md)? {
+            MailboxRcpt::NotAMailbox
+        } else {
+            MailboxRcpt::Reject(RcptReject::UnknownRecipient)
+        };
         let Some(plane) = Self::plane_bound_in(&txn, &md.project_id)? else {
-            return Ok(MailboxRcpt::NotAMailbox);
+            return Ok(nobody);
         };
         let base = local.split_once('+').map_or(local.as_str(), |(b, _)| b);
         let wanted = format!("{base}@{}", md.domain);
@@ -73,7 +80,7 @@ impl Store {
             return Ok(if unreadable {
                 MailboxRcpt::TryLater
             } else {
-                MailboxRcpt::NotAMailbox
+                nobody
             });
         };
         match m.state {

@@ -20,6 +20,7 @@ fn fill(store: &Store, n: usize, status: MailDomainStatus) {
                 status,
                 created_unix: 1,
                 verified_unix: None,
+                generation: None,
             };
             let row = serde_json::to_vec(&md).unwrap();
             mail.insert(md.domain.as_str(), row.as_slice()).unwrap();

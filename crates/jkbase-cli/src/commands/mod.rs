@@ -162,7 +162,7 @@ pub enum Command {
         #[arg(long)]
         set_storage_gib: Option<f64>,
         /// Set the monthly bandwidth cap, in GiB (capped at the platform default or
-        /// current grant)
+        /// current grant). Counts all the project's VMs; over it, all of them sleep
         #[arg(long)]
         set_bandwidth_gib: Option<f64>,
         /// Set the monthly server-side build cap, in build-minutes (capped at the platform
