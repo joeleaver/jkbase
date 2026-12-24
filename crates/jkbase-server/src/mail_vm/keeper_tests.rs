@@ -249,14 +249,14 @@ async fn deleting_a_project_leaves_a_mail_disk_of_another_plane() {
     std::fs::write(&disk, b"mail").unwrap();
     r.store.record_mail_vm(&old).unwrap();
     r.store.delete_mailbox_plane("shop", 2).unwrap();
-    crate::mail_vm::teardown(&r.keeper.platform, "shop")
+    crate::teardown::handle_teardown("shop", &r.keeper.platform)
         .await
         .unwrap();
     assert!(disk.exists());
 
     // Its own goes at once, and the record when the keeper has cut the sessions.
     std::fs::write(disk.with_extension("mbx"), &old.mbx_id).unwrap();
-    crate::mail_vm::teardown(&r.keeper.platform, "shop")
+    crate::teardown::handle_teardown("shop", &r.keeper.platform)
         .await
         .unwrap();
     assert!(!disk.exists());

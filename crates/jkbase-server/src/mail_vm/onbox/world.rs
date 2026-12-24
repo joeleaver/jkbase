@@ -371,6 +371,9 @@ pub(super) fn what_the_guest_reaches(world: &World) {
         runtime_cgroup_parent: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
+    // As at a server's start; an app VM's guard hangs in it.
+    rt.block_on(crate::tap::ensure_runtime_source_guard_chain())
+        .unwrap();
     for (id, role) in [
         ("probe.mail", VmRole::Mail),
         ("probe", VmRole::App),
