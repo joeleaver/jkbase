@@ -140,14 +140,16 @@ impl Copies {
     /// is being read. Any other copy gives way, and the attach goes on as if there were none.
     pub(crate) fn attach(&self, id: &str) -> Result<Option<(PathBuf, PathBuf)>> {
         self.give_up(id);
-        let d = match self.map().get(id) {
-            Some(At::Built(b)) if !b.on_loop && b.d.is_exact() => b.d.clone(),
-            Some(At::Built(_)) => {
-                self.end(id)?;
-                return Ok(None);
-            }
+        // The map is let go of before anything that ends a copy.
+        let (d, usable) = match self.map().get(id) {
+            Some(At::Built(b)) => (b.d.clone(), !b.on_loop && b.d.is_exact()),
             _ => return Ok(None),
         };
+        if !usable {
+            drop(d);
+            self.end(id)?;
+            return Ok(None);
+        }
         match d.unused() {
             Ok(()) => Ok(Some((d.node().into(), d.loop_dev().into()))),
             Err(e @ SubstrateError::DiskInUse { .. }) => Err(e),
@@ -211,5 +213,18 @@ impl Copies {
             _ => None,
         };
         self.map().iter().filter_map(held).collect()
+    }
+}
+
+#[cfg(test)]
+impl Copies {
+    /// A preparation whose thread hangs.
+    pub(super) fn pretend_preparing(&self, id: &str, c: Cancel) {
+        self.map().insert(id.to_string(), At::Preparing(c));
+    }
+
+    /// That thread has ended.
+    pub(super) fn forget(&self, id: &str) {
+        self.map().remove(id);
     }
 }

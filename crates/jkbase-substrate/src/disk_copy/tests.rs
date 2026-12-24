@@ -7,6 +7,8 @@
 use super::*;
 use std::os::unix::fs::FileExt;
 
+mod registry;
+
 const MB: usize = 1 << 20;
 
 /// An image of 16 MiB of ones, and a "VM" that has it open through loop A.
