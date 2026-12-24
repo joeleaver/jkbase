@@ -312,3 +312,27 @@ async fn one_whose_check_kills_the_run_gives_way() {
     };
     assert!(r.alerts.iter().any(told));
 }
+
+/// More of one item than fit in a day, each longer than a turn: its owner is first in line, and
+/// another's copy still has its turn that day, after one of them.
+#[tokio::test]
+async fn many_of_one_item_are_many_turns() {
+    let mut w = World::new().await;
+    let item = ItemId::random();
+    let mut old = Vec::new();
+    for _ in 0..13 {
+        old.push(index(&mut w, item, "good slow").await);
+        w.keep().await;
+        w.tick(DAY);
+    }
+    lose_and_return(&mut w, &old).await;
+    w.reader.slow = Duration::from_secs(300);
+    let other = w.database_of(owner(1), ItemId::random(), "good").await;
+    let before = w.reader.seen.lock().unwrap().len();
+    let r = w.keep().await.report;
+    assert_eq!(verdict(&r, &other), Some(true));
+    let seen = w.reader.seen.lock().unwrap()[before..].to_vec();
+    assert_eq!(seen[1].0, CopyKind::Item(ItemKind::Database));
+    // The rest of the day is the item's.
+    assert!(seen.len() > 10, "{}", seen.len());
+}
