@@ -65,12 +65,15 @@ fn address_of(store: &Store, id: &str) -> Option<String> {
 }
 
 /// Take a project's fast-path routes away: its next request goes through a wake. The domain map stays,
-/// so that its hosts still resolve.
+/// so that its hosts still resolve. By the address, as the key `id` may be another project's
+/// ([`owns_key`]).
 pub(crate) async fn drop_routes(plat: &PlatformState, routing: &RoutingTable, id: &str) {
     let ip = address_of(&plat.store, id);
     let mut table = routing.write().await;
-    let own = table.remove(id);
-    table.retain(|_, to| Some(&*to) != ip.as_ref() && Some(&*to) != own.as_ref());
+    match ip {
+        Some(ip) => table.retain(|_, to| *to != ip),
+        None => drop(table.remove(id)),
+    }
 }
 
 /// Take a deleted project out of both tables. By what they say, as its rows are gone by now. The caller

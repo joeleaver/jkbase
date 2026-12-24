@@ -248,6 +248,9 @@ impl Host {
             placement_epoch: 0,
             held_since: None,
         };
+        if let Some(to) = self.planes.routing.write().await.get_mut(id) {
+            to.clone_from(&alloc.ip);
+        }
         self.plat().await.store.save_vm_allocation(&alloc).unwrap();
         guest
     }

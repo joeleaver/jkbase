@@ -154,10 +154,12 @@ async fn a_sleeping_vm_has_no_route_left() {
     let ip = address_of(&h.plat().await.store, A).unwrap();
     h.serve(A, A, &ip).await;
     h.serve("new.example.com", A, &ip).await;
+    // B took A's primary host.
     h.serve(B, B, "192.0.2.2").await;
+    h.serve(A, B, "192.0.2.2").await;
     drop_routes(&*h.plat().await, &h.planes.routing, A).await;
     let table = h.planes.routing.read().await;
-    assert_eq!(table.keys().collect::<Vec<_>>(), [B]);
+    assert!(table.values().all(|to| to == "192.0.2.2") && table.len() == 2);
     assert!(
         h.planes
             .domains
