@@ -11,6 +11,7 @@ pub mod copy_check;
 pub mod db_preamble;
 /// The cap on low-priority work's disk I/O, and the device it is set on (Linux sysfs).
 #[cfg(unix)]
+pub mod disk_backup;
 pub mod disk_limits;
 pub mod egress;
 pub mod l4_transit;
