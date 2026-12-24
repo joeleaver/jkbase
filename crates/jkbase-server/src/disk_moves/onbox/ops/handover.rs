@@ -456,7 +456,10 @@ fn servers_in_turn(tag: &str, rounds: &[(Phase, Way)]) {
 /// What an operator does whose older server refuses the disk (docs/disk-backups-design.md).
 fn by_hand(id: &str) {
     for role in ["frozen", "live"] {
-        let out = sh(&format!("dmsetup remove --retry 'jkdm-{role}:{id}'"));
+        let out = sh(&format!(
+            "dmsetup remove --retry '{}{role}:{id}'",
+            crate::disk_moves::onbox::prefix()
+        ));
         eprintln!("[ops] by hand: {role}: {}", out.trim());
     }
 }

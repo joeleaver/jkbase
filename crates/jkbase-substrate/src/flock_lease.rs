@@ -233,14 +233,14 @@ mod tests {
     /// Seen without a write, and without taking it from anybody.
     #[tokio::test]
     async fn a_look_whether_it_is_held_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tmp("look");
         let (a, b) = (
-            FlockLease::open(dir.path(), "a").unwrap(),
-            FlockLease::open(dir.path(), "b").unwrap(),
+            FlockLease::open(&dir, "a").unwrap(),
+            FlockLease::open(&dir, "b").unwrap(),
         );
         let ttl = Duration::from_secs(30);
         assert!(!b.is_held("p", "b", ttl).await.unwrap());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let token = a.acquire("p", "a", ttl).await.unwrap();
         assert!(b.is_held("p", "b", ttl).await.unwrap());
         a.renew(&token, ttl).await.unwrap();

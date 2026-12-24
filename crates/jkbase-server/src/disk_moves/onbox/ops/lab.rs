@@ -135,7 +135,7 @@ pub(super) fn clean(dir: &Path, id: &str) {
 
 pub(super) fn place(dir: &Path) -> Place {
     Place {
-        prefix: "jkdm-",
+        prefix: prefix(),
         ..Place::new(dir.join("areas"))
     }
 }
@@ -176,7 +176,7 @@ pub(super) fn make(tag: &str) -> Option<(PathBuf, String)> {
     let net = "ip link add jkbr0 type bridge && ip addr add 172.16.0.1/24 dev jkbr0 && ip link set jkbr0 up";
     assert_eq!(sh(net), "");
 
-    let id = format!("jkdm-{tag}-{}", std::process::id());
+    let id = format!("{}{tag}-{}", prefix(), std::process::id());
     let dir = PathBuf::from("/var/tmp").join(&id);
     std::fs::create_dir(&dir).unwrap();
     let (root, hash) = (dir.join("guest"), "d".repeat(64));
