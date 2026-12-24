@@ -79,7 +79,8 @@ First values, in `MailLimits` (`jkbase-proxy/src/mail_ports/mod.rs`). An IPv6 ad
 | Open connections per project | 500 | "try again later" |
 | Waking the VM; connecting to it | 60 s; 10 s | "try again later" |
 | Silence, both ways | 35 minutes | closed |
+| One side doesn't take the next bytes | 60 s | closed |
 | Silence once one side has closed | 5 s | closed |
-| At an upgrade | silent for 0.5 s, or 3 s in all | closed |
+| At an upgrade | silent for 0.5 s with no answer owed to the client, or 3 s in all | closed |
 
 Each connection is up to two file descriptors: 8,192 take 16,384 of the unit's 65,536.

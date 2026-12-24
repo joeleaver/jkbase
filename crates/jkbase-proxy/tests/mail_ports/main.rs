@@ -284,7 +284,9 @@ async fn a_vm_that_cant_be_had_means_try_again() {
     // Not a mail server that takes submissions.
     let tcp = h.starttls().await;
     let mut c = h.secure(tcp, NAME).await.unwrap();
+    c.write_all(b"EHLO laptop\r\n").await.unwrap();
     assert_eq!(rest(&mut c).await, BUSY);
+    drop(c);
     // Doesn't wake; takes for ever to.
     *h.plane.refuse_wake.lock().unwrap() = Some(WakeError::OverQuota("full".into()));
     assert_eq!(rest(&mut h.imaps(NAME).await).await, BYE);
@@ -318,6 +320,17 @@ async fn a_cut_ends_live_sessions_and_those_on_their_way() {
         }
     });
     assert_eq!(rest(&mut h.imaps(NAME).await).await, "");
+    // An upgrade of the mail VM begun in between is no reason to say nothing.
+    let mut asked = 0;
+    *h.plane.answers.lock().unwrap() = Box::new(move |_| {
+        asked += 1;
+        if asked == 1 {
+            shop()
+        } else {
+            MailLookup::TryAgain
+        }
+    });
+    assert_eq!(rest(&mut h.imaps(NAME).await).await, BYE);
     assert_eq!(h.wakes(), 2);
 }
 

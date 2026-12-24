@@ -217,6 +217,11 @@ async fn the_vms_greeting_is_one_220_and_nothing_more() {
     ] {
         assert!(greet(bad.as_bytes()).await.is_err(), "{bad:?}");
     }
-    assert!(greet("220-x\r\n".repeat(5000).as_bytes()).await.is_err());
+    // Whole lines without an end count too.
+    let endless = "220-x\r\n".repeat(5000);
+    assert_eq!(
+        greet(endless.as_bytes()).await,
+        Err("the mail VM's greeting is too long")
+    );
     assert!(greet(&[b'2'; 10_000]).await.is_err());
 }

@@ -6,9 +6,10 @@
 
 use super::MailLimits;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -23,14 +24,20 @@ pub(super) enum End {
     /// Both sides closed, or one did and the other had nothing more to say.
     Closed,
     Idle,
+    /// One side stopped taking what the other sent.
+    Stalled,
     Cut,
     Drained,
 }
 
-/// When a byte last moved.
+/// When a byte last moved, and which way.
 struct Clock {
     start: Instant,
     last_ms: AtomicU64,
+    /// The client spoke last: it waits for an answer.
+    asked: AtomicBool,
+    /// It got one: the deadline has moved closer.
+    answered: Notify,
 }
 
 impl Clock {
@@ -61,12 +68,14 @@ where
     let clock = Clock {
         start: Instant::now(),
         last_ms: AtomicU64::new(0),
+        asked: AtomicBool::new(false),
+        answered: Notify::new(),
     };
     let (mut client_rd, mut client_wr) = tokio::io::split(client);
     let (mut vm_rd, mut vm_wr) = tokio::io::split(vm);
     let end = {
-        let up = pump(&mut client_rd, &mut vm_wr, &clock);
-        let down = pump(&mut vm_rd, &mut client_wr, &clock);
+        let up = pump(&mut client_rd, &mut vm_wr, &clock, true, limits);
+        let down = pump(&mut vm_rd, &mut client_wr, &clock, false, limits);
         tokio::pin!(up, down);
         let (mut up_done, mut down_done) = (false, false);
         let mut drained_at: Option<Instant> = None;
@@ -77,7 +86,13 @@ where
                 break End::Closed;
             }
             let (quiet, end) = if drained_at.is_some() {
-                (limits.drain_quiet, End::Drained)
+                let waiting = clock.asked.load(Ordering::Relaxed) && !down_done;
+                let quiet = if waiting {
+                    limits.drain_max
+                } else {
+                    limits.drain_quiet
+                };
+                (quiet, End::Drained)
             } else if up_done || down_done {
                 (limits.linger, End::Closed)
             } else {
@@ -104,8 +119,17 @@ where
                 _ = drain.cancelled(), if drained_at.is_none() => {
                     drained_at = Some(Instant::now() + limits.drain_max);
                 }
-                _ = &mut up, if !up_done => { up_done = true; clock.mark(); }
-                _ = &mut down, if !down_done => { down_done = true; clock.mark(); }
+                end = &mut up, if !up_done => {
+                    if end == Pumped::Stalled { break End::Stalled; }
+                    up_done = true;
+                    clock.mark();
+                }
+                end = &mut down, if !down_done => {
+                    if end == Pumped::Stalled { break End::Stalled; }
+                    down_done = true;
+                    clock.mark();
+                }
+                _ = clock.answered.notified() => {}
                 _ = tokio::time::sleep_until(due.min(next_stamp)) => {}
             }
         }
@@ -117,8 +141,20 @@ where
     end
 }
 
+#[derive(PartialEq, Eq)]
+enum Pumped {
+    Ended,
+    Stalled,
+}
+
 /// One direction, until its source ends or either side fails; then the end is passed on.
-async fn pump<R, W>(rd: &mut R, wr: &mut W, clock: &Clock)
+async fn pump<R, W>(
+    rd: &mut R,
+    wr: &mut W,
+    clock: &Clock,
+    from_client: bool,
+    limits: &MailLimits,
+) -> Pumped
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -129,14 +165,25 @@ where
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        clock.mark();
-        // The flush matters: rustls may hold the tail of a large message until the next write.
-        if wr.write_all(&buf[..n]).await.is_err() || wr.flush().await.is_err() {
-            break;
+        if clock.asked.swap(from_client, Ordering::Relaxed) && !from_client {
+            clock.answered.notify_one();
         }
         clock.mark();
+        let pass = async {
+            wr.write_all(&buf[..n]).await?;
+            // The flush matters: rustls may hold the tail of a large message until the next write.
+            wr.flush().await
+        };
+        match tokio::time::timeout(limits.stall, pass).await {
+            Ok(Ok(())) => clock.mark(),
+            Ok(Err(_)) => break,
+            Err(_) => return Pumped::Stalled,
+        }
     }
-    let _ = wr.shutdown().await;
+    match tokio::time::timeout(limits.linger, wr.shutdown()).await {
+        Ok(_) => Pumped::Ended,
+        Err(_) => Pumped::Stalled,
+    }
 }
 
 #[cfg(test)]

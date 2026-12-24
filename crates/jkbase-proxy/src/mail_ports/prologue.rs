@@ -128,7 +128,7 @@ async fn say<S: AsyncWrite + Unpin>(io: &mut S, text: &str) -> Result<(), &'stat
 /// Read and drop the VM's own greeting: the client had the host's. Exactly one `220` reply, as the
 /// client has asked nothing yet; anything else and there is no session.
 pub(super) async fn drop_greeting<S: AsyncRead + Unpin>(vm: &mut S) -> Result<(), &'static str> {
-    let mut seen = Vec::new();
+    let (mut seen, mut total) = (Vec::new(), 0);
     let mut chunk = [0u8; 512];
     loop {
         while let Some(at) = seen.windows(2).position(|w| w == b"\r\n") {
@@ -142,12 +142,15 @@ pub(super) async fn drop_greeting<S: AsyncRead + Unpin>(vm: &mut S) -> Result<()
                 _ => return Err("the mail VM's greeting is malformed"),
             }
         }
-        if seen.len() >= MAX_GREETING {
+        if total >= MAX_GREETING {
             return Err("the mail VM's greeting is too long");
         }
         match vm.read(&mut chunk).await {
             Ok(0) | Err(_) => return Err("the mail VM closed instead of greeting"),
-            Ok(n) => seen.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                total += n;
+                seen.extend_from_slice(&chunk[..n]);
+            }
         }
     }
 }

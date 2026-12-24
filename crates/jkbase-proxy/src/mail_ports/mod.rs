@@ -98,9 +98,13 @@ pub struct MailLimits {
     /// Without a byte either way. Longer than the 30 minutes IMAP grants a silent client
     /// (RFC 9051 §5.4), so the mail server's own rule acts first.
     pub idle: Duration,
+    /// For one side to take the next bytes. Without it a client that stops reading would keep its
+    /// slot, and the VM awake, long after the VM has closed.
+    pub stall: Duration,
     /// Once one side has closed: how long the other may stay silent.
     pub linger: Duration,
-    /// At a server upgrade: a session silent for this long is cut...
+    /// At a server upgrade: a session silent for this long is cut, unless the client waits for an
+    /// answer (cut before the `250`, it would send its message again)...
     pub drain_quiet: Duration,
     /// ...and any other after this. With the closing it must fit the server's drain grace.
     pub drain_max: Duration,
@@ -117,6 +121,7 @@ impl Default for MailLimits {
             wake: Duration::from_secs(60),
             connect: Duration::from_secs(10),
             idle: Duration::from_secs(35 * 60),
+            stall: Duration::from_secs(60),
             linger: Duration::from_secs(5),
             drain_quiet: Duration::from_millis(500),
             drain_max: Duration::from_secs(3),

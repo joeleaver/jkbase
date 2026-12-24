@@ -118,7 +118,8 @@ async fn a_cut_ends_it_at_once() {
 #[tokio::test(start_paused = true)]
 async fn an_upgrade_ends_a_quiet_session_at_once_and_a_busy_one_soon() {
     let mut r = start();
-    pass(&mut r.client, &mut r.vm, b"x").await;
+    pass(&mut r.client, &mut r.vm, b"a1 IDLE\r\n").await;
+    pass(&mut r.vm, &mut r.client, b"+ idling\r\n").await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     r.drain.cancel();
     let (end, took, _) = r.relay.await.unwrap();
@@ -132,9 +133,12 @@ async fn an_upgrade_ends_a_quiet_session_at_once_and_a_busy_one_soon() {
         tokio::time::sleep(100 * MS).await;
         pass(&mut r.client, &mut r.vm, b"part of a message").await;
     }
+    // The VM is silent while it stores it: cut now, the client would send it all again.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    pass(&mut r.vm, &mut r.client, b"250 Stored\r\n").await;
     let (end, took, _) = r.relay.await.unwrap();
     assert_eq!(end, End::Drained);
-    about(took, 1.5);
+    about(took, 2.5);
 
     // ...but nobody holds the upgrade up.
     let mut r = start();
@@ -147,6 +151,49 @@ async fn an_upgrade_ends_a_quiet_session_at_once_and_a_busy_one_soon() {
     let (end, took, _) = r.relay.await.unwrap();
     assert_eq!(end, End::Drained);
     about(took, 3.0);
+}
+
+/// The VM has hung up, and the client doesn't read what it was still sent: neither the host's
+/// buffers nor the VM's end may keep the slot.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_stops_reading_doesnt_keep_its_slot() {
+    for (sent, takes) in [(60_000, 60.0), (10, 5.0)] {
+        let (_client, a) = duplex(16);
+        let (mut vm, b) = duplex(64 * 1024);
+        vm.write_all(&vec![1; sent]).await.unwrap();
+        drop(vm);
+        let (cut, drain) = (CancellationToken::new(), CancellationToken::new());
+        let (t, limits) = (Instant::now(), MailLimits::default());
+        let end = relay(a, b, &limits, &cut, &drain, || std::future::ready(())).await;
+        let want = if sent > 16 { End::Stalled } else { End::Closed };
+        assert_eq!(end, want, "{sent}");
+        about(t.elapsed(), takes);
+    }
+}
+
+/// Slow isn't stopped: every buffer it takes gives it the whole time again.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_reads_slowly_gets_everything() {
+    let (mut client, a) = duplex(4096);
+    let (mut vm, b) = duplex(64 * 1024);
+    vm.write_all(&[1; 60_000]).await.unwrap();
+    drop(vm);
+    let relay = tokio::spawn(async move {
+        let (cut, drain) = (CancellationToken::new(), CancellationToken::new());
+        let limits = MailLimits::default();
+        relay(a, b, &limits, &cut, &drain, || std::future::ready(())).await
+    });
+    let mut got = 0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        match client.read(&mut [0; 4096]).await.unwrap() {
+            0 => break,
+            n => got += n,
+        }
+    }
+    assert_eq!(got, 60_000);
+    drop(client);
+    assert_eq!(relay.await.unwrap(), End::Closed);
 }
 
 /// A peer that takes nothing more can't hold the goodbye up.

@@ -7,7 +7,7 @@ use jkbase_wsproxy::set_relay_keepalive;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::ProtocolVersion;
 use tokio_rustls::server::TlsStream;
@@ -73,8 +73,10 @@ async fn serve(
     };
     // Asked again now that a cut reaches us: one made between the first answer and the slot missed
     // this session, but whatever it was made for shows here.
-    if shared.backend.find(&mbx_id) != MailLookup::Serve(route.clone()) {
-        return Err("closed while connecting");
+    match shared.backend.find(&mbx_id) {
+        MailLookup::Serve(now) if now == route => {}
+        MailLookup::TryAgain => return come_back_later(port, client, "closed for now").await,
+        _ => return Err("closed while connecting"),
     }
 
     let reached = tokio::select! {
@@ -207,7 +209,11 @@ async fn come_back_later(
     };
     let _ = tokio::time::timeout(GOODBYE, async {
         client.write_all(text).await?;
-        client.shutdown().await
+        client.shutdown().await?;
+        // What the client has sent meanwhile (its `EHLO`, on 587) is read, or closing would reset
+        // the connection and could take the answer with it.
+        while client.read(&mut [0; 1024]).await? > 0 {}
+        std::io::Result::Ok(())
     })
     .await;
     Err(reason)
