@@ -197,6 +197,23 @@ async fn a_failed_kill_keeps_that_vms_jail() {
     assert!(!gone.exists());
 }
 
+// An upgrade or a rollback meets the other release's build VMs. The reaper takes every leaf and
+// jail under the build parents, whatever form of id named them.
+#[tokio::test]
+async fn jails_are_reaped_whichever_release_named_them() {
+    let d = tempfile::tempdir().unwrap();
+    let paths = paths_in(d.path());
+    std::fs::write(&paths.mountinfo, "").unwrap();
+    let ids = ["b1-s-app", "b1-s-0123456789abcdef0123456789abcdef"];
+    for id in ids {
+        make_jail(&paths.chroot_base, id);
+    }
+    let mut report = reap_orphan_builds(&paths).await;
+    report.jails.sort();
+    assert_eq!(report.jails, [ids[1], ids[0]]);
+    assert_eq!(report.failures, 0);
+}
+
 // A leaf that stays populated past the deadline may hold a live VMM: its jail is kept.
 #[tokio::test(start_paused = true)]
 async fn a_leaf_still_populated_at_the_deadline_keeps_its_jail() {
