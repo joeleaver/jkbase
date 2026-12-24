@@ -260,7 +260,8 @@ impl DbRelayRegistry {
         n
     }
 
-    /// [R5] Cancel every live relay for `project_id` (project delete / owner transfer).
+    /// [R5] Cancel every live relay for `project_id` (project delete / owner transfer / over
+    /// its bandwidth cap).
     pub fn cancel_project(&self, project_id: &str) -> usize {
         let inner = self.inner.lock().unwrap();
         match inner.by_project.get(project_id) {

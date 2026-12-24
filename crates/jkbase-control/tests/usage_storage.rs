@@ -105,6 +105,7 @@ async fn usage_reports_reserved_storage_with_disks_at_full_size() {
     assert_eq!(body["cpu_seconds"].as_f64(), Some(3.0));
     assert_eq!(body["rx_bytes"].as_u64(), Some(3));
     assert_eq!(body["tx_bytes"].as_u64(), Some(30));
+    assert_eq!(body["bandwidth_bytes"].as_u64(), Some(33));
     assert_eq!(body["warm_seconds"].as_u64(), Some(11));
     // No storage sample on the project's row yet → billed is 0; the disk's reservation is reported regardless.
     assert_eq!(body["storage_bytes"].as_u64(), Some(0));

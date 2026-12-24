@@ -2,8 +2,6 @@
 //! per-tenant limits.
 
 use super::*;
-use crate::store::MonthToDate;
-use jkbase_common::vm_role::{VmRole, vm_id};
 
 #[derive(Serialize)]
 pub struct UsageResponse {
@@ -11,6 +9,9 @@ pub struct UsageResponse {
     pub cpu_seconds: f64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    /// What the monthly bandwidth cap is held against: the bytes of all the project's VMs, and the
+    /// mail it sent ([`crate::store::MonthToDate::bandwidth_bytes`]).
+    pub bandwidth_bytes: u64,
     /// Latest billed storage sample (data disks by blocks actually in use).
     pub storage_bytes: u64,
     /// What the storage quota CHECKS count right now: as `storage_bytes` but with each data disk
@@ -365,7 +366,7 @@ pub(super) async fn get_project_usage(
     };
     let now = auth::timestamp();
     let month_start = crate::store::month_start_epoch(now);
-    let base = match state.store.sum_month_to_date(&id, month_start) {
+    let mtd = match state.store.project_month_to_date(&id, month_start) {
         Ok(mtd) => mtd,
         Err(e) => {
             return (
@@ -376,27 +377,6 @@ pub(super) async fn get_project_usage(
             )
                 .into_response();
         }
-    };
-    // Roll up the usage of the project's other VMs, if any (P2, decision #3): a dedicated DB runs in
-    // a sibling VM metered under `{id}.db`; a co-located or DB-less project has no such rows so this
-    // adds zero. The suffix can never collide with a real project id (`is_valid_project_id` forbids
-    // `.`); the `sum_month_to_date` `"{id}:"` prefix excludes `"{id}.db:"`, so the two never
-    // double-count. Storage is NOT rolled up: a sibling's disk is billed on the base row
-    // (`project_storage_bytes`, which the quota caps enforce), and a `.db` row's gauge may still
-    // hold a pre-move sample this month.
-    let siblings: Vec<_> = VmRole::ALL
-        .iter()
-        .filter(|role| role.has_own_usage_row())
-        .map(|role| {
-            let row = vm_id(&id, *role);
-            let sum = state.store.sum_month_to_date(&row, month_start);
-            sum.unwrap_or_default()
-        })
-        .collect();
-    let with_siblings = |of: fn(&MonthToDate) -> u64| {
-        siblings
-            .iter()
-            .fold(of(&base), |sum, row| sum.saturating_add(of(row)))
     };
     let storage_reserved_bytes = {
         let data_dir = state
@@ -412,18 +392,19 @@ pub(super) async fn get_project_usage(
         .unwrap_or(0)
     };
     Json(UsageResponse {
-        cpu_seconds: with_siblings(|r| r.cpu_jiffies) as f64 / 100.0,
-        rx_bytes: with_siblings(|r| r.rx_bytes),
-        tx_bytes: with_siblings(|r| r.tx_bytes),
-        storage_bytes: base.storage_bytes,
+        cpu_seconds: mtd.cpu_jiffies as f64 / 100.0,
+        rx_bytes: mtd.rx_bytes,
+        tx_bytes: mtd.tx_bytes,
+        bandwidth_bytes: mtd.bandwidth_bytes(),
+        storage_bytes: mtd.storage_bytes,
         storage_reserved_bytes,
-        build_seconds: with_siblings(|r| r.build_seconds),
-        warm_seconds: with_siblings(|r| r.warm_seconds),
-        mail_sent: base.mail_sent,
-        mail_bytes: base.mail_bytes,
-        mail_received: base.mail_received,
-        mail_received_bytes: base.mail_received_bytes,
-        slow_read_bytes: base.slow_read_bytes,
+        build_seconds: mtd.build_seconds,
+        warm_seconds: mtd.warm_seconds,
+        mail_sent: mtd.mail_sent,
+        mail_bytes: mtd.mail_bytes,
+        mail_received: mtd.mail_received,
+        mail_received_bytes: mtd.mail_received_bytes,
+        slow_read_bytes: mtd.slow_read_bytes,
         slow_early_delete_bytes: state
             .store
             .project_early_delete_bytes_month(
