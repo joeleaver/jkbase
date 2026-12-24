@@ -122,9 +122,17 @@ pub const BUILD_MEM_MIB_MIN: u32 = 1024;
 /// digit. The host additionally refuses a size above its own build-memory budget.
 pub const BUILD_MEM_MIB_MAX: u32 = 32768;
 
+/// The host's default build-VM timeout: what a project without an override gets. Sized for an
+/// ordinary Rust project's cold build on busy spinning disks, not on an idle host. It must cover
+/// the fixed costs before COMPILE too: a build that uses the whole network window (600 s) and
+/// the longest cache capture (240 s) still has 900 s left to compile. It is also how long one
+/// default build may hold its RAM reservation and a job slot, so how long a fairly queued build
+/// may wait for them.
+pub const BUILD_TIMEOUT_SECS_DEFAULT: u32 = 1800;
 /// Shortest build-VM timeout an override may set: the host default. An override exists to
-/// give a long (offline) build more time, never less than every other project gets.
-pub const BUILD_TIMEOUT_SECS_MIN: u32 = 900;
+/// give a long (offline) build more time, never less than every other project gets. One stored
+/// below it (from when the default was lower) runs at the default.
+pub const BUILD_TIMEOUT_SECS_MIN: u32 = BUILD_TIMEOUT_SECS_DEFAULT;
 /// Longest build-VM timeout an override may set. A long build holds its RAM reservation and a
 /// job slot the whole time, so this also bounds how long the host's build-memory budget makes
 /// a waiter wait (the host sizes that wait from this constant).
