@@ -1,14 +1,15 @@
 //! The monthly bandwidth cap. It is held against the traffic of ALL of a project's VMs
 //! ([`Store::project_month_to_date`], the figure the usage page shows too), and a project over it
 //! has all of them put to sleep: nothing it runs may go on moving bytes. It stays blocked (the wake
-//! gate reads the block) until the month turns or its cap is raised above what it used.
+//! gate reads the block, and so does what deploys: [`Store::bandwidth_block`]) until the month turns
+//! or its cap is raised above what it used.
 
 use crate::hibernate::hibernate_project;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_identity::{VmRole, vm_id};
 use futures_util::StreamExt;
-use jkbase_control::store::{QuotaStatus, Store, month_start_epoch};
+use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -28,7 +29,7 @@ pub(crate) async fn enforce_bandwidth_caps(
 ) {
     let mut over = Vec::new();
     for id in projects {
-        match update_block(store, id, now) {
+        match store.update_bandwidth_block(id, now) {
             // Every tick, not only when the block begins: a VM may have been waking then.
             Ok(true) => over.push(id),
             Ok(false) => {}
@@ -44,42 +45,6 @@ pub(crate) async fn enforce_bandwidth_caps(
             put_to_sleep(id, platform, routing, shipper, db_relays)
         })
         .await;
-}
-
-/// Bring `id`'s block in line with its usage this month; whether it is blocked now.
-fn update_block(store: &Store, id: &str, now: u64) -> anyhow::Result<bool> {
-    let month_start = month_start_epoch(now);
-    let cap = store.get_quota(id)?.bandwidth_bytes_per_month;
-    let used = store
-        .project_month_to_date(id, month_start)?
-        .bandwidth_bytes();
-    let blocked = store.get_quota_status(id)?;
-    let blocked = blocked.filter(|s| s.bandwidth_blocked);
-
-    if used > cap {
-        if blocked.is_none_or(|s| s.blocked_month != month_start) {
-            store.save_quota_status(&QuotaStatus {
-                project_id: id.to_string(),
-                bandwidth_blocked: true,
-                blocked_reason: Some("monthly bandwidth cap exceeded".to_string()),
-                blocked_at: now,
-                blocked_month: month_start,
-            })?;
-            tracing::warn!(project = %id, used, cap, "bandwidth cap exceeded; blocking wake");
-        }
-        return Ok(true);
-    }
-    if blocked.is_some() {
-        store.save_quota_status(&QuotaStatus {
-            project_id: id.to_string(),
-            bandwidth_blocked: false,
-            blocked_reason: None,
-            blocked_at: 0,
-            blocked_month: month_start,
-        })?;
-        tracing::info!(project = %id, "bandwidth block cleared");
-    }
-    Ok(false)
 }
 
 /// Hibernate every running VM of `project`, whatever holds it awake. The caller has written the
@@ -131,7 +96,7 @@ mod tests {
     use crate::adoption::proc_starttime;
     use crate::wake::wake_project;
     use jkbase_control::logstore::LogStore;
-    use jkbase_control::store::{Project, ProjectState};
+    use jkbase_control::store::{Project, ProjectState, month_start_epoch};
     use jkbase_orch::vm::VmInstance;
     use jkbase_proxy::WakeError;
 
