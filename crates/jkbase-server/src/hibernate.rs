@@ -24,24 +24,36 @@ pub(crate) async fn hibernate_project(
     platform: Arc<Mutex<PlatformState>>,
     routing: jkbase_proxy::RoutingTable,
     shipper: Arc<LogShipper>,
-    // Idle-path callers pass the DB relay registry + L4 plane so we can re-check for a LIVE
-    // managed-DB relay / L4 established flow UNDER the platform lock (§5/§3(d)); shutdown/quota
-    // callers pass `None` — those paths hibernate regardless (relays are force-closed on drain;
-    // over-quota must win).
+    // What may hold the VM; shutdown/quota callers pass `None` — those paths hibernate regardless
+    // (relays are force-closed on drain; over-quota must win). The idle loop, where every kind of
+    // live connection counts (§5/§3(d)), calls [`hibernate_unless`] itself.
     db_registry: Option<&Arc<jkbase_proxy::db_relay::DbRelayRegistry>>,
     l4_plane: Option<&Arc<jkbase_proxy::l4_plane::L4Plane>>,
+) -> Result<()> {
+    let held = |vm_id: &str| held_awake(vm_id, db_registry, l4_plane, None);
+    hibernate_unless(held, project_id, platform, routing, shipper).await
+}
+
+/// Hibernate VM `project_id` unless `held` says, asked under the platform lock, that something
+/// live is using it.
+pub(crate) async fn hibernate_unless(
+    held: impl Fn(&str) -> bool,
+    project_id: &str,
+    platform: Arc<Mutex<PlatformState>>,
+    routing: jkbase_proxy::RoutingTable,
+    shipper: Arc<LogShipper>,
 ) -> Result<()> {
     let mut plat = platform.lock().await;
 
     match plat.vm_states.get(project_id) {
         Some(VmLifecycle::Running) => {
-            // Re-check under the platform lock what the idle loop read without it: a DB relay may
-            // have appeared since (db_ingress reserves it before its wake, so a racing connection
-            // is already counted here), or an L4 flow been promoted, and the VM would be
+            // Re-check under the platform lock what the idle loop read without it: a DB relay or
+            // mail session may have appeared since (both are reserved before their wake, so a
+            // racing connection is already counted here), or an L4 flow been promoted, and the VM would be
             // snapshotted out from under a live connection. A relay that slips in during this
             // function's own critical section instead fails its bounded connect and the client
             // retries, waking the VM cleanly.
-            if held_awake(project_id, db_registry, l4_plane) {
+            if held(project_id) {
                 return Ok(());
             }
             plat.vm_states

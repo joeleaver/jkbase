@@ -28,6 +28,9 @@ use std::time::Duration;
 
 /// Every project gets both streams' tenants (§4(l)): marketing is opt-in per message, so its
 /// tenant exists from approval on and a first marketing send never waits for a pass.
+///
+/// `personal` isn't among them yet. A provisioned row naming it can't be read by a build from before
+/// that stream, so this build only reads such a row (and tears it down), and a later one writes it.
 pub const PROVISIONED_STREAMS: [Stream; 2] = [Stream::Transactional, Stream::Marketing];
 /// Periodic sweep (kicks run a pass sooner).
 pub const PROVISION_EVERY: Duration = Duration::from_secs(5 * 60);

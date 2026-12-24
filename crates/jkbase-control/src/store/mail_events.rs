@@ -5,7 +5,8 @@
 //! (P0-MAIL-9): that id names one recipient's copy, and an event counts only for them. So a forged
 //! or confused event can't suppress, or count against, an address the project never mailed, and a
 //! complaint, which SES pins on everyone the message went to at that domain, can't block a
-//! recipient who didn't complain. Each
+//! recipient who didn't complain. The `personal` stream sends one message to several people and has
+//! rules of its own (`mail_personal_events.rs`). Each
 //! (kind, recipient) counts once per send, and the notification id is recorded in the same commit
 //! that applies the event, so an SNS retry after a crash still lands and a replay changes nothing.
 
@@ -126,14 +127,15 @@ impl Store {
             return applied(EventOutcome::Unknown);
         };
         // The other copies may still be in the spool: the send's own state doesn't matter here.
-        let Some(sent_to) = rec
-            .recipient_of(&ev.provider_message_id)
-            .map(str::to_string)
-        else {
+        let sent_to = rec.recipients_of(&ev.provider_message_id);
+        if sent_to.is_empty() {
             return applied(EventOutcome::Unknown);
-        };
+        }
         txn.open_table(MAIL_SNS_SEEN)?
             .insert(ev.notification_id.as_str(), now.to_le_bytes().as_slice())?;
+        if rec.stream == Stream::Personal {
+            return Self::apply_personal_event_in(txn, rec, &sent_to, &ev.kind, now);
+        }
         let (tag, reason, recipients): (&str, Option<SuppressionReason>, &[String]) = match &ev.kind
         {
             ProviderEventKind::Delivery { recipients } => ("delivery", None, recipients),
@@ -157,7 +159,7 @@ impl Store {
             let Some(r) = canonical_address(r) else {
                 continue;
             };
-            if r != sent_to || !rec.outcomes.insert(format!("{tag}:{r}")) {
+            if !sent_to.contains(&r) || !rec.outcomes.insert(format!("{tag}:{r}")) {
                 continue;
             }
             counted += 1;
@@ -274,7 +276,7 @@ impl Store {
         let c = Self::window_counts_in(&daily, mail_id, stream, true, now)?;
         let own = Self::window_counts_in(&daily, mail_id, stream, false, now)?;
         drop(daily);
-        let cause = match policy::gate_verdict(c) {
+        let cause = match policy::stream_verdict(stream, c) {
             GateVerdict::Clean => return Ok(false),
             GateVerdict::Bounces => PauseCause::GateBounces,
             GateVerdict::Complaints => PauseCause::GateComplaints,
@@ -295,7 +297,7 @@ impl Store {
             "7-day: {} sent, {} hard bounces, {} complaints",
             own.sent, own.hard_bounces, own.complaints
         );
-        if policy::gate_verdict(own) == GateVerdict::Clean {
+        if policy::stream_verdict(stream, own) == GateVerdict::Clean {
             note.push_str("; includes complaints on re-subscribe confirmations");
         }
         o.stream_paused.insert(
@@ -306,13 +308,14 @@ impl Store {
                 note,
             },
         );
-        o.warmup_start = now;
+        o.restart_warmup(stream, now);
         txn.open_table(MAIL_OUTBOUND)?
             .insert(project_id, serde_json::to_vec(&o)?.as_slice())?;
         Ok(true)
     }
 
-    /// The owner's view of a stream's window (`jkbase mail outbound status`).
+    /// The owner's view of a stream's window (`jkbase mail outbound status`), and what is reserved
+    /// today against the cap it counts toward.
     pub fn mail_window_counts(
         &self,
         mail_id: &str,
@@ -323,7 +326,7 @@ impl Store {
         let daily = txn.open_table(MAIL_DAILY)?;
         let c = Self::window_counts_in(&daily, mail_id, stream, false, now)?;
         let reserved = match daily.get(day_key(mail_id, day_of(now)).as_str())? {
-            Some(v) => decode::<MailDay>(v.value())?.reserved,
+            Some(v) => *decode::<MailDay>(v.value())?.reserved_mut(stream),
             None => 0,
         };
         Ok((c, reserved))
