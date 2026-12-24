@@ -91,11 +91,18 @@ what must pass.
 
 ### Anything that needs a real microVM
 
-This box is KVM/jailer-capable with passwordless sudo — **boot-test orchestration code locally, don't
-punt to the prod server.** `tools/dev` is the idempotent, pin-aware bootstrap (`preflight deps assets
-rust kernel toolchains baselayers net all doctor test`; `--check` for a dry run). `tools/dev test` is
-the on-box gauntlet: builds a real app in a microVM and curls it for HTTP 200. Prod target and deploy
-flow are recorded in memory, not here.
+**Never on the maintainer's workstation, however small or short:** no microVMs, QEMU, test containers,
+`tools/dev test` or `#[ignore]`d on-box tests there. They run on the separate KVM test host (its name
+and how to reach it are in memory, not here), never on prod. Compiling and ordinary unit tests are fine
+anywhere.
+
+Before a VM test, write down what decision its result could change; none, don't run it. One pass;
+rerun only to confirm a fix or when the code can't explain a failure. No lab timings as forecasts for prod, no kill marathons.
+Stop VMs and delete their disks when the run ends. Put these rules in every agent's brief.
+
+`tools/dev` is the idempotent, pin-aware bootstrap for that host (`preflight deps assets rust kernel
+rootfs toolchains baselayers net all doctor test`; `--check` for a dry run); `tools/dev test` builds a real
+app in a microVM and curls it for HTTP 200. Prod target and deploy flow are recorded in memory too.
 
 ## Conventions
 

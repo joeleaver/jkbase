@@ -328,7 +328,7 @@ Stated honestly as **what is wired in v1 vs deferred**:
 
 ## 7. Testing / on-box e2e (REMAINING)
 
-A `tools/dev test` gauntlet analog on a real microVM (this box is KVM/jailer-capable). Deploy a **generic UDP echo**, a **one-way UDP sink** (to exercise inbound-only liveness), and — as one example tenant — a real voice server as L4 tenants, drive a **stock UDP client**, and prove:
+A `tools/dev test` gauntlet analog on a real microVM (on the KVM test host, CLAUDE.md). Deploy a **generic UDP echo**, a **one-way UDP sink** (to exercise inbound-only liveness), and — as one example tenant — a real voice server as L4 tenants, drive a **stock UDP client**, and prove:
 
 1. **Wake-on-first-packet cold-wake** — a first datagram from a cold project wakes it and round-trips; a stock client that speaks only its own wire works with **zero** jkbase bytes injected. Assert no app-protocol inspection anywhere on the path.
 2. **Relay round-trip** — multi-packet exchange with datagram boundaries preserved (send N distinct-sized datagrams, assert N distinct replies, no coalescing) [P0-L4-7].

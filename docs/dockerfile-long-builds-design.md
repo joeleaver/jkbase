@@ -594,7 +594,7 @@ layers, the message says so ("step N alone exceeds the window").
 - **Docs:** `docs/build-subsystem-design.md` §9's "builder = dockerfile runs every RUN step
   online" gains "unless `fetch_stage` is set"; user docs get the two-phase pattern.
 
-## 9. Spikes (on the dev box, before implementation)
+## 9. Spikes (on the KVM test host, before implementation)
 
 | # | Question | Pass condition | If it fails |
 |---|---|---|---|
@@ -622,7 +622,7 @@ layers, the message says so ("step N alone exceeds the window").
 
 ## 11. Implementation plan (after decisions)
 
-1. **Spikes S1, S3, S5** on the dev box (`tools/dev test` harness, a real buildah in a build VM).
+1. **Spikes S1, S3, S5** on the KVM test host (`tools/dev test` harness, a real buildah in a build VM).
 2. **Refactor:** split the Dockerfile path out of `build_orchestrator.rs` (no behaviour change).
 3. **Isolation and disk fixes that apply to all build caches:** project generation + `.meta`
    (lineage age, boot/periodic sweep), promotion moved into the orchestrator under a deploy-lock
