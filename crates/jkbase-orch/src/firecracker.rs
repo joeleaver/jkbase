@@ -54,6 +54,18 @@ pub struct ApiError {
     pub fault_message: Option<String>,
 }
 
+/// Firecracker answered, and with an error: it is alive and did look at the request.
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 impl FirecrackerClient {
     pub fn new(socket_path: &Path) -> Self {
         Self {
@@ -70,14 +82,12 @@ impl FirecrackerClient {
                 self.socket_path.display()
             )
         })?;
-        let stream = UnixStream::connect(addr.path())
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to Firecracker socket at {}",
-                    self.socket_path.display()
-                )
-            })?;
+        let stream = UnixStream::connect(addr.path()).await.with_context(|| {
+            format!(
+                "failed to connect to Firecracker socket at {}",
+                self.socket_path.display()
+            )
+        })?;
 
         let io = TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
@@ -114,7 +124,7 @@ impl FirecrackerClient {
                 .ok()
                 .and_then(|e| e.fault_message)
                 .unwrap_or(body_str.clone());
-            anyhow::bail!("Firecracker API error ({}): {}", status, detail);
+            return Err(Refused(format!("Firecracker API error ({status}): {detail}")).into());
         }
 
         Ok(body_str)
@@ -265,11 +275,6 @@ impl FirecrackerClient {
         let cfg: FullVmConfig =
             serde_json::from_str(&body).context("failed to parse GET /vm/config")?;
         Ok(cfg.drives.into_iter().map(|d| d.drive_id).collect())
-    }
-
-    /// `GET /`: whether it answers at all.
-    pub async fn ping(&self) -> Result<()> {
-        self.request("GET", "/", None).await.map(|_| ())
     }
 
     /// Resume a paused VM (PATCH `/vm` `{state: Resumed}`).

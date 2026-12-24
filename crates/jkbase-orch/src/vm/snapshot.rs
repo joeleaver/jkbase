@@ -10,6 +10,7 @@
 //! does, after [`VmInstance::end_paused`] confirmed the VM's death, or resumes the VM and drops it.
 
 use super::{FcHandle, VmInstance, kill_and_confirm, proc_alive_at, proc_starttime};
+use crate::firecracker::Refused;
 use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
@@ -19,14 +20,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
-use tracing::info;
+use tracing::{info, warn};
 
-/// A VM that answers at all resumes in milliseconds.
-const RESUME_WAIT: Duration = Duration::from_secs(10);
-/// How long a pause may go unanswered, or a snapshot show no progress, before Firecracker counts as
-/// hung. It is generous because the thread that answers also does the guest's disk I/O, and flushes
-/// its drives before a snapshot, also one that goes to RAM: all that waits for everybody else's
-/// writes. Giving up means killing the VM.
+/// How long a pause or a resume may go unanswered, or a snapshot show no progress, before
+/// Firecracker counts as hung. It is generous because the thread that answers also does the guest's
+/// disk I/O, and flushes its drives before a snapshot, also one that goes to RAM: all that waits for
+/// everybody else's writes. Giving up means killing the VM, so a caller for whom somebody waits
+/// gives up sooner.
 const QUIET: Duration = Duration::from_secs(600);
 /// Host RAM that snapshots leave alone.
 const RAM_KEPT: u64 = 2 << 30;
@@ -207,9 +207,10 @@ impl MemoryReader {
 
     /// Writes out what the guest left in the host's cache of its loop-backed drives, which
     /// Firecracker would otherwise do with the guest paused. Blocks. The device is let go within
-    /// one step of `stop` or the VM's death, as whoever attaches the disk next waits for that.
+    /// one step of `stop` or the VM's death, as whoever attaches the disk next waits for that. One
+    /// drive's error doesn't keep the others from it.
     pub fn flush_drives(&self, stop: &AtomicBool) -> Result<()> {
-        const STEP: u64 = 8 << 20;
+        let mut failed = None;
         for fd in std::fs::read_dir(format!("/proc/{}/fd", self.pid))? {
             let Ok(dev) = std::fs::read_link(fd?.path()) else {
                 continue;
@@ -217,24 +218,35 @@ impl MemoryReader {
             let Some(name) = dev.to_str().and_then(|d| d.strip_prefix("/dev/loop")) else {
                 continue;
             };
-            let backing = format!("/sys/block/loop{name}/loop/backing_file");
-            let backing = std::fs::read_to_string(backing)?;
-            {
-                let mut dev = File::open(&dev)?;
-                let len = dev.seek(SeekFrom::End(0))?;
-                for at in (0..len).step_by(STEP as usize) {
-                    if stop.load(Ordering::Relaxed) {
-                        bail!("stopped");
-                    }
-                    if !proc_alive_at(self.pid, self.starttime) {
-                        bail!("the VM is gone");
-                    }
-                    write_out(&dev, at, STEP)?;
+            if let Err(e) = self.flush_drive(&dev, name, stop) {
+                if stop.load(Ordering::Relaxed) || !proc_alive_at(self.pid, self.starttime) {
+                    return Err(e);
                 }
+                failed.get_or_insert(e.context(format!("flush {}", dev.display())));
             }
-            // The loop device wrote into its file's cache. Holding that file is in nobody's way.
-            File::open(backing.trim_end_matches('\n'))?.sync_all()?;
         }
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn flush_drive(&self, dev: &Path, name: &str, stop: &AtomicBool) -> Result<()> {
+        const STEP: u64 = 8 << 20;
+        let backing = format!("/sys/block/loop{name}/loop/backing_file");
+        let backing = std::fs::read_to_string(backing)?;
+        {
+            let mut dev = File::open(dev)?;
+            let len = dev.seek(SeekFrom::End(0))?;
+            for at in (0..len).step_by(STEP as usize) {
+                if stop.load(Ordering::Relaxed) {
+                    bail!("stopped");
+                }
+                if !proc_alive_at(self.pid, self.starttime) {
+                    bail!("the VM is gone");
+                }
+                write_out(&dev, at, STEP)?;
+            }
+        }
+        // The loop device wrote into its file's cache. Holding that file is in nobody's way.
+        File::open(backing.trim_end_matches('\n'))?.sync_all()?;
         Ok(())
     }
 }
@@ -279,59 +291,79 @@ impl VmInstance {
         Some(MemoryReader { pid, starttime })
     }
 
-    /// Pause the VM and snapshot it into RAM. After an error too it is paused, or hung.
-    pub async fn pause_into_ram(&self, room: Room) -> Result<Staged> {
+    /// Whether the VM can no longer be snapshotted, only run on or be stopped.
+    ///
+    /// Firecracker sends each vCPU a message for a pause, a save or a resume and reads one answer
+    /// from each. A vCPU that misses its 30 s leaves an answer behind, as does every vCPU after it,
+    /// and from then on each request reads the answer to an earlier one. Nothing reads more answers
+    /// than it causes, so the surplus stays for the life of the process. Trying until the answers
+    /// happen to fit isn't safe: what a save then reads may be the registers from an earlier one, a
+    /// snapshot that looks whole and isn't.
+    ///
+    /// A process that adopts the VM starts without this knowledge and learns it the same way: the
+    /// first vCPU with a surplus answers the next pause with what it said to the last resume.
+    pub fn out_of_step(&self) -> bool {
+        self.out_of_step.load(Ordering::Relaxed)
+    }
+
+    /// The answer to a pause or resume; noted if it shows the vCPUs [`out_of_step`](Self::out_of_step).
+    async fn vcpus(&self, asked: impl Future<Output = Result<()>>, what: &str) -> Result<()> {
+        let answer = timeout(QUIET, asked)
+            .await
+            .map_err(|_| Hung(format!("no answer to the {what}")))?;
+        if let Err(e) = &answer
+            && e.is::<Refused>()
+        {
+            self.out_of_step.store(true, Ordering::Relaxed);
+        }
+        answer
+    }
+
+    /// Pause the VM. After an error some of its CPUs may stand still, or do so a moment later:
+    /// [`resume`](Self::resume) or stop it. Until Firecracker gets to it, the guest runs.
+    pub async fn pause(&self) -> Result<()> {
+        info!(self.id, "pausing VM for snapshot");
+        self.vcpus(self.client.pause_vm(), "pause").await
+    }
+
+    /// Snapshot the paused VM into RAM.
+    pub async fn snapshot_into_ram(&self, room: Room) -> Result<Staged> {
         let staged = Staged::empty(room)?;
         let (state, mem) = (
             seen_from_outside(&staged.state),
             seen_from_outside(&staged.mem),
         );
-        self.pause_and_snapshot(&state, &mem).await?;
+        self.snapshot(&state, &mem).await?;
         Ok(staged)
     }
 
     /// The same straight into `dir`, for a host without the RAM. Until it is done the VM can't be
     /// resumed.
-    pub async fn pause_into_dir(&self, dir: &Path) -> Result<()> {
+    pub async fn snapshot_into_dir(&self, dir: &Path) -> Result<()> {
         let (state, mem) = files_in(dir);
         let (state, mem) = (state.to_string_lossy(), mem.to_string_lossy());
-        self.pause_and_snapshot(&state, &mem).await
+        self.snapshot(&state, &mem).await
     }
 
-    async fn pause_and_snapshot(&self, state: &str, mem: &str) -> Result<()> {
-        info!(self.id, "pausing VM for snapshot");
-        timeout(QUIET, self.client.pause_vm())
-            .await
-            .map_err(|_| Hung("no answer to the pause".into()))??;
+    async fn snapshot(&self, state: &str, mem: &str) -> Result<()> {
         info!(self.id, "creating snapshot");
         let written = || std::fs::metadata(mem).map_or(0, |m| m.blocks());
         let work = self.client.create_snapshot(state, mem);
         while_it_moves(work, written, QUIET).await
     }
 
-    /// Wait until Firecracker is done with what keeps it from answering. `Err`: it is dead or hangs.
-    pub async fn answers(&self) -> Result<()> {
-        timeout(QUIET, self.client.ping())
-            .await
-            .map_err(|_| Hung("no answer".into()))?
-    }
-
-    /// Let the VM go on where it stopped. Also right after a pause that failed: Firecracker then
-    /// calls the VM running although some of its CPUs may stand still, or do so a moment later.
+    /// Let the VM go on where it stopped, also after a pause that failed. An error means that it
+    /// may stand still for good.
     pub async fn resume(&self) -> Result<()> {
-        let resume = async {
-            let mut tries = 1;
-            loop {
-                match self.client.resume_vm().await {
-                    // A CPU's late answer to that pause is taken for one to the first resume.
-                    Err(_) if tries < 3 => tries += 1,
-                    done => return done,
-                }
+        match self.vcpus(self.client.resume_vm(), "resume").await {
+            // Firecracker tells every vCPU to run before it reads the first answer, and each does
+            // as it was told last. So the VM runs; only the answers don't fit.
+            Err(e) if e.is::<Refused>() => {
+                warn!(self.id, error = format!("{e:#}"), "VM resumed out of step");
+                Ok(())
             }
-        };
-        timeout(RESUME_WAIT, resume)
-            .await
-            .map_err(|_| Hung("no answer to the resume".into()))?
+            done => done,
+        }
     }
 
     /// Kill the paused VM, whose snapshot is complete. `Ok` only once it is dead: the snapshot must
@@ -357,7 +389,8 @@ impl VmInstance {
     /// Snapshot the VM into `snapshot_dir` and end it, in one go. Returns the snapshot's files.
     pub async fn hibernate(&mut self, snapshot_dir: &Path) -> Result<(PathBuf, PathBuf)> {
         tokio::fs::create_dir_all(snapshot_dir).await?;
-        self.pause_into_dir(snapshot_dir).await?;
+        self.pause().await?;
+        self.snapshot_into_dir(snapshot_dir).await?;
         self.end_paused().await?;
         Ok(files_in(snapshot_dir))
     }

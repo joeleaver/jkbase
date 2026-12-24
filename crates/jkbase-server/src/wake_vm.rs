@@ -11,6 +11,7 @@ use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, project_is_dedicated,
 };
+use crate::sleeps::GRACE;
 use crate::snapshot_single_use::{deployment_version, snapshots_root, take_restore_plan};
 use crate::tap::setup_tap;
 use crate::vm_runtime::{register_active_routes, write_handoff_record};
@@ -27,8 +28,9 @@ use tokio::sync::Mutex;
 use tracing::info;
 
 /// How long a request waits for a VM that is falling asleep to be up again or asleep. Either takes
-/// seconds; what may take minutes, the copy to the disk, is called off.
+/// seconds; what may take minutes is called off, or given up after [`GRACE`].
 const SETTLE_WAIT: Duration = Duration::from_secs(30);
+const _: () = assert!(GRACE.as_secs() * 2 <= SETTLE_WAIT.as_secs());
 
 pub(crate) async fn wake_project_inner(
     project_id: &str,

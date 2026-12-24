@@ -1,10 +1,11 @@
 //! Hibernation: drop a running VM's routes, snapshot it, release its data disk, and leave it
 //! wakeable. An idle VM that somebody wants meanwhile, or whose snapshot fails, runs on
-//! ([`crate::sleeps`]); one with a wedged agent, or that must stop and can't be snapshotted, is
-//! force-stopped. Races with a concurrent
-//! redeploy, teardown or self-fence are settled through the VM incarnation marker.
+//! ([`crate::sleeps`]); one is force-stopped if its agent is wedged, if it must stop and can't be
+//! snapshotted, if Firecracker can't snapshot it any more, or leaves somebody waiting for too long.
+//! Races with a concurrent redeploy, teardown or self-fence are settled through the VM incarnation
+//! marker.
 
-use crate::agent_client::agent_alive;
+use crate::agent_client::{agent_alive, sync_agent};
 use crate::data_disk::release_data_disk;
 use crate::keep_warm::held_awake;
 use crate::log_shipper::LogShipper;
@@ -17,6 +18,7 @@ use crate::teardown::force_stop_and_cleanup;
 use crate::{handoff, vm_identity};
 use anyhow::Result;
 use jkbase_control::store::{ProjectState, SnapshotMeta};
+use jkbase_orch::vm::VmInstance;
 use jkbase_orch::vm::snapshot::{Hung, files_in};
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +40,19 @@ pub(crate) enum Why<'a> {
 
 /// All that a VM which must stop gets for its snapshot. The shutdown's budget counts on it.
 const MUST_STOP_WITHIN: Duration = Duration::from_secs(60);
+
+/// Kill `vm` and wait until it is dead, however long that takes: a Firecracker that waits for the disk
+/// dies only when the disk answers, and its data disk must not be another VM's before. Whoever wants
+/// the VM can't have it sooner either way.
+async fn stop_for_good(vm: &mut VmInstance) {
+    while let Err(e) = vm.stop().await {
+        tracing::error!(project = %vm.id, error = format!("{e:#}"), "stopping the VM failed");
+        if !vm.alive() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
 
 pub(crate) async fn hibernate_project(
     project_id: &str,
@@ -148,7 +163,7 @@ async fn fall_asleep(
         // below finds no `vms` handle (we took it) and stands down entirely if we've been
         // superseded, so it can't be relied on to reap this FC — and a bare drop() of an Adopted
         // survivor wouldn't kill it at all.
-        let _ = vm.stop().await;
+        stop_for_good(&mut vm).await;
         force_stop_and_cleanup(project_id, platform, Some(incarnation)).await;
         return Ok(());
     }
@@ -159,14 +174,38 @@ async fn fall_asleep(
         let _ = tokio::time::timeout(Duration::from_secs(3), shipper.ship(project_id, ip)).await;
     }
 
+    let never = Calls::default();
+    let heard = calls.as_ref().unwrap_or(&never);
+    // Never again a snapshot of this one, so it sleeps without: the next visitor boots it afresh.
+    // Stopping a healthy VM is right here because the alternative is to keep an idle one in memory
+    // for ever, and it comes when nobody uses the VM, its files written out. Somebody who wants it
+    // by now still has it back.
+    if vm.out_of_step() {
+        let synced = async {
+            if let Some(ip) = &agent_ip {
+                sync_agent(ip).await;
+            }
+        };
+        let unwanted = tokio::select! {
+            biased;
+            () = heard.wanted() => false,
+            () = synced => true,
+        };
+        if unwanted {
+            tracing::warn!(project = %project_id, "the VM can't be snapshotted any more; stopping it");
+            stop_for_good(&mut vm).await;
+            force_stop_and_cleanup(project_id, platform, Some(incarnation)).await;
+            return Ok(());
+        }
+    }
+
     let size = vm_identity::vm_size_for(vm_identity::split_vm_id(project_id).1);
     let room = platform.lock().await.sleeps.room(size.mem_size_mib);
     let taken = match &calls {
-        Some(calls) => take_snapshot(&vm, &snapshot_dir, room, calls).await,
+        Some(_) => take_snapshot(&vm, &snapshot_dir, room, heard).await,
         // Bounded so one bad VM can't stall the drain of the rest.
         None => {
-            let never = Calls::default();
-            let take = take_snapshot(&vm, &snapshot_dir, room, &never);
+            let take = take_snapshot(&vm, &snapshot_dir, room, heard);
             tokio::time::timeout(MUST_STOP_WITHIN, take)
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("not done within {MUST_STOP_WITHIN:?}")))
@@ -174,7 +213,9 @@ async fn fall_asleep(
     };
     if let Err(e) = taken {
         // A hung one would keep whoever waits for this waiting, for nothing.
-        if calls.is_some() && !e.is::<Hung>() {
+        if let Some(calls) = &calls
+            && !e.is::<Hung>()
+        {
             let up = GetUp {
                 project_id,
                 platform,
@@ -182,6 +223,7 @@ async fn fall_asleep(
                 incarnation,
                 record,
                 agent_ip: agent_ip.as_deref(),
+                calls,
             };
             match up.resume(&vm).await {
                 Ok(()) => match up.run_on(vm).await {
@@ -201,7 +243,7 @@ async fn fall_asleep(
         // stop() is synchronous-to-death for BOTH variants; a bare drop() would NOT kill an
         // Adopted survivor (its Drop is a no-op), leaving force_stop to detach the loop under a
         // live FC. Kill here so the FC is gone before force_stop releases the disk.
-        let _ = vm.stop().await;
+        stop_for_good(&mut vm).await;
         force_stop_and_cleanup(project_id, platform, Some(incarnation)).await;
         let _ = tokio::fs::remove_dir_all(&snapshot_dir).await;
         return Ok(());
@@ -210,7 +252,7 @@ async fn fall_asleep(
     // and nowhere recorded, so it can't be restored before the VM is dead.
     if let Err(e) = vm.end_paused().await {
         tracing::error!(project = %project_id, error = %e, "hibernate failed, force-stopping");
-        let _ = vm.stop().await;
+        stop_for_good(&mut vm).await;
         force_stop_and_cleanup(project_id, platform, Some(incarnation)).await;
         return Ok(());
     }

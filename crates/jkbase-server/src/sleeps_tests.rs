@@ -1,295 +1,9 @@
 use super::*;
-use crate::adoption::proc_starttime;
-use crate::ha_lease::DISK_LEASE_TTL;
-use crate::hibernate::{Why, hibernate_project};
-use crate::log_shipper::LogShipper;
 use crate::teardown::handle_teardown;
-use crate::vm_runtime::write_handoff_record;
-use crate::wake_vm::wake_project_inner;
-use jkbase_control::logstore::LogStore;
-use jkbase_control::store::{Project, ProjectState, Store, VmAllocation};
-use std::os::unix::fs::FileExt;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixListener};
-use tokio::task::JoinHandle;
+use stand_in::{Makes, USED, Vm};
 
-/// What the stand-in for Firecracker makes of a snapshot.
-#[derive(Clone, Copy, PartialEq)]
-enum Makes {
-    /// 8 MiB of memory, two bytes of them used.
-    Small,
-    /// More than any copy gets done in a test.
-    Endless,
-    Fails,
-    /// Nothing: it never answers.
-    Hangs,
-    /// The pause fails after 11 seconds, some CPUs stopped, and so does the first resume.
-    PauseFails,
-}
-
-const USED: [u64; 2] = [0, (8 << 20) - 1];
-
-/// One app VM: a process that stands in for its Firecracker, with that one's API, and an agent.
-struct Vm {
-    id: &'static str,
-    dir: tempfile::TempDir,
-    platform: Arc<Mutex<PlatformState>>,
-    routing: jkbase_proxy::RoutingTable,
-    shipper: Arc<LogShipper>,
-    ip: String,
-    pid: u32,
-    /// The API requests, in order.
-    asked: Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-async fn answer(
-    mut conn: impl AsyncRead + AsyncWrite + Unpin,
-    makes: Makes,
-    asked: Arc<std::sync::Mutex<Vec<String>>>,
-) {
-    let mut buf = vec![0; 4096];
-    let mut got = String::new();
-    // Our clients send a body, if any, as JSON.
-    while !(got.contains("\r\n\r\n") && (got.starts_with("GET") || got.ends_with('}'))) {
-        let n = conn.read(&mut buf).await.unwrap_or(0);
-        if n == 0 {
-            return;
-        }
-        got.push_str(&String::from_utf8_lossy(&buf[..n]));
-        if got.starts_with("POST /_jkbase") {
-            break;
-        }
-    }
-    let line = got.lines().next().unwrap().replace("http://localhost", "");
-    let (mut status, reply) = ("200 OK", "{}");
-    let what = if got.contains("Paused") { "Paused" } else { "" };
-    let nth = {
-        let mut asked = asked.lock().unwrap();
-        asked.push(format!("{line} {what}"));
-        let states = asked.iter().filter(|l| l.starts_with("PATCH /vm "));
-        states.count()
-    };
-    if line.starts_with("PATCH /vm ") && makes == Makes::PauseFails && nth <= 2 {
-        if nth == 1 {
-            tokio::time::sleep(Duration::from_secs(11)).await;
-        }
-        status = "400 Bad Request";
-    }
-    if line.contains("/snapshot/create") {
-        if makes == Makes::Hangs {
-            std::future::pending::<()>().await;
-        }
-        let body: serde_json::Value =
-            serde_json::from_str(got.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        let open = |name: &str| {
-            let path = body[name].as_str().unwrap();
-            let mut o = std::fs::OpenOptions::new();
-            o.create(true).write(true).truncate(true).open(path)
-        };
-        if makes == Makes::Fails {
-            status = "400 Bad Request";
-        } else {
-            open("snapshot_path")
-                .unwrap()
-                .write_all_at(b"s", 0)
-                .unwrap();
-            let mem = open("mem_file_path").unwrap();
-            let len = if makes == Makes::Small {
-                8 << 20
-            } else {
-                4 << 40
-            };
-            mem.set_len(len).unwrap();
-            for at in USED {
-                mem.write_all_at(b"m", at).unwrap();
-            }
-        }
-    }
-    let len = reply.len();
-    let _ = conn
-        .write_all(format!("HTTP/1.1 {status}\r\ncontent-length: {len}\r\n\r\n{reply}").as_bytes())
-        .await;
-    while conn.read(&mut buf).await.is_ok_and(|n| n > 0) {}
-}
-
-impl Vm {
-    /// `id` must be the test's own: Firecrackers are killed by it, on the whole machine.
-    async fn running(id: &'static str, makes: Makes) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("db.redb")).unwrap();
-        store
-            .create_project(&Project {
-                id: id.into(),
-                name: id.into(),
-                tenant_id: None,
-                current_version: Some(1),
-                state: ProjectState::Active,
-                vm_ip: None,
-                domains: vec![],
-                generation: None,
-                offsite_backup: false,
-            })
-            .unwrap();
-        let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ip = agent.local_addr().unwrap().to_string();
-        let run = dir.path().join("run");
-        std::fs::create_dir_all(run.join(id)).unwrap();
-        let api = UnixListener::bind(run.join(id).join("firecracker.sock")).unwrap();
-        let asked = Arc::new(std::sync::Mutex::new(vec![]));
-        let log = asked.clone();
-        tokio::spawn(async move {
-            loop {
-                let log = log.clone();
-                tokio::select! {
-                    c = agent.accept() => { tokio::spawn(answer(c.unwrap().0, makes, log)); }
-                    c = api.accept() => { tokio::spawn(answer(c.unwrap().0, makes, log)); }
-                }
-            }
-        });
-
-        let mut fc = std::process::Command::new("sleep")
-            .arg("600")
-            .spawn()
-            .unwrap();
-        let pid = fc.id();
-        let starttime = proc_starttime(pid).unwrap();
-        // Dead means gone, as nobody else reaps it.
-        std::thread::spawn(move || fc.wait());
-
-        let alloc = VmAllocation {
-            project_id: id.into(),
-            ip: ip.clone(),
-            tap_device: "sleeps-none".into(),
-            mac: "02:00:00:00:00:01".into(),
-            host_id: String::new(),
-            placement_epoch: 0,
-            held_since: None,
-        };
-        store.save_vm_allocation(&alloc).unwrap();
-        let hash = "c".repeat(64);
-        write_handoff_record(&run, id, Some(pid), &alloc, None, None, hash, Some(1));
-        let mut plat = PlatformState::for_test(dir.path(), store);
-        let token = plat.lease.acquire(id, "test-host", DISK_LEASE_TTL).await;
-        plat.disk_tokens.insert(id.into(), token.unwrap());
-        let vm = VmInstance::adopt(id, &run, pid, starttime, None);
-        plat.vms.insert(id.into(), vm);
-        plat.vm_states.insert(id.into(), VmLifecycle::Running);
-        plat.vm_incarnations.commit(id);
-        plat.sleeps.room_in_test = Some(true);
-        let logs = dir.path().join("logs");
-        let routing: jkbase_proxy::RoutingTable = Default::default();
-        routing.write().await.insert(id.into(), ip.clone());
-        Vm {
-            id,
-            platform: Arc::new(Mutex::new(plat)),
-            routing,
-            shipper: LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json")),
-            dir,
-            ip,
-            pid,
-            asked,
-        }
-    }
-
-    fn sleep(&self, must: bool) -> JoinHandle<Result<()>> {
-        let (p, r, s) = (
-            self.platform.clone(),
-            self.routing.clone(),
-            self.shipper.clone(),
-        );
-        let id = self.id;
-        tokio::spawn(async move {
-            let idle = Why::Idle {
-                db_relays: None,
-                l4_plane: None,
-            };
-            let why = if must { Why::MustStop } else { idle };
-            hibernate_project(id, p, r, s, why).await
-        })
-    }
-
-    /// Until the snapshot is on its way to the disk.
-    async fn copying(&self) {
-        let began = Instant::now();
-        while !self.snapshots().iter().any(|d| d.join("mem").exists()) {
-            assert!(began.elapsed() < Duration::from_secs(20), "no copy");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
-    async fn asked_for(&self, what: &str) {
-        let began = Instant::now();
-        while !self
-            .asked
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|l| l.starts_with(what))
-        {
-            assert!(began.elapsed() < Duration::from_secs(20), "no {what}");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
-    async fn visit(&self) -> Result<String> {
-        let (p, r, s) = (&self.platform, &self.routing, &self.shipper);
-        wake_project_inner(self.id, p.clone(), r.clone(), Default::default(), s.clone()).await
-    }
-
-    fn snapshots(&self) -> Vec<std::path::PathBuf> {
-        let root = self.dir.path().join("snapshots").join(self.id);
-        let found = std::fs::read_dir(root).into_iter().flatten();
-        found.map(|e| e.unwrap().path()).collect()
-    }
-
-    fn alive(&self) -> bool {
-        proc_starttime(self.pid).is_some()
-    }
-
-    fn resumed(&self) -> bool {
-        let asked = self.asked.lock().unwrap();
-        let mut states = asked.iter().filter(|l| l.starts_with("PATCH /vm "));
-        states.next_back().is_some_and(|l| !l.ends_with("Paused"))
-    }
-
-    async fn state(&self) -> Option<VmLifecycle> {
-        self.platform.lock().await.vm_states.get(self.id).copied()
-    }
-
-    /// The same VM as before its sleep, with all that belongs to it, and no snapshot of it.
-    async fn assert_goes_on(&self) {
-        assert_eq!(self.state().await, Some(VmLifecycle::Running));
-        assert!(self.alive() && self.resumed());
-        assert_eq!(self.routing.read().await.get(self.id), Some(&self.ip));
-        let plat = self.platform.lock().await;
-        assert!(plat.vms.contains_key(self.id) && plat.disk_tokens.contains_key(self.id));
-        assert!(plat.sleeps.going.is_empty());
-        assert!(plat.store.get_snapshot_meta(self.id).unwrap().is_none());
-        let record = handoff::read_strict(&self.dir.path().join("run"), self.id);
-        assert_eq!(record.expect("re-adoptable").fc_pid, self.pid);
-        drop(plat);
-        let began = Instant::now();
-        while !self.snapshots().is_empty() {
-            assert!(began.elapsed() < Duration::from_secs(5), "a snapshot left");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
-    async fn assert_stopped(&self) {
-        assert_eq!(self.state().await, Some(VmLifecycle::Hibernated));
-        assert!(!self.alive());
-        let plat = self.platform.lock().await;
-        assert!(!plat.vms.contains_key(self.id) && !plat.disk_tokens.contains_key(self.id));
-        assert!(!self.routing.read().await.contains_key(self.id));
-    }
-}
-
-impl Drop for Vm {
-    fn drop(&mut self) {
-        let mut kill = std::process::Command::new("kill");
-        let _ = kill.arg("-KILL").arg(self.pid.to_string()).status();
-    }
-}
+#[path = "sleeps_stand_in.rs"]
+mod stand_in;
 
 const SOON: Duration = Duration::from_secs(8);
 
@@ -414,39 +128,150 @@ async fn the_servers_end_wakes_who_is_falling_asleep() {
     vm.assert_goes_on().await;
 }
 
-/// Firecracker does the guest's I/O on the thread that answers: on a busy disk a pause may take long
-/// and fail, which is no reason to kill the VM, nor to leave it half stopped.
+/// Such as a full disk: the VM sleeps the next time, with a snapshot.
 #[tokio::test]
-async fn a_pause_that_fails_late_leaves_an_idle_vm_running() {
-    let vm = Vm::running("sleeps-pause", Makes::PauseFails).await;
+async fn a_vm_sleeps_after_a_snapshot_that_failed() {
+    let vm = Vm::running("sleeps-again", Makes::FailsOnce).await;
     vm.sleep(false).await.unwrap().unwrap();
+    vm.assert_goes_on().await;
+    vm.sleep(false).await.unwrap().unwrap();
+    vm.assert_stopped().await;
+    let plat = vm.platform.lock().await;
+    assert!(plat.store.get_snapshot_meta(vm.id).unwrap().is_some());
+}
+
+/// A CPU that answers too late is no reason to kill the VM, nor to leave it half stopped, whether it
+/// was told to pause, to save its state or to go on. Firecracker can't snapshot the VM after that, so
+/// the next sleep is without one, its files written out, and doesn't try.
+#[tokio::test]
+async fn a_late_cpu_costs_a_vm_its_snapshots_only() {
+    for (id, late) in [
+        ("sleeps-cpu-00", (0, 0)),
+        ("sleeps-cpu-20", (2, 0)),
+        ("sleeps-cpu-30", (3, 0)),
+        ("sleeps-cpu-01", (0, 1)),
+        ("sleeps-cpu-31", (3, 1)),
+        ("sleeps-cpu-02", (0, 2)),
+        ("sleeps-cpu-32", (3, 2)),
+    ] {
+        let vm = Vm::with_late_cpu(id, Makes::Fails, Some(late)).await;
+        vm.sleep(false).await.unwrap().unwrap();
+        vm.assert_goes_on().await;
+
+        // A server that doesn't know finds out, at no more cost than that.
+        vm.adopt_anew().await;
+        vm.sleep(false).await.unwrap().unwrap();
+        vm.assert_goes_on().await;
+        assert_eq!(vm.asked("PATCH /vm HTTP/1.1 Paused"), 2);
+        assert_eq!(vm.asked("GET /_jkbase/sync"), 0);
+
+        vm.sleep(false).await.unwrap().unwrap();
+        vm.assert_stopped().await;
+        assert_eq!(vm.asked("PATCH /vm HTTP/1.1 Paused"), 2);
+        assert_eq!(vm.asked("GET /_jkbase/sync"), 1);
+        let plat = vm.platform.lock().await;
+        assert!(plat.store.get_snapshot_meta(id).unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_visitor_has_a_vm_back_that_was_to_stop_without_a_snapshot() {
+    let vm = Vm::with_late_cpu("sleeps-sync", Makes::SyncHangs, Some((0, 0))).await;
+    vm.sleep(false).await.unwrap().unwrap();
+    vm.assert_goes_on().await;
+    let sleep = vm.sleep(false);
+    vm.asked_for("GET /_jkbase/sync").await;
+    let ip = timeout(SOON, vm.visit()).await.expect("at once").unwrap();
+    assert_eq!(ip, vm.ip);
+    sleep.await.unwrap().unwrap();
     vm.assert_goes_on().await;
 }
 
-/// Without the RAM for a snapshot Firecracker writes it to the disk, which can't be interrupted:
-/// whoever waits gets the VM's end instead, not one error after another.
+/// Firecracker does the guest's I/O on the thread that answers, so a pause may take long. If it gets
+/// there while a visitor waits, they have the VM back, without the snapshot first.
 #[tokio::test]
-async fn nobody_waits_long_for_a_snapshot_that_cant_be_called_off() {
-    for (id, must_stop) in [("sleeps-ram-a", false), ("sleeps-ram-b", true)] {
-        let vm = Vm::running(id, Makes::Hangs).await;
-        let dir = vm.dir.path().join("snap");
-        let mut plat = vm.platform.lock().await;
-        let calls = plat.sleeps.begin(id).unwrap();
-        let fc = plat.vms.remove(id).unwrap();
-        let taking = tokio::spawn(async move { take_snapshot(&fc, &dir, None, &calls).await });
-        vm.asked_for("PUT /snapshot/create").await;
-        tokio::time::pause();
-        let asked = Instant::now();
-        if must_stop {
-            plat.sleeps.must_stop(id);
-        } else {
-            plat.sleeps.call_off(id);
+async fn a_visitor_during_a_slow_pause_has_the_vm_back() {
+    let vm = Vm::running("sleeps-pause", Makes::PauseWaits).await;
+    let sleep = vm.sleep(false);
+    vm.asked_for("PATCH /vm ").await;
+    let wanted = async {
+        while !vm.platform.lock().await.sleeps.going[vm.id]
+            .calls
+            .off
+            .is_cancelled()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let e = taking.await.unwrap().unwrap_err();
-        assert!(e.is::<Hung>(), "{e:#}");
-        assert!(asked.elapsed() < Duration::from_secs(20));
-        tokio::time::resume();
+        vm.let_pause();
+    };
+    let (ip, ()) = timeout(SOON, async { tokio::join!(vm.visit(), wanted) })
+        .await
+        .expect("at once");
+    assert_eq!(ip.unwrap(), vm.ip);
+    sleep.await.unwrap().unwrap();
+    assert_eq!(vm.asked("PUT /snapshot/create"), 0);
+    vm.assert_goes_on().await;
+}
+
+/// Firecracker can't be interrupted. Who waits for one that doesn't answer, a visitor or a quota,
+/// gets the VM's end instead of one error after another, whatever it was asked.
+#[tokio::test]
+async fn nobody_waits_long_for_a_firecracker_that_doesnt_answer() {
+    let cases = [
+        ("sleeps-busy-pv", Makes::PauseWaits, true, false),
+        ("sleeps-busy-pq", Makes::PauseWaits, true, true),
+        ("sleeps-busy-sv", Makes::Hangs, true, false),
+        ("sleeps-busy-sq", Makes::Hangs, true, true),
+        ("sleeps-busy-dv", Makes::Hangs, false, false),
+        ("sleeps-busy-dq", Makes::Hangs, false, true),
+    ];
+    let all = cases.map(|(id, makes, room, must_stop)| async move {
+        let vm = Vm::running(id, makes).await;
+        vm.platform.lock().await.sleeps.room_in_test = Some(room);
+        let sleep = vm.sleep(false);
+        vm.asked_for(match makes {
+            Makes::Hangs => "PUT /snapshot/create",
+            _ => "PATCH /vm ",
+        })
+        .await;
+        // Alone, it has all the time it needs.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(vm.alive() && !sleep.is_finished());
+        if must_stop {
+            vm.sleep(true).await.unwrap().unwrap();
+        } else {
+            vm.platform.lock().await.sleeps.call_off(id);
+        }
+        let ended = timeout(SOON, sleep).await;
+        ended
+            .unwrap_or_else(|_| panic!("{id}: no end"))
+            .unwrap()
+            .unwrap();
+        vm.assert_stopped().await;
+        assert!(!vm.resumed());
+    });
+    futures_util::future::join_all(all).await;
+}
+
+/// The same for a resume, which nobody else on the host has to wait for.
+#[tokio::test]
+async fn a_resume_that_isnt_answered_holds_nobody_up() {
+    let vm = Vm::running("sleeps-stuck", Makes::ResumeHangs).await;
+    let sleep = vm.sleep(false);
+    vm.copying().await;
+    vm.platform.lock().await.sleeps.call_off(vm.id);
+    while !vm.resumed() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let lock = timeout(GRACE / 2, vm.platform.lock()).await;
+    drop(lock.expect("the platform is free"));
+    assert!(!sleep.is_finished());
+    timeout(SOON, sleep)
+        .await
+        .expect("an end")
+        .unwrap()
+        .unwrap();
+    vm.assert_stopped().await;
 }
 
 /// The VM must be able to sleep if its memory can't be read in, only not so well.

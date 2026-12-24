@@ -17,8 +17,8 @@ use jkbase_orch::vm::VmInstance;
 use jkbase_orch::vm::snapshot::{Hung, Room};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, oneshot};
 use tokio::time::{Instant, timeout};
@@ -32,9 +32,11 @@ const READ_IN_LIMIT: Duration = Duration::from_secs(300);
 /// How long the server's end waits for the VMs to be up again.
 const END_WAIT: Duration = Duration::from_secs(3);
 
-/// How long Firecracker may go on writing a snapshot itself, which can't be interrupted, once
-/// somebody waits. Then the VM is stopped: they boot it afresh.
-const GRACE: Duration = Duration::from_secs(15);
+/// How long Firecracker may still leave a pause, a snapshot or a resume unanswered, all of them
+/// together, once somebody waits. None can be interrupted, so then the VM is stopped and they boot it
+/// afresh. That gains nothing if Firecracker is stuck in one long flush, which a kill has to wait for
+/// too, but it ends a long row of writes. Well within what a visitor waits (`wake_vm.rs`).
+pub(crate) const GRACE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 
 /// What a sleep in progress hears from outside.
 #[derive(Clone, Default)]
@@ -43,6 +45,41 @@ pub(crate) struct Calls {
     off: CancellationToken,
     /// Somebody waits for the sleep's end, whichever it is.
     hurry: CancellationToken,
+    /// Since when.
+    waiting: Arc<OnceLock<Instant>>,
+}
+
+impl Calls {
+    fn hurry(&self) {
+        self.waiting.get_or_init(Instant::now);
+        self.hurry.cancel();
+    }
+
+    /// Until the VM is wanted.
+    pub(crate) async fn wanted(&self) {
+        self.off.cancelled().await;
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.off.is_cancelled() {
+            bail!("wanted again");
+        }
+        Ok(())
+    }
+
+    /// `asked` of Firecracker, given up [`GRACE`] after somebody began to wait.
+    async fn within_grace<T>(&self, asked: impl Future<Output = Result<T>>) -> Result<T> {
+        let too_long = async {
+            self.hurry.cancelled().await;
+            let since = *self.waiting.get_or_init(Instant::now);
+            tokio::time::sleep_until(since + GRACE).await;
+        };
+        tokio::select! {
+            biased;
+            r = asked => r,
+            () = too_long => Err(Hung("Firecracker is busy, and somebody waits".into()).into()),
+        }
+    }
 }
 
 struct Going {
@@ -95,7 +132,7 @@ impl Sleeps {
             && !going.must_stop
         {
             going.calls.off.cancel();
-            going.calls.hurry.cancel();
+            going.calls.hurry();
         }
     }
 
@@ -103,7 +140,7 @@ impl Sleeps {
     pub(crate) fn must_stop(&mut self, id: &str) {
         if let Some(going) = self.going.get_mut(id) {
             going.must_stop = true;
-            going.calls.hurry.cancel();
+            going.calls.hurry();
         }
     }
 
@@ -174,8 +211,8 @@ pub(crate) async fn ready_to_sleep(platform: &Mutex<PlatformState>, id: &str) ->
     };
     let (_guard, stop) = StopOnDrop::new();
     let done = match off_runtime(move || {
-        reader.read_in(&stop)?;
-        reader.flush_drives(&stop)
+        let read = reader.read_in(&stop);
+        reader.flush_drives(&stop).and(read)
     }) {
         Ok(work) => timeout(READ_IN_LIMIT, work).await,
         Err(e) => Ok(Ok(Err(e))),
@@ -204,26 +241,25 @@ pub(crate) async fn take_snapshot(
     room: Option<Room>,
     calls: &Calls,
 ) -> Result<()> {
-    if calls.off.is_cancelled() {
-        bail!("wanted again");
-    }
+    calls.check()?;
     tokio::fs::create_dir_all(dir).await?;
-    let Some(room) = room else {
-        warn!(project = %vm.id, "too little free memory to snapshot into; writing to the disk");
-        let hurried = async {
-            calls.hurry.cancelled().await;
-            tokio::time::sleep(GRACE).await;
-        };
-        tokio::select! {
-            r = vm.pause_into_dir(dir) => r?,
-            () = hurried => return Err(Hung("still writing the snapshot".into()).into()),
-        }
-        if calls.off.is_cancelled() {
-            bail!("wanted again");
-        }
+    let staged = calls
+        .within_grace(async {
+            vm.pause().await?;
+            // That may have taken long, and so may the next step.
+            calls.check()?;
+            let Some(room) = room else {
+                warn!(project = %vm.id, "too little free memory to snapshot into; writing to the disk");
+                vm.snapshot_into_dir(dir).await?;
+                return Ok(None);
+            };
+            vm.snapshot_into_ram(room).await.map(Some)
+        })
+        .await?;
+    calls.check()?;
+    let Some(staged) = staged else {
         return Ok(());
     };
-    let staged = vm.pause_into_ram(room).await?;
     let (_guard, stop) = StopOnDrop::new();
     let to = dir.to_path_buf();
     let copy = off_runtime(move || {
@@ -289,22 +325,21 @@ pub(crate) struct GetUp<'a> {
     /// Its re-adoption record from before, if it had one.
     pub(crate) record: Option<HandoffRecord>,
     pub(crate) agent_ip: Option<&'a str>,
+    pub(crate) calls: &'a Calls,
 }
 
 impl GetUp<'_> {
     /// Let `vm`, paused or not, run on. An error means that it can't run on: the caller stops it.
     pub(crate) async fn resume(&self, vm: &VmInstance) -> Result<()> {
         let ip = self.agent_ip.context("no address")?;
-        // Waited for without the platform lock: it may be busy with the guest's I/O for long.
-        vm.answers().await?;
-        {
-            // Superseded, its disk may be another VM's by now: it must not run on.
-            let plat = self.platform.lock().await;
-            if !self.may_run(&plat) {
-                bail!("the VM was superseded, or must stop");
-            }
-            vm.resume().await?;
+        // Superseded, its disk may be another VM's by now: it must not run on.
+        if !self.may_run(&*self.platform.lock().await) {
+            bail!("the VM was superseded, or must stop");
         }
+        // Not under the lock, as Firecracker first does what I/O the guest left it. Nobody takes the
+        // VM's place meanwhile: they all wait for `Hibernating` to end. One that must stop by now
+        // does so in `run_on`.
+        self.calls.within_grace(vm.resume()).await?;
         // Its wall clock stood still.
         resync_clock_agent(ip).await;
         Ok(())
