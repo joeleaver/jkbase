@@ -27,7 +27,7 @@ pub struct FlockLease {
 
 struct Held {
     /// Kept open to hold the advisory lock; dropping it releases the lock.
-    _lock: File,
+    lock: File,
     token: FenceToken,
 }
 
@@ -137,7 +137,7 @@ impl Lease for FlockLease {
         self.held.lock().unwrap().insert(
             scope.to_string(),
             Held {
-                _lock: lock_file,
+                lock: lock_file,
                 token: token.clone(),
             },
         );
@@ -165,9 +165,12 @@ impl Lease for FlockLease {
             }
             _ => {}
         }
-        // Drop the entry -> closes the File -> releases the advisory lock. Keep the
-        // .epoch file (monotonic across acquisitions); clear the holder record.
-        held.remove(&token.scope);
+        // Unlock, not just close: a child forked meanwhile has the descriptor too until it execs,
+        // and would keep the lock from the next acquire. Keep the .epoch file (monotonic across
+        // acquisitions); clear the holder record.
+        if let Some(h) = held.remove(&token.scope) {
+            h.lock.unlock()?;
+        }
         let _ = std::fs::remove_file(self.token_path(&token.scope));
         Ok(())
     }
@@ -225,6 +228,18 @@ mod tests {
             .unwrap();
         assert_eq!(t2.epoch, 2);
         assert!(t2.supersedes(&t1).unwrap());
+    }
+
+    /// A process forked while the lease is held shares its descriptor until it execs.
+    #[tokio::test]
+    async fn a_shared_descriptor_does_not_outlive_the_release() {
+        let l = FlockLease::open(tmp("shared"), "node-a").unwrap();
+        let ttl = Duration::from_secs(30);
+        let t = l.acquire("p", "h1", ttl).await.unwrap();
+        let childs = l.held.lock().unwrap()["p"].lock.try_clone().unwrap();
+        l.release(&t).await.unwrap();
+        l.acquire("p", "h2", ttl).await.unwrap();
+        drop(childs);
     }
 
     #[tokio::test]
