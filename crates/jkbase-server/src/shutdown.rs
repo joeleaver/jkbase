@@ -6,6 +6,7 @@ use crate::hibernate::hibernate_project;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::teardown::force_stop_and_cleanup;
+use crate::vm_ops::vm_locks;
 use crate::{build_reaper, l4_runtime};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -177,7 +178,12 @@ pub(crate) async fn shutdown_signal(
                     // hibernate_project self-cleans its own wedge/timeout paths; this is a
                     // last-resort catch for an unexpected Err, routed through the same helper.
                     tracing::error!(project = %project_id, error = %e, "hibernate errored, force stopping");
-                    force_stop_and_cleanup(&project_id, &platform, None).await;
+                    // Not under a deploy or delete at work on it: it has taken the VM, and a
+                    // cleanup by id would hit the one it boots.
+                    let locks = vm_locks(&platform).await;
+                    if let Some(_vm) = locks.try_lock(&project_id) {
+                        force_stop_and_cleanup(&project_id, &platform, None).await;
+                    }
                 }
             }
         },

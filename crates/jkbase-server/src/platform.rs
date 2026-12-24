@@ -6,6 +6,7 @@ use crate::l4_ports::{
     L4_PORT_RANGE, l4_bind_probe, l4_port_candidates, next_agent_udp_port, validate_l4_port_range,
 };
 use crate::tap::slot_identity;
+use crate::vm_lock::VmLocks;
 use anyhow::{Context, Result};
 use jkbase_common::config::{L4Proto, PlatformEgress};
 use jkbase_common::served_deployment::ServedDeployments;
@@ -99,7 +100,7 @@ pub(crate) fn settle_superseded_hibernate(plat: &mut PlatformState, id: &str) {
 
 /// After a failed deploy or restart that left `id` without a VM: settle it to `Hibernated` and drop
 /// its route, so the next request boots it. A failure that left a VM (a refusal, a new VM whose agent
-/// is slow) isn't touched. The caller holds the project's deploy lock.
+/// is slow) isn't touched. The caller holds the VM's lock.
 pub(crate) async fn settle_failed_deploy(
     platform: &tokio::sync::Mutex<PlatformState>,
     routing: &jkbase_proxy::RoutingTable,
@@ -143,11 +144,8 @@ pub(crate) struct PlatformState {
     /// [`WAKE_BACKOFF`] of it so a doomed project can't be spun into unbounded boot attempts by
     /// continuous traffic. Cleared on a successful wake.
     pub(crate) wake_failures: HashMap<String, std::time::Instant>,
-    /// `boot_db_vm` calls in flight per DB VM id (a count: a deploy's and a wake-path cold boot's
-    /// can overlap). Such a boot holds the DB VM's allocation from before its fence until it
-    /// commits, so `drop_dedicated_db` refuses while this is non-zero. Each boot owns its own
-    /// increment ([`DbBootGuard`]), unlike the shared `vm_states` entry.
-    pub(crate) db_boots: HashMap<String, u32>,
+    /// One lock per VM id. Cloned out under a short platform lock, never waited for under it.
+    pub(crate) vm_locks: VmLocks,
     pub(crate) store: Store,
     pub(crate) firecracker_bin: PathBuf,
     pub(crate) kernel_path: PathBuf,
@@ -205,7 +203,7 @@ impl PlatformState {
             vms: HashMap::new(),
             vm_states: HashMap::new(),
             vm_incarnations: Incarnations::default(),
-            db_boots: HashMap::new(),
+            vm_locks: VmLocks::default(),
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),
             store,

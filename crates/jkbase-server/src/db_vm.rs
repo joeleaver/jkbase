@@ -1,13 +1,14 @@
-//! The dedicated managed-DB VM (`{project_id}.db`, P2): booting or replacing it on deploy, the
-//! guard that counts its in-flight boots (so a concurrent DB drop answers Busy), and waiting for
-//! it to come up.
+//! The dedicated managed-DB VM (`{project_id}.db`, P2): booting or replacing it on deploy, and
+//! waiting for it to come up.
 
 use crate::agent_client::wait_for_agent;
-use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk, release_data_disk};
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, lifecycle_in_flight};
+use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
+use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::tap::setup_tap;
+use crate::vm_ops::{DEPLOY_WAIT, vm_locks};
+use crate::vm_retire::{release_hold, settled, take_handle};
 use crate::vm_runtime::write_handoff_record;
-use crate::{handoff, layer_plan, vm_identity};
+use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use std::path::PathBuf;
@@ -23,6 +24,8 @@ use tracing::info;
 /// deployment/store reads use the BASE `project_id` (the DB VM has no `hosting/<id>.db/` — it
 /// reuses the app's live tree); all per-VM-instance state uses the rendered `db_id`. A boot error
 /// propagates so the caller fails the deploy (retryable) rather than half-provisioning.
+///
+/// Takes the DB VM's lock itself; a deploy calls this holding the app's (see [`crate::vm_lock`]).
 pub(crate) async fn boot_db_vm(
     project_id: &str,
     platform: &Arc<Mutex<PlatformState>>,
@@ -30,20 +33,27 @@ pub(crate) async fn boot_db_vm(
 ) -> Result<()> {
     let db_id = vm_identity::vm_id(project_id, vm_identity::VmRole::Db);
 
-    // Count this boot in flight for its whole life (allocation read → fence → commit), so a
-    // tenant's `drop_dedicated_db` can't free the allocation/TAP/disk out from under it. The guard
-    // is armed with no await between it and the increment, so a cancellation can never make it
-    // decrement a count it didn't add.
-    *platform
-        .lock()
-        .await
-        .db_boots
-        .entry(db_id.clone())
-        .or_default() += 1;
-    let _boot_guard = DbBootGuard::new(platform.clone(), db_id.clone());
+    // Held to the end, so that a drop or delete can't free the allocation, TAP or disk under it.
+    let locks = vm_locks(platform).await;
+    let busy = || anyhow::anyhow!("DB VM {db_id} busy for ~80s; retry deploy");
+    let db_guard = locks.lock(&db_id, DEPLOY_WAIT).await.ok_or_else(busy)?;
 
-    // Snapshot the substrate handles + supersede any prior DB VM (redeploy), then release the lock
-    // for the slow build + fence + boot.
+    // Supersede a prior DB VM (redeploy), as the app's deploy does: its stale snapshot, the VM, its
+    // hold on the disk.
+    let old = {
+        let plat = settled(platform, &db_guard, DEPLOY_WAIT).await;
+        let mut plat = plat.ok_or_else(busy)?;
+        let snapshot_dir = plat.data_dir.join("snapshots").join(&db_id);
+        let _ = std::fs::remove_dir_all(&snapshot_dir);
+        let _ = plat.store.remove_snapshot_meta(&db_id);
+        take_handle(&mut plat, &db_guard)
+    };
+    if let Some(mut old) = old {
+        let _ = old.stop().await;
+    }
+    release_hold(platform, &db_guard).await;
+
+    // What the slow build + fence + boot need, read under one short platform lock.
     let (
         disk_budget,
         data_dir,
@@ -56,52 +66,7 @@ pub(crate) async fn boot_db_vm(
         platform_egress,
         alloc,
     ) = {
-        // Wait out an in-flight wake/hibernate OF THE DB VM before superseding it (the caller's
-        // `handle_deploy` gate only covers the APP id). Hibernate drops the lock mid-snapshot
-        // still holding the disk token while its paused FC maps the disk: releasing that token
-        // under it lets our fence hit `RwoUnsafe` → `reap_firecracker` the paused FC, after which
-        // hibernate's second section would tear down OUR commit (the incarnation check in
-        // `hibernate_project` is the backstop for that; this wait keeps us from causing it). Same
-        // ~80s budget as `handle_deploy` (outlasts hibernate's 3s ship + 60s snapshot); on expiry
-        // FAIL the boot — the deploy is retryable. We only READ `vm_states` here: this boot never
-        // writes a shared `Waking` it doesn't own (that broke the dedicated-DB drop's safety). The
-        // wait and the supersede share ONE lock section, so nothing starts between THEM; after it,
-        // while we build + fence + boot unlocked, a DB wake may still start (the id is left
-        // `Hibernated`/`Running`) — the disk lease is what excludes it (one side fails LeaseHeld,
-        // retryably), and a hibernate can't (we removed the VM handle it needs).
-        let mut attempt = 0;
-        let mut plat = loop {
-            let plat = platform.lock().await;
-            if !lifecycle_in_flight(plat.vm_states.get(&db_id)) {
-                break plat;
-            }
-            drop(plat);
-            if attempt >= 400 {
-                anyhow::bail!(
-                    "DB VM {db_id} busy (wake/hibernate still in flight after ~80s); retry deploy"
-                );
-            }
-            attempt += 1;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        };
-
-        // Supersede a prior DB VM incarnation (redeploy): drop its stale snapshot, stop it, and
-        // release its data-disk hold before re-fencing — mirrors the app redeploy path.
-        let snapshot_dir = plat.data_dir.join("snapshots").join(&db_id);
-        let _ = std::fs::remove_dir_all(&snapshot_dir);
-        let _ = plat.store.remove_snapshot_meta(&db_id);
-        if let Some(mut old) = plat.vms.remove(&db_id) {
-            let _ = old.stop().await;
-        }
-        plat.vm_incarnations.retire(&db_id);
-        plat.vm_rootfs_hashes.remove(&db_id);
-        handoff::remove(&plat.data_dir.join("run"), &db_id);
-        if let Some(token) = plat.disk_tokens.remove(&db_id) {
-            let dd = plat.data_disk.clone();
-            let ls = plat.lease.clone();
-            release_data_disk(&dd, &ls, &db_id, token).await;
-        }
-
+        let plat = platform.lock().await;
         // Allocate (or reuse) the DB VM's own IP under the `{id}.db` allocation row — a 2nd octet.
         let (alloc, created) = plat.allocate_vm(&db_id)?;
         if created {
@@ -246,37 +211,6 @@ pub(crate) async fn boot_db_vm(
     wait_for_agent(&alloc.ip).await?;
     info!(project = %project_id, db_vm = %db_id, ip = %alloc.ip, "DB VM ready");
     Ok(())
-}
-
-/// One `boot_db_vm` call's share of [`PlatformState::db_boots`]: `boot_db_vm` increments under its
-/// first lock section, this decrements on ANY exit (success, error, cancellation). Drop can't await
-/// the async mutex, so the decrement is spawned (eventually-consistent) — a lagging decrement only
-/// makes a concurrent drop answer Busy, the safe direction. Armed right after the increment.
-pub(crate) struct DbBootGuard {
-    platform: Arc<Mutex<PlatformState>>,
-    db_id: String,
-}
-
-impl DbBootGuard {
-    fn new(platform: Arc<Mutex<PlatformState>>, db_id: String) -> Self {
-        Self { platform, db_id }
-    }
-}
-
-impl Drop for DbBootGuard {
-    fn drop(&mut self) {
-        let platform = self.platform.clone();
-        let id = self.db_id.clone();
-        tokio::spawn(async move {
-            let mut plat = platform.lock().await;
-            if let Some(n) = plat.db_boots.get_mut(&id) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    plat.db_boots.remove(&id);
-                }
-            }
-        });
-    }
 }
 
 /// The DB-VM analogue of [`wait_for_route`]: a non-driver DB-reach request waits for the elected

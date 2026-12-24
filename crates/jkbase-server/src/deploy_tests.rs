@@ -26,8 +26,9 @@ async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyho
     let logs = dir.join("logs");
     let shipper = LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json"));
     let (commit, mut committed) = jkbase_control::api::DeployCommit::channel();
+    let vm = plat.lock().await.vm_locks.try_lock("p1").unwrap();
     let e = handle_deploy(
-        "p1",
+        &vm,
         plat,
         Default::default(),
         Default::default(),

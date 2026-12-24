@@ -193,7 +193,7 @@ pub(crate) async fn wake_db_reach(
         // A dedicated DB with no lifecycle state, allocation or disk isn't provisioned: dropped
         // (`jkbase db drop`), or a first deploy hasn't reached `boot_db_vm` yet. Only a deploy
         // provisions it, so don't let every connect re-drive a doomed no-allocation cold boot
-        // (`handle_deploy` of the `.db` id) under the platform lock. Transient-shaped (503 +
+        // of the `.db` id. Transient-shaped (503 +
         // retry), as the first-deploy case resolves on its own.
         if target != project_id
             && !plat.vm_states.contains_key(&target)

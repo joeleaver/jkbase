@@ -3,9 +3,10 @@
 //! Running.
 
 use crate::agent_client::{resync_clock_agent, wait_for_agent};
+use crate::boot::Planes;
+use crate::boot_reconcile::project_can_wake;
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::db_vm::wait_for_db_vm_running;
-use crate::deploy::handle_deploy;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
@@ -13,6 +14,7 @@ use crate::project_facts::{
 };
 use crate::snapshot_single_use::{snapshots_root, take_restore_plan};
 use crate::tap::setup_tap;
+use crate::vm_ops::{deploy_for_wake, look_for_wake};
 use crate::vm_runtime::{register_active_routes, write_handoff_record};
 use crate::wake::{WAKE_BACKOFF, WakingGuard, wait_for_route};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
@@ -33,7 +35,8 @@ pub(crate) async fn wake_project_inner(
     domain_map: DomainMap,
     shipper: Arc<LogShipper>,
 ) -> Result<String> {
-    let mut plat = platform.lock().await;
+    // `turn` is held until this wake is `Waking`, or by the deploy it needs.
+    let (mut plat, turn) = look_for_wake(&platform, project_id).await?;
 
     // Throttle a project that just failed to wake: fast-fail (the proxy retries) within
     // WAKE_BACKOFF, so continuous traffic at a broken/doomed project can't spin unbounded full
@@ -110,23 +113,36 @@ pub(crate) async fn wake_project_inner(
     let alloc = match plat.store.get_vm_allocation(project_id)? {
         Some(a) => a,
         None => {
-            // No allocation — need full cold boot via handle_deploy (which drives its own
+            // No allocation — need full cold boot via a deploy (which drives its own
             // lifecycle); drop our Waking driver state and disarm the guard so it no-ops.
             plat.vm_states.remove(project_id);
+            // A visitor may have queued behind the delete that took it all away.
+            let can_wake = project_can_wake(&plat.data_dir, &plat.store, project_id);
             drop(plat);
             waking_guard.commit();
+            // Only its project's deploy boots a DB VM anew, and whoever holds a `.db` lock never
+            // asks for the app's.
+            let is_db = vm_identity::split_vm_id(project_id).1 == vm_identity::VmRole::Db;
+            let Some(vm) = turn.filter(|_| can_wake && !is_db) else {
+                anyhow::bail!("{project_id} isn't deployed on this host; redeploy it");
+            };
             info!(project = %project_id, "no allocation, cold booting");
-            let routing_clone = routing.clone();
-            // Boots the version already served: not an activation, so no commit to observe.
-            let commit = jkbase_control::api::DeployCommit::unobserved();
-            handle_deploy(project_id, platform, routing, domain_map, shipper, commit).await?;
-            let table = routing_clone.read().await;
+            let planes = Planes {
+                platform,
+                routing: routing.clone(),
+                domains: domain_map,
+                shipper,
+            };
+            deploy_for_wake(planes, vm).await?;
+            let table = routing.read().await;
             return table
                 .get(project_id)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("cold boot completed but no route"));
         }
     };
+
+    drop(turn);
 
     // The metadata image already exists from deploy (with `_layers.json` baked in);
     // wake reuses it as-is — no rebuild.

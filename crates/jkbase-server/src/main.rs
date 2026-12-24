@@ -67,8 +67,9 @@ mod socket_activation;
 mod tap;
 mod teardown;
 mod vm_identity;
-#[allow(dead_code)] // callers follow in this branch
 mod vm_lock;
+mod vm_ops;
+mod vm_retire;
 mod vm_runtime;
 mod wake;
 mod wake_commit;
@@ -267,7 +268,7 @@ async fn async_main() -> Result<()> {
         vm_incarnations: Incarnations::default(),
         vm_rootfs_hashes: HashMap::new(),
         wake_failures: HashMap::new(),
-        db_boots: HashMap::new(),
+        vm_locks: Default::default(),
         store: store.clone(),
         firecracker_bin: args
             .fc_dir

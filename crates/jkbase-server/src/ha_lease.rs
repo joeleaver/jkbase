@@ -272,6 +272,11 @@ pub(crate) async fn self_fence_project(
         ) {
             return;
         }
+        // Whoever holds the VM's lock and took its handle is stopping it already, and releases the
+        // disk once it is dead: detaching it now would be under a live Firecracker.
+        if !plat.vms.contains_key(project_id) && plat.vm_locks.try_lock(project_id).is_none() {
+            return;
+        }
         tracing::error!(project = %project_id, scope = %lost_token.scope, epoch = lost_token.epoch,
                "DATA-DISK LEASE LOST — self-fencing: killing Firecracker before any survivor attaches");
         // Drop our claim first so no other path still treats us as the holder. Remove the

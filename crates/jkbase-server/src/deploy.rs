@@ -3,7 +3,7 @@
 //! typed, before anything is torn down, so the control plane can undo the `live` swap.
 
 use crate::agent_client::{sync_agent, wait_for_agent};
-use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk, release_data_disk};
+use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::db_vm::boot_db_vm;
 use crate::deploy_gate::{deploy_refusal, record_deployed_tier};
 use crate::l4_ports::read_l4_port_decls;
@@ -14,8 +14,11 @@ use crate::project_facts::{
     project_is_dedicated,
 };
 use crate::tap::setup_tap;
+use crate::vm_lock::VmGuard;
+use crate::vm_ops::DEPLOY_WAIT;
+use crate::vm_retire::{release_hold, settled, take_handle};
 use crate::vm_runtime::{register_active_routes, write_handoff_record};
-use crate::{handoff, layer_plan, vm_identity};
+use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_orch::vm::{VmConfig, VmInstance};
 use jkbase_proxy::DomainMap;
@@ -26,44 +29,27 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
+/// How long the last log fetch may hold up the end of the old VM (a hibernation's bound).
+const LAST_LOGS: Duration = Duration::from_secs(3);
+
+/// The caller holds the VM's lock and runs this to its end ([`crate::vm_ops`]).
 pub(crate) async fn handle_deploy(
-    project_id: &str,
+    vm_guard: &VmGuard,
     platform: Arc<Mutex<PlatformState>>,
     routing: jkbase_proxy::RoutingTable,
     domain_map: DomainMap,
     shipper: Arc<LogShipper>,
     commit: jkbase_control::api::DeployCommit,
 ) -> Result<()> {
-    // Wait out any in-flight wake/hibernate before touching the disk: those drop the
-    // platform lock during the slow VM op while still holding the data-disk lease, so
-    // releasing + re-fencing underneath one would (a) fail transiently with LeaseHeld,
-    // or worse (b) for a still-live hibernate, detach the disk its paused-but-alive FC
-    // still maps and start a second writer. Budget ~80s to actually outlast hibernate's
-    // worst case (3s log-ship + 60s snapshot timeout); on expiry FAIL CLOSED rather than
-    // charge ahead into a re-fence under a live peer — deploy is retryable.
-    let mut plat = {
-        let mut attempt = 0;
-        loop {
-            let plat = platform.lock().await;
-            if matches!(
-                plat.vm_states.get(project_id),
-                Some(VmLifecycle::Waking) | Some(VmLifecycle::Hibernating)
-            ) {
-                if attempt >= 400 {
-                    // Nothing touched yet: typed as a refusal so the control plane puts `live`
-                    // back on the version the (still-running) old VM serves.
-                    return Err(jkbase_control::api::DeployRefused(format!(
-                        "project {project_id} busy (wake/hibernate still in flight after ~80s); retry deploy"
-                    ))
-                    .into());
-                }
-                drop(plat);
-                attempt += 1;
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                continue;
-            }
-            break plat;
-        }
+    let project_id = vm_guard.id();
+    // Releasing + re-fencing the disk under a wake would fail with LeaseHeld; under a hibernation it
+    // would start a second writer beside the paused Firecracker. Refused, not failed, when one
+    // outlasts the wait: nothing is touched yet, and the old VM serves the old `live`.
+    let Some(mut plat) = settled(&platform, vm_guard, DEPLOY_WAIT).await else {
+        return Err(jkbase_control::api::DeployRefused(format!(
+            "project {project_id} busy (wake/hibernate still in flight after ~80s); retry deploy"
+        ))
+        .into());
     };
 
     // The refusals the control plane already ran against this tree before swapping `live` to it
@@ -106,30 +92,22 @@ pub(crate) async fn handle_deploy(
         let _ = plat.store.remove_snapshot_meta(project_id);
     }
 
-    if let Some(mut old_vm) = plat.vms.remove(project_id) {
-        plat.vm_rootfs_hashes.remove(project_id);
+    let old_vm = take_handle(&mut plat, vm_guard);
+    let old_ip = plat.store.get_vm_allocation(project_id).ok().flatten();
+    drop(plat);
+    if let Some(mut old_vm) = old_vm {
         info!(project = %project_id, "syncing and stopping old VM for redeploy");
-        if let Ok(Some(alloc)) = plat.store.get_vm_allocation(project_id) {
+        if let Some(alloc) = old_ip {
             sync_agent(&alloc.ip).await;
             // Capture any final log lines before the old agent goes away.
-            shipper.ship(project_id, &alloc.ip).await;
+            let last_logs = shipper.ship(project_id, &alloc.ip);
+            let _ = tokio::time::timeout(LAST_LOGS, last_logs).await;
         }
         let _ = old_vm.stop().await;
     }
-    plat.vm_incarnations.retire(project_id);
-    // The old VM is gone (or being replaced); drop its re-adoption record so a crash between
-    // here and the new commit can't leave a handoff pointing at the now-dead old FC. The new
-    // VM writes a fresh record at its commit-to-Running below.
-    handoff::remove(&plat.data_dir.join("run"), project_id);
-    // Release the old VM's data-disk hold (if any) before re-fencing for the new VM —
-    // UNCONDITIONALLY: a stop() error or a missing VM handle must not leak the lease
-    // (which would then fail the re-fence below with LeaseHeld and brick the redeploy).
-    if let Some(token) = plat.disk_tokens.remove(project_id) {
-        let dd = plat.data_disk.clone();
-        let ls = plat.lease.clone();
-        release_data_disk(&dd, &ls, project_id, token).await;
-    }
+    release_hold(&platform, vm_guard).await;
 
+    let plat = platform.lock().await;
     let content_dir = plat.data_dir.join("hosting").join(project_id).join("live");
     if !content_dir.exists() {
         anyhow::bail!("no deployed content for project {project_id}");
