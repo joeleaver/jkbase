@@ -112,7 +112,9 @@ impl Drop for Lab {
         for l in self.loops() {
             sh(&format!("losetup -d {l}"));
         }
-        sh(&format!("umount {}/data-disks", self.dir.display()));
+        for d in ["data-disks", "snapshots"] {
+            sh(&format!("umount {}/{d}", self.dir.display()));
+        }
         let _ = std::fs::remove_dir(format!("/sys/fs/cgroup/jkbase-runtime/{}", self.id));
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -150,6 +152,13 @@ impl Lab {
         }
         for d in ["base-rootfs", "run", "snapshots", "logs", "baselayers"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        // A sleep writes 3 GiB of memory, two while the last one is still mapped. On a busy disk that
+        // passes the server's limit for it, copy or not.
+        if std::env::var_os("JKDM_MEM_TMPFS").is_some() {
+            let on = dir.join("snapshots");
+            let tmpfs = "mount -t tmpfs -o size=7G jkdm-tmpfs";
+            assert_eq!(sh(&format!("{tmpfs} {}", on.display())), "");
         }
         std::fs::copy("/usr/bin/busybox", root.join("bin/busybox")).unwrap();
         std::fs::write(root.join("sbin/init"), INIT).unwrap();
