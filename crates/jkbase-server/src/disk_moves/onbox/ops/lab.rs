@@ -82,7 +82,7 @@ pub(super) const PHASES: [Phase; 6] = [
 pub(super) struct Copy {
     /// While the driver has this, the copy isn't the sweep's.
     _at_work: Option<AtWork>,
-    d: Option<Weak<CopyDevices>>,
+    pub d: Option<Weak<CopyDevices>>,
     /// Confirmed before the view was frozen.
     heard: Option<usize>,
 }
@@ -94,88 +94,153 @@ pub(super) struct Lab {
     pub dir: PathBuf,
     pub place: Place,
     pub most: Arc<AtomicUsize>,
+    /// Told each step of a move.
+    pub at: fn(Step),
     ended: Arc<AtomicBool>,
 }
 
 impl Drop for Lab {
     fn drop(&mut self) {
         self.ended.store(true, SeqCst);
-        for (pid, _) in rootfs_cas::list_runtime_firecrackers(&self.dir.join("run")) {
-            // SAFETY: no pointers; it is ours, by its socket's path.
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-        }
-        std::thread::sleep(Duration::from_secs(1));
+        kill_vms(&self.dir);
         let _ = self.copies().end(&self.id);
-        for d in [self.place.frozen(&self.id), self.place.live(&self.id)] {
-            sh(&format!("dmsetup remove --retry '{d}'"));
-        }
-        for l in self.loops() {
-            sh(&format!("losetup -d {l}"));
-        }
-        for d in ["data-disks", "snapshots"] {
-            sh(&format!("umount {}/{d}", self.dir.display()));
-        }
-        let _ = std::fs::remove_dir(format!("/sys/fs/cgroup/jkbase-runtime/{}", self.id));
-        let _ = std::fs::remove_dir_all(&self.dir);
+        clean(&self.dir, &self.id);
     }
 }
 
+fn kill_vms(dir: &Path) {
+    for (pid, _) in rootfs_cas::list_runtime_firecrackers(&dir.join("run")) {
+        // SAFETY: no pointers; it is ours, by its socket's path.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    std::thread::sleep(Duration::from_secs(1));
+}
+
+/// Remove all there is of a lab, whichever server made it.
+pub(super) fn clean(dir: &Path, id: &str) {
+    kill_vms(dir);
+    let place = place(dir);
+    for d in [place.frozen(id), place.live(id)] {
+        sh(&format!("dmsetup remove --retry '{d}'"));
+    }
+    for l in loops(&img(dir, id)) {
+        sh(&format!("losetup -d {l}"));
+    }
+    for d in ["data-disks", "snapshots"] {
+        sh(&format!("umount {}/{d}", dir.display()));
+    }
+    let _ = std::fs::remove_dir(format!("/sys/fs/cgroup/jkbase-runtime/{id}"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+pub(super) fn place(dir: &Path) -> Place {
+    Place {
+        prefix: "jkdm-",
+        ..Place::new(dir.join("areas"))
+    }
+}
+
+pub(super) fn img(dir: &Path, id: &str) -> PathBuf {
+    dir.join("data-disks").join(format!("{id}.img"))
+}
+
+pub(super) fn loops(img: &Path) -> Vec<String> {
+    let list = sh(&format!("losetup -n -O NAME -j {}", img.display()));
+    list.split_whitespace().map(String::from).collect()
+}
+
+/// What the guest at `ip` answers.
+pub(super) fn fetch(ip: &str, page: &str) -> Option<String> {
+    let addr = format!("{ip}:80").parse().unwrap();
+    let mut c = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
+    c.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    write!(c, "GET /{page} HTTP/1.0\r\n\r\n").ok()?;
+    let mut all = String::new();
+    c.read_to_string(&mut all).ok()?;
+    let (head, body) = all.split_once("\r\n\r\n")?;
+    head.contains(" 200 ").then(|| body.trim().to_string())
+}
+
+/// The bridge, and a directory with a guest to boot. `None` where the variables aren't set. Must run in
+/// a network namespace of its own.
+pub(super) fn make(tag: &str) -> Option<(PathBuf, String)> {
+    if ["JKB_DATA", "JKB_FC_RELEASE"]
+        .map(std::env::var_os)
+        .contains(&None)
+    {
+        eprintln!("skip: set JKB_DATA, JKB_FC_RELEASE");
+        return None;
+    }
+    let links = sh("ip -o link show type bridge");
+    assert!(links.trim().is_empty(), "not a netns of its own: {links}");
+    let net = "ip link add jkbr0 type bridge && ip addr add 172.16.0.1/24 dev jkbr0 && ip link set jkbr0 up";
+    assert_eq!(sh(net), "");
+
+    let id = format!("jkdm-{tag}-{}", std::process::id());
+    let dir = PathBuf::from("/var/tmp").join(&id);
+    std::fs::create_dir(&dir).unwrap();
+    let (root, hash) = (dir.join("guest"), "d".repeat(64));
+    for d in ["bin", "sbin", "dev", "data", "proc", "www"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    if tag == LOST {
+        let disks = dir.join("data-disks");
+        std::fs::create_dir(&disks).unwrap();
+        let tmpfs = "mount -t tmpfs -o size=1200M jkdm-tmpfs";
+        assert_eq!(sh(&format!("{tmpfs} {}", disks.display())), "");
+    }
+    for d in ["base-rootfs", "run", "snapshots", "logs", "baselayers"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    // A sleep writes 3 GiB of memory, two while the last one is still mapped. On a busy disk that
+    // passes the server's limit for it, copy or not.
+    if std::env::var_os("JKDM_MEM_TMPFS").is_some() {
+        let on = dir.join("snapshots");
+        let tmpfs = "mount -t tmpfs -o size=7G jkdm-tmpfs";
+        assert_eq!(sh(&format!("{tmpfs} {}", on.display())), "");
+    }
+    std::fs::copy("/usr/bin/busybox", root.join("bin/busybox")).unwrap();
+    std::fs::write(root.join("sbin/init"), INIT).unwrap();
+    std::fs::write(root.join("bin/answer"), ANSWER).unwrap();
+    let rootfs = rootfs_cas::blob_path(&dir.join("base-rootfs"), &hash);
+    let (r, to) = (root.display(), rootfs.display());
+    let made = sh(&format!(
+        "chmod 755 {r}/sbin/init {r}/bin/answer && mkfs.ext4 -q -d {r} {to} 32M && echo made"
+    ));
+    assert!(made.contains("made"), "{made}");
+    Some((dir, id))
+}
+
 impl Lab {
-    /// `None` where the variables aren't set. Must run in a network namespace of its own.
+    /// `None` as [`make`]. The project is up.
     pub fn new(tag: &str) -> Option<Lab> {
-        let var = |k: &str| std::env::var(k).ok().map(PathBuf::from);
-        let (Some(fc_data), Some(fc_release)) = (var("JKB_DATA"), var("JKB_FC_RELEASE")) else {
-            eprintln!("skip: set JKB_DATA, JKB_FC_RELEASE");
-            return None;
-        };
+        let (dir, id) = make(tag)?;
+        let lab = Lab::open(dir, id);
+        // The most Firecrackers seen at once.
+        let (run, most, ended) = (lab.dir.join("run"), lab.most.clone(), lab.ended.clone());
+        std::thread::spawn(move || {
+            while !ended.load(SeqCst) {
+                most.fetch_max(rootfs_cas::list_runtime_firecrackers(&run).len(), SeqCst);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        });
+        lab.create();
+        Some(lab)
+    }
+
+    /// A server's state over what [`make`] made. Nothing is adopted or booted.
+    pub fn open(dir: PathBuf, id: String) -> Lab {
+        let var = |k: &str| PathBuf::from(std::env::var_os(k).unwrap());
+        let (fc_data, fc_release) = (var("JKB_DATA"), var("JKB_FC_RELEASE"));
         let _ = tracing_subscriber::fmt()
             .with_env_filter("warn,jkbase_server::disk_moves=info")
             .with_ansi(false)
             .try_init();
-        let links = sh("ip -o link show type bridge");
-        assert!(links.trim().is_empty(), "not a netns of its own: {links}");
-        let net = "ip link add jkbr0 type bridge && ip addr add 172.16.0.1/24 dev jkbr0 && ip link set jkbr0 up";
-        assert_eq!(sh(net), "");
-
-        let id = format!("jkdm-{tag}-{}", std::process::id());
-        let dir = PathBuf::from("/var/tmp").join(&id);
-        std::fs::create_dir(&dir).unwrap();
-        let (root, hash) = (dir.join("guest"), "d".repeat(64));
-        for d in ["bin", "sbin", "dev", "data", "proc", "www"] {
-            std::fs::create_dir_all(root.join(d)).unwrap();
-        }
-        if tag == LOST {
-            let disks = dir.join("data-disks");
-            std::fs::create_dir(&disks).unwrap();
-            let tmpfs = "mount -t tmpfs -o size=1200M jkdm-tmpfs";
-            assert_eq!(sh(&format!("{tmpfs} {}", disks.display())), "");
-        }
-        for d in ["base-rootfs", "run", "snapshots", "logs", "baselayers"] {
-            std::fs::create_dir_all(dir.join(d)).unwrap();
-        }
-        // A sleep writes 3 GiB of memory, two while the last one is still mapped. On a busy disk that
-        // passes the server's limit for it, copy or not.
-        if std::env::var_os("JKDM_MEM_TMPFS").is_some() {
-            let on = dir.join("snapshots");
-            let tmpfs = "mount -t tmpfs -o size=7G jkdm-tmpfs";
-            assert_eq!(sh(&format!("{tmpfs} {}", on.display())), "");
-        }
-        std::fs::copy("/usr/bin/busybox", root.join("bin/busybox")).unwrap();
-        std::fs::write(root.join("sbin/init"), INIT).unwrap();
-        std::fs::write(root.join("bin/answer"), ANSWER).unwrap();
+        let hash = "d".repeat(64);
         let rootfs = rootfs_cas::blob_path(&dir.join("base-rootfs"), &hash);
-        let (r, to) = (root.display(), rootfs.display());
-        let made = sh(&format!(
-            "chmod 755 {r}/sbin/init {r}/bin/answer && mkfs.ext4 -q -d {r} {to} 32M && echo made"
-        ));
-        assert!(made.contains("made"), "{made}");
-
         let store = Store::open(&dir.join("db.redb")).unwrap();
         let mut plat = PlatformState::for_test(&dir, store);
-        let place = Place {
-            prefix: "jkdm-",
-            ..Place::new(dir.join("areas"))
-        };
+        let place = place(&dir);
         let disks = jkbase_substrate::LocalLoop::open_with(dir.join("data-disks"), place.clone());
         plat.data_disk = Arc::new(disks.unwrap());
         plat.firecracker_bin = fc_release.join("firecracker-v1.15.1-x86_64");
@@ -189,25 +254,16 @@ impl Lab {
             domains: Default::default(),
             shipper: LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json")),
         };
-        let lab = Lab {
+        Lab {
             planes,
             rt: tokio::runtime::Runtime::new().unwrap(),
             place,
             id,
             dir,
             most: Default::default(),
+            at: |_| {},
             ended: Default::default(),
-        };
-        // The most Firecrackers seen at once.
-        let (run, most, ended) = (lab.dir.join("run"), lab.most.clone(), lab.ended.clone());
-        std::thread::spawn(move || {
-            while !ended.load(SeqCst) {
-                most.fetch_max(rootfs_cas::list_runtime_firecrackers(&run).len(), SeqCst);
-                std::thread::sleep(Duration::from_millis(3));
-            }
-        });
-        lab.create();
-        Some(lab)
+        }
     }
 
     /// The project with an empty disk, up and past its first files.
@@ -248,12 +304,11 @@ impl Lab {
     }
 
     pub fn img(&self) -> PathBuf {
-        self.dir.join("data-disks").join(format!("{}.img", self.id))
+        img(&self.dir, &self.id)
     }
 
     pub fn loops(&self) -> Vec<String> {
-        let list = sh(&format!("losetup -n -O NAME -j {}", self.img().display()));
-        list.split_whitespace().map(String::from).collect()
+        loops(&self.img())
     }
 
     pub fn state(&self) -> Option<VmLifecycle> {
@@ -262,14 +317,7 @@ impl Lab {
 
     fn try_get(&self, page: &str) -> Option<String> {
         let vm = self.plat(|p| p.store.get_vm_allocation(&self.id)).ok()??;
-        let addr = format!("{}:80", vm.ip).parse().unwrap();
-        let mut c = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
-        c.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-        write!(c, "GET /{page} HTTP/1.0\r\n\r\n").ok()?;
-        let mut all = String::new();
-        c.read_to_string(&mut all).ok()?;
-        let (head, body) = all.split_once("\r\n\r\n")?;
-        head.contains(" 200 ").then(|| body.trim().to_string())
+        fetch(&vm.ip, page)
     }
 
     pub fn get(&self, page: &str) -> String {
@@ -400,7 +448,7 @@ impl Lab {
         rec.loop_dev.unwrap().into()
     }
 
-    fn with_vm<T>(&self, f: impl FnOnce(&Vm<'_>) -> T) -> T {
+    pub fn with_vm<T>(&self, f: impl FnOnce(&Vm<'_>) -> T) -> T {
         let run = self.dir.join("run");
         let records = DiskRecords {
             disks: self.plat(|p| p.data_disk.clone()),
@@ -416,12 +464,12 @@ impl Lab {
             records: &records,
             doubt: doubt(fc.pid, fc.starttime),
             budget: pause::BUDGET,
-            at: &|_| {},
+            at: &self.at,
         })
     }
 
     /// Off the live device, if the VM is on it.
-    fn home(&self, lock: &VmGuard, d: &CopyDevices) {
+    pub fn home(&self, lock: &VmGuard, d: &CopyDevices) {
         d.drop_frozen().unwrap();
         for tried in 0.. {
             match self.fc() {

@@ -168,7 +168,8 @@ Then, **in the background and again until it is done**, remove every `jkbdisk-*`
 | When | What happens |
 |---|---|
 | Server killed before, between or after the moves | As above. **Tested by killing it at eleven points**, from "devices built" to "on loop B": all eleven VMs ran on without a restart and were adopted, with nothing lost |
-| The same, and an **older server** starts | It can't adopt a paused VM or one that isn't on the recorded loop, so it stops and cold-boots it, as after any failed adoption. Nothing hangs. The leftover devices do nothing until a newer server removes them. Tested at the same points with today's `LocalLoop` code: nine cold boots, two adoptions, nothing lost |
+| The same, and an **older server** starts | It adopts a VM that is still on its own loop. It stops any other, and then **refuses to boot it**, and any app whose disk still has the devices: it waits 10 s for the loop under them, which never goes ("still in use by /dev/loopN"). Nothing is lost, but the app is down until the devices are removed, [see below](#going-back-to-an-older-server). Tested at each phase |
+| Server restarted or stopped in the planned way | It ends its copies first, 3 s at most: views dropped, VMs back on a loop, devices removed. The next server, older or not, finds nothing of them. Tested at each phase |
 | Rolling back with no copy running | Nothing to do: VMs, records and memory snapshots are as today |
 | Firecracker killed at any point | The kernel writes a device's cache down when its last user closes it. The next boot uses the dm device if a copy is running, else a new loop. Tested at four points |
 | Firecracker killed, or a wake given up, just before a copy | No copy until its loop is gone. [Tested](#who-else-could-write-one-condition) |
@@ -177,7 +178,13 @@ Then, **in the background and again until it is done**, remove every `jkbdisk-*`
 | Snapshot area full or failing | The kernel marks the snapshot invalid, the reader gets `EIO`, the copy fails. Tested: the app ran on and its disk was intact |
 | The copy can't be sealed, uploaded or recorded | Snapshot dropped, retried with backoff, reported after two days as for any item |
 
-A planned restart waits for a pause in progress. It doesn't wait for a copy.
+A planned restart waits for a pause in progress. It doesn't wait for a copy to be read: it ends it.
+
+### Going back to an older server
+
+- **From a server that runs:** stop or upgrade it in the usual way. If it logs `a disk copy's devices stay for the next server`, do as after a crash.
+- **After a crash:** start the newer server once more, let it come up, and stop it in the usual way. Then start the older one.
+- **If the newer one doesn't come up, or the older one runs already:** for each name that `dmsetup ls` shows with `jkbdisk-`, the frozen ones first: `dmsetup remove --retry '<name>'`. A live device that is busy still has its app on it: the older server stops that app when it starts, and the device can go then. The app boots at its next request. Then delete what is left in `disk-areas`, next to `data-disks`. A newer server also does all this by itself when it starts.
 
 ## What was measured
 

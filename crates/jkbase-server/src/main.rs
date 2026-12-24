@@ -27,6 +27,7 @@ mod db_vm;
 mod deploy;
 mod deploy_gate;
 mod disk_io_priority;
+mod disk_leave;
 // Not called yet: the copy job and the start of the server are its callers.
 #[allow(dead_code)]
 mod disk_moves;

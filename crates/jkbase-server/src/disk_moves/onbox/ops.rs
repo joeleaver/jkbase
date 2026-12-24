@@ -7,6 +7,7 @@
 //! (`ip netns add jkdm-net`): the bridge and the TAPs have the names every server uses.
 //! `JKDM_MEM_TMPFS=1` keeps the memory of sleeping VMs on a tmpfs, up to 7 GB.
 
+mod handover;
 mod lab;
 
 use super::real_vm::sh;

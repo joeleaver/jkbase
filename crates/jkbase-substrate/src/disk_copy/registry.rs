@@ -74,6 +74,8 @@ struct Built {
 #[derive(Clone)]
 pub struct Copies {
     map: Arc<Mutex<HashMap<String, At>>>,
+    /// Set and read holding the map, so that no copy slips by.
+    closed: Arc<AtomicBool>,
     place: Place,
     /// Where the images are, `<id>.img`.
     disks: PathBuf,
@@ -104,6 +106,7 @@ impl Copies {
     pub(crate) fn new(place: Place, disks: PathBuf) -> Self {
         Self {
             map: Arc::default(),
+            closed: Arc::default(),
             place,
             disks,
         }
@@ -127,6 +130,9 @@ impl Copies {
             let mut map = self.map();
             if map.contains_key(id) {
                 return err(format!("a copy of {id} is at work"));
+            }
+            if self.closed.load(Ordering::SeqCst) {
+                return err("the server is going down");
             }
             let at = At::Preparing(cancel.clone(), Arc::downgrade(&alive));
             map.insert(id.to_string(), at);
@@ -160,14 +166,35 @@ impl Copies {
         let d = Arc::new(prepared.build()?);
         ended.id = None;
         let weak = Arc::downgrade(&d);
+        let mut map = self.map();
         let built = Built {
             d,
-            copier,
+            copier: match self.closed.load(Ordering::SeqCst) {
+                true => Weak::new(),
+                false => copier,
+            },
             lease: None,
             on_loop: false,
         };
-        self.map().insert(id.to_string(), At::Built(built));
+        map.insert(id.to_string(), At::Built(built));
         Ok(weak)
+    }
+
+    /// No copy begins any more, and those at work are the sweep's, whatever their copiers do.
+    pub fn close(&self) {
+        let ids: Vec<String> = {
+            let mut map = self.map();
+            self.closed.store(true, Ordering::SeqCst);
+            for at in map.values_mut() {
+                if let At::Built(b) = at {
+                    b.copier = Weak::new();
+                }
+            }
+            map.keys().cloned().collect()
+        };
+        for id in ids {
+            self.give_up(&id);
+        }
     }
 
     pub fn devices(&self, id: &str) -> Option<Arc<CopyDevices>> {

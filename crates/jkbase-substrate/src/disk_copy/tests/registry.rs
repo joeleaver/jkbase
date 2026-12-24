@@ -166,3 +166,15 @@ async fn growing_and_destroying_a_disk_end_its_copy() {
         }
     }
 }
+
+/// Also one that is being prepared when the server begins to go.
+#[test]
+fn no_copy_begins_once_closed() {
+    let copies = Copies::new(Place::new("/nonexistent/areas"), "/nonexistent".into());
+    let c = Cancel::default();
+    copies.pretend_preparing("jkdm-a", c.clone());
+    copies.close();
+    assert!(c.check().is_err());
+    let refused = copies.prepare("jkdm-b").err().unwrap().to_string();
+    assert!(refused.contains("going down"), "{refused}");
+}

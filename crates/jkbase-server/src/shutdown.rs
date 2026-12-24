@@ -114,6 +114,7 @@ pub(crate) async fn shutdown_signal(
         proxy_shutdown.cancel();
         storage_shutdown.cancel();
         auth_shutdown.cancel();
+        crate::disk_leave::end_copies(&platform).await;
         crate::disk_moves::no_more_pauses().await;
         upgrade_kind.store(true, std::sync::atomic::Ordering::SeqCst);
         // Watchdog (adversarial BLOCKER-1): GUARANTEE the process exits within DRAIN_GRACE of the
@@ -151,6 +152,8 @@ pub(crate) async fn shutdown_signal(
         "shutdown signal received, build VMs killed; hibernating running VMs..."
     );
 
+    // Before the VMs sleep: a copy would outlive them.
+    crate::disk_leave::end_copies(&platform).await;
     let (n, outcome) = hibernation_pass(platform, routing, shipper, sigterm_at).await;
 
     if outcome.left_running.is_empty() && outcome.unsettled == 0 {
