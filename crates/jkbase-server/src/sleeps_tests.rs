@@ -98,6 +98,8 @@ async fn an_idle_vm_that_must_stop_by_now_doesnt_copy_on() {
         .unwrap();
     vm.assert_stopped().await;
     assert!(!vm.resumed());
+    let plat = vm.platform.lock().await;
+    assert!(plat.store.get_snapshot_meta(vm.id).unwrap().is_none());
 }
 
 /// Its disk may already be another VM's: it must never write to it again.

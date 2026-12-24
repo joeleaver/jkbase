@@ -32,10 +32,11 @@ const READ_IN_LIMIT: Duration = Duration::from_secs(300);
 /// How long the server's end waits for the VMs to be up again.
 const END_WAIT: Duration = Duration::from_secs(3);
 
-/// How long a sleep that somebody waits for may still take. Firecracker's pause, snapshot and resume
-/// can't be interrupted, and the copy of a VM that must stop isn't called off, so then the VM is
-/// stopped, to boot afresh if it may. That gains nothing if Firecracker is stuck in one long flush, which a kill has to wait for
-/// too, but it ends a long row of writes. Well within what a visitor waits (`wake_vm.rs`).
+/// How long the pause, the snapshot, its copy and the resume may still take, all of them together,
+/// once somebody waits. Firecracker's part can't be interrupted, and the copy of a VM that must stop
+/// isn't called off, so then the VM is stopped, to boot afresh if it may. That gains nothing if
+/// Firecracker is stuck in one long flush, which a kill has to wait for too, but it ends a long row
+/// of writes. Well within what a visitor waits (`wake_vm.rs`).
 pub(crate) const GRACE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 
 /// What a sleep in progress hears from outside.
