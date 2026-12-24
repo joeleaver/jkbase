@@ -67,6 +67,8 @@ mod socket_activation;
 mod tap;
 mod teardown;
 mod vm_identity;
+#[allow(dead_code)] // callers follow in this branch
+mod vm_lock;
 mod vm_runtime;
 mod wake;
 mod wake_commit;
