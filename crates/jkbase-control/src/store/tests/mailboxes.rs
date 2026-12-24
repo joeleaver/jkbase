@@ -2,7 +2,7 @@
 //! another.
 
 use super::*;
-use crate::store::test_support::mail_sender;
+use crate::store::test_support::{by, mail_sender};
 
 pub(super) const NOW: u64 = 1_000_000;
 const DAY: u64 = 24 * 3600;
@@ -26,13 +26,13 @@ pub(super) fn mbx(s: &Store, project: &str) -> String {
 }
 
 fn add(s: &Store, address: &str) -> Refused {
-    s.add_mailbox("a", "t1", address, None, NOW).unwrap()
+    s.add_mailbox("a", by("t1"), address, None, NOW).unwrap()
 }
 
 type Refused = std::result::Result<Mailbox, MailboxRefusal>;
 
 fn change(s: &Store, address: &str, c: MailboxChange) -> Refused {
-    s.change_mailbox("a", "t1", address, &c, NOW).unwrap()
+    s.change_mailbox("a", by("t1"), address, &c, NOW).unwrap()
 }
 
 fn plus(alias: &str) -> MailboxChange {
@@ -50,11 +50,11 @@ fn minus(alias: &str) -> MailboxChange {
 }
 
 fn delete(s: &Store, address: &str, now: u64) -> Refused {
-    s.delete_mailbox("a", "t1", address, now).unwrap()
+    s.delete_mailbox("a", by("t1"), address, now).unwrap()
 }
 
 fn restore(s: &Store, address: &str, now: u64) -> Refused {
-    s.restore_mailbox("a", "t1", address, now).unwrap()
+    s.restore_mailbox("a", by("t1"), address, now).unwrap()
 }
 
 fn list(s: &Store) -> Vec<Mailbox> {
@@ -99,7 +99,7 @@ fn a_mailbox_and_its_roles() {
     assert!(jo.pending() && jo.vm_account_id.is_none());
     // Again: the same one, nothing written.
     assert_eq!(add(&s, "jo@a.example").unwrap(), jo);
-    let again = |q| s.add_mailbox("a", "t1", "jo@a.example", Some(q), NOW);
+    let again = |q| s.add_mailbox("a", by("t1"), "jo@a.example", Some(q), NOW);
     assert_eq!(again(jo.quota_bytes).unwrap(), Ok(jo.clone()));
     assert_eq!(again(3 * GIB).unwrap(), Err(MailboxRefusal::Exists));
     let al = add(&s, "al@a.example").unwrap();
@@ -140,7 +140,9 @@ fn addresses_a_mailbox_cannot_have() {
 #[test]
 fn one_customer_cannot_see_claim_or_change_anothers() {
     let (_d, s) = two();
-    let his = s.add_mailbox("b", "t2", "jo@b.example", None, NOW).unwrap();
+    let his = s
+        .add_mailbox("b", by("t2"), "jo@b.example", None, NOW)
+        .unwrap();
     his.clone().unwrap();
     let not_ours = |d: &str| Err(MailboxRefusal::NotOurDomain(d.into()));
     assert_eq!(add(&s, "jo@b.example"), not_ours("b.example"));
@@ -167,11 +169,13 @@ fn one_customer_cannot_see_claim_or_change_anothers() {
     // And in b's name.
     let gone = Err(MailboxRefusal::ProjectGone);
     assert_eq!(
-        s.add_mailbox("b", "t1", "x@b.example", None, NOW).unwrap(),
+        s.add_mailbox("b", by("t1"), "x@b.example", None, NOW)
+            .unwrap(),
         gone
     );
     assert_eq!(
-        s.delete_mailbox("b", "t1", "jo@b.example", NOW).unwrap(),
+        s.delete_mailbox("b", by("t1"), "jo@b.example", NOW)
+            .unwrap(),
         gone
     );
     assert_eq!(s.list_mailboxes("b").unwrap(), Some(vec![his.unwrap()]));
@@ -225,7 +229,7 @@ fn how_much_they_hold() {
         ..DEFAULT_QUOTA
     };
     s.set_quota("a", &quota(60 * GIB)).unwrap();
-    let add = |a: &str, q| s.add_mailbox("a", "t1", a, Some(q), NOW).unwrap();
+    let add = |a: &str, q| s.add_mailbox("a", by("t1"), a, Some(q), NOW).unwrap();
     for q in [
         0,
         Store::MIN_MAILBOX_QUOTA - 1,
@@ -499,9 +503,12 @@ fn an_unreadable_mailbox_stops_changes() {
     let (_d, s) = two();
     add(&s, "jo@a.example").unwrap();
     spoil(&s, "zz@a.example", b"{");
-    assert!(s.add_mailbox("a", "t1", "al@a.example", None, NOW).is_err());
+    assert!(
+        s.add_mailbox("a", by("t1"), "al@a.example", None, NOW)
+            .is_err()
+    );
     assert!(s.list_mailboxes("a").is_err());
-    s.add_mailbox("b", "t2", "al@b.example", None, NOW)
+    s.add_mailbox("b", by("t2"), "al@b.example", None, NOW)
         .unwrap()
         .unwrap();
 }
@@ -562,6 +569,7 @@ fn a_newer_builds_rows_stay_as_they_are() {
 fn roles_without_end() {
     let domains = || (0..40).map(|i| format!("d{i}.example"));
     let mut b = super::super::mailbox_rules::Book {
+        by: by("t1"),
         max: 10,
         storage_max: u64::MAX,
         ready: domains().collect(),
@@ -623,7 +631,7 @@ fn a_huge_change_is_refused_unread() {
             remove_aliases: remove,
             ..Default::default()
         };
-        s.change_mailbox("nobody", "t1", "jo@a.example", &c, NOW)
+        s.change_mailbox("nobody", by("t1"), "jo@a.example", &c, NOW)
             .unwrap()
     };
     let no = Err(MailboxRefusal::TooManyAliases);

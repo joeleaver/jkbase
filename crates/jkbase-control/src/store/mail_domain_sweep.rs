@@ -6,13 +6,15 @@
 //! provisioner then hold every removal for the pass, since the records or identity of a row they
 //! can't read look exactly like ones nobody wants.
 
-use super::mail_domains::{Binding, binding_in, binding_valid_in, decode, unreadable_row};
+use super::mail_domains::{Binding, binding_in, decode, unreadable_row};
 use super::*;
 
 /// A verified, still-bound mail domain and its DKIM state: one entry of the publishable set.
 pub struct PublishableMailDomain {
     pub domain: MailDomain,
     pub dkim: Option<DkimState>,
+    /// The platform's own: published like the others, sent from by people only.
+    pub platform: bool,
 }
 
 /// [`Store::list_publishable_mail_domains`]: the set, and how many rows were skipped unread.
@@ -75,6 +77,8 @@ impl Store {
                 v
             };
             for md in all {
+                // Of a [`Binding::Bound`] one only: the platform's own domain waits for its records
+                // as long as they take, and only an operator takes it back.
                 let expired = md.status == MailDomainStatus::Pending
                     && now
                         >= md
@@ -128,15 +132,16 @@ impl Store {
             if md.status != MailDomainStatus::Verified {
                 continue;
             }
-            match binding_valid_in(&domains, &projects, &md) {
-                Ok(true) => {}
-                Ok(false) => continue,
+            let platform = match binding_in(&domains, &projects, &md) {
+                Ok(Binding::Bound) => false,
+                Ok(Binding::Platform) => true,
+                Ok(Binding::Unbound | Binding::Indeterminate) => continue,
                 Err(e) => {
                     unreadable_row("mail domain binding", &md.domain, &e);
                     out.unreadable += 1;
                     continue;
                 }
-            }
+            };
             let approved = Self::outbound_bound_in(&outbound, &projects, &approvals, &md.project_id)?
                 .is_some_and(|o| o.approved() && o.tenant_id == md.tenant_id);
             if !approved {
@@ -153,7 +158,11 @@ impl Store {
                 },
                 None => None,
             };
-            out.domains.push(PublishableMailDomain { domain: md, dkim });
+            out.domains.push(PublishableMailDomain {
+                domain: md,
+                dkim,
+                platform,
+            });
         }
         Ok(out)
     }
