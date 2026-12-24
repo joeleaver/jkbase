@@ -205,6 +205,11 @@ jobs:
       - name: runtime bridge egress policy (netns)
         if: steps.scope.outputs.docs_only != 'true'
         run: sudo tools/setup-bridge.test.sh
+      # The script alone as an ordinary user (root can read everything), then with its drop-ins
+      # under the mail edge's real sandbox settings.
+      - name: check before each start (systemd)
+        if: steps.scope.outputs.docs_only != 'true'
+        run: tools/start-check.test.sh && sudo tools/start-check.test.sh --systemd
       # Installs the rule on the runner and checks it against that Ubuntu release's own udev rules,
       # plus bcache-tools' (part of a server install): its rule probes disks by itself. `data-disks` is a
       # link here, so both of the rule's paths are checked.
