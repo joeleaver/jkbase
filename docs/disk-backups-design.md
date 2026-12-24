@@ -157,13 +157,23 @@ The reading step can't be split between turns, as the frozen view would have to 
 
 ## If something crashes
 
-**The new server's first act**, before it adopts, reaps or boots anything, for each VM with a handoff record:
+Four rules decide everything here:
 
-1. Firecracker says `Paused`: the old server died in a pause. **Resume it.** (Hibernation removes the handoff record before it pauses, so its VMs are never resumed by mistake.)
-2. Firecracker has the live dm device open, and its table is right: drop the snapshot and move to loop B. If that fails for 10 s, stop it, as after any failed adoption. The start waits at most 15 s for all of them together; a VM that isn't settled by then is stopped too.
-3. Firecracker has a loop on this image open: write that one into the records, and adopt as today.
+- **An app without a device of a copy is started as if this feature didn't exist.** A copy pauses a VM only while its devices exist, so the names of the host's dm devices tell; nothing else is looked at, waited for or written.
+- **No app is stopped because a disk is slow.** Nothing is written before a VM is adopted. One is stopped only if it stays paused, or if it is on a live device that can't be recognised.
+- **Only a live device somebody has open can delay or fail a boot,** as that may be a writer. A frozen view, its reader or a failing table can't.
+- **No confirmed write is lost, no failed one hidden, there are never two writers,** and the sweep leaves no VM paused.
 
-Then, **in the background and again until it is done**, remove every `jkbdisk-*` device whose table checks out and that nobody has open, its loops, and all areas and temp files. If the image was deleted, its path as the kernel still shows it for the loop (`… (deleted)`) must be this id's. Leftover devices are never used again. A server killed inside a call can also leave a device without a table, or one with a table that waits to be swapped in; that table is checked in the same way. The sweep runs on while the server does, for a copy whose copier died without it. It holds only that app's lock, briefly, and a boot of that app removes the same by itself.
+**The new server's first act**, before it adopts, reaps or boots anything, for each VM with a handoff record whose disk has such a device:
+
+1. If Firecracker says `Paused`, the old server died in a pause. **Resume it.** (Hibernation removes the handoff record before it pauses, so its VMs are never resumed by mistake.)
+2. If there is a live device and its table is right, make it known, as the server that made it knew it.
+
+The start waits at most 15 s for all of them together, and nothing in it writes to a disk. Then **adoption takes each VM where it is**: on the loop its record names, on another loop of this image if the server died in a move, or on the live device, whose loop B the record names. That one counts as a copy whose copier gave up.
+
+After that the **sweep** does the rest, in the background and again until it is done: it moves a VM off the live device on to loop B, as at the end of any copy, and removes every `jkbdisk-*` device whose table checks out, its loops, and all areas. If the image was deleted, its path as the kernel still shows it for the loop (`… (deleted)`) must be this id's. Leftover devices are never used for a copy again. A server killed inside a call can also leave a device without a table, or one with a table that waits to be swapped in; that table is checked in the same way. The sweep runs on while the server does, for a copy whose copier died without it. It holds only that app's lock, for a few seconds at most, and a boot of that app removes the same by itself. If a VM doesn't run after its way back, the sweep resumes it, or else kills it, and the app boots anew as after any crash.
+
+A frozen view that is dropped gets a table that fails, and its area is deleted at once. A reader that still has the device open holds nothing then: the device goes when the sweep finds it closed. Until then no new copy of that disk starts.
 
 | When | What happens |
 |---|---|
