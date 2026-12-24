@@ -4,7 +4,6 @@
 //! lock.
 
 use crate::agent_client::{agent_alive, sync_agent};
-use crate::keep_warm::held_awake;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::routes::drop_routes;
@@ -16,15 +15,17 @@ use crate::vm_lock::VmGuard;
 use crate::vm_retire::{take_hold, take_running};
 use crate::{handoff, vm_identity};
 use jkbase_control::store::{ProjectState, SnapshotMeta};
-use jkbase_proxy::db_relay::DbRelayRegistry;
-use jkbase_proxy::l4_plane::L4Plane;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::info;
 
 /// How long the last log fetch and sync may hold up a hibernation.
 const LAST_WORDS: Duration = Duration::from_secs(3);
+
+/// For a hibernation that no live connection may stop.
+pub(crate) fn regardless(_vm_id: &str) -> bool {
+    false
+}
 
 /// [`hibernate_project`] for the loops that serve every app: they don't wait for a VM another
 /// operation has. Returns whether it was free; a caller that insists tries again on its next tick.
@@ -33,15 +34,14 @@ pub(crate) async fn hibernate_if_free(
     platform: &Mutex<PlatformState>,
     routing: &jkbase_proxy::RoutingTable,
     shipper: &LogShipper,
-    db_registry: Option<&Arc<DbRelayRegistry>>,
-    l4_plane: Option<&Arc<L4Plane>>,
+    held: impl Fn(&str) -> bool,
 ) -> bool {
     let vm = platform.lock().await.vm_locks.try_lock(project_id);
     let Some(vm) = vm else {
         info!(project = %project_id, "busy, not hibernated now");
         return false;
     };
-    hibernate_project(&vm, platform, routing, shipper, db_registry, l4_plane).await;
+    hibernate_project(&vm, platform, routing, shipper, held).await;
     true
 }
 
@@ -51,12 +51,10 @@ pub(crate) async fn hibernate_project(
     platform: &Mutex<PlatformState>,
     routing: &jkbase_proxy::RoutingTable,
     shipper: &LogShipper,
-    // Idle-path callers pass the DB relay registry + L4 plane so we can re-check for a LIVE
-    // managed-DB relay / L4 established flow UNDER the platform lock (§5/§3(d)); shutdown/quota
-    // callers pass `None` — those paths hibernate regardless (relays are force-closed on drain;
-    // over-quota must win).
-    db_registry: Option<&Arc<DbRelayRegistry>>,
-    l4_plane: Option<&Arc<L4Plane>>,
+    // Whether something live is using the VM, asked UNDER the platform lock (§5/§3(d)): the idle loop
+    // passes [`crate::keep_warm::held_awake`]; shutdown, quota and the kill switch pass [`regardless`]
+    // (connections are closed on drain; over-quota must win).
+    held: impl Fn(&str) -> bool,
 ) {
     let project_id = vm.id();
     let mut plat = platform.lock().await;
@@ -66,12 +64,12 @@ pub(crate) async fn hibernate_project(
     if plat.vm_states.get(project_id) != Some(&VmLifecycle::Running) {
         return;
     }
-    // Re-check under the platform lock what the idle loop read without it: a DB relay may have appeared
-    // since (db_ingress reserves it before its wake, so a racing connection is already counted here),
-    // or an L4 flow been promoted, and the VM would be snapshotted out from under a live connection. A
-    // relay that slips in during this function's own critical section instead fails its bounded connect
-    // and the client retries, waking the VM cleanly.
-    if held_awake(project_id, db_registry, l4_plane) {
+    // Re-check under the platform lock what the idle loop read without it: a DB relay or mail session may
+    // have appeared since (both are reserved before their wake, so a racing connection is already counted
+    // here), or an L4 flow been promoted, and the VM would be snapshotted out from under a live
+    // connection. A relay that slips in during this function's own critical section instead fails its
+    // bounded connect and the client retries, waking the VM cleanly.
+    if held(project_id) {
         return;
     }
     plat.vm_states
@@ -236,6 +234,7 @@ mod tests {
     use super::*;
     use crate::tap::run_cmd;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     /// On-box, real Firecracker: a dedicated-DB redeploy (`boot_db_vm`) lands while the DB VM is
     /// mid-`hibernate_project` (paused FC still mapping the disk), and waits for its lock. The result must be ONE coherent incarnation: the new DB VM `Running`, its VM
@@ -405,7 +404,7 @@ mod tests {
                         (platform.clone(), routing.clone(), shipper.clone());
                     let db_id = db_id.clone();
                     async move {
-                        hibernate_if_free(&db_id, &platform, &routing, &shipper, None, None).await
+                        hibernate_if_free(&db_id, &platform, &routing, &shipper, regardless).await
                     }
                 });
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -461,7 +460,7 @@ mod tests {
             // Then the DB VM must still hibernate + WAKE normally (the reach plane's path): a
             // settled hibernate leaves a snapshot, and `wake_project` on the `.db` id brings
             // it back Running — on main this aborted every DB-VM wake as "deleted".
-            if !hibernate_if_free(&db_id, &platform, &routing, &shipper, None, None).await {
+            if !hibernate_if_free(&db_id, &platform, &routing, &shipper, regardless).await {
                 return Err("final hibernate: busy".into());
             }
             {
@@ -509,7 +508,7 @@ mod tests {
                     return Err(format!("wake {wake}: incoherent DB VM"));
                 }
                 if wake == 1 {
-                    hibernate_if_free(&db_id, &platform, &routing, &shipper, None, None).await;
+                    hibernate_if_free(&db_id, &platform, &routing, &shipper, regardless).await;
                 }
             }
             Ok(())

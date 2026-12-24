@@ -223,7 +223,7 @@ fn build_timeout_and_vcpus_are_admin_only_range_checked_and_clearable() {
     for ok in [0, BUILD_TIMEOUT_SECS_MIN, 2700, BUILD_TIMEOUT_SECS_MAX] {
         assert!(check_build_limits(&timeout(ok), true).is_ok(), "{ok}");
     }
-    for bad in [1, 600, BUILD_TIMEOUT_SECS_MIN - 1, BUILD_TIMEOUT_SECS_MAX + 1] {
+    for bad in [1, 900, BUILD_TIMEOUT_SECS_MIN - 1, BUILD_TIMEOUT_SECS_MAX + 1] {
         let (status, msg) = check_build_limits(&timeout(bad), true).unwrap_err();
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
         assert!(msg.starts_with("build_timeout_secs "), "{msg}");

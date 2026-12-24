@@ -2,7 +2,7 @@
 //! hourly rollup buckets (host-side reads only, see [`crate::metering`]) and hibernates + blocks
 //! projects that exceed their monthly caps.
 
-use crate::hibernate::hibernate_if_free;
+use crate::hibernate::{hibernate_if_free, regardless};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::db_reach_target_vm;
@@ -101,7 +101,7 @@ async fn enforce_quotas(
         let state = platform.lock().await.vm_states.get(id).copied();
         if state == Some(VmLifecycle::Running) {
             tracing::warn!(project = %id, "over its bandwidth cap; hibernating");
-            hibernate_if_free(id, platform, routing, shipper, None, None).await;
+            hibernate_if_free(id, platform, routing, shipper, regardless).await;
         }
     }
 }
@@ -194,7 +194,7 @@ pub(crate) async fn metering_loop(
                 if is_running {
                     tracing::warn!(project = %base, "l4 reflection kill-switch: force-hibernating high-ratio/high-entropy flows");
                     // One that is busy is still suspected on the next tick.
-                    hibernate_if_free(&base, &platform, &routing, &shipper, None, None).await;
+                    hibernate_if_free(&base, &platform, &routing, &shipper, regardless).await;
                 }
             }
         }
