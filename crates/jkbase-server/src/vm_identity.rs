@@ -16,55 +16,47 @@
 //! The **App role renders to the bare `project_id`**, so every pre-existing single-VM path is
 //! byte-identical (zero migration for the whole GA fleet); the DB VM is a purely additive `…​.db`
 //! keyspace that never existed before.
+//!
+//! ## Roles
+//! Everything that differs between a project's VMs is an exhaustive `match` on [`VmRole`], here or
+//! where it is decided, so that a new role stops the build at each of them. Don't compare roles
+//! with `==`. See [`jkbase_common::vm_role`].
 
-use serde::{Deserialize, Serialize};
+pub use jkbase_common::vm_role::{VmRole, base_project_id, split_vm_id, vm_id};
 
-/// The `.db` suffix that renders a DB VM's id. `.` is a legal byte for the data-disk / lease
-/// plain-id validators (`[A-Za-z0-9._-]`) but is **forbidden** in a real `project_id`
-/// (`is_valid_project_id` restricts ids to `[a-z0-9-]`), so a rendered DB id can never collide
-/// with an app project id — the `.` is a namespace escape tenants can't reach. Collision-proof by
-/// construction, so no project-name guard is needed.
-const DB_SUFFIX: &str = ".db";
-
-/// Which of a project's (up to two) Firecrackers this is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VmRole {
-    /// The tenant's application VM (server / site / functions). **The default** — an absent
-    /// `role` in an old `handoff.json` (written before P2) deserializes to this, so the existing
-    /// app fleet re-adopts unchanged across the P2 rollout (no `SCHEMA_VERSION` bump).
-    #[default]
-    App,
-    /// The sibling database VM (rhypedb-only), present only for `tier = "dedicated"` projects.
-    Db,
-}
-
-/// Render a project's per-VM-instance id for `role`: App → the bare `project_id` (unchanged),
-/// Db → `"{project_id}.db"`. This is the key for the 5 platform maps, `run/<id>`,
-/// `snapshots/<id>`, `content-images/<id>.ext4`, the data disk / lease scope, the cgroup leaf,
-/// and the FC api-sock path.
-pub fn vm_id(project_id: &str, role: VmRole) -> String {
+/// Whether the proxy may route to a VM of this role: a routing-table entry `foo.db` would be
+/// reachable by anyone through a `foo.db.jkbase.app` Host. One that isn't routed is reached
+/// host-mediated only, at its allocation's address.
+pub fn proxy_routed(role: VmRole) -> bool {
     match role {
-        VmRole::App => project_id.to_string(),
-        VmRole::Db => format!("{project_id}{DB_SUFFIX}"),
+        VmRole::App => true,
+        VmRole::Db => false,
     }
 }
 
-/// Inverse of [`vm_id`]: recover `(base_project_id, role)` from a rendered id. A trailing `.db`
-/// ⇒ the DB VM; anything else ⇒ the App VM (whose rendered id IS the base). Safe because a real
-/// `project_id` contains no `.`, so `strip_suffix(".db")` never mis-parses an app id — a project
-/// literally named `foo-db` ends in `-db`, not `.db`.
-pub fn split_vm_id(id: &str) -> (&str, VmRole) {
-    match id.strip_suffix(DB_SUFFIX) {
-        Some(base) => (base, VmRole::Db),
-        None => (id, VmRole::App),
+/// Whether a VM of this role runs what the project deployed: with none of that left, it can't wake
+/// and the project needs a redeploy.
+pub fn runs_deployment(role: VmRole) -> bool {
+    match role {
+        VmRole::App | VmRole::Db => true,
     }
 }
 
-/// The base `project_id` a rendered `vm_id` belongs to — the store / deployment / quota key. A
-/// no-op for an app id; strips the `.db` suffix for a DB VM id.
-pub fn base_project_id(id: &str) -> &str {
-    split_vm_id(id).0
+/// Whether the watchdog restarts a VM of this role: the owner-facing restart relaunches the base
+/// project, which a wedged DB VM alone doesn't warrant.
+pub fn restarted_by_watchdog(role: VmRole) -> bool {
+    match role {
+        VmRole::App => true,
+        VmRole::Db => false,
+    }
+}
+
+/// Whether a deploy of the project (re)boots its VM of this role, and so has to settle that VM's
+/// state when it fails.
+pub fn booted_by_deploy(role: VmRole) -> bool {
+    match role {
+        VmRole::App | VmRole::Db => true,
+    }
 }
 
 /// A VM's Firecracker machine sizing (vCPUs + RAM MiB). Threaded through deploy / wake / hibernate
@@ -115,27 +107,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_renders_to_the_bare_id_db_is_suffixed() {
-        assert_eq!(vm_id("foo", VmRole::App), "foo");
-        assert_eq!(vm_id("foo", VmRole::Db), "foo.db");
-        // A hyphenated slug that merely *looks* db-ish stays intact.
-        assert_eq!(vm_id("foo-db", VmRole::App), "foo-db");
-        assert_eq!(vm_id("foo-db", VmRole::Db), "foo-db.db");
-    }
-
-    #[test]
-    fn split_is_the_inverse_of_render() {
-        for base in ["foo", "a", "my-app", "foo-db", "x1-2-3"] {
-            assert_eq!(split_vm_id(&vm_id(base, VmRole::App)), (base, VmRole::App));
-            assert_eq!(split_vm_id(&vm_id(base, VmRole::Db)), (base, VmRole::Db));
-        }
-        // A real project id ending in `-db` is NOT a DB VM.
-        assert_eq!(split_vm_id("foo-db"), ("foo-db", VmRole::App));
-        assert_eq!(base_project_id("foo.db"), "foo");
-        assert_eq!(base_project_id("foo"), "foo");
-    }
-
-    #[test]
     fn pkill_pattern_escapes_the_db_dot() {
         // App id: unchanged from the historical pattern.
         assert_eq!(fc_sock_pkill_pattern("foo"), "/foo/firecracker\\.sock");
@@ -146,8 +117,20 @@ mod tests {
         assert!(!fc_sock_pkill_pattern("foo.db").contains("/foo.db/"));
     }
 
+    /// The answers per role, spelled out: a role given another's would fail here.
     #[test]
-    fn vm_role_defaults_to_app() {
-        assert_eq!(VmRole::default(), VmRole::App);
+    fn what_each_role_may_and_gets() {
+        for role in VmRole::ALL {
+            let (routed, runs, watched, deployed, size) = match role {
+                VmRole::App => (true, true, true, true, (4, 3072)),
+                VmRole::Db => (false, true, false, true, (1, 1024)),
+            };
+            assert_eq!(proxy_routed(*role), routed, "{role:?}");
+            assert_eq!(runs_deployment(*role), runs, "{role:?}");
+            assert_eq!(restarted_by_watchdog(*role), watched, "{role:?}");
+            assert_eq!(booted_by_deploy(*role), deployed, "{role:?}");
+            let s = vm_size_for(*role);
+            assert_eq!((s.vcpu_count, s.mem_size_mib), size, "{role:?}");
+        }
     }
 }

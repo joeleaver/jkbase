@@ -23,6 +23,7 @@
 //! at boot ([`drop_legacy_snapshot_records`]): those binaries kept the record while the restored
 //! guest ran, so a legacy record can't be told apart from a stale one.
 
+use crate::vm_identity::{VmRole, split_vm_id};
 use crate::wake::snapshot_restore_decision;
 use anyhow::Result;
 use jkbase_control::store::{SnapshotMeta, Store};
@@ -31,6 +32,16 @@ use std::path::{Path, PathBuf};
 /// `snapshots/<vm id>`: the directory holding every snapshot (current or leftover) of one VM.
 pub(crate) fn snapshots_root(data_dir: &Path, vm_id: &str) -> PathBuf {
     data_dir.join("snapshots").join(vm_id)
+}
+
+/// The deployment version a VM's snapshot is stamped with at hibernate and compared against on
+/// wake: the BASE project's (a DB VM has no project row of its own), which is the version its
+/// metadata image was built at, so fast-restore stays viable within a deploy version.
+pub(crate) fn deployment_version(store: &Store, vm_id: &str) -> Option<u64> {
+    let (base, role) = split_vm_id(vm_id);
+    match role {
+        VmRole::App | VmRole::Db => store.get_project(base).ok().flatten()?.current_version,
+    }
 }
 
 /// A directory under `root` no earlier hibernation has used, for the next snapshot's files.

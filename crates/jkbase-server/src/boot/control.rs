@@ -8,7 +8,7 @@ use crate::deploy::handle_deploy;
 use crate::deploy_gate::deploy_refusal;
 use crate::platform::settle_failed_deploy;
 use crate::teardown::{drop_dedicated_db, handle_teardown};
-use crate::vm_identity::{VmRole, vm_id};
+use crate::vm_identity::{VmRole, booted_by_deploy, vm_id};
 use jkbase_control::api::{AppState, DeployCommit};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
@@ -92,7 +92,9 @@ pub(crate) fn wire_lifecycle_callbacks(state: &mut AppState, planes: &Planes) {
                 )
                 .await;
                 if done.is_err() {
-                    for id in [vm_id(&project_id, VmRole::Db), project_id] {
+                    // The app VM last.
+                    for role in VmRole::ALL.iter().rev().filter(|r| booted_by_deploy(**r)) {
+                        let id = vm_id(&project_id, *role);
                         settle_failed_deploy(&platform, &routing, &id).await;
                     }
                 }

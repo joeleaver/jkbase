@@ -297,14 +297,14 @@ pub(crate) async fn finish_adoption(
         rec.fc_starttime,
         Some(Path::new(RUNTIME_CGROUP_PARENT)),
     );
+    let (base_pid, vm_role) = vm_identity::split_vm_id(id);
     let over_quota;
     let active_domains;
     {
         let mut plat = platform.lock().await;
-        // A survivor's rendered id may be a DB VM (`{base}.db`): resolve its BASE project for every
-        // store/quota/domain read (the DB VM has no project row of its own). Per-VM state (maps,
-        // lease, disk) stays keyed by the rendered `id`.
-        let (base_pid, vm_role) = vm_identity::split_vm_id(id);
+        // A survivor's rendered id may be a DB VM (`{base}.db`): its BASE project is what every
+        // store/quota/domain read is about (the DB VM has no project row of its own). Per-VM state
+        // (maps, lease, disk) stays keyed by the rendered `id`.
         if plat.store.get_project(base_pid).ok().flatten().is_none() {
             drop(plat);
             let mut vm = vm;
@@ -333,13 +333,13 @@ pub(crate) async fn finish_adoption(
         plat.vm_rootfs_hashes
             .insert(id.to_string(), rec.base_rootfs_hash.clone());
         plat.wake_failures.remove(id);
-        // A DB VM is reached host-mediated and never proxy-routed → no domains to register.
-        active_domains = if vm_role == vm_identity::VmRole::Db {
-            Vec::new()
-        } else {
+        // Never proxy-routed → no domains to register.
+        active_domains = if vm_identity::proxy_routed(vm_role) {
             plat.store
                 .list_active_domains_for_project(base_pid)
                 .unwrap_or_default()
+        } else {
+            Vec::new()
         };
     }
 
@@ -349,11 +349,11 @@ pub(crate) async fn finish_adoption(
     rec2.lease_epoch = token.as_ref().map(|t| t.epoch);
     let _ = handoff::write(runtime_dir, id, &rec2);
 
-    // (5) Route — UNLESS this is the DB VM (never proxy-routed; reached host-mediated) or the
+    // (5) Route — UNLESS its role is never proxy-routed (a DB VM; reached host-mediated) or the
     // project is over quota (§10): then leave it unrouted so it isn't served; the idle loop
     // hibernates it and a request is refused by wake_project's quota gate.
-    if vm_identity::split_vm_id(id).1 == vm_identity::VmRole::Db {
-        info!(project = %id, "re-adoption: DB VM survivor (host-mediated; not registering routes)");
+    if !vm_identity::proxy_routed(vm_role) {
+        info!(project = %id, role = ?vm_role, "re-adoption: host-mediated survivor; not registering routes");
     } else if over_quota {
         warn!(project = %id, "re-adoption: adopted an OVER-QUOTA survivor; not registering routes");
     } else {
