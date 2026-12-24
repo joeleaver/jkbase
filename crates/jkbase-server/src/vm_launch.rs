@@ -167,9 +167,26 @@ impl Launcher {
                     .map_err(|e| format!("{e:#}"))?;
                 reap_jail(project, &self.firecracker_bin, &jail, &self.run(id))
                     .await
+                    .and_then(|()| self.remove_old_chroots(project))
                     .map_err(|e| format!("{e:#}"))
             }
         }
+    }
+
+    /// The chroots of a jail that is proven empty, under every Firecracker release that ever ran:
+    /// `reap_jail` knows only the present one's.
+    fn remove_old_chroots(&self, project: &str) -> Result<()> {
+        let chroots = vm_paths::mail_jails(&self.data_dir);
+        for release in subdirs(&chroots)? {
+            let old = chroots.join(release).join(project);
+            match std::fs::remove_dir_all(&old) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("remove {}", old.display()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// The projects something is left of in a mail jail: a VM that outlived the last server, or
@@ -273,5 +290,17 @@ mod tests {
             std::fs::create_dir_all(dir.path().join(d)).unwrap();
         }
         assert_eq!(l.mail_jails().unwrap(), ["a", "b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn a_reap_takes_the_chroot_of_an_earlier_release_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = launcher(dir.path());
+        for d in ["old/a", "old/b", "firecracker/a"] {
+            std::fs::create_dir_all(dir.path().join("data/mail/jail").join(d).join("root"))
+                .unwrap();
+        }
+        l.reap("a.mail").await.unwrap();
+        assert_eq!(l.mail_jails().unwrap(), ["b"]);
     }
 }

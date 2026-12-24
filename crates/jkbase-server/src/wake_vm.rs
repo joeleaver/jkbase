@@ -245,7 +245,11 @@ pub(crate) async fn wake_project_inner(
             Some(mib) => mib,
             None => data_disk_mib(&data_dir, project_id, holds_db, &disk_budget).await,
         };
-        let g = fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?;
+        let mut g = fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?;
+        match vm_role {
+            VmRole::App | VmRole::Db => {}
+            VmRole::Mail => g.reap_first(launcher.clone()),
+        }
         config.data_disk_path = Some(g.device());
         Some(g)
     } else {

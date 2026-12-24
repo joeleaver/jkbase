@@ -3,6 +3,7 @@
 
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::vm_identity::{VmRole, split_vm_id};
+use crate::vm_launch::Launcher;
 use crate::vm_runtime::reap_firecracker;
 use anyhow::Result;
 use jkbase_substrate::{DataDiskProvider, Ensured, FenceToken, Lease, SubstrateError};
@@ -22,6 +23,8 @@ pub(crate) const DATA_DISK_MIB: u64 = 1024;
 /// How long a boot waits for the disk lease: a dropped boot's attach may still be ending.
 const LEASE_WAIT: Duration = Duration::from_secs(5);
 const LEASE_POLL: Duration = Duration::from_millis(20);
+/// Between attempts to prove a cancelled boot's VM gone.
+const REAP_AGAIN: Duration = Duration::from_secs(10);
 
 /// Rename any legacy `{id}.ext4` data disks to LocalLoop's `{id}.img` convention so
 /// existing per-project data is picked up by the loop-device-backed provider. File
@@ -71,6 +74,8 @@ pub(crate) struct DiskLeaseGuard {
     /// The fence grew an undersized disk (`[database].size` raised). A snapshot of this VM
     /// still believes the old device size, so the caller must cold-boot, not restore.
     pub(crate) grown: bool,
+    /// Set for a mail VM: dropped, this proves the VM dead before it lets go.
+    reap_first: Option<Launcher>,
     armed: bool,
 }
 
@@ -81,6 +86,31 @@ impl DiskLeaseGuard {
     pub(crate) fn token(&self) -> &FenceToken {
         &self.token
     }
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        data_disk: Arc<dyn DataDiskProvider>,
+        lease: Arc<dyn Lease>,
+        id: &str,
+        token: FenceToken,
+    ) -> Self {
+        Self {
+            data_disk,
+            lease,
+            project_id: id.into(),
+            token,
+            device: PathBuf::new(),
+            grown: false,
+            reap_first: None,
+            armed: true,
+        }
+    }
+
+    /// From here on the VM `launcher` starts may be using the disk, and a dropped guard can't know
+    /// whether it is gone: it reaps first, and keeps disk and lease until that is proven.
+    pub(crate) fn reap_first(&mut self, launcher: Launcher) {
+        self.reap_first = Some(launcher);
+    }
+
     /// Success path: stop auto-releasing and hand back the token to record in
     /// `disk_tokens` (which the teardown/hibernate paths release).
     pub(crate) fn disarm(mut self) -> FenceToken {
@@ -137,7 +167,15 @@ impl Drop for DiskLeaseGuard {
             self.project_id.clone(),
             self.token.clone(),
         );
+        let reap_first = self.reap_first.take();
         handle.spawn(async move {
+            if let Some(launcher) = reap_first {
+                // The lease keeps every other boot of it out meanwhile.
+                while let Err(e) = launcher.reap(&id).await {
+                    error!(vm = %id, error = %e, "data disk kept: its cancelled boot's VM may still be writing");
+                    tokio::time::sleep(REAP_AGAIN).await;
+                }
+            }
             let _ = dd.detach(&id).await;
             let _ = ls.release(&tok).await;
         });
@@ -180,6 +218,7 @@ pub(crate) async fn fence_data_disk(
         token,
         device: PathBuf::new(),
         grown: false,
+        reap_first: None,
         armed: true,
     };
     let guard = tokio::spawn(async move {

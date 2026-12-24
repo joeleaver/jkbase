@@ -112,6 +112,25 @@ async fn a_forced_stop_keeps_the_disk() {
     assert_eq!(h.detached(), 2);
 }
 
+/// A boot dropped halfway: the client of a wake went away.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_boot_keeps_the_disk() {
+    let h = host();
+    let launcher = Launcher::of(&*h.platform.lock().await);
+    for (id, detached) in [(UNPROVEN, 0), (GONE, 1)] {
+        let token = h.holds(id).await;
+        let (disk, lease) = {
+            let plat = h.platform.lock().await;
+            (plat.data_disk.clone(), plat.lease.clone())
+        };
+        let mut guard = crate::data_disk::DiskLeaseGuard::for_test(disk, lease, id, token);
+        guard.reap_first(launcher.clone());
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert_eq!(h.detached(), detached, "{id}");
+    }
+}
+
 #[tokio::test]
 async fn a_lost_lease_doesnt_detach_the_disk() {
     let h = host();
