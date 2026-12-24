@@ -351,7 +351,7 @@ pub(crate) async fn finish_adoption(
 
     // (5) Route — UNLESS its role is never proxy-routed (a DB VM; reached host-mediated) or the
     // project is over quota (§10): then leave it unrouted so it isn't served; the next
-    // metering tick puts it to sleep and a request is refused by wake_project's quota gate.
+    // metering tick puts it to sleep, if the project still is, and a request is refused by wake_project's quota gate.
     if !vm_identity::proxy_routed(vm_role) {
         info!(project = %id, role = ?vm_role, "re-adoption: host-mediated survivor; not registering routes");
     } else if over_quota {

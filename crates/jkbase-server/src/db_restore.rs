@@ -38,8 +38,9 @@ const ANSWER_SHOWN: usize = 200;
 /// Why a restore failed that was running when the server went.
 pub(crate) const CUT_OFF: &str = "the server restarted before the restore ended. If all of the \
     backup had arrived, the database's machine finishes restoring it";
-const STOPPED: &str = "it was stopped: the server is restarting, or the project was deleted or \
-    went over its monthly bandwidth cap. If all of the backup had arrived, the database's machine finishes restoring it";
+const STOPPED: &str = "it was stopped: the server is restarting, the project was deleted, or it \
+    went over its monthly bandwidth cap. If all of the backup had arrived, the database's machine \
+    finishes restoring it when it next runs";
 const TOO_LATE: &str = "it took too long, and was given up. If all of the backup had arrived, the \
     database's machine finishes restoring it";
 

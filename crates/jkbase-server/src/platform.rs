@@ -129,8 +129,8 @@ pub(crate) async fn settle_failed_deploy(
 }
 
 /// The projects a [`crate::deploy::handle_deploy`] is at work on. It commits a VM to `Running` before
-/// that VM's agent answers and its routes are registered, so whatever puts VMs to sleep on its own
-/// account, unasked, must leave such a project alone until the deploy is done.
+/// that VM's agent answers and its routes are registered, so the bandwidth cap leaves such a project
+/// alone until the deploy is done.
 #[derive(Clone, Default)]
 pub(crate) struct Deploying(Arc<std::sync::Mutex<HashMap<String, u32>>>);
 
@@ -428,6 +428,17 @@ pub(crate) fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_is_deploying_until_its_last_deploy_ends() {
+        let deploying = Deploying::default();
+        let first = deploying.begin("p");
+        let second = deploying.begin("p");
+        drop(first);
+        assert!(deploying.contains("p"));
+        drop(second);
+        assert!(!deploying.contains("p"));
+    }
 
     /// Exactly the two lock-dropping transitions gate a supersede; settled states don't.
     #[test]
