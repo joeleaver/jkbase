@@ -62,6 +62,10 @@ pub struct BackupItem {
     /// Nightly copies dropped since the last finished one ([`Store::note_copy_out_of_time`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_of_time: Option<OutOfTime>,
+    /// A Disk item: the price its owner agreed to ([`Self::disk_price`]). An older server's rewrite
+    /// drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreed_micro_usd_per_gb_month: Option<u64>,
 }
 
 /// One copy sent: its record, exactly.
@@ -296,6 +300,7 @@ pub(super) fn find_or_make(
         retire_note: None,
         noted,
         out_of_time: None,
+        agreed_micro_usd_per_gb_month: None,
     };
     txn.open_table(BACKUP_ITEMS)?
         .insert(id.to_hex().as_str(), serde_json::to_vec(&item)?.as_slice())?;

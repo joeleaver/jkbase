@@ -8,7 +8,7 @@ use jkbase_common::disk_backup::{DiskBackup, PRICING};
 use jkbase_control::api::{AppState, router};
 use jkbase_control::auth::{self, ApiToken};
 use jkbase_control::logstore::LogStore;
-use jkbase_control::store::{Project, ProjectState, Store};
+use jkbase_control::store::{Project, ProjectState, Store, test_support};
 use serde_json::json;
 
 const ADMIN: &str = "admin-secret-for-this-test";
@@ -120,7 +120,7 @@ impl World {
 
     fn is_on(&self, id: &str) -> bool {
         let p = self.store.get_project(id).unwrap().unwrap();
-        self.store.disk_backup_since(&p).unwrap().is_some()
+        self.store.disk_backup_on(&p).unwrap().is_some()
     }
 }
 
@@ -170,12 +170,13 @@ async fn the_owner_or_the_operator_and_nobody_else() {
     assert!(!w.is_on("app"));
 }
 
-/// Nobody agrees to a price they weren't shown, nor pays for a disk that isn't there.
+/// Nobody agrees to a price they weren't shown, also if it is on already, as an off may land first;
+/// nor pays for a disk that isn't there.
 #[tokio::test]
 async fn on_needs_the_price_and_a_disk() {
     let w = world(true).await;
     let old = json!({ "enabled": true, "micro_usd_per_gb_month": 1 });
-    for body in [json!({ "enabled": true }), old] {
+    for body in [json!({ "enabled": true }), old.clone()] {
         assert_eq!(w.post(&w.owner, false, "app", body).await.0, 409);
     }
     assert_eq!(w.post(&w.owner, false, "app", json!({})).await.0, 422);
@@ -186,6 +187,39 @@ async fn on_needs_the_price_and_a_disk() {
         assert!(!w.is_on(id));
     }
     assert!(!w.is_on("app"));
+    assert_eq!(w.post(&w.owner, false, "app", on()).await.0, 200);
+    for (body, want) in [(json!({ "enabled": true }), 409), (old, 409), (on(), 200)] {
+        assert_eq!(w.post(&w.owner, false, "app", body).await.0, want);
+        assert!(w.is_on("app"));
+    }
+}
+
+/// Once on, the price agreed to is the one shown, billed and to be named; off again, today's.
+#[tokio::test]
+async fn the_price_agreed_to_stays() {
+    let w = world(true).await;
+    assert_eq!(w.post(&w.owner, false, "app", on()).await.0, 200);
+    let p = w.store.get_project("app").unwrap().unwrap();
+    let g = p.generation.clone().unwrap();
+    let item = w.store.disk_backup_item("app", &g).unwrap().unwrap();
+    test_support::edit_backup_item(&w.store, &item, |i| {
+        i.agreed_micro_usd_per_gb_month = Some(100_000)
+    });
+    let shown =
+        |v: &serde_json::Value| -> DiskBackup { serde_json::from_value(v.clone()).unwrap() };
+    let d = shown(&w.get().await["disk"]);
+    let month = d.bytes_in_use.unwrap().div_ceil(10_000);
+    assert_eq!(d.pricing.micro_usd_per_gb_month, 100_000);
+    assert_eq!(d.full_month_micro_usd, Some(month));
+    assert!(d.cost.unwrap().month_micro_usd <= month);
+    let same = json!({ "enabled": true, "micro_usd_per_gb_month": 100_000 });
+    assert_eq!(w.post(&w.owner, false, "app", on()).await.0, 409);
+    assert_eq!(w.post(&w.owner, false, "app", same.clone()).await.0, 200);
+    let off = json!({ "enabled": false });
+    let (_, body) = w.post(&w.owner, false, "app", off).await;
+    let d = shown(&serde_json::from_str(&body).unwrap());
+    assert_eq!((d.enabled, d.pricing), (false, PRICING));
+    assert_eq!(w.post(&w.owner, false, "app", same).await.0, 409);
 }
 
 #[tokio::test]
@@ -227,6 +261,8 @@ async fn withdrawn_they_can_only_be_turned_off() {
     let d: DiskBackup = serde_json::from_value(w.get().await["disk"].clone()).unwrap();
     assert_eq!((d.offered, d.enabled), (false, true));
     assert_eq!((d.cost, d.full_month_micro_usd), (None, None));
+    assert_eq!(w.post(&w.owner, false, "app", on()).await.0, 404);
+    assert!(w.is_on("app"));
     let (status, body) = w
         .post(&w.owner, false, "app", json!({ "enabled": false }))
         .await;

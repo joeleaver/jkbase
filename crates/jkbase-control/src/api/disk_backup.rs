@@ -10,10 +10,9 @@
 use super::*;
 use crate::store::DiskBackupChange;
 use jkbase_common::disk_backup::{
-    self as common, DiskBackup, KEPT_AFTER_OFF_DAYS, PRICING, SetDiskBackup,
+    self as common, BilledSpan, DiskBackup, DiskPricing, KEPT_AFTER_OFF_DAYS, PRICING,
+    SetDiskBackup,
 };
-
-const DAY: u64 = 86_400;
 
 pub(super) async fn set_project_disk_backup(
     State(state): State<Arc<AppState>>,
@@ -43,39 +42,73 @@ async fn set(
 ) -> anyhow::Result<Result<DiskBackup, Refused>> {
     let id = project.id.as_str();
     let now = auth::timestamp();
-    let Some(before) = view(state, project, now).await? else {
+    let not_offered = || {
         let error = "this server doesn't offer disk backups".to_string();
-        return Ok(Err((StatusCode::NOT_FOUND, error)));
+        Ok(Err((StatusCode::NOT_FOUND, error)))
     };
-    if req.enabled && !before.enabled {
-        if !before.has_disk {
-            let error = format!("project '{id}' has no data disk to back up");
-            return Ok(Err((StatusCode::CONFLICT, error)));
-        }
-        if req.micro_usd_per_gb_month != Some(PRICING.micro_usd_per_gb_month) {
-            let error = "the price isn't the one you were shown: look at it again first";
-            return Ok(Err((StatusCode::CONFLICT, error.into())));
-        }
+    let Some(before) = view(state, project, now).await? else {
+        return not_offered();
+    };
+    // Also if they are on already: an off may land before this does.
+    if req.enabled && !before.offered {
+        return not_offered();
     }
+    if req.enabled && !before.has_disk {
+        let error = format!("project '{id}' has no data disk to back up");
+        return Ok(Err((StatusCode::CONFLICT, error)));
+    }
+    let other_price = || {
+        let error = "the price isn't the one you were shown: look at it again first";
+        Ok(Err((StatusCode::CONFLICT, error.to_string())))
+    };
+    let agreed = match (req.enabled, req.micro_usd_per_gb_month) {
+        (true, None) => return other_price(),
+        (true, price) => price,
+        (false, _) => None,
+    };
     let generation = project.generation.as_deref().unwrap_or_default();
-    let change = state.store.set_disk_backup(id, generation, req.enabled)?;
-    if change != DiskBackupChange::None {
-        let owner = project.tenant_id.as_deref() == Some(&tenant.id);
-        info!(
-            project_id = %id, by = if owner { "owner" } else { "operator" }, account = %tenant.id,
-            price = PRICING.micro_usd_per_gb_month, ?change, "disk backups changed"
-        );
+    let change = state.store.set_disk_backup(id, generation, agreed)?;
+    match change {
+        DiskBackupChange::OtherPrice => return other_price(),
+        DiskBackupChange::None => {}
+        DiskBackupChange::TurnedOn | DiskBackupChange::TurnedOff => {
+            let owner = project.tenant_id.as_deref() == Some(&tenant.id);
+            info!(
+                project_id = %id, by = if owner { "owner" } else { "operator" },
+                account = %tenant.id, price = ?agreed, ?change, "disk backups changed"
+            );
+        }
     }
-    view(state, project, now)
-        .await?
-        // Turned off, and not on offer any more.
-        .map_or_else(|| Ok(Ok(off(before))), |v| Ok(Ok(v)))
+    let after = view(state, project, now).await;
+    Ok(Ok(answer(after, before, agreed.is_some(), now)))
 }
 
-fn off(before: DiskBackup) -> DiskBackup {
+/// What a change that was made answers with: how things stand `after` it or, if that can't be read or
+/// there is nothing left to see, as they stood `before` but for the change, without a cost. Never
+/// an error, which would say that nothing was changed.
+fn answer(
+    after: anyhow::Result<Option<DiskBackup>>,
+    before: DiskBackup,
+    on: bool,
+    now: u64,
+) -> DiskBackup {
+    match after {
+        Ok(Some(after)) => return after,
+        // Turned off, and not on offer any more.
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e, "disk backups changed, but can't be read back"),
+    }
+    let pricing = if on { before.pricing } else { PRICING };
+    let full_month = |bytes| pricing.full_month_micro_usd(bytes);
     DiskBackup {
-        enabled: false,
-        since_unix: None,
+        enabled: on,
+        since_unix: on.then(|| before.since_unix.unwrap_or(now)),
+        full_month_micro_usd: before
+            .bytes_in_use
+            .filter(|_| before.offered)
+            .map(full_month),
+        cost: None,
+        pricing,
         ..before
     }
 }
@@ -87,8 +120,8 @@ pub(super) async fn view(
     now: u64,
 ) -> anyhow::Result<Option<DiskBackup>> {
     let offered = state.disk_backups_offered;
-    let since_unix = state.store.disk_backup_since(project)?;
-    if !offered && since_unix.is_none() {
+    let on = state.store.disk_backup_on(project)?;
+    if !offered && on.is_none() {
         return Ok(None);
     }
     let data_dir = state.deploy_dir.parent().unwrap_or(&state.deploy_dir);
@@ -101,27 +134,74 @@ pub(super) async fn view(
             (true, None)
         }
     };
-    let start = crate::store::month_start_epoch(now);
-    // The first second of next month: any day 32 days on lies in it.
-    let month = (start, crate::store::month_start_epoch(start + 32 * DAY));
+    let pricing = on.map_or(PRICING, |on| DiskPricing::at(on.micro_usd_per_gb_month));
+    let month = crate::store::month_bounds(now);
     let spans = state.store.disk_billed(project, now)?;
-    let billed = spans.iter().any(|s| s.until > start);
-    let ahead = since_unix.and(bytes_in_use).unwrap_or(0);
+    let billed = spans.iter().any(|s| s.until > month.0);
+    let rest = on.and(bytes_in_use).map(|bytes| BilledSpan {
+        bytes,
+        micro_usd_per_gb_month: pricing.micro_usd_per_gb_month,
+        from: now,
+        until: month.1,
+    });
     // On with a disk that can't be read: a figure without it would be too low.
-    let known = since_unix.is_none() || !has_disk || bytes_in_use.is_some();
-    let cost = (offered && known && (since_unix.is_some() || billed))
-        .then(|| common::estimate(&spans, ahead, now, month));
+    let known = on.is_none() || !has_disk || bytes_in_use.is_some();
+    let cost = (offered && known && (on.is_some() || billed))
+        .then(|| common::estimate(&spans, rest, month));
     Ok(Some(DiskBackup {
         offered,
-        enabled: since_unix.is_some(),
-        since_unix,
+        enabled: on.is_some(),
+        since_unix: on.map(|on| on.since_unix),
         has_disk,
         bytes_in_use,
         full_month_micro_usd: bytes_in_use
             .filter(|_| offered)
-            .map(|b| common::cost_micro_usd(u128::from(b), 1)),
+            .map(|b| pricing.full_month_micro_usd(b)),
         cost,
-        pricing: PRICING,
+        pricing,
         kept_after_off_days: KEPT_AFTER_OFF_DAYS,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change that was made is never answered with an error, whatever reading it back gives.
+    #[test]
+    fn a_change_made_is_answered_as_made() {
+        let state = |since_unix: Option<u64>| DiskBackup {
+            offered: true,
+            enabled: since_unix.is_some(),
+            since_unix,
+            has_disk: true,
+            bytes_in_use: Some(1),
+            full_month_micro_usd: Some(1),
+            cost: since_unix.map(|_| common::DiskCost::default()),
+            pricing: PRICING,
+            kept_after_off_days: KEPT_AFTER_OFF_DAYS,
+        };
+        let failed = || Err(anyhow::anyhow!("unreadable"));
+        let read = answer(Ok(Some(state(Some(5)))), state(None), true, 9);
+        assert_eq!(read, state(Some(5)));
+        for (before, on, since) in [
+            (None, true, Some(9)),
+            (Some(5), true, Some(5)),
+            (Some(5), false, None),
+        ] {
+            let a = answer(failed(), state(before), on, 9);
+            let want = DiskBackup {
+                cost: None,
+                ..state(since)
+            };
+            assert_eq!(a, want);
+        }
+        // Off, it is today's price again.
+        let old = DiskBackup {
+            pricing: DiskPricing::at(1),
+            ..state(Some(5))
+        };
+        assert_eq!(answer(failed(), old.clone(), true, 9).pricing, old.pricing);
+        assert_eq!(answer(Ok(None), old, false, 9), state(None));
+    }
 }

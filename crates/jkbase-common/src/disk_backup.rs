@@ -22,55 +22,81 @@ pub struct DiskPricing {
     pub gb_bytes: u64,
 }
 
-/// THE price.
+/// THE price, for whoever turns them on now. Backups that are on keep the one agreed to.
 pub const PRICING: DiskPricing = DiskPricing {
     micro_usd_per_gb_month: 300_000,
     gb_bytes: GB,
 };
 
-/// `byte_secs` (bytes × seconds backed up) in a month `month_secs` long, rounded up.
-pub fn cost_micro_usd(byte_secs: u128, month_secs: u64) -> u64 {
-    let div = u128::from(PRICING.gb_bytes) * u128::from(month_secs.max(1));
-    let n = byte_secs.saturating_mul(u128::from(PRICING.micro_usd_per_gb_month));
-    u64::try_from(n.div_ceil(div)).unwrap_or(u64::MAX)
+/// The first price there was, for backups that don't say what their owner agreed to: an older
+/// server dropped it. **It never goes up**; if [`PRICING`] ever goes below it, so must this.
+pub const FIRST_MICRO_USD_PER_GB_MONTH: u64 = 300_000;
+const _: () = assert!(FIRST_MICRO_USD_PER_GB_MONTH <= PRICING.micro_usd_per_gb_month);
+
+impl DiskPricing {
+    /// The price agreed to, if it isn't today's.
+    pub const fn at(micro_usd_per_gb_month: u64) -> Self {
+        Self {
+            micro_usd_per_gb_month,
+            gb_bytes: GB,
+        }
+    }
+
+    /// What `bytes` cost for a whole month.
+    pub fn full_month_micro_usd(&self, bytes: u64) -> u64 {
+        cost(
+            u128::from(bytes) * u128::from(self.micro_usd_per_gb_month),
+            1,
+        )
+    }
 }
 
-/// `bytes` backed up for `[from, until)`, the figure its nightly copy was billed on.
+/// `priced` (bytes × seconds × price) in a month `month_secs` long, in micro-dollars, rounded up.
+fn cost(priced: u128, month_secs: u64) -> u64 {
+    let div = u128::from(GB) * u128::from(month_secs.max(1));
+    u64::try_from(priced.div_ceil(div)).unwrap_or(u64::MAX)
+}
+
+/// `bytes` backed up for `[from, until)`, the figure its nightly copy was billed on, at the price
+/// its owner agreed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BilledSpan {
     pub bytes: u64,
+    pub micro_usd_per_gb_month: u64,
     pub from: u64,
     pub until: u64,
 }
 
-/// What `spans` cost in the month `[month_start, month_end)`, and with `bytes` backed up from
-/// `now` to its end on top.
+/// What `spans` cost in the month `[month_start, month_end)`, and with `rest`, what is expected of
+/// the rest of it, on top.
 pub fn estimate(
     spans: &[BilledSpan],
-    bytes: u64,
-    now: u64,
+    rest: Option<BilledSpan>,
     (month_start, month_end): (u64, u64),
 ) -> DiskCost {
     let month_secs = month_end.saturating_sub(month_start);
-    let so_far = spans.iter().fold(0u128, |sum, s| {
-        let secs = s
-            .until
-            .min(month_end)
-            .saturating_sub(s.from.max(month_start));
-        sum.saturating_add(u128::from(s.bytes) * u128::from(secs))
-    });
-    let rest = u128::from(bytes) * u128::from(month_end.saturating_sub(now));
+    let priced = |s: &BilledSpan| {
+        let until = s.until.min(month_end);
+        let secs = until.saturating_sub(s.from.max(month_start));
+        (u128::from(s.bytes) * u128::from(secs))
+            .saturating_mul(u128::from(s.micro_usd_per_gb_month))
+    };
+    let so_far = spans
+        .iter()
+        .fold(0u128, |sum, s| sum.saturating_add(priced(s)));
+    let rest = rest.as_ref().map_or(0, priced);
     DiskCost {
-        so_far_micro_usd: cost_micro_usd(so_far, month_secs),
-        month_micro_usd: cost_micro_usd(so_far.saturating_add(rest), month_secs),
+        so_far_micro_usd: cost(so_far, month_secs),
+        month_micro_usd: cost(so_far.saturating_add(rest), month_secs),
     }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskCost {
-    /// This month until now. Nothing before the first copy.
+    /// This month until now, each copy at the price agreed to. Nothing before the first copy, nor
+    /// for nights without one. **It can go down:** a copy found bad or gone isn't billed any more.
     pub so_far_micro_usd: u64,
-    /// The whole month, if the disk stays as it is.
+    /// The whole month, if the disk stays as it is and is copied every night from now on.
     pub month_micro_usd: u64,
 }
 
@@ -90,6 +116,7 @@ pub struct DiskBackup {
     pub full_month_micro_usd: Option<u64>,
     /// `None` while off, unless copies were billed this month.
     pub cost: Option<DiskCost>,
+    /// While on, the price agreed to; while off, today's, which turning them on must name.
     pub pricing: DiskPricing,
     /// [`KEPT_AFTER_OFF_DAYS`].
     pub kept_after_off_days: u64,
@@ -100,8 +127,8 @@ pub struct DiskBackup {
 #[serde(deny_unknown_fields)]
 pub struct SetDiskBackup {
     pub enabled: bool,
-    /// To turn them on: the price the owner was shown. Another than today's is refused, so nobody
-    /// agrees to one they didn't see.
+    /// To turn them on, also if they are: the price the owner was shown ([`DiskBackup::pricing`]).
+    /// Another is refused, so nobody agrees to one they didn't see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub micro_usd_per_gb_month: Option<u64>,
 }
@@ -116,31 +143,47 @@ mod tests {
     #[test]
     fn a_gb_month_costs_the_price() {
         for days in [28, 31] {
-            let month = days * DAY;
-            let held = u128::from(10 * GB) * u128::from(month);
-            assert_eq!(cost_micro_usd(held, month), 3_000_000);
+            let month = (0, days * DAY);
+            let c = estimate(&[span(10, 0, days)], None, month);
+            assert_eq!(c.so_far_micro_usd, 3_000_000);
         }
-        assert_eq!(cost_micro_usd(1, 30 * DAY), 1, "rounded up");
-        assert_eq!(cost_micro_usd(0, 0), 0);
-        assert_eq!(cost_micro_usd(u128::MAX, 1), u64::MAX);
+        assert_eq!(PRICING.full_month_micro_usd(10 * GB), 3_000_000);
+        assert_eq!(PRICING.full_month_micro_usd(1), 1, "rounded up");
+        assert_eq!(
+            DiskPricing::at(1_000_000).full_month_micro_usd(GB),
+            1_000_000
+        );
+        assert_eq!(cost(0, 0), 0);
+        assert_eq!(cost(u128::MAX, 1), u64::MAX);
+        assert_eq!(FIRST_MICRO_USD_PER_GB_MONTH, 300_000, "it never goes up");
     }
 
-    /// Only the part inside the month counts, each span at its own bytes; the rest of the month is
-    /// a projection.
+    fn span(gb: u64, from: u64, until: u64) -> BilledSpan {
+        BilledSpan {
+            bytes: gb * GB,
+            micro_usd_per_gb_month: 300_000,
+            from: from * DAY,
+            until: until * DAY,
+        }
+    }
+
+    /// Only the part inside the month counts, each span at its own bytes and price; the rest of the
+    /// month is a projection.
     #[test]
     fn the_estimate_averages_over_the_month() {
         let month = (100 * DAY, 130 * DAY);
-        let span = |gb, from, until| BilledSpan {
-            bytes: gb * GB,
-            from: from * DAY,
-            until: until * DAY,
-        };
-        let spans = [span(30, 90, 101), span(60, 101, 103), span(9, 131, 140)];
+        let mut spans = [span(30, 90, 101), span(60, 101, 103), span(9, 131, 140)];
         // (30 GB × 1 day + 60 GB × 2 days) / 30 days = 5 GB, then 10 GB for 27 days = 9 GB.
-        let c = estimate(&spans, 10 * GB, 103 * DAY, month);
+        let rest = Some(span(10, 103, 130));
+        let c = estimate(&spans, rest, month);
         assert_eq!(c.so_far_micro_usd, 1_500_000);
         assert_eq!(c.month_micro_usd, 4_200_000);
-        let none = estimate(&[], 0, 103 * DAY, month);
-        assert_eq!(none, DiskCost::default());
+        spans[1].micro_usd_per_gb_month = 600_000;
+        let c = estimate(&spans, rest, month);
+        assert_eq!(
+            (c.so_far_micro_usd, c.month_micro_usd),
+            (2_700_000, 5_400_000)
+        );
+        assert_eq!(estimate(&[], None, month), DiskCost::default());
     }
 }

@@ -1,6 +1,7 @@
 //! Fixtures other crates' tests build a mail sender from (the `test-support` feature; never in a
 //! binary). One copy, so the edge's e2e tests and the on-box VM proofs set a sender up alike.
 
+use jkbase_backup::ItemId;
 use jkbase_common::mail_edge::Stream;
 
 use super::*;
@@ -107,5 +108,40 @@ pub fn queue_retire_note_raw(store: &Store, item: &jkbase_backup::ItemId) {
         .unwrap()
         .insert(item.to_hex().as_str(), &[][..])
         .unwrap();
+    txn.commit().unwrap();
+}
+
+/// Change the row of `item` as only a fault, another server or the clock would have.
+pub fn edit_backup_item(store: &Store, item: &ItemId, edit: impl FnOnce(&mut BackupItem)) {
+    edit_row(store, BACKUP_ITEMS, &item.to_hex(), edit);
+}
+
+/// As [`edit_backup_item`], the copy of `item` whose record is `record`.
+pub fn edit_backup_copy(
+    store: &Store,
+    item: &ItemId,
+    record: &str,
+    edit: impl FnOnce(&mut BackupCopy),
+) {
+    let copies = store.list_backup_copies(item).unwrap();
+    let c = copies.iter().find(|c| c.record.name == record).unwrap();
+    let key = format!("{item}:{:020}:{record}", c.taken_unix);
+    edit_row(store, BACKUP_COPIES, &key, edit);
+}
+
+fn edit_row<T: Serialize + serde::de::DeserializeOwned>(
+    store: &Store,
+    table: TableDefinition<&str, &[u8]>,
+    key: &str,
+    edit: impl FnOnce(&mut T),
+) {
+    let txn = store.db.begin_write().unwrap();
+    {
+        let mut table = txn.open_table(table).unwrap();
+        let mut row: T = serde_json::from_slice(table.get(key).unwrap().unwrap().value()).unwrap();
+        edit(&mut row);
+        let v = serde_json::to_vec(&row).unwrap();
+        table.insert(key, v.as_slice()).unwrap();
+    }
     txn.commit().unwrap();
 }
