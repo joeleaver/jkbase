@@ -85,6 +85,8 @@ pub(crate) async fn reconcile_orphans_on_boot(platform: &Arc<Mutex<PlatformState
             }
             let Some(id) = name
                 .strip_suffix(".img")
+                // One that a crash left half made (`jkbase_substrate`'s `new_image`).
+                .or_else(|| name.strip_suffix(".img.new"))
                 .or_else(|| name.strip_suffix(".holder"))
                 .or_else(|| name.strip_suffix(".ext4"))
             else {

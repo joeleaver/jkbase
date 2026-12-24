@@ -15,6 +15,7 @@
 //! restore-path-fence card refines this to track the Firecracker PID directly.
 
 use crate::loops::{Loops, Pin};
+use crate::new_image;
 use crate::{
     Backend, BlockDevice, Caps, DataDiskProvider, Ensured, FenceToken, Result, SubstrateError,
 };
@@ -110,7 +111,7 @@ fn validate_id(id: &str) -> Result<()> {
     }
 }
 
-async fn run(cmd: &str, args: &[&str]) -> Result<String> {
+pub(crate) async fn run(cmd: &str, args: &[&str]) -> Result<String> {
     let out = tokio::process::Command::new(cmd)
         .args(args)
         .output()
@@ -206,7 +207,7 @@ impl DataDiskProvider for LocalLoop {
     async fn ensure(&self, id: &str, size_bytes: u64) -> Result<Ensured> {
         validate_id(id)?;
         let img = self.img_path(id);
-        if tokio::fs::try_exists(&img).await.unwrap_or(false) {
+        if tokio::fs::try_exists(&img).await? {
             // Idempotent: an existing disk keeps its data; never reformat, never shrink.
             // Grow = extend the (sparse) backing file only — the host never parses the guest
             // fs; the agent grows ext4 online to the new device size at its next mount.
@@ -221,12 +222,7 @@ impl DataDiskProvider for LocalLoop {
         if let Some(p) = img.parent() {
             tokio::fs::create_dir_all(p).await?;
         }
-        // Sparse-allocate then format the FILE directly — mkfs.ext4 on a regular
-        // file needs no loop device and no root (so `ensure` stays unprivileged).
-        let f = tokio::fs::File::create(&img).await?;
-        f.set_len(size_bytes).await?;
-        drop(f);
-        run("mkfs.ext4", &["-F", "-q", img.to_str().unwrap()]).await?;
+        new_image::create(&img, size_bytes).await?;
         Ok(Ensured::Created)
     }
 
@@ -388,7 +384,7 @@ impl DataDiskProvider for LocalLoop {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(())
+        new_image::clear(&self.img_path(id))
     }
 }
 
