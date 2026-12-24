@@ -21,9 +21,9 @@ mod backup_out_of_time;
 mod backup_replaced;
 mod backup_verdict;
 mod builds;
-mod control_copy;
 mod copy_check;
 mod copy_limit;
+mod control_copy;
 mod copy_presence;
 mod data_keys;
 mod db_access;
@@ -39,27 +39,32 @@ mod index_backup;
 mod keeper_reports;
 mod l4_ports;
 mod mail_approval;
-mod mail_confirm;
 mod mail_domain_sweep;
 mod mail_domains;
 mod mail_events;
-mod mail_gateway;
 mod mail_inbound;
 mod mail_inbound_gate;
+mod mail_gateway;
 mod mail_keys;
 mod mail_ledger;
 mod mail_marketing;
-mod mail_outbound;
 mod mail_platform;
+mod mail_confirm;
 mod mail_reports;
 mod mail_resub;
-mod mail_sends;
 mod mail_tenant_events;
 mod mail_unsub;
+mod mail_outbound;
+mod mail_sends;
+mod mailbox_plane;
+mod mailbox_rcpt;
+mod mailbox_rules;
+mod mailboxes;
 mod needs;
 mod new_host;
 mod project_owners;
 mod projects;
+mod tombstones;
 mod quota;
 mod remote_delete_queue;
 mod repo_triggers;
@@ -71,7 +76,6 @@ mod slow_set;
 mod snapshot;
 mod tables;
 mod tenants;
-mod tombstones;
 mod txn;
 mod usage;
 mod vm_slots;
@@ -83,7 +87,6 @@ pub use backup_ledger::*;
 pub use backup_notices::*;
 pub use backup_verdict::*;
 pub use builds::*;
-pub use copy_check::{CopyFault, judge_control_copy};
 pub use copy_presence::*;
 pub use data_keys::*;
 pub use db_access::*;
@@ -101,19 +104,25 @@ pub use mail_approval::*;
 pub use mail_domain_sweep::*;
 pub use mail_domains::*;
 pub use mail_events::*;
-pub use mail_gateway::*;
 pub use mail_inbound::*;
+pub use mail_gateway::*;
 pub use mail_keys::*;
 pub use mail_marketing::*;
-pub use mail_outbound::*;
 pub use mail_platform::*;
 pub use mail_resub::*;
-pub use mail_sends::*;
 pub use mail_tenant_events::*;
 pub use mail_unsub::*;
+pub use mail_outbound::*;
+pub use mail_sends::*;
+pub use copy_check::{CopyFault, judge_control_copy};
+pub use mailbox_plane::*;
+pub use mailbox_rcpt::*;
+pub use mailbox_rules::MailboxRefusal;
+pub use mailboxes::*;
 pub use needs::*;
 pub use new_host::*;
 pub use projects::*;
+pub use tombstones::*;
 pub use quota::*;
 pub use remote_delete_queue::*;
 pub use repo_triggers::*;
@@ -122,11 +131,10 @@ pub use secrets::*;
 pub use served_deployments::*;
 pub use slow_ledger::*;
 pub use slow_set::SlowSetRow;
-use tables::*;
-pub use tombstones::*;
-use txn::ReadTxn;
 pub use usage::*;
 pub use vm_slots::*;
+use tables::*;
+use txn::ReadTxn;
 
 #[derive(Clone)]
 pub struct Store {
@@ -158,16 +166,10 @@ impl Store {
         let (owners_added, owners_dropped) = project_owners::reconcile(&txn)?;
         txn.commit()?;
         if backfilled > 0 {
-            tracing::info!(
-                count = backfilled,
-                "minted generations for legacy project rows"
-            );
+            tracing::info!(count = backfilled, "minted generations for legacy project rows");
         }
         if incarnations > 0 {
-            tracing::info!(
-                count = incarnations,
-                "minted incarnations for existing managed DBs"
-            );
+            tracing::info!(count = incarnations, "minted incarnations for existing managed DBs");
         }
         if copies_indexed > 0 {
             tracing::info!(
@@ -197,7 +199,7 @@ impl Store {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;

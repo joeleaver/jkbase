@@ -347,7 +347,7 @@ inside, where in the end it would expire with no one told. Stalwart's own quota 
 margin for calendar data and drafts that arrive meanwhile. A lying VM can only fill its own disk.
 
 `postmaster@` and `abuse@` of each mailbox domain must work (RFC 2142): the first mailbox gets them as
-aliases, and an admin can move them but not remove them. Not on the platform's domain (§9).
+aliases, and an admin can move them but not remove them. Deleting their holder hands them to another mailbox there. Not on the platform's domain (§9).
 
 ### 5.3 What the VM may believe
 

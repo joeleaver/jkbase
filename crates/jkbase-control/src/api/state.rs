@@ -354,6 +354,9 @@ pub struct AppState {
     /// console and the estimates, go by. Only whoever runs the job that copies disks may set it:
     /// without one, nobody may turn them on, be charged, or be told that their disk is copied.
     pub disk_backups_offered: bool,
+    /// Managed mailboxes are on: this build can take mail for them (its `mailboxes` capability,
+    /// docs/start-check.md). `false` ⇒ nobody can enable or add any.
+    pub mailboxes: bool,
     /// Platform apex (e.g. `jkbase.app`), for classifying subdomains vs custom domains.
     pub platform_domain: String,
     /// Optional platform-operator admin token (jkbase-server `--admin-token`).
@@ -412,6 +415,7 @@ impl AppState {
             backup_keys: None,
             backup_board: None,
             disk_backups_offered: false,
+            mailboxes: false,
             platform_domain: "jkbase.app".to_string(),
             admin_token: None,
             mail: crate::mail::reconcile::MailSettings::new("m.jkbase.app", "ca-central-1")

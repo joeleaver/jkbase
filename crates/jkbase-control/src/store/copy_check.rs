@@ -51,6 +51,10 @@ pub(super) const PARSED: &[(TableDefinition<&str, &[u8]>, Parses)] = &[
     (BACKUP_NAMED, is::<NamedRow>),
     (PORT_ALLOCATIONS, is::<PortAllocation>),
     (NEEDS, is::<StoreNeed>),
+    (MAILBOX_PLANE, is::<MailboxPlane>),
+    (MAILBOXES, is::<Mailbox>),
+    (MAILBOX_LOG, is::<MailboxChangeEntry>),
+    (MAILBOX_PURGED, is::<mailbox_plane::Purged>),
 ];
 
 /// Judge the control store in `db`, which is rewritten: give it a scratch view. A damaged
