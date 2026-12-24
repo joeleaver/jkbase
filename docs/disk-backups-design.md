@@ -251,6 +251,12 @@ space with zeros and delete the file, which also makes the copies smaller. Givin
 - **Off, or the disk deleted:** the job stops, then a retire note goes, so every copy is gone about 30 days later. On again starts a **new item** (`data-disk:<incarnation>`, as databases do), because
   copies arriving for a retired item raise an alert.
 - **Billed on the image's allocated bytes** at each nightly copy, averaged over the month. Not on compressed size, which the tenant can't predict. Retired copies aren't billed.
+  - A copy counts from when it was sent until the next one, the turn-off, or two days later (when a copy is called late), whichever comes first. So **nights without a copy cost nothing**, whatever stopped them.
+  - **A copy found bad or lost isn't billed**, and is again if it turns out good. So a figure already shown can change, a past month's too: an invoice needs a rule for that. A copy deleted once its 30 days are over was there while it was billed, and stays billed.
+  - **When the clock was wrong, less is billed, not more:** nothing before the turn-on, nothing twice, and nothing after the last copy if the turn-off is dated in the future or over two days after that copy. So turning off after more than two days without a copy also drops what
+    that last copy was billed. What is left: a turn-off dated less than two days ahead can't be told from a right one once that time has passed, and is then billed until it.
+  - **Accepted:** turned on before the nightly copy and off after it, every day, an owner pays for minutes while we keep about 30 copies. The daily limit on copies bounds it.
+- **The price is the one the owner agreed to**, kept with the item, until they turn it off. If the item doesn't say (an older server's rewrite drops it), it is the first price there was, never a later, higher one.
 - The [price](#decisions-for-the-owner) is one constant that the API, CLI and console all show before the setting is turned on.
 
 ## The keeper's check
