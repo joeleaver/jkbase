@@ -112,6 +112,9 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::info;
 
 fn main() -> Result<()> {
+    if jkbase_common::needs::answered_capabilities(jkbase_common::needs::SERVER_CAPABILITIES) {
+        return Ok(());
+    }
     // Single-threaded prologue (zero-bounce Phase 2): parse + scrub the systemd socket-activation
     // env (LISTEN_*) and arm FD_CLOEXEC on every inherited listener fd BEFORE the tokio runtime —
     // and thus any worker thread or fork+exec child (jailer/FC/buildpack) — exists. remove_var is
@@ -148,6 +151,11 @@ async fn async_main() -> Result<()> {
     // `jkbase-server restore-control …`: the control store itself, onto a new machine.
     if std::env::args().nth(1).as_deref() == Some("restore-control") {
         std::process::exit(offsite::restore_control::cli::run().await);
+    }
+
+    // `jkbase-server write-needs …`: the list the check before each start reads, by hand.
+    if std::env::args().nth(1).as_deref() == Some("write-needs") {
+        return boot::needs::write_needs();
     }
 
     tracing_subscriber::fmt::init();
@@ -191,6 +199,7 @@ async fn async_main() -> Result<()> {
     tokio::fs::create_dir_all(&deploy_dir).await?;
 
     let store = Store::open(&db_path)?;
+    boot::needs::enforce(&store, &data_dir)?;
     // Off-host backups and the slow tier's provider copies, if configured: checked now so a bad
     // config stops the boot early.
     let slow_wiring = boot::slow_tier::Wiring::load(&args, &store)?;

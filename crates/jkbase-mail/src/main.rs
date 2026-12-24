@@ -127,6 +127,9 @@ const POLLER_STOP_GRACE: Duration = Duration::from_secs(10);
 const WORKER_STOP_GRACE: Duration = Duration::from_secs(30);
 
 fn main() -> anyhow::Result<()> {
+    if jkbase_common::needs::answered_capabilities(jkbase_common::needs::EDGE_CAPABILITIES) {
+        return Ok(());
+    }
     // Before any thread exists: it reads and clears the LISTEN_* environment.
     activation::init();
     tokio::runtime::Builder::new_multi_thread()

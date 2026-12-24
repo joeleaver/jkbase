@@ -214,3 +214,50 @@ async fn a_signal_at_the_start_never_denies_the_hold() {
         assert!(hold.exists());
     }
 }
+
+/// The list of needs is never behind the store that is live, whenever a run ends: an old build of
+/// the mail edge, started before the server, would lose mail (docs/start-check.md).
+#[tokio::test]
+async fn the_list_of_needs_goes_live_before_its_store() {
+    use jkbase_common::needs::{EDGE, MAILBOXES, Need};
+    let old_need = Need {
+        name: "old",
+        services: &[EDGE],
+    };
+    let list = |l: &Lost| {
+        let text = std::fs::read_to_string(l.data().join(NEEDS_FILE)).unwrap_or_default();
+        (text.contains("mailboxes server,edge"), text.contains("old"))
+    };
+    for at in [Step::Kept, Step::Installed] {
+        for replace in [false, true] {
+            let (u, want, files) = before().await;
+            let elsewhere = u.work().join("needs");
+            u.r.control.add_need(&elsewhere, &MAILBOXES, 1).unwrap();
+            send(&u, &u.r.sender, Some(now_unix())).await;
+            let l = lose(u, want, files);
+            if replace {
+                let old = Store::open(&l.live()).unwrap();
+                old.add_need(&l.data().join(NEEDS_FILE), &old_need, 1)
+                    .unwrap();
+            }
+            let fail = |s| {
+                ensure!(s != at, "failed");
+                Ok(())
+            };
+            crash(&l, at, replace).await;
+            assert_eq!(list(&l), (true, replace), "{at:?}");
+            if at == Step::Kept {
+                // Failed, not crashed: as it was before that run.
+                l.run(|r| {
+                    r.replace = replace;
+                    r.after = &fail;
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(list(&l), (true, replace));
+            }
+            l.run(|r| r.replace = true).await.unwrap();
+            assert_eq!(list(&l), (true, false));
+        }
+    }
+}
