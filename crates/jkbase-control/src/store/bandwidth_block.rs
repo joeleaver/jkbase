@@ -43,30 +43,31 @@ impl Store {
         now: u64,
     ) -> Result<bool> {
         let month_start = month_start_epoch(now);
-        let txn = self.db.begin_write()?;
-        let cap = match txn.open_table(QUOTAS)?.get(project_id)? {
-            Some(v) => serde_json::from_slice::<QuotaLimits>(v.value())?,
-            None => DEFAULT_QUOTA,
+        // Most ticks change nothing, and those don't queue for the one writer.
+        let seen = self.db.begin_read()?;
+        let seen = Verdict::of(
+            &seen.open_table(QUOTAS)?,
+            &seen.open_table(QUOTA_STATUS)?,
+            project_id,
+            used,
+            month_start,
+        )?;
+        if seen.settled {
+            return Ok(seen.over);
         }
-        .bandwidth_bytes_per_month;
-        let over = used > cap;
+        let txn = self.db.begin_write()?;
+        let Verdict { over, settled, cap } = Verdict::of(
+            &txn.open_table(QUOTAS)?,
+            &txn.open_table(QUOTA_STATUS)?,
+            project_id,
+            used,
+            month_start,
+        )?;
+        if settled {
+            return Ok(over);
+        }
         {
             let mut table = txn.open_table(QUOTA_STATUS)?;
-            let status = match table.get(project_id)? {
-                Some(v) => Some(serde_json::from_slice::<QuotaStatus>(v.value())?),
-                None => None,
-            };
-            let blocked_month = status
-                .filter(|s| s.bandwidth_blocked)
-                .map(|s| s.blocked_month);
-            let unchanged = if over {
-                blocked_month == Some(month_start)
-            } else {
-                blocked_month.is_none()
-            };
-            if unchanged {
-                return Ok(over);
-            }
             let status = QuotaStatus {
                 project_id: project_id.to_string(),
                 bandwidth_blocked: over,
@@ -83,5 +84,38 @@ impl Store {
             tracing::info!(project = %project_id, "bandwidth block cleared");
         }
         Ok(over)
+    }
+}
+
+/// Whether a project is over its cap, and whether its block says so already.
+struct Verdict {
+    over: bool,
+    settled: bool,
+    cap: u64,
+}
+
+impl Verdict {
+    fn of(
+        quotas: &impl ReadableTable<&'static str, &'static [u8]>,
+        blocks: &impl ReadableTable<&'static str, &'static [u8]>,
+        project_id: &str,
+        used: u64,
+        month_start: u64,
+    ) -> Result<Self> {
+        let cap = match quotas.get(project_id)? {
+            Some(v) => serde_json::from_slice::<QuotaLimits>(v.value())?,
+            None => DEFAULT_QUOTA,
+        }
+        .bandwidth_bytes_per_month;
+        let over = used > cap;
+        let status = match blocks.get(project_id)? {
+            Some(v) => Some(serde_json::from_slice::<QuotaStatus>(v.value())?),
+            None => None,
+        };
+        let blocked_month = status
+            .filter(|s| s.bandwidth_blocked)
+            .map(|s| s.blocked_month);
+        let settled = blocked_month == over.then_some(month_start);
+        Ok(Self { over, settled, cap })
     }
 }

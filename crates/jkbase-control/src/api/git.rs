@@ -479,7 +479,20 @@ fn spawn_git_push_build(
                 return;
             }
         };
-        match start_build_job(&state, &id, &owner, targz, BuildOptions::default()) {
+        let mut started = start_build_job(&state, &id, &owner, targz, BuildOptions::default());
+        if let Err(StartBuildError::OverQuota(why)) = &started {
+            // A build that holds the lock drains the push once more when it ends (`Locked`).
+            match record_refused_push(&state, &id, &owner, &commit, why) {
+                Ok(build_id) => {
+                    tracing::warn!(project = %id, build_id, reason = %why, "git-push: build refused (over quota)");
+                    // A push that found the lock held by the record itself.
+                    drain_pending_git_push(state, id).await;
+                    return;
+                }
+                Err(e) => started = Err(e),
+            }
+        }
+        match started {
             Ok(build_id) => {
                 tracing::info!(project = %id, build_id, commit = %commit, "git-push triggered build")
             }
@@ -492,7 +505,7 @@ fn spawn_git_push_build(
                 tracing::info!(project = %id, commit = %commit, "git-push: build in progress; queued a rebuild of the latest tip")
             }
             Err(StartBuildError::OverQuota(m)) => {
-                tracing::warn!(project = %id, reason = %m, "git-push: build skipped (over quota)")
+                tracing::warn!(project = %id, reason = %m, "git-push: build refused (over quota)")
             }
             Err(StartBuildError::Gone) => {
                 tracing::warn!(project = %id, "git-push: build skipped (project deleted or changed owner)")

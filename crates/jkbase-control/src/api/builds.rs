@@ -120,6 +120,16 @@ impl StartBuildError {
     }
 }
 
+impl From<LockRefused> for StartBuildError {
+    fn from(refused: LockRefused) -> Self {
+        match refused {
+            LockRefused::Busy => Self::Locked,
+            LockRefused::Gone => Self::Gone,
+            LockRefused::Store(e) => Self::Internal(e),
+        }
+    }
+}
+
 /// The one build-pipeline funnel shared by every trigger (CLI `POST /build`,
 /// git-push): enforce the pre-build 402 gate, serialize per project,
 /// allocate a build id, persist a `Queued` record, and spawn the background job.
@@ -170,18 +180,49 @@ pub(super) fn start_build_job(
 
     // The owner is re-checked UNDER the lock (see `DeployLockGuard::try_acquire`): a git-push
     // rebuild drained after a delete must never build — and so recreate state — for the id.
-    let guard = DeployLockGuard::try_acquire(state, id, owner).map_err(|r| match r {
-        LockRefused::Busy => StartBuildError::Locked,
-        LockRefused::Gone => StartBuildError::Gone,
-        LockRefused::Store(e) => StartBuildError::Internal(e),
-    })?;
+    let guard = DeployLockGuard::try_acquire(state, id, owner)?;
 
-    let build_id = state
-        .store
-        .next_build_id(id)
-        .map_err(|e| StartBuildError::Internal(e.to_string()))?;
+    let build_id =
+        record_build(state, id, |_| {}).map_err(|e| StartBuildError::Internal(e.to_string()))?;
+
+    let state_bg = state.clone();
+    let id_bg = id.to_string();
+    tokio::spawn(async move {
+        {
+            // Released on completion OR panic-unwind of the build task. P0-BC-2: held across the
+            // WHOLE job, including the orchestrator's build-cache promotion, which is what makes
+            // `DELETE` (409 while held) unable to purge `buildcache/{id}` — and the slug unable
+            // to be re-registered — under a build that is still writing there.
+            let _guard = guard;
+            let lock = _guard.witness();
+            run_build_job(
+                state_bg.clone(),
+                &id_bg,
+                build_id,
+                source_tar_gz,
+                options,
+                lock,
+            )
+            .await;
+        }
+        // Lock is free now: rebuild the latest tip if a git push was deferred
+        // while this build held the lock (coalesced; no-op otherwise).
+        drain_pending_git_push(state_bg, id_bg).await;
+    });
+
+    Ok(build_id)
+}
+
+/// Put a new build of `id` on record, `Queued` unless `f` says otherwise. Under the deploy lock, as
+/// a record must not outlive its project.
+fn record_build(
+    state: &AppState,
+    id: &str,
+    f: impl FnOnce(&mut BuildRecord),
+) -> anyhow::Result<u64> {
+    let build_id = state.store.next_build_id(id)?;
     let now = auth::timestamp();
-    let rec = BuildRecord {
+    let mut rec = BuildRecord {
         project_id: id.to_string(),
         build_id,
         phase: BuildPhase::Queued,
@@ -196,29 +237,30 @@ pub(super) fn start_build_job(
         created_at: now,
         updated_at: now,
     };
-    state
-        .store
-        .save_build(&rec)
-        .map_err(|e| StartBuildError::Internal(e.to_string()))?;
-
-    let state_bg = state.clone();
-    let id_bg = id.to_string();
-    tokio::spawn(async move {
-        {
-            // Released on completion OR panic-unwind of the build task. P0-BC-2: held across the
-            // WHOLE job, including the orchestrator's build-cache promotion, which is what makes
-            // `DELETE` (409 while held) unable to purge `buildcache/{id}` — and the slug unable
-            // to be re-registered — under a build that is still writing there.
-            let _guard = guard;
-            let lock = _guard.witness();
-            run_build_job(state_bg.clone(), &id_bg, build_id, source_tar_gz, options, lock).await;
-        }
-        // Lock is free now: rebuild the latest tip if a git push was deferred
-        // while this build held the lock (coalesced; no-op otherwise).
-        drain_pending_git_push(state_bg, id_bg).await;
-    });
-
+    f(&mut rec);
+    state.store.save_build(&rec)?;
     Ok(build_id)
+}
+
+/// Leave a failed build for a push that was accepted and then refused its build: git has long
+/// answered its user, and pushing `commit` again would build nothing.
+pub(super) fn record_refused_push(
+    state: &Arc<AppState>,
+    id: &str,
+    owner: &str,
+    commit: &str,
+    why: &str,
+) -> Result<u64, StartBuildError> {
+    let _guard = DeployLockGuard::try_acquire(state, id, owner)?;
+    record_build(state, id, |r| {
+        r.phase = BuildPhase::Failed;
+        r.source_commit = Some(commit.to_string());
+        r.error = Some(format!(
+            "{why}. The push of {commit} was not built: once it can be, push a new commit or run \
+             `jkbase deploy`"
+        ));
+    })
+    .map_err(|e| StartBuildError::Internal(e.to_string()))
 }
 
 /// Re-read the latest build record, apply `f`, stamp `updated_at`, and persist.

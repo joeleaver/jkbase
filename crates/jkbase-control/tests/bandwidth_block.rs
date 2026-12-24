@@ -24,6 +24,8 @@ enum Blocks {
     WhileBuilding,
     /// Past the deploy's commit point.
     OnceDeployed,
+    /// Not at all, but the way back to v1 or v2 is refused once v3 runs.
+    NeverAndNoWayBack,
 }
 
 struct Harness {
@@ -116,6 +118,15 @@ async fn spawn(blocks: Blocks) -> Harness {
         }
         Box::pin(async { Ok(()) })
     }));
+    if blocks == Blocks::NeverAndNoWayBack {
+        state.deploy_precheck_callback = Some(Box::new(|_, tree: PathBuf| {
+            let back = !tree.ends_with("v3");
+            Box::pin(async move {
+                anyhow::ensure!(!back, "no way back");
+                Ok(())
+            })
+        }));
+    }
     let (runs, st) = (ran.clone(), store.clone());
     state.build_callback = Some(Arc::new(move |_: BuildContext| {
         runs.lock().unwrap().push("build");
@@ -135,7 +146,7 @@ async fn spawn(blocks: Blocks) -> Harness {
         if !matches!(op, DbQueryOp::Status) {
             runs.lock().unwrap().push("query");
         }
-        let up = blocks != Blocks::OnceDeployed;
+        let up = !matches!(blocks, Blocks::OnceDeployed | Blocks::NeverAndNoWayBack);
         Box::pin(async move {
             if !up {
                 return Err("asleep".to_string());
@@ -329,6 +340,23 @@ async fn a_schema_that_could_not_be_checked_is_not_called_rejected() {
     assert!(error.starts_with(TOLD), "{error}");
     assert!(error.contains("The new schema is live as v3"), "{error}");
     assert!(error.ends_with("roll back to v2"), "{error}");
+    assert_eq!(h.live(), h.version_dir("v3"));
+}
+
+/// A schema the database did reject, and whose automatic rollback is refused.
+#[tokio::test]
+async fn a_refused_automatic_rollback_says_the_new_schema_is_live() {
+    let h = spawn(Blocks::NeverAndNoWayBack).await;
+    let apply = h.request(Method::POST, "/db/schema");
+    tokio::time::pause();
+    let (status, body) = answer(apply.json(&json!({ "sdl": "new" }))).await;
+    assert_eq!(status, 422, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("rolling back to v2 was refused (no way back)"),
+        "{error}"
+    );
+    assert!(error.contains("the new schema is still live"), "{error}");
     assert_eq!(h.live(), h.version_dir("v3"));
 }
 

@@ -86,14 +86,18 @@ pub(crate) async fn wake_project(
     let (base, role) = vm_identity::split_vm_id(project_id);
     {
         let plat = platform.lock().await;
-        if let Ok(Some(status)) = plat.store.get_quota_status(base)
-            && status.bandwidth_blocked
+        match plat
+            .store
+            .bandwidth_block(base, jkbase_control::auth::timestamp())
         {
-            return Err(jkbase_proxy::WakeError::OverQuota(
-                status
-                    .blocked_reason
-                    .unwrap_or_else(|| "over quota".to_string()),
-            ));
+            Ok(None) => {}
+            // Any visitor reads this one, not only the project's owner.
+            Ok(Some(_)) => {
+                return Err(jkbase_proxy::WakeError::OverQuota(
+                    "monthly bandwidth cap exceeded".to_string(),
+                ));
+            }
+            Err(e) => return Err(jkbase_proxy::WakeError::Unavailable(e.to_string())),
         }
         // Authoritative gate: a registered project with no deployable artifacts can
         // never wake (cold-boot content + snapshot both gone). Persist NeedsRedeploy

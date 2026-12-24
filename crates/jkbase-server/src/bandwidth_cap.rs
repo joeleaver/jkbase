@@ -96,12 +96,14 @@ mod tests {
     use crate::adoption::proc_starttime;
     use crate::wake::wake_project;
     use jkbase_control::logstore::LogStore;
-    use jkbase_control::store::{Project, ProjectState, month_start_epoch};
+    use jkbase_control::store::{Project, ProjectState, month_start_epoch, next_month_start_epoch};
     use jkbase_orch::vm::VmInstance;
     use jkbase_proxy::WakeError;
+    use std::sync::LazyLock;
 
-    const NOW: u64 = 1_800_000_000;
-    const NEXT_MONTH: u64 = NOW + 32 * 86400;
+    /// An hour into the month it is, as wakes go by the clock.
+    static NOW: LazyLock<u64> =
+        LazyLock::new(|| month_start_epoch(jkbase_control::auth::timestamp()) + 3600);
 
     /// A host whose Firecrackers are `sleep`s without an agent, which a hibernate force-stops.
     struct Host {
@@ -182,7 +184,7 @@ mod tests {
 
         /// `bytes` in and as many out, on one usage row.
         fn moved(&self, row: &str, bytes: u64) {
-            let hour = NOW / 3600 * 3600;
+            let hour = *NOW / 3600 * 3600;
             self.store
                 .add_usage(row, hour, 0, bytes, bytes, 0, 60)
                 .unwrap();
@@ -247,7 +249,7 @@ mod tests {
         h.moved("bwfull", 50);
         h.cap("bwfull", 100);
 
-        h.tick(NOW).await;
+        h.tick(*NOW).await;
         assert!(h.blocked("bwshop"));
         for vm in &vms {
             assert!(!h.runs(vm).await, "{vm} sleeps");
@@ -281,7 +283,7 @@ mod tests {
         h.moved("bwrelay.db", 50);
         h.cap("bwrelay", 99);
 
-        h.tick(NOW).await;
+        h.tick(*NOW).await;
         for vm in vms_of("bwrelay") {
             assert!(!h.runs(&vm).await, "{vm} sleeps");
         }
@@ -296,12 +298,12 @@ mod tests {
         let h = Host::new(&["bwlate"]);
         h.moved("bwlate", 50);
         h.cap("bwlate", 10);
-        h.tick(NOW).await;
+        h.tick(*NOW).await;
         assert!(h.blocked("bwlate"));
         for vm in vms_of("bwlate") {
             h.run(&vm).await;
         }
-        h.tick(NOW + 60).await;
+        h.tick(*NOW + 60).await;
         for vm in vms_of("bwlate") {
             assert!(!h.runs(&vm).await, "{vm} sleeps");
         }
@@ -317,13 +319,13 @@ mod tests {
             h.run(&vm).await;
         }
         let deploy = h.platform.lock().await.deploying.begin("bwdeploy");
-        h.tick(NOW).await;
+        h.tick(*NOW).await;
         assert!(h.blocked("bwdeploy"));
         for vm in vms_of("bwdeploy") {
             assert!(h.runs(&vm).await, "{vm} runs on");
         }
         drop(deploy);
-        h.tick(NOW + 60).await;
+        h.tick(*NOW + 60).await;
         for vm in vms_of("bwdeploy") {
             assert!(!h.runs(&vm).await, "{vm} sleeps");
         }
@@ -333,9 +335,9 @@ mod tests {
     async fn a_raised_cap_or_a_new_month_unblocks() {
         let h = Host::new(&["bwfree"]);
         h.moved("bwfree.db", 50);
-        for (freed_by_cap, now) in [(true, NOW), (false, NEXT_MONTH)] {
+        for (freed_by_cap, now) in [(true, *NOW), (false, next_month_start_epoch(*NOW))] {
             h.cap("bwfree", 99);
-            h.tick(NOW).await;
+            h.tick(*NOW).await;
             assert!(h.blocked("bwfree"));
             if freed_by_cap {
                 h.cap("bwfree", 100);
@@ -352,18 +354,36 @@ mod tests {
         }
     }
 
+    /// Before any tick of the new month: deploys go ahead then, and so must the wakes they lead to.
+    #[tokio::test]
+    async fn last_months_block_refuses_no_wake() {
+        let h = Host::new(&["bwturn"]);
+        h.moved("bwturn", 50);
+        h.cap("bwturn", 10);
+        h.tick(*NOW).await;
+        let mut status = h.store.get_quota_status("bwturn").unwrap().unwrap();
+        status.blocked_month = month_start_epoch(status.blocked_month - 1);
+        h.store.save_quota_status(&status).unwrap();
+        // Past the cap's gate, to the one for a project without content.
+        let woke = h.wake("bwturn").await;
+        assert!(matches!(woke, Err(WakeError::Gone(_))), "{woke:?}");
+    }
+
     /// Over again already as the month turns: the block goes on, as this month's.
     #[tokio::test]
     async fn a_project_over_in_the_new_month_too_stays_blocked() {
         let h = Host::new(&["bwboth"]);
         h.moved("bwboth", 50);
         h.cap("bwboth", 10);
-        h.tick(NOW).await;
-        let hour = NEXT_MONTH / 3600 * 3600;
+        h.tick(*NOW).await;
+        let hour = next_month_start_epoch(*NOW) / 3600 * 3600;
         h.store.add_usage("bwboth", hour, 0, 11, 0, 0, 60).unwrap();
-        h.tick(NEXT_MONTH).await;
+        h.tick(next_month_start_epoch(*NOW)).await;
         let status = h.store.get_quota_status("bwboth").unwrap().unwrap();
         assert!(status.bandwidth_blocked);
-        assert_eq!(status.blocked_month, month_start_epoch(NEXT_MONTH));
+        assert_eq!(
+            status.blocked_month,
+            month_start_epoch(next_month_start_epoch(*NOW))
+        );
     }
 }
