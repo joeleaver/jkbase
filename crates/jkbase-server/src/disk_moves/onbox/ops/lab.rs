@@ -11,6 +11,7 @@ use crate::vm_lock::VmGuard;
 use crate::{handoff, rootfs_cas};
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
+use jkbase_substrate::disk_copy::AtWork;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Weak};
@@ -79,6 +80,8 @@ pub(super) const PHASES: [Phase; 6] = [
 
 /// A copy at its phase.
 pub(super) struct Copy {
+    /// While the driver has this, the copy isn't the sweep's.
+    _at_work: Option<AtWork>,
     d: Option<Weak<CopyDevices>>,
     /// Confirmed before the view was frozen.
     heard: Option<usize>,
@@ -160,6 +163,12 @@ impl Lab {
 
         let store = Store::open(&dir.join("db.redb")).unwrap();
         let mut plat = PlatformState::for_test(&dir, store);
+        let place = Place {
+            prefix: "jkdm-",
+            ..Place::new(dir.join("areas"))
+        };
+        let disks = jkbase_substrate::LocalLoop::open_with(dir.join("data-disks"), place.clone());
+        plat.data_disk = Arc::new(disks.unwrap());
         plat.firecracker_bin = fc_release.join("firecracker-v1.15.1-x86_64");
         plat.kernel_path = fc_data.join("vmlinux.bin");
         plat.base_rootfs_path = rootfs;
@@ -174,10 +183,7 @@ impl Lab {
         let lab = Lab {
             planes,
             rt: tokio::runtime::Runtime::new().unwrap(),
-            place: Place {
-                prefix: "jkdm-",
-                ..Place::new(dir.join("areas"))
-            },
+            place,
             id,
             dir,
             most: Default::default(),
@@ -294,6 +300,7 @@ impl Lab {
     /// Bring a copy of the running or sleeping app to `phase`.
     pub fn copy_at(&self, phase: Phase) -> Copy {
         let mut copy = Copy {
+            _at_work: None,
             d: None,
             heard: None,
         };
@@ -302,7 +309,7 @@ impl Lab {
         }
         let copies = self.copies();
         for tried in 0.. {
-            copies.prepare(&self.place, &self.id, &self.img()).unwrap();
+            copy._at_work = Some(copies.prepare(&self.id).unwrap());
             if phase == Phase::Prepared {
                 return copy;
             }
@@ -398,7 +405,7 @@ impl Lab {
             api: &run.join(&self.id).join("firecracker.sock"),
             drive_id: "data",
             records: &records,
-            doubt: doubt(&run, &self.id, fc.pid, fc.starttime),
+            doubt: doubt(fc.pid, fc.starttime),
             budget: pause::BUDGET,
             at: &|_| {},
         })
