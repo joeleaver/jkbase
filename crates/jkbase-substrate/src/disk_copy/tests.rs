@@ -177,18 +177,16 @@ fn the_view_stays_and_the_live_disk_goes_on() {
 
     assert!(d.back(&lab.doubt()).is_err(), "not while the view is there");
     let reader = d.open_frozen().unwrap();
-    let dropping = std::thread::scope(|s| {
-        let t = s.spawn(|| d.drop_frozen());
-        std::thread::sleep(Duration::from_millis(100));
-        let mut page = vec![0u8; 8192];
-        let skip = page.as_ptr().align_offset(4096);
-        let e = reader.read_at(&mut page[skip..skip + 4096], 0).unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::EIO));
-        drop(reader);
-        t.join().unwrap()
-    });
-    dropping.unwrap();
+    // Tried twice, so that no reader has to be quick: the first swaps the table, the second removes.
+    let e = d.drop_frozen().unwrap_err();
+    assert!(matches!(e, SubstrateError::DiskInUse { .. }), "{e}");
     assert!(!lab.place.area(&lab.id).exists());
+    let mut page = vec![0u8; 8192];
+    let skip = page.as_ptr().align_offset(4096);
+    let e = reader.read_at(&mut page[skip..skip + 4096], 0).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EIO));
+    drop(reader);
+    d.drop_frozen().unwrap();
 
     let doubt = lab.doubt();
     let step = d.back(&doubt).unwrap();

@@ -17,7 +17,13 @@ use crate::self_fence::self_fence_project;
 use crate::teardown::force_stop_and_cleanup;
 use crate::vm_retire::take_running;
 use lab::{LOST, Lab, PHASES, Phase};
-use std::time::Instant;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::Weak;
+use std::time::{Duration, Instant};
 
 fn timed(op: impl FnOnce()) -> u128 {
     let begun = Instant::now();
@@ -37,6 +43,53 @@ fn wake(lab: &Lab) {
     let up = crate::vm_ops::wake(lab.planes.clone(), &lab.id);
     if let Err(e) = lab.rt.block_on(up) {
         panic!("no wake: {e:?}");
+    }
+}
+
+/// What the kernel logs from now on.
+struct Kmsg(File);
+
+impl Kmsg {
+    fn from_now() -> Self {
+        let mut log = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/kmsg")
+            .unwrap();
+        log.seek(SeekFrom::End(0)).unwrap();
+        Self(log)
+    }
+
+    /// Until the kernel failed to write to `loop_dev`, under `live`. Only started and read about here:
+    /// whoever waits for the write on the device is told of the error in the hibernation's place.
+    fn wait_for_a_lost_write(&mut self, live: &Path, loop_dev: &Path) {
+        let name = loop_dev.file_name().unwrap().to_string_lossy();
+        let failed = format!("error, dev {name},");
+        let live = File::open(live).unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        let mut line = [0; 8192];
+        loop {
+            match self.0.read(&mut line) {
+                Ok(n) => {
+                    let said = String::from_utf8_lossy(&line[..n]);
+                    if said.contains(&failed) && said.contains("(WRITE)") {
+                        return;
+                    }
+                }
+                // Lines were overwritten before we came to them.
+                Err(e) if e.raw_os_error() == Some(libc::EPIPE) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < until, "no write to {name} failed");
+                    // SAFETY: the descriptor is open; no memory is passed.
+                    let begun = unsafe {
+                        libc::sync_file_range(live.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE)
+                    };
+                    assert_eq!(begun, 0, "{}", std::io::Error::last_os_error());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("the kernel's log: {e}"),
+            }
+        }
     }
 }
 
@@ -187,11 +240,14 @@ fn a_hibernation_after_a_write_was_lost() {
     let Some(lab) = Lab::new(LOST) else { return };
     let full = lab.dir.join("data-disks/full");
     for phase in [Phase::Moved, Phase::Dropped] {
-        let _copy = lab.copy_at(phase);
+        let copy = lab.copy_at(phase);
         let boot = lab.get("boot");
-        // The guest's next new block finds no room.
+        let mut log = Kmsg::from_now();
+        // The guest's next new block finds no room. Those it has already do, so wait for one.
         sh(&format!("dd if=/dev/zero of={} bs=64k", full.display()));
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        let d = copy.d.as_ref().and_then(Weak::upgrade).unwrap();
+        log.wait_for_a_lost_write(d.node(), d.loop_dev());
+        drop(d);
         let took = timed(|| hibernate(&lab));
         assert!(!has_snapshot(&lab), "{phase:?}: its memory was kept");
         std::fs::remove_file(&full).unwrap();
