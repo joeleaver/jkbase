@@ -26,6 +26,13 @@ pub const FETCH_COMPLETE_MARKER: &str = "[seal] FETCH-COMPLETE";
 /// Same byte-for-byte contract as the fetch-complete marker.
 pub const CACHE_SYNCED_MARKER: &str = "[seal] CACHE-SYNCED";
 
+/// Longest the guest waits, in seconds from reporting fetch-complete, for the host to seal the
+/// network; past it the build fails without compiling. The host pauses the VM to copy its cache
+/// image at the seal, and the guest's clock may count that pause, so the host must keep the
+/// pause below this (it asserts so). Baked into the toolchain images: raising it here does
+/// nothing for a guest until they are rebaked. `tools/build-runner.sh` carries its own copy.
+pub const SEAL_WAIT_MAX_SECS: u64 = 300;
+
 /// Kernel cmdline key (`jkbase.ccache=1`): the host will attach this build's compile cache
 /// (`vdf`) after the seal, so the guest should wait for it (design
 /// `docs/rust-compile-cache-design.md` §2.1).
@@ -148,6 +155,17 @@ pub struct CacheMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_runner_waits_for_the_seal_as_long_as_the_constant_says() {
+        let sh = include_str!("../../../tools/build-runner.sh");
+        for bound in [
+            format!("deadline=$((now + {SEAL_WAIT_MAX_SECS}))"),
+            format!("[ \"$rounds\" -gt {SEAL_WAIT_MAX_SECS} ]"),
+        ] {
+            assert!(sh.contains(&bound), "tools/build-runner.sh lacks `{bound}`");
+        }
+    }
 
     #[test]
     fn marker_is_stable() {
