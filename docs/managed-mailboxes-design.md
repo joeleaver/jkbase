@@ -85,8 +85,24 @@ A `.mail` project needs no database and no deployed app.
 doesn't know (`boot_reconcile.rs:39`), and a binary from before the role would read `foo.mail` as an unknown
 app. So mail disks, their snapshots and their upgrade copies live under **`<data-dir>/mail/`, a directory no
 older binary looks in**. The new sweep there deletes a disk only when the store says its project was deleted,
-never because it finds no row. An older server would also answer `550` for every mailbox, so **from the first
-live mailbox on, the release that has PR 2 is the oldest one to roll back to**; the deploy script checks.
+never because it finds no row.
+
+**Nor may it run at all once it would lose mail.** A server without working mailboxes answers `550` for them and
+settles mail already in the spool as failed (`mail/inbound.rs:474`); an edge without them drops a copy on `409`, on a final answer
+and after 3 days (`inbound/dispatch.rs`) [R]. Releases can't be told apart by "has the tables", since those come switched off. So:
+
+- **The store holds a list of needs**, by name: `mailboxes`, `platform-mail-domain`. A need is added before the first
+  row that depends on it (the first mailbox that may get a `250`; the grant of §9), and first of all to a plain file,
+  `<data-dir>/needs`, which every start writes again from the store. Nothing removes one by itself.
+- **A build names what it can do:** `jkbase-server --capabilities` and `jkbase-mail --capabilities` print names and exit. A name is
+  added by the PR that makes the thing *work*, not the one that adds its table.
+- **A check compares the two before every start**, as an `ExecStartPre` in a systemd drop-in of its own for both services. It lives on the
+  machine, not in the release, so it also stops a rollback done by hand or by an old deploy script, which leaves drop-ins it doesn't
+  know alone. A binary from before all this refuses the unknown flag [R: clap], and that counts as "can do nothing". The deploy script
+  runs the same check before it stops anything.
+
+A refused start is an outage of the platform, loud and undone by starting a newer build; lost mail is neither. So the check keeps a
+copy of the last build that passed, and going back to it takes a restart, not a compile.
 
 ### 3.2 Image and layer
 
@@ -307,10 +323,10 @@ The host's own table answers at `RCPT`, with the VM asleep:
 
    | State | Answer |
    |---|---|
-   | `active`, and **the VM has confirmed that this address exists there** | `250`, if there is room |
-   | Not confirmed yet; or the project's deliveries have failed for over an hour (§5.4) | `451 4.3.0`: the sender tries again |
+   | `active`, and **the VM has confirmed that this mailbox exists there** | `250`, if there is room |
+   | Not confirmed yet; the VM refuses this mailbox; or the VM has been down for over an hour (§5.4) | `451 4.3.0`: the sender tries again |
    | Suspended | as `active`: only signing in is stopped [A: PR 5, that it still takes deliveries] |
-   | Deleted | `550 5.1.1` |
+   | Deleted | `550 5.1.1`. The address stays taken until the purge, 30 days later |
 
 3. Otherwise the project's `[mail.inbound]` rule, if it takes the address: **app**, as today. A mailbox
    always wins over a catch-all, in any state, so a deleted one's mail never falls to the app.
@@ -321,7 +337,7 @@ accepted for this mailbox and not yet delivered**. Without the last, a VM that i
 through than fits. No room: `452 4.2.2`, so the sender's server waits and tells its user.
 
 Before each hand-over the host asks again, delivers to one mailbox one message at a time, and **keeps the message in its own
-spool if it won't fit**. That matters because LMTP says `250` for a full mailbox and then holds the message
+spool if it won't fit** (§5.4). That matters because LMTP says `250` for a full mailbox and then holds the message
 inside, where in the end it would expire with no one told. Stalwart's own quota is set 10% plus 64 MiB above the host's, a
 margin for calendar data and drafts that arrive meanwhile. A lying VM can only fill its own disk.
 
@@ -340,14 +356,39 @@ that need DNS don't fire.
 
 ### 5.4 VM down, or full
 
-- Woken on demand. An answer of `4xx`, or none, leaves the message in the spool; retries as in Phase 1.
-- **So does a `5xx`.** The host accepted that recipient from its own list, so a refusal means the two disagree: hold,
-  reconcile, alert. For app mail a final answer drops the message (`inbound/dispatch.rs:456`); this path must not share that.
-- **After an hour of failures for a project, its mailboxes get `451 4.3.0` at `RCPT`**. The sender's
-  server then holds the mail and in the end tells the sender, which we never may.
-- **Accepted mail isn't dropped at 3 days**, as app mail is. It stays until delivered, up to 14 days,
-  and an operator alert fires at the first hour. At 14 days it is moved aside, not deleted.
-- The spool's ceilings per project and in all still hold: at a ceiling, `452`.
+Woken on demand. Anything but a `250` leaves the message in the spool, retried as in Phase 1. The question is then **whose
+trouble it is**, and a customer's message can't answer that: one bad message or one full mailbox would speak for everybody.
+
+**The VM's: asked with a message of our own.** While anything waits after a failed try, or the project is shut, the host delivers a small probe every 5
+minutes to an internal mailbox made at first boot, and deletes it again [A: PR 6]. A `250` proves waking, LMTP and a durable write. **After an hour with no
+good probe, all the project's mailboxes get `451 4.3.0` at `RCPT`**; the sender's server then holds the mail and in the end tells the
+sender, which we never may. The first good probe opens them. A stopped VM (revoked, upgrading) isn't probed.
+
+**One mailbox's: only that mailbox waits.** Its colleagues' mail goes on.
+
+| What happened, with the probe good | That mailbox at `RCPT` | Its spooled mail |
+|---|---|---|
+| **Refused** (`5xx`) at the VM's `RCPT`. The host accepted it from its own list, so the two disagree | `451` at once, until a delivery succeeds or, with none left to try, the reconciler has confirmed the mailbox | Held. The reconciler repairs the mailbox, then it is tried again. Operator alert |
+| **Won't fit** (user's own uploads, a lowered quota) | `452 4.2.2` | Held, not offered to the VM. Tried when use falls or the quota is raised |
+| Any other failure, `5xx` after `DATA` included | open: it may be this one message | Held, with backoff |
+
+**Removed since it was accepted.** A spooled copy names the *mailbox* it was accepted for, not only the address, and is delivered to that
+mailbox's main address, which never changes; the address the sender used goes along in a header. So:
+
+- *Alias removed or moved:* no effect. The mail goes where it was accepted for, and the VM is never asked about the alias.
+- *Mailbox deleted:* still delivered into it. The account stays in the VM until the purge, so `undelete` brings this mail back
+  too. The purge takes it with the rest, and with it whatever is still held or set aside.
+- *Domain removed, lost or taken over:* the same, and the account keeps its address until the purge. Phase 1 drops such mail, on the edge's report
+  (`409`) and at delivery; mailbox copies must not take that path.
+- *Project deleted:* its spooled mail goes with it.
+
+**Accepted mail isn't dropped at 3 days**, as app mail is, nor on a final answer (`inbound/dispatch.rs:456`):
+
+- From the first hour the console shows what is held, per mailbox, and why, and the project's admin gets a message.
+- After 14 days a copy is **set aside**: out of the queue and the project's ceiling, kept 30 more days. The admin is told again, and can have it
+  delivered once the cause is gone (`mailbox held`). Then it is deleted, and recorded. Nobody loses mail without having been told twice.
+- **One mailbox may use a quarter of the project's spool ceiling**, set-aside mail included; past that it alone gets `452`. Else its pile would
+  fill the ceiling and stop its colleagues after all. The ceilings per project and for the host still hold: there, `452`.
 
 ## 6. Outbound: the `personal` stream
 
@@ -464,14 +505,35 @@ hash, for a sample weekly and all of them monthly.
 - **IMAP clients cache by number.** A restored mailbox would hand out numbers the client already used for other
   messages, and the client would show the wrong ones or none. The restore must change every folder's `UIDVALIDITY`
   before the gate opens. Stalwart draws it at random once per folder and keeps it [R], so this is a small
-  command in the fork.
+  command in the fork. It can be repeated after a crash; the gate waits for its end.
+  QRESYNC and CONDSTORE need nothing more: Stalwart ignores a client's `MODSEQ` when its `UIDVALIDITY` differs
+  (`imap/src/op/select.rs:172`) [R], and the client must then drop its cache (RFC 7162).
 - **CalDAV and CardDAV clients sync by counter.** A client whose counter is ahead of the restored one is told "no changes"
-  (`dav/src/common/propfind/get.rs:119`) [R] and misses everything until the count catches up. The same command moves every
-  change counter past any value given out, so old tokens lead to a full sync.
+  (`dav/src/common/propfind/get.rs:119`) [R]. Moving the counters alone doesn't help: the server's position is the *last log entry*
+  (`store/src/query/log.rs:288`), not the counter, and after the next write the client would get that one change and never what the
+  restore took back. So the same command, in one write per account:
+  - picks `T`, the larger of the counter + 1 and **the host's clock in microseconds**. Above every number given out, as nobody makes a change per
+    microsecond, and above the `T` of an earlier restore of the same copy, which "counter plus a lot" wouldn't be;
+  - sets every change counter to `T`, and writes **an empty log entry at `T`** for each collection. That is Stalwart's own mark for "the log is
+    cut here" (`common/src/storage/transaction.rs:218`), for the same nine collections, calendar inbox and outbox included, also
+    where the log is empty.
+
+  | The client's token [all R] | Answer |
+  |---|---|
+  | A plain one, below or above the copy's last entry | The range up to the server's position holds the mark, so `403 valid-sync-token` (`get.rs:139`): full sync. At once, since the mark *is* the last entry, and after any later write |
+  | In the middle of paging, changes or first sync | Either the same `403`, or the pages end in a token below `T`, and the next sync gets the `403` |
+  | Made after the restore: `T` or higher | Normal; the mark itself is outside the range |
+
+  Clients that compare `getctag` see a new one, as it is the same number. Not chosen: an epoch in the token. Stalwart takes a token it can't
+  parse as a first sync, not an error (`dav/src/common/mod.rs:310`) [R], so the client never hears what is gone. That real clients do a
+  full sync on the `403`, and drop what the server no longer has, is [A: PR 13, with §12's clients].
 - **App passwords revoked since the copy come back with it.** Before the gate opens the host lists them and destroys each whose
   tag it doesn't hold as active. Then mailboxes and their states, the same way.
-- **The outbound queue in the copy is thrown away**, listed for the admin: it was sent long ago. The gate on `:587` stays closed
-  until then.
+- **App passwords made since the copy are gone**, and can't be made again: jkbase never had the secret. A tag the host holds as active and the VM
+  lacks is marked `lost`. The admin gets the list of devices that must be set up anew, with a setup link for each mailbox.
+- **What waits in the copy's queue for outside addresses is cancelled**, listed for the admin: it was sent long ago. Recipients inside the
+  project stay, as that mail may not have reached its mailbox yet. The gate on `:587` stays closed until then. That cancelling sends the writer no false failure
+  notice is [A: PR 13].
 - *One mailbox:* start the copy in a throwaway mail VM, export (§8.5) and import into a folder `Restored`. After
   the first release; until then an operator does it by hand.
 
@@ -489,7 +551,9 @@ Two tables in the control store, bound to the project's owner like the approval,
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
   reserved memory, disk size.
 - `mailboxes`: domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), its
-  id in the VM, and the ids and names of its app passwords. Never a secret.
+  id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
+  is used again, nor a secret.
+- Beside them, the list of needs (§3.1).
 
 **The host's table is the truth and the VM follows.** A change is written there first; a reconciler brings the VM into
 line, and the API says `pending` until it has. Creating a password is the exception, since its answer is the secret: it
@@ -509,7 +573,9 @@ through to the VM.
 | Purge a mailbox, 30 days after its deletion | `x:Account/set` destroy |
 | Create, list, revoke an app password | `x:AppPassword/set`, `/get` without the secret |
 | Use per mailbox, counts | `x:Account/get`: `usedDiskQuota` |
-| Queue length, oldest entry | `x:QueuedMessage/query`, `/get`: no contents |
+| Queue length, oldest entry, recipients | `x:QueuedMessage/query`, `/get`: no contents |
+| Cancel queued mail to outside addresses, only after a restore with the gate closed | `x:QueuedMessage/set` update, taking out those recipients |
+| Read back and delete the host's probe (§3.6, §5.4) | `Email/query`, `/get`, `/set` destroy, for the internal mailbox's id only |
 | Holiday reply (later) | `VacationResponse/set` |
 | Apply settings (first boot, new version) | from the layer's file, by the agent, on loopback |
 
@@ -532,6 +598,7 @@ All under the project's usual authorisation; "admin" is the project's.
 | `GET`, `POST`, `DELETE mailboxes/{addr}/passwords` | `mailbox password add <name>`, `list`, `rm` | admin |
 | `POST mailboxes/{addr}/setup-link` | `mailbox invite <address>` | admin |
 | `POST mailboxes/{addr}/export` | `mailbox export` | admin |
+| `GET mailboxes/{addr}/held` · `POST …/held/deliver` | `mailbox held <address> [--deliver]` | admin |
 | `GET client-settings` | `mailbox settings` | admin |
 | `/admin/mail/planes` … | `mail admin planes`, `limits`, `upgrade`, `grant-platform-domain` | jkbase admin, by token |
 
@@ -541,7 +608,7 @@ message in their inbox whenever a password is made.
 
 The console gets a **Mail** section per project (`sites/console/js/`: `shell.js`, `project.js`, a view and an API
 module). In order: approval state and a request button; domains with each DNS record, its live status and a copy
-button; mailboxes with use, quota, aliases, devices, invite, suspend, delete; sending (caps, use, recent failures);
+button; mailboxes with use, quota, aliases, devices, held mail, invite, suspend, delete; sending (caps, use, recent failures);
 client settings; backups (last good copy); Phase 1's settings. A project not approved sees only the first.
 
 **Approval** is MB2's row, unchanged. **Revoke** stops everything and deletes nothing: new mail gets `550`, client
@@ -606,10 +673,13 @@ The exception:
 
 - **Its own call**, `POST /admin/mail/platform-domain {project}`, with the admin token. The ordinary one is unchanged, so no
   customer input reaches this code.
-- **One row in the store, holding one project.** A second project is refused until the first grant is withdrawn. The grant
-  names project *and* owner and dies with either. It takes the place of the verified-domain row in
-  `binding_in` (`store/mail_domains.rs:151`) for the exact name `<platform>` only. There and not in `binding_valid_in`:
-  the sweep (`mail_domain_sweep.rs:84`) asks `binding_in` directly and would delete the domain and its keys. A test runs the sweep.
+- **One row, holding one project: the `DOMAINS` row of `<platform>` itself**, which nothing else writes, with a new kind, `PlatformMail`. A second
+  project is refused until the first grant is withdrawn. The row names project *and* owner and dies with either. `binding_in`
+  (`store/mail_domains.rs:151`) takes that kind as bound for the exact name `<platform>` only; it never routes. There and not in
+  `binding_valid_in`: the sweep (`mail_domain_sweep.rs:84`) asks `binding_in` directly. A test runs the sweep.
+- **Why that table:** with no row there, an older server's sweep finds the domain unbound and deletes it with its keys. A row of a kind it doesn't
+  know it calls `Indeterminate` and keeps [R], so the keys survive even where the check of §3.1 was got round. It would still take the
+  records out of DNS until the newer build is back, which is why the grant is a need (`platform-mail-domain`) as well.
 - **Apex only.** Sending checks elsewhere allow subdomains of a mail domain (`mail/policy.rs:36`); for this one the address's
   domain must equal the apex. Otherwise the project could write as any customer's `<name>.<platform>`.
 - **Mailboxes only.** `[mail.inbound]` never matches it, so no app, and no catch-all, receives platform mail.
@@ -634,7 +704,9 @@ The exception:
 
 Why `mail.jkbase.app` first: it answers only through the wildcard `*.jkbase.app`. As soon as any name exists below it, the wildcard
 stops covering it, and the send API and unsubscribe pages there go dark. The certificate's `_acme-challenge.mail` record is
-such a name. PR 7 refuses to ask for the certificate until `mail.<platform>` has an address of its own.
+such a name. PR 7 refuses to ask for the certificate until `mail.<platform>` has an address of its own. **A lookup can't tell**, since
+the wildcard answers it too: PR 7 asks the DNS provider's API for an `A` or `AAAA` record of exactly that name, with the token that
+writes the challenge. No such record, no answer, or a provider that can't list: no certificate.
 
 `<suffix>` is the runbook's choice, and `<dom_id>` exists once the domain is added; the command prints the finished list. By hand,
 because our DNS writer refuses the apex by design. `sp=none` matters: without it a later, stricter policy would
@@ -685,7 +757,7 @@ sends it, so assume **the VM is theirs, or an attacker's**.
 - **P0-MBX-4** A client reaches only the project its TLS name belongs to. The id is never re-used. No name, no connection.
 - **P0-MBX-5** Management is reachable only from the host, by the fixed list. No public path leads to `/jmap`.
 - **P0-MBX-6** jkbase never answers `250` for mail to a mailbox that doesn't exist, is full, or belongs to a project whose mail
-  is off; and never drops what it did accept without an operator knowing.
+  is off; and never drops what it did accept without the project's admin having been told twice (§5.4), unless they deleted the mailbox or project.
 - **P0-MBX-7** Message contents and passwords never appear in logs, records of changes, or error texts.
 - **P0-MBX-8** The host never mounts a mail disk or parses a message body outside the sandboxed edge.
 - **P0-MBX-9** Mail as `@<platform>` belongs to one project, granted by a jkbase admin, at the apex only.
@@ -703,6 +775,7 @@ sends it, so assume **the VM is theirs, or an attacker's**.
 | Deleted project's name taken over | Clients use `mbx_id`; tables bound to the owner |
 | Customer writes as the platform | §9; reserved labels |
 | Forged "passed DMARC" header | Every such header removed at the edge |
+| One mailbox's stuck mail blocks its colleagues | Only the host's own probe can shut a project; a quarter of the spool per mailbox (§5.4) |
 | Mail bomb fills the disk | Quota at `RCPT`; disk sized above the sum of quotas; daily cap on received mail |
 | A tenant fills the host's memory | Reserved when enabled, against a budget |
 | Reputation ruined by a hacked mailbox | Caps, gate on `personal` alone, revoke |
@@ -711,7 +784,8 @@ sends it, so assume **the VM is theirs, or an attacker's**.
 ## 12. Tests
 
 Per PR, no VM: unit and store tests; the host's TLS, PROXY and 587 code against a scripted backend, with fuzzing of the 587
-prologue and the path test; the allowlist (every other method refused); the stream's rules on recorded SES events.
+prologue and the path test; the allowlist (every other method refused); the stream's rules on recorded SES events; the start check
+against a build with every name, one missing, and one that doesn't know the flag.
 
 **Stalwart as a plain process**, cheap enough for each layer bake: the script that produced §2. Settings applied twice give
 one result; after a restart no default object is back; every forbidden call from an app password is refused.
@@ -726,7 +800,8 @@ never on a workstation or production, one at a time, cleaned up after. Only for 
 | **Power loss**: cut the VM's disk at random write points under load (dropping unsynced writes), 200 rounds | Every message after its `250` is there and readable. The same run must **fail** with one sync removed, or it proves nothing |
 | Upgrade killed at every step | Old or new, never neither, nothing lost |
 | Disk full, then grown | Refuses, recovers, loses nothing |
-| Restore from the off-site copy | §7's rehearsal, numbers changed, client reads the right mail |
+| Restore from the off-site copy | §7's rehearsal, numbers changed, client reads the right mail. DAV tokens from before and after the copy, and from mid-paging, each lead to a full sync, with and without a write after the restore; the same copy restored twice |
+| One mailbox refused, one full, an alias and a mailbox removed with mail spooled | Colleagues' mail arrives throughout; the held mail arrives once the cause is gone. With the VM dead instead: `451` after an hour, open again after |
 
 **RocksDB comparison:** the same recorded operations on both backends, results compared key by key. For speed, a test-only build
 that syncs RocksDB's commits, on production-like disks, runs alternating. Acceptable: 5 deliveries a second on one connection.
@@ -744,14 +819,14 @@ else's.
 | PR | What | Needs | For |
 |---|---|---|---|
 | 1 | **Exhaustive VM roles**, then keep-warm keyed by VM id. No behaviour change | – | test |
-| 2 | **The host's tables**, mailbox and alias rules, `RCPT` decision, API and CLI for them. Nothing delivers yet | – | test |
+| 2 | **The host's tables**, mailbox and alias rules, `RCPT` decision, API and CLI for them. Nothing delivers yet. The list of needs and the check before each start (§3.1), with no name in it yet | – | test |
 | 3 | **The layer**: bake, settings file, first boot in the agent, process test of §12. Fork: source offer in IMAP, after-restore command (§7) | – | test |
 | 4 | **The `.mail` VM**: role, disk, jail and caps, fence, memory budget, wake and sleep, teardown, re-adoption | 1, 3 | test |
 | 5 | **Management client** and reconciler, app passwords, setup link, header `From` script | 2, 4 | test |
-| 6 | **Inbound**: server's LMTP relay, header removal, room, long outage | 5 | test |
+| 6 | **Inbound**: server's LMTP relay, header removal, room, probe, held and set-aside mail (§5.4). Switches PR 2's table on; server and edge can now do `mailboxes` | 5 | test |
 | 7 | **Client ports**: sockets, TLS names and wildcard certificate, 587 prologue, PROXY, limits | 1; whole path with 4 | test |
 | 8 | **`personal`**, in two PRs. 8a: the stream's reader, records and rules. 8b: admission by VM role, one submission, failure notices, ids both ways | 8a: 2. 8b: 4, 6, 8a | test |
-| 9 | **Platform-domain grant** and reserved labels | 2, 8a | test |
+| 9 | **Platform-domain grant** and reserved labels. The server can now do `platform-mail-domain` | 2, 8a | test |
 | 10 | **DAV through the proxy**, SRV checks, autoconfig, autodiscover, Apple profile | 4 | test (DAV); customers (rest) |
 | 11 | **Console** Mail section | 2, 5 | customers |
 | 12 | **Upgrade** with copy and way back | 4 | customers |
@@ -761,7 +836,8 @@ else's.
 | 16 | Holiday replies | 8b | later |
 
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
-Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted.
+Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on
+the server before 6 or 9 is used.
 
 In rhypedb and the fork:
 
