@@ -295,6 +295,16 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_EDGE_ADDR")]
     pub(crate) mail_edge_addr: Option<std::net::SocketAddr>,
 
+    /// Serve mail programs of the managed mailboxes on 993, 465 and 587 (needs `--tls`). Off: no
+    /// port, no certificate order. Before the first use: docs/mailbox-client-ports.md.
+    #[arg(long, env = "JKBASE_MAILBOX_PORTS")]
+    pub(crate) mailbox_ports: bool,
+
+    /// The three ports, IMAP, submission and submission with STARTTLS, where the server binds
+    /// them itself instead of getting them from systemd.
+    #[arg(long, value_delimiter = ',', num_args = 1, default_values_t = [993u16, 465, 587])]
+    pub(crate) mailbox_port_numbers: Vec<u16>,
+
     /// The platform's own public/uplink IP(s) (comma-separated) — where the proxy /
     /// control API / object-store terminate. Stamped into each VM's `_platform.json` as the
     /// Zone-2 deny-set so a function cannot reach `api.{domain}` (control plane) by IP or

@@ -19,6 +19,7 @@ pub(crate) mod gen_build_ca;
 pub(crate) mod ha;
 pub(crate) mod loops;
 pub(crate) mod mail;
+pub(crate) mod mailbox_ports;
 pub(crate) mod needs;
 pub(crate) mod proxy;
 pub(crate) mod services;

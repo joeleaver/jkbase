@@ -1,0 +1,15 @@
+[Unit]
+Description=jkbase mailboxes: IMAP on %i:993 (socket-activated into jkbase-server)
+# The instance is the server's public IPv4 address. Not 0.0.0.0: on 587 the bridge's address has a
+# socket of its own (jkbase-mail-submission.socket), and a wildcard one beside it can't be bound.
+# Installed by hand, never by a deploy: docs/mailbox-client-ports.md. NO PartOf=, as for the proxy's.
+
+[Socket]
+ListenStream=%i:993
+FreeBind=yes
+FileDescriptorName=mailbox-imaps
+Service=jkbase.service
+Backlog=1024
+
+[Install]
+WantedBy=sockets.target
