@@ -2,12 +2,12 @@
 //! hourly rollup buckets (host-side reads only, see [`crate::metering`]) and hibernates + blocks
 //! projects that exceed their monthly caps.
 
-use crate::hibernate::hibernate_project;
+use crate::hibernate::hibernate_if_free;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::db_reach_target_vm;
 use crate::{metering, vm_identity};
-use jkbase_control::store::{MonthToDate, QuotaStatus, month_start_epoch};
+use jkbase_control::store::{MonthToDate, QuotaStatus, Store, month_start_epoch};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,6 +37,72 @@ fn add_edge_bytes(bw: &mut HashMap<String, (u64, u64)>, edge: HashMap<String, (u
         let e = bw.entry(id).or_default();
         e.0 = e.0.saturating_add(rx);
         e.1 = e.1.saturating_add(tx);
+    }
+}
+
+/// Set or clear `id`'s bandwidth block; returns whether it is blocked now, and so may not run.
+fn enforce_bandwidth_cap(store: &Store, id: &str, now: u64, month_start: u64) -> bool {
+    let cap = store
+        .get_quota(id)
+        .map(|q| q.bandwidth_bytes_per_month)
+        .unwrap_or(u64::MAX);
+    let mtd = store.sum_month_to_date(id, month_start).unwrap_or_default();
+    let used = bandwidth_used(&mtd);
+    let status = store.get_quota_status(id).ok().flatten();
+    let blocked = status.filter(|s| s.bandwidth_blocked);
+
+    if used > cap && blocked.is_none() {
+        // The block FIRST (source of truth for the wake gate), so that a request racing the
+        // hibernation is refused.
+        let _ = store.save_quota_status(&QuotaStatus {
+            project_id: id.to_string(),
+            bandwidth_blocked: true,
+            blocked_reason: Some("monthly bandwidth cap exceeded".to_string()),
+            blocked_at: now,
+            blocked_month: month_start,
+        });
+        tracing::warn!(project = %id, used, cap, "bandwidth cap exceeded; blocking wake");
+        return true;
+    }
+    let Some(status) = blocked else {
+        return false;
+    };
+    // Clear on month rollover (new period) or if usage is back under cap (e.g. an admin raised the
+    // override).
+    if status.blocked_month == month_start && used > cap {
+        return true;
+    }
+    let _ = store.save_quota_status(&QuotaStatus {
+        project_id: id.to_string(),
+        bandwidth_blocked: false,
+        blocked_reason: None,
+        blocked_at: 0,
+        blocked_month: month_start,
+    });
+    tracing::info!(project = %id, "bandwidth block cleared");
+    false
+}
+
+/// Block and hibernate the projects over their monthly bandwidth cap.
+async fn enforce_quotas(
+    platform: &Mutex<PlatformState>,
+    routing: &jkbase_proxy::RoutingTable,
+    shipper: &LogShipper,
+    store: &Store,
+    projects: &[String],
+    now: u64,
+) {
+    let month_start = month_start_epoch(now);
+    for id in projects {
+        if !enforce_bandwidth_cap(store, id, now, month_start) {
+            continue;
+        }
+        // Every tick, not only when the block begins: the VM may have been busy or waking then.
+        let state = platform.lock().await.vm_states.get(id).copied();
+        if state == Some(VmLifecycle::Running) {
+            tracing::warn!(project = %id, "over its bandwidth cap; hibernating");
+            hibernate_if_free(id, platform, routing, shipper, None, None).await;
+        }
     }
 }
 
@@ -127,18 +193,8 @@ pub(crate) async fn metering_loop(
                     { platform.lock().await.vm_states.get(&base) == Some(&VmLifecycle::Running) };
                 if is_running {
                     tracing::warn!(project = %base, "l4 reflection kill-switch: force-hibernating high-ratio/high-entropy flows");
-                    if let Err(e) = hibernate_project(
-                        &base,
-                        platform.clone(),
-                        routing.clone(),
-                        shipper.clone(),
-                        None,
-                        None,
-                    )
-                    .await
-                    {
-                        tracing::error!(project = %base, error = %e, "l4 kill-switch hibernate failed");
-                    }
+                    // One that is busy is still suspected on the next tick.
+                    hibernate_if_free(&base, &platform, &routing, &shipper, None, None).await;
                 }
             }
         }
@@ -269,66 +325,7 @@ pub(crate) async fn metering_loop(
             }
         }
 
-        // --- Quota enforcement (monthly bandwidth cap) ---
-        let month_start = month_start_epoch(now);
-        for id in &projects {
-            let cap = store
-                .get_quota(id)
-                .map(|q| q.bandwidth_bytes_per_month)
-                .unwrap_or(u64::MAX);
-            let mtd = store.sum_month_to_date(id, month_start).unwrap_or_default();
-            let used = bandwidth_used(&mtd);
-            let status = store.get_quota_status(id).ok().flatten();
-            let blocked = status
-                .as_ref()
-                .map(|s| s.bandwidth_blocked)
-                .unwrap_or(false);
-
-            if used > cap && !blocked {
-                // Write the block FIRST (source of truth for the wake gate) so a
-                // request racing the hibernate is refused, then hibernate.
-                let _ = store.save_quota_status(&QuotaStatus {
-                    project_id: id.clone(),
-                    bandwidth_blocked: true,
-                    blocked_reason: Some("monthly bandwidth cap exceeded".to_string()),
-                    blocked_at: now,
-                    blocked_month: month_start,
-                });
-                tracing::warn!(project = %id, used, cap, "bandwidth cap exceeded; hibernating + blocking wake");
-                let is_running =
-                    { platform.lock().await.vm_states.get(id) == Some(&VmLifecycle::Running) };
-                if is_running
-                    && let Err(e) = hibernate_project(
-                        id,
-                        platform.clone(),
-                        routing.clone(),
-                        shipper.clone(),
-                        None,
-                        None,
-                    )
-                    .await
-                {
-                    tracing::error!(project = %id, error = %e, "failed to hibernate over-quota project");
-                }
-            } else if blocked {
-                // Clear on month rollover (new period) or if usage is back under
-                // cap (e.g. an admin raised the override).
-                let stale_month = status
-                    .as_ref()
-                    .map(|s| s.blocked_month != month_start)
-                    .unwrap_or(false);
-                if stale_month || used <= cap {
-                    let _ = store.save_quota_status(&QuotaStatus {
-                        project_id: id.clone(),
-                        bandwidth_blocked: false,
-                        blocked_reason: None,
-                        blocked_at: 0,
-                        blocked_month: month_start,
-                    });
-                    tracing::info!(project = %id, "bandwidth block cleared");
-                }
-            }
-        }
+        enforce_quotas(&platform, &routing, &shipper, &store, &projects, now).await;
 
         // Prune old buckets roughly hourly (60 ticks * 60s).
         if ticks.is_multiple_of(60) {
@@ -345,6 +342,54 @@ pub(crate) async fn metering_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm_test_host::{Host, SOON};
+    use jkbase_control::store::QuotaLimits;
+
+    /// The VM of a project over its cap is hibernated once it is free, though the block came first.
+    #[tokio::test]
+    async fn an_over_quota_vm_that_was_busy_is_hibernated_later() {
+        let h = Host::new();
+        let id = "vmops-a";
+        let reaper = h.run_vm(id).await.dies_when_killed();
+        let p = &h.planes;
+        let store = h.plat().await.store.clone();
+        let cap = |bandwidth_bytes_per_month| {
+            let limits = store.get_quota(id).unwrap();
+            let limits = QuotaLimits {
+                bandwidth_bytes_per_month,
+                ..limits
+            };
+            store.set_quota(id, &limits).unwrap();
+        };
+        cap(10);
+        let now = 1_800_000_000;
+        store.add_usage(id, now, 0, 11, 0, 0, 60).unwrap();
+        let ids = [id.to_string()];
+        let tick = || enforce_quotas(&p.platform, &p.routing, &p.shipper, &store, &ids, now);
+        let blocked = || {
+            store
+                .get_quota_status(id)
+                .unwrap()
+                .unwrap()
+                .bandwidth_blocked
+        };
+
+        let held = h.plat().await.vm_locks.try_lock(id);
+        tokio::time::timeout(SOON, tick())
+            .await
+            .expect("no waiting");
+        assert!(blocked());
+        assert_eq!(h.state(id).await, Some(VmLifecycle::Running));
+        assert!(h.routed(id).await, "it still runs");
+        drop(held);
+        tick().await;
+        h.assert_settled(id).await;
+        reaper.join().unwrap();
+
+        cap(100);
+        tick().await;
+        assert!(!blocked());
+    }
 
     #[test]
     fn edge_bytes_join_the_tap_deltas() {

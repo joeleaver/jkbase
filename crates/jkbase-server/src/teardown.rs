@@ -2,18 +2,18 @@
 //! dedicated DB (and its sibling VM), and the force-stop path every failed lifecycle step falls
 //! back to.
 
-use crate::data_disk::release_data_disk;
 use crate::ha_lease::DISK_LEASE_TTL;
-use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate, unix_now};
+use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::tap::teardown_tap;
 use crate::vm_lock::VmGuard;
 use crate::vm_ops::{TEARDOWN_WAIT, vm_locks};
-use crate::vm_retire::{settled, take_handle};
+use crate::vm_retire::{release_hold, settled, take_handle};
 use crate::vm_runtime::reap_firecracker;
 use crate::{handoff, vm_identity};
 use anyhow::Result;
 use jkbase_control::api::DbDropOutcome;
 use jkbase_control::store::ProjectState;
+use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::SubstrateError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -86,6 +86,7 @@ async fn reap_vm(vm: &VmGuard, platform: &Arc<Mutex<PlatformState>>) -> Result<V
     {
         let mut plat = platform.lock().await;
         plat.vm_states.remove(id);
+        plat.fc_stopping.remove(id);
         // A wake-failure backoff must not carry over to the next owner of the id.
         plat.wake_failures.remove(id);
         let r = plat.store.remove_snapshot_meta(id);
@@ -274,10 +275,17 @@ pub(crate) async fn remove_project_artifacts(
     // recreated same-name project can't inherit the prior tenant's cache (the project id IS
     // the slug). `git/{id}.git` is the push-to-deploy bare repo. `diagnostics/{id}/` holds the
     // agent watchdog's reports, which quote the tenant's console output.
-    let mut dirs: Vec<PathBuf> = ["snapshots", "run", "hosting", "builds", "buildcache", "diagnostics"]
-        .iter()
-        .map(|d| data_dir.join(d).join(project_id))
-        .collect();
+    let mut dirs: Vec<PathBuf> = [
+        "snapshots",
+        "run",
+        "hosting",
+        "builds",
+        "buildcache",
+        "diagnostics",
+    ]
+    .iter()
+    .map(|d| data_dir.join(d).join(project_id))
+    .collect();
     dirs.push(data_dir.join("git").join(format!("{project_id}.git")));
     for path in dirs {
         match tokio::fs::remove_dir_all(&path).await {
@@ -293,91 +301,45 @@ pub(crate) async fn remove_project_artifacts(
     }
 }
 
-/// Centralized force-stop + state reconciliation for a project whose graceful
-/// hibernate could not complete (wedged agent, pause/snapshot timeout, or error).
-/// Idempotent and best-effort: every step is independently fallible-ignored so a
-/// failure in one does not strand the others. After this runs the project is left
-/// as Hibernated-with-no-snapshot, so the next request cold-boots cleanly.
-///
-/// `incarnation`: `Some(n)` when acting for a specific VM (a hibernate that dropped the lock) —
-/// if `n` is no longer current, a newer incarnation (or a teardown) owns the id and this only
-/// settles our own leftover `Hibernating` ([`settle_superseded_hibernate`]): the pkill/TAP-teardown/
-/// token-release below are id-keyed and would hit the NEWER VM. The caller has already stopped its
-/// own FC. `None` = unconditional (the shutdown last resort).
+/// End a hibernation that can't complete (wedged agent, failed or late snapshot, a VM fenced
+/// meanwhile): kill the VM and leave the project `Hibernated` without a snapshot, so that its next
+/// request cold-boots. The caller holds the VM's lock, has dropped its routes and hands over the VM's
+/// `handle`, if there was one. Best-effort: a step that fails doesn't strand the others.
 pub(crate) async fn force_stop_and_cleanup(
-    project_id: &str,
-    platform: &Arc<Mutex<PlatformState>>,
-    incarnation: Option<u64>,
+    vm: &VmGuard,
+    platform: &Mutex<PlatformState>,
+    handle: Option<VmInstance>,
 ) {
-    let mut plat = platform.lock().await;
-    if let Some(n) = incarnation
-        && !plat.vm_incarnations.is_current(project_id, n)
+    let id = vm.id();
+    take_handle(&mut *platform.lock().await, vm);
+    if let Some(mut handle) = handle
+        && let Err(e) = handle.stop().await
     {
-        tracing::warn!(project = %project_id,
-            "VM superseded mid-hibernate; skipping force-stop cleanup of the newer incarnation");
-        settle_superseded_hibernate(&mut plat, project_id);
-        return;
+        tracing::error!(project = %id, error = %e, "force-stop: Firecracker not confirmed dead");
     }
-
-    // The VM handle may already be gone (hibernate_project removes it before the
-    // pause that fails) — stop() it if present, but don't rely on it.
-    if let Some(mut vm) = plat.vms.remove(project_id) {
-        let _ = vm.stop().await;
+    // ANY Firecracker of this VM, before its disk and TAP go: one without a handle, too.
+    if let Err(e) = reap_firecracker(id).await {
+        tracing::error!(project = %id, error = %e, "force-stop: reaping failed");
     }
-    plat.vm_incarnations.retire(project_id);
-    plat.vm_rootfs_hashes.remove(project_id);
-    // The FC is being reaped below — drop its re-adoption record so a later start can't adopt it.
-    // (hibernate_project already removed it before its pause; idempotent if so.)
-    handoff::remove(&plat.data_dir.join("run"), project_id);
+    release_hold(platform, vm).await;
 
-    // Everything id-keyed — the FC kill, the disk release, the TAP teardown — runs UNDER the lock
-    // and BEFORE `Hibernated` is published below: deploy / boot_db_vm / wake treat `Hibernated` as
-    // settled and proceed, so a kill or TAP teardown still pending after it could land on the NEXT
-    // incarnation's FC/TAP (same socket path, same TAP name). Kill first, then release the disk.
-    //
-    // Guarantee the leaked Firecracker process dies even when `vms` had no handle.
-    let _ = tokio::process::Command::new("pkill")
-        // Anchor to the EXACT api-sock path segment (/<id>/firecracker.sock), not an unanchored
-        // `firecracker.*<id>` substring of the whole cmdline: project ids are user-chosen slugs
-        // ([a-z0-9-]), and every FC cmdline carries `--api-sock .../run/<id>/firecracker.sock`, so
-        // a short id like `a` matched as a substring would SIGKILL every tenant's FC host-wide
-        // (cross-tenant kill). `<id>` is a single path segment bounded by `/`, so `/a/` never
-        // matches `/ab/`. A rendered DB VM id (`{id}.db`) carries a `.` — itself an ERE
-        // metacharacter — so `fc_sock_pkill_pattern` escapes every `.` in the id (else `foo.db`
-        // would match `/fooadb/…` and cross-tenant-kill project `fooadb`).
-        .args(["-f", &vm_identity::fc_sock_pkill_pattern(project_id)])
-        .status()
-        .await;
-
-    // Release the data-disk hold so the next wake re-fences.
-    if let Some(token) = plat.disk_tokens.remove(project_id) {
-        let dd = plat.data_disk.clone();
-        let ls = plat.lease.clone();
-        release_data_disk(&dd, &ls, project_id, token).await;
-    }
-
-    // Tear down TAP so cleanup_orphans reconciles consistently on next boot (a
-    // leaked-but-listening process would otherwise read as "reachable" and the
-    // stale allocation would never be reaped). wake re-runs setup_tap.
-    if let Ok(Some(a)) = plat.store.get_vm_allocation(project_id) {
+    // Without its TAP, startup's `cleanup_orphans` can't mistake a leaked process for a VM that is
+    // reachable. A wake sets it up again.
+    let alloc = platform.lock().await.store.get_vm_allocation(id);
+    if let Ok(Some(a)) = alloc {
         let _ = teardown_tap(&a.tap_device).await;
     }
 
-    // Drop any snapshot meta so wake deterministically cold-boots rather than
-    // trying to restore a stale or half-written snapshot.
-    let _ = plat.store.remove_snapshot_meta(project_id);
-
-    // Persisted state -> Hibernated keeps the project's domains routed so the next
-    // request cold-boots cleanly (snapshot is gone, so wake falls through to boot).
-    if let Ok(Some(mut proj)) = plat.store.get_project(project_id) {
+    let mut plat = platform.lock().await;
+    // No stale or half-written snapshot for the next wake to restore.
+    let _ = plat.store.remove_snapshot_meta(id);
+    if let Ok(Some(mut proj)) = plat.store.get_project(id) {
         proj.state = ProjectState::Hibernated;
         let _ = plat.store.update_project(&proj);
     }
-
-    // Never leave it stuck at Hibernating (shared with the idle loop — that would
-    // make wake_project spin and bail on every subsequent request).
+    // Last: a wake takes `Hibernated` for settled.
     plat.vm_states
-        .insert(project_id.to_string(), VmLifecycle::Hibernated);
+        .insert(id.to_string(), VmLifecycle::Hibernated);
 }
 
 #[cfg(test)]
@@ -406,7 +368,9 @@ mod tests {
 
         std::fs::remove_dir_all(disks.join("app.img")).unwrap();
         remove_project_artifacts(&dd, "app").await.unwrap();
-        remove_project_artifacts(&dd, "never-existed").await.unwrap();
+        remove_project_artifacts(&dd, "never-existed")
+            .await
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dd);
     }
 }

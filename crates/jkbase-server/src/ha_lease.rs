@@ -3,8 +3,12 @@
 //! project whose lease it loses, before a survivor can attach.
 
 use crate::handoff;
-use crate::platform::{PlatformState, VmLifecycle};
+use crate::platform::{PlatformState, VmLifecycle, drop_routes};
+use crate::vm_lock::VmGuard;
+use crate::vm_retire::{release_hold, take_handle};
+use crate::vm_runtime::reap_firecracker;
 use anyhow::Result;
+use jkbase_orch::vm::VmInstance;
 use jkbase_substrate::{FenceToken, Lease, SubstrateError};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -155,26 +159,71 @@ pub(crate) async fn leader_election_loop(
 /// Inert on a single node: the node-local FlockLease renew always succeeds while this
 /// process holds the lock, so the fence never trips. Cross-host correctness rides a
 /// distributed lease (EtcdLease) and is exercised by the split-brain test harness.
-pub(crate) async fn disk_fence_loop(platform: Arc<Mutex<PlatformState>>, lease: Arc<dyn Lease>) {
-    // Per-project time of last SUCCESSFUL renew — the clock the etcd lease TTL also runs
-    // on. A disk self-fences once its last success ages past DISK_FENCE_DEADLINE; a genuine
-    // supersession (Fenced) self-fences immediately.
-    let mut last_success: HashMap<String, Instant> = HashMap::new();
+pub(crate) async fn disk_fence_loop(
+    platform: Arc<Mutex<PlatformState>>,
+    routing: jkbase_proxy::RoutingTable,
+    lease: Arc<dyn Lease>,
+) {
+    let mut fence = DiskFence::new(platform, routing, lease);
     loop {
         tokio::time::sleep(DISK_RENEW_INTERVAL).await;
+        fence.tick().await;
+    }
+}
+
+struct DiskFence {
+    platform: Arc<Mutex<PlatformState>>,
+    routing: jkbase_proxy::RoutingTable,
+    lease: Arc<dyn Lease>,
+    /// Per-project time of last SUCCESSFUL renew — the clock the etcd lease TTL also runs
+    /// on. A disk self-fences once its last success ages past DISK_FENCE_DEADLINE; a genuine
+    /// supersession (Fenced) self-fences immediately.
+    last_success: HashMap<String, Instant>,
+    /// Killed while another operation had the VM, and to be cleaned up if that doesn't. Kept here,
+    /// as the backend may renew a lost lease again, and then nothing else tells of the dead VM.
+    killed: HashMap<String, FenceToken>,
+}
+
+impl DiskFence {
+    fn new(
+        platform: Arc<Mutex<PlatformState>>,
+        routing: jkbase_proxy::RoutingTable,
+        lease: Arc<dyn Lease>,
+    ) -> Self {
+        DiskFence {
+            platform,
+            routing,
+            lease,
+            last_success: HashMap::new(),
+            killed: HashMap::new(),
+        }
+    }
+
+    async fn fence(&mut self, project: String, token: FenceToken) {
+        let fenced = self_fence_project(&self.platform, &self.routing, &project, &token).await;
+        if fenced == Fenced::KilledOnly {
+            self.killed.insert(project, token);
+        }
+    }
+
+    async fn tick(&mut self) {
+        for (project, token) in std::mem::take(&mut self.killed) {
+            self.fence(project, token).await;
+        }
         // Snapshot the held tokens, then renew OFF the platform lock — a slow or
         // unreachable lease backend must never block the whole platform.
         let held: Vec<(String, FenceToken)> = {
-            let plat = platform.lock().await;
+            let plat = self.platform.lock().await;
             plat.disk_tokens
                 .iter()
+                .filter(|(k, _)| !self.killed.contains_key(*k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
         let still_held: HashSet<String> = held.iter().map(|(p, _)| p.clone()).collect();
         // Seed last-success for freshly-acquired disks (just fenced + attached).
         for (project, _) in &held {
-            last_success
+            self.last_success
                 .entry(project.clone())
                 .or_insert_with(Instant::now);
         }
@@ -183,7 +232,7 @@ pub(crate) async fn disk_fence_loop(platform: Arc<Mutex<PlatformState>>, lease: 
         // flagged) — and a blackhole partition becomes a prompt transient error.
         let mut set = tokio::task::JoinSet::new();
         for (project, token) in held {
-            let lease = lease.clone();
+            let lease = self.lease.clone();
             set.spawn(async move {
                 let r = match tokio::time::timeout(
                     RENEW_RPC_TIMEOUT,
@@ -202,13 +251,14 @@ pub(crate) async fn disk_fence_loop(platform: Arc<Mutex<PlatformState>>, lease: 
                 Ok(tuple) => tuple,
                 Err(_) => continue, // a renew task panicked; next tick retries
             };
-            let since = last_success
+            let since = self
+                .last_success
                 .get(&project)
                 .copied()
                 .unwrap_or_else(Instant::now);
             match evaluate_renew(&result, since, Instant::now(), DISK_FENCE_DEADLINE) {
                 FenceDecision::Hold => {
-                    last_success.insert(project, Instant::now());
+                    self.last_success.insert(project, Instant::now());
                 }
                 FenceDecision::KeepWaiting => {
                     if let Err(e) = &result {
@@ -217,15 +267,15 @@ pub(crate) async fn disk_fence_loop(platform: Arc<Mutex<PlatformState>>, lease: 
                     }
                 }
                 FenceDecision::FenceNow => {
-                    last_success.remove(&project);
+                    self.last_success.remove(&project);
                     warn!(project = %project, scope = %token.scope,
                           "data-disk lease lost — self-fencing");
-                    self_fence_project(&platform, &project, &token).await;
+                    self.fence(project, token).await;
                 }
             }
         }
         // Forget tracking for disks we no longer hold (torn down / fenced).
-        last_success.retain(|k, _| still_held.contains(k));
+        self.last_success.retain(|k, _| still_held.contains(k));
     }
 }
 
@@ -242,61 +292,78 @@ pub(crate) fn token_still_held(
     tokens.get(project) == Some(token)
 }
 
+/// What [`self_fence_project`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Fenced {
+    /// The token isn't held any more, or the VM is killed and its cleanup at work.
+    Settled,
+    /// Killed, but another operation has the VM: the cleanup is for a later call.
+    KilledOnly,
+}
+
 /// Self-fence one project whose data-disk lease was lost: kill its Firecracker (stop
 /// writes) and detach the disk, so a survivor can safely take over. Guarded on token
 /// identity so a redeploy that rotated the token is never killed.
+///
+/// The kill waits for nothing but the platform lock, whoever has the VM's lock: a deploy or
+/// hibernation holds that for longer than the lease lives. Nor does it wait for the VM's end, which
+/// would hold up the other projects' renewals.
 pub(crate) async fn self_fence_project(
     platform: &Arc<Mutex<PlatformState>>,
+    routing: &jkbase_proxy::RoutingTable,
     project_id: &str,
     lost_token: &FenceToken,
-) {
-    // Take the VM out under the lock, but ONLY if we still hold exactly the lost token.
-    let (vm, data_disk) = {
-        let mut plat = platform.lock().await;
-        if !token_still_held(&plat.disk_tokens, project_id, lost_token) {
-            // Token rotated (redeploy) or already released (teardown) — not ours to fence.
-            return;
-        }
-        // Don't fence a project mid-transition: an in-flight hibernate owns the VM handle
-        // (so we can neither kill it nor safely detach the loop device its FC still maps),
-        // and wake re-fences on its own. We cannot act here; during the transition a
-        // survivor is instead held off by the attach-time storage fence (LocalLoop liveness
-        // / Ceph blocklist on `attach_rwo`) until the op releases the token, after which the
-        // next tick self-fences if still lost. (A genuine loss is NOT dropped — FenceNow
-        // recurs every tick and bypasses the deadline.) NB the guest may still be writing
-        // in hibernate's brief pre-pause window, so this is defense-in-depth deferral, not
-        // a "no writes" guarantee — the storage-layer fence is the actual backstop.
-        if matches!(
-            plat.vm_states.get(project_id),
-            Some(VmLifecycle::Hibernating) | Some(VmLifecycle::Waking)
-        ) {
-            return;
-        }
-        // Whoever holds the VM's lock and took its handle is stopping it already, and releases the
-        // disk once it is dead: detaching it now would be under a live Firecracker.
-        if !plat.vms.contains_key(project_id) && plat.vm_locks.try_lock(project_id).is_none() {
-            return;
-        }
-        tracing::error!(project = %project_id, scope = %lost_token.scope, epoch = lost_token.epoch,
-               "DATA-DISK LEASE LOST — self-fencing: killing Firecracker before any survivor attaches");
-        // Drop our claim first so no other path still treats us as the holder. Remove the
-        // re-adoption record too: the FC is about to be killed, so a future start must NOT
-        // re-adopt it (it'll cold-boot once the lease situation clears).
-        plat.disk_tokens.remove(project_id);
-        handoff::remove(&plat.data_dir.join("run"), project_id);
-        plat.vm_states.remove(project_id);
-        plat.vm_incarnations.retire(project_id);
-        plat.vm_rootfs_hashes.remove(project_id);
-        (plat.vms.remove(project_id), plat.data_disk.clone())
-    };
-    // Kill the FC HARD — the safety action — before anything slow.
-    if let Some(mut vm) = vm
-        && let Err(e) = vm.stop().await
-    {
-        tracing::error!(project = %project_id, error = %e, "self-fence: failed to kill Firecracker");
+) -> Fenced {
+    let mut plat = platform.lock().await;
+    // The token leaves the map once the VM that wrote under it is dead, and before the next one
+    // starts: while it is there, the Firecrackers known here are the ones to kill.
+    if !token_still_held(&plat.disk_tokens, project_id, lost_token) {
+        // Token rotated (redeploy) or already released (teardown) — not ours to fence.
+        return Fenced::Settled;
     }
-    // Best-effort detach so the survivor's attach is unblocked (the lease is already lost).
-    let _ = data_disk.detach(project_id).await;
+    tracing::error!(project = %project_id, scope = %lost_token.scope, epoch = lost_token.epoch,
+           "DATA-DISK LEASE LOST — self-fencing: killing Firecracker before any survivor attaches");
+    let running = plat.vms.get(project_id).and_then(VmInstance::process);
+    let stopping = plat.fc_stopping.get(project_id).copied();
+    for fc in running.into_iter().chain(stopping) {
+        fc.kill();
+    }
+    // Tells a hibernation at work that its snapshot is worthless. No later start may re-adopt it.
+    plat.vm_incarnations.retire(project_id);
+    handoff::remove(&plat.data_dir.join("run"), project_id);
+
+    // A wake doesn't hold the lock while it boots.
+    let waking = plat.vm_states.get(project_id) == Some(&VmLifecycle::Waking);
+    let vm = plat.vm_locks.try_lock(project_id).filter(|_| !waking);
+    let Some(vm) = vm else {
+        return Fenced::KilledOnly;
+    };
+    let handle = take_handle(&mut plat, &vm);
+    // No state, no routes: the next request goes through a wake, which queues for the VM's lock.
+    plat.vm_states.remove(project_id);
+    drop_routes(&plat, routing, project_id).await;
+    drop(plat);
+    tokio::spawn(clean_up_fenced(platform.clone(), vm, handle));
+    Fenced::Settled
+}
+
+/// The end of a fenced VM: once it is dead, let go of the disk, for the survivor's attach.
+async fn clean_up_fenced(
+    platform: Arc<Mutex<PlatformState>>,
+    vm: VmGuard,
+    handle: Option<VmInstance>,
+) {
+    let id = vm.id();
+    if let Some(mut handle) = handle
+        && let Err(e) = handle.stop().await
+    {
+        tracing::error!(project = %id, error = %e, "self-fence: Firecracker not confirmed dead");
+    }
+    // One without a handle, too.
+    if let Err(e) = reap_firecracker(id).await {
+        tracing::error!(project = %id, error = %e, "self-fence: reaping failed");
+    }
+    release_hold(&platform, &vm).await;
 }
 
 /// Data-disk lease TTL — the failover horizon. With the node-local FlockLease it is moot
@@ -610,3 +677,7 @@ mod tests {
         assert!(!token_still_held(&tokens, "p", &tok("p", 1)));
     }
 }
+
+#[cfg(test)]
+#[path = "self_fence_tests.rs"]
+mod self_fence_tests;

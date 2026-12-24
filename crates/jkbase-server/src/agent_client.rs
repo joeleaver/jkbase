@@ -12,6 +12,15 @@ use tracing::info;
 /// The port the guest agent serves its control endpoints (and tenant HTTP) on.
 pub(crate) const AGENT_PORT: u16 = 80;
 
+fn agent_addr(ip: &str) -> String {
+    // A test's agent can't have port 80: its address comes with one.
+    #[cfg(test)]
+    if ip.contains(':') {
+        return ip.to_string();
+    }
+    format!("{ip}:{AGENT_PORT}")
+}
+
 /// One request to the agent at `addr` (`ip:port`) for `path`: connect, send, return the response
 /// head. Unbounded — every caller wraps it in its own timeout.
 async fn agent_call(
@@ -36,7 +45,7 @@ async fn agent_call(
 /// TCP handshake but never answers, so a bare TCP connect is NOT sufficient — we
 /// must hit `/_jkbase/health` and bound it with a timeout.
 pub(crate) async fn agent_alive(ip: &str) -> bool {
-    agent_alive_at(&format!("{ip}:{AGENT_PORT}")).await
+    agent_alive_at(&agent_addr(ip)).await
 }
 
 async fn agent_alive_at(addr: &str) -> bool {
@@ -55,7 +64,7 @@ async fn agent_alive_at(addr: &str) -> bool {
 /// pre-versioning agent (every survivor during this rollout), which the caller treats as
 /// compatible. See [`jkbase_common::AGENT_PROTOCOL_VERSION`].
 pub(crate) async fn agent_protocol_version(ip: &str) -> Option<u32> {
-    agent_protocol_version_at(&format!("{ip}:{AGENT_PORT}")).await
+    agent_protocol_version_at(&agent_addr(ip)).await
 }
 
 async fn agent_protocol_version_at(addr: &str) -> Option<u32> {
@@ -73,11 +82,10 @@ async fn agent_protocol_version_at(addr: &str) -> Option<u32> {
 }
 
 /// Ask the agent to flush the guest's dirty pages before its VM is stopped. Best-effort and
-/// bounded: callers hold the platform lock across it, and a wedged agent whose accept backlog is
-/// full leaves the connect's SYN unanswered — unbounded, that held every wake and deploy on the
-/// host for the kernel's ~2 min of SYN retries (2026-12-11, pimble's restart).
+/// bounded: callers hold the VM's lock across it, and a wedged agent whose accept backlog is full
+/// leaves the connect's SYN unanswered — unbounded, for the kernel's ~2 min of SYN retries.
 pub(crate) async fn sync_agent(ip: &str) {
-    sync_agent_at(&format!("{ip}:{AGENT_PORT}")).await
+    sync_agent_at(&agent_addr(ip)).await
 }
 
 async fn sync_agent_at(addr: &str) {
@@ -98,7 +106,7 @@ const SYNC_BUDGET: Duration = Duration::from_secs(10);
 /// clock is frozen at snapshot time — corrects instantly instead of on chrony's
 /// next poll. Best-effort and bounded: a clock nudge must never block a wake.
 pub(crate) async fn resync_clock_agent(ip: &str) {
-    resync_clock_agent_at(&format!("{ip}:{AGENT_PORT}")).await
+    resync_clock_agent_at(&agent_addr(ip)).await
 }
 
 async fn resync_clock_agent_at(addr: &str) {

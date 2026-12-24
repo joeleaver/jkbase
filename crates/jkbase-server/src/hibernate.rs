@@ -1,185 +1,159 @@
 //! Hibernation: drop a running VM's routes, snapshot it (or force-stop it when its agent is wedged
-//! or the snapshot fails), release its data disk, and leave it wakeable. Races with a concurrent
-//! redeploy, teardown or self-fence are settled through the VM incarnation marker.
+//! or the snapshot fails), release its data disk, and leave it wakeable. All of it under the VM's
+//! lock ([`crate::vm_lock`]), and what waits for the guest or its Firecracker without the platform
+//! lock.
 
 use crate::agent_client::agent_alive;
-use crate::data_disk::release_data_disk;
 use crate::log_shipper::LogShipper;
-use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate};
+use crate::platform::{PlatformState, VmLifecycle, drop_routes};
 use crate::snapshot_single_use::{new_snapshot_dir, publish_snapshot, snapshots_root};
 use crate::teardown::force_stop_and_cleanup;
+use crate::vm_lock::VmGuard;
+use crate::vm_retire::{take_hold, take_running};
 use crate::{handoff, vm_identity};
-use anyhow::Result;
 use jkbase_control::store::{ProjectState, SnapshotMeta};
+use jkbase_proxy::db_relay::DbRelayRegistry;
+use jkbase_proxy::l4_plane::L4Plane;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::info;
 
-pub(crate) async fn hibernate_project(
+/// [`hibernate_project`] for the loops that serve every app: they don't wait for a VM another
+/// operation has. Returns whether it was free; a caller that insists tries again on its next tick.
+pub(crate) async fn hibernate_if_free(
     project_id: &str,
-    platform: Arc<Mutex<PlatformState>>,
-    routing: jkbase_proxy::RoutingTable,
-    shipper: Arc<LogShipper>,
+    platform: &Mutex<PlatformState>,
+    routing: &jkbase_proxy::RoutingTable,
+    shipper: &LogShipper,
+    db_registry: Option<&Arc<DbRelayRegistry>>,
+    l4_plane: Option<&Arc<L4Plane>>,
+) -> bool {
+    let vm = platform.lock().await.vm_locks.try_lock(project_id);
+    let Some(vm) = vm else {
+        info!(project = %project_id, "busy, not hibernated now");
+        return false;
+    };
+    hibernate_project(&vm, platform, routing, shipper, db_registry, l4_plane).await;
+    true
+}
+
+/// Hibernate the VM `vm` is the lock of. One that isn't `Running` (any more) is left as it is.
+pub(crate) async fn hibernate_project(
+    vm: &VmGuard,
+    platform: &Mutex<PlatformState>,
+    routing: &jkbase_proxy::RoutingTable,
+    shipper: &LogShipper,
     // Idle-path callers pass the DB relay registry + L4 plane so we can re-check for a LIVE
     // managed-DB relay / L4 established flow UNDER the platform lock (§5/§3(d)); shutdown/quota
     // callers pass `None` — those paths hibernate regardless (relays are force-closed on drain;
     // over-quota must win).
-    db_registry: Option<&Arc<jkbase_proxy::db_relay::DbRelayRegistry>>,
-    l4_plane: Option<&Arc<jkbase_proxy::l4_plane::L4Plane>>,
-) -> Result<()> {
+    db_registry: Option<&Arc<DbRelayRegistry>>,
+    l4_plane: Option<&Arc<L4Plane>>,
+) {
+    let project_id = vm.id();
     let mut plat = platform.lock().await;
 
-    match plat.vm_states.get(project_id) {
-        Some(VmLifecycle::Running) => {
-            // §5: re-check under the platform lock that no live DB relay appeared since the
-            // idle loop's UNLOCKED conn_count read (db_ingress reserves the relay before its
-            // wake, so a racing connection is already counted here) — otherwise a byte-silent
-            // realtime subscription would be hibernated out from under itself. A relay that
-            // slips in during this function's own critical section instead fails its bounded
-            // connect and the client retries, waking the VM cleanly.
-            if db_registry
-                .map(|r| r.conn_count(vm_identity::base_project_id(project_id)) > 0)
-                .unwrap_or(false)
-            {
-                return Ok(());
-            }
-            // §3(d): symmetric L4 re-check — an ESTABLISHED L4 flow that promoted since the idle
-            // loop's unlocked read keeps the VM warm, so a live UDP session isn't snapshotted
-            // mid-stream. Provisional flows deliberately don't count (they can't pin warm).
-            if l4_plane
-                .map(|p| p.conn_count(vm_identity::base_project_id(project_id)) > 0)
-                .unwrap_or(false)
-            {
-                return Ok(());
-            }
-            plat.vm_states
-                .insert(project_id.to_string(), VmLifecycle::Hibernating);
-        }
-        _ => anyhow::bail!("project {project_id} is not running"),
+    // The caller may have waited for the VM's lock: another hibernation, a deploy that failed or a
+    // delete may have come first, and a wake that boots doesn't hold it.
+    if plat.vm_states.get(project_id) != Some(&VmLifecycle::Running) {
+        return;
     }
-
-    // Remove from the routes fast-path first (new requests will trigger wake).
-    // Leave the domain map intact so hibernated hosts still resolve + wake.
-    {
-        let mut table = routing.write().await;
-        table.remove(project_id);
-        if let Ok(domains) = plat.store.list_active_domains_for_project(project_id) {
-            for d in &domains {
-                table.remove(&d.host);
-            }
-        }
+    let base = vm_identity::base_project_id(project_id);
+    // §5: re-check under the platform lock that no live DB relay appeared since the idle loop's
+    // UNLOCKED conn_count read (db_ingress reserves the relay before its wake, so a racing
+    // connection is already counted here) — otherwise a byte-silent realtime subscription would be
+    // hibernated out from under itself. A relay that slips in during this function's own critical
+    // section instead fails its bounded connect and the client retries, waking the VM cleanly.
+    if db_registry.is_some_and(|r| r.conn_count(base) > 0) {
+        return;
     }
+    // §3(d): symmetric L4 re-check — an ESTABLISHED L4 flow that promoted since the idle loop's
+    // unlocked read keeps the VM warm, so a live UDP session isn't snapshotted mid-stream.
+    // Provisional flows deliberately don't count (they can't pin warm).
+    if l4_plane.is_some_and(|p| p.conn_count(base) > 0) {
+        return;
+    }
+    plat.vm_states
+        .insert(project_id.to_string(), VmLifecycle::Hibernating);
+    // The routes first: new requests trigger a wake.
+    drop_routes(&plat, routing, project_id).await;
 
-    let mut vm = match plat.vms.remove(project_id) {
-        Some(vm) => vm,
-        None => {
-            plat.vm_states
-                .insert(project_id.to_string(), VmLifecycle::Running);
-            anyhow::bail!("no VM instance for {project_id}");
-        }
-    };
-    // Pin the incarnation we're hibernating: we drop the lock below for the pause+snapshot, and
-    // every later state write (here and in `force_stop_and_cleanup`) is gated on it still being
-    // current — a supersede in that window owns the id's state from then on, not us.
-    let incarnation = plat.vm_incarnations.capture(project_id);
+    // A self-fence doesn't wait for the VM's lock: no marker any more says that it killed the VM.
+    let incarnation = plat.vm_incarnations.current(project_id);
+    let handle = take_running(&mut plat, vm);
 
     // VM re-adoption §6/R4: remove the handoff record FIRST — before the pause below — so even a
     // SIGKILL of this server mid-snapshot can't leave a PAUSED FC that the next start would
-    // re-adopt as "running" (the paused-FC-resurrection hole). Decoupled from the disk_tokens
-    // clear, which is in the SECOND lock after the pause. The teardown paths that have no pause
-    // (force-stop / self-fence / teardown) remove it beside their disk_tokens clear instead.
+    // re-adopt as "running" (the paused-FC-resurrection hole).
     handoff::remove(&plat.data_dir.join("run"), project_id);
 
     // A fresh directory per hibernation, never a previous snapshot's (see
     // [`crate::snapshot_single_use`]): a restored guest may still map the last one's mem file.
     let snapshot_root = snapshots_root(&plat.data_dir, project_id);
     let snapshot_dir = new_snapshot_dir(&snapshot_root);
-    let agent_ip = plat
-        .store
-        .get_vm_allocation(project_id)
-        .ok()
-        .flatten()
-        .map(|a| a.ip);
+    let alloc = plat.store.get_vm_allocation(project_id).ok().flatten();
     drop(plat);
+
+    let (mut fc, incarnation) = match (handle, incarnation) {
+        (Some(fc), Some(incarnation)) => (fc, incarnation),
+        (handle, _) => {
+            // `Running` without a live VM, under its lock: left by a panic or a fence.
+            tracing::error!(project = %project_id, "no live VM to hibernate; cleaning up");
+            force_stop_and_cleanup(vm, platform, handle).await;
+            return;
+        }
+    };
 
     // Pre-pause wedge detection: if the agent is unreachable/wedged, skip the
     // flush + pause/snapshot entirely and go straight to a clean force-stop. A
     // wedged guest can't complete a Firecracker Pause+snapshot anyway, and
     // attempting it is what produces the "failed to pause VM" stall.
-    let wedged = match &agent_ip {
-        Some(ip) => !agent_alive(ip).await,
-        None => true, // no allocation/ip -> nothing to pause cleanly
+    let agent_ip = match alloc {
+        Some(a) if agent_alive(&a.ip).await => a.ip,
+        _ => {
+            tracing::warn!(project = %project_id, "agent unreachable/wedged, force-stopping instead of hibernating");
+            force_stop_and_cleanup(vm, platform, Some(fc)).await;
+            return;
+        }
     };
-    if wedged {
-        tracing::warn!(project = %project_id, "agent unreachable/wedged, force-stopping instead of hibernating");
-        // Kill OUR FC synchronously-to-death first (as the snapshot-failure arms do): the cleanup
-        // below finds no `vms` handle (we took it) and stands down entirely if we've been
-        // superseded, so it can't be relied on to reap this FC — and a bare drop() of an Adopted
-        // survivor wouldn't kill it at all.
-        let _ = vm.stop().await;
-        force_stop_and_cleanup(project_id, &platform, Some(incarnation)).await;
-        return Ok(());
-    }
 
     // Final flush of the agent's buffer before we pause it. Bounded so a wedged
     // agent (that passed the probe but then stalls) can't block shutdown.
-    if let Some(ip) = &agent_ip {
-        let _ = tokio::time::timeout(Duration::from_secs(3), shipper.ship(project_id, ip)).await;
-    }
+    let last_logs = shipper.ship(project_id, &agent_ip);
+    let _ = tokio::time::timeout(Duration::from_secs(3), last_logs).await;
 
     // Bound pause+snapshot so one bad VM can't stall the drain of the rest. The
     // budget is generous because snapshotting a 1 GiB mem file is legit slow I/O
     // (Pause itself is sub-second). Any timeout or error -> clean force-stop.
-    let (snapshot_path, mem_file_path) = match tokio::time::timeout(
-        Duration::from_secs(60),
-        vm.hibernate(&snapshot_dir),
-    )
-    .await
-    {
+    let snapshot = tokio::time::timeout(Duration::from_secs(60), fc.hibernate(&snapshot_dir));
+    let (snapshot_path, mem_file_path) = match snapshot.await {
         Ok(Ok(paths)) => paths,
-        Ok(Err(e)) => {
-            tracing::error!(project = %project_id, error = %e, "hibernate failed, force-stopping");
-            // stop() is synchronous-to-death for BOTH variants; a bare drop() would NOT kill an
-            // Adopted survivor (its Drop is a no-op), leaving force_stop to detach the loop under a
-            // live FC. Kill here so the FC is gone before force_stop releases the disk.
-            let _ = vm.stop().await;
-            force_stop_and_cleanup(project_id, &platform, Some(incarnation)).await;
-            return Ok(());
-        }
-        Err(_elapsed) => {
-            tracing::error!(project = %project_id, "hibernate timed out (VM wedged), force-stopping");
-            let _ = vm.stop().await;
-            force_stop_and_cleanup(project_id, &platform, Some(incarnation)).await;
-            return Ok(());
+        failed => {
+            let why = match failed {
+                Ok(Err(e)) => format!("{e:#}"),
+                _ => "timed out (VM wedged)".into(),
+            };
+            tracing::error!(project = %project_id, error = %why, "hibernate failed, force-stopping");
+            force_stop_and_cleanup(vm, platform, Some(fc)).await;
+            return;
         }
     };
 
     let mut plat = platform.lock().await;
-
-    // Superseded mid-snapshot (redeploy / teardown / self-fence retired our incarnation while the
-    // lock was down): the id's disk token, VM handle, lifecycle and snapshot meta are no longer
-    // ours. Our FC is already dead (hibernate kills it), so touch nothing else — releasing the token
-    // would detach a newer live FC's disk, and `Hibernated` + this snapshot would clobber its
-    // `Running` and later restore stale RAM against its disk. The snapshot files we just wrote
-    // are inert without meta (a wake only restores via meta); the next hibernate collects them.
+    // Fenced meanwhile: the disk's lease is lost and another host may write it, so this RAM must
+    // never be restored against it. The files are inert without a record; the next hibernation
+    // collects them.
     if !plat.vm_incarnations.is_current(project_id, incarnation) {
-        tracing::warn!(project = %project_id,
-            "VM superseded mid-hibernate; leaving the newer incarnation's state untouched");
-        settle_superseded_hibernate(&mut plat, project_id);
-        return Ok(());
+        drop(plat);
+        tracing::warn!(project = %project_id, "VM fenced mid-hibernate; its snapshot is dropped");
+        force_stop_and_cleanup(vm, platform, None).await;
+        return;
     }
-
-    // The VM is down (hibernate killed the FC); release its data-disk hold NOW —
-    // before persisting snapshot meta — so a persistence error can't leak the lease
-    // (which would wedge the project in Hibernating + LeaseHeld on the next wake). The
-    // image file persists; the next wake re-fences + the restore patches the drive.
-    if let Some(token) = plat.disk_tokens.remove(project_id) {
-        let dd = plat.data_disk.clone();
-        let ls = plat.lease.clone();
-        release_data_disk(&dd, &ls, project_id, token).await;
-    }
-
+    // The VM is down (hibernate killed the FC). Its hold goes in the same breath as that check: a
+    // fence after it finds no token.
+    let hold = take_hold(&mut plat, vm);
+    plat.vm_incarnations.retire(project_id);
     // Stamp the snapshot with what the restore will byte-depend on: the rootfs the VM was
     // ACTUALLY mapped against (NOT the process's current hash — a restored-then-rehibernated VM
     // runs the OLD blob), and the deployment version (gates the metadata image + layers, which
@@ -187,12 +161,19 @@ pub(crate) async fn hibernate_project(
     // the next wake ⇒ non-viable ⇒ fail open to a clean cold boot. Drop the per-VM hash now: the
     // VM is down.
     let base_rootfs_hash = plat.vm_rootfs_hashes.remove(project_id);
+    let store = plat.store.clone();
+    drop(plat);
+
+    // Before the snapshot's record, so that a failure there can't leak the lease (which would fail
+    // the next wake on LeaseHeld). The image file persists; the next wake re-fences + the restore
+    // patches the drive.
+    hold.release().await;
+
     // Version-gate token from the BASE project (a DB VM has no project row of its own), so a DB
     // VM's snapshot is stamped with — and on wake compared against — the same deploy version its
     // metadata image was built at, keeping fast-restore viable within a deploy version.
-    let deployment_version = plat
-        .store
-        .get_project(vm_identity::base_project_id(project_id))
+    let deployment_version = store
+        .get_project(base)
         .ok()
         .flatten()
         .and_then(|p| p.current_version);
@@ -215,11 +196,12 @@ pub(crate) async fn hibernate_project(
         deployment_version,
     };
     // Past this point the FC is dead and its disk released, so a store error must not strand the
-    // id in `Hibernating` (wakes would time out on it; deploys + boot_db_vm would wait it out and
-    // fail): `publish_snapshot` fails OPEN — no snapshot meta ⇒ the next wake cold-boots — and we
-    // still settle below. It also collects every older snapshot directory of this VM.
-    publish_snapshot(&plat.store, &snapshot_root, &meta).await;
+    // id in `Hibernating` (wakes would time out on it): `publish_snapshot` fails OPEN — no snapshot
+    // meta ⇒ the next wake cold-boots — and we still settle below. It also collects every older
+    // snapshot directory of this VM.
+    publish_snapshot(&store, &snapshot_root, &meta).await;
 
+    let mut plat = platform.lock().await;
     if let Ok(Some(mut proj)) = plat.store.get_project(project_id) {
         proj.state = ProjectState::Hibernated;
         // A conflict (deleted / re-registered since the read) is dropped: never recreate the row.
@@ -231,14 +213,17 @@ pub(crate) async fn hibernate_project(
     // Keep TAP device and VmAllocation for fast restore
     plat.vm_states
         .insert(project_id.to_string(), VmLifecycle::Hibernated);
-    plat.vm_incarnations.retire(project_id);
 
     info!(project = %project_id, "VM hibernated");
-    Ok(())
 }
 
 #[cfg(test)]
+#[path = "hibernate_tests.rs"]
+mod races;
+
+#[cfg(test)]
 mod tests {
+    use crate::data_disk::release_data_disk;
     use crate::db_vm::boot_db_vm;
     use crate::ha_lease::DISK_LEASE_TTL;
     use crate::platform::Incarnations;
@@ -259,8 +244,7 @@ mod tests {
     use std::path::PathBuf;
 
     /// On-box, real Firecracker: a dedicated-DB redeploy (`boot_db_vm`) lands while the DB VM is
-    /// mid-`hibernate_project` (lock dropped, paused FC still mapping the disk). Whatever order the
-    /// two settle in, the result must be ONE coherent incarnation: the new DB VM `Running`, its VM
+    /// mid-`hibernate_project` (paused FC still mapping the disk), and waits for its lock. The result must be ONE coherent incarnation: the new DB VM `Running`, its VM
     /// handle + disk token present, that token still the live lease holder, the disk attached
     /// exactly once, exactly one FC for the id, its agent serving, and no snapshot meta that a
     /// later wake could restore over it. Pre-fix this broke: the supersede released the paused
@@ -369,6 +353,7 @@ mod tests {
             vm_states: HashMap::new(),
             vm_incarnations: Incarnations::default(),
             vm_locks: Default::default(),
+            fc_stopping: HashMap::new(),
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),
             store,
@@ -425,7 +410,7 @@ mod tests {
                         (platform.clone(), routing.clone(), shipper.clone());
                     let db_id = db_id.clone();
                     async move {
-                        hibernate_project(&db_id, platform, routing, shipper, None, None).await
+                        hibernate_if_free(&db_id, &platform, &routing, &shipper, None, None).await
                     }
                 });
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -481,9 +466,9 @@ mod tests {
             // Then the DB VM must still hibernate + WAKE normally (the reach plane's path): a
             // settled hibernate leaves a snapshot, and `wake_project_inner` on the `.db` id brings
             // it back Running — on main this aborted every DB-VM wake as "deleted".
-            hibernate_project(&db_id, platform.clone(), routing.clone(), shipper.clone(), None, None)
-                .await
-                .map_err(|e| format!("final hibernate: {e:#}"))?;
+            if !hibernate_if_free(&db_id, &platform, &routing, &shipper, None, None).await {
+                return Err("final hibernate: busy".into());
+            }
             {
                 let plat = platform.lock().await;
                 let st = plat.vm_states.get(&db_id).copied();
@@ -529,16 +514,7 @@ mod tests {
                     return Err(format!("wake {wake}: incoherent DB VM"));
                 }
                 if wake == 1 {
-                    hibernate_project(
-                        &db_id,
-                        platform.clone(),
-                        routing.clone(),
-                        shipper.clone(),
-                        None,
-                        None,
-                    )
-                    .await
-                    .map_err(|e| format!("re-hibernate: {e:#}"))?;
+                    hibernate_if_free(&db_id, &platform, &routing, &shipper, None, None).await;
                 }
             }
             Ok(())

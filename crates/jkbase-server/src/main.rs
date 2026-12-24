@@ -71,6 +71,8 @@ mod vm_lock;
 mod vm_ops;
 mod vm_retire;
 mod vm_runtime;
+#[cfg(test)]
+mod vm_test_host;
 mod wake;
 mod wake_commit;
 mod wake_vm;
@@ -269,6 +271,7 @@ async fn async_main() -> Result<()> {
         vm_rootfs_hashes: HashMap::new(),
         wake_failures: HashMap::new(),
         vm_locks: Default::default(),
+        fc_stopping: HashMap::new(),
         store: store.clone(),
         firecracker_bin: args
             .fc_dir
@@ -289,6 +292,7 @@ async fn async_main() -> Result<()> {
 
     boot::ha::spawn_cluster_loops(
         &platform,
+        &routing_table,
         lease_for_ha,
         host_id_for_ha,
         is_leader,

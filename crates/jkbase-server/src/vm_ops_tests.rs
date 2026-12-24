@@ -3,156 +3,9 @@
 //! die. The deploys end at their missing `live` tree, past the old VM's end and before any TAP.
 
 use super::*;
-use crate::adoption::proc_starttime;
-use crate::ha_lease::{DISK_LEASE_TTL, self_fence_project};
-use crate::log_shipper::LogShipper;
-use crate::wake_vm::wake_project_inner;
-use jkbase_control::logstore::LogStore;
-use jkbase_control::store::{Project, ProjectState, SnapshotMeta, Store};
-use jkbase_orch::vm::VmInstance;
-use std::process::Child;
-use std::time::Instant;
-
-const SOON: Duration = Duration::from_millis(300);
-
-/// Stands in for a Firecracker, dead only once this is dropped.
-struct StandIn(Child);
-
-impl Drop for StandIn {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-struct Host {
-    planes: Planes,
-    dir: tempfile::TempDir,
-}
-
-fn project(id: &str) -> Project {
-    Project {
-        id: id.into(),
-        name: id.into(),
-        tenant_id: None,
-        current_version: Some(1),
-        state: ProjectState::Active,
-        vm_ip: None,
-        domains: vec![],
-        generation: None,
-        offsite_backup: false,
-    }
-}
-
-impl Host {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("db.redb")).unwrap();
-        for id in ["vmops-a", "vmops-b"] {
-            store.create_project(&project(id)).unwrap();
-        }
-        let logs = dir.path().join("logs");
-        let planes = Planes {
-            platform: Arc::new(Mutex::new(PlatformState::for_test(dir.path(), store))),
-            routing: Default::default(),
-            domains: Default::default(),
-            shipper: LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json")),
-        };
-        Host { planes, dir }
-    }
-
-    /// A Running VM with a leased disk.
-    async fn run_vm(&self, id: &str) -> StandIn {
-        let child = std::process::Command::new("sleep")
-            .arg("600")
-            .spawn()
-            .unwrap();
-        let started = proc_starttime(child.id()).unwrap();
-        let run = self.dir.path().join("run");
-        let mut plat = self.planes.platform.lock().await;
-        let token = plat.lease.acquire(id, "test-host", DISK_LEASE_TTL).await;
-        plat.disk_tokens.insert(id.into(), token.unwrap());
-        let vm = VmInstance::adopt(id, &run, child.id(), started, None);
-        plat.vms.insert(id.into(), vm);
-        plat.vm_states.insert(id.into(), VmLifecycle::Running);
-        plat.vm_incarnations.commit(id);
-        std::fs::write(self.image(id), b"disk").unwrap();
-        self.make_tree(id);
-        StandIn(child)
-    }
-
-    /// The project's directory, without a `live`.
-    fn make_tree(&self, id: &str) {
-        std::fs::create_dir_all(self.dir.path().join("hosting").join(id)).unwrap();
-    }
-
-    fn image(&self, id: &str) -> std::path::PathBuf {
-        self.dir.path().join("data-disks").join(format!("{id}.img"))
-    }
-
-    fn deploy(&self, id: &str) -> impl Future<Output = Result<()>> + Send + 'static {
-        deploy(self.planes.clone(), id.into(), DeployCommit::unobserved())
-    }
-
-    fn teardown(&self, id: &str) -> impl Future<Output = Result<()>> + Send + 'static {
-        teardown(self.planes.platform.clone(), id.into())
-    }
-
-    fn drop_db(&self, id: &str) -> impl Future<Output = Result<DbDropOutcome>> + Send + 'static {
-        drop_dedicated_db(self.planes.platform.clone(), id.into())
-    }
-
-    async fn wake(&self, id: &str) -> Result<String> {
-        let p = self.planes.clone();
-        wake_project_inner(id, p.platform, p.routing, p.domains, p.shipper).await
-    }
-
-    async fn plat(&self) -> MutexGuard<'_, PlatformState> {
-        let lock = self.planes.platform.lock();
-        tokio::time::timeout(Duration::from_secs(1), lock)
-            .await
-            .expect("the platform lock is held up")
-    }
-
-    async fn state(&self, id: &str) -> Option<VmLifecycle> {
-        self.plat().await.vm_states.get(id).copied()
-    }
-
-    /// Until the operation on `id` has taken the VM's handle, and so waits for its end.
-    async fn stopping(&self, id: &str) {
-        let asked = Instant::now();
-        while self.plat().await.vms.contains_key(id) {
-            assert!(asked.elapsed() < Duration::from_secs(10), "never stopped");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
-    /// Until nobody works on `id`.
-    async fn free(&self, id: &str) {
-        let locks = vm_locks(&self.planes.platform).await;
-        let free = locks.lock(id, Duration::from_secs(20)).await;
-        assert!(free.is_some(), "still at work");
-    }
-
-    /// What a deploy that ended without a new VM leaves: asleep, holding nothing.
-    async fn assert_settled(&self, id: &str) {
-        let plat = self.plat().await;
-        assert_eq!(plat.vm_states.get(id), Some(&VmLifecycle::Hibernated));
-        assert!(!plat.vms.contains_key(id) && !plat.disk_tokens.contains_key(id));
-        let lease = plat.lease.acquire(id, "test-host", DISK_LEASE_TTL).await;
-        plat.lease
-            .release(&lease.expect("the lease is free"))
-            .await
-            .unwrap();
-    }
-
-    async fn assert_gone(&self, id: &str) {
-        let plat = self.plat().await;
-        assert!(!plat.vm_states.contains_key(id) && !plat.vms.contains_key(id));
-        assert!(!plat.disk_tokens.contains_key(id));
-        assert!(!self.image(id).exists(), "the disk is destroyed");
-    }
-}
+use crate::ha_lease::{Fenced, self_fence_project};
+use crate::vm_test_host::{Host, SOON, project};
+use jkbase_control::store::SnapshotMeta;
 
 /// Start `op`, then hang up while it is still at work.
 async fn hang_up<T>(op: impl Future<Output = T>) {
@@ -236,13 +89,12 @@ async fn a_stuck_stop_does_not_stall_another_project() {
         };
         h.stopping(id).await;
 
-        let mut other = h.run_vm("vmops-b").await;
-        let reaper = std::thread::spawn(move || other.0.wait());
+        let reaper = h.run_vm("vmops-b").await.dies_when_killed();
         let done = tokio::time::timeout(Duration::from_secs(5), h.deploy("vmops-b")).await;
         assert!(done.is_ok(), "{op}: the other project's deploy is held up");
         h.assert_settled("vmops-b").await;
         assert!(!at_work.is_finished(), "{op}: the VM isn't dead yet");
-        reaper.join().unwrap().unwrap();
+        reaper.join().unwrap();
         drop(stuck);
         let _ = at_work.await.unwrap();
     }
@@ -369,7 +221,9 @@ async fn a_self_fence_leaves_a_vm_that_is_being_stopped() {
     let token = h.plat().await.disk_tokens["vmops-a"].clone();
     let deploy = tokio::spawn(h.deploy("vmops-a"));
     h.stopping("vmops-a").await;
-    self_fence_project(&h.planes.platform, "vmops-a", &token).await;
+    let (platform, routing) = (&h.planes.platform, &h.planes.routing);
+    let fenced = self_fence_project(platform, routing, "vmops-a", &token).await;
+    assert_eq!(fenced, Fenced::KilledOnly);
     assert!(h.plat().await.disk_tokens.contains_key("vmops-a"));
     drop(child);
     let _ = deploy.await.unwrap();

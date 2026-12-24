@@ -1,0 +1,204 @@
+//! Races of a hibernation with a deploy, a delete, a wake and a self-fence, and guests that hang.
+
+use super::*;
+use crate::ha_lease::{Fenced, self_fence_project};
+use crate::vm_test_host::{Host, SOON};
+use jkbase_control::api::DbDropOutcome;
+use std::time::Instant;
+use tokio::task::JoinHandle;
+
+const A: &str = "vmops-a";
+const SNAPSHOT: &str = "/snapshot/create";
+
+impl Host {
+    /// Hibernate `id` in the background, up to where it works on the VM.
+    async fn hibernating(&self, id: &str) -> JoinHandle<bool> {
+        let (p, vm) = (self.planes.clone(), id.to_string());
+        let asleep = tokio::spawn(async move {
+            hibernate_if_free(&vm, &p.platform, &p.routing, &p.shipper, None, None).await
+        });
+        let asked = Instant::now();
+        while self.state(id).await != Some(VmLifecycle::Hibernating) {
+            assert!(asked.elapsed() < Duration::from_secs(5), "never began");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        asleep
+    }
+}
+
+/// An app's and a database VM's: a snapshot, nothing held, and out of the routes at once.
+#[tokio::test]
+async fn a_hibernation_leaves_a_snapshot_and_holds_nothing() {
+    let h = Host::new();
+    for id in [A, "vmops-a.db"] {
+        let reaper = h.run_vm(id).await.dies_when_killed();
+        let guest = h.guest(id, &[SNAPSHOT]).await;
+        let asleep = h.hibernating(id).await;
+        assert!(!h.routed(id).await);
+        guest.let_go();
+        assert!(asleep.await.unwrap());
+        h.assert_settled(id).await;
+        let plat = h.plat().await;
+        let meta = plat.store.get_snapshot_meta(id).unwrap().unwrap();
+        assert_eq!(meta.deployment_version, Some(1));
+        assert!(plat.vm_incarnations.current(id).is_none());
+        reaper.join().unwrap();
+    }
+    let project = h.plat().await.store.get_project(A).unwrap().unwrap();
+    assert_eq!(project.state, ProjectState::Hibernated);
+}
+
+#[tokio::test]
+async fn a_deploy_waits_for_the_hibernation() {
+    let h = Host::new();
+    let _reaper = h.run_vm(A).await.dies_when_killed();
+    let guest = h.guest(A, &[SNAPSHOT]).await;
+    let asleep = h.hibernating(A).await;
+    let (commit, mut committed) = jkbase_control::api::DeployCommit::channel();
+    let deploy = crate::vm_ops::deploy(h.planes.clone(), A.into(), commit);
+    let deploy = tokio::spawn(deploy);
+    tokio::time::sleep(SOON).await;
+    assert!(committed.try_recv().is_err(), "both at once");
+    guest.let_go();
+    assert!(asleep.await.unwrap());
+    // It ends at the missing `live`, past its commit point.
+    assert!(deploy.await.unwrap().is_err());
+    assert!(committed.try_recv().is_ok());
+    h.assert_settled(A).await;
+    assert!(!h.has_snapshot(A).await, "of the version before");
+}
+
+/// The loops don't wait for a deploy, and leave the VM and its routes alone.
+#[tokio::test]
+async fn a_hibernation_skips_a_vm_being_deployed() {
+    let h = Host::new();
+    let child = h.run_vm(A).await;
+    let deploy = tokio::spawn(h.deploy(A));
+    h.stopping(A).await;
+    let p = &h.planes;
+    let tried = hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, None, None);
+    let free = tokio::time::timeout(SOON, tried).await;
+    assert!(!free.expect("it waits"));
+    assert_eq!(h.state(A).await, Some(VmLifecycle::Running));
+    assert!(h.routed(A).await && h.plat().await.disk_tokens.contains_key(A));
+    drop(child);
+    assert!(deploy.await.unwrap().is_err());
+    h.assert_settled(A).await;
+}
+
+#[tokio::test]
+async fn a_delete_and_a_db_drop_wait_for_the_hibernation() {
+    let h = Host::new();
+    for id in [A, "vmops-a.db"] {
+        let _reaper = h.run_vm(id).await.dies_when_killed();
+        let guest = h.guest(id, &[SNAPSHOT]).await;
+        let asleep = h.hibernating(id).await;
+        let gone = if id == A {
+            tokio::spawn(h.teardown(A))
+        } else {
+            let dropped = h.drop_db(A);
+            tokio::spawn(async move {
+                assert_eq!(dropped.await?, DbDropOutcome::Dropped);
+                Ok(())
+            })
+        };
+        tokio::time::sleep(SOON).await;
+        assert!(h.image(id).exists(), "destroyed under a live VM");
+        guest.let_go();
+        assert!(asleep.await.unwrap());
+        gone.await.unwrap().unwrap();
+        h.assert_gone(id).await;
+        assert!(!h.has_snapshot(id).await);
+    }
+}
+
+/// A visitor during a hibernation boots nothing beside the paused VM. Its own wake, once the VM
+/// sleeps, ends at the throttle here.
+#[tokio::test]
+async fn a_visitor_waits_for_the_hibernation() {
+    let h = Host::new();
+    let _reaper = h.run_vm(A).await.dies_when_killed();
+    let guest = h.guest(A, &[SNAPSHOT]).await;
+    let asleep = h.hibernating(A).await;
+    let (woken, ()) = tokio::join!(h.wake(A), async {
+        tokio::time::sleep(SOON).await;
+        assert_eq!(h.state(A).await, Some(VmLifecycle::Hibernating));
+        let mut plat = h.plat().await;
+        plat.wake_failures.insert(A.into(), Instant::now());
+        drop(plat);
+        guest.let_go();
+    });
+    let e = woken.unwrap_err().to_string();
+    assert!(e.contains("recently failed"), "{e}");
+    assert!(asleep.await.unwrap());
+    h.assert_settled(A).await;
+    assert!(h.has_snapshot(A).await);
+}
+
+/// A wake at work doesn't hold the lock, and what sleeps already keeps its snapshot.
+#[tokio::test]
+async fn only_a_running_vm_is_hibernated() {
+    let h = Host::new();
+    let p = &h.planes;
+    for state in [VmLifecycle::Waking, VmLifecycle::Hibernated] {
+        h.plat().await.vm_states.insert(A.into(), state);
+        assert!(hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, None, None).await);
+        assert_eq!(h.state(A).await, Some(state));
+    }
+}
+
+/// `Running` without a VM would answer every visitor with an error, for good.
+#[tokio::test]
+async fn a_running_state_without_a_vm_is_settled() {
+    let h = Host::new();
+    let child = h.run_vm(A).await;
+    h.plat().await.vms.remove(A);
+    drop(child);
+    let p = &h.planes;
+    assert!(hibernate_if_free(A, &p.platform, &p.routing, &p.shipper, None, None).await);
+    h.assert_settled(A).await;
+}
+
+/// The lease is lost while the snapshot is written: the VM is killed at once, and the snapshot, older
+/// than what another host may write by now, isn't kept.
+#[tokio::test]
+async fn a_vm_fenced_during_its_hibernation_keeps_no_snapshot() {
+    let h = Host::new();
+    let mut child = h.run_vm(A).await;
+    let guest = h.guest(A, &[SNAPSHOT]).await;
+    let asleep = h.hibernating(A).await;
+    let token = h.plat().await.disk_tokens[A].clone();
+    let p = &h.planes;
+    let fenced = self_fence_project(&p.platform, &p.routing, A, &token).await;
+    assert_eq!(fenced, Fenced::KilledOnly);
+    assert!(child.killed());
+    guest.let_go();
+    assert!(asleep.await.unwrap());
+    h.assert_settled(A).await;
+    assert!(!h.has_snapshot(A).await);
+}
+
+/// A guest that hangs, in its agent or its Firecracker, or one that won't die, holds up its own
+/// project only.
+#[tokio::test]
+async fn a_stuck_guest_does_not_stall_another_project() {
+    for held in ["/_jkbase/health", "/vm", "unkillable"] {
+        let h = Host::new();
+        let stuck = h.run_vm(A).await;
+        let guest = h.guest(A, &[held]).await;
+        if held == "unkillable" {
+            // No agent answers: it is force-stopped.
+            h.plat().await.store.remove_vm_allocation(A).unwrap();
+        }
+        let asleep = h.hibernating(A).await;
+        tokio::time::sleep(SOON).await;
+        let _reaper = h.run_vm("vmops-b").await.dies_when_killed();
+        let done = tokio::time::timeout(Duration::from_secs(5), h.deploy("vmops-b")).await;
+        assert!(done.is_ok(), "{held}: the other project is held up");
+        h.assert_settled("vmops-b").await;
+        drop(stuck);
+        guest.let_go();
+        assert!(asleep.await.unwrap());
+        h.assert_settled(A).await;
+    }
+}
