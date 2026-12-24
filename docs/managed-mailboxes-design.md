@@ -142,7 +142,7 @@ What the settings must say, and why:
 | Setting | Value | Because |
 |---|---|---|
 | Listeners | imap 1143, submission 1587, lmtp 1024, http 8080; none else | Defining any stops the default public set [M] |
-| Trusted PROXY source on the first three | `172.16.0.1/32` | Only the host may name a client address |
+| Trusted PROXY source on all four | `172.16.0.1/32` | Only the host may name a client address |
 | TLS | off on all | The host has terminated it; the session never leaves the machine |
 | Plain-text sign-in | IMAP `allowPlainTextAuth` on; SMTP `saslMechanisms` = plain, login on the submission listener only | Both refuse by default on a session without TLS [M: works with these] |
 | Sign-in required | on submission, not on LMTP | By default any port but 25 asks for it, which would refuse the host's deliveries [R] |
@@ -317,8 +317,9 @@ just more of them [R: `forward.rs:178`].
 
 `jkbase-mail` stays the only MX and does everything up to its fsynced spool as in Phase 1. The edge may
 not reach VMs (its unit denies the private range), so **jkbase-server relays**, as it does for app mail:
-wake, connect to LMTP on 1024, PROXY header with the original sender's address, one transaction per
-recipient, which Phase 1 already splits.
+wake, connect to LMTP on 1024, PROXY header naming the host itself, one transaction per
+recipient, which Phase 1 already splits. The VM refuses LMTP from any other address for good (`550`), as that would be another
+VM's; the checks on the original sender's address are the edge's, and done.
 
 `250` means the message is in Stalwart's durable queue. Only then does the edge drop its copy. A crash
 between the two can deliver twice, never zero times.

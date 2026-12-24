@@ -290,12 +290,14 @@ pub async fn mail_arrives_from_the_host_and_leaves_as_its_owner(
     let text = message.to_string();
     assert!(text.contains("friend@elsewhere.example"), "{text}");
 
-    // Another VM can't deliver, past all the edge checks.
-    let mut c = Line::open(STRANGER, LMTP_PORT).await;
-    c.smtp_answer().await;
-    c.smtp("LHLO edge").await;
-    let said = c.smtp("MAIL FROM:<ceo@customer.example>").await;
-    assert!(said.starts_with('5'), "from another VM: {said}");
+    // Only the host delivers, and as itself: another VM would get past all the edge checks.
+    for who in [STRANGER, CLIENT] {
+        let mut c = Line::open(who, LMTP_PORT).await;
+        c.smtp_answer().await;
+        c.smtp("LHLO edge").await;
+        let said = c.smtp("MAIL FROM:<ceo@customer.example>").await;
+        assert!(said.starts_with('5'), "from {who}: {said}");
+    }
 
     // LMTP signs nobody in.
     let mut c = Line::open(HOST, LMTP_PORT).await;
