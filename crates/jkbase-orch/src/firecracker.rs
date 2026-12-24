@@ -267,16 +267,9 @@ impl FirecrackerClient {
         Ok(cfg.drives.into_iter().map(|d| d.drive_id).collect())
     }
 
-    /// Whether the VM is paused, by Firecracker's own word. It answers in order: a pause that was
-    /// asked for before has happened by then.
-    pub async fn is_paused(&self) -> Result<bool> {
-        #[derive(serde::Deserialize)]
-        struct Info {
-            state: String,
-        }
-        let body = self.request("GET", "/", None).await?;
-        let info: Info = serde_json::from_str(&body).context("failed to parse GET /")?;
-        Ok(info.state == "Paused")
+    /// `GET /`: whether it answers at all.
+    pub async fn ping(&self) -> Result<()> {
+        self.request("GET", "/", None).await.map(|_| ())
     }
 
     /// Resume a paused VM (PATCH `/vm` `{state: Resumed}`).

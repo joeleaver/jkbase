@@ -12,6 +12,7 @@
 use super::{FcHandle, VmInstance, kill_and_confirm, proc_alive_at, proc_starttime};
 use anyhow::{Context, Result, bail};
 use std::fs::File;
+use std::io::{Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -20,11 +21,12 @@ use std::time::Duration;
 use tokio::time::{Instant, timeout};
 use tracing::info;
 
-/// A paused or resumed VM answers in milliseconds.
-const ANSWER_WAIT: Duration = Duration::from_secs(10);
-/// How long a snapshot may show no progress before Firecracker counts as hung. It is generous
-/// because Firecracker first flushes the guest's drives, also when the snapshot goes to RAM: that
-/// shows no progress and waits for everybody else's writes. Giving up means killing the VM.
+/// A VM that answers at all resumes in milliseconds.
+const RESUME_WAIT: Duration = Duration::from_secs(10);
+/// How long a pause may go unanswered, or a snapshot show no progress, before Firecracker counts as
+/// hung. It is generous because the thread that answers also does the guest's disk I/O, and flushes
+/// its drives before a snapshot, also one that goes to RAM: all that waits for everybody else's
+/// writes. Giving up means killing the VM.
 const QUIET: Duration = Duration::from_secs(600);
 /// Host RAM that snapshots leave alone.
 const RAM_KEPT: u64 = 2 << 30;
@@ -32,6 +34,18 @@ const RAM_KEPT: u64 = 2 << 30;
 const PIECE: usize = 64 << 10;
 /// Written out before going on, so that no flush is long and a stop never waits for much.
 const FLUSH_EVERY: u64 = 32 << 20;
+
+/// Firecracker didn't answer in time: the VM can be neither resumed nor left, only killed.
+#[derive(Debug)]
+pub struct Hung(pub String);
+
+impl std::fmt::Display for Hung {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Hung {}
 
 /// RAM promised to snapshots in progress.
 static PROMISED: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +59,12 @@ impl Room {
     pub fn reserve(mem_mib: u32) -> Option<Self> {
         let info = std::fs::read_to_string("/proc/meminfo").ok()?;
         Self::within(u64::from(mem_mib) << 20, available(&info)?, &PROMISED)
+    }
+
+    /// Without asking how much there is, for tests of what follows.
+    #[doc(hidden)]
+    pub fn unchecked() -> Self {
+        Room(0)
     }
 
     fn within(bytes: u64, available: u64, promised: &AtomicU64) -> Option<Self> {
@@ -184,6 +204,52 @@ impl MemoryReader {
         }
         Ok(())
     }
+
+    /// Writes out what the guest left in the host's cache of its loop-backed drives, which
+    /// Firecracker would otherwise do with the guest paused. Blocks. The device is let go within
+    /// one step of `stop` or the VM's death, as whoever attaches the disk next waits for that.
+    pub fn flush_drives(&self, stop: &AtomicBool) -> Result<()> {
+        const STEP: u64 = 8 << 20;
+        for fd in std::fs::read_dir(format!("/proc/{}/fd", self.pid))? {
+            let Ok(dev) = std::fs::read_link(fd?.path()) else {
+                continue;
+            };
+            let Some(name) = dev.to_str().and_then(|d| d.strip_prefix("/dev/loop")) else {
+                continue;
+            };
+            let backing = format!("/sys/block/loop{name}/loop/backing_file");
+            let backing = std::fs::read_to_string(backing)?;
+            {
+                let mut dev = File::open(&dev)?;
+                let len = dev.seek(SeekFrom::End(0))?;
+                for at in (0..len).step_by(STEP as usize) {
+                    if stop.load(Ordering::Relaxed) {
+                        bail!("stopped");
+                    }
+                    if !proc_alive_at(self.pid, self.starttime) {
+                        bail!("the VM is gone");
+                    }
+                    write_out(&dev, at, STEP)?;
+                }
+            }
+            // The loop device wrote into its file's cache. Holding that file is in nobody's way.
+            File::open(backing.trim_end_matches('\n'))?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+/// Write out the dirty pages in a part of `f`, and wait for them.
+fn write_out(f: &File, at: u64, len: u64) -> Result<()> {
+    let how = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+        | libc::SYNC_FILE_RANGE_WRITE
+        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    // SAFETY: plain numbers, on a descriptor that `f` keeps open.
+    let r = unsafe { libc::sync_file_range(f.as_raw_fd(), at as i64, len as i64, how) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error()).context("sync_file_range");
+    }
+    Ok(())
 }
 
 /// The writable mappings of at least `least` bytes in a `/proc/<pid>/maps`.
@@ -234,27 +300,38 @@ impl VmInstance {
 
     async fn pause_and_snapshot(&self, state: &str, mem: &str) -> Result<()> {
         info!(self.id, "pausing VM for snapshot");
-        timeout(ANSWER_WAIT, self.client.pause_vm())
+        timeout(QUIET, self.client.pause_vm())
             .await
-            .context("no answer to the pause")??;
+            .map_err(|_| Hung("no answer to the pause".into()))??;
         info!(self.id, "creating snapshot");
         let written = || std::fs::metadata(mem).map_or(0, |m| m.blocks());
         let work = self.client.create_snapshot(state, mem);
         while_it_moves(work, written, QUIET).await
     }
 
-    /// Whether the VM is paused. `Err` if Firecracker doesn't say: it is dead or hangs.
-    pub async fn is_paused(&self) -> Result<bool> {
-        timeout(ANSWER_WAIT, self.client.is_paused())
+    /// Wait until Firecracker is done with what keeps it from answering. `Err`: it is dead or hangs.
+    pub async fn answers(&self) -> Result<()> {
+        timeout(QUIET, self.client.ping())
             .await
-            .context("no answer about the VM's state")?
+            .map_err(|_| Hung("no answer".into()))?
     }
 
-    /// Let a paused VM go on where it stopped.
+    /// Let the VM go on where it stopped. Also right after a pause that failed: Firecracker then
+    /// calls the VM running although some of its CPUs may stand still, or do so a moment later.
     pub async fn resume(&self) -> Result<()> {
-        timeout(ANSWER_WAIT, self.client.resume_vm())
+        let resume = async {
+            let mut tries = 1;
+            loop {
+                match self.client.resume_vm().await {
+                    // A CPU's late answer to that pause is taken for one to the first resume.
+                    Err(_) if tries < 3 => tries += 1,
+                    done => return done,
+                }
+            }
+        };
+        timeout(RESUME_WAIT, resume)
             .await
-            .context("no answer to the resume")?
+            .map_err(|_| Hung("no answer to the resume".into()))?
     }
 
     /// Kill the paused VM, whose snapshot is complete. `Ok` only once it is dead: the snapshot must
@@ -302,7 +379,7 @@ async fn while_it_moves(
         if now != seen {
             (seen, since) = (now, Instant::now());
         } else if since.elapsed() >= quiet {
-            bail!("the snapshot made no progress for {quiet:?}");
+            return Err(Hung(format!("the snapshot made no progress for {quiet:?}")).into());
         }
     }
 }

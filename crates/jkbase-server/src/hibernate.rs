@@ -9,7 +9,7 @@ use crate::data_disk::release_data_disk;
 use crate::keep_warm::held_awake;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle, settle_superseded_hibernate};
-use crate::sleeps::{GetUp, drop_routes, take_snapshot};
+use crate::sleeps::{Calls, GetUp, drop_routes, take_snapshot};
 use crate::snapshot_single_use::{
     deployment_version, new_snapshot_dir, publish_snapshot, snapshots_root,
 };
@@ -17,11 +17,10 @@ use crate::teardown::force_stop_and_cleanup;
 use crate::{handoff, vm_identity};
 use anyhow::Result;
 use jkbase_control::store::{ProjectState, SnapshotMeta};
-use jkbase_orch::vm::snapshot::files_in;
+use jkbase_orch::vm::snapshot::{Hung, files_in};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 /// Why a VM is put to sleep, which decides whether that can be called off.
@@ -33,7 +32,7 @@ pub(crate) enum Why<'a> {
         l4_plane: Option<&'a Arc<jkbase_proxy::l4_plane::L4Plane>>,
     },
     /// Shutdown, over quota, the L4 kill switch: it stops, asleep or without a snapshot, whatever is
-    /// connected to it, and within about a minute.
+    /// connected to it, and within about a minute unless it was falling asleep already.
     MustStop,
 }
 
@@ -73,7 +72,7 @@ async fn fall_asleep(
         }
         _ => anyhow::bail!("project {project_id} is not running"),
     }
-    let called_off = match why {
+    let calls = match why {
         // Re-check under the platform lock what the idle loop read without it: a DB relay may
         // have appeared since (db_ingress reserves it before its wake, so a racing connection
         // is already counted here), or an L4 flow been promoted, and the VM would be
@@ -87,10 +86,10 @@ async fn fall_asleep(
             if held_awake(project_id, db_relays, l4_plane) {
                 return Ok(());
             }
-            let Some(token) = plat.sleeps.begin(project_id) else {
+            let Some(calls) = plat.sleeps.begin(project_id) else {
                 return Ok(());
             };
-            Some(token)
+            Some(calls)
         }
         Why::MustStop => None,
     };
@@ -161,19 +160,21 @@ async fn fall_asleep(
     }
 
     let size = vm_identity::vm_size_for(vm_identity::split_vm_id(project_id).1);
-    let taken = match &called_off {
-        Some(off) => take_snapshot(&vm, &snapshot_dir, size.mem_size_mib, off).await,
+    let room = platform.lock().await.sleeps.room(size.mem_size_mib);
+    let taken = match &calls {
+        Some(calls) => take_snapshot(&vm, &snapshot_dir, room, calls).await,
         // Bounded so one bad VM can't stall the drain of the rest.
         None => {
-            let never = CancellationToken::new();
-            let take = take_snapshot(&vm, &snapshot_dir, size.mem_size_mib, &never);
+            let never = Calls::default();
+            let take = take_snapshot(&vm, &snapshot_dir, room, &never);
             tokio::time::timeout(MUST_STOP_WITHIN, take)
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("not done within {MUST_STOP_WITHIN:?}")))
         }
     };
     if let Err(e) = taken {
-        if called_off.is_some() {
+        // A hung one would keep whoever waits for this waiting, for nothing.
+        if calls.is_some() && !e.is::<Hung>() {
             let up = GetUp {
                 project_id,
                 platform,

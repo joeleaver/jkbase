@@ -316,6 +316,10 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
             let plat = platform.lock().await;
             let state = plat.vm_states.get(&db_id).copied();
             let has_vm = plat.vms.contains_key(&db_id);
+            // Restored, not cold-booted because the snapshot was no good: its memory is the file.
+            let fc = plat.vms.get(&db_id).and_then(|vm| vm.pid()).unwrap_or(0);
+            let maps = std::fs::read_to_string(format!("/proc/{fc}/maps")).unwrap_or_default();
+            let restored = maps.contains(snapshots.to_str().unwrap());
             let token = plat.disk_tokens.get(&db_id).cloned();
             let lease = plat.lease.clone();
             drop(plat);
@@ -327,7 +331,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
             let (fcs, loops) = (fc_count(), loop_count());
             eprintln!(
                 "[dbrace] wake {wake}: ip={ip} state={state:?} vm={has_vm} lease_ok={lease_ok} \
-                 fcs={fcs} loops={loops} agent_alive={alive}"
+                 fcs={fcs} loops={loops} agent_alive={alive} restored={restored}"
             );
             if state != Some(VmLifecycle::Running)
                 || !has_vm
@@ -335,6 +339,7 @@ async fn db_vm_redeploy_during_hibernate_onbox() {
                 || fcs != 1
                 || loops != 1
                 || !alive
+                || !restored
             {
                 return Err(format!("wake {wake}: incoherent DB VM"));
             }

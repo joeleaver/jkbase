@@ -5,7 +5,7 @@ use crate::hibernate::{Why, hibernate_project};
 use crate::keep_warm::held_awake;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
-use crate::sleeps::read_in_memory;
+use crate::sleeps::ready_to_sleep;
 use jkbase_proxy::ActivityTracker;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -73,7 +73,9 @@ pub(crate) async fn idle_detection_loop(
 
             if should_hibernate {
                 // While it still runs and serves, so nobody waits for this.
-                if !read_in_memory(&platform, &project_id).await {
+                if !ready_to_sleep(&platform, &project_id).await {
+                    // Not again right away, on a disk that has enough to do.
+                    activity.write().await.remove(&project_id);
                     continue;
                 }
                 // That may have taken a while, as may the VMs before this one.
