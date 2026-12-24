@@ -99,8 +99,10 @@ fn what_never_goes_is_given_back() {
     assert_eq!(reserved(NOW), 5);
     s.release_mail_send(&a, NOW).unwrap();
     assert_eq!(reserved(NOW), 3);
-    s.fail_mail_send(&b, None, "refused", NOW).unwrap();
-    assert_eq!(reserved(NOW), 0);
+    // The next day: to the day it was taken from.
+    ok(write(&s, JO, &[X], NOW + DAY));
+    s.fail_mail_send(&b, None, "refused", NOW + DAY).unwrap();
+    assert_eq!((reserved(NOW), reserved(NOW + DAY)), (0, 1));
 }
 
 #[test]

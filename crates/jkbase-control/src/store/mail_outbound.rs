@@ -430,8 +430,8 @@ impl Store {
         Ok(())
     }
 
-    /// Teardown: drop the project's outbound row, sends, suppression list and marketing state
-    /// (unsubscribes, re-subscribe queue, events). Gate counters age
+    /// Teardown: drop the project's outbound row, sends, suppression list, `personal` bounces and
+    /// marketing state (unsubscribes, re-subscribe queue, events). Gate counters age
     /// out; the provisioned row stays until the provisioner has removed the provider resources.
     pub fn delete_mail_outbound(&self, project_id: &str) -> Result<bool> {
         let txn = self.db.begin_write()?;

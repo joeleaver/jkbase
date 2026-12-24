@@ -207,11 +207,13 @@ fn only_an_active_mailbox_of_a_plane_that_is_on() {
         txn.commit().unwrap();
         write(&s, "al@a.example", &[X], NOW)
     };
+    let accepted = ok(plane(PlaneState::On)).send_id;
     for on in [PlaneState::On, PlaneState::Upgrading] {
         ok(plane(on));
     }
     for off in [PlaneState::Off, PlaneState::Revoked, PlaneState::Failed] {
         assert_eq!(code(plane(off)), RefusalCode::NotApproved, "{off:?}");
+        assert!(proceeds(&s, &accepted), "a letter once accepted goes");
     }
 }
 
@@ -438,7 +440,6 @@ fn a_later_builds_rows_can_be_read() {
     assert_eq!(p.streams, [Stream::Personal]);
 }
 
-/// The project's next owner starts with none of it.
 #[test]
 fn a_deleted_projects_mailboxes_send_nothing() {
     let (_d, s, _) = ready();

@@ -427,7 +427,8 @@ For each message the edge requires:
 - the project is approved for outbound. Without that, mailboxes receive and write to each other only, and
   the console says so. `mail approval approve --with-outbound` grants both at once.
 
-What waits in the spool is asked again before it goes. The record names the mailbox, so an address that moved to a colleague
+What waits in the spool is asked again before it goes: approval, pauses, address, mailbox and domain. Not whether the
+mailboxes are on: switching them off, or a mail server that fails, doesn't lose a letter already accepted. The record names the mailbox, so an address that moved to a colleague
 in the meantime takes no mail along.
 
 Mail between two mailboxes of one project never leaves the VM, so there the Sieve script of §3.3 checks the header [A: PR 5; if it
