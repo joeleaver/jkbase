@@ -382,8 +382,8 @@ checks the selector.
 - **The inbound MX line** (`MX 10 mx.{domain}`) is in the record list since M4, marked not
   required and "only with [mail.inbound]": a tenant who publishes it moves their domain's mail here.
 - **Reserved labels `m`, `mail`, `mx`.** Once records exist under `m.jkbase.app`, `m` is an empty
-  non-terminal and the `*.jkbase.app` wildcard no longer covers it, so a project named `m` would
-  stop resolving. None of the three can be a project subdomain.
+  non-terminal, which by the DNS standard the `*.jkbase.app` wildcard no longer covers, so a project named `m`
+  could stop resolving (Cloudflare still answers for it, but we don't build on that). None of the three can be a project subdomain.
 - **Server flags**, separate from the ACME DNS-01 credential: `--mail-dns-zone-id` and
   `--mail-dns-token-file` (both or neither; a file so the token never shows in `ps`),
   `--mail-dns-suffix` (default `m.{domain}`, so M6 can choose a zone of its own) and

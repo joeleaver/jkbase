@@ -368,11 +368,14 @@ trouble it is**, and a customer's message can't answer that: one bad message or 
 minutes to an internal mailbox made at first boot, and deletes it again [A: PR 6]. A `250` proves waking, LMTP and a durable write. **After an hour with no
 good probe, all the project's mailboxes get `451 4.3.0` at `RCPT`**; the sender's server then holds the mail and in the end tells the
 sender, which we never may. The first good probe opens them. A stopped VM (revoked, upgrading) isn't probed.
-A `250` for any customer's message counts as a good probe too, so trouble with the internal mailbox alone shuts nothing.
+A `250` for any customer's message counts as a good probe too. **A probe the VM answers but refuses (`5xx`) isn't the VM's trouble**: it
+is up and the internal mailbox is broken, so the host makes that one anew and alerts if it can't. Otherwise one bad message and a broken probe
+mailbox together could shut a healthy project, and the `451` would then keep out the very mail that could open it again. So the hour counts only
+from probes that got no answer or a `4xx`, a refused one ends it, and a project already shut opens on a refused probe as on a good one.
 
 **One mailbox's: only that mailbox waits.** Its colleagues' mail goes on.
 
-| What happened, with the probe good | That mailbox at `RCPT` | Its spooled mail |
+| What happened, with the project open | That mailbox at `RCPT` | Its spooled mail |
 |---|---|---|
 | **Refused** (`5xx`) at the VM's `RCPT`. The host accepted it from its own list, so the two disagree | `451` at once, until a delivery succeeds or, with none left to try, the reconciler has confirmed the mailbox | Held. The reconciler repairs the mailbox, then it is tried again. Operator alert |
 | **Won't fit** (user's own uploads, a lowered quota) | `452 4.2.2` | Held, not offered to the VM. Tried when use falls or the quota is raised |
@@ -393,8 +396,12 @@ mailbox's main address, which never changes; the address the sender used goes al
 - From the first hour the console shows what is held, per mailbox, and why, and the project's admin gets a message.
 - **Its record must live as long as it does.** Today the store forgets every inbound row 30 days after acceptance, in any state
   (`store/mail_inbound.rs:247`), then answers `409`, on which the edge drops the copy. Rows of mailbox copies are exempt until
-  settled, and no `409` or other final answer lets the edge drop one: only delivered, deleted by the rules here, or purged. PR 6 tests a
-  delivery on day 43.
+  settled, and then kept 30 days **from settling**, not from acceptance: if the edge missed the answer to a delivery on day 43, its next try must
+  hear "delivered" and not find the row gone. PR 6 tests both.
+- **The edge drops a copy on three answers only**: delivered, deleted by the rules here, or **purged**. A `409` isn't one. Deleting a project removes
+  its rows, so "purged" needs a record of its own, kept 60 days, longer than any copy lives: the purged mailboxes, and the `<mbx_id>` of deleted
+  projects. **Never a project's name**, which the next owner can take at once: their new mail would be dropped as the old one's. A mailbox's
+  id is the host's own (§8.1), as random; the host's answer at `RCPT` gives both and the spooled copy carries them. No row and no such record: hold and alert.
 - After 14 days a copy is **set aside**: out of the queue and the project's ceiling, kept 30 more days. The admin is told again, and can have it
   delivered once the cause is gone (`mailbox held`). Then it is deleted, and recorded. Nobody loses mail without having been told twice.
 - **One mailbox may use a quarter of the project's spool ceiling**, set-aside mail included; past that it alone gets `452`. Else its pile would
@@ -560,7 +567,7 @@ Two tables in the control store, bound to the project's owner like the approval,
 
 - `mailbox_plane`: `mbx_id`, state (`off`, `starting`, `on`, `upgrading`, `revoked`, `failed`), layer, settings version,
   reserved memory, disk size.
-- `mailboxes`: domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), its
+- `mailboxes`: a random id of the host's own, never used twice (§5.4), domain, local part, aliases, quota, last known use, state (`active`, `suspended`, `deleted` + date), its
   id in the VM, and for each app password its **tag** (§4.4), name and state (`active`, `revoked`, `lost`: §7). Never its number, which
   is used again, nor a secret.
 - Beside them, the list of needs (§3.1).
@@ -687,8 +694,9 @@ The exception:
   project is refused until the first grant is withdrawn. The row names project *and* owner and dies with either. `binding_in`
   (`store/mail_domains.rs:151`) takes that kind as bound for the exact name `<platform>` only; it never routes. There and not in
   `binding_valid_in`: the sweep (`mail_domain_sweep.rs:84`) asks `binding_in` directly. A test runs the sweep.
-- **The row is reached only by the grant's own call.** The ordinary removal of a domain refuses its kind, or the project's owner could delete it and
-  the keys. The domain cache leaves it out (`domain_routing.rs:55`), or a stale entry could bring a withdrawn grant back at boot as an ordinary
+- **An owner can't remove it.** Two ordinary calls would: removing a domain (`api/domains.rs:554`), which takes the row and the keys, and removing a mail domain
+  (`api/mail.rs:356`), which takes the keys and leaves the row. Both refuse the platform's domain, **in the API handler and not in the store**:
+  deleting the project removes the row through the same store function (`project_delete.rs:231`) and must still take both. The domain cache leaves it out (`domain_routing.rs:55`), or a stale entry could bring a withdrawn grant back at boot as an ordinary
   domain that routes.
 - **Why that table:** with no row there, an older server's sweep finds the domain unbound and deletes it with its keys. A row of a kind it doesn't
   know it calls `Indeterminate` and keeps [R], so the keys survive even where the check of §3.1 was got round. It would still take the
@@ -701,7 +709,9 @@ The exception:
   authorities take mail to the first five as proof of owning the domain.
 - `bounce` must be a reserved label before `bounce.jkbase.app` exists.
 
-**Records for Joe to approve. None has been created.** Names without a record of their own get the platform's wildcard address.
+**Records.** Approved and created on 2026-12-24: `mail.jkbase.app`. **None of the others is approved or created**: Joe gets them again with their
+final values. Other names get the platform's wildcard address, except those
+below `mail.jkbase.app`, which don't exist until `*.mail.jkbase.app` does.
 
 | Name | Type | Value |
 |---|---|---|
@@ -711,13 +721,14 @@ The exception:
 | `jk2._domainkey.jkbase.app` | CNAME | `jk2.<dom_id>.dkim.<suffix>` |
 | `bounce.jkbase.app` | CNAME | `<dom_id>.bounce.<suffix>` |
 | `_dmarc.jkbase.app` | TXT | `v=DMARC1; p=none; sp=none` |
-| **`mail.jkbase.app`** | A | the server's address. **First of all, before the next line and before PR 7 is live** |
+| **`mail.jkbase.app`** | A | the server's address. **Created 2026-12-24** |
 | `*.mail.jkbase.app` | A | the server's address |
 | `_imaps._tcp`, `_submissions._tcp`, `_caldavs._tcp`, `_carddavs._tcp` `.jkbase.app` | SRV | as in §8.6; optional |
 
-Why `mail.jkbase.app` first: it answers only through the wildcard `*.jkbase.app`. As soon as any name exists below it, the wildcard
-stops covering it, and the send API and unsubscribe pages there go dark. The certificate's `_acme-challenge.mail` record is
-such a name. PR 7 refuses to ask for the certificate until `mail.<platform>` has an address of its own. **A lookup can't tell**, since
+Why `mail.jkbase.app` came first: until then it answered only through the wildcard `*.jkbase.app`. By the DNS standard (RFC 4592) a wildcard
+stops covering a name once any other exists below it, and the send API and unsubscribe pages there would go dark. The certificate's
+`_acme-challenge.mail` record is such a name. Cloudflare doesn't follow this today: `m.jkbase.app` has names below it and still answers through the
+wildcard [M, 2026-12-24]. We don't build on that, and other installations use other providers. PR 7 refuses to ask for the certificate until `mail.<platform>` has an address of its own. **A lookup can't tell**, since
 the wildcard answers it too: PR 7 asks the DNS provider's API for an `A` or `AAAA` record of exactly that name, with the token that
 writes the challenge. No such record, no answer, or a provider that can't list: no certificate.
 
@@ -725,6 +736,10 @@ writes the challenge. No such record, no answer, or a provider that can't list: 
 because our DNS writer refuses the apex by design. `sp=none` matters: without it a later, stricter policy would
 fall on every customer's subdomain. `_acme-challenge.mail.jkbase.app` appears and goes by itself at each certificate
 renewal.
+
+**The zone already holds another service's mail records**, under `m.jkbase.app`: `resend._domainkey.m`, `send.m` and `rsend.m`. They stay as they are.
+Nothing above uses these names. Should the runbook choose `m.jkbase.app` as `<suffix>`, our DNS writer still can't touch them: it lists,
+changes and deletes only the shapes in `MailDnsGuard::classify` (`mail/dns.rs`), and none of the three has one.
 
 It depends on Phase 1 being switched on (the activation runbook), sending in particular.
 
@@ -864,16 +879,18 @@ In rhypedb and the fork:
 
 **What the test mailbox may do without:** backups, checksums, upgrade path, console. It is told so: its mail can be lost.
 
-## 14. Decisions for Joe (proposed; the design assumes each recommendation)
+## 14. Decisions (Joe, 2026-12-24)
 
-1. **Price by project, not by mailbox.** A mail server takes the same memory for one mailbox as for ten. Recommended: a fixed monthly
-   price per project with some mailboxes included, plus storage. The sum can wait for PR 4's memory figure.
-2. **Up to a day of mail can be lost if the server's disk dies**, since copies are nightly. Recommended: accept for the start, and say it
-   to customers.
-3. **Publishing our Stalwart changes.** The licence requires offering them to every user except you. Recommended: a downloadable archive per
+All as recommended.
+
+1. **Price by project, not by mailbox.** A mail server takes the same memory for one mailbox as for ten. A fixed monthly
+   price per project with some mailboxes included, plus storage. The sum waits for PR 4's memory figure.
+2. **Up to a day of mail can be lost if the server's disk dies**, since copies are nightly. Accepted for the start; customers
+   are told up front.
+3. **Publishing our Stalwart changes.** The licence requires offering them to every user, Joe aside. A downloadable archive per
    version, no public repository, ready before the first customer.
-4. **No forwarding to outside addresses, and holiday replies only after the first release.** Recommended: yes. Forwarding would send other people's
+4. **No forwarding to outside addresses, and holiday replies only after the first release.** Forwarding would send other people's
    spam under our name.
-5. **Passwords are generated, one per device; nobody picks their own.** Safer, and slightly less familiar. Recommended: yes.
-6. **The DNS records for `jkbase.app` in [§9](#9-the-first-mailbox-joeleaverjkbaseapp)**, when the test mailbox is ready to go live. Recommended: approve
-   then, not now.
+5. **Passwords are generated, one per device; nobody picks their own.** Safer, and slightly less familiar.
+6. **The DNS records for `jkbase.app` in [§9](#9-the-first-mailbox-joeleaverjkbaseapp), one by one.** `mail.jkbase.app` is approved
+   and created. The rest come back for approval with exact values when the test mailbox is ready.
