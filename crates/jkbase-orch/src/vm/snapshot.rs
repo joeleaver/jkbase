@@ -3,8 +3,8 @@
 //! Firecracker writes a snapshot on the thread that also answers its API: until the whole of guest
 //! memory is written and flushed, the VM is paused and nothing can resume it. On a disk that other
 //! work keeps busy that takes minutes. So Firecracker writes into host RAM ([`Staged`]), which takes
-//! seconds, and the slow way to the disk is ours: at every moment of it the VM can be resumed, its
-//! memory being where it always was.
+//! seconds (plus its flush of the guest's drives, short for an idle guest), and the slow way to the
+//! disk is ours: at every moment of it the VM can be resumed, its memory being where it always was.
 //!
 //! A snapshot and its VM must never both go on. Nothing here makes a snapshot usable; the caller
 //! does, after [`VmInstance::end_paused`] confirmed the VM's death, or resumes the VM and drops it.
@@ -22,11 +22,10 @@ use tracing::info;
 
 /// A paused or resumed VM answers in milliseconds.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
-/// How long Firecracker may write no page of a snapshot to RAM before it counts as hung.
-const QUIET_RAM: Duration = Duration::from_secs(60);
-/// The same for the disk, where the flush at the end shows no progress and waits for everybody
-/// else's writes.
-const QUIET_DISK: Duration = Duration::from_secs(600);
+/// How long a snapshot may show no progress before Firecracker counts as hung. It is generous
+/// because Firecracker first flushes the guest's drives, also when the snapshot goes to RAM: that
+/// shows no progress and waits for everybody else's writes. Giving up means killing the VM.
+const QUIET: Duration = Duration::from_secs(600);
 /// Host RAM that snapshots leave alone.
 const RAM_KEPT: u64 = 2 << 30;
 /// Memory is skipped or written in pieces of this size.
@@ -221,7 +220,7 @@ impl VmInstance {
             seen_from_outside(&staged.state),
             seen_from_outside(&staged.mem),
         );
-        self.pause_and_snapshot(&state, &mem, QUIET_RAM).await?;
+        self.pause_and_snapshot(&state, &mem).await?;
         Ok(staged)
     }
 
@@ -230,10 +229,10 @@ impl VmInstance {
     pub async fn pause_into_dir(&self, dir: &Path) -> Result<()> {
         let (state, mem) = files_in(dir);
         let (state, mem) = (state.to_string_lossy(), mem.to_string_lossy());
-        self.pause_and_snapshot(&state, &mem, QUIET_DISK).await
+        self.pause_and_snapshot(&state, &mem).await
     }
 
-    async fn pause_and_snapshot(&self, state: &str, mem: &str, quiet: Duration) -> Result<()> {
+    async fn pause_and_snapshot(&self, state: &str, mem: &str) -> Result<()> {
         info!(self.id, "pausing VM for snapshot");
         timeout(ANSWER_WAIT, self.client.pause_vm())
             .await
@@ -241,7 +240,7 @@ impl VmInstance {
         info!(self.id, "creating snapshot");
         let written = || std::fs::metadata(mem).map_or(0, |m| m.blocks());
         let work = self.client.create_snapshot(state, mem);
-        while_it_moves(work, written, quiet).await
+        while_it_moves(work, written, QUIET).await
     }
 
     /// Whether the VM is paused. `Err` if Firecracker doesn't say: it is dead or hangs.
