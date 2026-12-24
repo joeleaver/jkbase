@@ -256,7 +256,10 @@ pub type CertRemove = Arc<dyn Fn(String) + Send + Sync>;
 /// resolver outage against a tenant's give-up budget). Pluggable so the verification +
 /// conflict logic is testable offline; defaults to DoH ([`doh_lookup`]).
 pub type DnsLookup = Arc<
-    dyn Fn(String, &'static str) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<String>>> + Send>>
+    dyn Fn(
+            String,
+            &'static str,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Vec<String>>> + Send>>
         + Send
         + Sync,
 >;
@@ -347,6 +350,10 @@ pub struct AppState {
     /// How all off-host backups stand, for the operator and the check outside the server. `None`
     /// ⇒ no `--backup-config`.
     pub backup_board: Option<Arc<BackupBoard>>,
+    /// Disk backups are on offer: the one switch that the API, and by its answers the CLI, the
+    /// console and the estimates, go by. Only whoever runs the job that copies disks may set it:
+    /// without one, nobody may turn them on, be charged, or be told that their disk is copied.
+    pub disk_backups_offered: bool,
     /// Platform apex (e.g. `jkbase.app`), for classifying subdomains vs custom domains.
     pub platform_domain: String,
     /// Optional platform-operator admin token (jkbase-server `--admin-token`).
@@ -404,6 +411,7 @@ impl AppState {
             db_drop_callback: None,
             backup_keys: None,
             backup_board: None,
+            disk_backups_offered: false,
             platform_domain: "jkbase.app".to_string(),
             admin_token: None,
             mail: crate::mail::reconcile::MailSettings::new("m.jkbase.app", "ca-central-1")
