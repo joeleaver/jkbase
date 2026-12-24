@@ -3,47 +3,42 @@
 //! typed, before anything is torn down, so the control plane can undo the `live` swap.
 
 use crate::agent_client::{sync_agent, wait_for_agent};
+use crate::boot::Planes;
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::db_vm::boot_db_vm;
 use crate::deploy_gate::{deploy_refusal, record_deployed_tier};
 use crate::l4_ports::read_l4_port_decls;
-use crate::log_shipper::LogShipper;
-use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle, unix_now};
+use crate::platform::{RUNTIME_CGROUP_PARENT, VmLifecycle, unix_now};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, project_db_rules_enabled,
     project_is_dedicated,
 };
+use crate::routes::register_active_routes;
 use crate::tap::setup_tap;
 use crate::vm_lock::VmGuard;
-use crate::vm_retire::{clear_leftover, release_hold, take_handle};
-use crate::vm_runtime::{register_active_routes, started, write_handoff_record};
+use crate::vm_retire::{release_hold, take_handle};
+use crate::vm_runtime::{started, write_handoff_record};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
 use jkbase_orch::vm::{VmConfig, VmInstance};
-use jkbase_proxy::DomainMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 /// How long the old VM's last sync may take. A guest `sync(2)` of a busy data disk can take seconds.
-const LAST_SYNC: Duration = Duration::from_secs(10);
+pub(crate) const LAST_SYNC: Duration = Duration::from_secs(10);
 /// How long the last log fetch may hold up the end of the old VM (a hibernation's bound).
 const LAST_LOGS: Duration = Duration::from_secs(3);
 
 /// The caller holds the VM's lock and runs this to its end ([`crate::vm_ops`]).
 pub(crate) async fn handle_deploy(
     vm_guard: &VmGuard,
-    platform: Arc<Mutex<PlatformState>>,
-    routing: jkbase_proxy::RoutingTable,
-    domain_map: DomainMap,
-    shipper: Arc<LogShipper>,
+    planes: &Planes,
+    generation: Option<&str>,
     commit: jkbase_control::api::DeployCommit,
 ) -> Result<()> {
-    let project_id = vm_guard.id();
-    clear_leftover(&platform, vm_guard).await;
+    let (project_id, platform) = (vm_guard.id(), &planes.platform);
     let mut plat = platform.lock().await;
 
     // The refusals the control plane already ran against this tree before swapping `live` to it
@@ -94,12 +89,12 @@ pub(crate) async fn handle_deploy(
         if let Some(alloc) = old_ip {
             sync_agent(&alloc.ip, LAST_SYNC).await;
             // Capture any final log lines before the old agent goes away.
-            let last_logs = shipper.ship(project_id, &alloc.ip);
+            let last_logs = planes.shipper.ship(project_id, &alloc.ip);
             let _ = tokio::time::timeout(LAST_LOGS, last_logs).await;
         }
         let _ = old_vm.stop().await;
     }
-    release_hold(&platform, vm_guard).await;
+    release_hold(platform, vm_guard).await;
 
     let plat = platform.lock().await;
     let content_dir = plat.data_dir.join("hosting").join(project_id).join("live");
@@ -478,10 +473,7 @@ pub(crate) async fn handle_deploy(
         .ok()
         .flatten()
         .and_then(|p| p.current_version);
-    let active_domains = plat
-        .store
-        .list_active_domains_for_project(project_id)
-        .unwrap_or_default();
+    let store = plat.store.clone();
     drop(plat);
 
     // Persist the re-adoption record so a future jkbase-server upgrade re-adopts this VM (no
@@ -500,14 +492,16 @@ pub(crate) async fn handle_deploy(
 
     wait_for_agent(&alloc.ip).await?;
 
+    // Refused: its teardown is queued for the lock, and ends the VM.
     register_active_routes(
-        &routing,
-        &domain_map,
-        &active_domains,
+        &store,
+        &planes.routing,
+        &planes.domains,
         project_id,
+        generation,
         &alloc.ip,
     )
-    .await;
+    .await?;
 
     info!(project = %project_id, ip = %alloc.ip, "VM ready, routing active");
 
@@ -516,7 +510,7 @@ pub(crate) async fn handle_deploy(
     // a half-provisioned dedicated project whose app can't reach a DB. Co-located projects skip
     // this entirely (their DB is the loopback process inside the app VM booted above).
     if dedicated {
-        boot_db_vm(project_id, &platform, db_reach_for_db_vm.as_ref()).await?;
+        boot_db_vm(project_id, platform, db_reach_for_db_vm.as_ref()).await?;
     }
     Ok(())
 }

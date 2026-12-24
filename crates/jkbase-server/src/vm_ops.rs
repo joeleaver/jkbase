@@ -9,9 +9,11 @@
 use crate::boot::Planes;
 use crate::deploy::handle_deploy;
 use crate::platform::{PlatformState, VmLifecycle, settle_failed_deploy};
+use crate::routes::owns_key;
 use crate::teardown::{handle_teardown, reap_dedicated_db};
 use crate::vm_identity::{VmRole, base_project_id, split_vm_id, vm_id};
 use crate::vm_lock::{VmGuard, VmLocks};
+use crate::vm_retire::clear_leftover;
 use crate::wake::may_wake;
 use crate::wake_vm::boot_vm;
 use anyhow::{Context, Result};
@@ -65,25 +67,24 @@ pub(crate) async fn deploy(planes: Planes, project_id: String, commit: DeployCom
         if generation(&*planes.platform.lock().await)? != asked_for {
             return Err(refused("deleted meanwhile".into()).into());
         }
-        deploy_locked(&vm, &planes, commit).await
+        clear_leftover(&planes.platform, &vm).await;
+        deploy_locked(&vm, &planes, asked_for.as_deref(), commit).await
     })
     .await
 }
 
+/// Deploy the project's incarnation `generation`. What a panic before left of the VM is cleared already.
 pub(crate) async fn deploy_locked(
     vm: &VmGuard,
     planes: &Planes,
+    generation: Option<&str>,
     commit: DeployCommit,
 ) -> Result<()> {
-    let done = handle_deploy(
-        vm,
-        planes.platform.clone(),
-        planes.routing.clone(),
-        planes.domains.clone(),
-        planes.shipper.clone(),
-        commit,
-    )
-    .await;
+    // One that panics after it took the old VM would leave its route, which visitors then keep fresh.
+    let done = AssertUnwindSafe(handle_deploy(vm, planes, generation, commit))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the deploy of {} panicked", vm.id())));
     if done.is_err() {
         let (platform, routing) = (&planes.platform, &planes.routing);
         // Held by another (a delete, a drop): then what is left of the database VM is theirs.
@@ -112,7 +113,7 @@ pub(crate) async fn wake(planes: Planes, id: &str) -> Result<String, WakeError> 
     let (locks, asked_for) = {
         let plat = planes.platform.lock().await;
         may_wake(&plat, id)?;
-        if let Some(ip) = address(&plat, &planes.routing, id).await {
+        if let Some(ip) = address(&plat, &planes, id).await {
             return Ok(ip);
         }
         (plat.vm_locks.clone(), generation(&plat)?)
@@ -127,7 +128,7 @@ pub(crate) async fn wake(planes: Planes, id: &str) -> Result<String, WakeError> 
             return Err(unavailable("deleted meanwhile".into()));
         }
         may_wake(&plat, id)?;
-        if let Some(ip) = address(&plat, &planes.routing, id).await {
+        if let Some(ip) = address(&plat, &planes, id).await {
             return Ok(ip);
         }
         // Only its project's deploy boots a DB VM anew, and whoever holds a `.db` lock never asks for
@@ -142,18 +143,19 @@ pub(crate) async fn wake(planes: Planes, id: &str) -> Result<String, WakeError> 
 
 /// Where a visitor finds the VM, if it runs. An app's is its route, there only once it can answer. A DB
 /// VM has none (a `foo.db` entry would be reachable via a `foo.db.jkbase.app` Host).
-async fn address(
-    plat: &PlatformState,
-    routing: &jkbase_proxy::RoutingTable,
-    id: &str,
-) -> Option<String> {
-    if plat.vm_states.get(id) != Some(&VmLifecycle::Running) {
+///
+/// `Running` without a handle is a VM that is being stopped, or what a stop that failed left: whoever
+/// gets the lock next clears it.
+async fn address(plat: &PlatformState, planes: &Planes, id: &str) -> Option<String> {
+    if plat.vm_states.get(id) != Some(&VmLifecycle::Running) || !plat.vms.contains_key(id) {
         return None;
     }
     if split_vm_id(id).1 == VmRole::Db {
         return Some(plat.store.get_vm_allocation(id).ok()??.ip);
     }
-    routing.read().await.get(id).cloned()
+    let table = planes.routing.read().await;
+    let own = owns_key(&*planes.domains.read().await, id);
+    table.get(id).filter(|_| own).cloned()
 }
 
 /// Boot the VM in a task of its own that keeps its lock to the end. Any failure throttles the visitors
@@ -176,13 +178,13 @@ fn boot(planes: Planes, vm: VmGuard, generation: Option<String>) -> JoinHandle<R
 }
 
 /// Remove everything a deleted project has on this host.
-pub(crate) async fn teardown(platform: Platform, project_id: String) -> Result<()> {
+pub(crate) async fn teardown(planes: Planes, project_id: String) -> Result<()> {
     to_the_end(async move {
-        let locks = vm_locks(&platform).await;
+        let locks = vm_locks(&planes.platform).await;
         let Some(vm) = locks.lock(&project_id, TEARDOWN_WAIT).await else {
             anyhow::bail!("{project_id} is busy; nothing torn down");
         };
-        handle_teardown(&vm, &platform).await
+        handle_teardown(&vm, &planes).await
     })
     .await
 }

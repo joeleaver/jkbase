@@ -1,7 +1,8 @@
 //! The dedicated managed-DB VM (`{project_id}.db`, P2): booting or replacing it on deploy.
 
-use crate::agent_client::wait_for_agent;
+use crate::agent_client::{sync_agent, wait_for_agent};
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
+use crate::deploy::LAST_SYNC;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::tap::setup_tap;
 use crate::vm_ops::{DEPLOY_WAIT, vm_locks};
@@ -39,14 +40,18 @@ pub(crate) async fn boot_db_vm(
     // Supersede a prior DB VM (redeploy), as the app's deploy does: its stale snapshot, the VM, its
     // hold on the disk.
     clear_leftover(platform, &db_guard).await;
-    let old = {
+    let (old, old_alloc) = {
         let mut plat = platform.lock().await;
         let snapshot_dir = plat.data_dir.join("snapshots").join(&db_id);
         let _ = std::fs::remove_dir_all(&snapshot_dir);
         let _ = plat.store.remove_snapshot_meta(&db_id);
-        take_handle(&mut plat, &db_guard)
+        let alloc = plat.store.get_vm_allocation(&db_id).ok().flatten();
+        (take_handle(&mut plat, &db_guard), alloc)
     };
     if let Some(mut old) = old {
+        if let Some(alloc) = old_alloc {
+            sync_agent(&alloc.ip, LAST_SYNC).await;
+        }
         let _ = old.stop().await;
     }
     release_hold(platform, &db_guard).await;

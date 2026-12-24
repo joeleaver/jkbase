@@ -271,3 +271,58 @@ async fn a_wake_that_must_deploy_outlives_its_visitor() {
     assert!(!plat.vms.contains_key("vmops-a"));
     assert!(plat.wake_failures.contains_key("vmops-a"));
 }
+
+/// The next request finds it asleep, not routed to nobody.
+#[tokio::test]
+async fn a_deploy_that_panics_leaves_no_route() {
+    let (h, id) = (Host::new(), "vmops-panic");
+    let (_guest, disk) = h.sleeping(id, &[]).await;
+    h.wake(id).await.unwrap();
+    disk.panics.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = h.deploy(id).await.unwrap_err();
+    assert!(e.to_string().contains("panicked"), "{e:#}");
+    assert!(!is_refusal(&e), "past its commit point");
+    assert!(!h.routed(id).await);
+    assert_eq!(h.state(id).await, Some(VmLifecycle::Hibernated));
+    h.wake(id).await.unwrap();
+    h.assert_up(id).await;
+}
+
+/// `Running`, but its handle is gone: a visitor isn't sent to an address where nobody answers.
+#[tokio::test]
+async fn what_a_failed_drop_left_is_cleared_by_the_next_visitor() {
+    let (h, id) = (Host::new(), "vmops-drop.db");
+    h.sleeping(id, &[]).await;
+    h.wake(id).await.unwrap();
+    let vm = h.plat().await.vms.remove(id).unwrap();
+    std::mem::forget(vm);
+    h.wake(id).await.unwrap();
+    assert_eq!(h.starts(), 2);
+    h.assert_up(id).await;
+}
+
+/// What the guest wrote last is on its disk before its Firecracker is killed.
+#[tokio::test]
+async fn a_deploy_syncs_the_old_vms() {
+    for id in ["vmops-a", "vmops-a.db"] {
+        let h = Host::new();
+        let reaper = h.run_vm(id).await.dies_when_killed();
+        let guest = h.guest(id, &["/_jkbase/sync"]).await;
+        let platform = h.planes.platform.clone();
+        let deploy = h.deploy("vmops-a");
+        let ended = tokio::spawn(async move {
+            match id {
+                "vmops-a" => deploy.await,
+                _ => crate::db_vm::boot_db_vm("vmops-a", &platform, None).await,
+            }
+        });
+        h.stopping(id).await;
+        tokio::time::sleep(SOON).await;
+        assert!(guest.was_asked("/_jkbase/sync"), "{id}: never synced");
+        assert!(!reaper.is_finished(), "{id}: killed before it synced");
+        guest.let_go();
+        // Neither has content to boot from.
+        assert!(ended.await.unwrap().is_err());
+        assert!(!h.plat().await.vms.contains_key(id));
+    }
+}

@@ -2,8 +2,12 @@
 //! nothing moves them, and a commit that fails is itself a refusal (the old VM and rules stand).
 
 use super::*;
+use crate::log_shipper::LogShipper;
+use crate::platform::PlatformState;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 const RULE: &str = r#"{"inbound":{"route":"/in","recipients":["support"]}}"#;
 
@@ -27,16 +31,15 @@ async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyho
     let shipper = LogShipper::new(LogStore::new(logs.clone()), logs.join(".cursors.json"));
     let (commit, mut committed) = jkbase_control::api::DeployCommit::channel();
     let vm = plat.lock().await.vm_locks.try_lock("p1").unwrap();
-    let e = handle_deploy(
-        &vm,
-        plat,
-        Default::default(),
-        Default::default(),
+    let planes = Planes {
+        platform: plat,
+        routing: Default::default(),
+        domains: Default::default(),
         shipper,
-        commit,
-    )
-    .await
-    .expect_err("refused before teardown");
+    };
+    let e = handle_deploy(&vm, &planes, None, commit)
+        .await
+        .expect_err("refused before teardown");
     assert!(
         committed.try_recv().is_err(),
         "committed before a refusal ({e:#}): `commit.commit()` must follow the last refusal"

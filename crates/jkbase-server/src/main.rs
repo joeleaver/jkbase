@@ -59,6 +59,7 @@ mod orphan_allocs;
 mod platform;
 mod project_facts;
 mod rootfs_cas;
+mod routes;
 mod scheduler;
 mod self_fence;
 mod shutdown;

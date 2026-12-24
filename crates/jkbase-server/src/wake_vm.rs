@@ -1,20 +1,21 @@
 //! The body of a wake, run under the VM's lock in a task of its own ([`crate::vm_ops::wake`]): restore
 //! the VM from its snapshot when that is viable, else cold-boot it, then commit it to Running.
 
-use crate::agent_client::{agent_alive, resync_clock_agent, wait_for_agent};
+use crate::agent_client::{agent_answers, resync_clock_agent, wait_for_agent};
 use crate::boot::Planes;
 use crate::data_disk::{DiskBudget, data_disk_mib, fence_data_disk};
 use crate::platform::{RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, project_is_dedicated,
 };
+use crate::routes::{drop_routes, register_active_routes};
 use crate::snapshot_single_use::{snapshots_root, take_restore_plan};
-use crate::tap::setup_tap;
+use crate::tap::{setup_tap, teardown_tap};
 use crate::teardown::force_stop_and_cleanup;
 use crate::vm_lock::VmGuard;
 use crate::vm_ops::deploy_locked;
 use crate::vm_retire::{clear_leftover, take_handle};
-use crate::vm_runtime::{reap_firecracker, register_active_routes, started, write_handoff_record};
+use crate::vm_runtime::{reap_firecracker, started, write_handoff_record};
 use crate::wake_commit::{abort_wake, persist_active, still_this_incarnation};
 use crate::{layer_plan, vm_identity};
 use anyhow::{Context, Result};
@@ -36,7 +37,7 @@ pub(crate) async fn boot_vm(
     generation: Option<String>,
 ) -> Result<String> {
     let project_id = vm.id();
-    if let Some(ip) = already_up(vm, planes).await {
+    if let Some(ip) = already_up(vm, planes, generation.as_deref()).await? {
         return Ok(ip);
     }
     clear_leftover(&planes.platform, vm).await;
@@ -47,54 +48,93 @@ pub(crate) async fn boot_vm(
             anyhow::bail!("the server is shutting down");
         }
         let alloc = plat.store.get_vm_allocation(project_id)?;
-        if alloc.is_some() {
-            plat.vm_states
-                .insert(project_id.to_string(), VmLifecycle::Waking);
-        }
+        // Also for the deploy: a shutdown waits for the VMs it sees at work.
+        plat.vm_states
+            .insert(project_id.to_string(), VmLifecycle::Waking);
         alloc
     };
-    let Some(alloc) = alloc else {
-        info!(project = %project_id, "no allocation, cold booting");
-        // Boots the version already served: not an activation, so no commit to observe.
-        deploy_locked(vm, planes, DeployCommit::unobserved()).await?;
-        let table = planes.routing.read().await;
-        let ip = table.get(project_id).cloned();
-        return ip.context("cold boot completed but no route");
+    let booted = match alloc {
+        Some(alloc) => restore_or_boot(vm, planes, alloc, generation).await,
+        None => deploy_anew(vm, planes, generation.as_deref()).await,
     };
-    let booted = restore_or_boot(vm, planes, alloc, generation).await;
-    if booted.is_err() {
-        let mut plat = planes.platform.lock().await;
+    let mut plat = planes.platform.lock().await;
+    // A deploy whose agent is late fails with its VM `Running`.
+    if booted.is_err() && plat.vm_states.get(project_id) == Some(&VmLifecycle::Waking) {
         plat.vm_states.remove(project_id);
         plat.vm_rootfs_hashes.remove(project_id);
     }
     booted
 }
 
-/// A VM that runs without a route: its deploy gave up waiting for its agent. Routed if the agent answers
-/// by now, ended if not.
-async fn already_up(vm: &VmGuard, planes: &Planes) -> Option<String> {
+/// Boot a VM that has no allocation, from `live`.
+async fn deploy_anew(vm: &VmGuard, planes: &Planes, generation: Option<&str>) -> Result<String> {
     let id = vm.id();
-    let (alloc, domains) = {
+    info!(project = %id, "no allocation, cold booting");
+    let live = {
+        let plat = planes.platform.lock().await;
+        plat.data_dir.join("hosting").join(id).join("live")
+    };
+    let version = std::fs::read_link(&live).ok();
+    // Boots the version already served: not an activation, so no commit to observe.
+    let booted = deploy_locked(vm, planes, generation, DeployCommit::unobserved()).await;
+    // It may have been one whose own deploy then gave up waiting for the lock, and was undone.
+    if std::fs::read_link(&live).ok() != version {
+        end_replaced(vm, planes).await;
+        anyhow::bail!("another version of {id} went live meanwhile");
+    }
+    booted?;
+    let plat = planes.platform.lock().await;
+    let alloc = plat.store.get_vm_allocation(id)?;
+    Ok(alloc.context("cold boot completed but no allocation")?.ip)
+}
+
+/// End a VM whose version isn't live any more. Its allocation goes too, where that is safe: with one, the
+/// next wake would boot the same image again.
+async fn end_replaced(vm: &VmGuard, planes: &Planes) {
+    let id = vm.id();
+    let (handle, alloc) = {
+        let mut plat = planes.platform.lock().await;
+        drop_routes(&plat, &planes.routing, id).await;
+        let alloc = plat.store.get_vm_allocation(id).ok().flatten();
+        (take_handle(&mut plat, vm), alloc)
+    };
+    force_stop_and_cleanup(vm, &planes.platform, handle).await;
+    if let Some(alloc) = alloc
+        && reap_firecracker(id).await.is_ok()
+        && teardown_tap(&alloc.tap_device).await.is_ok()
+    {
+        let _ = planes.platform.lock().await.store.remove_vm_allocation(id);
+    }
+}
+
+/// A VM that runs without a route: its deploy gave up waiting for its agent. Routed if the agent answers
+/// by now, ended if not. `Err`: its project is gone, and the teardown that queues for the lock ends it.
+async fn already_up(
+    vm: &VmGuard,
+    planes: &Planes,
+    generation: Option<&str>,
+) -> Result<Option<String>> {
+    let id = vm.id();
+    let (alloc, store) = {
         let plat = planes.platform.lock().await;
         if plat.vm_states.get(id) != Some(&VmLifecycle::Running) || !plat.vms.contains_key(id) {
-            return None;
+            return Ok(None);
         }
-        let domains = plat.store.list_active_domains_for_project(id);
-        (plat.store.get_vm_allocation(id), domains)
+        (plat.store.get_vm_allocation(id), plat.store.clone())
     };
     if let Ok(Some(alloc)) = alloc
-        && agent_alive(&alloc.ip).await
+        && agent_answers(&alloc.ip).await
     {
         if vm_identity::split_vm_id(id).1 == vm_identity::VmRole::App {
             let (routing, map) = (&planes.routing, &planes.domains);
-            register_active_routes(routing, map, &domains.unwrap_or_default(), id, &alloc.ip).await;
+            register_active_routes(&store, routing, map, id, generation, &alloc.ip).await?;
         }
-        return Some(alloc.ip);
+        return Ok(Some(alloc.ip));
     }
     tracing::warn!(project = %id, "running, but its agent never answered; booting it anew");
     let handle = take_handle(&mut *planes.platform.lock().await, vm);
     force_stop_and_cleanup(vm, &planes.platform, handle).await;
-    None
+    Ok(None)
 }
 
 async fn restore_or_boot(
@@ -175,10 +215,7 @@ async fn restore_or_boot(
         runtime_cgroup_parent: Some(PathBuf::from(RUNTIME_CGROUP_PARENT)),
     };
     let runtime_dir = plat.data_dir.join("run");
-    let active_domains = plat
-        .store
-        .list_active_domains_for_project(project_id)
-        .unwrap_or_default();
+    let store = plat.store.clone();
     drop(plat);
 
     setup_tap(&alloc.tap_device).await?;
@@ -411,7 +448,7 @@ async fn restore_or_boot(
     // started (see [`persist_active`]). A refusal means the project was deleted or re-registered
     // during the wake, so the VM must not run; a store failure aborts too, rather than leaving a
     // VM marked Running whose wake reported an error.
-    if let Err(e) = persist_active(&plat.store, project_id, wake_generation) {
+    if let Err(e) = persist_active(&plat.store, project_id, wake_generation.clone()) {
         abort_wake(plat, project_id, fc, disk_guard, &runtime_dir).await;
         if jkbase_control::store::is_project_write_conflict(&e) {
             anyhow::bail!("{e} during wake; aborting");
@@ -453,14 +490,16 @@ async fn restore_or_boot(
     // would be reachable via a `foo.db.jkbase.app` Host). Its address is the allocation IP, returned
     // below. App VMs register their fast-path route + domains as before.
     if vm_identity::split_vm_id(project_id).1 != vm_identity::VmRole::Db {
+        // Refused: its teardown is queued for the lock, and ends the VM.
         register_active_routes(
+            &store,
             &planes.routing,
             &planes.domains,
-            &active_domains,
             project_id,
+            wake_generation.as_deref(),
             &alloc.ip,
         )
-        .await;
+        .await?;
     }
 
     info!(project = %project_id, ip = %alloc.ip, wake_outcome = outcome, "VM awake");

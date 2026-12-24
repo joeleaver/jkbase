@@ -2,8 +2,10 @@
 //! dedicated DB (and its sibling VM), and the force-stop path every failed lifecycle step falls
 //! back to.
 
+use crate::boot::Planes;
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::{PlatformState, VmLifecycle, unix_now};
+use crate::routes::forget_project;
 use crate::tap::teardown_tap;
 use crate::vm_lock::VmGuard;
 use crate::vm_ops::{TEARDOWN_WAIT, vm_locks};
@@ -24,11 +26,11 @@ use tracing::info;
 /// database VM, with every on-disk artifact. Idempotent; every step runs even after one
 /// fails, and any failure is returned so the control plane keeps the id tombstoned
 /// (unregistrable) and retries — never reported as reaped while tenant state survives.
-pub(crate) async fn handle_teardown(
-    vm: &VmGuard,
-    platform: &Arc<Mutex<PlatformState>>,
-) -> Result<()> {
-    let project_id = vm.id();
+pub(crate) async fn handle_teardown(vm: &VmGuard, planes: &Planes) -> Result<()> {
+    let (project_id, platform) = (vm.id(), &planes.platform);
+    // The control plane took its hosts away before this got the lock: a boot at work since then may
+    // have put them back.
+    forget_project(planes, project_id).await;
     let mut errors = reap_vm(vm, platform).await?;
     free_l4_ports(&*platform.lock().await, project_id, &mut errors);
     // The sibling dedicated DB VM (`{id}.db`). Unconditional: a co-located or DB-less project has

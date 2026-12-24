@@ -5,7 +5,8 @@
 
 use crate::agent_client::{agent_alive, sync_agent};
 use crate::log_shipper::LogShipper;
-use crate::platform::{PlatformState, VmLifecycle, drop_routes};
+use crate::platform::{PlatformState, VmLifecycle};
+use crate::routes::drop_routes;
 use crate::snapshot_single_use::{new_snapshot_dir, publish_snapshot, snapshots_root};
 use crate::teardown::force_stop_and_cleanup;
 use crate::vm_lock::VmGuard;

@@ -27,6 +27,15 @@ use tokio::sync::{Mutex, MutexGuard, Semaphore};
 pub(crate) const SOON: Duration = Duration::from_millis(300);
 pub(crate) const NO_TAP: &str = "vmops-none";
 
+/// The slots that the next allocation of a VM gets, see [`Host::unallocate`].
+static SLOTS: std::sync::Mutex<Vec<VmAllocation>> = std::sync::Mutex::new(vec![]);
+
+pub(crate) fn take_slot(vm_id: &str) -> Option<VmAllocation> {
+    let mut slots = SLOTS.lock().unwrap();
+    let at = slots.iter().position(|s| s.project_id == vm_id)?;
+    Some(slots.swap_remove(at))
+}
+
 /// Stands in for a Firecracker, dead only once this is dropped.
 pub(crate) struct StandIn(Child);
 
@@ -188,7 +197,8 @@ impl Host {
         plat.vm_incarnations.commit(id);
         if !id.ends_with(".db") {
             let mut routes = self.planes.routing.write().await;
-            routes.insert(id.into(), "192.0.2.1".into());
+            let ip = if id == "vmops-b" { 2 } else { 1 };
+            routes.insert(id.into(), format!("192.0.2.{ip}"));
         }
         std::fs::write(self.image(id), b"disk").unwrap();
         self.make_tree(id);
@@ -284,6 +294,14 @@ impl Host {
         (guest, disk)
     }
 
+    /// Free the VM's slot, as a server start does: its next wake is a deploy, which gets the slot again.
+    pub(crate) async fn unallocate(&self, id: &str) {
+        let store = &self.plat().await.store;
+        let slot = store.get_vm_allocation(id).unwrap().unwrap();
+        store.remove_vm_allocation(id).unwrap();
+        SLOTS.lock().unwrap().push(slot);
+    }
+
     /// How many Firecrackers were started.
     pub(crate) fn starts(&self) -> usize {
         let starts = std::fs::read(self.dir.path().join("fc.starts"));
@@ -327,7 +345,7 @@ impl Host {
     }
 
     pub(crate) fn teardown(&self, id: &str) -> impl Future<Output = Result<()>> + Send + 'static {
-        teardown(self.planes.platform.clone(), id.into())
+        teardown(self.planes.clone(), id.into())
     }
 
     pub(crate) fn drop_db(

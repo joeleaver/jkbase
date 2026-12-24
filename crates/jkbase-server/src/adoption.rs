@@ -5,7 +5,7 @@
 use crate::agent_client::{agent_alive, agent_protocol_version};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
-use crate::vm_runtime::register_active_routes;
+use crate::routes::register_active_routes;
 use crate::{handoff, rootfs_cas, vm_identity};
 use jkbase_orch::vm::VmInstance;
 use jkbase_proxy::DomainMap;
@@ -298,13 +298,13 @@ pub(crate) async fn finish_adoption(
         Some(Path::new(RUNTIME_CGROUP_PARENT)),
     );
     let over_quota;
-    let active_domains;
+    let (store, generation);
     {
         let mut plat = platform.lock().await;
         // A survivor's rendered id may be a DB VM (`{base}.db`): resolve its BASE project for every
         // store/quota/domain read (the DB VM has no project row of its own). Per-VM state (maps,
         // lease, disk) stays keyed by the rendered `id`.
-        let (base_pid, vm_role) = vm_identity::split_vm_id(id);
+        let base_pid = vm_identity::base_project_id(id);
         if plat.store.get_project(base_pid).ok().flatten().is_none() {
             drop(plat);
             let mut vm = vm;
@@ -333,14 +333,8 @@ pub(crate) async fn finish_adoption(
         plat.vm_rootfs_hashes
             .insert(id.to_string(), rec.base_rootfs_hash.clone());
         plat.wake_failures.remove(id);
-        // A DB VM is reached host-mediated and never proxy-routed → no domains to register.
-        active_domains = if vm_role == vm_identity::VmRole::Db {
-            Vec::new()
-        } else {
-            plat.store
-                .list_active_domains_for_project(base_pid)
-                .unwrap_or_default()
-        };
+        store = plat.store.clone();
+        generation = store.project_generation(base_pid).ok().flatten();
     }
 
     // Rewrite the handoff with the refreshed lease epoch so run/<id>/handoff.json stays
@@ -357,7 +351,12 @@ pub(crate) async fn finish_adoption(
     } else if over_quota {
         warn!(project = %id, "re-adoption: adopted an OVER-QUOTA survivor; not registering routes");
     } else {
-        register_active_routes(routing, domain_map, &active_domains, id, &rec2.ip).await;
+        let generation = generation.as_deref();
+        let routed =
+            register_active_routes(&store, routing, domain_map, id, generation, &rec2.ip).await;
+        if let Err(e) = routed {
+            warn!(project = %id, error = %e, "re-adoption: not registering routes");
+        }
     }
     info!(project = %id, %fc_pid, ip = %rec2.ip, "VM re-adopted (no bounce)");
     AdoptOutcome::Adopted

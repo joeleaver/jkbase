@@ -5,6 +5,7 @@
 use crate::l4_ports::{
     L4_PORT_RANGE, l4_bind_probe, l4_port_candidates, next_agent_udp_port, validate_l4_port_range,
 };
+use crate::routes::drop_routes;
 use crate::tap::slot_identity;
 use crate::vm_lock::VmLocks;
 use anyhow::{Context, Result};
@@ -61,21 +62,6 @@ impl Incarnations {
     /// No VM is committed at `id` (retired, and nothing has recommitted yet).
     fn is_vacant(&self, id: &str) -> bool {
         !self.current.contains_key(id)
-    }
-}
-
-/// Take a project's fast-path routes away: its next request goes through a wake. The domain map stays,
-/// so that its hosts still resolve.
-pub(crate) async fn drop_routes(
-    plat: &PlatformState,
-    routing: &jkbase_proxy::RoutingTable,
-    id: &str,
-) {
-    let domains = plat.store.list_active_domains_for_project(id);
-    let mut table = routing.write().await;
-    table.remove(id);
-    for d in domains.unwrap_or_default() {
-        table.remove(&d.host);
     }
 }
 
@@ -240,6 +226,11 @@ impl PlatformState {
     /// ([`Store::allocate_vm`]), so no concurrent deploy can take the same address. Returns it and
     /// whether it was created now.
     pub(crate) fn allocate_vm(&self, vm_id: &str) -> Result<(VmAllocation, bool)> {
+        #[cfg(test)]
+        if let Some(slot) = crate::vm_test_host::take_slot(vm_id) {
+            self.store.save_vm_allocation(&slot)?;
+            return Ok((slot, true));
+        }
         self.store.allocate_vm(vm_id, &self.host_id, &slot_identity)
     }
 
@@ -372,9 +363,9 @@ mod tests {
         let store = Store::open(&dir.path().join("db.redb")).unwrap();
         let mut plat = PlatformState::for_test(dir.path(), store);
         let routing: jkbase_proxy::RoutingTable = Default::default();
-        for id in ["gone", "up"] {
+        for (id, ip) in [("gone", "192.0.2.1"), ("up", "192.0.2.2")] {
             plat.vm_states.insert(id.into(), VmLifecycle::Running);
-            routing.write().await.insert(id.into(), "192.0.2.1".into());
+            routing.write().await.insert(id.into(), ip.into());
         }
         plat.vm_incarnations.commit("up");
         let plat = tokio::sync::Mutex::new(plat);

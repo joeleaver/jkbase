@@ -86,9 +86,9 @@ pub(crate) fn wire_lifecycle_callbacks(state: &mut AppState, planes: &Planes) {
         },
     ));
 
-    let platform_for_teardown = planes.platform.clone();
+    let planes_for_teardown = planes.clone();
     state.teardown_callback = Some(Box::new(move |project_id: String| {
-        Box::pin(vm_ops::teardown(platform_for_teardown.clone(), project_id))
+        Box::pin(vm_ops::teardown(planes_for_teardown.clone(), project_id))
     }));
 
     let platform_for_db_drop = planes.platform.clone();

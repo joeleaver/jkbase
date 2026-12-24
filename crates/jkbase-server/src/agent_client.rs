@@ -48,6 +48,17 @@ pub(crate) async fn agent_alive(ip: &str) -> bool {
     agent_alive_at(&agent_addr(ip)).await
 }
 
+/// Several probes, for a caller that would end a running VM: a busy guest may miss one.
+pub(crate) async fn agent_answers(ip: &str) -> bool {
+    for _ in 0..3 {
+        if agent_alive(ip).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    false
+}
+
 async fn agent_alive_at(addr: &str) -> bool {
     let probe = async {
         let resp = agent_call(addr, hyper::Method::GET, "/_jkbase/health").await?;

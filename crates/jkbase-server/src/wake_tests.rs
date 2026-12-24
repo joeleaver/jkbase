@@ -306,3 +306,97 @@ async fn no_vm_is_woken_while_the_server_stops() {
     assert_eq!(h.starts(), 0);
     assert_eq!(h.state(id).await, Some(VmLifecycle::Hibernated));
 }
+
+/// A delete, as the control plane does it: the row, the hosts, then the teardown.
+async fn delete(h: &Host, id: &str) -> JoinHandle<Result<()>> {
+    h.plat().await.store.delete_project(id).unwrap();
+    h.planes.routing.write().await.remove(id);
+    h.planes.domains.write().await.remove(id);
+    let teardown = tokio::spawn(h.teardown(id));
+    tokio::time::sleep(SOON).await;
+    assert!(!teardown.is_finished());
+    teardown
+}
+
+/// The address goes to the next VM: no route may lead there for the deleted project, whichever way its
+/// VM came up while the teardown waited.
+#[tokio::test]
+async fn a_delete_during_a_wake_leaves_no_route() {
+    for deploys in [false, true] {
+        let (h, id) = (Host::new(), "wake-ghost");
+        let held = if deploys { START } else { "/_jkbase/health" };
+        let (guest, _disk) = h.sleeping(id, &[held]).await;
+        if deploys {
+            h.unallocate(id).await;
+        } else {
+            h.wake(id).await.unwrap();
+            h.planes.routing.write().await.remove(id);
+        }
+        let woken = tokio::spawn(h.wake(id));
+        until("held", async || guest.was_asked(held)).await;
+        let teardown = delete(&h, id).await;
+        guest.let_go();
+        let e = format!("{:?}", woken.await.unwrap().unwrap_err());
+        assert!(e.contains("deleted or replaced"), "{e}");
+        teardown.await.unwrap().unwrap();
+        h.assert_gone(id).await;
+        assert!(!h.planes.domains.read().await.contains_key(id));
+        assert!(!h.routed(id).await && !runs(id));
+    }
+}
+
+/// An app without a slot is deployed by its visitor.
+#[tokio::test]
+async fn a_vm_without_an_allocation_is_deployed() {
+    let (h, id) = (Host::new(), "wake-anew");
+    h.sleeping(id, &[]).await;
+    h.unallocate(id).await;
+    let ip = h.wake(id).await.unwrap();
+    h.assert_up(id).await;
+    assert_eq!(h.wake(id).await.unwrap(), ip);
+    assert_eq!(h.starts(), 1);
+}
+
+/// One missed probe doesn't end a VM that runs.
+#[tokio::test]
+async fn a_busy_vm_without_a_route_is_not_restarted() {
+    let (h, id) = (Host::new(), "wake-busy");
+    let (guest, _disk) = h.sleeping(id, &["/_jkbase/health"]).await;
+    let ip = h.wake(id).await.unwrap();
+    h.planes.routing.write().await.remove(id);
+    let (woken, ()) = tokio::join!(h.wake(id), async {
+        until("probed", async || guest.was_asked("/_jkbase/health")).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        guest.let_go();
+    });
+    assert_eq!(woken.unwrap(), ip);
+    assert_eq!(h.starts(), 1);
+    h.assert_up(id).await;
+}
+
+/// The version it boots is refused meanwhile, its own deploy having waited too long for the lock.
+#[tokio::test]
+async fn a_vm_of_an_undone_version_is_ended() {
+    for before in [None, Some("v0")] {
+        let (h, id) = (Host::new(), "wake-undone");
+        let (guest, _disk) = h.sleeping(id, &[START]).await;
+        let live = h.live(id);
+        std::fs::rename(&live, live.with_file_name("v1")).unwrap();
+        std::os::unix::fs::symlink("v1", &live).unwrap();
+        h.unallocate(id).await;
+        let woken = tokio::spawn(h.wake(id));
+        until("booting", async || guest.was_asked(START)).await;
+        std::fs::remove_file(&live).unwrap();
+        if let Some(v) = before {
+            std::fs::create_dir(live.with_file_name(v)).unwrap();
+            std::os::unix::fs::symlink(v, &live).unwrap();
+        }
+        guest.let_go();
+        assert!(woken.await.unwrap().is_err());
+        assert!(!h.routed(id).await && !runs(id));
+        h.assert_settled(id).await;
+        // The next wake builds an image from what is live.
+        let alloc = h.plat().await.store.get_vm_allocation(id).unwrap();
+        assert!(alloc.is_none());
+    }
+}

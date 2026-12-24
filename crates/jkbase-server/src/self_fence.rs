@@ -6,7 +6,8 @@ use crate::ha_lease::{
     evaluate_renew,
 };
 use crate::handoff;
-use crate::platform::{PlatformState, drop_routes};
+use crate::platform::PlatformState;
+use crate::routes::drop_routes;
 use crate::vm_lock::VmGuard;
 use crate::vm_retire::{release_hold, take_handle};
 use crate::vm_runtime::reap_firecracker;
