@@ -34,6 +34,7 @@ mod mail_marketing_load;
 mod mail_queued;
 mod mail_send;
 mod mailbox_rcpt;
+mod mailbox_names;
 mod mailboxes;
 mod needs;
 mod new_host;

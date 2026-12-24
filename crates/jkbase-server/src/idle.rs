@@ -1,8 +1,7 @@
 //! Idle hibernation: the loop that hibernates a project once neither HTTP activity, a live
-//! managed-DB relay nor an established L4 flow has touched it for the idle timeout.
+//! managed-DB relay, an established L4 flow nor a mail session has touched it for the idle timeout.
 
-use crate::hibernate::hibernate_project;
-use crate::keep_warm::held_awake;
+use crate::hibernate::hibernate_unless;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use jkbase_proxy::ActivityTracker;
@@ -17,12 +16,11 @@ pub(crate) async fn idle_detection_loop(
     activity: ActivityTracker,
     idle_timeout: Duration,
     shipper: Arc<LogShipper>,
-    db_registry: Option<Arc<jkbase_proxy::db_relay::DbRelayRegistry>>,
-    // The L4 plane contributes its OWN keep-warm signals (an established-flow gauge + an
-    // un-throttled last-datagram clock), read here and ANDed into `should_hibernate` — NEVER
-    // written back into the shared `activity` tracker, which would back-date another plane's
-    // hibernate clock and snapshot an HTTP/DB-active project mid-serve (§3(d) mechanics H5).
-    l4_plane: Option<Arc<jkbase_proxy::l4_plane::L4Plane>>,
+    // [`crate::keep_warm::held_awake`] over the planes that run: whether something live but silent
+    // holds a VM. Only read and ANDed into `should_hibernate` — NEVER written back into the shared
+    // `activity` tracker, which would back-date another plane's hibernate clock and snapshot an
+    // HTTP/DB-active project mid-serve (§3(d) mechanics H5).
+    held: impl Fn(&str) -> bool + Send + Sync,
 ) {
     let check_interval = Duration::from_secs(60);
 
@@ -65,20 +63,17 @@ pub(crate) async fn idle_detection_loop(
                 let plat = platform.lock().await;
                 plat.vm_states.get(&project_id) == Some(&VmLifecycle::Running)
             }
-            // Nor while something live but silent holds it (see [`held_awake`]). The L4 half is only
-            // read, never written back: back-dating the shared ActivityTracker would hibernate a
-            // project another plane is serving.
-            && !held_awake(&project_id, db_registry.as_ref(), l4_plane.as_ref());
+            // Nor while something live but silent holds it.
+            && !held(&project_id);
 
             if should_hibernate {
                 info!(project = %project_id, "idle timeout, hibernating");
-                if let Err(e) = hibernate_project(
+                if let Err(e) = hibernate_unless(
+                    &held,
                     &project_id,
                     platform.clone(),
                     routing.clone(),
                     shipper.clone(),
-                    db_registry.as_ref(),
-                    l4_plane.as_ref(),
                 )
                 .await
                 {

@@ -35,3 +35,4 @@ httpdate = { workspace = true }
 # Paused-clock tests (`#[tokio::test(start_paused = true)]`) for timeout paths.
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
+tempfile = "3"

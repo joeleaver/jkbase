@@ -1,0 +1,357 @@
+//! The mail client ports from the outside: real sockets and TLS, a scripted mail VM behind.
+
+mod harness;
+
+use harness::*;
+use jkbase_proxy::WakeError;
+use jkbase_proxy::mail_ports::{MailLimits, MailLookup};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
+
+const IMAP_HELLO: &str = "* OK ready\r\n";
+const BYE: &str = "* BYE [UNAVAILABLE] Try again later\r\n";
+const BUSY: &str = "421 4.3.2 Try again later\r\n";
+
+#[tokio::test]
+async fn an_imap_session_reaches_its_vm_and_no_other_vm_is_kept_awake() {
+    let mut h = Host::start(quick(), IMAP_HELLO).await;
+    let mut c = h.imaps(NAME).await;
+    let from = c.get_ref().0.local_addr().unwrap();
+    expect(&mut c, IMAP_HELLO).await;
+    let (client, header, mut vm) = soon(h.vm.recv()).await.unwrap();
+    assert_eq!(client, from, "the VM learns the client's own address");
+    let has = |what: &[u8]| header.windows(what.len()).any(|w| w == what);
+    assert!(has(b"TLSv1.3"), "and that it came over TLS");
+
+    c.write_all(b"a1 LOGIN joe pw\r\n").await.unwrap();
+    expect(&mut vm, "a1 LOGIN joe pw\r\n").await;
+    vm.write_all(b"a1 OK\r\n").await.unwrap();
+    expect(&mut c, "a1 OK\r\n").await;
+
+    assert_eq!(h.sessions.conn_count(VM), 1);
+    assert_eq!(h.sessions.conn_count("shop"), 0);
+    drop(c);
+    assert_eq!(rest(&mut vm).await, "");
+    drop(vm);
+    h.no_sessions().await;
+    until(|| h.activity.try_read().is_ok_and(|a| a.contains_key(VM))).await;
+    assert_eq!(h.activity.read().await.len(), 1);
+}
+
+#[tokio::test]
+async fn submission_works_on_both_ports_and_the_client_is_greeted_once() {
+    let mut h = Host::start(quick(), "220-vm one\r\n220 vm two\r\n").await;
+    let tcp = h.starttls().await;
+    assert_eq!(h.wakes(), 0, "nothing is woken before the name is known");
+    let mut c = h.secure(tcp, NAME).await.unwrap();
+    c.write_all(b"EHLO laptop\r\n").await.unwrap();
+    let (_, _, mut vm) = soon(h.vm.recv()).await.unwrap();
+    expect(&mut vm, "EHLO laptop\r\n").await;
+    vm.write_all(b"250 AUTH PLAIN\r\n").await.unwrap();
+    expect(&mut c, "250 AUTH PLAIN\r\n").await;
+
+    // 465 has no greeting of the host's: the VM's is the client's.
+    let tcp = TcpStream::connect(h.ports[1]).await.unwrap();
+    let mut c = h.secure(tcp, NAME).await.unwrap();
+    expect(&mut c, "220-vm one\r\n220 vm two\r\n").await;
+}
+
+/// STARTTLS injection, both ways round: with the command in one packet, and after the answer.
+#[tokio::test]
+async fn nothing_sent_in_the_clear_gets_into_the_session() {
+    let mut h = Host::start(quick(), "220 vm\r\n").await;
+    let mut c = TcpStream::connect(h.ports[2]).await.unwrap();
+    c.write_all(b"EHLO x\r\nSTARTTLS\r\nMAIL FROM:<evil@example.test>\r\n")
+        .await
+        .unwrap();
+    let told = rest(&mut c).await;
+    assert!(told.ends_with("250 STARTTLS\r\n"), "{told}");
+
+    let mut c = h.starttls().await;
+    c.write_all(b"MAIL FROM:<evil@example.test>\r\n")
+        .await
+        .unwrap();
+    assert!(!rest(&mut c).await.contains("250"));
+    assert_eq!(h.wakes(), 0);
+    assert!(h.vm.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_malformed_or_endless_prologue_is_closed() {
+    let h = Host::start(quick(), "220 vm\r\n").await;
+    for bad in [vec![b'x'; 100_000], b"EHLO x\n".to_vec(), vec![0; 600]] {
+        let mut c = TcpStream::connect(h.ports[2]).await.unwrap();
+        let _ = c.write_all(&bad).await;
+        rest(&mut c).await;
+    }
+    assert_eq!(h.wakes(), 0);
+}
+
+/// Silent, or never quite done: over at the deadline on every port.
+#[tokio::test]
+async fn a_slow_client_is_gone_at_the_deadline() {
+    let h = Host::start(quick(), IMAP_HELLO).await;
+    let started = Instant::now();
+    let mut clients = Vec::new();
+    for port in h.ports {
+        for drip in [None, Some("NOOP\r\n"), Some("N")] {
+            let mut c = TcpStream::connect(port).await.unwrap();
+            clients.push(tokio::spawn(async move {
+                let mut buf = [0; 256];
+                loop {
+                    let wait = Duration::from_millis(if drip.is_some() { 100 } else { 5000 });
+                    match tokio::time::timeout(wait, c.read(&mut buf)).await {
+                        Ok(Ok(0) | Err(_)) => return,
+                        Ok(Ok(_)) => {}
+                        Err(_) => {
+                            if c.write_all(drip.unwrap_or("").as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+    }
+    for c in clients {
+        soon(c).await.unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(h.wakes(), 0);
+}
+
+#[tokio::test]
+async fn only_a_known_mail_name_wakes_anything() {
+    let mut h = Host::start(quick(), IMAP_HELLO).await;
+    for name in [
+        "mbx-ff.mail.example.test",
+        "mail.example.test",
+        "shop.example.test",
+        "a.b.mail.example.test",
+        "mbx-0a.db.example.test",
+        "mbx-0a.evil.test",
+    ] {
+        let mut c = h.imaps(name).await;
+        assert_eq!(rest(&mut c).await, "", "{name}: told nothing");
+    }
+    let tcp = TcpStream::connect(h.ports[0]).await.unwrap();
+    let name = NAME.try_into().unwrap();
+    let mut c = h.tls_client(&[], false).connect(name, tcp).await.unwrap();
+    assert_eq!(rest(&mut c).await, "", "no name");
+    assert_eq!(h.wakes(), 0);
+
+    let mut c = h.imaps("mbx-0b.mail.example.test").await;
+    assert_eq!(rest(&mut c).await, BYE, "known, closed for now");
+    assert_eq!(h.wakes(), 0);
+
+    let mut c = h.imaps("MBX-0A.Mail.Example.Test").await;
+    expect(&mut c, IMAP_HELLO).await;
+    assert!(h.vm.recv().await.is_some());
+}
+
+#[tokio::test]
+async fn a_browser_cant_be_pointed_at_a_mail_port() {
+    let h = Host::start(quick(), IMAP_HELLO).await;
+    for (alpn, ok) in [(&["h2", "http/1.1"][..], false), (&["imap"][..], true)] {
+        let tcp = TcpStream::connect(h.ports[0]).await.unwrap();
+        let name = NAME.try_into().unwrap();
+        let mut got = String::new();
+        if let Ok(mut c) = h.tls_client(alpn, true).connect(name, tcp).await {
+            let mut buf = [0; 12];
+            if soon(c.read_exact(&mut buf)).await.is_ok() {
+                got = String::from_utf8(buf.to_vec()).unwrap();
+            }
+        }
+        assert_eq!(got == IMAP_HELLO, ok, "{alpn:?}");
+    }
+}
+
+#[tokio::test]
+async fn sessions_are_capped_per_address_and_per_project() {
+    let limits = MailLimits {
+        open_per_address: 2,
+        open_per_vm: 3,
+        ..quick()
+    };
+    let h = Host::start(limits, IMAP_HELLO).await;
+    let mut held = Vec::new();
+    for from in [1, 1, 2] {
+        let mut c = h.imaps_from(from).await.unwrap();
+        expect(&mut c, IMAP_HELLO).await;
+        held.push(c);
+    }
+    // The address has its share; then the project has.
+    for from in [1, 3] {
+        let mut c = h.imaps_from(from).await.unwrap();
+        assert_eq!(rest(&mut c).await, BYE, "127.0.0.{from}");
+    }
+    assert_eq!(h.wakes(), 3);
+    drop(held.pop());
+    until(|| h.sessions.conn_count(VM) == 2).await;
+    let mut c = h.imaps_from(3).await.unwrap();
+    expect(&mut c, IMAP_HELLO).await;
+}
+
+/// All at once: the slot is taken before the wake, so a burst can't pass the cap while it waits.
+#[tokio::test]
+async fn a_burst_during_the_wake_stays_under_the_cap() {
+    let limits = MailLimits {
+        open_per_vm: 1,
+        ..quick()
+    };
+    let h = Host::start(limits, IMAP_HELLO).await;
+    let hold = Arc::new(Notify::new());
+    *h.plane.hold_wake.lock().unwrap() = Some(hold.clone());
+    let mut first = h.imaps_from(1).await.unwrap();
+    until(|| h.wakes() == 1).await;
+    assert_eq!(h.sessions.conn_count(VM), 1, "held awake from here on");
+    for from in 2..6 {
+        let mut c = h.imaps_from(from).await.unwrap();
+        assert_eq!(rest(&mut c).await, BYE);
+    }
+    hold.notify_one();
+    expect(&mut first, IMAP_HELLO).await;
+    assert_eq!(h.wakes(), 1);
+}
+
+#[tokio::test]
+async fn the_door_is_closed_to_too_many_in_all_and_too_many_a_minute() {
+    let limits = MailLimits {
+        open_total: 2,
+        ..quick()
+    };
+    let h = Host::start(limits, IMAP_HELLO).await;
+    let mut c = h.imaps_from(1).await.unwrap();
+    expect(&mut c, IMAP_HELLO).await;
+    // One that hasn't even spoken counts.
+    let mut silent = dial_from(2, h.ports[2]).await.unwrap();
+    expect(&mut silent, "220 mail").await;
+    let mut third = dial_from(3, h.ports[2]).await.unwrap();
+    assert_eq!(rest(&mut third).await, "");
+    drop(silent);
+    let mut again = String::new();
+    for _ in 0..200 {
+        let mut c = dial_from(3, h.ports[2]).await.unwrap();
+        let mut buf = [0; 8];
+        if soon(c.read_exact(&mut buf)).await.is_ok() {
+            again = String::from_utf8(buf.to_vec()).unwrap();
+            break;
+        }
+    }
+    assert_eq!(again, "220 mail");
+
+    let limits = MailLimits {
+        new_per_minute: 2,
+        ..quick()
+    };
+    let h = Host::start(limits, IMAP_HELLO).await;
+    let mut greeted = 0;
+    // The rate is the address's over all three ports.
+    for port in [h.ports[2], h.ports[0], h.ports[2], h.ports[2]] {
+        let mut c = dial_from(1, port).await.unwrap();
+        let mut buf = [0; 4];
+        greeted += usize::from(soon(c.read_exact(&mut buf)).await.is_ok());
+    }
+    assert_eq!(greeted, 1);
+    let mut other = dial_from(2, h.ports[2]).await.unwrap();
+    expect(&mut other, "220 ").await;
+}
+
+/// The client is still there and silent, as an idle mail program is.
+#[tokio::test]
+async fn a_vm_that_dies_ends_the_session_and_frees_the_slot() {
+    let mut h = Host::start(quick(), IMAP_HELLO).await;
+    let mut c = h.imaps(NAME).await;
+    expect(&mut c, IMAP_HELLO).await;
+    let (_, _, vm) = soon(h.vm.recv()).await.unwrap();
+    // A reset, not a goodbye.
+    vm.set_zero_linger().unwrap();
+    drop(vm);
+    h.no_sessions().await;
+    assert_eq!(rest(&mut c).await, "");
+}
+
+#[tokio::test]
+async fn a_vm_that_cant_be_had_means_try_again() {
+    let h = Host::start(quick(), "554 go away\r\n").await;
+    // Not a mail server that takes submissions.
+    let tcp = h.starttls().await;
+    let mut c = h.secure(tcp, NAME).await.unwrap();
+    assert_eq!(rest(&mut c).await, BUSY);
+    // Doesn't wake; takes for ever to.
+    *h.plane.refuse_wake.lock().unwrap() = Some(WakeError::OverQuota("full".into()));
+    assert_eq!(rest(&mut h.imaps(NAME).await).await, BYE);
+    *h.plane.hold_wake.lock().unwrap() = Some(Arc::default());
+    assert_eq!(rest(&mut h.imaps(NAME).await).await, BYE);
+    h.no_sessions().await;
+}
+
+#[tokio::test]
+async fn a_cut_ends_live_sessions_and_those_on_their_way() {
+    let mut h = Host::start(quick(), IMAP_HELLO).await;
+    let mut live = h.imaps(NAME).await;
+    expect(&mut live, IMAP_HELLO).await;
+    let _vm = soon(h.vm.recv()).await.unwrap();
+    *h.plane.hold_wake.lock().unwrap() = Some(Arc::default());
+    let mut waking = h.imaps(NAME).await;
+    until(|| h.wakes() == 2).await;
+    assert_eq!(h.sessions.cut_vm(VM), 2);
+    assert_eq!(rest(&mut live).await, "");
+    assert_eq!(rest(&mut waking).await, "");
+    h.no_sessions().await;
+
+    // Closed between the first look and the slot: the cut had nobody to tell yet.
+    let mut asked = 0;
+    *h.plane.answers.lock().unwrap() = Box::new(move |_| {
+        asked += 1;
+        if asked == 1 {
+            shop()
+        } else {
+            MailLookup::Unknown
+        }
+    });
+    assert_eq!(rest(&mut h.imaps(NAME).await).await, "");
+    assert_eq!(h.wakes(), 2);
+}
+
+/// A server upgrade: systemd holds the sockets, the old server stops accepting and ends its
+/// sessions within the grace, and who connects in between is served by the new one.
+#[tokio::test]
+async fn an_upgrade_loses_no_new_connection_and_ends_the_old_in_time() {
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        held.push(l);
+    }
+    let handed = |held: &[std::net::TcpListener]| -> Vec<_> {
+        held.iter().map(|l| l.try_clone().unwrap()).collect()
+    };
+    let mut h = Host::start_on(quick(), IMAP_HELLO, handed(&held)).await;
+    let mut idle = h.imaps(NAME).await;
+    expect(&mut idle, IMAP_HELLO).await;
+    let _vm = soon(h.vm.recv()).await.unwrap();
+    let mut in_prologue = TcpStream::connect(h.ports[2]).await.unwrap();
+    expect(&mut in_prologue, "220 ").await;
+
+    let t = Instant::now();
+    h.shutdown.cancel();
+    soon(&mut h.serving).await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert_eq!(rest(&mut idle).await, "");
+    assert!(!rest(&mut in_prologue).await.contains("220"));
+    h.no_sessions().await;
+
+    // Nobody accepts now; the kernel does.
+    let waiting = TcpStream::connect(h.ports[0]).await.unwrap();
+    h.serve_on(quick(), handed(&held));
+    let mut c = h.secure(waiting, NAME).await.unwrap();
+    expect(&mut c, IMAP_HELLO).await;
+}

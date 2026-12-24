@@ -1,0 +1,85 @@
+# Mailbox client ports: switching them on and off
+
+jkbase-server serves mail programs on 993 (IMAP), 465 and 587 (submission) for the
+[managed mailboxes](managed-mailboxes-design.md) (§4). **Off by default:** without `--mailbox-ports`
+(`JKBASE_MAILBOX_PORTS=true`) it opens none of them and orders no certificate, and neither
+`provision.sh` nor `deploy-server.sh` installs their sockets.
+
+In this version VMs have no mail role yet, so a server with the ports on does the TLS handshake and
+then turns every client away.
+
+## Before
+
+| What | Why |
+|---|---|
+| `mail.<platform>` has an `A` record of its own | Without one no certificate is ordered: the challenge record `_acme-challenge.mail.<platform>` can stop `*.<platform>` from answering for the page there |
+| `*.mail.<platform>` `A` → the server's public IPv4, unproxied, no `AAAA` | The names mail programs connect to. The sockets are IPv4 |
+| The DNS backend can list records | Cloudflare's can. The RFC 2136 one can't, so there the certificate is never ordered |
+| TCP 993, 465 and 587 open to the public address, in the host's firewall and the provider's | |
+
+## On
+
+The sockets belong to systemd, like the proxy's, so an upgrade refuses no connection. `ADDR` is the
+server's public IPv4.
+
+```bash
+ADDR=203.0.113.1
+sudo install -m 0644 tools/units/jkbase-mailbox-*@.socket /etc/systemd/system/
+sudo tee /etc/systemd/system/jkbase.service.d/40-mailbox-ports.conf > /dev/null << DROPIN
+[Unit]
+# Wants=, not Requires=: the platform starts without its mail ports.
+Wants=jkbase-mailbox-imaps@$ADDR.socket jkbase-mailbox-submissions@$ADDR.socket jkbase-mailbox-submission@$ADDR.socket
+After=jkbase-mailbox-imaps@$ADDR.socket jkbase-mailbox-submissions@$ADDR.socket jkbase-mailbox-submission@$ADDR.socket
+[Service]
+Sockets=jkbase-mailbox-imaps@$ADDR.socket
+Sockets=jkbase-mailbox-submissions@$ADDR.socket
+Sockets=jkbase-mailbox-submission@$ADDR.socket
+Environment=JKBASE_MAILBOX_PORTS=true
+DROPIN
+sudo systemctl daemon-reload
+sudo systemctl enable jkbase-mailbox-{imaps,submissions,submission}@$ADDR.socket
+```
+
+Then restart the server the way a deploy does. It starts the sockets, takes them over and orders
+`*.mail.<platform>` in the background; until that is issued every handshake fails. The log says `mail client port
+listening` for each, or why one stays closed. A closed mail port never keeps the server from
+starting.
+
+Check from outside:
+
+```bash
+openssl s_client -connect $ADDR:993 -servername mbx-test.mail.<platform> </dev/null | openssl x509 -noout -ext subjectAltName
+openssl s_client -connect $ADDR:587 -starttls smtp -servername mbx-test.mail.<platform> </dev/null | openssl x509 -noout -ext subjectAltName
+```
+
+## Off
+
+Sockets first: one that systemd holds and nobody accepts from leaves its clients hanging. The same before going
+back to a version without these ports.
+
+```bash
+sudo systemctl disable --now jkbase-mailbox-{imaps,submissions,submission}@$ADDR.socket
+sudo rm /etc/systemd/system/jkbase.service.d/40-mailbox-ports.conf
+sudo systemctl daemon-reload
+```
+
+Then restart the server. The certificate stays on disk and is no longer renewed.
+
+## Limits
+
+First values, in `MailLimits` (`jkbase-proxy/src/mail_ports/mod.rs`). An IPv6 address counts as its /64.
+
+| Limit | Value | Beyond it |
+|---|---|---|
+| New connections per address, all three ports together | 60 a minute | closed |
+| Open connections in all | 8,192 | closed |
+| From accept to finished TLS, the lines before `STARTTLS` included | 10 s | closed |
+| Commands before `STARTTLS`; bytes in a line | 20; 512 | `421`; `500`, then closed |
+| Open connections per address and project | 100 | "try again later" |
+| Open connections per project | 500 | "try again later" |
+| Waking the VM; connecting to it | 60 s; 10 s | "try again later" |
+| Silence, both ways | 35 minutes | closed |
+| Silence once one side has closed | 5 s | closed |
+| At an upgrade | silent for 0.5 s, or 3 s in all | closed |
+
+Each connection is up to two file descriptors: 8,192 take 16,384 of the unit's 65,536.
