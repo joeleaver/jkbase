@@ -2,6 +2,7 @@
 //! ORDER stays in `main.rs` and is load-bearing for the threat model (e.g. the build reaper
 //! runs before any egress proxy binds, VM re-adoption before the proxy serves).
 
+use crate::own_db_traffic::OwnDbTraffic;
 use crate::log_shipper::LogShipper;
 use crate::platform::PlatformState;
 use jkbase_proxy::DomainMap;
@@ -34,4 +35,5 @@ pub(crate) struct Planes {
     pub(crate) routing: jkbase_proxy::RoutingTable,
     pub(crate) domains: DomainMap,
     pub(crate) shipper: Arc<LogShipper>,
+    pub(crate) own_db: Arc<OwnDbTraffic>,
 }

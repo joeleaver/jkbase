@@ -88,7 +88,7 @@ async fn managed_db_dedicated_leg_e2e() {
             dedicated: false,
             jwks: None,
         }),
-        None /* l4_facts */,
+        None, /* l4_facts */
         &meta_img,
         crate::layer_plan::ImageContent::DbOnly,
     )
@@ -111,9 +111,12 @@ async fn managed_db_dedicated_leg_e2e() {
     sh("ip", &["tuntap", "add", "dev", &tap, "mode", "tap"])
         .await
         .unwrap();
-    sh("ip", &["addr", "add", &format!("{host_ip}/24"), "dev", &tap])
-        .await
-        .unwrap();
+    sh(
+        "ip",
+        &["addr", "add", &format!("{host_ip}/24"), "dev", &tap],
+    )
+    .await
+    .unwrap();
     sh("ip", &["link", "set", &tap, "up"]).await.unwrap();
 
     let config = VmConfig {
@@ -176,6 +179,7 @@ async fn managed_db_dedicated_leg_e2e() {
         gw_http,
         gw_wire,
         80,
+        Default::default(),
     ));
 
     // ---- Drive a create+read through the leg (mirrors the OfflineDatabase app handler) -----
@@ -324,7 +328,7 @@ async fn managed_db_dedicated_leg_fullstack_e2e() {
             dedicated: true, // ← drives the agent's in-guest loopback proxy
             jwks: None,
         }),
-        None /* l4_facts */,
+        None, /* l4_facts */
         &app_meta,
         crate::layer_plan::ImageContent::AppNoDb,
     )
@@ -353,7 +357,7 @@ async fn managed_db_dedicated_leg_fullstack_e2e() {
             dedicated: false,
             jwks: None,
         }),
-        None /* l4_facts */,
+        None, /* l4_facts */
         &db_meta,
         crate::layer_plan::ImageContent::DbOnly,
     )
@@ -411,7 +415,13 @@ async fn managed_db_dedicated_leg_fullstack_e2e() {
     });
     let registry = jkbase_proxy::db_relay::DbRelayRegistry::new();
     // host_id empty → the test alloc (also empty) matches. Binds 172.16.0.1:4230/4231.
-    tokio::spawn(crate::db_gateway::serve(gw_store, wake, registry, String::new()));
+    tokio::spawn(crate::db_gateway::serve(
+        gw_store,
+        wake,
+        registry,
+        String::new(),
+        Default::default(),
+    ));
 
     // --- Boot the DB VM first (the app's very first query must find it up). ---
     let db_cfg = VmConfig {

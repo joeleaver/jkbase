@@ -58,6 +58,7 @@ mod mirror;
 mod objectstore_service;
 mod offsite;
 mod orphan_allocs;
+mod own_db_traffic;
 mod platform;
 mod project_facts;
 mod rootfs_cas;
@@ -323,6 +324,7 @@ async fn async_main() -> Result<()> {
         routing: routing_table.clone(),
         domains: domain_map.clone(),
         shipper: log_shipper.clone(),
+        own_db: Default::default(),
     };
     boot::control::wire_lifecycle_callbacks(&mut state, &planes);
     state.served_deployments = served_deployments;

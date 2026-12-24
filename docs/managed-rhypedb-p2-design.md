@@ -163,6 +163,10 @@ Introduce `VmKey{project_id, role}` and thread it through, **additively** (App r
 3. **Metering rollup** — bill the DB VM as a separate line, or fold into the project's usage? Rec:
    separate rows (visibility), rolled up in console/CLI display. The monthly bandwidth cap is held
    against the same rolled-up figure (`Store::project_month_to_date`).
+   **App ↔ own database is free** (decided 2026-12-24). Those bytes cross both VMs' TAPs, so the meter
+   takes them off both rows (`own_db_traffic.rs`): the payload the kernel says the gateway's sockets
+   received, and got acknowledged, never what the relay merely wrote. Packet headers and
+   retransmissions, the DB's backups and its outside clients stay counted.
 4. **IP budget** — dedicated consumes a 2nd octet → ~126 dedicated-DB-projects/host (co-located
    projects still 1 octet). Acceptable at current scale; revisit with a /23 or per-host islands if
    dedicated adoption is high. No action for P2 beyond a `log()` when the octet pool crosses a

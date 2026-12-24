@@ -90,6 +90,7 @@ pub(crate) fn spawn_loops(
         Some(live.db_relays),
         Some(live.l4_plane),
         static_edge,
+        planes.own_db.clone(),
     ));
 }
 

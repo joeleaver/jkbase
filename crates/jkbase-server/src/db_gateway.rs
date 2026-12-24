@@ -37,6 +37,7 @@
 //! secret + the DB port) → splice. Registering under the BASE project keeps BOTH VMs warm while a
 //! (possibly byte-silent subscription) relay is live — the idle loop reads the same `conn_count`.
 
+use crate::own_db_traffic::{CountedLeg, OwnDbTraffic, Tap, ifindex};
 use crate::vm_identity;
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
@@ -133,6 +134,8 @@ struct Gateway {
     rate: IpRateLimiter,
     /// TCP port the in-VM agent listens on (`:80`).
     backend_port: u16,
+    /// What the relays carry is taken off the project's bandwidth.
+    own_db: Arc<OwnDbTraffic>,
 }
 
 /// Bind both gateway ports on the bridge gateway IP and serve forever. Best-effort: a bind failure
@@ -145,6 +148,7 @@ pub async fn serve(
     wake: DbWakeCallback,
     registry: Arc<DbRelayRegistry>,
     host_id: String,
+    own_db: Arc<OwnDbTraffic>,
 ) {
     use jkbase_common::config::{DB_GATEWAY_HTTP_PORT, DB_GATEWAY_IP, DB_GATEWAY_WIRE_PORT};
     serve_on(
@@ -156,6 +160,7 @@ pub async fn serve(
         DB_GATEWAY_HTTP_PORT,
         DB_GATEWAY_WIRE_PORT,
         80,
+        own_db,
     )
     .await;
 }
@@ -180,6 +185,7 @@ pub(crate) async fn serve_on(
     http_port: u16,
     wire_port: u16,
     backend_port: u16,
+    own_db: Arc<OwnDbTraffic>,
 ) {
     let gw = Arc::new(Gateway {
         store,
@@ -189,6 +195,7 @@ pub(crate) async fn serve_on(
         global: Arc::new(Semaphore::new(GLOBAL_MAX)),
         rate: IpRateLimiter::new(PER_IP_RATE_PER_SEC, PER_IP_BURST),
         backend_port,
+        own_db,
     });
 
     // Each listener maps to a fixed rhypedb loopback port on the DB VM (the header the agent
@@ -295,19 +302,24 @@ impl Gateway {
             },
         };
 
+        let taps = self.taps(&project_id, &db.vm_ip);
+        let (app_tap, db_tap) = taps.unzip();
+
         // Connect the DB-VM agent backend leg, presenting the host-held splice secret ([R3]) + the
         // target rhypedb port. Bounded by a deadline AND selectable on `cancel`.
-        let backend = tokio::select! {
+        let (backend, db_leg) = tokio::select! {
             _ = cancel.cancelled() => return Err("cancelled during agent connect"),
             res = tokio::time::timeout(
                 CONNECT_DEADLINE,
-                self.connect_agent(&db.vm_ip, &db.splice_secret, db_port),
+                self.connect_agent(&db.vm_ip, &db.splice_secret, db_port, db_tap),
             ) => match res {
                 Ok(Ok(b)) => b,
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Err("agent connect timeout"),
             },
         };
+
+        let app_leg = app_tap.and_then(|tap| self.own_db.count(tap, &guest));
 
         // Splice until EOF / idle / cancel.
         jkbase_wsproxy::relay_bidirectional_hooked(
@@ -321,6 +333,7 @@ impl Gateway {
         )
         .await;
 
+        drop((app_leg, db_leg)); // closes both sockets
         drop(guard); // gauge-- exactly when the relay ends
         drop(_global);
         Ok(())
@@ -328,6 +341,23 @@ impl Gateway {
 
     fn project_for_ip(&self, peer_ip: IpAddr) -> Option<String> {
         project_for_peer(&self.store, peer_ip, &self.host_id)
+    }
+
+    /// The TAPs of `project`'s app VM and of its own database's, if `vm_ip` is that database VM's:
+    /// only what these two say to each other is free. A database inside the app VM is reached
+    /// without the gateway; a guest that comes this way all the same is charged.
+    fn taps(&self, project: &str, vm_ip: &str) -> Option<(Tap, Tap)> {
+        let alloc = |role| {
+            let id = vm_identity::vm_id(project, role);
+            self.store.get_vm_allocation(&id).ok().flatten()
+        };
+        let app = alloc(vm_identity::VmRole::App)?;
+        let db = alloc(vm_identity::VmRole::Db).filter(|a| a.ip == vm_ip)?;
+        let tap = |a: jkbase_control::store::VmAllocation| {
+            let index = ifindex(&a.tap_device)?;
+            Some((a.project_id, index))
+        };
+        Some((tap(app)?, tap(db)?))
     }
 
     /// HTTP/1.1 `Upgrade` to `<vm_ip>:80/_jkbase/db` presenting the splice secret + the rhypedb
@@ -339,13 +369,15 @@ impl Gateway {
         vm_ip: &str,
         splice_secret: &str,
         db_port: u16,
-    ) -> Result<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>, &'static str> {
+        tap: Option<Tap>,
+    ) -> Result<(AgentStream, Option<CountedLeg>), &'static str> {
         use http_body_util::Full;
         use hyper::body::Bytes;
         let stream = TcpStream::connect((vm_ip, self.backend_port))
             .await
             .map_err(|_| "agent connect")?;
         let _ = jkbase_wsproxy::set_relay_keepalive(&stream);
+        let leg = tap.and_then(|tap| self.own_db.count(tap, &stream));
         let io = hyper_util::rt::TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
@@ -372,9 +404,11 @@ impl Gateway {
         let upgraded = hyper::upgrade::on(&mut resp)
             .await
             .map_err(|_| "agent upgrade")?;
-        Ok(hyper_util::rt::TokioIo::new(upgraded))
+        Ok((hyper_util::rt::TokioIo::new(upgraded), leg))
     }
 }
+
+type AgentStream = hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>;
 
 /// Whether a guest of this role may dial the project's managed DB here. The DB VM is the one dialed.
 fn dials_db(role: vm_identity::VmRole) -> bool {
@@ -397,186 +431,5 @@ fn project_for_peer(store: &Store, peer_ip: IpAddr, host_id: &str) -> Option<Str
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use jkbase_control::store::VmAllocation;
-
-    #[test]
-    fn only_the_app_dials_the_db() {
-        for (vm, dials) in [("foo", true), ("foo.db", false)] {
-            assert_eq!(dials_db(vm_identity::split_vm_id(vm).1), dials, "{vm}");
-        }
-    }
-
-    fn alloc(project_id: &str, ip: &str) -> VmAllocation {
-        alloc_on(project_id, ip, "")
-    }
-    fn alloc_on(project_id: &str, ip: &str, host_id: &str) -> VmAllocation {
-        VmAllocation {
-            project_id: project_id.to_string(),
-            ip: ip.to_string(),
-            tap_device: "tap0".to_string(),
-            mac: "AA:FC:00:00:00:02".to_string(),
-            host_id: host_id.to_string(),
-            placement_epoch: 0,
-            held_since: None,
-        }
-    }
-
-    #[test]
-    fn project_for_ip_exact_match_only() {
-        let allocs = vec![
-            alloc("foo", "172.16.0.2"),
-            alloc("bar", "172.16.0.3"),
-            // A dedicated project's DB VM alloc carries the `.db` id — present but only ever
-            // matched by the DB VM's own (non-proxying) source IP.
-            alloc("foo.db", "172.16.0.4"),
-        ];
-
-        // The app VM's source IP resolves to the BASE project id.
-        assert_eq!(
-            project_for_ip_in(&allocs, "172.16.0.2".parse().unwrap(), "h").as_deref(),
-            Some("foo")
-        );
-        assert_eq!(
-            project_for_ip_in(&allocs, "172.16.0.3".parse().unwrap(), "h").as_deref(),
-            Some("bar")
-        );
-        // The `.db` IP maps to `foo.db` (which has no splice secret of its own → the caller drops).
-        assert_eq!(
-            project_for_ip_in(&allocs, "172.16.0.4".parse().unwrap(), "h").as_deref(),
-            Some("foo.db")
-        );
-        // An IP with no allocation (churn window / spoof attempt the source-guard already blocks)
-        // maps to nothing → the caller drops the connection.
-        assert_eq!(
-            project_for_ip_in(&allocs, "172.16.0.9".parse().unwrap(), "h"),
-            None
-        );
-        // No prefix/substring confusion: `172.16.0.2` must not match `172.16.0.20`-style entries.
-        let allocs2 = vec![alloc("wide", "172.16.0.20")];
-        assert_eq!(
-            project_for_ip_in(&allocs2, "172.16.0.2".parse().unwrap(), "h"),
-            None
-        );
-    }
-
-    #[test]
-    fn project_for_ip_filters_by_host_id() {
-        // [R3] Under HA two hosts legitimately hold the SAME IP on their own islands. The gateway
-        // on host Y must resolve its guest's IP to Y's project, NEVER X's foreign project.
-        let allocs = vec![
-            alloc_on("projX", "172.16.0.5", "hostX"),
-            alloc_on("projY", "172.16.0.5", "hostY"),
-        ];
-        assert_eq!(
-            project_for_ip_in(&allocs, "172.16.0.5".parse().unwrap(), "hostY").as_deref(),
-            Some("projY"),
-            "must pick THIS host's project, not the foreign host's colliding IP"
-        );
-        assert_eq!(
-            project_for_ip_in(&allocs, "172.16.0.5".parse().unwrap(), "hostX").as_deref(),
-            Some("projX")
-        );
-        // An empty host_id (single-node / pre-HA) always matches — the historical behavior.
-        let legacy = vec![alloc_on("legacy", "172.16.0.6", "")];
-        assert_eq!(
-            project_for_ip_in(&legacy, "172.16.0.6".parse().unwrap(), "hostZ").as_deref(),
-            Some("legacy")
-        );
-    }
-
-    /// What the gateway hands a splice secret to: the sole allocation on this host claiming the
-    /// source address. A stale row beside the live one (or any duplicate) must reach NO project's
-    /// database, never whichever row sorts first.
-    #[test]
-    fn gateway_identity_refuses_an_address_two_allocations_claim() {
-        let path = std::env::temp_dir().join(format!("jkdbgw-sole-{}.redb", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let store = Store::open(&path).unwrap();
-        for a in [
-            alloc_on("victim", "172.16.0.2", "h"),
-            alloc_on("attacker", "172.16.0.2", "h"),
-            alloc_on("solo", "172.16.0.3", "h"),
-            alloc_on("peer", "172.16.0.3", "elsewhere"),
-        ] {
-            store.save_vm_allocation(&a).unwrap();
-        }
-        let peer = |ip: &str| project_for_peer(&store, ip.parse().unwrap(), "h");
-        assert_eq!(peer("172.16.0.2"), None, "a shared address names nobody");
-        assert_eq!(peer("172.16.0.3").as_deref(), Some("solo"));
-        assert_eq!(peer("172.16.0.4"), None);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn ip_rate_limiter_throttles_a_flood_and_refills() {
-        let lim = IpRateLimiter::new(10.0, 3.0); // 10/s steady, burst 3
-        let ip: IpAddr = "172.16.0.7".parse().unwrap();
-        let t0 = Instant::now();
-        // Burst of 3 is admitted instantly; the 4th (same instant) is refused.
-        assert!(lim.allow(ip, t0));
-        assert!(lim.allow(ip, t0));
-        assert!(lim.allow(ip, t0));
-        assert!(!lim.allow(ip, t0), "burst exhausted → throttled");
-        // After 1s, 10 tokens refill (capped at burst=3) → admits again.
-        let t1 = t0 + Duration::from_secs(1);
-        assert!(lim.allow(ip, t1));
-        // A different source IP has its own bucket.
-        let other: IpAddr = "172.16.0.8".parse().unwrap();
-        assert!(lim.allow(other, t0));
-    }
-
-    /// A wake can be a deploy, which rotates the splice secret: the agent then knows only the new.
-    #[tokio::test]
-    async fn the_agent_is_shown_the_secret_of_after_the_wake() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("c.redb")).unwrap();
-        store
-            .save_vm_allocation(&alloc("app", "127.0.0.1"))
-            .unwrap();
-        store.set_db_splice_secret("app", "before").unwrap();
-
-        let agent = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend_port = agent.local_addr().unwrap().port();
-        let shown = tokio::spawn(async move {
-            let (mut s, _) = agent.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(s.read_u8().await.unwrap());
-            }
-            let refused = b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
-            s.write_all(refused).await.unwrap();
-            String::from_utf8(head).unwrap()
-        });
-        let deployed = store.clone();
-        let wake: DbWakeCallback = Arc::new(move |project| {
-            deployed.set_db_splice_secret(&project, "after").unwrap();
-            let splice_secret = deployed.get_db_splice_secret(&project).unwrap().unwrap();
-            Box::pin(async move {
-                Ok(jkbase_proxy::DbReach {
-                    vm_ip: "127.0.0.1".to_string(),
-                    splice_secret,
-                })
-            })
-        });
-        let gw = Gateway {
-            store,
-            wake,
-            registry: DbRelayRegistry::new(),
-            host_id: String::new(),
-            global: Arc::new(Semaphore::new(1)),
-            rate: IpRateLimiter::new(PER_IP_RATE_PER_SEC, PER_IP_BURST),
-            backend_port,
-        };
-        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _app = TcpStream::connect(front.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (guest, peer) = front.accept().await.unwrap();
-        assert_eq!(gw.handle(guest, peer.ip(), 4200).await, Err("agent no 101"));
-        let shown = shown.await.unwrap();
-        assert!(shown.contains("x-jkbase-db-secret: after\r\n"), "{shown}");
-    }
-}
+#[path = "db_gateway_tests.rs"]
+mod tests;

@@ -158,6 +158,7 @@ mod tests {
             routing: Default::default(),
             domains: Default::default(),
             shipper: LogShipper::new(logs.clone(), dir.path().join("cursors")),
+            own_db: Default::default(),
         };
         let mut state = AppState::new(store.clone(), logs, dir.path().join("hosting"));
         let log = dir.path().join("log");
