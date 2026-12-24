@@ -1,0 +1,183 @@
+//! The same with a real Firecracker, whose guest is a static busybox: no network, no layers.
+
+use super::*;
+use jkbase_orch::vm::{VmConfig, VmInstance};
+
+/// Files the guest writes in turn.
+const FILES: usize = 40;
+
+/// Writes 256 KiB of one number, eight bytes a line, syncs, and only then says so. Reads another file back past its own
+/// cache each time. Two writers that never sync keep the disk busy.
+const INIT: &str = r#"#!/bin/busybox sh
+/bin/busybox mount -t devtmpfs dev /dev
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t ext4 /dev/vdb /data && echo "GUEST mounted"
+noise() { while :; do /bin/busybox dd if=/dev/urandom of=/data/noise$1 bs=64k count=160 2>/dev/null; done; }
+noise 1 & noise 2 &
+n=1
+while :; do
+  /bin/busybox yes $(/bin/busybox printf %07d $n) | /bin/busybox head -c 262144 > /data/f$((n % 40)) && /bin/busybox sync && echo "GUEST ok $n" || echo "GUEST error"
+  if [ $n -gt 40 ]; then
+    o=$((n - 20))
+    echo 3 > /proc/sys/vm/drop_caches
+    [ "$(/bin/busybox uniq /data/f$((o % 40)))" = $(/bin/busybox printf %07d $o) ] || echo "GUEST stale $o"
+  fi
+  n=$((n+1))
+done
+"#;
+
+fn sh(cmd: &str) -> String {
+    let out = std::process::Command::new("sh")
+        .args(["-c", cmd])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+}
+
+/// The last number the guest said is on its disk.
+fn confirmed(log: &Path) -> usize {
+    let log = std::fs::read(log).unwrap_or_default();
+    let log = String::from_utf8_lossy(&log);
+    let last = log
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("GUEST ok ")?.parse().ok());
+    last.unwrap_or(0)
+}
+
+fn wait_for(log: &Path, n: usize) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while confirmed(log) < n {
+        let tail = || String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+        assert!(Instant::now() < until, "the guest is silent:\n{}", tail());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `img`, as after a power cut, is a sound filesystem with everything confirmed by `n`. It is this
+/// test's own guest, so its filesystem may be read here.
+fn check(img: &Path, n: usize) {
+    let i = img.display();
+    let replayed = sh(&format!("e2fsck -E journal_only -y {i}"));
+    let fsck = sh(&format!("e2fsck -fn {i}; echo exit $?"));
+    assert!(fsck.contains("exit 0"), "{replayed}\n{fsck}");
+    let has = |slot: usize| {
+        let cmd = format!("debugfs -R 'cat /f{slot}' {i} 2>/dev/null | uniq");
+        // One number throughout, or the file was being written.
+        sh(&cmd).trim().parse::<usize>().ok()
+    };
+    let files: Vec<_> = (0..FILES).map(has).collect();
+    let last = files.iter().flatten().max().copied().unwrap_or(0);
+    assert!(last >= n, "{n} was confirmed, the disk has {last}");
+    // All before it were synced; only the one after it may be half written.
+    for k in last + 2 - FILES..=last {
+        assert_eq!(files[k % FILES], Some(k), "file {} of {last}", k % FILES);
+    }
+}
+
+#[test]
+#[ignore = "on-box: needs KVM + root + a static busybox"]
+fn real_vm_moves_there_and_back() {
+    let var = |k: &str| std::env::var(k).ok().map(PathBuf::from);
+    let (Some(fc_data), Some(fc_release)) = (var("JKB_DATA"), var("JKB_FC_RELEASE")) else {
+        eprintln!("skip: set JKB_DATA, JKB_FC_RELEASE");
+        return;
+    };
+    let s = Scratch::new("vm");
+    let (root, rootfs) = (s.dir.join("guest"), s.dir.join("rootfs.ext4"));
+    for d in ["bin", "sbin", "dev", "data", "proc"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::copy("/usr/bin/busybox", root.join("bin/busybox")).unwrap();
+    std::fs::write(root.join("sbin/init"), INIT).unwrap();
+    let (r, i) = (root.display(), s.img.display());
+    let made = sh(&format!(
+        "chmod 755 {r}/sbin/init && mkfs.ext4 -q -d {r} {} 32M && truncate -s 256M {i} && mkfs.ext4 -q -F {i} && echo made",
+        rootfs.display()
+    ));
+    assert!(made.contains("made"), "{made}");
+    let mut on = losetup(&s.img);
+    let config = VmConfig {
+        firecracker_bin: fc_release.join("firecracker-v1.15.1-x86_64"),
+        kernel_path: fc_data.join("vmlinux.bin"),
+        rootfs_path: rootfs,
+        metadata_image_path: None,
+        layer_paths: Vec::new(),
+        data_disk_path: Some(on.clone()),
+        vcpu_count: 1,
+        mem_size_mib: 256,
+        tap_device: None,
+        guest_mac: None,
+        guest_ip: None,
+        gateway_ip: None,
+        vsock_cid: None,
+        runtime_cgroup_parent: None,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut vm = rt
+        .block_on(VmInstance::start(&s.id, &config, &s.dir.join("run")))
+        .unwrap();
+    let log = vm.log_path().to_path_buf();
+    wait_for(&log, FILES + 5);
+
+    let lock = VmLocks::default().try_lock(&s.id).unwrap();
+    let (mut out, mut home, mut tried) = (vec![], vec![], 0);
+    let want = rounds(10);
+    while out.len() < want {
+        tried += 1;
+        assert!(tried < 3 * want, "too many moves fail");
+        let told = Told::default();
+        let d = s.devices();
+        let to = Vm {
+            api: vm.socket_path(),
+            drive_id: "data",
+            records: &told,
+            budget: pause::BUDGET,
+            at: &|_| {},
+        };
+        let heard = confirmed(&log);
+        let m = there(&lock, &d, &on, &to);
+        assert_ne!(m.on, On::Lost, "{m:?}");
+        let copied = m.error.is_none();
+        if copied {
+            wait_for(&log, heard + 3);
+            let copy = s.dir.join("copy.img");
+            std::fs::write(&copy, read_frozen(&d, 256 * MB)).unwrap();
+            d.still_exact().unwrap();
+            check(&copy, heard);
+            out.push(ms(&m));
+        } else {
+            eprintln!("[disk-moves] no copy: {:#}", m.error.unwrap());
+        }
+        d.drop_frozen().unwrap();
+        if m.on == On::New {
+            loop {
+                let m = back(&lock, &d, &to);
+                assert_ne!(m.on, On::Lost, "{m:?}");
+                if m.on == On::New {
+                    home.push(ms(&m));
+                    break;
+                }
+                eprintln!("[disk-moves] back again: {:#}", m.error.unwrap());
+            }
+            on = d.loop_dev().to_path_buf();
+        }
+        s.free(d);
+        wait_for(&log, confirmed(&log) + 3);
+    }
+    worst("Firecracker, there", out);
+    worst("Firecracker, back", home);
+    rt.block_on(vm.stop()).unwrap();
+    let heard = confirmed(&log);
+    let until = Instant::now() + Duration::from_secs(10);
+    while !sh(&format!("losetup -j {i}")).trim().is_empty() {
+        assert!(Instant::now() < until, "a loop is left");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    check(&s.img, heard);
+    let log = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
+    for bad in ["GUEST stale", "GUEST error", "I/O error", "EXT4-fs error"] {
+        assert!(!log.contains(bad), "{bad}");
+    }
+    eprintln!("[disk-moves] the guest confirmed {heard} files, none lost or stale; {tried} tries");
+}
