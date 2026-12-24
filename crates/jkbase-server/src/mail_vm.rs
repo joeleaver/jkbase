@@ -31,6 +31,10 @@ const HEALTH_NAME: &str = "stalwart.mail";
 
 /// Whether this build can take mail for mailboxes: the switch over all of it, the API's too.
 pub(crate) fn available() -> bool {
+    #[cfg(test)]
+    if onbox::is_server() {
+        return true;
+    }
     SERVER_CAPABILITIES.contains(&MAILBOXES)
 }
 
@@ -141,6 +145,8 @@ fn mail_server_up(health: &serde_json::Value) -> bool {
     })
 }
 
+#[cfg(test)]
+mod onbox;
 #[cfg(test)]
 mod unproven_tests;
 

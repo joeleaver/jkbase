@@ -1,0 +1,165 @@
+//! What the pass says to a mail server: management as the host, IMAP as a customer.
+
+use base64::Engine;
+use jkbase_common::mailbox::{
+    APP_PASSWORD_PERMISSIONS, HOST_ACCOUNT, HTTP_PORT, IMAP_PORT, INTERNAL_DOMAIN,
+};
+use serde_json::{Map, Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+pub(super) struct Mail {
+    ip: String,
+    secret: String,
+}
+
+pub(super) struct User {
+    address: String,
+    password: String,
+}
+
+/// A connection to `port` that names its client, as each must (PROXY v2).
+fn dial(ip: &str, port: u16, client: [u8; 4]) -> std::io::Result<TcpStream> {
+    let to = format!("{ip}:{port}").parse().unwrap();
+    let mut stream = TcpStream::connect_timeout(&to, Duration::from_secs(10))?;
+    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(120)))?;
+    let mut header = b"\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
+    header.extend(client);
+    header.extend([203, 0, 113, 1]);
+    header.extend(50000u16.to_be_bytes());
+    header.extend(993u16.to_be_bytes());
+    stream.write_all(&header)?;
+    Ok(stream)
+}
+
+impl Mail {
+    pub(super) fn new(ip: &str, secret: &str) -> Self {
+        Self {
+            ip: ip.into(),
+            secret: secret.into(),
+        }
+    }
+
+    fn manage(&self, method: &str, arguments: Value) -> Value {
+        let body = json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:stalwart:jmap"],
+            "methodCalls": [[method, arguments, "0"]],
+        })
+        .to_string();
+        let login = format!("{HOST_ACCOUNT}@{INTERNAL_DOMAIN}:{}", self.secret);
+        let login = base64::engine::general_purpose::STANDARD.encode(login);
+        let mut stream = dial(&self.ip, HTTP_PORT, [172, 16, 0, 1]).unwrap();
+        // 1.0: the answer comes in one piece and ends with the connection.
+        write!(
+            stream,
+            "POST /jmap/ HTTP/1.0\r\nhost: onbox.example\r\nauthorization: Basic {login}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let (_, json) = answer.split_once("\r\n\r\n").expect(method);
+        let json: Value = serde_json::from_str(json).unwrap_or_else(|_| panic!("{answer}"));
+        json["methodResponses"][0][1].clone()
+    }
+
+    /// A mailbox without a quota of its own, and an app password for it.
+    pub(super) fn make_mailbox(&self, name: &str) -> User {
+        let domain = json!({"name": "shop.example", "dkimManagement": {"@type": "Manual"}});
+        let made = self.manage("x:Domain/set", json!({"create": {"d": domain}}));
+        let domain = made["created"]["d"]["id"].as_str().expect("a domain");
+        let account = json!({"@type": "User", "name": name, "domainId": domain, "credentials": {}});
+        let made = self.manage("x:Account/set", json!({"create": {"a": account}}));
+        let account = made["created"]["a"]["id"].as_str().expect("an account");
+        let permissions: Map<String, Value> = APP_PASSWORD_PERMISSIONS
+            .iter()
+            .map(|p| (p.to_string(), true.into()))
+            .collect();
+        let password = json!({
+            "description": "phone",
+            "permissions": {"@type": "Replace", "permissions": permissions},
+        });
+        let made = self.manage(
+            "x:AppPassword/set",
+            json!({"accountId": account, "create": {"p": password}}),
+        );
+        let password = made["created"]["p"]["secret"].as_str();
+        User {
+            address: format!("{name}@shop.example"),
+            password: password.expect("an app password").into(),
+        }
+    }
+
+    fn imap(&self, user: &User) -> Imap {
+        let stream = dial(&self.ip, IMAP_PORT, [198, 51, 100, 7]).unwrap();
+        let mut imap = Imap(BufReader::new(stream));
+        imap.line().unwrap();
+        imap.say(&format!("LOGIN {} {}", user.address, user.password))
+            .unwrap();
+        imap
+    }
+
+    /// A session with the inbox open, waiting for news.
+    pub(super) fn idle(&self, user: &User) -> Imap {
+        let mut imap = self.imap(user);
+        imap.say("SELECT INBOX").unwrap();
+        imap.0.get_mut().write_all(b"a IDLE\r\n").unwrap();
+        imap.line().unwrap();
+        imap
+    }
+
+    pub(super) fn count(&self, user: &User) -> usize {
+        let said = self.imap(user).say("STATUS INBOX (MESSAGES)").unwrap();
+        let (_, n) = said.split_once("MESSAGES ").expect("a count");
+        n.split(')').next().unwrap().trim().parse().unwrap()
+    }
+
+    /// Message `n`, of `size` bytes nothing can compress or share with another's.
+    pub(super) fn append(&self, user: &User, n: u64, size: usize) -> Result<(), String> {
+        let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut text = format!("From: a@shop.example\r\nSubject: {n}\r\n\r\n");
+        while text.len() < size {
+            for _ in 0..5 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                text += &base64::engine::general_purpose::STANDARD_NO_PAD.encode(x.to_le_bytes());
+            }
+            text += "\r\n";
+        }
+        self.imap(user)
+            .say(&format!("APPEND INBOX {{{}+}}\r\n{text}", text.len()))
+            .map(drop)
+    }
+}
+
+pub(super) struct Imap(BufReader<TcpStream>);
+
+impl Imap {
+    fn line(&mut self) -> Result<String, String> {
+        let mut line = String::new();
+        match self.0.read_line(&mut line) {
+            Ok(n) if n > 0 => Ok(line),
+            other => Err(format!("the connection ended: {other:?}")),
+        }
+    }
+
+    /// Everything up to the end of the answer; `Err` unless that is OK.
+    fn say(&mut self, command: &str) -> Result<String, String> {
+        write!(self.0.get_mut(), "a {command}\r\n").map_err(|e| e.to_string())?;
+        let mut said = String::new();
+        loop {
+            let line = self.line()?;
+            said += &line;
+            if line.starts_with("a OK") {
+                return Ok(said);
+            }
+            if line.starts_with("a ") {
+                return Err(said);
+            }
+        }
+    }
+}

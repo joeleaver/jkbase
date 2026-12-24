@@ -1,0 +1,404 @@
+//! On-box: a mail VM's whole life with the real launcher, fence, first boot and keeper, on a
+//! machine for tests. One run takes about 15 minutes.
+//!
+//! **Refuses** a machine with anything of a jkbase on it (its data, its service, a bridge, a TAP, a
+//! rule, a cgroup) or any running Firecracker. Everything it makes is its own; it is removed at the
+//! end, also after a failure. After a SIGKILL of the test itself: the same command with
+//! `JKB_ONBOX_CLEAN=1`, which works only on a directory a run of this test made.
+//!
+//! In: root, /dev/kvm, bash, iproute2, iptables, ebtables, e2fsprogs, util-linux, and
+//! - `JKB_FC`: Firecracker 1.15.1, with `jailer-v1.15.1-x86_64` beside it (tools/fetch-firecracker.sh)
+//! - `JKB_KERNEL`: the guest kernel; `JKB_ROOTFS`: the rootfs with the agent of THIS commit
+//! - `JKB_BASELAYERS`: a layer store with the mail layer (docs/mail-layer.md, "Bake")
+//! - `JKB_PROBE_ROOTFS`: any ext4 image with bash and coreutils (bionic.rootfs.ext4)
+//! - `JKB_DATA`: a directory that isn't there yet, on a real filesystem with 30 GB free
+//!
+//! ```text
+//! cargo build -p jkbase-agent --release --target x86_64-unknown-linux-musl
+//! OUT=$PWD/.firecracker/onbox-rootfs.ext4 \
+//!     AGENT_BIN=$PWD/target/x86_64-unknown-linux-musl/release/jkbase-agent tools/build-runtime-rootfs.sh
+//! cargo test -p jkbase-server --bin jkbase-server --no-run     # prints <test-bin>
+//! F=$PWD/.firecracker; sudo env JKB_DATA=/var/tmp/mail-onbox \
+//!     JKB_FC=$F/release-v1.15.1-x86_64/firecracker-v1.15.1-x86_64 JKB_KERNEL=<vmlinux> \
+//!     JKB_ROOTFS=$F/onbox-rootfs.ext4 JKB_BASELAYERS=$F/baselayers \
+//!     JKB_PROBE_ROOTFS=$F/bionic.rootfs.ext4 \
+//!     <test-bin> --ignored --exact --nocapture mail_vm::onbox::a_mail_vms_whole_life
+//! ```
+//!
+//! Not covered: client sessions through the host's ports and TLS (docs/mailbox-client-ports.md),
+//! space that comes back by Stalwart's own hourly cleanup, a power cut, a Firecracker upgrade.
+
+use super::boot::Platform;
+use super::keeper::Keeper;
+use crate::platform::PlatformState;
+use jkbase_control::store::{MailboxPlane, PlaneStep, Store};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+mod client;
+mod world;
+
+use client::Mail;
+use world::World;
+
+const ID: &str = "shop.mail";
+/// Set for the process that plays the server.
+const SERVER: &str = "JKB_ONBOX_SERVER";
+const LEAF: &str = "/sys/fs/cgroup/jkbase-mail/shop";
+
+/// Whether this process is that server: the only one in which mailboxes are on.
+pub(super) fn is_server() -> bool {
+    std::env::var_os(SERVER).is_some()
+}
+
+fn input(name: &str) -> PathBuf {
+    let path = std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
+    PathBuf::from(path)
+}
+
+fn platform(data: &Path, store: Store) -> PlatformState {
+    let mut plat = PlatformState::for_test(data, store);
+    plat.firecracker_bin = data.join("fc/firecracker-v1.15.1-x86_64");
+    plat.kernel_path = data.join("vmlinux");
+    plat.base_rootfs_path = data.join("rootfs.ext4");
+    plat
+}
+
+/// The server's part: what main.rs starts for mail VMs, and commands on stdin.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "on-box: a_mail_vms_whole_life starts it"]
+async fn server() {
+    if !is_server() {
+        return;
+    }
+    let data = input("JKB_DATA");
+    let store = Store::open(&data.join("control.redb")).unwrap();
+    let plat = Arc::new(Mutex::new(platform(&data, store.clone())));
+    let keeper = Keeper::for_test(
+        plat.clone(),
+        &data,
+        Platform {
+            domain: "onbox.example".into(),
+            source_url: std::env::var("JKB_ONBOX_SOURCE").ok(),
+        },
+    );
+    crate::tap::ensure_runtime_source_guard_chain()
+        .await
+        .unwrap();
+    super::adopt::adopt_or_reap(&plat, &keeper.routing, &keeper.domains).await;
+    tokio::spawn(super::fence_loop::run(plat.clone()));
+    tokio::spawn(super::keeper::run(keeper.clone()));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            tx.send(line.unwrap()).unwrap();
+        }
+        std::process::exit(0);
+    });
+    while let Some(command) = rx.recv().await {
+        let plane = || store.mailbox_plane("shop").unwrap();
+        let answer = match command.as_str() {
+            "state" => {
+                let running = plat.lock().await.vm_states.get(ID).copied();
+                let slot = store.get_vm_allocation(ID).unwrap();
+                json!({
+                    "plane": plane().map(|p| p.state), "failure": plane().and_then(|p| p.failure),
+                    "vm": format!("{running:?}"), "ip": slot.map(|s| s.ip),
+                    "left": store.mail_vms_to_remove().unwrap().len(),
+                })
+            }
+            "hibernate" => {
+                let (routing, logs) = (keeper.routing.clone(), keeper.shipper.clone());
+                let r = crate::hibernate::hibernate_project(
+                    ID,
+                    plat.clone(),
+                    routing,
+                    logs,
+                    None,
+                    None,
+                );
+                json!(r.await.map_err(|e| format!("{e:#}")).err())
+            }
+            "wake" => {
+                let (routing, domains) = (keeper.routing.clone(), keeper.domains.clone());
+                let logs = keeper.shipper.clone();
+                let r = crate::wake::wake_project(ID, plat.clone(), routing, domains, logs);
+                json!(r.await.map_err(|e| format!("{e:?}")).err())
+            }
+            // From cold, as after a change.
+            "again" => {
+                let step = store.step_mailbox_plane(&plane().unwrap(), PlaneStep::Starting);
+                json!(step.unwrap().is_none())
+            }
+            "grow" => {
+                let free = Default::default();
+                let made = store.add_mailbox("shop", "t1", "big@shop.example", None, free, 5);
+                json!(made.unwrap().err().map(|e| format!("{e:?}")))
+            }
+            "delete" => {
+                store.delete_mailbox_plane("shop", 9).unwrap();
+                Value::Null
+            }
+            other => panic!("{other:?}"),
+        };
+        println!("\n@@{answer}");
+    }
+}
+
+/// That process, as the pass sees it. Dropped, it is killed the hard way, as a crash is.
+struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    answers: Receiver<Value>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Server {
+    fn start(source: &str) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture"])
+            .arg("mail_vm::onbox::server")
+            .env(SERVER, "1")
+            .env("JKB_ONBOX_SOURCE", source)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (tx, answers) = channel();
+        std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                match line.strip_prefix("@@") {
+                    Some(json) => drop(tx.send(serde_json::from_str(json).unwrap())),
+                    None => println!("  server: {line}"),
+                }
+            }
+        });
+        let stdin = child.stdin.take().unwrap();
+        Self {
+            child,
+            stdin,
+            answers,
+        }
+    }
+
+    fn send(&mut self, command: &str) {
+        writeln!(self.stdin, "{command}").unwrap();
+    }
+
+    fn ask(&mut self, command: &str) -> Value {
+        self.send(command);
+        let wait = Duration::from_secs(120);
+        self.answers.recv_timeout(wait).expect(command)
+    }
+
+    /// `null` says it went well.
+    fn does(&mut self, command: &str) {
+        assert_eq!(self.ask(command), Value::Null, "{command}");
+    }
+
+    fn until(&mut self, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+        let begun = Instant::now();
+        loop {
+            let state = self.ask("state");
+            if ok(&state) {
+                println!("{what}: after {:.1?}", begun.elapsed());
+                return state;
+            }
+            assert!(
+                begun.elapsed() < Duration::from_secs(420),
+                "{what}: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// Up as a VM other than `than`, whose mail server answers; its address.
+    fn on(&mut self, what: &str, than: Option<u32>) -> String {
+        let state = self.until(what, |s| {
+            s["plane"] == "on" && s["vm"] == "Some(Running)" && vmm() != than && vmm().is_some()
+        });
+        state["ip"].as_str().unwrap().to_string()
+    }
+}
+
+/// The VMM's pid, read from its jail's cgroup.
+fn vmm() -> Option<u32> {
+    let procs = std::fs::read_to_string(format!("{LEAF}/cgroup.procs")).ok()?;
+    procs.lines().next()?.parse().ok()
+}
+
+fn figure(name: &str) -> String {
+    let read = std::fs::read_to_string(format!("{LEAF}/{name}"));
+    read.unwrap_or_default().trim().to_string()
+}
+
+fn mib(name: &str) -> u64 {
+    figure(name).parse::<u64>().unwrap_or(0) >> 20
+}
+
+fn wait_for(what: &str, ok: impl Fn() -> bool) {
+    let begun = Instant::now();
+    while !ok() {
+        assert!(begun.elapsed() < Duration::from_secs(120), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "on-box: root, KVM and a machine for tests; see the file's header"]
+fn a_mail_vms_whole_life() {
+    let data = input("JKB_DATA");
+    if std::env::var_os("JKB_ONBOX_CLEAN").is_some() {
+        return world::clean(&data);
+    }
+    let world = World::new(&data);
+    world::what_the_guest_reaches(&world);
+
+    let plane = shop(&data);
+    let image = jkbase_common::vm_paths::metadata_image(&data, ID);
+    let disk = data.join("mail/data-disks/shop.mail.img");
+    let source = "https://onbox.example/source-1";
+    let mut server = Server::start(source);
+    let ip = server.on("first boot", None);
+
+    // The jail, its place and its limits.
+    assert_eq!(figure("memory.max"), (640u64 << 20).to_string());
+    assert_eq!(figure("memory.swap.max"), "0");
+    assert_eq!(figure("pids.max"), "32");
+    assert_eq!(world.loops(&disk), 1);
+    assert_eq!(world.tap_owner(&ip), world.uid(&ip));
+
+    let facts = crate::layer_plan::mail_facts_of(&image).unwrap().unwrap();
+    assert_eq!(
+        facts.hostname,
+        format!("{}.mail.onbox.example", plane.mbx_id)
+    );
+    let mail = Mail::new(&ip, &facts.admin_secret);
+    let user = mail.make_mailbox("jo");
+    mail.append(&user, 1, 1 << 10).unwrap();
+    let kept = |what: &str| assert!(mail.count(&user) >= 1, "mail is gone: {what}");
+
+    println!("asleep: 0 MiB; awake: peak {} MiB", mib("memory.peak"));
+    for sessions in [1, 100] {
+        let open: Vec<_> = (0..sessions).map(|_| mail.idle(&user)).collect();
+        println!(
+            "{sessions} IMAP sessions: now {} MiB, peak {} MiB",
+            mib("memory.current"),
+            mib("memory.peak")
+        );
+        drop(open);
+    }
+
+    // Sleep and wake, the network behind the fence again.
+    for round in 1..=3 {
+        server.does("hibernate");
+        assert_eq!(vmm(), None);
+        assert_eq!(world.loops(&disk), 0, "the disk is let go");
+        let begun = Instant::now();
+        server.does("wake");
+        println!("wake {round}: {:.1?}", begun.elapsed());
+        assert!(world.fenced(&ip));
+        kept("sleep");
+        mail.append(&user, 10 + round, 1 << 10).unwrap();
+    }
+
+    // The server dies, the VM doesn't.
+    let before = vmm();
+    drop(server);
+    assert!(before.is_some() && vmm() == before);
+    let mut server = Server::start(source);
+    server.on("re-adopted", None);
+    assert_eq!(vmm(), before, "the same VM");
+    kept("re-adoption");
+
+    // The server dies while it starts one: at once, and later.
+    for after in [0, 300, 1500, 6000] {
+        let old = vmm();
+        server.does("again");
+        wait_for("a new VM", || vmm().is_some() && vmm() != old);
+        std::thread::sleep(Duration::from_millis(after));
+        drop(server);
+        server = Server::start(source);
+        server.on(&format!("killed {after} ms into a launch"), old);
+        assert_eq!(world.loops(&disk), 1);
+        kept("a launch cut short");
+    }
+
+    // And while it puts one to sleep.
+    for after in [0, 50, 300] {
+        server.send("hibernate");
+        let next = data.join("mail/run/shop.mail/next.mem");
+        wait_for("a snapshot begun", || {
+            next.metadata().is_ok_and(|m| m.len() > 0) || vmm().is_none()
+        });
+        std::thread::sleep(Duration::from_millis(after));
+        drop(server);
+        server = Server::start(source);
+        server.until("a plane to wake", |s| s["plane"] == "on");
+        server.does("wake");
+        kept("a hibernate cut short");
+        assert_eq!(world.loops(&disk), 1);
+    }
+
+    // Full. What is there can be read, and more room is all it needs.
+    let small = disk.metadata().unwrap().len();
+    let filled = (0..100).find(|n| mail.append(&user, 1000 + n, 8 << 20).is_err());
+    println!("full after {filled:?} messages of 8 MiB");
+    assert!(filled.is_some(), "a disk of 512 MiB took 800");
+    kept("a full disk");
+    let old = vmm();
+    server.does("grow");
+    server.on("grown", old);
+    assert!(disk.metadata().unwrap().len() > small);
+    kept("growth");
+    mail.append(&user, 2000, 8 << 20).unwrap();
+
+    // Other facts: same layers, same disk, another boot.
+    let old = vmm();
+    drop(server);
+    let source = "https://onbox.example/source-2";
+    let mut server = Server::start(source);
+    server.on("other facts", old);
+    let now = crate::layer_plan::mail_facts_of(&image).unwrap().unwrap();
+    assert_eq!(now.source_url, source);
+    kept("other facts");
+
+    server.does("delete");
+    server.until("removed", |s| s["plane"].is_null() && s["left"] == 0);
+    drop(server);
+    assert!(!Path::new(LEAF).exists(), "its cgroup");
+    assert_eq!(world.loops(&disk), 0);
+    assert_eq!(world.tap_owner(&ip), None);
+    assert!(!world.fenced(&ip) && !world.mail_rules(&ip));
+    let left = world.files_of_the_vm();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The project, its domain and its mailboxes, just enabled.
+fn shop(data: &Path) -> MailboxPlane {
+    let store = Store::open(&data.join("control.redb")).unwrap();
+    jkbase_control::store::test_support::mail_sender(
+        &store,
+        "shop",
+        "t1",
+        "shop.example",
+        false,
+        1,
+    );
+    let share = u64::from(jkbase_common::mailbox::MAIL_VM_SHARE_MIB);
+    store.enable_mailboxes("shop", "t1", share, 1).unwrap();
+    store.mailbox_plane("shop").unwrap().unwrap()
+}
