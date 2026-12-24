@@ -400,12 +400,9 @@ async fn converge(
     // has identities (M2b's marketing tenant) gets every one of them before it counts as there, so
     // a send on it never names an identity its tenant lacks.
     // A stream that fails here stays unrecorded and is retried next pass; the rest of the row's
-    // work (pauses, key switches on the streams it has) still runs. It waits too while an identity
-    // is there that isn't the project's any more (removed below, or held): only of a domain it has
-    // is it known whether the stream may use it.
-    let known = |name: &str| d.domains.contains_key(name);
+    // work (pauses, key switches on the streams it has) still runs.
     'streams: for stream in PROVISIONED_STREAMS {
-        if row.streams.contains(&stream) || !row.identities.keys().all(|n| known(n)) {
+        if row.streams.contains(&stream) {
             continue;
         }
         let tenant = provider_tenant_name(&row.mail_id, stream);

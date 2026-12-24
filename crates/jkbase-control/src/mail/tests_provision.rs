@@ -566,28 +566,6 @@ async fn the_platforms_own_domain_joins_no_app_stream() {
         mk_tenant(&store, "a")
     )));
     assert_eq!(joined(calls), Vec::<String>::new());
-    // Nor while the domain is taken back and its identity not removed yet.
-    let mut row = store.get_mail_provisioned(&id).unwrap().unwrap();
-    row.streams.retain(|s| *s != Stream::Marketing);
-    store.put_mail_provisioned(&row).unwrap();
-    let back = store.withdraw_platform_mail_domain("jkbase.app", "a", 12);
-    assert!(back.unwrap());
-    *rec.fail.lock().unwrap() = Some("delete_identity".into());
-    for now in [12, 13] {
-        provision_pass(&store, &rec, now).await.unwrap();
-        let calls = joined(rec.take());
-        assert!(
-            calls.iter().all(|c| !c.starts_with("associate")),
-            "{calls:?}"
-        );
-    }
-    *rec.fail.lock().unwrap() = None;
-    for now in [14, 15] {
-        provision_pass(&store, &rec, now).await.unwrap();
-    }
-    let row = store.get_mail_provisioned(&id).unwrap().unwrap();
-    assert!(!row.identities.contains_key("jkbase.app"));
-    assert!(row.streams.contains(&Stream::Marketing), "only later");
     std::fs::remove_file(&needs).unwrap();
     std::fs::remove_file(&path).unwrap();
 }
