@@ -2,7 +2,7 @@
 //! VMs running for the successor to re-adopt; a real shutdown hibernates every running VM it can
 //! within systemd's stop timeout and leaves the rest running for re-adoption.
 
-use crate::hibernate::hibernate_project;
+use crate::hibernate::{hibernate_project, regardless};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::vm_ops::vm_locks;
@@ -218,7 +218,7 @@ async fn hibernation_pass(
                     return false;
                 };
                 info!(project = %id, "hibernating for shutdown");
-                hibernate_project(&vm, &platform, &routing, &shipper, None, None).await;
+                hibernate_project(&vm, &platform, &routing, &shipper, regardless).await;
                 true
             }
         },

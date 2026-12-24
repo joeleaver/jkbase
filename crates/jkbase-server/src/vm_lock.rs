@@ -5,9 +5,9 @@
 //!    delete reaps it), never of two at once,
 //! 3. the platform lock, 4. the routing table, then the domain map.
 //!
-//! Whoever holds such another VM's lock never asks for an app's, and nobody waits for a VM lock while holding
-//! the platform lock. The lock is taken once, at the outermost call: inner functions are handed the
-//! [`VmGuard`]. Whoever gets it looks at the VM's state again, as it may have waited.
+//! Whoever holds such another VM's lock never asks for an app's, and nobody waits for a VM lock while
+//! holding the platform lock. The lock is taken once, at the outermost call: inner functions are
+//! handed the [`VmGuard`]. Whoever gets it looks at the VM's state again, as it may have waited.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};

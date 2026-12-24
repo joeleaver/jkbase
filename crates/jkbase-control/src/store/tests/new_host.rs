@@ -246,6 +246,7 @@ const FATES: &[(&str, Fate)] = {
         ("mail_provider_ids", Kept),
         ("mail_daily", Kept),
         ("mail_suppression", Kept),
+        ("mail_personal_bounces", Kept),
         ("mail_sns_seen", Kept),
         ("mail_inbound", Kept),
         ("mail_inbound_by_project", Kept),
@@ -291,6 +292,10 @@ const FATES: &[(&str, Fate)] = {
         ("remote_delete_due", Kept),
         // What the data needs of a build, wherever it is.
         ("needs", Kept),
+        ("mailbox_plane", Kept),
+        ("mailboxes", Kept),
+        ("mailbox_log", Kept),
+        ("mailbox_purged", Kept),
     ]
 };
 

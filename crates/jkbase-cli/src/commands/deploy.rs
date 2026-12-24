@@ -385,8 +385,8 @@ mod tests {
         let legacy = t0 + LEGACY_POLL_WINDOW;
         // An old server: the fixed window, however the build progresses.
         assert_eq!(poll_deadline(legacy, t0 + Duration::from_secs(600), None), legacy);
-        // The default 900 s VM outlasts the old 720 s window; an admin-set hour more so.
-        assert_eq!(poll_deadline(legacy, t0, Some(900)), t0 + Duration::from_secs(1200));
+        // The default 1800 s VM outlasts the old 720 s window; an admin-set hour more so.
+        assert_eq!(poll_deadline(legacy, t0, Some(1800)), t0 + Duration::from_secs(2100));
         let long = poll_deadline(legacy, t0, Some(3600));
         assert_eq!(long, t0 + Duration::from_secs(3900));
         // A later target start extends it; an earlier one never shortens it.

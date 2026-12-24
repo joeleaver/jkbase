@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::mail_approval::{ApprovalCommand, run_approval};
 use super::mail_outbound::{OutboundCommand, SuppressionCommand, run_log, run_outbound, run_suppression};
+use super::mailbox::{MailAdminCommand, MailboxCommand, MailboxesCommand, run_mail_admin, run_mailbox, run_mailboxes};
 use super::{api_json, auth_client, resolve_project_id};
 
 #[derive(Subcommand)]
@@ -27,6 +28,15 @@ pub enum MailCommand {
     /// The addresses this project won't send to
     #[command(subcommand)]
     Suppression(SuppressionCommand),
+    /// Give this project mailboxes people can read their mail in
+    #[command(subcommand)]
+    Mailboxes(MailboxesCommand),
+    /// Manage this project's mailboxes and their aliases
+    #[command(subcommand)]
+    Mailbox(MailboxCommand),
+    /// Platform operators: every project's mailboxes
+    #[command(subcommand)]
+    Admin(MailAdminCommand),
     /// Recent sends: envelope, state and provider outcomes (never content)
     Log {
         /// Only sends that failed
@@ -122,6 +132,9 @@ pub(super) async fn run_mail(cmd: MailCommand) -> anyhow::Result<()> {
         MailCommand::Key(c) => run_key(c).await,
         MailCommand::Outbound(c) => run_outbound(c).await,
         MailCommand::Suppression(c) => run_suppression(c).await,
+        MailCommand::Mailboxes(c) => run_mailboxes(c).await,
+        MailCommand::Mailbox(c) => run_mailbox(c).await,
+        MailCommand::Admin(c) => run_mail_admin(c).await,
         MailCommand::Log { failed, limit, project, api } => run_log(project, failed, limit, api).await,
     }
 }

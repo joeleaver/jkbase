@@ -1,0 +1,498 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "why": "Home of the host's own two accounts. Its DKIM and DNS are nobody's job.",
+      "ensure": "x:Domain",
+      "key": "name",
+      "objects": [
+        {"name": "${internal_domain}", "dkimManagement": {"@type": "Manual"}, "dnsManagement": {"@type": "Manual"}, "certificateManagement": {"@type": "Manual"}}
+      ]
+    },
+    {
+      "why": "The default domain names bounces and reports; proxyTrustedNetworks stays empty so that only listeners naming the host trust a PROXY header.",
+      "set": "x:SystemSettings",
+      "value": {
+        "defaultHostname": "${hostname}",
+        "defaultDomainId": "${id:x:Domain:${internal_domain}}",
+        "maxConnections": 1000,
+        "maxBufferedMemory": 67108864,
+        "proxyTrustedNetworks": {}
+      }
+    },
+    {
+      "why": "Naming any listener stops the public default set. The host has ended TLS; only it may name a client address, and on these ports it must.",
+      "only": "x:NetworkListener",
+      "key": "name",
+      "objects": [
+        {"name": "imap", "protocol": "imap", "bind": {"0.0.0.0:1143": true}, "overrideProxyTrustedNetworks": {"172.16.0.1/32": true}, "useTls": false, "implicitTls": false},
+        {"name": "submission", "protocol": "smtp", "bind": {"0.0.0.0:1587": true}, "overrideProxyTrustedNetworks": {"172.16.0.1/32": true}, "useTls": false, "implicitTls": false},
+        {"name": "lmtp", "protocol": "lmtp", "bind": {"0.0.0.0:1024": true}, "overrideProxyTrustedNetworks": {"172.16.0.1/32": true}, "useTls": false, "implicitTls": false},
+        {"name": "http", "protocol": "http", "bind": {"0.0.0.0:8080": true}, "overrideProxyTrustedNetworks": {"172.16.0.1/32": true}, "useTls": false, "implicitTls": false}
+      ]
+    },
+    {
+      "why": "The management path answers the host only; everyone else gets calendars and contacts. The client's address is the connection's (PROXY header): X-Forwarded-For would be believed from any peer.",
+      "set": "x:Http",
+      "value": {
+        "clientIpSource": "peer",
+        "redirectRoot": null,
+        "usePermissiveCors": false,
+        "enableHsts": false,
+        "allowedEndpoints": {"match": {"0": {"if": "remote_ip == '172.16.0.1' && (path == '/jmap' || starts_with(path, '/jmap/'))", "then": "200"}, "1": {"if": "path == '/dav/cal' || starts_with(path, '/dav/cal/') || path == '/dav/card' || starts_with(path, '/dav/card/')", "then": "200"}, "2": {"if": "path == '/dav/pal' || starts_with(path, '/dav/pal/') || path == '/dav/itip' || starts_with(path, '/dav/itip/')", "then": "200"}, "3": {"if": "path == '/.well-known/caldav' || path == '/.well-known/carddav'", "then": "200"}}, "else": "404"}
+      }
+    },
+    {
+      "why": "Plain sign-in is refused by default without TLS, which the host has already ended. Phones and desktops open several connections each.",
+      "set": "x:Imap",
+      "value": {
+        "allowPlainTextAuth": true,
+        "maxConcurrentConnections": 64,
+        "maxRequestSize": 41943040
+      }
+    },
+    {
+      "why": "Bans are permanent by default and would act on an address the host named. The host counts failures itself.",
+      "set": "x:Security",
+      "value": {
+        "authBanRate": null,
+        "abuseBanRate": null,
+        "loiterBanRate": null,
+        "scanBanRate": null,
+        "scanBanPaths": {}
+      }
+    },
+    {
+      "why": "An empty list brings the default throttles back, so there is one, switched off.",
+      "only": "x:MtaInboundThrottle",
+      "key": "description",
+      "objects": [
+        {"description": "jkbase: the host limits instead", "enable": false, "key": {"remoteIp": true}, "match": {"match": {}, "else": "true"}, "rate": {"count": 1000, "period": 1000}}
+      ]
+    },
+    {
+      "why": "The host's own account: the calls jkbase-server makes, and a mailbox's rights since only what one holds can be given on.",
+      "only": "x:Role",
+      "key": "description",
+      "objects": [
+        {"description": "jkbase mailbox", "enabledPermissions": {"authenticate": true, "emailSend": true, "emailReceive": true, "calendarSchedulingSend": true, "calendarSchedulingReceive": true, "imapAuthenticate": true, "imapMyRights": true, "imapAclGet": true, "imapAppend": true, "imapCapability": true, "imapId": true, "imapCopy": true, "imapMove": true, "imapCreate": true, "imapDelete": true, "imapEnable": true, "imapExpunge": true, "imapFetch": true, "imapIdle": true, "imapList": true, "imapLsub": true, "imapNamespace": true, "imapRename": true, "imapSearch": true, "imapSort": true, "imapSelect": true, "imapExamine": true, "imapStatus": true, "imapStore": true, "imapSubscribe": true, "imapThread": true, "imapMetadataGet": true, "imapMetadataSet": true, "davSyncCollection": true, "davExpandProperty": true, "davPrincipalList": true, "davPrincipalMatch": true, "davPrincipalSearch": true, "davPrincipalSearchPropSet": true, "davCardPropFind": true, "davCardPropPatch": true, "davCardGet": true, "davCardMkCol": true, "davCardDelete": true, "davCardPut": true, "davCardCopy": true, "davCardMove": true, "davCardLock": true, "davCardQuery": true, "davCardMultiGet": true, "davCalPropFind": true, "davCalPropPatch": true, "davCalGet": true, "davCalMkCol": true, "davCalDelete": true, "davCalPut": true, "davCalCopy": true, "davCalMove": true, "davCalLock": true, "davCalQuery": true, "davCalMultiGet": true, "davCalFreeBusyQuery": true}, "disabledPermissions": {}, "roleIds": {}},
+        {"description": "jkbase host", "enabledPermissions": {"impersonate": true, "unlimitedRequests": true, "sysDomainGet": true, "sysDomainCreate": true, "sysDomainUpdate": true, "sysDomainDestroy": true, "sysDomainQuery": true, "sysAccountGet": true, "sysAccountCreate": true, "sysAccountUpdate": true, "sysAccountDestroy": true, "sysAccountQuery": true, "sysAppPasswordGet": true, "sysAppPasswordCreate": true, "sysAppPasswordUpdate": true, "sysAppPasswordDestroy": true, "sysAppPasswordQuery": true, "sysQueuedMessageGet": true, "sysQueuedMessageUpdate": true, "sysQueuedMessageDestroy": true, "sysQueuedMessageQuery": true, "jmapEmailGet": true, "jmapEmailQuery": true, "jmapEmailUpdate": true, "jmapEmailDestroy": true, "jmapMailboxGet": true, "jmapMailboxQuery": true}, "disabledPermissions": {}, "roleIds": {"${id:x:Role:jkbase mailbox}": true}}
+      ]
+    },
+    {
+      "why": "A new account is a plain mailbox. jkbase limits the number of app passwords; nothing else signs in (1 is the least there can be, and the roles allow none).",
+      "set": "x:Authentication",
+      "value": {
+        "defaultUserRoleIds": {"${id:x:Role:jkbase mailbox}": true},
+        "defaultGroupRoleIds": {},
+        "defaultAdminRoleIds": {},
+        "maxAppPasswords": null,
+        "maxApiKeys": 1,
+        "maxPasskeys": 1
+      }
+    },
+    {
+      "why": "The greeting carries the AGPL source offer.",
+      "set": "x:MtaStageConnect",
+      "value": {
+        "smtpGreeting": {"match": {}, "else": "system('hostname') + ' ESMTP source: ${source_url}'"},
+        "script": {"match": {}, "else": "false"}
+      }
+    },
+    {
+      "why": "Sign-in on the submission port only, and required there. By default LMTP would ask for it too and refuse the host's deliveries.",
+      "set": "x:MtaStageAuth",
+      "value": {
+        "saslMechanisms": {"match": {"0": {"if": "listener == 'submission'", "then": "[plain, login]"}}, "else": "false"},
+        "require": {"match": {}, "else": "listener == 'submission'"},
+        "mustMatchSender": {"match": {}, "else": "true"}
+      }
+    },
+    {
+      "why": "LMTP is the host's: anyone else's mail would skip the edge's checks. No outside sender is one of the host's own two accounts.",
+      "set": "x:MtaStageMail",
+      "value": {
+        "isSenderAllowed": {"match": {}, "else": "listener != 'lmtp' || (remote_ip == '172.16.0.1' && sender_domain != '${internal_domain}')"},
+        "rewrite": {"match": {}, "else": "false"},
+        "script": {"match": {}, "else": "false"}
+      }
+    },
+    {
+      "why": "Recipients a message as jkbase allows. A refused LMTP recipient is an answer, not an attack, so it isn't slowed down (a wait of zero would count as none given, which is 30 s). The host's own two accounts get mail from the host only, or a user could fill the probe's mailbox: to others, invitations included, they don't exist.",
+      "set": "x:MtaStageRcpt",
+      "value": {
+        "allowRelaying": {"match": {}, "else": "!is_empty(authenticated_as)"},
+        "rewrite": {"match": {"0": {"if": "listener != 'lmtp' && rcpt_domain == '${internal_domain}'", "then": "'nobody@${internal_domain}'"}}, "else": "false"},
+        "script": {"match": {}, "else": "false"},
+        "maxRecipients": {"match": {}, "else": "50"},
+        "maxFailures": {"match": {"0": {"if": "listener == 'lmtp'", "then": "1000"}}, "else": "5"},
+        "waitOnFail": {"match": {"0": {"if": "listener == 'lmtp'", "then": "1ms"}}, "else": "5s"}
+      }
+    },
+    {
+      "why": "25 MiB as sent; what comes in has passed the edge's own limit. Submissions get the headers a client may have left out.",
+      "set": "x:MtaStageData",
+      "value": {
+        "maxMessageSize": {"match": {"0": {"if": "listener == 'submission'", "then": "26214400"}}, "else": "41943040"},
+        "maxMessages": {"match": {"0": {"if": "listener == 'lmtp'", "then": "1000"}}, "else": "10"},
+        "addReceivedHeader": {"match": {}, "else": "true"},
+        "addDateHeader": {"match": {}, "else": "listener == 'submission'"},
+        "addMessageIdHeader": {"match": {}, "else": "listener == 'submission'"},
+        "addReturnPathHeader": {"match": {}, "else": "listener == 'lmtp'"},
+        "addAuthResultsHeader": {"match": {}, "else": "false"},
+        "addReceivedSpfHeader": {"match": {}, "else": "false"},
+        "dkimSignDomain": {"match": {}, "else": "false"},
+        "enableSpamFilter": {"match": {}, "else": "is_empty(authenticated_as)"},
+        "script": {"match": {}, "else": "false"}
+      }
+    },
+    {
+      "why": "Room for a large message over a slow uplink.",
+      "set": "x:MtaInboundSession",
+      "value": {
+        "idleTimeout": {"match": {}, "else": "5m"},
+        "maxDuration": {"match": {"0": {"if": "listener == 'lmtp'", "then": "1d"}}, "else": "30m"},
+        "transferLimit": {"match": {"0": {"if": "listener == 'lmtp'", "then": "10737418240"}}, "else": "262144000"}
+      }
+    },
+    {
+      "why": "What the host's relay doesn't honour isn't offered; address probing isn't either.",
+      "set": "x:MtaExtensions",
+      "value": {
+        "expn": {"match": {}, "else": "false"},
+        "vrfy": {"match": {}, "else": "false"},
+        "futureRelease": {"match": {}, "else": "false"},
+        "deliverBy": {"match": {}, "else": "false"},
+        "mtPriority": {"match": {}, "else": "false"},
+        "dsn": {"match": {}, "else": "false"},
+        "requireTls": {"match": {}, "else": "false"}
+      }
+    },
+    {
+      "why": "The edge did these checks on the real client address. The VM has no DNS to do them with.",
+      "set": "x:SenderAuth",
+      "value": {
+        "dkimVerify": {"match": {}, "else": "disable"},
+        "spfEhloVerify": {"match": {}, "else": "disable"},
+        "spfFromVerify": {"match": {}, "else": "disable"},
+        "arcVerify": {"match": {}, "else": "disable"},
+        "dmarcVerify": {"match": {}, "else": "disable"},
+        "reverseIpVerify": {"match": {}, "else": "disable"}
+      }
+    },
+    {
+      "why": "The host's relay is the only way out.",
+      "only": "x:MtaRoute",
+      "key": "name",
+      "objects": [
+        {"@type": "Local", "name": "local"},
+        {"@type": "Relay", "name": "jkbase", "host": "172.16.0.1", "port": 587, "protocol": "smtp", "auth": {"@type": "None"}, "implicitTls": false, "allowInvalidCerts": false}
+      ]
+    },
+    {
+      "why": "The relay is one hop on the machine's own bridge.",
+      "only": "x:MtaTlsStrategy",
+      "key": "name",
+      "objects": [
+        {"name": "default", "startTls": "disable", "dane": "disable", "mtaSts": "disable", "allowInvalidCerts": false}
+      ]
+    },
+    {
+      "why": "One plain way to connect, with waits that suit a relay on the same machine.",
+      "only": "x:MtaConnectionStrategy",
+      "key": "name",
+      "objects": [
+        {"name": "default", "connectTimeout": 30000, "greetingTimeout": 60000, "ehloTimeout": 60000, "mailFromTimeout": 60000, "rcptToTimeout": 60000, "dataTimeout": 600000}
+      ]
+    },
+    {
+      "why": "Few workers: one project's mail on one CPU.",
+      "only": "x:MtaVirtualQueue",
+      "key": "name",
+      "objects": [
+        {"name": "local", "threadsPerNode": 5},
+        {"name": "remote", "threadsPerNode": 5},
+        {"name": "dsn", "threadsPerNode": 2}
+      ]
+    },
+    {
+      "why": "Local mail waits 30 days for room rather than bounce. The host answers for everything else within minutes.",
+      "only": "x:MtaDeliverySchedule",
+      "key": "name",
+      "objects": [
+        {"name": "local", "queueId": "${id:x:MtaVirtualQueue:local}", "expiry": {"@type": "Ttl", "expire": 2592000000}, "retry": {"@type": "Custom", "intervals": {"0": {"duration": 120000}, "1": {"duration": 300000}, "2": {"duration": 600000}, "3": {"duration": 900000}, "4": {"duration": 1800000}, "5": {"duration": 3600000}}}, "notify": {"@type": "Custom", "intervals": {"0": {"duration": 86400000}}}},
+        {"name": "remote", "queueId": "${id:x:MtaVirtualQueue:remote}", "expiry": {"@type": "Ttl", "expire": 259200000}, "retry": {"@type": "Custom", "intervals": {"0": {"duration": 120000}, "1": {"duration": 300000}, "2": {"duration": 600000}, "3": {"duration": 900000}, "4": {"duration": 1800000}, "5": {"duration": 3600000}}}, "notify": {"@type": "Custom", "intervals": {"0": {"duration": 86400000}}}},
+        {"name": "dsn", "queueId": "${id:x:MtaVirtualQueue:dsn}", "expiry": {"@type": "Ttl", "expire": 259200000}, "retry": {"@type": "Custom", "intervals": {"0": {"duration": 900000}, "1": {"duration": 1800000}, "2": {"duration": 3600000}}}, "notify": {"@type": "Custom", "intervals": {"0": {"duration": 86400000}}}}
+      ]
+    },
+    {
+      "why": "Everything not for this project goes to the host.",
+      "set": "x:MtaOutboundStrategy",
+      "value": {
+        "route": {"match": {"0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"}}, "else": "'jkbase'"},
+        "schedule": {"match": {"0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"}, "1": {"if": "source == 'dsn'", "then": "'dsn'"}}, "else": "'remote'"},
+        "connection": {"match": {}, "else": "'default'"},
+        "tls": {"match": {}, "else": "'default'"}
+      }
+    },
+    {
+      "why": "What may wait on the disk: half of the room it has beyond the mailboxes' quotas, and half of that for one sender.",
+      "only": "x:MtaQueueQuota",
+      "key": "description",
+      "objects": [
+        {"description": "jkbase: whole queue", "enable": true, "key": {}, "match": {"match": {}, "else": "true"}, "messages": 10000, "size": 268435456},
+        {"description": "jkbase: one sender", "enable": true, "key": {"sender": true}, "match": {"match": {}, "else": "true"}, "messages": 2000, "size": 134217728}
+      ]
+    },
+    {
+      "why": "Reports come to the edge. By default mail to any postmaster would be read as one.",
+      "set": "x:ReportSettings",
+      "value": {
+        "inboundReportAddresses": {},
+        "inboundReportForwarding": true
+      }
+    },
+    {
+      "why": "No reports go out: the checks they are about aren't made here.",
+      "set": "x:DmarcReportSettings",
+      "value": {
+        "aggregateSendFrequency": {"match": {}, "else": "disable"},
+        "failureSendFrequency": {"match": {}, "else": "false"}
+      }
+    },
+    {
+      "why": "As above.",
+      "set": "x:SpfReportSettings",
+      "value": {
+        "sendFrequency": {"match": {}, "else": "false"}
+      }
+    },
+    {
+      "why": "As above.",
+      "set": "x:DkimReportSettings",
+      "value": {
+        "sendFrequency": {"match": {}, "else": "false"}
+      }
+    },
+    {
+      "why": "As above.",
+      "set": "x:TlsReportSettings",
+      "value": {
+        "sendFrequency": {"match": {}, "else": "disable"}
+      }
+    },
+    {
+      "why": "Asks the VM itself, where nothing listens, so no lookup can leave or wait. UDP only: a TCP one is probed at start.",
+      "set": "x:DnsResolver",
+      "value": {
+        "@type": "Custom",
+        "servers": {"0": {"protocol": "udp", "address": "127.0.0.1", "port": 53}},
+        "attempts": 1,
+        "maxConcurrentRequests": 1,
+        "enableEdns": true,
+        "preserveIntermediates": true,
+        "timeout": 1000,
+        "tcpOnError": false
+      }
+    },
+    {
+      "why": "The default downloads an address database. Disabled isn't stored, so the default would be back at the next start; no address to download from is.",
+      "set": "x:Asn",
+      "value": {
+        "@type": "Resource",
+        "asnUrls": {},
+        "geoUrls": {}
+      }
+    },
+    {
+      "why": "The web admin, downloaded by default. Kept but switched off: an empty list brings it back.",
+      "only": "x:Application",
+      "key": "description",
+      "objects": [
+        {"description": "Stalwart Web Interface", "enable": false, "resourceUrl": "https://disabled.invalid/", "urlPrefix": {"/admin": true}}
+      ]
+    },
+    {
+      "why": "Rules come from the layer; links and images in a message are never fetched.",
+      "set": "x:SpamSettings",
+      "value": {
+        "enable": true,
+        "spamFilterRulesUrl": "file://${layer}/etc/spam-rules.json.gz",
+        "maxRedirectUrls": 0,
+        "qrCodeFetchRemote": false
+      }
+    },
+    {
+      "why": "Block lists are DNS lookups about a customer's mail: none is listed below, and 1 is the least.",
+      "set": "x:SpamDnsblSettings",
+      "value": {
+        "ipLimit": 1,
+        "domainLimit": 1,
+        "emailLimit": 1,
+        "urlLimit": 1
+      }
+    },
+    {
+      "why": "A lookup at a public server.",
+      "set": "x:SpamPyzor",
+      "value": {
+        "enable": false
+      }
+    },
+    {
+      "why": "None: see the block lists above.",
+      "only": "x:SpamDnsblServer",
+      "key": "name",
+      "objects": []
+    },
+    {
+      "why": "None: each is a list downloaded on a timer.",
+      "only": "x:HttpLookup",
+      "key": "namespace",
+      "objects": []
+    },
+    {
+      "why": "Nothing a mailbox owner can store sends their mail elsewhere.",
+      "set": "x:SieveUserInterpreter",
+      "value": {
+        "maxRedirects": 0,
+        "allowedNotifyUris": {},
+        "maxOutMessages": 1
+      }
+    },
+    {
+      "why": "No mail is sent for alarms; clients show them.",
+      "set": "x:CalendarAlarm",
+      "value": {
+        "enable": false,
+        "allowExternalRcpts": false
+      }
+    },
+    {
+      "why": "Invitations by mail work; public web pages don't.",
+      "set": "x:CalendarScheduling",
+      "value": {
+        "enable": true,
+        "bookingEnable": false,
+        "pollEnable": false,
+        "httpRsvpEnable": false
+      }
+    },
+    {
+      "why": "Not offered: the roles allow none of it, and 1 is the least.",
+      "set": "x:FileStorage",
+      "value": {
+        "maxFiles": 1,
+        "maxFolders": 1
+      }
+    },
+    {
+      "why": "Not offered: the roles allow none of it, and 1 is the least.",
+      "set": "x:Sharing",
+      "value": {
+        "allowDirectoryQueries": false,
+        "listMailingLists": false,
+        "maxShares": 1
+      }
+    },
+    {
+      "why": "Not offered.",
+      "set": "x:HttpForm",
+      "value": {
+        "enable": false
+      }
+    },
+    {
+      "why": "Not offered.",
+      "set": "x:Exchange",
+      "value": {
+        "enable": false
+      }
+    },
+    {
+      "why": "Keys would be collected from strangers' mail and looked up elsewhere.",
+      "set": "x:Encryption",
+      "value": {
+        "atRestEnable": false,
+        "gatewayEnable": false,
+        "harvestKeys": {"match": {}, "else": "false"},
+        "hkpServers": {}
+      }
+    },
+    {
+      "why": "Message bodies are files beside the tree, synced before a message is accepted.",
+      "set": "x:BlobStore",
+      "value": {
+        "@type": "FileSystem",
+        "path": "${data}/blobs",
+        "depth": 2
+      }
+    },
+    {
+      "why": "A deleted message gives its quota back at once but its body stays until this runs, daily by default.",
+      "set": "x:DataRetention",
+      "value": {
+        "blobCleanupSchedule": {"@type": "Hourly", "minute": 17}
+      }
+    },
+    {
+      "why": "Room for the largest message the edge passes on.",
+      "set": "x:Email",
+      "value": {
+        "maxMessageSize": 41943040
+      }
+    },
+    {
+      "why": "Reading attachments must fit in this VM's memory.",
+      "set": "x:Search",
+      "value": {
+        "maxConcurrentIndexTasks": 1,
+        "maxExtractDecompressedSize": 33554432,
+        "maxExtractDocumentSize": 16777216,
+        "maxExtractPartSize": 16777216,
+        "indexFiles": false
+      }
+    },
+    {
+      "why": "The defaults of these three add up to more memory than the VM has.",
+      "set": "x:Cache",
+      "value": {
+        "messages": 33554432,
+        "messagesLarge": 50331648,
+        "groupwareLarge": 33554432
+      }
+    },
+    {
+      "why": "Written out so that no web push key is made; no role may use push.",
+      "set": "x:Jmap",
+      "value": {
+        "maxSubscriptions": 1
+      }
+    },
+    {
+      "why": "The host counts failed sign-ins from the log, which shows warnings and up.",
+      "only": "x:EventTracingLevel",
+      "key": "event",
+      "objects": [
+        {"event": "auth.failed", "level": "warn"}
+      ]
+    },
+    {
+      "why": "To the console, where the agent collects it, not to files on the disk.",
+      "only": "x:Tracer",
+      "key": "@type",
+      "objects": [
+        {"@type": "Stdout", "enable": true, "level": "warn", "ansi": false, "multiline": false, "buffered": true, "lossy": false, "eventsPolicy": "exclude", "events": {}}
+      ]
+    },
+    {
+      "why": "Loads this layer's spam rules at the next normal start; a new layer brings new ones.",
+      "create": "x:Task",
+      "value": {
+        "@type": "SpamFilterMaintenance",
+        "maintenanceType": "updateRules",
+        "status": {"@type": "Pending"}
+      }
+    }
+  ]
+}

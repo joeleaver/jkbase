@@ -11,7 +11,7 @@ mod handover;
 mod lab;
 
 use super::real_vm::sh;
-use crate::hibernate::hibernate_project;
+use crate::hibernate::{hibernate_project, regardless};
 use crate::platform::VmLifecycle;
 use crate::self_fence::self_fence_project;
 use crate::teardown::force_stop_and_cleanup;
@@ -34,7 +34,7 @@ fn timed(op: impl FnOnce()) -> u128 {
 fn hibernate(lab: &Lab) {
     let lock = lab.lock();
     let p = &lab.planes;
-    let done = hibernate_project(&lock, &p.platform, &p.routing, &p.shipper, None, None);
+    let done = hibernate_project(&lock, &p.platform, &p.routing, &p.shipper, regardless);
     lab.rt.block_on(done);
     assert_eq!(lab.state(), Some(VmLifecycle::Hibernated));
 }
