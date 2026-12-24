@@ -4,6 +4,7 @@
 use super::*;
 use crate::log_shipper::LogShipper;
 use crate::platform::PlatformState;
+use crate::vm_test_host::Host;
 use jkbase_control::logstore::LogStore;
 use jkbase_control::store::Store;
 use std::sync::Arc;
@@ -45,6 +46,34 @@ async fn deploy(dir: &std::path::Path, plat: Arc<Mutex<PlatformState>>) -> anyho
         "committed before a refusal ({e:#}): `commit.commit()` must follow the last refusal"
     );
     e
+}
+
+/// A deploy is marked as such from before it touches a VM, and no longer once it ends, even when it
+/// is dropped midway.
+#[tokio::test]
+async fn a_deploy_is_marked_until_it_ends() {
+    let h = Host::new();
+    let id = "vmops-a";
+    // The deploy waits for its old VM, which won't die.
+    let _child = h.run_vm(id).await;
+    let live = h.live(id);
+    std::fs::create_dir_all(&live).unwrap();
+    let (vm, deploying) = {
+        let plat = h.plat().await;
+        (plat.vm_locks.try_lock(id).unwrap(), plat.deploying.clone())
+    };
+    {
+        let commit = jkbase_control::api::DeployCommit::unobserved();
+        let running = handle_deploy(&vm, &h.planes, &live, None, commit);
+        tokio::pin!(running);
+        tokio::select! {
+            ended = &mut running => panic!("not waiting: {ended:?}"),
+            () = h.stopping(id) => {}
+        }
+        assert!(deploying.contains(id));
+        assert!(!deploying.contains("vmops-b"));
+    }
+    assert!(!deploying.contains(id));
 }
 
 fn accepts(dir: &std::path::Path, who: &str) -> bool {

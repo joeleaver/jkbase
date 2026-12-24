@@ -138,9 +138,8 @@ async fn restart_as_owner(
     // A project whose monthly bandwidth cap is exhausted is hibernated and its wake
     // is blocked (see the metering loop + `wake_project`'s `bandwidth_blocked` gate).
     // Restart drives the deploy callback DIRECTLY, bypassing that wake gate — so gate
-    // here too, else a restart re-boots the blocked VM back into the routing
-    // table and hands it unmetered egress for the rest of the month (the meter only
-    // ever CLEARS a block, it never re-blocks an already-Running VM). Fail closed (402).
+    // here too, else a restart boots the blocked VMs back into service until the
+    // next metering tick puts them to sleep again. Fail closed (402).
     if let Ok(Some(status)) = state.store.get_quota_status(id)
         && status.bandwidth_blocked
     {

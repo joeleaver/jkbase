@@ -8,7 +8,47 @@ use super::*;
 /// (docs/managed-mail-design.md) takes `m` (jkbase's DNS records live under `m.{domain}`; once one
 /// exists, `m.{domain}` stops matching the `*.{domain}` wildcard, so a tenant there would go dark),
 /// `mail` (the send API, M2) and `mx` (the inbound MX, M4).
-pub const RESERVED_LABELS: &[&str] = &["api", "www", "console", "storage", "auth", "m", "mail", "mx"];
+///
+/// The rest came with mail on the platform's own domain (docs/managed-mailboxes-design.md §8.6, §9).
+/// Under `<platform>` a host name can speak for the addresses at `<platform>`: mail clients ask
+/// `autoconfig` and `autodiscover` for the server to give the password to, `openpgpkey` answers
+/// for the keys of its people and `mta-sts` for where its mail goes.
+pub const RESERVED_LABELS: &[&str] = &[
+    "api",
+    "www",
+    "console",
+    "storage",
+    "auth",
+    "m",
+    "mail",
+    "mx",
+    // Mail's own names.
+    "autoconfig",
+    "autodiscover",
+    "bounce",
+    "imap",
+    "mta-sts",
+    "openpgpkey",
+    "pop",
+    "pop3",
+    "smtp",
+    "source",
+    "webmail",
+    // Names people take for the platform itself.
+    "abuse",
+    "admin",
+    "administrator",
+    "billing",
+    "hostmaster",
+    "mailer-daemon",
+    "no-reply",
+    "noreply",
+    "postmaster",
+    "root",
+    "security",
+    "support",
+    "webmaster",
+];
 
 /// Outcome of [`Store::claim_project_domain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +73,10 @@ pub enum DomainKind {
     /// delegation ([`DomainRecord::acme_delegation`]). Host key is the literal `*.<base>`.
     /// Stored in `WILDCARD_DOMAINS`, never in DOMAINS (rollback safety).
     Wildcard,
+    /// The platform's own domain, held by the one project an operator let have mailboxes there
+    /// ([`Store::grant_platform_mail_domain`], its only writer). It names the holder and nothing
+    /// else: it never routes, is in no listing of domains and no project's cache of them.
+    PlatformMail,
     /// A kind written by a NEWER binary. Decodes instead of failing (so a rollback can't
     /// empty the domain map); such rows keep their key reserved but never route.
     #[serde(other)]
@@ -118,8 +162,14 @@ fn domain_table(host: &str) -> TableDefinition<'static, &'static str, &'static [
     }
 }
 
-/// A record's key and kind must agree on its table: wildcard ⇔ `*.` key.
+/// A record's key and kind must agree on its table: wildcard ⇔ `*.` key. Every ordinary write
+/// comes through here, so none of them can make a [`DomainKind::PlatformMail`] row.
 pub(super) fn check_domain_table(r: &DomainRecord) -> Result<()> {
+    anyhow::ensure!(
+        r.kind != DomainKind::PlatformMail,
+        "'{}' is not an ordinary domain",
+        r.host
+    );
     anyhow::ensure!(
         (r.kind == DomainKind::Wildcard) == is_wildcard_key(&r.host),
         "domain record kind/key mismatch for '{}'",
@@ -269,6 +319,7 @@ impl Store {
             for entry in table.iter()? {
                 let (key, value) = entry?;
                 match serde_json::from_slice::<DomainRecord>(value.value()) {
+                    Ok(r) if r.kind == DomainKind::PlatformMail => {}
                     Ok(r) if r.kind == DomainKind::Unknown => tracing::warn!(host = %key.value(),
                         "skipping domain record of an unknown kind"),
                     Ok(r) if check_domain_table(&r).is_err() => tracing::warn!(host = %key.value(),

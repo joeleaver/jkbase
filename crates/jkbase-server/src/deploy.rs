@@ -43,6 +43,8 @@ pub(crate) async fn handle_deploy(
 ) -> Result<()> {
     let (project_id, platform) = (vm_guard.id(), &planes.platform);
     let mut plat = platform.lock().await;
+    // Until every VM is up and routed, or the deploy has failed.
+    let _deploying = plat.deploying.begin(project_id);
 
     // The refusals the control plane already ran against this tree before swapping `live` to it
     // (`deploy_precheck_callback`), re-checked here under the platform lock as the last line

@@ -13,7 +13,7 @@ pub(crate) fn proc_starttime(pid: u32) -> Option<u64> {
 }
 
 /// True iff `pid` is alive AND still the same incarnation as `starttime` (PID-reuse-proof).
-fn proc_alive_at(pid: u32, starttime: u64) -> bool {
+pub(crate) fn proc_alive_at(pid: u32, starttime: u64) -> bool {
     matches!(proc_starttime(pid), Some(st) if st == starttime)
 }
 

@@ -1,6 +1,7 @@
 //! Usage metering: hourly rollups and month-to-date sums.
 
 use super::*;
+use jkbase_common::vm_role::{VmRole, vm_id};
 
 /// One hour's metered usage for a project. Counters accumulate across samples
 /// within the hour; storage is a gauge so we keep both its time-integral
@@ -77,6 +78,50 @@ pub struct MonthToDate {
     pub mail_received_bytes: u64,
     #[serde(default)]
     pub slow_read_bytes: u64,
+}
+
+impl MonthToDate {
+    /// Bytes counted against the monthly bandwidth cap, and shown as the project's bandwidth: what
+    /// crossed the TAPs both ways, plus mail handed to the provider (mail design §4(i): mail is
+    /// bandwidth, not a separate billing line), so a project can't move bytes past its cap by
+    /// mailing them out. Mail is metered at `submitted` by the store.
+    pub fn bandwidth_bytes(&self) -> u64 {
+        self.rx_bytes
+            .saturating_add(self.tx_bytes)
+            .saturating_add(self.mail_bytes)
+    }
+
+    /// Add another VM's counters. `storage_bytes` stays: every disk of a project is billed on the
+    /// project's own row ([`jkbase_common::storage`]), and another row's gauge may be a stale one.
+    fn add_vm(&mut self, vm: &MonthToDate) {
+        let MonthToDate {
+            cpu_jiffies,
+            rx_bytes,
+            tx_bytes,
+            storage_bytes: _,
+            build_seconds,
+            warm_seconds,
+            mail_sent,
+            mail_bytes,
+            mail_received,
+            mail_received_bytes,
+            slow_read_bytes,
+        } = vm;
+        for (sum, more) in [
+            (&mut self.cpu_jiffies, cpu_jiffies),
+            (&mut self.rx_bytes, rx_bytes),
+            (&mut self.tx_bytes, tx_bytes),
+            (&mut self.build_seconds, build_seconds),
+            (&mut self.warm_seconds, warm_seconds),
+            (&mut self.mail_sent, mail_sent),
+            (&mut self.mail_bytes, mail_bytes),
+            (&mut self.mail_received, mail_received),
+            (&mut self.mail_received_bytes, mail_received_bytes),
+            (&mut self.slow_read_bytes, slow_read_bytes),
+        ] {
+            *sum = sum.saturating_add(*more);
+        }
+    }
 }
 
 /// Epoch seconds of the start (00:00:00) of the UTC calendar month containing
@@ -291,8 +336,23 @@ impl Store {
         Ok(out)
     }
 
-    /// Sum of all buckets at/after `month_start_epoch`. Storage is the latest
-    /// gauge (newest bucket), not summed.
+    /// [`Self::sum_month_to_date`] over every VM of the project: what its caps are held against and
+    /// its usage page shows. The rows can't be another project's: no project id has a `.`.
+    pub fn project_month_to_date(
+        &self,
+        project_id: &str,
+        month_start_epoch: u64,
+    ) -> Result<MonthToDate> {
+        let mut sum = self.sum_month_to_date(project_id, month_start_epoch)?;
+        for role in VmRole::ALL.iter().filter(|r| r.has_own_usage_row()) {
+            let row = vm_id(project_id, *role);
+            sum.add_vm(&self.sum_month_to_date(&row, month_start_epoch)?);
+        }
+        Ok(sum)
+    }
+
+    /// Sum of all buckets of ONE usage row at/after `month_start_epoch`: the project's own, or that
+    /// of another VM of it. Storage is the latest gauge (newest bucket), not summed.
     pub fn sum_month_to_date(
         &self,
         project_id: &str,
@@ -300,30 +360,29 @@ impl Store {
     ) -> Result<MonthToDate> {
         let txn = self.db.begin_read()?;
         let table = txn.open_table(USAGE)?;
-        let prefix = format!("{project_id}:");
+        // `;` follows `:`, so this is every key that starts with "{project_id}:".
+        let (from, to) = (format!("{project_id}:"), format!("{project_id};"));
         let mut mtd = MonthToDate::default();
         let mut newest_hour = 0u64;
-        for entry in table.iter()? {
-            let (k, v) = entry?;
-            if k.value().starts_with(&prefix) {
-                let b: UsageBucket = serde_json::from_slice(v.value())?;
-                if b.hour_epoch >= month_start_epoch {
-                    mtd.cpu_jiffies = mtd.cpu_jiffies.saturating_add(b.cpu_jiffies);
-                    mtd.rx_bytes = mtd.rx_bytes.saturating_add(b.rx_bytes);
-                    mtd.tx_bytes = mtd.tx_bytes.saturating_add(b.tx_bytes);
-                    mtd.build_seconds = mtd.build_seconds.saturating_add(b.build_seconds);
-                    mtd.warm_seconds = mtd.warm_seconds.saturating_add(b.warm_seconds);
-                    mtd.mail_sent = mtd.mail_sent.saturating_add(b.mail_sent);
-                    mtd.mail_bytes = mtd.mail_bytes.saturating_add(b.mail_bytes);
-                    mtd.mail_received = mtd.mail_received.saturating_add(b.mail_received);
-                    mtd.mail_received_bytes =
-                        mtd.mail_received_bytes.saturating_add(b.mail_received_bytes);
-                    mtd.slow_read_bytes = mtd.slow_read_bytes.saturating_add(b.slow_read_bytes);
-                }
-                if b.hour_epoch >= newest_hour {
-                    newest_hour = b.hour_epoch;
-                    mtd.storage_bytes = b.storage_bytes_last;
-                }
+        for entry in table.range(from.as_str()..to.as_str())? {
+            let (_, v) = entry?;
+            let b: UsageBucket = serde_json::from_slice(v.value())?;
+            if b.hour_epoch >= month_start_epoch {
+                mtd.cpu_jiffies = mtd.cpu_jiffies.saturating_add(b.cpu_jiffies);
+                mtd.rx_bytes = mtd.rx_bytes.saturating_add(b.rx_bytes);
+                mtd.tx_bytes = mtd.tx_bytes.saturating_add(b.tx_bytes);
+                mtd.build_seconds = mtd.build_seconds.saturating_add(b.build_seconds);
+                mtd.warm_seconds = mtd.warm_seconds.saturating_add(b.warm_seconds);
+                mtd.mail_sent = mtd.mail_sent.saturating_add(b.mail_sent);
+                mtd.mail_bytes = mtd.mail_bytes.saturating_add(b.mail_bytes);
+                mtd.mail_received = mtd.mail_received.saturating_add(b.mail_received);
+                mtd.mail_received_bytes =
+                    mtd.mail_received_bytes.saturating_add(b.mail_received_bytes);
+                mtd.slow_read_bytes = mtd.slow_read_bytes.saturating_add(b.slow_read_bytes);
+            }
+            if b.hour_epoch >= newest_hour {
+                newest_hour = b.hour_epoch;
+                mtd.storage_bytes = b.storage_bytes_last;
             }
         }
         Ok(mtd)

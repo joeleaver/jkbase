@@ -367,6 +367,7 @@ mod tests {
             vm_locks: Default::default(),
             fc_stopping: HashMap::new(),
             closing: false,
+            deploying: Default::default(),
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),
             store,

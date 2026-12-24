@@ -78,7 +78,7 @@ fn tls_state(state: &AppState, r: &DomainRecord) -> (Option<String>, Option<Stri
             WildcardSupport::Dns01 { .. } => cert(),
             _ => (None, None),
         },
-        DomainKind::Unknown => (None, None),
+        DomainKind::PlatformMail | DomainKind::Unknown => (None, None),
     }
 }
 
@@ -190,7 +190,7 @@ pub(super) fn ownership_conflicts(host: &str, kind: DomainKind) -> Vec<String> {
                 .to_string(),
         ],
         DomainKind::Custom => vec![format!("{}{host}", jkbase_common::routing::WILDCARD_PREFIX)],
-        DomainKind::Subdomain | DomainKind::Unknown => Vec::new(),
+        DomainKind::Subdomain | DomainKind::PlatformMail | DomainKind::Unknown => Vec::new(),
     }
 }
 
@@ -238,9 +238,10 @@ pub(super) fn new_domain_record(
         kind,
         status: match kind {
             DomainKind::Subdomain => DomainStatus::Active,
-            DomainKind::Custom | DomainKind::Wildcard | DomainKind::Unknown => {
-                DomainStatus::Pending
-            }
+            DomainKind::Custom
+            | DomainKind::Wildcard
+            | DomainKind::PlatformMail
+            | DomainKind::Unknown => DomainStatus::Pending,
         },
         token,
         created_at: auth::timestamp(),
@@ -386,7 +387,8 @@ pub(super) async fn verify_domain(
     }
     let host = jkbase_common::routing::normalize_host(&host);
     let row = match state.store.get_domain(&host) {
-        Ok(Some(r)) => r,
+        // Not an ordinary domain, whoever asks: nothing here proves or shows it.
+        Ok(Some(r)) if r.kind != DomainKind::PlatformMail => r,
         _ => return project_not_found(&host),
     };
     // `expected` is the row as read (what activation must still find); `record` is the
@@ -551,12 +553,27 @@ pub(super) async fn verify_domain(
     Json(domain_response(&state, record)).into_response()
 }
 
+/// Whether `host` (normalized) is the platform's own domain, which an operator alone gives and takes
+/// back (docs/managed-mailboxes-design.md §9). Both ordinary removals ask, here and not in the
+/// store: deleting the project goes through the store and must take it.
+pub(super) fn is_platform_apex(state: &AppState, host: &str) -> bool {
+    host == jkbase_common::routing::normalize_host(&state.platform_domain)
+}
+
+/// The same answer whoever asks, so it says nothing of who holds it.
+pub(super) fn platform_domain_stays() -> Response {
+    conflict("the platform's own domain is given and taken back by an operator only".into())
+}
+
 pub(super) async fn remove_domain(
     State(state): State<Arc<AppState>>,
     Extension(tenant): Extension<Tenant>,
     Path((id, domain)): Path<(String, String)>,
 ) -> impl IntoResponse {
     let host = jkbase_common::routing::normalize_host(&domain);
+    if is_platform_apex(&state, &host) {
+        return platform_domain_stays();
+    }
     match state.store.remove_domain_if_owned(&host, &tenant.id, &id) {
         Ok(true) => {}
         Ok(false) => return project_not_found(&host),

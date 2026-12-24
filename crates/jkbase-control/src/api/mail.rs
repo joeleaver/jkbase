@@ -88,8 +88,12 @@ pub struct AddMailDomainRequest {
 /// existing one). The inbound MX (M4) is listed but never required: publishing it moves the
 /// domain's mail to jkbase, which only a tenant that wants `[mail.inbound]` should do (it would
 /// break a mailbox they host elsewhere).
+///
+/// On the platform's own domain the policy must name its subdomains apart (`sp=none`): they are the
+/// customers', and a stricter one later would fall on them all.
 pub fn tenant_records(state: &AppState, md: &MailDomain) -> Vec<TenantDnsRecord> {
     let guard = &state.mail.guard;
+    let platform = is_platform_apex(state, &md.domain);
     let mut out: Vec<TenantDnsRecord> = Selector::ALL
         .iter()
         .map(|sel| TenantDnsRecord {
@@ -110,7 +114,11 @@ pub fn tenant_records(state: &AppState, md: &MailDomain) -> Vec<TenantDnsRecord>
     out.push(TenantDnsRecord {
         name: format!("_dmarc.{}", md.domain),
         rtype: "TXT",
-        value: "v=DMARC1; p=none;".into(),
+        value: if platform {
+            "v=DMARC1; p=none; sp=none".into()
+        } else {
+            "v=DMARC1; p=none;".into()
+        },
         purpose: "dmarc (recommended)",
         required: false,
     });
@@ -121,7 +129,11 @@ pub fn tenant_records(state: &AppState, md: &MailDomain) -> Vec<TenantDnsRecord>
             "10 mx.{}",
             jkbase_common::routing::normalize_host(&state.platform_domain)
         ),
-        purpose: "inbound mail (only with [mail.inbound])",
+        purpose: if platform {
+            "mail to its mailboxes"
+        } else {
+            "inbound mail (only with [mail.inbound])"
+        },
         required: false,
     });
     out
@@ -153,7 +165,7 @@ fn status_str(md: &MailDomain, bound: bool) -> &'static str {
     }
 }
 
-fn mail_domain_response(state: &AppState, md: MailDomain) -> anyhow::Result<MailDomainResponse> {
+pub(super) fn mail_domain_response(state: &AppState, md: MailDomain) -> anyhow::Result<MailDomainResponse> {
     let bound = state.store.mail_domain_binding_valid(&md)?;
     let dkim = state.store.get_dkim_state(&md.dom_id)?.map(|s| dkim_summary(&s));
     Ok(MailDomainResponse {
@@ -186,7 +198,7 @@ fn require_mail_approved(state: &AppState, id: &str) -> Option<Response> {
 }
 
 /// A store failure: logged in full, answered generically (no internals to the tenant).
-fn mail_internal(e: impl std::fmt::Display) -> Response {
+pub(super) fn mail_internal(e: impl std::fmt::Display) -> Response {
     tracing::error!(error = %e, "mail API store error");
     internal_error("internal error")
 }
@@ -217,7 +229,9 @@ pub(super) async fn add_mail_domain(
     // shared confirmation identity, which no project's teardown may ever delete.
     let ms = state.mail.guard.suffix();
     let under = |zone: &str| domain == zone || domain.ends_with(&format!(".{zone}"));
-    if domain.is_empty() || under(&pd) || under(ms) {
+    // Nor above it: an app may send from below its mail domain, so as the platform.
+    let above = pd.ends_with(&format!(".{domain}"));
+    if domain.is_empty() || under(&pd) || above || under(ms) {
         return bad_request(format!("'{domain}' can't be a mail domain"));
     }
     match state.store.add_mail_domain(&domain, &id, &tenant.id, auth::timestamp()) {
@@ -362,6 +376,9 @@ pub(super) async fn remove_mail_domain(
         return project_not_found(&id);
     }
     let domain = jkbase_common::routing::normalize_host(&domain);
+    if is_platform_apex(&state, &domain) {
+        return platform_domain_stays();
+    }
     match state.store.remove_mail_domain(&id, &domain) {
         Ok(true) => {
             info!(project = %id, domain = %domain, "mail domain removed");

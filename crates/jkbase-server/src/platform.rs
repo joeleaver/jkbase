@@ -90,6 +90,48 @@ pub(crate) async fn settle_failed_deploy(
     tracing::warn!(project = %id, "no VM after a failed deploy; the next request boots it");
 }
 
+/// The projects a [`crate::deploy::handle_deploy`] is at work on. The app's VM lock says so of the app
+/// alone: the bandwidth cap leaves the project's other VMs alone too until the deploy is done.
+#[derive(Clone, Default)]
+pub(crate) struct Deploying(Arc<std::sync::Mutex<HashMap<String, u32>>>);
+
+impl Deploying {
+    /// `project` is being deployed until the returned guard is dropped (on any exit of the deploy,
+    /// a cancelled one included). Counted, so that none ends the mark of another.
+    pub(crate) fn begin(&self, project: &str) -> DeployingGuard {
+        *self.map().entry(project.to_string()).or_default() += 1;
+        DeployingGuard {
+            deploying: self.clone(),
+            project: project.to_string(),
+        }
+    }
+
+    pub(crate) fn contains(&self, project: &str) -> bool {
+        self.map().contains_key(project)
+    }
+
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+pub(crate) struct DeployingGuard {
+    deploying: Deploying,
+    project: String,
+}
+
+impl Drop for DeployingGuard {
+    fn drop(&mut self) {
+        let mut map = self.deploying.map();
+        if let Some(n) = map.get_mut(&self.project) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.project);
+            }
+        }
+    }
+}
+
 pub(crate) struct PlatformState {
     pub(crate) vms: HashMap<String, VmInstance>,
     pub(crate) vm_states: HashMap<String, VmLifecycle>,
@@ -113,6 +155,8 @@ pub(crate) struct PlatformState {
     /// The server is stopping: no VM is woken any more, as it would only die with the server, and its
     /// snapshot with it.
     pub(crate) closing: bool,
+    /// See [`Deploying`].
+    pub(crate) deploying: Deploying,
     pub(crate) store: Store,
     pub(crate) firecracker_bin: PathBuf,
     pub(crate) kernel_path: PathBuf,
@@ -173,6 +217,7 @@ impl PlatformState {
             vm_locks: VmLocks::default(),
             fc_stopping: HashMap::new(),
             closing: false,
+            deploying: Deploying::default(),
             vm_rootfs_hashes: HashMap::new(),
             wake_failures: HashMap::new(),
             store,
@@ -354,6 +399,17 @@ pub(crate) fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_is_deploying_until_its_last_deploy_ends() {
+        let deploying = Deploying::default();
+        let first = deploying.begin("p");
+        let second = deploying.begin("p");
+        drop(first);
+        assert!(deploying.contains("p"));
+        drop(second);
+        assert!(!deploying.contains("p"));
+    }
 
     /// With no VM left the next request must find it asleep, not routed to nobody; one that has a
     /// VM (its incarnation is committed) is left as it is.
