@@ -22,7 +22,7 @@ impl std::fmt::Display for QuotaExceeded {
 impl std::error::Error for QuotaExceeded {}
 
 /// Refuse what would start one of project `id`'s VMs while it is over its monthly bandwidth cap
-/// ([`QuotaExceeded`]). The wake gate alone doesn't cover it: a deploy boots VMs itself.
+/// ([`QuotaExceeded`]). Wakes have a gate of their own, on the same block.
 pub(super) fn may_start(state: &AppState, id: &str) -> anyhow::Result<()> {
     match state.store.bandwidth_block(id, auth::timestamp())? {
         Some(why) => Err(QuotaExceeded(why).into()),
