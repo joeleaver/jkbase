@@ -431,6 +431,13 @@ async fn async_main() -> Result<()> {
         &proxy_shutdown,
     );
 
+    // Makes, changes and removes the mail VMs; nothing while mailboxes are off in this build.
+    tokio::spawn(mail_vm::keeper::run(mail_vm::keeper::Keeper::new(
+        &planes,
+        mailbox_ports.sessions.clone(),
+        &args,
+    )));
+
     let (l4_registry, l4_plane) =
         boot::data_plane::spawn_data_plane(&store, &planes, &db_relay_registry).await;
 

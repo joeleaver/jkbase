@@ -136,7 +136,7 @@ pub(crate) async fn handle_teardown(
             vm_identity::VmRole::Mail => note(
                 &mut errors,
                 "mail vm",
-                teardown_sibling(project_id, *role, platform).await,
+                crate::mail_vm::teardown(platform, project_id).await,
             ),
         }
     }
@@ -291,7 +291,7 @@ pub(crate) async fn teardown_sibling(
 /// Take the platform lock once no wake/hibernate of the DB VM `db_id` and no `boot_db_vm` for it
 /// is in flight (those drop the lock during the slow VM op; reaping under one would free a disk
 /// or allocation a booting VM is about to use). Waits up to ~30s; `None` if still busy then.
-async fn lock_when_db_vm_idle<'a>(
+pub(crate) async fn lock_when_db_vm_idle<'a>(
     platform: &'a Arc<Mutex<PlatformState>>,
     db_id: &str,
 ) -> Option<tokio::sync::MutexGuard<'a, PlatformState>> {
@@ -583,6 +583,14 @@ mod tests {
             }
             plat.vm_states.insert(id.clone(), VmLifecycle::Hibernated);
         }
+        // The mail disk goes only as a deleted plane's.
+        let mail = jkbase_control::store::test_support::mail_sender;
+        mail(&store, "tdshop", "t1", "shop.example", false, 1);
+        store.enable_mailboxes("tdshop", "t1", 640, 1).unwrap();
+        let plane = store.mailbox_plane("tdshop").unwrap().unwrap();
+        store.record_mail_vm(&plane).unwrap();
+        std::fs::write(disk("tdshop.mail").with_extension("mbx"), &plane.mbx_id).unwrap();
+        store.delete_mailbox_plane("tdshop", 2).unwrap();
         let platform = Arc::new(Mutex::new(plat));
 
         handle_teardown("tdshop", &platform).await.unwrap();

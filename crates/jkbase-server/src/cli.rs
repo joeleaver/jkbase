@@ -311,6 +311,11 @@ pub(crate) struct Args {
     #[arg(long, env = "JKBASE_MAIL_VM_BUDGET_MIB", default_value_t = 0)]
     pub(crate) mail_vm_budget_mib: u64,
 
+    /// Where the source of the mail server that runs is offered to its users (AGPL section 13), a
+    /// plain https URL. Without it no mail VM is started.
+    #[arg(long, env = "JKBASE_MAIL_SOURCE_URL")]
+    pub(crate) mail_source_url: Option<String>,
+
     /// The platform's own public/uplink IP(s) (comma-separated) — where the proxy /
     /// control API / object-store terminate. Stamped into each VM's `_platform.json` as the
     /// Zone-2 deny-set so a function cannot reach `api.{domain}` (control plane) by IP or

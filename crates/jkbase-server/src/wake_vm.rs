@@ -51,7 +51,7 @@ pub(crate) async fn wake_project_inner(
 
     match vm_role {
         VmRole::App | VmRole::Db => {}
-        VmRole::Mail => crate::mail_vm::may_run(&plat.store, base_pid)?,
+        VmRole::Mail => crate::mail_vm::may_run(&plat.store, &plat.data_dir, base_pid)?,
     }
 
     match plat.vm_states.get(project_id) {
@@ -213,7 +213,7 @@ pub(crate) async fn wake_project_inner(
                 current_version.is_some(),
                 "{project_id} has no image to boot"
             );
-            Some(crate::mail_vm::disk_mib(&plat.store, base_pid)?)
+            Some(crate::mail_vm::disk_mib(&plat.store, &plat.data_dir, base_pid)?)
         }
     };
     let active_domains = plat

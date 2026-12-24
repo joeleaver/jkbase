@@ -82,7 +82,7 @@ async fn examine(
 ) -> Result<HandoffRecord> {
     let (rec, slot) = {
         let plat = platform.lock().await;
-        may_run(&plat.store, project)?;
+        may_run(&plat.store, &plat.data_dir, project)?;
         let rec = handoff::read_strict(&vm_paths::run(&plat.data_dir, id), id)
             .context("no valid record of it")?;
         (rec, plat.store.get_vm_allocation(id)?)

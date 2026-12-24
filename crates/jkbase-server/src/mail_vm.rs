@@ -1,11 +1,18 @@
 //! The mail VM (`{id}.mail`, `docs/managed-mailboxes-design.md` §3): what a wake, a hibernate and
 //! a server start ask about one.
 //!
+//! [`keeper`] is the loop that makes, changes and removes them.
+//!
 //! **None can run yet**: the build's switch is off ([`available`]). Every path that would start or
 //! keep one asks [`may_run`].
 
 pub(crate) mod adopt;
+mod boot;
 pub(crate) mod fence_loop;
+pub(crate) mod keeper;
+mod places;
+mod stop;
+pub(crate) use stop::teardown;
 
 use crate::data_disk::release_data_disk;
 use crate::platform::PlatformState;
@@ -31,11 +38,14 @@ pub(crate) fn available() -> bool {
 /// keeps one (re-adoption): the build's switch, then what the store says of the project, and that
 /// the VM is on record as this plane's ([`Store::record_mail_vm`], which a first boot calls before
 /// it asks). FAILS CLOSED.
-pub(crate) fn may_run(store: &Store, project_id: &str) -> Result<()> {
-    may_run_if(available(), store, project_id)
+///
+/// Then its disk has to be this plane's too, whatever the store says: a store put back from a
+/// backup may know less than the disk ([`places::check`]).
+pub(crate) fn may_run(store: &Store, data_dir: &Path, project_id: &str) -> Result<()> {
+    may_run_if(available(), store, data_dir, project_id)
 }
 
-fn may_run_if(available: bool, store: &Store, project_id: &str) -> Result<()> {
+fn may_run_if(available: bool, store: &Store, data_dir: &Path, project_id: &str) -> Result<()> {
     ensure!(
         available,
         "managed mailboxes are not available; the mail VM of {project_id} may not run"
@@ -46,14 +56,23 @@ fn may_run_if(available: bool, store: &Store, project_id: &str) -> Result<()> {
         plane.vm_recorded,
         "the mail VM of {project_id} was never recorded"
     );
-    Ok(())
+    places::check(data_dir, &plane)
 }
 
-/// The size of the project's mail disk, from its mailboxes' quotas.
-pub(crate) fn disk_mib(store: &Store, project_id: &str) -> Result<u64> {
-    store
+/// The size to boot the project's mail disk at: what its mailboxes' quotas ask for, or what it has
+/// while the host has no room for more. Too small a disk serves; a VM kept down for it doesn't.
+pub(crate) fn disk_mib(store: &Store, data_dir: &Path, project_id: &str) -> Result<u64> {
+    let wanted = store
         .mail_disk_mib(project_id)
-        .with_context(|| format!("no size for the mail disk of {project_id}"))
+        .with_context(|| format!("no size for the mail disk of {project_id}"))?;
+    let has = places::disk_mib(data_dir, project_id)?;
+    match has.map(|has| (has, places::room_for(data_dir, wanted.saturating_sub(has)))) {
+        Some((has, Err(e))) => {
+            tracing::warn!(project = %project_id, error = %format!("{e:#}"), "mail disk stays as it is");
+            Ok(has)
+        }
+        None | Some((_, Ok(()))) => Ok(wanted),
+    }
 }
 
 /// What a mail VM's snapshot is stamped with and compared to: its metadata image, byte for byte.
@@ -89,8 +108,13 @@ pub(crate) async fn clear_earlier(
     Ok(())
 }
 
-/// Whether the idle loop must leave this VM alone. TEMPORARY, until the host can see a mail VM's
-/// client sessions, deliveries and outbound queue: a mail VM is always taken to have one.
+/// Whether the idle loop must leave this VM alone, beyond what [`crate::keep_warm::held_awake`]
+/// answers for its client sessions.
+///
+/// TEMPORARY, the one place to change: nothing tells the host yet of a delivery in progress or of
+/// mail waiting in the VM's own queue (PRs 5 and 6), and a VM put to sleep over either sends it
+/// late or loses its body. So a mail VM is always taken to have one. When both can be asked, this
+/// becomes that question; that the first boot is done, [`may_snapshot`] asks already.
 pub(crate) fn never_idle(vm_id: &str) -> bool {
     match split_vm_id(vm_id).1 {
         VmRole::App | VmRole::Db => false,
@@ -143,15 +167,26 @@ mod tests {
     #[test]
     fn the_switch_the_store_and_the_record_must_all_say_yes() {
         let (_d, store) = shop();
-        assert!(may_run_if(true, &store, "shop").is_err(), "not recorded");
+        assert!(
+            may_run_if(true, &store, _d.path(), "shop").is_err(),
+            "not recorded"
+        );
         let plane = store.mailbox_plane("shop").unwrap().unwrap();
         store.record_mail_vm(&plane).unwrap();
-        may_run_if(true, &store, "shop").unwrap();
-        assert!(may_run_if(false, &store, "shop").is_err());
-        assert!(may_run(&store, "shop").is_err(), "off in every build yet");
-        assert!(may_run_if(true, &store, "blog").is_err());
+        assert!(
+            may_run_if(true, &store, _d.path(), "shop").is_err(),
+            "no marker"
+        );
+        places::claim(_d.path(), &plane, true).unwrap();
+        may_run_if(true, &store, _d.path(), "shop").unwrap();
+        assert!(may_run_if(false, &store, _d.path(), "shop").is_err());
+        assert!(
+            may_run(&store, _d.path(), "shop").is_err(),
+            "off in every build yet"
+        );
+        assert!(may_run_if(true, &store, _d.path(), "blog").is_err());
         store.revoke_mail("shop", "", 2).unwrap();
-        assert!(may_run_if(true, &store, "shop").is_err());
+        assert!(may_run_if(true, &store, _d.path(), "shop").is_err());
     }
 
     #[test]
@@ -165,8 +200,8 @@ mod tests {
     #[test]
     fn a_disk_has_the_stores_size_or_none() {
         let (_d, store) = shop();
-        assert_eq!(disk_mib(&store, "shop").unwrap(), 512);
-        assert!(disk_mib(&store, "blog").is_err());
+        assert_eq!(disk_mib(&store, _d.path(), "shop").unwrap(), 512);
+        assert!(disk_mib(&store, _d.path(), "blog").is_err());
     }
 
     #[test]
