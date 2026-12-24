@@ -14,6 +14,7 @@ mod refusal;
 mod release;
 mod targets;
 mod toolchain;
+mod vm_id;
 
 /// A unique scratch data dir for one test.
 fn scratch_dir(prefix: &str) -> PathBuf {
