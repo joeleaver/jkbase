@@ -125,26 +125,34 @@ async fn resync_clock_agent_at(addr: &str) {
 /// Wait for the agent to accept connections. Bounded whatever the guest does: one that swallows the SYNs
 /// would otherwise keep each connect, and with it the VM's lock, for the kernel's ~2 min of retries.
 pub(crate) async fn wait_for_agent(ip: &str) -> Result<()> {
-    let addr = agent_addr(ip);
-    let accepts = async {
-        for i in 0..50 {
-            let connect = tokio::net::TcpStream::connect(&addr);
-            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), connect).await {
-                info!(ip, attempts = i + 1, "agent is ready");
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+    match tokio::time::timeout(AGENT_WAIT, agent_accepts(&agent_addr(ip))).await {
+        Ok(Some(attempts)) => {
+            info!(ip, attempts, "agent is ready");
+            Ok(())
         }
-        false
-    };
-    match tokio::time::timeout(AGENT_WAIT, accepts).await {
-        Ok(true) => Ok(()),
         _ => anyhow::bail!("agent at {ip} did not become ready"),
     }
 }
 
+/// How many connects it took, `None` if every one failed.
+async fn agent_accepts(addr: &str) -> Option<u32> {
+    for attempt in 1..=50 {
+        let connect = tokio::net::TcpStream::connect(addr);
+        if let Ok(Ok(_)) = tokio::time::timeout(CONNECT_WAIT, connect).await {
+            return Some(attempt);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    None
+}
+
 /// The 50 tries take 10 s at a guest that refuses, and are cut here at one that doesn't answer.
 const AGENT_WAIT: Duration = Duration::from_secs(30);
+
+/// Well over 1 s, after which the kernel repeats an unanswered ARP query or SYN. The first goes out while
+/// a cold-booting guest has no network yet, and that repeat is what finds it: a connect given up just
+/// before costs every cold boot another round.
+const CONNECT_WAIT: Duration = Duration::from_secs(3);
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -205,20 +213,41 @@ pub(crate) mod tests {
         }
     }
 
-    /// A guest that swallows the connects, as one with a full backlog does.
-    #[tokio::test]
-    async fn waiting_for_an_agent_that_never_answers_ends() {
+    /// A guest that swallows the connects: its backlog is full until these are accepted.
+    fn swallowing() -> (std::net::TcpListener, String, Vec<std::net::TcpStream>) {
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
         sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let silent = sock.listen(0).unwrap();
+        let silent = sock.listen(0).unwrap().into_std().unwrap();
+        silent.set_nonblocking(false).unwrap();
         let addr = silent.local_addr().unwrap();
         let mut queued = Vec::new();
         while let Ok(c) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
             queued.push(c);
         }
+        (silent, addr.to_string(), queued)
+    }
+
+    #[tokio::test]
+    async fn waiting_for_an_agent_that_never_answers_ends() {
+        let (_silent, addr, _queued) = swallowing();
         let began = std::time::Instant::now();
-        assert!(wait_for_agent(&addr.to_string()).await.is_err());
+        assert!(wait_for_agent(&addr).await.is_err());
         assert!(began.elapsed() < AGENT_WAIT + Duration::from_secs(5));
+    }
+
+    /// As a guest whose network comes up while it is being connected to.
+    #[tokio::test]
+    async fn a_connect_outlasts_the_kernels_first_repeat() {
+        let (silent, addr, queued) = swallowing();
+        let up = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            for _ in &queued {
+                silent.accept().unwrap();
+            }
+            silent
+        });
+        assert_eq!(agent_accepts(&addr).await, Some(1));
+        up.join().unwrap();
     }
 
     #[tokio::test]
