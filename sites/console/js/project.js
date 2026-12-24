@@ -1,6 +1,7 @@
 import { api } from "./api.js";
 import { loadDbBackups, loadDbKeys, loadDbSchema } from "./db-api.js";
 import { loadDeployments, loadUsage } from "./deployments-api.js";
+import { loadDiskBackup } from "./disk-backup-api.js";
 import { loadDomains } from "./domains-api.js";
 import { loadLogs } from "./logs.js";
 import { loadBuckets } from "./objects-api.js";
@@ -56,6 +57,10 @@ export function openProject(project) {
   // Never show the previous project's slow tier while this one's loads.
   state.slowTier = null;
   state.slowTierError = null;
+  state.diskBackup = null;
+  state.diskBackupConfirm = null;
+  state.diskBackupBusy = false;
+  state.diskBackupError = null;
   render();
   // Fetch all data in parallel
   loadStatus(project.id);
@@ -65,6 +70,7 @@ export function openProject(project) {
   loadAccessKeys(project.id);
   loadBuckets(project.id);
   loadSlowTier(project.id);
+  loadDiskBackup(project.id);
   loadDbKeys(project.id);
   loadDbBackups(project.id);
   loadUsage(project.id);
@@ -88,6 +94,8 @@ export function setProjectTab(tab) {
   state.restoreConfirm = null;
   state.dbError = null;
   state.dbNote = null;
+  state.diskBackupConfirm = null;
+  state.diskBackupError = null;
   // Reset the object browser to a fresh bucket list on every tab change so a stale
   // folder view (or a since-deleted bucket) can't linger when returning to Storage.
   state.showCreateBucket = false;
@@ -104,6 +112,7 @@ export function setProjectTab(tab) {
   if (tab === "storage" && state.currentProject) {
     loadBuckets(state.currentProject.id);
     loadSlowTier(state.currentProject.id);
+    loadDiskBackup(state.currentProject.id);
   }
   // Re-fetch DB keys + backups + schema when entering the Database tab.
   if (tab === "database" && state.currentProject) {

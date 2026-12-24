@@ -75,6 +75,10 @@ export var state = {
   slowTier: null,             // GET /projects/{id}/slow-tier summary (Storage tab)
   slowTierLoading: false,
   slowTierError: null,        // inline slow-tier panel error
+  diskBackup: null,           // GET /projects/{id}/backup answer (Storage tab)
+  diskBackupConfirm: null,    // { enable, shown: its `disk` } awaiting confirmation
+  diskBackupBusy: false,
+  diskBackupError: null,      // inline disk-backup panel error
   objError: null,             // inline object-browser error
   uploadBusy: false,
   deleteObjectConfirm: null,  // object key awaiting delete confirm

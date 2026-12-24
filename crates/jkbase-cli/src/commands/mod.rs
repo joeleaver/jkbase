@@ -1,6 +1,7 @@
 mod access_key;
 mod auth;
 mod backup;
+mod backup_disk;
 mod backup_status;
 mod db;
 mod db_proxy;
@@ -37,6 +38,7 @@ use usage::run_usage;
 
 pub use access_key::AccessKeyCommand;
 pub use auth::AuthCommand;
+pub use backup_disk::BackupCommand;
 pub use domain::DomainCommand;
 pub use l4::L4Command;
 pub use mail::MailCommand;
@@ -102,7 +104,10 @@ pub enum Command {
     /// Show the project's backups off the server: the last good copies, whether they have every
     /// file as it is now, what waits to be sent and why, and how much of the account's limit is
     /// used
+    #[command(args_conflicts_with_subcommands = true, disable_help_subcommand = true)]
     Backup {
+        #[command(subcommand)]
+        command: Option<BackupCommand>,
         /// List the files not sent yet instead, a page at a time
         #[arg(long)]
         files: bool,
@@ -307,6 +312,11 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
         Command::Deployments { project, api } => run_deployments(project, api).await,
         Command::Usage { project, api } => run_usage(project, api).await,
         Command::Backup {
+            command: Some(command),
+            ..
+        } => backup_disk::run(command).await,
+        Command::Backup {
+            command: None,
             files,
             after,
             limit,

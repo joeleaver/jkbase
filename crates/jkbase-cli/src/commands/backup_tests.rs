@@ -329,3 +329,21 @@ fn times_read_as_people_say_them() {
         "this machine's clock is behind"
     );
 }
+
+/// The disk has lines only when the server's answer has it ([`a_backed_up_project_reads_so`]).
+#[test]
+fn a_disk_the_server_tells_of_is_shown() {
+    let mut s = summary();
+    s.disk = Some(jkbase_common::disk_backup::DiskBackup {
+        offered: true,
+        enabled: false,
+        since_unix: None,
+        has_disk: false,
+        bytes_in_use: None,
+        full_month_micro_usd: None,
+        cost: None,
+        pricing: jkbase_common::disk_backup::PRICING,
+        kept_after_off_days: 30,
+    });
+    assert!(text(&s).contains("Disk:       no data disk to back up"));
+}
