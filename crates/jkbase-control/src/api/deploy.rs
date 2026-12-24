@@ -190,12 +190,15 @@ pub(super) fn extract_server_rootfs(servers_dir: &std::path::Path) -> anyhow::Re
     Ok(())
 }
 
-/// Run the server's refusal checks against `deployment_dir` (see [`DeployPrecheckCallback`]).
+/// Run the refusal checks a deployment meets before `live` moves to it: the bandwidth cap, which the
+/// project may have gone over since its deploy began, then the server's against `deployment_dir`
+/// (see [`DeployPrecheckCallback`]).
 pub(super) async fn precheck_deployment(
     state: &AppState,
     project_id: &str,
     deployment_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
+    may_start(state, project_id)?;
     if let Some(cb) = &state.deploy_precheck_callback {
         cb(project_id.to_string(), deployment_dir.to_path_buf())
             .await

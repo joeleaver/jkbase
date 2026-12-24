@@ -266,3 +266,105 @@ async fn stale_token_after_delete_recreate_is_rejected() {
         "tenant-A's stale token must NOT push into tenant-B's recreated project"
     );
 }
+
+/// Over the bandwidth cap: git shows its user why, the branch stays where it was, and so the same
+/// commit deploys once the project may start again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_over_the_bandwidth_cap_is_refused_and_works_later() {
+    let base = scratch("bandwidth");
+    let store = Store::open(&base.join("db.redb")).unwrap();
+    let deploy_dir = base.join("data").join("hosting");
+    std::fs::create_dir_all(&deploy_dir).unwrap();
+    store
+        .create_project(&Project {
+            id: "demo".to_string(),
+            name: "demo".to_string(),
+            tenant_id: Some("tenant-1".to_string()),
+            current_version: None,
+            state: ProjectState::Active,
+            vm_ip: None,
+            domains: vec![],
+            generation: None,
+            offsite_backup: false,
+        })
+        .unwrap();
+    let token = auth::generate_git_token();
+    store
+        .save_repo_trigger(&RepoTriggerConfig {
+            project_id: "demo".to_string(),
+            tenant_id: Some("tenant-1".to_string()),
+            git_token_fingerprint: Some(auth::token_fingerprint(&token)),
+            git_token_created_at: 1,
+        })
+        .unwrap();
+    let now = auth::timestamp();
+    let cap = |bytes| {
+        let mut limits = store.get_quota("demo").unwrap();
+        limits.bandwidth_bytes_per_month = bytes;
+        store.set_quota("demo", &limits).unwrap();
+        store.update_bandwidth_block("demo", now).unwrap()
+    };
+    store
+        .add_usage("demo", now / 3600 * 3600, 0, 100, 0, 0, 60)
+        .unwrap();
+    assert!(cap(99));
+
+    let (tx, mut built) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let mut state = AppState::new(store.clone(), LogStore::new(base.join("logs")), deploy_dir);
+    state.build_callback = Some(Arc::new(move |_: BuildContext| {
+        tx.send(()).unwrap();
+        Box::pin(async { anyhow::bail!("test stub") })
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(Arc::new(state), "jkbase.app".to_string());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app.into_make_service()).await;
+    });
+
+    let work = base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git_ok(&work, &["init", "-q", "-b", "main"]);
+    git_ok(&work, &["config", "user.email", "t@example.com"]);
+    git_ok(&work, &["config", "user.name", "Tester"]);
+    std::fs::write(work.join("jkbase.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-q", "-m", "init"]);
+    let url = format!("http://jkbase:{token}@{addr}/git/demo");
+    let bare = base.join("data").join("git").join("demo.git");
+    let bare = bare.to_str().unwrap();
+    let pushed = || {
+        let tip = ["--git-dir", bare, "rev-parse", "-q", "--verify", "main"];
+        git(&work, &tip).status.success()
+    };
+
+    let refused = git(&work, &["push", &url, "HEAD:main"]);
+    assert!(!refused.status.success());
+    let told = String::from_utf8_lossy(&refused.stderr);
+    println!("{told}");
+    assert!(
+        told.contains("remote: this project is over its monthly bandwidth limit"),
+        "{told}"
+    );
+    assert!(!pushed());
+
+    // Blocked since the handshake: an empty push, which would otherwise be a 200.
+    let late = |body: &'static str| {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/git/demo/git-receive-pack"))
+            .basic_auth("jkbase", Some(&token))
+            .body(body)
+            .send()
+    };
+    assert_eq!(late("0000").await.unwrap().status().as_u16(), 402);
+
+    assert!(!cap(100));
+    assert_eq!(late("0000").await.unwrap().status().as_u16(), 200);
+    assert!(built.try_recv().is_err());
+    git_ok(&work, &["push", "-q", &url, "HEAD:main"]);
+    assert!(pushed());
+    tokio::time::timeout(Duration::from_secs(15), built.recv())
+        .await
+        .expect("the same commit builds now")
+        .unwrap();
+}

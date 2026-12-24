@@ -218,6 +218,16 @@ fn git_project_gone() -> Response {
     (StatusCode::NOT_FOUND, "project not found").into_response()
 }
 
+/// Refuse a push whose build couldn't start. Plain text, which git shows its user as `remote: …`.
+/// The ref must not move for one: pushing the same commit again would then build nothing.
+fn git_push_refusal(state: &AppState, id: &str) -> Option<Response> {
+    match state.store.bandwidth_block(id, auth::timestamp()) {
+        Ok(None) => None,
+        Ok(Some(why)) => Some((StatusCode::PAYMENT_REQUIRED, why).into_response()),
+        Err(e) => Some(git_internal_error(e)),
+    }
+}
+
 /// True if `id` still exists and is owned by `owner`. Under the project's write gate this
 /// names the registration the push authenticated against (see [`crate::project_gate`]).
 fn still_owned_by(state: &AppState, id: &str, owner: &str) -> bool {
@@ -295,6 +305,9 @@ pub(super) async fn git_info_refs(
             "only git-receive-pack (push) is supported",
         )
             .into_response();
+    }
+    if let Some(refused) = git_push_refusal(&state, &id) {
+        return refused;
     }
     let repo = crate::git_http::bare_repo_path(data_dir(&state), &id);
     // A dropped request (client gone) must not leave `git init` running outside the gate.
@@ -400,6 +413,10 @@ pub(super) async fn git_receive_pack(
     // The ownership re-check the gate protocol requires, right before the first write.
     if !still_owned_by(&state, &id, &owner) {
         return git_project_gone();
+    }
+    // Again: the block may have begun since the handshake.
+    if let Some(refused) = git_push_refusal(&state, &id) {
+        return refused;
     }
     let repo = crate::git_http::bare_repo_path(data_dir(&state), &id);
     // Trigger a build only if this push advances the configured branch. The pack

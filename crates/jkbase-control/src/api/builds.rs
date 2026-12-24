@@ -75,7 +75,7 @@ fn query_flag(v: Option<&str>) -> bool {
 pub(super) enum StartBuildError {
     /// The server-side build pipeline isn't enabled (`build_callback` is None).
     NotEnabled,
-    /// The project is at its build-minute cap (pre-build 402 gate).
+    /// The project is at its build-minute or over its bandwidth cap (pre-build 402 gate).
     OverQuota(String),
     /// A deploy/build/rollback is already running for this project.
     Locked,
@@ -136,6 +136,13 @@ pub(super) fn start_build_job(
 ) -> Result<u64, StartBuildError> {
     if state.build_callback.is_none() {
         return Err(StartBuildError::NotEnabled);
+    }
+
+    // What it builds couldn't start: refused before it costs build minutes.
+    match state.store.bandwidth_block(id, auth::timestamp()) {
+        Ok(None) => {}
+        Ok(Some(why)) => return Err(StartBuildError::OverQuota(why)),
+        Err(e) => return Err(StartBuildError::Internal(e.to_string())),
     }
 
     // Pre-build 402 gate: a project already at its build-minute cap can't launch
