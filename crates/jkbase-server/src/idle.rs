@@ -1,10 +1,11 @@
 //! Idle hibernation: the loop that hibernates a project once neither HTTP activity, a live
 //! managed-DB relay nor an established L4 flow has touched it for the idle timeout.
 
-use crate::hibernate::hibernate_project;
+use crate::hibernate::{Why, hibernate_project};
 use crate::keep_warm::held_awake;
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
+use crate::sleeps::read_in_memory;
 use jkbase_proxy::ActivityTracker;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,14 +72,25 @@ pub(crate) async fn idle_detection_loop(
             && !held_awake(&project_id, db_registry.as_ref(), l4_plane.as_ref());
 
             if should_hibernate {
+                // While it still runs and serves, so nobody waits for this.
+                if !read_in_memory(&platform, &project_id).await {
+                    continue;
+                }
+                // That may have taken a while, as may the VMs before this one.
+                let used = activity.read().await.get(&project_id).copied();
+                if used.is_some_and(|at| at.elapsed() <= idle_timeout) {
+                    continue;
+                }
                 info!(project = %project_id, "idle timeout, hibernating");
                 if let Err(e) = hibernate_project(
                     &project_id,
                     platform.clone(),
                     routing.clone(),
                     shipper.clone(),
-                    db_registry.as_ref(),
-                    l4_plane.as_ref(),
+                    Why::Idle {
+                        db_relays: db_registry.as_ref(),
+                        l4_plane: l4_plane.as_ref(),
+                    },
                 )
                 .await
                 {

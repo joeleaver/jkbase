@@ -75,6 +75,7 @@ pub(crate) async fn boot_db_vm(
             if !lifecycle_in_flight(plat.vm_states.get(&db_id)) {
                 break plat;
             }
+            plat.sleeps.call_off(&db_id);
             drop(plat);
             if attempt >= 400 {
                 anyhow::bail!(

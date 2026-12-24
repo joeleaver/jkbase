@@ -2,7 +2,7 @@
 //! hourly rollup buckets (host-side reads only, see [`crate::metering`]) and hibernates + blocks
 //! projects that exceed their monthly caps.
 
-use crate::hibernate::hibernate_project;
+use crate::hibernate::{Why, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::platform::{PlatformState, VmLifecycle};
 use crate::project_facts::db_reach_target_vm;
@@ -19,6 +19,15 @@ pub(crate) const METERING_TICK: Duration = Duration::from_secs(60);
 
 /// Keep ~3 months of hourly buckets; prune older so month-to-date is never lost.
 pub(crate) const USAGE_RETENTION_SECS: u64 = 90 * 86400;
+
+/// Whether the VM would go on running if nobody stopped it: an idle one that is falling asleep may.
+async fn up_or_falling_asleep(platform: &Mutex<PlatformState>, id: &str) -> bool {
+    let plat = platform.lock().await;
+    matches!(
+        plat.vm_states.get(id),
+        Some(VmLifecycle::Running | VmLifecycle::Hibernating)
+    )
+}
 
 /// Month-to-date bytes counted against the bandwidth cap: TAP rx + tx, plus mail handed to the
 /// provider (design §4(i): mail is bandwidth, not a separate billing line), so a project can't
@@ -123,17 +132,15 @@ pub(crate) async fn metering_loop(
             // iterating it here would never see a suspected project (the kill-switch would be dead
             // code). reflection_suspected_projects() returns exactly the set to force-hibernate.
             for base in plane.reflection_suspected_projects() {
-                let is_running =
-                    { platform.lock().await.vm_states.get(&base) == Some(&VmLifecycle::Running) };
-                if is_running {
+                let may_run = up_or_falling_asleep(&platform, &base).await;
+                if may_run {
                     tracing::warn!(project = %base, "l4 reflection kill-switch: force-hibernating high-ratio/high-entropy flows");
                     if let Err(e) = hibernate_project(
                         &base,
                         platform.clone(),
                         routing.clone(),
                         shipper.clone(),
-                        None,
-                        None,
+                        Why::MustStop,
                     )
                     .await
                     {
@@ -297,16 +304,14 @@ pub(crate) async fn metering_loop(
                     blocked_month: month_start,
                 });
                 tracing::warn!(project = %id, used, cap, "bandwidth cap exceeded; hibernating + blocking wake");
-                let is_running =
-                    { platform.lock().await.vm_states.get(id) == Some(&VmLifecycle::Running) };
-                if is_running
+                let may_run = up_or_falling_asleep(&platform, id).await;
+                if may_run
                     && let Err(e) = hibernate_project(
                         id,
                         platform.clone(),
                         routing.clone(),
                         shipper.clone(),
-                        None,
-                        None,
+                        Why::MustStop,
                     )
                     .await
                 {

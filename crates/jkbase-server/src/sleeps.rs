@@ -1,0 +1,306 @@
+//! VMs that are falling asleep and can still be kept awake.
+//!
+//! A sleep is slow where the disks are busy, and the VM is paused for all of it. So until its
+//! snapshot is whole and on the disk, whoever wants the VM (a request, a deploy, a teardown, the
+//! server's end) calls the sleep off, and the same VM goes on where it stopped. A snapshot that
+//! fails ends the same way.
+//!
+//! The VM and its snapshot never both go on: a sleep that was called off or failed records no
+//! snapshot, and one that wasn't resumes no VM.
+
+use crate::agent_client::resync_clock_agent;
+use crate::handoff::{self, HandoffRecord};
+use crate::platform::{PlatformState, VmLifecycle};
+use crate::vm_identity;
+use anyhow::{Context, Result, bail};
+use jkbase_orch::vm::VmInstance;
+use jkbase_orch::vm::snapshot::Room;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::{Mutex, oneshot};
+use tokio::time::{Instant, timeout};
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+/// How long a snapshot may take to get to the disk before the VM is let run on, to sleep later.
+const COPY_LIMIT: Duration = Duration::from_secs(600);
+/// The same for its memory to be read in beforehand.
+const READ_IN_LIMIT: Duration = Duration::from_secs(300);
+/// How long the server's end waits for the VMs to be up again.
+const END_WAIT: Duration = Duration::from_secs(3);
+
+struct Going {
+    called_off: CancellationToken,
+    /// Somebody wants it stopped by now: it no longer gets up, whatever happens.
+    must_stop: bool,
+}
+
+/// The sleeps in progress that can be called off.
+#[derive(Default)]
+pub(crate) struct Sleeps {
+    going: HashMap<String, Going>,
+    closed: bool,
+}
+
+impl Sleeps {
+    /// `None` once the server is ending.
+    pub(crate) fn begin(&mut self, id: &str) -> Option<CancellationToken> {
+        if self.closed {
+            return None;
+        }
+        let called_off = CancellationToken::new();
+        let going = Going {
+            called_off: called_off.clone(),
+            must_stop: false,
+        };
+        self.going.insert(id.to_string(), going);
+        Some(called_off)
+    }
+
+    pub(crate) fn end(&mut self, id: &str) {
+        self.going.remove(id);
+    }
+
+    /// The VM `id` is wanted. Nothing happens if it isn't falling asleep, or no longer has a choice.
+    pub(crate) fn call_off(&self, id: &str) {
+        if let Some(going) = self.going.get(id)
+            && !going.must_stop
+        {
+            going.called_off.cancel();
+        }
+    }
+
+    /// The VM `id`, if it is falling asleep, must not run on: over quota, say.
+    pub(crate) fn must_stop(&mut self, id: &str) {
+        if let Some(going) = self.going.get_mut(id) {
+            going.must_stop = true;
+        }
+    }
+
+    fn may_run_on(&self, id: &str) -> bool {
+        self.going.get(id).is_some_and(|g| !g.must_stop)
+    }
+}
+
+/// Call every sleep off, let none begin, and wait a little for the VMs to be up.
+pub(crate) async fn end_all(platform: &Mutex<PlatformState>) {
+    {
+        let mut plat = platform.lock().await;
+        plat.sleeps.closed = true;
+        plat.sleeps
+            .going
+            .values()
+            .for_each(|g| g.called_off.cancel());
+    }
+    let asked = Instant::now();
+    while !platform.lock().await.sleeps.going.is_empty() {
+        if asked.elapsed() >= END_WAIT {
+            warn!("a VM is still falling asleep; it cold-boots after the restart");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Run `work` on a thread of its own: unlike tokio's, the server's end doesn't wait for it.
+fn off_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<oneshot::Receiver<T>> {
+    let (tx, rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("vm-sleep".into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })?;
+    Ok(rx)
+}
+
+/// Tells a thread to stop once nobody waits for it.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl StopOnDrop {
+    fn new() -> (Self, Arc<AtomicBool>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        (StopOnDrop(stop.clone()), stop)
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Have all of the running VM's memory in RAM, so that the pause that follows is short. Whether to
+/// go on and put it to sleep: not if the disk is so slow that this wasn't done in time.
+pub(crate) async fn read_in_memory(platform: &Mutex<PlatformState>, id: &str) -> bool {
+    let reader = {
+        let plat = platform.lock().await;
+        plat.vms.get(id).and_then(|vm| vm.memory_reader())
+    };
+    let Some(reader) = reader else {
+        return true;
+    };
+    let (_guard, stop) = StopOnDrop::new();
+    let done = match off_runtime(move || reader.read_in(&stop)) {
+        Ok(work) => timeout(READ_IN_LIMIT, work).await,
+        Err(e) => Ok(Ok(Err(e))),
+    };
+    match done {
+        Err(_) => {
+            warn!(project = %id, "reading the VM's memory in takes too long; it sleeps later");
+            return false;
+        }
+        Ok(Ok(Ok(()))) => {}
+        // It only makes the pause longer.
+        Ok(Ok(Err(e))) => {
+            warn!(project = %id, error = format!("{e:#}"), "couldn't read the VM's memory in")
+        }
+        Ok(Err(_)) => warn!(project = %id, "couldn't read the VM's memory in"),
+    }
+    true
+}
+
+/// Pause `vm` and put its snapshot into `dir`, whole and flushed. The VM stays as it is: paused, or
+/// after an error, also when it was called off, perhaps still running.
+pub(crate) async fn take_snapshot(
+    vm: &VmInstance,
+    dir: &Path,
+    mem_mib: u32,
+    called_off: &CancellationToken,
+) -> Result<()> {
+    if called_off.is_cancelled() {
+        bail!("wanted again");
+    }
+    tokio::fs::create_dir_all(dir).await?;
+    let Some(room) = Room::reserve(mem_mib) else {
+        warn!(project = %vm.id, "too little free memory to snapshot into; writing to the disk");
+        vm.pause_into_dir(dir).await?;
+        if called_off.is_cancelled() {
+            bail!("wanted again");
+        }
+        return Ok(());
+    };
+    let staged = vm.pause_into_ram(room).await?;
+    let (_guard, stop) = StopOnDrop::new();
+    let to = dir.to_path_buf();
+    let copy = off_runtime(move || {
+        let r = staged.copy_to(&to, &stop);
+        if r.is_err() {
+            // By now perhaps nobody waits for this.
+            let _ = std::fs::remove_dir_all(&to);
+        }
+        r
+    })?;
+    tokio::select! {
+        biased;
+        () = called_off.cancelled() => bail!("wanted again"),
+        r = timeout(COPY_LIMIT, copy) => r.context("the disk is too slow")?.context("the copy died")?,
+    }
+}
+
+/// Take the VM's routes away, so that requests ask for a wake. The domain map stays: a sleeping
+/// host still resolves.
+pub(crate) async fn drop_routes(
+    plat: &PlatformState,
+    routing: &jkbase_proxy::RoutingTable,
+    id: &str,
+) {
+    let mut table = routing.write().await;
+    table.remove(id);
+    for d in plat
+        .store
+        .list_active_domains_for_project(id)
+        .unwrap_or_default()
+    {
+        table.remove(&d.host);
+    }
+}
+
+async fn restore_routes(
+    plat: &PlatformState,
+    routing: &jkbase_proxy::RoutingTable,
+    id: &str,
+    ip: &str,
+) {
+    if !vm_identity::proxy_routed(vm_identity::split_vm_id(id).1) {
+        return;
+    }
+    let mut table = routing.write().await;
+    table.insert(id.to_string(), ip.to_string());
+    for d in plat
+        .store
+        .list_active_domains_for_project(id)
+        .unwrap_or_default()
+    {
+        table.insert(d.host, ip.to_string());
+    }
+}
+
+/// The way back from a sleep that didn't happen.
+pub(crate) struct GetUp<'a> {
+    pub(crate) project_id: &'a str,
+    pub(crate) platform: &'a Mutex<PlatformState>,
+    pub(crate) routing: &'a jkbase_proxy::RoutingTable,
+    /// The VM's, from when its sleep began.
+    pub(crate) incarnation: u64,
+    /// Its re-adoption record from before, if it had one.
+    pub(crate) record: Option<HandoffRecord>,
+    pub(crate) agent_ip: Option<&'a str>,
+}
+
+impl GetUp<'_> {
+    /// Let the paused `vm` run again. An error means that it can't run on: the caller stops it.
+    pub(crate) async fn resume(&self, vm: &VmInstance) -> Result<()> {
+        let ip = self.agent_ip.context("no address")?;
+        // Asked without the platform lock, as a hung Firecracker doesn't answer.
+        let paused = vm.is_paused().await?;
+        {
+            // Superseded, its disk may be another VM's by now: it must not run on.
+            let plat = self.platform.lock().await;
+            if !self.may_run(&plat) {
+                bail!("the VM was superseded, or must stop");
+            }
+            if paused {
+                vm.resume().await?;
+            }
+        }
+        // Its wall clock stood still.
+        resync_clock_agent(ip).await;
+        Ok(())
+    }
+
+    /// Make the resumed `vm` the id's Running VM again. Given back if it was superseded meanwhile
+    /// or must stop: the caller stops it.
+    pub(crate) async fn run_on(&self, vm: VmInstance) -> std::result::Result<(), VmInstance> {
+        let id = self.project_id;
+        let mut plat = self.platform.lock().await;
+        if !self.may_run(&plat) {
+            return Err(vm);
+        }
+        if let Some(record) = &self.record
+            && let Err(e) = handoff::write(&plat.data_dir.join("run"), id, record)
+        {
+            warn!(project = %id, error = %e, "no re-adoption record; the VM cold-boots on the next restart");
+        }
+        if let Some(ip) = self.agent_ip {
+            restore_routes(&plat, self.routing, id, ip).await;
+        }
+        plat.vms.insert(id.to_string(), vm);
+        plat.vm_states.insert(id.to_string(), VmLifecycle::Running);
+        Ok(())
+    }
+
+    fn may_run(&self, plat: &PlatformState) -> bool {
+        plat.vm_incarnations
+            .is_current(self.project_id, self.incarnation)
+            && plat.sleeps.may_run_on(self.project_id)
+    }
+}
+
+#[cfg(test)]
+#[path = "sleeps_tests.rs"]
+mod tests;

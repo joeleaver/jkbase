@@ -16,7 +16,7 @@
 use crate::boot_reconcile::backfill_domains;
 use crate::data_disk::release_data_disk;
 use crate::db_vm::boot_db_vm;
-use crate::hibernate::hibernate_project;
+use crate::hibernate::{Why, hibernate_project};
 use crate::log_shipper::LogShipper;
 use crate::orphan_allocs::cleanup_orphans;
 use crate::platform::{Incarnations, PlatformState, VmLifecycle};
@@ -66,6 +66,7 @@ fn platform(env: &Env, store: Store) -> Arc<Mutex<PlatformState>> {
         vm_states: HashMap::new(),
         vm_incarnations: Incarnations::default(),
         db_boots: HashMap::new(),
+        sleeps: Default::default(),
         vm_rootfs_hashes: HashMap::new(),
         wake_failures: HashMap::new(),
         store,
@@ -204,7 +205,7 @@ async fn hibernated_vm_restores_after_restart_onbox() {
         let plat_now = slot.clone().unwrap();
         // 1. Boot + hibernate (the shutdown pass's per-VM step).
         boot_db_vm(pid, &plat_now, Some(&reach)).await.map_err(|e| format!("boot: {e:#}"))?;
-        hibernate_project(&vm, plat_now.clone(), routing.clone(), shipper.clone(), None, None)
+        hibernate_project(&vm, plat_now.clone(), routing.clone(), shipper.clone(), Why::MustStop)
             .await
             .map_err(|e| format!("hibernate: {e:#}"))?;
         let alloc = {
