@@ -175,43 +175,57 @@ async fn a_failing_check_backs_off_and_is_given_up() {
 }
 
 /// Shutdown stops a release at a swap boundary: the checks in flight are dropped, the swaps
-/// already checked are freed, and the call returns at once rather than after every check. The
-/// rest stay awaiting release, for the next call.
+/// already checked are freed, and the call returns without waiting for the rest. The rest stay
+/// awaiting release, for the next call.
 #[tokio::test]
 async fn a_stop_ends_a_release_at_a_swap_boundary() {
     let r = rig("release-stop", 1).await;
     r.confirm_key();
     const N: usize = 20;
+    /// Swaps the release checks at once.
+    const IN_FLIGHT: usize = 8;
     for i in 0..N {
         r.put_slow(&format!("k{i:02}"), b"bytes").await;
     }
     assert_eq!(r.move_all().await.moved, N as u64);
     let seq = r.store.index_seq().await.unwrap();
-    // Each read-back takes 400 ms, eight at a time: all twenty would take about 1.2 s.
-    r.s3[0].state().slow_gets = Some(Duration::from_millis(400));
-    let started = tokio::time::Instant::now();
-    let (rep, cancelled_at) = tokio::join!(r.release(Some(seq)), async {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        r.stop.cancel();
-        tokio::time::Instant::now()
-    });
-    let returned = tokio::time::Instant::now();
-    let rep = rep.unwrap();
+    // A check is a HEAD and one ranged GET. Only so many requests are answered: the first
+    // checks finish, and then every one in flight waits on a GET that is never answered.
+    let answered = {
+        let mut s = r.s3[0].state();
+        s.hang_gets_past = Some(s.gets + N);
+        s.range_gets
+    };
+    let release = r.release(Some(seq));
+    tokio::pin!(release);
+    let all_in_flight_hang = async {
+        while r.s3[0].state().hung_gets < IN_FLIGHT {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        rep = &mut release => panic!("ended before the stop: {rep:?}"),
+        r = tokio::time::timeout(Duration::from_secs(60), all_in_flight_hang) => {
+            r.expect("the checks in flight never all hung");
+        }
+    }
+    let checked = r.s3[0].state().range_gets - answered;
+    r.stop.cancel();
+    // A call that waited for a check in flight would never return.
+    let rep = tokio::time::timeout(Duration::from_secs(5), release)
+        .await
+        .expect("waited for the checks in flight after the stop")
+        .unwrap();
     assert!(rep.stopped, "{rep:?}");
-    assert!(rep.freed > 0 && rep.freed < N, "{rep:?}");
-    assert!(
-        returned.saturating_duration_since(cancelled_at) < Duration::from_millis(150),
-        "returned {:?} after the stop ({:?} in all)",
-        returned.saturating_duration_since(cancelled_at),
-        returned - started
-    );
+    assert!(checked > 0 && checked < N, "{checked} checked");
+    assert_eq!(rep.freed, checked, "{rep:?}");
     let (left, _) = r.store.awaiting_release().await.unwrap();
     assert_eq!(
         left as usize,
         N - rep.freed,
         "the rest wait for the next call"
     );
-    r.s3[0].state().slow_gets = None;
+    r.s3[0].state().hang_gets_past = None;
     for i in 0..N {
         assert_eq!(r.read(&format!("k{i:02}")).await.unwrap(), b"bytes");
     }

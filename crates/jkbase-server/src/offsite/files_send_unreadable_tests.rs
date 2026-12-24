@@ -266,10 +266,14 @@ async fn retries_go_round_and_are_bounded() {
 async fn retries_end_with_their_time() {
     let r = rig().await;
     put(&r, &["a"]).await;
-    marked(&r, "a", 2 * RETRY_SECS).await;
-    let long_ago = now_unix() - 2 * RETRY_SECS;
+    // One reading of the clock: the stamp and the time asked about are the same second.
+    let now = now_unix();
+    let long_ago = now - 2 * RETRY_SECS;
+    let job = job(&r.store, "a").await;
+    let noted = r.store.note_unreadable(&job, Some(long_ago)).await;
+    assert!(noted.unwrap());
     let time = Duration::from_secs(2);
-    let mut retries = Retries::due(&r.store, now_unix(), time).await.unwrap();
+    let mut retries = Retries::due(&r.store, now, time).await.unwrap();
     retries.failed(time / 2);
     assert!(retries.more() && !retries.held()(long_ago));
     retries.failed(time / 2);
