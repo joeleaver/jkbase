@@ -7,6 +7,7 @@ use super::ending::{Ending, Failed, Live};
 use super::{Report, STAGING, disk, hold, install};
 use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::FutureExt;
+use jkbase_control::store::NeedsSwap;
 use std::fs::File;
 use std::os::unix::fs::DirBuilderExt;
 use std::panic::AssertUnwindSafe;
@@ -22,6 +23,7 @@ pub(crate) struct Machine<'a> {
     pub(super) placing: disk::Placing,
     /// The old store's second name.
     pub(super) kept: Option<PathBuf>,
+    pub(super) needs: Option<NeedsSwap>,
 }
 
 /// Do `work` on the machine with data dir `data`, no other run beside it.
@@ -41,6 +43,7 @@ pub(crate) async fn run_on<'a>(
         live: install::there(data)?,
         placing: disk::Placing::default(),
         kept: None,
+        needs: None,
     };
     let done = match m.prepare(replace) {
         Ok(()) => AssertUnwindSafe(work(&mut m))
@@ -105,6 +108,9 @@ impl Machine<'_> {
         // Once the restored store is live, what was moved belongs with it.
         if done.is_err() && self.live != Live::Restored {
             if let Err(e) = self.placing.undo() {
+                problems.push(format!("{e:#}"));
+            }
+            if let Some(Err(e)) = self.needs.take().map(|n| n.undo()) {
                 problems.push(format!("{e:#}"));
             }
             if let Some(kept) = self.kept.take()
