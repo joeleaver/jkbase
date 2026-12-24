@@ -5,6 +5,7 @@
 //! exist; every path that would start or keep one asks them.
 
 pub(crate) mod adopt;
+pub(crate) mod fence_loop;
 
 use crate::data_disk::release_data_disk;
 use crate::platform::PlatformState;

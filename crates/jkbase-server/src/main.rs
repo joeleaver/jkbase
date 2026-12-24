@@ -397,6 +397,7 @@ async fn async_main() -> Result<()> {
     // precede the reconcilers below so they see the adopted Running state (they are survivor-aware).
     adopt_or_reap_runtime_vms(&platform, &routing_table, &domain_map).await;
     mail_vm::adopt::adopt_or_reap(&platform, &routing_table, &domain_map).await;
+    tokio::spawn(mail_vm::fence_loop::run(platform.clone()));
     // Adoption is complete — clear the upgrade flag so a later operator `stop`/`restart` without a
     // fresh flag drains/hibernates normally (and a crashed deploy's stale flag never lingers).
     let _ = std::fs::remove_file(upgrade_flag_path(&data_dir));
