@@ -375,7 +375,7 @@ from probes that got no answer or a `4xx`, a refused one ends it, and a project 
 
 **One mailbox's: only that mailbox waits.** Its colleagues' mail goes on.
 
-| What happened, with the probe good | That mailbox at `RCPT` | Its spooled mail |
+| What happened, with the project open | That mailbox at `RCPT` | Its spooled mail |
 |---|---|---|
 | **Refused** (`5xx`) at the VM's `RCPT`. The host accepted it from its own list, so the two disagree | `451` at once, until a delivery succeeds or, with none left to try, the reconciler has confirmed the mailbox | Held. The reconciler repairs the mailbox, then it is tried again. Operator alert |
 | **Won't fit** (user's own uploads, a lowered quota) | `452 4.2.2` | Held, not offered to the VM. Tried when use falls or the quota is raised |
