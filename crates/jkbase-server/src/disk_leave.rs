@@ -6,7 +6,7 @@ use crate::disk_recovery::Site;
 use crate::disk_sweep::sweep_disk;
 use crate::platform::PlatformState;
 use anyhow::{Context, Result, anyhow};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,15 +60,18 @@ where
 {
     let mut tries = JoinSet::new();
     let mut trying = HashSet::new();
-    let (mut over, mut why) = (false, anyhow!("no try has ended"));
+    // By disk, how its last try failed.
+    let mut failed = BTreeMap::new();
+    let mut over = false;
     let all = async {
         loop {
             while let Some(done) = tries.try_join_next() {
                 let Ok((id, done)) = done else { continue };
                 trying.remove(&id);
-                if let Err(e) = done {
-                    why = e;
-                }
+                match done {
+                    Ok(()) => failed.remove(&id),
+                    Err(e) => failed.insert(id, e),
+                };
             }
             match look().await? {
                 // A try may still be deleting the area.
@@ -90,8 +93,21 @@ where
     match ended {
         Ok(done) => done,
         Err(_) if over => Ok(()),
-        Err(_) => Err(why),
+        Err(_) => Err(why(&trying, &failed)),
     }
+}
+
+/// Which disks held the exit up, and how. A try that hasn't ended says more than how the one before failed.
+fn why(trying: &HashSet<String>, failed: &BTreeMap<String, anyhow::Error>) -> anyhow::Error {
+    let hanging = trying.iter().map(|id| format!("{id}: a try hasn't ended"));
+    let failed = failed.iter().filter(|(id, _)| !trying.contains(*id));
+    let failed = failed.map(|(id, e)| format!("{id}: {e:#}"));
+    let mut all: Vec<_> = hanging.chain(failed).collect();
+    if all.is_empty() {
+        return anyhow!("the look at what is left hasn't ended");
+    }
+    all.sort();
+    anyhow!("{}", all.join("; "))
 }
 
 #[cfg(test)]
@@ -137,7 +153,7 @@ mod tests {
         );
         let e = ended.await.unwrap_err();
         assert_eq!(left.look().unwrap(), ["hangs"]);
-        assert_eq!(e.to_string(), "the VM is busy");
+        assert_eq!(e.to_string(), "hangs: a try hasn't ended");
     }
 
     /// Nothing that matters is left: a try that goes on is given its time, and is no failure.

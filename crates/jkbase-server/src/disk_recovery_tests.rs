@@ -36,9 +36,9 @@ fn neither_the_look_nor_the_answer_waits_for_the_other() {
         (true, true)
     );
     let (tell, asked) = std::sync::mpsc::channel();
-    let ask = move || tell.send(()).is_ok();
+    let (asked, ask) = (std::sync::Mutex::new(asked), move || tell.send(()).is_ok());
     assert_eq!(
-        side_by_side(move || asked.recv_timeout(LONG).is_ok(), ask),
+        side_by_side(|| asked.lock().unwrap().recv_timeout(LONG).is_ok(), ask),
         (true, true)
     );
 }

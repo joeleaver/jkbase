@@ -143,10 +143,14 @@ fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, sock: &Path) -> Result<()> {
 
 /// Either can hang, the look at the devices and Firecracker's answer, and then the other is done all the
 /// same: a VM that is slow to answer may run, and is adopted only on a live device that is known.
-fn side_by_side<K: Send, R>(look: impl FnOnce() -> K + Send, ask: impl FnOnce() -> R) -> (K, R) {
+fn side_by_side<K: Send, R>(look: impl Fn() -> K + Sync, ask: impl FnOnce() -> R) -> (K, R) {
     std::thread::scope(|s| {
-        let known = s.spawn(look);
+        let known = std::thread::Builder::new().spawn_scoped(s, &look);
         let answer = ask();
+        // No thread to be had: one after the other, the VM first.
+        let Ok(known) = known else {
+            return (look(), answer);
+        };
         let known = known.join();
         (known.unwrap_or_else(|p| resume_unwind(p)), answer)
     })
