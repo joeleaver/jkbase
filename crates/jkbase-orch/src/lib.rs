@@ -2,6 +2,7 @@ pub mod build_image;
 pub mod build_output;
 pub mod build_vm;
 mod console_log;
+mod fc_process;
 pub mod firecracker;
 pub mod host_io;
 pub mod jailer;
