@@ -190,10 +190,12 @@ pub(crate) async fn reap_dedicated_db(
         if !present {
             return Ok(DbDropOutcome::NothingToDrop);
         }
-        lease_from_copy(&mut plat, db_id);
-        // Not running on our token ⇒ take the lease ourselves for the destroy, or stand down.
-        let own_token = if plat.disk_tokens.contains_key(db_id) {
-            None
+        // A copy of the sleeping disk holds its lease. Neither that nor a running VM's token ⇒ take the
+        // lease ourselves for the destroy, or stand down.
+        let copies = plat.data_disk.copies().cloned();
+        let by_copy = copies.as_ref().and_then(|c| c.take_lease(db_id));
+        let token = if by_copy.is_some() || plat.disk_tokens.contains_key(db_id) {
+            by_copy
         } else {
             let (ls, hid) = (plat.lease.clone(), plat.host_id.clone());
             match ls.acquire(db_id, &hid, DISK_LEASE_TTL).await {
@@ -208,16 +210,21 @@ pub(crate) async fn reap_dedicated_db(
         // the same transaction (P0-CAT-2), BEFORE destroying anything. A crash after this
         // leaves no live item for a database that is gone; a copy taken before it is refused.
         if let Err(e) = plat.store.record_db_dropped(project_id) {
-            if let Some(t) = own_token {
+            // Nothing is dropped: the lease goes back to the copy, which goes on, or is let go.
+            let rest = match (token, copies) {
+                (Some(t), Some(c)) => c.keep(db_id, t),
+                (t, _) => t,
+            };
+            if let Some(t) = rest {
                 let _ = plat.lease.release(&t).await;
             }
             return Err(e.context(format!("recording the drop of {db_id}")));
         }
         info!(project = %project_id, db_vm = %db_id, "dropping dedicated DB VM + disk (tenant request)");
         // Kept like a running VM's: renewed until the disk is gone, then released.
-        let leased_here = own_token.is_some();
+        let leased_here = token.is_some();
         plat.disk_tokens
-            .extend(own_token.map(|t| (db_id.to_string(), t)));
+            .extend(token.map(|t| (db_id.to_string(), t)));
         leased_here
     };
     // On a failure the tenant retries the drop, which is idempotent.
