@@ -43,10 +43,11 @@ fn parse_owner(owner: &str) -> Option<u32> {
 /// What a mail VM left in this slot, removed before another role gets it. The TAP goes first, so
 /// that a mail VM that should be gone and isn't is cut off before its fence falls.
 async fn clear_of_mail(tap: &str) -> Result<()> {
-    if tap_owner(tap).is_some() {
+    let was_mail = tap_owner(tap).is_some();
+    if was_mail {
         teardown_tap(tap).await?;
     }
-    mail_fence::take_down(octet(tap)?)
+    mail_fence::take_down(octet(tap)?, was_mail)
         .await
         .context("clear the slot of a mail VM's fence")
 }
@@ -54,11 +55,11 @@ async fn clear_of_mail(tap: &str) -> Result<()> {
 /// Free the slot of a mail VM that is proven gone: its TAP, then its fence.
 pub(crate) async fn teardown_mail_slot(tap: &str) -> Result<()> {
     teardown_tap(tap).await?;
-    mail_fence::take_down(octet(tap)?).await
+    mail_fence::take_down(octet(tap)?, true).await
 }
 
-/// A tenant's fence and P0-MBX-1. The TAP is always a new one, made for the slot's uid (the jailed
-/// Firecracker has no privilege to open another), and comes up only behind the whole fence.
+/// A tenant's fence and P0-MBX-1. The TAP is always a new one, made for the uid the slot's jailed
+/// Firecracker runs as, and comes up only behind the whole fence.
 async fn fence_as_mail(tap: &str) -> Result<()> {
     teardown_tap(tap).await?;
     let uid = mail_uid(tap)?.to_string();

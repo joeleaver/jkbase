@@ -1,19 +1,16 @@
 //! The machine for the pass: refused if it isn't free, made ready, and put back.
 
-use super::{input, platform};
-use crate::tap::{assert_mail_fence, setup_tap, slot_identity};
-use crate::vm_identity::VmRole;
-use crate::vm_launch::Launcher;
-use jkbase_control::store::Store;
-use jkbase_orch::vm::VmConfig;
-use std::net::UdpSocket;
+use super::input;
+use crate::tap::{assert_mail_fence, slot_identity};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Says that a directory is a run's own, so that cleaning up after it is safe.
 const OURS: &str = "made-by-the-mail-onbox-pass";
+/// Where the slots mail VMs had are noted.
+const NOTES: &str = "/run/jkbase-mail-slots";
 const NETNS: &str = "jkonbox";
 /// Somebody the host can route to: in a network namespace, so packets are forwarded.
 const OUTSIDE: &str = "10.99.77.2";
@@ -26,7 +23,7 @@ const OPEN: [&str; 3] = [
     "FORWARD -o jkbr0 -j ACCEPT",
 ];
 
-fn output(command: &str) -> (bool, String) {
+pub(super) fn output(command: &str) -> (bool, String) {
     let mut words = command.split(' ');
     let out = Command::new(words.next().unwrap())
         .args(words)
@@ -40,7 +37,7 @@ fn output(command: &str) -> (bool, String) {
     )
 }
 
-fn run(command: &str) {
+pub(crate) fn run(command: &str) {
     let (ok, said) = output(command);
     assert!(ok, "{command}: {said}");
 }
@@ -60,7 +57,7 @@ fn rules() -> String {
 }
 
 /// Everything that says somebody's jkbase, or its VMs, are on this machine.
-fn in_the_way() -> Vec<String> {
+pub(crate) fn in_the_way() -> Vec<String> {
     let mut found = Vec::new();
     for path in [
         "/var/jkbase",
@@ -71,6 +68,7 @@ fn in_the_way() -> Vec<String> {
         "/sys/class/net/jkbr0",
         "/sys/class/net/jkbuild0",
         "/run/netns/jkonbox",
+        NOTES,
     ] {
         if Path::new(path).exists() {
             found.push(path.to_string());
@@ -101,7 +99,7 @@ fn in_the_way() -> Vec<String> {
 }
 
 pub(super) struct World {
-    data: PathBuf,
+    pub(super) data: PathBuf,
     forwarding: String,
 }
 
@@ -177,7 +175,9 @@ impl World {
     pub(super) fn mail_rules(&self, ip: &str) -> bool {
         let (_, l3) = output("iptables-save -t mangle");
         let (_, l2) = output("ebtables -t nat -L");
-        l3.contains(&format!("{ip}/32")) || l2.contains(&format!("-i {} ", self.tap(ip)))
+        l3.contains(&format!("{ip}/32"))
+            || l3.contains(&format!("-i {} ", self.tap(ip)))
+            || l2.contains(&format!("-i {} ", self.tap(ip)))
     }
 
     /// The loop devices on `image`.
@@ -230,19 +230,60 @@ impl World {
     }
 }
 
+fn quietly(command: &str) -> bool {
+    let (ok, said) = output(command);
+    ok || {
+        println!("cleaning: {command}: {}", said.trim());
+        false
+    }
+}
+
+/// Remove the chains of jkbase's and the hooks into them, on a machine that had none.
+pub(crate) fn clean_rules() {
+    // Every hook into a chain of jkbase's, then the chains.
+    for (hook, chain) in [("INPUT", "JKMAILFW"), ("FORWARD", "JKMAILFWD")] {
+        while output(&format!("iptables -w -t mangle -C {hook} -j {chain}")).0 {
+            quietly(&format!("iptables -w -t mangle -D {hook} -j {chain}"));
+        }
+        if output(&format!("iptables -w -t mangle -S {chain}")).0 {
+            quietly(&format!("iptables -w -t mangle -F {chain}"));
+            quietly(&format!("iptables -w -t mangle -X {chain}"));
+        }
+    }
+    let guard = crate::tap::RUNTIME_SOURCE_GUARD_CHAIN;
+    for (table, hooks, chain) in [
+        ("nat", &["PREROUTING"][..], "JKMAIL_L2"),
+        ("filter", &["INPUT", "FORWARD"][..], guard),
+    ] {
+        if output(&format!("ebtables -t {table} -L {chain}")).0 {
+            for hook in hooks {
+                quietly(&format!("ebtables -t {table} -D {hook} -j {chain}"));
+            }
+            quietly(&format!("ebtables -t {table} -F {chain}"));
+            quietly(&format!("ebtables -t {table} -X {chain}"));
+        }
+    }
+    let left: Vec<_> = rules()
+        .lines()
+        .filter(|l| l.contains("JK"))
+        .map(String::from)
+        .collect();
+    if !left.is_empty() {
+        println!("cleaning: rules left: {left:#?}");
+    }
+    if Path::new(NOTES).exists()
+        && let Err(e) = std::fs::remove_dir_all(NOTES)
+    {
+        println!("cleaning: {NOTES}: {e}");
+    }
+}
+
 /// Remove everything a run in `data` made. Goes on after a step that fails, and says so.
 pub(super) fn clean(data: &Path) {
     assert!(
         data.join(OURS).exists(),
         "{data:?} is no run's of this test"
     );
-    let quietly = |command: &str| {
-        let (ok, said) = output(command);
-        ok || {
-            println!("cleaning: {command}: {}", said.trim());
-            false
-        }
-    };
     // VMs first; the app VM of the probe is in no jail, but its command line names `data`.
     let _ = Command::new("pkill")
         .args(["-KILL", "-f"])
@@ -280,151 +321,8 @@ pub(super) fn clean(data: &Path) {
             quietly(&format!("iptables -w -D {rule}"));
         }
     }
-    // Every hook into a chain of jkbase's, then the chains: none was here before.
-    for (hook, chain) in [("INPUT", "JKMAILFW"), ("FORWARD", "JKMAILFWD")] {
-        while output(&format!("iptables -w -t mangle -C {hook} -j {chain}")).0 {
-            quietly(&format!("iptables -w -t mangle -D {hook} -j {chain}"));
-        }
-        if output(&format!("iptables -w -t mangle -S {chain}")).0 {
-            quietly(&format!("iptables -w -t mangle -F {chain}"));
-            quietly(&format!("iptables -w -t mangle -X {chain}"));
-        }
-    }
-    let guard = crate::tap::RUNTIME_SOURCE_GUARD_CHAIN;
-    for (table, hooks, chain) in [
-        ("nat", &["PREROUTING"][..], "JKMAIL_L2"),
-        ("filter", &["INPUT", "FORWARD"][..], guard),
-    ] {
-        if output(&format!("ebtables -t {table} -L {chain}")).0 {
-            for hook in hooks {
-                quietly(&format!("ebtables -t {table} -D {hook} -j {chain}"));
-            }
-            quietly(&format!("ebtables -t {table} -F {chain}"));
-            quietly(&format!("ebtables -t {table} -X {chain}"));
-        }
-    }
-    let left: Vec<_> = rules()
-        .lines()
-        .filter(|l| l.contains("JK"))
-        .map(String::from)
-        .collect();
-    if !left.is_empty() {
-        println!("cleaning: rules left: {left:#?}");
-    }
+    clean_rules();
     if let Err(e) = std::fs::remove_dir_all(data) {
         println!("cleaning: {}: {e}", data.display());
     }
-}
-
-/// Run as init in the probe's guest. A port nobody listens on refuses at once if the packet got
-/// there and its answer back; a fence is silence.
-const PROBE: &str = r#"#!/bin/bash
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-for to in 172.16.0.1/587 172.16.0.1/22 172.16.0.1/80 172.16.0.1/443 172.16.0.1/4200 \
-          10.99.77.1/80 10.99.77.2/80 10.99.77.2/587 10.99.77.2/25 169.254.169.254/80; do
-  timeout 4 bash -c "exec 3<>/dev/tcp/$to" 2>/dev/null
-  if [ $? = 124 ]; then echo "probe $to silence"; else echo "probe $to reached"; fi
-done
-for i in 1 2 3; do echo hello > /dev/udp/172.16.0.1/53; done
-echo "probe done"
-while :; do sleep 60; done
-"#;
-
-/// The real launcher and fence around a guest that tries every way out: as a mail VM, as an app VM
-/// in the same slot (which shows that the probe can reach things), and as a mail VM again.
-pub(super) fn what_the_guest_reaches(world: &World) {
-    let data = &world.data;
-    let (rootfs, script) = (data.join("probe.ext4"), data.join("probe.sh"));
-    std::fs::copy(input("JKB_PROBE_ROOTFS"), &rootfs).unwrap();
-    std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o644)).unwrap();
-    std::fs::write(&script, PROBE).unwrap();
-    let write = format!("write {} /sbin/init", script.display());
-    for command in ["rm /sbin/init", &write, "sif /sbin/init mode 0100755"] {
-        let done = Command::new("debugfs")
-            .args(["-w", "-R", command])
-            .arg(&rootfs)
-            .output()
-            .unwrap();
-        assert!(done.status.success(), "{command}");
-    }
-    let dns = UdpSocket::bind("172.16.0.1:53").unwrap();
-    dns.set_nonblocking(true).unwrap();
-
-    let store = Store::open(&data.join("probe.redb")).unwrap();
-    let plat = platform(data, store);
-    let launcher = Launcher::of(&plat);
-    let (tap, ip, mac) = slot_identity(2);
-    let config = VmConfig {
-        firecracker_bin: plat.firecracker_bin.clone(),
-        kernel_path: plat.kernel_path.clone(),
-        rootfs_path: rootfs,
-        metadata_image_path: None,
-        layer_paths: vec![],
-        data_disk_path: None,
-        vcpu_count: 1,
-        mem_size_mib: 256,
-        tap_device: Some(tap.clone()),
-        guest_mac: Some(mac),
-        guest_ip: Some(ip),
-        gateway_ip: Some("172.16.0.1".into()),
-        vsock_cid: None,
-        runtime_cgroup_parent: None,
-    };
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    // As at a server's start; an app VM's guard hangs in it.
-    rt.block_on(crate::tap::ensure_runtime_source_guard_chain())
-        .unwrap();
-    for (id, role) in [
-        ("probe.mail", VmRole::Mail),
-        ("probe", VmRole::App),
-        ("probe.mail", VmRole::Mail),
-    ] {
-        let console = jkbase_common::vm_paths::run(data, id).join("console.log");
-        let _ = std::fs::remove_file(&console);
-        let said = rt.block_on(async {
-            setup_tap(&tap, role).await.unwrap();
-            let mut vm = launcher.start(id, &config).await.unwrap();
-            let begun = Instant::now();
-            let said = loop {
-                let said = std::fs::read(&console).unwrap_or_default();
-                let said = String::from_utf8_lossy(&said).into_owned();
-                if said.contains("probe done") {
-                    break said;
-                }
-                assert!(begun.elapsed() < Duration::from_secs(90), "{id}: {said}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            };
-            let _ = vm.stop().await;
-            launcher.reap(id).await.unwrap();
-            said
-        });
-        let reached = |to: &str| said.contains(&format!("probe {to} reached"));
-        let mut asked = 0;
-        while dns.recv(&mut [0; 64]).is_ok() {
-            asked += 1;
-        }
-        let others = [
-            "172.16.0.1/22",
-            "172.16.0.1/80",
-            "172.16.0.1/443",
-            "172.16.0.1/4200",
-            "10.99.77.1/80",
-            "10.99.77.2/80",
-            "10.99.77.2/587",
-            "10.99.77.2/25",
-        ];
-        assert!(reached("172.16.0.1/587"), "{id}: {said}");
-        for to in others {
-            assert_eq!(reached(to), id == "probe", "{id} to {to}: {said}");
-        }
-        match role {
-            VmRole::Mail => {
-                assert!(!reached("169.254.169.254/80"), "{said}");
-                assert_eq!(asked, 0, "{id} asked a name server");
-            }
-            VmRole::App | VmRole::Db => assert!(asked > 0, "{id}: {said}"),
-        }
-        println!("{id}: reaches what it may and nothing else");
-    }
-    rt.block_on(crate::tap::teardown_mail_slot(&tap)).unwrap();
 }

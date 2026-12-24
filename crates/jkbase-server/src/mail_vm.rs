@@ -146,7 +146,7 @@ fn mail_server_up(health: &serde_json::Value) -> bool {
 }
 
 #[cfg(test)]
-mod onbox;
+pub(crate) mod onbox;
 #[cfg(test)]
 mod unproven_tests;
 

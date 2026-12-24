@@ -5,9 +5,11 @@
 //!   sudo <test-bin> --ignored --nocapture mail_fence_onbox
 //!
 //! Flushes `INPUT` of the host's `mangle` table and `PREROUTING` of ebtables' `nat`: only on a
-//! machine for tests. Needs root and the runtime bridge `jkbr0`. Uses the slot 172.16.0.250, which must be free.
+//! machine for tests, and it **refuses** one with anything of a jkbase on it. Needs root. The bridge
+//! `jkbr0` and all rules are its own, and are removed at the end.
 
 use super::*;
+use crate::mail_vm::onbox::world::{clean_rules, in_the_way, run};
 
 const OCTET: u8 = 250;
 
@@ -17,15 +19,29 @@ async fn up(tap: &str) -> bool {
     flags & 1 == 1
 }
 
+struct Bridge;
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("ip")
+            .args(["link", "del", slot_identity(OCTET).0.as_str()])
+            .status();
+        let _ = std::process::Command::new("ip")
+            .args(["link", "del", "jkbr0"])
+            .status();
+        clean_rules();
+    }
+}
+
 #[tokio::test]
-#[ignore = "on-box: needs root and jkbr0"]
+#[ignore = "on-box: needs root and a machine for tests"]
 async fn mail_fence_onbox() {
+    let found = in_the_way();
+    assert!(found.is_empty(), "not a free machine: {found:#?}");
+    let _bridge = Bridge;
+    run("ip link add jkbr0 type bridge");
     let (tap, ..) = slot_identity(OCTET);
     let tap = tap.as_str();
-    assert!(
-        !std::path::Path::new(&format!("/sys/class/net/{tap}")).exists(),
-        "{tap} is in use"
-    );
 
     // As a tenant's first: the mail VM must get a new TAP, not this one.
     setup_tap(tap, VmRole::App).await.unwrap();
@@ -43,6 +59,17 @@ async fn mail_fence_onbox() {
         ("flushed", "ebtables", "-t nat -F JKMAIL_L2"),
         ("unhooked", "ebtables", "-t nat -F PREROUTING"),
         ("let through", "ebtables", "-t nat -P JKMAIL_L2 ACCEPT"),
+        (
+            "let through",
+            "iptables",
+            "-w -t mangle -I JKMAILFW -j RETURN",
+        ),
+        ("let through", "ebtables", "-t nat -I JKMAIL_L2 -j RETURN"),
+        (
+            "let through",
+            "ebtables",
+            "-t nat -I JKMAIL_L2 ! -i tap9 -j ACCEPT",
+        ),
     ] {
         let args: Vec<_> = args.split(' ').collect();
         run_cmd(cmd, &args).await.unwrap();
@@ -56,6 +83,24 @@ async fn mail_fence_onbox() {
     .await
     .unwrap();
 
+    // The source guard's chain isn't part of it: without it the fence is still whole.
+    let guard = ["-t", "filter", "-F", RUNTIME_SOURCE_GUARD_CHAIN];
+    run_ebtables(&guard).await.unwrap();
+    assert!(!assert_mail_fence(tap).await.unwrap());
+    let l2 = std::process::Command::new("ebtables")
+        .args(["-t", "nat", "-L", "JKMAIL_L2"])
+        .output()
+        .unwrap();
+    let l2 = String::from_utf8(l2.stdout).unwrap();
+    for pin in [
+        "-s aa:fc:00:00:00:fa",
+        "--ip-src 172.16.0.250",
+        "--arp-ip-src 172.16.0.250",
+        "--arp-mac-src aa:fc:00:00:00:fa",
+    ] {
+        assert!(l2.contains(pin), "{pin}: {l2}");
+    }
+
     // The slot's next owner finds nothing of it.
     setup_tap(tap, VmRole::App).await.unwrap();
     assert_eq!(tap_owner(tap), None);
@@ -68,5 +113,6 @@ async fn mail_fence_onbox() {
     assert!(!l3.contains("172.16.0.250"), "{l3}");
     let l2 = out("ebtables", &["-t", "nat", "-L"]);
     assert!(!l2.contains(tap), "{l2}");
+    assert!(!std::path::Path::new("/run/jkbase-mail-slots/250").exists());
     teardown_mail_slot(tap).await.unwrap();
 }

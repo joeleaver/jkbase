@@ -10,7 +10,7 @@
 //! - `JKB_FC`: Firecracker 1.15.1, with `jailer-v1.15.1-x86_64` beside it (tools/fetch-firecracker.sh)
 //! - `JKB_KERNEL`: the guest kernel; `JKB_ROOTFS`: the rootfs with the agent of THIS commit
 //! - `JKB_BASELAYERS`: a layer store with the mail layer (docs/mail-layer.md, "Bake")
-//! - `JKB_PROBE_ROOTFS`: any ext4 image with bash and coreutils (bionic.rootfs.ext4)
+//! - `JKB_PROBE_ROOTFS`: any ext4 image with bash, coreutils, iproute2 and perl (bionic.rootfs.ext4)
 //! - `JKB_DATA`: a directory that isn't there yet, on a real filesystem with 30 GB free
 //!
 //! ```text
@@ -42,7 +42,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 mod client;
-mod world;
+mod probe;
+pub(crate) mod world;
 
 use client::Mail;
 use world::World;
@@ -270,7 +271,7 @@ fn a_mail_vms_whole_life() {
         return world::clean(&data);
     }
     let world = World::new(&data);
-    world::what_the_guest_reaches(&world);
+    probe::what_the_guest_reaches(&world);
 
     let plane = shop(&data);
     let image = jkbase_common::vm_paths::metadata_image(&data, ID);
