@@ -107,7 +107,7 @@ Existing prod snapshots have no `base_rootfs_hash` / `deployment_version` (both 
 safe: CAS blobs are immutable and old code never GCs them, and old code ignores the unknown JSON
 fields.
 
-## Test plan (on-box, real microVM — this box is KVM/jailer-capable)
+## Test plan (on-box, real microVM on the KVM test host, CLAUDE.md)
 1. Deploy a tiny project → VM boots → HTTP 200.
 2. Graceful drain (SIGTERM) → snapshot stamped with hash + version.
 3. **Durability:** rebuild the base rootfs from a *different* agent (new hash; old CAS blob
