@@ -6,6 +6,7 @@ mod fc_process;
 pub mod firecracker;
 pub mod host_io;
 pub mod jailer;
+pub mod pause;
 pub mod rootfs;
 pub mod uds;
 pub mod vm;
