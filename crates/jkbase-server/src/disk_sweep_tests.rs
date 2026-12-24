@@ -207,3 +207,42 @@ fn a_vm_that_answers_late_is_adopted_on_its_live_device() {
     });
     assert!(fc.runs());
 }
+
+/// A planned exit while a reader has the frozen device open and doesn't read: the VM is back on a loop
+/// at once, and only the reader's device stays, which holds nothing.
+#[test]
+#[ignore = "on-box: needs root, loops and device-mapper"]
+fn an_idle_reader_does_not_hold_up_a_planned_exit() {
+    let fs = Fs::new("leave");
+    let m = fs.m();
+    let run = m.join("run");
+    let (id, img) = disk(&m, "leave");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let platform = server(&m);
+    let site = rt.block_on(Site::of(&platform)).unwrap();
+    let _at_work = site.copies.prepare(&id).unwrap();
+    let d = site.copies.build(&id).unwrap().upgrade().unwrap();
+    let sock = run.join(&id).join("firecracker.sock");
+    let mut fc = Fc::start(&sock, d.node(), "Running", false);
+    let rec = record(&id, fc.pid, fc.starttime, d.loop_dev());
+    handoff::write(&run, &id, &rec).unwrap();
+    d.committed();
+    let reader = d.open_frozen().unwrap();
+    let on = d.loop_dev().to_path_buf();
+    drop(d);
+    rt.block_on(adopt(&platform, &id));
+
+    let begun = Instant::now();
+    rt.block_on(crate::disk_leave::end_copies(&platform));
+    let took = begun.elapsed();
+    let place = site.copies.place();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_eq!(place.devices().unwrap(), [place.frozen(&id)]);
+    assert!(fc.runs() && has_open(fc.pid, &on).unwrap());
+    let bound = sh(&format!("losetup -n -O NAME -j {}", img.display()));
+    assert_eq!(Path::new(bound.trim()), on, "a loop besides the VM's");
+
+    drop(reader);
+    rt.block_on(sweep_disk(&platform, &site, &id)).unwrap();
+    assert_eq!(place.devices().unwrap(), Vec::<String>::new());
+}
