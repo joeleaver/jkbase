@@ -68,7 +68,7 @@ fn runs(id: &str) -> bool {
 async fn many_visitors_boot_the_vm_once() {
     for id in ["wake-once", "wake-once.db"] {
         let h = Host::new();
-        let (first, _guest, disk) = h.waking(id, ATTACH).await;
+        let (first, guest, disk) = h.waking(id, ATTACH).await;
         let behind: Vec<_> = (0..200).map(|_| tokio::spawn(h.wake(id))).collect();
         tokio::time::sleep(SOON).await;
         assert!(behind.iter().all(|v| !v.is_finished()));
@@ -78,6 +78,8 @@ async fn many_visitors_boot_the_vm_once() {
             assert_eq!(visitor.await.unwrap().unwrap(), ip);
         }
         assert_eq!(h.starts(), 1);
+        // Those behind look at the state, they don't probe the VM one after the other.
+        assert!(!guest.was_asked("/_jkbase/health"));
         h.assert_up(id).await;
     }
 }
