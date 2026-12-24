@@ -178,3 +178,89 @@ fn no_copy_begins_once_closed() {
     let refused = copies.prepare("jkdm-b").err().unwrap().to_string();
     assert!(refused.contains("going down"), "{refused}");
 }
+
+/// Of plain files, so that its devices can't be made.
+fn prepared(dir: &Path, id: &str) -> Prepared {
+    let place = Place {
+        prefix: "jkdmnone-",
+        ..Place::new(dir.join("areas"))
+    };
+    let img = dir.join(format!("{id}.img"));
+    std::fs::write(&img, [0; 4096]).unwrap();
+    let file = || File::open(&img).unwrap();
+    let on = || Loop {
+        dev: img.clone(),
+        held: file(),
+    };
+    let (area, _) = Area::make(place.area(id), 4096, &Cancel::default()).unwrap();
+    Prepared {
+        id: id.to_string(),
+        ino: identity(&img).unwrap(),
+        b: on(),
+        c: on(),
+        area,
+        watch: Watch::new(&file()).unwrap(),
+        place,
+        img,
+    }
+}
+
+/// The server goes while devices are being made of a preparation: it isn't over until they are there
+/// to be seen, or never will be.
+#[test]
+fn a_copy_that_is_being_built_is_waited_for_once_closed() {
+    let dir = PathBuf::from("/var/tmp").join(format!("jkdm-build-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let p = prepared(&dir, "a");
+    let copies = Copies::new(p.place.clone(), dir.clone());
+    let c = Cancel::default();
+    copies.pretend_preparing("a", c.clone());
+    c.park(p).unwrap();
+    assert!(copies.over().unwrap());
+    let taken = c.take().unwrap();
+    copies.close();
+    assert!(!copies.over().unwrap(), "it slipped by");
+    drop(taken);
+    copies.forget("a");
+    assert!(copies.over().unwrap());
+
+    // One that fails to be built isn't waited for.
+    let c = Cancel::default();
+    copies.pretend_preparing("b", c.clone());
+    c.park(prepared(&dir, "b")).unwrap();
+    assert!(copies.build("b").is_err());
+    assert!(copies.over().unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Cancelled before it is taken, it stays the canceller's, and nobody waits for it.
+#[test]
+fn a_cancelled_preparation_is_not_taken() {
+    let dir = PathBuf::from("/var/tmp").join(format!("jkdm-taken-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let c = Cancel::default();
+    c.park(prepared(&dir, "a")).unwrap();
+    // The canceller's first half.
+    c.0.cancelled.store(true, Ordering::SeqCst);
+    assert!(c.take().is_err() && !c.is_taken());
+    assert!(c.stop().is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn only_a_frozen_device_that_fails_holds_nothing() {
+    let p = Place::new("/x");
+    let on = |kind: &str| {
+        let target = Target {
+            kind: kind.into(),
+            ..Target::default()
+        };
+        Ok(Some(Device { dev: 1, target }))
+    };
+    let (live, frozen) = (p.live("a"), p.frozen("a"));
+    assert!(!p.holds(&frozen, &on("error")));
+    assert!(!p.holds(&frozen, &Ok(None)) && !p.holds(&live, &Ok(None)));
+    assert!(p.holds(&frozen, &on("snapshot")));
+    assert!(p.holds(&frozen, &err("a table waits")));
+    assert!(p.holds(&live, &on("snapshot-origin")) && p.holds(&live, &on("error")));
+}

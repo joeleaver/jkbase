@@ -198,6 +198,19 @@ impl Copies {
         }
     }
 
+    /// Asked once closed: whether no copy keeps a VM or a loop any more, nor comes to do so. A device
+    /// that only a reader keeps doesn't count.
+    pub fn over(&self) -> Result<bool> {
+        // In this order: one that was being built at the first look has its devices at the second.
+        Ok(!self.is_building() && self.place.holding()?.is_empty())
+    }
+
+    /// Whether a preparation was taken before it could be given up, and has no devices here yet.
+    fn is_building(&self) -> bool {
+        let taken = |at: &At| matches!(at, At::Preparing(c, _) if c.is_taken());
+        self.map().values().any(taken)
+    }
+
     pub fn devices(&self, id: &str) -> Option<Arc<CopyDevices>> {
         match self.map().get(id) {
             Some(At::Built(b)) => Some(b.d.clone()),

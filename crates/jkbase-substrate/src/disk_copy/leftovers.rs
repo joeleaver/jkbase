@@ -48,6 +48,25 @@ impl Place {
         Ok(ids)
     }
 
+    /// The devices that keep a loop, and perhaps a VM.
+    pub(super) fn holding(&self) -> Result<Vec<String>> {
+        let mut names = self.devices()?;
+        names.retain(|n| self.holds(n, &dm::lookup(n)));
+        Ok(names)
+    }
+
+    /// A frozen device whose table is the failing one holds nothing, whoever has it open. One that
+    /// can't be told counts as holding.
+    pub(super) fn holds(&self, name: &str, now: &Result<Option<Device>>) -> bool {
+        match now {
+            Ok(None) => false,
+            Ok(Some(d)) if d.target.kind == "error" => {
+                self.id_of(name).is_none_or(|id| name != self.frozen(id))
+            }
+            _ => true,
+        }
+    }
+
     /// Whether anything is there by `id`'s names, whoever's it is. Asks the kernel's device-mapper
     /// nothing, as most ids never had a copy.
     pub fn has(&self, id: &str) -> Result<bool> {

@@ -101,6 +101,8 @@ pub struct Cancel(Arc<Preparation>);
 struct Preparation {
     cancelled: AtomicBool,
     parked: Mutex<Option<Prepared>>,
+    /// Devices are being made of it: no canceller can stop that any more.
+    taken: AtomicBool,
     /// The loop being bound to the image, named before the kernel is asked: that can take a minute.
     binding: Mutex<Option<PathBuf>>,
 }
@@ -140,9 +142,18 @@ impl Cancel {
 
     /// Take it back, holding the VM's lock.
     pub fn take(&self) -> Result<Prepared> {
-        let p = self.parked().take();
+        let mut parked = self.parked();
+        // Under the mutex, as in `park`: one that is cancelled is the canceller's to drop.
         self.check()?;
-        p.ok_or_else(|| SubstrateError::Backend("nothing was prepared".into()))
+        let p = parked
+            .take()
+            .ok_or_else(|| SubstrateError::Backend("nothing was prepared".into()))?;
+        self.0.taken.store(true, Ordering::SeqCst);
+        Ok(p)
+    }
+
+    fn is_taken(&self) -> bool {
+        self.0.taken.load(Ordering::SeqCst)
     }
 
     fn parked(&self) -> MutexGuard<'_, Option<Prepared>> {
