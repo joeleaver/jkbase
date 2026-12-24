@@ -869,8 +869,10 @@ else's.
 | 16 | Holiday replies | 8b | later |
 | 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
 
-**4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; `examples/jailed_vm_smoke.rs` runs into
-each limit on a real VM), which nothing uses yet, then the role with its fence, disk and lifecycle.
+**4 comes in parts:** first the jail for a runtime VM (`crates/jkbase-orch/src/vm/jailed.rs`; which nothing uses yet), then the role
+with its fence, disk and lifecycle. The jail passed on a real VM on 2026-12-24 (`examples/jailed_vm_smoke.rs`, kernel 7.0): the
+limits on CPU, processes and memory held when run into, and the VM was adopted, slept, and woke as another uid on another loop
+device. The file-size limit was only read back, and what the guest does with its disk and network wasn't looked at.
 
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
 Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on
