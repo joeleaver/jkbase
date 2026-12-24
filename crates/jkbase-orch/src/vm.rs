@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use tokio::process::{Child, Command};
 use tracing::info;
 
+mod jailed;
+pub use jailed::{JailConfig, reap_jail};
+
 pub struct VmConfig {
     pub firecracker_bin: PathBuf,
     pub kernel_path: PathBuf,
@@ -46,6 +49,8 @@ pub struct VmInstance {
     /// The runtime cgroup leaf (`<parent>/<id>`) this FC was migrated into, if any. Best-effort
     /// `rmdir`'d by `stop()` once the FC is dead so empty per-id leaves don't accumulate.
     cgroup_leaf: Option<PathBuf>,
+    /// Set for a VM that runs under the jailer.
+    jail: Option<jailed::Jail>,
 }
 
 /// How this process relates to the Firecracker it manages.
@@ -137,7 +142,32 @@ impl VmInstance {
         }
 
         let client = FirecrackerClient::new(&socket_path);
+        Self::configure(id, config, &client, vsock_path.as_deref()).await?;
 
+        info!(id, "booting VM");
+        client.start().await?;
+
+        info!(id, "VM started");
+        Ok(VmInstance {
+            id: id.to_string(),
+            socket_path,
+            vsock_path,
+            log_path,
+            handle: FcHandle::Owned(process),
+            client,
+            cgroup_leaf: config.runtime_cgroup_parent.as_ref().map(|p| p.join(id)),
+            jail: None,
+        })
+    }
+
+    /// Everything a cold boot tells Firecracker before `InstanceStart`, with the paths as
+    /// Firecracker sees them.
+    async fn configure(
+        id: &str,
+        config: &VmConfig,
+        client: &FirecrackerClient,
+        vsock_path: Option<&Path>,
+    ) -> Result<()> {
         info!(id, "configuring VM");
         client
             .set_machine_config(&MachineConfig {
@@ -261,7 +291,7 @@ impl VmInstance {
                 .await?;
         }
 
-        if let (Some(cid), Some(vp)) = (config.vsock_cid, &vsock_path) {
+        if let (Some(cid), Some(vp)) = (config.vsock_cid, vsock_path) {
             client
                 .set_vsock(&VsockConfig {
                     guest_cid: cid,
@@ -270,19 +300,7 @@ impl VmInstance {
                 .await?;
         }
 
-        info!(id, "booting VM");
-        client.start().await?;
-
-        info!(id, "VM started");
-        Ok(VmInstance {
-            id: id.to_string(),
-            socket_path,
-            vsock_path,
-            log_path,
-            handle: FcHandle::Owned(process),
-            client,
-            cgroup_leaf: config.runtime_cgroup_parent.as_ref().map(|p| p.join(id)),
-        })
+        Ok(())
     }
 
     /// Re-adopt a Firecracker that SURVIVED a prior `jkbase-server` exit (it lives in the
@@ -322,6 +340,7 @@ impl VmInstance {
             client,
             // The survivor's leaf was created by the prior server; clean it up when we stop it.
             cgroup_leaf: cgroup_parent.map(|p| p.join(id)),
+            jail: None,
         }
     }
 
@@ -368,7 +387,7 @@ impl VmInstance {
             }
         }
 
-        if self.socket_path.exists() {
+        if self.jail.is_none() && self.socket_path.exists() {
             let _ = tokio::fs::remove_file(&self.socket_path).await;
         }
         if let Some(ref vp) = self.vsock_path
@@ -380,6 +399,9 @@ impl VmInstance {
         // per-id leaves don't accumulate under jkbase-runtime across a long uptime.
         if let Some(leaf) = &self.cgroup_leaf {
             let _ = std::fs::remove_dir(leaf);
+        }
+        if let Some(jail) = &self.jail {
+            jail.reap().await?;
         }
 
         info!(self.id, "VM stopped");
@@ -395,12 +417,17 @@ impl VmInstance {
         self.client.pause_vm().await?;
 
         info!(self.id, "creating snapshot");
-        self.client
-            .create_snapshot(
-                snapshot_path.to_str().unwrap(),
-                mem_file_path.to_str().unwrap(),
-            )
-            .await?;
+        match &self.jail {
+            Some(jail) => jail.snapshot(&self.client, snapshot_dir).await?,
+            None => {
+                self.client
+                    .create_snapshot(
+                        snapshot_path.to_str().unwrap(),
+                        mem_file_path.to_str().unwrap(),
+                    )
+                    .await?
+            }
+        }
 
         info!(self.id, "snapshot created, killing process");
         match &mut self.handle {
@@ -416,8 +443,11 @@ impl VmInstance {
             }
         }
 
-        if self.socket_path.exists() {
+        if self.jail.is_none() && self.socket_path.exists() {
             let _ = tokio::fs::remove_file(&self.socket_path).await;
+        }
+        if let Some(jail) = &self.jail {
+            jail.reap().await?;
         }
 
         Ok((snapshot_path, mem_file_path))
@@ -549,6 +579,7 @@ impl VmInstance {
             handle: FcHandle::Owned(process),
             client,
             cgroup_leaf: config.runtime_cgroup_parent.as_ref().map(|p| p.join(id)),
+            jail: None,
         })
     }
 }

@@ -9,6 +9,8 @@ use tokio::net::UnixStream;
 
 pub struct FirecrackerClient {
     socket_path: PathBuf,
+    /// The process every connection has to end at, if [pinned](Self::pinned).
+    pid: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +60,17 @@ impl FirecrackerClient {
     pub fn new(socket_path: &Path) -> Self {
         Self {
             socket_path: socket_path.to_owned(),
+            pid: None,
+        }
+    }
+
+    /// A client for a socket in a directory the VMM can write: every connection must end at
+    /// process `pid`, which made the socket. Otherwise a symlink put in its place would send the
+    /// host's requests to another VM's Firecracker.
+    pub fn pinned(socket_path: &Path, pid: u32) -> Self {
+        Self {
+            socket_path: socket_path.to_owned(),
+            pid: Some(pid),
         }
     }
 
@@ -78,6 +91,15 @@ impl FirecrackerClient {
                     self.socket_path.display()
                 )
             })?;
+
+        if let Some(pid) = self.pid {
+            let peer = stream.peer_cred().context("who answers the socket")?.pid();
+            anyhow::ensure!(
+                peer.and_then(|p| u32::try_from(p).ok()) == Some(pid),
+                "the socket at {} is answered by {peer:?}, not by Firecracker {pid}",
+                self.socket_path.display()
+            );
+        }
 
         let io = TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
