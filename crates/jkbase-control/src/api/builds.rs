@@ -205,9 +205,6 @@ pub(super) fn start_build_job(
             )
             .await;
         }
-        // Lock is free now: rebuild the latest tip if a git push was deferred
-        // while this build held the lock (coalesced; no-op otherwise).
-        drain_pending_git_push(state_bg, id_bg).await;
     });
 
     Ok(build_id)
@@ -239,6 +236,7 @@ fn record_build(
     };
     f(&mut rec);
     state.store.save_build(&rec)?;
+    let _ = state.store.prune_builds(id, 20);
     Ok(build_id)
 }
 
@@ -380,8 +378,6 @@ pub(super) async fn run_build_job(
             });
         }
     }
-
-    let _ = state.store.prune_builds(project_id, 20);
 }
 
 /// `GET /projects/{id}/builds/{build_id}` — one build job's terminal/in-flight

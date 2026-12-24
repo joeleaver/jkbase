@@ -459,11 +459,10 @@ pub(super) async fn git_receive_pack(
 /// Archive the pushed tip and start a build, off the git response path. A push
 /// always succeeds at the git layer; the build runs asynchronously.
 ///
-/// If a build is already running (`Locked`), the push is *not* dropped: the
-/// project is marked pending and [`drain_pending_git_push`] rebuilds the latest
-/// tip when that build finishes. Without this, the ref has already advanced, so
-/// re-pushing the same commit would be a no-op (`before == commit`) and prod
-/// would silently stay on the old build.
+/// If the project's deploy lock is held (`Locked`), the push is *not* dropped: it is
+/// marked pending and [`drain_pending_git_push`] rebuilds the latest tip when the lock
+/// frees. Without this, the ref has already advanced, so re-pushing the same commit
+/// would be a no-op (`before == commit`) and prod would silently stay on the old build.
 fn spawn_git_push_build(
     state: Arc<AppState>,
     id: String,
@@ -481,12 +480,10 @@ fn spawn_git_push_build(
         };
         let mut started = start_build_job(&state, &id, &owner, targz, BuildOptions::default());
         if let Err(StartBuildError::OverQuota(why)) = &started {
-            // A build that holds the lock drains the push once more when it ends (`Locked`).
+            // Whatever holds the lock has the push tried once more when it ends (`Locked`).
             match record_refused_push(&state, &id, &owner, &commit, why) {
                 Ok(build_id) => {
                     tracing::warn!(project = %id, build_id, reason = %why, "git-push: build refused (over quota)");
-                    // A push that found the lock held by the record itself.
-                    drain_pending_git_push(state, id).await;
                     return;
                 }
                 Err(e) => started = Err(e),
@@ -497,12 +494,8 @@ fn spawn_git_push_build(
                 tracing::info!(project = %id, build_id, commit = %commit, "git-push triggered build")
             }
             Err(StartBuildError::Locked) => {
-                state
-                    .pending_git_pushes
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(id.clone(), owner.clone());
-                tracing::info!(project = %id, commit = %commit, "git-push: build in progress; queued a rebuild of the latest tip")
+                tracing::info!(project = %id, commit = %commit, "git-push: the project is busy; queued a rebuild of the latest tip");
+                queue_git_push(&state, id, owner);
             }
             Err(StartBuildError::OverQuota(m)) => {
                 tracing::warn!(project = %id, reason = %m, "git-push: build refused (over quota)")
@@ -520,22 +513,41 @@ fn spawn_git_push_build(
     });
 }
 
-/// After a build finishes (deploy lock now free), if a git push was deferred for
-/// this project, rebuild its current tip — coalescing any pushes that arrived
-/// while the lock was held into a single rebuild of the newest commit.
-pub(super) async fn drain_pending_git_push(state: Arc<AppState>, id: String) {
+/// Have a push rebuilt once `id`'s deploy lock frees.
+pub(super) fn queue_git_push(state: &Arc<AppState>, id: String, owner: String) {
+    state
+        .pending_git_pushes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(id.clone(), owner);
+    // Freed before the push was in the queue: its holder didn't see it.
+    if !DeployLockGuard::is_held(state, &id) {
+        drain_pending_git_push(state, &id);
+    }
+}
+
+/// The deploy lock is free: if a git push was deferred for this project, rebuild its
+/// current tip, coalescing any pushes that arrived while the lock was held into a
+/// single rebuild of the newest commit.
+pub(super) fn drain_pending_git_push(state: &Arc<AppState>, id: &str) {
+    // None while the server exits, or in a test without one.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
     let Some(owner) = state
         .pending_git_pushes
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .remove(&id)
+        .remove(id)
     else {
         return;
     };
-    let repo = crate::git_http::bare_repo_path(data_dir(&state), &id);
-    if let Some(commit) = crate::git_http::branch_tip(&repo, GIT_PUSH_TRIGGER_BRANCH).await {
-        // spawn_git_push_build re-queues if it's *still* locked (a new build
-        // grabbed the lock first); that build will drain again on completion.
-        spawn_git_push_build(state, id, owner, repo, commit);
-    }
+    let (state, id) = (state.clone(), id.to_string());
+    runtime.spawn(async move {
+        let repo = crate::git_http::bare_repo_path(data_dir(&state), &id);
+        if let Some(commit) = crate::git_http::branch_tip(&repo, GIT_PUSH_TRIGGER_BRANCH).await {
+            // Queued again if the lock was taken meanwhile.
+            spawn_git_push_build(state, id, owner, repo, commit);
+        }
+    });
 }

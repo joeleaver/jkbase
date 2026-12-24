@@ -69,10 +69,8 @@ impl Drop for WakingGuard {
 /// self-healing "next request re-drives a boot" property.
 pub(crate) const WAKE_BACKOFF: Duration = Duration::from_secs(5);
 
-/// Wake a project, refusing if it is over an enforced quota. The quota gate
-/// reads QUOTA_STATUS (the metering loop's source of truth) so a request racing
-/// the over-quota hibernation is still refused. All other failures are transient
-/// (`Unavailable`) and the proxy retries them.
+/// Wake a project, refusing if it is over its bandwidth cap: by the block the metering loop
+/// writes before it hibernates one, so a request racing that is refused too.
 pub(crate) async fn wake_project(
     project_id: &str,
     platform: Arc<Mutex<PlatformState>>,
