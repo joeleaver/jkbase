@@ -182,6 +182,30 @@ async fn a_db_drop_and_a_db_boot_keep_out_of_each_other() {
     drop(child);
 }
 
+/// Whatever its role: a delete doesn't touch a VM of the project that another operation has, and a
+/// failed deploy doesn't settle one.
+#[tokio::test(start_paused = true)]
+async fn every_vm_of_a_project_is_taken_down_under_its_own_lock() {
+    for role in VmRole::ALL {
+        let h = Host::new();
+        let id = vm_id("vmops-a", *role);
+        let child = h.run_vm(&id).await;
+        // As a boot at work leaves it, which a deploy that fails would settle.
+        {
+            let mut plat = h.plat().await;
+            plat.vms.remove(&id);
+            plat.vm_incarnations.retire(&id);
+        }
+        let held = h.plat().await.vm_locks.try_lock(&id);
+        assert!(h.teardown("vmops-a").await.is_err(), "{id}");
+        assert!(h.deploy("vmops-a").await.is_err(), "{id}");
+        assert_eq!(h.state(&id).await, Some(VmLifecycle::Running), "{id}");
+        assert!(h.plat().await.disk_tokens.contains_key(&id), "{id}");
+        assert!(h.image(&id).exists(), "{id}");
+        drop((held, child));
+    }
+}
+
 /// A failed deploy settles its database VM's state only if nobody else has that VM.
 #[tokio::test]
 async fn a_failed_deploy_leaves_a_db_drop_alone() {

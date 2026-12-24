@@ -10,7 +10,7 @@ use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, live_tree, project_is_dedicated,
 };
 use crate::routes::{drop_routes, register_active_routes};
-use crate::snapshot_single_use::{snapshots_root, take_restore_plan};
+use crate::snapshot_single_use::{deployment_version, snapshots_root, take_restore_plan};
 use crate::tap::{setup_tap, teardown_tap};
 use crate::teardown::force_stop_and_cleanup;
 use crate::vm_lock::VmGuard;
@@ -126,7 +126,7 @@ async fn already_up(
     if let Ok(Some(alloc)) = alloc
         && agent_answers(&alloc.ip).await
     {
-        if vm_identity::split_vm_id(id).1 == vm_identity::VmRole::App {
+        if vm_identity::proxy_routed(vm_identity::split_vm_id(id).1) {
             let (routing, map) = (&planes.routing, &planes.domains);
             register_active_routes(&store, routing, map, id, generation, &alloc.ip).await?;
         }
@@ -145,6 +145,7 @@ async fn restore_or_boot(
     wake_generation: Option<String>,
 ) -> Result<String> {
     let project_id = vm.id();
+    let (base_pid, vm_role) = vm_identity::split_vm_id(project_id);
     let platform = &planes.platform;
     let plat = platform.lock().await;
 
@@ -158,14 +159,8 @@ async fn restore_or_boot(
     // Per-role/-tier identity: a dedicated DB VM (`{id}.db`) reuses its BASE project's deployment
     // for every store/content read (it has no `hosting/<id>.db/`), so the snapshot version gate
     // (and thus fast-restore) works. A co-located app VM is unchanged (base == project_id).
-    let (base_pid, vm_role) = vm_identity::split_vm_id(project_id);
     let dedicated = project_is_dedicated(&plat.data_dir, base_pid);
-    let current_version = plat
-        .store
-        .get_project(base_pid)
-        .ok()
-        .flatten()
-        .and_then(|p| p.current_version);
+    let current_version = deployment_version(&plat.store, project_id);
     let current_rootfs_hash = plat.base_rootfs_hash.clone();
     let cas_dir = plat.data_dir.join("base-rootfs");
     let snapshot_root = snapshots_root(&plat.data_dir, project_id);
@@ -198,7 +193,7 @@ async fn restore_or_boot(
     // Size by ROLE: an app VM wakes at App sizing (unchanged), a dedicated DB VM (`{id}.db`) at
     // the lean DB sizing. A restore reads the size back from `SnapshotMeta`, which was stamped at
     // hibernate from this SAME `vm_size_for`, so the snapshot and restore sizes can't drift.
-    let vm_size = vm_identity::vm_size_for(vm_identity::split_vm_id(project_id).1);
+    let vm_size = vm_identity::vm_size_for(vm_role);
     let mut config = VmConfig {
         firecracker_bin: plat.firecracker_bin.clone(),
         kernel_path: plat.kernel_path.clone(),
@@ -219,7 +214,7 @@ async fn restore_or_boot(
     let store = plat.store.clone();
     drop(plat);
 
-    setup_tap(&alloc.tap_device).await?;
+    setup_tap(&alloc.tap_device, vm_role).await?;
 
     // Fence the data disk read-write-once BEFORE restore/boot, so the restored guest
     // — which would otherwise re-derive the RW data drive straight from the snapshot,
@@ -229,7 +224,10 @@ async fn restore_or_boot(
     let disk_guard = if has_disk {
         // Sized from the BASE project's `_database.json` ([database].size) — the DB VM has no
         // `hosting/<id>.db/` — within the project-wide budget; fenced under the RENDERED id.
-        let holds_db = vm_role == vm_identity::VmRole::Db || !dedicated;
+        let holds_db = match vm_role {
+            vm_identity::VmRole::App => !dedicated,
+            vm_identity::VmRole::Db => true,
+        };
         let disk_mib = data_disk_mib(&data_dir, project_id, holds_db, &disk_budget).await;
         let g = fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?;
         config.data_disk_path = Some(g.device());
@@ -487,10 +485,9 @@ async fn restore_or_boot(
         current_version,
     );
 
-    // A DB VM is reached host-mediated only; it must NOT enter the routing table (a `foo.db` entry
-    // would be reachable via a `foo.db.jkbase.app` Host). Its address is the allocation IP, returned
-    // below. App VMs register their fast-path route + domains as before.
-    if vm_identity::split_vm_id(project_id).1 != vm_identity::VmRole::Db {
+    // App VMs register their fast-path route + domains. One the proxy may not route to must NOT
+    // enter the table; its address is the allocation IP, returned below.
+    if vm_identity::proxy_routed(vm_role) {
         // Refused: its teardown is queued for the lock, and ends the VM.
         register_active_routes(
             &store,

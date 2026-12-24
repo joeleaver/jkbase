@@ -92,7 +92,7 @@ pub(crate) async fn boot_db_vm(
     };
 
     let runtime_dir = data_dir.join("run");
-    setup_tap(&alloc.tap_device).await?;
+    setup_tap(&alloc.tap_device, vm_identity::VmRole::Db).await?;
 
     // Build the DB VM's OWN metadata image (DbOnly: rhypedb overlay + `_database.json`/`_database/`
     // only — no app servers/routes/sites) + resolve its layer blobs from the same live tree.

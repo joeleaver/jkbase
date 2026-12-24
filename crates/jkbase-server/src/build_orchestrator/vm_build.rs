@@ -12,7 +12,7 @@ use super::quota::{
     BUILD_QUOTA_OVERDRAFT_SECS, build_quota_state, build_quota_tripped, meter_build_vm,
 };
 use super::reuse::{BuildProvenance, compute_build_key, read_cache_meta, reuse_artifact};
-use super::targets::{TargetSpec, config_section, kind_name, sanitize, target_tag};
+use super::targets::{TargetSpec, build_vm_id, config_section, kind_name, target_tag};
 use super::toolchain::{detect_language, toolchain_builder_digest};
 use super::target_caches::{self, TargetCaches};
 use super::workspace::{JobDisk, TargetWrites};
@@ -349,17 +349,10 @@ async fn build_target(
     let output_img = workspace.join(format!("{tag}.output.img"));
 
     // The VM id names the jailer chroot (`<chroot_base>/<exec>/<vm_id>/root`), the cgroup
-    // leaf and this target's host I/O group. Its length no longer has to fit the API socket
-    // path into sun_path — the host reaches that socket through `jkbase_orch::uds::UdsAddr`,
-    // which works at any depth — but it stays short and sanitized: it lands in paths and the
-    // jailer caps `--id` at 64 chars.
-    let kind_char = match spec.kind {
-        TargetKind::Function => 'f',
-        TargetKind::Server => 's',
-        TargetKind::Static => 't',
-    };
-    let short_name: String = sanitize(&spec.name).chars().take(16).collect();
-    let vm_id = format!("b{build_id}-{kind_char}-{short_name}");
+    // leaf and this target's host I/O group: host-wide names, so it is unique host-wide
+    // (`build_vm_id`). It carries no project or target name; this line is what maps it back.
+    let vm_id = build_vm_id(project_id, build_id, spec);
+    info!(project = %project_id, build_id, target = %spec.name, vm = %vm_id, "build VM id");
     // Every host helper for this target (source image, cache image, drives, cache capture,
     // collection) runs in its OWN group, so it never queues behind another build's (`host_io`).
     let io = BuildIo::for_build(&vm_id).context("create the build's host I/O cgroup")?;

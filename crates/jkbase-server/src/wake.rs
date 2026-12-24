@@ -28,7 +28,7 @@ pub(crate) const WAKE_BACKOFF: Duration = Duration::from_secs(5);
 /// over-quota hibernation is still refused. Quota and content are those of the BASE project: a DB VM
 /// (`{id}.db`, driven by the DB reach seams) has no project row of its own.
 pub(crate) fn may_wake(plat: &PlatformState, id: &str) -> std::result::Result<(), WakeError> {
-    let base = vm_identity::base_project_id(id);
+    let (base, role) = vm_identity::split_vm_id(id);
     if let Ok(Some(status)) = plat.store.get_quota_status(base)
         && status.bandwidth_blocked
     {
@@ -42,7 +42,7 @@ pub(crate) fn may_wake(plat: &PlatformState, id: &str) -> std::result::Result<()
     // and surface a clear "redeploy" rather than looping the proxy on the
     // transient "starting up" path. The boot reconcile marks these too; this also
     // catches a project whose artifacts go missing while the server is up.
-    if !project_can_wake(&plat.data_dir, &plat.store, base) {
+    if vm_identity::runs_deployment(role) && !project_can_wake(&plat.data_dir, &plat.store, base) {
         if let Ok(Some(mut proj)) = plat.store.get_project(base)
             && proj.state != ProjectState::NeedsRedeploy
         {

@@ -37,6 +37,7 @@
 //! secret + the DB port) → splice. Registering under the BASE project keeps BOTH VMs warm while a
 //! (possibly byte-silent subscription) relay is live — the idle loop reads the same `conn_count`.
 
+use crate::vm_identity;
 use jkbase_control::store::Store;
 use jkbase_proxy::db_relay::DbRelayRegistry;
 use jkbase_proxy::{DbWakeCallback, WakeError};
@@ -257,6 +258,10 @@ impl Gateway {
             .project_for_ip(peer_ip)
             .ok_or("source ip maps to no allocation")?;
 
+        if !dials_db(vm_identity::split_vm_id(&project_id).1) {
+            return Err("no managed database for this project");
+        }
+
         // No managed DB for this project ⇒ nothing to reach ⇒ drop (fail-closed). Also fences a
         // non-DB project's guest that dials the (bridge-wide-open) gateway.
         self.store
@@ -371,6 +376,14 @@ impl Gateway {
     }
 }
 
+/// Whether a guest of this role may dial the project's managed DB here. The DB VM is the one dialed.
+fn dials_db(role: vm_identity::VmRole) -> bool {
+    match role {
+        vm_identity::VmRole::App => true,
+        vm_identity::VmRole::Db => false,
+    }
+}
+
 /// The source-IP identity (the per-TAP source guard makes it unforgeable), shared with the mail
 /// edge's gateway submission (M3) and the DNS forwarder: one definition in the control store.
 pub(crate) use jkbase_control::store::project_for_ip_in;
@@ -387,6 +400,13 @@ fn project_for_peer(store: &Store, peer_ip: IpAddr, host_id: &str) -> Option<Str
 mod tests {
     use super::*;
     use jkbase_control::store::VmAllocation;
+
+    #[test]
+    fn only_the_app_dials_the_db() {
+        for (vm, dials) in [("foo", true), ("foo.db", false)] {
+            assert_eq!(dials_db(vm_identity::split_vm_id(vm).1), dials, "{vm}");
+        }
+    }
 
     fn alloc(project_id: &str, ip: &str) -> VmAllocation {
         alloc_on(project_id, ip, "")

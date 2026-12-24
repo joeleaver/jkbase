@@ -4,14 +4,15 @@
 
 use crate::boot::Planes;
 use crate::ha_lease::DISK_LEASE_TTL;
+use crate::handoff;
 use crate::platform::{PlatformState, VmLifecycle, unix_now};
 use crate::routes::forget_project;
 use crate::tap::teardown_tap;
+use crate::vm_identity::{VmRole, vm_id};
 use crate::vm_lock::VmGuard;
 use crate::vm_ops::{TEARDOWN_WAIT, vm_locks};
 use crate::vm_retire::{release_hold, take_handle};
 use crate::vm_runtime::reap_firecracker;
-use crate::{handoff, vm_identity};
 use anyhow::Result;
 use jkbase_control::api::DbDropOutcome;
 use jkbase_control::store::ProjectState;
@@ -33,14 +34,19 @@ pub(crate) async fn handle_teardown(vm: &VmGuard, planes: &Planes) -> Result<()>
     forget_project(planes, project_id).await;
     let mut errors = reap_vm(vm, platform).await?;
     free_l4_ports(&*platform.lock().await, project_id, &mut errors);
-    // The sibling dedicated DB VM (`{id}.db`). Unconditional: a co-located or DB-less project has
-    // none, so every step no-ops, and a project that toggled dedicated→colocated (or a half-built
+    // The project's other VMs, each under its own lock. Unconditional: a co-located or DB-less project
+    // has none, so every step no-ops, and a project that toggled dedicated→colocated (or a half-built
     // dedicated deploy) may have left one behind.
-    note(
-        &mut errors,
-        "db vm",
-        teardown_db_vm_sibling(project_id, platform).await,
-    );
+    for role in VmRole::ALL {
+        match role {
+            VmRole::App => {} // the one reaped above
+            VmRole::Db => note(
+                &mut errors,
+                "db vm",
+                teardown_db_vm_sibling(project_id, platform).await,
+            ),
+        }
+    }
     if !errors.is_empty() {
         anyhow::bail!("{}", errors.join("; "));
     }
@@ -234,7 +240,7 @@ async fn teardown_db_vm_sibling(
     project_id: &str,
     platform: &Arc<Mutex<PlatformState>>,
 ) -> Result<()> {
-    let db_id = vm_identity::vm_id(project_id, vm_identity::VmRole::Db);
+    let db_id = vm_id(project_id, VmRole::Db);
     let locks = vm_locks(platform).await;
     let Some(db) = locks.lock(&db_id, TEARDOWN_WAIT).await else {
         anyhow::bail!("{db_id} is busy; nothing torn down");
@@ -349,7 +355,55 @@ pub(crate) async fn force_stop_and_cleanup(
 
 #[cfg(test)]
 mod tests {
-    use super::remove_project_artifacts;
+    use super::*;
+    use crate::vm_test_host::{Host, NO_TAP, project};
+    use jkbase_control::store::VmAllocation;
+
+    /// A deleted project leaves no VM behind, whatever its role: a leftover allocation or disk
+    /// would be the next owner's of the id. A project whose id only looks like its VM's is not
+    /// touched.
+    #[tokio::test]
+    async fn teardown_takes_every_vm_of_the_project_and_no_other() {
+        let h = Host::new();
+        let dir = &h.dir;
+        let mut plat = h.plat().await;
+        let store = plat.store.clone();
+        store.create_project(&project("tdshop")).unwrap();
+        let ours: Vec<_> = VmRole::ALL.iter().map(|r| vm_id("tdshop", *r)).collect();
+        let other = "tdshop-db".to_string();
+        let images = dir.path().join("content-images");
+        std::fs::create_dir_all(&images).unwrap();
+        let disks = dir.path().join("data-disks");
+        for (n, id) in ours.iter().chain([&other]).enumerate() {
+            let alloc = VmAllocation {
+                project_id: id.clone(),
+                ip: format!("172.16.0.{}", 200 + n),
+                tap_device: NO_TAP.into(),
+                mac: String::new(),
+                host_id: String::new(),
+                placement_epoch: 0,
+                held_since: None,
+            };
+            store.save_vm_allocation(&alloc).unwrap();
+            std::fs::write(images.join(format!("{id}.ext4")), b"x").unwrap();
+            std::fs::write(disks.join(format!("{id}.img")), b"x").unwrap();
+            plat.vm_states.insert(id.clone(), VmLifecycle::Hibernated);
+        }
+        drop(plat);
+
+        h.teardown("tdshop").await.unwrap();
+
+        let plat = h.plat().await;
+        for (id, left) in ours.iter().map(|id| (id, false)).chain([(&other, true)]) {
+            let alloc = store.get_vm_allocation(id).unwrap();
+            assert_eq!(alloc.is_some(), left, "{id}: allocation");
+            let image = images.join(format!("{id}.ext4"));
+            assert_eq!(image.exists(), left, "{id}: metadata image");
+            let disk = disks.join(format!("{id}.img"));
+            assert_eq!(disk.exists(), left, "{id}: data disk");
+            assert_eq!(plat.vm_states.contains_key(id), left, "{id}: state");
+        }
+    }
 
     /// Absent artifacts count as removed (teardown is retried, so it must be idempotent), but a
     /// removal that fails must be REPORTED: the control plane keeps the id tombstoned until a

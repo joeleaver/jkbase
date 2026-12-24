@@ -270,16 +270,16 @@ pub(crate) async fn metering_loop(
             }
         }
 
-        // A dedicated project's DB VM has its OWN alloc row (`{id}.db`) but no project row, so the
-        // per-project roll below skips it — accrue its usage under the rendered id (decision #3:
+        // A VM beside the app's (a dedicated DB VM, `{id}.db`) has its OWN alloc row but no project
+        // row, so the per-project roll below skips it — accrue its usage under the rendered id (decision #3:
         // separate rows, rolled up in display by `get_project_usage`). cpu/bw are already keyed by
         // the rendered id. Storage is NOT: its `{id}.db.img` disk + `{id}.db.ext4` image are billed
         // on the BASE row by `project_storage_bytes`, the same figure the deploy + object-store
         // caps enforce — sampling them here too would double-bill.
-        let db_vm_ids: Vec<String> = allocs
+        let sibling_vm_ids: Vec<String> = allocs
             .iter()
             .map(|(id, _)| id.clone())
-            .filter(|id| vm_identity::split_vm_id(id).1 == vm_identity::VmRole::Db)
+            .filter(|id| vm_identity::split_vm_id(id).1.has_own_usage_row())
             .collect();
 
         // Roll each VM's sample into its current hour bucket. Skip VMs with nothing to record (no
@@ -302,7 +302,7 @@ pub(crate) async fn metering_loop(
         for id in &projects {
             roll(id, true);
         }
-        for id in &db_vm_ids {
+        for id in &sibling_vm_ids {
             roll(id, false);
         }
 
@@ -315,11 +315,13 @@ pub(crate) async fn metering_loop(
         // registers a relay, so it's not double-counted here.
         if let Some(reg) = &db_registry {
             for (id, _pid) in &running_pids {
-                let base = vm_identity::base_project_id(id);
-                if reg.conn_count(base) > 0
-                    && id == &db_reach_target_vm(&data_dir, base)
-                    && let Err(e) = store.add_warm_usage(id, hour_epoch, elapsed)
-                {
+                let (base, role) = vm_identity::split_vm_id(id);
+                let relays_hold_it = match role {
+                    vm_identity::VmRole::App | vm_identity::VmRole::Db => {
+                        reg.conn_count(base) > 0 && id == &db_reach_target_vm(&data_dir, base)
+                    }
+                };
+                if relays_hold_it && let Err(e) = store.add_warm_usage(id, hour_epoch, elapsed) {
                     tracing::warn!(project = %id, error = %e, "metering: add_warm_usage failed");
                 }
             }
