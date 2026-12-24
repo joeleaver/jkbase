@@ -645,7 +645,7 @@ Everyone who uses the service over the network is offered the source of the runn
 
 The URL serves an archive by fork commit, which the layer names: our source with every dependency's, and the build
 instructions. rhypedb is MIT or Apache-2.0, so linking it is fine. **Files under Stalwart's enterprise licence alone (77
-[M]) are left out**, and the bake builds *from the archive*, which proves it is complete without them. An old archive stays
+[M]), and the parts of other files marked so, are left out**, and the bake builds *from the archive*, which proves it is complete without them. An old archive stays
 as long as a VM runs its layer. The fork isn't published today and needn't be for the test mailbox, whose only user is the
 operator. It must be before the first other user.
 
