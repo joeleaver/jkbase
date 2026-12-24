@@ -2,7 +2,7 @@
 //! state of the VM it is called. An error before the VM's `PATCH` means: don't move.
 
 use super::*;
-use crate::page_cache::{empty, pages, push};
+use crate::page_cache::{empty, pages};
 
 const EMPTY_WAIT: Duration = Duration::from_secs(10);
 /// How long a pause waits for the loop the VM left to be gone.
@@ -11,6 +11,7 @@ const GONE_WAIT: Duration = Duration::from_millis(100);
 /// The move from loop A to the live device, whose pause is the moment of the copy.
 pub struct There<'a> {
     d: &'a CopyDevices,
+    doubt: &'a Doubt,
     dev: String,
     /// Loop A, held from before the move until it is unbound: its number can't become another's.
     a: Option<File>,
@@ -20,13 +21,14 @@ pub struct There<'a> {
 /// The move from the live device on to loop B.
 pub struct Back<'a> {
     d: &'a CopyDevices,
+    doubt: &'a Doubt,
     live: File,
 }
 
 /// In the pause: the device the VM leaves has no unwritten page, the one it goes to no page at all.
 /// Any reader brings pages in, and there they would go stale.
-fn ready(from: &File, to: &File) -> Result<()> {
-    push(from)?;
+fn ready(from: &File, to: &File, doubt: &Doubt) -> Result<()> {
+    doubt.push(from)?;
     let (left, next) = (pages(from)?, pages(to)?);
     if left.unwritten != 0 {
         return err(format!("{} pages are still unwritten", left.unwritten));
@@ -40,7 +42,7 @@ fn ready(from: &File, to: &File) -> Result<()> {
 impl CopyDevices {
     /// App running on `from`, loop A: check who is on the image, and have little left to do in the
     /// pause.
-    pub fn there(&self, from: &Path) -> Result<There<'_>> {
+    pub fn there<'a>(&'a self, from: &Path, doubt: &'a Doubt) -> Result<There<'a>> {
         if !matches!(self.state().view, View::NotYet) {
             return err("these devices have had their move");
         }
@@ -58,10 +60,11 @@ impl CopyDevices {
             return err(format!("{dev} has another size"));
         }
         let live = File::open(&self.node)?;
-        push(&a)?;
+        doubt.push(&a)?;
         empty(&live, EMPTY_WAIT)?;
         Ok(There {
             d: self,
+            doubt,
             dev,
             a: Some(a),
             live,
@@ -71,7 +74,7 @@ impl CopyDevices {
     /// App running on the live device: loop B must be the only loop, so one that is left (loop A,
     /// slow to go) is asked to go again. The frozen view must have been dropped, as writes through
     /// loop B pass it by.
-    pub fn back(&self) -> Result<Back<'_>> {
+    pub fn back<'a>(&'a self, doubt: &'a Doubt) -> Result<Back<'a>> {
         if self.state().snapshot.is_some() {
             return err("the frozen view is still there");
         }
@@ -82,16 +85,24 @@ impl CopyDevices {
         }
         self.alone()?;
         let live = File::open(&self.node)?;
-        push(&live)?;
+        doubt.push(&live)?;
         empty(&self.b.held, EMPTY_WAIT)?;
-        Ok(Back { d: self, live })
+        Ok(Back {
+            d: self,
+            doubt,
+            live,
+        })
     }
 }
 
 impl There<'_> {
     /// VM paused, still on loop A.
     pub fn ready(&self) -> Result<()> {
-        ready(self.a.as_ref().expect("held until the VM left"), &self.live)
+        ready(
+            self.a.as_ref().expect("held until the VM left"),
+            &self.live,
+            self.doubt,
+        )
     }
 
     /// VM paused, now on the live device: unbind loop A, and wait until nobody else can write. After
@@ -99,6 +110,8 @@ impl There<'_> {
     pub fn left(&mut self) -> Result<()> {
         let until = Instant::now() + GONE_WAIT;
         let a = self.a.take().expect("left only once");
+        // What was closed before the pause isn't loop A's end.
+        self.d.closed()?;
         loop_dev::clear(&self.dev, &a)?;
         drop(a);
         let mut closed = 0;
@@ -120,6 +133,6 @@ impl There<'_> {
 impl Back<'_> {
     /// VM paused, still on the live device.
     pub fn ready(&self) -> Result<()> {
-        ready(&self.live, &self.d.b.held)
+        ready(&self.live, &self.d.b.held, self.doubt)
     }
 }

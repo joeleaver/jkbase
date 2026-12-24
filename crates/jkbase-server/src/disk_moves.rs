@@ -14,7 +14,7 @@ pub(crate) mod records;
 use crate::vm_lock::VmGuard;
 use anyhow::{Context, Result, bail};
 use jkbase_orch::pause::{self, Drive, Outcome, Resumed};
-use jkbase_substrate::disk_copy::CopyDevices;
+use jkbase_substrate::disk_copy::{CopyDevices, Doubt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -29,6 +29,8 @@ pub(crate) struct Vm<'a> {
     pub api: &'a Path,
     pub drive_id: &'a str,
     pub records: &'a dyn Records,
+    /// Whether a write of this VM failed that its guest hasn't heard of ([`doubt`]).
+    pub doubt: Doubt,
     pub budget: Duration,
     /// Called at each step, for tests that stall or kill there.
     pub at: &'a dyn Fn(Step),
@@ -88,6 +90,12 @@ impl Moved {
     }
 }
 
+/// The mark of the Firecracker `pid`, started at `starttime`, beside its handoff record.
+pub(crate) fn doubt(runtime_dir: &Path, id: &str, pid: u32, starttime: u64) -> Doubt {
+    let path = runtime_dir.join(id).join("disk-write-lost");
+    Doubt::new(path, &format!("{pid} {starttime}"))
+}
+
 fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
     if lock.id() != d.id() {
         bail!("the lock of {} for the disk of {}", lock.id(), d.id());
@@ -98,7 +106,7 @@ fn is_of(lock: &VmGuard, d: &CopyDevices) -> Result<()> {
 /// Move the VM from `from`, its loop, to the live device. If there is no error, the frozen device
 /// shows the disk as it was in the pause, and may be read without the lock.
 pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -> Moved {
-    let mut step = match is_of(lock, d).and_then(|()| Ok(d.there(from)?)) {
+    let mut step = match is_of(lock, d).and_then(|()| Ok(d.there(from, &vm.doubt)?)) {
         Ok(s) => s,
         Err(e) => return Moved::not(e),
     };
@@ -146,7 +154,7 @@ pub(crate) fn there(lock: &VmGuard, d: &CopyDevices, from: &Path, vm: &Vm<'_>) -
 /// Move the VM from the live device on to loop B, which its records name already. Tried again later
 /// if it fails: meanwhile the app runs on where it is. The frozen view must have been dropped.
 pub(crate) fn back(lock: &VmGuard, d: &CopyDevices, vm: &Vm<'_>) -> Moved {
-    let step = match is_of(lock, d).and_then(|()| Ok(d.back()?)) {
+    let step = match is_of(lock, d).and_then(|()| Ok(d.back(&vm.doubt)?)) {
         Ok(s) => s,
         Err(e) => return Moved::not(e),
     };

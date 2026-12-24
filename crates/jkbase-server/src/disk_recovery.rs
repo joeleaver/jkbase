@@ -6,9 +6,9 @@
 //! Nothing here stops a VM. One that can't be brought back isn't on the loop its record names, so
 //! adoption refuses it and it boots anew.
 
-use crate::adoption::{proc_alive_at, socket_peer_pid};
+use crate::adoption::{proc_alive_at, proc_starttime, socket_peer_pid};
 use crate::disk_moves::records::name_in_handoff;
-use crate::disk_moves::{On, Records, Vm, back};
+use crate::disk_moves::{On, Records, Vm, back, doubt};
 use crate::ha_lease::DISK_LEASE_TTL;
 use crate::platform::PlatformState;
 use crate::vm_lock::VmGuard;
@@ -16,6 +16,7 @@ use crate::{handoff, rootfs_cas};
 use anyhow::{Context, Result, bail};
 use futures_util::future::join_all;
 use jkbase_orch::pause;
+use jkbase_substrate::SubstrateError;
 use jkbase_substrate::disk_copy::{Leftover, Place, has_open, loop_open_by};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -142,6 +143,7 @@ pub(crate) fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, sock: &Path) -> R
         warn!(project = %id, "the server before died in a pause of this VM: resumed");
     }
     let records = Handoff(site, id);
+    let starttime = proc_starttime(pid).context("Firecracker is gone")?;
     if site.place.left()?.iter().any(|l| l == id)
         && let Leftover::Devices(d) = site.place.leftover(id, &img)?
     {
@@ -150,6 +152,7 @@ pub(crate) fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, sock: &Path) -> R
             api: sock,
             drive_id: "data",
             records: &records,
+            doubt: doubt(&site.runtime_dir, id, pid, starttime),
             budget: pause::BUDGET,
             at: &|_| {},
         };
@@ -158,7 +161,7 @@ pub(crate) fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, sock: &Path) -> R
             let moved = back(lock, &d, &vm);
             match moved.error {
                 None => {}
-                Some(e) if moved.on == On::Lost || Instant::now() > until => {
+                Some(e) if moved.on == On::Lost || lost(&e) || Instant::now() > until => {
                     return Err(e.context("the way back"));
                 }
                 Some(_) => std::thread::sleep(RETRY),
@@ -171,6 +174,11 @@ pub(crate) fn settle_vm(lock: &VmGuard, site: &Site, pid: u32, sock: &Path) -> R
         bail!("it has no loop of {} open", img.display());
     };
     records.name(&on)
+}
+
+/// No try will go better: the VM has to boot anew.
+fn lost(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(SubstrateError::WriteLost(_)))
 }
 
 pub(crate) fn sweep_disk(lock: &VmGuard, site: &Site) -> Result<()> {

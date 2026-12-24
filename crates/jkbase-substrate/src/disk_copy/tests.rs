@@ -56,9 +56,14 @@ impl Lab {
             .unwrap()
     }
 
+    fn doubt(&self) -> Doubt {
+        Doubt::new(self.place.areas.with_extension("doubt"), "this vm")
+    }
+
     /// The move there as the server makes it, the VM paused throughout.
     fn there(&mut self, d: &CopyDevices) -> Result<()> {
-        let mut step = d.there(&self.a)?;
+        let doubt = self.doubt();
+        let mut step = d.there(&self.a, &doubt)?;
         step.ready()?;
         self.vm = Some(rw(d.node()));
         step.left()?;
@@ -153,13 +158,13 @@ fn the_view_stays_and_the_live_disk_goes_on() {
     let (b, node) = (d.loop_dev().to_path_buf(), d.node().to_path_buf());
     assert!(d.open_frozen().is_err(), "nothing to read before the move");
     lab.there(&d).unwrap();
-    assert!(d.there(&b).is_err(), "one move per copy");
+    assert!(d.there(&b, &lab.doubt()).is_err(), "one move per copy");
     lab.write(3, MB / 2, MB);
     let v = view(&d).unwrap();
     assert!(v[..MB].iter().all(|b| *b == 2) && v[MB..].iter().all(|b| *b == 1));
     d.still_exact().unwrap();
 
-    assert!(d.back().is_err(), "not while the view is there");
+    assert!(d.back(&lab.doubt()).is_err(), "not while the view is there");
     let reader = d.open_frozen().unwrap();
     let dropping = std::thread::scope(|s| {
         let t = s.spawn(|| d.drop_frozen());
@@ -174,7 +179,8 @@ fn the_view_stays_and_the_live_disk_goes_on() {
     dropping.unwrap();
     assert!(!lab.place.area(&lab.id).exists());
 
-    let step = d.back().unwrap();
+    let doubt = lab.doubt();
+    let step = d.back(&doubt).unwrap();
     step.ready().unwrap();
     lab.vm = Some(rw(&b));
     drop(step);
@@ -267,10 +273,10 @@ fn a_loop_that_does_not_go_voids_the_move() {
     assert!(d.open_frozen().is_err());
     d.void("the move there");
     d.drop_frozen().unwrap();
-    assert!(d.back().is_err());
+    assert!(d.back(&lab.doubt()).is_err());
     drop(other);
     let until = Instant::now() + Duration::from_secs(5);
-    while d.back().is_err() {
+    while d.back(&lab.doubt()).is_err() {
         assert!(Instant::now() < until);
         std::thread::sleep(POLL);
     }
@@ -280,13 +286,14 @@ fn a_loop_that_does_not_go_voids_the_move() {
 #[ignore = "needs root: loops and dm"]
 fn no_move_with_a_third_loop_or_a_page_on_the_next_device() {
     let lab = Lab::new("third");
+    let doubt = lab.doubt();
     let d = lab.devices();
     let third = lab.bind();
-    assert!(d.there(&lab.a).is_err());
+    assert!(d.there(&lab.a, &lab.doubt()).is_err());
     drop(third);
     let until = Instant::now() + Duration::from_secs(5);
     let step = loop {
-        match d.there(&lab.a) {
+        match d.there(&lab.a, &doubt) {
             Ok(s) => break s,
             Err(e) => assert!(Instant::now() < until, "{e}"),
         }
@@ -320,4 +327,111 @@ fn a_sleeping_disk_is_frozen_once_its_last_loop_is_gone() {
     lab.write(6, 0, MB);
     assert!(view(&d).unwrap() == v);
     d.still_exact().unwrap();
+}
+
+/// The host's disk is full when the app's write is written back, and only we have seen it. The app
+/// must stay on the device whose descriptor still owes it the error, however often a move is tried.
+#[test]
+#[ignore = "on-box: needs root, loops and dm"]
+fn a_failed_write_bars_every_later_move() {
+    let sh = |c: String| {
+        let done = std::process::Command::new("sh").arg("-c").arg(&c).status();
+        assert!(done.unwrap().success(), "{c}");
+    };
+    for way in ["there", "back"] {
+        let id = format!("jkdm-err{way}-{}", std::process::id());
+        let dir = PathBuf::from("/var/tmp").join(&id);
+        let areas = PathBuf::from("/var/tmp").join(format!("{id}-areas"));
+        std::fs::create_dir(&dir).unwrap();
+        sh(format!(
+            "mount -t tmpfs -o size=20M jkdm-tmpfs {}",
+            dir.display()
+        ));
+        let img = dir.join(format!("{id}.img"));
+        let sparse = File::create(&img).unwrap();
+        sparse.set_len(16 * MB as u64).unwrap();
+        drop(sparse);
+        let place = Place {
+            prefix: "jkdm-",
+            ..Place::new(&areas)
+        };
+        let mut lab = Lab {
+            dir: dir.clone(),
+            img,
+            id,
+            place,
+            a: PathBuf::new(),
+            vm: None,
+        };
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (a, held) = lab.bind();
+            lab.vm = Some(rw(&a));
+            lab.a = a;
+            drop(held);
+            let doubt = lab.doubt();
+            let mut d = lab.devices();
+            if way == "back" {
+                lab.there(&d).unwrap();
+                d.drop_frozen().unwrap();
+            }
+            let full = dir.join("fill");
+            sh(format!(
+                "dd if=/dev/zero of={} bs=4k 2>/dev/null; true",
+                full.display()
+            ));
+            let vm = lab.vm.as_ref().unwrap();
+            vm.write_all_at(&[7; 4096], 8 << 20).unwrap();
+            for again in 0..3 {
+                let e = match way {
+                    "back" => d.back(&doubt).err(),
+                    _ => d.there(&lab.a, &doubt).err(),
+                };
+                assert!(
+                    matches!(e, Some(SubstrateError::WriteLost(_))),
+                    "{way} {again}: {e:?}"
+                );
+                if again == 1 && way == "there" {
+                    // A later copy.
+                    d.remove().unwrap();
+                    drop(d);
+                    std::fs::remove_file(&full).unwrap();
+                    d = lab.devices();
+                }
+            }
+            assert!(vm.sync_all().is_err(), "{way}: the app is told");
+            // Booted anew, it owes nothing.
+            Doubt::new(areas.with_extension("doubt"), "the next vm")
+                .check()
+                .unwrap();
+            lab.vm = None;
+            d.remove().unwrap();
+        }));
+        drop(lab);
+        let (dir, areas) = (dir.display(), areas.display());
+        sh(format!(
+            "sleep 1; umount {dir}; rmdir {dir}; rm -rf {areas} {areas}.doubt"
+        ));
+        ran.unwrap();
+    }
+}
+
+/// Whoever stops or attaches a disk whose copy is prepared and waits for the lock waits for nobody.
+#[test]
+#[ignore = "on-box: needs root and loops"]
+fn a_parked_preparation_goes_with_its_cancel() {
+    let lab = Lab::new("park");
+    let c = Cancel::default();
+    let prepare = || Prepared::new(&lab.place, &lab.id, &lab.img, &c).unwrap();
+    c.park(prepare()).unwrap();
+    drop(c.take().unwrap());
+    c.park(prepare()).unwrap();
+    c.cancel();
+    assert!(
+        !lab.place.area(&lab.id).exists(),
+        "dropped by the canceller"
+    );
+    assert!(c.take().is_err());
+    let late = Prepared::new(&lab.place, &lab.id, &lab.img, &Cancel::default()).unwrap();
+    assert!(c.park(late).is_err());
+    assert!(!lab.place.area(&lab.id).exists());
 }

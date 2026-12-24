@@ -57,7 +57,7 @@ fn a_server_that_dies() {
     let site = site(Path::new(&dir));
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let rec = handoff::read_strict(&site.runtime_dir, &id).unwrap();
-    let from = PathBuf::from(rec.loop_dev.unwrap());
+    let from = PathBuf::from(rec.loop_dev.clone().unwrap());
     let disks: Arc<dyn DataDiskProvider> = Arc::new(LocalLoop::open(&site.disks).unwrap());
     let lease = FlockLease::open(site.disks.join("leases"), "jkdm-old").unwrap();
     let token = runtime.block_on(async {
@@ -87,6 +87,7 @@ fn a_server_that_dies() {
         api: &sock,
         drive_id: "data",
         records: &records,
+        doubt: doubt(&site.runtime_dir, &id, rec.fc_pid, rec.fc_starttime),
         budget: pause::BUDGET,
         at,
     };

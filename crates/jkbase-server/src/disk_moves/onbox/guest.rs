@@ -92,6 +92,7 @@ impl Guest {
             api: &self.api,
             drive_id: "data",
             records,
+            doubt: Doubt::new(self.api.with_extension("doubt"), "stand-in"),
             budget,
             at,
         }

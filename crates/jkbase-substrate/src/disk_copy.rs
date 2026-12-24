@@ -12,6 +12,7 @@
 //! Everything here blocks: not for an async thread. The guest wrote what is on these devices; it is
 //! bytes to the host, never read as a filesystem.
 
+mod doubt;
 mod leftovers;
 mod steps;
 mod watch;
@@ -21,6 +22,7 @@ use crate::localloop_disk::validate_id;
 use crate::loop_dev::{self, backing};
 use crate::loops::{Loops, identity};
 use crate::{Result, SubstrateError};
+pub use doubt::Doubt;
 pub use leftovers::{Leftover, has_open, loop_open_by};
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -39,8 +41,9 @@ const CHUNK: u64 = 128;
 const AREA_MAX: u64 = 2 << 30;
 /// How long a device's last reader gets to close it.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
-/// Far longer than the kernel takes from unbinding a loop to closing its file.
-const SETTLE: Duration = Duration::from_millis(100);
+/// From a loop leaving the kernel's list to its file's close being seen: up to 28 ms measured, when a
+/// dying process had much else to close. No bound, but nobody waits for this one.
+const SETTLE: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(2);
 
 fn err<T>(why: impl Into<String>) -> Result<T> {
@@ -86,16 +89,38 @@ impl Place {
 }
 
 /// Gives up a preparation that nobody holds the lock for: whoever stops or attaches the disk does.
-#[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+/// One that is ready waits for the lock in here, so that the canceller drops it and waits for nobody.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<(AtomicBool, Mutex<Option<Prepared>>)>);
 
 impl Cancel {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.0.store(true, Ordering::SeqCst);
+        drop(self.parked().take());
+    }
+
+    /// Leave a preparation here while waiting for the VM's lock.
+    pub fn park(&self, p: Prepared) -> Result<()> {
+        let mut parked = self.parked();
+        // Under the same mutex as the canceller's take: one of the two drops it.
+        self.check()?;
+        *parked = Some(p);
+        Ok(())
+    }
+
+    /// Take it back, holding the VM's lock.
+    pub fn take(&self) -> Result<Prepared> {
+        let p = self.parked().take();
+        self.check()?;
+        p.ok_or_else(|| SubstrateError::Backend("nothing was prepared".into()))
+    }
+
+    fn parked(&self) -> MutexGuard<'_, Option<Prepared>> {
+        self.0.1.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn check(&self) -> Result<()> {
-        if self.0.load(Ordering::SeqCst) {
+        if self.0.0.load(Ordering::SeqCst) {
             return err("the copy was cancelled while it was prepared");
         }
         Ok(())
@@ -262,7 +287,8 @@ impl Prepared {
         let (device, node) = match made {
             Ok(d) => d,
             Err(e) => {
-                let _ = dm::remove(&frozen.0);
+                // Udev may still be looking at it.
+                let _ = remove(&frozen.0);
                 return Err(e);
             }
         };

@@ -70,6 +70,10 @@ pub(crate) fn empty(dev: &File, wait: Duration) -> io::Result<()> {
         if unsafe { libc::ioctl(dev.as_raw_fd(), BLKFLSBUF as _, 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        if pages(dev)?.cached != 0 {
+            // Each round costs every CPU something, and a reader needs time to go.
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     Ok(())
 }

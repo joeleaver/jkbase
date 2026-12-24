@@ -112,6 +112,10 @@ pub enum SubstrateError {
     /// caller's — it has been fenced out.
     #[error("fenced out: a newer token holds '{scope}'")]
     Fenced { scope: String },
+    /// A write to a VM's disk failed, and only the VM's own descriptor can still tell its guest. The
+    /// VM must stay on that device until it is booted anew.
+    #[error("a write to the disk failed ({0}); the VM stays where it is until it boots anew")]
+    WriteLost(String),
     /// The lease for `scope` is currently held by a live holder (not expired).
     #[error("lease for '{scope}' is held by another holder")]
     LeaseHeld { scope: String },

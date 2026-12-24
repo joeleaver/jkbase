@@ -157,6 +157,7 @@ fn real_vm_moves_there_and_back() {
             api: vm.socket_path(),
             drive_id: "data",
             records: &told,
+            doubt: Doubt::new(s.dir.join("doubt"), "real"),
             budget: pause::BUDGET,
             at: &|_| {},
         };
