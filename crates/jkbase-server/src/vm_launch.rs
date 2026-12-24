@@ -8,9 +8,10 @@
 
 use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT};
 use crate::tap::tap_identity;
-use crate::vm_identity::{MAIL_VM_SIZE, VmRole, split_vm_id};
+use crate::vm_identity::{VmRole, split_vm_id};
 use crate::vm_runtime::reap_firecracker;
 use anyhow::{Context, Result, ensure};
+use jkbase_common::mailbox::MAIL_VM_SHARE_MIB;
 use jkbase_common::vm_paths;
 use jkbase_orch::vm::{JailConfig, VmConfig, VmInstance, reap_jail};
 use std::collections::BTreeSet;
@@ -24,8 +25,6 @@ const JAILER: &str = "jailer-v1.15.1-x86_64";
 const MAIL_CGROUP: &str = "jkbase-mail";
 /// A mail VM runs as this plus the last octet of its address, so no two live ones share a uid.
 const MAIL_UID_BASE: u32 = 200_000;
-/// What the VMM needs besides the guest's memory.
-const VMM_MEM_MIB: u32 = 128;
 const MAIL_CPU_MAX: &str = "100000 100000";
 const MAIL_PIDS_MAX: u32 = 32;
 
@@ -78,7 +77,7 @@ impl Launcher {
             chroot_base: vm_paths::mail_jails(&self.data_dir),
             cgroup_mount: self.cgroup_mount.clone(),
             parent_cgroup: MAIL_CGROUP.into(),
-            memory_max_bytes: u64::from(MAIL_VM_SIZE.mem_size_mib + VMM_MEM_MIB) << 20,
+            memory_max_bytes: u64::from(MAIL_VM_SHARE_MIB) << 20,
             cpu_max: MAIL_CPU_MAX.into(),
             pids_max: MAIL_PIDS_MAX,
         })

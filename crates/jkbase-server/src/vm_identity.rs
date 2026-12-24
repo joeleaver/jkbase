@@ -93,7 +93,7 @@ pub const DB_VM_SIZE: VmSize = VmSize {
 /// ([`crate::vm_launch`]).
 pub const MAIL_VM_SIZE: VmSize = VmSize {
     vcpu_count: 1,
-    mem_size_mib: 512,
+    mem_size_mib: jkbase_common::mailbox::MAIL_VM_MEM_MIB,
 };
 
 /// The [`VmSize`] for `role`: App keeps its historical fixed size; Db gets the lean floor.

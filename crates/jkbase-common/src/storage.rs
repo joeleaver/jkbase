@@ -78,6 +78,26 @@ pub fn project_reserved_bytes_for(data_dir: &Path, project_id: &str, deployment_
     footprint(data_dir, project_id, deployment_dir, DiskView::Reserved)
 }
 
+/// [`project_reserved_bytes`], with the mail disk apart: that one grows by its mailboxes' quotas,
+/// which only the control store knows, so who grants a quota puts its new size in its place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageInUse {
+    /// As it is on disk now; 0 before there is one.
+    pub mail_disk: u64,
+    pub elsewhere: u64,
+}
+
+/// Walks the project's files, its object store too: not inside a write transaction.
+pub fn storage_in_use(data_dir: &Path, project_id: &str) -> StorageInUse {
+    // The disk first: made or grown before the walk, it counts too high and not too low.
+    let mail_disk = std::fs::metadata(data_disk_image(data_dir, project_id, VmRole::Mail))
+        .map_or(0, |md| disk_bytes(&md, DiskView::Reserved));
+    StorageInUse {
+        mail_disk,
+        elsewhere: project_reserved_bytes(data_dir, project_id).saturating_sub(mail_disk),
+    }
+}
+
 /// The deploy-time storage cap: `Some(footprint)` when deploying `deployment_dir` must be REFUSED.
 /// The footprint is the would-be-live [`project_reserved_bytes_for`]. Refused only when it exceeds
 /// `cap` AND grows the project past what is live now: a project already over its cap (quota
