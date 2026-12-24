@@ -42,7 +42,18 @@ says why it is there. Traps, all found by running it:
 - A field dropped from the file keeps its last value on disks that had it. Name it once more, with
   its default.
 - A wait of zero counts as none given.
+- `X-Forwarded-For` is believed from any peer, whatever the trusted networks say. So it is off, and the client's address is
+  the connection's.
 - A refused command ends an IMAP session. What mail programs send unasked must be permitted.
+
+## What the host has to do
+
+- **Name the client on every connection**, on all four ports, with a PROXY header; itself for its own calls and deliveries.
+  Without one the connection is closed. One connection never carries two clients.
+- **Deliver as itself:** LMTP takes mail from the host's address only, and none from a sender at `jkbase.internal`. The host's
+  probe uses the empty sender.
+
+`host@` and `probe@jkbase.internal` don't exist for anyone else, invitations included.
 
 ## First boot
 

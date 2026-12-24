@@ -40,7 +40,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(60);
 /// One pass over every account.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Changes when [`accounts`] does, so that disks from before get it too.
+/// Changes when [`accounts`] or [`settings::apply`] puts in something else than before, so that
+/// disks from before get it too.
 const ACCOUNTS_VERSION: u32 = 1;
 
 /// What this disk has had done to it, in the agent's own directory on it.

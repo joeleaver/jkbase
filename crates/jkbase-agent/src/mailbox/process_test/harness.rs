@@ -27,7 +27,7 @@ use tokio::process::{Child, Command};
 pub const HOST: &str = "172.16.0.1";
 pub const VM: &str = "172.16.0.2";
 pub const STRANGER: &str = "172.16.0.3";
-/// Where the host says a mail program connects from.
+/// Where a mail program connects from: the host passes its connection on and says so.
 pub const CLIENT: &str = "198.51.100.7";
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -67,6 +67,7 @@ const KINDS: &[&str] = &[
     "x:CalendarAlarm",
     "x:CalendarScheduling",
     "x:Certificate",
+    "x:DataRetention",
     "x:Directory",
     "x:DkimReportSettings",
     "x:DmarcReportSettings",
@@ -327,11 +328,33 @@ impl Mail {
     }
 }
 
-async fn connect(from: &str, port: u16) -> std::io::Result<TcpStream> {
+/// A connection from an address on the bridge, and nothing said yet.
+pub async fn connect(from: &str, port: u16) -> std::io::Result<TcpStream> {
     let socket = TcpSocket::new_v4()?;
     socket.bind(SocketAddr::new(from.parse::<IpAddr>().unwrap(), 0))?;
     let to = SocketAddr::new(VM.parse().unwrap(), port);
     tokio::time::timeout(WAIT, socket.connect(to)).await?
+}
+
+/// A PROXY v2 header: a TCP over IPv4 connection from `client`.
+pub fn proxy_header(client: &str) -> Vec<u8> {
+    let mut header = b"\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
+    header.extend(client.parse::<Ipv4Addr>().unwrap().octets());
+    header.extend([203, 0, 113, 1]);
+    header.extend(50000u16.to_be_bytes());
+    header.extend(993u16.to_be_bytes());
+    header
+}
+
+/// A connection by `who`, as the program gets it: the host's own and a client's both come from the
+/// host, which names one of the two; another VM's comes as it is.
+async fn dial(who: &str, port: u16) -> std::io::Result<TcpStream> {
+    if who != HOST && who != CLIENT {
+        return connect(who, port).await;
+    }
+    let mut stream = connect(HOST, port).await?;
+    stream.write_all(&proxy_header(who)).await?;
+    Ok(stream)
 }
 
 pub struct Answer {
@@ -340,9 +363,9 @@ pub struct Answer {
     pub body: String,
 }
 
-/// One HTTP request from `from`, with extra headers.
+/// One HTTP request by `who`, with extra headers.
 pub async fn http(
-    from: &str,
+    who: &str,
     login: Option<(&str, &str)>,
     method: &str,
     path: &str,
@@ -350,7 +373,7 @@ pub async fn http(
     body: &str,
 ) -> Answer {
     let exchange = async {
-        let stream = connect(from, HTTP_PORT).await.unwrap();
+        let stream = dial(who, HTTP_PORT).await.unwrap();
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .unwrap();
@@ -382,7 +405,7 @@ pub async fn http(
 
 /// One JMAP call; `Null` if the answer isn't JSON.
 pub async fn jmap(
-    from: &str,
+    who: &str,
     login: Option<(&str, &str)>,
     method: &str,
     arguments: Value,
@@ -392,7 +415,7 @@ pub async fn jmap(
         "methodCalls": [[method, arguments, "0"]],
     });
     let headers = [("content-type", "application/json")];
-    let answer = http(from, login, "POST", "/jmap/", &headers, &body.to_string()).await;
+    let answer = http(who, login, "POST", "/jmap/", &headers, &body.to_string()).await;
     let json = serde_json::from_str(&answer.body).unwrap_or(Value::Null);
     (answer.status, json)
 }
@@ -405,26 +428,15 @@ pub struct Line {
 }
 
 impl Line {
-    /// As the host: with a PROXY header that names the client.
-    pub async fn as_host(port: u16) -> Self {
-        Self::open(HOST, port, true).await.unwrap()
+    pub async fn open(who: &str, port: u16) -> Self {
+        Self::on(dial(who, port).await.unwrap())
     }
 
-    pub async fn open(from: &str, port: u16, proxy: bool) -> std::io::Result<Self> {
-        let mut stream = connect(from, port).await?;
-        if proxy {
-            // PROXY v2: a TCP over IPv4 connection from CLIENT.
-            let mut header = b"\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x0c".to_vec();
-            header.extend(CLIENT.parse::<Ipv4Addr>().unwrap().octets());
-            header.extend([203, 0, 113, 1]);
-            header.extend(50000u16.to_be_bytes());
-            header.extend(993u16.to_be_bytes());
-            stream.write_all(&header).await?;
-        }
-        Ok(Self {
+    pub fn on(stream: TcpStream) -> Self {
+        Self {
             stream: BufReader::new(stream),
             said: String::new(),
-        })
+        }
     }
 
     /// One line; empty once the server has closed the connection.
@@ -439,11 +451,12 @@ impl Line {
 
     pub async fn send(&mut self, text: &str) {
         self.said = text.into();
+        self.send_bytes(format!("{text}\r\n").as_bytes()).await;
+    }
+
+    pub async fn send_bytes(&mut self, bytes: &[u8]) {
         // A closed connection shows in the next line read.
-        let _ = self
-            .stream
-            .write_all(format!("{text}\r\n").as_bytes())
-            .await;
+        let _ = self.stream.write_all(bytes).await;
     }
 
     /// An SMTP command and its whole answer.
@@ -492,7 +505,7 @@ impl Line {
 
     /// An IMAP connection signed in as `user`.
     pub async fn imap_as(user: &Mailbox) -> Self {
-        let mut c = Self::as_host(IMAP_PORT).await;
+        let mut c = Self::open(CLIENT, IMAP_PORT).await;
         c.line().await;
         let (name, password) = user.login();
         let said = c.imap(&format!("LOGIN {name} {password}")).await;

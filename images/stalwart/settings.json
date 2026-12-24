@@ -21,22 +21,21 @@
       }
     },
     {
-      "why": "Naming any listener stops the public default set. The host has ended TLS; only it may name a client address.",
+      "why": "Naming any listener stops the public default set. The host has ended TLS; only it may name a client address, and on these ports it must.",
       "only": "x:NetworkListener",
       "key": "name",
       "objects": [
         {"name": "imap", "protocol": "imap", "bind": {"0.0.0.0:1143": true}, "overrideProxyTrustedNetworks": {"172.16.0.1/32": true}, "useTls": false, "implicitTls": false},
         {"name": "submission", "protocol": "smtp", "bind": {"0.0.0.0:1587": true}, "overrideProxyTrustedNetworks": {"172.16.0.1/32": true}, "useTls": false, "implicitTls": false},
         {"name": "lmtp", "protocol": "lmtp", "bind": {"0.0.0.0:1024": true}, "overrideProxyTrustedNetworks": {"172.16.0.1/32": true}, "useTls": false, "implicitTls": false},
-        {"name": "http", "protocol": "http", "bind": {"0.0.0.0:8080": true}, "overrideProxyTrustedNetworks": {}, "useTls": false, "implicitTls": false}
+        {"name": "http", "protocol": "http", "bind": {"0.0.0.0:8080": true}, "overrideProxyTrustedNetworks": {"172.16.0.1/32": true}, "useTls": false, "implicitTls": false}
       ]
     },
     {
-      "why": "The management path answers the host only; everyone else gets calendars and contacts. X-Forwarded-For is the proxy's, right-most entry.",
+      "why": "The management path answers the host only; everyone else gets calendars and contacts. The client's address is the connection's (PROXY header): X-Forwarded-For would be believed from any peer.",
       "set": "x:Http",
       "value": {
-        "clientIpSource": "xForwardedFor",
-        "forwardedHops": 1,
+        "clientIpSource": "peer",
         "redirectRoot": null,
         "usePermissiveCors": false,
         "enableHsts": false,
@@ -110,10 +109,21 @@
       }
     },
     {
-      "why": "Recipients a message as jkbase allows. A refused LMTP recipient is an answer, not an attack, so it isn't slowed down (a wait of zero would count as none given, which is 30 s).",
+      "why": "LMTP is the host's: anyone else's mail would skip the edge's checks. No outside sender is one of the host's own two accounts.",
+      "set": "x:MtaStageMail",
+      "value": {
+        "isSenderAllowed": {"match": {}, "else": "listener != 'lmtp' || (remote_ip == '172.16.0.1' && sender_domain != '${internal_domain}')"},
+        "rewrite": {"match": {}, "else": "false"},
+        "script": {"match": {}, "else": "false"}
+      }
+    },
+    {
+      "why": "Recipients a message as jkbase allows. A refused LMTP recipient is an answer, not an attack, so it isn't slowed down (a wait of zero would count as none given, which is 30 s). The host's own two accounts get mail from the host only, or a user could fill the probe's mailbox: to others, invitations included, they don't exist.",
       "set": "x:MtaStageRcpt",
       "value": {
         "allowRelaying": {"match": {}, "else": "!is_empty(authenticated_as)"},
+        "rewrite": {"match": {"0": {"if": "listener != 'lmtp' && rcpt_domain == '${internal_domain}'", "then": "'nobody@${internal_domain}'"}}, "else": "false"},
+        "script": {"match": {}, "else": "false"},
         "maxRecipients": {"match": {}, "else": "50"},
         "maxFailures": {"match": {"0": {"if": "listener == 'lmtp'", "then": "1000"}}, "else": "5"},
         "waitOnFail": {"match": {"0": {"if": "listener == 'lmtp'", "then": "1ms"}}, "else": "5s"}
@@ -226,11 +236,12 @@
       }
     },
     {
-      "why": "Bounds what one project can leave waiting on its disk.",
+      "why": "What may wait on the disk: half of the room it has beyond the mailboxes' quotas, and half of that for one sender.",
       "only": "x:MtaQueueQuota",
       "key": "description",
       "objects": [
-        {"description": "jkbase: whole queue", "enable": true, "key": {}, "match": {"match": {}, "else": "true"}, "messages": 10000, "size": 1073741824}
+        {"description": "jkbase: whole queue", "enable": true, "key": {}, "match": {"match": {}, "else": "true"}, "messages": 10000, "size": 268435456},
+        {"description": "jkbase: one sender", "enable": true, "key": {"sender": true}, "match": {"match": {}, "else": "true"}, "messages": 2000, "size": 134217728}
       ]
     },
     {
@@ -415,6 +426,13 @@
         "@type": "FileSystem",
         "path": "${data}/blobs",
         "depth": 2
+      }
+    },
+    {
+      "why": "A deleted message gives its quota back at once but its body stays until this runs, daily by default.",
+      "set": "x:DataRetention",
+      "value": {
+        "blobCleanupSchedule": {"@type": "Hourly", "minute": 17}
       }
     },
     {

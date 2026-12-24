@@ -53,11 +53,12 @@ echo "[ship] mail layer sha256:$HEX, from source archive $COMMIT (sha256:$SOURCE
 veritysetup verify --hash-offset="$DSIZE" "$BLOB" "$BLOB" "$ROOT" \
     || { echo "[ship] $BLOB dm-verity tree does not verify against root $ROOT" >&2; exit 1; }
 
-echo "[ship] on the host now: $(ssh "$TARGET" sudo python3 - "$DATA_DIR/baselayers/platform.json" <<'PY'
+now="$(ssh "$TARGET" sudo python3 - "$DATA_DIR/baselayers/platform.json" <<'PY'
 import json, sys
 print(json.load(open(sys.argv[1]))["runtimes"].get("stalwart", {}).get("digest", "(none)"))
 PY
 )"
+echo "[ship] on the host now: $now"
 [ "$DRY_RUN" = 0 ] || { echo "[ship] --dry-run: nothing copied or swapped"; exit 0; }
 
 REMOTE_TMP="$(ssh "$TARGET" mktemp -d)"

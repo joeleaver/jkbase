@@ -125,6 +125,9 @@ impl std::fmt::Debug for MailboxFacts {
     }
 }
 
+/// The years 2025 to 2200, in microseconds.
+const RESTORED_AT: std::ops::Range<u64> = 1_735_689_600_000_000..7_258_118_400_000_000;
+
 impl MailboxFacts {
     /// Metadata-image filename. `_`-prefixed, so the agent's static server never serves it.
     pub const FILE: &'static str = "_mailbox.json";
@@ -162,6 +165,13 @@ impl MailboxFacts {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
             return Err("admin_secret is not 32 to 128 plain characters");
+        }
+        // As the program checks it. Seconds or milliseconds would stop the mail server for good.
+        if self
+            .restored_at
+            .is_some_and(|at| !RESTORED_AT.contains(&at))
+        {
+            return Err("restored_at is not in microseconds since 1970");
         }
         Ok(())
     }
@@ -213,6 +223,16 @@ mod tests {
             let mut f = facts();
             f.admin_secret = bad.into();
             assert!(f.validate().is_err(), "admin_secret {bad:?}");
+        }
+        for (at, ok) in [
+            (1_798_000_000, false),
+            (1_798_000_000_000, false),
+            (1_798_000_000_000_000, true),
+            (1_798_000_000_000_000_000, false),
+        ] {
+            let mut f = facts();
+            f.restored_at = Some(at);
+            assert_eq!(f.validate().is_ok(), ok, "restored_at {at}");
         }
     }
 

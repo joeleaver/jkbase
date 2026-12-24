@@ -23,6 +23,7 @@ async fn the_layers_settings_on_the_real_program() {
     access::only_the_host_reaches_management(&mail, &user).await;
     access::an_app_password_is_for_mail_calendars_and_contacts(&mail, &user).await;
     access::mail_arrives_from_the_host_and_leaves_as_its_owner(&mail, &user, &other).await;
+    access::only_the_host_writes_to_the_probe(&mail, &user, &other).await;
     access::the_source_is_offered(&mail, &user).await;
     access::failures_are_logged_and_secrets_are_not(&mail, &user).await;
     mail.stop().await;

@@ -166,6 +166,9 @@ What the settings must say, and why:
 - **Sized from promises, not use:** `512 MiB + 1.25 × the sum of mailbox quotas`. The disk grows when an
   admin adds a mailbox or raises a quota, at that moment, with a cold boot. So ordinary mail can't fill
   it: a mailbox reaches its own quota first.
+- **Deleted mail needs a bound of its own.** Quota comes back at the delete, the body goes at the next hourly cleanup. Someone
+  storing and deleting in a loop can fill the disk in between. Before customers (§13), Stalwart must count what isn't cleaned
+  up yet: a mailbox's use plus that stays under 1.25 × its quota.
 - The image is sparse. The project's storage quota counts its full size, as for other disks; billing
   counts what is in use.
 - Should it fill anyway, rhypedb refuses writes, keeps reading, and recovers by itself when space
@@ -304,7 +307,8 @@ just more of them [R: `forward.rs:178`].
 - **Not `/jmap`, `/api`, `/auth`, `/admin`, `/account`, `/metrics`.** Management *is* JMAP, on `/jmap` [R].
   Blocking the admin page alone would block nothing. Offering JMAP to clients later needs a filter in the
   fork that refuses management on a public listener, not a path rule.
-- Request bodies up to 25 MiB. The proxy's `X-Forwarded-For` tells Stalwart the client.
+- Request bodies up to 25 MiB. The host tells Stalwart the client by a PROXY header, as on the mail ports: one
+  connection per client, never shared. Stalwart ignores `X-Forwarded-For`, which it would believe from any peer.
 - The agent's own HTTP handling isn't in the way: in this role port 8080 is Stalwart's.
 
 ## 5. Inbound
@@ -862,6 +866,7 @@ else's.
 | 14 | **Export** | 5 | customers |
 | 15 | **Source archive** and its URL | 3 | customers |
 | 16 | Holiday replies | 8b | later |
+| 17 | **Fork: deleted mail that isn't cleaned up yet counts** against its mailbox (§3.4) | 3 | customers |
 
 **1, 2 and 3 can start now**, side by side. After 2: 8a, then 9. After 1: 7, against a scripted backend. After 4: 5, 10 and 12.
 Then 6, then 8b. Until 6 is in, PR 2's table is switched off and no mailbox address is accepted. The check of §3.1 must be installed on

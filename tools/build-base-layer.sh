@@ -377,13 +377,15 @@ GO_RH="$PACK_ROOT_HASH"; GO_SALT="$PACK_SALT"; GO_DS="$PACK_DATA_SIZE"
 bake_rhypedb_layer
 
 # The mail layer isn't baked here (see ONLY=stalwart): its entry is carried over.
+STALWART_KEPT=""
 if [ -f "$STORE/platform.json" ]; then
-    python3 - "$STORE/platform.json" "$WORK/stalwart-kept.json" <<'PY'
+    STALWART_KEPT="$(python3 - "$STORE/platform.json" <<'PY'
 import json, sys
 entry = json.load(open(sys.argv[1])).get("runtimes", {}).get("stalwart")
 if entry:
-    json.dump(entry, open(sys.argv[2], "w"), indent=2)
+    print(',\n    "stalwart": ' + json.dumps(entry))
 PY
+)"
 fi
 
 # --- platform manifest (host reads this to inject base + runtime ahead of the app) ---
@@ -423,13 +425,10 @@ cat > "$STORE/platform.json" <<JSON
       "digest": "$GO_DIGEST", "file": "$GO_FILE", "size": $GO_SIZE, "fs_verity": $GO_VERITY,
       "verity": { "root_hash": "$GO_RH", "salt": "$GO_SALT", "data_size": $GO_DS }
     },
-    "rhypedb": $(rhypedb_entry_json)
+    "rhypedb": $(rhypedb_entry_json)$STALWART_KEPT
   }
 }
 JSON
-if [ -f "$WORK/stalwart-kept.json" ]; then
-    python3 "$REPO_ROOT/tools/platform-json-swap.py" "$STORE/platform.json" stalwart "$WORK/stalwart-kept.json"
-fi
 
 echo
 echo "[done] layer store: $STORE"

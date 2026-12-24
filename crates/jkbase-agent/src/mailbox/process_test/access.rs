@@ -17,23 +17,30 @@ pub async fn only_the_host_reaches_management(mail: &Mail, user: &Mailbox) {
     assert_eq!(get(HOST, wrong).await.0, StatusCode::UNAUTHORIZED);
     // From another VM not even the right password helps, whatever it says of itself.
     assert_eq!(get(STRANGER, Some(host)).await.0, StatusCode::NOT_FOUND);
-    for claim in ["127.0.0.1", "::1", "10.0.0.1, 127.0.0.1", "nonsense"] {
+    for claim in ["172.16.0.1", "127.0.0.1", "::1", "10.0.0.1, 172.16.0.1"] {
         for name in ["x-forwarded-for", "forwarded", "x-real-ip"] {
             let claim = match name {
                 "forwarded" => format!("for={claim}"),
                 _ => claim.to_string(),
             };
             let headers = [(name, claim.as_str())];
-            let a = http(STRANGER, Some(host), "POST", "/jmap/", &headers, "{}").await;
-            assert!(
-                [StatusCode::NOT_FOUND, StatusCode::BAD_REQUEST].contains(&a.status),
-                "{name}: {claim}: {}",
-                a.status
-            );
+            for who in [STRANGER, CLIENT] {
+                let a = http(who, Some(host), "POST", "/jmap/", &headers, "{}").await;
+                assert_eq!(a.status, StatusCode::NOT_FOUND, "{who}: {name}: {claim}");
+            }
         }
     }
+    // Nor with a PROXY header of its own, which is no HTTP.
+    let mut c = Line::on(connect(STRANGER, HTTP_PORT).await.unwrap());
+    c.send_bytes(&proxy_header(HOST)).await;
+    c.send("GET /jmap/session HTTP/1.1\r\nhost: a\r\n").await;
+    let said = c.line().await;
+    assert!(said.is_empty() || said.contains(" 400 "), "{said}");
+    // The host has to say whose connection it is: one it forgot to name isn't taken for its own.
+    let mut c = Line::on(connect(HOST, HTTP_PORT).await.unwrap());
+    c.send("GET /jmap/session HTTP/1.1\r\nhost: a\r\n").await;
+    assert_eq!(c.line().await, "");
     // What the host passes on from a client is the client's request, not its own.
-    let passed_on = [("x-forwarded-for", CLIENT)];
     for (path, login) in [
         ("/jmap/", Some(host)),
         ("/jmap/", Some(user.login())),
@@ -63,7 +70,7 @@ pub async fn only_the_host_reaches_management(mail: &Mail, user: &Mailbox) {
         ("/robots.txt", None),
     ] {
         for method in ["GET", "POST"] {
-            let status = http(HOST, login, method, path, &passed_on, "").await.status;
+            let status = http(CLIENT, login, method, path, &[], "").await.status;
             // A path in /dav is DAV's to refuse: it isn't resolved to one outside.
             let dav = path.starts_with("/dav/") && status == StatusCode::FORBIDDEN;
             assert!(
@@ -74,7 +81,8 @@ pub async fn only_the_host_reaches_management(mail: &Mail, user: &Mailbox) {
     }
     // The mail ports take no one's word but the host's for who is connecting: another's PROXY
     // header is noise in its session, and the log names the address it really has.
-    let mut c = Line::open(STRANGER, IMAP_PORT, true).await.unwrap();
+    let mut c = Line::on(connect(STRANGER, IMAP_PORT).await.unwrap());
+    c.send_bytes(&proxy_header(CLIENT)).await;
     c.send("").await;
     c.line().await;
     c.imap("LOGIN stranger@customer.example guess").await;
@@ -86,7 +94,7 @@ pub async fn only_the_host_reaches_management(mail: &Mail, user: &Mailbox) {
     let line = line.unwrap_or_else(|| panic!("no line on it\n{log}"));
     assert!(line.contains(STRANGER) && !line.contains(CLIENT), "{line}");
     // The host's account is for management from the host's address, not for reading mail.
-    let mut c = Line::as_host(IMAP_PORT).await;
+    let mut c = Line::open(CLIENT, IMAP_PORT).await;
     c.line().await;
     let said = c.imap(&format!("LOGIN {} {}", host.0, host.1)).await;
     assert!(!said.contains("a1 OK"), "{said}");
@@ -183,33 +191,25 @@ pub async fn an_app_password_is_for_mail_calendars_and_contacts(mail: &Mail, use
     }
 
     // Calendars and contacts, passed on by the host from the client.
-    let passed_on = [("x-forwarded-for", CLIENT), ("depth", "0")];
+    let depth = [("depth", "0")];
     for (path, name) in [("cal", "calendar"), ("card", "addressbook")] {
         let path = format!("/dav/{path}/{}/", user.address.replace('@', "%40"));
-        let a = http(HOST, Some(user.login()), "PROPFIND", &path, &passed_on, "").await;
+        let a = http(CLIENT, Some(user.login()), "PROPFIND", &path, &depth, "").await;
         assert_eq!(a.status, StatusCode::MULTI_STATUS, "{path}: {}", a.body);
-        let a = http(HOST, None, "PROPFIND", &path, &passed_on, "").await;
+        let a = http(CLIENT, None, "PROPFIND", &path, &depth, "").await;
         assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{path}");
         let own = format!("{path}default/");
-        let a = http(HOST, Some(user.login()), "PROPFIND", &own, &passed_on, "").await;
+        let a = http(CLIENT, Some(user.login()), "PROPFIND", &own, &depth, "").await;
         assert_eq!(a.status, StatusCode::MULTI_STATUS, "{own}: {}", a.body);
         assert!(a.body.contains(name), "{own}: {}", a.body);
         let others = path.replace("alice", "bob");
-        let a = http(
-            HOST,
-            Some(user.login()),
-            "PROPFIND",
-            &others,
-            &passed_on,
-            "",
-        )
-        .await;
+        let a = http(CLIENT, Some(user.login()), "PROPFIND", &others, &depth, "").await;
         assert_ne!(a.status, StatusCode::MULTI_STATUS, "{others}: {}", a.body);
     }
     // Sharing is off.
     let share = r#"<?xml version="1.0"?><D:acl xmlns:D="DAV:"><D:ace><D:principal><D:all/></D:principal><D:grant><D:privilege><D:read/></D:privilege></D:grant></D:ace></D:acl>"#;
     let path = format!("/dav/cal/{}/default/", user.address.replace('@', "%40"));
-    let a = http(HOST, Some(user.login()), "ACL", &path, &passed_on, share).await;
+    let a = http(CLIENT, Some(user.login()), "ACL", &path, &depth, share).await;
     assert!(a.status.is_client_error(), "ACL: {}", a.status);
 
     // No password is ever an account's own: only app passwords and the host's.
@@ -228,7 +228,7 @@ pub async fn mail_arrives_from_the_host_and_leaves_as_its_owner(
     user: &Mailbox,
     other: &Mailbox,
 ) {
-    let mut c = Line::as_host(LMTP_PORT).await;
+    let mut c = Line::open(HOST, LMTP_PORT).await;
     let hello = c.smtp_answer().await;
     assert!(hello.starts_with("220"), "{hello}");
     assert!(c.smtp("LHLO edge").await.contains("250"));
@@ -262,17 +262,12 @@ pub async fn mail_arrives_from_the_host_and_leaves_as_its_owner(
     assert!(said.contains("At noon?"), "{said}\n{}", mail.log());
 
     // Submission needs a password, and then sends as that mailbox only.
-    let plain = |login: (&str, &str)| {
-        use base64::Engine;
-        let text = format!("\0{}\0{}", login.0, login.1);
-        base64::engine::general_purpose::STANDARD.encode(text)
-    };
-    let mut c = Line::as_host(SUBMISSION_PORT).await;
+    let mut c = Line::open(CLIENT, SUBMISSION_PORT).await;
     c.smtp_answer().await;
     c.smtp("EHLO laptop").await;
     let said = c.smtp(&format!("MAIL FROM:<{}>", user.address)).await;
     assert!(said.starts_with('5'), "without a password: {said}");
-    let said = c.smtp(&format!("AUTH PLAIN {}", plain(user.login()))).await;
+    let said = c.smtp(&format!("AUTH PLAIN {}", plain(user))).await;
     assert!(said.starts_with("235"), "{said}");
     let said = c.smtp(&format!("MAIL FROM:<{}>", other.address)).await;
     assert!(said.starts_with('5'), "as somebody else: {said}");
@@ -295,33 +290,126 @@ pub async fn mail_arrives_from_the_host_and_leaves_as_its_owner(
     let text = message.to_string();
     assert!(text.contains("friend@elsewhere.example"), "{text}");
 
+    // Another VM can't deliver, past all the edge checks.
+    let mut c = Line::open(STRANGER, LMTP_PORT).await;
+    c.smtp_answer().await;
+    c.smtp("LHLO edge").await;
+    let said = c.smtp("MAIL FROM:<ceo@customer.example>").await;
+    assert!(said.starts_with('5'), "from another VM: {said}");
+
     // LMTP signs nobody in.
-    let mut c = Line::as_host(LMTP_PORT).await;
+    let mut c = Line::open(HOST, LMTP_PORT).await;
     c.smtp_answer().await;
     assert!(!c.smtp("LHLO edge").await.contains("AUTH"));
+}
+
+/// Only the host's own probe may tell it that a project's mail is stuck, so nobody else may get
+/// anything into that mailbox: not by submission, an invitation, or from outside.
+pub async fn only_the_host_writes_to_the_probe(mail: &Mail, user: &Mailbox, other: &Mailbox) {
+    let probe = format!("{PROBE_ACCOUNT}@{INTERNAL_DOMAIN}");
+    let ids = mail
+        .manage(
+            "x:Account/query",
+            json!({"filter": {"name": PROBE_ACCOUNT}}),
+        )
+        .await;
+    let account = ids["ids"][0].as_str().expect("a probe account").to_string();
+    let subjects = || async {
+        let of = json!({"accountId": account});
+        let found = mail.manage("Email/query", of).await;
+        let of = json!({"accountId": account, "ids": found["ids"], "properties": ["subject"]});
+        mail.manage("Email/get", of).await["list"].clone()
+    };
+
+    let mut c = Line::open(CLIENT, SUBMISSION_PORT).await;
+    c.smtp_answer().await;
+    c.smtp("EHLO laptop").await;
+    let said = c.smtp(&format!("AUTH PLAIN {}", plain(user))).await;
+    assert!(said.starts_with("235"), "{said}");
+    c.smtp(&format!("MAIL FROM:<{}>", user.address)).await;
+    for to in [&probe, &format!("{HOST_ACCOUNT}@{INTERNAL_DOMAIN}")] {
+        let said = c.smtp(&format!("RCPT TO:<{to}>")).await;
+        assert!(said.starts_with("550"), "{to}: {said}");
+    }
+
+    // The colleague's invitation shows that invitations do go out.
+    let event = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\nBEGIN:VEVENT\r\nUID:invite-1\r\n\
+         DTSTAMP:20260101T000000Z\r\nDTSTART:20990101T100000Z\r\nDTEND:20990101T110000Z\r\n\
+         SUMMARY:invited\r\nORGANIZER:mailto:{}\r\nATTENDEE:mailto:{probe}\r\n\
+         ATTENDEE:mailto:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        user.address, other.address
+    );
+    let name = user.address.replace('@', "%40");
+    let path = format!("/dav/cal/{name}/default/invite.ics");
+    let headers = [("content-type", "text/calendar; charset=utf-8")];
+    let a = http(CLIENT, Some(user.login()), "PUT", &path, &headers, &event).await;
+    assert!(a.status.is_success(), "{}: {}", a.status, a.body);
+    let mut inbox = Line::imap_as(other).await;
+    let mut said = String::new();
+    for _ in 0..40 {
+        inbox.imap("SELECT INBOX").await;
+        said = inbox.imap("FETCH 1:* BODY[HEADER.FIELDS (SUBJECT)]").await;
+        if said.contains("invited") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(said.contains("invited"), "{said}\n{}", mail.log());
+
+    // The host's own arrives, by LMTP and with no sender.
+    let mut c = Line::open(HOST, LMTP_PORT).await;
+    c.smtp_answer().await;
+    c.smtp("LHLO host").await;
+    let forged = c.smtp(&format!("MAIL FROM:<{probe}>")).await;
+    assert!(forged.starts_with("550"), "{forged}");
+    for command in ["MAIL FROM:<>", &format!("RCPT TO:<{probe}>")] {
+        let said = c.smtp(command).await;
+        assert!(said.starts_with("250"), "{command}: {said}");
+    }
+    c.smtp("DATA").await;
+    let said = c.smtp("Subject: probe\r\n\r\nprobe\r\n.").await;
+    assert!(said.starts_with("250"), "{said}");
+    let mut got = subjects().await;
+    for _ in 0..40 {
+        if got != json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        got = subjects().await;
+    }
+    let list = got.as_array().unwrap();
+    assert!(list.len() == 1 && list[0]["subject"] == "probe", "{got}");
+}
+
+/// What `AUTH PLAIN` sends for a mailbox.
+fn plain(user: &Mailbox) -> String {
+    use base64::Engine;
+    let text = format!("\0{}\0{}", user.address, user.password);
+    base64::engine::general_purpose::STANDARD.encode(text)
 }
 
 /// AGPL section 13: everyone who uses it over a network is told where the source is.
 pub async fn the_source_is_offered(mail: &Mail, user: &Mailbox) {
     let url = mail.facts.source_url.as_str();
-    let mut c = Line::as_host(IMAP_PORT).await;
+    let mut c = Line::open(CLIENT, IMAP_PORT).await;
     let hello = c.line().await;
     assert!(hello.starts_with("* OK") && hello.contains(url), "{hello}");
     assert!(c.imap("ID NIL").await.contains(url));
     for port in [SUBMISSION_PORT, LMTP_PORT] {
-        let hello = Line::as_host(port).await.smtp_answer().await;
+        let hello = Line::open(CLIENT, port).await.smtp_answer().await;
         assert!(hello.contains(url), "{hello}");
     }
     let path = format!("/dav/cal/{}/", user.address.replace('@', "%40"));
-    let headers = [("x-forwarded-for", CLIENT), ("depth", "0")];
-    let a = http(HOST, Some(user.login()), "PROPFIND", &path, &headers, "").await;
+    let headers = [("depth", "0")];
+    let a = http(CLIENT, Some(user.login()), "PROPFIND", &path, &headers, "").await;
     let link = a.headers.get("link").and_then(|l| l.to_str().ok());
     assert_eq!(link, Some(format!("<{url}>; rel=\"source\"").as_str()));
 }
 
 /// Design §4.3: the host counts wrong passwords from the log. P0-MBX-7: no secret is in it.
 pub async fn failures_are_logged_and_secrets_are_not(mail: &Mail, user: &Mailbox) {
-    let mut c = Line::as_host(IMAP_PORT).await;
+    let mut c = Line::open(CLIENT, IMAP_PORT).await;
     c.line().await;
     let said = c
         .imap(&format!("LOGIN {} not-the-password", user.address))
