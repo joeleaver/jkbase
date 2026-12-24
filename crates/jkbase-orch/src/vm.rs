@@ -1,3 +1,5 @@
+pub mod snapshot;
+
 use crate::firecracker::{
     BootSource, Drive, FirecrackerClient, MachineConfig, NetworkInterface, VsockConfig,
 };
@@ -384,43 +386,6 @@ impl VmInstance {
 
         info!(self.id, "VM stopped");
         Ok(())
-    }
-
-    pub async fn hibernate(&mut self, snapshot_dir: &Path) -> Result<(PathBuf, PathBuf)> {
-        tokio::fs::create_dir_all(snapshot_dir).await?;
-        let snapshot_path = snapshot_dir.join("snapshot");
-        let mem_file_path = snapshot_dir.join("mem");
-
-        info!(self.id, "pausing VM for snapshot");
-        self.client.pause_vm().await?;
-
-        info!(self.id, "creating snapshot");
-        self.client
-            .create_snapshot(
-                snapshot_path.to_str().unwrap(),
-                mem_file_path.to_str().unwrap(),
-            )
-            .await?;
-
-        info!(self.id, "snapshot created, killing process");
-        match &mut self.handle {
-            FcHandle::Owned(process) => {
-                process.kill().await?;
-                process.wait().await?;
-            }
-            FcHandle::Adopted {
-                fc_pid,
-                fc_starttime,
-            } => {
-                kill_and_confirm(*fc_pid, *fc_starttime).await?;
-            }
-        }
-
-        if self.socket_path.exists() {
-            let _ = tokio::fs::remove_file(&self.socket_path).await;
-        }
-
-        Ok((snapshot_path, mem_file_path))
     }
 
     pub async fn restore_from_snapshot(
