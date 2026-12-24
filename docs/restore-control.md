@@ -197,6 +197,8 @@ Run every command as the server's user (root in production).
     jkbase db restore <backup-id> --project <id>
     ```
 
+    `db restore` asks for the project's name to confirm, as it overwrites the database.
+
     The backup was taken when the lost server took it, so `db backups` lists it by that date. Restoring replaces what the new
     database holds by then: do it before the project is used.
 

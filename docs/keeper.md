@@ -182,9 +182,10 @@ The same file is what `restore-control`, `restore-db` and `restore-files` take a
 The server's host key is made the same way (`--kind host`), on the server. It has no public half.
 
 **The provider's keys.** Each has a policy for its one bucket: `s3:ListBucket`, `s3:ListBucketVersions`,
-`s3:GetObject`, `s3:GetObjectVersion`, `s3:GetObjectRetention`, `s3:PutObjectRetention`, `s3:DeleteObject` and
+`s3:GetObject`, `s3:GetObjectRetention`, `s3:PutObjectRetention`, `s3:DeleteObject` and
 `s3:GetBucketObjectLockConfiguration`. The last lets it notice a bucket whose default lock was changed. Never
-`s3:BypassGovernanceRetention` or `s3:PutBucketObjectLockConfiguration`.
+`s3:BypassGovernanceRetention` or `s3:PutBucketObjectLockConfiguration`. Don't add `s3:GetObjectVersion`: OVH refuses
+the whole policy with it, and `s3:GetObject` is enough to read a version.
 
 ## Install
 
@@ -295,6 +296,9 @@ watch_token_sha256 = "…"                                # for the check outsid
 # set_aside_items = []                                  # "Not in the catalogue", below
 ```
 
+A server started before the keeper's first run alerts that the keeper's reports can't all be used, as there is no report
+folder yet. The alert goes at the first look after that run, within 15 minutes of it.
+
 Without `keeper_report_key` the server starts, says so in its log and status, and reads no reports: no copy is ever called
 good, so slow storage never frees a local file on the strength of a backup, and nobody is told if the keeper stops. If
 `watch_token_sha256` is set all the same, that is an alert naming the missing setting: the outside check would otherwise hear
@@ -332,7 +336,8 @@ passed over in silence could be the one you meant. The error names the entry.
   the next daily copy takes its place. For one that counts as gone or perhaps gone, the next round sends one new copy. The
   alert stays until the next run's report, so that a check once a day sees it.
 
-**Seeing how it stands**, for the operator: `jkbase backup-status --admin-token …` (`GET /backup/status`). The last report,
+**Seeing how it stands**, for the operator: `jkbase backup-status --admin-token …` (`GET /backup/status`), logged in
+(`jkbase login`; any account) as the other admin commands are. The last report,
 what has no good copy, how much each bucket holds, what stops deletion, large deletions, and every alert.
 
 **What is an alert:** no valid report for 3 days; something never copied two days after it was due, with no new copy for two
