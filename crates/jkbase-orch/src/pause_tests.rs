@@ -164,3 +164,20 @@ fn answers_are_cut_apart() {
     let (status, body, _) = parse(&two[used..]).unwrap().unwrap();
     assert_eq!((status, body.as_str()), (400, "abc"));
 }
+
+/// One deadline for all answers together, from the pause on: not one for each.
+#[test]
+fn a_move_that_hangs_is_given_up_ten_seconds_after_the_pause() {
+    let f = Fake::new(|b| match b {
+        b if b.contains("Paused") => (3000, 204),
+        b if b.contains("drive_id") => (30_000, 204),
+        _ => (0, 204),
+    });
+    let begun = Instant::now();
+    let o = f.pause(20_000, go);
+    let took = begun.elapsed();
+    assert!(!o.committed && o.error.is_some(), "{o:?}");
+    assert_eq!(o.resumed, Resumed::No);
+    assert!(took >= ANSWER_WAIT, "{took:?}");
+    assert!(took < ANSWER_WAIT + Duration::from_secs(2), "{took:?}");
+}

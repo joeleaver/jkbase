@@ -7,6 +7,7 @@
 use super::*;
 use std::os::unix::fs::FileExt;
 
+mod interrupted;
 mod leftovers;
 mod registry;
 
