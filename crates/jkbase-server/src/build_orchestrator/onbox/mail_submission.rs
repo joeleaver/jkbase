@@ -124,7 +124,7 @@ async fn mail_submission_from_a_real_vm() {
 
     // ---- The app VM, on the bridge as the deploy path puts it -------------------------------
     let images = layered_images(&fx, &store_dir, &agent_bin, "mailsub");
-    crate::tap::setup_tap(&tap)
+    crate::tap::setup_tap(&tap, crate::vm_identity::VmRole::App)
         .await
         .expect("setup_tap (bridge, isolation, source guard)");
     let config = VmConfig {

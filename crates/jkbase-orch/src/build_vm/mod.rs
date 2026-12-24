@@ -23,6 +23,7 @@
 //!     powered off within the timeout" as completion.
 
 mod cache;
+mod claim;
 mod cmdline;
 mod compile_cache;
 mod config;
@@ -37,6 +38,7 @@ pub use config::{
 pub use console::{CACHE_SYNCED_MARKER, FETCH_COMPLETE_MARKER};
 
 use cache::SealCapture;
+use claim::claim_jail;
 use compile_cache::CcRun;
 use cmdline::phase_args;
 use console::{BoundedLog, drain_into};
@@ -121,6 +123,10 @@ impl BuildVm {
             exec_basename,
             &id,
         );
+        // Before anything is staged, and with no teardown on refusal: that jail is another run's.
+        if let Err(e) = claim_jail(&layout) {
+            return failed(e);
+        }
 
         let started = std::time::Instant::now();
         let record = SealRecord {
@@ -169,14 +175,7 @@ impl BuildVm {
         // firecracker-go-sdk likewise hard-links resources in pre-launch. We
         // reference them by chroot-relative path once the socket appears.
         //
-        // Stale-state hygiene: a prior crashed/killed build may have skipped
-        // teardown. Clear the socket and the whole per-id tree before staging.
-        if layout.host_socket.exists() {
-            let _ = std::fs::remove_file(&layout.host_socket);
-        }
-        if layout.chroot_id_dir.exists() {
-            let _ = std::fs::remove_dir_all(&layout.chroot_id_dir);
-        }
+        // The jail is empty and this run's alone: `claim_jail` just made it.
         std::fs::create_dir_all(&layout.drives_dir)
             .with_context(|| format!("create {}", layout.drives_dir.display()))?;
         // Pre-create run/ so the host socket connect doesn't race the jailer.
@@ -667,3 +666,5 @@ async fn wait_for_socket(socket_path: &Path, process: &mut Child) -> Result<()> 
     )
 }
 
+#[cfg(test)]
+mod jail_tests;

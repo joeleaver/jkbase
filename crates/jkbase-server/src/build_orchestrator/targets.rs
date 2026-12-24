@@ -144,7 +144,36 @@ pub(super) fn target_tag(spec: &TargetSpec) -> String {
     format!("{}-{}-{}", kind_name(spec.kind), sanitize(&spec.name), short)
 }
 
-/// Sanitize a name into `[a-z0-9-]` for use in VM ids and file tags.
+/// The host-wide id of the VM that builds `spec`: `b<build>-<f|s|t>-<32 hex>`.
+///
+/// P0: it names the jail (drives, API socket), the cgroup leaf and the host I/O group, which
+/// every project's builds share a namespace for. A build number counts PER PROJECT and a target
+/// name is the tenant's, so neither tells two tenants' builds apart: the digest covers the
+/// project (unique on the host), the build and the target's exact name, each length-prefixed, so
+/// no choice of names moves a boundary between them and nothing is lost to sanitizing or
+/// truncation. The rest is for the operator. At most 56 characters of the jailer's 64.
+pub(super) fn build_vm_id(project_id: &str, build_id: u64, spec: &TargetSpec) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let build = build_id.to_string();
+    for field in [project_id, &build, kind_name(spec.kind), &spec.name] {
+        h.update((field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+    }
+    let digest: String = h.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let kind = match spec.kind {
+        TargetKind::Function => 'f',
+        TargetKind::Server => 's',
+        TargetKind::Static => 't',
+    };
+    format!("b{build_id}-{kind}-{digest}")
+}
+
+/// Sanitize a name into `[a-z0-9-]` for use in file tags. Not injective: anything named by it
+/// needs a digest of the real name too ([`target_tag`]).
 pub(super) fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| {

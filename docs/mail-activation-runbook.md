@@ -90,7 +90,8 @@ Prod:
   checks it. From the box, `1.1.1.1:53` timed out over UDP and TCP; `9.9.9.9` answered.
 - **Public DNS:** `mx.jkbase.app` and `m.jkbase.app` resolve to `54.39.17.150`, but only through the
   `*.jkbase.app` wildcard. `jkhost.app` is on Cloudflare (same nameservers) and has a wildcard to
-  the host too. `jkbase.app` has no MX, SPF or DMARC record.
+  the host too. `jkbase.app` itself has no MX, SPF or DMARC record. **The zone does hold another service's
+  mail records**, `resend._domainkey.m`, `send.m` and `rsend.m`: never touch them. Our DNS writer can't (`MailDnsGuard`).
 - **Builds:** none running (`/sys/fs/cgroup/jkbase-build` empty, `/var/jkbase/bj` empty).
 
 AWS (account 315720995216, `ca-central-1`), all as §4(f) "As built in M2" lists them:
@@ -360,12 +361,13 @@ Check:
   and the cert manager logs `provisioning mx certificate via ACME DNS-01`.
 - After a minute or two: `sudo ls -l /var/jkbase/certs/mx-*.pem` (the `mx.` cert exists), and
   `dig +short MX unsub.<SUFFIX> @9.9.9.9` returns `10 mx.jkbase.app.`
-- Variant A only: `m.jkbase.app` now has records under it, so the wildcard no longer answers for
-  it (expected; no project is named `m`).
+- Variant A only: `m.jkbase.app` gets more records under it. By the DNS standard the wildcard then stops
+  answering for `m` itself; Cloudflare still answers. Either is fine, as no project is named `m`.
 
 Undo: `sudo rm /etc/systemd/system/jkbase.service.d/50-mail.conf`, `daemon-reload`, then restart
 `jkbase` (step 0.3 first). The records already published stay in the zone, harmless, until you
-delete the `unsub.`/`dkim`/`bounce` records under `SUFFIX` by hand. The `mx.` cert stays in
+delete the `unsub.`/`dkim`/`bounce` records under `SUFFIX` by hand (in variant A, not the `resend`, `send` and
+`rsend` ones beside them). The `mx.` cert stays in
 `certs/`.
 
 ## 5. The `mx.jkbase.app` A record (Joe's hands)

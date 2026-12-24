@@ -118,16 +118,21 @@ pub(crate) async fn handle_teardown(
         "artifacts",
         remove_project_artifacts(&data_dir, project_id).await,
     );
-    // Reap the sibling dedicated DB VM (`{id}.db`), if any — its VM handle, Firecracker, data disk,
-    // lease, snapshot, IP/TAP allocation, and on-disk artifacts. Unconditional + idempotent: a
-    // co-located or DB-less project has no `.db` VM, so every step no-ops; this also cleans up a
-    // project that toggled dedicated→colocated (or a half-built dedicated deploy) leaving a stale
-    // DB VM behind. Without it, deleting a dedicated project leaks its whole DB VM.
-    note(
-        &mut errors,
-        "db vm",
-        teardown_db_vm_sibling(project_id, platform).await,
-    );
+    // Reap the project's other VMs, if any — handle, Firecracker, data disk, lease, snapshot, IP/TAP
+    // allocation, and on-disk artifacts. Unconditional + idempotent: a co-located or DB-less project
+    // has no `.db` VM, so every step no-ops; this also cleans up a project that toggled
+    // dedicated→colocated (or a half-built dedicated deploy) leaving a stale DB VM behind. Without
+    // it, deleting a dedicated project leaks its whole DB VM.
+    for role in vm_identity::VmRole::ALL {
+        match role {
+            vm_identity::VmRole::App => {} // the one reaped above
+            vm_identity::VmRole::Db => note(
+                &mut errors,
+                "db vm",
+                teardown_db_vm_sibling(project_id, platform).await,
+            ),
+        }
+    }
     if !errors.is_empty() {
         anyhow::bail!("{}", errors.join("; "));
     }
@@ -508,7 +513,53 @@ pub(crate) async fn force_stop_and_cleanup(
 
 #[cfg(test)]
 mod tests {
-    use super::remove_project_artifacts;
+    use super::*;
+    use jkbase_control::store::{Store, VmAllocation};
+
+    /// A deleted project leaves no VM behind, whatever its role: a leftover allocation or disk
+    /// would be the next owner's of the id. A project whose id only looks like its VM's is not
+    /// touched.
+    #[tokio::test]
+    async fn teardown_takes_every_vm_of_the_project_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("control.redb")).unwrap();
+        let mut plat = PlatformState::for_test(dir.path(), store.clone());
+        let ours = vm_identity::VmRole::ALL.iter();
+        let ours: Vec<_> = ours.map(|r| vm_identity::vm_id("tdshop", *r)).collect();
+        let other = "tdshop-db".to_string();
+        let images = dir.path().join("content-images");
+        std::fs::create_dir_all(&images).unwrap();
+        let disks = dir.path().join("data-disks");
+        for (n, id) in ours.iter().chain([&other]).enumerate() {
+            let alloc = VmAllocation {
+                project_id: id.clone(),
+                ip: format!("172.16.0.{}", 200 + n),
+                tap_device: format!("jkbtd{n}"), // no such device
+                mac: String::new(),
+                host_id: String::new(),
+                placement_epoch: 0,
+                held_since: None,
+            };
+            store.save_vm_allocation(&alloc).unwrap();
+            std::fs::write(images.join(format!("{id}.ext4")), b"x").unwrap();
+            std::fs::write(disks.join(format!("{id}.img")), b"x").unwrap();
+            plat.vm_states.insert(id.clone(), VmLifecycle::Hibernated);
+        }
+        let platform = Arc::new(Mutex::new(plat));
+
+        handle_teardown("tdshop", &platform).await.unwrap();
+
+        let plat = platform.lock().await;
+        for (id, left) in ours.iter().map(|id| (id, false)).chain([(&other, true)]) {
+            let alloc = store.get_vm_allocation(id).unwrap();
+            assert_eq!(alloc.is_some(), left, "{id}: allocation");
+            let image = images.join(format!("{id}.ext4"));
+            assert_eq!(image.exists(), left, "{id}: metadata image");
+            let disk = disks.join(format!("{id}.img"));
+            assert_eq!(disk.exists(), left, "{id}: data disk");
+            assert_eq!(plat.vm_states.contains_key(id), left, "{id}: state");
+        }
+    }
 
     /// Absent artifacts count as removed (teardown is retried, so it must be idempotent), but a
     /// removal that fails must be REPORTED: the control plane keeps the id tombstoned until a

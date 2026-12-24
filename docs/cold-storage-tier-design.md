@@ -238,7 +238,7 @@ Each thing we back up is an **item** with its own random id. One backup of it is
 | Item | Backed up | One copy is | Made |
 |---|---|---|---|
 | A managed database | always | one file (today's tars, which sit on the same disks as the databases) | nightly |
-| A project's mail | always | its tree snapshot, plus the message bodies it names (managed-mail design, §12.1.1) | nightly |
+| A project's mail | always | a copy of its whole disk ([managed-mailboxes design](managed-mailboxes-design.md#7-backups-and-restore)) | nightly |
 | **A project's ordinary files** | always (local object store only) | its object index, plus the segments on our own disk that it names | nightly, and the index hourly when changed |
 | **The control store** | always | one file, with the wrapped keys and the catalogue of backups, under a fixed, findable name | nightly, and hourly when changed |
 | A tenant data disk | opt-in, billed | one file, the whole disk at one moment ([design](disk-backups-design.md)) | nightly |

@@ -26,6 +26,7 @@
 //! an object upload still streaming is only in the object store's in-memory reservation (a
 //! TTL-bounded soft cap), which a disk sized meanwhile doesn't see.
 
+use crate::vm_role::{VmRole, vm_id};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -146,10 +147,8 @@ fn footprint(data_dir: &Path, project_id: &str, deployment_dir: &Path, view: Dis
 
     // Content images: plain files; logical length is fine. A dedicated DB VM's own metadata
     // image (`{id}.db.ext4`) is the project's too — billed here, not on the `{id}.db` usage row.
-    for name in [
-        format!("{project_id}.ext4"),
-        format!("{project_id}.db.ext4"),
-    ] {
+    for role in VmRole::ALL {
+        let name = format!("{}.ext4", vm_id(project_id, *role));
         if let Ok(md) = std::fs::metadata(data_dir.join("content-images").join(name)) {
             total = total.saturating_add(md.len());
         }
@@ -202,8 +201,8 @@ fn footprint(data_dir: &Path, project_id: &str, deployment_dir: &Path, view: Dis
     total
 }
 
-/// What the app VM's data disk takes up here, by allocated blocks; `None` without one. A dedicated
-/// database's own disk isn't the app's. From the host's file system alone: nothing in the image,
+/// What the app VM's data disk takes up here, by allocated blocks; `None` without one. The disks of
+/// the project's other VMs aren't the app's. From the host's file system alone: nothing in the image,
 /// which the guest writes, is read.
 pub fn app_disk_bytes(data_dir: &Path, project_id: &str) -> std::io::Result<Option<u64>> {
     for name in [format!("{project_id}.img"), format!("{project_id}.ext4")] {
@@ -217,23 +216,26 @@ pub fn app_disk_bytes(data_dir: &Path, project_id: &str) -> std::io::Result<Opti
     Ok(None)
 }
 
-/// The project's data-disk images under `data-disks/` (existing files only): the app VM's
-/// loop-managed `{id}.img` — or the pre-substrate `{id}.ext4` it was renamed from, so billing
-/// keeps counting the disk across the rename — and a dedicated managed DB's sibling
-/// `{id}.db.img` (the DB VM's rendered id, `vm_identity::vm_id(id, Db)` in jkbase-server).
-/// Shared by billing and the host's project-wide disk-size cap so both see the same disks.
+/// The project's data-disk images, one per VM that has one ([`data_disk_image`]; existing files
+/// only). Shared by billing and the host's project-wide disk-size cap so both see the same disks.
 pub fn data_disk_images(data_dir: &Path, project_id: &str) -> Vec<PathBuf> {
-    let disks = data_dir.join("data-disks");
-    let img = disks.join(format!("{project_id}.img"));
-    let app = if img.exists() {
-        img
-    } else {
-        disks.join(format!("{project_id}.ext4"))
-    };
-    [app, disks.join(format!("{project_id}.db.img"))]
-        .into_iter()
+    VmRole::ALL
+        .iter()
+        .map(|role| data_disk_image(data_dir, project_id, *role))
         .filter(|p| p.is_file())
         .collect()
+}
+
+/// Where the data disk of the project's VM of `role` is, whether or not there is one.
+pub fn data_disk_image(data_dir: &Path, project_id: &str, role: VmRole) -> PathBuf {
+    let disks = data_dir.join("data-disks");
+    let img = disks.join(format!("{}.img", vm_id(project_id, role)));
+    match role {
+        // Or the pre-substrate `{id}.ext4` it was renamed from, so billing keeps counting the
+        // disk across the rename.
+        VmRole::App if !img.exists() => disks.join(format!("{project_id}.ext4")),
+        VmRole::App | VmRole::Db => img,
+    }
 }
 
 /// Record every `(dev, ino)` of the regular files under `dir` (never following symlinks), so
