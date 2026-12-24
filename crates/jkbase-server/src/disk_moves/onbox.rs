@@ -9,6 +9,7 @@
 //! hold; `real_vm` needs the two variables and KVM.
 
 mod guest;
+mod ops;
 pub(crate) mod real_vm;
 
 use super::*;

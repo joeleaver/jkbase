@@ -19,7 +19,7 @@ use jkbase_substrate::disk_copy::{Copies, CopyDevices, Doubt, has_open};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where the records say that the VM's disk is: the disk's holder and the handoff record.
 pub(crate) trait Records {
@@ -243,8 +243,12 @@ impl Sleeper {
             if !has_open(pid, d.node())? {
                 return Ok(None);
             }
+            let begun = Instant::now();
             d.asleep(&doubt)?.ready()?;
             copies.on_loop(&id, true);
+            // The VM is paused: this adds to how long its sleep takes.
+            let ms = begun.elapsed().as_millis();
+            tracing::info!(project = %id, ms, "going to sleep off a copy's live device");
             Ok(Some(d.loop_dev().to_path_buf()))
         })
         .await?
