@@ -11,7 +11,7 @@ use crate::platform::{PlatformState, RUNTIME_CGROUP_PARENT, VmLifecycle};
 use crate::project_facts::{
     check_project_has_database, check_project_has_volumes, project_is_dedicated,
 };
-use crate::snapshot_single_use::{snapshots_root, take_restore_plan};
+use crate::snapshot_single_use::{deployment_version, snapshots_root, take_restore_plan};
 use crate::tap::setup_tap;
 use crate::vm_runtime::{register_active_routes, write_handoff_record};
 use crate::wake::{WAKE_BACKOFF, WakingGuard, wait_for_route};
@@ -33,6 +33,7 @@ pub(crate) async fn wake_project_inner(
     domain_map: DomainMap,
     shipper: Arc<LogShipper>,
 ) -> Result<String> {
+    let (base_pid, vm_role) = vm_identity::split_vm_id(project_id);
     let mut plat = platform.lock().await;
 
     // Throttle a project that just failed to wake: fast-fail (the proxy retries) within
@@ -52,21 +53,20 @@ pub(crate) async fn wake_project_inner(
         }
         Some(VmLifecycle::Waking) => {
             drop(plat);
-            // A DB VM is never proxy-routed (§ security: a routing-table entry would expose it via a
-            // `foo.db.jkbase.app` Host), so a concurrent waiter waits on its lifecycle and resolves
-            // its IP from the allocation, not the routing table. An app VM waits for its route.
-            if vm_identity::split_vm_id(project_id).1 == vm_identity::VmRole::Db {
+            // With no route to wait for, a concurrent waiter waits on the VM's lifecycle and
+            // resolves its IP from the allocation. An app VM waits for its route.
+            if !vm_identity::proxy_routed(vm_role) {
                 return wait_for_db_vm_running(project_id, &platform).await;
             }
             return wait_for_route(project_id, &platform, &routing).await;
         }
         Some(VmLifecycle::Running) => {
-            if vm_identity::split_vm_id(project_id).1 == vm_identity::VmRole::Db {
-                // Not in the routing table by design; the allocation is the DB VM's stable address.
+            if !vm_identity::proxy_routed(vm_role) {
+                // Not in the routing table by design; the allocation is the VM's stable address.
                 if let Ok(Some(a)) = plat.store.get_vm_allocation(project_id) {
                     return Ok(a.ip);
                 }
-                anyhow::bail!("DB VM {project_id} running but has no allocation");
+                anyhow::bail!("VM {project_id} running but has no allocation");
             }
             let table = routing.read().await;
             if let Some(ip) = table.get(project_id) {
@@ -111,7 +111,13 @@ pub(crate) async fn wake_project_inner(
         Some(a) => a,
         None => {
             // No allocation — need full cold boot via handle_deploy (which drives its own
-            // lifecycle); drop our Waking driver state and disarm the guard so it no-ops.
+            // lifecycle); drop our Waking driver state and disarm the guard so it no-ops. It boots
+            // from the id's own deployment tree, which only an app VM has: for a DB VM it fails,
+            // and the project's next deploy boots it.
+            anyhow::ensure!(
+                vm_identity::booted_by_deploy(vm_role),
+                "{project_id} has no allocation, and no deploy boots it"
+            );
             plat.vm_states.remove(project_id);
             drop(plat);
             waking_guard.commit();
@@ -138,14 +144,8 @@ pub(crate) async fn wake_project_inner(
     // Per-role/-tier identity: a dedicated DB VM (`{id}.db`) reuses its BASE project's deployment
     // for every store/content read (it has no `hosting/<id>.db/`), so the snapshot version gate
     // (and thus fast-restore) works. A co-located app VM is unchanged (base == project_id).
-    let (base_pid, vm_role) = vm_identity::split_vm_id(project_id);
     let dedicated = project_is_dedicated(&plat.data_dir, base_pid);
-    let current_version = plat
-        .store
-        .get_project(base_pid)
-        .ok()
-        .flatten()
-        .and_then(|p| p.current_version);
+    let current_version = deployment_version(&plat.store, project_id);
     // The incarnation this wake serves: the commit below proceeds only if the base project is
     // still this one, so a delete (+ re-register, possibly by another tenant) at ANY point during
     // the wake aborts it rather than handing the old incarnation's VM to the new row.
@@ -182,7 +182,7 @@ pub(crate) async fn wake_project_inner(
     // Size by ROLE: an app VM wakes at App sizing (unchanged), a dedicated DB VM (`{id}.db`) at
     // the lean DB sizing. A restore reads the size back from `SnapshotMeta`, which was stamped at
     // hibernate from this SAME `vm_size_for`, so the snapshot and restore sizes can't drift.
-    let vm_size = vm_identity::vm_size_for(vm_identity::split_vm_id(project_id).1);
+    let vm_size = vm_identity::vm_size_for(vm_role);
     let mut config = VmConfig {
         firecracker_bin: plat.firecracker_bin.clone(),
         kernel_path: plat.kernel_path.clone(),
@@ -206,7 +206,7 @@ pub(crate) async fn wake_project_inner(
         .unwrap_or_default();
     drop(plat);
 
-    setup_tap(&alloc.tap_device).await?;
+    setup_tap(&alloc.tap_device, vm_role).await?;
 
     // Fence the data disk read-write-once BEFORE restore/boot, so the restored guest
     // — which would otherwise re-derive the RW data drive straight from the snapshot,
@@ -216,7 +216,10 @@ pub(crate) async fn wake_project_inner(
     let disk_guard = if has_disk {
         // Sized from the BASE project's `_database.json` ([database].size) — the DB VM has no
         // `hosting/<id>.db/` — within the project-wide budget; fenced under the RENDERED id.
-        let holds_db = vm_role == vm_identity::VmRole::Db || !dedicated;
+        let holds_db = match vm_role {
+            vm_identity::VmRole::App => !dedicated,
+            vm_identity::VmRole::Db => true,
+        };
         let disk_mib = data_disk_mib(&data_dir, project_id, holds_db, &disk_budget).await;
         let g = fence_data_disk(&dd, &ls, &hid, project_id, disk_mib).await?;
         config.data_disk_path = Some(g.device());
@@ -482,10 +485,9 @@ pub(crate) async fn wake_project_inner(
         current_version,
     );
 
-    // A DB VM is reached host-mediated only; it must NOT enter the routing table (a `foo.db` entry
-    // would be reachable via a `foo.db.jkbase.app` Host). Its address is the allocation IP, returned
-    // below. App VMs register their fast-path route + domains as before.
-    if vm_identity::split_vm_id(project_id).1 != vm_identity::VmRole::Db {
+    // App VMs register their fast-path route + domains. One the proxy may not route to must NOT
+    // enter the table; its address is the allocation IP, returned below.
+    if vm_identity::proxy_routed(vm_role) {
         register_active_routes(
             &routing,
             &domain_map,

@@ -5,6 +5,7 @@ use super::DATA_DISK_MIB;
 use crate::platform::PlatformState;
 use crate::project_facts::check_project_has_volumes;
 use crate::vm_identity;
+use jkbase_common::storage::data_disk_image;
 use jkbase_control::api::LayerCaches;
 use std::path::Path;
 use std::sync::Arc;
@@ -84,23 +85,23 @@ fn disk_size_for(data_dir: &Path, disk_id: &str, holds_db: bool, cap_bytes: u64)
         .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
         .and_then(|v| v.get("size_mib").and_then(serde_json::Value::as_u64));
     let wanted = configured.unwrap_or(0).max(DATA_DISK_MIB);
-    // This disk's slot among `data_disk_images` (the app slot — `{base}.img` or legacy `.ext4` —
-    // or `{base}.db.img`), and its current logical size.
-    let db_img = data_dir.join("data-disks").join(format!("{base}.db.img"));
-    let is_db_disk = role == vm_identity::VmRole::Db;
-    let disks = jkbase_common::storage::data_disk_images(data_dir, base);
-    let own_bytes = disks
-        .iter()
-        .filter(|p| (**p == db_img) == is_db_disk)
-        .filter_map(|p| std::fs::metadata(p).ok())
-        .fold(0u64, |acc, md| acc.saturating_add(md.len()));
+    let image = |role| data_disk_image(data_dir, base, role);
+    let own_bytes = std::fs::metadata(image(role))
+        .ok()
+        .filter(|md| md.is_file())
+        .map_or(0, |md| md.len());
     if wanted.saturating_mul(MIB) <= own_bytes {
         return DiskSize::whole(wanted); // no growth: `ensure` is a no-op, skip the budget walk
     }
     let mut other_bytes =
         jkbase_common::storage::project_reserved_bytes(data_dir, base).saturating_sub(own_bytes);
-    let app_disk_exists = disks.iter().any(|p| *p != db_img);
-    if is_db_disk && !app_disk_exists && check_project_has_volumes(data_dir, base) {
+    let app_disk_to_come = match role {
+        vm_identity::VmRole::App => false, // its own
+        vm_identity::VmRole::Db => {
+            !image(vm_identity::VmRole::App).is_file() && check_project_has_volumes(data_dir, base)
+        }
+    };
+    if app_disk_to_come {
         other_bytes = other_bytes.saturating_add(DATA_DISK_MIB * MIB);
     }
     let budget_mib = cap_bytes.saturating_sub(other_bytes) / MIB;

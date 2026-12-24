@@ -115,13 +115,12 @@ async fn watchdog_loop(platform: Arc<Mutex<PlatformState>>, control: Arc<AppStat
     }
 }
 
-/// Every Running app VM with an allocated IP. Dedicated DB VMs (`{id}.db`) are left out: the
-/// owner-facing restart relaunches the base project, which a wedged DB VM alone doesn't warrant.
+/// Every Running VM the watchdog may restart that has an allocated IP.
 async fn running_targets(platform: &Arc<Mutex<PlatformState>>, data_dir: &std::path::Path) -> Vec<Target> {
     let plat = platform.lock().await;
     plat.vm_states
         .iter()
-        .filter(|(id, s)| **s == VmLifecycle::Running && vm_identity::base_project_id(id) == id.as_str())
+        .filter(|(id, s)| **s == VmLifecycle::Running && vm_identity::restarted_by_watchdog(vm_identity::split_vm_id(id).1))
         .filter_map(|(id, _)| {
             let incarnation = plat.vm_incarnations.current(id)?;
             let ip = plat.store.get_vm_allocation(id).ok().flatten()?.ip;

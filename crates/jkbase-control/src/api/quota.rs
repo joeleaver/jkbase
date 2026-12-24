@@ -2,6 +2,8 @@
 //! per-tenant limits.
 
 use super::*;
+use crate::store::MonthToDate;
+use jkbase_common::vm_role::{VmRole, vm_id};
 
 #[derive(Serialize)]
 pub struct UsageResponse {
@@ -375,17 +377,27 @@ pub(super) async fn get_project_usage(
                 .into_response();
         }
     };
-    // Roll up the project's dedicated DB VM usage, if any (P2, decision #3). A dedicated project's
-    // DB runs in a sibling VM metered under `{id}.db`; a co-located or DB-less project has no such
-    // rows so this adds zero. The `.db` suffix mirrors jkbase-server's `vm_identity::vm_id` and can
-    // never collide with a real project id (`is_valid_project_id` forbids `.`); the `sum_month_to_date`
-    // `"{id}:"` prefix excludes `"{id}.db:"`, so the two never double-count. Storage is NOT rolled
-    // up: the DB VM's disk is billed on the base row (`project_storage_bytes`, which the quota caps
-    // enforce), and a `.db` row's gauge may still hold a pre-move sample this month.
-    let db = state
-        .store
-        .sum_month_to_date(&format!("{id}.db"), month_start)
-        .unwrap_or_default();
+    // Roll up the usage of the project's other VMs, if any (P2, decision #3): a dedicated DB runs in
+    // a sibling VM metered under `{id}.db`; a co-located or DB-less project has no such rows so this
+    // adds zero. The suffix can never collide with a real project id (`is_valid_project_id` forbids
+    // `.`); the `sum_month_to_date` `"{id}:"` prefix excludes `"{id}.db:"`, so the two never
+    // double-count. Storage is NOT rolled up: a sibling's disk is billed on the base row
+    // (`project_storage_bytes`, which the quota caps enforce), and a `.db` row's gauge may still
+    // hold a pre-move sample this month.
+    let siblings: Vec<_> = VmRole::ALL
+        .iter()
+        .filter(|role| role.has_own_usage_row())
+        .map(|role| {
+            let row = vm_id(&id, *role);
+            let sum = state.store.sum_month_to_date(&row, month_start);
+            sum.unwrap_or_default()
+        })
+        .collect();
+    let with_siblings = |of: fn(&MonthToDate) -> u64| {
+        siblings
+            .iter()
+            .fold(of(&base), |sum, row| sum.saturating_add(of(row)))
+    };
     let storage_reserved_bytes = {
         let data_dir = state
             .deploy_dir
@@ -400,13 +412,13 @@ pub(super) async fn get_project_usage(
         .unwrap_or(0)
     };
     Json(UsageResponse {
-        cpu_seconds: base.cpu_jiffies.saturating_add(db.cpu_jiffies) as f64 / 100.0,
-        rx_bytes: base.rx_bytes.saturating_add(db.rx_bytes),
-        tx_bytes: base.tx_bytes.saturating_add(db.tx_bytes),
+        cpu_seconds: with_siblings(|r| r.cpu_jiffies) as f64 / 100.0,
+        rx_bytes: with_siblings(|r| r.rx_bytes),
+        tx_bytes: with_siblings(|r| r.tx_bytes),
         storage_bytes: base.storage_bytes,
         storage_reserved_bytes,
-        build_seconds: base.build_seconds.saturating_add(db.build_seconds),
-        warm_seconds: base.warm_seconds.saturating_add(db.warm_seconds),
+        build_seconds: with_siblings(|r| r.build_seconds),
+        warm_seconds: with_siblings(|r| r.warm_seconds),
         mail_sent: base.mail_sent,
         mail_bytes: base.mail_bytes,
         mail_received: base.mail_received,
